@@ -14,6 +14,7 @@ import {
 import type { FactoryState, SubjectState } from './fold.ts';
 import { blockFacts, refsOf } from './collectors/github.ts';
 import type { Paths } from './log.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { readRosterWithTasks } from './product.ts';
 import { readOwnerMarkers, withOwnerMarkers } from './pr-owner-markers.ts';
 import {
@@ -43,11 +44,8 @@ import {
   sessionGone,
 } from './pr-recovery-state.ts';
 import { hasParent } from './session-caps.ts';
-import {
-  projectScope,
-  scopedListing,
-  type ListingScope,
-} from './session-listing.ts';
+import { projectScope, type ListingScope } from './session-listing.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import { seatOf } from './builders.ts';
 
 interface Pull {
@@ -238,10 +236,19 @@ function readJson(result: ReturnType<Runner>): unknown {
 export function listedSessions(
   run: Runner,
   scope: ListingScope = projectScope(),
+  runtime?: AgentRuntime,
 ): Session[] | null {
   // With this team's sessions in the installation's worktrees that only the
   // global listing shows (a late start; session-listing.ts).
-  const listed = readJson(scopedListing(run, scope, { timeoutMs: 5_000 }));
+  let listed: unknown;
+  try {
+    listed = runtimeFor(run, { runtime }).list({
+      lateStarts: scope,
+      timeoutMs: 5_000,
+    });
+  } catch {
+    return null;
+  }
   if (
     !Array.isArray(listed) ||
     !listed.every(
@@ -297,7 +304,7 @@ export function adoptPull(deps: Deps): number {
     typeof pull.head.ref === 'string' &&
     (deps.factory
       ? pull.base?.ref === FACTORY.base
-      : !pull.head.ref.startsWith(PRODUCT.mergeQueue.branchPrefix));
+      : !productQueueEngine().isDraft({ branch: pull.head.ref }));
 
   let message = '';
   /**
@@ -546,6 +553,13 @@ export function adoptPull(deps: Deps): number {
             recovery.owner === (owner ?? null),
         ) &&
         (ownerRole !== 'lead' || (!!owner && owner === roster?.lead));
+      // The recorded owner may still be live only for the lead's own pull
+      // request, or for a builder's whose deadline passed (a takeover by the
+      // pull request mover): the deadline was its consent.
+      const ownerMayBeLive =
+        handingOff &&
+        (ownerRole === 'lead' ||
+          recoveries.every((recovery) => recovery.takeover === true));
       if (ownerRole === 'lead' && !handingOff)
         return {
           refuse: `${subject} needs a valid builder owner, role and project marker`,
@@ -697,7 +711,7 @@ export function adoptPull(deps: Deps): number {
       if (
         owner &&
         owner !== recipient &&
-        !(handingOff && ownerRole === 'lead') &&
+        !ownerMayBeLive &&
         live.some(({ id }) => id === owner)
       )
         return {
@@ -855,7 +869,7 @@ export function adoptPull(deps: Deps): number {
                     id !== recipient &&
                     (((id === owner ||
                       recoveries.some((recovery) => recovery.owner === id)) &&
-                      !(handingOff && ownerRole === 'lead')) ||
+                      !ownerMayBeLive) ||
                       issues.some(
                         (issue) =>
                           typeof issue.fields.claimed_by === 'string' &&

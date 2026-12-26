@@ -13,12 +13,8 @@ import { rateProblem } from './collectors/github.ts';
 import { jobLog } from './job-log.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
-import {
-  issueComments,
-  landingOwner,
-  MERGE_BOT,
-  namedBuilder,
-} from './mergify-landed.ts';
+import { issueComments, landingOwner, namedBuilder } from './mergify-landed.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { pushRevert } from './main-revert-git.ts';
 import { failingTests, matchFlake, type FlakyIssue } from './red-report.ts';
 import { guardedPaths, needsG6 } from './project-input.ts';
@@ -32,6 +28,7 @@ import {
   TASK_PROJECT,
 } from './project.ts';
 import { isQueueCommand, submitQueueCommand } from './queue-command.ts';
+import { taskStore } from './task-store/index.ts';
 import {
   productPolicyGates,
   REVIEW_GATE_FILE_LIMIT,
@@ -63,6 +60,25 @@ interface Pull {
   merged_at?: string | null;
   merged_by?: { login: string };
   merge_commit_sha?: string;
+}
+
+/**
+ * How the queue engine accounts for a merged pull request. It asks with
+ * `inspect`, since an engine may tell its own landing only from GitHub's
+ * record of the queue (`github`), not from who merged it.
+ */
+function landedStatus(run: Runner, landing: Pull) {
+  return productQueueEngine(run).status(
+    {
+      repo: PRODUCT.repo,
+      number: landing.number,
+      merged: Boolean(landing.merged_at),
+      mergedBy: landing.merged_by?.login ?? null,
+      mergeCommitSha: landing.merge_commit_sha ?? null,
+      mergedAt: landing.merged_at ?? null,
+    },
+    { inspect: true },
+  );
 }
 
 interface State {
@@ -198,21 +214,18 @@ function classify(
   }
   if (!actionable) return 'unclassified';
   if (tests.size) {
-    const inputs = [
-      'issue',
-      'list',
-      '--repo',
-      PRODUCT.repo,
-      '--label',
-      PRODUCT.labels.flaky,
-      '--state',
-      'open',
-      '--limit',
-      '101',
-      '--json',
-      'number,title,body',
-    ];
-    const issues = json<FlakyIssue[]>(run, 'gh', inputs);
+    const issues: FlakyIssue[] = taskStore(run, { repo: PRODUCT.repo })
+      .list({
+        state: 'open',
+        label: PRODUCT.labels.flaky,
+        direction: 'desc',
+        limit: 101,
+      })
+      .map((task) => ({
+        number: Number(task.id),
+        title: task.title,
+        body: task.body ?? '',
+      }));
     if (issues.length >= 101) return 'unclassified';
     // One known flaky test in a mixed failure is enough to withhold a revert.
     if ([...tests].some((test) => matchFlake([test], issues) !== null))
@@ -610,9 +623,10 @@ function autoRevert(deps: Deps, say: (reason: string) => void): void {
     read<Pull>(`pulls/${linked.number}`),
     PRODUCT.repo,
   );
+  const landed = landedStatus(run, landing);
   if (
     landing.number !== linked.number ||
-    landing.merged_by?.login !== MERGE_BOT ||
+    !(landed.kind === 'landed' && landed.byEngine) ||
     landing.merge_commit_sha !== sha ||
     !landing.merged_at ||
     landing.base?.ref !== PRODUCT.base
@@ -629,7 +643,7 @@ function autoRevert(deps: Deps, say: (reason: string) => void): void {
   if (ownerRole && !state.ownerTold) {
     const told = notify(
       ownerRole,
-      `INCIDENT: ${PRODUCT.name} main push CI run ${id} failed on Mergify landing #${landing.number} at ${sha}. Investigate and open a fix or revert that names this commit within 15 minutes.`,
+      `INCIDENT: ${PRODUCT.name} main push CI run ${id} failed on merge queue landing #${landing.number} at ${sha}. Investigate and open a fix or revert that names this commit within 15 minutes.`,
       owner && ID.test(owner) ? owner : undefined,
     );
     if (told === true) {
@@ -729,9 +743,10 @@ function autoSafetyRevert(
   if (!elapsed) return false;
 
   const landing = ownerReadable(read<Pull>(`pulls/${number}`), PRODUCT.repo);
+  const landed = landedStatus(run, landing);
   if (
     landing.number !== number ||
-    landing.merged_by?.login !== MERGE_BOT ||
+    !(landed.kind === 'landed' && landed.byEngine) ||
     landing.merge_commit_sha !== sha ||
     !landing.merged_at ||
     landing.base?.ref !== PRODUCT.base

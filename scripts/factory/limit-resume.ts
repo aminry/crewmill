@@ -20,7 +20,19 @@ import {
   ANTIGRAVITY_GEMINI,
 } from './capacity.ts';
 import { defaultContextDirs } from './context.ts';
+import {
+  RuntimeError,
+  runtimeFor,
+  type AgentRuntime,
+} from './runtime/index.ts';
 import type { Runner } from './runner.ts';
+import { installationRoot } from './projects.ts';
+import {
+  createSessionStore,
+  type SessionRecord,
+  type SessionStore,
+} from './runtime/standalone/store.ts';
+import { recentRecords, sessionAccount } from './runtime/standalone/usage.ts';
 import { isRetiredRole } from './schema.ts';
 
 /** The prompt goes this long after the reset the error names. */
@@ -242,6 +254,45 @@ function reportedReset(message: string, at: Date, zone?: string) {
   );
 }
 
+/**
+ * The standalone runtime's session store of the installation `env` names, or
+ * null when it cannot be opened (a test's environment that names none).
+ */
+function standaloneStore(env: NodeJS.ProcessEnv): SessionStore | null {
+  try {
+    return createSessionStore({ home: installationRoot(env), env });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * When the usage limit a standalone session's last turn stopped at resets, and
+ * when it stopped, or null: the provider's own reset time when it refused the
+ * turn, else the reset its error names. A session running a turn again is past it.
+ */
+function standaloneLimit(
+  record: SessionRecord,
+  zone?: string,
+): { until: Date; at: Date } | null {
+  const last = record.lastTurn;
+  if (!last || record.turn) return null;
+  const at = new Date(last.endedAt);
+  if (!Number.isFinite(at.getTime())) return null;
+  const said = last.limit?.resetsAt ? new Date(last.limit.resetsAt) : null;
+  // The turn's error joins the CLI's errors and its result text with `; `.
+  const named = (last.error ?? '')
+    .split('; ')
+    .map((part) => reportedReset(part, at, zone))
+    .find((reset) => reset !== null);
+  const until =
+    said && Number.isFinite(said.getTime())
+      ? said
+      : (named ??
+        (last.limit ? new Date(at.getTime() + UNKNOWN_RESET_MS) : null));
+  return until ? { until, at } : null;
+}
+
 /** A native Antigravity quota stop may leave the session listed as idle. */
 export function canCheckLimit(status: string, provider?: string): boolean {
   return (
@@ -257,6 +308,14 @@ export function limitOf(
   conversations: readonly string[] = defaultContextDirs().antigravityDirs ?? [],
 ): Date | null {
   if (!UUID.test(id)) return null;
+  const standalone = standaloneStore(env);
+  if (standalone?.exists(id)) {
+    try {
+      return standaloneLimit(standalone.read(id))?.until ?? null;
+    } catch {
+      return null;
+    }
+  }
   const agents = recordsOf(env);
   try {
     for (const folder of readdirSync(agents)) {
@@ -294,9 +353,28 @@ export interface SeenLimit {
   session: string;
 }
 
+/** Active limits the standalone runtime's sessions of the installation stopped at. */
+function standaloneLimits(
+  env: NodeJS.ProcessEnv,
+  now: Date,
+  zone?: string,
+): SeenLimit[] {
+  const store = standaloneStore(env);
+  if (!store) return [];
+  return recentRecords(store, now).flatMap((record) => {
+    const account = sessionAccount(record);
+    const limit = standaloneLimit(record, zone);
+    if (!account || !limit || limit.at > now || limit.until <= now) return [];
+    return [
+      { account, until: limit.until, seen: limit.at, session: record.id },
+    ];
+  });
+}
+
 /**
  * Active limits from every local Paseo session, plus the native Antigravity
- * errors belonging to those sessions. A missing or unreadable record is skipped.
+ * errors belonging to those sessions, and the standalone runtime's sessions
+ * of the installation. A missing or unreadable record is skipped.
  */
 export function recordedLimits(
   env: NodeJS.ProcessEnv,
@@ -305,7 +383,7 @@ export function recordedLimits(
   conversations: readonly string[] = defaultContextDirs().antigravityDirs ?? [],
 ): SeenLimit[] {
   const agents = recordsOf(env);
-  const found: SeenLimit[] = [];
+  const found: SeenLimit[] = standaloneLimits(env, now, zone);
   let folders: string[];
   try {
     folders = readdirSync(agents);
@@ -384,6 +462,7 @@ function readJson<T>(read: () => string, otherwise: T): T {
  */
 export function resumeLimited(deps: {
   run: Runner;
+  runtime?: AgentRuntime;
   now: Date;
   /** The factory home. */
   root: string;
@@ -392,9 +471,20 @@ export function resumeLimited(deps: {
   out: (line: string) => void;
 }): void {
   if (existsSync(join(deps.root, 'limit-resume.off'))) return;
-  const listed = deps.run('paseo', ['ls', '--json', '--background']);
-  if (listed.code !== 0) return;
-  const sessions = readJson<Session[]>(() => listed.stdout, []);
+  // The builders' sessions run on either runtime.
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: deps.env.FACTORY_INSTALLATION_HOME || deps.root,
+    env: deps.env,
+  });
+  let sessions: Session[];
+  try {
+    sessions = runtime.list() as Session[];
+  } catch (error) {
+    if (error instanceof RuntimeError && error.reason === 'command-failed')
+      return;
+    sessions = [];
+  }
   const team = sessions.filter(
     (one) =>
       one.labels?.team === PROJECT.team &&
@@ -421,17 +511,10 @@ export function resumeLimited(deps: {
     const key = `${one.id} ${reset.toISOString()}`;
     if (sent[key]) continue;
     const who = `${(one.labels!.role ?? '').replace(/[^\w-]/g, '')} ${one.id.slice(0, 8)}`;
-    const result = deps.run('paseo', [
-      'send',
-      one.id,
-      PROMPT,
-      '--behavior',
-      'queue',
-      '--no-wait',
-    ]);
-    if (result.code !== 0) {
+    const result = runtime.resume(one.id, PROMPT);
+    if (!result.delivered) {
       deps.out(
-        `limit reset: ${who} was not resumed: ${result.stderr.trim().split('\n')[0]?.slice(0, 120) || 'no message'}`,
+        `limit reset: ${who} was not resumed: ${(result.error ?? '').split('\n')[0]?.slice(0, 120) || 'no message'}`,
       );
       continue;
     }

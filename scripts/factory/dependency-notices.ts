@@ -1,10 +1,11 @@
 import { rateProblem } from './collectors/github.ts';
 import { liveClaim } from './claims.ts';
 import { clearWait, dependencyWait, storedWait } from './dependency-ref.ts';
-import type { Paths } from './log.ts';
+import { sharedRoot, type Paths } from './log.ts';
 import { FACTORY, PRODUCT_REPO, ROLE_LABEL, PROJECT } from './project.ts';
 import type { Roster } from './product.ts';
-import { json, type Runner } from './runner.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
+import type { Runner } from './runner.ts';
 import {
   commandRole,
   recipientProblem,
@@ -14,6 +15,7 @@ import {
 import { current, recordBatch } from './state.ts';
 import { isIssueNumber, taskOf, type SlotSession } from './task-runner.ts';
 import { hasParent } from './session-caps.ts';
+import { taskStore } from './task-store/index.ts';
 
 const SHA = /^[0-9a-f]{40}$/;
 const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -26,30 +28,6 @@ interface Completion {
   sha?: string;
   pull?: Ref;
 }
-
-const issueQuery = `query($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    issue(number: $number) {
-      closed
-      stateReason
-      timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
-        nodes {
-          ... on ClosedEvent {
-            closer {
-              ... on Commit { oid repository { nameWithOwner } }
-              ... on PullRequest {
-                merged
-                number
-                repository { nameWithOwner }
-                mergeCommit { oid }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}`;
 
 function completion(run: Runner, ref: Ref): Completion | undefined {
   if (ref.kind !== 'issue') {
@@ -73,80 +51,38 @@ function completion(run: Runner, ref: Ref): Completion | undefined {
       throw new Error('merged pull request has no valid merge commit');
     return { sha: pull.merge_commit_sha };
   }
-  const [owner, repo] = ref.repo.split('/');
-  const result = run('gh', [
-    'api',
-    'graphql',
-    '-f',
-    `query=${issueQuery}`,
-    '-f',
-    `owner=${owner}`,
-    '-f',
-    `repo=${repo}`,
-    '-F',
-    `number=${ref.number}`,
-  ]);
-  const response = JSON.parse(result.stdout) as {
-    errors?: Array<{ type?: string; path?: unknown[] }>;
-    data?: {
-      repository?: {
-        issue?: {
-          closed: boolean;
-          stateReason?: string | null;
-          timelineItems?: {
-            nodes?: Array<{
-              closer?: {
-                oid?: unknown;
-                merged?: boolean;
-                mergeCommit?: { oid?: unknown };
-                number?: number;
-                repository?: { nameWithOwner?: unknown };
-              } | null;
-            }>;
-          };
-        } | null;
-      };
-    };
-  };
-  const issue = response.data?.repository?.issue;
-  const errors = response.errors ?? [];
-  if (
-    issue === null &&
-    errors.length > 0 &&
-    errors.every(
-      ({ type, path }) =>
-        type === 'NOT_FOUND' && path?.join('.') === 'repository.issue',
-    )
-  )
-    return { outcome: 'missing' };
-  if (
-    result.code !== 0 ||
-    errors.length > 0 ||
-    typeof issue?.closed !== 'boolean'
-  )
-    throw new Error('issue state missing');
-  if (!issue.closed) return;
-  if (issue.stateReason === 'NOT_PLANNED') return { outcome: 'not-planned' };
-  if (issue.stateReason === 'DUPLICATE') return { outcome: 'duplicate' };
-  const closer = issue.timelineItems?.nodes?.[0]?.closer;
-  const sha = closer?.merged === true ? closer.mergeCommit?.oid : closer?.oid;
-  if (typeof sha !== 'string' || !SHA.test(sha)) return {};
-  const repoName = closer?.repository?.nameWithOwner;
+  const closed = taskStore(run, { repo: ref.repo }).closure(ref.number);
+  if (closed.state === 'missing') return { outcome: 'missing' };
+  if (closed.state !== 'closed') return;
+  if (closed.stateReason === 'not_planned') return { outcome: 'not-planned' };
+  if (closed.stateReason === 'duplicate') return { outcome: 'duplicate' };
+  const closer = closed.closer;
+  if (!closer) return {};
+  const sha =
+    closer.kind === 'pull'
+      ? closer.merged === true
+        ? closer.sha
+        : undefined
+      : closer.sha;
+  if (!sha || !SHA.test(sha)) return {};
   const closingRepo = [FACTORY.repo, PRODUCT_REPO].find(
     (known) =>
-      typeof repoName === 'string' &&
-      known.toLowerCase() === repoName.toLowerCase(),
+      typeof closer.repo === 'string' &&
+      known.toLowerCase() === closer.repo.toLowerCase(),
   );
   if (!closingRepo) return {};
-  if (closer?.merged !== true) return { sha };
-  const number = String(closer.number);
-  if (!isIssueNumber(number)) return {};
-  return { sha, pull: { kind: 'pr', repo: closingRepo, number } };
+  if (closer.kind !== 'pull' || closer.merged !== true) return { sha };
+  if (!closer.pullNumber || !isIssueNumber(closer.pullNumber)) return {};
+  return {
+    sha,
+    pull: { kind: 'pr', repo: closingRepo, number: closer.pullNumber },
+  };
 }
 
 interface Deps {
   paths: Paths;
   run: Runner;
+  runtime?: AgentRuntime;
   roster: () => Roster | null;
   env: NodeJS.ProcessEnv;
   out: (line: string) => void;
@@ -216,11 +152,12 @@ function recipient(
   const role = commandRole(wait.role);
   const id = role && deps.roster()?.[role];
   if (!id || !SESSION.test(id)) return;
-  const listed = json<ListedSession[]>(run, 'paseo', [
-    'ls',
-    '--json',
-    '--background',
-  ]);
+  const runtime = runtimeFor(run, {
+    runtime: deps.runtime,
+    root: sharedRoot(deps.paths, deps.env),
+    env: deps.env,
+  });
+  const listed = runtime.list() as ListedSession[];
   if (!Array.isArray(listed)) return;
   const session = listed.find((agent) => agent?.id === id);
   if (
@@ -237,12 +174,15 @@ function recipient(
         !hasParent(agent.labels),
     ) ||
     recipientProblem(listed, id, role, (unloaded) =>
-      reloadProblem(run, unloaded),
+      reloadProblem(run, unloaded, runtime),
     )
   )
     return;
   return id;
 }
+
+/** How long one runtime call of the locked delivery may take. */
+const RUNTIME_TIMEOUT_MS = 2500;
 
 /** Read GitHub at most once per distinct dependency in a tick. */
 export function dependencyNotices(deps: Deps): boolean {
@@ -258,7 +198,7 @@ export function dependencyNotices(deps: Deps): boolean {
     deps.run(command, args, {
       // The locked delivery can run ls, inspect and send. Keep their combined
       // timeouts below the ledger's ten-second writer lock wait.
-      timeoutMs: command === 'paseo' ? 2500 : 5000,
+      timeoutMs: command === 'paseo' ? RUNTIME_TIMEOUT_MS : 5000,
     });
   let limited: string | undefined;
   try {
@@ -356,14 +296,16 @@ export function dependencyNotices(deps: Deps): boolean {
               },
             ],
             beforeWrite: () =>
-              read('paseo', [
-                'send',
+              runtimeFor(read, {
+                runtime: deps.runtime,
+                root: sharedRoot(deps.paths, deps.env),
+                env: deps.env,
+              }).send(
                 id,
                 notice(latest, issue, ended),
-                '--behavior',
                 sendBehavior(deps.env),
-                '--no-wait',
-              ]).code === 0
+                { timeoutMs: RUNTIME_TIMEOUT_MS },
+              ).delivered
                 ? undefined
                 : 'Paseo rejected the send',
           };

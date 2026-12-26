@@ -1,6 +1,7 @@
 // The launchd watch routes each alert by kind to its owner, the review seat,
 // the desk or the local log. Messages carry fixed words and validated IDs.
 import { priorityLabelled } from './priority-labels.ts';
+import { startDecision } from './start-causes.ts';
 import {
   OPS_HOOKS,
   PRODUCT,
@@ -17,8 +18,16 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { INCIDENT_KIND, OWNER_STEP } from './actions-budget.ts';
 import { BUILDER_SEATS } from './builders.ts';
 import { conditionText } from './approved-waiting.ts';
+import {
+  DEADLINE_LINE,
+  STALLED_LINE,
+  UNROUTED_LINE,
+  type LeadReason,
+} from './pr-mover-lines.ts';
 import { REVIEW_QUEUED_KIND, reviewQueuedHint } from './review-queued.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import type { Roster } from './product.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import {
   BUILDER_ROLES,
@@ -218,11 +227,9 @@ type Sent = Record<string, string>;
  * brief that lags a recycle must wake nobody. The identity check is send.ts's;
  * unlike `crewmill send`, this timed job never reloads an unloaded session.
  */
-function listedSessions(run: Runner): unknown {
-  const listed = run('paseo', ['ls', '--json', '--background']);
-  if (listed.code !== 0) return null;
+function listedSessions(run: Runner, runtime?: AgentRuntime): unknown {
   try {
-    return JSON.parse(listed.stdout);
+    return runtimeFor(run, { runtime }).list();
   } catch {
     return null;
   }
@@ -260,6 +267,7 @@ export function ownerRolesOf(
 
 export interface NotifyDeps {
   run: Runner;
+  runtime?: AgentRuntime;
   /** The texts of the raised escalations by subject (escalate.ts). */
   escalations?: ReadonlyMap<string, string>;
   /** A subject's labels in the ledger, for priority wording. */
@@ -295,6 +303,8 @@ export interface NotifyDeps {
    * a transient API failure does not clear and duplicate an active alert.
    */
   preserveKinds?: ReadonlySet<string>;
+  /** Count a message delivered to the lead, with its lines' kinds (lead-messages.ts). */
+  leadMessage?: (kinds: string[]) => void;
   out: (line: string) => void;
 }
 
@@ -310,9 +320,40 @@ const UNTIL_TOLD = new Set([
 ]);
 const CHECKS =
   /^ACTION checks-(?:not-requested|missing) pr:([1-9]\d{0,9}) ([0-9a-f]{40}) (\d+)$/;
+const POOL_WAIT =
+  /^ACTION runner-pool-wait pr:([1-9]\d{0,9}) ([0-9a-f]{40}):(\S+) (\d+) free:(\d+)\/(\d+) job:(\d+)( org-runners:unreadable)?$/;
 const SELF_CHECK =
   /^ACTION review-self-check pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) ([a-z0-9,-]+)$/;
+/** What a routed fix is for, in a `pr-deadline` or `pr-unrouted` hint. */
+const fixText = (cause: string, number: string, head: string) =>
+  cause === 'self-check'
+    ? `the Self-check of #${number} names another head than ${head.slice(0, 9)}`
+    : `${cause.toUpperCase()} asked for changes on #${number} at ${head.slice(0, 9)} and no fix is pushed`;
+const UNROUTED_HINT: Readonly<Record<LeadReason, string>> = {
+  'no-seat':
+    'its owner let the deadline pass and no builder seat is free to take it: fix it, free a seat, or hold it',
+  'no-room':
+    'its owner let the deadline pass and a builder seat is free, but the task runner cannot start it now (a session cap or a hold on fresh starts): the factory hands the fix over once a seat can start, unless you fix it or hold it first',
+  'not-taken':
+    'it was handed to a builder seat and no seat took it in time: free a seat, fix it, or hold it',
+  missed:
+    'the seat that took it over let its own deadline pass too: decide who fixes it, or hold it',
+  refused:
+    'the factory could not hand it to a seat (its owner markers, a decision, its owner or the session list changed): fix its markers, fix it, or hold it',
+  'round-limit':
+    'its review round limit is spent, so no seat gets it: decide whether a further round is allowed (crewmill review --extra-round) or hold it',
+  'no-issue':
+    'it links no open issue of a builder area, so no seat can take it: link one, fix it, or close it',
+};
+const MERGE_BASE =
+  /^ACTION merge-base pr:([1-9]\d{0,9}) ([0-9a-f]{40}):([\w./,-]*) (\d+)$/;
 const LINE = /^(?:ACTION|INCIDENT|DECISION) ([a-z][a-z-]*) (\S+) (\S+) (\S+)/;
+/**
+ * An alert the watch observed but held back this pass (a stale collector
+ * during a live collect tick): it sends nothing and keeps the send marks of
+ * its kind and subject, so the alert does not repeat when the hold lapses.
+ */
+const HELD = /^NOTE ([a-z][a-z-]*) (\S+) held \d+$/;
 
 /** A line's identity across ticks: kind, subject and state word, plus count when the route opts in, never elapsed minutes/seconds. */
 export function lineKey(line: string): string | null {
@@ -360,23 +401,50 @@ function addressees(
     const hint = reviewQueuedHint(line);
     return hint ? [{ role: 'lead', hint }] : [];
   }
+  if (kind === 'pr-stalled') {
+    const parsed = STALLED_LINE.exec(line);
+    if (!parsed) return [];
+    const [, number, state, head, minutes, tried] = parsed;
+    return [
+      {
+        role: 'lead',
+        hint: `https://github.com/${PRODUCT.repo}/pull/${number} has been ${state} for ${minutes} min at ${head!.slice(0, 9)}, and the factory has no action left on it (tried ${tried!.split(',').join(', ')}): hand it to a seat, rule on it, or hold it.`,
+      },
+    ];
+  }
+  if (to === 'lead' && kind === 'pr-unrouted') {
+    const parsed = UNROUTED_LINE.exec(line);
+    if (!parsed) return [];
+    const [, number, cause, head, reason] = parsed;
+    return [
+      {
+        role: 'lead',
+        hint: `${fixText(cause!, number!, head!)}; ${UNROUTED_HINT[reason as LeadReason]}.`,
+      },
+    ];
+  }
   if (to === 'lead')
     return [
       kind === 'queue-draft-no-ci'
         ? {
             role: 'lead',
-            hint: 'dequeue from the top of that stack (@mergifyio dequeue) and queue them again in order',
+            hint: productQueueEngine().notices.stackDequeueHint,
           }
         : kind === INCIDENT_KIND
           ? { role: 'lead', hint: OWNER_STEP }
-          : kind === 'issue-no-seat'
+          : kind === 'issue-never-starts'
             ? {
                 role: 'lead',
-                hint: / capability /.test(line)
-                  ? 'no builder slot has a capability it needs: change its needs label or close it'
-                  : 'no builder can start it: relabel it with a builder role or close it',
+                hint: `dispatch never starts it: ${startDecision(line.split(' ')[3] ?? '')}`,
               }
-            : { role: 'lead' },
+            : kind === 'issue-no-seat'
+              ? {
+                  role: 'lead',
+                  hint: / capability /.test(line)
+                    ? 'no builder slot has a capability it needs: change its needs label or close it'
+                    : 'no builder can start it: relabel it with a builder role or close it',
+                }
+              : { role: 'lead' },
     ];
   if (to === 'reviewer') {
     const reviewer =
@@ -442,7 +510,7 @@ function addressees(
       : kind === 'pr-waiting'
         ? 'check the pull request and its current workflow state'
         : queueDraft
-          ? `your pull request is in Mergify's queue (draft #${queueDraft}): its page shows the queue state, and a dequeue after a failed draft is reported there`
+          ? productQueueEngine().notices.draftWait(queueDraft)
           : 'check the pull request and its queue state';
   const owners = (deps.ownerRoles?.(subject) ?? []).filter((role) =>
     BUILDER_ROLES.has(role),
@@ -459,16 +527,44 @@ function addressees(
         : `required checks missing on head ${head!.slice(0, 9)} of #${number}, ${minutes} min after its checks were requested: a stall, not a wait. Rerun a cancelled cheap-stage job; for a requested check that was skipped or never created, run crewmill-task request-checks pr:${number} again.`;
     return owners.filter(live).map((role) => ({ role, hint }));
   }
+  if (kind === 'runner-pool-wait') {
+    const parsed = POOL_WAIT.exec(line);
+    if (!parsed) return [];
+    const [, number, head, pool, minutes, free, total, job, orgUnreadable] =
+      parsed;
+    const hint = `#${number}'s CI job ${job} at ${head!.slice(0, 9)} has waited ${minutes} min for a runner of the shared pool ${pool}: ${free} of ${total} runner${total === '1' ? '' : 's'} free${orgUnreadable ? " (the organisation's runners could not be read)" : ''}. The wait is the pool's, not your change's: do not re-run or push to restart it; keep working, and the checks start when a runner frees.`;
+    return owners.filter(live).map((role) => ({ role, hint }));
+  }
   if (kind === 'review-self-check') {
     const parsed = SELF_CHECK.exec(line);
     if (!parsed) return [];
     const [, number, gate, head, missing] = parsed;
     const ask = `crewmill review '${PRODUCT.repo}#${number}'`;
-    const hint = `#${number} is ready but its ${gate!.toUpperCase()} review cannot be asked for ${head!.slice(0, 9)}: its Self-check is missing ${missing!.split(',').join(', ')}. Run ${ask} --checklist, add them to the body, then ${ask} --head ${head}.`;
+    const hint = `#${number} is green at ${head!.slice(0, 9)}, but its ${gate!.toUpperCase()} review cannot be asked: its Self-check is missing ${missing!.split(',').join(', ')}. Run ${ask} --checklist, add them to the body, then ${ask} --head ${head}.`;
     const live_ = owners.filter(live);
     return live_.length
       ? live_.map((role) => ({ role, hint }))
       : [{ ...noOwner, hint }];
+  }
+  if (kind === 'pr-deadline') {
+    const parsed = DEADLINE_LINE.exec(line);
+    if (!parsed) return [];
+    const [, number, cause, head, due] = parsed;
+    const step =
+      cause === 'self-check'
+        ? `run crewmill review '${PRODUCT.repo}#${number}' --checklist, update the Self-check for its head, then ask with --head ${head}`
+        : 'push the fix';
+    const hint = `${fixText(cause!, number!, head!)}: ${step} by ${due!.slice(11, 16)} UTC, or the factory hands it to another builder seat.`;
+    return owners.filter(live).map((role) => ({ role, hint }));
+  }
+  if (kind === 'merge-base') {
+    const parsed = MERGE_BASE.exec(line);
+    if (!parsed) return [];
+    const [, number, head, files, minutes] = parsed;
+    const paths = files ? files.split(',') : [];
+    const hint = `#${number} was approved at ${head!.slice(0, 9)} and has conflicted with ${PRODUCT.base} for ${minutes} min. Merge ${PRODUCT.base} into its branch, resolve the conflicts without other changes, and push: a clean merge keeps the approvals, and otherwise the factory asks the re-review of the merge once its checks pass.${paths.length ? ` Conflicting files include ${paths.join(', ')}.` : ' Could not list the conflicting files.'}`;
+    // Only a live owner: a gone one's goes to a builder seat (seat-handoff.ts).
+    return owners.filter(live).map((role) => ({ role, hint }));
   }
   if (kind === 'approved-waiting') {
     const parsed = WAITING.exec(line);
@@ -524,6 +620,13 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     )
       next[key] = at;
   }
+  for (const line of lines) {
+    const [, kind, subject] = HELD.exec(line) ?? [];
+    if (!kind || !Object.hasOwn(ROUTES, kind)) continue;
+    const held = `${kind} ${subject}`;
+    for (const [key, at] of Object.entries(before))
+      if (key === held || key.startsWith(`${held} `)) next[key] = at;
+  }
   let sessions: unknown;
   const sleeping = new Map<keyof Roster, string>();
   const problems = new Map<keyof Roster, string | null>();
@@ -536,14 +639,18 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     if (problems.has(role)) return problems.get(role) ?? null;
     const id = deps.roster?.[role];
     if (!id) return `the roster has no ${role}`;
-    if (sessions === undefined) sessions = listedSessions(deps.run);
+    const runtime = runtimeFor(deps.run, {
+      runtime: deps.runtime,
+      env: deps.env,
+    });
+    if (sessions === undefined) sessions = listedSessions(deps.run, runtime);
     const why = recipientProblem(
       sessions,
       id,
       role,
       DEFER_ROLES.has(role)
         ? (closed) => {
-            const refusal = reloadProblem(deps.run, closed);
+            const refusal = reloadProblem(deps.run, closed, runtime);
             if (!refusal) sleeping.set(role, closed);
             return refusal;
           }
@@ -685,25 +792,23 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     const id = deps.roster![role]!;
     const message = `${deskTag(role, deps.env ?? process.env)}WATCH: ${batch.map((item) => [item.line, item.hint].filter(Boolean).join(' | ')).join(' | ')}`;
     const context = role === 'lead' ? (deps.deskContext?.(id) ?? '') : '';
-    const result = deps.run('paseo', [
-      'send',
-      id,
-      message + context,
-      '--behavior',
-      deps.behavior ?? sendBehavior(process.env),
-      '--no-wait',
-    ]);
-    if (result.code !== 0) {
+    const result = runtimeFor(deps.run, {
+      runtime: deps.runtime,
+      env: deps.env,
+    }).send(id, message + context, deps.behavior ?? sendBehavior(process.env));
+    if (!result.delivered) {
       deps.out(
         `not sent to ${role}: paseo send failed: ${
           context
             ? 'desk notice was not delivered'
-            : result.stderr.trim().split('\n')[0]?.slice(0, 120) || 'no message'
+            : (result.error ?? '').split('\n')[0]?.slice(0, 120) || 'no message'
         }`,
       );
       refuse(batch);
       continue;
     }
+    if (role === 'lead')
+      deps.leadMessage?.(batch.map((item) => item.key.split(' ')[0]!));
     for (const item of batch) {
       for (const key of item.deferredKeys ?? []) deferred.delete(key);
       if (!item.deferredKeys || lineKey(item.line))

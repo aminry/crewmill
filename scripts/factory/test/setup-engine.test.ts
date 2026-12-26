@@ -1,0 +1,1299 @@
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, test } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import type { RunResult, Runner } from '../runner.ts';
+import { takeLock } from '../lock.ts';
+import {
+  lineDiff,
+  makeChange,
+  previewChange,
+  readOnlyRunner,
+  readsOnly,
+} from '../setup/changes.ts';
+import {
+  parseTyped,
+  refusal,
+  runSetup,
+  SETUP_LOCK,
+  type EngineDeps,
+  type SetupIo,
+  type SetupOptions,
+} from '../setup/engine.ts';
+import {
+  doctorCommand,
+  firstInstallEnv,
+  loadAnswersFile,
+  parseSetupArgs,
+  setupCommand,
+} from '../setup/cli.ts';
+import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
+import {
+  performAll,
+  type Answers,
+  type Change,
+  type Question,
+  type SetupContext,
+  type SetupStep,
+} from '../setup/step.ts';
+import { SETUP_STEPS } from '../setup/steps.ts';
+
+const ok: RunResult = { code: 0, stdout: '', stderr: '' };
+
+interface Harness {
+  deps: EngineDeps;
+  home: string;
+  out: string[];
+  err: string[];
+  asked: string[];
+  ran: { command: string; args: string[]; input?: string }[];
+}
+
+/** An engine with a recording runner and a scripted person at the prompt. */
+function harness(
+  steps: readonly SetupStep[],
+  options: {
+    interactive?: boolean;
+    typed?: (string | Error)[];
+    confirm?: boolean;
+    home?: string;
+  } = {},
+): Harness {
+  const home = options.home ?? testTempDir('setup-engine-');
+  const out: string[] = [];
+  const err: string[] = [];
+  const asked: string[] = [];
+  const ran: Harness['ran'] = [];
+  const typed = [...(options.typed ?? [])];
+  const run: Runner = (command, args, runOptions) => {
+    ran.push({ command, args, input: runOptions?.input });
+    return ok;
+  };
+  const io: SetupIo = {
+    out: (line) => out.push(line),
+    err: (line) => err.push(line),
+    interactive: options.interactive ?? false,
+    ask: async (question) => {
+      asked.push(question.id);
+      const next = typed.shift();
+      if (next === undefined)
+        throw new Error(`nothing typed for ${question.id}`);
+      if (next instanceof Error) throw next;
+      return next;
+    },
+    confirm: async () => options.confirm ?? false,
+    waitForPerson: async () => {},
+    now: () => new Date('2026-12-24T23:00:00Z'),
+  };
+  return {
+    deps: {
+      caller: { kind: 'owner' },
+      steps,
+      home,
+      userHome: home,
+      uid: 501,
+      env: { FACTORY_HOME: home },
+      run,
+      io,
+    },
+    home,
+    out,
+    err,
+    asked,
+    ran,
+  };
+}
+
+const options = (overrides: Partial<SetupOptions> = {}): SetupOptions => ({
+  dryRun: false,
+  yes: false,
+  planJson: false,
+  answers: {},
+  ...overrides,
+});
+
+/** Writes `content` to `path` until the file holds it. */
+function fileStep(path: string, content: string): SetupStep<string | null> {
+  const read = () => (existsSync(path) ? readFileSync(path, 'utf8') : null);
+  return {
+    id: 'files',
+    title: 'a settings file',
+    detect: async () => {
+      const now = read();
+      return {
+        facts: now,
+        lines: [`settings: ${now === null ? 'missing' : 'present'}`],
+      };
+    },
+    questions: () => [],
+    plan: (detected) =>
+      detected.facts === content
+        ? []
+        : [{ kind: 'file', summary: 'the settings', path, content }],
+    apply: performAll,
+    verify: async () => [
+      {
+        name: 'settings',
+        ok: read() === content,
+        lines: ['settings: checked'],
+      },
+    ],
+  };
+}
+
+/** Plans one label until `made` says it exists. */
+function labelStep(made: { label: boolean }): SetupStep {
+  return {
+    id: 'labels',
+    title: 'the task labels',
+    detect: async () => ({
+      facts: made.label,
+      lines: [`label: ${made.label}`],
+    }),
+    questions: () => [],
+    plan: () =>
+      made.label
+        ? []
+        : [
+            {
+              kind: 'github',
+              summary: 'create the role label',
+              method: 'POST',
+              path: 'repos/acme/shop/labels',
+              body: { name: 'role:platform', color: 'F9D0C4' },
+            },
+          ],
+    apply: performAll,
+    verify: async () => [{ name: 'label', ok: true, lines: [] }],
+  };
+}
+
+const questions: Question[] = [
+  { id: 'colour', prompt: 'Which colour?', kind: 'text', suggestion: 'red' },
+  {
+    id: 'queue',
+    prompt: 'Which merge queue?',
+    kind: 'choice',
+    options: [
+      { value: 'none', label: 'land on green' },
+      { value: 'github', label: "GitHub's merge queue" },
+    ],
+    suggestion: 'none',
+    reason: 'few pull requests a day',
+  },
+  { id: 'token', prompt: 'The API token', kind: 'text', secret: true },
+];
+
+/** Asks the three questions above, then writes the two plain answers to a file. */
+function askingStep(path: string): SetupStep {
+  return {
+    id: 'asking',
+    title: 'a step with questions',
+    detect: async () => ({ facts: null, lines: ['nothing yet'] }),
+    questions: () => questions,
+    plan: (_detected, answers) =>
+      existsSync(path)
+        ? []
+        : [
+            {
+              kind: 'file',
+              summary: 'the answers',
+              path,
+              content: `${answers.colour} ${answers.queue} ${String(answers.token).length}\n`,
+            },
+          ],
+    apply: performAll,
+    verify: async () => [{ name: 'written', ok: existsSync(path), lines: [] }],
+  };
+}
+
+describe('crewmill setup --dry-run', () => {
+  test("prints each registered step's detection and preview and changes nothing", async () => {
+    const h = harness(SETUP_STEPS);
+    expect(await runSetup(h.deps, options({ dryRun: true }))).toBe(0);
+    expect(h.out[0]).toBe('setup --dry-run: previews only, nothing is changed');
+    for (const [index, step] of SETUP_STEPS.entries())
+      expect(h.out).toContain(
+        `[${index + 1}/${SETUP_STEPS.length}] ${step.id}: ${step.title}`,
+      );
+    expect(h.out).toContain('  detected:');
+    expect(h.out).toContain(`    project home ${h.home}: present`);
+    expect(h.out).toContain('  changes: none');
+    expect(h.ran.filter((call) => !readsOnly(call.command, call.args))).toEqual(
+      [],
+    );
+    expect(existsSync(setupStatePath(h.home))).toBe(false);
+  });
+
+  test('previews a file diff, a GitHub call and open questions, and makes none of them', async () => {
+    const home = testTempDir('setup-dry-');
+    const settings = join(home, 'settings.txt');
+    writeFileSync(settings, 'one\ntwo\nthree\n');
+    const h = harness(
+      [
+        fileStep(settings, 'one\nTWO\nthree\n'),
+        labelStep({ label: false }),
+        askingStep(join(home, 'answers.txt')),
+      ],
+      { home, interactive: true },
+    );
+    expect(await runSetup(h.deps, options({ dryRun: true }))).toBe(0);
+    expect(h.out).toEqual([
+      'setup --dry-run: previews only, nothing is changed',
+      '[1/3] files: a settings file',
+      '  detected:',
+      '    settings: present',
+      '  changes: 1',
+      `    1. write ${settings} (mode 0600): the settings`,
+      '        one',
+      '       -two',
+      '       +TWO',
+      '        three',
+      '[2/3] labels: the task labels',
+      '  detected:',
+      '    label: false',
+      '  changes: 1',
+      '    1. GitHub POST repos/acme/shop/labels: create the role label',
+      '       {',
+      '         "name": "role:platform",',
+      '         "color": "F9D0C4"',
+      '       }',
+      '[3/3] asking: a step with questions',
+      '  detected:',
+      '    nothing yet',
+      '  question colour: Which colour? (suggested: "red")',
+      '  question queue: Which merge queue? [none, github] (suggested: "none", few pull requests a day)',
+      '  question token: The API token',
+      '  changes: waiting on the answers above',
+    ]);
+    expect(h.asked).toEqual([]);
+    expect(h.ran).toEqual([]);
+    expect(readFileSync(settings, 'utf8')).toBe('one\ntwo\nthree\n');
+    expect(existsSync(join(home, 'answers.txt'))).toBe(false);
+    expect(existsSync(setupStatePath(home))).toBe(false);
+  });
+
+  test('--plan --json gives the detections, questions with suggestions, and previews, without a secret', async () => {
+    const home = testTempDir('setup-plan-');
+    const h = harness(
+      [labelStep({ label: false }), askingStep(join(home, 'a'))],
+      {
+        home,
+      },
+    );
+    expect(
+      await runSetup(
+        h.deps,
+        options({ planJson: true, answers: { colour: 'blue' } }),
+      ),
+    ).toBe(0);
+    const plan = JSON.parse(h.out.join('\n'));
+    expect(plan.steps[0]).toMatchObject({
+      id: 'labels',
+      detected: { facts: false, lines: ['label: false'] },
+      questions: [],
+      changes: [
+        { kind: 'github', method: 'POST', path: 'repos/acme/shop/labels' },
+      ],
+    });
+    expect(plan.steps[0].previews).toEqual([
+      {
+        heading: 'GitHub POST repos/acme/shop/labels: create the role label',
+        detail: ['{', '  "name": "role:platform",', '  "color": "F9D0C4"', '}'],
+      },
+    ]);
+    expect(plan.steps[1].changes).toBeNull();
+    expect(plan.steps[1].previews).toBeNull();
+    expect(plan.steps[1].questions).toEqual([
+      expect.objectContaining({ id: 'colour', open: false }),
+      expect.objectContaining({
+        id: 'queue',
+        open: true,
+        suggestion: 'none',
+        reason: 'few pull requests a day',
+      }),
+      {
+        id: 'token',
+        prompt: 'The API token',
+        kind: 'text',
+        secret: true,
+        open: true,
+      },
+    ]);
+    expect(plan.answers).toEqual({ colour: 'blue' });
+    expect(h.ran).toEqual([]);
+    expect(existsSync(setupStatePath(home))).toBe(false);
+  });
+});
+
+describe('apply makes only what plan returned', () => {
+  test('makes the planned file and GitHub call, verifies, and records the steps done', async () => {
+    const home = testTempDir('setup-apply-');
+    const settings = join(home, 'conf', 'settings.txt');
+    const made = { label: false };
+    const h = harness([fileStep(settings, 'on\n'), labelStep(made)], { home });
+    const run = h.deps.run;
+    h.deps.run = (command, args, runOptions) => {
+      const result = run(command, args, runOptions);
+      if (command === 'gh') made.label = true;
+      return result;
+    };
+    expect(await runSetup(h.deps, options({ yes: true }))).toBe(0);
+    expect(readFileSync(settings, 'utf8')).toBe('on\n');
+    expect(statSync(settings).mode & 0o777).toBe(0o600);
+    expect(h.ran).toEqual([
+      {
+        command: 'gh',
+        args: [
+          'api',
+          '--method',
+          'POST',
+          'repos/acme/shop/labels',
+          '--input',
+          '-',
+        ],
+        input: JSON.stringify({ name: 'role:platform', color: 'F9D0C4' }),
+      },
+    ]);
+    expect(h.out).toContain('  files: done');
+    expect(h.out.at(-1)).toBe('setup: every step is done');
+    expect(loadSetupState(home).completed).toEqual(['files', 'labels']);
+    // Run again: each step detects its outcome in place and plans nothing.
+    h.ran.length = 0;
+    expect(await runSetup(h.deps, options())).toBe(0);
+    expect(h.ran).toEqual([]);
+  });
+
+  const misbehaving = (
+    path: string,
+    apply: SetupStep['apply'],
+    phase: Partial<SetupStep> = {},
+  ): SetupStep => ({
+    ...fileStep(path, 'planned\n'),
+    apply,
+    ...phase,
+  });
+
+  test.each([
+    {
+      name: 'a change with another path',
+      apply: async (changes: Change[], context: SetupContext) => {
+        const [change] = changes as Extract<Change, { kind: 'file' }>[];
+        await context.perform({ ...change!, path: `${change!.path}.other` });
+        return { changes };
+      },
+      message: /tried a change it did not plan: write .*settings\.txt\.other/,
+    },
+    {
+      name: 'a change with other content',
+      apply: async (changes: Change[], context: SetupContext) => {
+        const [change] = changes as Extract<Change, { kind: 'file' }>[];
+        await context.perform({ ...change!, content: 'unplanned\n' });
+        return { changes };
+      },
+      message: /tried a change it did not plan/,
+    },
+    {
+      name: 'the same change twice',
+      apply: async (changes: Change[], context: SetupContext) => {
+        await context.perform(changes[0]!);
+        await context.perform(changes[0]!);
+        return { changes };
+      },
+      message: /tried a change it did not plan/,
+    },
+    {
+      name: 'none of its planned changes',
+      apply: async (changes: Change[]) => ({ changes }),
+      message: /made 0 of its 1 planned changes/,
+    },
+    {
+      name: 'a GitHub write behind its runner',
+      apply: async (changes: Change[], context: SetupContext) => {
+        context.run('gh', [
+          'api',
+          '--method',
+          'PUT',
+          'repos/acme/shop/rulesets',
+        ]);
+        return { changes };
+      },
+      message: /apply is read-only: refused gh api --method PUT/,
+    },
+  ])('refuses a step that makes $name', async ({ apply, message }) => {
+    const home = testTempDir('setup-unplanned-');
+    const path = join(home, 'settings.txt');
+    const h = harness([misbehaving(path, apply)], { home });
+    expect(await runSetup(h.deps, options({ yes: true }))).toBe(1);
+    expect(h.err.join('\n')).toMatch(message);
+    expect(existsSync(`${path}.other`)).toBe(false);
+    expect(h.ran).toEqual([]);
+    expect(loadSetupState(home).completed).toEqual([]);
+  });
+
+  test('refuses a change or a GitHub write from detect, plan or verify', async () => {
+    const home = testTempDir('setup-readonly-');
+    const path = join(home, 'settings.txt');
+    const sneaky = (phase: 'detect' | 'verify'): SetupStep => ({
+      ...fileStep(path, 'x\n'),
+      [phase]: async (context: SetupContext) => {
+        await context.perform({
+          kind: 'file',
+          summary: 'sneak',
+          path,
+          content: 'x\n',
+        });
+        return phase === 'detect' ? { facts: null, lines: [] } : [];
+      },
+    });
+    for (const phase of ['detect', 'verify'] as const) {
+      const h = harness([sneaky(phase)], { home });
+      expect(await runSetup(h.deps, options({ yes: true }))).toBe(1);
+      expect(h.err.join('\n')).toContain(
+        `setup: files ${phase} changes nothing: refused the file change "sneak"`,
+      );
+    }
+    const writer: SetupStep = {
+      ...fileStep(path, 'x\n'),
+      detect: async (context) => {
+        context.run('gh', ['api', 'repos/acme/shop/labels', '-f', 'name=x']);
+        return { facts: null, lines: [] };
+      },
+    };
+    const h = harness([writer], { home });
+    expect(await runSetup(h.deps, options({ dryRun: true }))).toBe(1);
+    expect(h.err.join('\n')).toContain(
+      'files detect is read-only: refused gh api',
+    );
+    expect(h.ran).toEqual([]);
+  });
+
+  test('stops a step whose outcome does not hold after its changes', async () => {
+    const home = testTempDir('setup-holds-');
+    const h = harness([labelStep({ label: false })], { home });
+    expect(await runSetup(h.deps, options({ yes: true }))).toBe(1);
+    expect(h.err).toEqual([
+      'setup: step labels still plans 1 changes after making them: create the role label',
+    ]);
+  });
+
+  test('asks before making changes, and needs --yes without a person', async () => {
+    const home = testTempDir('setup-confirm-');
+    const path = join(home, 'settings.txt');
+    const person = harness([fileStep(path, 'x\n')], {
+      home,
+      interactive: true,
+      confirm: false,
+    });
+    expect(await runSetup(person.deps, options())).toBe(1);
+    expect(person.err).toEqual(["setup: stopped before files's changes"]);
+    const script = harness([fileStep(path, 'x\n')], { home });
+    expect(await runSetup(script.deps, options())).toBe(2);
+    expect(script.err[0]).toMatch(/has changes to make: run again with --yes/);
+    const fromFile = harness([fileStep(path, 'x\n')], { home });
+    expect(
+      await runSetup(fromFile.deps, options({ answersFile: 'setup.yml' })),
+    ).toBe(2);
+    expect(fromFile.err).toEqual([
+      'setup: step files has changes to make: a run from an answers file makes them only with --yes',
+    ]);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  test('every registered step makes exactly the changes it plans', async () => {
+    for (const step of SETUP_STEPS) {
+      const home = testTempDir(`setup-conformance-${step.id}-`);
+      const performed: Change[] = [];
+      const writes: string[][] = [];
+      const context: SetupContext = {
+        home,
+        userHome: home,
+        uid: 501,
+        env: { FACTORY_HOME: home },
+        run: (command, args) => {
+          writes.push([command, ...args]);
+          return ok;
+        },
+        perform: async (change) => {
+          performed.push(change);
+        },
+      };
+      const detected = await step.detect(context);
+      const answers: Answers = Object.fromEntries(
+        step
+          .questions(detected, {})
+          .flatMap((question) =>
+            question.suggestion === undefined
+              ? []
+              : [[question.id, question.suggestion]],
+          ),
+      );
+      const planned = step.plan(detected, answers);
+      const applied = await step.apply(structuredClone(planned), context);
+      expect(performed).toEqual(planned);
+      expect(applied.changes).toEqual(planned);
+      // The same rule as the read-only runner, on every command the step ran.
+      expect(
+        writes.filter((call) => !readsOnly(call[0]!, call.slice(1))),
+      ).toEqual([]);
+    }
+  });
+});
+
+describe('answers and the setup state', () => {
+  test('a run stopped half way resumes and asks no question it already asked; no secret is kept', async () => {
+    const home = testTempDir('setup-resume-');
+    const written = join(home, 'answers.txt');
+    const step = askingStep(written);
+    const first = harness([step], {
+      home,
+      interactive: true,
+      typed: ['', new Error('interrupted at the prompt')],
+    });
+    expect(await runSetup(first.deps, options({ yes: true }))).toBe(1);
+    expect(first.asked).toEqual(['colour', 'queue']);
+    expect(first.err).toEqual(['interrupted at the prompt']);
+    expect(loadSetupState(home)).toMatchObject({
+      answers: { colour: 'red' },
+      completed: [],
+    });
+
+    const second = harness([step], {
+      home,
+      interactive: true,
+      typed: ['2', 's3cret-token-value'],
+    });
+    expect(await runSetup(second.deps, options({ yes: true }))).toBe(0);
+    expect(second.asked).toEqual(['queue', 'token']);
+    expect(second.out[0]).toBe(
+      `setup: resuming from ${setupStatePath(home)} (1 answers kept)`,
+    );
+    expect(readFileSync(written, 'utf8')).toBe('red github 18\n');
+    const kept = readFileSync(setupStatePath(home), 'utf8');
+    expect(JSON.parse(kept)).toEqual({
+      version: 1,
+      answers: { colour: 'red', queue: 'github' },
+      completed: ['asking'],
+      approvals: [],
+      updatedAt: '2026-12-24T23:00:00.000Z',
+    });
+    expect(kept).not.toContain('s3cret');
+    expect(statSync(setupStatePath(home)).mode & 0o777).toBe(0o600);
+    // The preview showed the file's content: the token went in as its length only.
+    expect([...first.out, ...second.out].join('\n')).not.toContain('s3cret');
+  });
+
+  test('refuses a planned change that holds a secret answer, before printing it', async () => {
+    const home = testTempDir('setup-leak-');
+    const leaky: SetupStep = {
+      ...askingStep(join(home, 'a')),
+      plan: (_detected, answers) => [
+        {
+          kind: 'command',
+          summary: 'store the token',
+          command: 'security',
+          args: ['add-generic-password', '-w', String(answers.token)],
+        },
+      ],
+    };
+    const h = harness([leaky], {
+      home,
+      interactive: true,
+      typed: ['', '', 'hunter2-token'],
+    });
+    expect(await runSetup(h.deps, options({ yes: true }))).toBe(1);
+    expect(h.err).toEqual([
+      'setup: step asking planned a change that holds the secret answer to token; nothing was changed',
+    ]);
+    expect([...h.out, ...h.err].join('\n')).not.toContain('hunter2');
+    expect(h.ran).toEqual([]);
+  });
+
+  test.each(['ab\\cd-token', 'ab"cd-token', 'ab\ncd-token'])(
+    'finds the secret %j in a change however JSON escapes it',
+    async (token) => {
+      const home = testTempDir('setup-escaped-');
+      const leaky: SetupStep = {
+        ...askingStep(join(home, 'a')),
+        plan: (_detected, answers) => [
+          {
+            kind: 'file',
+            summary: 'the settings',
+            path: join(home, 'a'),
+            content: `token: ${String(answers.token)}\n`,
+          },
+          {
+            kind: 'github',
+            summary: 'a variable',
+            method: 'POST',
+            path: 'repos/acme/shop/actions/variables',
+            body: { name: 'X', value: String(answers.token) },
+          },
+        ],
+      };
+      const h = harness([leaky], {
+        home,
+        interactive: true,
+        typed: ['', '', token],
+      });
+      expect(await runSetup(h.deps, options({ yes: true }))).toBe(1);
+      expect(h.err).toEqual([
+        'setup: step asking planned a change that holds the secret answer to token; nothing was changed',
+      ]);
+      expect(existsSync(join(home, 'a'))).toBe(false);
+      expect(h.out.join('\n')).not.toContain('cd-token');
+    },
+  );
+
+  test('re-asks a typed answer the question does not take', async () => {
+    const home = testTempDir('setup-retype-');
+    const h = harness([askingStep(join(home, 'a'))], {
+      home,
+      interactive: true,
+      typed: ['blue', 'merge-train', '1', 'token'],
+    });
+    expect(await runSetup(h.deps, options({ yes: true }))).toBe(0);
+    expect(h.asked).toEqual(['colour', 'queue', 'queue', 'token']);
+    expect(h.err).toEqual(['  the answer is one of none, github']);
+  });
+
+  test('--answers with a missing answer stops a non-interactive run naming the question ID', async () => {
+    const home = testTempDir('setup-missing-');
+    const h = harness([askingStep(join(home, 'a'))], { home });
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          yes: true,
+          answers: { colour: 'blue' },
+          answersFile: 'setup.yml',
+        }),
+      ),
+    ).toBe(2);
+    expect(h.err).toEqual([
+      'setup: question queue (asking) has no answer in setup.yml: Which merge queue?',
+    ]);
+    expect(existsSync(join(home, 'a'))).toBe(false);
+  });
+
+  test('an answers file may not hold a secret, nor an answer the question does not take', async () => {
+    const home = testTempDir('setup-secret-');
+    const secret = harness([askingStep(join(home, 'a'))], { home });
+    expect(
+      await runSetup(
+        secret.deps,
+        options({
+          yes: true,
+          answers: { colour: 'blue', queue: 'none', token: 'x' },
+        }),
+      ),
+    ).toBe(2);
+    expect(secret.err[0]).toMatch(
+      /^setup: question token \(asking\) is a secret, which is never read from an answers file/,
+    );
+    const wrong = harness([askingStep(join(home, 'a'))], { home });
+    expect(
+      await runSetup(
+        wrong.deps,
+        options({ yes: true, answers: { queue: 'mergify' } }),
+      ),
+    ).toBe(2);
+    expect(wrong.err).toEqual([
+      'setup: question queue (asking): the answer is one of none, github, not "mergify"',
+    ]);
+    // Without a person, a secret has nowhere to come from.
+    const script = harness([askingStep(join(home, 'a'))], { home });
+    expect(
+      await runSetup(
+        script.deps,
+        options({ yes: true, answers: { colour: 'b', queue: 'none' } }),
+      ),
+    ).toBe(2);
+    expect(script.err[0]).toMatch(
+      /question token \(asking\) is a secret and needs a person/,
+    );
+    expect(existsSync(setupStatePath(home))).toBe(false);
+  });
+
+  test('--only runs one step and names the steps when it is unknown', async () => {
+    const home = testTempDir('setup-only-');
+    const h = harness(
+      [fileStep(join(home, 's'), 'x\n'), labelStep({ label: true })],
+      {
+        home,
+      },
+    );
+    expect(
+      await runSetup(h.deps, options({ dryRun: true, only: 'labels' })),
+    ).toBe(0);
+    expect(h.out.filter((line) => line.startsWith('['))).toEqual([
+      '[1/1] labels: the task labels',
+    ]);
+    expect(await runSetup(h.deps, options({ only: 'nope' }))).toBe(2);
+    expect(h.err).toEqual(['setup: no step nope; the steps are files, labels']);
+  });
+
+  test('a damaged setup state is refused, not overwritten', async () => {
+    const home = testTempDir('setup-damaged-');
+    writeFileSync(setupStatePath(home), '{"version":2}');
+    const h = harness([labelStep({ label: true })], { home });
+    expect(await runSetup(h.deps, options())).toBe(1);
+    expect(h.err[0]).toMatch(/is not a version 1 setup state; move it aside/);
+    expect(readFileSync(setupStatePath(home), 'utf8')).toBe('{"version":2}');
+  });
+
+  test('reads an answers file of question IDs and refuses anything else', () => {
+    const home = testTempDir('setup-answers-');
+    const file = join(home, 'setup.yml');
+    writeFileSync(
+      file,
+      'repo: acme/shop\ninstallation: { join: default }\nbuilders: [claude, codex]\nmergeQueue: github\n',
+    );
+    expect(loadAnswersFile(file)).toEqual({
+      repo: 'acme/shop',
+      installation: { join: 'default' },
+      builders: ['claude', 'codex'],
+      mergeQueue: 'github',
+    });
+    writeFileSync(file, '- a\n- b\n');
+    expect(() => loadAnswersFile(file)).toThrow(/is a mapping of question IDs/);
+    writeFileSync(file, '"not an id": 1\n');
+    expect(() => loadAnswersFile(file)).toThrow(/is not a question ID/);
+    writeFileSync(file, 'a: 1\na: 2\n');
+    expect(() => loadAnswersFile(file)).toThrow(/is not YAML/);
+    expect(() => loadAnswersFile(join(home, 'missing.yml'))).toThrow(/ENOENT/);
+  });
+});
+
+describe('a first install from a clone', () => {
+  test('names the installation home and its product checkout, as the installed commands do, until there is a product', () => {
+    const root = testTempDir('setup-first-install-');
+    const user = join(root, 'user');
+    const missing = join(root, 'product');
+    expect(firstInstallEnv({ PATH: '/bin' }, user, missing)).toEqual({
+      PATH: '/bin',
+      FACTORY_HOME: join(user, '.local', 'share', 'crewmill'),
+      FACTORY_PRODUCT_DIR: join(user, '.local', 'share', 'crewmill', 'product'),
+    });
+    expect(
+      firstInstallEnv({ FACTORY_INSTALLATION: 'second' }, user, missing),
+    ).toMatchObject({
+      FACTORY_HOME: join(user, '.local', 'share', 'crewmill-second'),
+      FACTORY_PRODUCT_DIR: join(
+        user,
+        '.local',
+        'share',
+        'crewmill-second',
+        'product',
+      ),
+    });
+    expect(
+      firstInstallEnv({ FACTORY_HOME: join(root, 'home') }, user, missing),
+    ).toMatchObject({ FACTORY_PRODUCT_DIR: join(root, 'home', 'product') });
+    // A named product checkout, or one beside the factory checkout, is used as it is.
+    expect(
+      firstInstallEnv({ FACTORY_PRODUCT_DIR: missing }, user, missing),
+    ).toBeNull();
+    // A plain folder there is not a product checkout; a Git checkout is.
+    mkdirSync(missing);
+    expect(firstInstallEnv({}, user, missing)).not.toBeNull();
+    mkdirSync(join(missing, '.git'));
+    expect(firstInstallEnv({}, user, missing)).toBeNull();
+  });
+
+  test('setup and the doctor run themselves again once with that environment, and the run again goes to the engine', async () => {
+    const root = testTempDir('setup-first-install-');
+    const place = {
+      env: { PATH: '/bin' },
+      userHome: join(root, 'user'),
+      productDir: join(root, 'product'),
+    };
+    const reruns: NodeJS.ProcessEnv[] = [];
+    const rerun = (env: NodeJS.ProcessEnv) => {
+      reruns.push(env);
+      return 7;
+    };
+    let engine = 0;
+    const depsFor = async (): Promise<EngineDeps> => {
+      engine += 1;
+      throw new Error('the engine ran');
+    };
+    const home = join(place.userHome, '.local', 'share', 'crewmill');
+    const expected = {
+      PATH: '/bin',
+      FACTORY_HOME: home,
+      FACTORY_PRODUCT_DIR: join(home, 'product'),
+    };
+    expect(
+      await setupCommand(
+        ['acme/shop', '--dry-run'],
+        depsFor,
+        false,
+        rerun,
+        place,
+      ),
+    ).toBe(7);
+    expect(await doctorCommand([], depsFor, rerun, place)).toBe(7);
+    expect(reruns).toEqual([expected, expected]);
+    expect(engine).toBe(0);
+
+    // The run again has FACTORY_PRODUCT_DIR, so it never runs itself again.
+    const child = { ...place, env: expected };
+    await setupCommand(
+      ['acme/shop', '--dry-run'],
+      depsFor,
+      false,
+      rerun,
+      child,
+    );
+    await expect(doctorCommand([], depsFor, rerun, child)).rejects.toThrow(
+      'the engine ran',
+    );
+    expect(reruns).toHaveLength(2);
+    expect(engine).toBe(2);
+
+    // An installation name that is not one stops before anything runs.
+    const bad = { ...place, env: { FACTORY_INSTALLATION: 'Not A Name' } };
+    expect(await doctorCommand([], depsFor, rerun, bad)).toBe(2);
+    expect(reruns).toHaveLength(2);
+  });
+});
+
+describe('the setup arguments', () => {
+  test.each([
+    [['acme/shop', '--dry-run'], { repo: 'acme/shop', dryRun: true }],
+    [['--answers', 's.yml', '--yes'], { answersFile: 's.yml', yes: true }],
+    [
+      ['--only', 'state', '--plan', '--json'],
+      { only: 'state', planJson: true },
+    ],
+  ])('takes %j', (args, expected) => {
+    expect(parseSetupArgs(args)).toMatchObject(expected);
+  });
+
+  test.each([
+    [['--plan'], '--plan and --json go together'],
+    [['--json'], '--plan and --json go together'],
+    [['--plan', '--json', '--yes'], '--plan changes nothing'],
+    [['--answers'], '--answers needs a value'],
+    [['--only', '--yes'], '--only needs a value'],
+    [['acme/..'], 'is not a GitHub owner/repository'],
+    [['a/b', 'c/d'], 'too many arguments'],
+    [['--force'], 'unknown option --force'],
+  ])('refuses %j', (args, message) => {
+    expect(parseSetupArgs(args)).toEqual(expect.stringContaining(message));
+  });
+});
+
+describe('questions, previews and changes', () => {
+  const choice = questions[1]!;
+  test('reads typed answers in each kind', () => {
+    expect(parseTyped(choice, '')).toBe('none');
+    expect(parseTyped(choice, '2')).toBe('github');
+    expect(parseTyped(choice, 'github')).toBe('github');
+    expect(parseTyped({ id: 'b', prompt: 'p', kind: 'boolean' }, 'yes')).toBe(
+      true,
+    );
+    expect(parseTyped({ id: 'b', prompt: 'p', kind: 'boolean' }, 'n')).toBe(
+      false,
+    );
+    expect(
+      parseTyped({ id: 'l', prompt: 'p', kind: 'list' }, 'claude, codex,'),
+    ).toEqual(['claude', 'codex']);
+    expect(
+      parseTyped({ id: 't', prompt: 'p', kind: 'text' }, '  '),
+    ).toBeUndefined();
+    expect(refusal(choice, 'mergify')).toBe(
+      'the answer is one of none, github',
+    );
+    expect(refusal({ id: 'b', prompt: 'p', kind: 'boolean' }, 'yes')).toBe(
+      'the answer is true or false',
+    );
+    expect(
+      refusal(
+        {
+          id: 'n',
+          prompt: 'p',
+          kind: 'text',
+          validate: (v) => (v === 'x' ? 'not x' : undefined),
+        },
+        'x',
+      ),
+    ).toBe('not x');
+  });
+
+  test('a line diff shows the changed lines with a little context', () => {
+    const before = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].join('\n') + '\n';
+    const after =
+      ['a', 'b', 'c', 'd', 'E', 'f', 'g', 'h', 'i'].join('\n') + '\n';
+    expect(lineDiff(before, after)).toEqual([
+      '  (2 unchanged)',
+      ' c',
+      ' d',
+      '-e',
+      '+E',
+      ' f',
+      ' g',
+      ' h',
+      '+i',
+    ]);
+    expect(lineDiff(null, 'x\n')).toEqual(['--- (new file)', '+x']);
+    expect(lineDiff('x\n', 'x\n')).toEqual(['(unchanged)']);
+  });
+
+  test('previews and makes a launchd agent, a command and a manual change', async () => {
+    const home = testTempDir('setup-make-');
+    const ran: string[] = [];
+    const waited: string[] = [];
+    const deps = {
+      run: ((command, args) => {
+        ran.push([command, ...args].join(' '));
+        return ok;
+      }) as Runner,
+      userHome: home,
+      uid: 501,
+      waitForPerson: async (change: { summary: string }) => {
+        waited.push(change.summary);
+      },
+    };
+    const agent: Change = {
+      kind: 'launchd',
+      summary: 'the collect job',
+      label: 'io.example.collect',
+      plist: '<plist>\n</plist>\n',
+    };
+    const plist = join(
+      home,
+      'Library',
+      'LaunchAgents',
+      'io.example.collect.plist',
+    );
+    expect(previewChange(agent, home)).toEqual({
+      heading: `load launchd agent io.example.collect from ${plist}: the collect job`,
+      detail: ['<plist>', '</plist>'],
+    });
+    await makeChange(agent, deps);
+    expect(readFileSync(plist, 'utf8')).toBe('<plist>\n</plist>\n');
+    const command: Change = {
+      kind: 'command',
+      summary: 'install the commands',
+      command: 'sh',
+      args: ['install.sh', "it's"],
+      detail: ['label: io.example.collect'],
+    };
+    expect(previewChange(command, home)).toEqual({
+      heading: `run sh install.sh 'it'\\''s': install the commands`,
+      detail: ['label: io.example.collect'],
+    });
+    await makeChange(command, deps);
+    const manual: Change = {
+      kind: 'manual',
+      summary: 'install the review-gate App',
+      url: 'https://github.com/settings/apps/new',
+      instructions: ['Choose: only this repository'],
+    };
+    expect(previewChange(manual, home)).toEqual({
+      heading: 'by hand: install the review-gate App',
+      detail: [
+        'open https://github.com/settings/apps/new',
+        'Choose: only this repository',
+      ],
+    });
+    await makeChange(manual, deps);
+    expect(ran).toEqual([
+      'launchctl bootout gui/501/io.example.collect',
+      `launchctl bootstrap gui/501 ${plist}`,
+      "sh install.sh it's",
+    ]);
+    expect(waited).toEqual(['install the review-gate App']);
+    expect(() =>
+      previewChange({ ...agent, label: '../escape' } as Change, home),
+    ).toThrow(/launchd label/);
+    const failing = {
+      ...deps,
+      run: (() => ({
+        code: 1,
+        stdout: '',
+        stderr: 'HTTP 422\nmore',
+      })) as Runner,
+    };
+    await expect(
+      makeChange(
+        { kind: 'github', summary: 's', method: 'PUT', path: 'repos/a/b' },
+        failing,
+      ),
+    ).rejects.toThrow('setup: GitHub PUT repos/a/b failed: HTTP 422');
+    // A command says why it failed last, after its progress lines
+    // (docs/notes/maintenance.md, "Keep the reason a child command failed").
+    const chatty = {
+      ...deps,
+      run: (() => ({
+        code: 1,
+        stdout: '',
+        stderr:
+          'Lockfile is up to date, resolution step is skipped\nERR_PNPM_NO_PKG_MANIFEST No package.json found\n\n',
+      })) as Runner,
+    };
+    await expect(
+      makeChange(
+        {
+          kind: 'command',
+          summary: 's',
+          command: 'bash',
+          args: ['install.sh'],
+        },
+        chatty,
+      ),
+    ).rejects.toThrow(
+      'setup: bash install.sh failed: ERR_PNPM_NO_PKG_MANIFEST No package.json found',
+    );
+  });
+});
+
+describe('the read-only phases and the change guards', () => {
+  test.each([
+    ['gh', ['api', 'repos/acme/shop/rulesets'], true],
+    ['gh', ['api', '--method', 'GET', 'repos/acme/shop'], true],
+    ['gh', ['api', '-X', 'PATCH', 'repos/acme/shop'], false],
+    ['gh', ['api', 'repos/acme/shop/labels', '-f', 'name=x'], false],
+    ['gh', ['pr', 'view', '1'], true],
+    ['gh', ['auth', 'status'], true],
+    ['gh', ['auth', 'token'], false],
+    ['gh', ['label', 'create', 'x'], false],
+    ['gh', ['secret', 'set', 'X'], false],
+    ['gh', ['repo', 'edit', '--enable-auto-merge'], false],
+    ['gh', ['workflow', 'run', 'ci.yml'], false],
+    ['git', ['rev-parse', 'HEAD'], true],
+    ['git', ['-C', '/tmp/x', 'status', '--porcelain'], true],
+    ['git', ['-C', '/tmp/x', '-c', 'a=b', 'status', '--porcelain'], false],
+    ['git', ['fetch', 'origin'], false],
+    ['git', ['push', 'origin', 'HEAD'], false],
+    ['git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], false],
+    ['git', ['symbolic-ref', 'refs/remotes/origin/HEAD'], true],
+    ['git', ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/x'], false],
+    ['git', ['config', '--get', 'remote.origin.url'], true],
+    ['git', ['config', 'user.name', 'x'], false],
+    ['git', ['remote', 'get-url', 'origin'], true],
+    ['paseo', ['project', 'ls', '--json'], true],
+    ['paseo', ['project', 'create', '/tmp/x'], false],
+    ['git', ['remote', 'add', 'x', 'y'], false],
+    ['git', ['worktree', 'list', '--porcelain'], true],
+    ['git', ['worktree', 'add', '/tmp/x'], false],
+    ['git', ['branch', '--show-current'], true],
+    ['git', ['branch', '-D', 'main'], false],
+    ['launchctl', ['print', 'gui/501/io.example.collect'], true],
+    ['launchctl', ['bootstrap', 'gui/501', '/tmp/x.plist'], false],
+    [
+      'systemctl',
+      ['--user', 'show', 'io.example.collect.service', '--property=LoadState'],
+      true,
+    ],
+    ['systemctl', ['--user', 'status', 'io.example.collect.service'], true],
+    ['systemctl', ['--user', 'start', 'io.example.collect.service'], false],
+    ['systemctl', ['--user', 'enable', '--now', 'x.service'], false],
+    ['systemctl', ['--user', 'daemon-reload'], false],
+    ['systemctl', ['show', 'x.service'], false],
+    ['systemctl', ['--user', 'show', 'x.service', '--runtime'], false],
+    ['systemctl', ['--user', 'show', '--property=Version'], true],
+    [
+      'systemctl',
+      ['--user', 'status', 'x.service', '--no-pager', '--lines=5'],
+      true,
+    ],
+    ['systemctl', ['--user', 'show', 'x.service', '--property-x'], false],
+    ['systemctl', ['--user', 'show', 'x.service', '--host=other'], false],
+    ['systemctl', ['--user', 'show', 'x.service', '-H', 'other'], false],
+    ['loginctl', ['show-user', 'u', '--property=Linger'], true],
+    ['loginctl', ['show-user', 'u', '-H', 'other'], false],
+    ['loginctl', ['show-user', 'u', '--machine=box'], false],
+    ['loginctl', ['enable-linger'], false],
+    ['security', ['find-generic-password', '-s', 'crewmill'], true],
+    ['security', ['find-generic-password', '-s', 'crewmill', '-w'], false],
+    ['security', ['add-generic-password', '-s', 'crewmill'], false],
+    ['gh', ['api', '-XPOST', 'repos/o/r/labels'], false],
+    ['gh', ['api', 'repos/o/r/labels', '--field=name=x'], false],
+    ['gh', ['api', 'repos/o/r/labels', '--raw-field=name=x'], false],
+    ['gh', ['api', 'repos/o/r/labels', '-fname=x'], false],
+    ['gh', ['api', 'repos/o/r/labels', '--input=body.json'], false],
+    ['gh', ['api', 'graphql', '--raw-field=query=mutation{x}'], false],
+    [
+      'gh',
+      ['api', '-X', 'GET', 'graphql', '-f', 'query={viewer{login}}'],
+      false,
+    ],
+    ['gh', ['api', '-XGET', 'search/issues', '-f', 'q=repo:o/r'], true],
+    ['gh', ['auth', 'status', '--show-token'], false],
+    ['gh', ['auth', 'status', '-t'], false],
+    ['gh', ['--version'], true],
+    ['git', ['symbolic-ref', '--delete', 'refs/remotes/origin/HEAD'], false],
+    ['git', ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], true],
+    ['git', ['diff', '--output=/tmp/x'], false],
+    ['git', ['log', '--output', '/tmp/x'], false],
+    ['git', ['diff', '--ext-diff'], false],
+    ['git', ['config', '--get', 'a.b', '--add'], false],
+    ['git', ['remote', '-v'], true],
+    ['git', ['remote', 'set-url', 'origin', 'x'], false],
+    ['git', ['--version'], true],
+    ['security', ['list-keychains', '-d', 'user'], true],
+    ['security', ['list-keychains', '-d', 'user', '-s', 'x.keychain'], false],
+    ['security', ['delete-generic-password', '-s', 'crewmill'], false],
+    ['git', ['-c', 'core.fsmonitor=touch /tmp/x', 'status'], false],
+    ['git', ['-C', '/tmp/x', '-c', 'diff.external=sh', 'diff'], false],
+    ['git', ['--config-env=core.pager=X', 'log'], false],
+    ['git', ['ls-remote', '--upload-pack=touch /tmp/x', '.'], false],
+    ['git', ['ls-remote', '-u', 'touch /tmp/x', '.'], false],
+    ['git', ['ls-remote', 'origin', 'refs/heads/main'], true],
+    ['git', ['cat-file', '--filters', 'HEAD:a'], false],
+    ['git', ['cat-file', '--textc', 'HEAD:a'], false],
+    ['git', ['cat-file', '-p', 'HEAD:a'], true],
+    ['git', ['ls-remote', '--upl=touch /tmp/x', '.'], false],
+    ['git', ['ls-remote', '--upload=touch /tmp/x', '.'], false],
+    ['git', ['ls-remote', '--exe=touch /tmp/x', '.'], false],
+    ['git', ['ls-remote', '--heads', '--symref', 'origin'], true],
+    ['gh', ['api', '-X', 'GET', '/graphql', '-f', 'query=x'], false],
+    ['gh', ['api', 'https://api.github.com/graphql'], false],
+    ['yarn', ['version'], false],
+    ['node', ['--version'], true],
+    ['node', ['-e', 'require("fs").rmSync("/x")'], false],
+    ['curl', ['-X', 'POST', 'https://example.test'], false],
+    ['rm', ['-rf', '/tmp/x'], false],
+    ['sw_vers', ['-productVersion'], true],
+  ] as const)('%s %j reads only: %s', (command, args, reads) => {
+    expect(readsOnly(command, args)).toBe(reads);
+    const run = readOnlyRunner(() => ok, 'state detect');
+    if (reads) expect(run(command, [...args])).toBe(ok);
+    else
+      expect(() => run(command, [...args])).toThrow(
+        /^setup: state detect is read-only: refused /,
+      );
+  });
+
+  test('runs git without its optional locks', () => {
+    const seen: (NodeJS.ProcessEnv | undefined)[] = [];
+    const run = readOnlyRunner((_command, _args, runOptions) => {
+      seen.push(runOptions?.env);
+      return ok;
+    }, 'state verify');
+    run('git', ['status', '--porcelain'], {
+      env: {
+        PATH: '/bin',
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'core.fsmonitor',
+        GIT_CONFIG_VALUE_0: 'touch /tmp/x',
+        GIT_CONFIG_PARAMETERS: "'diff.external'='sh'",
+        GIT_EXTERNAL_DIFF: 'sh',
+        GIT_CONFIG_GLOBAL: '/tmp/fsmonitor.gitconfig',
+        GIT_SSH_COMMAND: 'touch /tmp/x',
+        GIT_EXEC_PATH: '/tmp/helpers',
+        GIT_TRACE: '/tmp/trace',
+      },
+    });
+    run('gh', ['api', 'repos/o/r'], { env: { PATH: '/bin' } });
+    expect(seen).toEqual([
+      { PATH: '/bin', GIT_OPTIONAL_LOCKS: '0' },
+      { PATH: '/bin' },
+    ]);
+  });
+
+  test('refuses a GitHub path or a command that reads as an option', async () => {
+    const ran: string[][] = [];
+    const deps = {
+      run: ((command, args) => {
+        ran.push([command, ...args]);
+        return ok;
+      }) as Runner,
+      userHome: testTempDir('setup-inject-'),
+      uid: 501,
+      waitForPerson: async () => {},
+    };
+    for (const path of [
+      '--hostname=evil.example',
+      'https://evil.example/x',
+      '',
+    ])
+      await expect(
+        makeChange(
+          { kind: 'github', summary: 's', method: 'POST', path },
+          deps,
+        ),
+      ).rejects.toThrow(/is not a GitHub API path/);
+    await expect(
+      makeChange(
+        { kind: 'command', summary: 's', command: '--version', args: [] },
+        deps,
+      ),
+    ).rejects.toThrow(/is not a command name or path/);
+    expect(ran).toEqual([]);
+  });
+
+  test('writes a file through a new temporary file, never through one left behind', async () => {
+    const home = testTempDir('setup-temp-');
+    const target = join(home, 'settings.txt');
+    const elsewhere = join(home, 'elsewhere.txt');
+    writeFileSync(elsewhere, 'keep\n');
+    symlinkSync(elsewhere, `${target}.setup-${process.pid}`);
+    await makeChange(
+      { kind: 'file', summary: 's', path: target, content: 'new\n' },
+      {
+        run: () => ok,
+        userHome: home,
+        uid: 501,
+        waitForPerson: async () => {},
+      },
+    );
+    expect(readFileSync(target, 'utf8')).toBe('new\n');
+    expect(readFileSync(elsewhere, 'utf8')).toBe('keep\n');
+    expect(lstatSync(target).isSymbolicLink()).toBe(false);
+    await expect(
+      makeChange(
+        { kind: 'file', summary: 's', path: 'relative.txt', content: '' },
+        {
+          run: () => ok,
+          userHome: home,
+          uid: 501,
+          waitForPerson: async () => {},
+        },
+      ),
+    ).rejects.toThrow(/is not an absolute path/);
+  });
+
+  test('one setup run at a time changes an installation; a preview needs no lock', async () => {
+    const home = testTempDir('setup-lock-');
+    const path = join(home, 'settings.txt');
+    const release = takeLock(join(home, SETUP_LOCK));
+    try {
+      const busy = harness([fileStep(path, 'x\n')], { home });
+      expect(await runSetup(busy.deps, options({ yes: true }))).toBe(1);
+      expect(busy.err).toEqual([
+        `setup: another crewmill setup is running on this installation (${join(home, SETUP_LOCK)})`,
+      ]);
+      expect(existsSync(path)).toBe(false);
+      const preview = harness([fileStep(path, 'x\n')], { home });
+      expect(await runSetup(preview.deps, options({ dryRun: true }))).toBe(0);
+    } finally {
+      release();
+    }
+    const free = harness([fileStep(path, 'x\n')], { home });
+    expect(await runSetup(free.deps, options({ yes: true }))).toBe(0);
+    expect(existsSync(join(home, SETUP_LOCK))).toBe(false);
+  });
+
+  test('refuses a setup state keyed by anything but question IDs', async () => {
+    const home = testTempDir('setup-keys-');
+    writeFileSync(
+      setupStatePath(home),
+      JSON.stringify({ version: 1, answers: { '--yes': true }, completed: [] }),
+    );
+    expect(() => loadSetupState(home)).toThrow(
+      /is not a version 1 setup state/,
+    );
+  });
+});

@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, test } from 'vitest';
 import { parse, stringify } from 'yaml';
-import { testTempDir } from '../../testing/temp-dir.ts';
+import { fileTempDir, testTempDir } from '../../testing/temp-dir.ts';
 import { buildModel } from '../dashboard/src/model.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { factoryPaths } from '../log.ts';
@@ -34,7 +34,7 @@ function checkoutFor(projectYaml: string) {
   let checkout = checkouts.get(projectYaml);
   if (!checkout) {
     checkout = projectFixture(
-      testTempDir('factory-config-product-'),
+      fileTempDir('factory-config-product-'),
       projectYaml,
     );
     checkouts.set(projectYaml, checkout);
@@ -1799,6 +1799,8 @@ test('notices settings default on, apply into next processes, reset, and reject 
     skipBackstopOnProgress: true,
     measurementSelfPost: true,
     reviewQueuedMin: 60,
+    runnerPoolWaitMin: 30,
+    runnerPoolWaitMinByLabel: {},
   };
   expect(show()).toEqual(defaults);
   const allOff = {
@@ -1810,6 +1812,8 @@ test('notices settings default on, apply into next processes, reset, and reject 
     skipBackstopOnProgress: false,
     measurementSelfPost: false,
     reviewQueuedMin: 0,
+    runnerPoolWaitMin: 0,
+    runnerPoolWaitMinByLabel: { 'shop-fleet-light': 15 },
   };
   expect(f.apply({ notices: allOff }).status).toBe(0);
   const projectUrl = pathToFileURL(
@@ -1828,9 +1832,12 @@ test('notices settings default on, apply into next processes, reset, and reject 
         releaseRunnerWaitMin: null,
         taskDigestMinutes: null,
         reviewQueuedMin: null,
+        runnerPoolWaitMin: null,
       },
     }).status,
   ).toBe(0);
+  expect(show().runnerPoolWaitMin).toBe(30);
+  expect(show().runnerPoolWaitMinByLabel).toEqual({ 'shop-fleet-light': 15 });
   expect(show().releaseRunnerWaitMin).toBe(30);
   expect(show().taskDigestMinutes).toBe(60);
   expect(show().reviewQueuedMin).toBe(60);
@@ -1845,6 +1852,9 @@ test('notices settings default on, apply into next processes, reset, and reject 
     { taskDigestMinutes: 241 },
     { reviewQueuedMin: 1441 },
     { reviewQueuedMin: -1 },
+    { runnerPoolWaitMin: 1441 },
+    { runnerPoolWaitMinByLabel: { 'shop-fleet-light': -1 } },
+    { runnerPoolWaitMinByLabel: { 'not a label': 10 } },
     { extra: true },
   ]) {
     expect(bad.apply({ notices: patch }).status).toBe(2);

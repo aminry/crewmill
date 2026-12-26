@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The session-recycling launchd job (step5-design.md section 2) and, when on,
+# The session-recycling job (step5-design.md section 2) and, when on,
 # the review dispatch job, separate from install.sh. Recycling replaces an idle builder whose handover starts with a checked
 # `RECYCLE-OK <issue:N|pr:N> <utc>` line, one per run, once per role in 30 minutes.
 #
@@ -16,7 +16,6 @@ require_own_home "$factory_scripts"
 load_factory_project "$factory_scripts"
 home=${FACTORY_HOME:-$HOME/$project_home}
 app="$home/app"
-agents="$HOME/Library/LaunchAgents"
 label="${project_jobs}recycle"
 reviews="${project_jobs}reviews"
 mode=${1:-off}
@@ -26,10 +25,8 @@ mode=${1:-off}
   exit 2
 }
 
-launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-launchctl bootout "gui/$(id -u)/$reviews" 2>/dev/null || true
 if [[ $mode == off ]]; then
-  rm -f "$agents/$label.plist" "$agents/$reviews.plist"
+  factory_job "$factory_scripts" remove "$label" "$reviews"
   echo "session recycling is off: $label and $reviews removed"
   exit 0
 fi
@@ -38,48 +35,33 @@ fi
   exit 1
 }
 path=/usr/bin:/bin:/usr/sbin:/sbin
-for tool in node paseo git gh; do
+# The agent runtime's commands: `paseo`, or the standalone runtime's provider CLIs.
+runtime_text=$(runtime_tools "$factory_scripts" "$home")
+read -r -a runtime_commands <<<"$runtime_text"
+for tool in node "${runtime_commands[@]}" git gh; do
   found=$(command -v "$tool") || {
     echo "recycle/install.sh: $tool is not on PATH" >&2
     exit 1
   }
   path="$(dirname "$found"):$path"
 done
-mkdir -p "$agents"
 
 # job <label> <script> <seconds> <log>
 job() {
-  cat >"$agents/$1.plist" <<EOT
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$1</string>
-  <key>ProgramArguments</key>
-  <array><string>/bin/bash</string><string>$app/scripts/factory/$2</string></array>
-  <key>StartInterval</key><integer>$3</integer>
-  <key>RunAtLoad</key><true/>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key><string>$path</string>
-    <key>FACTORY_HOME</key><string>$home</string>$(installation_plist_env)
-    <key>FACTORY_PRODUCT_DIR</key><string>$home/product</string>
-    <key>FACTORY_RECYCLE</key><string>$mode</string>
-  </dict>
-  <key>StandardOutPath</key><string>$home/$4</string>
-  <key>StandardErrorPath</key><string>$home/$4</string>
-</dict>
-</plist>
-EOT
-  launchctl bootstrap "gui/$(id -u)" "$agents/$1.plist"
+  factory_job "$factory_scripts" install "$1" --every "$3" --log "$home/$4" \
+    --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \
+    --env "FACTORY_PRODUCT_DIR=$home/product" --env "FACTORY_RECYCLE=$mode" \
+    -- /bin/bash "$app/scripts/factory/$2"
 }
 
+# A dry recycle starts nothing, so it has no review job: it goes before the
+# task runner changes, so no review dispatch outlives an `on`.
+if [[ $mode != on ]]; then
+  factory_job "$factory_scripts" remove "$reviews"
+fi
 job "$label" recycle/tick.sh 600 recycle.log
 echo "session recycling: $mode ($label every 10 min, log $home/recycle.log)"
-# A dry recycle starts nothing, so it has no review job.
 if [[ $mode == on ]]; then
   job "$reviews" recycle/reviews-tick.sh 20 reviews.log
   echo "review dispatch: on ($reviews every 20 s, log $home/reviews.log)"
-else
-  rm -f "$agents/$reviews.plist"
 fi

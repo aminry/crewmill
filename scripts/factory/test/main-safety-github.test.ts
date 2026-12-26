@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { expect, test, vi } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
   checkedSpec,
@@ -10,7 +10,19 @@ import {
   safetyGitHub,
 } from '../main-safety-github.ts';
 import { PRODUCT } from '../project.ts';
-import { realRunner, type Runner } from '../runner.ts';
+import { realRunner, type RunResult, type Runner } from '../runner.ts';
+import {
+  isPullRead,
+  landedPullAnswer,
+  onGitHubQueue,
+  pullReadNumber,
+} from './github-queue-fixture.ts';
+
+vi.mock('../project.ts', async (original) =>
+  (await import('./github-queue-fixture.ts')).withLandingQueue(
+    await original(),
+  ),
+);
 
 const sha = 'a'.repeat(40);
 const tree = 'b'.repeat(40);
@@ -106,7 +118,7 @@ test('refuses to read cached history when refreshing main fails', () => {
   expect(runner.mock.calls[0]?.[1]).toContain('fetch');
 });
 
-function fixture() {
+function fixture(pullRead?: (number: number) => RunResult) {
   const endpoints = new Map<string, unknown>([
     [
       `pulls?state=all&base=${PRODUCT.base}&sort=created&direction=desc&per_page=100`,
@@ -128,6 +140,10 @@ function fixture() {
   ]);
   const calls: string[] = [];
   const runner: Runner = (command, args) => {
+    if (pullRead && isPullRead(args)) {
+      calls.push(`graphql pull ${pullReadNumber(args)}`);
+      return pullRead(pullReadNumber(args));
+    }
     const path = args[1]?.slice(`repos/${PRODUCT.repo}/`.length) ?? '';
     if (command !== 'gh' || args[0] !== 'api' || !endpoints.has(path))
       throw new Error('Unexpected command ' + JSON.stringify([command, args]));
@@ -394,8 +410,28 @@ test('reads open issues and comments for the red issues, and fails closed', () =
   const marker = '<!-- factory-main-safety: run 1 ' + sha + ' -->';
   const has = (code: number, stdout: string, issue = 77) =>
     safetyGitHub(answer(code, stdout), 'product').hasComment(issue, marker);
-  expect(has(0, 'earlier\n' + marker + '\nThe run')).toBe(true);
-  expect(has(0, 'earlier comments only')).toBe(false);
+  expect(
+    has(
+      0,
+      JSON.stringify([
+        [
+          {
+            id: 1,
+            author_association: 'OWNER',
+            body: 'earlier\n' + marker + '\nThe run',
+          },
+        ],
+      ]),
+    ),
+  ).toBe(true);
+  expect(
+    has(
+      0,
+      JSON.stringify([
+        [{ id: 1, author_association: 'OWNER', body: 'earlier comments only' }],
+      ]),
+    ),
+  ).toBe(false);
   // A listing that failed says nothing: it is not "no comment".
   expect(has(1, marker)).toBeNull();
   expect(has(0, marker, -5)).toBe(false);
@@ -749,4 +785,45 @@ test('a suite the project declares takes its roots from the declaration, with ev
       roots,
     ),
   ).toBeNull();
+});
+
+describe("on GitHub's merge queue, whose merger is whoever queued it (issue 166)", () => {
+  onGitHubQueue();
+
+  test("accepts the queue's merge at the requested commit by GitHub's record of the queue, and refuses a merge by hand", () => {
+    const landing = {
+      ...before,
+      number: commit.pull,
+      merged_at: completed_at,
+      merged_by: { login: 'dev-one' },
+      merge_commit_sha: commit.sha,
+    };
+    for (const byQueue of [true, false]) {
+      const { github, endpoints, calls } = fixture((number) =>
+        landedPullAnswer(number, commit.sha, byQueue),
+      );
+      endpoints.set(`pulls/${commit.pull}`, landing);
+      expect(github.pull(commit)).toEqual(byQueue ? landing : null);
+      expect(calls).toEqual([
+        `pulls/${commit.pull}`,
+        `graphql pull ${commit.pull}`,
+      ]);
+    }
+  });
+
+  test('refuses a landing when GitHub cannot tell whether the queue merged it', () => {
+    const { github, endpoints } = fixture(() => ({
+      code: 1,
+      stdout: '',
+      stderr: 'HTTP 502',
+    }));
+    endpoints.set(`pulls/${commit.pull}`, {
+      ...before,
+      number: commit.pull,
+      merged_at: completed_at,
+      merged_by: { login: 'dev-one' },
+      merge_commit_sha: commit.sha,
+    });
+    expect(github.pull(commit)).toBeNull();
+  });
 });

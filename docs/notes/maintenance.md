@@ -48,12 +48,30 @@ In issue #343, restarting Node for every inspection reloaded the same project co
 When two jobs of one installation can run the same whole test suite at once, make them take turns rather than lengthen a test's time limit.
 Two contract runs at once on a Mac at a load average near 55 took one contract test past its 30 second limit in both runs, while the same test took under 10 seconds alone (issue 21).
 Give the turn first to the run that blocks a landing, and let a run that can wait give up its pass rather than queue behind it.
+On a shared machine `testWorkers` keeps back as many free cores as the one-minute load average for the host's other work, takes at least half of them, and drops to one Vitest worker when the host is saturated; only dedicated single-job CI runners (`GITHUB_ACTIONS=true`) keep a four-worker floor (issue 148).
+
+## Leave a busy host headroom rather than take every free core
+
+When sizing a run of clock-bounded subprocess tests on a shared host, take part of the cores free at its start, not all of them.
+A run that took every free core left none for the bursts of other work that the load average smooths over, and its own chains then waited on each other: on the factory Mac at a load of 12 to 20, eight workers ran a contract test of eleven CLI runs twice as long as two did, and the suite ran no faster than with five (issue 148).
+Over the installation's contract runs, that test passed 25 of its 30 seconds in 17 of the 131 runs whose suite averaged three or more files at once, and in none of the 57 that averaged fewer, while one worker ran it at its idle pace even on a starved host.
+Read the `contract tests:` line of a run's log for the workers and load it started with, beside its `host pace:` line.
+
+## Judge a clock-bounded suite only on a host that ran it
+
+When a suite of clock-bounded subprocess tests fails on the installation, read the run log's `host pace:` line before looking for the cause in the change.
+On the factory Mac, bursts of other sessions' work ran a contract test's children five to twenty times slower for tens of seconds while the one-minute load average stayed near 30, and one Vitest worker in place of four did not help, since the slowdown came from outside the run (issue 148).
+`crewmill contract-runs` measures that pace with `host-pace.ts` and runs again a suite that failed while the host ran work at a third of its speed or slower for ten seconds, up to twice, so the host's load does not take a queue draft out of the queue.
+To judge another clock-bounded job, use the same sampler rather than the load average: it costs a tenth of one core, and a gap in its samples counts as a stall.
+Keep its slices as long as a test child's own bursts of work: macOS runs a thread that mostly sleeps ahead of busy ones, and 20 ms slices read 1.0x while a busy loop ran 2.9x slower and the tests' own children 1.7x, where 300 ms slices read 2.2x.
 
 ## Keep the reason a child command failed
 
 Put the child's own last line of error output in the error a command reports, and remove scratch folders so that a failed removal cannot replace the body's error.
 A test of `crewmill init` failed once on an unchanged tree and its cause could not be found: the fetch error carried no Git output, and a removal error in a `finally` block would have replaced the validation error (issue 376).
 Node's `rmSync` reports a tree it cannot empty as `ENOTEMPTY`, so give it retries for a child that may still be writing as it exits.
+Bound the request in such an error, not the child's reason, and log the reason where a pass catches the error.
+The check-notice pass logged only that it could not verify checks for several pull requests, and its long runs query had cut GitHub's 404 off the message, so the cause stayed hidden for days (issue 75).
 
 ## Rehearse on a copy of factory data
 
@@ -67,6 +85,7 @@ Use explicit scoped commands, and rehearse installers separately from the schedu
 The launchd run counter and log mtime can stand still during a healthy multi-project pass.
 Use the running PID's elapsed time, with a bounded ceiling, to judge a periodic run while it is in progress.
 Apply the same ceiling to stale collector-heartbeat alerts during a live multi-project collect tick and keep the separate collector-failure alarm.
+Keep a deferred alert's send mark while its condition lasts: the notifier forgets the mark of any alert absent from a pass, so a deferral that comes and goes with the tick sent the lead one `INCIDENT` per lapse (issue 6).
 Resolve the shared launchd label from the installation root's reviewed product settings, and bound both the tick age and each individual heartbeat age so closely scheduled passes cannot defer stale heartbeats indefinitely.
 A truth comparison can race the collector even after requesting a refresh, because the source can change between the collect and the comparison.
 Defer when the refresh cannot complete and confirm a discrepancy on a later successful refresh before raising a job-failing incident.
@@ -77,6 +96,12 @@ Confirm each subject of a grouped discrepancy separately and serialize report up
 When building a test fixture, pass `factoryPaths({ FACTORY_HOME: testTempDir('factory-') })` and typecheck it.
 An argument of the wrong type once bypassed test isolation and wrote into the live event log.
 Daily backups of the two authoritative files were added after the incident.
+
+## Make a fixture later tests reuse with fileTempDir
+
+A folder from `testTempDir` goes when the test that made it ends, so a cache that keeps a folder for later tests of the file makes it with `fileTempDir`, which keeps it until the file ends.
+One removal at the end of a file of many tests, each with its own clones, once passed the 10 s hook limit on a busy host with every test passing (issue 63).
+A folder made outside a test, at module scope or in `beforeAll`, or in a concurrent test, also waits for the file's end.
 
 ## Use the latest Actions job per workflow and check
 

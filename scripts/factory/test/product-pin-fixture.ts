@@ -13,17 +13,15 @@ import {
 import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { expect, onTestFinished } from 'vitest';
+import { expect } from 'vitest';
+import { RUNTIME_KINDS } from '../runtime/runtime.ts';
+import { runtimeCommands } from '../runtime/standalone/adapters.ts';
 import { defaultProjectYaml, writeProjectYaml } from './project-fixture.ts';
 import { standIn } from '../../testing/stand-in.ts';
-import { removeTree, testTempDir } from '../../testing/temp-dir.ts';
+import { fileTempDir, testTempDir } from '../../testing/temp-dir.ts';
 
 export const scripts = fileURLToPath(new URL('../..', import.meta.url));
-export const folder = () => {
-  const made = realpathSync(testTempDir('shop-pin-'));
-  onTestFinished(() => removeTree(made));
-  return made;
-};
+export const folder = () => realpathSync(testTempDir('shop-pin-'));
 /** The tools the installers run, which a host must have. */
 export const HOST_TOOLS: ReadonlySet<string> = new Set([
   'node',
@@ -49,15 +47,30 @@ const BASE_GIT_ENV = {
   GIT_COMMITTER_EMAIL: 'test@example.test',
 };
 
+/**
+ * The tools one installer's `for tool in ...; do` loops look up. The agent
+ * runtime's commands (`"${runtime_commands[@]}"`, from `runtime_tools`)
+ * count as every runtime's, since an installation may run on either.
+ */
+export function installerTools(text: string): string[] {
+  const runtime = RUNTIME_KINDS.flatMap((kind) => runtimeCommands(kind));
+  return [...text.matchAll(/^\s*for tool in ([^;]+); do$/gm)].flatMap(
+    ([, tools]) =>
+      tools!
+        .trim()
+        .split(/\s+/)
+        .flatMap((tool) =>
+          tool === '"${runtime_commands[@]}"' ? runtime : [tool],
+        ),
+  );
+}
+
 function scanTools(paths: string[]): string[] {
   const found = new Set<string>();
   for (const path of paths)
-    for (const [, tools] of readFileSync(path, 'utf8').matchAll(
-      /^\s*for tool in ([^;]+); do$/gm,
-    ))
-      for (const tool of tools!.trim().split(/\s+/))
-        if (/^[a-z0-9][a-z0-9._-]*$/i.test(tool) && !HOST_TOOLS.has(tool))
-          found.add(tool);
+    for (const tool of installerTools(readFileSync(path, 'utf8')))
+      if (/^[a-z0-9][a-z0-9._-]*$/i.test(tool) && !HOST_TOOLS.has(tool))
+        found.add(tool);
   return [...found];
 }
 
@@ -72,7 +85,7 @@ let cachedTemplate:
 
 /**
  * Build the read-only bare templates for `factory-source` and the default
- * `product-source` once per test file (cleaned up by `testTempDir` at file end).
+ * `product-source` once per test file (removed with the file, by `fileTempDir`).
  * Each `install()` call clones its own isolated bare repo and working tree from
  * these templates instead of copying `scripts/` and committing 200+ files per test.
  */
@@ -83,7 +96,7 @@ function pinTemplate() {
     existsSync(cachedTemplate.productBare)
   )
     return cachedTemplate;
-  const root = realpathSync(testTempDir('shop-pin-template-'));
+  const root = realpathSync(fileTempDir('shop-pin-template-'));
   const env = { ...process.env, ...BASE_GIT_ENV };
   const git = (cwd: string, ...args: string[]) =>
     execFileSync('git', args, { cwd, env, encoding: 'utf8' });
@@ -157,6 +170,8 @@ export function install(productSource?: string) {
     PATH: `${bin}:${process.env.PATH}`,
     HOME: join(root, 'home'),
     FACTORY_HOME: join(root, 'factory'),
+    // The stand-ins are a Mac's launchd, on any host.
+    FACTORY_SCHEDULER: 'launchd',
     FACTORY_TEST_INSTALL_TRACE: join(root, 'install.trace'),
     FACTORY_TEST_FACTORY_MODULES: join(scripts, '../node_modules'),
     ...BASE_GIT_ENV,

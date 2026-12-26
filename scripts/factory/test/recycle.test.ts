@@ -5,6 +5,7 @@ import {
   USAGE_POLICY,
   PROJECT as PROJECT_CONFIG,
   projectMarkerValue,
+  TASK_PROJECT,
 } from '../project.ts';
 import { notifyRoutes, readJob } from '../watch-notify.ts';
 import { ok } from 'node:assert/strict';
@@ -22,14 +23,15 @@ import {
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { emptyState, foldLines } from '../fold.ts';
-import { factoryPaths, type Paths } from '../log.ts';
+import { factoryPaths, sharedRoot, type Paths } from '../log.ts';
 import {
   accountOf,
   type Accounts,
   type Entry,
   type Routes,
 } from '../capacity.ts';
-import { Router } from '../router.ts';
+import { capacityLines, Router } from '../router.ts';
+import { readProviders } from '../runtime-providers.ts';
 import {
   ALLOWED_MODES,
   BUILDERS,
@@ -43,7 +45,7 @@ import {
   recycle,
   PLACEHOLDER_PASEO_PROJECT_ID,
   PROJECT,
-  runArgs,
+  sessionSpec,
   spawnRefusal,
   fullPath,
   type Deps,
@@ -51,6 +53,9 @@ import {
   type PaseoAgent,
 } from '../recycle.ts';
 import { sendBehavior } from '../send.ts';
+import { paseoRunArgs } from '../runtime/paseo.ts';
+import { runtimeFor } from '../runtime/index.ts';
+import { RuntimeError } from '../runtime/runtime.ts';
 import { isBuilderRole } from '../builders.ts';
 import { BEGIN, END, ROW } from '../roster.ts';
 import { saveSeatState } from '../seat-state.ts';
@@ -78,6 +83,10 @@ vi.mock('../project.ts', async (importOriginal) => {
     },
   };
 });
+
+/** A session's `paseo run` arguments (a dry run's workspace allowed). */
+const runArgs = (...args: Parameters<typeof sessionSpec>) =>
+  paseoRunArgs(sessionSpec(...args), { preview: true });
 
 const NOW = '2026-12-01T20:30:00Z';
 const OLD = '3c7d9fd3-3ec5-42c7-9efb-a6b10827ca31';
@@ -642,7 +651,7 @@ describe('who is due', () => {
   test('the prompt is fixed text and paths: handover contents never reach it', () => {
     const t = setup();
     recycle(t.deps, t.state);
-    const prompt = t.calls.find((call) => call[1] === 'run')!.at(-2)!;
+    const prompt = t.calls.find((call) => call[1] === 'run')!.at(-1)!;
     expect(prompt).toBe(promptFor('reviewer', t.paths.root, 'g5.md'));
     expect(prompt).not.toContain('must never reach');
     expect(prompt).toContain(
@@ -656,6 +665,19 @@ describe('who is due', () => {
     expect(runArgs('reviewer', '/p', 'N').at(-1)).toBe(
       promptFor('reviewer', '/p'),
     );
+  });
+
+  test("the desk's prompt points to the lead-led setup note", () => {
+    const prompt = promptFor('lead', '/p');
+    const note = new URL('../../../docs/notes/setup.md', import.meta.url)
+      .pathname;
+    expect(TASK_PROJECT.setupNote).toBe(note);
+    expect(prompt).toContain(
+      `To set a repository up under the factory for the owner, follow ${note}.`,
+    );
+    expect(readFileSync(note, 'utf8')).toContain('crewmill setup');
+    // A builder's prompt does not carry it.
+    expect(promptFor('backend-a', '/p')).not.toContain('setup.md');
   });
 
   test.each([
@@ -2008,13 +2030,13 @@ describe('a standing role that has handed over', () => {
         `FACTORY_AGENT_ROLE=${role}`,
         '--env',
         `FACTORY_SCRATCH=${t.deps.scratch}`,
+        '--json',
         [
           `You are the ${PRODUCT.name} ${title}, a fresh session replacing your predecessor.`,
           `Read AGENTS.md at the root of your checkout, then docs/agents/README.md and ${t.paths.root}/handover/${file}. Run crewmill roster for current seats. For factory operations, see ${new URL('../../../docs/notes/README.md', import.meta.url).pathname}.`,
           'Remove the RECYCLE-OK first line of that handover, then take up the work it names.',
           'When you hand over, write that line as your last act, with nothing of yours still in flight; if work arrives after it, remove the line before you start.',
         ].join('\n'),
-        '--json',
       ]);
       expect(archive).toEqual(['paseo', 'archive', G]);
       // The lead is not asked to replace what the job replaced.
@@ -2208,7 +2230,7 @@ describe('a standing role that has handed over', () => {
     const said = t.out.join('\n');
     if (from) {
       expect(said).toContain(`ready: g5 (cbaa96e7) has handed over in ${from}`);
-      expect(mutating(t.calls)[0]!.at(-2)).toContain(`/handover/${from}.`);
+      expect(mutating(t.calls)[0]!.at(-1)).toContain(`/handover/${from}.`);
     } else {
       expect(said).not.toContain('has handed over');
       expect(mutating(t.calls)).toEqual([]);
@@ -2805,7 +2827,7 @@ describe('the workspace of a session (owner, 2026-12-06)', () => {
     [
       'not a workspace ID',
       { oldWorkspace: '--force' },
-      'is not one Paseo names',
+      'is not one the runtime names',
     ],
     [
       'on another folder than the new workspace',
@@ -3102,6 +3124,40 @@ describe('a launch Paseo refused that may still start late', () => {
     expect(t.out.at(-1)).toMatch(
       /^recycle unfinished: 1 step: pending: reviewer: /,
     );
+  });
+
+  test('a start the runtime refuses before running is not waited on as a late start', () => {
+    const t = setup({ checkoutElsewhere: true });
+    const base = runtimeFor(t.deps.run, { root: sharedRoot(t.paths) });
+    let starts = 0;
+    t.deps.runtime = {
+      ...base,
+      start: () => {
+        starts++;
+        throw new RuntimeError('the title would read as a flag', {
+          reason: 'invalid-shape',
+        });
+      },
+    };
+    recycle(t.deps, t.state);
+    expect(starts).toBe(1);
+    const out = t.out.join('\n');
+    expect(out).toContain(
+      'reviewer: the runtime refused the start: the title would read as a flag',
+    );
+    expect(out).not.toContain('paseo run exited');
+    expect(out).not.toContain('may still start late');
+    // No late start is remembered and its new workspace is given back.
+    const lateFile = join(t.paths.root, 'recycle-late-starts.json');
+    expect(
+      existsSync(lateFile) ? JSON.parse(readFileSync(lateFile, 'utf8')) : [],
+    ).toEqual([]);
+    expect(t.calls).toContainEqual([
+      'paseo',
+      'workspace',
+      'archive',
+      NEW_WORKSPACE,
+    ]);
   });
 
   test('a seat found not due within the grace keeps its record: its state can turn back', () => {
@@ -4356,6 +4412,8 @@ describe('the capacity router (issue 3403)', () => {
       '--env',
       `FACTORY_AGENT_ROLE=${seat?.role ?? role}`,
       ...(scratch ? ['--env', `FACTORY_SCRATCH=${scratch}`] : []),
+      // The run's `--json`, which the job once added after the prompt.
+      '--json',
       promptFor(role, program, file),
     ];
   }
@@ -4443,7 +4501,6 @@ describe('the capacity router (issue 3403)', () => {
           NEW_WORKSPACE,
           t.deps.scratch,
         ),
-        '--json',
       ]);
     }
   });
@@ -4470,8 +4527,72 @@ describe('the capacity router (issue 3403)', () => {
         NEW_WORKSPACE,
         t.deps.scratch,
       ),
-      '--json',
     ]);
+  });
+
+  test('an entry the runtime cannot start is skipped with its reason, and the reading is kept for the status report (issue 102)', () => {
+    const t = setup({
+      handover: null,
+      others: [{ id: G, role: 'security' }],
+    });
+    writeFileSync(
+      join(t.paths.root, 'handover', 'g6.md'),
+      'RECYCLE-OK g6-boundary 2026-12-01T20:10Z\n',
+    );
+    t.deps.routes = { ...ONE_ENTRY, security: [OPUS, GEMINI] };
+    const run = t.deps.run;
+    t.deps.run = (command, args, options) => {
+      if (command === 'paseo' && args.join(' ') === 'provider ls --json') {
+        t.calls.push([command, ...args]);
+        return {
+          code: 0,
+          stdout: JSON.stringify([
+            { provider: 'claude', status: 'unavailable', enabled: 'Enabled' },
+            {
+              provider: 'antigravity',
+              status: 'available',
+              enabled: 'Enabled',
+            },
+          ]),
+          stderr: '',
+        };
+      }
+      return run(command, args, options);
+    };
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(
+      t.calls.filter((call) => call.join(' ') === 'paseo provider ls --json'),
+    ).toHaveLength(1);
+    const started = t.calls.find((call) => call[1] === 'run')!;
+    expect(started[started.indexOf('--provider') + 1]).toBe(
+      'antigravity/gemini-4-neon',
+    );
+    expect(t.out.join('\n')).toMatch(
+      /route: security: antigravity\/gemini-4-neon: .*\(the paseo runtime cannot start claude: Paseo reports it unavailable\)/,
+    );
+    const kept = readProviders(sharedRoot(t.paths), new Date(NOW));
+    expect(kept?.providers).toEqual([
+      {
+        provider: 'claude',
+        available: false,
+        reason: 'Paseo reports it unavailable',
+      },
+      { provider: 'antigravity', available: true },
+    ]);
+    expect(
+      capacityLines(
+        { security: [OPUS, GEMINI] },
+        {},
+        new Date(NOW),
+        [],
+        undefined,
+        [],
+        null,
+        kept,
+      ).find((line) => line.startsWith('  security ')),
+    ).toContain(
+      '(the paseo runtime cannot start claude: Paseo reports it unavailable)',
+    );
   });
 
   test('a session that handed over starts on the first entry whose account has room, and the limit is kept', () => {
@@ -4746,13 +4867,13 @@ describe('the capacity router (issue 3403)', () => {
         'FACTORY_AGENT_ROLE=backend-a',
         '--env',
         `FACTORY_SCRATCH=${t.deps.scratch}`,
+        '--json',
         promptFor('backend-a', t.program, undefined, true, false, {
           issue: '790',
         }),
-        '--json',
       ]);
       expect(archive).toEqual(['paseo', 'archive', OLD]);
-      const prompt = run.at(-2)!;
+      const prompt = run.at(-1)!;
       expect(prompt).toContain('stopped at its usage limit');
       // The new session continues the same task (issue 3501).
       expect(prompt).toContain(
@@ -4797,7 +4918,7 @@ describe('the capacity router (issue 3403)', () => {
       const prompt = (events: Options['events']) => {
         const t = stuck({ events });
         expect(recycle(t.deps, t.state)).toBe('done');
-        return mutating(t.calls)[0]!.at(-2)!;
+        return mutating(t.calls)[0]!.at(-1)!;
       };
       expect(prompt([...claim, pull('realtime')])).toContain(
         'Issue #790 already has an open pull request, #872, owned by a session of another builder role. Do not open a second pull request for it. Run `crewmill-task adopt pr:872` first',
@@ -5039,10 +5160,10 @@ describe('the capacity router (issue 3403)', () => {
         'full-access',
       ]);
       expect(run).toContain('FACTORY_AGENT_ROLE=g6');
-      expect(run!.at(-2)).toBe(
+      expect(run!.at(-1)).toBe(
         promptFor('security', t.paths.root, 'g6.md', true),
       );
-      expect(run!.at(-2)).not.toContain('RECYCLE-OK');
+      expect(run!.at(-1)).not.toContain('RECYCLE-OK');
       expect(archive).toEqual(['paseo', 'archive', G]);
       // The lead is sent the row with what the new seat runs on.
       const send = t.calls.find((call) => call[1] === 'send')!;
@@ -5619,6 +5740,8 @@ describe('the capacity router (issue 3403)', () => {
       (status) => {
         const t = claimlessDraft(status, [
           {
+            id: 1,
+            author_association: 'NONE',
             created_at: '2026-12-01T20:09:00Z',
             body: 'Untrusted comment body must not reach the prompt.',
           },
@@ -5768,9 +5891,9 @@ describe('the capacity router (issue 3403)', () => {
       t.deps.now = () => new Date('2026-12-01T21:10:00Z');
       expect(recycle(t.deps, current(t.paths))).toBe('done');
       const [run, archive] = mutating(t.calls);
-      expect(run?.at(-2)).toContain('/pull/94');
-      expect(run?.at(-2)).not.toContain('/pull/95');
-      expect(run?.at(-2)).toContain('conflict');
+      expect(run?.at(-1)).toContain('/pull/94');
+      expect(run?.at(-1)).not.toContain('/pull/95');
+      expect(run?.at(-1)).toContain('conflict');
       expect(run).toContain('task=2656');
       expect(archive).toEqual(['paseo', 'archive', OLD]);
       expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
@@ -5808,7 +5931,7 @@ describe('the capacity router (issue 3403)', () => {
       expect(readJob(jobFile)?.deferred).toHaveLength(1);
       expect(recycle(t.deps, t.state)).toBe('done');
       const [run, archive] = mutating(t.calls);
-      expect(run?.at(-2)).toContain(
+      expect(run?.at(-1)).toContain(
         'Watch notice for this seat: pr-blocked pr:2660.',
       );
       expect(run).toContain('task=2656');
@@ -5845,7 +5968,7 @@ describe('the capacity router (issue 3403)', () => {
         });
         if (state === 'landed') {
           expect(recycle(t.deps, t.state)).toBe('done');
-          expect(mutating(t.calls)[0]?.at(-2)).toContain(
+          expect(mutating(t.calls)[0]?.at(-1)).toContain(
             `Pull request #2660 has new activity (${kind}).`,
           );
           t.deps.now = () => new Date('2026-12-01T21:10:00Z');
@@ -5861,7 +5984,7 @@ describe('the capacity router (issue 3403)', () => {
           // Still closed on the next tick: replace once without sending again.
           t.deps.now = () => new Date('2026-12-01T21:10:00Z');
           expect(recycle(t.deps, current(t.paths))).toBe('done');
-          expect(mutating(t.calls)[0]?.at(-2)).toContain(
+          expect(mutating(t.calls)[0]?.at(-1)).toContain(
             `Pull request #2660 has new activity (${kind}).`,
           );
           expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
@@ -5962,12 +6085,12 @@ describe('the capacity router (issue 3403)', () => {
       expect(recycle(t.deps, t.state)).toBe('done');
       const [run, archive] = mutating(t.calls);
       expect(run?.[1]).toBe('run');
-      expect(run?.at(-2)).toBe(
+      expect(run?.at(-1)).toBe(
         promptFor('backend-a', t.program, undefined, false, true, {
           issue: '2656',
         }),
       );
-      expect(run?.at(-2)).toContain(
+      expect(run?.at(-1)).toContain(
         'closed mid-task before it could hand over',
       );
       expect(run).toContain('task=2656');
@@ -6917,13 +7040,13 @@ describe('the capacity router (issue 3403)', () => {
         'closed while holding pr: wake did not reload it, revived from its handover',
       );
       expect(withPr.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
-      expect(mutating(withPr.calls)[0]?.at(-2)).toContain(
+      expect(mutating(withPr.calls)[0]?.at(-1)).toContain(
         'Pull request #2660 has new activity (review).',
       );
-      expect(mutating(withPr.calls)[0]?.at(-2)).toContain(
+      expect(mutating(withPr.calls)[0]?.at(-1)).toContain(
         `G5 CHANGES 2026-12-01T20:20:00.000Z (https://github.com/${PRODUCT.repo}/pull/2660#issuecomment-7650630293)`,
       );
-      expect(mutating(withPr.calls)[0]?.at(-2)).toContain(
+      expect(mutating(withPr.calls)[0]?.at(-1)).toContain(
         `G6 APPROVE 2026-12-01T20:20:00.000Z (https://github.com/${PRODUCT.repo}/pull/2660#issuecomment-7650630294)`,
       );
 
@@ -7095,7 +7218,7 @@ describe('the capacity router (issue 3403)', () => {
         });
         expect(recycle(t.deps, t.state)).toBe('done');
         const [run] = mutating(t.calls);
-        expect(run?.at(-2)).not.toContain('closed mid-task');
+        expect(run?.at(-1)).not.toContain('closed mid-task');
         expect(t.out.join('\n')).not.toContain('revived from its handover');
       },
     );
@@ -7161,13 +7284,13 @@ describe('the capacity router (issue 3403)', () => {
       );
       expect(recycle(t.deps, t.state)).toBe('done');
       const [run, archive] = mutating(t.calls);
-      expect(run?.at(-2)).toBe(
+      expect(run?.at(-1)).toBe(
         promptFor('security', t.paths.root, 'g6.md', false, true),
       );
-      expect(run?.at(-2)).toContain(
+      expect(run?.at(-1)).toContain(
         'Your predecessor closed mid-task without handing over',
       );
-      expect(run?.at(-2)).not.toContain('Remove the RECYCLE-OK first line');
+      expect(run?.at(-1)).not.toContain('Remove the RECYCLE-OK first line');
       expect(archive).toEqual(['paseo', 'archive', G]);
     });
 
@@ -7364,7 +7487,7 @@ describe('the capacity router (issue 3403)', () => {
           'run',
           'archive',
         ]);
-        expect(mutating(t.calls)[0]?.at(-2)).toContain(
+        expect(mutating(t.calls)[0]?.at(-1)).toContain(
           'Pull request #2660 has new activity (review).',
         );
         expect(t.out.join('\n')).toContain(
@@ -7443,7 +7566,7 @@ describe('the capacity router (issue 3403)', () => {
           'archive',
         ]);
         expect(t.out.join('\n')).toContain(
-          'wake failed: backend-a (3c7d9fd3): paseo send returned 1; replacing from handover',
+          'wake failed: backend-a (3c7d9fd3): paseo send failed: failed to reload session; replacing from handover',
         );
         expect(t.out.join('\n')).toContain(
           'closed while holding pr: wake message failed, revived from its handover',
@@ -7588,7 +7711,7 @@ describe('daily desk replacement', () => {
       'archive',
     ]);
     expect(mutating(t.calls)[1]).toEqual(['paseo', 'archive', OLD]);
-    const prompt = mutating(t.calls)[0]!.at(-2);
+    const prompt = mutating(t.calls)[0]!.at(-1);
     expect(prompt).toContain('handover/lead.md up to ## History');
     expect(prompt).toContain('Factory status at the tick');
     expect(prompt).toContain('"ask":"ask:more"');
@@ -7661,9 +7784,9 @@ describe('daily desk replacement', () => {
       expect(recycle(t.deps, t.state)).toBe('done');
       const [run, archive] = mutating(t.calls);
       expect(run).toContain('claude/claude-opus-5-5');
-      expect(run?.at(-2)).toContain('after it stopped at its usage limit');
-      expect(run?.at(-2)).toContain('handover/lead.md up to ## History');
-      expect(run?.at(-2)).toContain('"ask":"ask:desk-decision"');
+      expect(run?.at(-1)).toContain('after it stopped at its usage limit');
+      expect(run?.at(-1)).toContain('handover/lead.md up to ## History');
+      expect(run?.at(-1)).toContain('"ask":"ask:desk-decision"');
       expect(archive).toEqual(['paseo', 'archive', OLD]);
       expect(readFileSync(join(t.paths.root, 'roster.md'), 'utf8')).toContain(
         `| Lead | ${NEW} | Claude Opus 5.5 |`,

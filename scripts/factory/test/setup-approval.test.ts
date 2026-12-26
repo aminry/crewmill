@@ -1,0 +1,779 @@
+// Lead-led setup: the `--plan --json` schema and the approval steps
+// (docs/plans/easy-setup-and-runtimes.md, "Lead-led setup").
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, test } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import type { Runner } from '../runner.ts';
+import {
+  approvalReason,
+  callerFrom,
+  isOwnerApproval,
+  planDigest,
+  type SetupCaller,
+} from '../setup/approval.ts';
+import { parseSetupArgs } from '../setup/cli.ts';
+import {
+  runDoctorSteps,
+  runSetup,
+  type EngineDeps,
+  type SetupOptions,
+} from '../setup/engine.ts';
+import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
+import {
+  performAll,
+  type Change,
+  type Question,
+  type SetupStep,
+} from '../setup/step.ts';
+import { SETUP_STEPS } from '../setup/steps.ts';
+import {
+  expectPlanSchema,
+  PLAN_SCHEMA,
+  planValidator,
+} from './setup-plan-schema.ts';
+
+const LEAD: SetupCaller = { kind: 'lead', session: 'lead-session-1' };
+const OWNER: SetupCaller = { kind: 'owner' };
+const BUILDER: SetupCaller = {
+  kind: 'session',
+  role: 'platform-a',
+  session: 'builder-session-1',
+};
+const NOW = new Date('2026-12-25T10:00:00Z');
+
+interface Harness {
+  deps: EngineDeps;
+  home: string;
+  out: string[];
+  err: string[];
+  gh: string[][];
+}
+
+function harness(
+  steps: readonly SetupStep[],
+  caller: SetupCaller,
+  home = testTempDir('setup-approval-'),
+): Harness {
+  const out: string[] = [];
+  const err: string[] = [];
+  const gh: string[][] = [];
+  const run: Runner = (command, args) => {
+    if (command === 'gh') gh.push(args);
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  return {
+    deps: {
+      steps,
+      home,
+      userHome: home,
+      uid: 501,
+      env: { FACTORY_HOME: home },
+      run,
+      caller,
+      io: {
+        out: (line) => out.push(line),
+        err: (line) => err.push(line),
+        interactive: false,
+        ask: async () => {
+          throw new Error('no person at the prompt');
+        },
+        confirm: async () => false,
+        waitForPerson: async () => {},
+        now: () => NOW,
+      },
+    },
+    home,
+    out,
+    err,
+    gh,
+  };
+}
+
+const options = (overrides: Partial<SetupOptions> = {}): SetupOptions => ({
+  dryRun: false,
+  yes: false,
+  planJson: false,
+  answers: {},
+  ...overrides,
+});
+
+const LABEL: Change = {
+  kind: 'github',
+  summary: 'create the role label',
+  method: 'POST',
+  path: 'repos/acme/shop/labels',
+  body: { name: 'role:platform', color: 'F9D0C4' },
+};
+
+/** An approval step: one GitHub settings call until `made.label` says it is in place. */
+function settingsStep(made: { label: boolean }, change = LABEL): SetupStep {
+  return {
+    id: 'settings',
+    title: 'repository settings',
+    approval: 'changes GitHub repository settings',
+    detect: async () => ({
+      facts: made.label,
+      lines: [`label: ${made.label}`],
+    }),
+    questions: () => [],
+    plan: () => (made.label ? [] : [change]),
+    apply: async (changes, context) => {
+      const applied = await performAll(changes, context);
+      made.label = true;
+      return applied;
+    },
+    verify: async () => [{ name: 'label', ok: made.label, lines: [] }],
+  };
+}
+
+/** A step that needs no approval: it writes one file under the home. */
+function fileStep(path: string): SetupStep {
+  return {
+    id: 'files',
+    title: 'a local file',
+    detect: async () => ({
+      facts: existsSync(path),
+      lines: [`file: ${existsSync(path) ? 'present' : 'missing'}`],
+    }),
+    questions: () => [],
+    plan: (detected) =>
+      detected.facts
+        ? []
+        : [{ kind: 'file', summary: 'the file', path, content: 'on\n' }],
+    apply: performAll,
+    verify: async () => [{ name: 'file', ok: existsSync(path), lines: [] }],
+  };
+}
+
+/** A read-only step: it detects and verifies and never plans a change. */
+const readOnlyStep: SetupStep = {
+  id: 'report',
+  title: 'a report',
+  approval: 'changes GitHub repository settings',
+  detect: async () => ({ facts: null, lines: ['all in place'] }),
+  questions: () => [],
+  plan: () => [],
+  apply: performAll,
+  verify: async () => [{ name: 'report', ok: true, lines: ['checked'] }],
+};
+
+const DIGEST = planDigest([LABEL]);
+
+describe('the --plan --json schema', () => {
+  // One record of each change kind: a kind added to `Change` fails to compile
+  // here until it has a sample, and the schema test below until it is listed.
+  const samples = {
+    github: LABEL,
+    file: {
+      kind: 'file',
+      summary: 'a file',
+      path: '/tmp/x',
+      content: 'x\n',
+      mode: 0o644,
+    },
+    'repo-file': {
+      kind: 'repo-file',
+      summary: 'the project file',
+      repo: 'acme/shop',
+      branch: 'factory/onboard',
+      path: '.factory/project.yml',
+      content: 'version: 1\n',
+      message: 'Add the project file',
+      previous: { sha: 'abc', content: 'old\n' },
+    },
+    launchd: {
+      kind: 'launchd',
+      summary: 'load the job',
+      label: 'io.example.job',
+      plist: '<plist/>',
+    },
+    command: {
+      kind: 'command',
+      summary: 'install',
+      command: 'brew',
+      args: ['install', 'gh'],
+      requireYes: true,
+      detail: ['the GitHub CLI'],
+    },
+    manual: {
+      kind: 'manual',
+      summary: 'install the app',
+      url: 'https://github.com/apps/example',
+      instructions: ['Choose the repository.'],
+    },
+  } satisfies { [Kind in Change['kind']]: Extract<Change, { kind: Kind }> };
+
+  const allQuestions: Question[] = [
+    {
+      id: 'queue',
+      prompt: 'Which merge queue?',
+      kind: 'choice',
+      options: [
+        { value: 'none', label: 'land on green' },
+        { value: 'github', label: "GitHub's merge queue" },
+      ],
+      suggestion: 'none',
+      reason: 'few pull requests a day',
+    },
+    { id: 'name', prompt: 'A name?', kind: 'text', suggestion: 'shop' },
+    { id: 'dashboard', prompt: 'The dashboard?', kind: 'boolean' },
+    { id: 'jobs', prompt: 'Which jobs?', kind: 'list', suggestion: ['cost'] },
+    { id: 'token', prompt: 'The token', kind: 'text', secret: true },
+  ];
+
+  const everyKindStep: SetupStep = {
+    id: 'every-kind',
+    title: 'every change kind',
+    detect: async () => ({
+      facts: { nested: [1, 'two', null] },
+      lines: ['\u001b[31mred\u001b[0m'],
+    }),
+    questions: () => allQuestions,
+    plan: () => Object.values(samples),
+    apply: performAll,
+    verify: async () => [],
+  };
+
+  test('the schema lists exactly the change kinds', () => {
+    expect(
+      PLAN_SCHEMA.$defs.change.oneOf.map(
+        (entry) => entry.properties.kind.const,
+      ),
+    ).toEqual(Object.keys(samples));
+  });
+
+  test('a plan with every change kind, every question kind and an approval step follows the schema', async () => {
+    const h = harness(
+      [everyKindStep, settingsStep({ label: false }), readOnlyStep],
+      LEAD,
+    );
+    // The secret stays open: --plan never reads one.
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          planJson: true,
+          answers: { queue: 'github', dashboard: true },
+        }),
+      ),
+    ).toBe(0);
+    const plan = JSON.parse(h.out.join('\n'));
+    expectPlanSchema(plan);
+    expect(plan).toMatchObject({ version: 1, caller: 'lead' });
+    expect(plan.steps.map((step: { id: string }) => step.id)).toEqual([
+      'every-kind',
+      'settings',
+      'report',
+    ]);
+    // Open questions leave no plan. The output escapes what a terminal acts
+    // on, and the JSON reads back as the step detected it.
+    expect(plan.steps[0].changes).toBeNull();
+    expect(plan.steps[0].approval).toBeNull();
+    expect(h.out.join('\n')).not.toContain('\u001b');
+    expect(plan.steps[0].detected.lines).toEqual(['\u001b[31mred\u001b[0m']);
+    expect(plan.steps[1].approval).toEqual({
+      reason: 'changes GitHub repository settings',
+      digest: DIGEST,
+      required: true,
+    });
+    // An approval step with nothing to change needs no yes.
+    expect(plan.steps[2].approval).toEqual({
+      reason: 'changes GitHub repository settings',
+      digest: null,
+      required: false,
+    });
+    expect(h.gh).toEqual([]);
+    expect(existsSync(setupStatePath(h.home))).toBe(false);
+  });
+
+  test('with every question answered, the planned changes of every kind follow the schema', async () => {
+    const h = harness([everyKindStep], OWNER);
+    // `--plan` answers no secret, so the step's questions here are the plain ones.
+    const plain: SetupStep = {
+      ...everyKindStep,
+      questions: () => allQuestions.filter((question) => !question.secret),
+    };
+    h.deps.steps = [plain];
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          planJson: true,
+          answers: {
+            queue: 'none',
+            name: 'shop',
+            dashboard: false,
+            jobs: ['cost'],
+          },
+        }),
+      ),
+    ).toBe(0);
+    const plan = JSON.parse(h.out.join('\n'));
+    expectPlanSchema(plan);
+    expect(plan.caller).toBe('owner');
+    expect(plan.steps[0].changes).toEqual(Object.values(samples));
+    expect(plan.steps[0].previews).toHaveLength(6);
+    // A launchd agent needs approval even from a step that declares none.
+    expect(plan.steps[0].approval).toEqual({
+      reason: 'installs or switches launchd jobs',
+      digest: planDigest(Object.values(samples)),
+      required: false,
+    });
+  });
+
+  test('the schema refuses what the output never holds', () => {
+    const validate = planValidator();
+    const plan = {
+      version: 1,
+      caller: 'owner',
+      steps: [],
+      answers: {},
+    };
+    expect(validate(plan)).toBe(true);
+    expect(validate({ ...plan, version: 2 })).toBe(false);
+    expect(validate({ ...plan, caller: 'builder' })).toBe(false);
+    expect(validate({ ...plan, extra: true })).toBe(false);
+    expect(
+      validate({
+        ...plan,
+        steps: [
+          {
+            id: 'x',
+            title: 'x',
+            detected: { lines: [], facts: null },
+            questions: [],
+            changes: [{ kind: 'shell', summary: 'x', command: 'rm' }],
+            previews: [],
+            approval: null,
+          },
+        ],
+      }),
+    ).toBe(false);
+  });
+});
+
+describe('approval steps', () => {
+  test('the registered steps that change GitHub settings, launchd jobs or paid sessions are approval steps', () => {
+    const approvals = Object.fromEntries(
+      SETUP_STEPS.map((step) => [step.id, approvalReason(step, null) ?? null]),
+    );
+    expect(approvals).toEqual({
+      prerequisites: null,
+      runtime: null,
+      accounts: null,
+      project: null,
+      'project-file': null,
+      installation: 'installs the factory and its collect job',
+      'github-settings': 'changes GitHub repository settings',
+      'merge-queue':
+        'changes the default branch ruleset and repository variables for the merge queue',
+      jobs: "installs or switches the installation's jobs",
+      lead: 'starts a paid lead session and seats it',
+      'first-work': null,
+      state: null,
+      verify: 'switches the task runner on, which starts paid builder sessions',
+    });
+  });
+
+  test('from the lead session, an approval step without the owner yes stops before any change, after the steps before it', async () => {
+    const home = testTempDir('setup-approval-');
+    const file = join(home, 'local.txt');
+    const made = { label: false };
+    const h = harness([fileStep(file), settingsStep(made)], LEAD, home);
+    expect(await runSetup(h.deps, options({ yes: true }))).toBe(2);
+    expect(readFileSync(file, 'utf8')).toBe('on\n');
+    expect(h.gh).toEqual([]);
+    expect(made.label).toBe(false);
+    expect(h.out).toContain(
+      `  approval: this step changes GitHub repository settings; plan digest ${DIGEST}`,
+    );
+    expect(h.err).toEqual([
+      `setup: step settings changes GitHub repository settings, so from a session it needs the owner's yes: show the owner the preview above, then run again with --approve settings=${DIGEST} --owner-words "<the owner's words>"`,
+    ]);
+    const state = loadSetupState(home);
+    expect(state.completed).toEqual(['files']);
+    expect(state.approvals).toEqual([]);
+  });
+
+  test("from the lead session, the owner's yes to the plan applies it and the setup state records its time and words", async () => {
+    const made = { label: false };
+    const h = harness([settingsStep(made)], LEAD);
+    const words = 'Yes, go ahead with the labels.';
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          yes: true,
+          approvals: [{ step: 'settings', digest: DIGEST }],
+          ownerWords: words,
+        }),
+      ),
+    ).toBe(0);
+    expect(h.gh).toEqual([
+      ['api', '--method', 'POST', 'repos/acme/shop/labels', '--input', '-'],
+    ]);
+    expect(h.err).toEqual([]);
+    const state = loadSetupState(h.home);
+    expect(state.completed).toEqual(['settings']);
+    expect(state.approvals).toEqual([
+      {
+        step: 'settings',
+        digest: DIGEST,
+        words,
+        at: NOW.toISOString(),
+        by: 'lead-session-1',
+        appliedAt: NOW.toISOString(),
+      },
+    ]);
+    expect(JSON.parse(readFileSync(setupStatePath(h.home), 'utf8'))).toEqual(
+      expect.objectContaining({ approvals: state.approvals }),
+    );
+
+    // The same plan again (the label was removed): the earlier yes was used,
+    // so the run needs the owner's yes again.
+    made.label = false;
+    h.gh.length = 0;
+    h.err.length = 0;
+    expect(await runSetup(h.deps, options({ yes: true }))).toBe(2);
+    expect(h.gh).toEqual([]);
+    expect(h.err[0]).toContain('needs the owner');
+    expect(loadSetupState(h.home).approvals).toHaveLength(1);
+  });
+
+  test('a yes to another plan is refused and not recorded', async () => {
+    const h = harness([settingsStep({ label: false })], LEAD);
+    const other = planDigest([{ ...LABEL, body: { name: 'role:backend' } }]);
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          yes: true,
+          approvals: [{ step: 'settings', digest: other }],
+          ownerWords: 'yes',
+        }),
+      ),
+    ).toBe(2);
+    expect(h.gh).toEqual([]);
+    expect(h.err).toEqual([
+      `setup: step settings now plans ${DIGEST}, not the ${other} the owner approved: show the owner the preview above and record their yes to it`,
+    ]);
+    expect(loadSetupState(h.home).approvals).toEqual([]);
+  });
+
+  test('the digest a dry run prints is the one apply checks', async () => {
+    const dry = harness([settingsStep({ label: false })], LEAD);
+    expect(await runSetup(dry.deps, options({ dryRun: true }))).toBe(0);
+    const line = dry.out.find((one) => one.includes('plan digest'))!;
+    const digest = /plan digest ([0-9a-f]{16})$/.exec(line)![1]!;
+    expect(dry.out).toContain(
+      `    from a session it makes them only with the owner's yes to this preview: --approve settings=${digest} --owner-words "<the owner's words>"`,
+    );
+    expect(dry.gh).toEqual([]);
+    const plan = harness([settingsStep({ label: false })], LEAD);
+    expect(await runSetup(plan.deps, options({ planJson: true }))).toBe(0);
+    expect(JSON.parse(plan.out.join('\n')).steps[0].approval.digest).toBe(
+      digest,
+    );
+    const apply = harness([settingsStep({ label: false })], LEAD);
+    expect(
+      await runSetup(
+        apply.deps,
+        options({
+          yes: true,
+          approvals: [{ step: 'settings', digest }],
+          ownerWords: 'yes please',
+        }),
+      ),
+    ).toBe(0);
+    expect(apply.gh).toHaveLength(1);
+  });
+
+  test("the owner's own shell needs no recorded yes", async () => {
+    const h = harness([settingsStep({ label: false })], OWNER);
+    expect(await runSetup(h.deps, options({ yes: true }))).toBe(0);
+    expect(h.gh).toHaveLength(1);
+    expect(h.out.join('\n')).not.toContain('--approve');
+    expect(loadSetupState(h.home).approvals).toEqual([]);
+  });
+
+  test('another session may not make an approval step’s changes, nor record a yes', async () => {
+    const h = harness([settingsStep({ label: false })], BUILDER);
+    expect(await runSetup(h.deps, options({ yes: true }))).toBe(2);
+    expect(h.err).toEqual([
+      "setup: step settings changes GitHub repository settings, so only the owner's shell or the project's lead session makes its changes",
+    ]);
+    h.err.length = 0;
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          yes: true,
+          approvals: [{ step: 'settings', digest: DIGEST }],
+          ownerWords: 'yes',
+        }),
+      ),
+    ).toBe(2);
+    expect(h.err).toEqual([
+      "setup: only the project's lead session records the owner's approval",
+    ]);
+    expect(h.gh).toEqual([]);
+    expect(existsSync(setupStatePath(h.home))).toBe(false);
+  });
+
+  test('an approval is refused from the owner shell and for a step the run does not run', async () => {
+    const owner = harness([settingsStep({ label: false })], OWNER);
+    const given = {
+      approvals: [{ step: 'settings', digest: DIGEST }],
+      ownerWords: 'yes',
+    };
+    expect(await runSetup(owner.deps, options({ yes: true, ...given }))).toBe(
+      2,
+    );
+    expect(owner.err[0]).toContain("owner's shell needs no recorded approval");
+    const lead = harness(
+      [
+        settingsStep({ label: false }),
+        fileStep(join(testTempDir('setup-approval-'), 'f')),
+      ],
+      LEAD,
+    );
+    expect(
+      await runSetup(
+        lead.deps,
+        options({ yes: true, only: 'files', ...given }),
+      ),
+    ).toBe(2);
+    expect(lead.err).toEqual([
+      'setup: --approve names settings, which this run does not run; the steps are files',
+    ]);
+    expect(owner.gh).toEqual([]);
+    expect(lead.gh).toEqual([]);
+  });
+
+  test('read-only steps, steps that need no approval, dry runs and the plan need no yes from the lead', async () => {
+    const home = testTempDir('setup-approval-');
+    const file = join(home, 'local.txt');
+    const steps = [fileStep(file), settingsStep({ label: true }), readOnlyStep];
+    const h = harness(steps, LEAD, home);
+    expect(await runSetup(h.deps, options({ dryRun: true }))).toBe(0);
+    expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+    expect(existsSync(file)).toBe(false);
+    h.out.length = 0;
+    expect(await runSetup(h.deps, options({ yes: true }))).toBe(0);
+    expect(h.err).toEqual([]);
+    expect(h.out.at(-1)).toBe('setup: every step is done');
+    expect(readFileSync(file, 'utf8')).toBe('on\n');
+    expect(loadSetupState(home).completed).toEqual([
+      'files',
+      'settings',
+      'report',
+    ]);
+    expect(h.out.join('\n')).not.toContain('approval:');
+  });
+
+  test('an unused approval is named', async () => {
+    const h = harness([settingsStep({ label: true })], LEAD);
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          yes: true,
+          approvals: [{ step: 'settings', digest: DIGEST }],
+          ownerWords: 'yes',
+        }),
+      ),
+    ).toBe(0);
+    expect(h.err).toEqual([
+      `setup: the approval of settings plan ${DIGEST} was not used: no change of this run needed it`,
+    ]);
+    expect(loadSetupState(h.home).approvals).toEqual([]);
+  });
+
+  test('crewmill doctor needs no approval from any session', async () => {
+    for (const caller of [LEAD, BUILDER]) {
+      const made = { label: false };
+      const h = harness([settingsStep(made), readOnlyStep], caller);
+      // The label is missing, so the settings check fails; nothing is applied.
+      expect(await runDoctorSteps(h.deps)).toBe(1);
+      expect(h.out.at(-1)).toBe('doctor: FAILED in settings');
+      expect(h.err).toEqual([]);
+      expect(h.gh).toEqual([]);
+      made.label = true;
+      h.out.length = 0;
+      expect(await runDoctorSteps(h.deps)).toBe(0);
+      expect(h.out.at(-1)).toBe('doctor: ok (2 steps)');
+    }
+  });
+
+  test('an apply that stops part way still marks the yes used', async () => {
+    const made = { label: false };
+    const failing: SetupStep = {
+      ...settingsStep(made),
+      apply: async () => {
+        throw new Error('GitHub refused the label');
+      },
+    };
+    const h = harness([failing], LEAD);
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          yes: true,
+          approvals: [{ step: 'settings', digest: DIGEST }],
+          ownerWords: 'yes',
+        }),
+      ),
+    ).toBe(1);
+    expect(h.err).toEqual(['GitHub refused the label']);
+    expect(loadSetupState(h.home).approvals).toEqual([
+      expect.objectContaining({
+        digest: DIGEST,
+        appliedAt: NOW.toISOString(),
+      }),
+    ]);
+  });
+});
+
+describe('the caller', () => {
+  const lead = () => 'lead-1';
+  test.each([
+    [{}, { kind: 'owner' }],
+    [
+      { PASEO_AGENT_ID: 'lead-1', FACTORY_AGENT_ROLE: 'lead' },
+      { kind: 'lead', session: 'lead-1' },
+    ],
+    [
+      { PASEO_AGENT_ID: 'other', FACTORY_AGENT_ROLE: 'lead' },
+      { kind: 'session', role: 'lead', session: 'other' },
+    ],
+    [
+      { PASEO_AGENT_ID: 'lead-1', FACTORY_AGENT_ROLE: 'platform-a' },
+      { kind: 'session', role: 'platform-a', session: 'lead-1' },
+    ],
+    [{ FACTORY_AGENT_ROLE: 'lead' }, { kind: 'session', role: 'lead' }],
+    [{ PASEO_AGENT_ID: 'x' }, { kind: 'session', session: 'x' }],
+  ])('%j is %j', (env, expected) => {
+    expect(callerFrom(env, lead)).toEqual(expected);
+  });
+
+  test('a roster that cannot be read seats no lead', () => {
+    expect(
+      callerFrom(
+        { PASEO_AGENT_ID: 'lead-1', FACTORY_AGENT_ROLE: 'lead' },
+        () => {
+          throw new Error('no roster');
+        },
+      ),
+    ).toEqual({ kind: 'session', role: 'lead', session: 'lead-1' });
+  });
+});
+
+describe('the approval arguments and records', () => {
+  test('takes approvals with the owner words', () => {
+    expect(
+      parseSetupArgs([
+        '--yes',
+        '--approve',
+        `github-settings=${DIGEST}`,
+        '--approve',
+        `jobs=${DIGEST}`,
+        '--owner-words',
+        'Yes to both.',
+      ]),
+    ).toMatchObject({
+      yes: true,
+      approvals: [
+        { step: 'github-settings', digest: DIGEST },
+        { step: 'jobs', digest: DIGEST },
+      ],
+      ownerWords: 'Yes to both.',
+    });
+  });
+
+  test.each([
+    [['--approve', 'jobs'], '--approve takes <step>=<digest>'],
+    [['--approve', 'jobs=abc'], '--approve takes <step>=<digest>'],
+    [['--approve', `Jobs=${DIGEST}`], '--approve takes <step>=<digest>'],
+    [['--approve', `jobs=${DIGEST}=x`], '--approve takes <step>=<digest>'],
+    [
+      ['--approve', `jobs=${DIGEST}`, '--approve', `jobs=${DIGEST}`],
+      '--approve names jobs twice',
+    ],
+    [['--approve', `jobs=${DIGEST}`], '--approve needs --owner-words'],
+    [['--owner-words', 'yes'], '--owner-words goes with --approve'],
+    [
+      ['--approve', `jobs=${DIGEST}`, '--owner-words', ' '],
+      '--owner-words needs the owner’s words',
+    ],
+    [
+      ['--approve', `jobs=${DIGEST}`, '--owner-words', 'y'.repeat(2001)],
+      '--owner-words is at most 2000 characters',
+    ],
+    [
+      [
+        '--approve',
+        `jobs=${DIGEST}`,
+        '--owner-words',
+        'a',
+        '--owner-words',
+        'b',
+      ],
+      '--owner-words is given twice',
+    ],
+    [
+      ['--approve', `jobs=${DIGEST}`, '--owner-words', 'yes', '--dry-run'],
+      'drop --plan or --dry-run',
+    ],
+    [
+      [
+        '--approve',
+        `jobs=${DIGEST}`,
+        '--owner-words',
+        'yes',
+        '--plan',
+        '--json',
+      ],
+      'drop --plan or --dry-run',
+    ],
+  ])('refuses %j', (args, message) => {
+    expect(parseSetupArgs(args)).toEqual(expect.stringContaining(message));
+  });
+
+  test('a setup state from before approvals loads with none, and a damaged record is refused', () => {
+    const home = testTempDir('setup-approval-state-');
+    writeFileSync(
+      setupStatePath(home),
+      JSON.stringify({ version: 1, answers: {}, completed: ['runtime'] }),
+    );
+    expect(loadSetupState(home).approvals).toEqual([]);
+    const record = {
+      step: 'jobs',
+      digest: DIGEST,
+      words: 'yes',
+      at: NOW.toISOString(),
+      by: 'lead-1',
+    };
+    expect(isOwnerApproval(record)).toBe(true);
+    for (const damaged of [
+      { ...record, digest: 'short' },
+      { ...record, words: '' },
+      { ...record, at: 'yesterday' },
+      { ...record, by: '' },
+      { ...record, appliedAt: 5 },
+      { ...record, extra: true },
+    ]) {
+      expect(isOwnerApproval(damaged)).toBe(false);
+      writeFileSync(
+        setupStatePath(home),
+        JSON.stringify({
+          version: 1,
+          answers: {},
+          completed: [],
+          approvals: [damaged],
+        }),
+      );
+      expect(() => loadSetupState(home)).toThrow(/not a version 1 setup state/);
+    }
+  });
+});

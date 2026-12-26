@@ -6,6 +6,7 @@
 // the fork's change; a fork with no link closes nothing.
 import type { Project } from './project-types.ts';
 import { json, type Runner } from './runner.ts';
+import { taskStore } from './task-store/index.ts';
 
 export const FORK_LINK = 'fork-fixes';
 
@@ -69,8 +70,10 @@ export function linkFork(args: string[], deps: Deps): number {
       err(`crewmill fork-link: #${pr} is not open`);
       return 1;
     }
-    const read = api<Read>(`issues/${issue}`, false, issues);
-    if (read.pull_request !== undefined || read.state !== 'open') {
+    const read = taskStore(run, { repo: issues }).inspect(String(issue));
+    if (read.kind === 'not_found' || read.kind === 'error')
+      throw new Error(read.error ?? `could not read ${issues}#${issue}`);
+    if (read.kind !== 'open') {
       err(`crewmill fork-link: ${issues}#${issue} is not an open issue`);
       return 1;
     }

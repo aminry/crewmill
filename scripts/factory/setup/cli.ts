@@ -1,0 +1,392 @@
+// The `crewmill setup` and `crewmill doctor` front ends: the arguments, the
+// answers file, and the terminal's prompts.
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { Writable } from 'node:stream';
+import { parse } from 'yaml';
+import { installationName, withName } from '../installation.ts';
+import { FACTORY_HOME, PRODUCT_DIR } from '../project-bootstrap.ts';
+import { realRunner } from '../runner.ts';
+import {
+  callerFrom,
+  DIGEST,
+  ownerWordsRefusal,
+  STEP_ID,
+  type GivenApproval,
+  type SetupCaller,
+} from './approval.ts';
+import type { EngineDeps, SetupIo, SetupOptions } from './engine.ts';
+import {
+  isAnswerValue,
+  QUESTION_ID,
+  type Answers,
+  type Question,
+} from './step.ts';
+import { SETUP_STEPS } from './steps.ts';
+
+export const SETUP_USAGE =
+  'crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> ... --owner-words <words>]';
+
+const REPO = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/;
+
+/** The options, or why the arguments are refused. */
+export function parseSetupArgs(
+  args: readonly string[],
+): (Omit<SetupOptions, 'answers'> & { repo?: string }) | string {
+  const options: Omit<SetupOptions, 'answers'> & { repo?: string } = {
+    dryRun: false,
+    yes: false,
+    planJson: false,
+  };
+  let plan = false;
+  let json = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    const value = () => {
+      const next = args[++i];
+      if (next === undefined || next.startsWith('--'))
+        throw new Error(`${arg} needs a value`);
+      return next;
+    };
+    try {
+      if (arg === '--dry-run') options.dryRun = true;
+      else if (arg === '--yes') options.yes = true;
+      else if (arg === '--plan') plan = true;
+      else if (arg === '--json') json = true;
+      else if (arg === '--answers') options.answersFile = value();
+      else if (arg === '--only') options.only = value();
+      else if (arg === '--approve') {
+        const given = value();
+        const [step = '', digest = '', ...rest] = given.split('=');
+        if (rest.length || !STEP_ID.test(step) || !DIGEST.test(digest))
+          return `--approve takes <step>=<digest>, the digest a preview prints, not ${given.slice(0, 60)}`;
+        const approvals: GivenApproval[] = [...(options.approvals ?? [])];
+        if (approvals.some((approval) => approval.step === step))
+          return `--approve names ${step} twice`;
+        approvals.push({ step, digest });
+        options.approvals = approvals;
+      } else if (arg === '--owner-words') {
+        if (options.ownerWords !== undefined)
+          return '--owner-words is given twice';
+        const words = value();
+        const problem = ownerWordsRefusal(words);
+        if (problem) return problem;
+        options.ownerWords = words;
+      } else if (arg.startsWith('-'))
+        return `unknown option ${arg.slice(0, 30)}`;
+      else if (options.repo !== undefined) return 'too many arguments';
+      else if (
+        !REPO.test(arg) ||
+        arg.split('/')[1] === '.' ||
+        arg.split('/')[1] === '..'
+      )
+        return `${arg.slice(0, 80)} is not a GitHub owner/repository`;
+      else options.repo = arg;
+    } catch (error) {
+      return (error as Error).message;
+    }
+  }
+  if (plan !== json)
+    return '--plan and --json go together; --dry-run prints the readable preview';
+  options.planJson = plan;
+  if (plan && options.yes) return '--plan changes nothing: drop --yes';
+  if (plan && options.dryRun)
+    return '--plan already changes nothing: drop --dry-run';
+  if (options.approvals && options.ownerWords === undefined)
+    return '--approve needs --owner-words: the owner’s yes, as they said it';
+  if (options.ownerWords !== undefined && !options.approvals)
+    return '--owner-words goes with --approve <step>=<digest>';
+  if (options.approvals && (plan || options.dryRun))
+    return '--approve records the owner’s yes for a run that makes changes: drop --plan or --dry-run';
+  return options;
+}
+
+/** Read an answers file: a YAML mapping keyed by question ID. */
+export function loadAnswersFile(path: string): Answers {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    throw new Error(
+      `setup: cannot read the answers file ${path}: ${(error as NodeJS.ErrnoException).code ?? (error as Error).message}`,
+      { cause: error },
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = parse(text);
+  } catch (error) {
+    throw new Error(
+      `setup: the answers file ${path} is not YAML: ${(error as Error).message.split('\n')[0]}`,
+      { cause: error },
+    );
+  }
+  if (parsed === null || parsed === undefined) return {};
+  if (typeof parsed !== 'object' || Array.isArray(parsed))
+    throw new Error(
+      `setup: the answers file ${path} is a mapping of question IDs to answers`,
+    );
+  for (const [id, value] of Object.entries(parsed)) {
+    if (!QUESTION_ID.test(id))
+      throw new Error(
+        `setup: the answers file ${path} has a key ${id.slice(0, 40)} that is not a question ID`,
+      );
+    if (!isAnswerValue(value))
+      throw new Error(
+        `setup: the answers file ${path} gives ${id} a value that is not plain data`,
+      );
+  }
+  return parsed as Answers;
+}
+
+/** Reads one line from the terminal; a secret's is not echoed. */
+async function readLine(prompt: string, hidden: boolean) {
+  let muted = false;
+  const output = new Writable({
+    write(chunk, _encoding, done) {
+      if (!muted) process.stdout.write(chunk);
+      done();
+    },
+  });
+  const lines = createInterface({
+    input: process.stdin,
+    output,
+    terminal: true,
+  });
+  try {
+    const answer = lines.question(prompt);
+    muted = hidden;
+    return await answer;
+  } finally {
+    lines.close();
+    if (hidden) process.stdout.write('\n');
+  }
+}
+
+function questionPrompt(question: Question) {
+  const lines = [question.prompt];
+  (question.options ?? []).forEach((option, index) =>
+    lines.push(`  ${index + 1}. ${option.value}: ${option.label}`),
+  );
+  if (question.suggestion !== undefined && !question.secret)
+    lines.push(
+      `  Enter takes ${JSON.stringify(question.suggestion)}${question.reason ? ` (${question.reason})` : ''}`,
+    );
+  return `${lines.join('\n')}\n> `;
+}
+
+export function realSetupIo(interactive: boolean): SetupIo {
+  const out = (line: string) => process.stdout.write(`${line}\n`);
+  return {
+    out,
+    err: (line) => process.stderr.write(`${line}\n`),
+    interactive,
+    ask: (question) =>
+      readLine(questionPrompt(question), question.secret === true),
+    confirm: async (question) =>
+      /^y(es)?$/i.test((await readLine(`${question} [y/N] `, false)).trim()),
+    waitForPerson: async (change) => {
+      if (!interactive)
+        throw new Error(
+          `setup: "${change.summary}" needs a person: run crewmill setup in a terminal`,
+        );
+      out(`By hand: ${change.summary}`);
+      if (change.url) out(`  open ${change.url}`);
+      for (const line of change.instructions) out(`  ${line}`);
+      await readLine('Press Enter once it is done. ', false);
+    },
+    now: () => new Date(),
+  };
+}
+
+/**
+ * The environment of a first install: a run from a checkout of the factory
+ * with no product checkout beside it (a Git checkout at PRODUCT_DIR) and none
+ * named (`scripts/setup.sh` on a fresh clone). It acts for the installation it is about to make, so it gets
+ * that installation's home and product checkout as the installed commands set
+ * them (install-commands.sh); null when the environment already names one.
+ */
+export function firstInstallEnv(
+  env: NodeJS.ProcessEnv,
+  userHome: string,
+  productDir = PRODUCT_DIR,
+): NodeJS.ProcessEnv | null {
+  // A product folder beside the clone counts only when it is a Git checkout.
+  if (env.FACTORY_PRODUCT_DIR || existsSync(join(productDir, '.git')))
+    return null;
+  const name = installationName(env);
+  const home = resolve(
+    env.FACTORY_HOME ||
+      join(userHome, name ? withName(FACTORY_HOME, name) : FACTORY_HOME),
+  );
+  return {
+    ...env,
+    FACTORY_HOME: home,
+    FACTORY_PRODUCT_DIR: join(home, 'product'),
+  };
+}
+
+/**
+ * The product checkout is named once, when the process starts
+ * (project-bootstrap.ts), and the steps after `installation` load the project
+ * from it in this process, so a first install runs again with its environment.
+ */
+export type Rerun = (env: NodeJS.ProcessEnv) => number;
+
+const realRerun: Rerun = (env) =>
+  spawnSync(
+    process.execPath,
+    [...process.execArgv, resolve(process.argv[1]!), ...process.argv.slice(2)],
+    { env, stdio: 'inherit' },
+  ).status ?? 1;
+
+/**
+ * Where the setup state is kept: the installation home. Before the installation
+ * has a product checkout (a first install, see firstInstallEnv) the project's
+ * settings do not load yet, so the home is the one the environment names.
+ */
+async function installationHome(env: NodeJS.ProcessEnv) {
+  if (
+    env.FACTORY_HOME &&
+    env.FACTORY_PRODUCT_DIR &&
+    !existsSync(env.FACTORY_PRODUCT_DIR)
+  )
+    return resolve(env.FACTORY_INSTALLATION_HOME || env.FACTORY_HOME);
+  const { commandPaths } = await import('../command-registry.ts');
+  const { sharedRoot } = await import('../log.ts');
+  return sharedRoot(await commandPaths(false), env);
+}
+
+/** The caller, the lead read from the project's roster. */
+async function setupCaller(env: NodeJS.ProcessEnv): Promise<SetupCaller> {
+  let lead: string | undefined;
+  if (env.PASEO_AGENT_ID && env.FACTORY_AGENT_ROLE === 'lead')
+    try {
+      const { commandPaths } = await import('../command-registry.ts');
+      const { readRoster } = await import('../product.ts');
+      const { rosterPath } = await import('../seat-state.ts');
+      lead = readRoster(rosterPath((await commandPaths(false)).root))?.lead;
+    } catch {
+      // No roster to read: the session is not a seated lead.
+      lead = undefined;
+    }
+  return callerFrom(env, () => lead);
+}
+
+/**
+ * The engine's dependencies on the real Mac. The doctor keeps going when the
+ * project's settings stop the home from resolving: it reads no setup state,
+ * and its `state` step reports why.
+ */
+export async function realEngineDeps(
+  io: SetupIo,
+  forDoctor = false,
+): Promise<EngineDeps> {
+  let home: string;
+  try {
+    home = await installationHome(process.env);
+  } catch (error) {
+    if (!forDoctor) throw error;
+    home = '';
+  }
+  return {
+    steps: SETUP_STEPS,
+    home,
+    userHome: homedir(),
+    uid: process.getuid?.() ?? 0,
+    env: process.env,
+    run: realRunner,
+    io,
+    // The doctor applies nothing, so it reads no roster: it runs even when
+    // the project's settings do not load.
+    caller: forDoctor
+      ? callerFrom(process.env, () => undefined)
+      : await setupCaller(process.env),
+  };
+}
+
+/** The first install's environment, null, or the exit status of a bad installation name. */
+/** Where a command runs: its environment, the user's home and the product checkout it would use. */
+export interface CommandPlace {
+  env: NodeJS.ProcessEnv;
+  userHome: string;
+  productDir: string;
+}
+
+const thisPlace = (): CommandPlace => ({
+  env: process.env,
+  userHome: homedir(),
+  productDir: PRODUCT_DIR,
+});
+
+function firstInstallEnvOrStop(
+  place: CommandPlace,
+): NodeJS.ProcessEnv | null | number {
+  try {
+    return firstInstallEnv(place.env, place.userHome, place.productDir);
+  } catch (error) {
+    process.stderr.write(`setup: ${(error as Error).message}\n`);
+    return 2;
+  }
+}
+
+/** `crewmill setup`: the exit status. */
+export async function setupCommand(
+  args: readonly string[],
+  depsFor: (io: SetupIo) => Promise<EngineDeps> = realEngineDeps,
+  interactive = process.stdin.isTTY === true,
+  rerun: Rerun = realRerun,
+  place: CommandPlace = thisPlace(),
+): Promise<number> {
+  const parsed = parseSetupArgs(args);
+  if (typeof parsed === 'string') {
+    process.stderr.write(`setup: ${parsed}\nusage: ${SETUP_USAGE}\n`);
+    return 2;
+  }
+  const first = firstInstallEnvOrStop(place);
+  if (typeof first === 'number') return first;
+  if (first) return rerun(first);
+  const { runSetup } = await import('./engine.ts');
+  let answers: Answers;
+  try {
+    answers = parsed.answersFile ? loadAnswersFile(parsed.answersFile) : {};
+  } catch (error) {
+    process.stderr.write(`${(error as Error).message}\n`);
+    return 2;
+  }
+  const { repo, ...options } = parsed;
+  const io = realSetupIo(interactive && !parsed.answersFile);
+  let deps: EngineDeps;
+  try {
+    deps = await depsFor(io);
+  } catch (error) {
+    process.stderr.write(`${(error as Error).message}\n`);
+    return 1;
+  }
+  return runSetup(deps, {
+    ...options,
+    answers: repo === undefined ? answers : { ...answers, repo },
+  });
+}
+
+/** `crewmill doctor`: the exit status. */
+export async function doctorCommand(
+  args: readonly string[],
+  depsFor: (io: SetupIo) => Promise<EngineDeps> = (io) =>
+    realEngineDeps(io, true),
+  rerun: Rerun = realRerun,
+  place: CommandPlace = thisPlace(),
+): Promise<number> {
+  if (args.length > 0) {
+    process.stderr.write('usage: crewmill doctor\n');
+    return 2;
+  }
+  const first = firstInstallEnvOrStop(place);
+  if (typeof first === 'number') return first;
+  if (first) return rerun(first);
+  const { runDoctorSteps } = await import('./engine.ts');
+  return runDoctorSteps(await depsFor(realSetupIo(false)));
+}

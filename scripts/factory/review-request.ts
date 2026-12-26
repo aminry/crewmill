@@ -1,27 +1,26 @@
 import { randomUUID } from 'node:crypto';
-import {
-  closeSync,
-  constants,
-  existsSync,
-  fchmodSync,
-  fstatSync,
-  fsyncSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-  readSync,
-  writeSync,
-} from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { ensureRoot, refuseRealFactoryHome, type Paths } from './log.ts';
+import {
+  appendReviewArchive,
+  readArchiveSlice,
+  reviewArchiveFiles,
+  type ReviewHistoryScope,
+} from './review-archive.ts';
 import { repositoryAfterRename } from './legacy-installation.ts';
 import {
   CHECK_REQUEST,
   FACTORY,
+  namesTeam,
+  ownerProjectOf,
   PRODUCT_REPO,
+  PROJECT,
   REVIEW_POLICY,
+  sharedRepository,
+  TASK_PROJECT,
 } from './project.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import { checksWait } from './check-request.ts';
@@ -61,16 +60,19 @@ import { tierForHead, tierOfDelta } from './review-tier-read.ts';
 import { limitFor } from './priority-labels.ts';
 import { REVIEW_WAIT_MIN } from './resets/watch.ts';
 import { json, type Runner } from './runner.ts';
+import { WORKSPACE_ID } from './runtime/runtime.ts';
 import { writePrivate } from './seat-state.ts';
 import type { FactoryState } from './fold.ts';
 import { current } from './state.ts';
 
 export const SHA = /^[0-9a-f]{40}$/;
 export const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-export const WORKSPACE = /^wks_[0-9a-f]+$/;
+/** A review's workspace, which the installation's runtime opened (runtime.ts). */
+export const WORKSPACE = WORKSPACE_ID;
 export { REVIEW_LABEL } from './project-roles.ts';
 export const REVIEW_ROLLOUT = 'review-sessions.on';
-export const REVIEW_ARCHIVE = 'review-sessions-archive.jsonl';
+export { REVIEW_ARCHIVE } from './review-archive.ts';
+export type { ReviewHistoryScope } from './review-archive.ts';
 /** Retired review rows stay in the live queue for this long before moving to the archive. */
 export const REVIEW_COMPACT_AFTER_MS = 24 * 60 * 60_000;
 export const MAX_REVIEWS_PER_ROLE = DEFAULT_MAX_REVIEWS_PER_ROLE;
@@ -131,6 +133,28 @@ export interface ReviewRequest extends ReviewTarget {
   round?: number;
   /** When the review ended: its verdict, superseded, or lost (`failed`). */
   finishedAt?: string;
+  /**
+   * Why a `failed` request was given up before any session took it: its pull
+   * request is another project's, whose own review desk serves it
+   * (`otherProjectPull`), or it could not be started (review-runner.ts): its
+   * start kept failing (`startFailures`), or no session appeared for any of
+   * its launches (`attempts`).
+   */
+  unstarted?: 'other-project' | 'start-failed';
+  /**
+   * How a started review ended other than by its session's own verdict
+   * command: `agent-lost`, the agent runtime answered that its session no
+   * longer exists (a daemon restart can lose one), so the review runner
+   * settled the row from the verdict comment the session posted, or failed it.
+   */
+  ended?: 'agent-lost';
+  /**
+   * How many starts in a row failed before a session was asked for (a read,
+   * the scratch root), and since when: a start that gets as far as its launch
+   * (`starting`) clears both.
+   */
+  startFailures?: number;
+  failingSince?: string;
   archivedAt?: string;
   /** A failed start waits until here, so frequent passes do not repeat its calls. */
   retryAt?: string;
@@ -189,11 +213,15 @@ export function pendingFinalReviews(
 /**
  * The heads of a repository whose final G5 has been requested, as
  * `<number> <head>`, unless that review already asked for changes. The queue
- * gate starts on them.
+ * gate starts on them. Only pull requests numbered `from` or above are read.
  */
-export function finalReviewHeads(paths: Paths, repo: string): Set<string> {
+export function finalReviewHeads(
+  paths: Paths,
+  repo: string,
+  from = 1,
+): Set<string> {
   return new Set(
-    readAllReviews(paths)
+    readAllReviews(paths, { pulls: { repo, from } })
       .filter(
         (row) =>
           row.repo === repo &&
@@ -242,6 +270,42 @@ export const reviewableHead = (
     forkHead(repo, pull) &&
     repo.toLowerCase() === factory.repo.toLowerCase());
 
+/**
+ * Whether this review desk does not serve a pull request of the factory's
+ * repository, where every project's seats open pull requests: one whose body
+ * names another project as its owner (`factory-owner-project`), on the desk of
+ * a project whose own repository is another. That project's desk serves it,
+ * with its own gates and sessions, and the desk of the project whose
+ * repository the factory's is serves all of them (its overdue pass asks their
+ * reviews). Only a branch of the repository itself is read for it, since
+ * anyone can write a fork's body (pr-owner-markers.ts `ownerReadable`), and a
+ * body with no project line is served by the desk it was asked of.
+ */
+export function otherProjectPull(repo: string, pull: ReviewPull): boolean {
+  if (
+    sharedRepository() ||
+    repo.toLowerCase() !== FACTORY.repo.toLowerCase() ||
+    !sameHeadRepo(repo, pull)
+  )
+    return false;
+  const project = ownerProjectOf(pull.body);
+  return project !== null && !namesTeam(project, PROJECT.team);
+}
+
+/** How many launches a request gets whose session never appears (`failed`, review-runner.ts). */
+export const REVIEW_START_ATTEMPTS = 3;
+/**
+ * How long a request's start may keep failing before it is given up, with at
+ * least REVIEW_START_ATTEMPTS failures: longer than an hour, so that an outage
+ * every request shares, such as the account's GitHub quota running out until
+ * its hourly reset, only delays the queue.
+ */
+export const REVIEW_START_GIVE_UP_MS = 65 * 60_000;
+
+/** What `crewmill review` and the review runner say of another project's pull request. */
+export const OTHER_PROJECT_PULL =
+  "its factory-owner-project line names another project, whose own review desk serves it: ask its review from that project's seat";
+
 export const reviewTarget = (review: Pick<ReviewTarget, 'repo' | 'number'>) =>
   `${review.repo}#${review.number}`;
 
@@ -256,7 +320,6 @@ export const reviewsEnabled = (paths: Pick<Paths, 'root'>) =>
   existsSync(join(paths.root, REVIEW_ROLLOUT));
 
 const reviewsFile = (paths: Paths) => join(paths.root, 'review-sessions.json');
-const reviewsArchiveFile = (paths: Paths) => join(paths.root, REVIEW_ARCHIVE);
 
 const TERMINAL_STATUSES = new Set<ReviewRequest['status']>([
   'finished',
@@ -283,17 +346,23 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
     (row.rereviewReason !== undefined &&
       !validRereviewReason(row.rereviewReason)) ||
     (row.extraRound !== undefined && row.extraRound !== true) ||
+    (row.unstarted !== undefined &&
+      row.unstarted !== 'other-project' &&
+      row.unstarted !== 'start-failed') ||
+    (row.ended !== undefined && row.ended !== 'agent-lost') ||
     typeof row.head !== 'string' ||
     !SHA.test(row.head) ||
     typeof row.requestedAt !== 'string' ||
     !Number.isFinite(Date.parse(row.requestedAt)) ||
-    [row.retryAt, row.settledAt, row.troubleLoggedAt].some(
+    [row.retryAt, row.settledAt, row.troubleLoggedAt, row.failingSince].some(
       (time) =>
         time !== undefined &&
         (typeof time !== 'string' || !Number.isFinite(Date.parse(time))),
     ) ||
     !Number.isSafeInteger(row.attempts) ||
     row.attempts < 0 ||
+    (row.startFailures !== undefined &&
+      (!Number.isSafeInteger(row.startFailures) || row.startFailures < 1)) ||
     !['queued', 'starting', 'active', 'finished', 'stale', 'failed'].includes(
       row.status,
     ) ||
@@ -335,66 +404,47 @@ export function readReviews(paths: Paths): ReviewRequest[] {
   return rows;
 }
 
-interface ArchiveSlice {
+/** Whether two repository names are one, as `parseReviewRow` reads a row's. */
+const sameRepo = (a: string, b: string) =>
+  repositoryAfterRename(FACTORY.repo, a).toLowerCase() ===
+  repositoryAfterRename(FACTORY.repo, b).toLowerCase();
+
+/** The rows read of one archive file, and how far it was read. */
+interface ArchivedRead {
   rows: ReviewRequest[];
   /** Byte offset just past the last complete newline-terminated line read. */
   bytes: number;
 }
 
-function readReviewArchiveFrom(
+/**
+ * Read the archive files that may hold a row in scope, keeping the rows that
+ * `match`. Given an earlier read, a file that only grew since is read from
+ * where that read stopped.
+ */
+function readArchived(
   paths: Paths,
-  offset = 0,
-  match?: (row: ReviewRequest) => boolean,
-): ArchiveSlice {
-  const file = reviewsArchiveFile(paths);
-  let fd: number | undefined;
-  try {
-    fd = openSync(
-      file,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) throw new Error('Unreadable review session archive');
-    const start = offset >= 0 && offset <= stat.size ? offset : 0;
-    const length = stat.size - start;
-    if (length <= 0) return { rows: [], bytes: start };
-    const buf = Buffer.alloc(length);
-    let total = 0;
-    while (total < length) {
-      const read = readSync(fd, buf, total, length - total, start + total);
-      if (read === 0) break;
-      total += read;
+  scope: ReviewHistoryScope,
+  match: (row: ReviewRequest) => boolean,
+  earlier?: ReadonlyMap<string, ArchivedRead>,
+): Map<string, ArchivedRead> {
+  const read = new Map<string, ArchivedRead>();
+  for (const file of reviewArchiveFiles(paths.root, scope, sameRepo)) {
+    const before = earlier?.get(file);
+    const grown = before !== undefined && archiveFileSize(file) >= before.bytes;
+    const slice = readArchiveSlice(file, grown ? before.bytes : 0);
+    const rows = grown ? [...before.rows] : [];
+    for (const value of slice.values) {
+      const row = parseReviewRow(value);
+      if (row && match(row)) rows.push(row);
     }
-    const slice = buf.subarray(0, total);
-    const lastNewline = slice.lastIndexOf(0x0a);
-    if (lastNewline < 0) return { rows: [], bytes: start };
-    const text = slice.subarray(0, lastNewline).toString('utf8');
-    const rows: ReviewRequest[] = [];
-    const seen = new Set<string>();
-    for (const line of text.split('\n')) {
-      if (!line) continue;
-      try {
-        const row = parseReviewRow(JSON.parse(line));
-        if (!row || seen.has(row.id)) continue;
-        seen.add(row.id);
-        if (!match || match(row)) rows.push(row);
-      } catch {
-        // A writer stopped mid-line leaves one malformed line; skip it.
-      }
-    }
-    return { rows, bytes: start + lastNewline + 1 };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-      return { rows: [], bytes: 0 };
-    throw error;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
+    read.set(file, { rows, bytes: slice.bytes });
   }
+  return read;
 }
 
-function archiveFileSize(paths: Paths): number {
+function archiveFileSize(file: string): number {
   try {
-    const stat = lstatSync(reviewsArchiveFile(paths));
+    const stat = lstatSync(file);
     if (!stat.isFile()) throw new Error('Unreadable review session archive');
     return stat.size;
   } catch (error) {
@@ -417,65 +467,52 @@ function dedupeById(rows: readonly ReviewRequest[]): ReviewRequest[] {
 const byRequestedOrder = (a: ReviewRequest, b: ReviewRequest) =>
   Date.parse(a.requestedAt) - Date.parse(b.requestedAt);
 
-/**
- * Retired review rows moved out of the live queue (`review-sessions-archive.jsonl`),
- * deduplicated by request ID and ordered by `requestedAt`. Readers take only
- * complete lines so a concurrent append caught mid-line is never read as a row.
- */
-export function readReviewArchive(paths: Paths): ReviewRequest[] {
-  return readReviewArchiveFrom(paths).rows.sort(byRequestedOrder);
+/** Whether a row is in scope: of the pull requests asked, and retired no earlier than asked. */
+function inScope(scope: ReviewHistoryScope, archived: boolean) {
+  const since = scope.since?.getTime();
+  return (row: ReviewRequest) =>
+    (!scope.pulls ||
+      (row.repo === scope.pulls.repo && row.number >= scope.pulls.from)) &&
+    (!archived ||
+      since === undefined ||
+      row.archivedAt === undefined ||
+      !(Date.parse(row.archivedAt) < since));
 }
 
 /**
- * Every review request, deduplicated by request ID and ordered by `requestedAt`.
- * Reads the live file before the archive so a concurrent compaction that moves
- * a row from live to archive never hides it from a lock-free reader.
+ * Retired review rows moved out of the live queue (the month files of
+ * review-archive.ts and the earlier single file), deduplicated by request ID
+ * and ordered by `requestedAt`. With a scope, only the rows in it, read from
+ * the files that may hold them.
  */
-export function readAllReviews(paths: Paths): ReviewRequest[] {
-  const live = readReviews(paths);
+export function readReviewArchive(
+  paths: Paths,
+  scope: ReviewHistoryScope = {},
+): ReviewRequest[] {
+  return dedupeById(
+    [...readArchived(paths, scope, inScope(scope, true)).values()].flatMap(
+      ({ rows }) => rows,
+    ),
+  ).sort(byRequestedOrder);
+}
+
+/**
+ * Every review request in scope (all of them without one), deduplicated by
+ * request ID and ordered by `requestedAt`: live rows of the pull requests
+ * asked, and archived rows of them retired since the time asked. Reads the
+ * live file before the archive so a concurrent compaction that moves a row
+ * from live to archive never hides it from a lock-free reader.
+ */
+export function readAllReviews(
+  paths: Paths,
+  scope: ReviewHistoryScope = {},
+): ReviewRequest[] {
+  const live = readReviews(paths).filter(inScope(scope, false));
   const liveIds = new Set(live.map((row) => row.id));
-  const archived = readReviewArchive(paths).filter(
+  const archived = readReviewArchive(paths, scope).filter(
     (row) => !liveIds.has(row.id),
   );
   return [...archived, ...live].sort(byRequestedOrder);
-}
-
-function appendReviewArchive(paths: Paths, rows: readonly ReviewRequest[]) {
-  if (!rows.length) return;
-  const file = reviewsArchiveFile(paths);
-  ensureRoot(paths);
-  refuseRealFactoryHome(file);
-  const lines = rows.map((row) => JSON.stringify(row));
-  for (const line of lines)
-    if (line.includes('\n'))
-      throw new Error('A review archive line holds a newline');
-  const fd = openSync(
-    file,
-    constants.O_APPEND |
-      constants.O_CREAT |
-      constants.O_RDWR |
-      constants.O_NOFOLLOW,
-    0o600,
-  );
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile())
-      throw new Error('Review session archive must be a regular file');
-    fchmodSync(fd, 0o600);
-    let prefix = '';
-    if (stat.size > 0) {
-      const last = Buffer.alloc(1);
-      readSync(fd, last, 0, 1, stat.size - 1);
-      if (last[0] !== 0x0a) prefix = '\n';
-    }
-    const data = Buffer.from(`${prefix}${lines.join('\n')}\n`, 'utf8');
-    let written = 0;
-    while (written < data.length)
-      written += writeSync(fd, data, written, data.length - written);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
 }
 
 /**
@@ -517,7 +554,10 @@ export function compactLoadedReviews(
     else kept.push(row);
   }
   if (!toArchive.length) return 0;
-  appendReviewArchive(paths, toArchive);
+  ensureRoot(paths);
+  appendReviewArchive(paths.root, toArchive, now, (path) =>
+    refuseRealFactoryHome(path),
+  );
   const previous = [...rows];
   rows.splice(0, rows.length, ...kept);
   try {
@@ -565,7 +605,7 @@ export function requestTier(
   state?: FactoryState,
 ): StoredTier | undefined {
   try {
-    const earlier = readAllReviews(paths)
+    const earlier = readAllReviews(paths, { pulls: { repo, from: number } })
       .filter((row) => row.repo === repo && row.number === number)
       .map((row) => row.tier);
     if (repo === PRODUCT_REPO)
@@ -611,8 +651,13 @@ export function withReviews<T>(
  */
 /** What the review-ready pass reads and writes of a product pull request. */
 export interface ReadyPulls {
-  /** The pull request's body, head and head branch, or null when unreadable. */
-  read(number: number): { body: string; head: string; branch: string } | null;
+  /**
+   * The pull request's body, head and head branch, and its base branch when
+   * GitHub gave one, or null when unreadable.
+   */
+  read(
+    number: number,
+  ): { body: string; head: string; branch: string; base?: string } | null;
   /** Write the body; whether GitHub then holds it. */
   write(number: number, body: string): boolean;
   /**
@@ -627,6 +672,15 @@ export interface ReadyPulls {
    * stated head only merged the base. Unreadable counts as different.
    */
   samePatch(stated: string, head: string): boolean;
+  /**
+   * Whether every commit of the pull request's own since the stated head is
+   * a merge of the base, the stated head an ancestor of this one: design
+   * rule 1 of the pull request mover (issue 3), which also lets the head
+   * line move over a merge that resolved a conflict, whose resolution the
+   * re-review then sees. Unreadable, or more commits than GitHub lists,
+   * counts as no.
+   */
+  baseMergesOnly(stated: string, head: string): boolean;
 }
 
 /** At most this many pull requests are read for their Self-check in a pass. */
@@ -687,6 +741,9 @@ function readReady(paths: Paths): ReadyRecord {
   }
 }
 
+const WAITING_LINE =
+  /^ACTION (review-waiting|review-ready) pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) (\d+)$/;
+
 export function queueOverdueReviews(
   paths: Paths,
   state: FactoryState,
@@ -698,9 +755,18 @@ export function queueOverdueReviews(
 ): string[] {
   // A damaged queue file costs only this queueing: the lines are still
   // returned, so the notices that follow go out, as each line's own catch did.
+  // Only the history of the pull requests the lines name is read.
+  const numbers = lines.flatMap((line) => {
+    const number = WAITING_LINE.exec(line)?.[2];
+    return number ? [Number(number)] : [];
+  });
   let rows: ReviewRequest[] | undefined;
   try {
-    rows = readAllReviews(paths);
+    rows = numbers.length
+      ? readAllReviews(paths, {
+          pulls: { repo: PRODUCT_REPO, from: Math.min(...numbers) },
+        })
+      : [];
   } catch {
     err('crewmill watch: could not queue an overdue review\n');
   }
@@ -713,10 +779,7 @@ export function queueOverdueReviews(
   const ready: ReadyRecord = {};
   const notices: string[] = [];
   const kept = lines.filter((line) => {
-    const match =
-      /^ACTION (review-waiting|review-ready) pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) (\d+)$/.exec(
-        line,
-      );
+    const match = WAITING_LINE.exec(line);
     if (!match) return true;
     const [, kind, number, reviewer, head, age] = match;
     const subject = state.subjects[`pr:${number}`];
@@ -882,7 +945,7 @@ export function queueOverdueReviews(
     const stated = statedHead(pull.body);
     if (
       missing.every(isHeadLineItem) &&
-      (stated === undefined || (stated !== null && samePatch(stated, head)))
+      (stated === undefined || (stated !== null && headMoves(stated, head)))
     ) {
       const body = withHeadLine(pull.body, head);
       if (body !== null && pulls.write(number, body)) {
@@ -899,16 +962,24 @@ export function queueOverdueReviews(
     return false;
   }
 
-  /** samePatch once per pair of heads in a pass: each costs two compares. */
-  function samePatch(stated: string, head: string): boolean {
+  /**
+   * Whether the head line may move from the stated head to this one, once per
+   * pair of heads in a pass: the same change at both, or only base merges
+   * since (each costs the same two compares).
+   */
+  function headMoves(stated: string, head: string): boolean {
     const key = `${stated} ${head}`;
-    if (!same.has(key)) same.set(key, pulls!.samePatch(stated, head));
+    if (!same.has(key))
+      same.set(
+        key,
+        pulls!.samePatch(stated, head) || pulls!.baseMergesOnly(stated, head),
+      );
     return same.get(key)!;
   }
 }
 
 /** A Self-check gap as one token for a notice line. */
-const missingId = (item: string) =>
+export const missingId = (item: string) =>
   isHeadLineItem(item) ? 'head-line' : item.startsWith('a ') ? 'section' : item;
 
 /**
@@ -922,6 +993,15 @@ export const failedAsksAgain = (row: ReviewRequest) =>
   (row.repo === PRODUCT_REPO &&
     row.reviewer === 'g6' &&
     row.verdict.word === 'APPROVE');
+
+/**
+ * The marker that ends the verdict comment a review session posts for this
+ * request (`crewmill verdict`), and the one earlier versions wrote.
+ */
+export const reviewRequestMarkers = (id: string): [string, string] => [
+  `<!-- factory-review-request: ${id} -->`,
+  `<!-- ${TASK_PROJECT.prefix}-review-request: ${id} -->`,
+];
 
 const sameRequests = (rows: readonly ReviewRequest[], target: ReviewTarget) =>
   rows.filter((row) => sameReview(row, target));
@@ -998,32 +1078,23 @@ export function enqueueReview(
   carried = false,
   lockOptions?: LockOptions,
 ): ReviewRequest | undefined {
-  // Read archive matches before taking the queue lock so holds stay brief.
-  let archived = readReviewArchiveFrom(paths, 0, (row) =>
-    sameReview(row, target),
-  );
+  // Read archive matches before taking the queue lock so holds stay brief:
+  // only this pull request's, from the files that may hold them.
+  const scope: ReviewHistoryScope = {
+    pulls: { repo: target.repo, from: target.number },
+  };
+  const match = (row: ReviewRequest) => sameReview(row, target);
+  const before = readArchived(paths, scope, match);
   return withReviews(
     paths,
     (rows, save) => {
-      const size = archiveFileSize(paths);
-      if (size !== archived.bytes) {
-        if (size > archived.bytes) {
-          const tail = readReviewArchiveFrom(paths, archived.bytes, (row) =>
-            sameReview(row, target),
-          );
-          archived = {
-            rows: [...archived.rows, ...tail.rows],
-            bytes: tail.bytes,
-          };
-        } else {
-          archived = readReviewArchiveFrom(paths, 0, (row) =>
-            sameReview(row, target),
-          );
-        }
-      }
+      // A compaction since may have appended to a file or begun a new one.
+      const archived = [
+        ...readArchived(paths, scope, match, before).values(),
+      ].flatMap((one) => one.rows);
       const liveIds = new Set(rows.map((row) => row.id));
       const same = [
-        ...dedupeById(archived.rows).filter((row) => !liveIds.has(row.id)),
+        ...dedupeById(archived).filter((row) => !liveIds.has(row.id)),
         ...sameRequests(rows, target),
       ].sort(byRequestedOrder);
       const reason = target.rereviewReason;
@@ -1071,6 +1142,12 @@ export function getReviewPull(
     `repos/${target.repo}/pulls/${target.number}`,
   ]);
 }
+
+/** What a request that failed for a passing reason says: asking again may work. */
+export const REVIEW_QUEUE_BUSY =
+  'crewmill review: the review queue is busy; run the same command again';
+export const REVIEW_REQUEST_FAILED =
+  'crewmill review: could not read the pull request or record the request';
 
 interface RequestDeps {
   paths: Paths;
@@ -1195,6 +1272,13 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       );
       return 1;
     }
+    // This desk's gates, policy and sessions are not that project's.
+    if (otherProjectPull(repo, pull)) {
+      deps.err(
+        `crewmill review: ${repo}#${number} is not reviewed here: ${OTHER_PROJECT_PULL}`,
+      );
+      return 1;
+    }
     // Read once, and only for a request that makes a new row.
     let tier: StoredTier | undefined;
     let tierRead = false;
@@ -1229,7 +1313,11 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       const made =
         enabled &&
         (again !== undefined ||
-          !standingRequest(readAllReviews(deps.paths), target, true));
+          !standingRequest(
+            readAllReviews(deps.paths, { pulls: { repo, from: number } }),
+            target,
+            true,
+          ));
       const scope = made ? scopeOf(gate) : undefined;
       // A delta review's tier is its delta's; a full review's, or a delta's
       // whose diff could not be read, is the whole pull request's.
@@ -1344,7 +1432,9 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     const gateCapped = (gate: Reviewer) => {
       const limit = REVIEW_POLICY.maxRoundsFor(gate);
       if (limit === null) return undefined;
-      const rows = enabled ? readAllReviews(deps.paths) : [];
+      const rows = enabled
+        ? readAllReviews(deps.paths, { pulls: { repo, from: number } })
+        : [];
       const again = reviewer === gate ? reason : undefined;
       const asking: ReviewTarget = {
         repo,
@@ -1453,13 +1543,16 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       if (
         from !== undefined &&
         reason === undefined &&
-        lostRereviewReason(readAllReviews(deps.paths), {
-          repo,
-          number,
-          reviewer,
-          proofPlan: false,
-          head,
-        }) === undefined
+        lostRereviewReason(
+          readAllReviews(deps.paths, { pulls: { repo, from: number } }),
+          {
+            repo,
+            number,
+            reviewer,
+            proofPlan: false,
+            head,
+          },
+        ) === undefined
       ) {
         // Name the plain form first: it asks only the gates that still owe,
         // which is the next step when another gate owes.
@@ -1507,14 +1600,10 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     return 0;
   } catch (error) {
     if (error instanceof LockBusyError) {
-      deps.err(
-        'crewmill review: the review queue is busy; run the same command again',
-      );
+      deps.err(REVIEW_QUEUE_BUSY);
       return 1;
     }
-    deps.err(
-      'crewmill review: could not read the pull request or record the request',
-    );
+    deps.err(REVIEW_REQUEST_FAILED);
     return 1;
   }
 }

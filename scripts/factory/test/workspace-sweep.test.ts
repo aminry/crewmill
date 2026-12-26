@@ -16,6 +16,7 @@ import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import type { Roster } from '../product.ts';
 import { realRunner, type Runner } from '../runner.ts';
+import type { AgentRuntime } from '../runtime/runtime.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import {
   AGENT_IDLE_MS,
@@ -484,6 +485,35 @@ describe('pass lifecycle, stop file and fail-closed evidence', () => {
     // Second tick within 24 h waits.
     expect(workspaceSweep(f.deps())).toBe('waiting');
     expect(f.told).toEqual([]);
+  });
+
+  test("on the standalone runtime runs that runtime's own pass, never Paseo's", () => {
+    const f = makeFixture();
+    const calls: string[] = [];
+    const standalone = {
+      kind: 'standalone',
+      workspace: {
+        list: () => {
+          calls.push('workspace list');
+          return [];
+        },
+        archive: (id: string) => calls.push(`archive ${id}`),
+      },
+      list: () => {
+        calls.push('list');
+        return [];
+      },
+    } as unknown as AgentRuntime;
+    // Its pass reads the runtime's records in the installation home, which
+    // has none here, not the runtime's listing: it refuses, fail-closed.
+    expect(workspaceSweep(f.deps({ runtime: standalone }))).toBe('refused');
+    expect(f.logs.join('\n')).toContain(
+      'the lead session was not found among the standalone sessions',
+    );
+    expect(calls).toEqual([]);
+    expect(f.archivedCalls).toEqual([]);
+    expect(f.told).toEqual([]);
+    expect(existsSync(join(f.factoryHome, 'workspace-sweep.json'))).toBe(false);
   });
 
   test('refuses corrupt state file, invalid repo slug, and bad roots', () => {
@@ -1382,6 +1412,30 @@ describe('two-pass held guard, expiry, re-check and lead summary silence', () =>
     expect(f.told).toEqual([]);
   });
 
+  test('an archive stopped by a signal names the signal, not an exit code', () => {
+    const f = makeFixture();
+    f.workspaces.push({
+      workspaceId: 'wks_stopped',
+      project: PRODUCT.paseoProject,
+      name: 'Stopped ws',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'stopped-ws'),
+    });
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
+    f.advance(PASS_EVERY_MS + 1000);
+    const base = f.deps({ mode: 'on' });
+    workspaceSweep({
+      ...base,
+      run: (command, args, options) =>
+        command === 'paseo' && args[0] === 'workspace' && args[1] === 'archive'
+          ? { code: 1, stdout: '', stderr: '', signal: 'SIGTERM' }
+          : base.run(command, args, options),
+    });
+    expect(f.logs).toContain(
+      'could not archive workspace wks_stopped: stopped by SIGTERM',
+    );
+  });
+
   test('re-checks evidence right before archiving and keeps a workspace that gained an agent mid-pass', () => {
     const f = makeFixture();
     f.workspaces.push({
@@ -1549,6 +1603,12 @@ describe('waiting reasons', () => {
     );
     expect(waitingReason('clean, unchanged 48 h+, HEAD of merged PR #12')).toBe(
       'clean, unchanged 48 h+, HEAD of a merged PR',
+    );
+    expect(
+      waitingReason('clean, unchanged 1 h+, HEAD inside closed PR #12'),
+    ).toBe('clean, unchanged 1 h+, HEAD inside a closed PR');
+    expect(waitingReason('the head of merged PR #3204 could not be read')).toBe(
+      'the head of a merged PR could not be read',
     );
     expect(waitingReason('worktree is locked')).toBe('worktree is locked');
   });
@@ -2268,6 +2328,7 @@ describe('the quick lane for merged or closed pull requests (issue 4904)', () =>
         ['changed in the last 48 h', 1],
         ['listed for the next quick pass', 1],
       ],
+      review: [],
     });
     // An hourly pass carries the daily reason and keeps one entry each.
     f.advance(QUICK_EVERY_MS + 60_000);
@@ -2309,4 +2370,323 @@ describe('the quick lane for merged or closed pull requests (issue 4904)', () =>
     expect(workspaceSweep(f.deps())).not.toBe('refused');
     expect(f.archivedCalls).toEqual([]);
   });
+});
+
+/**
+ * What a squash merge leaves: another session pushes one more commit on top
+ * of `wt` from a clone of its own, as pull request `number`'s final head
+ * (GitHub's `refs/pull/<n>/head`), and the branch is deleted on origin. GitHub
+ * lists the pull request for both commits. The product checkout never had the
+ * final head, so the sweep has to fetch it. Returns the final head.
+ */
+function finishElsewhere(
+  f: Fixture,
+  wt: { path: string; head: string; gitDir: string },
+  branch: string,
+  number: number,
+  state = 'merged',
+  ageMs = OLD_TIME,
+): string {
+  const clone = join(f.base, `clone-${String(number)}`);
+  gitRun(f.base, ['clone', '-q', join(f.base, 'origin.git'), clone]);
+  gitRun(clone, ['config', 'user.email', 'test@example.com']);
+  gitRun(clone, ['config', 'user.name', 'Test']);
+  gitRun(clone, ['checkout', '-q', wt.head]);
+  writeFileSync(join(clone, 'later.txt'), 'pushed by a later session\n');
+  gitRun(clone, ['add', 'later.txt']);
+  gitRun(clone, ['commit', '-qm', 'later commit']);
+  const finalHead = gitRun(clone, ['rev-parse', 'HEAD']);
+  gitRun(clone, [
+    'push',
+    '-q',
+    'origin',
+    `HEAD:refs/pull/${String(number)}/head`,
+  ]);
+  gitRun(f.productCheckout, ['push', '-q', 'origin', '--delete', branch]);
+  const pr = {
+    number,
+    state: 'closed',
+    merged_at: state === 'merged' ? '2026-12-07T00:00:00Z' : null,
+    head: { sha: finalHead },
+  };
+  f.prBySha.set(wt.head, [pr]);
+  f.prBySha.set(finalHead, [pr]);
+  setTreeTimes(wt.path, ageMs);
+  setTreeTimes(wt.gitDir, ageMs);
+  return finalHead;
+}
+
+/** One more local commit in `wt` that no pull request holds; GitHub is made to list `number` for it anyway. */
+function commitAhead(
+  f: Fixture,
+  wt: { path: string; head: string; gitDir: string },
+  ageMs = OLD_TIME,
+): string {
+  writeFileSync(join(wt.path, 'more.txt'), 'only here\n');
+  gitRun(wt.path, ['add', 'more.txt']);
+  gitRun(wt.path, ['commit', '-qm', 'only here']);
+  const head = gitRun(wt.path, ['rev-parse', 'HEAD']);
+  f.prBySha.set(head, f.prBySha.get(wt.head) ?? []);
+  setTreeTimes(wt.path, ageMs);
+  setTreeTimes(wt.gitDir, ageMs);
+  return head;
+}
+
+const hasCommit = (repo: string, sha: string) =>
+  spawnSync('git', ['-C', repo, 'cat-file', '-e', `${sha}^{commit}`]).status ===
+  0;
+
+describe('a HEAD inside a merged or closed pull request (issue 226)', () => {
+  test.each(['merged', 'closed'])(
+    'the daily lane removes a worktree whose HEAD is inside a %s PR whose branch is gone, fetching its final head without writing a ref',
+    (state) => {
+      const f = makeFixture();
+      const branch = 'platform/inside';
+      const wt = f.addWorktree(
+        join(f.scratchRoot, 'platform', 'wt-inside'),
+        branch,
+        { push: true, extraCommit: true },
+      );
+      const finalHead = finishElsewhere(f, wt, branch, 3101, state);
+      expect(hasCommit(f.productCheckout, finalHead)).toBe(false);
+      // A checkout that mirrors pull requests: a fetch of refs/pull/<n>/head
+      // would update refs/remotes/origin/pr/<n> through this refspec.
+      gitRun(f.productCheckout, [
+        'config',
+        '--add',
+        'remote.origin.fetch',
+        '+refs/pull/*/head:refs/remotes/origin/pr/*',
+      ]);
+      const refsBefore = gitRun(f.productCheckout, ['for-each-ref']);
+
+      expect(workspaceSweep(f.deps())).toBe('dry');
+      expect(f.logs.join('\n')).toContain(
+        `would remove worktree ${JSON.stringify(wt.path)} (${wt.head.slice(0, 9)}): clean, unchanged 48 h+, HEAD inside ${state} PR #3101`,
+      );
+      expect(hasCommit(f.productCheckout, finalHead)).toBe(true);
+      expect(gitRun(f.productCheckout, ['for-each-ref'])).toBe(refsBefore);
+      expect(existsSync(join(f.productCheckout, '.git', 'FETCH_HEAD'))).toBe(
+        false,
+      );
+
+      f.advance(PASS_EVERY_MS + 1000);
+      expect(workspaceSweep(f.deps())).toBe('swept');
+      expect(f.removeCalls).toHaveLength(1);
+      expect(existsSync(wt.path)).toBe(false);
+    },
+    20_000,
+  );
+
+  test('a final head already here is not fetched, and a merged PR is preferred over a closed one', () => {
+    const f = makeFixture();
+    const branch = 'platform/both';
+    const wt = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-both'),
+      branch,
+      {
+        push: true,
+        extraCommit: true,
+      },
+    );
+    const finalHead = finishElsewhere(f, wt, branch, 3302, 'closed');
+    f.prBySha.set(wt.head, [
+      ...(f.prBySha.get(wt.head) ?? []),
+      {
+        number: 3301,
+        state: 'closed',
+        merged_at: '2026-12-07T00:00:00Z',
+        head: { sha: finalHead },
+      },
+    ]);
+    gitRun(f.productCheckout, [
+      'fetch',
+      '-q',
+      '--no-write-fetch-head',
+      'origin',
+      'refs/pull/3302/head',
+    ]);
+    expect(hasCommit(f.productCheckout, finalHead)).toBe(true);
+    const base = f.deps();
+    const fetches: string[][] = [];
+    const deps = f.deps({
+      run: (command, args, options) => {
+        if (command === 'git' && args.includes('fetch')) fetches.push(args);
+        return base.run(command, args, options);
+      },
+    });
+    expect(workspaceSweep(deps)).toBe('dry');
+    expect(f.logs.join('\n')).toContain(
+      `would remove worktree ${JSON.stringify(wt.path)} (${wt.head.slice(0, 9)}): clean, unchanged 48 h+, HEAD inside merged PR #3301`,
+    );
+    expect(fetches).toEqual([]);
+  }, 20_000);
+
+  test('the daily lane keeps a HEAD ahead of the final head, a dirty tree, a live session, an unreadable final head and a detached HEAD', () => {
+    const f = makeFixture();
+    const add = (name: string, push = true) =>
+      f.addWorktree(join(f.scratchRoot, 'platform', name), `platform/${name}`, {
+        push,
+        extraCommit: true,
+      });
+    const ahead = add('wt-ahead');
+    finishElsewhere(f, ahead, 'platform/wt-ahead', 3201);
+    const aheadHead = commitAhead(f, ahead);
+
+    const dirty = add('wt-dirty');
+    finishElsewhere(f, dirty, 'platform/wt-dirty', 3202);
+    writeFileSync(join(dirty.path, 'README.md'), 'modified\n');
+
+    const live = add('wt-live');
+    finishElsewhere(f, live, 'platform/wt-live', 3203);
+    f.agents.push({
+      id: '3333cccc-3333-3333-3333-333333333333',
+      status: 'closed',
+      cwd: live.path,
+      archivedAt: null,
+      updatedAt: iso(OLD_TIME),
+      labels: { role: 'backend-b' },
+      workspaceId: null,
+    });
+
+    // GitHub lists a pull request whose final head origin does not have.
+    const lost = add('wt-lost', false);
+    f.prBySha.set(lost.head, [
+      {
+        number: 3204,
+        state: 'closed',
+        merged_at: '2026-12-07T00:00:00Z',
+        head: { sha: '1'.repeat(40) },
+      },
+    ]);
+
+    const detached = add('wt-detached', false);
+    gitRun(detached.path, ['checkout', '-q', '--detach']);
+    setTreeTimes(detached.path, OLD_TIME);
+    setTreeTimes(detached.gitDir, OLD_TIME);
+
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    const log = f.logs.join('\n');
+    const kept = (wt: { path: string }, head: string, why: string) =>
+      expect(log).toContain(
+        `kept worktree ${JSON.stringify(wt.path)} (${head.slice(0, 9)}): ${why}`,
+      );
+    kept(ahead, aheadHead, 'HEAD is not on origin or a merged/closed PR');
+    kept(dirty, dirty.head, 'has uncommitted or untracked changes');
+    kept(live, live.head, 'used by a live session');
+    kept(lost, lost.head, 'the head of merged PR #3204 could not be read');
+    kept(
+      detached,
+      detached.head,
+      'detached HEAD is not on origin or a merged/closed PR',
+    );
+    expect(log).not.toContain('would remove worktree');
+
+    f.advance(PASS_EVERY_MS + 1000);
+    workspaceSweep(f.deps());
+    expect(f.removeCalls).toEqual([]);
+    for (const wt of [ahead, dirty, live, lost, detached])
+      expect(existsSync(wt.path)).toBe(true);
+  }, 20_000);
+
+  test.each(['merged', 'closed'])(
+    'the quick lane archives a finished group whose HEAD is inside a %s PR',
+    (state) => {
+      const f = makeFixture();
+      armed(f);
+      const age = BASE_TIME - 2 * 3_600_000;
+      const wt = addPaseoWorktree(f, 'shop-inside', age);
+      finishElsewhere(f, wt, 'alpha/shop-inside', 4401, state, age);
+      addFinished(f, 'wks_inside', wt.path);
+
+      f.advance(QUICK_EVERY_MS);
+      expect(workspaceSweep(f.deps())).toBe('dry');
+      expect(f.logs.join('\n')).toContain(
+        `would archive workspace wks_inside ("Shop wks_inside") in the quick lane: no non-archived agent; clean, unchanged 1 h+, HEAD inside ${state} PR #4401`,
+      );
+      f.advance(QUICK_EVERY_MS);
+      expect(workspaceSweep(f.deps())).toBe('swept');
+      expect(f.archivedCalls).toEqual([['workspace', 'archive', 'wks_inside']]);
+    },
+    20_000,
+  );
+
+  test('the quick lane does not archive a HEAD ahead of the final head, an unreadable final head, a dirty tree or a live session', () => {
+    const f = makeFixture();
+    armed(f);
+    const age = BASE_TIME - 2 * 3_600_000;
+
+    const ahead = addPaseoWorktree(f, 'shop-ahead', age);
+    finishElsewhere(f, ahead, 'alpha/shop-ahead', 4501, 'merged', age);
+    commitAhead(f, ahead, age);
+    addFinished(f, 'wks_ahead', ahead.path);
+
+    const lost = addPaseoWorktree(f, 'shop-lost', age);
+    f.prBySha.set(lost.head, [
+      {
+        number: 4502,
+        state: 'closed',
+        merged_at: iso(age),
+        head: { sha: '1'.repeat(40) },
+      },
+    ]);
+    addFinished(f, 'wks_lost', lost.path);
+
+    const dirty = addPaseoWorktree(f, 'shop-dirty', age);
+    finishElsewhere(f, dirty, 'alpha/shop-dirty', 4503, 'merged', age);
+    writeFileSync(join(dirty.path, 'notes.txt'), 'untracked\n');
+    addFinished(f, 'wks_dirty', dirty.path);
+
+    const live = addPaseoWorktree(f, 'shop-live', age);
+    finishElsewhere(f, live, 'alpha/shop-live', 4504, 'merged', age);
+    addFinished(f, 'wks_live', live.path);
+    f.agents.push({
+      id: 'live-not-archived',
+      status: 'closed',
+      cwd: live.path,
+      archivedAt: null,
+      updatedAt: iso(OLD_TIME),
+      labels: { role: 'alpha-pages' },
+      workspaceId: 'wks_live',
+    });
+
+    f.advance(QUICK_EVERY_MS);
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    const log = f.logs.join('\n');
+    expect(log).not.toContain('would archive workspace');
+    expect(log).toContain(
+      'kept workspace wks_dirty ("Shop wks_dirty") in the quick lane: has uncommitted or untracked changes',
+    );
+    f.advance(QUICK_EVERY_MS);
+    workspaceSweep(f.deps());
+    expect(f.archivedCalls).toEqual([]);
+  }, 20_000);
+
+  test('crewmill status names the workspaces kept with a detached HEAD or no pull request', () => {
+    const f = makeFixture();
+    armed(f, { lastPass: iso(BASE_TIME - PASS_EVERY_MS - 1000) });
+    const noPr = f.addWorktree(
+      join(f.paseoWorktrees, 'shop-no-pr'),
+      'alpha/no-pr',
+      {
+        push: false,
+        extraCommit: true,
+      },
+    );
+    addFinished(f, 'wks_no_pr', noPr.path);
+    const detached = f.addWorktree(
+      join(f.paseoWorktrees, 'shop-detached'),
+      'alpha/detached',
+      { push: false, extraCommit: true },
+    );
+    gitRun(detached.path, ['checkout', '-q', '--detach']);
+    setTreeTimes(detached.path, OLD_TIME);
+    setTreeTimes(detached.gitDir, OLD_TIME);
+    addFinished(f, 'wks_detached', detached.path);
+
+    workspaceSweep(f.deps());
+    expect(readWorkspaceSweepWaiting(f.factoryHome)?.review).toEqual([
+      ['detached HEAD', ['wks_detached']],
+      ['no pull request', ['wks_no_pr']],
+    ]);
+  }, 20_000);
 });

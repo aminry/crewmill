@@ -13,7 +13,7 @@ Agents record workflow state in an append-only event log instead of sending stat
 - `app/` beside it is a clone of this repository: the code every job runs.
 - `product/` beside it is a worktree of the project's repository: what the jobs read, and where they run, so `gh`, the roster and the ledger resolve to the project.
 - `tick.sh` moves both with `update.sh`: the product to its `main`, and the app to this repository's `main` only when the CI run of that commit passed.
-- Every launchd agent and wrapper sets `FACTORY_PRODUCT_DIR` to that `product/`, and the app never reads a `product` inside itself.
+- Every job and wrapper sets `FACTORY_PRODUCT_DIR` to that `product/`, and the app never reads a `product` inside itself.
   While `app/product` exists (a folder or a link), `tick.sh` runs nothing and the watch prints `INCIDENT app-product-checkout`; a person moves it away.
 
 ## Command reference
@@ -35,6 +35,7 @@ crewmill backup                   once a day, a dated snapshot of the program fo
 crewmill capacity                 each provider account's usage limit (limited until when, or free) and the entry each role would start on now (changes nothing)
 crewmill capacity --collect
 crewmill capacity --clear <account>  the lead or owner: ignore the account's limit errors seen before now (after switching the account it signs in with)
+crewmill chat [<role>] [--history <n>]  talk to a role's standalone session (the lead by default): each line is sent, its turns show as they stream
 crewmill close-tasks [--write]    close the issues of proven tasks (dry by default; the tick passes --write)
 crewmill collect [--only github,review-tier,actions,queue-runs,deploys,paseo,slots,plan,history,backlog,desk-issues,escapes]
 crewmill config show|apply       read or update project operating settings
@@ -44,7 +45,7 @@ crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, wri
 crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
 crewmill dependency-notices
-crewmill doctor                   list registered owner passkey fingerprints from origin/main, report unverified owner resolves in events.jsonl, and alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
+crewmill doctor                   run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
 crewmill fleet-install [off|dry|on]
 crewmill fleet-tick
@@ -52,6 +53,10 @@ crewmill fleet-watchdog [--write]  cancel and re-run Crewmill CI runs stuck queu
 crewmill fleet                 the spot fleet's controller, a minute of passes (FACTORY_FLEET=off|dry|on; fleet/install.sh)
 crewmill fork-link <repo>#<pr> <issue>  (the lead only: link a fork's pull request to an open issue, which its Fixes: issue N line then closes when it lands)
 crewmill fork-release <repo>#<pr> --head <sha>  (the lead only: release a fork head G6 approved for the contract runs on the installation; a later head needs its own release)
+crewmill goal "<outcome>" | --from <file>  open one goal issue (label goal) for an outcome and send it to the lead, who plans it in a design pull request; a goal already open for the same outcome is sent again, not opened twice
+crewmill goal check <owner/repo>#<pr> [--dry-run] | <plan.md>  check a design pull request's crewmill-tasks block at its head and post the Crewmill goal plan status there, with each error's line or the estimated cost from the median finished task; a file is checked locally and nothing is posted
+crewmill goal approve <goal> [--design <pr>] [--dry-run]  approve the goal's design pull request at its current head, recorded on the goal issue: from the owner's shell it approves; from the lead's session it asks the owner on the dashboard, and records the approval once the owner answers with their passkey
+crewmill goal file <goal> [--yes]  show the issues the approved design head files, and with --yes file one issue per task under the goal (labels, Depends on lines, a marker per task), so a second run files only what is missing
 crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
 crewmill init <owner/repo>
 crewmill installations [list] [--json]
@@ -63,10 +68,11 @@ crewmill landed [--write]         process landings from Mergify (dry by default;
 crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)
 crewmill memory-check [dir]       report memory files that break the role-prefix rule (changes nothing)
 crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]  builder outcomes per model and work type, per project and in total
+crewmill mover-report [--days <1-8>]  the pull request mover's GitHub requests and actions, and the messages delivered to the lead by kind, over the last days (default 7; mover-report.ts)
 crewmill nightly                  (the watch job's: dispatch the nightly full run when none has started by 03:05Z; `nightly-dispatch.off` in the factory home stops it)
 crewmill offboard <id> --join <installation> [--dry-run] [--yes]
 crewmill offboard --new --name <name> [--dry-run] [--yes]
-crewmill onboard <owner/repo> (--join <installation> | --new --name <name>) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
+crewmill onboard <owner/repo> (--join <installation> | --new --name <name> [--checkout <path>]) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
 crewmill ops-notify <lead|platform> "<message>"
 crewmill pr-check-notices
 crewmill --project <id> <command>...
@@ -90,6 +96,7 @@ crewmill roster [--write]         show the private roster and stop intent; --wri
 crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
 crewmill seat <action>           maintain private seat assignments, intent and migration
 crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
+crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
 crewmill staging-reset [--dry]    (the launchd resets job; FACTORY_RESETS=off|dry|on)
@@ -102,6 +109,7 @@ crewmill watch --watch-job --notify  (the separate tick that checks the watcher 
 crewmill watch [--all]            (ACTION lines for the Haiku watcher; --all adds the probes and prints OK when clear)
 crewmill watch [--push] --only <kind,...|routed> [--notify]   (a job's: those kinds, `routed` = every kind in ROUTES, --push adds the staging and main push-run probes; --notify sends the routed ones to their agent, each kind at most once per its interval)
 crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)
+crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)
 ```
 
 <!-- END COMMAND REFERENCE -->
@@ -235,16 +243,24 @@ Until the requested checks passed, `crewmill review` refuses a builder's request
 
 After pushing, wait for the factory notice for your current head, including on a draft.
 The watch tick reads the product's `draft-checks.yml` workflow and the factory's CI workflow.
+A project whose repository has no `draft-checks.yml` (GitHub answers 404 for it) is read by the checks its project file requires to land (`product.queueChecks`) instead, and so is a repository the factory merge job lands whose required checks (`factory.requiredChecks`) do not name `Factory CI result`, as a starter project file that leaves out the `factory` block sets one up, only from the app each check names (issue 204, `pr-required-checks.ts`).
+Each check counts by its newest check run on the head, or, for a check no app is named for, its commit status; the notice says `Required checks green` once every one succeeded, and `Required checks red` once one ended otherwise (a skipped one too, since the merge job lands only on a success), naming each and linking the failed check's run.
+A cancelled check waits while another required check still runs; a failure or timeout is told at once and names the checks still running.
+Under `checks.request`, the requested checks are read beside them, and a skipped run of one (a push's cheap run) does not count, so a green waits for the requested run.
+Nothing is rerun for such a head.
 It sends the PR reference, full head SHA, result and run link to the live builder session named by the PR's `factory-owner` marker.
 A failure names the workflow's failed jobs when GitHub reports them.
+A run of the head that has not finished holds an older run's green, but not an older run that ended in `failure` or `timed_out`: that red is sent at once and names the newest unfinished run, whose later green is sent too (under `checks.request`, only a green that ran the requested checks).
+An older cancelled run or draft-slot refusal still waits for the newer run, since a concurrency group cancels the run a newer one replaces.
+When the run that red named is then refused a draft slot, it still gets the head's one retry, and no second red is sent.
 The notice follows a fresh read of the PR and a check that the workflow ran on that head.
 In a project with `checks.request`, a `draft-checks.yml` run that lists a requested check (a job of that name, the caller of a skipped called workflow, or a skipped matrix job under its bare name or name template) is green only when each requested check it lists passed in it.
 So a push's cheap run, whose gate passed with the heavy jobs skipped, sends no green notice and leaves the head watched: the requested run's green or red result sends the notice, and only that green makes the head read green for the review-ready pass.
 A cheap run's red still sends its red notice at once, and the watch reads such a run's jobs once per head and attempt (`unrequested` in `pr-check-notices.json`).
 With `kind: dispatch` naming `draft-checks.yml`, the head's dispatch runs of that workflow count beside its pull request runs.
 Requested checks that only another workflow runs leave the `draft-checks.yml` notice as before.
-When exactly one job of a product draft attempt stopped at the draft-slot guard, the watcher retries it once per head after verifying the PR still uses the base workflow.
-The other failures it allows only followed the refused job: `Pre-queue checks` stopped only at `Require the checks of this run`, and `Draft criterion coverage` stopped only at `Check acceptance criteria` after a refused `Draft unit tests` or `Draft inputs`.
+When exactly one job of a product draft attempt stopped at a slot guard (`Require a draft slot` or `Require a secret slot`), the watcher retries it once per head after verifying the PR still uses the base workflow.
+The other failures it allows only followed the refused job: `Pre-queue checks` stopped only at `Require the checks of this run`, and `Draft criterion coverage` stopped only at `Check acceptance criteria` after a refused `Draft criterion preflight`, `Draft unit tests` or `Draft inputs`.
 After a refused `Draft inputs`, it also allows `Draft checks` and `Draft bundles` stopped only at `Download the draft inputs`, and `Draft unit tests` stopped at `Download the draft inputs` (with or without `Test the changes and the linked criteria`, which fails reading the missing inputs).
 A job of a called workflow is never taken for a refusal, since the base-workflow check does not cover its code.
 An ordinary failure, a refused retry or a failed second attempt reaches the builder in a red notice.
@@ -262,6 +278,12 @@ The reason is the factory's own words for the kind of difference the gate names,
 A refusal whose reviewer has since approved the head itself is left out.
 The note is best effort: the carry check is read once, when the notice goes out, so a check the gate finishes after CI turns green is not in that notice and no second notice follows; `crewmill status` still shows it.
 Wait for this notice before requesting final review.
+While the installation runs the contract suites (`contract-runs.on` in the factory project's home, [Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)), the same pass reads their results for each open factory pull request's current head from that project's `contract-runs.json` (`contract-notices.ts`), with no GitHub read.
+When a suite failed on the head, the live builder that owns the pull request hears once per head which `Contract: project <n>` failed and why, the first test Vitest reported failing and the run's log in `contract-runs/` of that home, since the merge job refuses the head until every suite passes.
+A new head that fails again is told again, and a delivery that fails is tried on the next pass.
+A pull request of this project with no live builder as its owner goes to the lead once per head as `ACTION contract-red-unowned`; one of another project is left to that project's pass (`pr-contract-notices.json`).
+Only checked fields reach the notice: the context, a log name of the runs' own shape, a contract test file with a bounded, printable name, and a reason cut to one printable line.
+The task check-in counts such a head as its owner's next step rather than a wait: its wake names the failed suites, and a seat's second session does not take it for a pull request waiting to land.
 For a product draft targeting the default branch, the check watcher sends `pr-conflict` once per head to the marked live owner when GitHub confirms a conflict and has no Draft checks run for that head.
 It reports the conflict paths it can verify and asks the builder to merge the base, resolve the conflicts and push, with a reminder to re-measure affected caps or shard weights.
 GitHub can start Draft checks after the conflict is resolved.
@@ -324,14 +346,26 @@ Without the review session queue (the rollback path below), a request goes to th
 
 #### A review that stays queued
 
-A final review request waits in the queue while every slot of its gate is in use, the installation's session cap is reached, or no provider account has room for its gate; `crewmill status` shows each waiting request's place, age and the reason.
+A final review request waits in the queue while every slot of its gate is in use, the installation's session cap is reached, no provider account has room for its gate, or the standalone runtime's supervisor is not running; `crewmill status` shows each waiting request's place, age and the reason.
 When a request has waited `notices.reviewQueuedMin` minutes since it was asked (default 60; 0 turns the notice off), the watch job tells the lead, since a review backlog is the factory's to clear and not the builder's (`review-queued`, `review-queued.ts`).
 The notice is `ACTION review-queued review:<request id> <reason> <minutes> <gate> <repo>#<number> <head>`, with the slot limit after `slots` and the running and capped session counts after `cap`, followed by a sentence that says the same in words.
-The reason is the wait as the last dispatch pass saw it: `slots`, `cap` or `accounts` as that pass recorded them for the gate (`full`, `atInstallationCap` and `noRoom` in `review-dispatch.json`), `retry` when the request's session start had failed and was waiting for its retry at that pass, `dispatch` when neither the review job nor the recycle pass has dispatched recently, and `unknown` when the pass recorded none.
+The reason is the wait as the last dispatch pass saw it: `supervisor` when it found the standalone supervisor not running (`supervisorDown`), else `slots`, `cap` or `accounts` as that pass recorded them for the gate (`full`, `atInstallationCap` and `noRoom` in `review-dispatch.json`), `retry` when the request's session start had failed and was waiting for its retry at that pass, `dispatch` when neither the review job nor the recycle pass has dispatched recently, and `unknown` when the pass recorded none.
 So a slot a verdict frees, or a retry time that passes, is no new reason until a dispatch pass has acted on it.
 A reading becomes the request's reason only once it has lasted 90 seconds over at least two watch passes (`review-queued.json` in the factory home, kept by the routed job's pass), so a reading that lasts one pass, such as a pass skipped on a busy lock or a Mac waking before the review job, changes nothing.
 The lead is told once per request and reason, and again when the settled reason changes; the line goes once the review starts, is superseded or ends, and the builder is not told.
 The watch reads only the factory home's `review-sessions.json`, `review-dispatch.json` and `review-queued.json`, and a queue or settled state it cannot read keeps the notices it already sent.
+
+#### A review that cannot start
+
+Each start reads the pull request first, before it opens a workspace or a session, and a request whose pull request is closed or whose head has moved is marked `stale` there: it uses no launch slot, and nobody is told, since the builder asks again for the new head.
+A start that fails before its session is asked for (reading the pull request, its comments or its change, or opening the scratch root) waits five minutes before its next try, and the job's log line `REVIEW ACTION: could not start <gate> <repo>#<number> at <head> (<error>)` says why.
+Failed starts in a row are counted on the request's row (`startFailures`, since `failingSince`), and the request is given up only once it has failed at least 3 times and its first failure is 65 minutes old, so an outage every request shares, such as the account's GitHub quota running out until its hourly reset, only delays the queue.
+A start that gets as far as its launch clears the count; a launch whose session never appears within 15 minutes is logged (`REVIEW ACTION: no session appeared ...`) and launched again, up to 3 launches.
+A request given up either way becomes `failed` with `unstarted: start-failed` on its row, its builder gets `REVIEW ACTION: <gate> could not start for <repo>#<number> at <head>: <why>`, with the `crewmill review` command that asks it again, and it is never tried again.
+When the pull request cannot be read, so whoever asked cannot be found, the lead gets the notice instead.
+A review desk serves its own project's repository and the factory's repository, where every project's seats open pull requests.
+On the desk of a project whose own repository is another, a factory pull request whose `factory-owner-project` line names another project is that project's, so `crewmill review` refuses it with `ask its review from that project's seat`, and a request already queued for one (its body changed after it was asked) is given up at its start, as `failed` with `unstarted: other-project`, with no session and no slot used, and only this project's lead is told, since the pull request's builders are another project's.
+The desk of the project whose repository the factory's is serves every factory pull request, since its watch asks their overdue reviews, and a fork's body or a body with no project line names no project.
 
 #### Findings
 
@@ -365,6 +399,9 @@ Starting and active reviews occupy slots.
 A stale or failed review with an assigned agent keeps its slot until cleanup.
 A recorded verdict frees its slot immediately, and a dispatch pass force-archives its agent if Paseo still reports it as running two minutes after the verdict.
 A session archived without a verdict frees its slot on the next pass.
+A session the runtime answers it no longer has (a daemon restart can lose one) counts as settled, so its review ends only once every pass for 10 minutes found it gone, and no sooner than 15 minutes from its start.
+Its row then records `ended: agent-lost`: it settles from the verdict comment the session posted for that request and head (`finished`, or `failed` for a product G6 approval, whose label may be missing), or else fails, and the builder is told either way, so a plain request asks the gate again only when no verdict stands.
+A runtime that does not answer, or comments that cannot be read, leave the review active, and the next pass tries again.
 An idle, closed or errored one may only be between turns, so its review fails once every pass that saw it for 10 minutes found it that way, and no sooner than 15 minutes from its start.
 A review whose session cannot be reconciled is named in the log at most once an hour.
 Queued requests start in order in free slots on a dispatch pass.
@@ -377,8 +414,12 @@ The job runs each pass as a child in its own process group under time bounds (`p
 A pass past a bound is killed with any command it runs, and its locks are removed.
 The job logs `REVIEW ACTION: reviews pass hung:` with the step it was in, and exits 0, so the next pass runs on the job's interval.
 `crewmill verdict` likewise holds `review-sessions.lock` only to read and save its row, never across GitHub or Paseo calls, and serializes concurrent verdicts for the same request under a per-request lock (`review-verdict-<id>.lock`) with a re-read and comparison before every save.
-On each dispatch pass, retired rows (`finished`, `stale` or `failed` with `archivedAt`, after verdict and cost are recorded) older than 24 hours move out of `review-sessions.json` into the append-only `review-sessions-archive.jsonl` so every lock hold reads and writes a small live file.
-History readers (`readAllReviews` in `review-request.ts`: cost snapshots, `crewmill cost reviews`, review tier lookup, one-review cap, overdue checks, auto-queue and future reports) read both files and deduplicate by request ID.
+On each dispatch pass, retired rows (`finished`, `stale` or `failed` with `archivedAt`, after verdict and cost are recorded) older than 24 hours move out of `review-sessions.json` into the review archive so every lock hold reads and writes a small live file.
+The archive is one append-only file per UTC month of the rows' `archivedAt` (`review-sessions-archive-YYYY-MM.jsonl`, `0o600`, fsynced before the live file is rewritten), plus `review-sessions-archive-index.json`, which holds each file's highest pull request number per repository (`review-archive.ts`).
+The single `review-sessions-archive.jsonl` of earlier versions is never written again and is still read.
+History readers (`readAllReviews` in `review-request.ts`: cost snapshots, `crewmill cost reviews`, review tier lookup, one-review cap, overdue checks, auto-queue, seat handoffs, verdict notices, and `crewmill models` in full) read the live file and the archive and deduplicate by request ID.
+Each reads only the files that may hold what it asks: a pull request's readers skip the files whose highest number for its repository is lower, and a report of some days skips the months before them, so a watch pass or `crewmill review` reads only the months since the oldest pull request it asks about, however long the history.
+The index only ever covers more than a file holds: a file larger than its entry says (one an earlier version appended to), or a lost or damaged index, costs a full read of that file and never hides a row, and the next compaction writes the index again.
 A start that fails waits 5 minutes before it is tried again, so frequent passes do not spend the GitHub quota, and the requests behind it can take the slot.
 A replaced head requires a new request.
 When the latest review returned CHANGES and the head is unchanged, use `--again` with a new reason of up to 500 bytes describing the evidence that changed.
@@ -467,13 +508,13 @@ The denominator is the landed product pull requests as `crewmill cost reviews` c
 ### Builder model outcomes
 
 `crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]` reports builder outcomes per model, by role (`role:*`) and by work kind, for every registered project and in total (and `crewmill cost week` includes the same section for the seven-day cost window).
-It reads only local factory records (`events.jsonl`, `task-costs.json`, `cost-snapshots.jsonl`, `review-sessions.json` and `review-sessions-archive.jsonl`, plus single-PR changed paths from the local project checkout's git log), so it makes no GitHub API calls.
+It reads only local factory records (`events.jsonl`, `task-costs.json`, `cost-snapshots.jsonl`, `review-sessions.json` and the review archive, plus single-PR changed paths from the local project checkout's git log), so it makes no GitHub API calls.
 
 - Builder sessions come from recycle notes in `events.jsonl`, joined with `task-costs.json` and issue claims; revived sessions inherit their predecessor's issues.
 - Outcome rate counts issues landed while a session of that model held them over all finished issues it worked (handed to another model, closed not completed, or left open); in-flight issues held by a live session are left out of the rate.
 - Mixed issues worked by more than one model are owned by the model with the most session hours on them.
-- Cost per landed issue divides all of the model's builder dollars (from list-price token estimates in `cost-snapshots.jsonl`, falling back to `task-costs.json` dollars or token list prices) by the issues it landed, so unfinished work counts against it.
-- G5 rounds (median and mean) and G5 CHANGES share use finished code reviews in `review-sessions.json` and `review-sessions-archive.jsonl` (excluding proof-plan reviews), attributed to the PR's builder model (most session hours among its owner sessions, else its issue owner).
+- Cost per landed issue divides all of the model's builder dollars (from list-price token estimates in `cost-snapshots.jsonl`, falling back to `task-costs.json` dollars or token list prices on the day the session ended) by the issues it landed, so unfinished work counts against it.
+- G5 rounds (median and mean) and G5 CHANGES share use finished code reviews in `review-sessions.json` and the review archive (excluding proof-plan reviews), attributed to the PR's builder model (most session hours among its owner sessions, else its issue owner).
 - Escapes (`collector:escapes` / `Caused by: #<PR>`) are attributed to the PR's builder model.
 - Churn counts early closures and left-behind revivals per 10 session-hours, with 8-hour hard stops counted separately.
 - Work kinds (such as `feature`, `bug`, `flaky`, `CSS/visual`, `CI/tooling`, `docs`) are configured per project in `.factory/project.yml` under the optional `workKinds` section (`default` plus ordered `rules` matching `labels` and/or changed `paths` with `pathsMatch: any | all`); when omitted, only the project's configured `flaky` and `bug` labels fall back ahead of `feature`.
@@ -645,7 +686,7 @@ The case is an approved head that conflicts with the base, or a current-head `CH
 Recycle hands it off once the head has gone without a push for 10 minutes on the lead's own pull request, whatever its priority, since the lead does not fix pull requests.
 An ownerless one waits 15 minutes for a conflict and 30 for a CHANGES verdict, or 10 and 15 for a train-priority or release-critical pull request.
 A push starts the clock again.
-The hand-off is a recovery marked `handoff`: a live owner does not make it stale only when that owner is the lead; any other live owner, a new head or a changed owner marker does.
+The hand-off is a recovery marked `handoff`: a live owner does not make it stale only when that owner is the lead, or a builder whose fix the pull request mover took over past its deadline (`takeover`, [below](#the-pull-request-mover-pr-moverts)); any other live owner, a new head or a changed owner marker does.
 The task runner starts a seat of the issue's area as for any recovery, with the adoption command first and the exact work in the prompt: merge the base, resolve the conflicts and push, or fix every finding in the named comment and push, then ask the re-review with `crewmill review`.
 `crewmill-task adopt` takes such a pull request, on its own branch, only through that recorded hand-off of its exact head and owner (the roster's lead for a lead marker), and only for the seat whose roster task is the linked issue; it moves the owner markers, so later notices go to the seat, and auto-queue lands it once approved.
 When the hand-off of the lead's own pull request is recorded, before a seat starts, the lead gets one line, retried until delivered: `<pull request> at <head> goes to a builder seat of its area to <merge the base | fix CHANGES>; do not push to <branch>, a push takes it back.`
@@ -662,8 +703,8 @@ Its clocks and receipts are in `seat-handoff.json` in the factory home; an inval
 Run `crewmill send <role> "<message>"` from any directory.
 The installed command uses the factory's product checkout and private roster.
 It says what happened to the message: `sent to` with "delivered now" when the session was not in a turn, `queued for` with how long the running turn has run (since its last prompt) when the message waits for the turn's end, and `sent to` with the same age when a message steers into a running turn.
-A message from an agent is queued and one from outside an agent steers, with one exception: a review verdict steers into its builder's turn, because that turn may be waiting for it.
-A builder's turn can run for hours, so a queued message can arrive after the work it meant to stop.
+A message from an agent is queued and one from outside an agent steers, with two exceptions: a review verdict and a message from the current lead session to a builder (including a second seat) steer into the builder's turn, because that turn may be waiting for it.
+A builder's turn can run for hours, and a steered message that the builder has not read is lost if its turn is interrupted, so a stop order still uses `--interrupt`.
 `crewmill send --interrupt <role> "<message>"` (the flag may also follow the role) replaces the running turn with the message, for a stop order.
 Only the owner shell or the current lead session may use it, and it is refused for the lead as a target.
 BLOCKED or DECISION messages to the lead keep the queued delivery.
@@ -683,7 +724,7 @@ A bare number is a pull request and a plan task ID is a task; anything else is `
 
 ## Collectors (`crewmill collect`)
 
-launchd runs `tick.sh` every 2 minutes; it collects with the code in `~/.local/share/crewmill/app` (see "Where things live").
+The scheduler (launchd on macOS, systemd on Linux: see "The jobs' scheduler") runs `tick.sh` every 2 minutes; it collects with the code in `~/.local/share/crewmill/app` (see "Where things live").
 Every collector is read-only and writes only what differs from the folded state, so a pass with nothing new writes nothing.
 
 | Collector | Reads                                                                                                                                                                                      | Writes                                                                                                                                   |
@@ -722,9 +763,20 @@ It checks at most 5 pull requests a tick, never-checked and longest-unchecked fi
 
 A criterion is named by a `Refs <TASK>.<ACn>` line of a landed pull request, read with the parser of the landing run's `criterion-coverage` check, or by the `pr:check` block older pull requests carry.
 A bare `Refs <TASK>` and a `no-task` pull request name none.
+A pull request with the project's `noTask` label (`no-task` by default) keeps its task references while open so ownership reads work as usual, and never completes a plan task or proves any criterion once landed; the `github` collector writes the landing's `labels` as it leaves or is backfilled so a label change right before merge is kept.
 A task is `done` once its landed pull requests name all its criteria between them.
 
+Correcting a task already marked done only by such a landing: if the landed pull request's record in `events.jsonl` already carries the `noTask` label, folding with the fix leaves the task open and its issue claimable with no log edit.
+Otherwise (for example, `no-task` was added just before merge on an older release, or a landing that covered only part of a task needs to link only the criteria it covered), append one `collector:github` `set` event for `pr:<N>` to `events.jsonl` under `events.lock` (never rewrite the log):
+
+- To keep the landing from completing the task at all, set `fields.labels` to include the project's `noTask` label (preserving its other labels) or drop `task:<ID>` from `fields.refs`, for example `{"v":1,"ts":"<UTC>","by":"collector:github","op":"set","subject":"pr:<N>","fields":{"labels":["no-task"]}}`.
+- To credit only the criteria it actually covered, set `fields.linkCriteria` to only those criterion IDs and omit the `noTask` label from `fields.labels` (and remove that label on GitHub if the landing is still eligible for `github` backfill so a later backfill does not overwrite `linkCriteria`).
+- If `task:<ID>` itself was already set to `state: "done"`, reopen its issue on GitHub (which `history` clears on its next pass) or append a `collector:plan` `set` event with `"state":"next","fields":{"done_at":null,"pr":null,"proved_by":null}` for `task:<ID>`.
+
+The next fold (or `crewmill status`) then shows the task open and its issue claimable again.
+
 `tick.sh` runs `close-tasks --write` after each collect; without `--write` it only prints what it would do.
+It also closes a bundle once its members are closed, and a goal once its filed tasks are closed (see "Close a goal" under [Goal mode](#goal-mode-crewmill-goal)).
 It closes the open `type:task` issue of a `done` task, with a fixed comment, only when the criteria are proven as above and the newest green scheduled `CI` run of main, with its visual, accessibility, Lighthouse and full-run coverage jobs passed, holds the landing that completed them.
 It reads the issue again first, closes at most 10 a pass, and writes at most once every 30 minutes.
 Stop every write with `touch ~/.local/share/crewmill/close-tasks.off`; remove the file to resume.
@@ -747,6 +799,102 @@ The next collect reads the answer.
 `close-tasks` runs its writing pass at most every 30 minutes, so remove `close-tasks.last` there to run one at once.
 
 Bug and flaky issues have no criteria to prove: the pull request that fixes one carries a `Fixes: issue N` line, and `crewmill landed` closes it when Mergify merges the pull request.
+
+## Goal mode (`crewmill goal`)
+
+Goal mode lets the owner describe an outcome and have the lead plan it in a reviewed design pull request before any builder starts ([the plan](../../docs/plans/easy-setup-and-runtimes.md#goal-mode)).
+The steps are: open the goal, plan it in a design pull request, check the plan, review it, have the owner approve its exact head, file its tasks, and close the goal when its last task closes.
+
+`crewmill goal "<outcome>"` (one quoted argument) or `crewmill goal --from <file>` opens one issue labelled `goal` in the project's repository through the task store, and sends the lead a `GOAL:` message with its link.
+The issue holds the outcome, how the goal is planned and the task block's format.
+It has no role label, so the dispatcher never starts a builder on it.
+Its body starts with a marker made from the outcome, so a second run for the same outcome finds the open goal and tells the lead again instead of opening another; a run that opened the goal but could not tell the lead exits 1 and is run again.
+Only the owner's shell or the roster's current lead session opens a goal; another session is refused and is told to send the outcome to the lead.
+From the lead's own session it opens the goal and sends nothing.
+
+The lead writes the plan as `docs/plans/<slug>.md`, with `Refs: issue <goal>` in the design pull request's body, and ends the plan with one task block:
+
+````markdown
+```crewmill-tasks
+version: 1
+tasks:
+  - key: read-model
+    title: Read the settings through one module
+    role: backend
+    size: M
+    acceptance:
+      - Every settings read goes through the module.
+  - key: settings-page
+    title: Show the settings on one page
+    role: frontend
+    size: S
+    depends: [read-model]
+    acceptance:
+      - The page lists every setting with its source.
+```
+````
+
+[`goal/tasks.schema.json`](goal/tasks.schema.json) is its schema: per task a key, a title, a builder role without its label prefix, one or more acceptance lines, the keys it depends on and a size of `S`, `M` or `L`, at most 50 tasks.
+The block may also name a `wave` and an `epic`, without their label prefixes, which every filed issue carries.
+Beyond the schema, keys are unique, each `depends` key names another task of the block, the dependencies have no cycle, and each role is the label of one of the project's builder seats.
+A block shown inside another fence (as above) is an example, not the plan.
+A plan over 256 KiB is not read, and a message that quotes the plan writes each control character as a `\u` escape.
+
+`crewmill goal check <owner/repo>#<pr>` reads the pull request at its head: the goal its body names on a `Refs:` line, and the one plan among its changed `docs/plans/*.md` files that carries a block.
+It posts the `Crewmill goal plan` commit status on that head.
+A plan too large to read counts as a plan and fails, a body may name at most 10 issues on `Refs:` lines, and a pull request whose head moved while it was read gets no status and is checked again.
+A plan with an error fails it, with the first error's line in the description and a link to that line, and prints every error as `<file>:<line>: <message>`.
+A valid plan passes it with the estimated cost: the task count times the median finished task's cost from `task-costs.json`, or `cost unknown` while fewer than `task.costSamples` finished tasks have a known cost.
+The lead runs it after each push, since a status belongs to one head; `--dry-run` prints the status without posting it, and `crewmill goal check <plan.md>` checks a local file and posts nothing.
+A project's own CI cannot run this check, since the median is the installation's.
+
+The factory's own CI runs the same checks on its `docs/plans/*.md` (`node scripts/factory/goal/check-plan.ts --if-present docs/plans/*.md`), where a plan written before goal mode has no block and passes.
+
+### Approve a goal (`crewmill goal approve`)
+
+`crewmill goal approve <goal> [--design <pr>] [--dry-run]` approves the goal's design pull request at its current head.
+Without `--design` it takes the one open or merged pull request, among the 300 most recently updated, whose body names the goal on a `Refs:` line, and refuses when there is none or more than one.
+Only the factory's own pull requests count, here and with `--design`: opened by the login `gh` is signed in as, from a branch of the repository itself; a fork's or another account's is refused, since its plan would become the work builders do.
+It reads the design at its head again, with the same checks as `crewmill goal check`, rather than trusting the status, since anyone with write access can post one; a plan with an error is not approved.
+A merged design is read at its head, so the owner can approve before or after it lands.
+
+- **From the owner's shell** (no session identity) the command is the approval.
+- **From the current lead session** it opens an ask for the owner, `ask:goal-<goal>-<first 12 of the head>`, linked to the goal issue and the pull request, with the head, the task count and the estimate in its question.
+  The owner answers it on the dashboard; the lead runs the command again, and it records the approval only when the owner answered `1` (approve) with a verified passkey.
+  An answer the desk relayed is not the owner's own and approves nothing; nor does another answer, a withdrawn ask or one still open.
+- Any other session is refused and is told to ask the lead.
+
+The approval is a comment on the goal issue that names the pull request and the full head, and ends with a `crewmill-goal-approval` marker that `crewmill goal file` reads.
+Only comments posted with the factory's own login (the one `gh` is signed in as, read with `gh api user`) count; GitHub's author association cannot say so, since that login is a `MEMBER`, not the `OWNER`, of a repository an organization owns.
+A push to the design afterwards is a new head that needs a new approval, and from the lead a new ask.
+Every session runs with the owner's login, so the record is the guard, not a permission: an owner who wants a hard guard approves from their own shell.
+
+### File a goal's tasks (`crewmill goal file`)
+
+`crewmill goal file <goal>` shows the issues the approved head files, one line per task with its labels and the tasks it waits for, and files nothing.
+`crewmill goal file <goal> --yes` files them.
+Only the owner's shell or the current lead session runs it.
+
+- It refuses a goal with no approval, and a design whose head is no longer the one the newest approval names.
+- Each task becomes one issue under the goal (a GitHub sub-issue), with the task's title, its acceptance criteria, the labels `role:<role>` and `size:<size>`, the block's `wave` (else the first of `task.startWaves`, else of `task.waveOrder`) and its `epic`, each with the project's label prefixes.
+  It notes a wave that `task.startWaves` does not list, since no builder starts on such an issue.
+- Tasks are filed after the tasks they depend on, so each issue's `Depends on: #N, #M` line names real issues, and the dispatcher holds it until each of those is closed as completed.
+- Each issue's body starts with a `crewmill-goal-task` marker naming the goal and the task key.
+  Only an issue the factory's login opened, with the marker on its first line, counts as a filed task: anyone may open an issue that carries a marker, and such an issue is never put under the goal, recorded or closed.
+  A run reads every issue changed since the goal's first approval and files only the tasks no issue carries a marker for, so a second run files nothing, a create whose answer was lost is found, and an issue that was filed but not put under the goal is put under it.
+- The task store links each new issue under the goal itself: a refused link is read back, since GitHub refuses a link it already holds, and a link still missing is tried once more.
+  When the link still fails, the store hands back the issue it created, so the run keeps its number for the tasks that depend on it, files the rest, and tries that link again at the end.
+  An issue still not under the goal fails the run without a record, and the next run puts it under the goal; a filed issue is never closed to undo its create.
+- Once every task is filed and under the goal, it posts a `crewmill-goal-filed` record on the goal with the head and the issues.
+  A newer approved head files only its new tasks and posts a new record; an issue filed from an earlier head whose task the plan dropped is left as it is.
+
+The filed issues are task issues like any other: the backlog collector reads their labels and dependencies, and the dispatcher starts builders on them.
+
+### Close a goal
+
+The backlog collector observes every open goal issue, outside the backlog (`goal: true`, `backlog: false`), so no builder takes it.
+`crewmill close-tasks` closes a goal once the collector has seen every issue under it closed: it reads the goal again and closes it as completed only when its newest filed record is for its newest approved head and every issue the record names and every sub-issue is closed, however each was closed.
+A pass with no such goal makes no GitHub call.
 
 ## Main push CI rollback
 
@@ -847,6 +995,10 @@ When the report would be longer, its longest lists shorten in their own place an
 Status lists the open bugs and flakes without a configured builder label so the team can triage their ownership.
 Its `No seat can start` line lists each open backlog issue that no builder seat can ever start, with the reason: its role label is retired (`retiredRoles` in the project config), no builder seat serves it (the report-only roles, bugs and flakes anyone may take excepted), or it needs a capability no builder slot has.
 Known states (a hold, a block, a deferral, a live claim, a landed fix, a bundle's member) are not listed there.
+Its `Dispatch never starts` line lists every other open issue that fresh dispatch skips for a cause that lasts until someone acts, with the reason dispatch itself names (`neverStarts` in `task-runner.ts`, read from the same `claimProblem` the dispatcher filters on).
+Those causes are a landing that completes the issue or its plan task while it stays open for 30 minutes or more (whatever its role label), no builder role label, a bundle problem, a bundle member left open after its landing, an open member of a bundle closed as completed, a plan dependency that is not in the plan or whose issues are all closed while it is not done, an issue it waits for that closed without completing, no wave label while `task.startWaves` lists waves, and no builder slot that can take it.
+An issue held on purpose (a hold, a block, a deferral, an owner ask, a lead handoff, a dependency wait), one that is claimed or under way, one waiting for an open dependency, one in a wave `task.startWaves` leaves out, a report-only role's issue, and a main-red or train-priority one (the urgent list below) are not listed, nor one the `No seat can start` line already names.
+The watch says each one to the lead once for each issue and cause, as `issue-never-starts issue:<N> <cause> 0` with the decision that cause asks for.
 When `task.startWaves` is configured, the `Task start wave hold` line counts open backlog issues in each held wave and shows the count without a wave label, when present.
 A main-red or train-priority issue is not counted there, since it starts whatever its wave.
 The counts describe the open backlog in those waves, including issues that may already be claimed or blocked for another reason.
@@ -871,12 +1023,238 @@ Approval-class decisions are answered in the desk session.
 The factory sends the resolution and optional note to the live session that opened the ask and tells the desk.
 The dashboard labels answers recorded by the desk as relayed and unverified.
 
+## Setup steps (`crewmill setup`) and the doctor (`crewmill doctor`)
+
+Setup is a fixed, ordered list of steps in `setup/steps.ts` (the plan in `docs/plans/easy-setup-and-runtimes.md`, "The setup").
+Each step is one module with `detect`, `questions`, `plan`, `apply` and `verify` (`setup/step.ts`).
+`detect`, `plan` and `verify` change nothing: the engine gives them a `perform` that refuses every change, and a runner that runs `gh`, `git`, `launchctl`, `systemctl`, `loginctl`, `security`, `paseo`, `claude`, `codex` and `brew` only in forms that read (`readsOnly` in `setup/changes.ts`), so no probe can change GitHub, the refs every worktree shares, launchd, the keychain, Homebrew or provider state.
+Any other program runs there only to print its version, unless `readsOnly` names it as one that only reports, and git runs without its optional locks.
+`gh api graphql` runs there only with a query that is one of the GitHub merge queue engine's read documents, byte for byte (`GRAPHQL_READS`: `PULL_QUERY` and `QUEUE_QUERY` in `merge-queue/github.ts`), and integer `-F` variables, so no mutation gets through.
+The one write outside that runner is the `state` step's `git fetch` of the factory checkout's `origin/main`, which it makes to read the owner keys from the true remote, as the doctor always has; the `accounts` step also reads `.factory/project.yml` through `ownProjectRevision`/`loadProjectSnapshot` (read-only git commands).
+A step's every effect is a typed `Change` record that `plan` returns: a GitHub API call with its method, path and body, a file with its content, a file committed to a repository branch (`repo-file`, which names the blob it replaces, so a file changed since the preview is never overwritten), a launchd agent with its property list, a command with its arguments (optionally marked `requireYes`, which runs only when `--yes` is passed), or a `manual` change a person makes.
+The preview prints each record exactly (a file as a diff against what is there now), and `apply` makes a change only through `context.perform`, which takes each planned record once and refuses any other; a step that makes fewer than it planned also stops the run.
+After its changes the step detects afresh and must plan nothing more, then `verify` checks that its outcome holds.
+A step that waits during `apply` (for a queue to empty, or a pull request's checks) prints what it waits for through `context.progress`.
+
+The registered steps run in this order:
+`prerequisites` checks the system (macOS, or Linux whose systemd user manager answers), Git, the Node version in `.nvmrc`, pnpm, Python 3 and `gh` (with its login and scopes), reporting each missing tool's install command and running install commands only with `--yes`;
+`runtime` detects Paseo and its daemon alongside the `claude`, `codex`, `agy` and `gemini` CLIs, their login status, whether the standalone adapter knows their version and whether it refuses to run one on this Mac, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), and records `runtime` in `installation-settings.json` in the installation home;
+`project` names the repository and reports what GitHub says about it;
+`project-file` leaves an existing project file alone, or writes a starter one and opens the onboarding pull request;
+`installation` makes the installation with `install.sh` once the project file is on the default branch;
+`accounts` detects the active runtime's provider accounts and quota readings, asks for a routing preset or custom provider assignment, previews the routing patch and applies it through `crewmill config apply`;
+`github-settings` reconciles labels, merge methods, the default branch ruleset, repository variables and a public repository's fork pull request approval;
+`merge-queue` suggests a merge queue engine from the last 14 days and sets it up;
+`lead` seats the lead and initializes the private seat state;
+`first-work` lists the open task issues, or prints the issue template when there are none;
+`jobs` installs the installation's jobs (launchd agents on macOS, systemd user units on Linux) from the preset;
+`state` holds the checks the doctor made before setup had steps;
+`verify` reads the task runner's first dry pass and switches the task runner on after a yes.
+The order follows what each step needs: `install.sh` reads the project file from the default branch, so `installation` follows `project-file`; `accounts` and the later steps load the project from the installation's product checkout, so they follow `installation`; and launchd starts the task runner's first pass as `jobs` loads it, so `jobs` follows `lead` and `first-work`, whose seat state and issues that pass reads.
+
+A first install runs from a clone of the factory (`scripts/setup.sh`, which checks Git, Node and pnpm, installs the pinned dependencies and runs `factory.ts setup`), where no product checkout exists yet.
+The project settings are named once, when the process starts (`project-bootstrap.ts`), so `crewmill setup` and `crewmill doctor` with no `FACTORY_PRODUCT_DIR` and no product checkout run themselves again with `FACTORY_HOME` (the default home, or `~/.local/share/crewmill-<name>` for `FACTORY_INSTALLATION=<name>`) and `FACTORY_PRODUCT_DIR=<home>/product`, as the installed commands set them (`firstInstallEnv` in `setup/cli.ts`).
+
+`crewmill setup` runs each step in turn and stops at the first failure with the fix to apply.
+Everything it and the doctor print, the plan JSON included, has each character a terminal acts on rather than shows (C0 and C1 controls but tab, the line separators and the bidirectional overrides) written as a `\u` escape (`printable.ts`), since detections and previews hold text a repository's collaborators choose.
+A run that may change something holds `setup.lock` in the installation home, so a second one stops at once instead of overwriting the first one's answers.
+It asks before a step's changes unless `--yes` is given, and without a terminal it needs `--yes`.
+`--dry-run` prints every step's detection and preview and changes nothing, the setup state included; `--plan --json` prints the same as JSON, with each question's suggestion and reason, for the lead.
+The JSON's format is version 1 of `setup/plan.schema.json` (tested against every registered step's real output): `version`, `caller` (`owner`, `lead` or `session`), the known non-secret `answers`, and per step its `detected` lines and facts, every question with `open`, the `changes` and their `previews` (both `null` while a question is open) and `approval`.
+`--only <step>` runs one step, and `<owner/repo>` answers the `repo` question.
+`--answers <file>` is a YAML mapping keyed by question ID, and a run with one stops at the first question it does not answer, naming its ID.
+Each answer a person gives is written at once to `setup-state.json` in the installation home (mode 0600), with the steps that completed, so a run stopped half way resumes and asks nothing it already asked.
+A question marked `remember: false` is an approval: its answer counts only in the run that gives it, from the prompt, the answers file or the command line, and is never written to or read from the setup state.
+After a person answers a question, the step detects again before it plans, so an answer that names something on disk (the `installation` step's `checkout`) is planned from what is there.
+A question marked `secret` is asked at a hidden prompt only: it is never read from an answers file and never written to the setup state, and the state writer refuses one.
+A change never holds a secret's value, since its preview prints every field: the engine refuses a planned change that does before it prints anything.
+
+A step whose changes touch GitHub repository settings, install or switch the installation's jobs, or start paid sessions is an approval step: it sets `approval` to the reason (`installation`, `github-settings`, `merge-queue`, `lead`, `jobs` and `verify` today), and any step that plans a `launchd` change is one too (`setup/approval.ts`).
+Its preview prints the plan's digest (the first 16 hex digits of the SHA-256 of its change records as JSON), and the plan JSON gives it as `approval.digest` with `required` true from a session.
+The caller is the owner's shell when the environment has no `PASEO_AGENT_ID` and no `FACTORY_AGENT_ROLE`, the lead when it is the roster's lead with `FACTORY_AGENT_ROLE=lead`, and otherwise another session.
+From the owner's shell an approval step applies as any other step.
+From the lead session it makes its changes only with `--approve <step>=<digest> --owner-words <words>` naming exactly the plan it now has: the run appends `{step, digest, words, at, by}` to `approvals` in `setup-state.json` before the step's first change and sets `appliedAt` once its apply ends, so an approval is used once; a missing or different digest stops the run with exit 2 before any of the step's changes, naming the digest to approve.
+Any other session is refused an approval step's changes and may not record an approval; `--dry-run`, `--plan --json`, steps that plan no change and `crewmill doctor` need no approval.
+The lead's prompt points to `docs/notes/setup.md`, which says how to run setup in conversation.
+
+`crewmill doctor` runs every step's `detect` and `verify` and nothing else.
+The `project` step names the repository the installation sets up (the `repo` answer, else the product checkout's project file, else it asks) and reports what GitHub says about it: its default branch and head, the account's permission, the owner's kind and the visibility; it fails when the repository is archived, the account cannot push to it or the default branch has no commits, and it changes nothing (cloning and registering stay with `crewmill onboard`).
+The `project-file` step leaves a repository that has `.factory/project.yml` on its default branch alone and loads that file as startup does (`setup/github-read.ts` `checkProjectText` with unknown fields ignored, and named; a link or anything but a regular file is refused, as startup refuses one).
+The starter file it writes, and the file of an open onboarding pull request, are checked strictly, as `crewmill init` checks one: a field this factory does not know fails.
+Otherwise it reads the CI workflows, the check names of the newest recent pull request that has any from the repository's own workflow files (else of the default branch's head; checks of workflows GitHub runs itself, under `dynamic/`, are not CI), the `role:` labels and the agent rules, asks `preset`, `builderRoles` and `queueChecks` with those as suggestions, and writes a starter project file from them deterministically: no agent session.
+It creates the `factory/onboard` branch, commits the file (and a starter `AGENTS.md` and `docs/agents/README.md` where the repository has none; rules already in `CLAUDE.md` become `task.rules`) through the contents API as `repo-file` changes, previewed as diffs, and opens the onboarding pull request; the file is checked before anything is previewed.
+A branch left by a stopped run is reused and only what it lacks is written, a branch that changes any file the step would not write (an agent rules file the default branch already has among them) is left alone, and while the onboarding pull request is open the step writes nothing and fails its `onboarding pull request` check with the link to merge.
+The `custom` preset stays the agent-assisted `crewmill init`, as a manual change.
+The `installation` step detects the installation's home, app, product checkout, `crewmill` command and collect job, and the project file on the default branch.
+Until that file is there it plans nothing and fails with the onboarding pull request to merge.
+On a Mac with no installation it asks `checkout`, where the project's own checkout goes (suggesting a folder beside the factory checkout, and refusing one in or above the factory scratch root or the installation home, or the home folder), clones the repository there when it is missing, and runs `FACTORY_PRODUCT_REPO=<checkout> install.sh`.
+The installation keeps that checkout as its program root (`crewmill.programRoot`): the program folder and the builders' worktrees live there, and the installation's own `product/` is a separate clone that each update cleans.
+An installation that stopped half way (no app, command or loaded collect job) is finished with `install.sh`, and one whose product checkout serves another repository stops the step with the two ways on: `crewmill onboard <repo> --join` or `FACTORY_INSTALLATION=<name> scripts/setup.sh <repo>`.
+The `github-settings` step creates the project file's labels, updates the repository's merge method settings, creates or merges the default branch ruleset (required checks, single merge method, no direct push, no force push and no deletion) without removing existing rules, and sets the repository variables; on a public repository it also sets the fork pull request approval to `all_external_contributors`, which the `state` step's runner exposure check requires; it makes read-only GitHub API calls during `detect` and `verify`, requires admin permission on the product repository (reporting a failed `admin permission` check when run by an account without it), and stops on any ruleset conflict naming the rule to resolve.
+The `merge-queue` step (`setup/steps/merge-queue.ts`, reading in `merge-queue-read.ts` and writing what it plans from `merge-queue-edits.ts`) reads the engine in use (`landing.queue`, else the deprecated block the merge job reads, `factory.mergeQueue` when the factory repository is the product's), the last 14 days of landings with the median minutes of the required checks on up to ten of their heads, and whether GitHub's merge queue is available (only for an organization's public repository, or a private one on GitHub Enterprise Cloud).
+It asks `mergeQueue` with a suggestion and its reason: the engine in use while its queue is on; else `none` under two hours of CI a day across landings, since a head behind the base then costs one more CI run at most; else `github` where it is available, and `mergify` where it is not.
+A personal account's repository is never offered `github`, and an answers file cannot choose it.
+Switching away from a queue that is on freezes admission with the engine's `freezeVariable`, waits for the queue to empty, turns the queue off (the ruleset's merge queue rule, or Mergify's switch variable) and unfreezes, all inside one apply; a freeze that was already on is left on, a freeze the apply set is lifted when a wait gives up (or named, with the variable to delete, when it cannot be), and a switch with no freeze variable and a queue that is not empty does not start.
+Then a pull request from `factory/merge-queue-<base head>` names the engine in `landing.queue` (keeping the engine's own settings when it stays the same) and adds what it needs: a `merge_group` trigger in each workflow that runs a required check for `github`, and a starter `.mergify.yml` for `mergify`; while it is open the step writes nothing and fails its check with the link to merge.
+Once it has landed, `github` adds the merge queue rule to the default branch ruleset and tests the queue with a pull request from `factory/merge-queue-test-<base head>` that lands only `.github/merge-queue-test.md`, admitted once its checks pass by `merge-queue-admit.ts` as the merge job admits a head (`enqueuePullRequest` at the head it read), so the run ends only when GitHub's queue has landed it.
+The merge job recognizes that pull request and leaves it in the queue, frozen or not (`merge-queue/setup-test.ts`; [GitHub's merge queue](../../docs/contributing/landing.md#githubs-merge-queue)), so the test leaves admission as it is.
+`mergify` links the app install as a manual change and sets its switch variable only once Mergify has reported a check on one of the repository's pull requests.
+`none` changes nothing and verifies that the default branch's rules allow only the project's merge method and require its queue checks.
+`verify` also fails on a merge queue rule or Mergify switch left on beside another engine, and while admission is frozen.
+The `jobs` step detects the installation's jobs and their switches through the scheduler, suggests the preset's optional jobs (`solo`: core only; `team`: core plus `dashboard`, `cost` and `backup`; `custom`: asked), previews every job label and definition (plist or unit file) each missing job's installer will load, leaves jobs already installed (or with an existing definition on disk) alone, verifies `collect` (installed by `install.sh`), and installs the task runner (`recycle`) in `dry` mode so only the `verify` step switches it `on` (along with `reviews`) after the owner says yes.
+The `lead` step replaces the manual lead start, `crewmill seat assign lead` and `crewmill seat init`: it plans `crewmill seat init` when `seat-state.json` is missing, keeps a lead the roster names while its session is listed with the project's team label, seats a live session that already runs as the lead with `crewmill seat assign lead` (asking `lead.session` when there are several), and otherwise asks `lead.model` (the desk role's reviewed routes the runtime has an account for, suggesting the `accounts` step's lead account) and plans `crewmill seat launch lead --model <route>`.
+With the Paseo runtime it also finds the one Paseo project whose folder is the project's checkout, which the lead and the task runner start their sessions in, unless the project file names one (`product.paseoProjectId`): when none has that folder it plans `paseo project create <checkout>` before the launch, and when several do it starts no lead and fails its `Paseo project` check with how to keep one.
+`crewmill seat launch lead --model <route>`, from the owner shell only, starts the lead through the agent runtime as the recycle job's desk restart starts one (a local workspace on the product checkout in the team's Paseo project, the route's entry, and the team, role and phase labels), waits for it to be listed, and writes the roster's Lead row; it keeps a listed lead and refuses beside a live unseated one, without the private seat state, on a route whose account is excluded for the lead, and without a Paseo project or product checkout.
+Before the runtime's start it records the launch in `lead-launch.json` in the project home, and clears the record once the lead is seated: Paseo can make a session minutes after a start it did not confirm, so for 10 minutes after a launch (recycle's late-start grace) neither `seat launch` nor the `lead` step starts another, and the late session is seated once it is listed.
+A launch after the grace archives the earlier launch's workspace when no listed session runs in it.
+The `first-work` step reads the open issues of each builder seat's role label (one query per label); when there are none it prints, with its detection, an issue template built from the project file's labels (its builder roles, its waves as `task.startWaves` allows them, and its task, epic and size labels) and the `gh issue create` line for it.
+It changes nothing: goal mode (`firstWork: goal`) is refused until `crewmill goal` exists.
+The `state` step holds the checks the doctor made before setup had steps: the product checkout's Git directory and ref, the owner passkeys from `origin/main` (after a `git fetch` of it) replayed against the event log, and the runner exposure of each public repository the installation serves.
+The `verify` step reads the task runner's passes from `launchctl print` (its run count and last exit status) and the lines `recycle.log` holds since the agent's property list was written, waiting up to five minutes for a first pass that is still running in a setup run that makes changes (the doctor, `--dry-run` and `--plan --json` report it without waiting, through the context's `checking`).
+A loaded agent whose `launchctl print` fails is reported as that failed read; a pass fails when it exits non-zero or when its last line says it gave up (`DOUBT: ... nothing is done this tick`, or the seat state missing), since such a pass exits 0.
+After a pass that finished, it asks `taskRunner` (`remember: false`, suggesting no) and plans `recycle/install.sh on` only for a yes.
+The doctor prints each step's detection and checks, then `<step>: ok` or `<step>: FAILED (<checks>)`, and exits 1 when any check fails.
+
+To add a step, write its module under `setup/steps/`, put it in its place in `SETUP_STEPS`, and keep its plan the only source of what it changes: the conformance test in `test/setup-engine.test.ts` runs every registered step's plan and apply and fails on a change it did not plan.
+
+## Agent runtimes (`runtime/`)
+
+Every session and workspace read and write goes through `AgentRuntime` (`runtime/runtime.ts`), chosen per installation in `installation-settings.json` in the installation home (`runtime/settings.ts`), defaulting to `paseo` when the file is absent or omits `runtime`.
+The factory's rules stay above it: roles, caps, routing, launch labels, duplicate and late-start checks, the cost report and the handover protocol.
+A start is data, a `SessionSpec` (role, entry, workspace, labels, environment, prompt, and an optional wait), and a workspace is a `WorkspaceSpec` (a local folder, or a worktree on a new branch off a base); the recycle job builds them with `sessionSpec`, `workspaceSpec` and `taskWorkspaceSpec`, the review runner with `reviewSessionSpec`, and `crewmill init` with `onboardingSpec`.
+The Paseo implementation (`runtime/paseo.ts`) is the one module that runs `paseo`: the reads (`ls`, `inspect`, `logs`, `workspace ls`, `usage ls`, `project ls`, `schedule ls`, `provider ls`), the writes (`run`, `send`, `archive`, `wait`, `workspace create` and `workspace archive`; `resume` is a queued `send`), and the setup probe (`probePaseo`), with the argument lists the factory built before.
+Its `start` runs `paseo run` as a top-level session (without the caller's `PASEO_AGENT_ID`), with `--json` before the prompt, and answers the session ID, or none when Paseo took the start without naming it (a late start); `send` and `resume` answer a delivery, and every other failed write is a `RuntimeError` with Paseo's code, output and signal.
+`inspect` of a session the runtime does not have fails with reason `not-found` (`sessionNotFound`): Paseo's `AGENT_NOT_FOUND` answer, or the standalone runtime's missing record; a daemon that does not answer (`DAEMON_NOT_RUNNING`, `DAEMON_UNREACHABLE`) or a record that cannot be read is a failed read, not a gone session.
+A dry run prints the command a write would run through `describe`.
+`test/runtime-parity.test.ts` compares each argument list with a copy of the one the factory built before, for every role, and `test/runtime-boundary.test.ts` fails when a module outside `runtime/paseo.ts` runs `paseo`.
+
+Routing skips an entry the runtime cannot start.
+When the recycle job (or the review runner) first routes a role in a pass, it reads the runtime's providers (`providers()`; Paseo's `provider ls`) and keeps the reading in `runtime-providers.json` in the installation home (`runtime-providers.ts`).
+An entry whose provider the runtime lists as unavailable, or does not list, is a hard rule for the router, with the reason (for example `the paseo runtime cannot start claude: Paseo reports it unavailable`) in the route line, the `route:` event, `crewmill capacity` and the status report's capacity section.
+A reading that cannot be taken stands in from the kept one for 30 minutes, and then, or with an empty one, nothing is skipped: the start itself still fails if the runtime refuses it.
+
+### The standalone runtime (`runtime/standalone/`)
+
+The standalone runtime runs provider CLIs directly, one adapter per CLI (`adapters.ts`): Claude Code (`claude.ts`), Codex (`codex.ts`), Antigravity's `agy` (`antigravity.ts`), which runs the factory's Gemini entries and its Antigravity Claude ones, and Google's Gemini CLI `gemini` (`gemini.ts`), which runs `gemini` entries on its own account; `createStandaloneRuntime` builds it on an installation home.
+`createRuntime` chooses it for every job on an installation set to `standalone`, and no job then runs `paseo`: reviews, builders, the lead and its standing seats, messages, the collectors and the cost tick all read and write the runtime's records.
+Everything it knows is in the installation home:
+
+| Path                                 | What it holds                                                                                                                                                                                                                                                                        |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `sessions/<id>.json`                 | The session record: role, labels, entry, folder, environment, the provider's session ID and whether the CLI has recorded it, status (`starting`, `running`, `idle`, `failed`, `archived`), cost, tokens by day and model, the last quota reading, the running turn and the last one. |
+| `sessions/<id>.log`                  | One line per event: messages delivered, turns started and ended with their outcome and cost, the assistant's text, signals sent, workspaces removed or kept.                                                                                                                         |
+| `sessions/<id>/inbox/`               | Messages waiting for the next turn, one file each.                                                                                                                                                                                                                                   |
+| `sessions/<id>/turns/<n>/`           | A turn's messages, its prompt (`prompt.txt`, and `input.txt` when the CLI takes it framed), the CLI's JSON output and standard error, and a file of the CLI's own (Codex's `last-message.txt`, Antigravity's `cli.log`).                                                             |
+| `sessions/<id>/mcp.json`             | The role's MCP servers, written before each turn; a Gemini CLI turn reads it as its system settings.                                                                                                                                                                                 |
+| `workspaces/<id>.json`, `worktrees/` | Workspaces: a local folder, or a worktree added with `git worktree add -b <branch>` in `worktrees/<slug>`.                                                                                                                                                                           |
+| `runtime-roles.json`                 | Each role's MCP servers, allowed and denied tools and turn limit (`turnMinutes`, default 240), a `default` entry, and `maxTurns` (default 4).                                                                                                                                        |
+
+- `start` writes the record and the first prompt, in an open workspace, a folder, or a new local workspace on a folder, and with `waitSeconds` waits for the first turn to end; `send` adds a message with `queue` (the default), `steer` or `interrupt`; `resume` queues its prompt and clears `failed` and `held`; `wait` returns once no turn runs, starts or waits (an archived or held session counts as done), and fails at its timeout; `describe` names a write for a dry run.
+- The supervisor (`supervisor.ts`, run by `supervisor-main.ts`) starts a turn when a session has waiting messages and no turn runs, with `steer` and `interrupt` messages first, up to `maxTurns` turns at once, giving a free slot to the session whose oldest message has waited longest.
+  An interactive session (`SessionSpec.interactive`, the lead the owner talks to) goes first and starts its turn even when `maxTurns` are running, so a reply never waits behind builders' turns; its turn still counts against the cap for the others.
+- A Claude Code turn is `claude -p --output-format stream-json --verbose` with `--session-id` on the first turn and `--resume` after it, the entry's `--model`, `--effort` and `--permission-mode`, `--strict-mcp-config --mcp-config <mcp.json>`, the role's `--allowed-tools` and `--disallowed-tools`, and the prompt on standard input.
+- A Codex turn is `codex exec --json --ignore-user-config --skip-git-repo-check` on the first turn and `codex exec resume --json ... <thread>` after it, with the entry's `-m` and `-c model_reasoning_effort`, the role's MCP servers as one `-c mcp_servers={...}` table, `-o <turn>/last-message.txt`, and the prompt on standard input (`-`); `--ignore-user-config` leaves out the operator's `config.toml` and its servers, and the login stays in `CODEX_HOME`.
+- An Antigravity turn is `agy --no-server --input-format stream-json --output-format stream-json -p=` with `--conversation <id>` after the first turn, the entry's `--model` and `--effort`, `--log-file <turn>/cli.log`, and the prompt as one stream-json `user` message on standard input; `--no-server` keeps the turn in its own process instead of a shared CLI server.
+- A Gemini CLI turn is `gemini --output-format stream-json --skip-trust --extensions none --allowed-mcp-server-names <the role's servers>` with `--session-id` on the first turn and `--resume` after it, the entry's `--model` and `--approval-mode`, `--policy <turn>`, and the prompt on standard input; its system settings are the session's `mcp.json` (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, an adapter's `turnVariables`), and `--policy` loads the turn's folder, which holds no policy file, so the path marks the process as the turn.
+  The CLI takes no effort per turn, so a `gemini` entry names `high` (its models' own default) or none.
+- Codex and Antigravity take no session ID up front: the record's provider session ID is empty until the first turn's output names it (`thread.started`, `init`), and a turn resumes once it is known.
+- Every adapter's turn names a file in the session's folder on its command line, which is how the supervisor tells a turn's CLI from a process that took its pid.
+
+| Entry mode (Paseo's ID) | Claude Code                                                                 | Codex                                                                                 | Antigravity                                          | Gemini CLI                                                               |
+| ----------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------ |
+| `auto`                  | `--permission-mode auto`                                                    | `-c sandbox_mode="workspace-write" -c approval_policy="never"`                        | `--mode auto`                                        |                                                                          |
+| `auto-review`           |                                                                             | as `auto`, with `approval_policy="on-request"` and `approvals_reviewer="auto_review"` |                                                      |                                                                          |
+| `full-access`           |                                                                             | `--dangerously-bypass-approvals-and-sandbox`                                          | `--dangerously-skip-permissions`                     |                                                                          |
+| others                  | `acceptEdits`, `bypassPermissions`, `default` (`manual`), `dontAsk`, `plan` |                                                                                       | `default` (no flag), `--mode accept-edits` or `plan` | `default`, `autoEdit`, `yolo`, `plan` as `--approval-mode` (`auto_edit`) |
+
+- Antigravity's modes other than `full-access` set the agent's mode, not what a turn may run: in print mode its permission mode stays `request-review` with no one to ask, and a shell command still ran in `default`, `auto`, `accept-edits` and `plan`, so none of them restricts a turn.
+- A headless Gemini CLI turn refuses a tool that would ask for approval, so in `default` and `plan` it runs no shell command, and in `autoEdit` it edits files but runs none, unless a policy allows the command.
+  Since `--skip-trust` trusts the worktree, the workspace's own Gemini CLI settings and policies (`.gemini/`) apply to the turn and can allow one, so these modes do not restrict a turn in a workspace that allows commands.
+
+- A turn runs in its own process group with its output going straight to files, so a supervisor restart leaves it running and the next supervisor ends it from its output.
+- A turn past its role's limit, or with an `interrupt` waiting, gets SIGTERM on its group and on every process below its CLI, then SIGKILL after 10 seconds, for the processes SIGTERM reached too when the CLI itself has exited; the interrupt goes in the next turn.
+- A turn that ends without a result (the Mac stopped) hands its messages back to the inbox once, with a note that they may repeat; a turn that fails marks the session `failed` with the CLI's error.
+- A turn that took its messages but that no record names (the supervisor stopped in the span around the CLI's spawn, or the record could not be written after it) is settled at the next tick, the first one after a restart included: when a process group leader whose command line names the session's folder still runs, it is adopted as the turn, with the role's time limit from then, so a second CLI never runs beside it; otherwise the messages go back to the inbox in their place, marked as redelivered when the turn's CLI wrote output, and that turn's folder moves aside (`turns/<n>.orphaned-<ms>`).
+  Until it is settled, no turn starts for the session, and it stays unsettled while `ps` cannot list the processes or more than one leader names the folder.
+- A turn that cannot start (no CLI, no folder, an entry the adapter refuses) puts its messages back in the inbox and holds the session's turns (`held`, status `failed`) until `resume`.
+- A Claude Code turn's cost is what the provider session's reported total (`total_cost_usd`, which counts every earlier turn after `--resume`) grew by since the last result, so a turn stopped by a signal is counted in the next turn's cost and nothing twice.
+- Codex, Antigravity and the Gemini CLI report tokens, not dollars: a turn's cost is its own usage at the list price in effect on the UTC day the turn ended (`prices.ts`, the Gemini CLI's per model, its thinking counted as output); Antigravity's and the Gemini CLI's stopped turns still report their usage, and a Codex turn stopped by a signal reports none.
+- A role gets exactly its own MCP servers: a role with no entry, in an installation with no roles file, gets none, and never the operator's user-scope or plugin servers.
+- Antigravity reads MCP servers only from the operator's own configuration (`~/.gemini/config/mcp_config.json` and each plugin's `~/.gemini/config/plugins/<name>/mcp_config.json`), with no flag to replace them for one turn, so while any of those files names a server (or cannot be read) the adapter runs no Antigravity turn: it is not available (routing falls through to the next entry), `start` refuses it, and a session's turns are held with the files and server names as the reason; it also refuses a role with its own `mcpServers` (at `start`, and held at a turn).
+- A Gemini CLI turn loads no extension and starts only the servers its role names, as the role's file defines them (system settings outrank the operator's user settings and the workspace's), and the adapter refuses a role server key the CLI's own server settings do not take, and a server named `mcp` (the name the CLI gives the operator's `mcp.serverCommand`).
+  The role's file replaces the operator's own system settings and the system defaults beside them, so while either file is there (`/Library/Application Support/GeminiCli/` on macOS, or `GEMINI_CLI_SYSTEM_SETTINGS_PATH`) the adapter runs no Gemini CLI turn, as Antigravity's MCP check does; system defaults the operator names with `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` stay with every turn.
+- Codex, Antigravity and the Gemini CLI refuse a role with `allowedTools` or `disallowedTools`, which name Claude Code's tools.
+- A resumed turn whose CLI says it has no record of the session (Codex's `no rollout found`, Antigravity's `conversation ... not found`, the Gemini CLI's `Invalid session identifier`) forgets the provider session ID, puts the turn's messages back in the inbox and holds the session's turns, so `resume` starts a new provider session without the old one's history.
+- `providers()` asks each CLI whether it is logged in (`claude auth status`, `codex login status`, `agy usage` when Antigravity's sign-in token is there and its own MCP configuration names no server, since any other `agy` command writes its state folders into an empty home, and for `gemini` its version and then an API key or its Google sign-in files under `GEMINI_CLI_HOME` or `HOME`).
+- Each adapter lists the `major.minor` lines of its CLI it was checked against (`knownVersions`), and the `runtime` setup step, and so `crewmill doctor`, reports an installed version outside them, a version it could not read, and a CLI its adapter refuses to run on this Mac (Antigravity with the operator's own MCP servers, the Gemini CLI with the operator's own system settings); on an installation set to `standalone` each of those fails the step's `provider CLIs` check for a logged-in CLI.
+- The CLI contract test runs the installed CLIs for real through the supervisor (start, resume, and an interrupt in the middle of a tool, and for Codex and the Gemini CLI that a turn starts the role's MCP server and not one the workspace's `.codex/config.toml` or `.gemini/settings.json` names), and spends a few cents of quota each, so it runs only when asked: `CREWMILL_CLI_CONTRACT=claude,codex,antigravity,gemini pnpm exec vitest run scripts/factory/test/standalone-cli-contract.test.ts`; once it passes on a new version, add that version's line to the adapter's `knownVersions`.
+  The Gemini CLI adapter knows no version yet: it was built from the CLI's published source (0.74.1) and stand-ins, and the doctor reports every installed `gemini` as a version it does not know until the contract test passes on one.
+- `archive` needs `force` while a turn runs, and the supervisor then stops the turn; once no turn runs, a worktree the session ran in goes with `git worktree remove` when `git status` is clean and no other live session runs in it (by workspace or by a folder inside it), and otherwise stays; a local workspace is only a record on a folder that stays, so it is archived with its last session of that workspace whoever else works in the folder (the lead's successor on the same checkout), with the reason (git's own refusal included) in the record's `workspaceKept`; archiving again tries again.
+- `agents/install.sh on` installs the supervisor as the `agents` launchd agent (kept alive, run from the app release, log `agents.log`), and `off` removes it; it exits when `app` moves to a new release, so launchd starts the new code.
+  Its `PATH` starts with the installation's own commands in `~/.local/bin` (it refuses without `crewmill-task` there), since every session runs `crewmill` and `crewmill-task`, then the folders of `git`, `node`, `gh` and the provider CLIs; the `jobs` setup step installs it on a standalone installation, first.
+- Every job installer looks for the runtime's commands on `PATH` with `runtime_tools` (`project-cli.ts runtime-tools`): `paseo` on Paseo, and on standalone the provider CLIs of `runtime/standalone/adapters.ts` (`claude`, `codex`, `agy`, `gemini`) that are on `PATH`, refusing when none is, so a standalone installation needs no Paseo installed and only the providers it runs.
+- `list` and `inspect` report a session's status in the names the factory reads (`RuntimeSession.status`): `running` while a turn runs or a message waits for one, `error` once a turn failed or turns are held, `closed` once archived, and `idle` otherwise; the record keeps its own.
+- A turn names its session with `CREWMILL_SESSION_ID` (and `CREWMILL_RUNTIME=standalone`), and never passes on another runtime's session variables (`PASEO_AGENT_ID`, `PASEO_AGENT_CWD`, `PASEO_WORKSPACE_ID`), so a supervisor started from a Paseo agent's shell does not lend it that agent's identity; `callerSessionId` reads either runtime's variable.
+
+#### Reviews on the standalone runtime
+
+On an installation set to `standalone`, the review job (`crewmill reviews`, `recycle/reviews-tick.sh`) starts, counts and retires its review sessions on the standalone runtime, and the recycle pass dispatches them too, as on Paseo.
+
+- A review's workspace is a standalone local workspace on `review-<id>` in the scratch root, with no Paseo project; folders are compared by real path, since the runtime keeps a folder's real path.
+- The session gets the same `reviewSessionSpec` as on Paseo (the gate's routed entry, the `team`, `role` and `review` labels, `FACTORY_AGENT_ROLE`, `FACTORY_SCRATCH` and `FACTORY_HOME`), and the reviewer role's MCP servers, tools and turn limit come from `runtime-roles.json` under its role label (`reviewer`, `security`), with none by default.
+- The supervisor runs its turn; its `crewmill verdict` names the session by `CREWMILL_SESSION_ID`, so the verdict is checked against the review row as a Paseo agent's is.
+- The verdict notice goes to the builder through the runtime's inbox, as any `crewmill send` does there.
+- Review slots count the review rows as on Paseo, and the installation cap counts the runtime's listing, which holds every session of the installation's projects in its home, by their labels; the supervisor's `maxTurns` also caps the turns running at once, and a review waiting for a turn lists as `running`.
+- Once the verdict is in and the session is idle, the job archives the session and then its workspace record (the folder stays for the scratch sweep), and records the cost the CLI reported for its turns.
+- The supervisor must run (`agents/install.sh on`), with the installation's `crewmill` command on its `PATH`, since a review session runs `crewmill verdict`.
+- The runtime reads whether it runs from its lock (`sessions/.supervisor.lock`, held for as long as it runs) through `AgentRuntime.supervisor()`: alive while the lock's holder runs with the start time it wrote, and not when no lock is there, its holder is gone or its pid now runs another process, or it names no holder.
+- With the supervisor not running and any review queued or in a session, a pass starts no review session (a new one would only wait for a turn too), records since when in `review-dispatch.json` (`supervisorDown`, which `crewmill status` and the `review-queued` notice read as the wait), and once it has stayed down two minutes (launchd restarts it in seconds for a new app release) prints `REVIEW ACTION: the standalone supervisor is not running (...)` with the lock's reading, when a pass first found it down, and how many reviews wait, at most once an hour; the first pass that finds it running starts the held reviews and drops the record.
+
+#### Builders on the standalone runtime
+
+On an installation set to `standalone`, the task runner (the recycle job) starts, caps, checks in with, stops and recycles its builder sessions on the standalone runtime with the same rules as on Paseo; `crewmill-task`, the roster, the collectors and the notices to builders (`crewmill send`, check, landing and dependency notices) use it too.
+
+- A fresh builder's workspace is a standalone worktree (`<home>/worktrees/`) on a new branch off the project's `origin/<base>`, added from the project's checkout, with no Paseo project: the pass neither looks one up nor refuses without one, and the reviewed worktree roots are the runtime's folder and the checkout (`commands/recycle.ts`).
+- The runtime's session list is its own records, so an empty one is the truth: a pass and a fresh start do not need some live team session listed first, as they do against Paseo, whose listing can come back empty by mistake.
+- The session's first prompt is the slot's (`slotPrompt` with `runtime: 'standalone'`), which names no Paseo command; it claims, opens and edits its pull request with `crewmill-task`, which knows it by `CREWMILL_SESSION_ID` (`callerSessionId`), and its pull request's owner markers name that session.
+- Session caps and duplicate checks count the runtime's listing, which shows a session's status in Paseo's names; the recycle job finds a session's running tests and landings by `CREWMILL_SESSION_ID` in its processes' environments (`session-work.ts`) before it archives it.
+- Archiving a finished builder removes its worktree when it is clean, as archiving its Paseo workspace does; a hard stop, or a session that left its pull request open, is archived with `keepWorkspace`, so the worktree stays for the session that takes the task over.
+- A replacement or a resumed task opens a local workspace of its own on its predecessor's worktree: archiving that workspace alone (a start that did not happen) never removes the worktree, archiving the predecessor's worktree workspace while such a session works in it leaves the worktree to that session, and the worktree goes, with the local workspaces left on it, when the last session working in it is archived, as Paseo removes a worktree with its last workspace.
+- A builder whose turn stopped at the usage limit lists as `error` with its reset time, as on Paseo, so the task runner moves it to another account with room, and the watch job resumes it after the reset (`resumeLimited`, as the `tasks` job).
+- The supervisor's `PATH` must hold the installation's `crewmill-task` command as well as `crewmill`, since a builder runs both.
+
+#### The lead on the standalone runtime
+
+On an installation set to `standalone`, the lead and the other standing seats run there too, and the owner talks to the lead with `crewmill chat`.
+
+- `crewmill seat launch lead --model <route>` (the `lead` setup step) starts the lead in a standalone local workspace on the product checkout, with no Paseo project to look up or register, and seats it on the roster; the session is `interactive`, so its turns never wait behind the builders'.
+- The recycle job's daily desk restart and usage-limit move start the successor the same way, seat it, then archive the old lead and its workspace record (the checkout stays); a standing gate seat that handed over (`RECYCLE-OK`) is replaced as on Paseo, and is not interactive.
+- Messages to the lead (`crewmill send lead`, watch notices, verdicts, decisions) go to its inbox; from the owner's shell they are `steer`, so they go first at the next turn boundary, and the lead is never interrupted.
+- `crewmill chat [<role>] [--history <n>]` (`chat.ts`, the lead by default) prints the last entries of the role's roster session (the messages each turn took, its text, how each turn ended), then follows it: each line typed goes to the role as `crewmill send` sends it (a line ending in `\` goes on to the next), and each turn shows as it streams, its text and its tool calls as the CLI writes them to `turns/<n>/output.jsonl`, then its outcome and cost.
+  It follows the roster when the lead is restarted (naming any line the old session did not take, which went with its inbox), and names a held, failed or archived session once.
+  Every line it shows is printable, as setup's output is (`printable.ts`): a model's text and the messages it quotes cannot reach the terminal as escape sequences.
+  From a terminal, Ctrl-D or Ctrl-C leaves; from a pipe, it sends every line and waits until the session settles, ending at once when the session is held or archived (naming the lines no turn took), and exits 1 when a line was refused or not taken, the session is held or archived, or its last turn failed.
+  On a Paseo installation it refuses and points at the Paseo app.
+- `crewmill workspace-sweep` runs a pass of its own over the runtime's records, which cleans up the worktrees and records archiving kept ([Workspace sweep](#on-the-standalone-runtime)).
+
+#### Cost and usage on the standalone runtime
+
+Each turn's cost, tokens and the account's quota come from the CLI's own JSON output, and the factory reads them from the session records as it reads Paseo's (`runtime/standalone/usage.ts`).
+Claude Code reports all three; a Codex, Antigravity or Gemini CLI turn records its cost (its tokens at list price) and no token counts or quota yet, so the cost report lists such a session as not readable rather than zero, and its account's limits come from its error's wording.
+
+- A turn's tokens are what the session's `modelUsage` totals in its `result` grew by since the last result, per model and billing class (uncached input, 5-minute and 1-hour cache writes, cache reads, output), with the CLI's list-price `costUSD`; the record keeps them per UTC day of the turn's end (`tokens`), and the totals they count from (`providerUsage`), as it does for the cost.
+- The cost report reads them with the Paseo sessions' (`readSessionTokens` with `ContextDirs.standaloneHome`), in the same billing classes and with a note on where they came from, prices a model the CLI gave no cost for from the price table, and lists a session whose turns predate the counts, or whose record does not hold them whole, as not readable; its snapshot lists the archived sessions too, so a session archived right after its last turn is read once more.
+- The task runner's per-task tokens (`taskUsageReader`) read the same counts.
+- A turn's last `rate_limit_event` is the account's quota (`quota`): its `five_hour` and `seven_day` windows are the `5-hour` and `weekly` readings `usage()` gives the collect job's poll, the newest whole one per account and window, and a refusal (`status: rejected`) is its window used up.
+- A reported dollar total a float hair (`COST_NOISE_USD`) under the last one is the same total, not a restart, for the cost and the token totals.
+- A failed turn the provider refused (`status: rejected`, whatever window it names, a per-model one included, as the same refusal's wording binds the account on Paseo) records `lastTurn.limit` with the provider's reset time; `limitOf` and `recordedLimits` read it, or the reset the turn's error names in the wording they read on Paseo, and routing rules the account out until then.
+
 ## Installing
 
-Once this code is on `main`, run `scripts/factory/install.sh` from any checkout of this repository; `--uninstall` removes the launchd agent and the wrappers and keeps the log.
+Once this code is on `main`, run `scripts/factory/install.sh` from any checkout of this repository; `--uninstall` removes the collect job and the wrappers and keeps the log.
 The first install needs `FACTORY_PRODUCT_REPO=<a checkout of the project's repository>`, unless it replaces an app from before the split.
 That older app is moved to `app-before-split/` in the factory home, so it can be put back; delete it once it is no longer wanted.
-The installer fetches the project checkout's default branch first, and refuses to start a second default installation while another one is on the Mac; a named installation (`FACTORY_INSTALLATION`) runs beside it.
+The installer fetches the project checkout's default branch first, and refuses to start a second default installation while another one is on the machine; a named installation (`FACTORY_INSTALLATION`) runs beside it.
 Then run the other installers as needed: `dashboard/`, `watch/`, `cost/`, `recycle/`, `resets/`, `sweep/`, `workspace-sweep/` and `backup/`.
 The updater moves the code but installs no new jobs: an installation that already recycles gets the review job by running `recycle/install.sh on` again.
 The installer unloads and removes the retired PR scheduler and train notifier when upgrading an older install.
@@ -891,6 +1269,24 @@ Each shell tick resolves a physical release directory for its helper, project se
 After collect refreshes the app and sees a different release directory, it starts that release's tick before collecting.
 The main installer reads settings from the release it resolves after provisioning.
 Launch agents and CLI wrappers use the live `app` path so new processes start on the published release.
+
+### The jobs' scheduler (`platform/`)
+
+Every job goes in, comes out and is read through one scheduler interface (`platform/scheduler.ts`): launchd agents on macOS (`platform/launchd.ts`) and systemd user units on Linux (`platform/systemd.ts`).
+`FACTORY_SCHEDULER=launchd|systemd` names one, so a test or a rehearsal can run either on any machine; without it the machine's own is used.
+The installers call it through `factory_job` (`project-env.sh`, which runs `platform/scheduler-cli.ts`): `install <label> (--every <seconds> | --keep-alive <seconds>) --log <file> [--cwd <folder>] [--env NAME=value]... [--env-if-set NAME]... -- <program>...` writes the job's definition and loads it again, and `remove <label>...` unloads each job, fails while one stays loaded, and deletes its definition.
+The jobs step, the verify step, the watch and `crewmill status` read a job's runs, last exit, running process, interval and environment through the same interface, and never name launchctl or systemctl.
+
+On macOS a job is a property list in `~/Library/LaunchAgents`, in the domain `gui/<uid>`, the same file the installers always wrote.
+On Linux a job is `~/.config/systemd/user/<label>.service`:
+
+- A scheduled job is a service that systemd starts again `RestartSec` after each pass ends (`Restart=always`), so `NRestarts` counts its passes as launchd's `runs` does; launchd counts the interval from a pass's start, systemd from its end.
+- A job that runs all the time (the dashboard, the standalone supervisor) is the same service with a 10 second `RestartSec`.
+- `ExecStopPost` writes each pass's exit to `~/.local/state/crewmill/jobs/<label>.exit`, since systemd forgets the last exit as the next pass starts.
+- `KillMode=process` stops only the job's own process, as launchd does, so what a pass or the supervisor started in a process group of its own outlives a stop or a reinstall.
+- The `[X-Crewmill]` section names the interval (`Interval=`) or the restart delay of a kept-alive job (`KeepAlive=`), and the exit record; systemd ignores it.
+- User units stop when the user logs out unless the user lingers: run `loginctl enable-linger` once, which the installers remind of.
+- A job gets `/tmp` as its `TMPDIR`, where launchd's get macOS's per-user temporary folder.
 
 ### Migrate a linked product worktree to a separate clone
 
@@ -982,7 +1378,7 @@ For a manual audit, run:
 ```
 
 Each line is `ACTION|INCIDENT <kind> <subject> <word> <minutes>`: fixed words, subject IDs and numbers only, never a title, note or reason (these lines reach a model).
-From `state.json` (no network): `pr-waiting` (ready or queued over 30 minutes while a slot is free, 20 for a priority pull request), `smoke-red`, `landing-health-red` (the project's `actions` hook reported `landing:health` as `failed`: `landing-health-red landing:health <reason> <minutes>`, aged from the hook's `since` (kept as the collector-only `failing_since`), or from when the factory first saw it failed when that is missing, invalid or in the future; the reason is kept as the collector-only `landing_reason`; a reason outside `[a-z0-9-]` prints as `unknown`; for the lead, once per reason, cleared when the hook reports `ok`), `gate-budget` (only a gate on main's head; an older one is superseded), `reset-over-cap` (the reset job refused: its ask is open), `train-green-unmerged` (a train PR green for 15 minutes or more and not merged, since Mergify takes up to about 10 minutes to land a green train; green means every job a train needs to land has succeeded and no check failed or is unfinished; none is said while the project's `merge-freeze` probe reports the base frozen, and the 15 minutes start again when the freeze lifts), `train-red` (a train's checks failed or timed out, with the failed jobs and the run; a cancelled job (unless its annotation says it hit its `timeout-minutes`, which Actions also reports as cancelled), the roll-up that failed only for it, `train-watch` and advisory jobs are no failure, so a batch Mergify superseded is silent, until the fold has a `failure_class`; a red train that a newer one replaced counts as closed, here and for `train-red-unclassified`), `train-stalled` (checks pending over 45 minutes without any CI job starting or finishing, measured from `ci_activity`, the latest job `startedAt`/`completedAt` in the rollup, falling back to `since`, or over 10 minutes with no verdict: no check run, or a needed job not succeeded while none is failed or unfinished), `pr-blocked` (the scheduler blocked a ready pull request; routed to the owner's builder role), `train-red-unclassified` (the lead's: red 15 minutes with no class), `failure-class-new` (the first train to carry a class and, once more, the second, each within 2 hours of its last change; routed to the lead, each line once), `issue-no-seat` (for the lead, once for each issue and role label: an open backlog issue no builder seat can start, `issue-no-seat issue:<N> retired|no-seat|capability <role or capability>`; a role label with characters outside `a-z`, `0-9` and `-` prints as `unknown`), `agent-error`, `factory-idle` (Paseo reports agents, none works, no PR or train is open), `ask-open` (for the lead, past due or over 2 hours) and `collector-stale`.
+From `state.json` (no network): `pr-waiting` (ready or queued over 30 minutes while a slot is free, 20 for a priority pull request), `smoke-red`, `landing-health-red` (the project's `actions` hook reported `landing:health` as `failed`: `landing-health-red landing:health <reason> <minutes>`, aged from the hook's `since` (kept as the collector-only `failing_since`), or from when the factory first saw it failed when that is missing, invalid or in the future; the reason is kept as the collector-only `landing_reason`; a reason outside `[a-z0-9-]` prints as `unknown`; for the lead, once per reason, cleared when the hook reports `ok`), `gate-budget` (only a gate on main's head; an older one is superseded), `reset-over-cap` (the reset job refused: its ask is open), `train-green-unmerged` (a train PR green for 15 minutes or more and not merged, since Mergify takes up to about 10 minutes to land a green train; green means every job a train needs to land has succeeded and no check failed or is unfinished; none is said while the project's `merge-freeze` probe reports the base frozen, and the 15 minutes start again when the freeze lifts), `train-red` (a train's checks failed or timed out, with the failed jobs and the run; a cancelled job (unless its annotation says it hit its `timeout-minutes`, which Actions also reports as cancelled), the roll-up that failed only for it, `train-watch` and advisory jobs are no failure, so a batch Mergify superseded is silent, until the fold has a `failure_class`; a red train that a newer one replaced counts as closed, here and for `train-red-unclassified`), `train-stalled` (checks pending over 45 minutes without any CI job starting or finishing, measured from `ci_activity`, the latest job `startedAt`/`completedAt` in the rollup, falling back to `since`, or over 10 minutes with no verdict: no check run, or a needed job not succeeded while none is failed or unfinished), `pr-blocked` (the scheduler blocked a ready pull request; routed to the owner's builder role), `train-red-unclassified` (the lead's: red 15 minutes with no class), `failure-class-new` (the first train to carry a class and, once more, the second, each within 2 hours of its last change; routed to the lead, each line once), `issue-no-seat` (for the lead, once for each issue and role label: an open backlog issue no builder seat can start, `issue-no-seat issue:<N> retired|no-seat|capability <role or capability>`; a role label with characters outside `a-z`, `0-9` and `-` prints as `unknown`), `issue-never-starts` (for the lead, once for each issue and cause: any other open issue dispatch skips for a lasting cause, the status report's `Dispatch never starts` list, `issue-never-starts issue:<N> <cause> 0`, with only the issue number and a fixed cause code printed), `agent-error`, `factory-idle` (Paseo reports agents, none works, no PR or train is open), `ask-open` (for the lead, past due or over 2 hours) and `collector-stale`.
 A green merge queue draft stacked on one that still runs is not unmerged: Mergify merges a stack in order.
 `crewmill watch` prints `NOTE train-waiting train:qN waiting on qM` for it instead (`--all` leaves `NOTE` lines out, so they wake nobody), and the 5 minutes start when the last draft ahead of it moves.
 While the GitHub collector's last run failed (its heartbeat is `ok: false`: the quota floor skips its runs, say), the trains and pull requests in state are as old as its last good run, and a draft that merged since still reads pending.
@@ -1014,6 +1410,10 @@ The range is `unknown` when the last 100 runs hold no green one or the commits c
 Staging deploys on demand only since 2026-12-03, so `staging-push-red` gets no new runs to read: whoever dispatches a staging run watches it.
 A probe that cannot run says nothing: an unreachable GitHub is not a red staging.
 `crewmill watch` without `--all` or `--push` prints only the state lines.
+With `--only`, a pass runs only the probes that can give one of its kinds (`watch-operations.ts`).
+A pass that keeps none of the push-and-nightly hook's kinds (`health-not-ok`, `ci-host-unreachable`, `staging-push-red`, `main-push-red`, `main-revert`, `actions-budget`, `review-gates-red` and the four `nightly-*` kinds) does not run that hook.
+The quota is read only for `quota-low`, the Actions budget only for its incident and the run kinds it can hold (`BUDGET_KINDS`), and the merge bypass, queue draft, scratch root, backup and launchd job probes only for their own kinds.
+Without the hook's answer, a `--push` pass tells the hardware probe that something else answered when GitHub answered the quota read, which costs no quota; `--all` still asks the hook for its reachability check before it runs the hardware probe.
 The fleet controller reports sustained GitHub failure separately: Platform hears at three consecutive failed passes or 15 minutes, and the desk hears after an hour.
 A successful pass clears the outage.
 
@@ -1038,6 +1438,8 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 
 - `smoke-red`, `landing-health-red` (once per reason), `health-not-ok`, `app-product-checkout`, `collector-failing`, `collector-stale`, `agent-error` and `ci-host-unreachable` go to the desk once until the condition clears.
   A collector heartbeat older than ten minutes is deferred while both its own age and a measured live collect PID are younger than the periodic run ceiling.
+  The watch prints `NOTE collector-stale collector:<name> held <min>` for a deferred one, and that held line keeps the alert's send mark, so a collect tick that drifts between live and absent around the watch tick does not send the same `INCIDENT` again.
+  The mark clears only once the heartbeat is fresh, so a later stale episode alerts again.
   The shared collect launchd label comes from the installation root's reviewed product settings, including named or legacy installation prefixes, so all secondary projects probe the same job.
   An absent, overdue or unreadable tick, or a running retry after a failed exit, leaves stale heartbeats eligible for alerts.
   A collector whose heartbeat reached the ceiling still alerts during a live tick, as does the separate GitHub collector failure lasting thirty minutes.
@@ -1057,13 +1459,18 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   The collector checks the watch job so that job can fail and still be reported.
 - `pr-waiting` goes to the pull request's owning builder, or to the log when no owner can take it.
 - `approved-waiting` goes to the live owning builder, or to the lead when no live builder owns it, once per head and set of conditions, when a pull request the factory asked Mergify to queue (or labelled `queued`) has waited 20 minutes, counted from the later of the request and the check's end (`queueDeadSince`), with a required queue check that ended without success, or that never ran while no check run on the head still runs (the collector's `queueDeadChecks`; a commit status is no running check); the line names each condition, such as `check-success=Pre-queue checks (cancelled)`, and a pull request labelled `dequeued` and not `queued` is not waiting.
+- `runner-pool-wait` goes to the live owning builder only, never to the lead, once per head and pool, when one of the pull request's CI jobs has waited past its pool's limit for a self-hosted runner while every online runner of that pool is busy ([runner pool waits](#runner-pool-waits)); with no live owner it is logged.
 - `checks-not-requested` and `checks-missing` go to the live owning builder only, never to the lead, once per head, in a project with `checks.request`, and wait for an owner that is not live: the first when a ready head whose cheap checks passed has had no request for the hand-off wait of a CHANGES verdict (30 minutes, 15 for a priority pull request), the second when a requested head's grace passed with an `alsoRequired` or requested check that never ran on it.
+- `pr-deadline` goes to the live owning builder only, once per deadline, when the pull request mover gives it until a time to push the fix of a `CHANGES` verdict or to complete a Self-check that names another head ([below](#the-pull-request-mover-pr-moverts)); `pr-unrouted` goes to the lead once per head, cause and reason when such a fix could not go to a seat (no seat free, a free seat the task runner cannot start yet, none took it, the take-over seat missed its own deadline, the hand-off was refused, the round limit is spent, or no open issue of a builder area is linked).
 - `pr-conflict` goes to the owning builder once per head when a ready, approved or queued PR conflicts with the base and its other queue checks pass or cannot start until the conflict is resolved; with no builder role owning it (the lead's own pull request, or one with no owner markers) it goes to the lead, marked `priority:` when the PR has the train-priority label.
   Once the base is merged, a clean merge keeps the approvals, the factory asks any re-review the new patch owes (`review-ready`), and auto-queue queues it on approval.
+- `merge-base` goes to the live owning builder only, once per head, when an approved pull request still conflicts with the base past the [pull request mover's](#the-pull-request-mover-pr-moverts) limit, a conflict dequeue included, and names up to ten conflicting files from a merge of the head with the base's tip; with no live builder owner it is not sent, and the hand-off passes give a gone owner's pull request, or the lead's own, to a builder seat.
   The GitHub collector refreshes these PRs in its batched rollup, so a change to the base alone can surface a conflict.
   `crewmill status` shows the blockers alongside approved PRs and queued PRs waiting for a draft.
-  Ten minutes after a head is ready (the clock restarts on each push, so the head has not moved for that long), a review it owes that nobody asked for is asked by the factory (`review-ready`) once the Draft checks passed on that head (the check notice's record, or the head's own Draft runs when that record has none, as for a pull request with no live owner) and the Self-check for that gate is complete.
-  The factory writes the `Head:` line itself only when it is missing from an otherwise complete Self-check, or names an earlier head whose own change is this head's, each against its merge base (only base merges since, the approval-carry rule); then it asks.
+  Ten minutes after a head is ready (the clock restarts on each push, so the head has not moved for that long), a review it owes that nobody asked for is asked by the factory (`review-ready`; a draft's is the [pull request mover's](#the-pull-request-mover-pr-moverts)) once the Draft checks passed on that head (a green the check notice told for it, or else the head's own Draft runs) and the Self-check for that gate is complete.
+  A red the check notice told is read again too: it records what was told, and a later run's green is told only to a live owner, so a red told before its owner ended would otherwise stand for a green head.
+  The factory writes the `Head:` line itself only when it is missing from an otherwise complete Self-check, or names an earlier head whose own change is this head's, each against its merge base (the approval-carry rule), or an earlier head of its own since which every commit of the pull request's own is a merge (the mover's rule 1, which covers a merge that resolved a conflict); then it asks.
+  The two compares of the base with each head that rule reads are read once per head in a pass.
   Otherwise `review-self-check` tells the owning builder, or the lead when no owner is live, exactly what the Self-check lacks, once per head and gate; at most ten pull request bodies are read in a pass.
   `review-ready.json` keeps each such head so it is not read again: one already told about waits for its owner to ask the review, and one whose Draft checks were not green is read again after five minutes.
   `review-waiting` goes to G5 after two hours waiting on the current ready head, and the review is then asked whatever the Self-check says.
@@ -1072,6 +1479,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   A head needs G6 when its labels say so or when the paths it changes match the product's own rule (`guarded-paths`, the rule `Review gates` applies).
   G6 is also required after an incomplete file read or when the PR reaches the gate's 300-file limit.
   The collector reads the paths when G5 approves, `crewmill status` lists such a pull request under "waiting for review" (or in the queue) as "waiting for G6" with its other queue blockers kept, the builder check-in says the same, and `labelsNeedG6`, `g6Needed` and `g6Missing` in `review-facts.ts` are the one factory copy of the decision.
+- `pr-stalled` goes to the lead as a `DECISION` once per head and state, when the [pull request mover](#the-pull-request-mover-pr-moverts) has no action left on a state that has outlived twice its limit; the hint names the pull request, the state, its age and what was tried.
 - `review-queued` goes to the lead once per review request and reason when a request has stayed queued `notices.reviewQueuedMin` minutes, and again when the reason changes ([a review that stays queued](#a-review-that-stays-queued)).
 - `ask-open` goes to the desk as a decision.
   `gate-budget` and `reset-over-cap` stay in the log because the reset job acts or opens an ask.
@@ -1171,7 +1579,7 @@ A failed send is not recorded, so the next run tries again; a line that disappea
 `watch/install.sh --uninstall` removes the job.
 
 Before it sends, the job runs `crewmill nightly`.
-With a merge-freeze probe configured, the factory admits the nightly at 03:05 UTC on the configured base with `nightly=true` and `pool=<runner.nightlyPool>`.
+With a merge-freeze probe configured, the factory admits the nightly at 03:05 UTC on the configured base with `nightly=true` and `pool=<runner.nightlyPool>` (empty for a project with no `runner`).
 An active freeze, a release-candidate run (a `Full CI` dispatch on the base or any branch, or any dispatch of the CI workflow on a `release/*` branch or a `release-*` tag, whatever its title), or an active main CI safety net defers it until the hold clears.
 The factory runs at most one heavy full run at a time: a release run first, then the safety net, then the nightly.
 While the project's release tool keeps `release-window.json` in the factory home (name, branch, opened, expires; written on cut, refreshed on each release step, removed on deploy or `window close`), the nightly and the main CI safety net both wait, until its `expires` and never more than 12 hours after the file was last written.
@@ -1192,8 +1600,92 @@ A project that declares no `nightly-dispatch` hook (trigger `watch-tick`) has no
 `nightly-overdue` is an incident after 30 hours without a passing nightly or a recorded release substitute.
 `main-green-overdue` goes to the lead from 12 hours without a green full run on main, and again every 24 hours while it lasts ([Main health](#main-health-stop-the-line)).
 `release-runner-wait` reports release jobs queued without a runner for over ten minutes and lists the run and job IDs occupying the configured release pool.
-`queued-no-runner` goes to the lead once per workflow run whose status is `queued` for over an hour and whose unassigned queued job `runs-on` labels no online repository or owner runner carries, naming the repository, run link, workflow, job labels and concurrency group (plus `owner-runners:unreadable` when the token gets HTTP 403 on org runners, or `repo:<repo> runners-unreadable` when repository runners return HTTP 403), and clears once the run starts or ends.
-It filters queued runs server-side with `created<=now-1h`, reads runners at most once per repository and owner per pass, and caches per-run job reads for 30 minutes in `queued-runner-watch.json` (up to five uncached job reads per pass).
+`queued-no-runner` goes to the lead once per `queued` or `in_progress` workflow run that has an unassigned `queued` job waiting over an hour whose `runs-on` labels no online repository or owner runner carries, naming the repository, run link, workflow, job labels and concurrency group (plus `owner-runners:unreadable` when the token gets HTTP 403 on org runners, or `repo:<repo> runners-unreadable` when repository runners return HTTP 403), and clears once the job starts, a matching runner comes online or the run ends.
+It makes two server-side filtered run-list calls per pass (`status=queued` and `status=in_progress`, each with `created<=now-1h`), skips runs whose latest attempt started within the hour, reads runners at most once per repository and owner per pass (only when a candidate job has waited over an hour), and caches per-run job reads for 30 minutes in `queued-runner-watch.json` (re-reading on a `queued` to `in_progress` transition or before alerting from an unconfirmed cached `in_progress` entry), capped at five uncached job reads per pass across both statuses.
+
+### Runner pool waits
+
+A pool is the set of online self-hosted runners, the repository's and its organisation's, that carry every `runs-on` label of a job; a GitHub-hosted label is no pool, and a job no online runner can take is `queued-no-runner`'s.
+The routed watch tells a pull request's owner when its job waits on a full pool (issue 3, rule 7), so a wait that is the pool's is not taken for a broken change, and nobody re-runs or pushes to restart it.
+The line is `ACTION runner-pool-wait pr:<n> <head>:<pool> <minutes> free:<free>/<total> job:<id>`, with the pool's labels, followed by a sentence that says the same in words.
+When the organisation's runners cannot be read (HTTP 403), the pool counts only the repository's runners and the line ends `org-runners:unreadable`, so its sentence says the pool may be larger.
+A job's limit is `notices.runnerPoolWaitMin` minutes (default 30; 0 turns the line off), or a pool's own limit in `notices.runnerPoolWaitMinByLabel` by one of its labels, the smallest that applies.
+It reads only the heads of open pull requests whose checks are pending and that the [pull request mover](#the-pull-request-mover-pr-moverts) first saw at least the smallest limit ago, at most three heads a pass: a head's unfinished runs and their jobs, and the runners once a job is past its limit, each reused for five minutes (`runner-pool-watch.json`).
+A failed read, or a damaged `pr-mover.json`, keeps the open lines rather than sending them again later.
+The three-hour task check-in names the same wait in its diagnosis ([the task runner](#the-task-runner-crewmill-recycle)).
+
+### The pull request mover (`pr-mover.ts`)
+
+The routed watch job (`--only routed --notify`, with the review queue on) runs one pass over every open pull request of the project on each tick, so the factory owns each one's progress from draft to merged (issue 3).
+It derives a state for each from facts the factory already holds: the collected state, the review queue's rows and the check notice's record, with no GitHub read.
+A told red makes a draft `draft-red` until a read finds its head green: the pass reads a red draft's checks itself, at most every five minutes, once its owner is away or the red has stood past its limit, since the check notice tells a later green only to a live owner.
+The states are `draft-red`, `review-blocked`, `review-owed`, `in-review`, `changes`, `approved-dirty`, `approved-waiting` and `queued`, with `held` for a `hold` label and `working` for a head that is its owner's with nothing due.
+`pr-mover.json` in the factory home keeps, per pull request, its head and when a pass first saw it, the state and since when, who owns the next step, the gates read on the head and the actions taken on it.
+A new head starts a new record, so its clock starts again.
+Each action is recorded before it is taken, and each also leaves a fact behind (a queued review row, a body with its head line, a watch notice receipt), so a missing or damaged file starts again from the facts without repeating one.
+The pass runs under `pr-mover.lock`, writes the file whole, and logs the GitHub requests of each pass and each hour in it, so its share of the shared quota is measured.
+In the factory's own repository, which holds every project's pull requests, it handles only one whose body names this project's builder, as the recovery passes do.
+
+Build step 1 acts on a draft, which no other pass moves; a ready pull request's review stays the review-ready pass's (`review-ready`, above).
+A draft whose head has not moved for ten minutes, with no `hold` label, a gate owed and no review in progress for it, first needs green checks on its head: a green the check notice told, or the head's own Draft checks runs (Factory CI in the factory's own repository, or the required checks where the repository runs neither), read again after five minutes while not green.
+Then the pass reads the body and the gates the head needs, at most ten pull requests a pass.
+With a Self-check complete for every gate the head needs, it asks the owed gates itself through the owner's own request path (`crewmill review '<repo>#<pr>' --head <head>`), so the round limit, the check request and the carried approvals apply as they do to the owner.
+A request that failed for a passing reason (the review queue busy, a read failed) is made again after ten minutes, at most three times on a head; a refusal is not.
+When only the `Head:` line is missing, on a Self-check that names no head, a head whose own change is this head's (the approval-carry rule), or a head since which only merges came (rule 1), it writes the line, once per head, and asks.
+Otherwise the owner gets `review-self-check` once per head and gate with what the Self-check lacks, the same line the review-ready pass sends, and the pass reads the body again every ten minutes, so a Self-check completed without a push is asked.
+An ask the pass recorded but never finished (it stopped mid-ask) is settled by the next pass: with a review row for its head from every gate it asked, it reached the queue and is done; otherwise it is lost, and asked again as a failed request is, within the same three tries, while a gate already queued keeps its row.
+Build step 3 routes a fix that waits on its owner to a seat, with a deadline (rule 3), on a ready pull request or a draft of a builder's branch.
+The fix is a `CHANGES` verdict on the head, or rule 1's stale head: a Self-check complete but for a `Head:` line that names another head whose change since is more than base merges, which the factory may not replace.
+A live builder owner has 30 minutes from the verdict (15 for a priority pull request), or 10 minutes from the `review-self-check` line for a stale head, then gets `pr-deadline` with a time another 30 (or 15) minutes on.
+When that time passes with no push and a builder seat with no session (first or second) can take the linked issue, the factory hands the fix over: it tells the owner session at once to stop pushing to the branch, then records a recovery marked `handoff` and `takeover` from that exact owner, which releases the owner's claim on the issue.
+Such a seat counts as free only when the task runner could start it now, by the one check both share (`start-room.ts`): no cap reached with the sessions Paseo lists now, the owner included (the builder cap, the project's, the installation's with the room it keeps for reviews; the second-session limit never applies, since the seat has no session), and no hold on a fresh start of the issue (`task.startWaves` empty or without the issue's wave; main health's pause lets a takeover through, as it does any recovery).
+A seat the runner could not start leaves the fix with its owner for now, the pass logs why, and the lead gets `pr-unrouted` with `no-room`, once for the head and cause; what lasts only one runner tick (its starts per tick, a busy launch lock) does not hold a takeover.
+Such a refusal often lasts only minutes (a review that fills the installation's cap, a sibling project's builder, a queued review in the reserve), so `no-room` keeps the takeover open: each later pass tries it again and hands the fix over once a seat can start, with no second `no-room` line, even if the free seat is taken meanwhile; the lead can still fix the pull request, hold it or rule on it first, and a push by its owner starts a new head.
+The task runner then starts that seat for the issue as for any recovery, with the verdict or the Self-check work in its prompt, and `crewmill-task adopt` moves the owner markers to it; a still-listed owner does not hold the issue, and a takeover from any other owner, or of another head, is refused.
+A refused hand-off tells the owner the pull request stays its own, and tells the lead.
+A gone owner's fix goes to a seat at once (the verdict's own recovery usually recorded it already).
+A live owner the task check-in found silent (woken and still silent after another reply wait, or closed or gone at the check-in; `silentSince` in `check-in-diagnosis.ts`, read once a pass) after its fix started is past its deadline already unless Paseo lists it in a turn now, so its fix is taken over at once in the same way, and its stop line says it stayed silent; a session drops off that list once it answers in its handover, is seen in a turn, or pushes.
+Before telling an owner to stop, the pass reads the pull request once: a head that moved, or a stale Self-check that lacks more or less than its head line, is left to a later pass (the Self-check's own body recheck still asks a fixed one), and a base other than the base goes to the lead as `refused`.
+The seat that takes a fix over gets its own `pr-deadline` at once, and when it lets that pass too, or when no seat takes a hand-off within the same wait, or when no seat is free at the owner's deadline (`no-seat`: every seat that could take the issue has a session, which is final for the head and cause), the lead gets `pr-unrouted` instead; a head is taken over at most once.
+A `CHANGES` verdict waits while another gate still reviews the same head, a round past the review policy's limit goes to the lead and never to a seat, and a pull request held by a decision is left alone.
+The lead's own pull request, and one on a branch no builder slot names, stay the [seat hand-off](#the-factory-hands-a-stalled-pull-request-to-a-seat)'s.
+The pass reads Paseo's listing at most once, and only when a fix is due or a build step 4 state needs its owner.
+
+Build step 4 acts on an approved head once its state has lasted its limit, counted from when a pass first saw the state on that head, so a push starts it again: 15 minutes for `approved-dirty` and for `approved-waiting`, or 10 and 5 for a pull request with the train-priority, queue priority or release-critical label.
+`approved-dirty` is an approved pull request whose only queue blocker is a conflict with the base; a `dequeued` label with no `queued` one counts it out of the queue whatever train the facts still name, so a conflict dequeue is one.
+Its live builder owner already had `pr-conflict` at once; past the limit, the pass reads the pull request and the base's tip, merges them in a scratch repository, and gives the owner `merge-base` once per head with up to ten of the conflicting files.
+A head that merges cleanly by then is merged again after five minutes, while the collected facts catch up, at most three times on a head, since GitHub and the scratch merge can disagree for good.
+A pull request on a release branch, or whose owner session is gone or is the lead (or the session listing is unreadable), gets no line: the hand-off passes give a gone owner's or the lead's own to a builder seat ([below](#the-factory-hands-a-stalled-pull-request-to-a-seat)).
+Once the base is merged, a clean merge carries the approvals; otherwise the review-ready pass moves the Self-check's `Head:` line over the merges (rule 1) and asks the re-review, which is the delta review of the merge when an approval of an earlier head stands.
+`approved-waiting` acts on an approved draft with green checks, where each gate the head needs (at least one) gave its latest verdict as an approval of this very head, whose owner session is gone (closed, stopped, or no longer listed by Paseo) or is the roster's lead: the factory takes the owner's landing step and marks it ready, through the same GraphQL mutation auto-queue uses, after a fresh read finds it open, still a draft on this head of the project's own repository and not held.
+It leaves a draft whose owner is a live builder or that has no owner marker, one that needs no gate or holds only an approval carried from an earlier head (auto-queue holds the same for promoting a draft), one whose approval lists fold-in items still to push, one held by a recorded decision, a lead handoff or an open ask on its issues, and one not on a landing branch.
+For an approved draft whose checks the pass has not seen green, it reads them only when it would mark that draft ready and its head has settled.
+A failed mark is tried again after ten minutes, at most three times on a head, and so is a mark a stopped pass left unfinished on a pull request still a draft (one GitHub shows ready is done).
+The later build steps act on the other states.
+
+#### Stalled: the lead hears when the mover has nothing left to try
+
+Each state has a limit, for a normal and a priority pull request (`STATE_LIMIT_MIN`, the design's table): `draft-red` 60 and 20 minutes, `in-review` 45 and 20, `changes` 30 and 15, `approved-dirty` 15 and 10, `approved-waiting` 15 and 5.
+The two the table acts on at once are measured from the wait before their action: `review-owed` from the ten-minute settle time, `review-blocked` from the 30 (or 15) minutes an owner has for a fix.
+When a state the pass acted on has lasted twice its limit on the head, at least one limit has passed since the pass's last action, and the pass has no action of its own left, the lead gets one `pr-stalled` line for that head and state (`pr-mover-stalled.ts` decides; the pass records the report before it gives the line to the routes).
+No action is left:
+
+- on a draft's `review-owed` once its last ask was refused, found nothing owed, reached the queue and ended with no verdict, or failed or was lost three times;
+- on a draft's `review-blocked` once its owner was told what the Self-check lacks and no ask is left to make again (a stale `Head:` line on a branch build step 3 routes is step 3's until an ask follows it);
+- on `approved-dirty` once its owner was told to merge the base, or the scratch merge found the head clean three times while GitHub still calls it conflicting (`merge-check:clean(3)`);
+- on `approved-waiting` once the pass marked the draft ready, or its marks failed or were lost three times.
+
+The line names the state, its age in minutes and what was tried, as `<kind>:<result>` with a count past one (`ask:error(2),ask:lost`).
+A pull request a recorded decision or lead hand-off holds is not reported, a new head starts the clock again, and a `hold` label is the `held` state, which has no limit.
+A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', a `CHANGES` fix (`changes`) and a stale `Head:` line are build step 3's, which tells the lead itself (`pr-unrouted`) when no seat takes one, and the pass has no action on `draft-red` but reading its checks again.
+Step 3's deadline, hand-off or `pr-unrouted` line on a head holds no other state's report, and a stale `Head:` line on a branch step 3 does not route (one no builder slot names) is reported as any other gap.
+
+#### Measuring the mover
+
+`pr-mover.json` keeps a week and a day of hours: each hour's passes, GitHub requests and the actions taken by kind.
+The lead-message ledger (`lead-messages-<month>.jsonl` in the factory home, `lead-messages.ts`) gets one line for each message delivered to the lead's session, with no text: when, by which path, and its kinds.
+A watch message counts the route kind of each of its lines; a message sent with `sendToRole` (`crewmill send lead`, or a factory pass) counts its first word (`decision`, `blocked`, `incident`, `owner`, ..., else `other`).
+`crewmill mover-report [--days <1-8>]` prints the last days' passes, requests against the 5,000 an hour the account shares, actions by kind, and lead messages by day and kind, for the week's measurement the design asks for.
 
 ## Main CI safety net
 
@@ -1401,7 +1893,7 @@ Use wave names without the `wave:` prefix, for example `startWaves: [factory]`.
 Omit the setting to allow every wave, or set `startWaves: []` to pause all fresh starts.
 With a list configured, an issue without a wave label waits too.
 A `main-red` or `train-priority` issue starts whatever its wave, even with none; every other start gate still applies, `startWaves: []` still pauses it, and a `release-critical` issue keeps to its wave (issue 505).
-A main-red or train-priority issue that nobody claims and no open pull request names, and that is not held, blocked or deferred, but that dispatch still cannot start (no builder role label, a report-only role, off the backlog, a bundle member taken, unfinished dependencies or waits, an empty start wave list, or a main health pause it is outside of) reaches the lead as one `ESCALATE:` line once it has been skipped for 15 minutes, naming the reason (`priority-skips.ts`).
+A main-red or train-priority issue that nobody claims and no open pull request names, and that is not held, blocked or deferred, but that dispatch still cannot start (no builder role label, a report-only role, off the backlog, a landing that left it open, a bundle problem or a bundle member taken, unfinished dependencies or waits, an empty start wave list, or a main health pause it is outside of) reaches the lead as one `ESCALATE:` line once it has been skipped for 15 minutes, naming the reason (`priority-skips.ts`).
 `priority-skips.json` keeps each such issue's current cause and since when; the escalation key is `priority-issue:<issue>:<cause>`, so a new cause is a new escalation with its own 15 minutes.
 A retired or unserved role, or a capability no builder slot has, is left to the `issue-no-seat` notice, so the lead hears of it once.
 The check runs after the pass has recorded its sightings, and a failure in it is logged as `FAILED: priority skip check: ...` without stopping the pass.
@@ -1507,12 +1999,19 @@ The runner sends one follow-up when all the declared issues and pull requests cl
 After three hours the recycle job sends a live task session one elapsed-time check-in and asks for a short status in the current section of its handover.
 The idle reminder takes priority when both are due, and the check-in waits during its reply window.
 The desk receives one `BLOCKED` notice with the slot, issue, elapsed time and status, or a missing-reply note after one recycle interval.
-The notice also says whether the session is in a turn, idle, closed or gone, and lists its open pull requests with their heads and when they last moved.
+A missing reply is diagnosed first (issue 3, rule 6): a session at rest (idle and loaded) is woken once with each of its open pull requests' state from `pr-mover.json`, how long it has been in that state, the step that state asks of its owner (red checks to fix, a CHANGES verdict to answer, a Self-check to complete, the base to merge, a landing step to take), and any runner pool wait of its jobs, and asked again for its reply.
+The desk hears of it only when it stays silent for another reply interval after the wake (`wokeAt` in the check-in's record in `task-costs.json`), whether the wake started a turn or not.
+A wake that could not be delivered is tried again on each pass, and after two reply intervals of failures the desk is told instead, with a note that the wake could not be delivered.
+A session in a turn, closed or gone is not woken.
+The heads' runs are read at most once before the wake and once after it, and not at all while the notice already waits in the task digest, so a retried delivery reads no more of GitHub; the wait each read found is kept on the record (`pools`) and counted to the time of a retried wake or line.
+A session that stays silent after its wake, or is closed or gone when the notice goes, is recorded silent (`silentAt`; `silentSessions` and `silentSince` in `check-in-diagnosis.ts`), so the seat routing can treat it as no live owner and hand its pull request on; a session in a turn is at work and is not.
+Silence ends on a sign of life, read from local facts on every pass: the session's own answer in its handover, a turn, or a push to a head the notice recorded.
+The notice also says whether the session is in a turn, idle (and when it was woken), closed or gone, and lists its open pull requests with their heads, each one's mover state and its age, a job of its head that has waited past its pool's limit while every runner of the pool is busy (`waiting 43 min on runner pool self-hosted,ci-light: 0 of 2 runners free`, [runner pool waits](#runner-pool-waits)), and when they last moved.
 A missing reply does not reach the desk while the session's work moves: a head pushed since the check-in, or a review, check, queue or landing change on its pull request, holds the notice until an hour passes with neither, since a stale handover is not a blocked builder.
 A final review of a current head that the review runner gave up on after the check-in counts as such a change, since the factory then tells the builder to ask again.
 Nor does it reach the desk while the factory or CI holds the work: one of the session's pull requests is in the merge queue, has its checks queued or running on its current head, or has a final review of that head queued or running.
 A factory pull request that conflicts with its base waits on nothing, since GitHub runs no checks on it.
-Such a wait holds the notice however long it lasts: a wait past its own limit is reported by that wait's own notice (for example `approved-waiting` or `queued-no-runner`), not as a blocked builder.
+Such a wait holds the notice however long it lasts: a wait past its own limit is reported by that wait's own notice (for example `approved-waiting`, `queued-no-runner` or the owner's `runner-pool-wait`), not as a blocked builder.
 A review that stays queued holds the notice too, and its own [queued-review notice](#a-review-that-stays-queued) tells the lead once it has waited `notices.reviewQueuedMin` minutes, with why it waits.
 The builder's own `blocked` answer reaches the desk at once.
 The desk reads the handover for the builder's reason.
@@ -1532,6 +2031,7 @@ A session left behind (above) is resumed the same way while the pull request it 
 Its prompt says the session closed without its claim rather than that it reached the eight-hour limit, and it names the factory pull request as `<factory repository>#<n>` with `crewmill-task adopt factory-pr:<n>`.
 Until it is resumed, its issue is no slot's ordinary candidate, so no other slot starts it fresh even when its pull request is the factory's, which the collected state does not show.
 Its stop is dropped, with a `recycle.log` line and no notice, once its pull request closes or another session adopts it, once the lead clears an uncleared pull request's owner marker after the desk was told, or on the tick after the desk is told when recycle had already cleared a first stop's markers (`clearedAt`) and same-slot resume did not start (the issue is then any seat's, as one whose pull request no session owns); while a held or non-adoptable pull request waits or the open pull requests cannot be read, nothing is decided and the desk is not paged.
+When clearing an archived builder's owner markers fails transiently on GitHub (an unreadable open pull request list, a failed fresh GET, or an unconfirmed PATCH), recycle persists a pending clear record in `pending-owner-clears.json` and retries it on later ticks under the same `recordBatch` lock, hold, and live-owner guards until each pull request is cleared, closed, held, or adopted by another session.
 The recorded pull request is the session's own (its marker named the session before cleanup) and names its issue, by a reference or its `<slot>/issue-N-` branch; with none, no stop is recorded, and with several, the resume adopts one while `recycle.log` names the others and reports whether their owner markers were cleared for adoption.
 On the next tick with the slot empty, the job opens a workspace on the stopped session's own worktree and starts a fresh session of the same slot on the same issue, ahead of the slot's ordinary candidates and without the usual 30-minute gap or second sighting.
 The prompt names the saved copy of the handover in the factory home's `task-handovers/` directory, and tells the session to run `crewmill-task adopt pr:<n>` first, which moves the pull request's owner marker and the issue's claim to it, so review verdicts and queue notices reach it.
@@ -1617,7 +2117,10 @@ A project workspace is archived with `paseo workspace archive <id>` (never `--fo
 Every non-local workspace whose folder is one registered worktree, or inside it, is judged with the others on that worktree as one group: the group is archived only when every member qualifies, and then every member is archived in the same pass, because Paseo removes a worktree only with the last active workspace on it.
 Because `paseo workspace archive` also removes a clean worktree on disk, any non-local group whose worktree exists on disk or in git must also pass every worktree safety guard (excluding only its own workspaces and their verified agents) and stay unchanged in its fingerprint across the two passes.
 It never archives the lead's workspace, any workspace holding a current roster agent or a running/idle agent, or any workspace with an agent labelled `purpose=owner-brainstorm`.
-A project git worktree under the scratch root or the project's Paseo worktree folder is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours, and its `HEAD` is on an `origin/*` branch or is the head commit of a merged or closed pull request.
+A project git worktree under the scratch root or the project's Paseo worktree folder is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours, and its `HEAD` is on an `origin/*` branch, is the head commit of a merged or closed pull request, or is inside one.
+`HEAD` is inside a merged or closed pull request when GitHub lists that pull request for the commit and `git merge-base --is-ancestor` finds `HEAD` an ancestor of its final head, fetched as `refs/pull/<n>/head` (which GitHub keeps after the branch is deleted, writing no ref, not even one a configured fetch refspec would update, and no `FETCH_HEAD`) when it is not already in the checkout.
+A worktree often stops a few commits short of its pull request's final head, when a later session or a merge of the base branch pushed the last commit.
+A fetch that fails, or a final head that cannot be read, keeps the worktree.
 Every other worktree is logged with why it was kept and left untouched.
 When Paseo, the roster, `lsof`, git worktrees or the root checks cannot be read, the pass is refused and removes nothing.
 
@@ -1629,16 +2132,39 @@ A locked worktree whose workspaces are all finished, and which every other guard
 
 There are two lanes, each with its own part of `workspace-sweep.json`.
 The daily lane runs once a day over everything else and keeps `lastPass`, its listing, `held` and `armed`.
-The quick lane runs on every hourly tick over groups whose every agent is archived and whose worktree `HEAD` is the head of a merged or closed pull request: it judges them with a 1 hour unchanged window and every other guard, keeps only `quick` (its time and listing), acts only once the daily lane has armed, and archives a group listed by the previous quick pass at least 45 minutes earlier if it is unchanged.
+The quick lane runs on every hourly tick over groups whose every agent is archived and whose worktree `HEAD` is the head of a merged or closed pull request, or inside one: it judges them with a 1 hour unchanged window and every other guard, keeps only `quick` (its time and listing), acts only once the daily lane has armed, and archives a group listed by the previous quick pass at least 45 minutes earlier if it is unchanged.
 A finished workspace whose PR merged is so archived about two to three hours after its session is archived, instead of three to four days.
 Quick passes tell the lead nothing; the next daily summary counts what they did.
 Every pass rewrites `waiting`, the finished workspaces still there and why, which `crewmill status` shows as a count with the top reasons.
+A workspace kept because its `HEAD` is on no origin branch and in no merged or closed pull request (a detached `HEAD`, or a branch with no pull request) only a person can settle, so `crewmill status` also names those workspaces on a line of their own.
 
 `workspace-sweep/install.sh off|dry|on` installs the launchd job (`io.github.crewmill.workspace-sweep`), which ticks hourly, logging to `workspace-sweep.log` in the factory home.
 With `on`, the first pass is dry and logs what it would archive or remove; the next pass acts only on items listed unchanged within 48 hours, and stays dry (held) if any listed item was used again before arming, until a person removes `workspace-sweep.json`.
 `workspace-sweep.off` in the factory home stops it.
 A pass holds `workspace-sweep.lock` in the factory home, and a run that finds it held skips its pass.
 Every archive, removal and stop is logged with its reason, and one summary line a day is sent to the lead only when at least one workspace or worktree was removed or one process stopped.
+
+### On the standalone runtime
+
+On an installation set to `standalone`, the same job runs a pass of its own (`workspace-sweep-standalone.ts`) over the runtime's records in the installation home (`workspaces/` and `sessions/`) instead of Paseo's, once a day with no quick lane, keeping its state in `workspace-sweep-standalone.json`.
+It cleans up what archiving a session left: a worktree kept with uncommitted changes, a hard-stopped task's worktree archived with `keepWorkspace` that no session took over, and a record whose folder is gone.
+A worktree record is judged together with the local records inside its folder (a replacement's, or a resumed task's), as the runtime settles them together; any other local record is judged alone, and only its record is archived, never its folder.
+A group is kept while any live session works in it, by its record or from a folder inside the worktree (a successor that took the task over), while a turn of its sessions is still stopping, when one of its sessions is the lead's or on the roster or labelled `purpose=owner-brainstorm`, and for 48 hours after the newest of its records' creation and its sessions' activity and archive, the window in which a hard-stopped task is resumed in its worktree.
+A worktree goes only when it is in the runtime's `worktrees/` folder, this user's own real folder, registered in its repository, not locked or prunable, open in no process, clean (`git status --porcelain=v1 --untracked-files=all`) and unchanged for 48 hours in it and its gitdir.
+It is removed by the runtime's own archive: its sessions drop `keepWorkspace`, the last one archived settles the workspace as its own archive would have (`git worktree remove`, never `--force`), and every session record of the group's workspaces has its `workspaceKept` cleared; the branch keeps its commits, so a worktree whose changes are committed is removed whether or not they were pushed.
+A record whose folder is gone is archived the same way, after git forgets the worktree (`git worktree prune`).
+The first pass is dry, a later armed pass acts only on a group listed by the previous pass with the same fingerprint (its records, its sessions' states, and the worktree's `HEAD`, branch and newest change) after gathering every record again, a listed group used again before arming holds the sweep until a person removes `workspace-sweep-standalone.json`, and an unreadable record, roster, worktree list or `lsof` refuses the pass, as on Paseo.
+
+A finished worktree that only its uncommitted changes keep is told to the lead once per state of its changes (a pass on which another guard keeps it first does not forget what was told), and stays until they are committed or discarded, or until the owner releases it.
+`crewmill workspace-sweep release <workspace>`, run with the owner's OK, records the changes as they are, read as bytes (git's patch and each untracked file's content), so an edit in any encoding shows.
+A later pass whose every other guard lets the worktree go lists it, and the next one copies the changes into `kept-changes/<workspace>-<time>/` in the installation home (mode `0700`): `changes.patch`, which git writes itself (`git diff --binary --output=...`, never a configured external diff or text conversion, and in the default format whatever `diff.noprefix` or `color.diff` say), the untracked files under `untracked/`, and `kept.json` with the branch and `HEAD`.
+It then proves the copy before anything is removed: the changes read again are still the released ones, the saved patch and every saved file hold the same bytes, and the patch reverses cleanly in the worktree (`git apply --check --reverse`).
+On any doubt the worktree stays, the unproven copy is removed, the release ends at once and its group leaves the listing (even when a later group refuses the pass, so the next pass is not held), and the lead is told why.
+Only then is the worktree removed with `git worktree remove --force` (once, so a locked worktree still stays) and its records archived.
+Any change to the changes after the release makes it lapse, and the worktree stays until it is released again.
+Nothing removes `kept-changes/`: what is in it is the owner's to keep or delete.
+A read of the changes uses a private `.workspace-sweep-read-*` folder in the installation home, removed after the read; a later pass removes one a stopped pass left behind once it is an hour old.
+Ignored files go with a removed worktree, as with every `git worktree remove`.
 
 ## Program folder backup
 

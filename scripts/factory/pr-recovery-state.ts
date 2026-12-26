@@ -1,4 +1,5 @@
 import type { FactoryState, SubjectState } from './fold.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { FACTORY, PRODUCT, REVIEW_POLICY } from './project.ts';
 import { pendingFoldIns } from './fold-in-hold.ts';
 import type { CompiledReviewPolicy } from './review-policy.ts';
@@ -23,7 +24,14 @@ export type RecoveryNotice =
       /** The comment is an approval that lists fold-in items still to push (fold-in-hold.ts). */
       foldIns?: true;
     }
-  | { kind: 'conflict' };
+  | { kind: 'conflict' }
+  /**
+   * A draft's Self-check names another head than this one, and the change
+   * since is more than base merges, so the factory cannot write the `Head:`
+   * line (the pull request mover's rule 1): `stated` is the head it names,
+   * null for a line that names none.
+   */
+  | { kind: 'self-check'; stated: string | null };
 
 export interface PullRecovery {
   repo: string;
@@ -39,7 +47,26 @@ export interface PullRecovery {
    * stale; the head and the owner marker still must not change.
    */
   handoff?: true;
+  /**
+   * A hand-off from a live builder owner that let its deadline pass (the pull
+   * request mover, issue 3 rule 3): only with `handoff`. The owner was told to
+   * stop pushing before this was recorded, and its claim is released with it,
+   * so its liveness does not make the recovery stale either; the head and the
+   * owner marker still must not change.
+   */
+  takeover?: true;
 }
+
+/**
+ * Whether a recorded owner's liveness keeps a pull request from this
+ * recovery: it does not for a hand-off of the lead's own pull request (`role`
+ * the lead's marker), or for a takeover from a builder past its deadline.
+ */
+export const liveOwnerHolds = (
+  recovery: Pick<PullRecovery, 'handoff' | 'takeover'>,
+  role: string | undefined,
+): boolean =>
+  !(recovery.handoff && (role === 'lead' || recovery.takeover === true));
 
 /**
  * An approved head (or a queued one) that GitHub reports as conflicting with
@@ -91,6 +118,8 @@ export function recoveryMessage(recovery: PullRecovery): string {
       return `${notice.reviewer} CHANGES for ${url} at ${head}: ${url}#issuecomment-${notice.comment}. ${recovery.handoff ? `Check whether the other required gate has answered before pushing. Fix every finding in that comment, push, then ask the re-review with crewmill review '${repo}#${number}' --head <your new head>; the factory queues it once every required gate approves.` : 'Check whether the other required gate has answered before pushing.'}`;
     case 'conflict':
       return `${url} was approved at ${head} and now conflicts with ${PRODUCT.base}. Merge ${PRODUCT.base} into its branch, resolve the conflicts without other changes, push, then ask the re-review the review gates need with crewmill review '${repo}#${number}' --head <your new head>; the factory queues it once approved.`;
+    case 'self-check':
+      return `The Self-check of ${url} ${notice.stated ? `names head ${notice.stated}` : 'names no valid head'}, but its head is ${head} and the change since is more than merges of ${PRODUCT.base}, so its review cannot be asked. Run crewmill review '${repo}#${number}' --checklist, check the whole diff against every item, update the Self-check and its Head line for ${head}, then ask with crewmill review '${repo}#${number}' --head ${head}.`;
   }
 }
 
@@ -120,10 +149,16 @@ export function readRecovery(value: unknown): PullRecovery | undefined {
       (notice.reviewer === 'G5' || notice.reviewer === 'G6') &&
       id(notice.comment) &&
       (notice.foldIns === undefined || notice.foldIns === true)) ||
-    (notice?.kind === 'conflict' && Object.keys(notice).length === 1);
+    (notice?.kind === 'conflict' && Object.keys(notice).length === 1) ||
+    (notice?.kind === 'self-check' &&
+      Object.keys(notice).length === 2 &&
+      (notice.stated === null ||
+        (typeof notice.stated === 'string' && SHA.test(notice.stated))));
   if (
     validNotice &&
-    (recovery.handoff === undefined || recovery.handoff === true)
+    (recovery.handoff === undefined || recovery.handoff === true) &&
+    (recovery.takeover === undefined ||
+      (recovery.takeover === true && recovery.handoff === true))
   )
     return recovery as PullRecovery;
 }
@@ -207,7 +242,7 @@ export const handoffBranch = (ref: unknown): ref is string =>
   /^[A-Za-z0-9][\w./-]{0,199}$/.test(ref) &&
   !ref.includes('..') &&
   ref !== PRODUCT.base &&
-  !ref.startsWith(PRODUCT.mergeQueue.branchPrefix);
+  !productQueueEngine().isDraft({ branch: ref });
 
 /** Closed and stopped sessions may be adopted; every other listed status holds ownership. */
 export const sessionGone = (status: string) =>

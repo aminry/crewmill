@@ -50,7 +50,8 @@ export function builderPull(options: Options, action: Action): number {
       'PR changes require the current roster session for the builder role',
     );
   const sessions = ownerSessions(run);
-  const actor = sessions?.find(({ id }) => id === session);
+  // The actor must be live, so the live listing settles it.
+  const actor = sessions.live()?.find(({ id }) => id === session);
   if (
     !actor ||
     actor.archivedAt !== null ||
@@ -59,7 +60,7 @@ export function builderPull(options: Options, action: Action): number {
     actor.labels.role !== role ||
     hasParent(actor.labels)
   )
-    return refuse('PR changes require a live top-level Paseo builder session');
+    return refuse('PR changes require a live top-level builder session');
 
   let source: string;
   try {
@@ -75,7 +76,15 @@ export function builderPull(options: Options, action: Action): number {
     project: markedProject,
     malformed,
   } = readOwnerMarkers(source);
-  const previous = sessions?.find(({ id }) => id === owner);
+  // Only opening with another owner's marker needs telling an archived
+  // session from an unfamiliar id, the one case that reads the archive.
+  const previous =
+    action.kind === 'open' && owner && owner !== session
+      ? sessions.find(owner)
+      : undefined;
+  // A retry clears an unreadable archive, so do not blame the markers.
+  if (previous === null)
+    return refuse('could not read the session archive; retry');
   const archivedSource =
     previous &&
     previous.archivedAt !== null &&
@@ -91,7 +100,7 @@ export function builderPull(options: Options, action: Action): number {
         (markedRole && markedRole !== role)))
   )
     return refuse(
-      `use owner ${session}, role ${role} and project ${project}, or omit the markers to stamp this Paseo session automatically`,
+      `use owner ${session}, role ${role} and project ${project}, or omit the markers to stamp this session automatically`,
     );
   const body = withOwnerMarkers(source, session, role, project);
   const stamped = readOwnerMarkers(body);

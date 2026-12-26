@@ -1,0 +1,43 @@
+# Lead-led setup
+
+This note applies when the owner asks the lead to put a repository under the factory, or to finish or repair a setup, in conversation.
+The lead runs the same `crewmill setup` steps the owner would run in a terminal, and asks the owner only what it cannot answer from the repository.
+The design is "Lead-led setup" in [the setup plan](../plans/easy-setup-and-runtimes.md); the command and its steps are in the [factory reference](../../scripts/factory/README.md#setup-steps-crewmill-setup-and-the-doctor-crewmill-doctor).
+
+## Why approvals exist
+
+Every session runs with the owner's login, so the factory cannot stop a session from changing what the owner's account can change.
+A step whose changes touch GitHub repository settings, install or switch the installation's jobs, or start paid sessions is an approval step.
+From a session, setup makes such a step's changes only against a recorded owner yes to that step's exact plan, and the setup state keeps the owner's words and the time.
+The guard is that record, not a permission: an owner who wants a hard guard runs approval steps from their own shell, which needs no record.
+Only the project's seated lead (the roster's lead with `FACTORY_AGENT_ROLE=lead`) records a yes; any other session is refused an approval step outright.
+
+## The steps of a lead-led setup
+
+1. Read the plan: `crewmill setup <owner/repo> --plan --json`.
+   It changes nothing, the setup state included, and needs no approval.
+   Its format is `scripts/factory/setup/plan.schema.json`: per step the detection, every question with its suggestion and reason and whether it is still `open`, the exact `changes` with their `previews`, and `approval`.
+   `changes` is `null` while a question of the step is open.
+2. Ask the owner, in one message, every open question you cannot answer from the repository, each with its suggestion and reason.
+   Never ask for a question marked `secret` in chat: the owner answers it at a hidden prompt in their own terminal.
+3. Write the answers to a YAML file keyed by question ID, in the scratch root, and run `crewmill setup --answers <file> --dry-run` (or `--plan --json` again) to see every step's preview.
+4. Show the owner the preview of each approval step that has changes (`approval.digest` is not `null`), with what it does, and ask for an explicit yes.
+   Quote the owner's words exactly when you record them; a yes to one step is not a yes to another.
+5. Run `crewmill setup --answers <file> --yes --approve <step>=<digest> --owner-words "<the owner's words>"`, with one `--approve` per step the owner said yes to.
+   The run makes the steps that need no approval, records each approval in `setup-state.json` just before that step's changes, and makes them.
+6. Tell the owner what was done and what is next, from the run's output.
+
+## When a run stops
+
+- `needs the owner's yes`: the run reached an approval step with no `--approve` for it, and stopped before its changes.
+  Show the owner the preview above the message and run again with the digest it names once they say yes.
+- `now plans <digest>, not the <digest> the owner approved`: the step's plan changed since the owner saw it, often because an earlier step's changes moved what it detects.
+  Nothing of that step was changed and nothing was recorded; show the owner the new preview and ask again.
+- An approval is used once: a later run that plans the same changes again (after a revert, for example) needs a fresh yes.
+- A run whose `--approve` was not needed says so on stderr and records nothing for it.
+
+## What needs no approval
+
+- `crewmill doctor`, `--plan --json` and `--dry-run`, which change nothing.
+- Steps that make no change, and steps that are not approval steps (prerequisites, runtime, accounts, project, project file).
+- Any step run from the owner's own shell, where the owner's `--yes` or confirmation is the yes.

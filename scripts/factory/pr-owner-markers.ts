@@ -4,6 +4,7 @@ import {
   OWNER_MARKER_NAMES,
 } from './project.ts';
 import { UUID } from './review-request.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 
 const markerPrefix = (kind: keyof typeof OWNER_MARKER_NAMES) =>
@@ -178,22 +179,54 @@ export function withoutOwnerMarkers(body: string): string {
   return next;
 }
 
-interface Session {
+export interface OwnerSession {
   id: string;
   status: string;
   archivedAt: string | null;
   labels?: Record<string, string>;
 }
 
-/** Include archived sessions so an unfamiliar UUID can be distinguished from an archived one. */
-export function ownerSessions(run: Runner): Session[] | null {
-  const answer = run('paseo', ['ls', '--global', '--all', '--json'], {
-    timeoutMs: 5_000,
-  });
-  if (answer.code !== 0) return null;
-  let parsed: Session[];
+/**
+ * How long a session listing may take. The full one includes every archived
+ * session, so it grows with the installation's history: about 7,400 sessions
+ * (5 MB) took 5.5 s under load, past an earlier 5 s limit, and every owner check
+ * then read as "no live session". The live one gets the same limit, so a slow
+ * daemon does not fail a check the archive read would have passed.
+ */
+export const OWNER_SESSIONS_TIMEOUT_MS = 30_000;
+
+/**
+ * The sessions an owner check reads, each listing read at most once (a failed
+ * read is not retried). A listing that cannot be read or holds an unreadable
+ * or repeated entry reads as `null`, and every check fails closed on it.
+ */
+export interface OwnerSessions {
+  /** Every unarchived session, from the listing that stays small. */
+  live(): readonly OwnerSession[] | null;
+  /**
+   * Every session, archived ones included. It grows with the installation's
+   * history, so read it only when the live listing cannot settle a check.
+   */
+  all(): readonly OwnerSession[] | null;
+  /**
+   * The session with this id: from the live listing, else from the full one,
+   * which tells an archived session from an id Paseo never had (`undefined`).
+   */
+  find(id: string): OwnerSession | undefined | null;
+}
+
+function readSessions(
+  run: Runner,
+  runtime: AgentRuntime | undefined,
+  includeArchived: boolean,
+): OwnerSession[] | null {
+  let parsed: OwnerSession[];
   try {
-    parsed = JSON.parse(answer.stdout);
+    parsed = runtimeFor(run, { runtime }).list({
+      global: true,
+      ...(includeArchived ? { includeArchived } : {}),
+      timeoutMs: OWNER_SESSIONS_TIMEOUT_MS,
+    }) as OwnerSession[];
   } catch {
     return null;
   }
@@ -210,6 +243,36 @@ export function ownerSessions(run: Runner): Session[] | null {
   )
     return null;
   return parsed;
+}
+
+/**
+ * Owner checks read live sessions first (issue 140): a live owner, the common
+ * case, is settled without the archive, and only an id the live listing lacks
+ * needs the full one to tell an archived owner from an unfamiliar id.
+ */
+export function ownerSessions(
+  run: Runner,
+  runtime?: AgentRuntime,
+): OwnerSessions {
+  let live: OwnerSession[] | null | undefined;
+  let all: OwnerSession[] | null | undefined;
+  const sessions: OwnerSessions = {
+    live: () =>
+      live === undefined ? (live = readSessions(run, runtime, false)) : live,
+    all: () =>
+      all === undefined ? (all = readSessions(run, runtime, true)) : all,
+    find: (id) => {
+      if (!all) {
+        const listed = sessions.live();
+        if (!listed) return null;
+        const found = listed.find((session) => session.id === id);
+        if (found) return found;
+      }
+      const every = sessions.all();
+      return every && every.find((session) => session.id === id);
+    },
+  };
+  return sessions;
 }
 
 export interface OwnerPull {

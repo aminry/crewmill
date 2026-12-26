@@ -9,6 +9,8 @@
 // prompt, so it gets the message (lead, 2026-12-02) once no other session of its
 // role is awake and `paseo inspect` shows it unarchived. The watch job shares
 // the check but reloads nothing.
+import { recordLeadMessage, sentKind } from './lead-messages.ts';
+import { factoryPaths } from './log.ts';
 import {
   BUILDER_SEATS,
   matchOwnerMarker,
@@ -18,6 +20,14 @@ import {
 } from './project.ts';
 export { ROLE_LABEL, ROLE_NAMES };
 import type { Role, Roster } from './product.ts';
+import {
+  callerSessionId,
+  InstallationSettingsError,
+  RuntimeError,
+  runtimeFor,
+  type AgentRuntime,
+  type SessionDetail,
+} from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { isRetiredRole } from './schema.ts';
 
@@ -39,7 +49,18 @@ export const ownerRoleOf = (body: string) =>
 
 /** `--behavior queue` needs an agent sender; from outside one, `steer` joins the running turn. */
 export function sendBehavior(env: NodeJS.ProcessEnv): 'queue' | 'steer' {
-  return env.PASEO_AGENT_ID ? 'queue' : 'steer';
+  return callerSessionId(env) ? 'queue' : 'steer';
+}
+
+/** Whether the caller is the roster's current lead session. */
+export function isCurrentLeadSession(
+  env: NodeJS.ProcessEnv,
+  lead: string | undefined,
+): boolean {
+  const caller = callerSessionId(env);
+  return Boolean(
+    caller && lead && env.FACTORY_AGENT_ROLE === 'lead' && caller === lead,
+  );
 }
 
 /** Who may replace a running turn: the owner shell, or the roster's current lead session. */
@@ -47,9 +68,9 @@ export function mayInterrupt(
   env: NodeJS.ProcessEnv,
   lead: string | undefined,
 ): boolean {
-  const caller = env.PASEO_AGENT_ID;
+  const caller = callerSessionId(env);
   if (!caller) return !env.FACTORY_AGENT_ROLE;
-  return env.FACTORY_AGENT_ROLE === 'lead' && caller === lead;
+  return isCurrentLeadSession(env, lead);
 }
 
 interface Listed {
@@ -124,10 +145,11 @@ export function recipientProblem(
   unloaded?: (id: string) => string | null,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  if (!Array.isArray(agents)) return 'the paseo session list could not be read';
+  if (!Array.isArray(agents))
+    return "the agent runtime's session list could not be read";
   const agent = (agents as Listed[]).find((one) => one?.id === id);
   if (!agent)
-    return `${id.slice(0, 8)} is not listed by paseo (archived, or the roster lags a recycle)`;
+    return `${id.slice(0, 8)} is not listed by the agent runtime (archived, or the roster lags a recycle)`;
   const label = ROLE_LABEL[role];
   if (
     label !== undefined &&
@@ -164,25 +186,30 @@ export function recipientProblem(
  * already leaves archived sessions out; this is the second look before a
  * message wakes a session, and any doubt refuses.
  */
-export function reloadProblem(run: Runner, id: string): string | null {
-  const answer = run('paseo', ['inspect', id, '--json']);
-  let body: { Id?: unknown; Archived?: unknown } | null = null;
-  if (answer.code === 0) {
-    try {
-      body = JSON.parse(answer.stdout);
-    } catch {
-      // Not JSON: refused below.
-    }
+export function reloadProblem(
+  run: Runner,
+  id: string,
+  runtime?: AgentRuntime,
+): string | null {
+  let body: SessionDetail | null = null;
+  let kind = runtime?.kind ?? 'paseo';
+  try {
+    const resolved = runtimeFor(run, { runtime });
+    kind = resolved.kind;
+    body = resolved.inspect(id);
+  } catch {
+    // Unreadable or failed: refused below.
   }
-  if (body?.Id !== id || typeof body.Archived !== 'boolean')
-    return `${id.slice(0, 8)} is unloaded, and paseo inspect could not show whether it is archived`;
-  if (body.Archived)
+  if (body?.id !== id || typeof body.archived !== 'boolean')
+    return `${id.slice(0, 8)} is unloaded, and ${kind} inspect could not show whether it is archived`;
+  if (body.archived)
     return `${id.slice(0, 8)} is archived: a message would revive it`;
   return null;
 }
 
 export interface SendDeps {
   run: Runner;
+  runtime?: AgentRuntime;
   roster: Roster | null;
   env: NodeJS.ProcessEnv;
   out: (line: string) => void;
@@ -203,6 +230,8 @@ export interface SendDeps {
   joinTurn?: boolean;
   /** The clock for the turn age in the delivery line; defaults to Date.now. */
   now?: () => number;
+  /** The factory home whose lead-message ledger counts a message to the lead; the environment's home when absent. */
+  ledgerRoot?: string;
 }
 
 /**
@@ -211,6 +240,27 @@ export interface SendDeps {
 export function deskTag(role: string, env: NodeJS.ProcessEnv): string {
   const project = env.FACTORY_PROJECT_ID;
   return role === 'lead' && project ? `[${project}] ` : '';
+}
+
+/**
+ * Count a message delivered to the lead in the ledger of the factory home
+ * this process runs for (lead-messages.ts). Counting never stops a message:
+ * a home that cannot be named (a test's thin environment) counts nothing.
+ */
+function countLeadMessage(deps: SendDeps, message: string) {
+  let root: string;
+  try {
+    root = deps.ledgerRoot ?? factoryPaths(deps.env).root;
+  } catch {
+    return;
+  }
+  recordLeadMessage(
+    root,
+    'send',
+    [sentKind(message)],
+    new Date((deps.now ?? Date.now)()),
+    deps.out,
+  );
 }
 
 /** 0 sent, 1 refused or failed, 2 a usage error. */
@@ -243,7 +293,7 @@ export function sendToRole(
   if (message.startsWith('-'))
     return fail(
       2,
-      'the message may not start with "-" (paseo would read a flag)',
+      'the message may not start with "-" (a runtime command line would read a flag)',
     );
   if (!deps.roster)
     return fail(
@@ -268,14 +318,28 @@ export function sendToRole(
   const named = deps.roster[role];
   if (!named && !askerPrefix)
     return fail(1, `the factory roster has no ${name} in its roster`);
-  const listing = deps.run('paseo', ['ls', '--json', '--background']);
+  let runtime: AgentRuntime;
+  try {
+    runtime = runtimeFor(deps.run, {
+      runtime: deps.runtime,
+      env: deps.env,
+    });
+  } catch (error) {
+    // A runtime that cannot be made (an installation settings file that does
+    // not read) is a refusal, not a crash: a verdict that was posted still
+    // says its notice did not go.
+    if (
+      !(error instanceof RuntimeError) &&
+      !(error instanceof InstallationSettingsError)
+    )
+      throw error;
+    return fail(1, `not sent to ${name}: ${error.message}`);
+  }
   let agents: unknown = null;
-  if (listing.code === 0) {
-    try {
-      agents = JSON.parse(listing.stdout);
-    } catch {
-      // Not JSON: refused below.
-    }
+  try {
+    agents = runtime.list();
+  } catch {
+    // Unreadable or failed: refused below.
   }
   // A decision belongs to the session that asked. A later task in that role
   // must never receive the answer or note.
@@ -300,30 +364,34 @@ export function sendToRole(
     role,
     deps.skipUnloaded
       ? undefined
-      : (unloaded) => reloadProblem(deps.run, unloaded),
+      : (unloaded) => reloadProblem(deps.run, unloaded, runtime),
     deps.env,
   );
   if (problem) return fail(1, `not sent to ${name}: ${problem}`);
   const context =
     role === 'lead' && id === named ? (deps.deskContext?.(id) ?? '') : '';
+  // A verified current lead session's message to a builder (including a second
+  // seat) joins the running turn by default so it reaches a builder waiting
+  // inside its turn; `--interrupt` stays for stop orders, and every other
+  // agent-to-agent send (including messages to the lead) keeps queued delivery.
+  const leadToBuilder =
+    BUILDER_ROLES.has(role) && isCurrentLeadSession(deps.env, deps.roster.lead);
   const behavior = deps.interrupt
     ? 'interrupt'
-    : deps.joinTurn
+    : deps.joinTurn || leadToBuilder
       ? 'steer'
       : sendBehavior(deps.env);
-  const sent = deps.run('paseo', [
-    'send',
+  const sent = runtime.send(
     id,
     deskTag(role, deps.env) + message + context,
-    '--behavior',
     behavior,
-    '--no-wait',
-  ]);
-  if (sent.code !== 0)
+  );
+  if (!sent.delivered)
     return fail(
       1,
-      `paseo send to ${name} failed: ${askerPrefix || context ? 'decision notice was not delivered' : sent.stderr.trim().split('\n')[0]?.slice(0, 160) || 'no message'}`,
+      `${runtime.kind} send to ${name} failed: ${askerPrefix || context ? 'decision notice was not delivered' : (sent.error ?? '').split('\n')[0]?.slice(0, 160) || 'no message'}`,
     );
+  if (role === 'lead') countLeadMessage(deps, message);
   deps.out(
     deliveryLine(
       name,

@@ -11,6 +11,7 @@ import {
 } from './fleet-watchdog.ts';
 import { AT_LIMIT, lostRunner, mayHaveHitItsLimit } from './ci-jobs.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import {
   CHECK_REQUEST,
@@ -32,11 +33,18 @@ import {
   type Reviewer,
 } from './review-request.ts';
 import { json, type Runner } from './runner.ts';
+import { secretIn } from './schema.ts';
 import { writePrivate } from './seat-state.ts';
 import { handoffRefs } from './task-runner.ts';
 import { fixedIssueLines } from '../train/fixed-issues.ts';
 import { ownerRecovery } from './pr-owner-recovery.ts';
+import {
+  CONTRACT_NOTICES,
+  contractNotices,
+  type Contracts,
+} from './contract-notices.ts';
 import type { Paths } from './log.ts';
+import { requiredChecksResult, type NamedCheck } from './pr-required-checks.ts';
 
 const SHA = /^[0-9a-f]{40}(?![\s\S])/;
 const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -49,32 +57,69 @@ const failures = new Set([
   'stale',
   'timed_out',
 ]);
+/**
+ * The run conclusions that report a failure while a newer run of the head is
+ * still pending (issue 73). A cancelled run most often gave way to that newer
+ * run (a concurrency group with cancel-in-progress), so it waits for it.
+ */
+const failedOnItsOwn = new Set(['failure', 'timed_out']);
 
 const draftCheck = 'Draft checks';
 const draftInputs = 'Draft inputs';
+const draftCoveragePreflight = 'Draft criterion preflight';
 const draftUnitTests = 'Draft unit tests';
 const draftBundles = 'Draft bundles';
 const draftCoverage = 'Draft criterion coverage';
 const preQueueCheck = 'Pre-queue checks';
 const downloadDraftInputs = 'Download the draft inputs';
+const slotGuards = ['Require a draft slot', 'Require a secret slot'];
 /** The project's Draft workflow file, whose jobs this pass reports. */
 export const draftWorkflow = 'draft-checks.yml';
 const REVIEW_RECHECK_MS = 10 * 60_000;
+/** The ticks in a row a pull request's check fails before the lead is told. */
+export const FAILED_TICKS = 3;
+/** At most this many failing subjects are named in one message to the lead. */
+const MAX_TOLD = 10;
+/** The repositories whose open pull requests could not be listed, beside the deliveries. */
+export const LISTING_FAILURES = 'pr-check-listing-failures.json';
+
+interface ListingFailure {
+  failedTicks: number;
+  failureTold?: boolean;
+}
+
+function readListingFailures(file: string): Record<string, ListingFailure> {
+  try {
+    const read: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    return read && typeof read === 'object' && !Array.isArray(read)
+      ? (read as Record<string, ListingFailure>)
+      : {};
+  } catch {
+    return {};
+  }
+}
 const RETRY_START_MS = 5 * 60_000;
 const factoryContractJob = 'Factory contract / Factory contract tests';
 const productJobs = [
   draftCheck,
   draftInputs,
+  draftCoveragePreflight,
   draftUnitTests,
   draftBundles,
   factoryContractJob,
   draftCoverage,
   preQueueCheck,
 ];
-const factoryRequiredJobs = [
-  'Typecheck, lint and tests',
-  ...FACTORY.requiredChecks.map((check) => check.name),
-];
+// The jobs of Factory CI (.github/workflows/ci.yml) its green needs: the tests
+// and the gate job after them. The factory's other required checks can come
+// from another of its workflows (the public-text check runs in its own), so a
+// Factory CI run must pass each one it lists, and one it does not list is
+// another workflow's to report (issue 75).
+const factoryCiGate = 'Factory CI result';
+const factoryRequiredJobs = ['Typecheck, lint and tests', factoryCiGate];
+const factoryListedChecks = FACTORY.requiredChecks
+  .map((check) => check.name)
+  .filter((name) => !factoryRequiredJobs.includes(name));
 const factoryJobs = [
   'Typecheck, lint and tests',
   'Contract projects',
@@ -94,14 +139,16 @@ const repositories = [
     workflow: draftWorkflow,
     label: draftCheck,
     requiredJobs: [draftCheck],
+    listedJobs: [] as string[],
     jobs: productJobs,
-    queueBranch: PRODUCT.mergeQueue.branchPrefix,
+    isQueueDraft: (branch: string) => productQueueEngine().isDraft({ branch }),
   },
   {
     repo: FACTORY.repo,
     workflow: FACTORY_CI,
     label: 'Factory CI',
     requiredJobs: factoryRequiredJobs,
+    listedJobs: factoryListedChecks,
     jobs: factoryJobs,
     matrixJobs: factoryMatrixJobs,
   },
@@ -174,12 +221,21 @@ interface Delivery {
    * for the requested checks they list, so their jobs are not read again.
    */
   unrequested?: string[];
+  /**
+   * The run a red told early named as still running (issue 73): its own
+   * draft-slot refusal still gets the head's one retry, without a second red.
+   */
+  toldPending?: number;
   retry?: {
     runId: number;
     waitUntil: number;
     attempt?: number;
     cancelNoticePending?: boolean;
   };
+  /** The ticks in a row on which this pull request's check failed. */
+  failedTicks?: number;
+  /** Whether the lead was told of the current streak of failed ticks. */
+  failureTold?: boolean;
 }
 
 interface Notice {
@@ -190,6 +246,12 @@ interface Notice {
   failedJobs: string[];
   /** The attempt's complete job list, read once; never saved. */
   jobs: Job[];
+  /** A newer run of the head that has not finished, named in a red notice. */
+  pendingRun?: number;
+  /** The required checks still running on the head, named in a red notice. */
+  pendingChecks?: string[];
+  /** The run, check or checks page the notice links to. */
+  link: string;
 }
 
 interface Deps {
@@ -208,6 +270,13 @@ interface Deps {
   conflictPaths?: typeof draftConflictPaths;
   /** The project's `checks.request`, or null for none (default: project.yml). */
   checkRequest?: CheckRequestSettings | null;
+  /** Tell the lead; true once the message was delivered. */
+  notifyLead?: (message: string) => boolean;
+  /**
+   * The installation's contract results for the factory's pull requests
+   * (contract-notices.ts), or null while the contract runs are off here.
+   */
+  contracts?: Contracts | null;
 }
 
 function readDeliveries(file: string): Record<string, Delivery> {
@@ -258,8 +327,9 @@ function failedOnlyAt(
  *   fails at Download the draft inputs; Draft unit tests also runs its test
  *   step on !cancelled(), which fails reading the missing inputs before any
  *   test runs.
- * - Draft criterion coverage runs after Draft unit tests and Draft inputs and,
- *   without unit-test reports, can fail at Check acceptance criteria.
+ * - Draft criterion coverage runs after Draft criterion preflight, Draft unit
+ *   tests and Draft inputs and, without unit-test reports, can fail at Check
+ *   acceptance criteria.
  */
 function followedRefusal(job: Job, refused: Job) {
   if (job.name === preQueueCheck)
@@ -274,7 +344,9 @@ function followedRefusal(job: Job, refused: Job) {
   }
   return (
     job.name === draftCoverage &&
-    (refused.name === draftUnitTests || refused.name === draftInputs) &&
+    (refused.name === draftUnitTests ||
+      refused.name === draftInputs ||
+      refused.name === draftCoveragePreflight) &&
     failedOnlyAt(job, 'Check acceptance criteria')
   );
 }
@@ -289,7 +361,7 @@ function isDraftSlotRefusal(jobs: Job[]) {
     (job) =>
       productJobs.includes(job.name) &&
       !job.name.includes(' / ') &&
-      failedOnlyAt(job, 'Require a draft slot'),
+      slotGuards.some((guard) => failedOnlyAt(job, guard)),
   );
   const [only] = refused;
   return (
@@ -571,6 +643,14 @@ function cancelledByGitHub(
  * (the newest 10 of each event on the head): behind 10 newer cheap runs, as
  * from many label or body edits, the head reads not green, a stall rather
  * than a false green.
+ *
+ * A run that has not finished holds every older green, but not an older run
+ * that failed on its own (issue 73): that failure is decisive for the exact
+ * head and is reported at once, naming the newest pending run, whose green is
+ * then reported too since it differs from the red told. An older cancelled
+ * run or draft-slot refusal waits for the newer run, which judges the head
+ * again. When the run named as pending (`toldPending`) then ends in a
+ * draft-slot refusal, it is returned for its retry although a red was told.
  */
 function checkResult(
   api: Api,
@@ -579,9 +659,14 @@ function checkResult(
   previous?: Result,
   pendingCancels?: ReadonlySet<number>,
   request?: Requested & { unrequested: Set<string> },
+  toldPending?: number,
 ): Notice | null {
+  let pending: WorkflowRun | undefined;
   for (const run of runs) {
-    if (run.status !== 'completed') return null;
+    if (run.status !== 'completed') {
+      pending ??= run;
+      continue;
+    }
     if (pendingCancels?.has(run.id)) return null;
     const result =
       run.conclusion === 'success'
@@ -590,9 +675,15 @@ function checkResult(
           ? 'red'
           : null;
     if (!result) continue;
+    if (pending && result === 'red' && !failedOnItsOwn.has(run.conclusion!))
+      continue;
     const key = `${run.id}/${run.run_attempt}`;
     if (result === 'green' && request?.unrequested.has(key)) continue;
-    if (result === previous) return null;
+    // Only a check request needs the jobs to tell a held green from a push
+    // run's cheap one, which the walk passes over.
+    if (result === 'green' && pending && !request) return null;
+    const recheck = result === 'red' && run.id === toldPending;
+    if (result === previous && !recheck) return null;
 
     const { jobs, total_count: count } = api<{
       jobs: Job[];
@@ -600,9 +691,13 @@ function checkResult(
     }>(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
     if (jobs.length !== count || jobs.some((job) => job.status !== 'completed'))
       return null;
-    const hasRequiredJobs = config.requiredJobs.every((name) =>
-      jobs.some((job) => job.name === name && job.conclusion === 'success'),
-    );
+    const hasRequiredJobs =
+      config.requiredJobs.every((name) =>
+        jobs.some((job) => job.name === name && job.conclusion === 'success'),
+      ) &&
+      config.listedJobs.every((name) =>
+        jobs.every((job) => job.name !== name || job.conclusion === 'success'),
+      );
     if (result === 'green' && !hasRequiredJobs) continue;
     if (
       result === 'green' &&
@@ -612,6 +707,15 @@ function checkResult(
       request.unrequested.add(key);
       continue;
     }
+    if (result === 'green' && pending) return null;
+    const slotRefusal =
+      config.repo === PRODUCT.repo &&
+      run.path === `.github/workflows/${draftWorkflow}` &&
+      run.conclusion === 'failure' &&
+      run.run_attempt === 1 &&
+      isDraftSlotRefusal(jobs);
+    if (slotRefusal && pending) continue;
+    if (result === previous && !slotRefusal) return null;
     const matrix = 'matrixJobs' in config ? config.matrixJobs : undefined;
     const matrixJobs = [
       ...new Set(
@@ -633,15 +737,152 @@ function checkResult(
       result,
       failedJobs,
       jobs,
-      slotRefusal:
-        config.repo === PRODUCT.repo &&
-        run.path === `.github/workflows/${draftWorkflow}` &&
-        run.conclusion === 'failure' &&
-        run.run_attempt === 1 &&
-        isDraftSlotRefusal(jobs),
+      slotRefusal,
+      pendingRun: pending?.id,
+      link: `https://github.com/${config.repo}/actions/runs/${run.id}`,
     };
   }
   return null;
+}
+
+/**
+ * The checks a watched repository's heads are read by in place of its
+ * workflow's runs (issue 204), or null for its workflow's. The factory's
+ * repository runs Factory CI only where its required checks name Factory CI's
+ * gate: a project whose file leaves out the `factory` block lands its pull
+ * requests in its own repository on its own CI (`product.queueChecks`), so
+ * those checks, from the app the merge job reads them from, are read, with
+ * the checks its check request starts.
+ */
+function checksInPlace(
+  config: Repository,
+  settings: CheckRequestSettings | null,
+): NamedCheck[] | null {
+  if (config.repo !== FACTORY.repo || config.workflow !== FACTORY_CI)
+    return null;
+  if (FACTORY.requiredChecks.some(({ name }) => name === factoryCiGate))
+    return null;
+  return withRequested(
+    FACTORY.requiredChecks.map(({ name, app }) => ({
+      name,
+      app: { id: app.id, slug: app.slug },
+    })),
+    settings?.checks,
+  );
+}
+
+/**
+ * The checks read in place of a workflow's runs, with those a check request
+ * starts marked as requested (a required one keeps its app) and the rest
+ * added: under a request, a green is the head's only once the requested
+ * checks ran and passed on it, as on the Draft workflow.
+ */
+function withRequested(
+  checks: readonly NamedCheck[],
+  asked: readonly string[] = [],
+): NamedCheck[] {
+  const names = new Set(asked);
+  const known = new Set(checks.map(({ name }) => name));
+  return [
+    ...checks.map((check) =>
+      names.has(check.name) ? { ...check, requested: true } : check,
+    ),
+    ...[...names]
+      .filter((name) => !known.has(name))
+      .map((name) => ({ name, requested: true })),
+  ];
+}
+
+/**
+ * The checks the project requires to land (`product.queueChecks`), read in
+ * place of a Draft workflow the project's repository does not have, with the
+ * checks its check request starts.
+ */
+function queueChecks(requested?: Requested): NamedCheck[] {
+  if (!PRODUCT.queueChecks.length)
+    throw new Error(
+      `${PRODUCT.repo} has no ${draftWorkflow} workflow and product.queueChecks names no check to read in its place`,
+    );
+  return withRequested(
+    PRODUCT.queueChecks.map((name) => ({ name })),
+    requested?.checks,
+  );
+}
+
+const notFound = (error: unknown) =>
+  error instanceof Error && /\(HTTP 404\)/.test(error.message);
+
+/**
+ * A head's runs of the watched workflow, or the checks read in their place:
+ * those `checksInPlace` names, or the project's required checks once GitHub
+ * answers that the project's repository has no Draft workflow.
+ */
+function headRuns(
+  api: Api,
+  config: Repository,
+  pull: { number: number; headRefOid: string; headRefName: string },
+  sharedBranch: boolean,
+  inPlace: NamedCheck[] | null,
+  requested?: Requested,
+):
+  | { runs: ReturnType<typeof pullWorkflowRuns>; checks?: undefined }
+  | { runs?: undefined; checks: NamedCheck[] } {
+  if (inPlace) return { checks: inPlace };
+  try {
+    return {
+      runs: pullWorkflowRuns(
+        api,
+        config,
+        pull,
+        sharedBranch,
+        10,
+        requested?.dispatched,
+      ),
+    };
+  } catch (error) {
+    if (
+      config.repo !== PRODUCT.repo ||
+      config.workflow !== draftWorkflow ||
+      !notFound(error)
+    )
+      throw error;
+    return { checks: queueChecks(requested) };
+  }
+}
+
+/** The label of a notice from the checks read in place of a workflow. */
+const requiredChecksLabel = 'Required checks';
+
+/**
+ * The notice of a head read by its required checks, or null when it has no
+ * result or the result is the one told: as a workflow's run, a red links the
+ * failed check's run and a green the pull request's checks.
+ */
+function checksNotice(
+  api: Api,
+  config: Repository,
+  pull: { number: number; headRefOid: string },
+  checks: readonly NamedCheck[],
+  previous?: Result,
+): { notice: Notice | null; noRuns: boolean } {
+  const { notice, noRuns } = requiredChecksResult(api, checks, pull.headRefOid);
+  if (!notice || notice.result === previous) return { notice: null, noRuns };
+  return {
+    noRuns,
+    notice: {
+      runId: notice.runId ?? 0,
+      attempt: 1,
+      slotRefusal: false,
+      result: notice.result,
+      failedJobs: notice.failed,
+      jobs: [],
+      pendingChecks: notice.pending.length ? notice.pending : undefined,
+      link:
+        notice.runId === undefined
+          ? `https://github.com/${config.repo}/pull/${pull.number}/checks`
+          : `https://github.com/${config.repo}/runs/${notice.runId}`,
+    },
+  };
 }
 
 /** Require every admission job from the same PR-specific workflow and head. */
@@ -738,6 +979,24 @@ function reviewOwed(
   return requiredGates(read, repo, { ...pull, comments }, head).filter(missing);
 }
 
+/**
+ * Why a read failed, for the watch log and the lead: the error's first line,
+ * bounded and printable, or a note in its place when it looks like it holds a
+ * secret (a command's error output is not ours to trust).
+ */
+export function failureReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const line = (message.split('\n')[0] ?? '').trim();
+  const secret = secretIn(line);
+  if (secret)
+    return `the error is withheld, since it looks like it holds ${secret}`;
+  const shown = line.replace(/[^\x20-\x7e]/g, '?');
+  return (
+    (shown.length > 200 ? `${shown.slice(0, 197)}...` : shown) ||
+    'the error has no message'
+  );
+}
+
 /** The scheduled watcher calls this under its lock. Persist each successful send. */
 export function prCheckNotices(deps: Deps): boolean {
   if (deps.owners.size === 0) return true;
@@ -757,14 +1016,140 @@ export function prCheckNotices(deps: Deps): boolean {
     deps.paths &&
     ownerRecovery(deps.paths, deps.run, () => new Date(), deps.out);
   let ok = true;
+  /**
+   * The streaks that reached FAILED_TICKS this tick and are not yet told: the
+   * lead hears them in one message at the end of the pass, so an Actions
+   * outage that fails every pull request at once wakes it once (issue 75).
+   */
+  const due: {
+    subject: string;
+    head?: string;
+    ticks: number;
+    reason: string;
+  }[] = [];
+  /**
+   * Count the ticks in a row on which a pull request's check failed, since its
+   * owner hears nothing meanwhile. A check that ends without an error ends the
+   * streak, so a later one is told again.
+   */
+  const trackFailure = (
+    subject: string,
+    head: string,
+    owner: string,
+    failure: string | undefined,
+  ) => {
+    const record = deliveries[subject];
+    if (failure === undefined) {
+      if (record?.failedTicks === undefined) return;
+      delete record.failedTicks;
+      delete record.failureTold;
+      save();
+      return;
+    }
+    const ticks = (record?.failedTicks ?? 0) + 1;
+    const next: Delivery = {
+      ...(record ?? { head, owner }),
+      failedTicks: ticks,
+    };
+    deliveries[subject] = next;
+    save();
+    if (ticks >= FAILED_TICKS && !next.failureTold)
+      due.push({ subject, head, ticks, reason: failure });
+  };
+  // A repository whose open pull requests cannot be listed leaves every owner
+  // in it without a notice, so it has a streak of its own.
+  const listingFile = join(dirname(deps.stateFile), LISTING_FAILURES);
+  const listings = readListingFailures(listingFile);
+  // A repository no longer watched keeps no streak.
+  const watched = new Set(watchedRepositories().map(({ repo }) => repo));
+  const unwatched = Object.keys(listings).filter((repo) => !watched.has(repo));
+  for (const repo of unwatched) delete listings[repo];
+  if (unwatched.length)
+    try {
+      writePrivate(listingFile, JSON.stringify(listings));
+    } catch (error) {
+      ok = false;
+      deps.out(
+        `pr-check-notices: could not drop the listing streaks of unwatched repositories: ${failureReason(error)}`,
+      );
+    }
+  const trackListing = (repo: string, failure: string | undefined) => {
+    const record = listings[repo];
+    if (failure === undefined) {
+      if (!record) return;
+      delete listings[repo];
+      writePrivate(listingFile, JSON.stringify(listings));
+      return;
+    }
+    const ticks = (record?.failedTicks ?? 0) + 1;
+    listings[repo] = { failedTicks: ticks, failureTold: record?.failureTold };
+    // Saved first, as a pull request's streak is, so a streak the file
+    // cannot hold is not told.
+    writePrivate(listingFile, JSON.stringify(listings));
+    if (ticks >= FAILED_TICKS && !record?.failureTold)
+      due.push({ subject: repo, ticks, reason: failure });
+  };
+  /** Tell the lead of every streak due this tick, in one message. */
+  const tellDue = () => {
+    if (!due.length) return;
+    const shown = due
+      .slice(0, MAX_TOLD)
+      .map(({ subject, head, ticks, reason }) =>
+        head
+          ? `${subject} at ${head} (${ticks} ticks): ${reason}`
+          : `${subject}, listing its open pull requests (${ticks} ticks): ${reason}`,
+      );
+    const more =
+      due.length > MAX_TOLD
+        ? `; and ${due.length - MAX_TOLD} more in the watch log`
+        : '';
+    const told = deps.notifyLead?.(
+      `ACTION check-notices-failing: the check notice pass failed on ${FAILED_TICKS} or more ticks in a row, so the owners of these get no CI result notice: ${shown.join('; ')}${more}`,
+    );
+    if (!told) {
+      deps.out(
+        `pr-check-notices: the lead could not be told of ${due.length} repeated failures`,
+      );
+      return;
+    }
+    for (const { subject, head } of due) {
+      const record = head ? deliveries[subject] : listings[subject];
+      if (record) record.failureTold = true;
+    }
+    save();
+    writePrivate(listingFile, JSON.stringify(listings));
+  };
   const settings =
     deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
-  for (const config of repositories) {
+  for (const config of watchedRepositories()) {
     const api: Api = (path) =>
       json(read, 'gh', ['api', `repos/${config.repo}/${path}`]);
     const requested = requestedOn(config, settings);
+    // The checks read in place of the workflow's runs: known at once, or
+    // learnt from the first head's read and kept for the rest of the pass.
+    let inPlace = checksInPlace(config, settings);
     try {
-      const pulls = openPullsRest(read, config.repo);
+      let pulls: ReturnType<typeof openPullsRest>;
+      let listed: string | undefined;
+      try {
+        pulls = openPullsRest(read, config.repo);
+      } catch (error) {
+        listed = failureReason(error);
+        throw new Error(`could not list open pull requests: ${listed}`, {
+          cause: error,
+        });
+      } finally {
+        // A failed write of the listing's streak must not replace the
+        // listing's own error or end the repository's pass.
+        try {
+          trackListing(config.repo, listed);
+        } catch (error) {
+          ok = false;
+          deps.out(
+            `pr-check-notices: ${config.repo}: could not record its failed listings: ${failureReason(error)}`,
+          );
+        }
+      }
       const open = new Set(
         pulls.map((pull) => `${config.repo}#${pull.number}`),
       );
@@ -785,6 +1170,9 @@ export function prCheckNotices(deps: Deps): boolean {
             (branchCounts.get(pull.headRefName) ?? 0) + 1,
           );
       }
+      // The pull requests whose owner marker repair waits for a later pass:
+      // their stale marker names no owner to tell.
+      const deferred = new Set<number>();
       for (const pull of pulls) {
         if (!pull.foreignHead && recover) {
           const recovered = recover(config.repo, {
@@ -793,7 +1181,10 @@ export function prCheckNotices(deps: Deps): boolean {
             branch: pull.headRefName,
             head: pull.headRefOid,
           });
-          if (recovered.kind === 'defer') continue;
+          if (recovered.kind === 'defer') {
+            deferred.add(pull.number);
+            continue;
+          }
           if (recovered.kind === 'repaired') {
             pull.body = recovered.pull.body;
             pull.updatedAt = recovered.pull.updated_at ?? pull.updatedAt;
@@ -808,8 +1199,7 @@ export function prCheckNotices(deps: Deps): boolean {
           pull.foreignHead ||
           !validId(pull.number) ||
           !SHA.test(head) ||
-          (config.queueBranch &&
-            pull.headRefName.startsWith(config.queueBranch))
+          Boolean(config.isQueueDraft?.(pull.headRefName))
         )
           continue;
         const subject = `${config.repo}#${pull.number}`;
@@ -834,6 +1224,10 @@ export function prCheckNotices(deps: Deps): boolean {
           reviewWake: priorOwner?.reviewWake,
           reviewCheckedAt: priorOwner?.reviewCheckedAt,
           unrequested: priorHead?.unrequested,
+          toldPending: priorOwner?.toldPending,
+          // A streak of failed checks spans pushes, since its cause may.
+          failedTicks: delivered?.failedTicks,
+          failureTold: delivered?.failureTold,
         };
         const remember = (patch: Partial<Delivery>) => {
           deliveries[subject] = { ...check, ...patch };
@@ -854,25 +1248,55 @@ export function prCheckNotices(deps: Deps): boolean {
         if (previous === 'green' && !asleep && !retry?.cancelNoticePending)
           continue;
 
+        let failure: string | undefined;
         try {
           const sharedBranch = (branchCounts.get(pull.headRefName) ?? 0) > 1;
-          const workflowRuns = pullWorkflowRuns(
+          const heads = headRuns(
             api,
             config,
             pull,
             sharedBranch,
-            10,
-            requested?.dispatched,
+            inPlace,
+            requested,
           );
+          inPlace = heads.checks ?? null;
+          const told =
+            checkReviews && previous === 'green' ? undefined : previous;
           const unrequested = new Set(check.unrequested);
-          const notice = checkResult(
-            api,
-            config,
-            workflowRuns.runs,
-            checkReviews && previous === 'green' ? undefined : previous,
-            config.repo === FACTORY.repo ? pendingFleetCancels : undefined,
-            requested && { ...requested, unrequested },
+          const byChecks =
+            heads.checks && checksNotice(api, config, pull, heads.checks, told);
+          // A head read by its checks has no workflow runs: nothing is
+          // retried, and only a head with no run of any check conflicts.
+          const workflowRuns = heads.runs ?? {
+            complete: true,
+            noRuns: byChecks!.noRuns,
+            runs: [],
+          };
+          const notice = byChecks
+            ? byChecks.notice
+            : checkResult(
+                api,
+                config,
+                workflowRuns.runs,
+                told,
+                config.repo === FACTORY.repo ? pendingFleetCancels : undefined,
+                requested && { ...requested, unrequested },
+                check.toldPending,
+              );
+          const label = byChecks ? requiredChecksLabel : config.label;
+          // The run a red named as pending is looked at again only until it
+          // finishes: a refused draft slot comes back as the notice.
+          const toldRun = workflowRuns.runs.find(
+            ({ id }) => id === check.toldPending,
           );
+          if (
+            check.toldPending !== undefined &&
+            notice?.runId !== check.toldPending &&
+            (!toldRun || toldRun.status === 'completed')
+          ) {
+            check.toldPending = undefined;
+            remember({});
+          }
           // Keep only this head's listed runs, so the record stays bounded.
           const listed = workflowRuns.runs
             .map((run) => `${run.id}/${run.run_attempt}`)
@@ -970,7 +1394,7 @@ export function prCheckNotices(deps: Deps): boolean {
               );
               const sent = deps.notify(
                 owner,
-                `${subject}: CI is green on ${head}; request ${reviewers} now if verification is complete and those approvals are still needed: run \`crewmill review '${subject}' --checklist\`, record the self-check in the body, then \`crewmill review '${subject}' --head ${head}\`, which asks every gate still owed.${carry} https://github.com/${config.repo}/actions/runs/${notice.runId}`,
+                `${subject}: CI is green on ${head}; request ${reviewers} now if verification is complete and those approvals are still needed: run \`crewmill review '${subject}' --checklist\`, record the self-check in the body, then \`crewmill review '${subject}' --head ${head}\`, which asks every gate still owed.${carry} ${notice.link}`,
                 true,
               );
               if (sent === true) {
@@ -1012,7 +1436,7 @@ export function prCheckNotices(deps: Deps): boolean {
               : ' Could not list the conflicting files.';
             const sent = deps.notify(
               owner,
-              `pr-conflict for ${subject} at ${head}. GitHub has no Draft checks run for this head because it conflicts with ${PRODUCT.base}.${paths} Merge ${PRODUCT.base}, resolve the conflicts, and push. If the conflicts touch bundle caps or shard weights, re-measure the affected values before pushing.`,
+              `pr-conflict for ${subject} at ${head}. GitHub has no ${byChecks ? 'run of the required checks' : `${label} run`} for this head because it conflicts with ${PRODUCT.base}.${paths} Merge ${PRODUCT.base}, resolve the conflicts, and push. If the conflicts touch bundle caps or shard weights, re-measure the affected values before pushing.`,
             );
             if (sent === true) {
               remember({ conflictHeads: [...(conflictHeads ?? []), head] });
@@ -1023,6 +1447,8 @@ export function prCheckNotices(deps: Deps): boolean {
             continue;
           }
 
+          // The pending run named in a red told early, back for its retry.
+          const toldAlready = notice.result === previous;
           let retried = retry;
           const retryCancelled =
             !retry && cancelledOnly(config, workflowRuns, notice);
@@ -1080,7 +1506,11 @@ export function prCheckNotices(deps: Deps): boolean {
               attempt: notice.attempt,
               waitUntil: Date.now() + RETRY_START_MS,
             };
-            remember({ result: undefined, retry: retried });
+            remember({
+              result: toldAlready ? previous : undefined,
+              retry: retried,
+              toldPending: undefined,
+            });
             const endpoint = retrySlot ? 'rerun-failed-jobs' : 'rerun';
             const rerun = read('gh', [
               'api',
@@ -1103,9 +1533,19 @@ export function prCheckNotices(deps: Deps): boolean {
             save();
           }
 
+          if (toldAlready) {
+            remember({ toldPending: undefined, retry: retried });
+            continue;
+          }
           const jobs = notice.failedJobs.length
             ? ` Failed in ${notice.failedJobs.join(' and ')}.`
             : '';
+          // Under a check request a push run's cheap green is not the head's.
+          const pendingNote = notice.pendingChecks
+            ? ` ${notice.pendingChecks.join(' and ')} ${notice.pendingChecks.length === 1 ? 'is' : 'are'} still running on this head, and a green from ${notice.pendingChecks.length === 1 ? 'it' : 'them'} is reported too.`
+            : notice.pendingRun === undefined
+              ? ''
+              : ` Run ${notice.pendingRun} on this head is still running, and a green from it${requested ? ' that runs the requested checks' : ''} is reported too.`;
           const carry = carryNote(
             read,
             config.repo,
@@ -1115,41 +1555,144 @@ export function prCheckNotices(deps: Deps): boolean {
           );
           const sent = deps.notify(
             owner,
-            `${config.label} ${notice.result} for ${subject} at ${head}.${jobs}${carry} https://github.com/${config.repo}/actions/runs/${notice.runId}`,
+            `${label} ${notice.result} for ${subject} at ${head}.${jobs}${pendingNote}${carry} ${notice.link}`,
             notice.result === 'red' && asleep ? true : undefined,
           );
           if (sent === true) {
-            remember({ result: notice.result, retry: retried });
+            remember({
+              result: notice.result,
+              retry: retried,
+              toldPending: notice.pendingRun,
+            });
           } else if (sent === false) {
             ok = false;
             deps.out(`pr-check-notices: ${subject}: delivery failed`);
           }
-        } catch {
+        } catch (error) {
           ok = false;
+          failure = failureReason(error);
           deps.out(
-            `pr-check-notices: ${subject}: could not verify and report checks`,
+            `pr-check-notices: ${subject}: could not verify and report checks: ${failure}`,
           );
+        } finally {
+          // Every exit of the check above, a `continue` too, ends a tick's
+          // check of this pull request. A failed write of its streak must not
+          // replace that check's error or end the repository's pass.
+          try {
+            trackFailure(subject, head, owner, failure);
+          } catch (error) {
+            ok = false;
+            deps.out(
+              `pr-check-notices: ${subject}: could not record its failed checks: ${failureReason(error)}`,
+            );
+          }
         }
       }
-    } catch {
+      // The contract runs' results on each factory head, from the
+      // installation's own state (issue 190).
+      if (config.repo === FACTORY.repo && deps.contracts)
+        try {
+          const told = contractNotices({
+            contracts: deps.contracts,
+            // A deferred repair is tried again on the next pass, and its
+            // notice with it, so the repaired owner hears rather than the lead.
+            pulls: pulls.filter(({ number }) => !deferred.has(number)),
+            stateFile: join(dirname(deps.stateFile), CONTRACT_NOTICES),
+            ownerOf: (pull) => {
+              const owner = checkOwner(
+                deps,
+                config.repo,
+                pull.headRefName,
+                pull,
+              );
+              return owner && deps.owners.has(owner) ? owner : null;
+            },
+            ours: (pull) => {
+              const project = ownerProjectOf(pull.body);
+              // The factory's own project answers for a pull request that
+              // names none.
+              return project === null
+                ? sharedRepository()
+                : namesTeam(project, PROJECT.team);
+            },
+            asleep: (owner) => deps.sleepers?.has(owner) === true,
+            notify: deps.notify,
+            notifyLead: deps.notifyLead,
+            out: deps.out,
+          });
+          if (!told) ok = false;
+        } catch (error) {
+          ok = false;
+          deps.out(
+            `pr-check-notices: ${config.repo}: could not tell of the contract runs: ${failureReason(error)}`,
+          );
+        }
+    } catch (error) {
       ok = false;
-      deps.out(
-        `pr-check-notices: ${config.repo}: could not list open pull requests`,
-      );
+      deps.out(`pr-check-notices: ${config.repo}: ${failureReason(error)}`);
     }
+  }
+  try {
+    tellDue();
+  } catch (error) {
+    ok = false;
+    deps.out(
+      `pr-check-notices: could not record the lead's notice of repeated failures: ${failureReason(error)}`,
+    );
   }
   return ok;
 }
 
 /**
- * Whether the Draft checks passed on the pull request's head. The check
- * notice's record answers first with no GitHub read, but it holds a result
- * only for a pull request with a live owner it told; any other head is read:
- * its Draft runs, then the jobs of the newest finished one (two requests). A
- * run with no pull request named counts only for its own pull request, as on
- * a shared branch, and anything unreadable is not green. Under a check
- * request, a run that lists a requested check is green only when the
- * requested checks it lists passed in it.
+ * The checks a pull request of the project's own repository runs: the Draft
+ * checks, or Factory CI where the project's repository is the factory's,
+ * whose pull requests run no Draft workflow.
+ */
+const ownChecks = () =>
+  sharedRepository() ? repositories[1]! : repositories[0]!;
+
+/**
+ * The workflows this pass reports: the Draft checks of the project's own
+ * repository and Factory CI of the factory's, or only Factory CI where the two
+ * are one repository, which has no Draft workflow to read (issue 75).
+ */
+const watchedRepositories = () =>
+  sharedRepository() ? [repositories[1]!] : repositories;
+
+/**
+ * What the check notice last told the owner of this head of one of the
+ * project's own pull requests, with no read: undefined when it told nothing
+ * for this head, or its record is damaged. It is a delivery fact: a green is
+ * the head's for good, but a red stands only until a later run of the head
+ * goes green, which is told, and recorded, only while the owner is live.
+ */
+export function deliveredResult(
+  stateFile: string,
+  number: number,
+  head: string,
+): Result | undefined {
+  try {
+    const delivery = readDeliveries(stateFile)[`${PRODUCT.repo}#${number}`];
+    return delivery?.head === head ? delivery.result : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether the Draft checks (Factory CI in the factory's own repository, or
+ * the project's required checks where it runs neither) passed on the pull
+ * request's head. A green the check notice told for this
+ * head answers with no GitHub read, since the notice pass never reads a head
+ * again once it told it green. Any other head is read: its Draft runs, then
+ * the jobs of the newest finished one (two requests). That covers a head
+ * told red too: the record holds what was told, a delivery fact, and a later
+ * run's green is told only to a live owner, so a red told before its owner
+ * ended would otherwise stand for a green head (issue 110). A run with no
+ * pull request named counts only for its own pull request, as on a shared
+ * branch, and anything unreadable is not green. Under a check request, a run
+ * that lists a requested check is green only when the requested checks it
+ * lists passed in it.
  */
 export function draftChecksGreen(
   run: Runner,
@@ -1157,37 +1700,32 @@ export function draftChecksGreen(
   pull: { number: number; headRefOid: string; headRefName: string },
   settings: CheckRequestSettings | null = CHECK_REQUEST,
 ): boolean {
-  const config = repositories[0]!;
-  let delivery: Delivery | undefined;
-  try {
-    delivery = readDeliveries(stateFile)[`${config.repo}#${pull.number}`];
-  } catch {
-    // A damaged record answers nothing: the head is read instead.
-  }
-  if (delivery?.head === pull.headRefOid && delivery.result !== undefined)
-    return delivery.result === 'green';
+  const config = ownChecks();
+  if (deliveredResult(stateFile, pull.number, pull.headRefOid) === 'green')
+    return true;
   try {
     const api: Api = (path) =>
       json(run, 'gh', ['api', `repos/${config.repo}/${path}`]);
     const requested = requestedOn(config, settings);
-    const { runs } = pullWorkflowRuns(
+    const read = headRuns(
       api,
       config,
       pull,
       true,
-      10,
-      requested?.dispatched,
+      checksInPlace(config, settings),
+      requested,
     );
-    return (
-      checkResult(
-        api,
-        config,
-        runs,
-        undefined,
-        undefined,
-        requested && { ...requested, unrequested: new Set() },
-      )?.result === 'green'
-    );
+    const notice = read.checks
+      ? checksNotice(api, config, pull, read.checks).notice
+      : checkResult(
+          api,
+          config,
+          read.runs.runs,
+          undefined,
+          undefined,
+          requested && { ...requested, unrequested: new Set() },
+        );
+    return notice?.result === 'green';
   } catch {
     return false;
   }

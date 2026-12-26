@@ -36,7 +36,11 @@ export function spentRereview<T extends Pick<EarlierVerdict, 'word'>>(
  * does not attribute.
  */
 export const sessionVerdicts = (
-  rows: readonly ReviewRequest[],
+  rows: readonly (Pick<
+    ReviewRequest,
+    'repo' | 'number' | 'reviewer' | 'proofPlan' | 'head'
+  > &
+    Partial<Pick<ReviewRequest, 'verdict'>>)[],
   repo: string,
   number: number,
   reviewer: Reviewer = 'g5',

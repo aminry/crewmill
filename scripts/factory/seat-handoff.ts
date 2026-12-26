@@ -336,8 +336,22 @@ export function handOffPulls(deps: HandoffDeps): boolean {
   const nowMs = now.getTime();
   let wrote = false;
   let rows: ReturnType<typeof readAllReviews> | undefined;
+  // Only pull requests a seat may take are looked at, so only their history
+  // is read: from the oldest of them on.
   const reviews = () =>
-    (rows ??= deps.reviews ? deps.reviews() : readAllReviews(paths));
+    (rows ??= deps.reviews
+      ? deps.reviews()
+      : readAllReviews(paths, {
+          pulls: {
+            repo: PRODUCT.repo,
+            from: Math.min(
+              ...Object.values(state.subjects)
+                .filter(adoptableState)
+                .map(({ id }) => Number(id))
+                .filter(Number.isSafeInteger),
+            ),
+          },
+        }));
 
   // The lead, as the owner, hears before the seat starts that a push takes
   // the pull request back (fold-in 2); retried until delivered.

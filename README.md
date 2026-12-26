@@ -14,9 +14,21 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
+## See it in three minutes
+
+<p align="center">
+  <a href="https://github.com/aminry/crewmill/releases/download/explainer-video-v1/crewmill-explainer.mp4">
+    <img src="https://github.com/aminry/crewmill/releases/download/explainer-video-v1/how-it-works.gif" alt="A loop of the explainer video: issues go to builder seats, a draft pull request pins its exact commit, review gates approve it, and the merge queue lands it on main" width="100%">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/aminry/crewmill/releases/download/explainer-video-v1/crewmill-explainer.mp4"><strong>Watch the narrated explainer (3.5 minutes)</strong></a>: the problem Crewmill solves, an installation's internals, and how a change moves from issue to <code>main</code>.
+</p>
+
 ## What it is
 
-Crewmill is a software factory you run on a Mac against your own repository: a crew of AI agents that build, review and land changes the way a good engineering team does.
+Crewmill is a software factory you run on a Mac or a Linux machine against your own repository: a crew of AI agents that build, review and land changes the way a good engineering team does.
 You describe how your project wants to be run in one file, `.factory/project.yml`.
 The factory then picks up the repository's issues, gives each one to a fresh agent session, has the pull request reviewed by the gates your policy requires, lands it through a merge queue, and watches the base branch afterwards.
 
@@ -57,23 +69,24 @@ Read [How the factory works](docs/concepts/overview.md) for the full picture.
 
 ## Quick start
 
-On macOS with Git, the GitHub CLI, Node and pnpm at the pinned versions, and [Paseo](https://github.com/getpaseo/paseo) with a Codex provider:
+On macOS, or Linux with systemd, with Git, Node and pnpm at the pinned versions, [Paseo](https://github.com/getpaseo/paseo) with a Claude or Codex account, and admin access to your repository:
 
 ```sh
 git clone https://github.com/aminry/crewmill.git
 cd crewmill
-pnpm install --frozen-lockfile
-node scripts/factory/factory.ts init OWNER/REPOSITORY
+scripts/setup.sh OWNER/REPOSITORY
 ```
 
-The last command opens a draft pull request in your repository with its factory settings and validates them.
-Review and merge it, then install the factory's jobs as [Getting started](docs/getting-started.md) shows.
+Setup checks the Mac and opens a pull request in your repository with its factory settings.
+Review and merge it, then run the same command again: it installs the factory, applies the repository settings, seats the lead and runs the task runner's first dry pass.
+[Getting started](docs/getting-started.md) walks through every step.
 
 ## How a project plugs in
 
 The project owns one file on its default branch, `.factory/project.yml`, in the format of [`project.schema.json`](scripts/factory/project.schema.json).
 It declares the repository and its CI, the builder seats, the review policy, the task rules, usage limits and the project's own operations hooks.
-The factory reads it from the reviewed default branch, validates it on every start, and stops rather than guess when anything is missing or invalid.
+Every section a project does not need has a [documented default](docs/reference/project-file-defaults.md), so a one-person repository's file is about a dozen lines.
+The factory reads it from the reviewed default branch, validates it on every start, and stops rather than guess when a required field is missing or any field is invalid.
 [Configure a project](docs/guides/project-file.md) walks through every part.
 
 ## Documentation

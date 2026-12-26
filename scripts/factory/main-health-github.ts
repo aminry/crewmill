@@ -8,6 +8,11 @@ import { ROLL_UPS, isNoVerdict, isRollUp } from './ci-jobs.ts';
 import { jobLog } from './job-log.ts';
 import { checkedSpec, fullTitle } from './main-safety-github.ts';
 import {
+  createMergifyEngine,
+  createNoneEngine,
+  type MergeQueueEngine,
+} from './merge-queue/index.ts';
+import {
   RETRY_WAIT_MS,
   STANDING_MARKER,
   STANDING_TITLE,
@@ -37,6 +42,7 @@ import {
   type CIRun,
 } from './release-ci.ts';
 import type { Runner } from './runner.ts';
+import { TaskStoreWriteError, taskStore } from './task-store/index.ts';
 
 /**
  * The line the full-run coverage job logs with what failed, also read by the
@@ -71,6 +77,8 @@ export interface HealthProject {
   standingLabels: string[];
   /** Who opens the merge queue's drafts, and their branches. */
   mergeQueue?: { bot: string; branchPrefix: string };
+  /** Merge-queue engine used to recognize drafts and query queue runs. */
+  queueEngine?: MergeQueueEngine;
 }
 
 export interface HealthConfig {
@@ -335,6 +343,10 @@ export function healthGitHub(
   readReport?: ReportReader,
 ): HealthGitHub {
   const { repo, base } = project;
+  const store = taskStore(
+    (command, args, opts) => run(command, args, { ...opts, timeoutMs: 20_000 }),
+    { repo },
+  );
   const read = (args: string[]) => run('gh', args, { timeoutMs: 20_000 });
   const api = <T>(args: string[]): T | null => {
     const answer = read(['api', ...args]);
@@ -780,14 +792,35 @@ export function healthGitHub(
   }
 
   /** The draft pull request a queue run tested, its members and its changed paths. */
+  const queueEngine: MergeQueueEngine =
+    project.queueEngine ??
+    (project.mergeQueue
+      ? createMergifyEngine({
+          repo,
+          base,
+          config: {
+            bot: project.mergeQueue.bot,
+            branchPrefix: project.mergeQueue.branchPrefix,
+            variable: '',
+            value: '',
+          },
+          requiredChecks: [],
+          run,
+        })
+      : createNoneEngine({
+          repo,
+          base,
+          mergeMethod: 'squash',
+          requiredChecks: [],
+          run,
+        }));
+
   function draftOf(item: SignalRun) {
-    const bot = project.mergeQueue?.bot;
     let number = item.draft;
     // A closed draft's run names no pull request, and GitHub lists none for
     // its commit: its branch finds it.
     if (number === undefined) {
-      if (!item.branch?.startsWith(project.mergeQueue!.branchPrefix))
-        return 'none';
+      if (!queueEngine.isDraft({ branch: item.branch })) return 'none';
       const query = new URLSearchParams({
         state: 'all',
         head: `${repo.split('/')[0]}:${item.branch}`,
@@ -813,8 +846,11 @@ export function healthGitHub(
     if (!pull) return null;
     if (
       pull.number !== number ||
-      pull.user?.login !== bot ||
-      !pull.head?.ref?.startsWith(project.mergeQueue!.branchPrefix) ||
+      !queueEngine.isDraft({
+        branch: pull.head?.ref,
+        author: pull.user?.login,
+        title: pull.title,
+      }) ||
       pull.base?.ref !== base
     )
       return 'none';
@@ -826,7 +862,7 @@ export function healthGitHub(
     // The paths of the pull request the run tested, read whole or not at all.
     let files: string[] | null = null;
     if (
-      pull.head.sha === item.sha &&
+      pull.head?.sha === item.sha &&
       typeof pull.changed_files === 'number' &&
       pull.changed_files < DRAFT_FILES_LIMIT
     ) {
@@ -916,7 +952,7 @@ export function healthGitHub(
         tests: listed.tests,
         failedJobs,
       };
-    if (!project.mergeQueue) return empty;
+    if (queueEngine.kind === 'none') return empty;
     const draft = draftOf(item);
     if (draft === 'none') return empty;
     if (!draft) return later();
@@ -938,35 +974,6 @@ export function healthGitHub(
       else settledVerdicts.set(result.id, result.verdict);
     }
     return result;
-  }
-
-  function issues(query: string[]): OpenIssue[] | null {
-    const answer = read([
-      'issue',
-      'list',
-      '-R',
-      repo,
-      ...query,
-      '--json',
-      'number,title,body,labels,state',
-    ]);
-    if (answer.code !== 0) return null;
-    try {
-      return (
-        JSON.parse(answer.stdout) as (Omit<OpenIssue, 'labels'> & {
-          labels: { name: string }[];
-          state: string;
-        })[]
-      ).map(({ number, title, body, labels, state }) => ({
-        number,
-        title,
-        body,
-        state,
-        labels: labels.map(({ name }) => name),
-      }));
-    } catch {
-      return null;
-    }
   }
 
   // Once is enough: GitHub refuses a label that exists, which is fine.
@@ -1113,15 +1120,14 @@ export function healthGitHub(
           )
             listed.push(signal('push', item));
       }
-      const queue = project.mergeQueue;
-      if (sources?.queue && queue) {
+      if (sources?.queue && queueEngine.kind !== 'none') {
         // Only a red draft can name a test. A project's CI may cancel the
         // rest of a draft once a job failed, so a cancelled draft is read too.
         for (const status of QUEUE_RED) {
           const query = new URLSearchParams({
             event: 'pull_request',
             status,
-            actor: queue.bot,
+            ...(queueEngine.bot ? { actor: queueEngine.bot } : {}),
             per_page: '100',
           });
           const runs = actionData<{
@@ -1145,7 +1151,7 @@ export function healthGitHub(
               item.conclusion !== status ||
               item.event !== 'pull_request' ||
               typeof item.head_branch !== 'string' ||
-              !item.head_branch.startsWith(queue.branchPrefix) ||
+              !queueEngine.isDraft({ branch: item.head_branch }) ||
               item.head_repository?.full_name !== repo
             )
               continue;
@@ -1188,85 +1194,104 @@ export function healthGitHub(
     openIssues: () => {
       const found = new Map<number, OpenIssue>();
       for (const label of [...project.flakyLabels, project.bugLabel]) {
-        const list = issues([
-          '--state',
-          'open',
-          '--label',
-          label,
-          '--limit',
-          '300',
-        ]);
-        if (!list) return null;
-        for (const issue of list) found.set(issue.number, issue);
+        let listed;
+        try {
+          listed = store.list({
+            state: 'open',
+            label,
+            direction: 'desc',
+            limit: 300,
+          });
+        } catch {
+          return null;
+        }
+        for (const task of listed) {
+          const number = Number(task.id);
+          found.set(number, {
+            number,
+            title: task.title,
+            body: task.body ?? '',
+            labels: task.labels,
+          });
+        }
       }
       return [...found.values()];
     },
     addLabels: (issue, labels) => {
       if (labels.includes(project.mainRedLabel)) ensureLabel();
-      return write(
-        'POST',
-        `issues/${issue}/labels`,
-        ...labels.map((label) => `labels[]=${label}`),
-      );
+      try {
+        store.update(String(issue), { addLabels: labels });
+        return true;
+      } catch {
+        return false;
+      }
     },
     removeLabel: (issue, label) => {
-      const answer = read([
-        'api',
-        '-X',
-        'DELETE',
-        `repos/${repo}/issues/${issue}/labels/${encodeURIComponent(label)}`,
-      ]);
-      // A label someone already took off is gone either way.
-      return answer.code === 0 || answer.stderr.includes('HTTP 404');
+      try {
+        store.update(String(issue), { removeLabels: [label] });
+        return true;
+      } catch (error) {
+        // A label someone already took off is gone either way.
+        return error instanceof TaskStoreWriteError && error.notFound;
+      }
     },
     findStanding: () => {
-      const list = issues([
-        '--state',
-        'all',
-        '--label',
-        project.mainRedLabel,
-        '--limit',
-        '100',
-      ]) as (OpenIssue & { state: string })[] | null;
-      if (!list) return undefined;
-      const found = list.find(
-        (issue) =>
-          issue.title === STANDING_TITLE &&
-          issue.body.startsWith(STANDING_MARKER),
+      let listed;
+      try {
+        listed = store.list({
+          state: 'all',
+          label: project.mainRedLabel,
+          direction: 'desc',
+          limit: 100,
+        });
+      } catch {
+        return undefined;
+      }
+      const found = listed.find(
+        (task) =>
+          task.title === STANDING_TITLE &&
+          (task.body ?? '').startsWith(STANDING_MARKER),
       );
       return found
         ? {
-            number: found.number,
-            open: found.state.toUpperCase() === 'OPEN',
-            body: found.body,
+            number: Number(found.id),
+            open: found.state === 'open',
+            body: found.body ?? '',
           }
         : null;
     },
     createStanding: (body) => {
       ensureLabel();
-      const created = api<{ number: number }>([
-        '-X',
-        'POST',
-        `repos/${repo}/issues`,
-        '-f',
-        `title=${STANDING_TITLE}`,
-        '-f',
-        `body=${body}`,
-        ...[project.mainRedLabel, ...project.standingLabels].flatMap(
-          (label) => ['-f', `labels[]=${label}`],
-        ),
-      ]);
-      return created?.number ?? null;
+      try {
+        const created = store.create({
+          title: STANDING_TITLE,
+          body,
+          labels: [project.mainRedLabel, ...project.standingLabels],
+        });
+        return Number(created.id);
+      } catch {
+        return null;
+      }
     },
-    editStanding: (number, body, open) =>
-      write(
-        'PATCH',
-        `issues/${number}`,
-        `body=${body}`,
-        `state=${open ? 'open' : 'closed'}`,
-      ),
-    comment: (number, body) =>
-      write('POST', `issues/${number}/comments`, `body=${body}`),
+    editStanding: (number, body, open) => {
+      try {
+        store.update(String(number), {
+          body,
+          state: open ? 'open' : 'closed',
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    comment: (number, body) => {
+      try {
+        store.comment(String(number), body);
+        return true;
+      } catch {
+        return false;
+      }
+    },
     runUrl: (id) => `https://github.com/${repo}/actions/runs/${id}`,
   };
 }

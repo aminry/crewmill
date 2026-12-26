@@ -90,7 +90,7 @@ export interface CheckDeps {
   closingIssues: (number: number, head: string) => ClosingIssue[] | null;
   /**
    * The merge queue's switches: `on` while its variable has its value, `frozen`
-   * while its freeze variable has any value (factory.mergeQueue).
+   * while its freeze variable has any value (Mergify's `landing.queue`).
    */
   queue: { on: boolean; frozen: boolean };
 }
@@ -116,7 +116,9 @@ export function reviewGatesCheck(
   if (pull.number !== number || !SHA.test(head))
     throw new Unreadable(`pulls/${number}: no head`);
   // The queue's drafts carry no verdicts, and Mergify reads no gate check there.
-  const prefix = project.mergeQueue?.branchPrefix;
+  const engine = project.landingQueue;
+  const prefix =
+    engine && engine.engine !== 'none' ? engine.branchPrefix : null;
   if (prefix && String(pull.head?.ref ?? '').startsWith(prefix))
     return { skip: `#${number} is a merge queue draft` };
   const refuse = (title: string, reasons: string[]): GateCheck => ({
@@ -279,11 +281,12 @@ export function reviewGatesCheck(
 
 /** The queue's switches from the workflow's copies of its variables. */
 export function queueSwitches(
-  project: Pick<Project, 'mergeQueue'>,
+  project: Pick<Project, 'landingQueue'>,
   env: NodeJS.ProcessEnv,
 ): CheckDeps['queue'] {
-  const queue = project.mergeQueue;
-  if (!queue) return { on: false, frozen: false };
+  const queue = project.landingQueue;
+  // The project file refuses a gate check with any queue but Mergify's.
+  if (queue?.engine !== 'mergify') return { on: false, frozen: false };
   return {
     on: env[queue.variable] === queue.value,
     frozen: Boolean(queue.freezeVariable && env[queue.freezeVariable]),

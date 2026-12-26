@@ -2,6 +2,11 @@ import { join } from 'node:path';
 import { parse } from 'yaml';
 import type { FactoryState } from './fold.ts';
 import { withLock } from './lock.ts';
+import {
+  productQueueEngine,
+  type QueueEntrySnapshot,
+  type QueueStatus,
+} from './merge-queue/index.ts';
 import { gatesApproved } from './review-facts.ts';
 import type { CompiledReviewPolicy } from './review-policy.ts';
 import { hasPendingQueueCommand, queueRequested } from './queue-command.ts';
@@ -94,28 +99,65 @@ function isProductPull(pull: ListedPull) {
     pull.number > 0 &&
     !pull.foreignHead &&
     pull.baseRefName === PRODUCT.base &&
-    !pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix)
+    !productQueueEngine().isDraft({ branch: pull.headRefName })
   );
 }
 
-const queued = (pull: { labels?: { name: string }[] }) =>
-  pull.labels?.some(({ name }) => name === 'queued');
+/** What the queue engine says of an open pull request this pass. */
+interface QueueView {
+  status(pull: { number: number; labels?: { name: string }[] }): QueueStatus;
+  /** Reads GitHub's queue again, for the last look before a close. */
+  reread(): void;
+}
 
 /**
- * Queued, or asked to be: a posted `@mergifyio queue` for this head counts
- * until Mergify dequeues it, since Mergify labels a pull request `queued` only
+ * The product queue engine with, for an engine whose pull request fields do
+ * not show the queue (`github`), its queue read now: a close would take a
+ * pull request out of that queue. Throws when the queue cannot be read.
+ */
+function queueView(run: Runner): QueueView {
+  const engine = productQueueEngine(run);
+  let entries: ReadonlyMap<number, QueueEntrySnapshot> | undefined;
+  const read = () => {
+    const snapshot = engine.readQueue?.();
+    if (snapshot && !snapshot.ok) throw new Error(snapshot.error);
+    entries = snapshot?.entries;
+  };
+  read();
+  return {
+    status: (pull) =>
+      engine.status({
+        repo: PRODUCT.repo,
+        number: pull.number,
+        labels: (pull.labels ?? []).map(({ name }) => name),
+        ...(entries ? { queueEntry: entries.get(pull.number) ?? null } : {}),
+      }),
+    reread: read,
+  };
+}
+
+/**
+ * Queued, or asked to be: a posted queue request for this head counts
+ * until the queue drops it, since Mergify labels a pull request `queued` only
  * once its checks pass, which can take hours (issue 505).
  */
 const held = (
   deps: Deps,
+  queue: QueueView,
   pull: { number: number; labels?: { name: string }[] },
   head: string,
-) =>
-  queued(pull) ||
-  (!pull.labels?.some(({ name }) => name === 'dequeued') &&
-    queueRequested(deps.root, pull.number, head, deps.now().getTime()));
+) => {
+  const qs = queue.status(pull);
+  return (
+    qs.kind === 'queued' ||
+    qs.kind === 'checking' ||
+    (qs.kind !== 'left' &&
+      queueRequested(deps.root, pull.number, head, deps.now().getTime()))
+  );
+};
 
-const inQueue = (deps: Deps, pull: Pull) => held(deps, pull, pull.head.sha);
+const inQueue = (deps: Deps, queue: QueueView, pull: Pull) =>
+  held(deps, queue, pull, pull.head.sha);
 
 function openOnBase(pull: Pull, number: number) {
   return (
@@ -125,7 +167,7 @@ function openOnBase(pull: Pull, number: number) {
     !pull.merged_at &&
     pull.head.repo?.full_name === PRODUCT.repo &&
     typeof pull.head.ref === 'string' &&
-    !pull.head.ref.startsWith(PRODUCT.mergeQueue.branchPrefix) &&
+    !productQueueEngine().isDraft({ branch: pull.head.ref }) &&
     SHA.test(pull.head.sha) &&
     pull.base?.ref === PRODUCT.base &&
     pull.base.repo?.full_name === PRODUCT.repo
@@ -496,6 +538,7 @@ function recoverClose(
 
 function reserveClose(
   deps: Deps,
+  queue: QueueView,
   work: RefreshWork,
   pull: Pull,
   actor: number,
@@ -504,10 +547,12 @@ function reserveClose(
   const head = pull.head.sha;
   return withLock(join(deps.root, 'queue-commands.lock'), () => {
     // Under the lock queue commands are written with, so a request recorded
-    // since the earlier look still holds the close.
+    // since the earlier look still holds the close, and with GitHub's queue
+    // read again, so an admission since the pass's read does too.
+    queue.reread();
     if (
       hasPendingQueueCommand(deps.root, work.number, head) ||
-      inQueue(deps, pull)
+      inQueue(deps, queue, pull)
     )
       return false;
     work.close = { head, actor, requestedAt: deps.now().getTime() };
@@ -518,6 +563,7 @@ function reserveClose(
 
 function refreshOne(
   deps: Deps,
+  queue: QueueView,
   run: Runner,
   api: Api,
   state: State,
@@ -532,7 +578,7 @@ function refreshOne(
   if (work.notice && work.notice.head !== pull.head.sha) delete work.notice;
 
   if (!work.notice) {
-    if (inQueue(deps, pull)) return false;
+    if (inQueue(deps, queue, pull)) return false;
     if (testMergeUsesWorkflows(api, checkout, base, work, pull)) return true;
     // Decide first, so a pull request that is not refreshed never waits.
     if (!workflowsApply(api, checkout, base, work, pull)) {
@@ -568,7 +614,7 @@ function refreshOne(
     if (
       !openOnBase(fresh, work.number) ||
       fresh.head.sha !== head ||
-      inQueue(deps, fresh) ||
+      inQueue(deps, queue, fresh) ||
       (fresh.draft === true && !deps.approved?.(work.number, head)) ||
       (deps.fastLane !== undefined &&
         deps.fastLane(work.number, head, fresh.labels ?? []) !== false) ||
@@ -588,7 +634,10 @@ function refreshOne(
       if (!fresh.merge_commit_sha) return false;
       // A rerun asked since the first look keeps the head and run id.
       if (unfinishedDraftRun(api, fresh) !== null) return false;
-      if (actor === undefined || !reserveClose(deps, work, fresh, actor, save))
+      if (
+        actor === undefined ||
+        !reserveClose(deps, queue, work, fresh, actor, save)
+      )
         return false;
       const closed = setPullState(api, work, 'closed');
       // The successful PATCH receipt identifies this close even when the
@@ -903,6 +952,7 @@ export function refreshWorkflows(deps: Deps): boolean {
     }
     if (currentBase(api) !== base) return true;
     const pulls = openPullsRest(run).filter(isProductPull);
+    const queue = queueView(run);
     const byNumber = new Map(pulls.map((pull) => [pull.number, pull]));
     if (workflows.length) {
       for (const { number } of pulls) {
@@ -1001,7 +1051,7 @@ export function refreshWorkflows(deps: Deps): boolean {
         const listed = byNumber.get(work.number);
         return (
           !listed ||
-          (!held(deps, listed, listed.headRefOid) &&
+          (!held(deps, queue, listed, listed.headRefOid) &&
             !lane.has(work.number) &&
             !unapprovedDraft(work.number, listed.isDraft, listed.headRefOid))
         );
@@ -1011,7 +1061,7 @@ export function refreshWorkflows(deps: Deps): boolean {
     for (const work of batch) {
       let done = false;
       try {
-        done = refreshOne(deps, run, api, state, work, save, closeActor);
+        done = refreshOne(deps, queue, run, api, state, work, save, closeActor);
       } catch {
         say(`#${work.number} could not finish; will retry`);
         ok = false;
@@ -1024,7 +1074,9 @@ export function refreshWorkflows(deps: Deps): boolean {
     }
     return ok;
   } catch {
-    say('could not read the product base, pull requests or refresh state');
+    say(
+      'could not read the product base, pull requests, merge queue or refresh state',
+    );
     return false;
   }
 }

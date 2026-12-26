@@ -33,10 +33,13 @@ export default {
       remindedBatteryHosts,
     } = await import('../hardware-hook.ts');
     const { jobLines, jobRestartHeld } = await import('../watch-jobs.ts');
+    const { localScheduler } = await import('../platform/index.ts');
     const { FLEET_READINESS_ALERT, fleetReadinessLines } =
       await import('../fleet-readiness-watch.ts');
     const { QUEUED_NO_RUNNER_KIND, queuedRunnerWatch } =
       await import('../queued-runner-watch.ts');
+    const { RUNNER_POOL_WAIT_KIND, runnerPoolWatch } =
+      await import('../runner-pools.ts');
     const { REVIEW_QUEUED_KIND } = await import('../review-queued.ts');
     const { reviewQueuedWatch } = await import('../review-dispatch.ts');
     const { sessionOwner, tellLiveBuilder, tellLiveSession } =
@@ -56,6 +59,7 @@ export default {
     const { safetyGitHub } = await import('../main-safety-github.ts');
     const { mainSafetyTick, mainSafetyAlerts } =
       await import('../main-safety.ts');
+    const { productQueueEngine } = await import('../merge-queue/index.ts');
     const { readTestAreas } = await import('../main-health-areas.ts');
     const { healthGitHub } = await import('../main-health-github.ts');
     const { fullRunReader } = await import('../main-health-report.ts');
@@ -90,8 +94,19 @@ export default {
       await import('../scratch.ts');
     const { sendBehavior } = await import('../send.ts');
     const { escalationLines } = await import('../escalate.ts');
-    const { queueOverdueReviews, reviewsEnabled } =
-      await import('../review-request.ts');
+    const {
+      queueOverdueReviews,
+      readAllReviews,
+      requestReview,
+      reviewsEnabled,
+    } = await import('../review-request.ts');
+    const { recordLeadMessage } = await import('../lead-messages.ts');
+    const { prMoverPass, readMoverFile } = await import('../pr-mover.ts');
+    const { recoverPull } = await import('../pr-recovery.ts');
+    const { silentSince } = await import('../check-in-diagnosis.ts');
+    const { listedSessions } = await import('../task-adopt.ts');
+    const { sendToRole } = await import('../send.ts');
+    const { deliveredResult } = await import('../pr-check-notices.ts');
     const { readyPulls } = await import('../ready-pulls.ts');
     const { current } = await import('../state.ts');
     const { decisionsSinceTurn } = await import('../decision-context.ts');
@@ -239,11 +254,21 @@ export default {
       jobLines({
         run: realRunner,
         now,
-        uid: process.getuid!(),
-        agents: join(homedir(), 'Library/LaunchAgents'),
+        scheduler: localScheduler(realRunner),
         root: paths.root,
         scope,
       });
+    // The probes --all and --push add after the product's, each run only
+    // when the pass keeps its kind.
+    const localProbes = (jobs: 'all' | 'other') => {
+      const wanted = (kind: string) => !onlySet || onlySet.has(kind);
+      return [
+        ...(wanted('queue-draft-no-ci') ? queueAlerts() : []),
+        ...(wanted('scratch-root-refused') ? scratch() : []),
+        ...(wanted('backup-checkout-skipped') ? backupCheckouts() : []),
+        ...(wanted('job-failing') ? launchJobs(jobs) : []),
+      ];
+    };
     // --all is the manual diagnostic. The collector checks the watch job
     // separately so a dead watch job cannot silence its own alert.
     if (watchJobOnly) {
@@ -266,13 +291,7 @@ export default {
       });
       productWatchError = productWatch.error;
       mergeWatchFailed ||= productWatch.bypassFailed;
-      lines.push(
-        ...productWatch.lines,
-        ...queueAlerts(),
-        ...scratch(),
-        ...backupCheckouts(),
-        ...launchJobs('all'),
-      );
+      lines.push(...productWatch.lines, ...localProbes('all'));
     }
     // --push adds only the run probes, hardware probes and the scratch root
     // (a job's, every 2 minutes).
@@ -282,18 +301,7 @@ export default {
         { ...nightly, cacheMergeProofs: notify },
         {
           kinds: onlySet,
-          budget:
-            !onlySet ||
-            [
-              'actions-budget',
-              'review-gates-red',
-              'nightly-red',
-              'nightly-new-failure',
-              'main-push-red',
-              'main-revert',
-            ].some((kind) => onlySet.has(kind))
-              ? budgetWatch(now)
-              : undefined,
+          budget: budgetWatch(now),
           hardware: hardware(
             !notify && (!onlySet || onlySet.has('hw-battery-acked')),
           ),
@@ -331,15 +339,7 @@ export default {
       );
       productWatchError = productWatch.error;
       mergeWatchFailed ||= productWatch.bypassFailed;
-      lines.push(
-        ...productWatch.lines,
-        ...(!onlySet || onlySet.has('queue-draft-no-ci') ? queueAlerts() : []),
-        ...scratch(),
-        ...(!onlySet || onlySet.has('job-failing') ? launchJobs('other') : []),
-        ...(!onlySet || onlySet.has('backup-checkout-skipped')
-          ? backupCheckouts()
-          : []),
-      );
+      lines.push(...productWatch.lines, ...localProbes('other'));
     }
     if (releasePriority && !watchJobOnly && (all || rest.includes('--push'))) {
       if (!onlySet || onlySet.has('release-runner-wait'))
@@ -374,6 +374,43 @@ export default {
       });
       lines.push(...queued.lines);
       if (queued.incomplete) preserveKinds.add(QUEUED_NO_RUNNER_KIND);
+    }
+    // A pull request's job waiting on a full shared runner pool past the
+    // pool's limit: a capacity line for its owner (runner-pools.ts). Only
+    // heads the mover has seen long enough are read.
+    if (
+      !watchJobOnly &&
+      (all || rest.includes('--push')) &&
+      (!onlySet || onlySet.has(RUNNER_POOL_WAIT_KIND))
+    ) {
+      try {
+        const { file: mover, damaged } = readMoverFile(paths);
+        // A damaged file has no heads to read: keep the open lines.
+        if (damaged) preserveKinds.add(RUNNER_POOL_WAIT_KIND);
+        const pools = runnerPoolWatch({
+          run: realRunner,
+          repo: PRODUCT.repo,
+          state,
+          now,
+          limits: {
+            defaultMin: NOTICE_SETTINGS.runnerPoolWaitMin,
+            byLabel: NOTICE_SETTINGS.runnerPoolWaitMinByLabel,
+          },
+          headSince: (number, head) =>
+            mover.prs[number]?.head === head
+              ? mover.prs[number]!.headSince
+              : undefined,
+          root: notify ? paths.root : undefined,
+        });
+        lines.push(...pools.lines);
+        if (pools.incomplete) preserveKinds.add(RUNNER_POOL_WAIT_KIND);
+      } catch (error) {
+        // The other probes go on; open capacity lines are kept.
+        preserveKinds.add(RUNNER_POOL_WAIT_KIND);
+        process.stderr.write(
+          `The runner pool probe failed: ${String(error).split('\n')[0]}\n`,
+        );
+      }
     }
     // Final reviews queued past the project's notice threshold, from the
     // review queue and its last dispatch pass: no GitHub call. Only the
@@ -454,7 +491,7 @@ export default {
         jobRestartHeld(
           {
             run: realRunner,
-            uid: process.getuid!(),
+            scheduler: localScheduler(realRunner),
             root: paths.root,
             now,
           },
@@ -522,6 +559,79 @@ export default {
           (text) => process.stderr.write(text),
           readyPulls(realRunner, paths.root),
         );
+      // Build step 3 of the mover routes a fix to a seat: it reads Paseo
+      // only when a fix is due, and records a hand-off as the recovery
+      // passes do.
+      const moverRoute = () => {
+        const roster = readRoster();
+        const out = (line: string) =>
+          process.stdout.write(`${new Date().toISOString()} ${line}\n`);
+        return {
+          recover: recoverPull(
+            paths,
+            realRunner,
+            () => new Date(),
+            (message: string) =>
+              sendToRole(
+                { run: realRunner, roster, env: process.env, out },
+                'lead',
+                message,
+              ).code === 0,
+          ),
+          // Into the owner's running turn: it must stop before it pushes.
+          tellOwner: (session: string, message: string) =>
+            tellLiveBuilder(realRunner, roster, session, message, 'steer') ===
+            true,
+          // The sessions the check-in found silent, and when.
+          silent: () => silentSince(paths.root),
+        };
+      };
+      // The pull request mover (pr-mover.ts): the routed job's, once a tick.
+      if (queuesReviews && !watchJobOnly && only === 'routed')
+        try {
+          lines.push(
+            ...prMoverPass({
+              paths,
+              state,
+              now,
+              run: realRunner,
+              pulls: (run) => readyPulls(run, paths.root),
+              ask: (run, number, head) => {
+                const out: string[] = [];
+                const err: string[] = [];
+                const code = requestReview(
+                  [`${PRODUCT.repo}#${number}`, '--head', head],
+                  {
+                    paths,
+                    run,
+                    now: () => new Date(),
+                    out: (line) => out.push(line),
+                    err: (line) => err.push(line),
+                    // The queue is on whenever this pass runs.
+                    legacy: () => 1,
+                  },
+                );
+                return { code, out, err };
+              },
+              reviews: () => readAllReviews(paths),
+              sessions: () => listedSessions(realRunner),
+              lead: readRoster()?.lead,
+              delivered: (number, head) =>
+                deliveredResult(
+                  join(paths.root, 'pr-check-notices.json'),
+                  number,
+                  head,
+                ),
+              out: (line) =>
+                process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+              route: moverRoute(),
+            }),
+          );
+        } catch (error) {
+          process.stderr.write(
+            `The pull request mover pass failed: ${String(error).split('\n')[0]}\n`,
+          );
+        }
       const sent = notifyRoutes(lines, {
         escalations: escalationTexts,
         labels: (subject) => {
@@ -547,6 +657,10 @@ export default {
         roster: readRoster(),
         stopped: readStoppedRoles(paths.root),
         preserveKinds,
+        leadMessage: (kinds) =>
+          recordLeadMessage(paths.root, 'watch', kinds, new Date(), (line) =>
+            process.stderr.write(`${line}\n`),
+          ),
         out: (line) =>
           process.stdout.write(`${new Date().toISOString()} ${line}\n`),
       });
@@ -660,7 +774,7 @@ export default {
                   bugLabel: PRODUCT.labels.bug,
                   mainRedLabel: MAIN_RED_LABEL,
                   standingLabels: MAIN_HEALTH.standingLabels ?? [],
-                  mergeQueue: PRODUCT.mergeQueue,
+                  queueEngine: productQueueEngine(realRunner),
                 },
                 MAIN_HEALTH,
                 new Date(),

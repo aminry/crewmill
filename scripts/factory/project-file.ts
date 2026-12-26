@@ -10,13 +10,19 @@ import { KNOWN_ACCOUNTS, modelRouteOrder } from './model-routes.ts';
 import { withSecondSeats } from './project-roles.ts';
 import { validateReviewPolicy } from './review-policy.ts';
 import { FACTORY_WATCH_KINDS } from './watch-routes.ts';
+import {
+  GITHUB_ACTIONS_APP_ID,
+  factoryLandingQueue,
+  withProjectDefaults,
+  type ProjectFileInput,
+} from './project-defaults.ts';
 import type { ProjectFile } from './project-types.ts';
 
 const PROJECT_FILE = '.factory/project.yml';
-export const GITHUB_ACTIONS_APP_ID = 15368;
+export { GITHUB_ACTIONS_APP_ID };
 
 const require = createRequire(import.meta.url);
-type Validator = ValidateFunction<ProjectFile>;
+type Validator = ValidateFunction<ProjectFileInput>;
 type Schema = { [keyword: string]: unknown };
 let strictValidator: Validator | undefined;
 let knownSchemas: ((pointer: string) => Validator) | undefined;
@@ -41,7 +47,7 @@ function ajv(strictTypes: boolean) {
 
 /** The schema as written, which rejects a field it does not know. */
 function validator() {
-  strictValidator ??= ajv(true).compile<ProjectFile>(schema);
+  strictValidator ??= ajv(true).compile<ProjectFileInput>(schema);
   return strictValidator;
 }
 
@@ -70,7 +76,7 @@ function knownFields(pointer: string): Validator {
       $id: KNOWN_ID,
     });
     knownSchemas = (at) => {
-      const found = known.getSchema<ProjectFile>(KNOWN_ID + '#' + at);
+      const found = known.getSchema<ProjectFileInput>(KNOWN_ID + '#' + at);
       if (!found) throw new Error('The project schema has no ' + at);
       return found;
     };
@@ -211,7 +217,7 @@ function dropUnknownFields(
 function schemaChecked(
   data: unknown,
   unknownFields: UnknownFields,
-): { config: ProjectFile; ignored: string[] } {
+): { config: ProjectFileInput; ignored: string[] } {
   const strict = validator();
   if (strict(data)) return { config: data, ignored: [] };
   if (unknownFields === 'reject')
@@ -223,6 +229,19 @@ function schemaChecked(
   dropUnknownFields(copy, schema as Schema, '', 'project', dropped);
   if (!strict(copy)) throw new Error(schemaIssue(strict.errors![0]!));
   return { config: copy, ignored: [...dropped].sort() };
+}
+
+/**
+ * Checks a whole project file as `loadProjectSnapshot` does, unknown fields
+ * rejected or ignored, and returns the paths of the objects that lost a field.
+ */
+export function checkProjectData(
+  data: unknown,
+  branch: string,
+  unknownFields: UnknownFields,
+): { config: ProjectFile; ignored: string[] } {
+  const { config, ignored } = checkProjectConfig(data, branch, unknownFields);
+  return { config, ignored };
 }
 
 /** Checks a whole project file and rejects a field this app does not know. */
@@ -237,8 +256,57 @@ function checkProjectConfig(
   data: unknown,
   branch: string,
   unknownFields: UnknownFields,
-): { config: ProjectFile; ignored: string[] } {
-  const { config, ignored } = schemaChecked(data, unknownFields);
+): {
+  config: ProjectFile;
+  ignored: string[];
+  deprecations: string[];
+  warnings: string[];
+} {
+  const checked = schemaChecked(data, unknownFields);
+  const { ignored } = checked;
+  const hasProductQueue = checked.config.product.mergeQueue !== undefined;
+  const hasFactoryQueue = checked.config.factory?.mergeQueue !== undefined;
+  const legacyQueueBlocks = [
+    ...(hasProductQueue ? ['product.mergeQueue'] : []),
+    ...(hasFactoryQueue ? ['factory.mergeQueue'] : []),
+  ];
+  if (checked.config.landing !== undefined && legacyQueueBlocks.length)
+    throw new Error(
+      `project.landing.queue cannot be combined with deprecated ${legacyQueueBlocks.join(' and ')}; remove the old ${legacyQueueBlocks.length > 1 ? 'blocks' : 'block'}`,
+    );
+  const separateFactoryRepo =
+    checked.config.factory !== undefined &&
+    checked.config.factory.repo.toLowerCase() !==
+      checked.config.product.repo.toLowerCase();
+  const deprecations: string[] = [];
+  if (checked.config.landing === undefined) {
+    if (!legacyQueueBlocks.length) {
+      deprecations.push(
+        'omitting landing.queue keeps the legacy variable-gated Mergify default for the product repository for one release; declare landing.queue explicitly',
+      );
+    } else if (hasFactoryQueue && separateFactoryRepo) {
+      if (hasProductQueue)
+        deprecations.push(
+          'product.mergeQueue is deprecated and will be removed in a future release; use landing.queue instead',
+        );
+      deprecations.push(
+        'factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo, so configure the separate factory repository in its own project file',
+      );
+    } else {
+      deprecations.push(
+        `${legacyQueueBlocks.join(' and ')} ${legacyQueueBlocks.length > 1 ? 'are' : 'is'} deprecated and will be removed in a future release; use landing.queue instead`,
+      );
+    }
+  }
+  // What the file leaves out takes its default (project-defaults.ts); the
+  // checks below see the settings the factory runs with.
+  const config = withProjectDefaults(checked.config);
+  // Settings the factory runs with but that a reader should know of.
+  const warnings: string[] = [];
+  // A value derived from another (the checkout from the repository's name)
+  // holds to its own field's pattern, as it would if the file stated it.
+  if (!validator()(config))
+    throw new Error(schemaIssue(validator().errors![0]!));
   if (config.product.base !== branch)
     throw new Error(
       'project.product.base must match the default branch ' + branch,
@@ -321,6 +389,15 @@ function checkProjectConfig(
     (gateApp.id === GITHUB_ACTIONS_APP_ID || gateApp.slug === 'github-actions')
   )
     throw new Error('project.factory.gateCheck.app must not be GitHub Actions');
+  // Only Mergify's queue rules require the check, so with any other queue the
+  // check would hold admissions and keep nothing out.
+  if (
+    config.factory.gateCheck &&
+    factoryLandingQueue(config).engine !== 'mergify'
+  )
+    throw new Error(
+      "project.factory.gateCheck needs Mergify as the factory repository's merge queue, whose queue rules require the check",
+    );
   const { g5, g6 } = config.review.roles;
   for (const { endsAt } of Object.values(config.usage.accounts ?? {})) {
     const ms = Date.parse(endsAt);
@@ -455,7 +532,7 @@ function checkProjectConfig(
         'project.watch.routes contains an unknown factory watch kind',
       );
   modelRouteOrder(config);
-  return { config, ignored };
+  return { config, ignored, deprecations, warnings };
 }
 
 /**
@@ -465,6 +542,11 @@ function checkProjectConfig(
  * installation of several projects can read a few files that each have one.
  */
 export const FIELDS_WARNED_ENV = 'FACTORY_PROJECT_FIELDS_WARNED';
+/**
+ * The commits of the project files whose deprecated fields this process has
+ * reported, comma-separated, so repeated loads of one commit warn once.
+ */
+export const DEPRECATED_WARNED_ENV = 'FACTORY_PROJECT_DEPRECATED_WARNED';
 const FIELDS_WARNED_LIMIT = 16;
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
@@ -487,11 +569,35 @@ function warnIgnored(location: string, commit: string, ignored: string[]) {
   );
 }
 
+function warnNotices(
+  commit: string,
+  deprecations: string[],
+  warnings: string[],
+) {
+  const warned = fieldsWarned(process.env[DEPRECATED_WARNED_ENV]);
+  if ((!deprecations.length && !warnings.length) || warned.includes(commit))
+    return;
+  process.env[DEPRECATED_WARNED_ENV] = [...warned, commit]
+    .slice(-FIELDS_WARNED_LIMIT)
+    .join(',');
+  for (const line of deprecations)
+    process.stderr.write(`deprecation: ${line}\n`);
+  for (const line of warnings) process.stderr.write(`warning: ${line}\n`);
+}
+
 export function loadProjectSnapshot(
   checkout: string,
   candidate?: { branch: string; commit: string },
-  { unknownFields = 'ignore' }: { unknownFields?: UnknownFields } = {},
-): { config: ProjectFile; commit: string } {
+  {
+    unknownFields = 'ignore',
+    warnDeprecations = false,
+  }: { unknownFields?: UnknownFields; warnDeprecations?: boolean } = {},
+): {
+  config: ProjectFile;
+  commit: string;
+  deprecations: string[];
+  warnings: string[];
+} {
   let location = PROJECT_FILE + ' (' + checkout + ')';
   let recovery = '';
   try {
@@ -544,9 +650,14 @@ export function loadProjectSnapshot(
     } catch {
       throw new Error('Invalid YAML: aliases are unsupported');
     }
-    const { config, ignored } = checkProjectConfig(data, branch, unknownFields);
+    const { config, ignored, deprecations, warnings } = checkProjectConfig(
+      data,
+      branch,
+      unknownFields,
+    );
     warnIgnored(location, commit, ignored);
-    return { config, commit };
+    if (warnDeprecations) warnNotices(commit, deprecations, warnings);
+    return { config, commit, deprecations, warnings };
   } catch (error) {
     throw new Error(
       location +
@@ -561,7 +672,7 @@ export function loadProjectSnapshot(
 export function loadProjectFile(
   checkout: string,
   candidate?: { branch: string; commit: string },
-  options?: { unknownFields?: UnknownFields },
+  options?: { unknownFields?: UnknownFields; warnDeprecations?: boolean },
 ): ProjectFile {
   return loadProjectSnapshot(checkout, candidate, options).config;
 }

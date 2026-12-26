@@ -1,0 +1,130 @@
+// Approval steps in lead-led setup (docs/plans/easy-setup-and-runtimes.md,
+// "Lead-led setup"). A step whose changes touch GitHub repository settings,
+// install or switch launchd jobs, or start paid sessions applies from an agent
+// session only once the owner has said yes to its exact plan: the lead records
+// the owner's words against the plan's digest (`--approve <step>=<digest>
+// --owner-words <words>`) in the run that makes the changes, and the setup
+// state keeps the record with its time and when it was used. Every session runs with the owner's login, so this
+// guard is the recorded yes, not a permission: an owner who wants a hard guard
+// runs approval steps from their own shell, which needs no record.
+import { createHash } from 'node:crypto';
+import type { Change, SetupStep } from './step.ts';
+
+/** Who runs setup: the owner's shell, the project's seated lead, or another session. */
+export type SetupCaller =
+  | { kind: 'owner' }
+  | { kind: 'lead'; session: string }
+  | { kind: 'session'; role?: string; session?: string };
+
+/**
+ * The caller from the session environment the factory gives every session:
+ * no session identity is the owner's shell, and the lead is the session the
+ * roster seats as lead. Anything else, an unreadable roster included, is a
+ * session that may not apply an approval step.
+ */
+export function callerFrom(
+  env: NodeJS.ProcessEnv,
+  rosterLead: () => string | undefined,
+): SetupCaller {
+  const session = env.PASEO_AGENT_ID || undefined;
+  const role = env.FACTORY_AGENT_ROLE || undefined;
+  if (!session && !role) return { kind: 'owner' };
+  if (session && role === 'lead') {
+    let lead: string | undefined;
+    try {
+      lead = rosterLead();
+    } catch {
+      lead = undefined;
+    }
+    if (lead === session) return { kind: 'lead', session };
+  }
+  return {
+    kind: 'session',
+    ...(role ? { role } : {}),
+    ...(session ? { session } : {}),
+  };
+}
+
+/** One owner yes, as the setup state keeps it. */
+export interface OwnerApproval {
+  /** The step it approves. */
+  step: string;
+  /** The digest of the exact plan the owner was shown (`planDigest`). */
+  digest: string;
+  /** The owner's words, as the lead quotes them. */
+  words: string;
+  /** When the lead recorded the yes, as an ISO time. */
+  at: string;
+  /** The lead session that recorded it. */
+  by: string;
+  /** When the approved changes were made (or tried, when apply stopped). */
+  appliedAt?: string;
+}
+
+/** An approval given on the command line, before it is recorded. */
+export interface GivenApproval {
+  step: string;
+  digest: string;
+}
+
+export const STEP_ID = /^[a-z][a-z0-9-]*$/;
+export const DIGEST = /^[0-9a-f]{16}$/;
+export const MAX_OWNER_WORDS = 2000;
+
+/**
+ * The digest of a plan: the first 16 hex digits of the SHA-256 of its change
+ * records as JSON, which is exactly what the preview prints and apply makes.
+ */
+export function planDigest(changes: readonly Change[]): string {
+  return createHash('sha256')
+    .update(JSON.stringify(changes))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+/**
+ * Why a step's changes need the owner's yes, or undefined when they do not.
+ * A step declares it; a launchd agent loaded by any step needs it too.
+ */
+export function approvalReason(
+  step: SetupStep,
+  changes: readonly Change[] | null,
+): string | undefined {
+  if (step.approval) return step.approval;
+  if (changes?.some((change) => change.kind === 'launchd'))
+    return 'installs or switches launchd jobs';
+  return undefined;
+}
+
+/** Why the owner's words are refused, or undefined. */
+export function ownerWordsRefusal(words: string): string | undefined {
+  if (words.trim() === '') return '--owner-words needs the owner’s words';
+  if (words.length > MAX_OWNER_WORDS)
+    return `--owner-words is at most ${MAX_OWNER_WORDS} characters`;
+  return undefined;
+}
+
+/** Whether a value read from the setup state is an approval record. */
+export function isOwnerApproval(value: unknown): value is OwnerApproval {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const known = new Set(['step', 'digest', 'words', 'at', 'by', 'appliedAt']);
+  return (
+    Object.keys(record).every((key) => known.has(key)) &&
+    typeof record.step === 'string' &&
+    STEP_ID.test(record.step) &&
+    typeof record.digest === 'string' &&
+    DIGEST.test(record.digest) &&
+    typeof record.words === 'string' &&
+    ownerWordsRefusal(record.words) === undefined &&
+    isTime(record.at) &&
+    typeof record.by === 'string' &&
+    record.by !== '' &&
+    (record.appliedAt === undefined || isTime(record.appliedAt))
+  );
+}
+
+const isTime = (value: unknown) =>
+  typeof value === 'string' &&
+  /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(value) &&
+  !Number.isNaN(Date.parse(value));

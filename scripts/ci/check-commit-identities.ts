@@ -3,7 +3,10 @@
 // commit (docs/notes/going-public.md). GitHub's own web-flow committer and
 // bots use noreply addresses too. The one other address allowed is the service
 // committer Mergify signs its queue drafts' merge commits with, and only with
-// Mergify's bot noreply address as author.
+// Mergify's bot noreply address as author. GitHub's own merge queue needs no
+// exception: it commits each pull request of a merge group with the pull
+// request author's address and GitHub's web-flow committer, so a group's
+// range passes exactly when every author's address is a noreply one.
 //
 //   node scripts/ci/check-commit-identities.ts <base> <head>
 //

@@ -1,0 +1,720 @@
+import { spawnSync } from 'node:child_process';
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, expect, test, vi } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { checkProductCheckout } from '../checkout-doctor.ts';
+import { runDoctor } from '../doctor.ts';
+import { factoryPaths } from '../log.ts';
+import type { LoadedOwnerKeys } from '../passkey.ts';
+import { FACTORY, PRODUCT } from '../project.ts';
+import type { Runner } from '../runner.ts';
+import { checkRunnerExposure } from '../runner-exposure.ts';
+import { doctorCommand } from '../setup/cli.ts';
+import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
+import type { SetupStep } from '../setup/step.ts';
+import { createGithubSettingsStep } from '../setup/steps/github-settings.ts';
+import { createFirstWorkStep } from '../setup/steps/first-work.ts';
+import { createInstallationStep } from '../setup/steps/installation.ts';
+import { createJobsStep } from '../setup/steps/jobs.ts';
+import { createLeadStep } from '../setup/steps/lead.ts';
+import { createMergeQueueStep } from '../setup/steps/merge-queue.ts';
+import { createProjectFileStep } from '../setup/steps/project-file.ts';
+import { createProjectStep } from '../setup/steps/project.ts';
+import { createStateStep } from '../setup/steps/state.ts';
+import { createVerifyStep } from '../setup/steps/verify.ts';
+import { fixtureGit, projectFixture } from './project-fixture.ts';
+import { folder, scripts, stub } from './product-pin-fixture.ts';
+import { expectPlanSchema } from './setup-plan-schema.ts';
+
+afterEach(() => vi.unstubAllEnvs());
+
+const KEY_FINGERPRINT = 'ab'.repeat(32);
+const keys = (): LoadedOwnerKeys => ({
+  fetched: false,
+  keys: [
+    {
+      device: 'phone',
+      fingerprint: KEY_FINGERPRINT,
+      credential_id: 'credential-0123456789',
+      public_key: '',
+    },
+  ],
+});
+
+/** GitHub's answers for the runner exposure of a public repository. */
+function exposureRunner(
+  calls: string[][],
+  policy = 'all_external_contributors',
+): Runner {
+  return (command, args) => {
+    calls.push([command, ...args]);
+    const path = args[1] ?? '';
+    const stdout = path.endsWith('/actions/runners?per_page=1')
+      ? '{"total_count":0}'
+      : path.endsWith('/fork-pr-contributor-approval')
+        ? JSON.stringify({ approval_policy: policy })
+        : '{"private":false}';
+    return { code: 0, stdout, stderr: '' };
+  };
+}
+
+/** Every file under a folder with its mode and content. */
+function snapshot(root: string): Record<string, string> {
+  const files: Record<string, string> = {};
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      const mode = statSync(path).mode.toString(8);
+      if (entry.isDirectory()) {
+        files[`${path}/`] = mode;
+        walk(path);
+      } else files[path] = `${mode} ${readFileSync(path, 'base64')}`;
+    }
+  };
+  walk(root);
+  return files;
+}
+
+function world(compare = 'identical') {
+  const root = folder();
+  const checkout = projectFixture(join(root, 'product'));
+  fixtureGit(
+    checkout,
+    'remote',
+    'add',
+    'origin',
+    'https://github.com/acme/widgets.git',
+  );
+  const bin = join(root, 'bin');
+  vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+  stub(
+    bin,
+    'gh',
+    `if [ "$6" = .default_branch ]; then echo main; else echo '${compare}'; fi`,
+  );
+  const home = testTempDir('setup-doctor-home-');
+  writeFileSync(join(home, 'events.jsonl'), '', { mode: 0o600 });
+  return { root, checkout, home };
+}
+
+function doctorDeps(
+  steps: readonly SetupStep[],
+  home: string,
+  run: Runner,
+): { deps: EngineDeps; out: string[] } {
+  const out: string[] = [];
+  return {
+    out,
+    deps: {
+      caller: { kind: 'owner' },
+      steps,
+      home,
+      userHome: home,
+      uid: 501,
+      // These tests model a Mac's launchd, on any host.
+      env: { ...process.env, FACTORY_HOME: home, FACTORY_SCHEDULER: 'launchd' },
+      run,
+      io: {
+        out: (line) => out.push(line),
+        err: (line) => out.push(`stderr: ${line}`),
+        interactive: false,
+        ask: async () => {
+          throw new Error('doctor asks nothing');
+        },
+        confirm: async () => {
+          throw new Error('doctor confirms nothing');
+        },
+        waitForPerson: async () => {
+          throw new Error('doctor waits for nobody');
+        },
+        now: () => new Date('2026-12-24T23:00:00Z'),
+      },
+    },
+  };
+}
+
+test("reports everything the doctor reported before steps, plus the state step's verify result, and changes nothing", async () => {
+  const { checkout, home } = world();
+  const step = createStateStep({ loadKeys: keys, checkout });
+  const calls: string[][] = [];
+  const { deps, out } = doctorDeps([step], home, exposureRunner(calls));
+  const before = snapshot(home);
+  const status = git(checkout);
+
+  expect(await runDoctorSteps(deps)).toBe(0);
+
+  // What `crewmill doctor` printed before setup had steps, in its order.
+  const paths = factoryPaths({ FACTORY_HOME: home });
+  const today = [
+    ...checkProductCheckout(checkout).lines,
+    ...runDoctor({ paths, loadKeys: keys }).lines,
+    ...checkRunnerExposure(exposureRunner([]), [FACTORY.repo, PRODUCT.repo])
+      .lines,
+  ];
+  expect(today).toEqual([
+    expect.stringContaining('product checkout: owns its Git directory'),
+    expect.stringContaining("is on GitHub's acme/widgets:main"),
+    'owner-keys (origin/main, cached): 1 registered',
+    `  - phone  ABAB-ABAB-ABAB-ABAB  (${KEY_FINGERPRINT})  cred:credential-0`,
+    'events.jsonl: 0 lines folded, 0 malformed, 0 ignored',
+    'unverified owner resolves: 0',
+    ...[
+      ...new Set(
+        [FACTORY.repo, PRODUCT.repo].map((repo) => repo.toLowerCase()),
+      ),
+    ].map((repo) =>
+      expect.stringMatching(
+        new RegExp(
+          `^runner exposure ${repo}: public, no self-hosted runner`,
+          'i',
+        ),
+      ),
+    ),
+  ]);
+  expect(out).toEqual([
+    `state: ${step.title}`,
+    '  detected:',
+    `    project home ${home}: present`,
+    `    event log ${join(home, 'events.jsonl')}: present`,
+    `    product checkout ${checkout}: present`,
+    '  verify:',
+    ...today.map((line) => `    ${line}`),
+    '  state: ok',
+    'doctor: ok (1 step)',
+  ]);
+  expect(snapshot(home)).toEqual(before);
+  expect(git(checkout)).toEqual(status);
+  expect(
+    calls.every(
+      ([command, ...args]) =>
+        command === 'gh' && args[0] === 'api' && args.length === 2,
+    ),
+  ).toBe(true);
+});
+
+test('fails on each check that fails, names its step, and still runs the rest', async () => {
+  const { checkout, home } = world('diverged');
+  const broken: SetupStep = {
+    ...createStateStep({ loadKeys: keys, checkout }),
+    id: 'broken',
+    title: 'a step whose detect throws',
+    detect: async () => {
+      throw new Error('cannot read the thing');
+    },
+  };
+  const calls: string[][] = [];
+  const { deps, out } = doctorDeps(
+    [broken, createStateStep({ loadKeys: keys, checkout })],
+    home,
+    exposureRunner(calls, 'first_time_contributors'),
+  );
+  expect(await runDoctorSteps(deps)).toBe(1);
+  expect(out.slice(0, 4)).toEqual([
+    'broken: a step whose detect throws',
+    '  verify:',
+    'stderr: broken detect: cannot read the thing',
+    '    FAILED broken detect',
+  ]);
+  // Its verify still ran: a broken detect hides no other finding.
+  expect(out).toContain(
+    '  broken: FAILED (broken detect, product checkout, runner exposure)',
+  );
+  expect(out).toContainEqual(
+    expect.stringMatching(
+      /^ {4}product ref: ERROR .* is not on GitHub's acme\/widgets:main/,
+    ),
+  );
+  expect(out).toContain('    FAILED product checkout');
+  expect(out).toContain('    FAILED runner exposure');
+  expect(out).toContain('  state: FAILED (product checkout, runner exposure)');
+  expect(out.at(-1)).toBe('doctor: FAILED in broken, state');
+});
+
+test('a doctor step may not change anything, nor write to GitHub', async () => {
+  const home = testTempDir('setup-doctor-writes-');
+  const sneaky: SetupStep = {
+    id: 'sneaky',
+    title: 'a step that writes in verify',
+    detect: async (context) => {
+      context.run('gh', [
+        'api',
+        '--method',
+        'POST',
+        'repos/acme/widgets/labels',
+      ]);
+      return { facts: null, lines: [] };
+    },
+    questions: () => [],
+    plan: () => [],
+    apply: async (changes) => ({ changes }),
+    verify: async (context) => {
+      await context.perform({
+        kind: 'command',
+        summary: 'touch',
+        command: 'touch',
+        args: ['x'],
+      });
+      return [];
+    },
+  };
+  const calls: string[][] = [];
+  const { deps, out } = doctorDeps(
+    [
+      sneaky,
+      {
+        ...sneaky,
+        id: 'sneakier',
+        detect: async () => ({ facts: null, lines: [] }),
+      },
+    ],
+    home,
+    exposureRunner(calls),
+  );
+  expect(await runDoctorSteps(deps)).toBe(1);
+  expect(out).toContainEqual(
+    expect.stringContaining(
+      'sneaky detect is read-only: refused gh api --method POST',
+    ),
+  );
+  expect(out).toContainEqual(
+    expect.stringContaining(
+      'sneakier verify changes nothing: refused the command change "touch"',
+    ),
+  );
+  expect(calls).toEqual([]);
+});
+
+test('crewmill doctor takes no arguments', async () => {
+  const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  try {
+    expect(await doctorCommand(['--fix'])).toBe(2);
+    expect(err).toHaveBeenCalledWith('usage: crewmill doctor\n');
+  } finally {
+    err.mockRestore();
+  }
+});
+
+function git(checkout: string) {
+  return [
+    fixtureGit(checkout, 'status', '--porcelain'),
+    fixtureGit(checkout, 'for-each-ref'),
+  ];
+}
+
+const STARTER = `version: 1
+preset: solo
+product:
+  repo: acme/shop
+  base: main
+  queueChecks: [CI result]
+landing:
+  queue:
+    engine: none
+builderSeats:
+  - role: platform
+    slots: 2
+`;
+
+test('crewmill setup previews through the command line and changes nothing', () => {
+  const home = testTempDir('setup-cli-home-');
+  const bin = testTempDir('setup-cli-bin-');
+  mkdirSync(join(home, 'app', '.git'), { recursive: true });
+  const answers = join(home, 'setup.yml');
+  writeFileSync(answers, 'mergeQueue: none\njobs: []\nlead.model: opus\n');
+  const ghLog = join(bin, 'gh.log');
+  stub(
+    bin,
+    'gh',
+    `echo "$*" >> '${ghLog}'
+case "$*" in
+  "--version") echo 'gh version 2.88.1 (2026-03-12)' ;;
+  "auth status") printf "github.com\\n  ✓ Logged in to github.com account tester (keyring)\\n  - Active account: true\\n  - Token scopes: 'read:org', 'repo', 'workflow'\\n" ;;
+  *"repos/acme/shop/labels"*) echo '[]' ;;
+  *"repos/acme/shop/rulesets"*) echo '[]' ;;
+  *"repos/acme/shop/actions/variables"*) echo '{"total_count":0,"variables":[]}' ;;
+  *"repos/acme/shop/branches/main/protection"*) echo 'HTTP 404: Not Found' >&2; exit 1 ;;
+  *"repos/acme/shop/branches/main"*) echo '{"name":"main","commit":{"sha":"${'a'.repeat(40)}"}}' ;;
+  *"repos/acme/shop/contents/.factory?"*) echo '[{"name":"project.yml","type":"file"}]' ;;
+  *"repos/acme/shop/contents/.factory/project.yml"*) echo '{"type":"file","sha":"${'b'.repeat(40)}","encoding":"base64","content":"${Buffer.from(STARTER).toString('base64')}"}' ;;
+  "issue list --repo acme/shop --label "*" --state open --limit 100 --json number,title,body,labels,state") echo '[]' ;;
+  *"repos/acme/shop"*) echo '{"full_name":"acme/shop","default_branch":"main","owner":{"type":"Organization"},"visibility":"private","private":true,"permissions":{"admin":true,"push":true},"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}' ;;
+  *) echo "unexpected gh call: $*" >&2; exit 1 ;;
+esac`,
+  );
+  stub(
+    bin,
+    'paseo',
+    `case "$*" in
+  "--version") echo '0.19.2' ;;
+  "status --json") echo '{"pid":4242,"daemonVersion":"0.19.2","localDaemon":"running","providers":[{"provider":"claude","available":true,"error":null}]}' ;;
+  "usage ls --refresh --json"|"usage ls --json") echo '[]' ;;
+  "ls --json --background --global") echo '[]' ;;
+  *) echo "unexpected paseo call: $*" >&2; exit 1 ;;
+esac`,
+  );
+  stub(bin, 'claude', 'exit 1');
+  stub(bin, 'codex', 'exit 1');
+  stub(bin, 'gemini', 'exit 1');
+  stub(bin, 'brew', 'echo "Homebrew 4.5.0"');
+  stub(bin, 'pnpm', 'echo "10.22.0"');
+  const runAs = (session: NodeJS.ProcessEnv, ...args: string[]) =>
+    spawnSync(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        join(scripts, 'factory', 'factory.ts'),
+        'setup',
+        ...args,
+      ],
+      {
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          HOME: home,
+          FACTORY_HOME: home,
+          FACTORY_SCHEDULER: 'launchd',
+          // The owner's shell, unless the run names a session.
+          PASEO_AGENT_ID: '',
+          FACTORY_AGENT_ROLE: '',
+          ...session,
+        },
+        encoding: 'utf8',
+        timeout: 20_000,
+      },
+    );
+  const run = (...args: string[]) => runAs({}, ...args);
+  const before = snapshot(home);
+  const dryState = run(
+    'acme/shop',
+    '--dry-run',
+    '--answers',
+    answers,
+    '--only',
+    'state',
+  );
+  expect(dryState.stderr).toBe('');
+  expect(dryState.status).toBe(0);
+  expect(dryState.stdout.split('\n')).toEqual([
+    'setup --dry-run: previews only, nothing is changed',
+    `[1/1] state: ${createStateStep().title}`,
+    '  detected:',
+    `    project home ${home}: present`,
+    `    event log ${join(home, 'events.jsonl')}: missing`,
+    expect.stringMatching(/^ {4}product checkout \S+: present$/),
+    '  changes: none',
+    '',
+  ]);
+  const dry = run('acme/shop', '--dry-run', '--answers', answers);
+  expect(dry.stderr).toBe('');
+  expect(dry.status).toBe(0);
+  const lines = dry.stdout.split('\n');
+  expect(lines[0]).toBe('setup --dry-run: previews only, nothing is changed');
+  expect(lines).toContainEqual(
+    expect.stringMatching(/^\[1\/13\] prerequisites:/),
+  );
+  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/13\] runtime:/));
+  expect(lines).toContain(`[3/13] project: ${createProjectStep().title}`);
+  expect(lines).toContain(
+    '    repository acme/shop (as given): organization-owned, private',
+  );
+  expect(lines).toContain(
+    `[4/13] project-file: ${createProjectFileStep().title}`,
+  );
+  // A repository that has its project file is left alone.
+  expect(lines).toContain(
+    '    project file: .factory/project.yml on main is valid (preset solo); left alone',
+  );
+  // The installation step reads the product checkout this run names; the
+  // example project's origin is no GitHub repository, so it plans nothing.
+  const installation = lines.indexOf(
+    `[5/13] installation: ${createInstallationStep().title}`,
+  );
+  expect(installation).toBeGreaterThan(0);
+  expect(lines.slice(installation + 1, installation + 8)).toEqual([
+    '  detected:',
+    `    installation: default (home ${home})`,
+    `    app ${join(home, 'app')}: present`,
+    expect.stringMatching(
+      /^ {4}product checkout \S+: a checkout of a repository whose GitHub origin cannot be read$/,
+    ),
+    `    command ${join(home, '.local', 'bin', 'crewmill')}: missing`,
+    '    collect job io.github.crewmill.collect: not loaded',
+    '  changes: none',
+  ]);
+  expect(lines).toContainEqual(expect.stringMatching(/^\[6\/13\] accounts:/));
+  expect(lines).toContain(
+    `[7/13] github-settings: ${createGithubSettingsStep().title}`,
+  );
+  expect(lines).toContain(
+    '    repository: acme/shop (default branch: main, admin: yes)',
+  );
+  expect(lines).toContainEqual(
+    expect.stringContaining('GitHub POST repos/acme/shop/labels:'),
+  );
+  expect(lines).toContainEqual(
+    expect.stringContaining('GitHub POST repos/acme/shop/rulesets:'),
+  );
+  expect(lines).toContain(
+    `[8/13] merge-queue: ${createMergeQueueStep().title}`,
+  );
+  expect(lines).toContain('    engine in use: none, queue off');
+  // The lead step previews its seat commands; the dry run starts nothing
+  // (the stubbed paseo refuses `run` and `workspace create`).
+  const lead = lines.indexOf(`[9/13] lead: ${createLeadStep().title}`);
+  const firstWork = lines.indexOf(
+    `[10/13] first-work: ${createFirstWorkStep().title}`,
+  );
+  expect(lead).toBeGreaterThan(0);
+  expect(firstWork).toBeGreaterThan(lead);
+  const cli = join(scripts, 'factory', 'factory.ts');
+  const seat = `${process.execPath} --disable-warning=ExperimentalWarning --experimental-strip-types ${cli} seat`;
+  expect(lines.slice(lead + 1, firstWork)).toEqual([
+    '  detected:',
+    `    project home: ${home}`,
+    '    seat state: not initialized',
+    `    Paseo project: ${PRODUCT.paseoProjectId} (product.paseoProjectId)`,
+    '    lead: none seated',
+    '    lead routes: antigravity-opus (antigravity/claude-opus-5-5, no account), opus (claude/claude-opus-5-5), astra (codex/gpt-6.2-astra, no account)',
+    '  changes: 2',
+    `    1. run ${seat} init: initialize the private seat state`,
+    `       creates ${home}/seat-state.json and ${home}/handover/`,
+    `    2. run ${seat} launch lead --model opus: start the lead session on claude/claude-opus-5-5 and seat it`,
+    '       starts a paid session through the runtime, in a local workspace on the product checkout',
+    `       labels: team and role=lead; writes the Lead row of ${home}/roster.md`,
+    // From the owner's shell the digest is shown, with no --approve needed.
+    expect.stringMatching(
+      /^ {2}approval: this step starts a paid lead session and seats it; plan digest [0-9a-f]{16}$/,
+    ),
+  ]);
+  // The first-work template names the example project's own labels: its
+  // builder seats' role labels, its waves and its task label.
+  const roles =
+    'role:backend, role:frontend, role:platform, role:realtime, role:design';
+  // The jobs step follows the lead: the task runner's first pass runs as it
+  // is loaded.
+  const jobs = lines.indexOf(`[11/13] jobs: ${createJobsStep().title}`);
+  const state = lines.indexOf(`[12/13] state: ${createStateStep().title}`);
+  expect(jobs).toBeGreaterThan(firstWork);
+  expect(state).toBeGreaterThan(jobs);
+  expect(lines.slice(jobs, state)).toContainEqual(
+    expect.stringContaining('recycle/install.sh dry'),
+  );
+  expect(lines.slice(jobs, state)).toContainEqual(
+    expect.stringContaining(join(home, 'Library', 'LaunchAgents')),
+  );
+  expect(lines.slice(firstWork + 1, jobs)).toEqual([
+    '  detected:',
+    '    repository: acme/shop',
+    `    open task issues: none with a builder role label (${roles})`,
+    '    file each task as one issue:',
+    '      title: one outcome a builder can finish in one pull request',
+    '      labels:',
+    `        role:backend  the builder role that takes it (${roles})`,
+    '        wave:factory  the wave it belongs to (wave:factory, wave:ci-v2, wave:alpha, wave:2b, wave:2a, or another)',
+    '        type:task     marks it as a task',
+    '        epic:<key>    the epic it belongs to (optional; create the label first)',
+    '        size:S|M|L    its size; smaller tasks start first (optional; create the label first)',
+    '      body:',
+    '        ## Acceptance criteria',
+    '        - what is true once it is done, one line each',
+    '        Depends on: #<N>',
+    '      the Depends on line is optional: the task starts once every issue it names closes as completed (name several as #12, #34)',
+    "      gh issue create -R acme/shop --title '<title>' --label role:backend --label wave:factory --label type:task --body-file <file>",
+    '  changes: none',
+  ]);
+  expect(lines.slice(state)).toEqual([
+    `[12/13] state: ${createStateStep().title}`,
+    '  detected:',
+    `    project home ${home}: present`,
+    `    event log ${join(home, 'events.jsonl')}: missing`,
+    expect.stringMatching(/^ {4}product checkout \S+: present$/),
+    '  changes: none',
+    `[13/13] verify: ${createVerifyStep().title}`,
+    '  detected:',
+    '    task runner (io.github.crewmill.recycle): not installed',
+    '  changes: none',
+    '',
+  ]);
+  const plan = run('--plan', '--json');
+  expect(plan.status).toBe(0);
+  const parsedPlan = JSON.parse(plan.stdout) as {
+    caller: string;
+    steps: { id: string; questions: unknown[]; changes: unknown }[];
+    answers: Record<string, unknown>;
+  };
+  expectPlanSchema(parsedPlan);
+  expect(parsedPlan.caller).toBe('owner');
+  expect(parsedPlan.steps.map((step) => step.id)).toEqual([
+    'prerequisites',
+    'runtime',
+    'project',
+    'project-file',
+    'installation',
+    'accounts',
+    'github-settings',
+    'merge-queue',
+    'lead',
+    'first-work',
+    'jobs',
+    'state',
+    'verify',
+  ]);
+  const planned = (id: string) =>
+    parsedPlan.steps.find((step) => step.id === id);
+  expect(planned('project')).toMatchObject({ questions: [], changes: [] });
+  expect(planned('project-file')).toMatchObject({
+    questions: [],
+    changes: [],
+  });
+  expect(planned('installation')).toMatchObject({
+    questions: [],
+    changes: [],
+  });
+  expect(planned('github-settings')).toMatchObject({ questions: [] });
+  expect(planned('merge-queue')).toMatchObject({
+    questions: [
+      expect.objectContaining({ id: 'mergeQueue', suggestion: 'none' }),
+    ],
+  });
+  expect(planned('jobs')).toMatchObject({
+    questions: [expect.objectContaining({ id: 'jobs' })],
+  });
+  // With no answers file, the lead's route is an open question with the
+  // runtime's one account as its suggestion, and no seat change is planned.
+  expect(planned('lead')).toMatchObject({
+    questions: [
+      expect.objectContaining({
+        id: 'lead.model',
+        options: [{ value: 'opus', label: 'opus: claude/claude-opus-5-5' }],
+        suggestion: 'opus',
+        open: true,
+      }),
+    ],
+    changes: null,
+  });
+  expect(planned('first-work')).toMatchObject({ questions: [], changes: [] });
+  expect(planned('state')).toMatchObject({ questions: [], changes: [] });
+  // No task runner is installed in this world, so verify asks nothing.
+  expect(planned('verify')).toMatchObject({ questions: [], changes: [] });
+  expect(parsedPlan.answers).toEqual({});
+  expect(run('--plan').status).toBe(2);
+  const missing = run('--answers', join(home, 'nope.yml'));
+  expect(missing.status).toBe(2);
+  expect(missing.stderr).toContain('cannot read the answers file');
+  expect(snapshot(home)).toEqual(before);
+
+  // The seated lead's session: the plan names the approval steps, and an
+  // apply of one without the owner's yes stops before any GitHub write.
+  const leadId = '33333333-3333-4333-8333-333333333333';
+  writeFileSync(
+    join(home, 'roster.md'),
+    [
+      '## Roster',
+      '<!-- roster:begin -->',
+      '| Role | Agent ID | Model |',
+      '| --- | --- | --- |',
+      `| Lead | ${leadId} | Claude |`,
+      '<!-- roster:end -->',
+      '',
+    ].join('\n'),
+  );
+  const leadSession = { PASEO_AGENT_ID: leadId, FACTORY_AGENT_ROLE: 'lead' };
+  const leadPlan = runAs(
+    leadSession,
+    'acme/shop',
+    '--plan',
+    '--json',
+    '--answers',
+    answers,
+  );
+  expect(leadPlan.stderr).toBe('');
+  expect(leadPlan.status).toBe(0);
+  const parsedLeadPlan = JSON.parse(leadPlan.stdout) as {
+    caller: string;
+    steps: {
+      id: string;
+      approval: {
+        reason: string;
+        digest: string | null;
+        required: boolean;
+      } | null;
+    }[];
+  };
+  expectPlanSchema(parsedLeadPlan);
+  expect(parsedLeadPlan.caller).toBe('lead');
+  const approvals = Object.fromEntries(
+    parsedLeadPlan.steps.map((step) => [step.id, step.approval]),
+  );
+  expect(approvals).toMatchObject({
+    prerequisites: null,
+    project: null,
+    'project-file': null,
+    'github-settings': {
+      reason: 'changes GitHub repository settings',
+      required: true,
+    },
+    jobs: {
+      reason: "installs or switches the installation's jobs",
+      required: true,
+    },
+    lead: { reason: 'starts a paid lead session and seats it' },
+    'first-work': null,
+    state: null,
+  });
+  const digest = approvals['github-settings']!.digest!;
+  expect(digest).toMatch(/^[0-9a-f]{16}$/);
+  const writes = () =>
+    readFileSync(ghLog, 'utf8')
+      .split('\n')
+      .filter((line) => line.includes('--method'));
+  const refused = runAs(
+    leadSession,
+    'acme/shop',
+    '--only',
+    'github-settings',
+    '--yes',
+    '--answers',
+    answers,
+  );
+  expect(refused.status).toBe(2);
+  expect(refused.stdout).toContain(
+    `  approval: this step changes GitHub repository settings; plan digest ${digest}`,
+  );
+  expect(refused.stderr).toContain(
+    `--approve github-settings=${digest} --owner-words`,
+  );
+  expect(writes()).toEqual([]);
+  // Another session's plan says so, and it may not record a yes.
+  const builder = {
+    PASEO_AGENT_ID: 'builder-1',
+    FACTORY_AGENT_ROLE: 'platform-a',
+  };
+  const builderPlan = runAs(builder, '--plan', '--json', '--only', 'state');
+  expect(JSON.parse(builderPlan.stdout).caller).toBe('session');
+  const builderYes = runAs(
+    builder,
+    'acme/shop',
+    '--only',
+    'github-settings',
+    '--yes',
+    '--answers',
+    answers,
+    '--approve',
+    `github-settings=${digest}`,
+    '--owner-words',
+    'yes',
+  );
+  expect(builderYes.status).toBe(2);
+  expect(builderYes.stderr).toContain(
+    "only the project's lead session records the owner's approval",
+  );
+  expect(writes()).toEqual([]);
+});

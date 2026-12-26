@@ -30,7 +30,8 @@
 //
 // Common options: --title "...", --link <typed link> (repeatable), --role <owner role>.
 // A bare number is a pull request; a plan task ID is a task.
-// The writer is FACTORY_AGENT_ROLE plus the first 8 digits of PASEO_AGENT_ID.
+// The writer is FACTORY_AGENT_ROLE plus the first 8 digits of the session's ID
+// (PASEO_AGENT_ID, or CREWMILL_SESSION_ID on the standalone runtime).
 import {
   type FactoryState,
   type SubjectState,
@@ -39,6 +40,7 @@ import {
   mayResolve,
   mayWithdraw,
 } from './fold.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import {
   CLAIM_TTL_MS,
   RENEW_BELOW_MS,
@@ -71,18 +73,23 @@ import {
   storedWait,
   waitKeys,
 } from './dependency-ref.ts';
-import { factoryPaths, type Paths } from './log.ts';
+import { factoryPaths, sharedRoot, type Paths } from './log.ts';
 import {
   FACTORY,
   ownerOf,
   PLAN_ID,
   PRODUCT,
-  PRODUCT_REPO,
   ROLE_NAMES,
   TASK_PROJECT,
 } from './project.ts';
+import {
+  callerSessionId,
+  RuntimeError,
+  runtimeFor,
+  type AgentRuntime,
+} from './runtime/index.ts';
 import { realRunner, type Runner } from './runner.ts';
-import { projectScope, scopedListing } from './session-listing.ts';
+import { projectScope } from './session-listing.ts';
 import { labelledTask, type SlotSession } from './task-runner.ts';
 import {
   ANSWER_KINDS,
@@ -111,14 +118,10 @@ import {
   BUNDLE_LABEL,
   bundleProblems,
   holdingBundle,
-  issueParent,
   openBundleMembers,
 } from './bundles.ts';
-import {
-  issueFacts,
-  issueFactsWithBlockers,
-  readIssue,
-} from './collectors/backlog.ts';
+import { issueFacts, issueFactsWithBlockers } from './collectors/backlog.ts';
+import { taskStore } from './task-store/index.ts';
 import { withLock } from './lock.ts';
 import { join } from 'node:path';
 import {
@@ -144,6 +147,7 @@ export interface Io {
   paths?: Paths;
   now?: () => Date;
   runner?: Runner;
+  runtime?: AgentRuntime;
   /** Tests: the wait between check reads, and the project's check request. */
   sleep?: (ms: number) => void;
   checkRequest?: CheckRequestSettings | null;
@@ -234,14 +238,17 @@ export function target(text: string | undefined): string {
 
 function writerOf(env: NodeJS.ProcessEnv): string {
   const role = env.FACTORY_AGENT_ROLE;
-  const agent = env.PASEO_AGENT_ID?.replace(/-/g, '').slice(0, 8).toLowerCase();
+  const agent = callerSessionId(env)
+    ?.replace(/-/g, '')
+    .slice(0, 8)
+    .toLowerCase();
   if (!role)
     throw new Usage(
       'FACTORY_AGENT_ROLE is missing; set it to your roster role',
     );
   if (!agent)
     throw new Usage(
-      'PASEO_AGENT_ID is missing; run crewmill-task inside the Paseo agent session',
+      'PASEO_AGENT_ID is missing (CREWMILL_SESSION_ID on the standalone runtime); run crewmill-task inside the agent session',
     );
   const by = `${role}:${agent}`;
   const writer = parseWriter(by);
@@ -272,52 +279,69 @@ function queueOutageWriteProblem(
   const expected = roleKey
     ? readRoster(rosterPath(paths.root))?.[roleKey]
     : undefined;
-  if (!env.PASEO_AGENT_ID || env.PASEO_AGENT_ID !== expected)
+  const caller = callerSessionId(env);
+  if (!caller || caller !== expected)
     return `only the current ${TASK_PROJECT.desk} session on the roster may change queue-gate outage incident ${subject}`;
   return undefined;
 }
 
-/** Only a current, top-level Paseo task session can take builder work. */
-function requireClaimSession(io: Io, role: string): void {
-  // A session Paseo created late counts as listed too (session-listing.ts).
-  const { code, stdout, stderr } = scopedListing(
-    io.runner ?? realRunner,
-    projectScope(),
-  );
-  if (code !== 0) {
-    if (
-      stdout.includes('Cannot connect to daemon') ||
-      stderr.includes('Cannot connect to daemon')
-    )
-      throw new Usage(
-        'cannot reach the Paseo daemon from this shell: run crewmill-task outside the sandbox',
-      );
-    throw new Usage(
-      'paseo ls --json --background failed; check the Paseo session listing',
-    );
-  }
+const runtimeForIo = (io: Io, paths: Paths | undefined = io.paths) =>
+  runtimeFor(io.runner ?? realRunner, {
+    runtime: io.runtime,
+    root: paths ? sharedRoot(paths, io.env) : undefined,
+    env: io.env,
+  });
 
-  const invalidListing =
-    'paseo ls --json --background did not return a session list';
+/** Only a current, top-level task session of the runtime can take builder work. */
+function requireClaimSession(io: Io, role: string): void {
+  const runtime = runtimeForIo(io);
+  // Paseo's own words for Paseo, so its messages read as they always have.
+  const paseo = runtime.kind === 'paseo';
+  const lister = paseo ? 'Paseo' : 'the standalone runtime';
+  const kind = paseo ? 'Paseo' : 'standalone';
+  // A session Paseo created late counts as listed too (session-listing.ts).
+  const invalidListing = paseo
+    ? 'paseo ls --json --background did not return a session list'
+    : 'the standalone runtime did not return a session list';
   let sessions: SlotSession[];
   try {
-    sessions = JSON.parse(stdout) as SlotSession[];
-  } catch {
-    throw new Usage(invalidListing);
+    sessions = runtime.list({
+      lateStarts: projectScope(),
+    }) as SlotSession[];
+  } catch (error) {
+    if (error instanceof RuntimeError) {
+      if (error.reason === 'command-failed') {
+        if (
+          error.stdout.includes('Cannot connect to daemon') ||
+          error.stderr.includes('Cannot connect to daemon')
+        )
+          throw new Usage(
+            'cannot reach the Paseo daemon from this shell: run crewmill-task outside the sandbox',
+          );
+        throw new Usage(
+          paseo
+            ? 'paseo ls --json --background failed; check the Paseo session listing'
+            : `the standalone runtime's session list failed: ${error.message}`,
+        );
+      }
+      if (error.reason === 'invalid-json' || error.reason === 'invalid-shape')
+        throw new Usage(invalidListing);
+    }
+    throw error;
   }
-  if (!Array.isArray(sessions)) throw new Usage(invalidListing);
-  const session = sessions.find((one) => one?.id === io.env.PASEO_AGENT_ID);
-  if (!session) throw new Usage('this session is not listed by Paseo');
+  const caller = callerSessionId(io.env);
+  const session = sessions.find((one) => one?.id === caller);
+  if (!session) throw new Usage(`this session is not listed by ${lister}`);
   if (session.labels?.team !== TASK_PROJECT.team)
-    throw new Usage('this Paseo session needs the expected team label');
+    throw new Usage(`this ${kind} session needs the expected team label`);
   if (session.labels.role !== role)
-    throw new Usage('this Paseo session needs the expected role label');
+    throw new Usage(`this ${kind} session needs the expected role label`);
   if (hasParent(session.labels))
     throw new Usage(
-      'only top-level Paseo sessions can claim work; this session has a parent agent',
+      `only top-level ${kind} sessions can claim work; this session has a parent agent`,
     );
   if (labelledTask(session) === null)
-    throw new Usage('this Paseo session needs a valid task label');
+    throw new Usage(`this ${kind} session needs a valid task label`);
 }
 
 /**
@@ -364,7 +388,7 @@ function pullClaim(
     return pulls;
   };
   const owns = (body: string) =>
-    ownerOf(body) === io.env.PASEO_AGENT_ID && ownerRoleOf(body) === role;
+    ownerOf(body) === callerSessionId(io.env) && ownerRoleOf(body) === role;
   try {
     // The rule the task runner's fresh start reads GitHub by too (issue 47).
     const names =
@@ -386,7 +410,7 @@ function pullClaim(
     );
     const isQueueOrFork = (pull: (typeof named)[number]) =>
       pull.foreignHead ||
-      pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix);
+      productQueueEngine().isDraft({ branch: pull.headRefName });
     const product = named.filter((pull) => !isQueueOrFork(pull));
     // A fork's or a merge queue draft's pull request that names the issue
     // holds it as well, whoever else's pull request has no owner.
@@ -425,7 +449,8 @@ function pullClaim(
       linked.every(shaped) &&
       linked.some((pull) => ownerOf(pull.body) !== null)
     ) {
-      if (reads.sessions === undefined) reads.sessions = listedSessions(run);
+      if (reads.sessions === undefined)
+        reads.sessions = listedSessions(run, undefined, runtimeForIo(io));
       const sessions = reads.sessions;
       if (!sessions) return { ownership: 'unreadable', pulls: [] };
       listed = new Set(sessions.map(({ id }) => id));
@@ -663,43 +688,36 @@ function unbundle(
       if (role !== TASK_PROJECT.desk && claimAlive(bundle, now(), state) !== by)
         return `you do not hold bundle #${parent}`;
       const run = io.runner ?? realRunner;
-      const githubBundle = readIssue(run, parent);
+      const store = taskStore(run);
+      const githubBundle = store.get(parent);
       if (
         githubBundle?.state !== 'open' ||
-        !githubBundle.labels.some(({ name }) => name === BUNDLE_LABEL)
+        !githubBundle.labels.includes(BUNDLE_LABEL)
       )
         return `#${parent} is not an open bundle`;
-      let child = readIssue(run, member);
+      let child = store.get(member);
       if (!child || child.state !== 'open')
         return `member #${member} is not open or could not be read`;
       const prior = state.subjects[`issue:${member}`]?.fields.issue_parent;
-      if (issueParent(child.parent_issue_url) === parent) {
-        if (!Number.isSafeInteger(child.id) || child.id! <= 0)
-          return `GitHub did not supply the ID for member #${member}`;
-        const result = run(
-          'gh',
-          [
-            'api',
-            '--method',
-            'DELETE',
-            `repos/${PRODUCT_REPO}/issues/${parent}/sub_issue`,
-            '-F',
-            `sub_issue_id=${child.id}`,
-          ],
-          { timeoutMs: 10_000 },
-        );
-        if (result.code !== 0) {
-          const checked = readIssue(run, member);
-          if (!checked || checked.parent_issue_url)
+      if (child.parentId === parent) {
+        let detached: boolean;
+        try {
+          detached = store.detachSubTask(parent, member);
+        } catch (error) {
+          return (error as Error).message;
+        }
+        if (!detached) {
+          const checked = store.get(member);
+          if (!checked || checked.parentId || checked.hasForeignParent)
             return `GitHub did not confirm removal of #${member} from bundle #${parent}`;
           child = checked;
         }
-      } else if (child.parent_issue_url || prior !== parent) {
+      } else if (child.parentId || child.hasForeignParent || prior !== parent) {
         return `#${member} is not a member of bundle #${parent}`;
       }
       let facts;
       try {
-        facts = issueFactsWithBlockers(run, child);
+        facts = issueFactsWithBlockers(run, child, store);
       } catch {
         return `could not read the blockers of #${member}`;
       }
@@ -746,7 +764,7 @@ function unbundle(
       if (!outcome.written && outcome.refused) return outcome.reason;
       // Continue even if this refresh fails. The next backlog pass reads
       // the actual summary, while the detached member is already available.
-      const refreshed = readIssue(run, parent);
+      const refreshed = store.get(parent);
       if (refreshed?.state === 'open') {
         const { bundle, bundle_total, bundle_closed } =
           issueFacts(refreshed).fields;
@@ -854,7 +872,7 @@ export function run(argv: string[], io: Io): number {
         run: io.runner ?? realRunner,
         paths,
         role: io.env.FACTORY_AGENT_ROLE!,
-        session: io.env.PASEO_AGENT_ID!,
+        session: callerSessionId(io.env)!,
         bodyFile,
         out: io.out,
         err: io.err,
@@ -910,7 +928,7 @@ export function run(argv: string[], io: Io): number {
         run: io.runner ?? realRunner,
         paths,
         by,
-        session: io.env.PASEO_AGENT_ID!,
+        session: callerSessionId(io.env)!,
         pr: Number(pr),
         now,
         sleep: io.sleep ?? sleepSync,
@@ -935,7 +953,7 @@ export function run(argv: string[], io: Io): number {
         now,
         run: io.runner ?? realRunner,
         by,
-        actor: io.env.PASEO_AGENT_ID!,
+        actor: callerSessionId(io.env)!,
         pr,
         factory: kind === 'factory-pr',
         to: one(parsed, 'to'),
@@ -1542,15 +1560,17 @@ export function run(argv: string[], io: Io): number {
     }
     if (resolved?.fields.for === 'owner') {
       const run = io.runner ?? realRunner;
+      const runtime = runtimeForIo(io, paths);
       try {
         notifyDecision(
           {
             roster: readRoster(rosterPath(paths.root)),
             run,
+            runtime,
             env: io.env,
             out: io.err,
             deskContext: (id) =>
-              decisionsSinceTurn(run, id, () => current(paths)),
+              decisionsSinceTurn(run, id, () => current(paths), runtime),
           },
           resolved,
           event,

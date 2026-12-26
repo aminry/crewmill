@@ -27,7 +27,13 @@ import {
 import { join } from 'node:path';
 import { agentRecords, type ContextDirs } from './context.ts';
 import type { FactoryState } from './fold.ts';
-import type { Paths } from './log.ts';
+import { sharedRoot, type Paths } from './log.ts';
+import {
+  RuntimeError,
+  runtimeFor,
+  type AgentRuntime,
+  type SessionDetail,
+} from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { withLock } from './lock.ts';
 import {
@@ -79,6 +85,7 @@ export interface Snapshot extends TokenReading {
 export interface Deps {
   paths: Paths;
   run: Runner;
+  runtime?: AgentRuntime;
   now: () => Date;
   /** Where Paseo's agent records and Claude Code's transcripts are. */
   dirs: ContextDirs;
@@ -99,9 +106,26 @@ interface ListedAgent {
 /** One snapshot of every session of the project's team, appended. Returns it. */
 export function takeSnapshot(deps: Deps): Snapshot {
   const { team } = deps.project ?? PROJECT;
-  const listed = JSON.parse(
-    deps.run('paseo', ['ls', '--json', '--background']).stdout || '[]',
-  ) as ListedAgent[];
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: sharedRoot(deps.paths),
+  });
+  let listed: ListedAgent[];
+  try {
+    // The standalone runtime leaves an archived session out of its listing at
+    // once, so its last turn's cost is read with the archived ones (once each).
+    listed = runtime.list(
+      runtime.kind === 'standalone' ? { includeArchived: true } : {},
+    ) as ListedAgent[];
+  } catch (error) {
+    if (
+      error instanceof RuntimeError &&
+      error.code === 0 &&
+      error.stdout === ''
+    )
+      listed = [];
+    else throw error;
+  }
   const agents: Snapshot['agents'] = {};
   // A closed session is read once more (its final cost may have landed after
   // the last reading) and then no more: its cost no longer moves.
@@ -112,22 +136,27 @@ export function takeSnapshot(deps: Deps): Snapshot {
       if (agent.closed) finished.add(id);
   for (const agent of listed) {
     if (agent.labels?.team !== team || finished.has(agent.id)) continue;
-    const inspected = JSON.parse(
-      deps.run('paseo', ['inspect', agent.id, '--json']).stdout || '{}',
-    ) as {
-      Model?: string;
-      CreatedAt?: string;
-      LastUsage?: { CostUsd?: number };
-    };
-    const cost = inspected.LastUsage?.CostUsd;
+    let inspected: SessionDetail;
+    try {
+      inspected = runtime.inspect(agent.id);
+    } catch (error) {
+      if (
+        error instanceof RuntimeError &&
+        error.code === 0 &&
+        error.stdout === ''
+      )
+        inspected = {};
+      else throw error;
+    }
+    const cost = inspected.cost;
     // A session that is running reports 0 for its usage: not a measure.
     if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0)
       continue;
     agents[agent.id] = {
       role: agent.labels?.role ?? 'unlabelled',
-      model: inspected.Model ?? 'unknown',
+      model: inspected.model ?? 'unknown',
       cost,
-      created: inspected.CreatedAt ?? '',
+      created: inspected.createdAt ?? '',
       ...(agent.status === 'closed' ? { closed: true } : {}),
     };
   }
@@ -168,11 +197,20 @@ export function readSnapshots(paths: Paths): Snapshot[] {
     });
 }
 
-// A short Claude review can start and finish between ordinary cost snapshots.
-export function costSnapshots(paths: Paths): Snapshot[] {
+/**
+ * The cost snapshots, with one for each review's recorded cost: a short
+ * Claude review can start and finish between ordinary cost snapshots. Given a
+ * day, the reviews retired before it are left out (their costs are recorded
+ * before they retire), so a report reads only the archive files of its days.
+ */
+export function costSnapshots(paths: Paths, fromDay?: string): Snapshot[] {
+  const since = fromDay ? new Date(`${fromDay}T00:00:00.000Z`) : undefined;
   return [
     ...readSnapshots(paths),
-    ...readAllReviews(paths).flatMap((review) => {
+    ...readAllReviews(
+      paths,
+      since && Number.isFinite(since.getTime()) ? { since } : {},
+    ).flatMap((review) => {
       const cost = review.cost;
       if (!cost || !review.agent) return [];
       return [
@@ -226,6 +264,8 @@ export interface DayTokens {
   >;
   /** Sessions whose tokens could not be read, by role and reason: agent IDs. */
   unreadable: Record<string, Record<string, string[]>>;
+  /** Of the sessions read, those of the standalone runtime. */
+  standalone?: number;
 }
 
 /** One session's cost on the days of a report: one task, once each task has its own session. */
@@ -271,7 +311,7 @@ export function dayTokens(
 ): DayTokens {
   const read = new Map<
     string,
-    { role: string; provider: string; usage: Usage }
+    { role: string; provider: string; usage: Usage; standalone: boolean }
   >();
   const unread = new Map<string, { role: string; reason: string }>();
   let recorded = false;
@@ -285,6 +325,7 @@ export function dayTokens(
           role: session.role,
           provider: session.provider ?? 'claude',
           usage,
+          standalone: session.runtime === 'standalone',
         });
       else if (session.unreadable?.days.includes(day))
         unread.set(id, {
@@ -299,7 +340,9 @@ export function dayTokens(
   const estimated: Record<string, number> = {};
   const estimatedByProvider: Record<string, number> = {};
   const bySession: DayTokens['bySession'] = {};
-  for (const [id, { role, provider, usage }] of read) {
+  let standalone = 0;
+  for (const [id, { role, provider, usage, standalone: own }] of read) {
+    if (own) standalone += 1;
     // Role totals are a seat's, both of its sessions; a session keeps its role.
     const seat = seatOf(role);
     const priced = provider !== 'claude' && !paid.has(id);
@@ -331,6 +374,7 @@ export function dayTokens(
     estimatedByProvider,
     bySession,
     unreadable,
+    ...(standalone ? { standalone } : {}),
   };
 }
 
@@ -567,6 +611,10 @@ const PROVIDER_NOTES: Record<string, string> = {
     "Antigravity: each model call's usage from the conversation's database under ~/.gemini/antigravity-cli/conversations, its subagents' conversations included. Paseo reports $0 for Antigravity and the account is a subscription, so its dollars are a list-price estimate at Google's Gemini API prices (Claude models at Anthropic's), not a bill. Antigravity records no cache writes: a Claude model's writes are in its uncached input, priced as input.",
 };
 
+/** What the numbers of the standalone runtime's sessions are, when the report has any. */
+export const STANDALONE_NOTE =
+  "Standalone runtime: a session's tokens by billing class are its CLI's own counts in its JSON output, on the UTC day each turn ended (a stopped turn's in the next turn's), and its dollars in the Paseo dollars column are the CLI's reported list-price cost, not Paseo's.";
+
 /** What the report says of a harness with no usage record it reads. */
 const unrecorded = (provider: string, sessions: number) =>
   `${provider}: ${plural(sessions, 'session')} with no token usage this report can read. Paseo records none for ${sessions === 1 ? 'it' : 'them'} (\`paseo inspect\` has no usage), and the factory has no reader for ${provider}'s own files, so ${sessions === 1 ? 'its' : 'their'} tokens and dollars are unknown, not zero.`;
@@ -589,7 +637,9 @@ function renderTokens(reports: Report[]): string[] {
   const dollars = new Map<string, number>();
   const landed = new Map<string, number>();
   const unreadable = new Map<string, Map<string, Set<string>>>();
+  let standalone = 0;
   for (const report of recorded) {
+    standalone += report.tokens.standalone ?? 0;
     for (const [role, one] of Object.entries(report.tokens.byRole))
       usage.set(role, addUsage(usage.get(role) ?? emptyUsage(), one));
     for (const [provider, roles] of Object.entries(report.tokens.byProvider))
@@ -760,6 +810,7 @@ function renderTokens(reports: Report[]): string[] {
       `Not readable, so not in the tokens (unknown, not zero): ${listed.join('; ')}.`,
     );
   }
+  if (standalone) lines.push(STANDALONE_NOTE);
   if (all.unpriced)
     lines.push(
       `${plural(all.unpriced, 'request')} on a model or tier with no list price here: in the tokens, not in the list-price dollars.`,
@@ -768,7 +819,8 @@ function renderTokens(reports: Report[]): string[] {
     lines.push(
       `Tokens not recorded on ${missing.map((report) => report.day).join(', ')}: those days are left out of this section, Paseo dollars included.`,
     );
-  if (unreadable.size || all.unpriced || missing.length) lines.push('');
+  if (unreadable.size || standalone || all.unpriced || missing.length)
+    lines.push('');
   return lines;
 }
 
@@ -977,7 +1029,7 @@ export function tick(
 ) {
   const snapshot = takeSnapshot(deps);
   const today = snapshot.ts.slice(0, 10);
-  const snapshots = costSnapshots(deps.paths);
+  const snapshots = costSnapshots(deps.paths, dayBefore(today, 1));
   const report = dayReport(snapshots, state, today);
   out(
     `snapshot: ${Object.keys(snapshot.agents).length} Paseo-priced sessions (${money(
@@ -1050,8 +1102,8 @@ export function weekReport(
     prPaths?: ReadonlyMap<string, readonly string[]>;
   } = {},
 ) {
-  const snapshots = costSnapshots(paths);
   const days = [7, 6, 5, 4, 3, 2, 1].map((back) => dayBefore(today, back));
+  const snapshots = costSnapshots(paths, days[0]);
   const live = {
     tokenDays: days,
     tokens: readSessionTokens(dirs, days, project.team),
@@ -1104,7 +1156,7 @@ export function oneDayReport(
     tokenDays: [day],
     tokens: readSessionTokens(dirs, [day], project.team),
   };
-  const snapshots = costSnapshots(paths);
+  const snapshots = costSnapshots(paths, day);
   const roles = sessionRoles(snapshots, [live], dirs.agentsDir, project);
   return render(
     [dayReport(snapshots, state, day, live, { roles, project })],
@@ -1137,7 +1189,7 @@ export function reviewCostReport(
     throw new Error('Expected up to seven UTC days after 2026-12-11');
   const days = [BASELINE];
   for (let i = 0; i <= after / 86_400_000; i++) days.push(dayBefore(start, -i));
-  const snapshots = costSnapshots(paths);
+  const snapshots = costSnapshots(paths, BASELINE);
   const live = {
     tokenDays: days,
     tokens: readSessionTokens(dirs, days, PROJECT.team),

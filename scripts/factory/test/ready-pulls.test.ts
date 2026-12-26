@@ -2,7 +2,7 @@
 // head whoever owns it, and whether two heads carry the same change.
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { beforeEach, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test } from 'vitest';
 import { draftChecksGreen } from '../pr-check-notices.ts';
 import { PRODUCT } from '../project.ts';
 import { readyPulls } from '../ready-pulls.ts';
@@ -58,12 +58,21 @@ function draftRun(conclusion: string, number = 5) {
 const record = (entry: Record<string, unknown>) =>
   writeFileSync(file, JSON.stringify({ [`${PRODUCT.repo}#5`]: entry }));
 
-test("the check notice's record for this head answers with no read", () => {
+test('a green the check notice told for this head answers with no read', () => {
   record({ head: sha('a'), owner: 'x', result: 'green' });
   expect(draftChecksGreen(run, file, pull)).toBe(true);
-  record({ head: sha('a'), owner: 'x', result: 'red' });
-  expect(draftChecksGreen(run, file, pull)).toBe(false);
   expect(calls).toEqual([]);
+});
+
+test('a red the check notice told for this head reads the head, since a later run may be green (issue 110)', () => {
+  record({ head: sha('a'), owner: 'x', result: 'red' });
+  draftRun('failure');
+  expect(draftChecksGreen(run, file, pull)).toBe(false);
+  draftRun('success');
+  expect(draftChecksGreen(run, file, pull)).toBe(true);
+  answers = {};
+  expect(draftChecksGreen(run, file, pull)).toBe(false);
+  expect(calls.filter((path) => path.includes('/workflows/'))).toHaveLength(3);
 });
 
 test('a record for another head, with no result or for another pull request, reads the head', () => {
@@ -99,12 +108,13 @@ test('with no record or a damaged one, the head is green only on a green Draft r
   expect(draftChecksGreen(run, file, pull)).toBe(false);
 });
 
-test('readyPulls reads the head branch and asks the Draft checks with it', () => {
+test('readyPulls reads the head branch and base, and asks the Draft checks with the branch', () => {
   answers['/pulls/5'] = {
     number: 5,
     state: 'open',
     body: 'text',
     head: { sha: sha('a'), ref: 'feature' },
+    base: { ref: 'main' },
   };
   draftRun('success');
   const pulls = readyPulls(run, root);
@@ -112,6 +122,7 @@ test('readyPulls reads the head branch and asks the Draft checks with it', () =>
     body: 'text',
     head: sha('a'),
     branch: 'feature',
+    base: 'main',
   });
   expect(pulls.green(5, sha('a'), 'feature')).toBe(true);
   expect(calls).toContainEqual(expect.stringContaining('branch=feature'));
@@ -132,15 +143,140 @@ test('samePatch compares each head against the base, and an unreadable side is d
     `/compare/${encodeURIComponent(PRODUCT.base)}...${head}`;
   answers[compare(sha('b'))] = { files: [file('@@ -1,1 +1,2 @@\n x\n+y')] };
   answers[compare(sha('a'))] = { files: [file('@@ -3,1 +3,2 @@\n x\n+y')] };
-  const pulls = readyPulls(run, root);
+  // A reader is one pass's: each case gets its own.
+  const same = () => readyPulls(run, root).samePatch(sha('b'), sha('a'));
   // Only a base merge since: the hunk moved, the change did not.
-  expect(pulls.samePatch(sha('b'), sha('a'))).toBe(true);
+  expect(same()).toBe(true);
   answers[compare(sha('a'))] = { files: [file('@@ -3,1 +3,2 @@\n x\n+z')] };
-  expect(pulls.samePatch(sha('b'), sha('a'))).toBe(false);
+  expect(same()).toBe(false);
   delete answers[compare(sha('a'))];
-  expect(pulls.samePatch(sha('b'), sha('a'))).toBe(false);
+  expect(same()).toBe(false);
   answers[compare(sha('a'))] = { files: 'none' };
-  expect(pulls.samePatch(sha('b'), sha('a'))).toBe(false);
+  expect(same()).toBe(false);
+});
+
+describe('baseMergesOnly', () => {
+  const compare = (head: string) =>
+    `/compare/${encodeURIComponent(PRODUCT.base)}...${head}`;
+  const commit = (digit: string, parents = 1) => ({
+    sha: sha(digit),
+    parents: Array.from({ length: parents }, (_, i) => ({ sha: sha(`${i}`) })),
+  });
+  /** The pull request's own commits at the stated head `b`, oldest first. */
+  const stated = [commit('c'), commit('b')];
+  const at = (head: string, commits: unknown[], total = commits.length) => {
+    answers[compare(head)] = { files: [], commits, total_commits: total };
+  };
+  const merges = () => readyPulls(run, root).baseMergesOnly(sha('b'), sha('a'));
+
+  test('is true when every own commit since the stated head is a merge, a conflict resolution included', () => {
+    at(sha('b'), stated);
+    at(sha('a'), [...stated, commit('a', 2)]);
+    expect(merges()).toBe(true);
+    at(sha('a'), [...stated, commit('d', 2), commit('a', 2)]);
+    expect(merges()).toBe(true);
+  });
+
+  test('is false for a commit of its own since, another branch merged in, or a stated head that is not an ancestor', () => {
+    at(sha('b'), stated);
+    at(sha('a'), [...stated, commit('a')]);
+    expect(merges()).toBe(false);
+    // A branch merged in brings commits of its own with one parent.
+    at(sha('a'), [...stated, commit('e'), commit('a', 2)]);
+    expect(merges()).toBe(false);
+    // A rebase: the stated head is no longer one of the head's own.
+    at(sha('a'), [commit('c'), commit('f'), commit('a', 2)]);
+    expect(merges()).toBe(false);
+    at(sha('a'), [commit('b'), commit('a', 2)]);
+    expect(merges()).toBe(false);
+    at(sha('a'), stated);
+    expect(merges()).toBe(false);
+  });
+
+  test('is false when GitHub lists fewer commits than there are, or a side is unreadable', () => {
+    at(sha('b'), stated);
+    at(sha('a'), [...stated, commit('a', 2)], 300);
+    expect(merges()).toBe(false);
+    at(sha('a'), [...stated, { sha: sha('a') }]);
+    expect(merges()).toBe(false);
+    delete answers[compare(sha('a'))];
+    expect(merges()).toBe(false);
+  });
+
+  test("shares the compare reads with samePatch, once per head for the reader's life", () => {
+    at(sha('b'), stated);
+    at(sha('a'), [...stated, commit('a', 2)]);
+    const pulls = readyPulls(run, root);
+    pulls.samePatch(sha('b'), sha('a'));
+    expect(pulls.baseMergesOnly(sha('b'), sha('a'))).toBe(true);
+    expect(calls.filter((path) => path.includes('/compare/'))).toHaveLength(2);
+  });
+});
+
+describe('markReady', () => {
+  const node = 'PR_kwDOexample';
+  const draft = (fields: Record<string, unknown> = {}) => {
+    answers['/pulls/5'] = {
+      number: 5,
+      state: 'open',
+      draft: true,
+      node_id: node,
+      labels: [],
+      head: {
+        sha: sha('a'),
+        ref: 'feature',
+        repo: { full_name: PRODUCT.repo },
+      },
+      base: { ref: 'main' },
+      ...fields,
+    };
+  };
+  const ready = (isDraft = false, head = sha('a')) => {
+    answers['graphql'] = {
+      data: {
+        markPullRequestReadyForReview: {
+          pullRequest: { number: 5, isDraft, headRefOid: head },
+        },
+      },
+    };
+  };
+  const graphql = () => calls.filter((path) => path === 'graphql');
+
+  test('marks an open draft of this head ready, confirmed on the head', () => {
+    draft();
+    ready();
+    expect(readyPulls(run, root).markReady(5, sha('a'))).toBe(true);
+    expect(graphql()).toHaveLength(1);
+    ready(true);
+    expect(readyPulls(run, root).markReady(5, sha('a'))).toBe(false);
+    ready(false, sha('b'));
+    expect(readyPulls(run, root).markReady(5, sha('a'))).toBe(false);
+  });
+
+  test.each([
+    [
+      'a moved head',
+      { head: { sha: sha('b'), repo: { full_name: PRODUCT.repo } } },
+    ],
+    ['a ready pull request', { draft: false }],
+    ['a closed one', { state: 'closed' }],
+    ['a held one', { labels: [{ name: 'hold' }] }],
+    [
+      'a fork',
+      { head: { sha: sha('a'), repo: { full_name: 'someone/fork' } } },
+    ],
+  ])('leaves %s alone, with no write', (_case, fields) => {
+    draft(fields);
+    ready();
+    expect(readyPulls(run, root).markReady(5, sha('a'))).toBe(false);
+    expect(graphql()).toEqual([]);
+  });
+
+  test('an unreadable pull request is no', () => {
+    ready();
+    expect(readyPulls(run, root).markReady(5, sha('a'))).toBe(false);
+    expect(graphql()).toEqual([]);
+  });
 });
 
 test('the head line keeps the body line ends', async () => {

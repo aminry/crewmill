@@ -254,6 +254,39 @@ test('reads the target and the write from the arguments', () => {
   expect(ghWrites(['issue', 'comment', '1'])).toBe(true);
 });
 
+test.each([
+  [['api', '-XPOST', 'repos/o/r/labels'], true],
+  [['api', '-X=POST', 'repos/o/r/labels'], true],
+  [['api', '-X', 'GET', 'repos/o/r', '-X', 'DELETE'], true],
+  [['api', 'repos/o/r/labels', '--field=name=x'], true],
+  [['api', 'repos/o/r/labels', '--raw-field=name=x'], true],
+  [['api', 'repos/o/r/labels', '-fname=x'], true],
+  [['api', 'repos/o/r/labels', '-ifname=x'], true],
+  [['api', 'repos/o/r/labels', '--input=body.json'], true],
+  [['api', 'graphql', '--raw-field=query=mutation{x}'], true],
+  [['api', '-XGET', 'search/issues', '-f', 'q=x'], false],
+  [['api', 'repos/o/r', '-H', 'Accept: x', '-q', '.name'], false],
+  [['api', 'repos/o/r', '--jq=.f', '-i'], false],
+])('gh %j writes: %s', (args, writes) => {
+  expect(ghWrites(args)).toBe(writes);
+});
+
+test('reads the text of every spelling of a field and an input file', () => {
+  const dir = testTempDir('public-text-spellings-');
+  const body = join(dir, 'body.json');
+  writeFileSync(body, JSON.stringify({ body: `${SHORT} #1` }));
+  const target = `repos/${FACTORY}/issues/1/comments`;
+  for (const args of [
+    ['api', '-XPOST', target, `--raw-field=body=${SHORT} #1`],
+    ['api', target, `-fbody=${SHORT} #1`],
+    ['api', target, `--input=${body}`],
+    ['api', target, `--field=body=@${body}`],
+  ])
+    expect(
+      publicTextRefusal('gh', args, undefined, guard, {}, () => FACTORY),
+    ).not.toBeNull();
+});
+
 test('the real runner refuses before it runs gh', () => {
   const repo = installedFactoryRepo();
   expect(repo).toBeTruthy();

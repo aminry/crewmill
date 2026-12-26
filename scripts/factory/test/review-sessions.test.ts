@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -11,9 +12,19 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, expect, test, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi,
+} from 'vitest';
 import { useNamePolicy } from '../../ci/project-names.ts';
 import { NAME, TEST_POLICY } from '../../ci/test/name-policy-fixture.ts';
+import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import type { Accounts } from '../capacity.ts';
 import { costSnapshots } from '../cost.ts';
@@ -23,6 +34,7 @@ import { factoryPaths } from '../log.ts';
 import {
   FACTORY,
   NOTICE_SETTINGS,
+  ownerMarker,
   PRODUCT,
   PRODUCT_REPO,
   PROJECT,
@@ -32,6 +44,12 @@ import {
   USAGE_POLICY,
 } from '../project.ts';
 import { ROUTES } from '../recycle.ts';
+import { runtimeFor } from '../runtime/index.ts';
+import { RuntimeError } from '../runtime/runtime.ts';
+import { writeInstallationSettings } from '../runtime/settings.ts';
+import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
+import { createSessionStore } from '../runtime/standalone/store.ts';
+import { Supervisor } from '../runtime/standalone/supervisor.ts';
 import { observedReviewWait, reviewCostSummary } from '../review-cost.ts';
 import {
   leadOrOwner,
@@ -52,6 +70,8 @@ import {
   finalReviewHeads,
   lostRereviewReason,
   MAX_REVIEWS_PER_ROLE,
+  OTHER_PROJECT_PULL,
+  otherProjectPull,
   queueOverdueReviews,
   readAllReviews,
   readReviewArchive,
@@ -62,11 +82,17 @@ import {
   REVIEW_COMPACT_AFTER_MS,
   REVIEW_LABEL,
   REVIEW_ROLLOUT,
+  REVIEW_START_ATTEMPTS,
+  REVIEW_START_GIVE_UP_MS,
   standingRequest,
   withReviews,
   type Reviewer,
   type ReviewRequest,
 } from '../review-request.ts';
+import {
+  REVIEW_ARCHIVE_INDEX,
+  reviewArchiveMonthFile,
+} from '../review-archive.ts';
 import {
   pullUrgency,
   readDispatch,
@@ -96,10 +122,13 @@ import { ensureScratchRoot } from '../scratch.ts';
 import { saveSeatState } from '../seat-state.ts';
 import { lostReviewNotice, postVerdict } from '../verdict.ts';
 
+/** Whether this desk's project is the one whose repository the factory's is. */
+const homeDesk = vi.hoisted(() => ({ on: false }));
 vi.mock('../project.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../project.ts')>();
   return {
     ...actual,
+    sharedRepository: () => homeDesk.on || actual.sharedRepository(),
     USAGE_POLICY: {
       ...actual.USAGE_POLICY,
       get accounts() {
@@ -110,7 +139,10 @@ vi.mock('../project.ts', async (importOriginal) => {
   };
 });
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  homeDesk.on = false;
+});
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
@@ -198,6 +230,11 @@ function fixture() {
     listingDown: false,
     inspectedAs: undefined as string | undefined,
     inspectDown: false,
+    /** Sessions Paseo answers it has not, as after a daemon restart lost them. */
+    missing: new Set<string>(),
+    /** What `paseo inspect` answers when no daemon does, as Paseo's own error code. */
+    daemon: undefined as
+      'DAEMON_NOT_RUNNING' | 'DAEMON_UNREACHABLE' | undefined,
     reads: [] as number[],
     headSource: (): HeadSource => 'same',
     duringWorkspaceCreate: (): void => undefined,
@@ -206,6 +243,10 @@ function fixture() {
     duringPullRead: (): void => undefined,
     duringCommentPost: (): void => undefined,
     owner: { id: OWNER, role: 'platform', key: 'platform', status: 'idle' },
+    /** The session team a pull request's `factory-owner-project` line names; no line when undefined. */
+    ownerProject: ((): string | undefined => undefined) as (
+      number: number,
+    ) => string | undefined,
     /** The change since an approved head (review-delta.ts), by `<from>...<head>`; unset pairs are not served. */
     deltas: {} as Record<string, OwnDelta>,
     /** A compare's diff, by `<a>...<b>`, where it is not the base's. */
@@ -213,6 +254,10 @@ function fixture() {
     /** Whether `crewmill review` runs as the lead or the owner. */
     lead: false,
     commentsDown: false,
+    /** The variables a review session's `crewmill verdict` runs with; a Paseo agent's when unset. */
+    verdictEnv: (actor: string): NodeJS.ProcessEnv => ({
+      PASEO_AGENT_ID: actor,
+    }),
   };
   const seenPaths: string[] = [];
   let time = Date.parse('2026-12-19T00:05:00Z');
@@ -249,6 +294,9 @@ function fixture() {
             controls.proof,
             controls.selfCheck(heads.get(Number(pr)) ?? HEAD),
             `<!-- factory-owner: ${controls.owner.id} -->`,
+            ...(controls.ownerProject(Number(pr))
+              ? [ownerMarker('project', controls.ownerProject(Number(pr))!)]
+              : []),
           ].join('\n'),
           labels: labels.map((name) => ({ name })),
         });
@@ -372,6 +420,28 @@ function fixture() {
         controls.duringInspect();
         if (controls.inspectDown)
           return { code: 1, stdout: '', stderr: 'no such agent' };
+        // `paseo inspect <id> --json` writes its error as JSON on standard
+        // error and exits 1 (paseo 0.22.4).
+        const answer = controls.daemon
+          ? `Cannot connect to daemon: Daemon is not running`
+          : controls.missing.has(args[1]!)
+            ? `Agent not found: ${args[1]}`
+            : undefined;
+        if (answer)
+          return {
+            code: 1,
+            stdout: '',
+            stderr: JSON.stringify(
+              {
+                error: {
+                  code: controls.daemon ?? 'AGENT_NOT_FOUND',
+                  message: answer,
+                },
+              },
+              null,
+              2,
+            ),
+          };
         return okay({
           Id: controls.inspectedAs ?? args[1],
           Archived: archived.includes(args[1]!),
@@ -441,6 +511,9 @@ function fixture() {
           : okay({ agentId: id });
       }
     }
+    // The standalone runtime asks whether its CLI can start a session.
+    if (cmd === 'claude' && args[0] === 'auth' && args[1] === 'status')
+      return okay({ loggedIn: true });
     throw new Error(
       'Unexpected command ' + cmd + ' ' + args.slice(0, 2).join(' '),
     );
@@ -521,6 +594,8 @@ function fixture() {
     extra: {
       reviewLimits?: { g5: number; g6: number };
       projectCaps?: Parameters<typeof dispatchReviews>[0]['projectCaps'];
+      lost?: Parameters<typeof dispatchReviews>[0]['lost'];
+      runtime?: Parameters<typeof dispatchReviews>[0]['runtime'];
     } = {},
   ) => {
     time += REVIEW_JOB_SECONDS * 1000;
@@ -566,7 +641,7 @@ function fixture() {
         ...(plan ? ['--proof-plan'] : []),
       ],
       {
-        env: { PASEO_AGENT_ID: actor },
+        env: controls.verdictEnv(actor),
         roster: {
           lead: 'fixture-lead',
           [controls.owner.key]: controls.owner.id,
@@ -1575,8 +1650,17 @@ test('a start that never finds its session after its last attempt is lost when i
   f.tick();
   expect(readReviews(f.paths)[0]).toMatchObject({
     status: 'failed',
+    unstarted: 'start-failed',
     finishedAt: f.now().toISOString(),
   });
+  // The log the notice points to says what happened to each launch.
+  expect(f.warnings).toContain(
+    `REVIEW ACTION: no session appeared for g6 ${FACTORY.repo}#42 at ${HEAD} within 15 min of launch 3 of 3; gave up`,
+  );
+  tellLost(f, readReviews(f.paths)[0]!);
+  expect(noticed(f)).toContain(
+    `REVIEW ACTION: G6 could not start for ${FACTORY.repo}#42 at ${HEAD}: no session appeared for any of its 3 launches, so the review was given up (the review job's log has each attempt).`,
+  );
 });
 
 test('a session that ends with no refusal is not asked to reword', () => {
@@ -2210,6 +2294,321 @@ test('a session lost after its comment was posted reports the verdict it gave', 
     `G6 posted APPROVE for ${PRODUCT_REPO}#42 at ${HEAD}: ${url(PRODUCT_REPO, 42, 100)}, but its session did not finish. Check the pull request's labels, or ask again with \`crewmill review '${PRODUCT_REPO}#42' --as g6 --head ${HEAD}\`.`,
   );
   expect(noticed(f)).not.toContain('ended without a verdict');
+});
+
+// After the agent runtime's daemon restarts, a review session that was
+// running can be gone: `paseo inspect` answers AGENT_NOT_FOUND (issue 240).
+/** A pass that tells whoever waits and keeps its log, as the recycle pass does. */
+const lostSessionPass = (f: ReturnType<typeof fixture>) => () =>
+  tickReviews({
+    paths: f.paths,
+    run: f.run,
+    now: f.now,
+    scratch: f.scratch,
+    mode: 'on',
+    routes: ROUTES,
+    accounts: {},
+    usage: [],
+    out: (line) => f.warnings.push(line),
+    lost: (review) => tellLost(f, review),
+  });
+/** The runtime loses the gate's session: no longer listed, and inspect answers it has none. */
+const loseSession = (f: ReturnType<typeof fixture>, gate: Reviewer) => {
+  const i = f.agents.findIndex(
+    (agent) => agent.labels.role === REVIEW_ROLES[gate].label,
+  );
+  const [agent] = f.agents.splice(i, 1);
+  f.controls.missing.add(agent!.id);
+  return agent!;
+};
+const askAgainCommand = (repo: string, gate: Reviewer) =>
+  `\`crewmill review '${repo}#42' --as ${gate} --head ${HEAD}\``;
+
+test('a review whose session the runtime lost fails once it stays gone, and a plain request asks again', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  f.warnings.length = 0;
+  const [asked] = readReviews(f.paths);
+  // A verdict another request posted on the same head is not this one's.
+  f.comments.push({
+    id: 99,
+    html_url: url(PRODUCT_REPO, 42, 99),
+    user: { login: FACTORY.reviewerLogin },
+    created_at: f.now().toISOString(),
+    body: `${REVIEW_ROLES.g5.header(42, HEAD)}\n\n**APPROVE**\n\n<!-- factory-review-request: ${OWNER} -->`,
+  });
+  const lost = loseSession(f, 'g5');
+  f.advance(20);
+  pass();
+  // One answer is not enough: the session has to stay gone for ten minutes,
+  // as a settled one has to stay settled.
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'active', settledAt: f.now().toISOString() },
+  ]);
+  f.advance(9);
+  pass();
+  expect(readReviews(f.paths)).toMatchObject([{ status: 'active' }]);
+  expect(f.warnings.join('\n')).not.toContain('REVIEW ACTION');
+  expect(f.sends).toEqual([]);
+  f.advance(1);
+  pass();
+  const [row] = readReviews(f.paths);
+  expect(row).toMatchObject({
+    id: asked!.id,
+    status: 'failed',
+    ended: 'agent-lost',
+    settledAt: expect.any(String),
+    finishedAt: f.now().toISOString(),
+    archivedAt: f.now().toISOString(),
+  });
+  expect(row!.verdict).toBeUndefined();
+  // There is no session left to archive, and its workspace is archived.
+  expect(f.archived).toEqual([]);
+  expect(f.archivedWorkspaces).toEqual([lost.workspaceId]);
+  expect(f.warnings).toEqual([
+    `REVIEW ACTION: g5 ${PRODUCT_REPO}#42 lost its session without a verdict at ${HEAD} (the agent runtime has no session ${lost.id}); request it again`,
+  ]);
+  expect(f.sends).toHaveLength(1);
+  expect(noticed(f)).toContain(
+    `G5 ended without a verdict for ${PRODUCT_REPO}#42 at ${HEAD}: the agent runtime no longer has its session. Ask again with ${askAgainCommand(PRODUCT_REPO, 'g5')}.`,
+  );
+  // The notice's own command asks the gate again, and a new session takes it.
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  expect(f.printed).toContain(`queued: G5 ${PRODUCT_REPO}#42 at ${HEAD}`);
+  pass();
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'failed' },
+    { status: 'active', head: HEAD, reviewer: 'g5' },
+  ]);
+  expect(f.launches).toHaveLength(2);
+});
+
+test.each([
+  ['its reply was lost', 'APPROVE'],
+  ['the pull request could not be read again', 'CHANGES'],
+] as const)(
+  'a lost session whose verdict was posted (%s) settles its row from the comment',
+  (how, word) => {
+    const f = fixture();
+    expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+    const pass = lostSessionPass(f);
+    pass();
+    // `crewmill verdict` posts and then stops short: without the comment's
+    // ID when the reply is lost, or with it recorded and the row still
+    // active when the pull request cannot be read again.
+    if (how === 'its reply was lost') f.controls.lostComment = true;
+    else f.controls.duringCommentPost = () => f.controls.broken.add(42);
+    expect(
+      f.verdict(session(f, 'g5'), PRODUCT_REPO, 42, 'g5', false, HEAD, word),
+    ).toBe(1);
+    f.controls.broken.clear();
+    expect(f.comments).toHaveLength(1);
+    expect(readReviews(f.paths)).toMatchObject([
+      {
+        status: 'active',
+        verdict: how === 'its reply was lost' ? { word } : { word, id: 100 },
+      },
+    ]);
+    if (how === 'its reply was lost')
+      expect(readReviews(f.paths)[0]!.verdict!.id).toBeUndefined();
+    loseSession(f, 'g5');
+    f.advance(20);
+    pass();
+    f.advance(10);
+    pass();
+    expect(readReviews(f.paths)).toMatchObject([
+      {
+        status: 'finished',
+        ended: 'agent-lost',
+        verdict: {
+          word,
+          id: 100,
+          findings: { round: 1, new: word === 'CHANGES' ? 1 : 0 },
+        },
+        finishedAt: f.now().toISOString(),
+        archivedAt: f.now().toISOString(),
+      },
+    ]);
+    expect(f.warnings).toContain(
+      `REVIEW ACTION: g5 ${PRODUCT_REPO}#42 lost its session after posting ${word} at ${HEAD} (comment 100); the verdict stands`,
+    );
+    // Whoever waits learns the verdict, which its session never told.
+    expect(f.sends).toHaveLength(1);
+    expect(noticed(f)).toContain(
+      `G5 posted ${word} for ${PRODUCT_REPO}#42 at ${HEAD}: ${url(PRODUCT_REPO, 42, 100)}, but its session did not finish. The verdict stands, so there is nothing to ask again.`,
+    );
+    // The posted verdict stands, so a plain request asks nobody.
+    expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+    expect(readReviews(f.paths)).toHaveLength(1);
+  },
+);
+
+test("a lost session never takes another request's verdict or one for another head", () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  const [row] = readReviews(f.paths);
+  // `crewmill verdict` saved its word and posted, but its reply was lost and
+  // the comment it posted is not on GitHub: the row holds the word alone.
+  f.controls.lostComment = true;
+  expect(f.verdict(session(f, 'g5'), PRODUCT_REPO, 42, 'g5')).toBe(1);
+  f.comments.length = 0;
+  expect(readReviews(f.paths)[0]!.verdict).toEqual({
+    word: 'APPROVE',
+    findings: expect.any(Object),
+  });
+  const posted = (id: number, head: string, request: string) =>
+    f.comments.push({
+      id,
+      html_url: url(PRODUCT_REPO, 42, id),
+      user: { login: FACTORY.reviewerLogin },
+      created_at: f.now().toISOString(),
+      body: `${REVIEW_ROLES.g5.header(42, head)}\n\n**APPROVE**\n\nVerified.\n\n<!-- factory-review-request: ${request} -->`,
+    });
+  // Another request's verdict on this head, and this request's marker on
+  // another head.
+  posted(201, HEAD, OWNER);
+  posted(202, NEXT, row!.id);
+  loseSession(f, 'g5');
+  f.advance(20);
+  pass();
+  f.advance(10);
+  pass();
+  const [lost] = readReviews(f.paths);
+  expect(lost).toMatchObject({ status: 'failed', ended: 'agent-lost' });
+  expect(lost!.verdict?.id).toBeUndefined();
+  expect(noticed(f)).toContain(
+    `G5 ended without a verdict for ${PRODUCT_REPO}#42 at ${HEAD}: the agent runtime no longer has its session.`,
+  );
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'failed' },
+    { status: 'queued' },
+  ]);
+});
+
+test("a lost session's product G6 approval still asks again, since its label may be missing", () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g6')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  f.controls.labelsDown = true;
+  expect(f.verdict(session(f, 'g6'), PRODUCT_REPO, 42, 'g6')).toBe(1);
+  loseSession(f, 'g6');
+  f.advance(20);
+  pass();
+  f.advance(10);
+  pass();
+  expect(readReviews(f.paths)).toMatchObject([
+    {
+      status: 'failed',
+      ended: 'agent-lost',
+      verdict: { word: 'APPROVE', id: 100 },
+    },
+  ]);
+  expect(f.warnings).toContain(
+    `REVIEW ACTION: g6 ${PRODUCT_REPO}#42 lost its session after posting APPROVE at ${HEAD} (comment 100); check its labels or request it again`,
+  );
+  expect(noticed(f)).toContain(
+    `G6 posted APPROVE for ${PRODUCT_REPO}#42 at ${HEAD}: ${url(PRODUCT_REPO, 42, 100)}, but its session did not finish. Check the pull request's labels, or ask again with ${askAgainCommand(PRODUCT_REPO, 'g6')}.`,
+  );
+  f.controls.labelsDown = false;
+  expect(f.ask(PRODUCT_REPO, 42, 'g6')).toBe(0);
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'failed' },
+    { status: 'queued', reviewer: 'g6' },
+  ]);
+});
+
+test("a lost session's row waits while its comments cannot be read", () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  f.controls.lostComment = true;
+  expect(f.verdict(session(f, 'g5'), PRODUCT_REPO, 42, 'g5')).toBe(1);
+  loseSession(f, 'g5');
+  f.controls.commentsDown = true;
+  f.advance(20);
+  pass();
+  f.advance(10);
+  pass();
+  // Failing it now could ask a second review of a head already answered.
+  expect(readReviews(f.paths)).toMatchObject([{ status: 'active' }]);
+  expect(f.warnings).toContain(
+    `REVIEW ACTION: could not reconcile g5 ${PRODUCT_REPO}#42`,
+  );
+  expect(f.sends).toEqual([]);
+  f.controls.commentsDown = false;
+  f.advance(1);
+  pass();
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'finished', verdict: { word: 'APPROVE', id: 100 } },
+  ]);
+});
+
+test.each(['DAEMON_NOT_RUNNING', 'DAEMON_UNREACHABLE'] as const)(
+  'a review stays active while the runtime answers %s, and is named once an hour',
+  (daemon) => {
+    const f = fixture();
+    expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+    const pass = lostSessionPass(f);
+    pass();
+    // The listing came back without it, and inspect has no daemon to ask: a
+    // daemon that is still starting must not fail every review.
+    loseSession(f, 'g5');
+    f.controls.daemon = daemon;
+    f.warnings.length = 0;
+    for (let minutes = 0; minutes < 90; minutes += 10) {
+      f.advance(10);
+      pass();
+    }
+    expect(readReviews(f.paths)).toMatchObject([{ status: 'active' }]);
+    expect(readReviews(f.paths)[0]!.ended).toBeUndefined();
+    expect(readReviews(f.paths)[0]!.settledAt).toBeUndefined();
+    expect(f.warnings).toEqual([
+      `REVIEW ACTION: could not reconcile g5 ${PRODUCT_REPO}#42`,
+      `REVIEW ACTION: could not reconcile g5 ${PRODUCT_REPO}#42`,
+    ]);
+    expect(f.sends).toEqual([]);
+  },
+);
+
+test('a session the runtime answers for again keeps its review', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  const lost = loseSession(f, 'g5');
+  f.advance(20);
+  pass();
+  expect(readReviews(f.paths)[0]!.settledAt).toBeDefined();
+  // Still unlisted, but the runtime answers for it again: the ten minutes
+  // start over, though the listing has not caught up.
+  f.controls.missing.delete(lost.id);
+  f.advance(1);
+  pass();
+  expect(readReviews(f.paths)[0]!.settledAt).toBeUndefined();
+  f.controls.missing.add(lost.id);
+  f.advance(1);
+  pass();
+  expect(readReviews(f.paths)[0]!.settledAt).toBe(f.now().toISOString());
+  // Back in the listing, working, before the ten minutes are up.
+  f.controls.missing.delete(lost.id);
+  f.agents.push(lost);
+  f.advance(5);
+  pass();
+  expect(readReviews(f.paths)[0]!.settledAt).toBeUndefined();
+  f.advance(10);
+  pass();
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'active', agent: lost.id },
+  ]);
+  expect(f.verdict(lost.id, PRODUCT_REPO, 42, 'g5')).toBe(0);
+  expect(readReviews(f.paths)).toMatchObject([{ status: 'finished' }]);
 });
 
 test('a lost session on a pull request the lead owns tells the lead', () => {
@@ -3370,6 +3769,342 @@ test('a failed start waits before its calls repeat and does not hold up the queu
   expect(statuses(f.paths)[0]).toEqual([42, 'active']);
 });
 
+/** The lead as a live session, so that a notice routed to the lead arrives. */
+const listLead = (f: ReturnType<typeof fixture>) =>
+  f.agents.push({
+    id: 'fixture-lead',
+    status: 'idle',
+    workspaceId: 'wks_900',
+    labels: { team: TASK_PROJECT.team, role: 'lead' },
+    provider: 'claude/claude-opus-5-5',
+    name: 'lead',
+  });
+
+test('a start that keeps failing waits out a shared outage of an hour, is then given up, and the lead is told when the pull request cannot be read', () => {
+  const f = fixture();
+  listLead(f);
+  const lost = (review: ReviewRequest) => tellLost(f, review);
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  // The account's GitHub quota is spent until its hourly reset: every read fails.
+  f.controls.broken.add(42);
+  const failure = `REVIEW ACTION: could not start g6 ${FACTORY.repo}#42 at ${HEAD} (gh api repos/${FACTORY.repo}/pulls/42 failed: API rate limit exceeded)`;
+  const since = f.now().getTime() + REVIEW_JOB_SECONDS * 1000;
+  f.jobPass({ lost });
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'queued',
+    attempts: 0,
+    startFailures: 1,
+    failingSince: new Date(since).toISOString(),
+  });
+  expect(f.warnings.at(-1)).toBe(failure);
+  // Each retry waits out START_RETRY; a pass before it reads nothing.
+  f.controls.reads.length = 0;
+  f.jobPass({ lost });
+  expect(f.controls.reads).toEqual([]);
+  // A row that fails on every try for under an hour is still waiting, and
+  // nobody is told; the first failure past the hour gives it up.
+  const row = () => readReviews(f.paths)[0]!;
+  const elapsed = () => f.now().getTime() - since;
+  let lastQueued = 0;
+  while (row().status === 'queued') {
+    lastQueued = elapsed();
+    expect(lastQueued).toBeLessThan(REVIEW_START_GIVE_UP_MS);
+    expect(f.sends).toEqual([]);
+    f.advance(5);
+    f.jobPass({ lost });
+  }
+  expect(lastQueued).toBeGreaterThanOrEqual(60 * 60_000);
+  expect(elapsed()).toBeGreaterThanOrEqual(REVIEW_START_GIVE_UP_MS);
+  const failures = row().startFailures!;
+  expect(failures).toBeGreaterThan(REVIEW_START_ATTEMPTS);
+  expect(row()).toMatchObject({
+    status: 'failed',
+    attempts: 0,
+    unstarted: 'start-failed',
+    finishedAt: f.now().toISOString(),
+  });
+  expect(row().retryAt).toBeUndefined();
+  expect(f.warnings.at(-1)).toBe(
+    `${failure}; gave up after ${failures} failed starts since ${new Date(since).toISOString()}`,
+  );
+  const again = `\`crewmill review '${FACTORY.repo}#42' --as g6 --head ${HEAD}\``;
+  // Whoever asked cannot be read from the pull request, so the lead is told.
+  expect(f.sends).toEqual([
+    [
+      'send',
+      'fixture-lead',
+      expect.stringContaining(
+        `REVIEW ACTION: G6 could not start for ${FACTORY.repo}#42 at ${HEAD}: its start failed ${failures} times over ${Math.round(elapsed() / 60_000)} min, so the review was given up (the review job's log has each attempt). Ask again with ${again}.`,
+      ),
+      '--behavior',
+      'steer',
+      '--no-wait',
+    ],
+  ]);
+  // A given-up request is never tried again, and no session or workspace
+  // was ever opened for it.
+  f.controls.reads.length = 0;
+  for (const minutes of [5, 10, 60]) {
+    f.advance(minutes);
+    f.jobPass({ lost });
+  }
+  expect(f.controls.reads).toEqual([]);
+  expect(f.sends).toHaveLength(1);
+  expect(f.launches).toEqual([]);
+  expect(f.workspaces).toEqual([]);
+  expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
+  // The command the notice names asks it again, once the pull request reads.
+  f.controls.broken.clear();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.jobPass({ lost });
+  expect(statuses(f.paths)).toEqual([
+    [42, 'failed'],
+    [42, 'active'],
+  ]);
+});
+
+test('a start that fails after reading its pull request tells the builder that asked when it is given up', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g5')).toBe(0);
+  // The head reads and is current; the verdicts so far do not.
+  f.controls.commentsDown = true;
+  while (readReviews(f.paths)[0]!.status === 'queued') {
+    f.jobPass({ lost: (review) => tellLost(f, review) });
+    f.advance(5);
+  }
+  const [row] = readReviews(f.paths);
+  expect(row).toMatchObject({ status: 'failed', unstarted: 'start-failed' });
+  const minutes = Math.round(
+    (Date.parse(row!.finishedAt!) - Date.parse(row!.failingSince!)) / 60_000,
+  );
+  expect(f.sends).toEqual([
+    [
+      'send',
+      OWNER,
+      `REVIEW ACTION: G5 could not start for ${FACTORY.repo}#42 at ${HEAD}: its start failed ${row!.startFailures} times over ${minutes} min, so the review was given up (the review job's log has each attempt). Ask again with \`crewmill review '${FACTORY.repo}#42' --as g5 --head ${HEAD}\`.`,
+      '--behavior',
+      'steer',
+      '--no-wait',
+    ],
+  ]);
+  expect(f.launches).toEqual([]);
+});
+
+test('a start that failed once over an hour ago is not given up on its next failure', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.controls.broken.add(42);
+  f.jobPass();
+  expect(readReviews(f.paths)[0]).toMatchObject({ startFailures: 1 });
+  // It then waits behind a full gate for more than the give-up window.
+  for (let minutes = 0; minutes < 70; minutes += 5) {
+    f.advance(5);
+    f.jobPass({ reviewLimits: { g5: 1, g6: 0 } });
+  }
+  expect(readReviews(f.paths)[0]).toMatchObject({ startFailures: 1 });
+  f.jobPass();
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'queued',
+    startFailures: 2,
+  });
+  expect(readReviews(f.paths)[0]?.unstarted).toBeUndefined();
+});
+
+test('a start that fails once it is starting counts its one launch, and a start that gets that far clears the failures before it', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.controls.broken.add(42);
+  f.jobPass();
+  expect(readReviews(f.paths)[0]).toMatchObject({ startFailures: 1 });
+  f.controls.broken.clear();
+  f.advance(5);
+  f.controls.duringWorkspaceCreate = () => {
+    throw new Error('workspace refused');
+  };
+  f.jobPass();
+  const [row] = readReviews(f.paths);
+  expect(row).toMatchObject({ status: 'starting', attempts: 1 });
+  expect(row?.startFailures).toBeUndefined();
+  expect(row?.failingSince).toBeUndefined();
+  expect(row?.retryAt).toBeUndefined();
+  expect(f.launches).toEqual([]);
+});
+
+test('a start the runtime refuses before running goes back to the queue as a failed start, not an unconfirmed launch', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  const base = runtimeFor(f.run);
+  let starts = 0;
+  f.jobPass({
+    runtime: {
+      ...base,
+      start: () => {
+        starts++;
+        throw new RuntimeError('the title would read as a flag', {
+          reason: 'invalid-shape',
+        });
+      },
+    },
+  });
+  expect(starts).toBe(1);
+  const [row] = readReviews(f.paths);
+  expect(row).toMatchObject({
+    status: 'queued',
+    attempts: 0,
+    startFailures: 1,
+  });
+  expect(row?.retryAt).toBeDefined();
+  expect(row?.startedAt).toBeUndefined();
+  expect(f.warnings.join('\n')).toContain('the title would read as a flag');
+  expect(f.launches).toEqual([]);
+});
+
+test('a queued request whose head moved while its start kept failing is marked stale before any start, not given up', () => {
+  const f = fixture();
+  const lost = (review: ReviewRequest) => tellLost(f, review);
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.controls.broken.add(42);
+  // Failing for most of an hour, well past the third failure.
+  for (let minutes = 0; minutes < 60; minutes += 5) {
+    f.jobPass({ lost });
+    f.advance(5);
+  }
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'queued',
+    startFailures: 12,
+  });
+  // The builder pushed, and GitHub reads again as the hour passes.
+  f.controls.broken.clear();
+  f.heads.set(42, NEXT);
+  f.advance(10);
+  f.controls.reads.length = 0;
+  f.jobPass({ lost });
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'stale',
+    attempts: 0,
+    startFailures: 12,
+  });
+  expect(readReviews(f.paths)[0]?.unstarted).toBeUndefined();
+  // One read of the pull request, and nothing else: no comments, workspace,
+  // session or notice.
+  expect(f.controls.reads).toEqual([42]);
+  expect(f.workspaces).toEqual([]);
+  expect(f.launches).toEqual([]);
+  expect(f.sends).toEqual([]);
+  f.jobPass({ lost });
+  expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
+});
+
+test("crewmill review refuses another project's factory pull request on this desk", () => {
+  const f = fixture();
+  f.controls.ownerProject = () => 'another-team';
+  expect(f.request([`${FACTORY.repo}#42`, '--as', 'g6', '--head', HEAD])).toBe(
+    1,
+  );
+  expect(f.request([`${FACTORY.repo}#42`, '--head', HEAD])).toBe(1);
+  expect(f.warnings).toEqual([
+    `crewmill review: ${FACTORY.repo}#42 is not reviewed here: ${OTHER_PROJECT_PULL}`,
+    `crewmill review: ${FACTORY.repo}#42 is not reviewed here: ${OTHER_PROJECT_PULL}`,
+  ]);
+  expect(readReviews(f.paths)).toEqual([]);
+  // This project's own line, in the opaque form or as the team, is served.
+  f.controls.ownerProject = () => PROJECT.team;
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  // The project's own repository is not shared: its line is not read.
+  f.controls.ownerProject = () => 'another-team';
+  expect(f.ask(PRODUCT_REPO, 43, 'g6')).toBe(0);
+  // The desk of the project whose repository the factory's is serves them all.
+  homeDesk.on = true;
+  expect(f.ask(FACTORY.repo, 44, 'g6')).toBe(0);
+  expect(statuses(f.paths)).toEqual([
+    [42, 'queued'],
+    [43, 'queued'],
+    [44, 'queued'],
+  ]);
+});
+
+test("a queued request for another project's factory pull request is refused at its start, uses no slot, and is never retried", () => {
+  const f = fixture();
+  listLead(f);
+  const lost = (review: ReviewRequest) => tellLost(f, review);
+  const limits = { g5: 1, g6: 1 };
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  expect(f.ask(FACTORY.repo, 43, 'g6')).toBe(0);
+  // Its body names another project after it was asked (or before this desk
+  // refused such requests).
+  f.controls.ownerProject = (number) =>
+    number === 42 ? 'another-team' : undefined;
+  f.jobPass({ lost, reviewLimits: limits });
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    number: 42,
+    status: 'failed',
+    unstarted: 'other-project',
+    attempts: 0,
+    finishedAt: f.now().toISOString(),
+  });
+  // The one slot went to the request behind it in the same pass.
+  expect(statuses(f.paths)[1]).toEqual([43, 'active']);
+  expect(f.workspaces).toHaveLength(1);
+  expect(f.launches).toHaveLength(1);
+  expect(f.warnings).toContain(
+    `REVIEW ACTION: did not start g6 ${FACTORY.repo}#42 at ${HEAD}: ${OTHER_PROJECT_PULL}`,
+  );
+  // Its builders are another project's, so only this project's lead hears.
+  expect(f.sends).toEqual([
+    [
+      'send',
+      'fixture-lead',
+      expect.stringContaining(
+        `REVIEW ACTION: G6 was not started for ${FACTORY.repo}#42 at ${HEAD}: ${OTHER_PROJECT_PULL}.`,
+      ),
+      '--behavior',
+      'steer',
+      '--no-wait',
+    ],
+  ]);
+  f.controls.reads.length = 0;
+  for (const minutes of [5, 10, 60]) {
+    f.advance(minutes);
+    f.jobPass({ lost, reviewLimits: limits });
+  }
+  expect(f.controls.reads.filter((number) => number === 42)).toEqual([]);
+  expect(f.sends).toHaveLength(1);
+  expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
+});
+
+test("only a branch of the factory's repository names the project that owns it", () => {
+  const body = (team: string) => `Body.\n${ownerMarker('project', team)}`;
+  const pull = (team: string, head = FACTORY.repo) => ({
+    state: 'open',
+    body: body(team),
+    head: { sha: HEAD, repo: { full_name: head } },
+  });
+  expect(otherProjectPull(FACTORY.repo, pull('another-team'))).toBe(true);
+  // A fork's body is anyone's to write.
+  expect(
+    otherProjectPull(FACTORY.repo, pull('another-team', 'fork/crewmill')),
+  ).toBe(false);
+  expect(
+    otherProjectPull(FACTORY.repo, {
+      ...pull('another-team'),
+      head: { sha: HEAD, repo: null },
+    }),
+  ).toBe(false);
+  expect(otherProjectPull(FACTORY.repo, pull(PROJECT.team))).toBe(false);
+  expect(
+    otherProjectPull(FACTORY.repo, {
+      ...pull(PROJECT.team),
+      body: `<!-- factory-owner-project: ${PROJECT.team} -->`,
+    }),
+  ).toBe(false);
+  expect(
+    otherProjectPull(FACTORY.repo, { ...pull('x'), body: 'No owner lines.' }),
+  ).toBe(false);
+  expect(
+    otherProjectPull(PRODUCT_REPO, pull('another-team', PRODUCT_REPO)),
+  ).toBe(false);
+});
+
 test("status gives each waiting request's place, why it waits and the next pass", () => {
   const f = fixture();
   expect(f.status()).toEqual([]);
@@ -4427,9 +5162,17 @@ test('dispatch passes compact retired rows past the retention bound into an appe
   expect(readAllReviews(f.paths).map((row) => row.number)).toEqual([
     42, 45, 46, 47, 48, 43, 44,
   ]);
-  const archivePath = join(f.paths.root, REVIEW_ARCHIVE);
+  // Rows go to the file of the month they retired in, kept private like its index.
+  const archivePath = join(
+    f.paths.root,
+    reviewArchiveMonthFile(archived[0]!.archivedAt!.slice(0, 7)),
+  );
   expect(statSync(archivePath).mode & 0o777).toBe(0o600);
   expect(readFileSync(archivePath, 'utf8').endsWith('\n')).toBe(true);
+  expect(statSync(join(f.paths.root, REVIEW_ARCHIVE_INDEX)).mode & 0o777).toBe(
+    0o600,
+  );
+  expect(existsSync(join(f.paths.root, REVIEW_ARCHIVE))).toBe(false);
 
   // Even past the retention bound, active, queued, and unarchived finished rows never compact.
   f.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 5);
@@ -4794,6 +5537,144 @@ test('out-of-order retirement preserves requestedAt order across live and archiv
   ).toBeUndefined();
 });
 
+test('the archive rotates by month, and crewmill review and a watch pass read only the files that may hold their pull requests, still seeing an earlier single archive file', () => {
+  const f = fixture();
+  const root = f.paths.root;
+  // An installation from before rotation: one retired row in the single file.
+  const legacyRow: ReviewRequest = {
+    id: '30303030-3030-4030-8030-303030303030',
+    repo: PRODUCT_REPO,
+    number: 30,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: HEAD,
+    requestedAt: '2026-11-02T10:00:00.000Z',
+    status: 'finished',
+    attempts: 1,
+    verdict: { word: 'APPROVE', id: 301 },
+    finishedAt: '2026-11-02T11:00:00.000Z',
+    archivedAt: '2026-11-02T12:00:00.000Z',
+  };
+  writeFileSync(join(root, REVIEW_ARCHIVE), `${JSON.stringify(legacyRow)}\n`, {
+    mode: 0o600,
+  });
+  const retire = (number: number, word: 'APPROVE' | 'CHANGES') => {
+    expect(f.ask(PRODUCT_REPO, number, 'g5', false, HEAD)).toBe(0);
+    f.tick();
+    const agent = f.agents.at(-1)!;
+    expect(
+      f.verdict(agent.id, PRODUCT_REPO, number, 'g5', false, HEAD, word),
+    ).toBe(0);
+    agent.status = 'idle';
+    f.advance(2);
+    f.tick();
+    f.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 5);
+    f.tick();
+    return agent.id;
+  };
+  // December: #42 gets CHANGES; January: #50 is approved.
+  retire(42, 'CHANGES');
+  f.advance(14 * 24 * 60);
+  expect(f.now().toISOString().slice(0, 7)).toBe('2027-01');
+  const januaryAgent = retire(50, 'APPROVE');
+  expect(readReviews(f.paths)).toEqual([]);
+  const december = join(root, reviewArchiveMonthFile('2026-12'));
+  const january = join(root, reviewArchiveMonthFile('2027-01'));
+  expect(
+    readdirSync(root)
+      .filter((name) => name.startsWith('review-sessions-archive'))
+      .sort(),
+  ).toEqual([
+    reviewArchiveMonthFile('2026-12'),
+    reviewArchiveMonthFile('2027-01'),
+    REVIEW_ARCHIVE_INDEX,
+    REVIEW_ARCHIVE,
+  ]);
+  for (const file of [december, january])
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  expect(readAllReviews(f.paths).map((row) => row.number)).toEqual([
+    30, 42, 50,
+  ]);
+  expect(readFileSync(join(root, REVIEW_ARCHIVE), 'utf8')).toBe(
+    `${JSON.stringify(legacyRow)}\n`,
+  );
+
+  // With every file before January unreadable, the January pull request's
+  // readers still work, and still see its archived approval: they never open
+  // the earlier files. A reader of all history does open them.
+  chmodSync(join(root, REVIEW_ARCHIVE), 0o000);
+  chmodSync(december, 0o000);
+  try {
+    expect(() => readAllReviews(f.paths)).toThrow();
+    f.warnings.length = 0;
+    expect(f.ask(PRODUCT_REPO, 50, 'g5', false, HEAD)).toBe(0);
+    expect(readReviews(f.paths)).toEqual([]);
+    const state = emptyState();
+    foldLines(state, [
+      JSON.stringify({
+        v: 1,
+        ts: f.now().toISOString(),
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:50',
+        state: 'open',
+        fields: { foreign_head: false, labels: [] },
+      }),
+    ]);
+    const errors: string[] = [];
+    queueOverdueReviews(
+      f.paths,
+      state,
+      [`ACTION review-waiting pr:50 g5:${HEAD} 10`],
+      f.now(),
+      (text) => errors.push(text),
+    );
+    expect(errors).toEqual([]);
+    expect(readReviews(f.paths)).toEqual([]);
+    expect(finalReviewHeads(f.paths, PRODUCT_REPO, 50)).toEqual(
+      new Set([`50 ${HEAD}`]),
+    );
+    expect(
+      costSnapshots(f.paths, '2027-01-01').map(
+        (one) => Object.keys(one.agents)[0],
+      ),
+    ).toEqual([januaryAgent]);
+  } finally {
+    chmodSync(join(root, REVIEW_ARCHIVE), 0o600);
+    chmodSync(december, 0o600);
+  }
+
+  // An older pull request's readers open the files from its first month on;
+  // the single file is read for the pull requests it holds.
+  const numbers = (from: number) =>
+    readAllReviews(f.paths, { pulls: { repo: PRODUCT_REPO, from } }).map(
+      (row) => row.number,
+    );
+  expect(numbers(42)).toEqual([42, 50]);
+  expect(numbers(30)).toEqual([30, 42, 50]);
+  expect(
+    readAllReviews(f.paths, { since: new Date('2026-12-01T00:00:00Z') }).map(
+      (row) => row.number,
+    ),
+  ).toEqual([42, 50]);
+
+  // A row an earlier version appends to the single file afterwards is read:
+  // the file outgrew what the index covers.
+  const appended: ReviewRequest = {
+    ...legacyRow,
+    id: '31313131-3131-4131-8131-313131313131',
+    number: 51,
+    archivedAt: f.now().toISOString(),
+  };
+  writeFileSync(join(root, REVIEW_ARCHIVE), `${JSON.stringify(appended)}\n`, {
+    flag: 'a',
+  });
+  expect(numbers(51)).toEqual([51]);
+  expect(finalReviewHeads(f.paths, PRODUCT_REPO, 51)).toEqual(
+    new Set([`51 ${HEAD}`]),
+  );
+});
+
 test('review archive deduplicates crashed writes, skips incomplete lines, handles concurrent compaction and save rollback, and throttles symlink warnings without blocking dispatch', () => {
   const f = fixture();
   expect(f.ask(PRODUCT_REPO, 42, 'g5', false, HEAD)).toBe(0);
@@ -4806,7 +5687,10 @@ test('review archive deduplicates crashed writes, skips incomplete lines, handle
   const row = readReviews(f.paths)[0]!;
 
   // Simulate a crash after archive append (with duplicate + partial trailing line) before live rewrite.
-  const archivePath = join(f.paths.root, REVIEW_ARCHIVE);
+  const archivePath = join(
+    f.paths.root,
+    reviewArchiveMonthFile(row.archivedAt!.slice(0, 7)),
+  );
   writeFileSync(
     archivePath,
     `${JSON.stringify(row)}\n${JSON.stringify(row)}\n{"id":"partial-without-newline`,
@@ -5397,4 +6281,410 @@ test('the lead may still ask a review of a head whose requested checks have not 
   f.controls.lead = true;
   expect(f.ask(PRODUCT_REPO, 4130, 'g5', false, HEAD)).toBe(0);
   expect(f.warnings.join('\n')).toContain('asking as the lead, although');
+});
+
+// Reviews on the standalone runtime (docs/plans/easy-setup-and-runtimes.md,
+// step D4): an installation set to it starts its review sessions there, the
+// supervisor runs their turns, and the review job counts and retires them.
+// The turn runs a stand-in `claude` that writes down what it was given.
+const STANDALONE_CLAUDE = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const prompt = fs.readFileSync(0, 'utf8');
+const pick = (names) => Object.fromEntries(names.map((name) => [name, process.env[name]]));
+fs.appendFileSync(process.env.FAKE_CALLS, JSON.stringify({ args, prompt, cwd: process.cwd(),
+  env: pick(['FACTORY_AGENT_ROLE', 'FACTORY_SCRATCH', 'FACTORY_HOME', 'CREWMILL_RUNTIME', 'CREWMILL_SESSION_ID', 'PASEO_AGENT_ID', 'PASEO_WORKSPACE_ID']) }) + '\\n');
+const id = args[args.indexOf('--session-id') + 1];
+const out = (event) => process.stdout.write(JSON.stringify(event) + '\\n');
+out({ type: 'system', subtype: 'init', session_id: id, mcp_servers: [] });
+out({ type: 'assistant', message: { content: [{ type: 'text', text: 'Reviewed.' }] } });
+out({ type: 'result', subtype: 'success', is_error: false, session_id: id, total_cost_usd: 0.42, result: 'Reviewed.' });
+`;
+
+describe('reviews on the standalone runtime', () => {
+  const standalone = (f: ReturnType<typeof fixture>) => {
+    const root = f.paths.root;
+    writeInstallationSettings(root, { runtime: 'standalone' });
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const claude = join(bin, 'claude');
+    standIn(claude, STANDALONE_CLAUDE);
+    const calls = join(root, 'calls.jsonl');
+    writeFileSync(calls, '');
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: root,
+      TMPDIR: process.env.TMPDIR,
+      VITEST: '1',
+      FAKE_CALLS: calls,
+      // A supervisor started from a Paseo agent's shell has its identity.
+      PASEO_AGENT_ID: 'e0000000-0000-4000-8000-000000000001',
+      PASEO_WORKSPACE_ID: 'wks_1',
+    };
+    const supervisor = new Supervisor({
+      home: root,
+      env,
+      command: () => claude,
+      now: f.now,
+      say: () => undefined,
+    });
+    // The supervisor runs its loop, holding its lock, as the `agents` launchd
+    // agent does: the review job starts no review without one.
+    let stop: (() => Promise<void>) | undefined;
+    const startSupervisor = () => {
+      const controller = new AbortController();
+      const running = supervisor.run({
+        intervalMs: 20,
+        signal: controller.signal,
+      });
+      stop = async () => {
+        controller.abort();
+        await running;
+        stop = undefined;
+      };
+    };
+    const stopSupervisor = async () => stop?.();
+    startSupervisor();
+    onTestFinished(stopSupervisor);
+    // What the review job's own runtime reads: the same records.
+    const runtime = createStandaloneRuntime({ home: root, run: f.run, env });
+    const sessions = createSessionStore({ home: root, env });
+    const turn = async (id: string) => {
+      const deadline = Date.now() + 20_000;
+      while (!sessions.read(id).lastTurn) {
+        if (Date.now() > deadline) throw new Error('the turn did not end');
+        supervisor.tick();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    };
+    const readCalls = () =>
+      readFileSync(calls, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              args: string[];
+              prompt: string;
+              cwd: string;
+              env: Record<string, string | undefined>;
+            },
+        );
+    return {
+      root,
+      runtime,
+      sessions,
+      turn,
+      readCalls,
+      startSupervisor,
+      stopSupervisor,
+    };
+  };
+
+  test('a G5 review starts, runs its turn, posts its verdict and is archived, all on the standalone runtime', async () => {
+    const f = fixture();
+    const s = standalone(f);
+    expect(f.ask(PRODUCT_REPO, 4700, 'g5')).toBe(0);
+    f.tick();
+
+    // Started in a standalone workspace and session: Paseo was never asked.
+    expect(f.launches).toEqual([]);
+    expect(f.workspaces).toEqual([]);
+    const [row] = readReviews(f.paths);
+    expect(row).toMatchObject({
+      status: 'active',
+      agent: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      workspace: expect.stringMatching(/^ws-[0-9a-f]{12}$/),
+    });
+    const agent = row!.agent!;
+    const folder = realpathSync(join(f.scratch, `review-${row!.id}`));
+    expect(s.runtime.workspace.list()).toEqual([
+      expect.objectContaining({ id: row!.workspace, cwd: folder }),
+    ]);
+    expect(s.runtime.list()).toEqual([
+      expect.objectContaining({
+        id: agent,
+        status: 'running',
+        workspaceId: row!.workspace,
+        provider: 'claude/claude-opus-5-5',
+        labels: {
+          team: TASK_PROJECT.team,
+          role: REVIEW_ROLES.g5.label,
+          [REVIEW_LABEL]: row!.id,
+        },
+      }),
+    ]);
+
+    // The supervisor runs the turn: the review prompt, in the review's
+    // folder, as this session and no other runtime's.
+    await s.turn(agent);
+    const [call] = s.readCalls();
+    expect(call!.cwd).toBe(folder);
+    expect(call!.prompt).toContain(
+      `crewmill verdict '${PRODUCT_REPO}#4700' --as g5`,
+    );
+    expect(call!.args).toEqual(
+      expect.arrayContaining([
+        '--model',
+        'claude-opus-5-5',
+        '--permission-mode',
+        'auto',
+        '--strict-mcp-config',
+      ]),
+    );
+    expect(call!.env).toEqual({
+      FACTORY_AGENT_ROLE: 'g5',
+      FACTORY_SCRATCH: f.scratch,
+      FACTORY_HOME: f.paths.root,
+      CREWMILL_RUNTIME: 'standalone',
+      CREWMILL_SESSION_ID: agent,
+    });
+    expect(s.runtime.list()).toMatchObject([{ id: agent, status: 'idle' }]);
+
+    // The session's `crewmill verdict` names it by CREWMILL_SESSION_ID. On
+    // an installation set to standalone, the builder's notice does not go
+    // yet (builders run there from step D5), and the verdict still counts.
+    f.controls.verdictEnv = (actor) => ({
+      CREWMILL_SESSION_ID: actor,
+      FACTORY_INSTALLATION_HOME: f.paths.root,
+    });
+    expect(f.verdict(agent, PRODUCT_REPO, 4700, 'g5')).toBe(1);
+    expect(f.comments).toHaveLength(1);
+    expect(f.comments[0]!.body).toContain('Verified the exact head.');
+    expect(f.warnings).toContain(
+      'crewmill verdict: comment posted, but the notice failed',
+    );
+    expect(f.sends).toEqual([]);
+    expect(readReviews(f.paths)).toMatchObject([{ status: 'finished' }]);
+
+    // The next pass retires it: the session and its workspace are archived
+    // (the folder stays), and the turn's own cost is recorded.
+    f.tick();
+    expect(readReviews(f.paths)).toMatchObject([
+      {
+        archivedAt: expect.any(String),
+        cost: { amount: 0.42, model: 'claude-opus-5-5' },
+      },
+    ]);
+    expect(s.sessions.read(agent).status).toBe('archived');
+    expect(s.runtime.list()).toEqual([]);
+    expect(s.runtime.workspace.list()).toEqual([]);
+    expect(existsSync(folder)).toBe(true);
+    expect(f.launches).toEqual([]);
+  });
+
+  test('with the supervisor not running, the review job says so and starts no review, until one runs again', async () => {
+    const f = fixture();
+    const s = standalone(f);
+    const limits = { reviewLimits: { g5: 3, g6: 1 } };
+    expect(f.ask(PRODUCT_REPO, 4706, 'g5')).toBe(0);
+    f.tick({}, 'on', limits);
+    const [first] = readReviews(f.paths);
+    expect(first).toMatchObject({ status: 'active' });
+    expect(s.runtime.supervisor!()).toEqual({
+      alive: true,
+      detail: `pid ${process.pid} holds sessions/.supervisor.lock`,
+    });
+
+    // The `agents` agent stops with the review's first turn waiting: the
+    // session still lists as `running`, and keeps its slot.
+    await s.stopSupervisor();
+    expect(s.runtime.list()).toMatchObject([
+      { id: first!.agent, status: 'running' },
+    ]);
+    expect(f.ask(PRODUCT_REPO, 4707, 'g5')).toBe(0);
+    const supervisorLines = () =>
+      f.warnings.filter((line) => line.includes('standalone supervisor'));
+    const statuses = () => readReviews(f.paths).map((row) => row.status);
+    // The first pass holds the start; a supervisor launchd is restarting is
+    // down for seconds, so the line waits until it stays down.
+    const downSince = f.now().toISOString();
+    f.tick({}, 'on', limits);
+    expect(statuses()).toEqual(['active', 'queued']);
+    expect(readDispatch(f.paths).supervisorDown).toBe(downSince);
+    expect(supervisorLines()).toEqual([]);
+    f.advance(2);
+    f.tick({}, 'on', limits);
+    expect(statuses()).toEqual(['active', 'queued']);
+    expect(supervisorLines()).toEqual([
+      `REVIEW ACTION: the standalone supervisor is not running (no process holds sessions/.supervisor.lock), first found down at ${downSince}: 1 review session(s) wait for a turn and 1 queued review(s) wait to start, and none starts until it runs (agents/install.sh on; its log is agents.log)`,
+    ]);
+    expect(f.status(limits.reviewLimits)).toContain(
+      `  G5 queue (waiting: the standalone supervisor is not running, first found down at ${downSince.slice(11, 19)}Z): 1. ${PRODUCT_REPO.slice(PRODUCT_REPO.indexOf('/') + 1)}#4707 (2 min, full)`,
+    );
+    // The lead's queued-review notice names the reason once it settles.
+    expect(reviewQueuedWatch(f.paths, f.now(), 1, true).lines).toEqual([]);
+    // Said no more often than other review trouble: once an hour.
+    f.advance(30);
+    f.tick({}, 'on', limits);
+    expect(supervisorLines()).toHaveLength(1);
+    expect(statuses()).toEqual(['active', 'queued']);
+    const [queued] = reviewQueuedWatch(f.paths, f.now(), 1, true).lines;
+    expect(queued).toMatch(
+      /^ACTION review-queued review:\S+ supervisor 32 g5 /,
+    );
+    expect(reviewQueuedHint(queued!)).toContain(
+      'the standalone supervisor is not running, so no review session starts',
+    );
+    f.advance(31);
+    f.jobPass(limits);
+    expect(supervisorLines()).toHaveLength(2);
+    expect(statuses()).toEqual(['active', 'queued']);
+
+    // A supervisor runs again: the next pass starts the held review and
+    // records no wait, and the waiting session gets its turn.
+    s.startSupervisor();
+    f.tick({}, 'on', limits);
+    expect(statuses()).toEqual(['active', 'active']);
+    expect(readDispatch(f.paths).supervisorDown).toBeUndefined();
+    expect(f.status(limits.reviewLimits).join('\n')).not.toContain(
+      'supervisor',
+    );
+    f.advance(61);
+    f.tick({}, 'on', limits);
+    expect(supervisorLines()).toHaveLength(2);
+    await s.turn(first!.agent!);
+    expect(s.runtime.list()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: first!.agent, status: 'idle' }),
+      ]),
+    );
+  });
+
+  test('a finished standalone review whose folder is gone is still archived', async () => {
+    const f = fixture();
+    const s = standalone(f);
+    expect(f.ask(PRODUCT_REPO, 4705, 'g5')).toBe(0);
+    f.tick();
+    const [row] = readReviews(f.paths);
+    await s.turn(row!.agent!);
+    f.controls.verdictEnv = (actor) => ({ CREWMILL_SESSION_ID: actor });
+    expect(f.verdict(row!.agent!, PRODUCT_REPO, 4705, 'g5')).toBe(0);
+    // The scratch sweep took the folder; the scratch root is reached
+    // through a link (`/var` on macOS), as the runtime's record is not.
+    rmSync(join(f.scratch, `review-${row!.id}`), { recursive: true });
+    f.tick();
+    expect(readReviews(f.paths)).toMatchObject([
+      { archivedAt: expect.any(String) },
+    ]);
+    expect(s.runtime.workspace.list()).toEqual([]);
+  });
+
+  test('a standalone review whose session record is gone fails as a lost one, and a plain request asks again', async () => {
+    const f = fixture();
+    const s = standalone(f);
+    expect(f.ask(PRODUCT_REPO, 4708, 'g5')).toBe(0);
+    f.tick();
+    const [row] = readReviews(f.paths);
+    const agent = row!.agent!;
+    await s.turn(agent);
+    // The session's record and folder are gone, as a sweep or a lost home
+    // can leave it: the runtime answers that it has no such session.
+    rmSync(join(s.sessions.root, `${agent}.json`));
+    rmSync(s.sessions.folder(agent), { recursive: true });
+    expect(s.runtime.list()).toEqual([]);
+    expect(() => s.runtime.inspect(agent)).toThrow(
+      expect.objectContaining({ reason: 'not-found' }),
+    );
+    f.advance(20);
+    f.tick();
+    expect(readReviews(f.paths)).toMatchObject([{ status: 'active' }]);
+    f.advance(10);
+    f.tick();
+    expect(readReviews(f.paths)).toMatchObject([
+      {
+        status: 'failed',
+        ended: 'agent-lost',
+        finishedAt: f.now().toISOString(),
+        archivedAt: f.now().toISOString(),
+      },
+    ]);
+    expect(f.warnings).toContain(
+      `REVIEW ACTION: g5 ${PRODUCT_REPO}#4708 lost its session without a verdict at ${HEAD} (the agent runtime has no session ${agent}); request it again`,
+    );
+    expect(s.runtime.workspace.list()).toEqual([]);
+    expect(f.ask(PRODUCT_REPO, 4708, 'g5')).toBe(0);
+    f.tick();
+    expect(readReviews(f.paths).map((one) => one.status)).toEqual([
+      'failed',
+      'active',
+    ]);
+    expect(f.launches).toEqual([]);
+  });
+
+  test("another session's ID cannot post for a standalone review", async () => {
+    const f = fixture();
+    const s = standalone(f);
+    expect(f.ask(PRODUCT_REPO, 4701, 'g5')).toBe(0);
+    f.tick();
+    const agent = readReviews(f.paths)[0]!.agent!;
+    await s.turn(agent);
+    // Another session's identity does not post for this one.
+    f.controls.verdictEnv = () => ({
+      CREWMILL_SESSION_ID: 'e0000000-0000-4000-8000-000000000001',
+    });
+    expect(f.verdict(agent, PRODUCT_REPO, 4701, 'g5')).toBe(1);
+    expect(f.comments).toEqual([]);
+    expect(readReviews(f.paths)).toMatchObject([{ status: 'active' }]);
+  });
+
+  test('review slots and the installation cap count standalone sessions', () => {
+    const f = fixture();
+    const s = standalone(f);
+    expect(f.ask(PRODUCT_REPO, 4702, 'g5')).toBe(0);
+    expect(f.ask(PRODUCT_REPO, 4703, 'g5')).toBe(0);
+    expect(f.ask(PRODUCT_REPO, 4704, 'g5')).toBe(0);
+    // One G5 slot: the first review takes it and the others wait.
+    f.tick({}, 'on', { reviewLimits: { g5: 1, g6: 1 } });
+    expect(readReviews(f.paths).map((row) => row.status)).toEqual([
+      'active',
+      'queued',
+      'queued',
+    ]);
+    expect(readDispatch(f.paths).full).toEqual(['g5']);
+    expect(s.runtime.list()).toHaveLength(1);
+
+    // A sibling project's review session in the same records counts toward
+    // the installation's cap: with it and this project's one, a cap of two
+    // holds the next review back, though a G5 slot is free.
+    s.runtime.start({
+      role: 'reviewer',
+      entry: { provider: 'claude', model: 'claude-opus-5-5' },
+      workspace: s.root,
+      labels: {
+        team: 'sibling',
+        role: 'reviewer',
+        [REVIEW_LABEL]: 'e0000000-0000-4000-8000-0000000000aa',
+      },
+      prompt: 'review',
+    });
+    const caps = {
+      installation: 2,
+      siblings: [{ team: 'sibling', roles: ['builder'] }],
+    };
+    f.tick({}, 'on', { reviewLimits: { g5: 3, g6: 1 }, projectCaps: caps });
+    expect(readReviews(f.paths).map((row) => row.status)).toEqual([
+      'active',
+      'queued',
+      'queued',
+    ]);
+    expect(readDispatch(f.paths)).toMatchObject({
+      atInstallationCap: ['g5'],
+      installationCap: { limit: 2, running: 2 },
+    });
+
+    // Archived, the sibling's session frees its place, and one more starts.
+    const sibling = s.runtime
+      .list()
+      .find((one) => one.labels?.team === 'sibling')!;
+    s.runtime.archive(sibling.id);
+    f.tick({}, 'on', { reviewLimits: { g5: 3, g6: 1 }, projectCaps: caps });
+    expect(readReviews(f.paths).map((row) => row.status)).toEqual([
+      'active',
+      'active',
+      'queued',
+    ]);
+    expect(s.runtime.list()).toHaveLength(2);
+    expect(f.launches).toEqual([]);
+  });
 });

@@ -20,7 +20,13 @@
 // pull requests are read page by page back to the moment MERGE_QUEUE became
 // `mergify`, so a pass that was held (the off switch, a sleeping host, the rate
 // limit) loses no landing.
-import { namesThisProject, ownerOf, PRODUCT } from './project.ts';
+import {
+  namesThisProject,
+  ownerOf,
+  PRODUCT,
+  PRODUCT_LANDING_QUEUE,
+  sharedRepository,
+} from './project.ts';
 import { foreignHead, ownerReadable, type HeadOf } from './pr-owner-markers.ts';
 import type { LandingInput, LandingPolicy } from './mergify-hook.ts';
 import {
@@ -33,9 +39,11 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { rateProblem } from './collectors/github.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import type { Paths } from './log.ts';
 import type { Roster } from './product.ts';
 import { json, type Runner } from './runner.ts';
+import { taskStore } from './task-store/index.ts';
 import {
   BUILDER_ROLES,
   deskTag,
@@ -49,7 +57,7 @@ import { fixedIssues } from '../train/fixed-issues.ts';
 
 export const REPO = PRODUCT.repo;
 export const MERGE_BOT = PRODUCT.mergeQueue.bot;
-/** Train log issue holding JSON landed records. */
+/** Train log issue holding JSON landed records; 0 for none (project.ts). */
 export const TRAIN_LOG_ISSUE = PRODUCT.trainLogIssue;
 /** Closed pull requests per page, newest update first. */
 export const CLOSED_PAGE = 50;
@@ -204,7 +212,11 @@ export function tellLiveSession(
   role: string,
   message: string,
   behavior: 'queue' | 'steer',
-  options: { session?: string; reloadUnarchived?: boolean } = {},
+  options: {
+    session?: string;
+    reloadUnarchived?: boolean;
+    runtime?: AgentRuntime;
+  } = {},
 ): boolean | 'absent' {
   if (!roster && !options.session) return false;
   const key = Object.hasOwn(ROLE_NAMES, role)
@@ -214,28 +226,20 @@ export function tellLiveSession(
       : undefined;
   const id = options.session ?? (key ? roster?.[key] : undefined);
   if (!key || !id) return 'absent';
-  const listing = run('paseo', ['ls', '--json', '--background']);
-  if (listing.code !== 0) return false;
+  const runtime = runtimeFor(run, { runtime: options.runtime });
   let agents: unknown;
   try {
-    agents = JSON.parse(listing.stdout);
+    agents = runtime.list();
   } catch {
     return false;
   }
   if (!Array.isArray(agents)) return false;
   const reload = options.reloadUnarchived
-    ? (unloaded: string) => reloadProblem(run, unloaded)
+    ? (unloaded: string) => reloadProblem(run, unloaded, runtime)
     : undefined;
   if (recipientProblem(agents, id, key, reload) !== null) return 'absent';
-  const sent = run('paseo', [
-    'send',
-    id,
-    deskTag(key, process.env) + message,
-    '--behavior',
-    behavior,
-    '--no-wait',
-  ]);
-  return sent.code === 0;
+  return runtime.send(id, deskTag(key, process.env) + message, behavior)
+    .delivered;
 }
 
 /**
@@ -267,7 +271,7 @@ export function tellLiveBuilder(
   owner: string,
   message: string,
   behavior: 'queue' | 'steer',
-  options: { reloadUnarchived?: boolean } = {},
+  options: { reloadUnarchived?: boolean; runtime?: AgentRuntime } = {},
 ): boolean | 'absent' {
   if (!roster) return false;
   for (const key of BUILDER_ROLES) {
@@ -382,16 +386,18 @@ export function queueEntryOf(body: string): QueueEntry | null | undefined {
   }
 }
 
-/** When MERGE_QUEUE became `mergify`, or null while it is anything else. */
+/** When the product Mergify variable became active, or null while inactive or managed by factory-merge. */
 export function queueSince(run: Runner): number | null {
+  const queue = PRODUCT_LANDING_QUEUE;
+  if (queue.engine !== 'mergify' || sharedRepository()) return null;
   const { variables } = json<{ variables?: unknown[] }>(run, 'gh', [
     'api',
     `repos/${REPO}/actions/variables?per_page=100`,
   ]);
   const item = (variables ?? []).find(
-    (one) => (one as { name?: string }).name === PRODUCT.mergeQueue.variable,
+    (one) => (one as { name?: string }).name === queue.variable,
   ) as { value?: string; updated_at?: string } | undefined;
-  if (item?.value !== PRODUCT.mergeQueue.value) return null;
+  if (item?.value !== queue.value) return null;
   const since = Date.parse(String(item.updated_at));
   return Number.isFinite(since) ? since : null;
 }
@@ -630,19 +636,15 @@ export function mergifyLanded(deps: LandedDeps): {
     ) {
       if (!write) did.push(`would log train #${trainLogIssue}`);
       else {
-        const posted = run('gh', [
-          'api',
-          '--method',
-          'POST',
-          `repos/${REPO}/issues/${trainLogIssue}/comments`,
-          '-f',
-          `body=\`\`\`json\n${JSON.stringify(policy.trainRecord)}\n\`\`\``,
-        ]);
-        if (posted.code === 0) {
+        try {
+          taskStore(run, { repo: REPO }).comment(
+            String(trainLogIssue),
+            `\`\`\`json\n${JSON.stringify(policy.trainRecord)}\n\`\`\``,
+          );
           state.trainLogged.push(number);
           save();
           did.push(`train log #${trainLogIssue}`);
-        } else {
+        } catch {
           ok = false;
           failed = true;
           did.push(`train log #${trainLogIssue} failed`);
@@ -749,43 +751,37 @@ function closeFixed(
   | 'not found'
   | 'is a pull request'
   | 'failed' {
-  const view = run('gh', ['api', `repos/${REPO}/issues/${issue}`]);
-  if (view.code !== 0)
-    return /HTTP (404|410)\b/.test(view.stderr) ? 'not found' : 'failed';
-  let read: { state?: string; pull_request?: unknown };
+  const store = taskStore(run, { repo: REPO });
+  const id = String(issue);
+  const inspected = store.inspect(id);
+  if (inspected.kind === 'not_found') return 'not found';
+  if (inspected.kind === 'error') return 'failed';
+  if (inspected.kind === 'pull_request') return 'is a pull request';
+  if (inspected.kind !== 'open') return 'already closed';
+  if (!write) return 'would close';
+  // A pass that stopped between the comment and the close says it once.
+  let said: boolean;
   try {
-    read = JSON.parse(view.stdout) as typeof read;
+    said = store
+      .commentBodies(id)
+      .some((body) => body.includes(fixedMarker(member)));
   } catch {
     return 'failed';
   }
-  if (read.pull_request) return 'is a pull request';
-  if (read.state !== 'open') return 'already closed';
-  if (!write) return 'would close';
-  // A pass that stopped between the comment and the close says it once.
-  const said = commentsOf(run, issue)?.some((body) =>
-    body.includes(fixedMarker(member)),
-  );
-  if (said === undefined) return 'failed';
   if (!said) {
-    const comment = run('gh', [
-      'api',
-      '--method',
-      'POST',
-      `repos/${REPO}/issues/${issue}/comments`,
-      '-f',
-      `body=Fixed by #${member}, landed in ${sha}\n${fixedMarker(member)}`,
-    ]);
-    if (comment.code !== 0) return 'failed';
+    try {
+      store.comment(
+        id,
+        `Fixed by #${member}, landed in ${sha}\n${fixedMarker(member)}`,
+      );
+    } catch {
+      return 'failed';
+    }
   }
-  const close = run('gh', [
-    'api',
-    '--method',
-    'PATCH',
-    `repos/${REPO}/issues/${issue}`,
-    '-f',
-    'state=closed',
-    '-f',
-    'state_reason=completed',
-  ]);
-  return close.code === 0 ? 'closed' : 'failed';
+  try {
+    store.close(id, 'completed');
+    return 'closed';
+  } catch {
+    return 'failed';
+  }
 }

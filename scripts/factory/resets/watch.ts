@@ -18,6 +18,8 @@ import { limitFor, priorityPull } from '../priority-labels.ts';
 import { CHECKS_NUDGE_MS, checksWait } from '../check-request.ts';
 import { trainOrder } from '../landings.ts';
 import { liveClaim, seatProblems } from '../claims.ts';
+import { START_CAUSE } from '../start-causes.ts';
+import { neverStarts } from '../task-runner.ts';
 import { BUILDERS } from '../builders.ts';
 import type { FactoryState, SubjectState } from '../fold.ts';
 import { RESUME_TAKES_MIN } from '../limit-resume.ts';
@@ -596,6 +598,14 @@ export function watchLines(
       lines.push(
         `ACTION issue-no-seat issue:${issue.id} ${kind} ${/^[a-z][a-z0-9-]{0,39}$/.test(value) ? value : 'unknown'}`,
       );
+  // Any other open issue dispatch skips for a lasting cause (task-runner.ts
+  // `neverStarts`, issue 131): the lead hears once for each issue and cause.
+  // Only the issue number and the fixed cause code are printed.
+  for (const { issue, problem } of neverStarts(state, now))
+    if (/^[1-9]\d{0,9}$/.test(issue.id) && START_CAUSE.test(problem.cause))
+      lines.push(
+        `ACTION issue-never-starts issue:${issue.id} ${problem.cause} 0`,
+      );
   // While the GitHub collector fails (the quota floor skips its runs), the
   // trains and pull requests in state are as old as its last good run: a draft
   // that merged since still reads pending. Their alarms wait for fresh data.
@@ -615,7 +625,7 @@ export function watchLines(
       `NOTE state-stale collector:github since ${since.toISOString().slice(11, 16).replace(':', '')}Z`,
     );
   }
-  const staleCollectors: { line: string; ageMs: number }[] = [];
+  const staleCollectors: { name: string; age: number; ageMs: number }[] = [];
   for (const [name, beat] of Object.entries(state.collectors)) {
     const age = minutes(beat.ts, at);
     if (
@@ -628,15 +638,19 @@ export function watchLines(
           beat.ok ? collectSchedule : undefined,
         )
     )
-      staleCollectors.push({
-        line: `ACTION collector-stale collector:${name} stale ${age}`,
-        ageMs: at - Date.parse(beat.ts),
-      });
+      staleCollectors.push({ name, age, ageMs: at - Date.parse(beat.ts) });
   }
+  // A live collect tick below its ceiling holds a stale heartbeat's alert.
+  // The held NOTE keeps the alert's send mark (watch-notify.ts), so a tick
+  // that drifts between live and absent cannot send it again (issue 6).
   if (staleCollectors.length) {
     const ceiling = collectTickCeilingMs();
-    for (const { line, ageMs } of staleCollectors)
-      if (ceiling === undefined || ageMs >= ceiling) lines.push(line);
+    for (const { name, age, ageMs } of staleCollectors)
+      lines.push(
+        ceiling === undefined || ageMs >= ceiling
+          ? `ACTION collector-stale collector:${name} stale ${age}`
+          : `NOTE collector-stale collector:${name} held ${age}`,
+      );
   }
   if (failing && minutes(began!, at) >= COLLECTOR_FAILING_MIN)
     lines.push(

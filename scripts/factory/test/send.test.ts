@@ -20,6 +20,7 @@ import { emptyState, foldLines } from '../fold.ts';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { PROJECT } from '../project.ts';
+import { readLeadMessages } from '../lead-messages.ts';
 
 const ID = {
   lead: '9cf01db2-b5de-49f5-8044-3d6fb5e0b665',
@@ -60,6 +61,7 @@ function setup(
     roster?: Roster | null;
     skipUnloaded?: boolean;
     interrupt?: boolean;
+    joinTurn?: boolean;
     now?: number;
   } = {},
 ) {
@@ -95,6 +97,7 @@ function setup(
         env: options.env ?? {},
         skipUnloaded: options.skipUnloaded ?? false,
         interrupt: options.interrupt,
+        joinTurn: options.joinTurn,
         now: () => options.now ?? Date.parse('2026-12-14T12:00:00Z'),
         out: (line) => out.push(line),
       },
@@ -269,7 +272,7 @@ describe('crewmill send --interrupt on the command line (issue 4387)', () => {
     expect(sent(cli)[2]).toBe('STOP the proof');
   });
 
-  test('without the flag the message queues behind the turn and the sender is told', () => {
+  test('without the flag the current lead steers into a running builder turn and is still pointed at --interrupt', () => {
     const cli = setupSendCli();
     const result = cli.invoke(
       'send',
@@ -277,6 +280,26 @@ describe('crewmill send --interrupt on the command line (issue 4387)', () => {
       '0',
       lead,
     );
+    expect(result.status).toBe(0);
+    expect(result.stdout).toMatch(
+      /^sent to platform .*if its provider can steer, and else waits.*crewmill send --interrupt stops the turn/,
+    );
+    expect(sent(cli)).toEqual([
+      'send',
+      ID.platform,
+      'STOP the proof',
+      '--behavior',
+      'steer',
+      '--no-wait',
+    ]);
+  });
+
+  test('without the flag a non-lead agent queues behind a running builder turn and is told', () => {
+    const cli = setupSendCli();
+    const result = cli.invoke('send', ['platform', 'status check'], '0', {
+      PASEO_AGENT_ID: ID.g6,
+      FACTORY_AGENT_ROLE: 'g6',
+    });
     expect(result.status).toBe(0);
     expect(result.stdout).toMatch(
       /^queued for platform .*crewmill send --interrupt stops the turn/,
@@ -352,6 +375,20 @@ describe('crewmill send <role> <message>', () => {
       expect(t.out).toEqual(['crewmill send: the RM is retired, send to lead']);
       expect(t.calls).toEqual([]);
     }
+  });
+
+  test('an installation whose runtime setting does not read refuses the message instead of crashing', () => {
+    const home = testTempDir('send-settings-');
+    writeFileSync(join(home, 'installation-settings.json'), '{"version": 2}\n');
+    const t = setup({ env: { FACTORY_HOME: home } });
+    const result = t.send('lead', 'DECISION: open the desk');
+    expect(result.code).toBe(1);
+    expect(t.out).toEqual([
+      expect.stringMatching(
+        /^crewmill send: not sent to lead: installation-settings\.json version must be 1/,
+      ),
+    ]);
+    expect(t.calls).toEqual([]);
   });
 
   test('sends to the live session the roster names, by any name of the role', () => {
@@ -554,6 +591,151 @@ describe('crewmill send <role> <message>', () => {
       const t = setup();
       t.send('g6', 'x');
       expect(t.out[0]).toMatch(/delivered now.*it was unloaded/);
+    });
+  });
+
+  describe('lead-to-builder default steering (issue 12)', () => {
+    const leadEnv = { PASEO_AGENT_ID: ID.lead, FACTORY_AGENT_ROLE: 'lead' };
+    const platform2Id = '22222222-2222-4222-8222-222222222222';
+    const turn = (id: string, role: string, lastUserMessageAt: string) => ({
+      ...session(id, role, 'running'),
+      lastUserMessageAt,
+    });
+
+    test.each([
+      {
+        name: 'primary builder seat',
+        target: 'platform',
+        targetId: ID.platform,
+        targetLabel: 'platform',
+      },
+      {
+        name: 'second builder seat by CLI name',
+        target: 'platform-2',
+        targetId: platform2Id,
+        targetLabel: 'platform-2',
+      },
+      {
+        name: 'second builder seat by role key',
+        target: 'platform2',
+        targetId: platform2Id,
+        targetLabel: 'platform-2',
+      },
+    ])(
+      'the verified current lead steers into a running $name by default',
+      ({ target, targetId, targetLabel }) => {
+        const t = setup({
+          env: leadEnv,
+          roster: { ...roster, platform2: platform2Id },
+          agents: [turn(targetId, targetLabel, '2026-12-14T11:45:00Z')],
+        });
+        expect(t.send(target, 'take option 1').code).toBe(0);
+        expect(t.calls.at(-1)).toEqual([
+          'paseo',
+          'send',
+          targetId,
+          'take option 1',
+          '--behavior',
+          'steer',
+          '--no-wait',
+        ]);
+        expect(t.out[0]).toMatch(
+          new RegExp(
+            `^sent to ${target} \\(${targetId.slice(0, 8)}\\): its turn has run 15 min.*if its provider can steer, and else waits.*--interrupt`,
+          ),
+        );
+      },
+    );
+
+    test.each([
+      { name: 'the lead itself', target: 'lead' },
+      { name: 'g5 reviewer', target: 'g5' },
+      { name: 'g6 reviewer', target: 'g6' },
+    ])(
+      'the current lead keeps queued delivery when sending to $name',
+      ({ target }) => {
+        const t = setup({
+          env: leadEnv,
+          agents: [
+            turn(ID.lead, 'lead', '2026-12-14T11:45:00Z'),
+            turn(ID.g5, 'reviewer', '2026-12-14T11:45:00Z'),
+            turn(ID.g6, 'security', '2026-12-14T11:45:00Z'),
+          ],
+        });
+        expect(t.send(target, 'note').code).toBe(0);
+        expect(t.calls.at(-1)).toContain('queue');
+        expect(t.out[0]).toMatch(new RegExp(`^queued for ${target} `));
+      },
+    );
+
+    test.each([
+      {
+        name: 'a builder',
+        env: { PASEO_AGENT_ID: ID.platform, FACTORY_AGENT_ROLE: 'platform' },
+      },
+      {
+        name: 'a reviewer without joinTurn',
+        env: { PASEO_AGENT_ID: ID.g5, FACTORY_AGENT_ROLE: 'g5' },
+      },
+      {
+        name: 'a stale lead session',
+        env: { PASEO_AGENT_ID: ID.rm, FACTORY_AGENT_ROLE: 'lead' },
+      },
+      {
+        name: 'a session claiming lead role with another id',
+        env: { PASEO_AGENT_ID: ID.platform, FACTORY_AGENT_ROLE: 'lead' },
+      },
+      {
+        name: 'the lead id without FACTORY_AGENT_ROLE',
+        env: { PASEO_AGENT_ID: ID.lead },
+      },
+      {
+        name: 'the lead id with a non-lead role',
+        env: { PASEO_AGENT_ID: ID.lead, FACTORY_AGENT_ROLE: 'platform' },
+      },
+      {
+        name: 'a lead caller when the roster has an empty lead row',
+        env: leadEnv,
+        customRoster: { lead: '', platform: ID.platform },
+      },
+      {
+        name: 'a lead caller when the roster omits lead',
+        env: leadEnv,
+        customRoster: { platform: ID.platform } as unknown as Roster,
+      },
+    ])(
+      'messages to a builder stay queued from $name',
+      ({ env, customRoster }) => {
+        const t = setup({
+          env,
+          roster: customRoster,
+          agents: [turn(ID.platform, 'platform', '2026-12-14T11:45:00Z')],
+        });
+        expect(t.send('platform', 'ping').code).toBe(0);
+        expect(t.calls.at(-1)).toContain('queue');
+        expect(t.out[0]).toMatch(/^queued for platform /);
+      },
+    );
+
+    test('a builder sending to the lead keeps queued delivery', () => {
+      const t = setup({
+        env: { PASEO_AGENT_ID: ID.platform, FACTORY_AGENT_ROLE: 'platform' },
+        agents: [turn(ID.lead, 'lead', '2026-12-14T11:45:00Z')],
+      });
+      expect(t.send('lead', 'DECISION: pick option 1').code).toBe(0);
+      expect(t.calls.at(-1)).toContain('queue');
+      expect(t.out[0]).toMatch(/^queued for lead /);
+      expect(t.out[0]).not.toMatch(/--interrupt/);
+    });
+
+    test('joinTurn still steers a non-lead reviewer message into a builder turn', () => {
+      const t = setup({
+        env: { PASEO_AGENT_ID: ID.g6, FACTORY_AGENT_ROLE: 'g6' },
+        joinTurn: true,
+        agents: [turn(ID.platform, 'platform', '2026-12-14T11:45:00Z')],
+      });
+      expect(t.send('platform', 'G6 APPROVE').code).toBe(0);
+      expect(t.calls.at(-1)).toContain('steer');
     });
   });
 
@@ -889,4 +1071,43 @@ test('a wake notice to the desk carries only open owner decisions newer than its
       '{"ask":"ask:new-owner","question":"Proceed?","options":[{"id":"1","label":"Go"},{"id":"2","label":"Wait"}]}',
     'An unrelated notice',
   ]);
+});
+
+test('a message delivered to the lead is counted in the ledger by its first word, with no text', () => {
+  const root = testTempDir('send-ledger-');
+  const calls: string[][] = [];
+  let sendCode = 0;
+  const run: Runner = (_command, args) => {
+    calls.push(args);
+    return {
+      code: args[0] === 'send' ? sendCode : 0,
+      stderr: '',
+      stdout: JSON.stringify(
+        args[0] === 'ls' ? listed : { Id: args[1], Archived: false },
+      ),
+    };
+  };
+  const deps = {
+    roster,
+    run,
+    env: { FACTORY_PROJECT_ID: 'p-1' },
+    out: () => undefined,
+    now: () => Date.parse('2026-12-24T12:00:00Z'),
+    ledgerRoot: root,
+  };
+  expect(sendToRole(deps, 'lead', 'DECISION: the secret plan').code).toBe(0);
+  expect(sendToRole(deps, 'lead', 'BLOCKED: no runner').code).toBe(0);
+  expect(sendToRole(deps, 'lead', 'Hello there').code).toBe(0);
+  expect(sendToRole(deps, 'platform', 'DECISION: not the lead').code).toBe(0);
+  sendCode = 1;
+  expect(sendToRole(deps, 'lead', 'DECISION: undelivered').code).toBe(1);
+  const text = readFileSync(join(root, 'lead-messages-2026-12.jsonl'), 'utf8');
+  expect(text).not.toContain('secret');
+  expect(readLeadMessages(root, new Date(0), new Date('2027-01-01'))).toEqual(
+    ['decision', 'blocked', 'other'].map((kind) => ({
+      at: '2026-12-24T12:00:00.000Z',
+      via: 'send',
+      kinds: [kind],
+    })),
+  );
 });

@@ -18,6 +18,8 @@ import {
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { PRODUCT, PROJECT, RUNNER_CONFIG } from '../project.ts';
 import { hardwareOutput } from '../hardware-hook.ts';
+import { emptyState, foldLines } from '../fold.ts';
+import { watchLines } from '../resets/watch.ts';
 import {
   DEFAULT_FACTORY_ROUTES,
   effectiveWatchRoutes,
@@ -291,17 +293,23 @@ test('only the kinds in the table are ever sent', () => {
     'approved-waiting': 'owner',
     'checks-not-requested': 'owner',
     'checks-missing': 'owner',
+    'runner-pool-wait': 'owner',
     'gate-budget': 'log',
     'reset-over-cap': 'log',
     'train-red-unclassified': 'log',
     'rm-recycle-due': 'log',
     'ask-open': 'lead',
+    'issue-never-starts': 'lead',
     'issue-no-seat': 'lead',
     'job-failing': 'lead',
     'review-waiting': 'reviewer',
     'review-queued': 'lead',
     escalate: 'lead',
     'review-self-check': 'owner',
+    'pr-stalled': 'lead',
+    'pr-deadline': 'owner',
+    'pr-unrouted': 'lead',
+    'merge-base': 'owner',
     'train-green-unmerged': 'owner',
     'train-red': 'owner',
     'train-stalled': 'owner',
@@ -1173,6 +1181,81 @@ test.each([
   expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
 });
 
+test('a stale collector held by a live collect tick keeps its send mark, so the lead hears once per episode', () => {
+  const t = setup();
+  const beat = (minute: number) =>
+    JSON.stringify({
+      v: 1,
+      ts: at(minute)
+        .toISOString()
+        .replace(/\.\d{3}Z$/, 'Z'),
+      by: 'collector:actions',
+      op: 'collect',
+      subject: 'collector:actions',
+      fields: { ok: true },
+    });
+  const state = emptyState();
+  foldLines(state, [beat(0)]);
+  // A pass of the routed watch at a minute, with the collect tick live
+  // (below its 30-minute ceiling) or absent between runs.
+  const pass = (minute: number, live: boolean) =>
+    t.send(
+      watchLines(state, at(minute), new Set(), new Set(), false, null, () =>
+        live ? 30 * 60_000 : undefined,
+      ),
+      minute,
+    );
+  const incidents = () =>
+    t.sends.filter((send) =>
+      send[2]?.includes('INCIDENT collector-stale collector:actions stale'),
+    ).length;
+  // Held by a live tick from the first stale sample: nothing is sent yet.
+  expect(pass(11, true)).toEqual([]);
+  expect(incidents()).toBe(0);
+  // The first eligible sample sends; the ticks then drift for the same
+  // stale heartbeat, and the lead is not woken again.
+  for (let minute = 12; minute < 30; minute++) pass(minute, minute % 2 === 1);
+  expect(incidents()).toBe(1);
+  // Past the ceiling a live tick no longer holds it: still the same episode.
+  expect(pass(31, true)).toEqual([]);
+  expect(pass(32, false)).toEqual([]);
+  expect(incidents()).toBe(1);
+  // The heartbeat recovers: the mark clears, so a later episode sends again.
+  foldLines(state, [beat(33)]);
+  pass(34, false);
+  pass(45, true);
+  expect(incidents()).toBe(1);
+  expect(pass(46, false)).toEqual([
+    'INCIDENT collector-stale collector:actions stale 13',
+  ]);
+  expect(incidents()).toBe(2);
+  for (let minute = 47; minute < 60; minute++) pass(minute, minute % 2 === 1);
+  expect(incidents()).toBe(2);
+  expect(t.sends.every((send) => send[1] === LEAD)).toBe(true);
+});
+
+test('a held line keeps the send mark of its own kind and subject only', () => {
+  const t = setup();
+  const actions = 'ACTION collector-stale collector:actions stale 20';
+  const history = 'ACTION collector-stale collector:history stale 20';
+  expect(t.send([actions, history], 0)).toHaveLength(2);
+  // Held: actions keeps its mark; history, absent and not held, loses it,
+  // and a held line of a kind no route knows keeps nothing.
+  t.send(
+    [
+      'NOTE collector-stale collector:actions held 21',
+      'NOTE constructor collector:history held 21',
+    ],
+    1,
+  );
+  expect(Object.keys(JSON.parse(readFileSync(t.stateFile, 'utf8')))).toEqual([
+    'collector-stale collector:actions stale',
+  ]);
+  expect(t.send([actions, history], 2)).toEqual([
+    'INCIDENT collector-stale collector:history stale 20',
+  ]);
+});
+
 test('landing-health-red goes to the lead once per reason until the hook reports ok', () => {
   const t = setup();
   const unreadable =
@@ -1302,7 +1385,7 @@ test('an escalation reaches the lead once per cause, and again only after four h
   expect(bare.sends).toEqual([]);
 });
 
-test('a ready head the factory cannot ask a review for tells its owner, or the lead, what is missing once per head', () => {
+test('a green head the factory cannot ask a review for tells its owner, or the lead, what is missing once per head', () => {
   const t = setup();
   const head = 'a'.repeat(40);
   const line = (number: number) =>
@@ -1311,9 +1394,167 @@ test('a ready head the factory cannot ask a review for tells its owner, or the l
   t.send([line(1585), line(7)], 30);
   expect(t.sends.map((send) => send[1])).toEqual([OWNER, LEAD]);
   expect(t.sends[0]![2]).toContain(
-    `its G6 review cannot be asked for aaaaaaaaa: its Self-check is missing head-line, g6-tests. Run crewmill review '${PRODUCT.repo}#1585' --checklist`,
+    `#1585 is green at aaaaaaaaa, but its G6 review cannot be asked: its Self-check is missing head-line, g6-tests. Run crewmill review '${PRODUCT.repo}#1585' --checklist`,
   );
   expect(t.sends[0]![2]).toContain(`--head ${head}`);
+});
+
+test("a routed fix's deadline goes to its live owner only, once per deadline", () => {
+  const t = setup();
+  const head = 'a'.repeat(40);
+  const line = (number: number, cause: string, due: string) =>
+    `ACTION pr-deadline pr:${number} ${cause}:${head} ${due}`;
+  t.send(
+    [
+      line(1585, 'g5', '2026-12-24T10:30Z'),
+      // No live owner: nobody is told; the mover routes it on.
+      line(7, 'g5', '2026-12-24T10:30Z'),
+    ],
+    0,
+  );
+  t.send([line(1585, 'g5', '2026-12-24T10:30Z')], 30);
+  expect(t.sends.map((send) => send[1])).toEqual([OWNER]);
+  expect(t.sends[0]![2]).toContain(
+    'G5 asked for changes on #1585 at aaaaaaaaa and no fix is pushed: push the fix by 10:30 UTC, or the factory hands it to another builder seat.',
+  );
+  // A new deadline on the same head (a seat that took it over) is told too.
+  t.send([line(1585, 'g5', '2026-12-24T11:30Z')], 60);
+  expect(t.sends).toHaveLength(2);
+  const stale = setup();
+  stale.send([line(1585, 'self-check', '2026-12-24T10:30Z')], 0);
+  expect(stale.sends[0]![2]).toContain(
+    `the Self-check of #1585 names another head than aaaaaaaaa: run crewmill review '${PRODUCT.repo}#1585' --checklist, update the Self-check for its head, then ask with --head ${head} by 10:30 UTC`,
+  );
+  // Only the exact shape is sent.
+  const odd = setup();
+  expect(
+    odd.send(
+      [
+        `ACTION pr-deadline pr:1585 g5:${head} 10:30`,
+        `ACTION pr-deadline pr:1585 g7:${head} 2026-12-24T10:30Z`,
+      ],
+      0,
+    ),
+  ).toEqual([]);
+});
+
+test('a routed fix no seat could take goes to the lead once per head, cause and reason', () => {
+  const t = setup();
+  const head = 'a'.repeat(40);
+  const line = `ACTION pr-unrouted pr:1585 g6:${head} no-seat`;
+  t.send([line], 0);
+  t.send([line], 30);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD]);
+  expect(t.sends[0]![2]).toContain(
+    'G6 asked for changes on #1585 at aaaaaaaaa and no fix is pushed; its owner let the deadline pass and no builder seat is free to take it: fix it, free a seat, or hold it.',
+  );
+  expect(t.send([`ACTION pr-unrouted pr:1585 g6:${head} other`], 31)).toEqual(
+    [],
+  );
+  // A free seat the task runner cannot start yet: the lead learns the
+  // factory still hands the fix over once one can start.
+  t.send([`ACTION pr-unrouted pr:1585 g6:${head} no-room`], 32);
+  t.send([`ACTION pr-unrouted pr:1585 g6:${head} no-room`], 60);
+  expect(t.sends).toHaveLength(2);
+  expect(t.sends[1]![2]).toContain(
+    'G6 asked for changes on #1585 at aaaaaaaaa and no fix is pushed; its owner let the deadline pass and a builder seat is free, but the task runner cannot start it now (a session cap or a hold on fresh starts): the factory hands the fix over once a seat can start, unless you fix it or hold it first.',
+  );
+});
+
+test('an approved pull request conflicting past its limit tells its live builder owner once per head to merge the base, with the paths, and nobody else', () => {
+  // pr-mover.ts, approved-dirty (issue 3, build step 4). A pull request no
+  // live builder owns goes to a seat through the hand-off passes instead.
+  const t = setup();
+  const head = 'a'.repeat(40);
+  const line = (number: number, files: string) =>
+    `ACTION merge-base pr:${number} ${head}:${files} 15`;
+  const lines = [line(1585, 'src/app.ts,docs/a.md'), line(7, ''), line(8, '')];
+  expect(t.send(lines, 0)).toEqual([line(1585, 'src/app.ts,docs/a.md')]);
+  expect(t.send(lines, 30)).toEqual([]);
+  expect(t.sends.map((send) => send[1])).toEqual([OWNER]);
+  expect(t.sends[0]![2]).toContain(
+    `#1585 was approved at aaaaaaaaa and has conflicted with ${PRODUCT.base} for 15 min. Merge ${PRODUCT.base} into its branch, resolve the conflicts without other changes, and push: a clean merge keeps the approvals, and otherwise the factory asks the re-review of the merge once its checks pass. Conflicting files include src/app.ts, docs/a.md.`,
+  );
+  const unlisted = setup();
+  unlisted.send([line(1585, '')], 0);
+  expect(unlisted.sends[0]![2]).toContain(
+    'Could not list the conflicting files.',
+  );
+});
+
+test('a pull request the mover has no action left on reaches the lead once per head and state, as a decision', () => {
+  const t = setup();
+  const head = 'a'.repeat(40);
+  const line = `ACTION pr-stalled pr:1585 review-owed:${head} 20 ask:error(2),ask:lost`;
+  expect(t.send([line], 0)).toEqual([line.replace('ACTION', 'DECISION')]);
+  expect(t.sends).toEqual([
+    [
+      'send',
+      LEAD,
+      `WATCH: DECISION pr-stalled pr:1585 review-owed:${head} 20 ask:error(2),ask:lost | https://github.com/${PRODUCT.repo}/pull/1585 has been review-owed for 20 min at aaaaaaaaa, and the factory has no action left on it (tried ask:error(2), ask:lost): hand it to a seat, rule on it, or hold it.`,
+      '--behavior',
+      'queue',
+      '--no-wait',
+    ],
+  ]);
+  // Its age grows; it is still the same report.
+  t.send([line.replace(' 20 ', ' 80 ')], 60);
+  expect(t.sends).toHaveLength(1);
+  // Another state of the same head is another report.
+  t.send([`ACTION pr-stalled pr:1585 review-blocked:${head} 30 tell:done`], 61);
+  expect(t.sends).toHaveLength(2);
+  // A line the pattern refuses sends nothing.
+  const bad = setup();
+  bad.send(
+    [
+      `ACTION pr-stalled pr:1585 review-owed:${head} 20 ask:refused extra`,
+      `ACTION pr-stalled pr:1585 review-owed:${head.slice(1)} 20 ask:refused`,
+    ],
+    0,
+  );
+  expect(bad.sends).toEqual([]);
+});
+
+test('each message delivered to the lead is counted with its kinds, and no other', () => {
+  const counted: string[][] = [];
+  const t = setup();
+  const head = 'a'.repeat(40);
+  const lines = [
+    `ACTION pr-stalled pr:1585 review-owed:${head} 20 ask:refused`,
+    'INCIDENT fleet-readiness-stale fleet:ci stale 0',
+    GREEN,
+  ];
+  notifyRoutes(lines, {
+    ownerRoles: () => ['frontendA'],
+    run: (_command, args) =>
+      args[0] === 'ls'
+        ? { code: 0, stdout: LISTED, stderr: '' }
+        : { code: 0, stdout: '', stderr: '' },
+    now: at(0),
+    stateFile: t.stateFile,
+    jobFile: t.jobFile,
+    roster,
+    leadMessage: (kinds) => counted.push(kinds),
+    out: () => {},
+  });
+  // One message to the lead with its two lines; the owner's is not counted.
+  expect(counted).toEqual([['pr-stalled', 'fleet-readiness-stale']]);
+  // A send that fails is not counted.
+  const failed: string[][] = [];
+  const f = setup(1);
+  notifyRoutes([lines[1]!], {
+    run: (_command, args) =>
+      args[0] === 'ls'
+        ? { code: 0, stdout: LISTED, stderr: '' }
+        : { code: 1, stdout: '', stderr: 'no' },
+    now: at(0),
+    stateFile: f.stateFile,
+    jobFile: f.jobFile,
+    roster,
+    leadMessage: (kinds) => failed.push(kinds),
+    out: () => {},
+  });
+  expect(failed).toEqual([]);
 });
 
 test('a stale fleet readiness incident reaches the lead and is deduplicated', () => {
@@ -1420,6 +1661,39 @@ test('an issue no builder can start goes to the lead once for each issue and lab
   expect(
     t.send(['ACTION issue-no-seat issue:4092 no-seat alpha-site'], 24 * 60 + 8),
   ).toEqual(['ACTION issue-no-seat issue:4092 no-seat alpha-site']);
+  expect(t.sends).toHaveLength(3);
+});
+
+test('an issue dispatch never starts goes to the lead once for each issue and cause, with what to decide', () => {
+  const t = setup();
+  const line = 'ACTION issue-never-starts issue:4110 no-role 0';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends).toEqual([
+    [
+      'send',
+      LEAD,
+      expect.stringContaining(
+        'WATCH: ACTION issue-never-starts issue:4110 no-role 0 | dispatch never starts it: add a builder role label or close it',
+      ),
+      '--behavior',
+      'queue',
+      '--no-wait',
+    ],
+  ]);
+  // Still there later, or gone and back: not sent again.
+  expect(t.send([line], 2)).toEqual([]);
+  expect(t.send([], 24 * 60)).toEqual([]);
+  expect(t.send([line], 24 * 60 + 2)).toEqual([]);
+  // Another cause of the same issue, or another issue, is news.
+  expect(
+    t.send(['ACTION issue-never-starts issue:4110 done 0'], 24 * 60 + 4),
+  ).toEqual(['ACTION issue-never-starts issue:4110 done 0']);
+  expect(t.sends[1]![2]).toContain(
+    'dispatch never starts it: close it, or file what is still to do as a new issue',
+  );
+  expect(
+    t.send(['ACTION issue-never-starts issue:4111 no-role 0'], 24 * 60 + 6),
+  ).toEqual(['ACTION issue-never-starts issue:4111 no-role 0']);
   expect(t.sends).toHaveLength(3);
 });
 

@@ -35,6 +35,16 @@ export default {
       rest.includes('--dry') && env === 'on' ? 'dry' : env
     ) as RecycleDeps['mode'];
     const checkout = join(program, PRODUCT.checkoutFromProgram);
+    const { configuredRuntimeKind } = await import('../runtime/settings.ts');
+    const { sharedRoot } = await import('../log.ts');
+    // Where the runtime adds a builder's worktree: Paseo's folder for this
+    // project, or the standalone runtime's in the installation home.
+    const worktrees =
+      configuredRuntimeKind({ root: sharedRoot(paths) }) === 'standalone'
+        ? (await import('../runtime/standalone/workspaces.ts')).worktreeRoot(
+            sharedRoot(paths),
+          )
+        : undefined;
     const result = recycle(
       {
         paths,
@@ -61,10 +71,15 @@ export default {
         tokenNotice: process.env.FACTORY_RECYCLE_TOKENS
           ? Number(process.env.FACTORY_RECYCLE_TOKENS)
           : undefined,
-        roots: [join(homedir(), PRODUCT.paseoWorktreeRoot), checkout],
+        roots: [
+          worktrees ?? join(homedir(), PRODUCT.paseoWorktreeRoot),
+          checkout,
+        ],
         // Only the project's own Paseo worktree folder, not the shared root.
         listingRoots: [
-          ...[projectWorktrees(realRunner)].filter((one) => one !== null),
+          ...(worktrees
+            ? [worktrees]
+            : [projectWorktrees(realRunner)].filter((one) => one !== null)),
           checkout,
         ],
         checkout,

@@ -6,8 +6,6 @@ import {
   installationJobPrefix,
 } from './project.ts';
 import process from 'node:process';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { readQueueRuns } from './queue-runs.ts';
 import { contractForksLine } from './contract-runs.ts';
 import { mergeFreezeSeen } from './merge-freeze.ts';
@@ -19,6 +17,7 @@ import { ackLines } from './watch-acks.ts';
 import { mainHealthLine, quarantineLines } from './main-health.ts';
 import { recordedLimits } from './limit-resume.ts';
 import { capacityLines } from './router.ts';
+import { readProviders } from './runtime-providers.ts';
 import {
   inactiveCapacityRoles,
   mergeAccounts,
@@ -42,6 +41,7 @@ import { readDispatch, reviewQueueLines } from './review-dispatch.ts';
 import { projectCapsOf } from './session-caps.ts';
 import { current } from './state.ts';
 import { readCollectSchedule } from './collect-schedule.ts';
+import { localScheduler } from './platform/index.ts';
 import { realRunner } from './runner.ts';
 import { collectTickCeilingMs } from './watch-jobs.ts';
 
@@ -90,6 +90,7 @@ export function reportStatus(
       inactiveCapacityRoles(readStoppedRoles(paths.root), reviews !== null),
       readUsageHistory(sharedRoot(paths), now),
       state,
+      readProviders(sharedRoot(paths), now),
     ),
     cost: taken.length ? dayReport(snapshots, state, today) : null,
     costAt: taken.at(-1)?.ts ?? null,
@@ -150,8 +151,7 @@ export function stateWatchLines(
         collectTickCeilingMs(
           {
             run: realRunner,
-            uid: process.getuid!(),
-            agents: join(homedir(), 'Library/LaunchAgents'),
+            scheduler: localScheduler(realRunner),
             root: paths.root,
             now,
           },

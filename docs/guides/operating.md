@@ -11,7 +11,8 @@ This guide covers the day-to-day running of an installation: reading its state, 
 | `crewmill capacity` | Each provider account's usage limit, its burn and where each role would start now, and why. |
 | `crewmill cost week` | Spend by provider and billing class for the last 7 days. |
 | `crewmill watch --all` | Every alert the watcher would send now, or `OK`. |
-| `crewmill doctor` | Installation checks, including runner exposure and owner passkeys. |
+| `crewmill doctor` | Every setup step's detection and checks, including the product checkout, runner exposure and owner passkeys; it changes nothing. |
+| `crewmill setup --dry-run` | Every setup step's detection and the exact changes it would make, changing nothing. |
 | `crewmill config show` | A project's effective operating settings. |
 | `crewmill installations` | This Mac's installations, with their dashboards and commands. |
 

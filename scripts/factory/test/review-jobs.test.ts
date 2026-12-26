@@ -17,6 +17,7 @@ import { factoryPaths } from '../log.ts';
 import { selfCheckTemplate } from '../review-checklist.ts';
 import { REVIEW_JOB_SECONDS } from '../review-dispatch.ts';
 import { withReviews } from '../review-request.ts';
+import { runtimeCommands } from '../runtime/standalone/adapters.ts';
 
 vi.setConfig({ testTimeout: 120_000 });
 
@@ -116,7 +117,18 @@ function installation() {
       'reviews',
       ...args,
     );
-  return { root, bin, home, bash, tickAsync, plist, cli, reviews, launchctl };
+  return {
+    root,
+    bin,
+    factory,
+    home,
+    bash,
+    tickAsync,
+    plist,
+    cli,
+    reviews,
+    launchctl,
+  };
 }
 
 const HEAD = 'a'.repeat(40);
@@ -225,11 +237,18 @@ test('recycle/install.sh on installs the review job beside recycling, and dry or
   const { bash, plist, launchctl } = installation();
   const domain = `gui/${process.getuid!()}`;
   const job = (name: string) => `${domain}/io.github.crewmill.${name}`;
-  const unload = [`bootout ${job('recycle')}`, `bootout ${job('reviews')}`];
-  const load = (name: string) => `bootstrap ${domain} ${plist(name)}`;
+  // Each job is loaded again from its new plist; a removed one is checked unloaded.
+  const load = (name: string) => [
+    `bootout ${job(name)}`,
+    `bootstrap ${domain} ${plist(name)}`,
+  ];
+  const unload = (name: string) => [
+    `bootout ${job(name)}`,
+    `print ${job(name)}`,
+  ];
   const on = bash('recycle/install.sh', 'on');
   expect([on.status, on.stderr]).toEqual([0, '']);
-  expect(launchctl()).toEqual([...unload, load('recycle'), load('reviews')]);
+  expect(launchctl()).toEqual([...load('recycle'), ...load('reviews')]);
   const installed = readFileSync(plist('reviews'), 'utf8');
   expect(installed).toContain('scripts/factory/recycle/reviews-tick.sh');
   expect(installed).toContain(
@@ -241,16 +260,70 @@ test('recycle/install.sh on installs the review job beside recycling, and dry or
   );
 
   expect(bash('recycle/install.sh', 'dry').status).toBe(0);
-  expect(launchctl()).toEqual([...unload, load('recycle')]);
+  expect(launchctl()).toEqual([...unload('reviews'), ...load('recycle')]);
   expect(existsSync(plist('reviews'))).toBe(false);
   expect(existsSync(plist('recycle'))).toBe(true);
 
   expect(bash('recycle/install.sh', 'on').status).toBe(0);
-  expect(launchctl()).toEqual([...unload, load('recycle'), load('reviews')]);
+  expect(launchctl()).toEqual([...load('recycle'), ...load('reviews')]);
   expect(bash('recycle/install.sh', '--uninstall').status).toBe(0);
-  expect(launchctl()).toEqual(unload);
+  expect(launchctl()).toEqual([...unload('recycle'), ...unload('reviews')]);
   expect(existsSync(plist('reviews'))).toBe(false);
   expect(existsSync(plist('recycle'))).toBe(false);
+});
+
+test('recycle/install.sh on a standalone installation needs the provider CLI on PATH, not paseo', () => {
+  const { bin, factory, home, root, plist, launchctl } = installation();
+  writeFileSync(
+    join(home, 'installation-settings.json'),
+    '{"version": 1, "runtime": "standalone"}\n',
+  );
+  // A PATH with the stand-ins and only the real tools the installer looks
+  // for, so no `paseo` is found anywhere on it.
+  const tools = join(root, 'tools');
+  mkdirSync(tools);
+  for (const tool of ['node', 'git'])
+    symlinkSync(
+      spawnSync('/bin/sh', ['-c', `command -v ${tool}`], {
+        encoding: 'utf8',
+      }).stdout.trim(),
+      join(tools, tool),
+    );
+  // The fixture stands in for every runtime's command: here none is there.
+  for (const tool of ['paseo', ...runtimeCommands('standalone')])
+    rmSync(join(bin, tool));
+  const path = `${bin}:${tools}:/usr/bin:/bin:/usr/sbin:/sbin`;
+  const run = () =>
+    spawnSync(
+      'bash',
+      [join(factory, 'scripts/factory/recycle/install.sh'), 'on'],
+      {
+        env: {
+          PATH: path,
+          HOME: join(root, 'home'),
+          FACTORY_HOME: home,
+          FACTORY_PRODUCT_DIR: join(root, 'product-source'),
+          // The test reads the job as a launchd property list on any system.
+          FACTORY_SCHEDULER: 'launchd',
+        },
+        encoding: 'utf8',
+        timeout: 60_000,
+      },
+    );
+  const without = run();
+  expect(without.status).toBe(1);
+  expect(without.stderr).toContain(
+    'no provider CLI the standalone runtime runs is on PATH (claude, codex, agy, gemini)',
+  );
+  stub(bin, 'claude', 'exit 0');
+  const on = run();
+  expect([on.status, on.stderr]).toEqual([0, '']);
+  expect(launchctl()).toContain(
+    `bootstrap gui/${process.getuid!()} ${plist('recycle')}`,
+  );
+  expect(readFileSync(plist('recycle'), 'utf8')).toMatch(
+    new RegExp(`<key>PATH</key><string>[^<]*${bin}`),
+  );
 });
 
 test('the review tick runs a dispatch pass only once reviews get their own sessions', () => {

@@ -123,7 +123,16 @@ test('a live collect tick delays stale heartbeat alerts without hiding a failing
     watchLines(state, NOW, new Set(), new Set(), false, null, () =>
       fresh ? 30 * 60_000 : undefined,
     );
-  expect(watch(true)).toEqual(expected);
+  // Each stale heartbeat the live tick holds is a NOTE, so it keeps any send
+  // mark of its alert (watch-notify.ts) and wakes nobody.
+  expect(watch(true)).toEqual([
+    expected[0],
+    'NOTE collector-stale collector:github held 16',
+    ...collectors.map(
+      (name) => `NOTE collector-stale collector:${name} held 11`,
+    ),
+    expected[1],
+  ]);
   expect(watch(false)).toEqual([
     expected[0],
     'ACTION collector-stale collector:github stale 16',
@@ -151,6 +160,7 @@ test('a young collect tick cannot hide a collector past its heartbeat ceiling', 
       () => 30 * 60_000,
     ),
   ).toEqual([
+    'NOTE collector-stale collector:history held 11',
     'ACTION collector-stale collector:actions stale 30',
     'ACTION collector-stale collector:deploys stale 45',
   ]);
@@ -209,6 +219,7 @@ test('a named installation watches the root collect label from a secondary proje
         PATH: `${bin}:${process.env.PATH}`,
         FACTORY_HOME: child,
         FACTORY_INSTALLATION_HOME: root,
+        FACTORY_SCHEDULER: 'launchd',
         FACTORY_INSTALLATION: 'review-proof',
         FACTORY_PRODUCT_DIR: join(child, 'product'),
         FACTORY_PROJECT_ID: 'secondary',
@@ -287,6 +298,7 @@ test('secondary project watch --all resolves the root installation watch job for
         PATH: `${bin}:${process.env.PATH}`,
         FACTORY_HOME: child,
         FACTORY_INSTALLATION_HOME: root,
+        FACTORY_SCHEDULER: 'launchd',
         FACTORY_INSTALLATION: 'review-proof',
         FACTORY_PRODUCT_DIR: join(child, 'product'),
         FACTORY_PROJECT_ID: 'secondary',
@@ -318,7 +330,10 @@ test('the heartbeat bound also respects a fractional ceiling to the second', () 
       null,
       () => 30.5 * 60_000,
     ),
-  ).toEqual(['ACTION collector-stale collector:actions stale 30']);
+  ).toEqual([
+    'NOTE collector-stale collector:history held 30',
+    'ACTION collector-stale collector:actions stale 30',
+  ]);
 });
 
 test('a secondary project resolves the legacy installation root job prefix', () => {
@@ -350,6 +365,7 @@ test('a secondary project resolves the legacy installation root job prefix', () 
         HOME: home,
         FACTORY_HOME: child,
         FACTORY_INSTALLATION_HOME: root,
+        FACTORY_SCHEDULER: 'launchd',
         FACTORY_INSTALLATION: '',
         FACTORY_PRODUCT_DIR: join(child, 'product'),
         FACTORY_PROJECT_ID: 'secondary',

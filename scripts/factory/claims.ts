@@ -4,6 +4,7 @@
 // same issue.
 import {
   PLAN_ID,
+  PRODUCT,
   REPORT_ONLY_ROLES,
   RETIRED_ROLES,
   TASK_PROJECT,
@@ -200,6 +201,11 @@ function landingTime(subject: SubjectState) {
   return Infinity;
 }
 
+/** Whether a pull request carries the project's `noTask` label (its criterion check does not run). */
+const isNoTask = (subject: SubjectState) =>
+  Array.isArray(subject.fields.labels) &&
+  subject.fields.labels.includes(PRODUCT.labels.noTask);
+
 /** The criteria a pull request lists (its links and its pr:check block), as strings. */
 function listedCriteria(subject: SubjectState): string[] {
   return [subject.fields.linkCriteria, subject.fields.blockCriteria].flatMap(
@@ -223,6 +229,10 @@ function landedNames(state: FactoryState): LandedNames {
           if (!before || landing.at > before.at)
             issues.set(`issue:${issue}`, landing);
         }
+      // A `no-task` landing is not checked against plan criteria, so its task
+      // references keep ownership reads working while open and carry no plan
+      // completion once landed.
+      if (isNoTask(subject)) continue;
       const criteria = listedCriteria(subject);
       for (const name of namedBy(subject)) {
         if (!name.startsWith('task:')) continue;
@@ -258,7 +268,7 @@ function taskLandedBy(
   state: FactoryState,
   name: string,
   landings: TaskLanding[],
-): string | undefined {
+): Landing | undefined {
   if (!landings.length) return undefined;
   const latest = landings.reduce((a, b) => (b.at > a.at ? b : a));
   const planned = state.subjects[name]?.fields.criteria;
@@ -267,10 +277,10 @@ function taskLandedBy(
     !planned.length ||
     landings.some(({ criteria }) => !criteria.length)
   )
-    return latest.pr;
+    return latest;
   const listed = new Set(landings.flatMap(({ criteria }) => criteria));
   return planned.every((criterion) => listed.has(String(criterion)))
-    ? latest.pr
+    ? latest
     : undefined;
 }
 
@@ -285,11 +295,19 @@ export function landedBy(
   subject: SubjectState,
   state: FactoryState | undefined,
 ) {
+  return completingLanding(subject, state)?.pr;
+}
+
+/** `landedBy` with when that pull request landed (Infinity when unknown). */
+function completingLanding(
+  subject: SubjectState,
+  state: FactoryState | undefined,
+): Landing | undefined {
   if (!state) return undefined;
   const names = landedNames(state);
   const issue = names.issues.get(`issue:${subject.id}`);
   const open = subject.state === 'open' ? Date.parse(subject.since ?? '') : NaN;
-  if (issue && !(issue.at < open)) return issue.pr;
+  if (issue && !(issue.at < open)) return issue;
   const plan = subject.fields.plan_id;
   if (typeof plan !== 'string') return undefined;
   const name = `task:${plan}`;
@@ -712,32 +730,54 @@ function openBacklogIssue(
   );
 }
 
+/** How long an open issue a landing completes reads as closing rather than stuck: the merge job closes a fixed issue and the collector sees it within this. */
+export const DONE_OPEN_GRACE_MS = 30 * 60_000;
+
+/** Whether something that happened at `at` (Infinity or NaN when unknown) is older than the grace. */
+const settled = (at: number, now: Date) =>
+  !Number.isFinite(at) || now.getTime() - at >= DONE_OPEN_GRACE_MS;
+
+/** One reason no builder can take an open bundle member now, and whether it lasts until someone acts. */
+interface MemberBlocker {
+  why: string;
+  lasting: boolean;
+}
+
 /**
  * Why no builder can take an open bundle member now: it is claimed, a landed
  * pull request completes it, or an open pull request names it. Empty when it
  * is free. One reason per cause, so `claimableIssues` and the status report
- * cannot disagree.
+ * cannot disagree. Only a landed member left open lasts: a claim or an open
+ * pull request ends with its work.
  */
 function memberBlockers(
   state: FactoryState,
   member: SubjectState,
   busy: ReadonlySet<string>,
   now: Date,
-): string[] {
-  const reasons: string[] = [];
+): MemberBlocker[] {
+  const reasons: MemberBlocker[] = [];
   const claimant = claimAlive(member, now, state);
-  if (claimant) reasons.push(`member #${member.id} is claimed by ${claimant}`);
-  const pr = landedBy(member, state);
-  if (pr)
-    reasons.push(
-      `member #${member.id} counts as done by landed PR #${pr} but is still open`,
-    );
+  if (claimant)
+    reasons.push({
+      why: `member #${member.id} is claimed by ${claimant}`,
+      lasting: false,
+    });
+  const landing = completingLanding(member, state);
+  if (landing)
+    reasons.push({
+      why: `member #${member.id} counts as done by landed PR #${landing.pr} but is still open`,
+      lasting: settled(landing.at, now),
+    });
   const plan = member.fields.plan_id;
   if (
     busy.has(`issue:${member.id}`) ||
     (typeof plan === 'string' && busy.has(`task:${plan}`))
   )
-    reasons.push(`an open PR names member #${member.id}`);
+    reasons.push({
+      why: `an open PR names member #${member.id}`,
+      lasting: false,
+    });
   return reasons;
 }
 
@@ -762,8 +802,142 @@ export function bundleBlockers(
   )
     return [];
   return openBundleMembers(state, parent.id).flatMap((member) =>
-    memberBlockers(state, member, busy, now),
+    memberBlockers(state, member, busy, now).map(({ why }) => why),
   );
+}
+
+/** Why fresh dispatch skips an issue, as a cause code and in words. */
+export interface StartProblem {
+  cause: string;
+  why: string;
+  /**
+   * Whether it stays until someone acts (a label to add, an issue to close, a
+   * dependency that can no longer end), rather than a wait that ends by
+   * itself or a hold the lead or the project chose.
+   */
+  lasting: boolean;
+}
+
+/** What `claimProblem` reads once per state, so a pass over every issue does not read it again for each. */
+export interface ClaimReads {
+  /** The names every open pull request some session owns holds (`namedByOpenPulls`). */
+  busy: ReadonlySet<string>;
+  decisions: ReturnType<typeof issueDecisions>;
+}
+
+export const claimReads = (state: FactoryState): ClaimReads => ({
+  busy: namedByOpenPulls(state),
+  decisions: issueDecisions(state),
+});
+
+/**
+ * Why `claimableIssues` leaves an issue out: `known` when it is not an open
+ * issue, or it is in a state a builder, the lead or the desk set (claimed,
+ * named by an open pull request, held, blocked, deferred, a dependency wait
+ * of a role `waits` does not let through), a cause otherwise,
+ * and null when a builder can claim it. This is the one place those
+ * conditions are written: dispatch filters on its null, and the status report
+ * and the watch read its cause (issue 131).
+ */
+function claimStage(
+  state: FactoryState,
+  issue: SubjectState,
+  now: Date,
+  reads: ClaimReads,
+  waits: { role: string } | 'all' | undefined,
+): StartProblem | 'known' | null {
+  const { fields } = issue;
+  const plan = fields.plan_id;
+  const wait = waits === 'all' ? undefined : dependencyWait(issue);
+  if (
+    issue.kind !== 'issue' ||
+    issue.state !== 'open' ||
+    fields.blocked_label ||
+    fields.desk_label_owned ||
+    fields.deferred_label ||
+    deskHoldReasons(issue, reads.decisions.get(issue.id)).length ||
+    liveClaim(issue, now, state) ||
+    reads.busy.has(`issue:${issue.id}`) ||
+    (typeof plan === 'string' && reads.busy.has(`task:${plan}`)) ||
+    // A wait holds its issue until its dependencies end, also after its
+    // builder released it or its claim expired.
+    (wait && wait.role !== (waits as { role: string } | undefined)?.role)
+  )
+    return 'known';
+  const parent = holdingBundle(state, issue);
+  if (parent)
+    return parent.state === 'closed'
+      ? // A bundle closed as completed still holds its open member, which
+        // no builder is offered again and no bundle reports.
+        {
+          cause: 'bundle',
+          why: `its bundle #${parent.id} closed as completed while it is still open`,
+          lasting: settled(
+            Date.parse(String(parent.fields.issue_closed_at ?? '')),
+            now,
+          ),
+        }
+      : // Dispatch starts the bundle as one; its own problems are the bundle's.
+        {
+          cause: 'bundle',
+          why: `it is a member of bundle #${parent.id}, which starts as one`,
+          lasting: false,
+        };
+  if (fields.backlog === false)
+    // Left the backlog (now an epic, say) though a label remains: not a task.
+    return {
+      cause: 'backlog',
+      why: 'it is off the backlog (an epic, or no task label left)',
+      lasting: false,
+    };
+  // A landing that left it open comes first: closing it is the decision,
+  // whatever its labels say.
+  const landing = completingLanding(issue, state);
+  if (landing)
+    return {
+      cause: 'done',
+      why: `landed PR #${landing.pr} completes it, but it is still open`,
+      lasting: settled(landing.at, now),
+    };
+  const task = typeof plan === 'string' ? state.subjects[`task:${plan}`] : null;
+  if (task?.state === 'done')
+    return {
+      cause: 'done',
+      why: `its plan task ${plan} counts as done, but it is still open`,
+      lasting: settled(Date.parse(task.since ?? ''), now),
+    };
+  const role = fields.task_role;
+  if (!isBuilderLabel(role) && fields.flaky !== true && fields.bug !== true) {
+    // A goal is closed by its filed tasks (goal/close.ts), never worked on.
+    if (fields.goal === true) return 'known';
+    return typeof role === 'string'
+      ? {
+          cause: 'role',
+          why: `its role label role:${role} names no builder seat`,
+          // The lead's own and the other report-only roles are not for builders.
+          lasting: !REPORT_ONLY_ROLES.has(role),
+        }
+      : {
+          cause: 'no-role',
+          why: 'it has no builder role label',
+          lasting: true,
+        };
+  }
+  const problems = bundleProblems(state, issue, reads.decisions);
+  if (problems.length)
+    return { cause: 'bundle', why: problems.join('; '), lasting: true };
+  if (fields.bundle === true) {
+    const blockers = openBundleMembers(state, issue.id).flatMap((member) =>
+      memberBlockers(state, member, reads.busy, now),
+    );
+    if (blockers.length)
+      return {
+        cause: 'bundle',
+        why: blockers.map(({ why }) => why).join('; '),
+        lasting: blockers.some(({ lasting }) => lasting),
+      };
+  }
+  return null;
 }
 
 /**
@@ -778,31 +952,66 @@ function claimableIssues(
   now: Date,
   waits: { role: string } | 'all' | undefined = undefined,
 ): SubjectState[] {
-  const busy = namedByOpenPulls(state);
-  const decisions = issueDecisions(state);
+  const reads = claimReads(state);
   return Object.values(state.subjects).filter(
     (subject) =>
       subject.kind === 'issue' &&
-      openBacklogIssue(state, subject, decisions) &&
-      (isBuilderLabel(subject.fields.task_role) ||
-        subject.fields.flaky === true ||
-        subject.fields.bug === true) &&
-      !liveClaim(subject, now, state) &&
-      // A wait holds its issue until its dependencies end, also after its
-      // builder released it or its claim expired.
-      (waits === 'all' ||
-        !dependencyWait(subject) ||
-        dependencyWait(subject)!.role === waits?.role) &&
-      !busy.has(`issue:${subject.id}`) &&
-      !(
-        typeof subject.fields.plan_id === 'string' &&
-        busy.has(`task:${subject.fields.plan_id}`)
-      ) &&
-      (subject.fields.bundle !== true ||
-        openBundleMembers(state, subject.id).every(
-          (member) => !memberBlockers(state, member, busy, now).length,
-        )),
+      claimStage(state, subject, now, reads, waits) === null,
   );
+}
+
+/** Whether the prerequisites `candidates` asks of a claimable issue are met: its plan dependencies are done and it waits for no issue. */
+const prerequisitesMet = (subject: SubjectState, state: FactoryState) =>
+  dependenciesDone(subject, state) && !waitingForIssues(subject).length;
+
+/**
+ * Why the prerequisites `candidates` asks are not met, or null when they are.
+ * It lasts when one of them can no longer end by itself: a plan task the
+ * state does not know, a plan task whose issues are all closed while the task
+ * is not done (closed without a landing that names it), or an issue it waits
+ * for that is closed but not completed.
+ */
+function prerequisiteProblem(
+  state: FactoryState,
+  issue: SubjectState,
+): StartProblem | null {
+  if (prerequisitesMet(issue, state)) return null;
+  if (!dependenciesDone(issue, state)) {
+    const needs = issue.fields.depends_on as unknown[];
+    const ended = needs.flatMap((id) => {
+      if (typeof id !== 'string') return [];
+      const task = state.subjects[`task:${id}`];
+      if (!task) return [`${id} is not in the plan`];
+      if (task.state === 'done') return [];
+      const issues = Object.values(state.subjects).filter(
+        (one) => one.kind === 'issue' && one.fields.plan_id === id,
+      );
+      return issues.length && issues.every((one) => one.state === 'closed')
+        ? [
+            `${id} is not done and its issue ${issues.map((one) => `#${one.id}`).join(', ')} is closed`,
+          ]
+        : [];
+    });
+    return {
+      cause: 'depends',
+      why: ended.length
+        ? `its plan dependencies cannot finish: ${ended.join('; ')}`
+        : 'its plan dependencies are not done',
+      lasting: ended.length > 0,
+    };
+  }
+  // The collector drops an issue once it is closed as completed, so one it
+  // still lists that the state has closed was closed some other way.
+  const closed = waitingForIssues(issue).filter(
+    (id) => state.subjects[`issue:${id}`]?.state === 'closed',
+  );
+  return {
+    cause: 'waits',
+    why: closed.length
+      ? `${issueWait(issue)}, and ${closed.map((id) => `#${id}`).join(', ')} closed without completing`
+      : issueWait(issue)!,
+    lasting: closed.length > 0,
+  };
 }
 
 /**
@@ -813,67 +1022,34 @@ function claimableIssues(
 export const priorityIssue = (fields: SubjectState['fields']) =>
   fields.main_red === true || fields.train_priority === true;
 
-/** Why a priority issue cannot be dispatched, as a cause code and in words. */
-export interface StartProblem {
-  cause: string;
-  why: string;
+/**
+ * Why no builder can claim an open issue that nobody works on (the same
+ * conditions as `claimableIssues` and `candidates`, read from the one
+ * `claimStage`): `known` when it is claimed, named by an open pull request,
+ * held, blocked or deferred (a state a builder or the lead set), a cause
+ * otherwise, and null when a builder can claim it.
+ */
+export function claimProblem(
+  state: FactoryState,
+  issue: SubjectState,
+  now: Date,
+  reads: ClaimReads = claimReads(state),
+): StartProblem | 'known' | null {
+  return (
+    claimStage(state, issue, now, reads, undefined) ??
+    prerequisiteProblem(state, issue)
+  );
 }
 
-/**
- * Why an open priority issue that nobody works on cannot be claimed (the same
- * conditions as `claimableIssues` and `candidates`): `known` when it is
- * claimed, named by an open pull request, or held, blocked or deferred (a
- * state a builder or the lead set), and null when a builder can claim it.
- */
+/** `claimProblem` for a main-red or train-priority issue; `known` for any other. */
 export function priorityClaimProblem(
   state: FactoryState,
   issue: SubjectState,
   now: Date,
 ): StartProblem | 'known' | null {
-  if (
-    issue.kind !== 'issue' ||
-    issue.state !== 'open' ||
-    !priorityIssue(issue.fields)
-  )
-    return 'known';
-  const { fields } = issue;
-  const busy = namedByOpenPulls(state);
-  const decisions = issueDecisions(state);
-  if (
-    liveClaim(issue, now, state) ||
-    busy.has(`issue:${issue.id}`) ||
-    (typeof fields.plan_id === 'string' &&
-      busy.has(`task:${fields.plan_id}`)) ||
-    fields.blocked_label ||
-    fields.desk_label_owned ||
-    fields.deferred_label ||
-    deskHoldReasons(issue, decisions.get(issue.id)).length
-  )
-    return 'known';
-  const role = fields.task_role;
-  if (!isBuilderLabel(role) && fields.flaky !== true && fields.bug !== true)
-    return typeof role === 'string'
-      ? {
-          cause: 'role',
-          why: `its role label role:${role} names no builder seat`,
-        }
-      : { cause: 'no-role', why: 'it has no builder role label' };
-  if (!openBacklogIssue(state, issue, decisions))
-    return {
-      cause: 'backlog',
-      why: 'it is off the backlog (an epic, a landed pull request, a finished plan task or a bundle problem)',
-    };
-  if (fields.bundle === true) {
-    const blockers = openBundleMembers(state, issue.id).flatMap((member) =>
-      memberBlockers(state, member, busy, now),
-    );
-    if (blockers.length) return { cause: 'bundle', why: blockers.join('; ') };
-  }
-  if (!dependenciesDone(issue, state))
-    return { cause: 'depends', why: 'its plan dependencies are not done' };
-  const wait = issueWait(issue);
-  if (wait) return { cause: 'waits', why: wait };
-  return null;
+  return priorityIssue(issue.fields)
+    ? claimProblem(state, issue, now)
+    : 'known';
 }
 
 /**
@@ -887,8 +1063,7 @@ export function unownedClaimable(
 ): { issue: SubjectState; pulls: SubjectState[] }[] {
   return claimableIssues(state, now).flatMap((issue) => {
     // As `candidates` offers it: its prerequisites are done.
-    if (!dependenciesDone(issue, state) || waitingForIssues(issue).length)
-      return [];
+    if (!prerequisitesMet(issue, state)) return [];
     const pulls = unownedPullsOf(state, issue.id);
     return pulls.length ? [{ issue, pulls }] : [];
   });
@@ -995,7 +1170,11 @@ export function issueWaits(state: FactoryState, now: Date): string[] {
 }
 
 /** A slot needs every capability required by the issue and its open bundle members. */
-function slotCanTake(state: FactoryState, issue: SubjectState, slot: string) {
+export function slotCanTake(
+  state: FactoryState,
+  issue: SubjectState,
+  slot: string,
+) {
   const unavailable = TASK_PROJECT.capabilities.filter(
     ({ slots }) => !slots.includes(seatOf(slot)),
   );
@@ -1061,9 +1240,7 @@ export function candidates(
   return claimableIssues(state, now, explicit ? { role } : undefined)
     .filter(
       (subject) =>
-        slotCanTake(state, subject, role) &&
-        dependenciesDone(subject, state) &&
-        !waitingForIssues(subject).length,
+        slotCanTake(state, subject, role) && prerequisitesMet(subject, state),
     )
     .sort(
       // The legacy tie-breaks still apply within each listed wave and across unlisted waves.

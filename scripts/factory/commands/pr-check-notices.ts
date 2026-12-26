@@ -11,14 +11,17 @@ export default {
     const { PROJECT } = await import('../project.ts');
     const { readRoster } = await import('../product.ts');
     const { prCheckNotices } = await import('../pr-check-notices.ts');
+    const { contractHome, readContracts } =
+      await import('../contract-notices.ts');
     const { budgetRulings } = await import('../budget-rulings.ts');
     const { tellLiveBuilder } = await import('../mergify-landed.ts');
     const { withLock } = await import('../lock.ts');
-    const { ensureRoot } = await import('../log.ts');
-    const { json, realRunner } = await import('../runner.ts');
+    const { ensureRoot, sharedRoot } = await import('../log.ts');
+    const { realRunner } = await import('../runner.ts');
+    const { runtimeFor } = await import('../runtime/index.ts');
     const { readStoppedRoles } = await import('../seat-state.ts');
     const { taskOf } = await import('../task-runner.ts');
-    const { BUILDER_ROLES, ROLE_LABEL, sendBehavior } =
+    const { BUILDER_ROLES, ROLE_LABEL, sendBehavior, sendToRole } =
       await import('../send.ts');
     const { readReviews } = await import('../review-request.ts');
     const { current } = await import('../state.ts');
@@ -51,12 +54,12 @@ export default {
           ? issue
           : null;
       };
+      const runtime = runtimeFor(realRunner, {
+        root: sharedRoot(paths),
+        env: process.env,
+      });
       try {
-        const agents = json<PaseoAgent[]>(realRunner, 'paseo', [
-          'ls',
-          '--json',
-          '--background',
-        ]);
+        const agents = runtime.list() as PaseoAgent[];
         let state: FactoryState | undefined;
         const now = new Date();
         for (const agent of agents) {
@@ -82,6 +85,7 @@ export default {
       const noticed = prCheckNotices({
         paths,
         run: realRunner,
+        contracts: readContracts(contractHome(paths)),
         stateFile: join(paths.root, 'pr-check-notices.json'),
         owners,
         sleepers,
@@ -106,9 +110,21 @@ export default {
             owner,
             message,
             sendBehavior(process.env),
-            { reloadUnarchived: canReload },
+            { reloadUnarchived: canReload, runtime },
           );
         },
+        notifyLead: (message) =>
+          sendToRole(
+            {
+              run: realRunner,
+              runtime,
+              roster: readRoster(),
+              env: process.env,
+              out: (line) => process.stdout.write(`${line}\n`),
+            },
+            'lead',
+            message,
+          ).code === 0,
         out: (line) => process.stdout.write(`${line}\n`),
       });
       // Then the budget rulings of the heads it found green (issue 505, item 4).

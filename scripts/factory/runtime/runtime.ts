@@ -1,0 +1,378 @@
+// The agent-runtime interface (docs/plans/easy-setup-and-runtimes.md, section
+// "The agent-runtime interface"). Every factory session read and write goes
+// through this seam so the backing runtime (Paseo today, standalone later) is
+// isolated in one adapter while roles, caps, routing, launch labels, duplicate
+// checks, cost reports and handovers stay above the interface.
+
+export const RUNTIME_KINDS = ['paseo', 'standalone'] as const;
+
+export type RuntimeKind = (typeof RUNTIME_KINDS)[number];
+
+/** Runtimes whose adapter is implemented and safe to select in setup. */
+export const IMPLEMENTED_RUNTIMES: readonly RuntimeKind[] = [
+  'paseo',
+  'standalone',
+];
+
+export const DEFAULT_RUNTIME: RuntimeKind = 'paseo';
+
+export interface RuntimeErrorDetails {
+  code?: number;
+  stdout?: string;
+  stderr?: string;
+  /** The signal that ended the runtime's command, its timeout included. */
+  signal?: string;
+  reason?:
+    | 'command-failed'
+    | 'invalid-json'
+    | 'invalid-shape'
+    | 'unreadable-entry'
+    | 'not-implemented'
+    | 'workspace-dirty'
+    /**
+     * The runtime answered that it has no session of that ID: gone, as
+     * opposed to a read that failed or a runtime that did not answer.
+     */
+    | 'not-found';
+}
+
+/** Raised when a runtime read or write fails or returns an unreadable answer. */
+export class RuntimeError extends Error {
+  readonly code?: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly signal?: string;
+  readonly reason: NonNullable<RuntimeErrorDetails['reason']>;
+
+  constructor(message: string, details: RuntimeErrorDetails = {}) {
+    super(message);
+    this.name = 'RuntimeError';
+    this.code = details.code;
+    this.stdout = details.stdout ?? '';
+    this.stderr = details.stderr ?? '';
+    if (details.signal !== undefined) this.signal = details.signal;
+    this.reason = details.reason ?? 'command-failed';
+  }
+}
+
+/** Whether a runtime answered that it has no such session (`not-found`). */
+export const sessionNotFound = (error: unknown): boolean =>
+  error instanceof RuntimeError && error.reason === 'not-found';
+
+/** Which sessions of the global listing count for late-start inclusion. */
+export interface LateStartScope {
+  team: string;
+  /** The installation's worktrees: the project's worktree folder and the checkout. */
+  roots: readonly string[];
+}
+
+export interface ListScope {
+  /** Include sessions outside the current workspace/project. */
+  global?: boolean;
+  /** Include archived sessions. */
+  includeArchived?: boolean;
+  /** Filter to a single `key=value` label. */
+  label?: string;
+  /**
+   * Include global sessions matching this team and folder roots alongside the
+   * default listing, so late-started sessions still count (session-listing.ts).
+   */
+  lateStarts?: LateStartScope;
+  /** Optional timeout in milliseconds for the underlying runtime call. */
+  timeoutMs?: number;
+  /** Optional environment overrides for the underlying runtime call. */
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * The variables a runtime sets in its sessions to name the session a process
+ * runs in: Paseo's `PASEO_AGENT_ID`, the standalone runtime's
+ * `CREWMILL_SESSION_ID` (standalone/supervisor.ts).
+ */
+export const SESSION_ID_VARIABLES = [
+  'PASEO_AGENT_ID',
+  'CREWMILL_SESSION_ID',
+] as const;
+
+/** The runtime session a factory command runs in, or undefined outside one. */
+export function callerSessionId(env: NodeJS.ProcessEnv): string | undefined {
+  for (const name of SESSION_ID_VARIABLES) if (env[name]) return env[name];
+  return undefined;
+}
+
+/**
+ * A workspace ID any runtime hands out: Paseo's `wks_<hex>`, or the
+ * standalone runtime's `ws-<12 hex>` (standalone/workspaces.ts).
+ */
+export const WORKSPACE_ID = /^(?:wks_[0-9a-f]+|ws-[0-9a-f]{12})$/;
+
+export interface RuntimeSession {
+  id: string;
+  name?: string;
+  provider?: string;
+  /**
+   * What the session is doing, in Paseo's names, which every runtime reports
+   * and the factory reads: `running` (a turn runs, or work waits for one),
+   * `idle` (between turns), `error` (its last turn failed), `closed` (no
+   * process loaded, or archived). A runtime may report a name of its own
+   * (Paseo's `initializing`), which the factory reads as none of these.
+   */
+  status: string;
+  cwd?: string;
+  workspaceId?: string | null;
+  labels?: Record<string, string>;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  lastUserMessageAt?: string | null;
+  archivedAt?: string | null;
+  backgroundWork?: { count?: number };
+  /** Legacy uppercase ID field returned by some runtimes/fixtures. */
+  Id?: string;
+}
+
+export interface SessionDetail {
+  id?: string;
+  name?: string;
+  status?: string;
+  mode?: string;
+  model?: string;
+  thinking?: string;
+  /** Cumulative session cost in US dollars, when reported by the runtime. */
+  cost?: number;
+  /** Context window token usage reported by the runtime, when available. */
+  contextWindowUsedTokens?: number | null;
+  cachedTokens?: number;
+  cwd?: string;
+  archived?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface LogMessage {
+  id: string;
+  type: 'assistant_message' | 'user_message';
+  text: string;
+}
+
+export interface LogsOptions {
+  /** Return only text messages (user and assistant turns). */
+  filter?: 'text';
+}
+
+export interface SessionLogs {
+  sessionId: string;
+  messages: LogMessage[];
+  raw: string;
+}
+
+export interface RuntimeWorkspace {
+  id?: string;
+  cwd?: string;
+  project?: string;
+  name?: string;
+  isolation?: string;
+  background?: boolean;
+}
+
+export interface RuntimeProject {
+  projectId?: string;
+  path?: string;
+}
+
+export interface RuntimeSchedule {
+  status?: string;
+  target?: string;
+}
+
+export const USAGE_ACCOUNT_NAMES = [
+  'claude',
+  'codex',
+  'antigravity-gemini',
+  'antigravity-claude',
+] as const;
+
+export type UsageAccountName = (typeof USAGE_ACCOUNT_NAMES)[number];
+export type UsageWindowName = '5-hour' | 'weekly';
+
+/** One normalized quota window reading from the runtime. */
+export interface AccountUsage {
+  account: UsageAccountName;
+  window: UsageWindowName;
+  usedPct: number;
+  resetsAt: string;
+  observedAt: string;
+}
+
+export interface ProviderInfo {
+  provider: string;
+  models?: string[];
+  available: boolean;
+  reason?: string;
+}
+
+export interface SessionEntrySpec {
+  provider: string;
+  model?: string;
+  thinking?: string;
+  mode?: string;
+}
+
+/** A local workspace the runtime opens on a folder together with the session. */
+export interface NewLocalWorkspace {
+  folder: string;
+}
+
+/**
+ * What a session starts with, as data: its role, an entry of the reviewed
+ * table, its workspace, labels and environment, and its first prompt. The
+ * runtime turns it into its own call (the Paseo runtime's `paseoRunArgs`).
+ */
+export interface SessionSpec {
+  role: string;
+  entry: SessionEntrySpec;
+  /** An open workspace's ID, or a new local workspace on a folder. */
+  workspace: string | NewLocalWorkspace;
+  /** Labels in order; the factory reads `team`, `role` and its task labels back. */
+  labels?: Record<string, string>;
+  /** The session's own environment; an undefined value is left out. */
+  env?: Record<string, string | undefined>;
+  prompt: string;
+  /** Defaults to the role. */
+  title?: string;
+  /**
+   * Wait up to this many seconds for the session's first turn to end; omitted,
+   * the start returns as soon as the runtime has taken it.
+   */
+  waitSeconds?: number;
+  /**
+   * The owner talks to this session (the lead): a runtime that caps the turns
+   * running at once starts its turns even when the cap is full, so a reply
+   * never waits behind other sessions' turns. Paseo has no such cap.
+   */
+  interactive?: boolean;
+}
+
+export interface StartedSession {
+  /**
+   * The new session's ID; absent when the runtime took the start without
+   * naming its session, which may still be listed later (a late start).
+   */
+  id?: string;
+  /** The workspace the session runs in, when it is an open one. */
+  workspaceId?: string;
+}
+
+/**
+ * How a message joins a session's turn: `queue` waits for the running turn to
+ * end, `steer` joins it, `interrupt` replaces it. Omitted, the runtime's own
+ * default for the sender applies.
+ */
+export type SendBehavior = 'queue' | 'steer' | 'interrupt';
+
+export interface SendOptions {
+  /** Optional timeout in milliseconds for the underlying runtime call. */
+  timeoutMs?: number;
+}
+
+/** Whether a message was handed to the runtime; never waits for the turn. */
+export interface Delivery {
+  delivered: boolean;
+  /** What the runtime said when it refused the message. */
+  error?: string;
+}
+
+/**
+ * A local workspace on a folder, or a worktree the runtime adds from a
+ * checkout on a new branch off a base.
+ */
+export type WorkspaceSpec =
+  | {
+      isolation: 'local';
+      path: string;
+      project?: string;
+      title?: string;
+    }
+  | {
+      isolation: 'worktree';
+      /** The checkout the worktree is added from. */
+      path: string;
+      project?: string;
+      title?: string;
+      /** The new branch. */
+      branch: string;
+      /** The ref the branch starts from. */
+      base: string;
+      /** The worktree folder's name. */
+      slug: string;
+    };
+
+export interface RuntimeWorkspaces {
+  /** Open a workspace: its ID and, when the runtime says, its folder. */
+  create(spec: WorkspaceSpec): RuntimeWorkspace;
+  list(options?: { timeoutMs?: number }): RuntimeWorkspace[];
+  /** Archive a workspace; the runtime removes a clean worktree with its last one. */
+  archive(id: string): void;
+}
+
+/** A runtime write a dry run describes instead of making. */
+export type DescribedOperation =
+  | { kind: 'start'; spec: SessionSpec }
+  | { kind: 'workspace.create'; spec: WorkspaceSpec }
+  | { kind: 'workspace.archive'; id: string };
+
+/** Whether the runtime's own process that runs sessions' turns is running. */
+export interface SupervisorHealth {
+  alive: boolean;
+  /** What the runtime read, for a line that says so: the holder's pid, or why none runs. */
+  detail: string;
+}
+
+/**
+ * Every read and write fails with a RuntimeError; `send` and `resume` answer a
+ * Delivery instead, since a refused message is an expected outcome.
+ */
+export interface AgentRuntime {
+  readonly kind: RuntimeKind;
+  /** The providers this runtime can start, each available or not with why. */
+  providers(): ProviderInfo[];
+  start(spec: SessionSpec): StartedSession;
+  list(scope?: ListScope): RuntimeSession[];
+  send(
+    id: string,
+    message: string,
+    behavior?: SendBehavior,
+    options?: SendOptions,
+  ): Delivery;
+  /** A session's detail; a RuntimeError of reason `not-found` when the runtime has no such session. */
+  inspect(id: string): SessionDetail;
+  logs(id: string, tail: number, options?: LogsOptions): SessionLogs;
+  /**
+   * Archive a session; `force` stops a running turn. `keepWorkspace` leaves
+   * its workspace for the caller to archive or reuse (a hard-stopped task's
+   * worktree), as Paseo always does; the standalone runtime otherwise settles
+   * a worktree it made with the session.
+   */
+  archive(
+    id: string,
+    options?: { force?: boolean; keepWorkspace?: boolean },
+  ): void;
+  /** Resume a session that stopped (at a usage limit) with a prompt queued behind any running turn. */
+  resume(id: string, prompt: string): Delivery;
+  /** Wait up to `timeoutSeconds` for a session's turn to end. */
+  wait(id: string, timeoutSeconds: number): void;
+  workspace: RuntimeWorkspaces;
+  usage(): AccountUsage[];
+  /** Runtime projects (used by Paseo to locate the project ID for a checkout). */
+  projects(): RuntimeProject[];
+  /** Active runtime schedules/heartbeats (used by Paseo's heartbeat collector). */
+  schedules(): RuntimeSchedule[];
+  /** What a write would run, in the runtime's own terms, for a dry run's log. */
+  describe(operation: DescribedOperation): string;
+  /**
+   * Whether the factory's own process that runs the turns is up: the
+   * standalone runtime's supervisor, without which a session waiting for a
+   * turn lists as `running` and never gets one. A runtime that runs turns in
+   * a process of its own (Paseo's daemon, whose absence fails `list`) has none.
+   */
+  supervisor?(): SupervisorHealth;
+}

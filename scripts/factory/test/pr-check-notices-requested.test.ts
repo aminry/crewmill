@@ -1,6 +1,8 @@
-// Check notices under a check request (issue 34): a workflow whose push run
-// (the cheap stage) and requested run (the heavy jobs) report through one
-// gate job is green on a head only when the requested checks passed on it.
+// Check notices on a head with several Draft runs. Under a check request
+// (issue 34), a workflow whose push run (the cheap stage) and requested run
+// (the heavy jobs) report through one gate job is green on a head only when
+// the requested checks passed on it. A run that failed on its own is told at
+// once, even while a newer run of the head is pending (issue 73).
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
@@ -26,6 +28,7 @@ interface Job {
   name: string;
   status: string;
   conclusion: string | null;
+  steps?: { name: string; conclusion: string | null }[];
 }
 const job = (name: string, conclusion = 'success'): Job => ({
   name,
@@ -71,6 +74,9 @@ function fixture(settings: CheckRequestSettings | null = label) {
   const stateFile = join(testTempDir('pr-check-requested-'), 'notices.json');
   const runs: Run[] = [];
   const notices: string[] = [];
+  /** The live owner sessions, and what a delivery to the owner returns. */
+  const owners = new Set([owner]);
+  const delivery: { result: boolean | 'absent' } = { result: true };
   const run = vi.fn<Runner>((command, args) => {
     expect(command).toBe('gh');
     const path = args[1]!;
@@ -140,11 +146,11 @@ function fixture(settings: CheckRequestSettings | null = label) {
     prCheckNotices({
       run,
       stateFile,
-      owners: new Set([owner]),
+      owners,
       notify: (to, text) => {
         expect(to).toBe(owner);
-        notices.push(text);
-        return true;
+        if (delivery.result === true) notices.push(text);
+        return delivery.result;
       },
       out: () => {},
       checkRequest: settings,
@@ -179,6 +185,8 @@ function fixture(settings: CheckRequestSettings | null = label) {
   return {
     runs,
     notices,
+    owners,
+    delivery,
     tick,
     green,
     jobReads,
@@ -408,3 +416,209 @@ test('a job that only resembles a requested check leaves it to another workflow'
   expect(tick()).toBe(true);
   expect(notices).toEqual([notice('green', 100)]);
 });
+
+const stillRunning = (id: number, requested = false) =>
+  ` Run ${id} on this head is still running, and a green from it${requested ? ' that runs the requested checks' : ''} is reported too.`;
+/** A run of the head GitHub has not finished: queued or in progress. */
+const pendingRun = (id: number, status = 'queued'): Run => ({
+  id,
+  status,
+  conclusion: null,
+  jobs: [],
+});
+const finish = (run: Run, done: Run) => Object.assign(run, done);
+
+test.each(['failure', 'timed_out'])(
+  'an older run that ended in %s is told at once while a newer run is pending, and the newer green after it',
+  (conclusion) => {
+    const { runs, notices, tick, green, fresh } = fixture(null);
+    runs.push(
+      {
+        id: 100,
+        conclusion,
+        jobs: [job('Draft inputs'), job('Draft checks', 'failure')],
+      },
+      pendingRun(101),
+    );
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([
+      notice('red', 100, ` Failed in Draft checks.${stillRunning(101)}`),
+    ]);
+    expect(green()).toBe(false);
+    expect(green(fresh())).toBe(false);
+
+    runs[1]!.status = 'in_progress';
+    expect(tick()).toBe(true);
+    expect(notices).toHaveLength(1);
+
+    finish(runs[1]!, {
+      id: 101,
+      status: 'completed',
+      conclusion: 'success',
+      jobs: [job('Draft inputs'), job('Draft checks')],
+    });
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([
+      notice('red', 100, ` Failed in Draft checks.${stillRunning(101)}`),
+      notice('green', 101),
+    ]);
+    expect(green()).toBe(true);
+    expect(green(fresh())).toBe(true);
+  },
+);
+
+test.each([
+  ['its owner session is gone', 'gone'],
+  ['the delivery to its owner is absent', 'absent'],
+] as const)(
+  'a head told red early reads green after the newer green when %s (issue 110)',
+  (_case, how) => {
+    const { runs, notices, owners, delivery, tick, green, fresh } =
+      fixture(null);
+    runs.push(
+      {
+        id: 100,
+        conclusion: 'failure',
+        jobs: [job('Draft checks', 'failure')],
+      },
+      pendingRun(101),
+    );
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([
+      notice('red', 100, ` Failed in Draft checks.${stillRunning(101)}`),
+    ]);
+    expect(green()).toBe(false);
+
+    // The owner ends before the newer run's green is told.
+    if (how === 'gone') {
+      owners.clear();
+      owners.add('0'.repeat(8) + owner.slice(8));
+    } else delivery.result = 'absent';
+    finish(runs[1]!, {
+      id: 101,
+      status: 'completed',
+      conclusion: 'success',
+      jobs: [job('Draft checks')],
+    });
+    expect(tick()).toBe(true);
+    expect(notices).toHaveLength(1);
+    expect(green()).toBe(true);
+    expect(green(fresh())).toBe(true);
+  },
+);
+
+test('the newer run red after a red told early sends no second red', () => {
+  const { runs, notices, tick, jobReads } = fixture(null);
+  runs.push(
+    { id: 100, conclusion: 'failure', jobs: [job('Draft checks', 'failure')] },
+    pendingRun(101),
+  );
+  expect(tick()).toBe(true);
+  const red = notice(
+    'red',
+    100,
+    ` Failed in Draft checks.${stillRunning(101)}`,
+  );
+  expect(notices).toEqual([red]);
+
+  finish(runs[1]!, {
+    id: 101,
+    status: 'completed',
+    conclusion: 'failure',
+    jobs: [job('Draft checks', 'failure')],
+  });
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([red]);
+  // Its jobs are read once, for a refused draft slot, then not again.
+  expect(jobReads(101)).toBe(1);
+});
+
+test('an older green waits for a newer pending run, as before', () => {
+  const { runs, notices, tick, green, fresh, jobReads } = fixture(null);
+  runs.push(
+    { id: 100, conclusion: 'success', jobs: [job('Draft checks')] },
+    pendingRun(101, 'in_progress'),
+  );
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  expect(green(fresh())).toBe(false);
+  // With no check request, a held green needs no read of its jobs.
+  expect(jobReads(100)).toBe(0);
+
+  finish(runs[1]!, {
+    id: 101,
+    status: 'completed',
+    conclusion: 'success',
+    jobs: [job('Draft checks')],
+  });
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('green', 101)]);
+});
+
+test('the requested run red is told while a later push run is pending', () => {
+  const { runs, notices, tick, green, fresh } = fixture();
+  runs.push(cheap(100), requested(101, 'failure'), pendingRun(102));
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  const red = notice(
+    'red',
+    101,
+    ` Failed in Draft checks.${stillRunning(102, true)}`,
+  );
+  expect(notices).toEqual([red]);
+
+  // The push run's gate passes with the heavy jobs skipped: the requested
+  // checks still failed on this head, so no green follows.
+  finish(runs[2]!, { ...cheap(102), status: 'completed' });
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([red]);
+  expect(green(fresh())).toBe(false);
+});
+
+test.each([
+  [
+    'cancelled, as a concurrency group leaves the run a newer one replaced',
+    { conclusion: 'cancelled', jobs: [job('Draft checks', 'cancelled')] },
+  ],
+  [
+    'refused a draft slot, which the newer run asks for again',
+    {
+      conclusion: 'failure',
+      jobs: [
+        job('Draft inputs'),
+        {
+          ...job('Draft checks', 'failure'),
+          steps: [
+            { name: 'Set up job', conclusion: 'success' },
+            { name: 'Require a draft slot', conclusion: 'failure' },
+          ],
+        },
+      ],
+    },
+  ],
+])(
+  'an older run %s waits for the newer pending run',
+  (_, older: Omit<Run, 'id'>) => {
+    const { runs, notices, tick } = fixture(null);
+    runs.push({ id: 100, ...older }, pendingRun(101));
+    // No rerun is asked for: the fixture refuses any other request.
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([]);
+
+    finish(runs[1]!, {
+      id: 101,
+      status: 'completed',
+      conclusion: 'failure',
+      jobs: [job('Draft checks', 'failure')],
+    });
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([notice('red', 101, ' Failed in Draft checks.')]);
+  },
+);

@@ -7,12 +7,19 @@ import { parse, stringify } from 'yaml';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { MAIN_RED_LABEL } from '../main-health.ts';
 import { PRODUCT_DIR } from '../project-bootstrap.ts';
-import { FIELDS_WARNED_ENV, loadProjectFile } from '../project-file.ts';
+import {
+  DEPRECATED_WARNED_ENV,
+  FIELDS_WARNED_ENV,
+  loadProjectFile,
+  loadProjectSnapshot,
+} from '../project-file.ts';
+import { effectiveProjectConfig } from '../project-operations.ts';
 import {
   FACTORY,
   G6_EXEMPT,
   OPS_HOOKS,
   PRODUCT,
+  PRODUCT_LANDING_QUEUE,
   PROJECT,
   TASK_PROJECT,
   USAGE_POLICY,
@@ -387,8 +394,9 @@ test.each([
   ],
   [
     'missing property',
-    (yaml: string) => yaml.replace(/^ {2}maxBuilderSessions: .*$/m, ''),
-    'project.task.maxBuilderSessions is required',
+    // The checks a landing needs have no default (project-defaults.ts).
+    (yaml: string) => yaml.replace(/^ {2}queueChecks:\n(?: {4}- .*\n)+/m, ''),
+    'project.product.queueChecks is required',
   ],
   [
     'wrong type',
@@ -799,7 +807,14 @@ test('a reader leaves out the fields it does not know, and a check of the file r
 test('the real product file supplies task policy, review gates, reset config and operational declarations', () => {
   const config = parse(defaultProjectYaml()) as ProjectFile;
   expect(loadProjectFile(PRODUCT_DIR)).toStrictEqual(config);
-  expect(PRODUCT).toEqual(config.product);
+  expect(PRODUCT).toMatchObject(config.product);
+  expect(PRODUCT_LANDING_QUEUE).toEqual(config.landing!.queue);
+  expect(PRODUCT.mergeQueue).toEqual({
+    bot: 'mergify[bot]',
+    branchPrefix: 'mergify/merge-queue/',
+    variable: 'MERGE_QUEUE',
+    value: 'mergify',
+  });
   expect(TASK_PROJECT).toMatchObject(config.task);
   expect(TASK_PROJECT.costFactor).toBe(PROJECT.costNoteMultiple);
   expect(USAGE_POLICY).toEqual(config.usage);
@@ -1050,7 +1065,7 @@ test('refuses GitHub Actions as the app of the review gates check', () => {
   );
 });
 
-test('accepts an optional factory.gateCheck, and refuses GitHub Actions as its app or a missing field', () => {
+test('accepts an optional factory.gateCheck with a Mergify queue, and refuses GitHub Actions as its app, another queue or a missing field', () => {
   const plain = loadProjectFile(
     projectFixture(testTempDir('project-gate-none-'), defaultProjectYaml()),
   );
@@ -1061,8 +1076,18 @@ test('accepts an optional factory.gateCheck, and refuses GitHub Actions as its a
     workflow: 'review-gates.yml',
     environment: 'review-gates',
   };
-  const withGate = (gate: unknown) => {
+  const mergify = {
+    bot: 'mergify[bot]',
+    branchPrefix: 'mergify/merge-queue/',
+    variable: 'FACTORY_MERGE_QUEUE',
+    value: 'mergify',
+  };
+  const withGate = (gate: unknown, queue: object | null = mergify) => {
     const config = parse(defaultProjectYaml()) as ProjectFile;
+    // The example's landing.queue is the product's: its factory repository is
+    // a separate one, whose queue is factory.mergeQueue.
+    delete config.landing;
+    if (queue) (config.factory as Record<string, unknown>).mergeQueue = queue;
     (config.factory as Record<string, unknown>).gateCheck = gate;
     return projectFixture(testTempDir('project-gate-'), stringify(config));
   };
@@ -1079,9 +1104,21 @@ test('accepts an optional factory.gateCheck, and refuses GitHub Actions as its a
   expect(() =>
     loadProjectFile(withGate({ ...gateCheck, environment: undefined })),
   ).toThrow();
+  expect(() => loadProjectFile(withGate(gateCheck, null))).toThrow(
+    "project.factory.gateCheck needs Mergify as the factory repository's merge queue",
+  );
+  const shared = parse(defaultProjectYaml()) as ProjectFile;
+  (shared.factory as Record<string, unknown>).gateCheck = gateCheck;
+  expect(() =>
+    loadProjectFile(
+      projectFixture(testTempDir('project-gate-landing-'), stringify(shared)),
+    ),
+  ).toThrow(
+    "project.factory.gateCheck needs Mergify as the factory repository's merge queue",
+  );
 });
 
-test('accepts an optional factory.mergeQueue with optional freezeVariable and refuses invalid fields', () => {
+test('accepts deprecated factory.mergeQueue with optional freezeVariable and refuses invalid fields', () => {
   const plain = loadProjectFile(
     projectFixture(
       testTempDir('project-factory-queue-none-'),
@@ -1090,6 +1127,7 @@ test('accepts an optional factory.mergeQueue with optional freezeVariable and re
   );
   expect(plain.factory.mergeQueue).toBeUndefined();
   const valid = parse(defaultProjectYaml()) as ProjectFile;
+  delete valid.landing;
   const queue = {
     bot: 'mergify[bot]',
     branchPrefix: 'mergify/merge-queue/',
@@ -1098,31 +1136,49 @@ test('accepts an optional factory.mergeQueue with optional freezeVariable and re
     freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
   };
   valid.factory.mergeQueue = queue;
-  expect(
-    loadProjectFile(
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  const inherited = process.env[DEPRECATED_WARNED_ENV];
+  try {
+    delete process.env[DEPRECATED_WARNED_ENV];
+    const loaded = loadProjectSnapshot(
       projectFixture(testTempDir('project-factory-queue-'), stringify(valid)),
-    ).factory.mergeQueue,
-  ).toEqual(queue);
+      undefined,
+      { warnDeprecations: true },
+    );
+    expect(loaded.config.factory.mergeQueue).toEqual(queue);
+    expect(loaded.deprecations).toEqual([
+      'factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo, so configure the separate factory repository in its own project file',
+    ]);
+    expect(stderr.mock.calls.map(([line]) => String(line)).join('')).toContain(
+      'deprecation: factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo',
+    );
 
-  const withoutFreeze = { ...queue };
-  delete (withoutFreeze as Partial<typeof queue>).freezeVariable;
-  valid.factory.mergeQueue = withoutFreeze;
-  expect(
-    loadProjectFile(
-      projectFixture(
-        testTempDir('project-factory-queue-nofreeze-'),
-        stringify(valid),
-      ),
-    ).factory.mergeQueue,
-  ).toEqual(withoutFreeze);
+    const withoutFreeze = { ...queue };
+    delete (withoutFreeze as Partial<typeof queue>).freezeVariable;
+    valid.factory.mergeQueue = withoutFreeze;
+    expect(
+      loadProjectFile(
+        projectFixture(
+          testTempDir('project-factory-queue-nofreeze-'),
+          stringify(valid),
+        ),
+      ).factory.mergeQueue,
+    ).toEqual(withoutFreeze);
+  } finally {
+    stderr.mockRestore();
+    if (inherited === undefined) delete process.env[DEPRECATED_WARNED_ENV];
+    else process.env[DEPRECATED_WARNED_ENV] = inherited;
+  }
 
   for (const [label, invalid] of [
     ['missing-variable', { ...queue, variable: undefined }],
     ['empty-freeze', { ...queue, freezeVariable: '' }],
   ] as const) {
     const bad = parse(defaultProjectYaml()) as unknown as {
+      landing?: unknown;
       factory: Record<string, unknown>;
     };
+    delete bad.landing;
     bad.factory.mergeQueue = invalid;
     expect(() =>
       loadProjectFile(
@@ -1133,6 +1189,342 @@ test('accepts an optional factory.mergeQueue with optional freezeVariable and re
       ),
     ).toThrow('project.factory.mergeQueue');
   }
+});
+
+test('loads landing.queue for none, github and mergify with defaults and rejects invalid fields', () => {
+  const base = parse(defaultProjectYaml()) as ProjectFile;
+
+  const noneCfg = { ...base, landing: { queue: { engine: 'none' as const } } };
+  expect(
+    loadProjectFile(
+      projectFixture(testTempDir('project-landing-none-'), stringify(noneCfg)),
+      undefined,
+      { unknownFields: 'reject' },
+    ).landing,
+  ).toEqual({ queue: { engine: 'none' } });
+
+  const githubMin = {
+    ...base,
+    landing: { queue: { engine: 'github' as const } },
+  };
+  const githubCheckout = projectFixture(
+    testTempDir('project-landing-github-min-'),
+    stringify(githubMin),
+  );
+  const githubLoaded = loadProjectSnapshot(githubCheckout, undefined, {
+    unknownFields: 'reject',
+  });
+  expect(githubLoaded.config.landing).toEqual({
+    queue: { engine: 'github', branchPrefix: 'gh-readonly-queue/' },
+  });
+  expect(githubLoaded.warnings).toEqual([]);
+  const validateGithub = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--experimental-strip-types',
+      cliPath,
+      'validate',
+      githubCheckout,
+    ],
+    { encoding: 'utf8', timeout: 10_000 },
+  );
+  expect(validateGithub.status).toBe(0);
+  expect(validateGithub.stdout).toContain('valid factory configuration');
+  expect(validateGithub.stderr).not.toContain('warning:');
+
+  const githubFull = {
+    ...base,
+    landing: {
+      queue: {
+        engine: 'github' as const,
+        branchPrefix: 'custom-gh-queue/',
+        freezeVariable: 'GH_QUEUE_FREEZE',
+      },
+    },
+  };
+  expect(
+    loadProjectFile(
+      projectFixture(
+        testTempDir('project-landing-github-full-'),
+        stringify(githubFull),
+      ),
+      undefined,
+      { unknownFields: 'reject' },
+    ).landing,
+  ).toEqual(githubFull.landing);
+
+  const mergifyMin = {
+    ...base,
+    landing: { queue: { engine: 'mergify' as const } },
+  };
+  expect(
+    loadProjectFile(
+      projectFixture(
+        testTempDir('project-landing-mergify-min-'),
+        stringify(mergifyMin),
+      ),
+      undefined,
+      { unknownFields: 'reject' },
+    ).landing,
+  ).toEqual({
+    queue: {
+      engine: 'mergify',
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'MERGE_QUEUE',
+      value: 'mergify',
+    },
+  });
+
+  const mergifyCustom = {
+    ...base,
+    landing: {
+      queue: {
+        engine: 'mergify' as const,
+        variable: 'FACTORY_MERGE_QUEUE',
+        freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+      },
+    },
+  };
+  expect(
+    loadProjectFile(
+      projectFixture(
+        testTempDir('project-landing-mergify-custom-'),
+        stringify(mergifyCustom),
+      ),
+      undefined,
+      { unknownFields: 'reject' },
+    ).landing,
+  ).toEqual({
+    queue: {
+      engine: 'mergify',
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'FACTORY_MERGE_QUEUE',
+      value: 'mergify',
+      freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+    },
+  });
+
+  for (const [label, landing] of [
+    ['empty-landing', {}],
+    ['unknown-engine', { queue: { engine: 'custom' } }],
+    ['none-extra-field', { queue: { engine: 'none', bot: 'mergify[bot]' } }],
+    [
+      'github-mergify-field',
+      { queue: { engine: 'github', variable: 'MERGE_QUEUE' } },
+    ],
+    [
+      'mergify-empty-freeze',
+      { queue: { engine: 'mergify', freezeVariable: '' } },
+    ],
+  ] as const) {
+    const bad = { ...base, landing };
+    expect(() =>
+      loadProjectFile(
+        projectFixture(
+          testTempDir(`project-landing-bad-${label}-`),
+          stringify(bad),
+        ),
+        undefined,
+        { unknownFields: 'reject' },
+      ),
+    ).toThrow('project.landing');
+  }
+});
+
+test('rejects a project file that combines landing.queue with deprecated product.mergeQueue or factory.mergeQueue', () => {
+  const legacyProduct = {
+    bot: 'mergify[bot]',
+    branchPrefix: 'mergify/merge-queue/',
+    variable: 'MERGE_QUEUE',
+    value: 'mergify',
+  };
+  const legacyFactory = {
+    ...legacyProduct,
+    variable: 'FACTORY_MERGE_QUEUE',
+    freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+  };
+
+  for (const [label, mutate, expected] of [
+    [
+      'product-mergeQueue',
+      (cfg: ProjectFile) => {
+        cfg.product.mergeQueue = legacyProduct;
+      },
+      'project.landing.queue cannot be combined with deprecated product.mergeQueue; remove the old block',
+    ],
+    [
+      'factory-mergeQueue',
+      (cfg: ProjectFile) => {
+        cfg.factory.mergeQueue = legacyFactory;
+      },
+      'project.landing.queue cannot be combined with deprecated factory.mergeQueue; remove the old block',
+    ],
+    [
+      'both-mergeQueues',
+      (cfg: ProjectFile) => {
+        cfg.product.mergeQueue = legacyProduct;
+        cfg.factory.mergeQueue = legacyFactory;
+      },
+      'project.landing.queue cannot be combined with deprecated product.mergeQueue and factory.mergeQueue; remove the old blocks',
+    ],
+  ] as const) {
+    const combined = parse(defaultProjectYaml()) as ProjectFile;
+    mutate(combined);
+    const checkout = projectFixture(
+      testTempDir(`project-landing-conflict-${label}-`),
+      stringify(combined),
+    );
+    expect(() => loadProjectFile(checkout)).toThrow(expected);
+    expect(() =>
+      loadProjectFile(checkout, undefined, { unknownFields: 'reject' }),
+    ).toThrow(expected);
+  }
+});
+
+test('emits one deprecation warning per commit when loading deprecated mergeQueue blocks', () => {
+  const legacy = parse(defaultProjectYaml()) as ProjectFile;
+  delete legacy.landing;
+  legacy.product.mergeQueue = {
+    bot: 'mergify[bot]',
+    branchPrefix: 'mergify/merge-queue/',
+    variable: 'MERGE_QUEUE',
+    value: 'mergify',
+  };
+  legacy.factory.mergeQueue = {
+    bot: 'mergify[bot]',
+    branchPrefix: 'mergify/merge-queue/',
+    variable: 'FACTORY_MERGE_QUEUE',
+    value: 'mergify',
+    freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+  };
+  const checkout = projectFixture(
+    testTempDir('project-legacy-queue-warn-'),
+    stringify(legacy),
+  );
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  const inherited = process.env[DEPRECATED_WARNED_ENV];
+  try {
+    delete process.env[DEPRECATED_WARNED_ENV];
+    const silent = loadProjectSnapshot(checkout);
+    expect(silent.config).toStrictEqual(legacy);
+    expect(silent.deprecations).toEqual([
+      'product.mergeQueue is deprecated and will be removed in a future release; use landing.queue instead',
+      'factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo, so configure the separate factory repository in its own project file',
+    ]);
+    // Silent module loads keep stderr clean while returning deprecation lines.
+    expect(stderr.mock.calls).toHaveLength(0);
+
+    const first = loadProjectFile(checkout, undefined, {
+      warnDeprecations: true,
+    });
+    const second = loadProjectFile(checkout, undefined, {
+      warnDeprecations: true,
+    });
+    expect(first).toStrictEqual(legacy);
+    expect(second).toStrictEqual(legacy);
+    expect(stderr.mock.calls).toHaveLength(2);
+    expect(stderr.mock.calls.map(([line]) => String(line)).join('')).toBe(
+      'deprecation: product.mergeQueue is deprecated and will be removed in a future release; use landing.queue instead\n' +
+        'deprecation: factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo, so configure the separate factory repository in its own project file\n',
+    );
+  } finally {
+    stderr.mockRestore();
+    if (inherited === undefined) delete process.env[DEPRECATED_WARNED_ENV];
+    else process.env[DEPRECATED_WARNED_ENV] = inherited;
+  }
+
+  const validateLegacy = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--experimental-strip-types',
+      cliPath,
+      'validate',
+      checkout,
+    ],
+    { encoding: 'utf8', timeout: 10_000 },
+  );
+  expect(validateLegacy.status).toBe(0);
+  expect(validateLegacy.stdout).toContain('valid factory configuration');
+  expect(validateLegacy.stderr).toContain(
+    'deprecation: product.mergeQueue is deprecated',
+  );
+  expect(validateLegacy.stderr).toContain(
+    'deprecation: factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo',
+  );
+
+  // `crewmill config show` surfaces legacy mergeQueue deprecations in warnings.
+  const configShow = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--experimental-strip-types',
+      resolve(import.meta.dirname, '../factory.ts'),
+      'config',
+      'show',
+    ],
+    {
+      env: {
+        ...process.env,
+        FACTORY_PRODUCT_DIR: checkout,
+        FACTORY_HOME: testTempDir('project-legacy-config-show-'),
+      },
+      encoding: 'utf8',
+      timeout: 15_000,
+    },
+  );
+  expect(configShow.status, configShow.stderr).toBe(0);
+  expect(configShow.stderr).toBe('');
+  expect(JSON.parse(configShow.stdout).warnings).toEqual([
+    'product.mergeQueue is deprecated and will be removed in a future release; use landing.queue instead',
+    'factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo, so configure the separate factory repository in its own project file',
+  ]);
+
+  // Unknown future fields inside landing.queue are ignored by job readers
+  // (oneOf branch matching) and rejected by validate.
+  const futureQueue = parse(defaultProjectYaml()) as unknown as {
+    landing: { queue: Record<string, unknown> };
+  };
+  futureQueue.landing.queue = {
+    engine: 'github',
+    futureSetting: true,
+  };
+  const futureCheckout = projectFixture(
+    testTempDir('project-landing-future-'),
+    stringify(futureQueue),
+  );
+  const stderrFuture = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  const inheritedIgnored = process.env[FIELDS_WARNED_ENV];
+  try {
+    delete process.env[FIELDS_WARNED_ENV];
+    expect(loadProjectFile(futureCheckout).landing).toEqual({
+      queue: { engine: 'github', branchPrefix: 'gh-readonly-queue/' },
+    });
+    expect(
+      stderrFuture.mock.calls.map(([line]) => String(line)).join(''),
+    ).toContain('does not know a field in project.landing.queue');
+  } finally {
+    stderrFuture.mockRestore();
+    if (inheritedIgnored === undefined) delete process.env[FIELDS_WARNED_ENV];
+    else process.env[FIELDS_WARNED_ENV] = inheritedIgnored;
+  }
+  expect(() =>
+    loadProjectFile(futureCheckout, undefined, { unknownFields: 'reject' }),
+  ).toThrow('project.landing.queue');
+
+  // Operating overrides re-validate both landing.queue and legacy configs cleanly.
+  const modern = loadProjectFile(PRODUCT_DIR);
+  expect(
+    effectiveProjectConfig(modern, { maxBuilderSessions: 4 }).landing,
+  ).toEqual(modern.landing);
+  const legacyLoaded = loadProjectFile(checkout);
+  expect(
+    effectiveProjectConfig(legacyLoaded, { maxBuilderSessions: 4 }).factory
+      .mergeQueue,
+  ).toEqual(legacy.factory.mergeQueue);
 });
 
 test('accepts positive integer factory.branchUpdatesInFlight and factory.ciSlots and rejects invalid values', () => {

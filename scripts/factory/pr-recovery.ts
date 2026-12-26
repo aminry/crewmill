@@ -4,7 +4,7 @@ import { builderBranch, adoptableState, liveClaim, namedBy } from './claims.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { BUILDER_SEATS } from './builders.ts';
-import { readIssue } from './collectors/backlog.ts';
+import { taskStore } from './task-store/index.ts';
 import { readTail, type Paths } from './log.ts';
 import { LockBusyError, withLock } from './lock.ts';
 import type { FactoryState } from './fold.ts';
@@ -24,6 +24,7 @@ import {
   recoveryMessage,
   recoveryMatches,
   issueRecovery,
+  liveOwnerHolds,
   pullRecovery,
   sessionGone,
   type PullRecovery,
@@ -48,6 +49,8 @@ import { hasPendingQueueCommand } from './queue-command.ts';
 import { issuesNamedBy } from './task-runner.ts';
 import { eventProblem } from './schema.ts';
 
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
 export interface RecoveryTarget {
   repo: string;
   number: number;
@@ -57,6 +60,12 @@ export interface RecoveryTarget {
   factoryAdmission?: true;
   /** A hand-off from an owner that is not a builder (`PullRecovery.handoff`). */
   handoff?: true;
+  /**
+   * A hand-off from this live builder owner past its deadline
+   * (`PullRecovery.takeover`): only with `handoff`, and only while the owner
+   * marker still names `owner`.
+   */
+  takeover?: { owner: string };
 }
 
 /** null keeps normal delivery, true acknowledges recovery and false retries. */
@@ -326,10 +335,11 @@ export function recoveryStartable(
   const sessions = listedSessions(run);
   if (!sessions) return 'wait';
   const live = sessions.filter(({ status }) => !sessionGone(status));
-  // A hand-off's owner may be live only when it is the lead: the deadline was
-  // its consent. Any other live owner keeps its pull request (G6 round 1).
+  // A hand-off's owner may be live only when it is the lead, or a builder
+  // whose deadline passed (a takeover): the deadline was its consent. Any
+  // other live owner keeps its pull request (G6 round 1).
   if (
-    !(recovery.handoff && markers.role === 'lead') &&
+    liveOwnerHolds(recovery, markers.role) &&
     live.some(({ id }) => id === recovery.owner)
   )
     return 'stale';
@@ -392,8 +402,14 @@ export function recoverPull(
     // only in their posting pass. Until red retries have durable suppression,
     // use ordinary red delivery and verified dequeue recovery for these projects.
     if (notice.kind === 'red' && OPS_HOOKS.testAreas) return null;
+    const { takeover, ...rest } = target;
     if (
-      !readRecovery({ ...target, owner: null }) ||
+      !readRecovery({
+        ...rest,
+        owner: null,
+        ...(takeover ? { takeover: true } : {}),
+      }) ||
+      (takeover && !UUID.test(takeover.owner)) ||
       (repo !== PRODUCT.repo && !factoryNamesIssues())
     )
       return null;
@@ -405,13 +421,19 @@ export function recoverPull(
     if (read === null) return false;
     if (!read) return null;
     const { pull, markers } = read;
+    // A takeover is of the owner its deadline was given to, and of no other.
+    if (takeover && markers.owner !== takeover.owner) return null;
     const sessions = listedSessions(run);
     if (!sessions) return false;
     const live = sessions.filter(({ status }) => !sessionGone(status));
     // A hand-off from the lead's own pull request is not held by the lead
-    // being live; any other live owner still holds it.
+    // being live, nor a takeover by its builder owner; any other live owner
+    // still holds it.
     const liveOwner = (active: typeof live) =>
-      !(target.handoff && markers.role === 'lead') &&
+      liveOwnerHolds(
+        { handoff: target.handoff, ...(takeover ? { takeover: true } : {}) },
+        markers.role,
+      ) &&
       active.some(({ id, labels }) =>
         markers.owner
           ? id.startsWith(markers.owner.slice(0, 8))
@@ -443,6 +465,7 @@ export function recoverPull(
       notice,
       owner: markers.owner ?? null,
       ...(target.handoff ? { handoff: true as const } : {}),
+      ...(takeover ? { takeover: true as const } : {}),
     };
     const initial = current(paths);
     const issues = pullLinkedIssues(repo, pull.body, pull.head.ref, initial);
@@ -455,9 +478,10 @@ export function recoverPull(
     )
       return null;
     if (pull.labels.some(({ name }) => name === 'queued')) return false;
+    const store = taskStore(run);
     const open: string[] = [];
     for (const issue of issues) {
-      const fresh = readIssue(run, issue);
+      const fresh = store.get(issue);
       if (!fresh) return false;
       if (fresh.state === 'open') open.push(issue);
     }
@@ -554,13 +578,15 @@ export function recoverPull(
           for (const issue of open) {
             const subject = `issue:${issue}`;
             const claim = state.subjects[subject]!.fields.claimed_by;
-            // Never clear a claim if a live session could be its holder.
+            // Never clear a claim if a live session could be its holder,
+            // but for a takeover's owner, told to stop before this was
+            // recorded.
             const short =
               typeof claim === 'string' ? claim.split(':')[1] : undefined;
             const release =
               !!markers.owner &&
               short === markers.owner.slice(0, 8) &&
-              !live.some(({ id }) => id.startsWith(short));
+              (!!takeover || !live.some(({ id }) => id.startsWith(short)));
             drafts.push({
               by: 'collector:recycle',
               op: 'set',

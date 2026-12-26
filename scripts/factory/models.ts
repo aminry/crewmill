@@ -2,17 +2,18 @@
 // work kind), for `crewmill models` and the weekly cost report (issue #348).
 //
 // Reads local factory records only (events.jsonl, task-costs.json,
-// cost-snapshots.jsonl, review-sessions.json / review-sessions-archive.jsonl,
+// cost-snapshots.jsonl, review-sessions.json and the review archive,
 // and single-PR changed paths from the local project checkout's git log):
 // zero GitHub API calls, and no dependency on single-project `project.ts`
 // globals so one command can aggregate every registered project.
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gitEnvironment } from './project-bootstrap.ts';
+import { readArchiveSlice, reviewArchiveFiles } from './review-archive.ts';
 import { withSecondSeats } from './project-roles.ts';
 import type { ProjectFile, WorkKindsConfig } from './project-types.ts';
 import { realRunner, type Runner } from './runner.ts';
-import { standardListPrice } from './tokens.ts';
+import { standardListPrice, utcDayOf } from './prices.ts';
 
 /** Normalized model identifier: strips any leading `provider/` prefix. */
 export function normalizeModel(raw: string | null | undefined): string {
@@ -490,6 +491,15 @@ export function readLandedPrPaths(
   return result;
 }
 
+const refusedArchive = (error: unknown) =>
+  (error as NodeJS.ErrnoException).code === 'ELOOP' ||
+  (error instanceof Error &&
+    error.message === 'Unreadable review session archive');
+
+/**
+ * A repository's review rows, live and archived: every archive file, since
+ * whether a project has review rows at all decides how rounds are counted.
+ */
 function readReviewRows(home: string, repo: string): ReviewRow[] {
   const byId = new Map<string, ReviewRow>();
   const anonymous: ReviewRow[] = [];
@@ -498,20 +508,23 @@ function readReviewRows(home: string, repo: string): ReviewRow[] {
     if (row.id) byId.set(row.id, row);
     else anonymous.push(row);
   };
-  const archivePath = join(home, 'review-sessions-archive.jsonl');
-  if (existsSync(archivePath)) {
-    for (const line of readFileSync(archivePath, 'utf8').split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        ingest(JSON.parse(line) as ReviewRow);
-      } catch {
-        // Skip malformed archive line.
-      }
-    }
-  }
+  // The live file first, as review-request.ts reads it, so a compaction
+  // between the reads never hides a row; a live row wins over its archived copy.
   const current = readJsonIfPresent<ReviewRow[]>(
     join(home, 'review-sessions.json'),
   );
+  for (const file of reviewArchiveFiles(home)) {
+    let values: unknown[];
+    try {
+      values = readArchiveSlice(file).values;
+    } catch (error) {
+      // A file that is not a regular one (a symlink, a folder) is left out of
+      // the report; any other failure to read stops it, as before.
+      if (!refusedArchive(error)) throw error;
+      continue;
+    }
+    for (const value of values) ingest(value as ReviewRow);
+  }
   if (Array.isArray(current)) {
     for (const row of current) ingest(row);
   }
@@ -581,22 +594,28 @@ function readSnapshotCosts(
   return { listBySid, paseoBySid };
 }
 
+/** A session's token totals at list price on `day`, the UTC day it ended. */
 function tokenFallbackDollars(
   model: string,
   tokens: TaskCostEntry['tokens'],
+  day: string,
 ): number | null {
   if (!tokens) return null;
   const input = tokens.input ?? 0;
   const cached = tokens.cached ?? 0;
   const output = tokens.output ?? 0;
   if (input === 0 && cached === 0 && output === 0) return null;
-  return standardListPrice(model, {
-    input: Math.max(0, input - cached),
-    write5m: 0,
-    write1h: 0,
-    read: cached,
-    output,
-  });
+  return standardListPrice(
+    model,
+    {
+      input: Math.max(0, input - cached),
+      write5m: 0,
+      write1h: 0,
+      read: cached,
+      output,
+    },
+    day,
+  );
 }
 
 function readLiveAgentSids(home: string): Set<string> {
@@ -1120,7 +1139,12 @@ export function collectProjectModelData(
     ) {
       cost = session.tc.cost;
     } else {
-      const tokCost = tokenFallbackDollars(model, session.tc?.tokens);
+      // A whole session's totals, priced on the UTC day it ended (or started,
+      // with no end that reads as a time); with neither, they have no price.
+      const day = utcDayOf(Date.parse(resolvedEnd ?? '')) ?? utcDayOf(startMs);
+      const tokCost = day
+        ? tokenFallbackDollars(model, session.tc?.tokens, day)
+        : null;
       if (tokCost !== null) {
         cost = tokCost;
       } else {
@@ -1349,7 +1373,7 @@ export function collectProjectModelData(
     prWorkType.set(prNum, { role, kind });
   }
 
-  // G5 reviews from review-sessions.json + review-sessions-archive.jsonl.
+  // G5 reviews from review-sessions.json and the review archive.
   const reviewRows = readReviewRows(home, config.product.repo);
   const g5Rounds = new Map<string, number>();
   const g5Changes = new Set<string>();
@@ -1864,7 +1888,7 @@ export function renderModelsReport(report: MultiProjectModelReport): string {
     'How this is measured: builder sessions come from recycle notes in `events.jsonl`, joined with `task-costs.json` and issue claims; revived sessions inherit their predecessor issue.',
     'Outcome rate counts issues landed while held by a model over all finished issues it worked (excluding in-flight issues); mixed issues are owned by the model with the most session hours.',
     'Builder dollars use list-price token estimates from `cost-snapshots.jsonl` (falling back to `task-costs.json` dollars or token list prices), divided by landed issues so unfinished work counts.',
-    'G5 rounds and CHANGES share use finished code reviews in `review-sessions.json` (and `review-sessions-archive.jsonl`), excluding proof-plan reviews; escapes come from `collector:escapes` (`Caused by: #<PR>`) attributed to the PR builder model.',
+    'G5 rounds and CHANGES share use finished code reviews in `review-sessions.json` and the review archive, excluding proof-plan reviews; escapes come from `collector:escapes` (`Caused by: #<PR>`) attributed to the PR builder model.',
     'Churn counts early closures and left-behind revivals per 10 session-hours; 8-hour hard stops are counted separately.',
   );
   return `${lines.join('\n')}\n`;

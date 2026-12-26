@@ -1,6 +1,6 @@
-import { lstatSync, mkdirSync } from 'node:fs';
+import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { paseoProjectIdAt } from './local-settings.ts';
 import type { FactoryState } from './fold.ts';
 import {
@@ -20,9 +20,11 @@ import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { STEP_LIMIT, untimedSteps, type PassSteps } from './pass-watchdog.ts';
 import { ensureRoot, sharedRoot, type Paths } from './log.ts';
 import { Router } from './router.ts';
+import { currentProviders } from './runtime-providers.ts';
 import { current, record, type Draft } from './state.ts';
 import { readUsageHistory } from './usage.ts';
 import {
+  FACTORY,
   GATES,
   isBuilderRole,
   PRODUCT,
@@ -31,7 +33,11 @@ import {
   TASK_PROJECT,
 } from './project.ts';
 import type { ReviewSessionSettings } from './project-types.ts';
-import { earlierVerdicts } from './review-findings.ts';
+import {
+  earlierVerdicts,
+  gateVerdicts,
+  parseFindings,
+} from './review-findings.ts';
 import { reviewerLogin } from './review-gates-owed.ts';
 import { reviewPrompt } from './review-prompt.ts';
 import { fetchedDeltaReader, type OwnDeltaReader } from './review-delta.ts';
@@ -50,13 +56,19 @@ import {
 import {
   compactLoadedReviews,
   forkHead,
+  failedAsksAgain,
   getReviewPull,
   occupiesSlot,
+  OTHER_PROJECT_PULL,
+  otherProjectPull,
   readReviews,
   requestTier,
+  REVIEW_START_ATTEMPTS,
+  REVIEW_START_GIVE_UP_MS,
   REVIEW_LABEL,
   REVIEW_LOCK_WAIT,
   REVIEW_VERDICT_GRACE,
+  reviewRequestMarkers,
   reviewTarget,
   reviewsEnabled,
   reviewableHead,
@@ -76,7 +88,15 @@ import {
   type PendingLaunch,
   type ProjectCaps,
 } from './session-caps.ts';
-import { json, type Runner } from './runner.ts';
+import {
+  RuntimeError,
+  runtimeFor,
+  sessionNotFound,
+  type AgentRuntime,
+  type SessionDetail,
+  type SessionSpec,
+} from './runtime/index.ts';
+import type { Runner } from './runner.ts';
 import { sendBehavior } from './send.ts';
 import { ensureScratchRoot } from './scratch.ts';
 import { readSeatState, readStoppedRoles } from './seat-state.ts';
@@ -97,6 +117,7 @@ interface Workspace {
 interface Deps {
   paths: Paths;
   run: Runner;
+  runtime?: AgentRuntime;
   now: () => Date;
   scratch: string;
   mode: 'dry' | 'on';
@@ -132,26 +153,29 @@ const TURN_GRACE = 15 * 60_000;
 const SETTLED_FOR = 10 * 60_000;
 /** How often a session that stays unreconcilable is named again. */
 const TROUBLE_REPEAT = 60 * 60_000;
-const LAUNCH_ATTEMPTS = 3;
+/** How long the standalone supervisor stays down before a pass says so. */
+const SUPERVISOR_DOWN_GRACE = 2 * 60_000;
+const LAUNCH_ATTEMPTS = REVIEW_START_ATTEMPTS;
 const START_RETRY = 5 * 60_000;
+
+/** The first line of why a start failed, bounded, for the job's log. */
+const startError = (error: unknown) =>
+  (error instanceof Error ? error.message : String(error))
+    .split('\n')[0]!
+    .slice(0, 200);
 
 /** What a review session reads when its verdict was refused for naming a project. */
 export const REWORD_PROMPT =
   'Your verdict was not posted: it named a project, and the factory\'s repository is public. Reword the verdict file so it names no project, its repository or a check name that holds one (say "a project" or "the first registered project"), keep every finding, and run the same crewmill verdict command again. Then end the turn.';
 
 /** Ask the session once to reword its refused verdict; false when the message did not go. */
-function askToReword(run: Runner, agent: string) {
-  return (
-    run('paseo', [
-      'send',
-      agent,
-      REWORD_PROMPT,
-      '--behavior',
-      // From the job, with no agent sender, Paseo takes `steer` (send.ts).
-      sendBehavior(process.env),
-      '--no-wait',
-    ]).code === 0
-  );
+function askToReword(runtime: AgentRuntime, agent: string) {
+  return runtime.send(
+    agent,
+    REWORD_PROMPT,
+    // From the job, with no agent sender, Paseo takes `steer` (send.ts).
+    sendBehavior(process.env),
+  ).delivered;
 }
 
 const occupant = (agent: Agent, review: ReviewRequest) =>
@@ -161,13 +185,38 @@ const occupant = (agent: Agent, review: ReviewRequest) =>
   agent.workspaceId === review.workspace &&
   UUID.test(agent.id);
 
-const workspaces = (run: Runner) =>
-  json<Workspace[]>(run, 'paseo', [
-    'workspace',
-    'ls',
-    '--background',
-    '--json',
-  ]);
+/** The installation's runtime: Paseo, or the standalone runtime. */
+const reviewRuntime = (
+  deps: Pick<Deps, 'run' | 'runtime'> & Partial<Pick<Deps, 'paths'>>,
+): AgentRuntime =>
+  runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    ...(deps.paths ? { root: sharedRoot(deps.paths) } : {}),
+  });
+
+/**
+ * Whether a runtime's workspace folder is this one. The standalone runtime
+ * keeps a folder's real path, so a scratch root reached through a link
+ * still matches; the root is resolved, not the folder, which may be gone by
+ * the time its review is retired.
+ */
+function sameFolder(listed: string, folder: string): boolean {
+  if (listed === folder) return true;
+  try {
+    return listed === join(realpathSync(dirname(folder)), basename(folder));
+  } catch {
+    return false;
+  }
+}
+
+const workspaces = (runtime: AgentRuntime): Workspace[] =>
+  runtime.workspace
+    .list()
+    .flatMap((one) =>
+      typeof one.id === 'string' && typeof one.cwd === 'string'
+        ? [{ workspaceId: one.id, cwd: one.cwd }]
+        : [],
+    );
 
 /**
  * The Paseo project a review workspace opens in: the configured one, else the
@@ -178,17 +227,57 @@ export function reviewProjectId(
   run: Runner,
   configured: string,
   checkout: string,
+  runtime?: AgentRuntime,
 ) {
   if (configured) return configured;
-  return paseoProjectIdAt(
-    json<unknown>(run, 'paseo', ['project', 'ls', '--json']),
-    checkout,
-  );
+  return paseoProjectIdAt(runtimeFor(run, { runtime }).projects(), checkout);
+}
+
+/** What a review session starts with: the gate's entry, the review's labels and environment, and its prompt. */
+export function reviewSessionSpec({
+  review,
+  role,
+  entry,
+  title,
+  workspace,
+  scratch,
+  home,
+  prompt,
+}: {
+  review: Pick<ReviewRequest, 'id' | 'reviewer'>;
+  role: string;
+  entry: Entry;
+  title: string;
+  workspace: string;
+  scratch: string;
+  home: string;
+  prompt: string;
+}): SessionSpec {
+  return {
+    role,
+    title,
+    entry,
+    workspace,
+    labels: {
+      team: TASK_PROJECT.team,
+      role,
+      [REVIEW_LABEL]: review.id,
+    },
+    env: {
+      FACTORY_AGENT_ROLE: review.reviewer,
+      FACTORY_SCRATCH: scratch,
+      FACTORY_HOME: home,
+      ...(process.env.FACTORY_PROJECT_ID
+        ? { FACTORY_PROJECT_ID: process.env.FACTORY_PROJECT_ID }
+        : {}),
+    },
+    prompt,
+  };
 }
 
 /** Exported for its test; `configured` is the project file's or installation's ID. */
 export function openWorkspace(
-  deps: Pick<Deps, 'run'>,
+  deps: Pick<Deps, 'run' | 'runtime'> & Partial<Pick<Deps, 'paths'>>,
   cwd: string,
   title: string,
   configured = PRODUCT.paseoProjectId,
@@ -201,38 +290,43 @@ export function openWorkspace(
   const dir = lstatSync(cwd);
   if (!dir.isDirectory() || dir.uid !== process.getuid!() || dir.mode & 0o077)
     return;
-  const known = workspaces(deps.run).filter((one) => one.cwd === cwd);
+  const runtime = reviewRuntime(deps);
+  const known = workspaces(runtime).filter((one) => sameFolder(one.cwd, cwd));
   if (known.length > 1)
     throw new Error('More than one review workspace uses the same folder');
-  const project = known[0]
-    ? configured
-    : reviewProjectId(deps.run, configured, join(homedir(), PRODUCT.checkout));
-  if (!known[0] && !project) return;
-  const workspace =
-    known[0] ??
-    json<Workspace>(deps.run, 'paseo', [
-      'workspace',
-      'create',
-      '--isolation',
-      'local',
-      '--path',
-      cwd,
-      '--project',
-      project,
-      '--title',
-      title,
-      '--json',
-    ]);
-  return WORKSPACE.test(workspace.workspaceId) && workspace.cwd === cwd
-    ? workspace.workspaceId
+  // A new Paseo workspace opens in a Paseo project; the standalone runtime's
+  // is the folder alone.
+  const project =
+    !known[0] && runtime.kind === 'paseo'
+      ? reviewProjectId(
+          deps.run,
+          configured,
+          join(homedir(), PRODUCT.checkout),
+          runtime,
+        )
+      : undefined;
+  if (project === '') return;
+  const workspace = known[0]
+    ? { id: known[0].workspaceId, cwd: known[0].cwd }
+    : runtime.workspace.create({
+        isolation: 'local',
+        path: cwd,
+        ...(project ? { project } : {}),
+        title,
+      });
+  return workspace.id &&
+    WORKSPACE.test(workspace.id) &&
+    workspace.cwd &&
+    sameFolder(workspace.cwd, cwd)
+    ? workspace.id
     : undefined;
 }
 
-const listAgents = (run: Runner): Agent[] => {
-  const listed = json<Agent[]>(run, 'paseo', ['ls', '--json', '--background']);
+const listAgents = (runtime: AgentRuntime): Agent[] => {
+  const listed = runtime.list();
   if (!Array.isArray(listed))
     throw new Error('Unreadable review session listing');
-  return listed;
+  return listed as Agent[];
 };
 
 /**
@@ -266,7 +360,8 @@ function installationBlocked(
 
 /**
  * What a start did with its row: `launched` took a review slot, `stale` marked
- * a superseded request without launching, `held` put the row back for the next
+ * a superseded request without launching, `refused` gave up another project's
+ * pull request without launching (`otherProjectPull`), `held` put the row back for the next
  * pass (the account has no room or the cap listing could not be read), `busy`
  * put it back because `installation-launch.lock` was busy past its bounded
  * wait, `lock-error` put it back because `installation-launch.lock` could not
@@ -276,7 +371,13 @@ function installationBlocked(
 type StartOutcome =
   | {
       outcome:
-        'launched' | 'stale' | 'held' | 'busy' | 'lock-error' | 'unconfirmed';
+        | 'launched'
+        | 'stale'
+        | 'refused'
+        | 'held'
+        | 'busy'
+        | 'lock-error'
+        | 'unconfirmed';
     }
   | { outcome: 'capped'; wait: InstallationCapWait };
 
@@ -365,6 +466,21 @@ function startReview(
   }
   if (pull.state !== 'open' || head !== review.head)
     throw new Error('Unreadable review head');
+  // Another project's pull request in the shared factory repository: its own
+  // desk serves it, and asking again here would fail the same way.
+  if (otherProjectPull(review.repo, pull)) {
+    edit(review, (current, save) => {
+      delete current.retryAt;
+      current.status = 'failed';
+      current.unstarted = 'other-project';
+      current.finishedAt = deps.now().toISOString();
+      save();
+    });
+    deps.out(
+      `REVIEW ACTION: did not start ${review.reviewer} ${reviewTarget(review)} at ${review.head}: ${OTHER_PROJECT_PULL}`,
+    );
+    return { outcome: 'refused' };
+  }
 
   const comments = issueCommentsRest(deps.run, review.number, review.repo);
   const earlier = earlierVerdicts(comments, review, reviewerLogin(review.repo));
@@ -412,6 +528,9 @@ function startReview(
     current.status = 'starting';
     current.attempts += 1;
     current.startedAt = deps.now().toISOString();
+    // It got past every read: the failures before it were not in a row.
+    delete current.startFailures;
+    delete current.failingSince;
     save();
   });
   const workspace = review.workspace ?? openWorkspace(deps, cwd, title);
@@ -454,54 +573,31 @@ function startReview(
     return { outcome: 'held' };
   }
   const launchAgent = (): StartOutcome => {
-    const env = { ...process.env };
-    delete env.PASEO_AGENT_ID;
-    const started = deps.run(
-      'paseo',
-      [
-        'run',
-        '--no-wait',
-        '--title',
-        title,
-        '--provider',
-        `${entry.provider}/${entry.model}`,
-        '--thinking',
-        entry.thinking,
-        '--mode',
-        entry.mode,
-        '--workspace',
-        workspace,
-        '--label',
-        `team=${TASK_PROJECT.team}`,
-        '--label',
-        `role=${role}`,
-        '--label',
-        `${REVIEW_LABEL}=${review.id}`,
-        '--env',
-        `FACTORY_AGENT_ROLE=${review.reviewer}`,
-        '--env',
-        `FACTORY_SCRATCH=${root.root}`,
-        '--env',
-        `FACTORY_HOME=${deps.paths.root}`,
-        ...(process.env.FACTORY_PROJECT_ID
-          ? ['--env', `FACTORY_PROJECT_ID=${process.env.FACTORY_PROJECT_ID}`]
-          : []),
-        '--json',
-        prompt,
-      ],
-      { env },
-    );
-    // If the response was lost, the next pass adopts the agent by its unique label and workspace.
-    if (started.code !== 0) {
-      capGuard?.recordLaunch(undefined, role);
-      return { outcome: 'unconfirmed' };
+    let agent: string | undefined;
+    try {
+      agent = reviewRuntime(deps).start(
+        reviewSessionSpec({
+          review,
+          role,
+          entry,
+          title,
+          workspace,
+          scratch: root.root,
+          home: deps.paths.root,
+          prompt,
+        }),
+      ).id;
+    } catch (error) {
+      if (!(error instanceof RuntimeError)) throw error;
+      // A start refused before running asked for nothing: the row goes back
+      // to the queue as a failed start, with no unconfirmed launch to hold.
+      if (error.reason !== 'command-failed') {
+        rollbackStart();
+        throw error;
+      }
+      agent = undefined;
     }
-    const result = JSON.parse(started.stdout) as {
-      id?: string;
-      agentId?: string;
-      Id?: string;
-    };
-    const agent = result.agentId ?? result.id ?? result.Id;
+    // If the response was lost, the next pass adopts the agent by its unique label and workspace.
     if (!agent || !UUID.test(agent)) {
       capGuard?.recordLaunch(undefined, role);
       return { outcome: 'unconfirmed' };
@@ -570,12 +666,60 @@ function startReview(
   }
 }
 
-interface InspectedReview {
-  Id?: string;
-  Archived?: boolean;
-  CreatedAt?: string;
-  Model?: string;
-  LastUsage?: { CostUsd?: number };
+/**
+ * What the runtime says of a review's session that its listing does not show:
+ * `archived`, `missing` (it answered that it has no such session, as after a
+ * daemon restart lost it), or undefined (it holds the session, or holds
+ * another under that ID). A read that fails throws, so the pass tries again.
+ */
+function unlistedSession(
+  runtime: AgentRuntime,
+  id: string,
+): 'archived' | 'missing' | undefined {
+  let inspected: SessionDetail;
+  try {
+    inspected = runtime.inspect(id);
+  } catch (error) {
+    if (sessionNotFound(error)) return 'missing';
+    throw error;
+  }
+  return inspected.id === id && inspected.archived === true
+    ? 'archived'
+    : undefined;
+}
+
+/**
+ * The verdict a review's session posted on GitHub: the one its row recorded
+ * with the comment's ID, or else the reviewer's comment on the review's head
+ * that ends with this request's marker. `crewmill verdict` saves the word
+ * before it posts and the comment's ID after, so a session lost in between
+ * may have posted one it never recorded; a row with no word posted none.
+ */
+function postedVerdict(
+  deps: Pick<Deps, 'run'>,
+  review: ReviewRequest,
+): ReviewRequest['verdict'] | undefined {
+  if (!review.verdict) return undefined;
+  if (review.verdict.id !== undefined) return review.verdict;
+  const markers = reviewRequestMarkers(review.id);
+  const comments = issueCommentsRest(deps.run, review.number, review.repo);
+  const posted = gateVerdicts(comments, review, FACTORY.reviewerLogin)
+    .filter(
+      (verdict) =>
+        verdict.head === review.head &&
+        verdict.id !== undefined &&
+        Number.isSafeInteger(verdict.id) &&
+        verdict.id > 0 &&
+        markers.some((marker) => verdict.body.trimEnd().endsWith(marker)),
+    )
+    .at(-1);
+  if (!posted) return undefined;
+  const findings = parseFindings(posted.body);
+  return {
+    word: posted.word,
+    id: posted.id!,
+    ...(findings ? { findings } : {}),
+  };
 }
 
 function retireReview(
@@ -602,6 +746,7 @@ function retireReview(
   )
     return;
   const workspace = review.workspace;
+  const runtime = reviewRuntime(deps);
   let known: Workspace | undefined;
   if (workspace) {
     if (
@@ -610,23 +755,31 @@ function retireReview(
       )
     )
       return;
-    known = workspaces(deps.run).find((one) => one.workspaceId === workspace);
-    if (known && known.cwd !== join(deps.scratch, `review-${review.id}`))
-      return;
-  }
-  if (review.agent) {
-    const inspected = json<InspectedReview>(deps.run, 'paseo', [
-      'inspect',
-      review.agent,
-      '--json',
-    ]);
+    known = workspaces(runtime).find((one) => one.workspaceId === workspace);
     if (
-      inspected.Id !== review.agent ||
-      typeof inspected.Archived !== 'boolean'
+      known &&
+      !sameFolder(known.cwd, join(deps.scratch, `review-${review.id}`))
     )
       return;
-    if (!inspected.Archived && !agent) return;
-    const amount = inspected.LastUsage?.CostUsd;
+  }
+  // A session the runtime no longer has needs no archive, and has no cost
+  // left to read.
+  let inspected: SessionDetail | undefined;
+  if (review.agent) {
+    try {
+      inspected = runtime.inspect(review.agent);
+    } catch (error) {
+      if (!sessionNotFound(error) || agent) throw error;
+    }
+  }
+  if (review.agent && inspected) {
+    if (
+      inspected.id !== review.agent ||
+      typeof inspected.archived !== 'boolean'
+    )
+      return;
+    if (!inspected.archived && !agent) return;
+    const amount = inspected.cost;
     if (
       !review.cost &&
       typeof amount === 'number' &&
@@ -638,32 +791,36 @@ function retireReview(
         current.cost = {
           amount,
           at: now,
-          model: inspected.Model ?? 'unknown',
-          created: inspected.CreatedAt ?? current.startedAt ?? now,
+          model: inspected.model ?? 'unknown',
+          created: inspected.createdAt ?? current.startedAt ?? now,
         };
         save();
       });
     }
     if (
-      !inspected.Archived &&
-      deps.run('paseo', [
-        'archive',
-        review.agent,
-        ...(force ? ['--force'] : []),
-      ]).code !== 0
+      !inspected.archived &&
+      !written(() => runtime.archive(review.agent!, { force }))
     )
       return;
   }
-  if (
-    known &&
-    deps.run('paseo', ['workspace', 'archive', known.workspaceId]).code !== 0
-  )
+  if (known && !written(() => runtime.workspace.archive(known.workspaceId)))
     return;
   edit(review, (current, save) => {
     if (current.archivedAt) return;
     current.archivedAt = now;
     save();
   });
+}
+
+/** Whether a runtime write was made; a refused one is tried again on the next pass. */
+function written(write: () => void): boolean {
+  try {
+    write();
+    return true;
+  } catch (error) {
+    if (error instanceof RuntimeError) return false;
+    throw error;
+  }
 }
 
 export function tickReviews(deps: Deps) {
@@ -692,6 +849,12 @@ export function tickReviews(deps: Deps) {
           now: deps.now(),
           inactiveRoles: deps.inactiveRoles,
           state: fold(),
+          providers: () =>
+            currentProviders(
+              reviewRuntime(deps),
+              sharedRoot(deps.paths),
+              deps.now(),
+            ),
         }),
     ));
   // The urgency of the due reviews comes from the same fold as the router's,
@@ -778,23 +941,42 @@ export function tickReviews(deps: Deps) {
       }
       const baseDispatch = (): Pick<
         Dispatch,
-        'job' | 'recycle' | 'compactTroubleLoggedAt'
+        | 'job'
+        | 'recycle'
+        | 'compactTroubleLoggedAt'
+        | 'supervisorTroubleLoggedAt'
       > => ({
         ...(dispatch.job ? { job: dispatch.job } : {}),
         ...(dispatch.recycle ? { recycle: dispatch.recycle } : {}),
         ...(dispatch.compactTroubleLoggedAt
           ? { compactTroubleLoggedAt: dispatch.compactTroubleLoggedAt }
           : {}),
+        ...(dispatch.supervisorTroubleLoggedAt
+          ? { supervisorTroubleLoggedAt: dispatch.supervisorTroubleLoggedAt }
+          : {}),
       });
       if (rows.every((row) => row.archivedAt)) {
         writeDispatch(deps.paths, { ...baseDispatch(), noRoom: [] });
         return;
       }
-      const listed = listAgents(deps.run);
+      const runtime = reviewRuntime(deps);
+      const listed = listAgents(runtime);
+      /** Whoever waits for a request that will get no verdict is told, once: as the pass makes it `failed`. */
+      const tellLost = (review: ReviewRequest) => {
+        try {
+          step(`tell about review ${review.id}`, () => deps.lost?.(review));
+        } catch {
+          deps.out(
+            `REVIEW ACTION: could not tell the builder about ${review.reviewer} ${reviewTarget(review)}`,
+          );
+        }
+      };
       const wasFailed = new Set(
         rows.filter((row) => row.status === 'failed').map((row) => row.id),
       );
       const retiredAgents = new Set<string>();
+      /** Rows a lost session's posted verdict settled: whoever waits is told of it as of a lost one. */
+      const settledLost = new Set<string>();
       try {
         for (const review of rows) {
           if (review.archivedAt || review.status === 'queued') continue;
@@ -831,30 +1013,56 @@ export function tickReviews(deps: Deps) {
                     TURN_GRACE
                   )
                     return;
-                  const known = workspaces(deps.run).find(
-                    (one) =>
-                      one.cwd === join(deps.scratch, `review-${review.id}`),
+                  const known = workspaces(runtime).find((one) =>
+                    sameFolder(
+                      one.cwd,
+                      join(deps.scratch, `review-${review.id}`),
+                    ),
                   );
-                  retire = editReview(review, (current, save) => {
-                    if (current.status !== 'starting') return false;
+                  const putBack = editReview(review, (current, save) => {
+                    if (current.status !== 'starting') return undefined;
                     if (known && WORKSPACE.test(known.workspaceId))
                       current.workspace = known.workspaceId;
                     current.status =
                       current.attempts < LAUNCH_ATTEMPTS ? 'queued' : 'failed';
-                    if (current.status === 'failed')
+                    if (current.status === 'failed') {
                       current.finishedAt = deps.now().toISOString();
+                      current.unstarted = 'start-failed';
+                    }
                     save();
-                    return current.status === 'failed';
+                    return current.status;
                   });
+                  retire = putBack === 'failed';
+                  if (putBack)
+                    deps.out(
+                      `REVIEW ACTION: no session appeared for ${review.reviewer} ${reviewTarget(review)} at ${review.head} within ${TURN_GRACE / 60_000} min of launch ${review.attempts} of ${LAUNCH_ATTEMPTS}${
+                        retire ? '; gave up' : '; launching again'
+                      }`,
+                    );
                 }
               }
+              // What the runtime says of a session its listing no longer
+              // shows. A missing one counts as settled, so a review fails only
+              // once every pass for SETTLED_FOR found it missing: a runtime
+              // that answers so for a moment does not lose a live review.
+              const unlisted =
+                review.status === 'active' && !agent && review.agent
+                  ? unlistedSession(runtime, review.agent)
+                  : undefined;
+              const missing = unlisted === 'missing';
               const settled =
                 agent?.status === 'idle' ||
                 agent?.status === 'closed' ||
-                agent?.status === 'error';
+                agent?.status === 'error' ||
+                missing;
               // A settled session may only be between turns, waiting for work of its
               // own: it has ended when it stays so. An archived one has ended.
-              if (review.status === 'active' && agent) {
+              // An unlisted one the runtime still answers for is not settled,
+              // so a gone session's ten minutes start again.
+              if (
+                review.status === 'active' &&
+                (agent || (review.agent && unlisted !== 'archived'))
+              ) {
                 if (settled && !review.settledAt) {
                   editReview(review, (current, save) => {
                     if (current.status !== 'active' || current.settledAt)
@@ -873,17 +1081,6 @@ export function tickReviews(deps: Deps) {
               }
               const past = (since: string | undefined, span: number) =>
                 deps.now().getTime() - Date.parse(since ?? '') >= span;
-              const archived = () => {
-                if (agent || !review.agent) return false;
-                const inspected = json<InspectedReview>(deps.run, 'paseo', [
-                  'inspect',
-                  review.agent,
-                  '--json',
-                ]);
-                return (
-                  inspected.Id === review.agent && inspected.Archived === true
-                );
-              };
               const ended =
                 review.status === 'active' &&
                 settled &&
@@ -906,14 +1103,53 @@ export function tickReviews(deps: Deps) {
                   save();
                   return true;
                 }) &&
-                askToReword(deps.run, agent.id)
+                askToReword(runtime, agent.id)
               ) {
                 deps.out(
                   `REVIEW: asked ${review.reviewer} ${reviewTarget(review)} to reword a verdict that named a project`,
                 );
                 return;
               }
-              if (ended || (review.status === 'active' && archived())) {
+              // A session the runtime lost may have posted its verdict before
+              // it went: that comment stands, so the row settles from it, and
+              // the review fails only when it posted none.
+              if (ended && missing) {
+                const read = postedVerdict(deps, review);
+                const outcome = editReview(review, (current, save) => {
+                  if (current.status !== 'active') return undefined;
+                  // A comment ID recorded since the read counts as well.
+                  const posted =
+                    read ??
+                    (current.verdict?.id !== undefined
+                      ? current.verdict
+                      : undefined);
+                  current.ended = 'agent-lost';
+                  current.finishedAt = deps.now().toISOString();
+                  if (posted) current.verdict = posted;
+                  // A product G6 approval adds its label after the comment,
+                  // so its row asks again, as for any session that failed.
+                  current.status =
+                    posted && !failedAsksAgain(current) ? 'finished' : 'failed';
+                  save();
+                  return { status: current.status, posted };
+                });
+                if (outcome) {
+                  retire = true;
+                  const { posted } = outcome;
+                  if (outcome.status === 'finished') settledLost.add(review.id);
+                  deps.out(
+                    `REVIEW ACTION: ${review.reviewer} ${reviewTarget(review)} lost its session ${
+                      posted
+                        ? `after posting ${posted.word} at ${review.head} (comment ${posted.id}); ${
+                            outcome.status === 'finished'
+                              ? 'the verdict stands'
+                              : 'check its labels or request it again'
+                          }`
+                        : `without a verdict at ${review.head} (the agent runtime has no session ${review.agent}); request it again`
+                    }`,
+                  );
+                }
+              } else if (ended || unlisted === 'archived') {
                 const markedFailed = editReview(review, (current, save) => {
                   if (current.status !== 'active') return false;
                   current.status = 'failed';
@@ -944,15 +1180,53 @@ export function tickReviews(deps: Deps) {
           });
         }
       } finally {
-        for (const review of rows) {
-          if (review.status !== 'failed' || wasFailed.has(review.id)) continue;
-          try {
-            step(`tell about review ${review.id}`, () => deps.lost?.(review));
-          } catch {
-            deps.out(
-              `REVIEW ACTION: could not tell the builder about ${review.reviewer} ${reviewTarget(review)}`,
-            );
-          }
+        for (const review of rows)
+          if (
+            (review.status === 'failed' && !wasFailed.has(review.id)) ||
+            settledLost.has(review.id)
+          )
+            tellLost(review);
+      }
+
+      // A runtime whose turns its own supervisor runs (the standalone one):
+      // with that down, every review session waits for a turn that never
+      // comes, still listed as `running` and holding its slot, so the pass
+      // says so and starts none until it runs again.
+      const supervisor = runtime.supervisor?.();
+      const waitingOnSupervisor =
+        supervisor && !supervisor.alive
+          ? rows.filter(
+              (row) =>
+                !row.archivedAt &&
+                (row.status === 'queued' ||
+                  row.status === 'starting' ||
+                  row.status === 'active') &&
+                !row.proofPlan,
+            )
+          : [];
+      // Since when the passes have found it down, kept while it stays down.
+      let supervisorDown: string | undefined;
+      if (waitingOnSupervisor.length) {
+        const now = deps.now();
+        supervisorDown = dispatch.supervisorDown ?? now.toISOString();
+        // A supervisor launchd is restarting (a new app release) is down for
+        // seconds: only one that stays down is trouble.
+        if (
+          now.getTime() - Date.parse(supervisorDown) >= SUPERVISOR_DOWN_GRACE &&
+          !(
+            now.getTime() -
+              Date.parse(dispatch.supervisorTroubleLoggedAt ?? '') <
+            TROUBLE_REPEAT
+          )
+        ) {
+          dispatch.supervisorTroubleLoggedAt = now.toISOString();
+          const queued = waitingOnSupervisor.filter(
+            (row) => row.status === 'queued',
+          ).length;
+          const sessions = waitingOnSupervisor.length - queued;
+          deps.out(
+            `REVIEW ACTION: the standalone supervisor is not running (${supervisor!.detail}), first found down at ${supervisorDown}: ${sessions} review session(s) wait for a turn and ${queued} queued review(s) wait to start, and none starts until it runs (agents/install.sh on; its log is agents.log)`,
+          );
         }
       }
 
@@ -973,7 +1247,7 @@ export function tickReviews(deps: Deps) {
               check: (startingId) => {
                 let fresh: Agent[];
                 try {
-                  fresh = listAgents(deps.run);
+                  fresh = listAgents(runtime);
                 } catch {
                   deps.out(
                     `REVIEW ACTION: could not check installation session cap before starting review ${startingId}`,
@@ -1026,7 +1300,7 @@ export function tickReviews(deps: Deps) {
       let installationCap: InstallationCapWait | undefined;
       let launchLockUnavailable = false;
       for (const reviewer of ['g5', 'g6'] as const) {
-        if (launchLockUnavailable) break;
+        if (launchLockUnavailable || supervisorDown) break;
         const currentRows = step('read review queue', () =>
           withReviews(deps.paths, (stored) => stored, queueLock),
         );
@@ -1108,24 +1382,48 @@ export function tickReviews(deps: Deps) {
               installationCap = started.wait;
               break;
             }
+            if (started.outcome === 'refused') tellLost(review);
             if (started.outcome === 'launched')
               routed.push(router().started(label, route, 'collector:reviews'));
           } catch (error) {
             if (deps.skipIfBusy && error instanceof LockBusyError) throw error;
             failed = true;
-            // Only a start that never began: a 'starting' row is reconciled above.
-            if (review.status === 'queued') {
+            // Only a start that never began: a 'starting' row counted its
+            // launch and is reconciled above. A start that keeps failing is
+            // given up once it has failed LAUNCH_ATTEMPTS times over more
+            // than an hour, however it fails, so a shared outage only delays it.
+            const now = deps.now();
+            const ended =
+              review.status === 'queued' &&
               editReview(review, (current, save) => {
-                if (current.status !== 'queued') return;
-                current.retryAt = new Date(
-                  deps.now().getTime() + START_RETRY,
-                ).toISOString();
+                if (current.status !== 'queued') return false;
+                current.startFailures = (current.startFailures ?? 0) + 1;
+                current.failingSince ??= now.toISOString();
+                if (
+                  current.startFailures < LAUNCH_ATTEMPTS ||
+                  now.getTime() - Date.parse(current.failingSince) <
+                    REVIEW_START_GIVE_UP_MS
+                ) {
+                  current.retryAt = new Date(
+                    now.getTime() + START_RETRY,
+                  ).toISOString();
+                } else {
+                  delete current.retryAt;
+                  current.status = 'failed';
+                  current.unstarted = 'start-failed';
+                  current.finishedAt = now.toISOString();
+                }
                 save();
+                return current.status === 'failed';
               });
-            }
             deps.out(
-              `REVIEW ACTION: could not start ${reviewer} ${reviewTarget(review)} at ${review.head}`,
+              `REVIEW ACTION: could not start ${reviewer} ${reviewTarget(review)} at ${review.head} (${startError(error)})${
+                ended
+                  ? `; gave up after ${review.startFailures} failed starts since ${review.failingSince}`
+                  : ''
+              }`,
             );
+            if (ended) tellLost(review);
           }
           // A start that began, or that failed on a read, uses one of the
           // launches (a failing GitHub or Paseo call is not retried for every row
@@ -1143,6 +1441,7 @@ export function tickReviews(deps: Deps) {
           ...(atInstallationCap.length && installationCap
             ? { atInstallationCap, installationCap }
             : {}),
+          ...(supervisorDown ? { supervisorDown } : {}),
         }),
       );
     } catch (error) {

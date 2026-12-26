@@ -26,9 +26,15 @@ export async function runResetCommand(
   }
   const stagingWorkflow = PRODUCT.workflows.staging;
   const stagingDatabase = PRODUCT.databases?.staging;
-  if (!stagingWorkflow || !stagingDatabase || !RESET_RECIPES_TEXT) {
+  const workerPackage = PRODUCT.workerPackage;
+  if (
+    !stagingWorkflow ||
+    !stagingDatabase ||
+    !workerPackage ||
+    !RESET_RECIPES_TEXT
+  ) {
     process.stderr.write(
-      'Staging reset requires a staging workflow, database and reset recipes\n',
+      'Staging reset requires a staging workflow, database, worker package and reset recipes\n',
     );
     return 1;
   }
@@ -43,7 +49,7 @@ export async function runResetCommand(
         base: PRODUCT.base,
         stagingWorkflow,
         stagingDatabase,
-        workerPackage: PRODUCT.workerPackage,
+        workerPackage,
         recipesText: RESET_RECIPES_TEXT,
       },
       store: {

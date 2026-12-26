@@ -1,10 +1,11 @@
 import { isLandingBase, PRODUCT } from './project.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 // One reader of Mergify's draft text for Factory CI and the installation.
 import { namedByTitle } from '../ci/queue-draft.ts';
 
 export { namedByTitle };
 
-const queuePrefix = PRODUCT.mergeQueue.branchPrefix;
+const queueEngine = productQueueEngine();
 
 /** GitHub lists at most this many commits of a pull request. */
 const commitLimit = 250;
@@ -58,12 +59,14 @@ export function testedMembers(
 ): number[] {
   if (
     draft.state !== 'closed' ||
-    draft.user?.login !== PRODUCT.mergeQueue.bot ||
-    !draft.head.ref.startsWith(queuePrefix) ||
+    !queueEngine.isDraft({
+      branch: draft.head.ref,
+      author: draft.user?.login,
+    }) ||
     !isLandingBase(draft.base.ref)
   )
     throw new QueueRuleError(
-      `#${draft.number} is not a closed queue draft of ${PRODUCT.mergeQueue.bot}.`,
+      `#${draft.number} is not a closed queue draft of ${queueEngine.bot ?? (PRODUCT.mergeQueue.bot || 'the merge queue')}.`,
     );
   complete(draft.number, 'The queue draft ', draftCommits);
   const contained = new Set(draftCommits.map((commit) => commit.sha));
@@ -71,7 +74,7 @@ export function testedMembers(
     (pull) =>
       pull.state === 'open' &&
       pull.base.ref === draft.base.ref &&
-      !pull.head.ref.startsWith(queuePrefix) &&
+      !queueEngine.isDraft({ branch: pull.head.ref }) &&
       contained.has(pull.head.sha),
   );
   if (!tested.length)
@@ -90,7 +93,7 @@ export function queueCandidates({
   builtAt,
 }: Draft) {
   const name = `queue draft #${draft.number}`;
-  if (!draft.head.ref.startsWith(queuePrefix))
+  if (!queueEngine.isDraft({ branch: draft.head.ref }))
     throw new Error(
       `#${draft.number} is not a queue draft: its branch is ${draft.head.ref}.`,
     );
@@ -105,7 +108,7 @@ export function queueCandidates({
   const contained = new Set(draftCommits.map((commit) => commit.sha));
   const inDraft = (pull: QueuePull) =>
     pull.base.ref === draft.base.ref &&
-    !pull.head.ref.startsWith(queuePrefix) &&
+    !queueEngine.isDraft({ branch: pull.head.ref }) &&
     contained.has(pull.head.sha);
   const members = open
     .filter(inDraft)

@@ -9,7 +9,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { afterAll, expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
-import { testTempDir } from '../../testing/temp-dir.ts';
+import { fileTempDir, testTempDir } from '../../testing/temp-dir.ts';
 import { factoryPaths } from '../log.ts';
 import { dequeueMessage } from '../mergify-hook.ts';
 import { PRODUCT } from '../project.ts';
@@ -130,7 +130,7 @@ afterAll(async () => {
  */
 function redReportRunner() {
   if (sharedRunner) return sharedRunner.run;
-  const root = testTempDir('factory-mergify-members-shared-');
+  const root = fileTempDir('factory-mergify-members-shared-');
   const checkout = projectFixture(join(root, 'product'));
   mkdirSync(join(checkout, 'scripts/ops/mergify'), { recursive: true });
   writeFileSync(join(checkout, 'scripts/ops/mergify/red-command.ts'), hook);

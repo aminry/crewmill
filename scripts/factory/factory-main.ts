@@ -8,6 +8,7 @@
 //   crewmill capacity                 each provider account's usage limit (limited until when, or free) and the entry each role would start on now (changes nothing)
 //   crewmill capacity --collect
 //   crewmill capacity --clear <account>  the lead or owner: ignore the account's limit errors seen before now (after switching the account it signs in with)
+//   crewmill chat [<role>] [--history <n>]  talk to a role's standalone session (the lead by default): each line is sent, its turns show as they stream
 //   crewmill close-tasks [--write]    close the issues of proven tasks (dry by default; the tick passes --write)
 //   crewmill collect [--only github,review-tier,actions,queue-runs,deploys,paseo,slots,plan,history,backlog,desk-issues,escapes]
 //   crewmill config show|apply       read or update project operating settings
@@ -17,7 +18,7 @@
 //   crewmill cost reviews <first UTC day> <last UTC day>
 //   crewmill cost escapes [<first UTC day> [<last UTC day>]]
 //   crewmill dependency-notices
-//   crewmill doctor                   list registered owner passkey fingerprints from origin/main, report unverified owner resolves in events.jsonl, and alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
+//   crewmill doctor                   run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 //   crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
 //   crewmill fleet-install [off|dry|on]
 //   crewmill fleet-tick
@@ -25,6 +26,10 @@
 //   crewmill fleet                 the spot fleet's controller, a minute of passes (FACTORY_FLEET=off|dry|on; fleet/install.sh)
 //   crewmill fork-link <repo>#<pr> <issue>  (the lead only: link a fork's pull request to an open issue, which its Fixes: issue N line then closes when it lands)
 //   crewmill fork-release <repo>#<pr> --head <sha>  (the lead only: release a fork head G6 approved for the contract runs on the installation; a later head needs its own release)
+//   crewmill goal "<outcome>" | --from <file>  open one goal issue (label goal) for an outcome and send it to the lead, who plans it in a design pull request; a goal already open for the same outcome is sent again, not opened twice
+//   crewmill goal check <owner/repo>#<pr> [--dry-run] | <plan.md>  check a design pull request's crewmill-tasks block at its head and post the Crewmill goal plan status there, with each error's line or the estimated cost from the median finished task; a file is checked locally and nothing is posted
+//   crewmill goal approve <goal> [--design <pr>] [--dry-run]  approve the goal's design pull request at its current head, recorded on the goal issue: from the owner's shell it approves; from the lead's session it asks the owner on the dashboard, and records the approval once the owner answers with their passkey
+//   crewmill goal file <goal> [--yes]  show the issues the approved design head files, and with --yes file one issue per task under the goal (labels, Depends on lines, a marker per task), so a second run files only what is missing
 //   crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
 //   crewmill init <owner/repo>
 //   crewmill installations [list] [--json]
@@ -36,10 +41,11 @@
 //   crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)
 //   crewmill memory-check [dir]       report memory files that break the role-prefix rule (changes nothing)
 //   crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]  builder outcomes per model and work type, per project and in total
+//   crewmill mover-report [--days <1-8>]  the pull request mover's GitHub requests and actions, and the messages delivered to the lead by kind, over the last days (default 7; mover-report.ts)
 //   crewmill nightly                  (the watch job's: dispatch the nightly full run when none has started by 03:05Z; `nightly-dispatch.off` in the factory home stops it)
 //   crewmill offboard <id> --join <installation> [--dry-run] [--yes]
 //   crewmill offboard --new --name <name> [--dry-run] [--yes]
-//   crewmill onboard <owner/repo> (--join <installation> | --new --name <name>) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
+//   crewmill onboard <owner/repo> (--join <installation> | --new --name <name> [--checkout <path>]) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
 //   crewmill ops-notify <lead|platform> "<message>"
 //   crewmill pr-check-notices
 //   crewmill --project <id> <command>...
@@ -63,6 +69,7 @@
 //   crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
 //   crewmill seat <action>           maintain private seat assignments, intent and migration
 //   crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
+//   crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words
 //   crewmill slots                    show the live shared heavy slots
 //   crewmill snapshot
 //   crewmill staging-reset [--dry]    (the launchd resets job; FACTORY_RESETS=off|dry|on)
@@ -75,6 +82,7 @@
 //   crewmill watch [--all]            (ACTION lines for the Haiku watcher; --all adds the probes and prints OK when clear)
 //   crewmill watch [--push] --only <kind,...|routed> [--notify]   (a job's: those kinds, `routed` = every kind in ROUTES, --push adds the staging and main push-run probes; --notify sends the routed ones to their agent, each kind at most once per its interval)
 //   crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)
+//   crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)
 // END COMMAND REFERENCE
 import { commandPaths, commandRegistry } from './command-registry.ts';
 import { unknownCommand } from './legacy-usage.ts';

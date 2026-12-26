@@ -5,15 +5,25 @@
 // role or past a `blocked` label. An issue it has seen and that is no longer in
 // that set is closed. For a wave that exists only as a label it also reads the wave's closed issues, so the dashboard counts
 // work done before the collector saw it, or labelled after it closed.
-import { PLAN_ID, PRODUCT, PRODUCT_REPO, TASK_PROJECT } from '../project.ts';
+import { PLAN_ID, PRODUCT, TASK_PROJECT } from '../project.ts';
 import { isBuilderLabel } from '../claims.ts';
 import { BUNDLE_LABEL, issueParent, MAX_BUNDLE_MEMBERS } from '../bundles.ts';
 import { type Collector, type Observation } from '../collect.ts';
+import type { FactoryState } from '../fold.ts';
+import { GOAL_LABEL } from '../goal/records.ts';
 import { MAIN_RED_LABEL } from '../main-health.ts';
-import { json, type Runner } from '../runner.ts';
+import type { Runner } from '../runner.ts';
+import {
+  issueBodyDependencies,
+  taskStore,
+  type Task,
+  type TaskBlockers,
+  type TaskStateReason,
+  type TaskStore,
+} from '../task-store/index.ts';
 import { rateProblem } from './github.ts';
 
-interface Issue {
+interface LegacyIssue {
   number: number;
   title: string;
   labels: { name: string }[];
@@ -28,7 +38,7 @@ interface Issue {
   state_reason?: string | null;
 }
 
-export interface RestIssue extends Issue {
+export interface RestIssue extends LegacyIssue {
   id?: number;
   repository_url?: string;
   pull_request?: unknown;
@@ -36,150 +46,96 @@ export interface RestIssue extends Issue {
   state?: string;
 }
 
-/** A closed issue, and whether it was closed as not planned. */
-interface ClosedIssue extends Issue {
-  notPlanned: boolean;
-  completed: boolean;
+/** The issues blocking one issue, and which of them are done. */
+export type Blockers = TaskBlockers;
+
+type TaskInput = Task | LegacyIssue;
+
+function isTask(value: TaskInput): value is Task {
+  return typeof (value as Task).id === 'string';
 }
 
-type ReadIssue = RestIssue & { state: 'open' | 'closed' };
-const MAX_PAGES = 20;
-const REPOSITORY_URL = `https://api.github.com/repos/${PRODUCT_REPO}`;
-
-/** Read exactly one issue, leaving unavailable or malformed results undecided. */
-export function readIssue(run: Runner, id: string): ReadIssue | null {
-  if (!/^[1-9]\d*$/.test(id)) return null;
-  try {
-    const result = run('gh', ['api', `repos/${PRODUCT_REPO}/issues/${id}`], {
-      timeoutMs: 10_000,
-    });
-    if (result.code !== 0) return null;
-    const issue = JSON.parse(result.stdout) as RestIssue | null;
-    return validIssue(issue) && String(issue.number) === id ? issue : null;
-  } catch {
-    return null;
-  }
+function normalizeReason(raw: string | null | undefined): TaskStateReason {
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (
+    lower === 'completed' ||
+    lower === 'not_planned' ||
+    lower === 'duplicate' ||
+    lower === 'reopened'
+  )
+    return lower;
+  return null;
 }
 
-function validIssue(issue: RestIssue | null | undefined): issue is ReadIssue {
-  return (
-    !!issue &&
-    Number.isSafeInteger(issue.number) &&
-    issue.number > 0 &&
-    (issue.repository_url === undefined ||
-      issue.repository_url === REPOSITORY_URL) &&
-    issue.pull_request === undefined &&
-    (issue.state === 'open' || issue.state === 'closed') &&
-    typeof issue.title === 'string' &&
-    (issue.comments === undefined ||
-      (Number.isSafeInteger(issue.comments) && issue.comments >= 0)) &&
-    (issue.body == null || typeof issue.body === 'string') &&
-    Array.isArray(issue.labels) &&
-    issue.labels.every((label) => typeof label?.name === 'string')
-  );
+function asTask(issue: TaskInput): Task {
+  if (isTask(issue)) return issue;
+  return {
+    id: String(issue.number),
+    title: issue.title,
+    body: issue.body ?? null,
+    state: issue.state === 'closed' ? 'closed' : 'open',
+    stateReason: normalizeReason(issue.state_reason),
+    labels: issue.labels.map((label) => label.name),
+    parentId: issueParent(issue.parent_issue_url),
+    ...(issue.sub_issues_summary !== undefined
+      ? { subTasks: issue.sub_issues_summary }
+      : {}),
+    ...(issue.issue_dependencies_summary?.total_blocked_by !== undefined
+      ? { blockedByCount: issue.issue_dependencies_summary.total_blocked_by }
+      : {}),
+    ...(issue.closed_at !== undefined ? { closedAt: issue.closed_at } : {}),
+  };
+}
+
+/** Read exactly one issue through TaskStore, leaving unavailable or malformed results null. */
+export function readIssue(
+  run: Runner,
+  id: string,
+  store: TaskStore = taskStore(run),
+): Task | null {
+  return store.get(id) ?? null;
 }
 
 /** One bounded, complete list for an eligible bundle, with authoritative issue bodies. */
 export function readBundleMembers(
   run: Runner,
-  parent: RestIssue,
-): ReadIssue[] | null {
-  const total = parent.sub_issues_summary?.total;
-  if (
-    typeof total !== 'number' ||
-    !Number.isSafeInteger(total) ||
-    total < 1 ||
-    total > MAX_BUNDLE_MEMBERS
-  )
-    return null;
-  try {
-    const result = json<RestIssue[]>(run, 'gh', [
-      'api',
-      `repos/${PRODUCT_REPO}/issues/${parent.number}/sub_issues?per_page=${MAX_BUNDLE_MEMBERS + 1}`,
-    ]);
-    if (
-      !Array.isArray(result) ||
-      result.length !== total ||
-      new Set(result.map((member) => member?.number)).size !== total ||
-      !result.every(
-        (member): member is ReadIssue =>
-          validIssue(member) &&
-          member.repository_url === REPOSITORY_URL &&
-          issueParent(member.parent_issue_url) === String(parent.number),
-      )
-    )
-      return null;
-    return result;
-  } catch {
-    return null;
-  }
+  parent: TaskInput,
+  store: TaskStore = taskStore(run),
+): Task[] | null {
+  return store.subTasks(asTask(parent), MAX_BUNDLE_MEMBERS);
 }
 
 /**
- * Read every open non-PR issue via GitHub REST (zero GraphQL cost).
+ * Read every open non-PR issue via TaskStore (zero GraphQL cost).
  * Fails closed if the open list exceeds MAX_PAGES so a truncated list can never
  * falsely close open issues.
  */
-export function openIssues(run: Runner): Issue[] {
-  const byNumber = new Map<number, Issue>();
-  for (let page = 1; page <= MAX_PAGES; page += 1) {
-    const listed = json<RestIssue[]>(run, 'gh', [
-      'api',
-      `repos/${PRODUCT_REPO}/issues?state=open&sort=created&direction=asc&per_page=100&page=${page}`,
-    ]);
-    for (const item of listed) {
-      if (item.pull_request !== undefined) continue;
-      byNumber.set(item.number, {
-        number: item.number,
-        title: item.title,
-        labels: item.labels ?? [],
-        body: item.body ?? null,
-        parent_issue_url: item.parent_issue_url,
-        sub_issues_summary: item.sub_issues_summary,
-        issue_dependencies_summary: item.issue_dependencies_summary,
-        closed_at: item.closed_at,
-        state_reason: item.state_reason,
-      });
-    }
-    if (listed.length < 100) return [...byNumber.values()];
-  }
-  throw new Error(`open issues did not fit in ${MAX_PAGES} REST pages`);
+export function openIssues(
+  run: Runner,
+  store: TaskStore = taskStore(run),
+): (Task & { number: number })[] {
+  return store
+    .list({ state: 'open' })
+    .map((task) => ({ ...task, number: Number(task.id) }));
 }
 
 /**
- * Read the closed non-PR issues that carry one label, via GitHub REST like
- * `openIssues`, and fail closed past MAX_PAGES the same way.
+ * Read the closed non-PR issues that carry one label via TaskStore.
  */
-export function closedIssues(run: Runner, label: string): ClosedIssue[] {
-  const byNumber = new Map<number, ClosedIssue>();
-  for (let page = 1; page <= MAX_PAGES; page += 1) {
-    const listed = json<RestIssue[]>(run, 'gh', [
-      'api',
-      `repos/${PRODUCT_REPO}/issues?state=closed&labels=${encodeURIComponent(label)}&sort=created&direction=asc&per_page=100&page=${page}`,
-    ]);
-    for (const item of listed) {
-      if (item.pull_request !== undefined) continue;
-      byNumber.set(item.number, {
-        number: item.number,
-        title: item.title,
-        labels: item.labels ?? [],
-        body: item.body ?? null,
-        parent_issue_url: item.parent_issue_url,
-        sub_issues_summary: item.sub_issues_summary,
-        closed_at: item.closed_at,
-        state_reason: item.state_reason,
-        completed: item.state_reason === 'completed',
-        // Closed as not planned or as a duplicate: not progress.
-        notPlanned:
-          item.state_reason === 'not_planned' ||
-          item.state_reason === 'duplicate',
-      });
-    }
-    if (listed.length < 100) return [...byNumber.values()];
-  }
-  throw new Error(
-    `closed ${label} issues did not fit in ${MAX_PAGES} REST pages`,
-  );
+export function closedIssues(
+  run: Runner,
+  label: string,
+  store: TaskStore = taskStore(run),
+): (Task & { number: number; completed: boolean; notPlanned: boolean })[] {
+  return store.list({ state: 'closed', label }).map((task) => ({
+    ...task,
+    number: Number(task.id),
+    completed: task.stateReason === 'completed',
+    // Closed as not planned or as a duplicate: not progress.
+    notPlanned:
+      task.stateReason === 'not_planned' || task.stateReason === 'duplicate',
+  }));
 }
 
 const { labels: LABELS } = PRODUCT;
@@ -192,111 +148,41 @@ export function dependsOn(body: string | null | undefined): string[] {
   return row ? [...new Set(row[1].match(PLAN_ID.words) ?? [])] : [];
 }
 
-/** Standalone dependency lines on a non-plan issue, retaining their stated order. */
-function issueDependencies(body: Issue['body']): string[] {
-  const lines = (body ?? '').matchAll(
-    /^Depends on:[ \t]*(#[1-9]\d*(?:[ \t]*,[ \t]*#[1-9]\d*)*)[ \t]*\r?$/gim,
-  );
-  return [
-    ...new Set(
-      Array.from(lines).flatMap((line) => line[1]!.match(/\d+/g) ?? []),
-    ),
-  ];
-}
-
-const BLOCKER_PAGE = 100;
-const API_REPOS = 'https://api.github.com/repos/';
-
-/** The issues blocking one issue, and which of them are done. */
-export interface Blockers {
-  /**
-   * An issue of this repository by its number, one of another repository as
-   * `owner/repo#number` (GitHub allows it; its number means nothing here).
-   */
-  ids: string[];
-  /** Each blocker as GitHub reports it now: closed as completed. */
-  completed: Map<string, boolean>;
+/**
+ * The issues the store's "blocked by" dependencies name for an open task, closed
+ * ones included (the caller decides what is still waiting).
+ */
+export function githubBlockers(
+  run: Runner,
+  issue: TaskInput,
+  store: TaskStore = taskStore(run),
+): Blockers {
+  return store.blockers(asTask(issue));
 }
 
 /**
- * The issues GitHub's "blocked by" dependencies name for an open issue, closed
- * ones included (the caller decides what is still waiting). Only an open issue
- * whose summary counts a blocker costs a read. A failed, short, truncated or
- * malformed read throws, so an issue is never offered as free for want of
- * knowing its blockers.
+ * `issueFacts` with the blockers the store's dependencies name read for it. The
+ * blockers come back too, with whether each is done as the store reports it now.
  */
-export function githubBlockers(run: Runner, issue: Issue): Blockers {
-  const none: Blockers = { ids: [], completed: new Map() };
-  if (!Number.isSafeInteger(issue.number) || issue.number < 1)
-    throw new Error('blockers asked for an issue without a valid number');
-  const total = issue.issue_dependencies_summary?.total_blocked_by;
-  if (
-    issue.state === 'closed' ||
-    typeof total !== 'number' ||
-    !Number.isSafeInteger(total) ||
-    total < 1
-  )
-    return none;
-  const fail = (why: string): never => {
-    throw new Error(`blockers of issue ${issue.number} ${why}`);
-  };
-  const listed = json<RestIssue[]>(run, 'gh', [
-    'api',
-    `repos/${PRODUCT_REPO}/issues/${issue.number}/dependencies/blocked_by?per_page=${BLOCKER_PAGE}`,
-  ]);
-  if (!Array.isArray(listed) || listed.length >= BLOCKER_PAGE)
-    return fail('did not fit one page');
-  if (listed.length !== total)
-    return fail(`were ${listed.length} where GitHub counts ${total}`);
-  const blockers: Blockers = { ids: [], completed: new Map() };
-  for (const blocker of listed) {
-    const url = blocker?.repository_url;
-    const own = url === REPOSITORY_URL;
-    const other = typeof url === 'string' ? url.slice(API_REPOS.length) : '';
-    if (
-      !blocker ||
-      !Number.isSafeInteger(blocker.number) ||
-      blocker.number < 1 ||
-      blocker.pull_request !== undefined ||
-      (blocker.state !== 'open' && blocker.state !== 'closed') ||
-      (!own &&
-        !(
-          typeof url === 'string' &&
-          url.startsWith(API_REPOS) &&
-          /^[\w.-]+\/[\w.-]+$/.test(other)
-        )) ||
-      (own && blocker.number === issue.number)
-    )
-      return fail('were malformed');
-    const id = own ? String(blocker.number) : `${other}#${blocker.number}`;
-    // A repeat would hide a blocker the count includes.
-    if (blockers.completed.has(id)) return fail('named one blocker twice');
-    blockers.ids.push(id);
-    blockers.completed.set(
-      id,
-      blocker.state === 'closed' && blocker.state_reason === 'completed',
-    );
-  }
-  return blockers;
+export function issueFactsWithBlockers(
+  run: Runner,
+  issue: TaskInput,
+  store: TaskStore = taskStore(run),
+) {
+  const task = asTask(issue);
+  const blockers = store.blockers(task);
+  return { ...issueFacts(task, blockers.ids), blockers };
 }
 
 /**
- * `issueFacts` with the blockers GitHub's dependencies name read for it. The
- * blockers come back too, with whether each is done as GitHub reports it now.
+ * What one open task's labels and title say. `blockers` are the IDs of
+ * the tasks store dependencies name as blocking it, merged with the body's
+ * `Depends on:` line. Label rules apply here, above the TaskStore interface.
  */
-export function issueFactsWithBlockers(run: Runner, issue: Issue) {
-  const blockers = githubBlockers(run, issue);
-  return { ...issueFacts(issue, blockers.ids), blockers };
-}
-
-/**
- * What one open issue's labels and title say. `blockers` are the numbers of
- * the issues GitHub's dependencies name as blocking it, merged with the body's
- * `Depends on:` line.
- */
-export function issueFacts(issue: Issue, blockers: string[] = []) {
-  const labels = issue.labels.map((label) => label.name);
-  const roles = labelled(issue, LABELS.role);
+export function issueFacts(issue: TaskInput, blockers: string[] = []) {
+  const taskItem = asTask(issue);
+  const labels = taskItem.labels;
+  const roles = labelled(taskItem, LABELS.role);
   const capabilities = TASK_PROJECT.capabilities
     .filter(({ label }) => labels.includes(label))
     .map(({ name }) => name);
@@ -307,33 +193,37 @@ export function issueFacts(issue: Issue, blockers: string[] = []) {
   // and would be hidden once that task is done (G5).
   const task = labels.includes(LABELS.task);
   const bundle = labels.includes(BUNDLE_LABEL);
-  const summary = issue.sub_issues_summary;
+  const summary = taskItem.subTasks;
   const count = (value: unknown) =>
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
       ? value
       : null;
-  const planId = (task && PLAN_ID.title.exec(issue.title)?.[1]) || null;
+  const planId = (task && PLAN_ID.title.exec(taskItem.title)?.[1]) || null;
   const ranks = labels.flatMap((label) => {
     const rank = /^rank:([1-9])$/.exec(label)?.[1];
     return rank ? [Number(rank)] : [];
   });
   return {
-    subject: `issue:${issue.number}`,
+    subject: `issue:${taskItem.id}`,
     state: 'open',
-    title: issue.title.slice(0, 200),
+    title: taskItem.title.slice(0, 200),
     fields: {
-      backlog: tracked(issue),
+      backlog: tracked(taskItem),
       labels: [...labels].sort(),
-      issue_parent: issueParent(issue.parent_issue_url),
+      issue_parent: taskItem.parentId,
       bundle: bundle || null,
+      // A goal issue (goal mode): not a task, but close-tasks closes it once
+      // its filed tasks are closed.
+      goal: labels.includes(GOAL_LABEL) || null,
       bundle_total: bundle ? count(summary?.total) : null,
       bundle_closed: bundle ? count(summary?.completed) : null,
       bundle_g6: labels.includes(LABELS.needsG6) || null,
-      issue_closed_as: issue.state_reason === 'completed' ? 'completed' : null,
+      issue_closed_as:
+        taskItem.stateReason === 'completed' ? 'completed' : null,
       issue_closed_at:
-        typeof issue.closed_at === 'string' &&
-        Number.isFinite(Date.parse(issue.closed_at))
-          ? new Date(issue.closed_at).toISOString()
+        typeof taskItem.closedAt === 'string' &&
+        Number.isFinite(Date.parse(taskItem.closedAt))
+          ? new Date(taskItem.closedAt).toISOString()
           : null,
       task_role: roles.find(isBuilderLabel) ?? roles[0] ?? null,
       required_capabilities: capabilities.length ? capabilities : null,
@@ -341,10 +231,10 @@ export function issueFacts(issue: Issue, blockers: string[] = []) {
       wave: value(LABELS.wave),
       epic: value(LABELS.epic),
       plan_id: planId,
-      depends_on: task ? dependsOn(issue.body) : [],
+      depends_on: task ? dependsOn(taskItem.body) : [],
       issue_dependencies: [
         ...new Set([
-          ...(planId ? [] : issueDependencies(issue.body)),
+          ...(planId ? [] : issueBodyDependencies(taskItem.body)),
           ...blockers,
         ]),
       ],
@@ -365,11 +255,11 @@ export function issueFacts(issue: Issue, blockers: string[] = []) {
 }
 
 /**
- * Whether the backlog holds an open issue. It also keeps issues with a wave
+ * Whether the backlog holds an open task. It also keeps issues with a wave
  * for the plan's counts.
  */
-function tracked(issue: Issue) {
-  const labels = issue.labels.map((label) => label.name);
+function tracked(task: Task) {
+  const labels = task.labels;
   return (
     labels.includes(LABELS.task) ||
     (!labels.includes(LABELS.epicType) &&
@@ -387,9 +277,8 @@ function tracked(issue: Issue) {
 /** A plan wave's name starts with a digit (2a, 2b); any other exists only as a label. */
 const labelOnly = (wave: string) => !/^\d/.test(wave);
 
-const labelled = (issue: Issue, prefix: string) =>
-  issue.labels
-    .map((label) => label.name)
+const labelled = (task: Task, prefix: string) =>
+  task.labels
     .filter((name) => name.startsWith(prefix))
     .map((name) => name.slice(prefix.length));
 
@@ -398,10 +287,10 @@ const labelled = (issue: Issue, prefix: string) =>
  * wave, else, for a plan wave, another plan wave's (a named wave's epic holds
  * only its own).
  */
-function epicTitles(issues: Issue[]) {
-  const epics = issues
-    .filter((issue) => labelled(issue, LABELS.type).includes('epic'))
-    .sort((a, b) => a.number - b.number);
+function epicTitles(tasks: Task[]) {
+  const epics = tasks
+    .filter((task) => labelled(task, LABELS.type).includes('epic'))
+    .sort((a, b) => Number(a.id) - Number(b.id));
   const plan = (wave: string) => /^\d/.test(wave);
   return (wave: string, key: string): string | null => {
     const same = epics.filter((epic) =>
@@ -416,131 +305,144 @@ function epicTitles(issues: Issue[]) {
   };
 }
 
+/** Collect backlog observations from any TaskStore implementation. */
+export function collectBacklog(
+  store: TaskStore,
+  state: FactoryState,
+): Observation[] {
+  const all = store.list({ state: 'open' });
+  const titleOf = epicTitles(all);
+  // One read of a task's blockers per pass, however often it is observed.
+  const blockers = new Map<string, Blockers>();
+  const facts = (task: Task) => {
+    if (!blockers.has(task.id)) blockers.set(task.id, store.blockers(task));
+    const observation = issueFacts(task, blockers.get(task.id)?.ids);
+    const { wave, epic } = observation.fields;
+    return {
+      ...observation,
+      fields: {
+        ...observation.fields,
+        epic_title: wave && epic ? titleOf(wave, epic) : null,
+      },
+    };
+  };
+  const open = new Map(all.map((task) => [`issue:${task.id}`, task]));
+  const held = all.filter(tracked);
+  const observations: Observation[] = [];
+  const holding = new Set(held.map((task) => `issue:${task.id}`));
+  // The closed issues of each label-only wave an open issue (or its epic)
+  // names, with their labels as they are now. A completed one counts as
+  // done; one closed as not planned (superseded, a duplicate) leaves the
+  // counts, since it is not progress.
+  const waves = new Set(
+    all.flatMap((task) => labelled(task, LABELS.wave)).filter(labelOnly),
+  );
+  const closed = new Set<string>();
+  const completed = new Map(all.map((task) => [task.id, false]));
+  for (const wave of [...waves].sort())
+    for (const task of store.list({
+      state: 'closed',
+      label: `${LABELS.wave}${wave}`,
+    })) {
+      const key = `issue:${task.id}`;
+      if (open.has(key)) continue;
+      const isCompleted = task.stateReason === 'completed';
+      const notPlanned =
+        task.stateReason === 'not_planned' || task.stateReason === 'duplicate';
+      completed.set(task.id, isCompleted);
+      if (closed.has(key) || !tracked(task)) continue;
+      closed.add(key);
+      if (!notPlanned) observations.push({ ...facts(task), state: 'closed' });
+      else if (state.subjects[key]?.fields.backlog === true)
+        observations.push({
+          subject: key,
+          state: 'closed',
+          fields: { ...facts(task).fields, backlog: null },
+        });
+    }
+  const bundles = new Set(
+    all
+      .filter((task) => task.labels.includes(BUNDLE_LABEL))
+      .map(({ id }) => id),
+  );
+  for (const task of all) {
+    const parent = task.parentId;
+    const key = `issue:${task.id}`;
+    // A goal is seen outside the backlog (backlog false), so close-tasks
+    // knows it is open and its close is observed.
+    if (
+      !holding.has(key) &&
+      ((parent && bundles.has(parent)) || task.labels.includes(GOAL_LABEL))
+    ) {
+      observations.push(facts(task));
+      holding.add(key);
+    }
+  }
+  for (const task of held) {
+    const observation = facts(task);
+    const dependencies = observation.fields.issue_dependencies;
+    // A blocker's own state came with the read, so it needs no read of its own.
+    for (const [id, done] of blockers.get(task.id)?.completed ?? [])
+      // A blocker seen open now waits, whatever an earlier read this pass said.
+      if (!completed.has(id) || !done) completed.set(id, done);
+    const waiting = dependencies.filter((id) => {
+      // Reuse this pass's open and closed lists. A prerequisite outside
+      // those lists gets a single store read shared by all its dependents.
+      if (!completed.has(id) && /^[1-9]\d*$/.test(id)) {
+        const prerequisite = store.get(id);
+        completed.set(
+          id,
+          prerequisite?.state === 'closed' &&
+            prerequisite.stateReason === 'completed',
+        );
+      }
+      return !completed.get(id);
+    });
+    observations.push({
+      ...observation,
+      fields: { ...observation.fields, waiting_for_issues: waiting },
+    });
+  }
+  // A known issue outside the backlog can still close or reopen.
+  // Keep its state and labels current with backlog false so it stays out
+  // of the plan's counts.
+  for (const [key, subject] of Object.entries(state.subjects))
+    if (
+      subject.kind === 'issue' &&
+      !holding.has(key) &&
+      !closed.has(key) &&
+      ((subject.state === 'open' &&
+        typeof subject.fields.backlog === 'boolean') ||
+        (subject.state === 'closed' && open.has(key)))
+    ) {
+      const still = open.get(key);
+      if (!still) {
+        if (
+          subject.fields.bundle === true ||
+          state.subjects[`issue:${String(subject.fields.issue_parent)}`]?.fields
+            .bundle === true
+        ) {
+          const fresh = store.get(subject.id);
+          if (fresh?.state === 'closed')
+            observations.push({ ...facts(fresh), state: 'closed' });
+        } else observations.push({ subject: key, state: 'closed' });
+        continue;
+      }
+      // Seen, so its close is still observed, but not counted.
+      const seen = facts(still);
+      observations.push({
+        ...seen,
+        fields: { ...seen.fields, backlog: false },
+      });
+    }
+  return observations;
+}
+
 export const backlog: Collector = {
   name: 'backlog',
   collect({ run, state }) {
     const skipped = rateProblem(run);
     if (skipped) return { observations: [], skipped };
-    const all = openIssues(run);
-    const titleOf = epicTitles(all);
-    // One read of an issue's blockers per pass, however often it is observed.
-    const blockers = new Map<number, Blockers>();
-    const facts = (issue: Issue) => {
-      if (!blockers.has(issue.number))
-        blockers.set(issue.number, githubBlockers(run, issue));
-      const observation = issueFacts(issue, blockers.get(issue.number)?.ids);
-      const { wave, epic } = observation.fields;
-      return {
-        ...observation,
-        fields: {
-          ...observation.fields,
-          epic_title: wave && epic ? titleOf(wave, epic) : null,
-        },
-      };
-    };
-    const open = new Map(all.map((issue) => [`issue:${issue.number}`, issue]));
-    const held = all.filter(tracked);
-    const observations: Observation[] = [];
-    const holding = new Set(held.map((issue) => `issue:${issue.number}`));
-    // The closed issues of each label-only wave an open issue (or its epic)
-    // names, with their labels as they are now. A completed one counts as
-    // done; one closed as not planned (superseded, a duplicate) leaves the
-    // counts, since it is not progress.
-    const waves = new Set(
-      all.flatMap((issue) => labelled(issue, LABELS.wave)).filter(labelOnly),
-    );
-    const closed = new Set<string>();
-    const completed = new Map(
-      all.map((issue) => [String(issue.number), false]),
-    );
-    for (const wave of [...waves].sort())
-      for (const issue of closedIssues(run, `${LABELS.wave}${wave}`)) {
-        const key = `issue:${issue.number}`;
-        if (open.has(key)) continue;
-        completed.set(String(issue.number), issue.completed);
-        if (closed.has(key) || !tracked(issue)) continue;
-        closed.add(key);
-        if (!issue.notPlanned)
-          observations.push({ ...facts(issue), state: 'closed' });
-        else if (state.subjects[key]?.fields.backlog === true)
-          observations.push({
-            subject: key,
-            state: 'closed',
-            fields: { ...facts(issue).fields, backlog: null },
-          });
-      }
-    const bundles = new Set(
-      all
-        .filter((issue) =>
-          issue.labels.some(({ name }) => name === BUNDLE_LABEL),
-        )
-        .map(({ number }) => String(number)),
-    );
-    for (const issue of all) {
-      const parent = issueParent(issue.parent_issue_url);
-      const key = `issue:${issue.number}`;
-      if (!holding.has(key) && parent && bundles.has(parent)) {
-        observations.push(facts(issue));
-        holding.add(key);
-      }
-    }
-    for (const issue of held) {
-      const observation = facts(issue);
-      const dependencies = observation.fields.issue_dependencies;
-      // A blocker's own state came with the read, so it needs no read of its own.
-      for (const [id, done] of blockers.get(issue.number)?.completed ?? [])
-        // A blocker seen open now waits, whatever an earlier read this pass said.
-        if (!completed.has(id) || !done) completed.set(id, done);
-      const waiting = dependencies.filter((id) => {
-        // Reuse this pass's open and closed lists. A prerequisite outside
-        // those lists gets a single REST read shared by all its dependents.
-        if (!completed.has(id) && /^[1-9]\d*$/.test(id)) {
-          const prerequisite = readIssue(run, id);
-          completed.set(
-            id,
-            prerequisite?.state === 'closed' &&
-              prerequisite.state_reason === 'completed',
-          );
-        }
-        return !completed.get(id);
-      });
-      observations.push({
-        ...observation,
-        fields: { ...observation.fields, waiting_for_issues: waiting },
-      });
-    }
-    // A known issue outside the backlog can still close or reopen.
-    // Keep its state and labels current with backlog false so it stays out
-    // of the plan's counts.
-    for (const [key, subject] of Object.entries(state.subjects))
-      if (
-        subject.kind === 'issue' &&
-        !holding.has(key) &&
-        !closed.has(key) &&
-        ((subject.state === 'open' &&
-          typeof subject.fields.backlog === 'boolean') ||
-          (subject.state === 'closed' && open.has(key)))
-      ) {
-        const still = open.get(key);
-        if (!still) {
-          if (
-            subject.fields.bundle === true ||
-            state.subjects[`issue:${String(subject.fields.issue_parent)}`]
-              ?.fields.bundle === true
-          ) {
-            const fresh = readIssue(run, subject.id);
-            if (fresh?.state === 'closed')
-              observations.push({ ...facts(fresh), state: 'closed' });
-          } else observations.push({ subject: key, state: 'closed' });
-          continue;
-        }
-        // Seen, so its close is still observed, but not counted.
-        const seen = facts(still);
-        observations.push({
-          ...seen,
-          fields: { ...seen.fields, backlog: false },
-        });
-      }
-    return { observations };
+    return { observations: collectBacklog(taskStore(run), state) };
   },
 };

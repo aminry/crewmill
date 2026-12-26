@@ -122,6 +122,20 @@ So a run of a pull request in flight holds a draft for as long as it takes: a hu
 A pulls run starts only while no queue run waits or runs, and never waits itself: its pass stops, and the next pass goes on.
 So a queue draft waits for at most the one run in flight, and the turn's locks live in the factory home, so a scratch installation takes turns only with itself.
 
+While `pnpm test:contract` runs, a sampler (`scripts/factory/host-pace.ts`) measures every 3 seconds how much longer than its CPU time the host takes to run 300 ms of busy work, and the run's log gets a `host pace:` line naming the slowest stretch of at least 10 seconds.
+A contract test bounds a chain of real processes by the clock, while the installation's host also runs every session's own work: in bursts the load average smooths over, a test's children there ran five to twenty times slower than on a quiet host, past their test's bound (issue 148).
+So a suite that fails while the host ran work at a third of its speed or slower over such a stretch is not judged: its status stays running, the job's log says it runs again, and a later pass runs it again, up to twice (`STARVED_RERUNS`).
+A failure on a host that ran it at its own pace is judged at once, and a head the host starves on every run is judged failed on its third, with the starving in its reason, so a lasting shortage of capacity still shows as a failure.
+The suite also takes fewer Vitest workers the busier the host is when it starts (`testWorkers` in `scripts/testing/workers.ts`): it keeps back as many free cores as the load average for the host's other work, since a suite that took every free core ran its own chains of processes up to twice as slow, and the log's `contract tests:` line names the workers and load it started with.
+A queue draft's reruns must also fit inside the merge queue's 60-minute check timeout (`checks_timeout` in `.mergify.yml`, `QUEUE_CHECKS_TIMEOUT_MS`), counted from when the draft opened: Mergify takes out a draft still pending then, with no reason anyone can act on (issue 172).
+So the queue lane runs the drafts in queue order, lowest number first, since the front draft's timeout comes first and the drafts behind it hold its pull requests and cannot land before it.
+A draft the host starved runs again at once, before the lane moves on and whatever the pass budget, so a pulls run cannot take the turn between two ticks; it first asks GitHub whether the draft is still open at that head, and one Mergify closed or rebuilt meanwhile does not run again.
+A rerun starts only while it leaves time over (`rerunSlack`), taking each run to last as long as the starved run did: the draft's own runs still owed must end 5 minutes before its timeout, and so must those of each listed draft behind it that still owes runs (one held, unread or already failed owes none) which would end in time without the rerun, so one draft's reruns never push another past its timeout.
+The rerun waits for its turn no longer than that time over.
+When no rerun fits, the suite is judged failed on its last starved run, with the starving and the timeout in its reason, before Mergify's timeout would take the draft out silently.
+A first run always runs, since there is nothing yet to judge.
+A draft with a failed suite runs none of its other projects' suites, since it cannot land: they would only hold back its `Contract runs` failure, maybe past its timeout, and take the turn from the drafts behind it.
+
 Each lane runs each other enabled project of the installation, in the registry's order, once per head:
 
 - in the queue lane, against each of the merge queue's draft pull requests (a draft from Mergify's bot on a `mergify/merge-queue/` branch: `isQueueDraft` in `scripts/ci/contract-projects.ts` for Factory CI and `workItems` in `scripts/factory/contract-runs.ts` here, kept in step), at the draft's own head, which already holds main and the rest of its batch, with the `Contract pair:` lines of every pull request it holds;
@@ -156,6 +170,7 @@ A further status, `Contract runs`, is passed once every project passed or was no
 The merge queue requires it on the draft it tests (`.mergify.yml`), so a pull request lands only once the suites passed on top of main and its batch, as the CI job's run on a queue draft did.
 Unlike `Factory CI result`, it is a bare commit status that no app pins, so anything that runs with the owner's login could post it: the same trust boundary as the runs themselves.
 A red run on the base branch also sends the lead one `INCIDENT contract-red` line with the log's name, once per commit, since it means a landed factory change breaks a project.
+A red run on a pull request's head tells its owner once per head, with the failing suite, the first failing test and the log, through the check notices ([Wait for the pull request checks](../../scripts/factory/README.md#wait-for-the-pull-request-checks)).
 The full output stays in `contract-runs/` in the factory project's home, readable only by the owner, with the results in `contract-runs.json` (pull requests and the base branch) and `contract-runs-queue.json` (queue drafts).
 While `contract-runs.on` is there, the merge job also requires every project to have passed, or not been affected, on the exact head, so a failed run holds the pull request as a failed `Contract of ...` job does, and only for the installation's current projects and the pull request's current pair lines.
 Until the CI job is switched off, the queue also accepts its `Contract projects` success in place of `Contract runs`, since `Factory CI result` then requires the CI's own suites.

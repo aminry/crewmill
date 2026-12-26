@@ -112,17 +112,17 @@ function deps(world: World) {
   };
 }
 
-// The queue settings of this repository's project file (factory.mergeQueue).
-const QUEUED: Project = {
-  ...FACTORY,
-  mergeQueue: {
-    bot: 'mergify[bot]',
-    branchPrefix: 'mergify/merge-queue/',
-    variable: 'FACTORY_MERGE_QUEUE',
-    value: 'mergify',
-    freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
-  },
-};
+// The queue settings of this repository's project file (factory.mergeQueue,
+// Mergify's landing queue).
+const QUEUE = {
+  engine: 'mergify',
+  bot: 'mergify[bot]',
+  branchPrefix: 'mergify/merge-queue/',
+  variable: 'FACTORY_MERGE_QUEUE',
+  value: 'mergify',
+  freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+} as const;
+const QUEUED: Project = { ...FACTORY, landingQueue: QUEUE };
 const judged = (result: GateCheck | Skipped): GateCheck => {
   if ('skip' in result) throw new Error(result.skip);
   return result;
@@ -390,8 +390,21 @@ describe("the merge job's other admission rules", () => {
   });
 
   test("the queue's switches are the project's variables", () => {
-    const queue = QUEUED.mergeQueue!;
+    const queue = QUEUE;
     expect(queueSwitches(QUEUED, {})).toEqual({ on: false, frozen: false });
+    // GitHub's queue has no switch variable, and no gate check is set for it.
+    expect(
+      queueSwitches(
+        {
+          landingQueue: {
+            engine: 'github',
+            branchPrefix: 'gh-readonly-queue/',
+            freezeVariable: queue.freezeVariable,
+          },
+        },
+        { [queue.variable]: queue.value },
+      ),
+    ).toEqual({ on: false, frozen: false });
     expect(queueSwitches({}, { FACTORY_MERGE_QUEUE: 'mergify' }).on).toBe(
       false,
     );
@@ -403,13 +416,13 @@ describe("the merge job's other admission rules", () => {
     expect(
       queueSwitches(QUEUED, {
         [queue.variable]: queue.value,
-        [queue.freezeVariable!]: 'on',
+        [queue.freezeVariable]: 'on',
       }),
     ).toEqual({ on: true, frozen: true });
     expect(
       queueSwitches(QUEUED, {
         [queue.variable]: queue.value,
-        [queue.freezeVariable!]: '',
+        [queue.freezeVariable]: '',
       }).frozen,
     ).toBe(false);
   });
@@ -419,7 +432,7 @@ describe("the merge job's other admission rules", () => {
       pull: pull({
         head: {
           sha: HEAD,
-          ref: `${QUEUED.mergeQueue!.branchPrefix}main/abc`,
+          ref: `${QUEUE.branchPrefix}main/abc`,
           repo: { full_name: FACTORY.repo },
         },
       }),

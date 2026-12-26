@@ -1,6 +1,8 @@
 import {
   legacyInstallation,
   loadLegacyInstallation,
+  resolveJobPrefix,
+  selectLegacyInstallation,
 } from './legacy-installation.ts';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -18,23 +20,23 @@ import {
 import {
   FACTORY_CI,
   FACTORY_CONFIG,
-  FACTORY_HOME,
   PRODUCT_DIR,
-  factoryJobPrefixes,
   ownProjectRevision,
 } from './project-bootstrap.ts';
-import {
-  installationName,
-  jobPrefixWithName,
-  pathsWithName,
-} from './installation.ts';
+import { installationName, pathsWithName } from './installation.ts';
 import { loadProjectSnapshot } from './project-file.ts';
+import {
+  factoryLandingQueue,
+  NO_RUNNER_FLEET,
+  productLandingQueue,
+} from './project-defaults.ts';
 export { GITHUB_ACTIONS_APP_ID } from './project-file.ts';
 import { deriveProjectRoles, withSecondSeats } from './project-roles.ts';
 import { compiledReviewPolicy } from './review-policy.ts';
 import { claudeMemoryDir } from './local-settings.ts';
 import type {
   BuilderSeat,
+  LandingQueue,
   Project,
   ProjectConfig,
   RegexSpec,
@@ -44,6 +46,7 @@ export type {
   BuilderKey,
   BuilderRole,
   BuilderSeat,
+  LandingQueue,
   Project,
   ProjectConfig,
   RequiredCheck,
@@ -53,10 +56,12 @@ export type {
 export { FACTORY_CI };
 
 // The factory's own project is read at the running app's commit (project-bootstrap.ts).
-const { config: defaults, commit } = loadProjectSnapshot(
-  PRODUCT_DIR,
-  ownProjectRevision(PRODUCT_DIR),
-);
+const {
+  config: defaults,
+  commit,
+  deprecations,
+  warnings,
+} = loadProjectSnapshot(PRODUCT_DIR, ownProjectRevision(PRODUCT_DIR));
 // Legacy entrypoints stay on the one existing installation if the product
 // configuration moves ahead of the Mac cutover. Custom projects keep their paths.
 const legacy = legacyInstallation();
@@ -64,20 +69,18 @@ if (legacy?.repo === defaults.product.repo.toLowerCase())
   throw new Error(
     'The legacy factory repository must differ from the product repository',
   );
-const legacyHome = legacy && resolve(homedir(), legacy.home);
-const legacyPaths =
-  legacy &&
-  legacyHome &&
-  !installationName() &&
-  defaults.factoryPaths.home === FACTORY_HOME &&
-  (process.env.FACTORY_HOME
-    ? resolve(process.env.FACTORY_HOME) === legacyHome
-    : PRODUCT_DIR === resolve(legacyHome, 'product'))
-    ? legacy
-    : undefined;
 // A named installation (FACTORY_INSTALLATION) puts its name on every path it
 // owns, so it shares nothing with the default one (installation.ts).
 const installation = installationName();
+const legacyPaths = selectLegacyInstallation({
+  legacy,
+  productRepo: defaults.product.repo,
+  configuredHome: defaults.factoryPaths.home,
+  installation,
+  userHome: homedir(),
+  factoryHome: process.env.FACTORY_HOME,
+  checkout: PRODUCT_DIR,
+});
 const basePaths = legacyPaths
   ? {
       ...defaults.factoryPaths,
@@ -112,6 +115,10 @@ export const PROJECT_CONFIG = effectiveProjectConfig(
 );
 const config = PROJECT_CONFIG;
 export const PRODUCT_CONFIG_COMMIT = commit;
+/** Deprecation notices for legacy settings read from `.factory/project.yml`. */
+export const PROJECT_DEPRECATIONS: readonly string[] = deprecations;
+/** Operational warnings for settings read from `.factory/project.yml`. */
+export const PROJECT_WARNINGS: readonly string[] = warnings;
 
 const regexp = ({ source, flags }: RegexSpec, field: string) => {
   try {
@@ -179,12 +186,39 @@ export const PRODUCT_CI = {
 export const escapeRegExp = (text: string) =>
   text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+export const PRODUCT_LANDING_QUEUE: LandingQueue = productLandingQueue(config);
+export const FACTORY_LANDING_QUEUE: LandingQueue = factoryLandingQueue(config);
+
+const productMergeQueue =
+  PRODUCT_LANDING_QUEUE.engine === 'mergify'
+    ? {
+        bot: PRODUCT_LANDING_QUEUE.bot,
+        branchPrefix: PRODUCT_LANDING_QUEUE.branchPrefix,
+        variable: PRODUCT_LANDING_QUEUE.variable,
+        value: PRODUCT_LANDING_QUEUE.value,
+      }
+    : PRODUCT_LANDING_QUEUE.engine === 'github'
+      ? {
+          bot: '',
+          branchPrefix: PRODUCT_LANDING_QUEUE.branchPrefix,
+          variable: '',
+          value: '',
+        }
+      : { bot: '', branchPrefix: '', variable: '', value: '' };
+
 // An installation-local field the project file and the installation's
 // operating settings both leave out is derived (local-settings.ts): the memory
 // folder from the checkout, and an empty Paseo project ID or worktree folder,
 // which the commands that need one resolve from Paseo's own listing.
+// A product-only part the file leaves out is none (project-defaults.ts), read
+// here as an empty value so the exported types stay those of a file that
+// states it: no input command, no reset worker package, no train log issue.
 export const PRODUCT = {
   ...config.product,
+  mergeQueue: productMergeQueue,
+  inputScript: config.product.inputScript ?? '',
+  workerPackage: config.product.workerPackage ?? '',
+  trainLogIssue: config.product.trainLogIssue ?? 0,
   paseoProjectId: config.product.paseoProjectId ?? '',
   paseoWorktrees: config.product.paseoWorktrees ?? '',
   memoryDir:
@@ -345,19 +379,10 @@ export function pullOfProject(
   return project === null ? !shared : namesTeam(project, team);
 }
 
-function jobPrefix(configured: string, legacyPrefix?: string) {
-  const basePrefix =
-    legacyPrefix && factoryJobPrefixes().includes(configured)
-      ? legacyPrefix
-      : configured;
-  return installation
-    ? jobPrefixWithName(basePrefix, installation)
-    : basePrefix;
-}
-export const FACTORY_JOB_PREFIX = jobPrefix(
-  config.factoryJobPrefix,
-  legacyPaths?.jobPrefix,
-);
+export const FACTORY_JOB_PREFIX = resolveJobPrefix(config.factoryJobPrefix, {
+  legacyPrefix: legacyPaths?.jobPrefix,
+  installation,
+});
 
 /** Scheduled installation-wide jobs use the root product's reviewed settings,
  * exactly as the installer does. A secondary project can have its own prefix. */
@@ -371,15 +396,19 @@ export function installationJobPrefix(root: string): string | undefined {
     const legacy = loadLegacyInstallation(checkout);
     if (legacy?.repo === rootConfig.product.repo.toLowerCase())
       return undefined;
-    const useLegacy =
-      legacy &&
-      !installation &&
-      rootConfig.factoryPaths.home === FACTORY_HOME &&
-      home === resolve(homedir(), legacy.home);
-    return jobPrefix(
-      rootConfig.factoryJobPrefix,
-      useLegacy ? legacy.jobPrefix : undefined,
-    );
+    const selected = selectLegacyInstallation({
+      legacy,
+      productRepo: rootConfig.product.repo,
+      configuredHome: rootConfig.factoryPaths.home,
+      installation,
+      userHome: homedir(),
+      factoryHome: home,
+      checkout,
+    });
+    return resolveJobPrefix(rootConfig.factoryJobPrefix, {
+      legacyPrefix: selected?.jobPrefix,
+      installation,
+    });
   } catch {
     // An unreadable root configuration cannot establish a live shared job.
     return undefined;
@@ -388,7 +417,8 @@ export function installationJobPrefix(root: string): string | undefined {
 // The retired agents are the default installation's; a named one never had them.
 export const RETIRED_JOBS = installation ? [] : config.retiredJobs;
 export const DASHBOARD_NAME = config.dashboardName;
-export const RUNNER_CONFIG = config.runner;
+/** The project's runner fleet: no hosts, pool or label when it has none. */
+export const RUNNER_CONFIG = config.runner ?? NO_RUNNER_FLEET;
 export const G6_APPROVAL = config.review.g6Approval;
 export const REVIEW_SESSION_LIMITS = reviewSessionSettings(config.review);
 export const reviewSessionLimit = (reviewer: 'g5' | 'g6') =>
@@ -448,9 +478,26 @@ export const gatesForPaths = REVIEW_POLICY.gatesForPaths;
 export const needsG6Review = (path: string) =>
   REVIEW_POLICY.gatesForPath(path).includes('g6');
 
-const { landing } = config.factory;
+const { landing, ...factoryRest } = config.factory;
+delete factoryRest.mergeQueue;
+const factoryMergeQueue =
+  FACTORY_LANDING_QUEUE.engine === 'mergify'
+    ? {
+        bot: FACTORY_LANDING_QUEUE.bot,
+        branchPrefix: FACTORY_LANDING_QUEUE.branchPrefix,
+        variable: FACTORY_LANDING_QUEUE.variable,
+        value: FACTORY_LANDING_QUEUE.value,
+        ...(FACTORY_LANDING_QUEUE.freezeVariable !== undefined
+          ? { freezeVariable: FACTORY_LANDING_QUEUE.freezeVariable }
+          : {}),
+      }
+    : undefined;
 export const FACTORY: Project = {
-  ...config.factory,
+  ...factoryRest,
+  ...(factoryMergeQueue ? { mergeQueue: factoryMergeQueue } : {}),
+  ...(FACTORY_LANDING_QUEUE.engine !== 'none'
+    ? { landingQueue: FACTORY_LANDING_QUEUE }
+    : {}),
   reviewers: [
     {
       name: g5.name,
@@ -489,6 +536,10 @@ export const TASK_PROJECT = {
   team: PROJECT.team,
   factoryNotes: fileURLToPath(
     new URL('../../docs/notes/README.md', import.meta.url),
+  ),
+  /** How the lead runs setup for the owner, which the lead's prompts name. */
+  setupNote: fileURLToPath(
+    new URL('../../docs/notes/setup.md', import.meta.url),
   ),
   costFactor: PROJECT.costNoteMultiple,
   taskBackstopMs: 3 * 60 * 60_000,

@@ -13,9 +13,12 @@ import {
   unownedClaimable,
 } from '../claims.ts';
 import { emptyState, type FactoryState, type SubjectState } from '../fold.ts';
+import { factoryPaths } from '../log.ts';
 import { watchLines } from '../resets/watch.ts';
 import { statusLines } from '../status.ts';
-import { TASK_PROJECT } from '../project.ts';
+import { PRODUCT, TASK_PROJECT } from '../project.ts';
+import { current, record, type Draft } from '../state.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
 
 const NOW = new Date('2026-12-13T03:00:00Z');
 const ISO = (hours: number) =>
@@ -527,5 +530,176 @@ describe('a split task whose first part landed', () => {
     expect(landedBy(named.subjects['issue:9605']!, named)).toBe('6627');
     const unplanned = world(open, part(6625, ['2c-E5-05.AC1'], ISO(5)));
     expect(landedBy(unplanned.subjects['issue:9605']!, unplanned)).toBe('6625');
+  });
+});
+
+describe('a no-task landing that names a plan task', () => {
+  const CRITERIA = ['2c-E5-05.AC1', '2c-E5-05.AC2', '2c-E5-05.AC3'];
+  const task = make('task:2c-E5-05', 'next', { criteria: CRITERIA });
+  const open = issue(
+    9605,
+    'frontend',
+    { plan_id: '2c-E5-05' },
+    { since: ISO(60) },
+  );
+
+  test('does not complete the task, with or without listed criteria or alongside a partial landing', () => {
+    const noTask = make(
+      'pr:6630',
+      'landed',
+      {
+        labels: [PRODUCT.labels.noTask],
+        refs: ['task:2c-E5-05'],
+        linkCriteria: [],
+        landed_at: ISO(5),
+      },
+      { since: ISO(5) },
+    );
+    const partial = make(
+      'pr:6631',
+      'landed',
+      {
+        labels: [],
+        refs: ['task:2c-E5-05'],
+        linkCriteria: ['2c-E5-05.AC1'],
+        landed_at: ISO(3),
+      },
+      { since: ISO(3) },
+    );
+    for (const state of [
+      world(task, open, noTask),
+      world(open, noTask),
+      world(task, open, noTask, partial),
+    ]) {
+      expect(landedBy(state.subjects['issue:9605']!, state)).toBeUndefined();
+      expect(candidates(state, 'frontend-a', NOW).map(({ id }) => id)).toEqual([
+        '9605',
+      ]);
+    }
+  });
+
+  test('still completes an issue it explicitly fixes', () => {
+    const fix = make(
+      'pr:6632',
+      'landed',
+      {
+        labels: [PRODUCT.labels.noTask],
+        refs: ['issue:9605', 'task:2c-E5-05'],
+        fixedIssues: [9605],
+        linkCriteria: [],
+        landed_at: ISO(5),
+      },
+      { since: ISO(5) },
+    );
+    const state = world(task, open, fix);
+    expect(landedBy(state.subjects['issue:9605']!, state)).toBe('6632');
+    expect(candidates(state, 'frontend-a', NOW)).toEqual([]);
+  });
+
+  test('keeps ownership reads working while the no-task pull request is still open', () => {
+    const owned = make('pr:6633', 'draft', {
+      labels: [PRODUCT.labels.noTask],
+      refs: ['task:2c-E5-05'],
+      linkCriteria: [],
+      owner: '51904f8c-1470-47bd-9271-ff0c984b380b',
+      branch: 'frontend-a/no-task-work',
+    });
+    expect(candidates(world(task, open, owned), 'frontend-a', NOW)).toEqual([]);
+
+    const unowned = make('pr:6634', 'draft', {
+      labels: [PRODUCT.labels.noTask],
+      refs: ['task:2c-E5-05'],
+      linkCriteria: [],
+      branch: 'frontend-a/no-task-work',
+    });
+    const unownedState = world(task, open, unowned);
+    expect(
+      unownedClaimable(unownedState, NOW).map(({ issue: one }) => one.id),
+    ).toEqual(['9605']);
+  });
+
+  test('one-time correction on an old landed record restores the open task to the backlog', () => {
+    const seed = () => {
+      const root = testTempDir('no-task-correction-');
+      const paths = factoryPaths({ FACTORY_HOME: root, HOME: root });
+      const write = (draft: Draft, at: string) => {
+        const result = record(paths, () => draft, { now: () => new Date(at) });
+        expect(result.written).toBe(true);
+      };
+      write(
+        {
+          by: 'collector:plan',
+          op: 'set',
+          subject: 'task:2c-E5-05',
+          state: 'next',
+          fields: { criteria: CRITERIA },
+        },
+        ISO(60),
+      );
+      write(
+        {
+          by: 'collector:backlog',
+          op: 'set',
+          subject: 'issue:9605',
+          state: 'open',
+          fields: { task_role: 'frontend', plan_id: '2c-E5-05' },
+        },
+        ISO(60),
+      );
+      write(
+        {
+          by: 'collector:github',
+          op: 'set',
+          subject: 'pr:6635',
+          state: 'landed',
+          fields: {
+            labels: [],
+            refs: ['task:2c-E5-05'],
+            linkCriteria: [],
+            landed_at: ISO(5),
+          },
+        },
+        ISO(5),
+      );
+      const before = current(paths);
+      expect(landedBy(before.subjects['issue:9605']!, before)).toBe('6635');
+      return { paths, write };
+    };
+
+    const byLabel = seed();
+    byLabel.write(
+      {
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:6635',
+        fields: { labels: [PRODUCT.labels.noTask] },
+      },
+      ISO(1),
+    );
+    const afterLabel = current(byLabel.paths);
+    expect(
+      landedBy(afterLabel.subjects['issue:9605']!, afterLabel),
+    ).toBeUndefined();
+    expect(
+      candidates(afterLabel, 'frontend-a', NOW).map(({ id }) => id),
+    ).toEqual(['9605']);
+
+    const byCriteria = seed();
+    byCriteria.write(
+      {
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:6635',
+        fields: { linkCriteria: ['2c-E5-05.AC1'] },
+      },
+      ISO(1),
+    );
+    const afterCriteria = current(byCriteria.paths);
+    expect(
+      landedBy(afterCriteria.subjects['issue:9605']!, afterCriteria),
+    ).toBeUndefined();
+    expect(
+      candidates(afterCriteria, 'frontend-a', NOW).map(({ id }) => id),
+    ).toEqual(['9605']);
   });
 });

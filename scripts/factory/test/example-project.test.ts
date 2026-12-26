@@ -575,6 +575,7 @@ esac
     ['staging-reset', 'workflow'],
     ['reset-end', 'database'],
     ['lock', 'recipes'],
+    ['staging-reset', 'worker package'],
   ])('%s refuses when the declared reset hook lacks %s', (verb, missing) => {
     const root = testTempDir('example-project-incomplete-reset-');
     const settings = parse(defaultProjectYaml());
@@ -584,11 +585,12 @@ esac
     if (missing === 'workflow') delete settings.product.workflows.staging;
     if (missing === 'database') delete settings.product.databases;
     if (missing === 'recipes') delete settings.resetRecipes;
+    if (missing === 'worker package') delete settings.product.workerPackage;
     const product = projectFixture(join(root, 'product'), stringify(settings));
     const result = factoryExample(root, product, join(root, 'bin'))(verb);
     expect(result.status).toBe(1);
     expect(result.stderr.trim()).toBe(
-      'Staging reset requires a staging workflow, database and reset recipes',
+      'Staging reset requires a staging workflow, database, worker package and reset recipes',
     );
   });
 

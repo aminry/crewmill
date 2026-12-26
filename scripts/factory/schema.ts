@@ -186,6 +186,9 @@ export const COLLECTOR_FIELDS = new Set([
   'queueDeadChecks',
   // When those checks ended, which starts the 20 minutes (approved-waiting.ts).
   'queueDeadSince',
+  // Its entry in the read of a queue no pull request field shows (`github`):
+  // an agent's word must not keep a pull request from a refresh or a reopen.
+  'queueEntry',
   // The review tier of the head and why: the highest one the pull request has had (review-tier.ts).
   'reviewTier',
   'merged',
@@ -285,6 +288,7 @@ export const COLLECTOR_FIELDS = new Set([
   'bundle_closed',
   'bundle_g6',
   'bundle_pr_problem',
+  'goal',
   'task_role',
   // Only main health's collector may publish the task-start pause.
   'paused',

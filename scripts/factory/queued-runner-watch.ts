@@ -1,8 +1,14 @@
-// Flag workflow runs queued over an hour whose runs-on labels no online runner
-// of the repository (or its owner) carries (issue 306). Fits the shared GitHub
-// API budget: one queued-runs list filtered to runs created over an hour ago,
-// at most one runners read per repository (and owner when applicable) per pass,
-// and per-run job reads cached for 30 minutes and capped per pass.
+// Flag `queued` and `in_progress` workflow runs with an unassigned `queued` job
+// waiting over an hour whose runs-on labels no online runner of the repository
+// (or its owner) carries (issues 306, 10). Fits the shared GitHub API budget:
+// two run-list calls per pass (`status=queued` and `status=in_progress`), each
+// filtered server-side with `created<=now-1h` (and skipping runs whose latest
+// attempt started within the hour), at most one runners read per repository
+// (and owner when applicable) per pass only when a candidate job exceeds an
+// hour, and per-run job reads cached for 30 minutes in `queued-runner-watch.json`
+// (re-read on `queued` -> `in_progress` transitions or before alerting from an
+// unconfirmed cached `in_progress` entry) capped at MAX_JOB_READS_PER_PASS
+// uncached job reads per pass across both statuses.
 import { lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { parse } from 'yaml';
@@ -68,15 +74,19 @@ interface QueuedJob {
   labels?: unknown;
 }
 
-interface CachedQueuedJob {
+export interface CachedQueuedJob {
   id: number;
   name: string | null;
   createdAt: string | null;
   labels: string[];
 }
 
+type WatchRunStatus = 'queued' | 'in_progress';
+
 interface CachedRunJobs {
   at: number;
+  status?: WatchRunStatus;
+  confirmedUnmatched?: boolean;
   jobs: CachedQueuedJob[];
 }
 
@@ -156,7 +166,7 @@ function ghJson<T>(run: Runner, path: string): GhResult<T> {
   }
 }
 
-function readPaged<Item>(
+export function readPaged<Item>(
   run: Runner,
   endpoint: string,
   options: {
@@ -269,7 +279,7 @@ function normalizeQueuedJobs(jobs: readonly QueuedJob[]): CachedQueuedJob[] {
   return queued;
 }
 
-function readLatestJobs(
+export function readLatestJobs(
   run: Runner,
   repo: string,
   runId: number,
@@ -310,15 +320,31 @@ function readJobCache(stateDir: string | undefined): JobCache {
     const valid: JobCache = {};
     for (const [key, entry] of Object.entries(parsed)) {
       if (
-        /^[1-9]\d*:[1-9]\d*$/.test(key) &&
-        isRecord(entry) &&
-        typeof entry.at === 'number' &&
-        Number.isFinite(entry.at) &&
-        Array.isArray(entry.jobs) &&
-        entry.jobs.every(validCachedJob)
-      ) {
-        valid[key] = { at: entry.at, jobs: entry.jobs };
-      }
+        !/^[1-9]\d*:[1-9]\d*$/.test(key) ||
+        !isRecord(entry) ||
+        typeof entry.at !== 'number' ||
+        !Number.isFinite(entry.at) ||
+        !Array.isArray(entry.jobs) ||
+        !entry.jobs.every(validCachedJob)
+      )
+        continue;
+      if (
+        entry.status !== undefined &&
+        entry.status !== 'queued' &&
+        entry.status !== 'in_progress'
+      )
+        continue;
+      if (
+        entry.confirmedUnmatched !== undefined &&
+        typeof entry.confirmedUnmatched !== 'boolean'
+      )
+        continue;
+      valid[key] = {
+        at: entry.at,
+        ...(entry.status !== undefined ? { status: entry.status } : {}),
+        ...(entry.confirmedUnmatched ? { confirmedUnmatched: true } : {}),
+        jobs: entry.jobs,
+      };
     }
     return valid;
   } catch {
@@ -565,22 +591,30 @@ function formatUnmatchedLabels(
   return `${unique.slice(0, MAX_DISPLAY_LABEL_SETS).join(';')};+${unique.length - MAX_DISPLAY_LABEL_SETS}`;
 }
 
-export function queuedRunsEndpoint(repo: string, now: Date): string {
+function runsEndpoint(repo: string, status: WatchRunStatus, now: Date): string {
   const cutoff = new Date(now.getTime() - QUEUED_THRESHOLD_MS)
     .toISOString()
     .replace(/\.\d{3}Z$/, 'Z');
   const query = new URLSearchParams({
-    status: 'queued',
+    status,
     per_page: '100',
     created: `<=${cutoff}`,
   });
   return `repos/${repo}/actions/runs?${query}`;
 }
 
+export function queuedRunsEndpoint(repo: string, now: Date): string {
+  return runsEndpoint(repo, 'queued', now);
+}
+
+export function inProgressRunsEndpoint(repo: string, now: Date): string {
+  return runsEndpoint(repo, 'in_progress', now);
+}
+
 /**
- * Inspect queued workflow runs of `repo` older than one hour and report each
- * run whose queued job's `runs-on` labels no online repository or owner runner
- * carries.
+ * Inspect `queued` and `in_progress` workflow runs of `repo` older than one
+ * hour and report each run with an unassigned `queued` job waiting over an
+ * hour whose `runs-on` labels no online repository or owner runner carries.
  */
 export function queuedRunnerWatch({
   run,
@@ -592,32 +626,62 @@ export function queuedRunnerWatch({
   if (!REPO_PATTERN.test(repo)) return { lines: [], incomplete: true };
   const owner = repo.split('/')[0]!;
 
-  const listed = ghJson<{ total_count?: unknown; workflow_runs?: unknown }>(
-    run,
-    queuedRunsEndpoint(repo, now),
-  );
-  if (!listed.ok || !Array.isArray(listed.data.workflow_runs))
+  const queuedListed = ghJson<{
+    total_count?: unknown;
+    workflow_runs?: unknown;
+  }>(run, queuedRunsEndpoint(repo, now));
+  if (!queuedListed.ok || !Array.isArray(queuedListed.data.workflow_runs))
+    return { lines: [], incomplete: true };
+
+  const inProgressListed = ghJson<{
+    total_count?: unknown;
+    workflow_runs?: unknown;
+  }>(run, inProgressRunsEndpoint(repo, now));
+  if (
+    !inProgressListed.ok ||
+    !Array.isArray(inProgressListed.data.workflow_runs)
+  )
     return { lines: [], incomplete: true };
 
   const truncatedRuns =
-    typeof listed.data.total_count === 'number' &&
-    listed.data.workflow_runs.length < listed.data.total_count;
+    (typeof queuedListed.data.total_count === 'number' &&
+      queuedListed.data.workflow_runs.length < queuedListed.data.total_count) ||
+    (typeof inProgressListed.data.total_count === 'number' &&
+      inProgressListed.data.workflow_runs.length <
+        inProgressListed.data.total_count);
 
   const nowMs = now.getTime();
-  const staleRuns: { run: QueuedWorkflowRun; queuedAt: number; key: string }[] =
-    [];
-  for (const item of listed.data.workflow_runs) {
-    if (!isRecord(item) || !isId(item.id) || item.status !== 'queued') continue;
-    const queuedAt =
-      parseTime(item.run_started_at) ?? parseTime(item.created_at);
-    if (queuedAt === null || nowMs - queuedAt <= QUEUED_THRESHOLD_MS) continue;
-    const attempt = isId(item.run_attempt) ? item.run_attempt : 1;
-    staleRuns.push({
-      run: item as unknown as QueuedWorkflowRun,
-      queuedAt,
-      key: `${item.id}:${attempt}`,
-    });
-  }
+  const staleById = new Map<
+    number,
+    {
+      run: QueuedWorkflowRun;
+      status: WatchRunStatus;
+      queuedAt: number;
+      key: string;
+    }
+  >();
+  const collectRuns = (items: readonly unknown[], expected: WatchRunStatus) => {
+    for (const item of items) {
+      if (!isRecord(item) || !isId(item.id) || item.status !== expected)
+        continue;
+      const queuedAt =
+        parseTime(item.run_started_at) ?? parseTime(item.created_at);
+      if (queuedAt === null || nowMs - queuedAt <= QUEUED_THRESHOLD_MS) {
+        staleById.delete(item.id);
+        continue;
+      }
+      const attempt = isId(item.run_attempt) ? item.run_attempt : 1;
+      staleById.set(item.id, {
+        run: item as unknown as QueuedWorkflowRun,
+        status: expected,
+        queuedAt,
+        key: `${item.id}:${attempt}`,
+      });
+    }
+  };
+  collectRuns(queuedListed.data.workflow_runs, 'queued');
+  collectRuns(inProgressListed.data.workflow_runs, 'in_progress');
+  const staleRuns = [...staleById.values()];
 
   const jobCache = readJobCache(stateDir);
   let cacheChanged = false;
@@ -678,11 +742,80 @@ export function queuedRunnerWatch({
     return ownerRunners;
   };
 
-  for (const { run: workflowRun, queuedAt, key } of staleRuns) {
+  const evaluateRunJobs = (
+    workflowRun: QueuedWorkflowRun,
+    runStatus: WatchRunStatus,
+    queuedAt: number,
+    jobs: readonly CachedQueuedJob[],
+  ) => {
+    const unmatchedJobs: CachedQueuedJob[] = [];
+    const unmatchedLabelSets: string[][] = [];
+    let maxWaitMs = 0;
+    let ownerRunnersUnreadable = false;
+    let transientRunnerError = false;
+    let repoRunnersForbidden = false;
+
+    for (const job of jobs) {
+      const jobQueuedAt =
+        runStatus === 'in_progress'
+          ? parseTime(job.createdAt)
+          : (parseTime(job.createdAt) ?? queuedAt);
+      if (jobQueuedAt === null) continue;
+      const waitedMs = nowMs - jobQueuedAt;
+      if (waitedMs <= QUEUED_THRESHOLD_MS) continue;
+      if (!job.labels.length || isGitHubHostedLabels(job.labels)) continue;
+
+      const repoOnline = getRepoRunners();
+      if (!repoOnline.ok) {
+        if (repoOnline.kind === 'forbidden') repoRunnersForbidden = true;
+        else transientRunnerError = true;
+        break;
+      }
+      if (matchesOnlineRunner(job.labels, repoOnline.runners)) continue;
+
+      const ownerOnline = getOwnerRunners(workflowRun.repository?.owner?.type);
+      if (!ownerOnline.ok) {
+        if (ownerOnline.kind === 'transient') {
+          transientRunnerError = true;
+          continue;
+        }
+        ownerRunnersUnreadable = true;
+      } else if (matchesOnlineRunner(job.labels, ownerOnline.runners)) {
+        continue;
+      }
+
+      unmatchedJobs.push(job);
+      unmatchedLabelSets.push(job.labels);
+      if (waitedMs > maxWaitMs) maxWaitMs = waitedMs;
+    }
+
+    return {
+      unmatchedJobs,
+      unmatchedLabelSets,
+      maxWaitMs,
+      ownerRunnersUnreadable,
+      transientRunnerError,
+      repoRunnersForbidden,
+    };
+  };
+
+  for (const {
+    run: workflowRun,
+    status: runStatus,
+    queuedAt,
+    key,
+  } of staleRuns) {
     let jobs: CachedQueuedJob[];
+    let fromCache = false;
     const cached = jobCache[key];
-    if (cached && nowMs - cached.at < JOB_CACHE_MS && cached.at <= nowMs) {
+    const cacheUsable =
+      cached !== undefined &&
+      (cached.status ?? 'queued') === runStatus &&
+      nowMs - cached.at < JOB_CACHE_MS &&
+      cached.at <= nowMs;
+    if (cacheUsable) {
       jobs = cached.jobs;
+      fromCache = true;
     } else {
       if (uncachedJobReads >= MAX_JOB_READS_PER_PASS) {
         incomplete = true;
@@ -695,62 +828,76 @@ export function queuedRunnerWatch({
         continue;
       }
       jobs = read;
-      jobCache[key] = { at: nowMs, jobs };
+      jobCache[key] = { at: nowMs, status: runStatus, jobs };
       cacheChanged = true;
     }
 
-    const unmatchedJobs: CachedQueuedJob[] = [];
-    const unmatchedLabelSets: string[][] = [];
-    let maxWaitMs = 0;
-    let ownerRunnersUnreadable = false;
-    let stopRepo = false;
+    let evaluation = evaluateRunJobs(workflowRun, runStatus, queuedAt, jobs);
 
-    for (const job of jobs) {
-      const jobQueuedAt = parseTime(job.createdAt) ?? queuedAt;
-      const waitedMs = nowMs - jobQueuedAt;
-      if (waitedMs <= QUEUED_THRESHOLD_MS) continue;
-      if (!job.labels.length || isGitHubHostedLabels(job.labels)) continue;
-
-      const repoOnline = getRepoRunners();
-      if (!repoOnline.ok) {
-        if (repoOnline.kind === 'forbidden') {
-          lines.push(
-            `ACTION ${QUEUED_NO_RUNNER_KIND} repo:${repo} runners-unreadable 0 https://github.com/${repo}/actions`,
-          );
-        }
-        stopRepo = true;
-        break;
-      }
-      if (matchesOnlineRunner(job.labels, repoOnline.runners)) continue;
-
-      const ownerOnline = getOwnerRunners(workflowRun.repository?.owner?.type);
-      if (!ownerOnline.ok) {
-        if (ownerOnline.kind === 'transient') continue;
-        ownerRunnersUnreadable = true;
-      } else if (matchesOnlineRunner(job.labels, ownerOnline.runners)) {
+    // Before alerting from a cached in_progress entry that was not already
+    // confirmed unmatched (for example a job just crossed 1h, or a matching
+    // runner came online and later went offline), re-read jobs once so an
+    // already-started job never raises a false alert.
+    if (
+      fromCache &&
+      runStatus === 'in_progress' &&
+      !cached?.confirmedUnmatched &&
+      (evaluation.unmatchedJobs.length > 0 || evaluation.repoRunnersForbidden)
+    ) {
+      if (uncachedJobReads >= MAX_JOB_READS_PER_PASS) {
+        incomplete = true;
         continue;
       }
-
-      unmatchedJobs.push(job);
-      unmatchedLabelSets.push(job.labels);
-      if (waitedMs > maxWaitMs) maxWaitMs = waitedMs;
+      uncachedJobReads++;
+      const fresh = readLatestJobs(run, repo, workflowRun.id);
+      if (!fresh) {
+        incomplete = true;
+        continue;
+      }
+      jobs = fresh;
+      jobCache[key] = { at: nowMs, status: runStatus, jobs };
+      cacheChanged = true;
+      evaluation = evaluateRunJobs(workflowRun, runStatus, queuedAt, jobs);
     }
 
-    if (stopRepo) break;
-    if (!unmatchedJobs.length) continue;
+    if (evaluation.repoRunnersForbidden) {
+      lines.push(
+        `ACTION ${QUEUED_NO_RUNNER_KIND} repo:${repo} runners-unreadable 0 https://github.com/${repo}/actions`,
+      );
+      break;
+    }
+    if (evaluation.transientRunnerError && !evaluation.unmatchedJobs.length) {
+      if (repoRunners && !repoRunners.ok && repoRunners.kind === 'transient')
+        break;
+      continue;
+    }
 
-    const waitedMin = Math.floor(maxWaitMs / 60_000);
+    if (runStatus === 'in_progress') {
+      const confirmed = evaluation.unmatchedJobs.length > 0;
+      const entry = jobCache[key];
+      if (entry && Boolean(entry.confirmedUnmatched) !== confirmed) {
+        if (confirmed) entry.confirmedUnmatched = true;
+        else delete entry.confirmedUnmatched;
+        cacheChanged = true;
+      }
+    }
+
+    if (!evaluation.unmatchedJobs.length) continue;
+
+    const waitedMin = Math.floor(evaluation.maxWaitMs / 60_000);
     const workflow = workflowDisplayOf(workflowRun);
-    const labelsText = formatUnmatchedLabels(unmatchedLabelSets);
+    const labelsText = formatUnmatchedLabels(evaluation.unmatchedLabelSets);
     const concurrency = resolveConcurrencyGroup(
       checkoutDir,
       repo,
       workflowRun,
-      unmatchedJobs,
+      evaluation.unmatchedJobs,
       workflowCache,
     );
     const link = `https://github.com/${repo}/actions/runs/${workflowRun.id}`;
-    const ownerNote = ownerRunnersUnreadable ? ' owner-runners:unreadable' : '';
+    const ownerNote = evaluation.ownerRunnersUnreadable
+      ? ' owner-runners:unreadable'
+      : '';
     lines.push(
       `ACTION ${QUEUED_NO_RUNNER_KIND} run:${workflowRun.id} unmatched ${waitedMin} repo:${repo} workflow:${workflow} labels:${labelsText} concurrency:${concurrency}${ownerNote} ${link}`,
     );

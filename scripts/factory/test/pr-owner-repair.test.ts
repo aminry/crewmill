@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -168,6 +168,8 @@ function fixture(repo = PRODUCT.repo, archived = repo === FACTORY.repo) {
   const hooks: {
     beforeFreshPull?: () => void;
     sessionsUnavailable?: boolean;
+    /** Fail only the full listing, the live one still reads. */
+    archiveUnavailable?: boolean;
     patch?: 'refused' | 'lost reply';
     clock?: () => Date;
     conflict?: boolean;
@@ -184,12 +186,29 @@ function fixture(repo = PRODUCT.repo, archived = repo === FACTORY.repo) {
     { id: 49569930078, conclusion: 'failure', run_attempt: 2 },
     { id: 49576281717, conclusion: 'failure', run_attempt: 1 },
   ];
+  /**
+   * Which session listings were read, in order: the live one or the full one,
+   * marked when read while the event lock was held.
+   */
+  const listings: string[] = [];
   const runner: Runner = (command, args, options) => {
     if (command === 'paseo') {
-      expect(args).toEqual(['ls', '--global', '--all', '--json']);
-      return hooks.sessionsUnavailable
+      const all = args.includes('--all');
+      expect(args).toEqual(
+        all
+          ? ['ls', '--global', '--all', '--json']
+          : ['ls', '--json', '--background', '--global'],
+      );
+      listings.push(
+        `${all ? 'all' : 'live'}${existsSync(paths.lock) ? ' (locked)' : ''}`,
+      );
+      return hooks.sessionsUnavailable || (all && hooks.archiveUnavailable)
         ? { code: 1, stdout: '', stderr: 'Paseo unavailable' }
-        : ok(sessions);
+        : ok(
+            all
+              ? sessions
+              : sessions.filter((session) => session.archivedAt === null),
+          );
     }
     expect(command).toBe('gh');
     if (args[0] === 'pr' && args[1] === 'merge') {
@@ -419,6 +438,7 @@ function fixture(repo = PRODUCT.repo, archived = repo === FACTORY.repo) {
     paths,
     pull,
     sessions,
+    listings,
     identity,
     hooks,
     writes,
@@ -470,6 +490,10 @@ test('collector repairs PR 4601 before exactly one latest failure notice is sent
     owner_marker_repair: { from: mistyped, to: claimant, issue: '4566' },
   });
   expect(replay.pull.body).toBe(stamped(claimant));
+  // An unfamiliar owner needs the archive, read outside the event lock both
+  // for the check and for its fresh confirmation (issue 140).
+  expect(replay.listings).toEqual(['live', 'all', 'all']);
+  replay.listings.length = 0;
   expect(replay.tick()).toBe(true);
   expect(replay.tick()).toBe(true);
   expect(replay.notices).toEqual([
@@ -481,6 +505,8 @@ test('collector repairs PR 4601 before exactly one latest failure notice is sent
   replay.collectNow();
   expect(replay.writes).toHaveLength(1);
   expect(replay.repairs()).toHaveLength(1);
+  // The repaired owner is live, so the next collect reads no archive.
+  expect(replay.listings).toEqual(['live']);
 });
 
 test('the next collect restores the missing markers on design PR 4586', () => {
@@ -639,6 +665,58 @@ test('builder PR commands reject a mistyped owner and stamp opens and edits from
   expect(replay.writes).toHaveLength(2);
 });
 
+test('a builder opening and editing its own PR, and a collect of it, read no archive (issue 140)', () => {
+  const replay = fixture();
+  const file = join(replay.paths.root, 'description.md');
+  writeFileSync(file, body(claimant));
+  expect(
+    replay.command(
+      'pr-open',
+      frontendBranch,
+      '--title',
+      'One header',
+      '--body-file',
+      file,
+    ),
+  ).toBe(0);
+  replay.pull.body = stamped(claimant);
+  expect(replay.command('pr-edit', 'pr:4601', '--body-file', file)).toBe(0);
+  const observed = replay.collectNow()?.fields;
+  expect(observed?.owner).toBe(claimant);
+  expect(observed?.owner_marker_problem ?? null).toBeNull();
+  expect(replay.writes).toHaveLength(1);
+  expect(replay.listings).toEqual(['live', 'live', 'live']);
+});
+
+test.each([
+  ['reports the other claimant', false, 'invalid markers'],
+  ['is ruled out by an archived session sharing its id prefix', true, null],
+])(
+  'a live owner whose PR the roster claims for another session reads the archive: the claimant %s',
+  (_, collision, problem) => {
+    const replay = fixture();
+    replay.sessions.push({
+      id: predecessor,
+      status: 'idle',
+      archivedAt: null,
+      labels: { team: TASK_PROJECT.team, role },
+    });
+    if (collision)
+      replay.sessions.push({
+        id: mistyped,
+        status: 'closed',
+        archivedAt: '2026-12-18T12:00:00Z',
+        labels: { team: TASK_PROJECT.team, role },
+      });
+    replay.pull.body = stamped(predecessor);
+    const observed = replay.collectNow()?.fields;
+    expect(observed?.owner_marker_problem ?? null).toBe(problem);
+    expect(replay.pull.body).toBe(stamped(predecessor));
+    expect(replay.writes).toEqual([]);
+    expect(replay.listings).toEqual(['live', 'all']);
+  },
+);
+
 test('builder PR commands refuse a description or PR of another project (issue 342)', () => {
   const replay = fixture();
   const file = join(replay.paths.root, 'description.md');
@@ -699,6 +777,58 @@ test("the collector leaves another project's PR alone on the expected branch and
   expect(replay.repairs()).toEqual([]);
 });
 
+describe('with the live listing readable and the archive not (issue 140)', () => {
+  test('the collector leaves a PR with an unfamiliar owner unjudged and unwritten', () => {
+    const replay = fixture();
+    replay.hooks.archiveUnavailable = true;
+    const observed = replay.collectNow()?.fields;
+    expect(observed?.owner_marker_problem).toBeUndefined();
+    expect(observed?.owner_marker_repair).toBeUndefined();
+    expect(replay.pull.body).toBe(body(mistyped));
+    expect(replay.writes).toEqual([]);
+    expect(replay.listings).toEqual(['live', 'all']);
+  });
+
+  test('notice recovery defers restamping an archived owner', () => {
+    const replay = fixture(FACTORY.repo);
+    replay.pull.body = factoryBody(predecessor);
+    replay.hooks.archiveUnavailable = true;
+    const result = replay.merge();
+    expect(result.lines.join('\n')).toContain(
+      `${FACTORY.repo}#4601: owner marker repair deferred`,
+    );
+    expect(replay.pull.body).toBe(factoryBody(predecessor));
+    expect(replay.writes).toEqual([]);
+  });
+
+  test("a successor opening from its predecessor's description is told to retry", () => {
+    const replay = fixture();
+    replay.sessions.push({
+      id: predecessor,
+      status: 'closed',
+      archivedAt: '2026-12-18T12:00:00Z',
+      labels: { team: TASK_PROJECT.team, role },
+    });
+    replay.hooks.archiveUnavailable = true;
+    const file = join(replay.paths.root, 'description.md');
+    writeFileSync(file, body(predecessor));
+    expect(
+      replay.command(
+        'pr-open',
+        frontendBranch,
+        '--title',
+        'One header',
+        '--body-file',
+        file,
+      ),
+    ).toBe(1);
+    expect(replay.messages.at(-1)).toBe(
+      'refused: could not read the session archive; retry',
+    );
+    expect(replay.writes).toEqual([]);
+  });
+});
+
 test('a successor can open and edit from its archived predecessor’s description file', () => {
   const replay = fixture();
   replay.sessions.push({
@@ -723,9 +853,13 @@ test('a successor can open and edit from its archived predecessor’s descriptio
   expect(replay.writes[0]?.payload.body).toBe(
     withProject(rewritten.replace(predecessor, claimant)),
   );
+  // Telling the archived predecessor from an unfamiliar id needs the archive.
+  expect(replay.listings).toEqual(['live', 'all']);
+  replay.listings.length = 0;
   // After adoption, the old local file must not take the live marker back.
   replay.pull.body = body(claimant);
   expect(replay.command('pr-edit', 'pr:4601', '--body-file', file)).toBe(0);
+  expect(replay.listings).toEqual(['live']);
   expect(replay.pull.body).toBe(
     withProject(rewritten.replace(predecessor, claimant)),
   );
@@ -789,6 +923,9 @@ test('one merge pass repairs a draft factory PR rewritten with an archived owner
   expect(replay.pull.body).toBe(
     withProject(factoryBody(claimant) + '\nUpdated verification.'),
   );
+  // The archived owner needs the archive, read before the event lock that
+  // other writers wait on (issue 140).
+  expect(replay.listings).toEqual(['live', 'all']);
   expect(replay.tick()).toBe(true);
   expect(replay.tick()).toBe(true);
   expect(replay.notices).toHaveLength(1);
@@ -903,6 +1040,8 @@ test('a live previous owner still receives check notices when the claimant roste
   expect(replay.tick(true)).toBe(true);
   expect(replay.writes).toEqual([]);
   expect(replay.notices[0]?.[0]).toBe(predecessor);
+  // A live previous owner is settled without the archive (issue 140).
+  expect(replay.listings).toEqual(['live']);
 });
 
 test('the check watcher repairs a stale product PR and delivers its notice in the same pass', () => {

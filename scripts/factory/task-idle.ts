@@ -1,25 +1,28 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { BUNDLE_LABEL } from './bundles.ts';
-import { BUILDER_SEATS } from './builders.ts';
+import { BUNDLE_LABEL, MAX_BUNDLE_MEMBERS } from './bundles.ts';
+import { BUILDER_SEATS, isBuilderRole } from './builders.ts';
 import {
   adoptableState,
   builderBranch,
   heldByLabel,
   namedBy,
 } from './claims.ts';
-import { readBundleMembers, readIssue } from './collectors/backlog.ts';
 import {
   blockFacts,
   issueCommentsRest,
   MAX_OPEN_PAGES,
   refsOf,
 } from './collectors/github.ts';
+import { taskStore } from './task-store/index.ts';
 import { verdicts } from './factory-merge.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { issueDecisions } from './issue-decisions.ts';
-import type { Paths } from './log.ts';
+import { LockBusyError } from './lock.ts';
+import { ensureRoot, type Paths } from './log.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import {
   readOwnerMarkers,
   readOwnerPull,
@@ -41,8 +44,9 @@ import {
 } from './project.ts';
 import type { Roster } from './product.ts';
 import { g5Approved, g6Missing, reviewsOnHead } from './review-facts.ts';
+import { UUID } from './review-request.ts';
 import type { Runner } from './runner.ts';
-import { HANDOVER_DIR } from './seat-state.ts';
+import { HANDOVER_DIR, writePrivate } from './seat-state.ts';
 import { ownerRoleOf, sendToRole } from './send.ts';
 import { current, record, recordBatch, type Draft } from './state.ts';
 import { factoryPullIssues, openPullNames } from './task-adopt.ts';
@@ -138,28 +142,15 @@ type Message = {
 };
 
 /** Paseo reports messages in chronological order. Its own wake is identifiable by its full text. */
-export function recentMessages(run: Runner, session: string): Message[] | null {
-  const answer = run('paseo', [
-    'logs',
-    session,
-    '--tail',
-    '20',
-    '--filter',
-    'text',
-    '--json',
-  ]);
-  if (answer.code !== 0) return null;
+export function recentMessages(
+  run: Runner,
+  session: string,
+  runtime?: AgentRuntime,
+): Message[] | null {
   try {
-    const read = JSON.parse(answer.stdout);
-    if (read?.agentId !== session || !Array.isArray(read.items)) return null;
-    return read.items.flatMap(
-      (item: { messageId?: unknown; text?: unknown; type?: unknown }) =>
-        (item?.type === 'user_message' || item?.type === 'assistant_message') &&
-        typeof item.messageId === 'string' &&
-        typeof item.text === 'string'
-          ? [{ id: item.messageId, type: item.type, text: item.text }]
-          : [],
-    );
+    return runtimeFor(run, { runtime }).logs(session, 20, {
+      filter: 'text',
+    }).messages;
   } catch {
     return null;
   }
@@ -219,6 +210,7 @@ export function dependenciesClosed(
   state: FactoryState,
   keys: string[],
 ): boolean {
+  const store = taskStore(run);
   return keys.every((key) => {
     const subject = state.subjects[key];
     if (
@@ -228,7 +220,7 @@ export function dependenciesClosed(
       return true;
     const [kind, issue] = key.split(':');
     if (!issue || !isIssueNumber(issue)) return false;
-    if (kind === 'issue') return readIssue(run, issue)?.state === 'closed';
+    if (kind === 'issue') return store.get(issue)?.state === 'closed';
     const item = readObject(run, `repos/${PRODUCT.repo}/pulls/${issue}`);
     return item?.number === Number(issue) && item.state === 'closed';
   });
@@ -634,24 +626,26 @@ export function draftWakeRecord(
  * GitHub's since filter includes edits. Only a new comment is a wake.
  */
 export function issueCommentReader(run: Runner) {
+  const store = taskStore(run);
   const cache = new Map<string, boolean>();
   return (issue: string, after: number, now: Date): boolean => {
     if (!isIssueNumber(issue) || !(after < now.getTime())) return false;
-    const since = encodeURIComponent(new Date(after).toISOString());
-    const endpoint = `repos/${PRODUCT.repo}/issues/${issue}/comments?since=${since}&per_page=100`;
-    const cached = cache.get(endpoint);
+    const since = new Date(after).toISOString();
+    const key = `${issue}:${since}`;
+    const cached = cache.get(key);
     if (cached !== undefined) return cached;
-    const rows = readJson(run, endpoint);
-    const fresh =
-      Array.isArray(rows) &&
-      rows.some((row) => {
+    let fresh: boolean;
+    try {
+      const rows = store.comments(issue, { since, perPage: 100 });
+      fresh = rows.some((row) => {
         const created =
-          typeof row?.created_at === 'string'
-            ? Date.parse(row.created_at)
-            : NaN;
+          typeof row.createdAt === 'string' ? Date.parse(row.createdAt) : NaN;
         return created > after && created <= now.getTime();
       });
-    cache.set(endpoint, fresh);
+    } catch {
+      fresh = false;
+    }
+    cache.set(key, fresh);
     return fresh;
   };
 }
@@ -830,7 +824,7 @@ function readObject(
     : null;
 }
 
-/** Establish the hold on GitHub before giving up the claim. */
+/** Establish the hold on the task store before giving up the claim. */
 export function postTaskHandoff(
   deps: TaskEffects,
   slot: string,
@@ -840,35 +834,41 @@ export function postTaskHandoff(
   reopenBundle = false,
 ) {
   if (!isIssueNumber(entry.issue)) return false;
-  const endpoint = `repos/${PRODUCT.repo}/issues/${entry.issue}`;
-  const issue = readIssue(deps.run, entry.issue);
+  const store = taskStore(deps.run);
+  const issue = store.get(entry.issue);
   if (!issue) return false;
   const reopen =
     issue.state === 'closed' &&
     reopenBundle &&
-    issue.state_reason === 'completed' &&
-    issue.labels.some(({ name }) => name === BUNDLE_LABEL);
+    issue.stateReason === 'completed' &&
+    issue.labels.includes(BUNDLE_LABEL);
   if (reopenBundle && (reopen || issue.state === 'open')) {
-    if (!issue.labels.some(({ name }) => name === BUNDLE_LABEL)) return false;
-    const members = readBundleMembers(deps.run, issue);
+    if (!issue.labels.includes(BUNDLE_LABEL)) return false;
+    const members = store.subTasks(issue, MAX_BUNDLE_MEMBERS);
     if (!members) return false;
     if (members.every(({ state }) => state === 'closed')) return true;
   } else if (issue.state === 'closed') return true;
-  const post = (suffix: string, field: string) =>
-    deps.run('gh', ['api', '--method', 'POST', endpoint + suffix, '-f', field])
-      .code === 0;
   if (!entry.posted) {
-    if (!post('/comments', `body=${comment}`)) return false;
+    try {
+      store.comment(entry.issue, comment);
+    } catch {
+      return false;
+    }
     entry.posted = true;
     if (!saveIdle(deps, slot, entry)) return false;
   }
-  if (!post('/labels', `labels[]=${PRODUCT.labels.blocked}`)) return false;
-  if (
-    reopen &&
-    deps.run('gh', ['api', '--method', 'PATCH', endpoint, '-f', 'state=open'])
-      .code !== 0
-  )
+  try {
+    store.update(entry.issue, { addLabels: [PRODUCT.labels.blocked] });
+  } catch {
     return false;
+  }
+  if (reopen) {
+    try {
+      store.update(entry.issue, { state: 'open' });
+    } catch {
+      return false;
+    }
+  }
   return record(
     deps.paths,
     () => ({
@@ -1041,7 +1041,7 @@ export function dryClearablePulls(
       continue;
     if (
       pr.repo === PRODUCT.repo &&
-      pr.branch.startsWith(PRODUCT.mergeQueue.branchPrefix)
+      productQueueEngine().isDraft({ branch: pr.branch })
     )
       continue;
     if (
@@ -1070,6 +1070,166 @@ export function dryClearablePulls(
   return refs;
 }
 
+export const PENDING_OWNER_CLEARS = 'pending-owner-clears.json';
+const MAX_PENDING_OWNER_CLEARS = 100;
+const PULL_REF = /^(?:pr|factory-pr):([1-9]\d{0,6})$/;
+
+export interface PendingOwnerClear {
+  /** Archived builder session UUID whose owner markers should be cleared. */
+  archivedId: string;
+  /** Builder slot the archived session belonged to. */
+  slot: string;
+  /** Issue number associated with the archived session, if known. */
+  issue: string | null;
+  /**
+   * Pull request refs (`pr:N` or `factory-pr:N`) whose clear failed
+   * transiently, or `'all'` when open pull requests could not be listed.
+   */
+  scope: 'all' | 'pulls';
+  /** Present and non-empty when `scope === 'pulls'`. */
+  refs?: string[];
+  /** Issues that must keep their markers (e.g. a second left-behind stop). */
+  skipIssues?: string[];
+  /** ISO timestamp when the pending record was first recorded. */
+  at: string;
+}
+
+const pendingOwnerClearsPath = (paths: Paths) =>
+  join(paths.root, PENDING_OWNER_CLEARS);
+
+const mergePendingClear = (
+  existing: PendingOwnerClear,
+  incoming: PendingOwnerClear,
+): PendingOwnerClear => {
+  const scope: 'all' | 'pulls' =
+    existing.scope === 'all' || incoming.scope === 'all' ? 'all' : 'pulls';
+  const refs =
+    scope === 'pulls'
+      ? [
+          ...new Set([...(existing.refs ?? []), ...(incoming.refs ?? [])]),
+        ].sort()
+      : undefined;
+  const skipIssues = [
+    ...new Set([
+      ...(existing.skipIssues ?? []),
+      ...(incoming.skipIssues ?? []),
+    ]),
+  ].sort();
+  const at =
+    Date.parse(existing.at) <= Date.parse(incoming.at)
+      ? existing.at
+      : incoming.at;
+  return {
+    archivedId: incoming.archivedId,
+    slot: incoming.slot,
+    issue: existing.issue ?? incoming.issue,
+    scope,
+    ...(refs ? { refs } : {}),
+    ...(skipIssues.length ? { skipIssues } : {}),
+    at,
+  };
+};
+
+/**
+ * Pending archived-owner marker clears persisted across recycle ticks; an
+ * unreadable or malformed file reads as none, and malformed entries are skipped.
+ */
+export function readPendingOwnerClears(paths: Paths): PendingOwnerClear[] {
+  let body: unknown;
+  try {
+    body = JSON.parse(readFileSync(pendingOwnerClearsPath(paths), 'utf8'));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(body)) return [];
+  const bySession = new Map<string, PendingOwnerClear>();
+  for (const raw of body) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const one = raw as Partial<PendingOwnerClear>;
+    if (
+      typeof one.archivedId !== 'string' ||
+      !UUID.test(one.archivedId) ||
+      typeof one.slot !== 'string' ||
+      !isBuilderRole(one.slot) ||
+      !(
+        one.issue === null ||
+        (typeof one.issue === 'string' && isIssueNumber(one.issue))
+      ) ||
+      typeof one.at !== 'string' ||
+      !Number.isFinite(Date.parse(one.at))
+    )
+      continue;
+    if (
+      one.skipIssues !== undefined &&
+      (!Array.isArray(one.skipIssues) ||
+        !one.skipIssues.every(
+          (id) => typeof id === 'string' && isIssueNumber(id),
+        ))
+    )
+      continue;
+    let normalized: PendingOwnerClear;
+    const skipIssues = one.skipIssues?.length
+      ? [...new Set(one.skipIssues)].sort()
+      : undefined;
+    if (one.scope === 'all' && one.refs === undefined) {
+      normalized = {
+        archivedId: one.archivedId,
+        slot: one.slot,
+        issue: one.issue,
+        scope: 'all',
+        ...(skipIssues ? { skipIssues } : {}),
+        at: one.at,
+      };
+    } else if (
+      one.scope === 'pulls' &&
+      Array.isArray(one.refs) &&
+      one.refs.length > 0 &&
+      one.refs.every((ref) => typeof ref === 'string' && PULL_REF.test(ref))
+    ) {
+      normalized = {
+        archivedId: one.archivedId,
+        slot: one.slot,
+        issue: one.issue,
+        scope: 'pulls',
+        refs: [...new Set(one.refs)].sort(),
+        ...(skipIssues ? { skipIssues } : {}),
+        at: one.at,
+      };
+    } else {
+      continue;
+    }
+    const existing = bySession.get(normalized.archivedId);
+    bySession.set(
+      normalized.archivedId,
+      existing ? mergePendingClear(existing, normalized) : normalized,
+    );
+  }
+  return [...bySession.values()];
+}
+
+function writePendingOwnerClears(paths: Paths, entries: PendingOwnerClear[]) {
+  ensureRoot(paths);
+  const capped =
+    entries.length > MAX_PENDING_OWNER_CLEARS
+      ? entries.slice(-MAX_PENDING_OWNER_CLEARS)
+      : entries;
+  writePrivate(pendingOwnerClearsPath(paths), JSON.stringify(capped) + '\n');
+}
+
+function queuePendingOwnerClear(paths: Paths, entry: PendingOwnerClear) {
+  const existing = readPendingOwnerClears(paths);
+  const index = existing.findIndex(
+    (one) => one.archivedId === entry.archivedId,
+  );
+  const next =
+    index === -1
+      ? [...existing, entry]
+      : existing.map((one, i) =>
+          i === index ? mergePendingClear(one, entry) : one,
+        );
+  writePendingOwnerClears(paths, next);
+}
+
 export interface ArchivedPullCleanup {
   /** Open PRs the archived session owned before clearing. */
   candidates: OpenPull[];
@@ -1077,6 +1237,23 @@ export interface ArchivedPullCleanup {
   cleared: Set<string>;
   /** Pull request refs left untouched because of a hold label, queue state, or recorded decision. */
   held: Set<string>;
+  /** Pull request refs whose clear failed transiently and should be retried. */
+  failed: Set<string>;
+  /** True when open pull requests could not be listed from GitHub. */
+  unreadableList: boolean;
+  /** True when releasing an archived claim hit `LockBusyError` and should be retried. */
+  claimLockBusy: boolean;
+}
+
+export interface ClearArchivedOptions {
+  /** Only retry these PR refs (from a persisted `scope: 'pulls'` record). */
+  onlyRefs?: ReadonlySet<string>;
+  /** Sessions Paseo currently lists: refuse to clear markers for a listed session. */
+  listedIds?: ReadonlySet<string>;
+  /** Persist transient failures to `pending-owner-clears.json` (default `true`). */
+  persist?: boolean;
+  /** True when invoked from the pending-clear retry sweep. */
+  retrying?: boolean;
 }
 
 /**
@@ -1087,7 +1264,9 @@ export interface ArchivedPullCleanup {
  * lock (`recordBatch`) so concurrent `adoptPull` operations serialize cleanly.
  * Leaves held PRs (`hold` / `queued` / factory hold label, non-adoptable state,
  * or recorded lead/owner decision on the issue) and PRs owned by any other
- * session untouched (issue 314).
+ * session untouched (issue 314). Persists transient GitHub failures (unreadable
+ * open PR list, failed fresh GET, or unconfirmed PATCH) for retry on later
+ * recycle ticks.
  */
 export function clearArchivedOwnerPulls(
   deps: TaskEffects,
@@ -1097,32 +1276,101 @@ export function clearArchivedOwnerPulls(
   issue: string | null,
   readPulls: ReturnType<typeof openTaskPulls>,
   skipIssues?: ReadonlySet<string>,
+  options: ClearArchivedOptions = {},
 ): ArchivedPullCleanup {
   const short = archivedId.slice(0, 8);
-  const owned = readPulls.ownedBy(archivedId);
   const cleared = new Set<string>();
   const held = new Set<string>();
+  const failed = new Set<string>();
+  if (options.listedIds?.has(archivedId)) {
+    deps.out(
+      `skipped owner-marker clear for ${slot} (${short}): session is still listed`,
+    );
+    return {
+      candidates: [],
+      cleared,
+      held,
+      failed,
+      unreadableList: false,
+      claimLockBusy: false,
+    };
+  }
+  const normalizedIssue = issue !== null && isIssueNumber(issue) ? issue : null;
+  const normalizedSkip = skipIssues
+    ? [...new Set([...skipIssues].filter(isIssueNumber))].sort()
+    : [];
+  const owned = readPulls.ownedBy(archivedId);
   if (!owned) {
     deps.out(
-      `could not read open pull requests after archiving ${slot} (${short}): any open pull request keeps its owner marker`,
+      options.retrying
+        ? `could not read open pull requests while retrying pending owner-marker clear for ${slot} (${short}): will retry on the next tick`
+        : `could not read open pull requests after archiving ${slot} (${short}): any open pull request keeps its owner marker`,
     );
-    return { candidates: [], cleared, held };
+    if (
+      options.persist !== false &&
+      UUID.test(archivedId) &&
+      isBuilderRole(slot)
+    ) {
+      queuePendingOwnerClear(deps.paths, {
+        archivedId,
+        slot,
+        issue: normalizedIssue,
+        scope: 'all',
+        ...(normalizedSkip.length ? { skipIssues: normalizedSkip } : {}),
+        at: deps.now().toISOString(),
+      });
+      deps.out(
+        `queued pending owner-marker clear for ${slot} (${short}) (all open pull requests); will retry on the next tick`,
+      );
+    }
+    return {
+      candidates: [],
+      cleared,
+      held,
+      failed,
+      unreadableList: true,
+      claimLockBusy: false,
+    };
   }
-  const candidates = owned.map((pr) => ({ ...pr }));
+  const refOf = (pr: OpenPull) =>
+    `${pr.repo === PRODUCT.repo ? 'pr' : 'factory-pr'}:${pr.number}`;
+  const knownState = mergedSubjects(current(deps.paths), state);
+  const candidates: OpenPull[] = [];
   const clearedIssues = new Set<string>();
   const heldIssues = new Set<string>();
-  const addHeld = (issues: Iterable<string>) => {
-    for (const id of issues) if (isIssueNumber(id)) heldIssues.add(id);
+  const failedIssues = new Set<string>();
+  const addIssues = (target: Set<string>, issues: Iterable<string>) => {
+    for (const id of issues) if (isIssueNumber(id)) target.add(id);
   };
+  const pullIssuesOf = (
+    pr: OpenPull,
+    subjectState: FactoryState = knownState,
+  ) => {
+    const linked = pullLinkedIssues(pr.repo, pr.body, pr.branch, subjectState);
+    addIssues(linked, [...pr.refs, ...pr.issues]);
+    if (!linked.size && normalizedIssue !== null) linked.add(normalizedIssue);
+    return linked;
+  };
+  const addPullIssues = (
+    target: Set<string>,
+    pr: OpenPull,
+    subjectState: FactoryState = knownState,
+  ) => addIssues(target, pullIssuesOf(pr, subjectState));
+  const addHeld = (issues: Iterable<string>) => addIssues(heldIssues, issues);
+  for (const pr of owned) {
+    if (options.onlyRefs && !options.onlyRefs.has(refOf(pr))) {
+      // Another open PR still owned by the archived session was intentionally
+      // kept earlier: preserve any claim held for its linked issues.
+      addPullIssues(heldIssues, pr);
+      continue;
+    }
+    candidates.push({ ...pr });
+  }
   for (const pr of candidates) {
-    const ref = `${pr.repo === PRODUCT.repo ? 'pr' : 'factory-pr'}:${pr.number}`;
+    const ref = refOf(pr);
     if (pr.held) {
       held.add(ref);
-      addHeld([...pr.refs, ...pr.issues]);
-      const branchIssue = /(?:^|\/)issue-([1-9]\d{0,6})(?:-|$)/.exec(
-        pr.branch,
-      )?.[1];
-      if (branchIssue) heldIssues.add(branchIssue);
+      addPullIssues(heldIssues, pr);
       deps.out(`kept owner markers on ${ref}: pull request is held`);
       continue;
     }
@@ -1132,19 +1380,11 @@ export function clearArchivedOwnerPulls(
         pr.repo !== PRODUCT.repo &&
         pr.base !== FACTORY.base) ||
       (pr.repo === PRODUCT.repo &&
-        pr.branch.startsWith(PRODUCT.mergeQueue.branchPrefix))
+        productQueueEngine().isDraft({ branch: pr.branch }))
     )
       continue;
     if (skipIssues?.size) {
-      const preLinked = new Set<string>(
-        [...pr.refs, ...pr.issues].filter(isIssueNumber),
-      );
-      const preBranchIssue = /(?:^|\/)issue-([1-9]\d{0,6})(?:-|$)/.exec(
-        pr.branch,
-      )?.[1];
-      if (preBranchIssue) preLinked.add(preBranchIssue);
-      if (!preLinked.size && issue !== null && isIssueNumber(issue))
-        preLinked.add(issue);
+      const preLinked = pullIssuesOf(pr);
       const preSkipped = [...preLinked].find((id) => skipIssues.has(id));
       if (preSkipped) {
         held.add(ref);
@@ -1158,137 +1398,156 @@ export function clearArchivedOwnerPulls(
 
     const path = `repos/${pr.repo}/pulls/${pr.number}`;
     let foundIssues = new Set<string>();
-    const outcome = recordBatch(
-      deps.paths,
-      (fold) => {
-        const latest = mergedSubjects(fold, state);
-        if (pr.repo === PRODUCT.repo) {
-          const collected = latest.subjects[`pr:${pr.number}`];
-          if (collected && !adoptableState(collected)) {
-            held.add(ref);
-            addHeld([...pr.refs, ...pr.issues]);
-            return {
-              skip: `pull request is not adoptable (${collected.state ?? 'held'})`,
-            };
+    let retryable = false;
+    let outcome: ReturnType<typeof recordBatch>;
+    try {
+      outcome = recordBatch(
+        deps.paths,
+        (fold) => {
+          const latest = mergedSubjects(fold, state);
+          if (pr.repo === PRODUCT.repo) {
+            const collected = latest.subjects[`pr:${pr.number}`];
+            if (collected && !adoptableState(collected)) {
+              held.add(ref);
+              addPullIssues(heldIssues, pr, latest);
+              return {
+                skip: `pull request is not adoptable (${collected.state ?? 'held'})`,
+              };
+            }
           }
-        }
-        const freshPull = readOwnerPull(deps.run, path);
-        if (
-          freshPull?.number !== pr.number ||
-          freshPull.state !== 'open' ||
-          freshPull.head?.repo?.full_name !== pr.repo ||
-          typeof freshPull.head?.ref !== 'string' ||
-          !builderBranch(freshPull.head.ref) ||
-          (pr.repo === FACTORY.repo &&
-            pr.repo !== PRODUCT.repo &&
-            freshPull.base?.ref !== FACTORY.base) ||
-          (pr.repo === PRODUCT.repo &&
-            freshPull.head.ref.startsWith(PRODUCT.mergeQueue.branchPrefix)) ||
-          !Array.isArray(freshPull.labels) ||
-          typeof freshPull.body !== 'string'
-        )
-          return { skip: 'pull request changed or could not be verified' };
-        if (isHeldPull(pr.repo, freshPull.labels)) {
-          held.add(ref);
-          addHeld(
-            pullLinkedIssues(
+          const freshPull = readOwnerPull(deps.run, path);
+          if (!freshPull || typeof freshPull !== 'object') {
+            retryable = true;
+            return { refuse: `could not read ${ref} from GitHub` };
+          }
+          if (
+            freshPull.number !== pr.number ||
+            freshPull.state !== 'open' ||
+            freshPull.head?.repo?.full_name !== pr.repo ||
+            typeof freshPull.head?.ref !== 'string' ||
+            !builderBranch(freshPull.head.ref) ||
+            (pr.repo === FACTORY.repo &&
+              pr.repo !== PRODUCT.repo &&
+              freshPull.base?.ref !== FACTORY.base) ||
+            (pr.repo === PRODUCT.repo &&
+              productQueueEngine().isDraft({ branch: freshPull.head.ref })) ||
+            !Array.isArray(freshPull.labels) ||
+            typeof freshPull.body !== 'string'
+          )
+            return { skip: 'pull request changed or could not be verified' };
+          if (isHeldPull(pr.repo, freshPull.labels)) {
+            held.add(ref);
+            const freshHeld = pullLinkedIssues(
               pr.repo,
               freshPull.body,
               freshPull.head.ref,
               latest,
-            ),
+            );
+            if (!freshHeld.size && normalizedIssue !== null)
+              freshHeld.add(normalizedIssue);
+            addHeld(freshHeld);
+            return { skip: 'pull request is held' };
+          }
+          const markers = readOwnerMarkers(freshPull.body);
+          if (markers.malformed) return { skip: 'owner markers are malformed' };
+          if (markers.owner !== archivedId) return { skip: 'owner changed' };
+          if (
+            markers.project !== undefined &&
+            !namesTeam(markers.project, PROJECT.team)
+          )
+            return { skip: 'another project' };
+          if (
+            markers.role !== undefined &&
+            !BUILDER_SEATS.some((seat) => seat.role === markers.role)
+          )
+            return { skip: 'non-builder role marker' };
+
+          const prIssues = pullLinkedIssues(
+            pr.repo,
+            freshPull.body,
+            freshPull.head.ref,
+            latest,
           );
-          return { skip: 'pull request is held' };
-        }
-        const markers = readOwnerMarkers(freshPull.body);
-        if (markers.malformed) return { skip: 'owner markers are malformed' };
-        if (markers.owner !== archivedId) return { skip: 'owner changed' };
-        if (
-          markers.project !== undefined &&
-          !namesTeam(markers.project, PROJECT.team)
-        )
-          return { skip: 'another project' };
-        if (
-          markers.role !== undefined &&
-          !BUILDER_SEATS.some((seat) => seat.role === markers.role)
-        )
-          return { skip: 'non-builder role marker' };
+          const checkIssues = new Set(prIssues);
+          if (!checkIssues.size && normalizedIssue !== null)
+            checkIssues.add(normalizedIssue);
+          const skippedIssue = skipIssues
+            ? [...checkIssues].find((id) => skipIssues.has(id))
+            : undefined;
+          if (skippedIssue) {
+            held.add(ref);
+            addHeld(checkIssues);
+            return {
+              skip: `issue #${skippedIssue} was already resumed once and waits for the lead`,
+            };
+          }
+          const decisionHold = pullHeldByDecision(
+            pr.repo,
+            pr.number,
+            checkIssues,
+            latest,
+          );
+          if (decisionHold) {
+            held.add(ref);
+            addHeld(checkIssues);
+            return { skip: decisionHold };
+          }
 
-        const prIssues = pullLinkedIssues(
-          pr.repo,
-          freshPull.body,
-          freshPull.head.ref,
-          latest,
-        );
-        const checkIssues = new Set(prIssues);
-        if (!checkIssues.size && issue !== null && isIssueNumber(issue))
-          checkIssues.add(issue);
-        const skippedIssue = skipIssues
-          ? [...checkIssues].find((id) => skipIssues.has(id))
-          : undefined;
-        if (skippedIssue) {
-          held.add(ref);
-          addHeld(checkIssues);
+          // The archived session was this project's, so a body from before the
+          // project line gets it, for the session that adopts it (issue 342).
+          const clearedBody = withProjectMarker(
+            withoutOwnerMarkers(freshPull.body),
+            PROJECT.team,
+          );
+          const verify = readOwnerMarkers(clearedBody);
+          if (
+            verify.malformed ||
+            verify.owner !== undefined ||
+            verify.role !== undefined ||
+            !namesTeam(verify.project, PROJECT.team)
+          )
+            return { refuse: `could not clear owner markers on ${ref}` };
+
+          foundIssues = prIssues;
+          const drafts: Draft[] =
+            pr.repo === PRODUCT.repo &&
+            fold.subjects[`pr:${pr.number}`]?.fields.owner === archivedId
+              ? [
+                  {
+                    by: 'collector:recycle',
+                    op: 'set',
+                    subject: `pr:${pr.number}`,
+                    fields: { owner: null, owner_role: null },
+                    note: `cleared owner markers after archiving ${slot} (${short})`,
+                  },
+                ]
+              : [];
           return {
-            skip: `issue #${skippedIssue} was already resumed once and waits for the lead`,
+            drafts,
+            beforeWrite: () => {
+              const updated = writeOwnerBody(deps.run, path, clearedBody);
+              if (
+                updated?.number !== pr.number ||
+                updated.state !== 'open' ||
+                (updated.body ?? '') !== clearedBody
+              ) {
+                retryable = true;
+                return `GitHub did not confirm clearing owner markers on ${ref}`;
+              }
+            },
           };
-        }
-        const decisionHold = pullHeldByDecision(
-          pr.repo,
-          pr.number,
-          checkIssues,
-          latest,
-        );
-        if (decisionHold) {
-          held.add(ref);
-          addHeld(checkIssues);
-          return { skip: decisionHold };
-        }
-
-        // The archived session was this project's, so a body from before the
-        // project line gets it, for the session that adopts it (issue 342).
-        const clearedBody = withProjectMarker(
-          withoutOwnerMarkers(freshPull.body),
-          PROJECT.team,
-        );
-        const verify = readOwnerMarkers(clearedBody);
-        if (
-          verify.malformed ||
-          verify.owner !== undefined ||
-          verify.role !== undefined ||
-          !namesTeam(verify.project, PROJECT.team)
-        )
-          return { refuse: `could not clear owner markers on ${ref}` };
-
-        foundIssues = prIssues;
-        const drafts: Draft[] =
-          pr.repo === PRODUCT.repo &&
-          fold.subjects[`pr:${pr.number}`]?.fields.owner === archivedId
-            ? [
-                {
-                  by: 'collector:recycle',
-                  op: 'set',
-                  subject: `pr:${pr.number}`,
-                  fields: { owner: null, owner_role: null },
-                  note: `cleared owner markers after archiving ${slot} (${short})`,
-                },
-              ]
-            : [];
-        return {
-          drafts,
-          beforeWrite: () => {
-            const updated = writeOwnerBody(deps.run, path, clearedBody);
-            if (
-              updated?.number !== pr.number ||
-              updated.state !== 'open' ||
-              (updated.body ?? '') !== clearedBody
-            )
-              return `GitHub did not confirm clearing owner markers on ${ref}`;
-          },
-        };
-      },
-      { now: deps.now },
-    );
+        },
+        { now: deps.now },
+      );
+    } catch (error) {
+      if (!(error instanceof LockBusyError)) throw error;
+      failed.add(ref);
+      addPullIssues(failedIssues, pr);
+      deps.out(
+        `FAILED: ${slot}: could not take the state lock to clear owner markers on ${ref}: will retry`,
+      );
+      continue;
+    }
 
     if (outcome.written) {
       cleared.add(ref);
@@ -1306,6 +1565,10 @@ export function clearArchivedOwnerPulls(
       deps.out(
         `cleared owner markers on ${ref} (was ${short}) so a fresh session can adopt it`,
       );
+    } else if (retryable) {
+      failed.add(ref);
+      addPullIssues(failedIssues, pr);
+      deps.out(`FAILED: ${slot}: ${outcome.reason}`);
     } else if (outcome.refused) {
       deps.out(`FAILED: ${slot}: ${outcome.reason}`);
     } else if (
@@ -1317,19 +1580,33 @@ export function clearArchivedOwnerPulls(
   }
 
   const holder = writer(slot, archivedId);
-  const issuesToRelease = new Set<string>(clearedIssues);
-  if (issue !== null && isIssueNumber(issue) && !heldIssues.has(issue))
+  const keepIssue = (id: string) => heldIssues.has(id) || failedIssues.has(id);
+  const issuesToRelease = new Set<string>(
+    [...clearedIssues].filter((id) => !keepIssue(id)),
+  );
+  if (issue !== null && isIssueNumber(issue) && !keepIssue(issue))
     issuesToRelease.add(issue);
   for (const subject of Object.values(current(deps.paths).subjects))
     if (
       subject.kind === 'issue' &&
       subject.fields.claimed_by === holder &&
-      !heldIssues.has(subject.id)
+      !keepIssue(subject.id)
     )
       issuesToRelease.add(subject.id);
 
+  let claimLockBusy = false;
   for (const id of issuesToRelease) {
-    const release = releaseArchivedClaim(deps, slot, archivedId, id);
+    let release: ReturnType<typeof releaseArchivedClaim>;
+    try {
+      release = releaseArchivedClaim(deps, slot, archivedId, id);
+    } catch (error) {
+      if (!(error instanceof LockBusyError)) throw error;
+      claimLockBusy = true;
+      deps.out(
+        `FAILED: ${slot}: could not take the state lock to release the archived session's claim on issue ${id}: will retry`,
+      );
+      continue;
+    }
     if (release.written) {
       deps.out(`released ${slot} (${short}) claim on issue ${id}`);
       const localIssue = state.subjects[`issue:${id}`];
@@ -1350,7 +1627,121 @@ export function clearArchivedOwnerPulls(
       );
     }
   }
-  return { candidates, cleared, held };
+
+  if (
+    options.persist !== false &&
+    (failed.size > 0 || claimLockBusy) &&
+    UUID.test(archivedId) &&
+    isBuilderRole(slot)
+  ) {
+    if (failed.size > 0) {
+      const refs = [...failed].sort();
+      queuePendingOwnerClear(deps.paths, {
+        archivedId,
+        slot,
+        issue: normalizedIssue,
+        scope: 'pulls',
+        refs,
+        ...(normalizedSkip.length ? { skipIssues: normalizedSkip } : {}),
+        at: deps.now().toISOString(),
+      });
+      deps.out(
+        `queued pending owner-marker clear for ${slot} (${short}): ${refs.join(', ')}; will retry on the next tick`,
+      );
+    } else {
+      queuePendingOwnerClear(deps.paths, {
+        archivedId,
+        slot,
+        issue: normalizedIssue,
+        scope: 'all',
+        ...(normalizedSkip.length ? { skipIssues: normalizedSkip } : {}),
+        at: deps.now().toISOString(),
+      });
+      deps.out(
+        `queued pending owner-marker clear for ${slot} (${short}) (deferred claim release); will retry on the next tick`,
+      );
+    }
+  }
+
+  return {
+    candidates,
+    cleared,
+    held,
+    failed,
+    unreadableList: false,
+    claimLockBusy,
+  };
+}
+
+/**
+ * Retry persisted archived-owner marker clears on later recycle ticks under
+ * the same `recordBatch` lock, hold, and live-owner guards, until each pull
+ * request is cleared, closed, held, or adopted by another session.
+ * Returns cleared pull request refs keyed by archived session ID.
+ */
+export function sweepPendingOwnerClears(
+  deps: TaskEffects,
+  state: FactoryState,
+  listedIds: ReadonlySet<string>,
+  unread: ReadonlySet<string>,
+  readPulls: ReturnType<typeof openTaskPulls>,
+): Map<string, Set<string>> {
+  const entries = readPendingOwnerClears(deps.paths);
+  const clearedBySession = new Map<string, Set<string>>();
+  if (!entries.length) return clearedBySession;
+  const remaining: PendingOwnerClear[] = [];
+  for (const entry of entries) {
+    const short = entry.archivedId.slice(0, 8);
+    if (unread.has(entry.slot)) {
+      remaining.push(entry);
+      continue;
+    }
+    if (listedIds.has(entry.archivedId)) {
+      deps.out(
+        `dropped pending owner-marker clear for ${entry.slot} (${short}): session is still listed`,
+      );
+      continue;
+    }
+    const cleanup = clearArchivedOwnerPulls(
+      deps,
+      state,
+      entry.slot,
+      entry.archivedId,
+      entry.issue,
+      readPulls,
+      entry.skipIssues?.length ? new Set(entry.skipIssues) : undefined,
+      {
+        onlyRefs: entry.scope === 'pulls' ? new Set(entry.refs) : undefined,
+        listedIds,
+        persist: false,
+        retrying: true,
+      },
+    );
+    if (cleanup.cleared.size)
+      clearedBySession.set(entry.archivedId, cleanup.cleared);
+    if (cleanup.unreadableList) {
+      remaining.push(entry);
+    } else if (cleanup.failed.size) {
+      remaining.push({
+        archivedId: entry.archivedId,
+        slot: entry.slot,
+        issue: entry.issue,
+        scope: 'pulls',
+        refs: [...cleanup.failed].sort(),
+        ...(entry.skipIssues?.length ? { skipIssues: entry.skipIssues } : {}),
+        at: entry.at,
+      });
+    } else if (cleanup.claimLockBusy) {
+      remaining.push(entry);
+    } else if (cleanup.cleared.size === 0 && cleanup.held.size === 0) {
+      deps.out(
+        `dropped pending owner-marker clear for ${entry.slot} (${short}): no eligible open pull requests remain owned by it`,
+      );
+    }
+  }
+  if (JSON.stringify(remaining) !== JSON.stringify(entries))
+    writePendingOwnerClears(deps.paths, remaining);
+  return clearedBySession;
 }
 
 export function tellTaskDesk(

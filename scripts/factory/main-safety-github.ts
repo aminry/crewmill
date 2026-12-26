@@ -1,7 +1,10 @@
 // GitHub and first-parent evidence for the main CI safety net.
 import { jobLog } from './job-log.ts';
 import { landingOf } from './landings.ts';
-import { MERGE_BOT } from './mergify-landed.ts';
+import {
+  productQueueEngine,
+  type MergeQueueEngine,
+} from './merge-queue/index.ts';
 import { namedByTitle } from './queue-members.ts';
 import { coversFullRun, greenReleaseRuns } from './release-ci.ts';
 import {
@@ -11,6 +14,7 @@ import {
   escapeRegExp,
 } from './project.ts';
 import { json, type Runner } from './runner.ts';
+import { taskStore } from './task-store/index.ts';
 import { parse } from 'yaml';
 
 export const fullTitle = 'Main CI safety net';
@@ -238,7 +242,11 @@ function runIsMainDispatch(item: Run): boolean {
   );
 }
 
-export function safetyGitHub(run: Runner, product: string) {
+export function safetyGitHub(
+  run: Runner,
+  product: string,
+  queueEngine: MergeQueueEngine = productQueueEngine(run),
+) {
   const read: Runner = (command, args, options) =>
     run(command, args, { ...options, timeoutMs: options?.timeoutMs ?? 15_000 });
   const api = <T>(path: string) =>
@@ -446,10 +454,13 @@ export function safetyGitHub(run: Runner, product: string) {
       for (const pull of recentPulls) {
         if (
           !validId(pull.number) ||
-          pull.user?.login !== MERGE_BOT ||
           pull.user?.type !== 'Bot' ||
           pull.head?.repo?.full_name !== PRODUCT.repo ||
-          !pull.head.ref.startsWith(PRODUCT.mergeQueue.branchPrefix) ||
+          !queueEngine.isDraft({
+            branch: pull.head.ref,
+            author: pull.user?.login,
+            title: pull.title,
+          }) ||
           !SHA.test(pull.head.sha) ||
           pull.base?.repo?.full_name !== PRODUCT.repo ||
           pull.base?.ref !== PRODUCT.base ||
@@ -504,12 +515,25 @@ export function safetyGitHub(run: Runner, product: string) {
     pull: (commit: Commit) => {
       if (!validId(commit.pull)) return null;
       const pull = api<Pull>(`pulls/${commit.pull}`);
+      // With `inspect`: an engine may tell its own landing only from GitHub's
+      // record of the queue (`github`), not from who merged it.
+      const landed = queueEngine.status(
+        {
+          repo: PRODUCT.repo,
+          number: pull.number,
+          merged: Boolean(pull.merged_at),
+          mergedBy: pull.merged_by?.login ?? null,
+          mergeCommitSha: pull.merge_commit_sha ?? null,
+          mergedAt: pull.merged_at ?? null,
+        },
+        { inspect: true },
+      );
       return pull.number === commit.pull &&
         pull.base?.ref === PRODUCT.base &&
         pull.base?.repo?.full_name === PRODUCT.repo &&
         pull.merge_commit_sha === commit.sha &&
-        pull.merged_at &&
-        pull.merged_by?.login === MERGE_BOT
+        landed.kind === 'landed' &&
+        landed.byEngine
         ? pull
         : null;
     },
@@ -596,67 +620,43 @@ export function safetyGitHub(run: Runner, product: string) {
     },
     /** Open issues that mention a spec file, or null when GitHub did not say. */
     openIssues: (file: string): RedIssue[] | null => {
-      const response = read('gh', [
-        'api',
-        '-X',
-        'GET',
-        'search/issues',
-        '-f',
-        `q=repo:${PRODUCT.repo} is:issue is:open in:title,body "${file}"`,
-        '-f',
-        'per_page=30',
-      ]);
-      if (response.code !== 0) return null;
-      let items:
-        | {
-            number: number;
-            title: string;
-            body: string | null;
-            labels: { name: string }[];
-          }[]
-        | undefined;
       try {
-        ({ items } = JSON.parse(response.stdout));
+        return taskStore(read, { repo: PRODUCT.repo })
+          .search(`in:title,body "${file}"`, { state: 'open', limit: 30 })
+          .map((task) => ({
+            number: Number(task.id),
+            title: task.title,
+            body: task.body ?? '',
+            labels: task.labels,
+          }));
       } catch {
         return null;
       }
-      return (
-        items
-          ?.filter(({ number }) => validId(number))
-          .map((item) => ({
-            number: item.number,
-            title: item.title,
-            body: item.body ?? '',
-            labels: item.labels.map(({ name }) => name),
-          })) ?? null
-      );
     },
     /** Whether an issue already has a comment carrying this marker, or null when GitHub did not say. */
     hasComment: (issue: number, marker: string): boolean | null => {
       if (!validId(issue)) return false;
-      const response = read('gh', [
-        'api',
-        '--paginate',
-        `repos/${PRODUCT.repo}/issues/${issue}/comments`,
-        '--jq',
-        '.[].body',
-      ]);
-      return response.code === 0 ? response.stdout.includes(marker) : null;
+      try {
+        return taskStore(read, { repo: PRODUCT.repo })
+          .comments(String(issue), { all: true })
+          .some(({ body }) => body.includes(marker));
+      } catch {
+        return null;
+      }
     },
-    comment: (issue: number, body: string) =>
-      validId(issue) &&
-      run(
-        'gh',
-        [
-          'api',
-          '--method',
-          'POST',
-          `repos/${PRODUCT.repo}/issues/${issue}/comments`,
-          '-f',
-          `body=${body}`,
-        ],
-        { timeoutMs: 20_000 },
-      ).code === 0,
+    comment: (issue: number, body: string) => {
+      if (!validId(issue)) return false;
+      try {
+        taskStore(
+          (command, args, opts) =>
+            run(command, args, { ...opts, timeoutMs: 20_000 }),
+          { repo: PRODUCT.repo },
+        ).comment(String(issue), body);
+        return true;
+      } catch {
+        return false;
+      }
+    },
     outcomes: (id: number, specs: Spec[]): Outcome[] | null => {
       const report = logEvidence(id, 'replay', 'MAIN_SAFETY_REPLAY');
       if (!report?.length) return null;

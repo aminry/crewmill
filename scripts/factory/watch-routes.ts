@@ -78,6 +78,11 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // never ran on. Once per head, to its live owner only: the lead is not told.
   'checks-not-requested': { to: 'owner', everyMin: Infinity, once: true },
   'checks-missing': { to: 'owner', everyMin: Infinity, once: true },
+  // A pull request's CI job queued past its pool's limit while every runner
+  // of the shared self-hosted pool is busy (runner-pools.ts, issue 3 rule 7):
+  // once per head and pool, to its live owner, so a wait that is the pool's
+  // is not taken for a broken change. The lead is not told.
+  'runner-pool-wait': { to: 'owner', everyMin: Infinity, once: true },
   'gate-budget': { to: 'log', everyMin: Infinity },
   'reset-over-cap': { to: 'log', everyMin: Infinity },
   'train-red-unclassified': { to: 'log', everyMin: Infinity },
@@ -91,6 +96,10 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
     once: true,
     includeCount: true,
   },
+  // Any other open issue dispatch skips for a lasting cause (a missing role
+  // or wave label, a landing that left it open, a dependency that can no
+  // longer end): once for each issue and cause.
+  'issue-never-starts': { to: 'lead', everyMin: Infinity, once: true },
   'job-failing': { to: 'lead', everyMin: Infinity },
   'review-waiting': { to: 'reviewer', everyMin: Infinity },
   // A final review request queued past `notices.reviewQueuedMin` (review-queued.ts):
@@ -100,9 +109,38 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // A cause a factory pass cannot handle (escalate.ts): to the lead once per
   // key, again only while it stays raised for four more hours.
   escalate: { to: 'lead', everyMin: 240 },
-  // A ready head's owed review the factory cannot ask: its Self-check lacks
+  // A green head's owed review the factory cannot ask (the review-ready pass
+  // of a ready pull request, pr-mover.ts of a draft): its Self-check lacks
   // more than the head line. Once per head and gate, to its owner.
   'review-self-check': { to: 'owner', everyMin: Infinity, once: true },
+  // A pull request state the mover has no action left on, past twice its
+  // limit (pr-mover.ts): once per head and state, to the lead to decide.
+  'pr-stalled': {
+    to: 'lead',
+    everyMin: Infinity,
+    once: true,
+    prefix: 'DECISION',
+  },
+  // The pull request mover's routing of a fix (a CHANGES verdict, a stale
+  // Self-check head; pr-mover.ts build step 3): its live owner's deadline,
+  // once per deadline, and a fix no seat could take, to the lead once per
+  // head, cause and reason.
+  'pr-deadline': {
+    to: 'owner',
+    everyMin: Infinity,
+    once: true,
+    includeCount: true,
+  },
+  'pr-unrouted': {
+    to: 'lead',
+    everyMin: Infinity,
+    once: true,
+    includeCount: true,
+  },
+  // An approved pull request still conflicting with the base past its limit
+  // (pr-mover.ts, `approved-dirty`): once per head, to its live builder owner
+  // only, with the conflicting paths. A gone owner's goes to a seat instead.
+  'merge-base': { to: 'owner', everyMin: Infinity, once: true },
   // Tell the builder when a landing stalled, went red or sits green.
   'train-green-unmerged': { to: 'owner', everyMin: 10 },
   'train-red': { to: 'owner', everyMin: 30 },

@@ -1,8 +1,8 @@
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { beforeEach, describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { checksWait } from '../check-request.ts';
-import { claimAlive } from '../claims.ts';
+import { candidates, claimAlive, landedBy } from '../claims.ts';
 import { collect } from '../collect.ts';
 import { writeRefreshState } from '../workflow-refresh-state.ts';
 import { FORK_SECURITY_STATUS } from '../collectors/fork-security.ts';
@@ -38,6 +38,17 @@ import { COLLECTOR_FIELDS, stamp } from '../schema.ts';
 import { current, record } from '../state.ts';
 import { run as task } from '../task-main.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import {
+  isQueueRead,
+  onGitHubQueue,
+  queueAnswer,
+} from './github-queue-fixture.ts';
+
+vi.mock('../project.ts', async (original) =>
+  (await import('./github-queue-fixture.ts')).withLandingQueue(
+    await original(),
+  ),
+);
 
 const REPO_RE = escapeRegExp(PRODUCT_REPO);
 
@@ -115,6 +126,8 @@ interface FakePull {
   closedAt?: string;
   /** Open, but the open list does not show it yet (listed before it was opened). */
   unlisted?: boolean;
+  /** Its entry in GitHub's merge queue (`QUEUED`, `AWAITING_CHECKS`), or unreadable. */
+  queueEntry?: string;
 }
 
 const job = (name: string, conclusion = 'SUCCESS') => ({
@@ -263,6 +276,18 @@ function fakeGitHub(
           stdout: '',
           stderr: 'gh: Could not resolve to a Repository',
         };
+      if (isQueueRead(args)) {
+        calls.push('gh api graphql mergeQueue');
+        if (pulls.some((pull) => pull.queueEntry === 'unreadable'))
+          return { code: 1, stdout: '', stderr: 'HTTP 502' };
+        return queueAnswer(
+          Object.fromEntries(
+            pulls.flatMap((pull) =>
+              pull.queueEntry ? [[pull.number, pull.queueEntry]] : [],
+            ),
+          ),
+        );
+      }
       const query =
         args.find((arg) => arg.startsWith('query='))?.slice('query='.length) ??
         '';
@@ -1792,6 +1817,239 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
     pass(fake.run);
     expect(linked(11)).toEqual([]);
     expect(linked(12)).toEqual([]);
+    expect(current(paths).subjects['pr:11'].fields.labels).toEqual(['no-task']);
+    expect(current(paths).subjects['pr:12'].fields.labels).toEqual(['no-task']);
+  });
+
+  test('a no-task pull request naming a task keeps ownership while open, and landing it leaves the task open and its issue claimable', () => {
+    const append = (event: object) =>
+      writeFileSync(paths.log, `${JSON.stringify(event)}\n`, { flag: 'a' });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:plan',
+      op: 'set',
+      subject: 'task:2b-E3-04',
+      state: 'next',
+      fields: { criteria: ['2b-E3-04.AC1', '2b-E3-04.AC2'] },
+    });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:1554',
+      state: 'open',
+      fields: { task_role: 'frontend', plan_id: '2b-E3-04' },
+    });
+    const pulls: FakePull[] = [
+      {
+        number: 1555,
+        head: sha('a'),
+        branch: 'frontend-a/no-task-note',
+        labels: [PRODUCT.labels.noTask],
+        body: '<!-- factory-owner: 51904f8c-1470-47bd-9271-ff0c984b380b -->\nRefs: 2b-E3-04.AC1\nRelated task: 2b-E3-04',
+      },
+    ];
+    const fake = fakeGitHub(pulls);
+    pass(fake.run);
+
+    // While open, ownership reads still see the task link and hold the issue.
+    const whileOpen = current(paths);
+    expect(whileOpen.subjects['pr:1555'].fields.refs).toEqual([
+      'task:2b-E3-04',
+    ]);
+    expect(whileOpen.subjects['pr:1555'].fields.linkCriteria).toEqual([]);
+    expect(
+      candidates(whileOpen, 'frontend-a', new Date(clock)).map(({ id }) => id),
+    ).toEqual([]);
+
+    // Once the no-task pull request lands, the task stays open and its issue stays claimable.
+    pulls[0]!.state = 'MERGED';
+    pass(fake.run);
+    const afterNoTask = current(paths);
+    expect(afterNoTask.subjects['pr:1555'].state).toBe('landed');
+    expect(afterNoTask.subjects['pr:1555'].fields.labels).toEqual([
+      PRODUCT.labels.noTask,
+    ]);
+    expect(afterNoTask.subjects['pr:1555'].fields.linkCriteria).toEqual([]);
+    expect(afterNoTask.subjects['task:2b-E3-04'].state).toBe('next');
+    expect(
+      landedBy(afterNoTask.subjects['issue:1554']!, afterNoTask),
+    ).toBeUndefined();
+    expect(
+      candidates(afterNoTask, 'frontend-a', new Date(clock)).map(
+        ({ id }) => id,
+      ),
+    ).toEqual(['1554']);
+
+    // A normal pull request naming the same task with criteria still records them.
+    pulls.push({
+      number: 1556,
+      head: sha('b'),
+      branch: 'frontend-a/issue-1554-part-1',
+      labels: [],
+      body: 'Refs: 2b-E3-04.AC1',
+    });
+    pass(fake.run);
+    expect(linked(1556)).toEqual(['2b-E3-04.AC1']);
+    pulls[1]!.state = 'MERGED';
+    pass(fake.run);
+    const afterPart1 = current(paths);
+    expect(linked(1556)).toEqual(['2b-E3-04.AC1']);
+    expect(
+      landedBy(afterPart1.subjects['issue:1554']!, afterPart1),
+    ).toBeUndefined();
+    expect(
+      candidates(afterPart1, 'frontend-a', new Date(clock)).map(({ id }) => id),
+    ).toEqual(['1554']);
+
+    pulls.push({
+      number: 1557,
+      head: sha('c'),
+      branch: 'frontend-a/issue-1554-part-2',
+      labels: [],
+      body: 'Refs: 2b-E3-04.AC2',
+    });
+    pass(fake.run);
+    pulls[2]!.state = 'MERGED';
+    pass(fake.run);
+    const afterPart2 = current(paths);
+    expect(linked(1557)).toEqual(['2b-E3-04.AC2']);
+    expect(landedBy(afterPart2.subjects['issue:1554']!, afterPart2)).toBe(
+      '1557',
+    );
+  });
+
+  test('a no-task label added or removed right before merge is recorded on landing', () => {
+    const append = (event: object) =>
+      writeFileSync(paths.log, `${JSON.stringify(event)}\n`, { flag: 'a' });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:plan',
+      op: 'set',
+      subject: 'task:2b-E3-04',
+      state: 'next',
+      fields: { criteria: ['2b-E3-04.AC1', '2b-E3-04.AC2'] },
+    });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:1560',
+      state: 'open',
+      fields: { task_role: 'frontend', plan_id: '2b-E3-04' },
+    });
+    const pulls: FakePull[] = [
+      {
+        number: 1561,
+        head: sha('a'),
+        labels: [],
+        body: 'Refs: 2b-E3-04.AC1',
+      },
+      {
+        number: 1562,
+        head: sha('b'),
+        labels: [PRODUCT.labels.noTask],
+        body: 'Refs: 2b-E3-04.AC2',
+      },
+    ];
+    const fake = fakeGitHub(pulls);
+    pass(fake.run);
+    expect(linked(1561)).toEqual(['2b-E3-04.AC1']);
+    expect(linked(1562)).toEqual([]);
+
+    // 1561 gains no-task and merges: it must not complete the task.
+    pulls[0]!.labels = [PRODUCT.labels.noTask];
+    pulls[0]!.state = 'MERGED';
+    // 1562 loses no-task and merges: its criterion must be recorded.
+    pulls[1]!.labels = [];
+    pulls[1]!.state = 'MERGED';
+    pass(fake.run);
+
+    const state = current(paths);
+    expect(state.subjects['pr:1561'].fields.labels).toEqual([
+      PRODUCT.labels.noTask,
+    ]);
+    expect(linked(1561)).toEqual([]);
+    expect(state.subjects['pr:1562'].fields.labels).toEqual([]);
+    expect(linked(1562)).toEqual(['2b-E3-04.AC2']);
+    expect(landedBy(state.subjects['issue:1560']!, state)).toBeUndefined();
+    expect(
+      candidates(state, 'frontend-a', new Date(clock)).map(({ id }) => id),
+    ).toEqual(['1560']);
+  });
+
+  test('the fallback merged-PR path refreshes labels, refs and linkCriteria after a cache miss', () => {
+    const append = (event: object) =>
+      writeFileSync(paths.log, `${JSON.stringify(event)}\n`, { flag: 'a' });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:plan',
+      op: 'set',
+      subject: 'task:2b-E3-04',
+      state: 'next',
+      fields: { criteria: ['2b-E3-04.AC1', '2b-E3-04.AC2'] },
+    });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:1563',
+      state: 'open',
+      fields: { task_role: 'frontend', plan_id: '2b-E3-04' },
+    });
+    const pulls: FakePull[] = [
+      {
+        number: 1564,
+        head: sha('a'),
+        labels: [PRODUCT.labels.noTask],
+        body: 'Refs: 2b-E3-04.AC1',
+      },
+      {
+        number: 1565,
+        head: sha('b'),
+        labels: [],
+        body: 'Refs: 2b-E3-04.AC2',
+      },
+    ];
+    const fake = fakeGitHub(pulls);
+    pass(fake.run);
+    expect(linked(1564)).toEqual([]);
+    expect(linked(1565)).toEqual(['2b-E3-04.AC2']);
+
+    // Simulate losing github-cache.json before both PRs change labels and merge.
+    writeFileSync(
+      join(paths.root, 'github-cache.json'),
+      JSON.stringify({ v: 1, open: [], prs: {}, agents: {} }),
+    );
+    // 1564 loses no-task and merges: linkCriteria must refresh to ['2b-E3-04.AC1'],
+    // leaving AC2 missing so the task stays open instead of completing on stale [].
+    pulls[0]!.labels = [];
+    pulls[0]!.state = 'MERGED';
+    // 1565 gains no-task and merges: linkCriteria must clear to [] and labels get no-task.
+    pulls[1]!.labels = [PRODUCT.labels.noTask];
+    pulls[1]!.state = 'MERGED';
+    pass(fake.run);
+
+    const state = current(paths);
+    expect(state.subjects['pr:1564'].state).toBe('landed');
+    expect(state.subjects['pr:1564'].fields.labels).toEqual([]);
+    expect(state.subjects['pr:1564'].fields.refs).toEqual(['task:2b-E3-04']);
+    expect(linked(1564)).toEqual(['2b-E3-04.AC1']);
+    expect(state.subjects['pr:1565'].state).toBe('landed');
+    expect(state.subjects['pr:1565'].fields.labels).toEqual([
+      PRODUCT.labels.noTask,
+    ]);
+    expect(linked(1565)).toEqual([]);
+    expect(landedBy(state.subjects['issue:1563']!, state)).toBeUndefined();
+    expect(
+      candidates(state, 'frontend-a', new Date(clock)).map(({ id }) => id),
+    ).toEqual(['1563']);
   });
 
   const landed = (numbers: number[]) =>
@@ -4152,4 +4410,81 @@ test('a requested head whose label read came before the heavy run is read again 
   ];
   expect(pass()).toBe(true);
   expect(fields().requestedChecks).toBe('success');
+});
+
+describe("GitHub's merge queue, which shows in no pull request field the list reads (issue 166)", () => {
+  const pulls = (): FakePull[] => [
+    { number: 10, head: sha('a') },
+    { number: 11, head: sha('b') },
+    { number: 12, head: sha('c'), base: 'release/1' },
+  ];
+  const fields = (number: number) =>
+    current(paths).subjects[`pr:${number}`]!.fields;
+
+  test('with the Mergify engine the queue is not read and no entry is recorded', () => {
+    const fake = fakeGitHub(pulls());
+    pass(fake.run);
+    expect(fake.calls).not.toContain('gh api graphql mergeQueue');
+    expect(fields(10)).not.toHaveProperty('queueEntry');
+  });
+
+  describe('with the github engine', () => {
+    onGitHubQueue();
+
+    test('each open pull request on the base gets its entry from one read of the queue a pass, and an unreadable queue keeps the last reading', () => {
+      const open = pulls();
+      const fake = fakeGitHub(open);
+      pass(fake.run);
+      expect(
+        fake.calls.filter((call) => call === 'gh api graphql mergeQueue'),
+      ).toHaveLength(1);
+      expect([fields(10).queueEntry, fields(11).queueEntry]).toEqual([
+        'none',
+        'none',
+      ]);
+      // The queue serves the base alone: another base records no entry.
+      expect(fields(12)).not.toHaveProperty('queueEntry');
+      expect(current(paths).subjects['pr:10']!.prActivity).toBeUndefined();
+
+      open[0]!.queueEntry = 'QUEUED';
+      open[1]!.queueEntry = 'AWAITING_CHECKS';
+      open[2]!.queueEntry = 'QUEUED';
+      pass(fake.run);
+      expect([
+        fields(10).queueEntry,
+        fields(11).queueEntry,
+        fields(12).queueEntry,
+      ]).toEqual(['queued', 'checking', undefined]);
+      // Entering the queue is a change its waiting builder sees.
+      expect(current(paths).subjects['pr:10']!.prActivity?.changes).toEqual([
+        'queue',
+      ]);
+
+      open[1]!.queueEntry = 'unreadable';
+      const lines = linesIn();
+      pass(fake.run);
+      expect([fields(10).queueEntry, fields(11).queueEntry]).toEqual([
+        'queued',
+        'checking',
+      ]);
+      expect(linesIn()).toBe(lines);
+
+      open[0]!.queueEntry = undefined;
+      open[1]!.queueEntry = undefined;
+      pass(fake.run);
+      expect([fields(10).queueEntry, fields(11).queueEntry]).toEqual([
+        'none',
+        'none',
+      ]);
+      // Only the collector writes it: an agent's word is dropped.
+      expect(COLLECTOR_FIELDS.has('queueEntry')).toBe(true);
+      record(paths, () => ({
+        by: 'lead:88f005b3',
+        op: 'set',
+        subject: 'pr:10',
+        fields: { queueEntry: 'queued' },
+      }));
+      expect(fields(10).queueEntry).toBe('none');
+    });
+  });
 });

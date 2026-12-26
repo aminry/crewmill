@@ -12,6 +12,11 @@
 // Interactive collection reads only. The released tick also reports the
 // private-fork security fallback from the same open PR metadata.
 import { closesPartial } from '../closing-keywords.ts';
+import {
+  collectedQueueEntry,
+  productQueueEngine,
+  type QueueSnapshot,
+} from '../merge-queue/index.ts';
 import { checkRequestFacts, type RequestedChecks } from '../check-request.ts';
 import type { CheckRequestSettings } from '../project-types.ts';
 import {
@@ -1146,15 +1151,22 @@ const LANDED_NOT_FOUND_RETRY_MS = 24 * 60 * 60_000;
 /** How far back a landed pull request read before its branch was kept is read again: two cost weeks. */
 const OWNER_READ_DAYS = 15;
 
+/** Sorted label names from a REST pull request payload. */
+const labelNames = (labels?: { name?: unknown }[]) =>
+  (Array.isArray(labels)
+    ? labels.flatMap((label) =>
+        typeof label?.name === 'string' ? [label.name] : [],
+      )
+    : []
+  ).sort();
+
 /**
  * The criteria a pull request names, by the parser the landing run's
  * `criterion-coverage` check uses: named criteria on `Refs` lines, not a bare
  * task. A `no-task` pull request is not checked, so it names none.
  */
-const namedCriteria = (body: string, labels: { name: string }[] = []) =>
-  labels.some((label) => label.name === PRODUCT.labels.noTask)
-    ? []
-    : criterionIds(body);
+const namedCriteria = (body: string, labels?: { name?: unknown }[]) =>
+  labelNames(labels).includes(PRODUCT.labels.noTask) ? [] : criterionIds(body);
 
 interface Body {
   body?: string;
@@ -1410,9 +1422,28 @@ const branchForEvent = (branch: string): string | null =>
 
 /** A train's number, or `qN` for the merge queue draft that is #N. */
 const trainOf = (branch: string, number: number) =>
-  branch.startsWith(PRODUCT.mergeQueue.branchPrefix)
+  productQueueEngine().isDraft({ branch })
     ? `q${number}`
     : /^train\/(\d+)$/.exec(branch)?.[1];
+
+/**
+ * An open pull request's `queueEntry` field from the pass's read of the queue.
+ * A failed read writes no field, so the last reading stays; null removes the
+ * field when the engine has no queue read or the pull request is not on the
+ * base the queue serves.
+ */
+function queueEntryField(
+  read: QueueSnapshot | undefined,
+  pull: Pick<ListedPull, 'number' | 'baseRefName'>,
+): { queueEntry?: string | null } {
+  if (read && !read.ok) return {};
+  return {
+    queueEntry:
+      read && pull.baseRefName === PRODUCT.base
+        ? collectedQueueEntry(read.entries, pull.number)
+        : null,
+  };
+}
 
 /** GitHub's REST pull request, as far as the member rule reads it. */
 interface RestPull extends QueuePull {
@@ -1492,6 +1523,14 @@ function collectGithub(
     ...issuesClosedBy(body, REPO).map((issue) => `issue:${issue}`),
   ]);
 
+  // An engine whose pull request fields do not show the queue (`github`) is
+  // read once, after the list, as the merge job reads it, so every reader of
+  // the state sees a pull request in the queue (`queueEntry`).
+  const queueRead = productQueueEngine(run).readQueue?.();
+  if (queueRead && !queueRead.ok)
+    console.error(
+      `github collector: ${queueRead.error}; queue entries keep their last reading`,
+    );
   const observations: Observation[] = [];
   const openNow = new Set(pulls.map((pull) => pull.number));
 
@@ -1504,6 +1543,8 @@ function collectGithub(
     number: number;
     merged: boolean;
     train?: string;
+    labels: string[];
+    refs: string[];
     named: string[];
     reverts: number[];
     fixedIssues: number[];
@@ -1524,16 +1565,19 @@ function collectGithub(
       continue;
     }
     const train = trainOf(view.head.ref, number);
+    const foreignHead = view.head.repo?.full_name !== REPO;
     vanished.push({
       number,
       merged: stateText === 'MERGED',
       train,
-      // The body as it left: it may have changed since the last open read.
+      // The body and labels as it left: either may have changed since the last open read.
+      labels: labelNames(view.labels),
+      refs: refsOf(view.body ?? '', foreignHead ? undefined : view.head.ref),
       named: namedCriteria(view.body ?? '', view.labels),
       reverts: revertsOf(view.body ?? ''),
       fixedIssues: fixesOf(view),
       handoffs: handoffsOf(view),
-      foreignHead: view.head.repo?.full_name !== REPO,
+      foreignHead,
     });
     if (train)
       (stateText === 'MERGED' ? landedTrains : closedTrains).add(train);
@@ -1542,6 +1586,8 @@ function collectGithub(
     number,
     merged,
     train,
+    labels,
+    refs,
     named,
     reverts,
     fixedIssues,
@@ -1568,6 +1614,8 @@ function collectGithub(
       fields: landed
         ? {
             merged: landed,
+            labels,
+            refs,
             linkCriteria: named,
             fixedIssues,
             handoff_refs: handoffs,
@@ -1622,7 +1670,9 @@ function collectGithub(
     if (
       viewed === 'MERGED' ||
       (viewed === 'CLOSED' && !isRefreshClosure(context.paths.root, parsed))
-    )
+    ) {
+      const foreignHead = parsed.head.repo?.full_name !== REPO;
+      const reverts = revertsOf(parsed.body ?? '');
       observations.push({
         subject: key,
         state: viewed === 'MERGED' ? 'landed' : 'closed',
@@ -1630,12 +1680,20 @@ function collectGithub(
           viewed === 'MERGED'
             ? {
                 merged: true,
+                labels: labelNames(parsed.labels),
+                refs: refsOf(
+                  parsed.body ?? '',
+                  foreignHead ? undefined : parsed.head.ref,
+                ),
+                linkCriteria: namedCriteria(parsed.body ?? '', parsed.labels),
                 fixedIssues: fixesOf(parsed),
                 handoff_refs: handoffsOf(parsed),
-                foreign_head: parsed.head.repo?.full_name !== REPO,
+                foreign_head: foreignHead,
+                ...(reverts.length ? { reverts } : {}),
               }
             : { merged: false },
       });
+    }
   }
 
   // Landed pull requests whose body was never read (landed before this was
@@ -1726,6 +1784,7 @@ function collectGithub(
       subject: `pr:${number}`,
       ...(role && !state.subjects[`pr:${number}`]?.role ? { role } : {}),
       fields: {
+        labels: labelNames(labels),
         linkCriteria: namedCriteria(body ?? '', labels),
         fixedIssues: fixesOf(parsed),
         handoff_refs: handoffsOf(parsed),
@@ -1856,7 +1915,7 @@ function collectGithub(
       if (ciActivity) facts.ciActivity = ciActivity;
       const failed = failedOf(rollup, Boolean(train));
       if (failed) facts.failed = failed;
-      if (pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix))
+      if (productQueueEngine().isDraft({ branch: pull.headRefName }))
         try {
           facts.members = queueDraft(run, pull.number);
         } catch (error) {
@@ -1974,7 +2033,7 @@ function collectGithub(
     const subject = state.subjects[`pr:${pull.number}`];
     const train = inTrain.get(pull.number);
     const role = owner ? cache.agents[owner] : undefined;
-    const labels = pull.labels.map((label) => label.name).sort();
+    const labels = labelNames(pull.labels);
     const now = context.now.getTime();
     const reopened = subject?.state === 'closed';
     let reviewReadyAt: string | null = null;
@@ -2168,6 +2227,7 @@ function collectGithub(
         branch: branchForEvent(pull.headRefName),
         foreign_head: pull.foreignHead,
         train: train ?? null,
+        ...queueEntryField(queueRead, pull),
         blockHead: null,
         blockMain: null,
         blockResult: null,
@@ -2188,9 +2248,7 @@ function collectGithub(
         refs: null,
         reverts: null,
         ...shown,
-        ...(pull.labels.some((label) => label.name === PRODUCT.labels.noTask)
-          ? { linkCriteria: [] }
-          : {}),
+        ...(labels.includes(PRODUCT.labels.noTask) ? { linkCriteria: [] } : {}),
       },
     };
     if (role) observation.role = role;

@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { tellLiveBuilder } from '../mergify-landed.ts';
 import { notifyDequeue } from '../mergify-notice.ts';
@@ -20,6 +20,17 @@ import {
 } from '../second-session.ts';
 import { sendToRole } from '../send.ts';
 import { BOUND_OWNER, SECOND, setup } from './verdict-fixture.ts';
+import {
+  isQueueRead,
+  onGitHubQueue,
+  queueAnswer,
+} from './github-queue-fixture.ts';
+
+vi.mock('../project.ts', async (original) =>
+  (await import('./github-queue-fixture.ts')).withLandingQueue(
+    await original(),
+  ),
+);
 
 const waitingOnChecks: PullFacts = {
   draft: true,
@@ -439,11 +450,45 @@ describe('what a pull request waits on the factory or CI for (issue 54)', () => 
               : [],
           }),
         };
+      if (endpoint.startsWith(`repos/${FACTORY.repo}/issues/77/comments?`))
+        return { code: 0, stderr: '', stdout: '[]' };
       throw new Error(`unexpected call ${command} ${args.join(' ')}`);
     };
     return { run, calls };
   };
   const factoryPull = pull({ repo: FACTORY.repo, number: 77 });
+
+  test("a ready, green factory pull request waits to land, but not once a contract suite failed on its head: that is its builder's to fix (issue 190)", () => {
+    const { run } = github({
+      check: { status: 'completed', conclusion: 'success' },
+    });
+    const ready = { ...factoryPull, draft: false };
+    const input = {
+      run,
+      subjects: {},
+      reviews: [],
+      gateFailures: new Set<string>(),
+    };
+    expect(sessionWait(input, [ready], FIRST_ID, 'platform')).toBe(
+      'factory #77 is waiting to land',
+    );
+    const asked: string[] = [];
+    expect(
+      sessionWait(
+        {
+          ...input,
+          contractRed: (number, at) => {
+            asked.push(`${number} ${at}`);
+            return true;
+          },
+        },
+        [ready],
+        FIRST_ID,
+        'platform',
+      ),
+    ).toBeNull();
+    expect(asked).toEqual([`77 ${head}`]);
+  });
 
   test.each<[string, Parameters<typeof github>[0], string | null]>([
     [
@@ -522,5 +567,172 @@ describe('what a pull request waits on the factory or CI for (issue 54)', () => 
       ]),
     ).toBe('#901 is running checks');
     expect(calls).toEqual([]);
+  });
+});
+
+describe("on GitHub's merge queue, which shows in no label (issue 166)", () => {
+  onGitHubQueue({ factory: true });
+  const head = 'a'.repeat(40);
+  const live = (more: Partial<LivePull> = {}): LivePull => ({
+    repo: PRODUCT.repo,
+    number: 901,
+    head,
+    draft: false,
+    owner: FIRST_ID,
+    role: 'platform',
+    branch: 'platform/issue-1',
+    ours: true,
+    ...more,
+  });
+  const subjects = (fields: Record<string, unknown>) => ({
+    'pr:901': {
+      kind: 'pr' as const,
+      id: '901',
+      state: 'review',
+      title: null,
+      role: null,
+      sha: head,
+      since: '2026-12-19T08:00:00Z',
+      updated: '2026-12-19T08:00:00Z',
+      eta: null,
+      eta_by: null,
+      links: [],
+      notes: 0,
+      fields: { ci: 'success', labels: [], ...fields },
+    },
+  });
+  const noGitHub: Runner = () => {
+    throw new Error('no GitHub calls expected for product pull requests');
+  };
+
+  test.each<[string, Partial<PullFacts>, string | null]>([
+    ['queued', { queueEntry: { state: 'queued' } }, 'in the merge queue'],
+    ['tested', { queueEntry: { state: 'checking' } }, 'in the merge queue'],
+    ['not in the queue', { queueEntry: null }, 'waiting to land'],
+    [
+      'a queued label but no entry',
+      { labels: ['queued'], queueEntry: null },
+      'waiting to land',
+    ],
+    ['the queue not read', {}, 'waiting to land'],
+  ])('a pull request %s', (_, facts, why) => {
+    expect(
+      pullWait({
+        ...waitingOnChecks,
+        draft: false,
+        checks: 'success',
+        ...facts,
+      }),
+    ).toBe(why);
+  });
+
+  test("a product pull request waits in the queue by the collector's read of it", () => {
+    const input = (fields: Record<string, unknown>) => ({
+      run: noGitHub,
+      subjects: subjects(fields),
+      reviews: [],
+      gateFailures: new Set<string>(),
+    });
+    for (const entry of ['queued', 'checking']) {
+      expect(
+        sessionWait(
+          input({ queueEntry: entry }),
+          [live()],
+          FIRST_ID,
+          'platform',
+        ),
+      ).toBe('#901 is in the merge queue');
+      expect(factoryWait(input({ queueEntry: entry }), [live()])).toBe(
+        '#901 is in the merge queue',
+      );
+    }
+    for (const fields of [{ queueEntry: 'none' }, { labels: ['queued'] }]) {
+      expect(sessionWait(input(fields), [live()], FIRST_ID, 'platform')).toBe(
+        '#901 is waiting to land',
+      );
+      expect(factoryWait(input(fields), [live()])).toBeNull();
+    }
+  });
+
+  // A factory pull request's queue entry is read from GitHub's queue, once.
+  const factoryGitHub = (queue: Record<number, string> | 'fails') => {
+    const calls: string[][] = [];
+    const [required] = FACTORY.requiredChecks;
+    const ok = (value: unknown) => ({
+      code: 0,
+      stderr: '',
+      stdout: JSON.stringify(value),
+    });
+    const run: Runner = (command, args) => {
+      calls.push(args);
+      if (isQueueRead(args)) {
+        expect(args).toContain(`owner=${FACTORY.repo.split('/')[0]}`);
+        expect(args).toContain(`name=${FACTORY.repo.split('/')[1]}`);
+        return queue === 'fails'
+          ? { code: 1, stdout: '', stderr: 'HTTP 502' }
+          : queueAnswer(queue);
+      }
+      const endpoint = args[1] ?? '';
+      const pulled = new RegExp(`^repos/${FACTORY.repo}/pulls/(\\d+)$`).exec(
+        endpoint,
+      );
+      if (pulled)
+        return ok({ head: { sha: head }, labels: [], mergeable: true });
+      if (
+        endpoint.startsWith(`repos/${FACTORY.repo}/commits/${head}/check-runs?`)
+      )
+        return ok({
+          check_runs: [
+            {
+              id: 1,
+              name: required!.name,
+              head_sha: head,
+              app: required!.app,
+              status: 'completed',
+              conclusion: 'success',
+            },
+          ],
+        });
+      if (/^repos\/[^/]+\/[^/]+\/issues\/\d+\/comments\?/.test(endpoint))
+        return ok([]);
+      throw new Error(`unexpected call ${command} ${args.join(' ')}`);
+    };
+    return { run, queueReads: () => calls.filter(isQueueRead).length };
+  };
+  const factoryPulls = [
+    live({ repo: FACTORY.repo, number: 77 }),
+    live({ repo: FACTORY.repo, number: 78 }),
+  ];
+
+  test("a factory pull request waits in the queue by the factory queue's read, made once", () => {
+    const queued = factoryGitHub({ 78: 'AWAITING_CHECKS' });
+    const input = {
+      run: queued.run,
+      subjects: {},
+      reviews: [],
+      gateFailures: new Set<string>(),
+    };
+    expect(sessionWait(input, factoryPulls, FIRST_ID, 'platform')).toBe(
+      'factory #77 is waiting to land, factory #78 is in the merge queue',
+    );
+    expect(queued.queueReads()).toBe(1);
+    expect(factoryWait(input, factoryPulls)).toBe(
+      'factory #78 is in the merge queue',
+    );
+    expect(queued.queueReads()).toBe(2);
+    expect(
+      factoryWait({ ...input, run: factoryGitHub({}).run }, factoryPulls),
+    ).toBeNull();
+    // An unread queue is work to do, and waits on nothing.
+    const unread = factoryGitHub('fails');
+    expect(
+      sessionWait(
+        { ...input, run: unread.run },
+        factoryPulls,
+        FIRST_ID,
+        'platform',
+      ),
+    ).toBeNull();
+    expect(factoryWait({ ...input, run: unread.run }, factoryPulls)).toBeNull();
   });
 });

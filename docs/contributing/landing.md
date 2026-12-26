@@ -95,7 +95,7 @@ The task runner keeps that session through the 15-minute revert window, since th
 
 ## The merge queue
 
-While the repository variable `FACTORY_MERGE_QUEUE` is `mergify` (`factory.mergeQueue` in `.factory/project.yml`), the merge job lands nothing itself and updates no branch.
+While the repository variable `FACTORY_MERGE_QUEUE` is `mergify` (`landing.queue` in `.factory/project.yml`, or the deprecated `factory.mergeQueue` block), the merge job lands nothing itself and updates no branch.
 It is not the product merge-queue variable `MERGE_QUEUE`, which would also start the product's Mergify passes, and this repository has none of the hooks they need.
 Where it would have merged an admitted head, it posts a bare `@mergifyio queue` comment instead, in the same pass for every admitted pull request.
 The head no longer has to contain the current `main`, so approvals stay valid while `main` moves, and only a real conflict needs the builder's merge of `main` and a review of it: the job reads GitHub's mergeability before admitting and tells the owner when the merge would conflict (or the desk when there is no live owner).
@@ -151,6 +151,32 @@ The first pass that sees a freeze, or the queue switched off, dispatches the wor
 Each pass with the queue on reads the `review-gates` environment and the rulesets of `main` (four requests), and queues nothing while the environment admits anything but exactly `main`, lets administrators bypass it, or no active ruleset on `main` keeps its pull-request rule and `Factory CI result` with no bypass actor; the lead gets an `INCIDENT` once per change, and the response is to put the setting back and rotate the app's key.
 
 What the check does not judge stays with the audit above: a hand merge, a forged verdict, the installation's contract runs (`Contract runs` is a commit status in `merge_conditions`), and the at most one pass between a freeze and the refresh of the checks.
+
+## GitHub's merge queue
+
+With `landing.queue` set to `engine: github`, the merge job admits through GitHub's own merge queue instead of Mergify, with the same admission rules.
+The queue is on while a ruleset's merge queue rule applies to the base (`rules/branches/<base>`), from the time that ruleset last changed; with no such rule the job merges directly, as with `engine: none`, and a rule or ruleset it cannot read stops both merging and queueing for that pass.
+GitHub's merge queue needs a repository owned by an organization, and every workflow whose result is required needs a `merge_group` trigger, since GitHub runs the checks on its own `gh-readonly-queue/<base>/pr-<n>-<sha>` branches and lands exactly the commit it tested.
+
+- Admission is GraphQL `enqueuePullRequest` with the admitted head as the expected head, so a push after the job's read fails it; GitHub's answer is the queue entry itself, so the owner is told on the next pass that reads it there.
+- Each pass reads the whole queue for the base once (`mergeQueue.entries`) and judges every pull request in it by the same rules as the job's own.
+- GitHub's queue looks at neither the `hold` label nor a pull request's title or body, so the job takes out with `dequeuePullRequest` every queued pull request that fails its pull request rules: for the job's own admission (including a freeze's `hold`) the owner is told why, and for one somebody else queued the lead gets an `INCIDENT`.
+- A pull request's `RemovedFromMergeQueueEvent` after admission says why it left (`failed_checks`, for one), which goes to the owner as a dequeue does with Mergify.
+- GitHub records the enqueuer as `merged_by`, so a landing counts as the queue's only when the pull request's timeline holds a `RemovedFromMergeQueueEvent` with reason `merged` by the queue's bot (`github-merge-queue`, of type `Bot`) at exactly the merge commit; any other landing on the base since the queue was on, whose head the job did not admit, is an `INCIDENT` for the lead.
+- A landing the job cannot read from GitHub keeps its admission and is read again on the next pass, so one failed read never turns the job's own landing into somebody else's.
+- The readers outside the merge job see the queue too, since no label shows it.
+  The GitHub collector reads the queue once a pass and records each open pull request's place as `queueEntry` (`queued`, `checking` or `none`), which `crewmill status`, the second-session and orphaned pull request checks read; a failed read keeps the last reading.
+  The workflow refresh reads the queue itself before it takes a pull request in it for a refresh, and again just before the close, since a close takes a pull request out of the queue; with the queue unreadable it closes nothing.
+  The main revert and main safety ask the engine about the landing's timeline, so a landing of the queue is one they may revert.
+- The engine takes no fork's pull request: GitHub's queue lands the repository's squash message, not a fork's title alone as Mergify's `fork` rule does.
+- An optional `freezeVariable` freezes admission as `FACTORY_MERGE_QUEUE_FREEZE` does for Mergify; GitHub's queue has no freeze of its own, so the job's `hold` takes each queued pull request out.
+- The `crewmill setup` merge queue step's test is the one pull request the job leaves to the queue, frozen or not, and whose landing it does not audit (`merge-queue/setup-test.ts`).
+  It comes from the repository's own `factory/merge-queue-test-<12 hex>` branch, and its only change is `.github/merge-queue-test.md`, added or edited in place, which nothing reads.
+  The job reads the files of such a pull request once a head; a look-alike that changes anything else is judged as any other pull request, and one whose files it cannot read is judged on a later pass.
+
+A pass adds three reads (the base's rules, the ruleset and the freeze variable) and one GraphQL read of the queue, and an admitted head costs one GraphQL read a pass only while the queue does not list it.
+The collector's pass adds one GraphQL read of the queue, a refresh tick one or two, and a red landing one read of its pull request.
+The commit identity check (`scripts/ci/check-commit-identities.ts`) needs no exception for GitHub's queue: GitHub commits each pull request of a merge group with its author's address and GitHub's web-flow committer, so a merge group's range passes exactly when every author's address is a noreply one.
 
 ## Outside contributions
 

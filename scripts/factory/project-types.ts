@@ -1,4 +1,5 @@
 import type { ModelRoute } from './model-routes.ts';
+import type { Preset } from './project-defaults.ts';
 
 /** One builder role. */
 export interface BuilderSeat {
@@ -74,11 +75,14 @@ export interface Project {
   /** The issue repository and its standalone fix directive, capturing the issue number. */
   landing?: { issueRepo: string; fixLine: RegExp };
   /**
+   * @deprecated Use `landing.queue` (`landingQueue`).
    * The repository's merge queue, absent for none. While the repository
    * variable `variable` is `value`, the merge job asks this queue to land an
    * admitted pull request instead of merging it itself.
    */
   mergeQueue?: FactoryMergeQueue;
+  /** The repository's merge-queue engine and settings (`landing.queue`). */
+  landingQueue?: LandingQueue;
   /**
    * The review-gates check of the factory's own app (review-gates-guard.ts),
    * absent for none. While the merge queue is on, the merge job queues only a
@@ -110,6 +114,39 @@ export interface FactoryMergeQueue {
   /** Optional repository variable that freezes the queue when non-empty. */
   freezeVariable?: string;
 }
+
+/** Direct merge with no merge queue (`landing.queue.engine: none`). */
+export interface NoneLandingQueue {
+  engine: 'none';
+}
+
+/** GitHub's native merge queue (`landing.queue.engine: github`). */
+export interface GitHubLandingQueue {
+  engine: 'github';
+  /** Branch prefix of GitHub's queue drafts (default `gh-readonly-queue/`). */
+  branchPrefix: string;
+  /** Optional repository variable that freezes admission when non-empty. */
+  freezeVariable?: string;
+}
+
+/** Mergify's merge queue (`landing.queue.engine: mergify`). */
+export interface MergifyLandingQueue {
+  engine: 'mergify';
+  /** Mergify's GitHub login, which acknowledges commands and merges. */
+  bot: string;
+  /** Branch prefix of Mergify's queue drafts. */
+  branchPrefix: string;
+  /** Repository variable that switches the queue on. */
+  variable: string;
+  /** Variable value that switches the queue on. */
+  value: string;
+  /** Optional repository variable that freezes the queue when non-empty. */
+  freezeVariable?: string;
+}
+
+/** The project's merge-queue engine and settings (`landing.queue`). */
+export type LandingQueue =
+  NoneLandingQueue | GitHubLandingQueue | MergifyLandingQueue;
 
 export interface ProjectConfig {
   /** The Paseo `team` label every session of the project carries. */
@@ -304,6 +341,13 @@ export interface NoticeSettings {
   measurementSelfPost: boolean;
   /** Minutes a final review request may stay queued before the lead is told why (0: never). */
   reviewQueuedMin: number;
+  /**
+   * Minutes a pull request's CI job may wait for a runner of a full
+   * self-hosted pool before its owner gets a capacity line (0: never).
+   */
+  runnerPoolWaitMin: number;
+  /** A pool's own limit by one of its runner labels (lower case), in minutes (0: never). */
+  runnerPoolWaitMinByLabel: Record<string, number>;
 }
 
 /** Weekly routing preferences and gate reservations, editable by the lead. */
@@ -319,8 +363,18 @@ export interface RoutingSettings {
   builderLastResort: readonly string[];
 }
 
+/**
+ * A project's settings with every default filled in (project-defaults.ts):
+ * what the factory reads, whatever the file left out.
+ */
 export interface ProjectFile {
   version: 1;
+  /** How the project is run; it picks the default review policy. Absent: `custom`. */
+  preset?: Preset;
+  /** How admitted pull requests land (engine and settings). Absent only on legacy files using `product.mergeQueue` or `factory.mergeQueue`. */
+  landing?: {
+    queue: LandingQueue;
+  };
   queueGate?: {
     waitLimitMinutes?: number;
     maxCapacityWaitMinutes?: number;
@@ -345,7 +399,8 @@ export interface ProjectFile {
     programDir: string;
     checkoutFromProgram: string;
     plansDir: string;
-    inputScript: string;
+    /** The project's input command; absent: none, so no plans and no staging budget. */
+    inputScript?: string;
     teamDoc: string;
     ledger: string;
     releaseLog: string;
@@ -355,7 +410,8 @@ export interface ProjectFile {
       production?: string;
       staging?: string;
     };
-    workerPackage: string;
+    /** The package the staging reset deploys; absent: no staging reset. */
+    workerPackage?: string;
     databases?: {
       production: string;
       search: string;
@@ -421,13 +477,15 @@ export interface ProjectFile {
       start: string;
       end: string;
     };
-    mergeQueue: {
+    /** @deprecated Use `landing.queue`. */
+    mergeQueue?: {
       bot: string;
       branchPrefix: string;
       variable: string;
       value: string;
     };
-    trainLogIssue: number;
+    /** The issue a Mergify landing logs to; absent: none. */
+    trainLogIssue?: number;
   };
   builderSeats: BuilderSeat[];
   project: {
@@ -464,7 +522,8 @@ export interface ProjectFile {
   factoryJobPrefix: string;
   retiredJobs: string[];
   dashboardName: string;
-  runner: {
+  /** The project's self-hosted CI fleet; absent: none. */
+  runner?: {
     project: string;
     bakeProject: string;
     userdataContext: string;
@@ -542,6 +601,7 @@ export interface ProjectFile {
     forks?: boolean;
     branchUpdatesInFlight?: number;
     ciSlots?: number;
+    /** @deprecated Use `landing.queue`. */
     mergeQueue?: FactoryMergeQueue;
     gateCheck?: GateCheckSettings;
     landing?: {

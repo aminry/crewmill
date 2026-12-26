@@ -14,6 +14,7 @@ import { join, posix } from 'node:path';
 import { isBuilderRole, seatOf, type BuilderRole } from './builders.ts';
 import { checkoutGit, PRODUCT_DIR } from './project-bootstrap.ts';
 import type { CheckRequestSettings } from './project-types.ts';
+import type { RuntimeKind } from './runtime/runtime.ts';
 import {
   CHECK_REQUEST,
   MAIN_HEALTH,
@@ -27,12 +28,14 @@ import {
 import {
   candidates,
   claimAlive,
+  claimProblem,
+  claimReads,
   fixesIssue,
   namedBy,
-  priorityClaimProblem,
   priorityIssue,
   seatProblems,
   unownedPullsOf,
+  type ClaimReads,
   type StartProblem,
 } from './claims.ts';
 import { HEALTH_SUBJECT, PAUSE_MS } from './main-health.ts';
@@ -318,6 +321,38 @@ export function pullsOf(
   );
 }
 
+/**
+ * Whether a session's task has landed: its issue is closed, a pull request
+ * of its slot or task that fixes the issue landed at or after the session
+ * started (an earlier landing is another session's work on the issue), or a
+ * factory pull request it owns landed since then without leaving the issue to
+ * hand off (the factory fold has no factory pull request, and the issue's
+ * close may still be a fold away). Recycle owns such a session's end, so the
+ * elapsed-time check-in neither asks it nor reports it to the desk (issue
+ * 200), even while `finished` still keeps it for a revert window, a
+ * heartbeat or a handoff.
+ */
+export function taskLanded(
+  state: FactoryState,
+  slot: string,
+  issue: string,
+  sessionId: string,
+  created: number,
+  factoryLanding?: FactoryLanding,
+): boolean {
+  if (state.subjects[`issue:${issue}`]?.state === 'closed') return true;
+  if (
+    factoryLanding &&
+    factoryLanding.at >= created &&
+    !factoryLanding.handoffIssues?.includes(issue)
+  )
+    return true;
+  return pullsOf(state, slot, issue, sessionId).some(
+    (pr) =>
+      pr.state === 'landed' && fixesIssue(pr, issue) && landedAt(pr) >= created,
+  );
+}
+
 /** Whether a slot's session is finished with its task, and why, in fixed words and numbers. */
 export interface FactoryLanding {
   number: number;
@@ -524,35 +559,60 @@ export function startsWhileRed(
 }
 
 /**
- * Fresh starts follow claim order, restricted to allowed waves and safe issue
- * IDs, and while main is red to what still starts then.
+ * What holds a fresh start on an issue now, read once for every issue it is
+ * asked of: why the task runner starts no session on it (not an issue id,
+ * its waves, or main health's pause), or null. `recovery` asks of the issue
+ * as a pull request's recovery would have it (a takeover the mover is about
+ * to record), which main health's pause lets through as work under way.
  */
-export function slotIssues(state: FactoryState, slot: string, now: Date) {
+export function freshStartHolds(state: FactoryState, now: Date) {
   const paused = startsPaused(state, now);
   const scope = paused
     ? checkedPauseScope(state.subjects[HEALTH_SUBJECT]?.fields.pause_scope)
     : null;
+  return (subject: SubjectState, recovery = false): string | null => {
+    if (!ISSUE.test(subject.id)) return 'its id is not an issue number';
+    if (!issueAllowsTaskStart(subject.fields))
+      return TASK_PROJECT.startWaves?.length
+        ? 'its wave is not in task.startWaves'
+        : 'task.startWaves is empty, so no fresh task session starts';
+    if (
+      paused &&
+      !recovery &&
+      !startsWhileRed(state, subject) &&
+      !(
+        disjointFromPause(scope, subject.fields.labels) &&
+        (subject.fields.bundle !== true ||
+          openBundleMembers(state, subject.id).every((member) =>
+            disjointFromPause(scope, member.fields.labels),
+          ))
+      )
+    )
+      return 'main health paused fresh starts and it is outside what still starts';
+    return null;
+  };
+}
+
+/**
+ * Fresh starts follow claim order, restricted to allowed waves and safe issue
+ * IDs, and while main is red to what still starts then.
+ */
+export function slotIssues(state: FactoryState, slot: string, now: Date) {
+  const held = freshStartHolds(state, now);
   return candidates(state, slot, now).filter(
-    (subject) =>
-      ISSUE.test(subject.id) &&
-      issueAllowsTaskStart(subject.fields) &&
-      (!paused ||
-        startsWhileRed(state, subject) ||
-        (disjointFromPause(scope, subject.fields.labels) &&
-          (subject.fields.bundle !== true ||
-            openBundleMembers(state, subject.id).every((member) =>
-              disjointFromPause(scope, member.fields.labels),
-            )))),
+    (subject) => held(subject) === null,
   );
 }
 
-/** What `priorityStartProblem` reads once per pass, so its cost does not grow with seats. */
+/** What `startProblem` reads once per pass, so its cost does not grow with seats or issues. */
 export interface PriorityContext {
   /** The issue ids some builder slot can start now (a slot free or not). */
   startable: ReadonlySet<string>;
   /** The issue ids the `issue-no-seat` notice already reports (`seatProblems`). */
   noSeat: ReadonlySet<string>;
   paused: boolean;
+  /** What `claimProblem` reads once per state. */
+  reads: ClaimReads;
 }
 
 export function priorityContext(
@@ -567,40 +627,108 @@ export function priorityContext(
     ),
     noSeat: new Set(seatProblems(state, now).map(({ issue }) => issue.id)),
     paused: startsPaused(state, now),
+    reads: claimReads(state),
   };
 }
 
 /**
- * Why fresh dispatch skips an open priority issue nobody works on, or null
- * when a builder slot can start it now (a slot free or not), its state is a
- * known one (claimed, under way, held, blocked or deferred), or the
- * `issue-no-seat` notice already tells the lead (a retired or unserved role,
- * a capability no slot has).
+ * Why fresh dispatch skips an open issue nobody works on, or null when a
+ * builder slot can start it now (a slot free or not), its state is a known
+ * one (claimed, under way, held, blocked or deferred), or the `issue-no-seat`
+ * notice already tells the lead (a retired or unserved role, a capability no
+ * slot has). It reads the conditions dispatch filters on (`claimProblem` and
+ * `slotIssues`), never a copy of them.
  */
+export function startProblem(
+  state: FactoryState,
+  issue: SubjectState,
+  now: Date,
+  context: PriorityContext = priorityContext(state, now),
+): StartProblem | null {
+  const claim = claimProblem(state, issue, now, context.reads);
+  if (claim === 'known' || context.noSeat.has(issue.id)) return null;
+  if (claim) return claim;
+  if (!issueAllowsTaskStart(issue.fields)) {
+    const waves = TASK_PROJECT.startWaves;
+    if (!waves?.length)
+      return {
+        cause: 'waves',
+        why: 'task.startWaves is empty, so no fresh task session starts',
+        lasting: false,
+      };
+    // A wave left out of task.startWaves is held on purpose (the status
+    // report's task start wave hold); no wave at all never starts.
+    return typeof issue.fields.wave === 'string' && issue.fields.wave
+      ? {
+          cause: 'waves',
+          why: 'its wave is not in task.startWaves',
+          lasting: false,
+        }
+      : {
+          cause: 'no-wave',
+          why: 'it has no wave label, and task.startWaves starts only the waves it lists',
+          lasting: true,
+        };
+  }
+  if (context.startable.has(issue.id)) return null;
+  if (context.paused)
+    return {
+      cause: 'paused',
+      why: 'main health paused fresh starts and it is outside what still starts',
+      lasting: false,
+    };
+  return {
+    cause: 'slot',
+    why: 'no builder slot can take it now (its role, area or a capability it needs)',
+    lasting: true,
+  };
+}
+
+/** `startProblem` for a main-red or train-priority issue; null for any other. */
 export function priorityStartProblem(
   state: FactoryState,
   issue: SubjectState,
   now: Date,
   context: PriorityContext = priorityContext(state, now),
 ): StartProblem | null {
-  const claim = priorityClaimProblem(state, issue, now);
-  if (claim === 'known' || context.noSeat.has(issue.id)) return null;
-  if (claim) return claim;
-  if (!issueAllowsTaskStart(issue.fields))
-    return {
-      cause: 'waves',
-      why: 'task.startWaves is empty, so no fresh task session starts',
-    };
-  if (context.startable.has(issue.id)) return null;
-  if (context.paused)
-    return {
-      cause: 'paused',
-      why: 'main health paused fresh starts and it is outside what still starts',
-    };
-  return {
-    cause: 'slot',
-    why: 'no builder slot can take it now (its role, area or a capability it needs)',
-  };
+  return priorityIssue(issue.fields)
+    ? startProblem(state, issue, now, context)
+    : null;
+}
+
+/** An open issue dispatch never starts until someone acts, and why. */
+export interface NeverStart {
+  issue: SubjectState;
+  problem: StartProblem;
+}
+
+/**
+ * The open issues, other than main-red and train-priority ones, that fresh
+ * dispatch skips for a lasting cause (`StartProblem.lasting`): it starts none
+ * of them, however long the builders wait, until someone relabels, closes or
+ * unblocks it (issue 131). A held, claimed or worked-on issue, one waiting for
+ * an open dependency or a free start, and one in a wave held on purpose are
+ * not here. A priority issue is the urgent list's and its escalation's
+ * (priority-skips.ts), and one no seat serves is the `issue-no-seat` notice's.
+ */
+export function neverStarts(
+  state: FactoryState,
+  now: Date,
+  context: PriorityContext = priorityContext(state, now),
+): NeverStart[] {
+  return Object.values(state.subjects)
+    .filter(
+      (issue) =>
+        issue.kind === 'issue' &&
+        issue.state === 'open' &&
+        ISSUE.test(issue.id) &&
+        !priorityIssue(issue.fields),
+    )
+    .flatMap((issue) => {
+      const problem = startProblem(state, issue, now, context);
+      return problem?.lasting ? [{ issue, problem }] : [];
+    })
+    .sort((a, b) => Number(a.issue.id) - Number(b.issue.id));
 }
 
 export interface SlotPrompt {
@@ -631,6 +759,8 @@ export interface SlotPrompt {
   measurementSelfPost?: boolean;
   /** The project's check request; CHECK_REQUEST when absent. */
   checkRequest?: CheckRequestSettings | null;
+  /** The runtime the session runs on; Paseo when absent. */
+  runtime?: RuntimeKind;
 }
 
 /** Resolve the slot's notebook from the same reviewed tree as the project settings. */
@@ -706,7 +836,7 @@ export function slotPrompt(options: SlotPrompt): string {
       ? 'Continue the adopted pull request and answer the review verdicts, queue failures and landing notice that come to you as messages. '
       : 'Build it, open its pull request, and answer the review verdicts, queue failures and landing notice that come to you as messages. ' +
         'Open builder drafts with `crewmill-task pr-open <branch> --title <title> --body-file <file>` (add `--repo factory` for a factory PR). ') +
-    'Edit descriptions with `crewmill-task pr-edit <pr:N|factory-pr:N> --body-file <file>`. Both commands stamp the owner markers from your Paseo session.';
+    `Edit descriptions with \`crewmill-task pr-edit <pr:N|factory-pr:N> --body-file <file>\`. Both commands stamp the owner markers from your ${options.runtime === 'standalone' ? '' : 'Paseo '}session.`;
   const checkRequest =
     options.checkRequest === undefined ? CHECK_REQUEST : options.checkRequest;
   // Under a check request the heavy checks run only when asked (check-request.ts).
@@ -722,7 +852,9 @@ export function slotPrompt(options: SlotPrompt): string {
     'After pushing, wait for the factory notice with the check result for your current head, including while the PR is a draft. Do not poll GitHub or ask the lead for the result. ' +
     'Once your pull request is approved and green, take your own landing step as the rules say (mark a draft ready; queue it where its repository has a merge queue), then end your turn and wait for the message that comes to you (the landing, a queue failure, or why GitHub refused the merge): do not watch logs, poll GitHub or check the merge yourself.';
   const shell =
-    'Run `crewmill-task` and `paseo` commands outside the sandbox (use escalated execution when available).';
+    options.runtime === 'standalone'
+      ? 'Run `crewmill-task` and `crewmill` commands outside the sandbox (use escalated execution when available).'
+      : 'Run `crewmill-task` and `paseo` commands outside the sandbox (use escalated execution when available).';
   const seat = seatOf(slot);
   const second =
     seat === slot
@@ -850,6 +982,38 @@ export interface TaskBackstop {
   heads?: Record<string, string>;
   /** When the desk notice last saw one of those heads change. */
   movedAt?: string;
+  /**
+   * When an idle session that had not answered was woken with its pull
+   * requests' diagnosis in place of a desk notice (issue 3, rule 6): once
+   * per check-in, and the desk hears only if it stays silent after it.
+   */
+  wokeAt?: string;
+  /**
+   * When the check-in found the session silent: woken with no answer after
+   * another reply wait, or closed or gone with none. The seat routing reads
+   * it (`silentSessions`) to treat the session as no live owner.
+   */
+  silentAt?: string;
+  /** When a wake was first not delivered: past two reply waits the desk is told instead. */
+  wakeTriedAt?: string;
+  /** When the diagnosis last read the heads' runs: once before the wake and once after it. */
+  runsReadAt?: string;
+  /**
+   * The longest capacity wait that read found per pull request
+   * (`<repo>#<number>`), so a retried wake or desk line keeps it.
+   */
+  pools?: Record<string, BackstopPool>;
+}
+
+/** A head's capacity wait as the check-in last read it: since when, on which pool, how full. */
+export interface BackstopPool {
+  head: string;
+  /** When the job was queued, so its wait is counted to the time of the line. */
+  since: string;
+  labels: string[];
+  total: number;
+  free: number;
+  orgUnreadable?: true;
 }
 
 export interface TaskHardStop extends TaskBackstop {
@@ -968,6 +1132,11 @@ export function parseCostBook(body: unknown): CostBook | null {
         (notice.deskAt !== undefined && !time(notice.deskAt)) ||
         (notice.heads !== undefined && !backstopHeads(notice.heads)) ||
         (notice.movedAt !== undefined && !time(notice.movedAt)) ||
+        (notice.wokeAt !== undefined && !time(notice.wokeAt)) ||
+        (notice.silentAt !== undefined && !time(notice.silentAt)) ||
+        (notice.wakeTriedAt !== undefined && !time(notice.wakeTriedAt)) ||
+        (notice.runsReadAt !== undefined && !time(notice.runsReadAt)) ||
+        (notice.pools !== undefined && !backstopPools(notice.pools)) ||
         (notice.archivedAt !== undefined && !time(notice.archivedAt)) ||
         (notice.kind !== undefined && notice.kind !== 'left') ||
         (notice.pull !== undefined &&
@@ -1112,6 +1281,30 @@ export function medianOfSorted(values: number[]): number {
 export const backstopHeadKey = (key: string) =>
   /^[A-Za-z0-9][\w.-]{0,99}\/[A-Za-z0-9][\w.-]{0,99}#[1-9]\d{0,6}$/.test(key) &&
   !key.includes('..');
+
+function backstopPools(pools: unknown): boolean {
+  if (!isRecord(pools)) return false;
+  const entries = Object.entries(pools);
+  return (
+    entries.length <= 20 &&
+    entries.every(
+      ([key, pool]) =>
+        backstopHeadKey(key) &&
+        isRecord(pool) &&
+        typeof pool.head === 'string' &&
+        /^[0-9a-f]{40}$/.test(pool.head) &&
+        time(pool.since) &&
+        Array.isArray(pool.labels) &&
+        pool.labels.length <= 20 &&
+        pool.labels.every(
+          (label) => typeof label === 'string' && label.length <= 64,
+        ) &&
+        count(pool.total) &&
+        count(pool.free) &&
+        (pool.orgUnreadable === undefined || pool.orgUnreadable === true),
+    )
+  );
+}
 
 function backstopHeads(heads: unknown): boolean {
   if (!isRecord(heads)) return false;

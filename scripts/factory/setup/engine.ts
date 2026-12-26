@@ -1,0 +1,960 @@
+// Runs the setup steps: `crewmill setup` (detect, questions, plan, preview,
+// apply, verify for each step in order) and `crewmill doctor` (detect and
+// verify only). The engine owns every effect: detect, plan and verify get a
+// read-only runner, and apply makes a change only through `perform`, which
+// takes nothing the step's plan did not return.
+import { mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Runner } from '../runner.ts';
+import {
+  approvalReason,
+  planDigest,
+  type GivenApproval,
+  type OwnerApproval,
+  type SetupCaller,
+} from './approval.ts';
+import {
+  changeKey,
+  makeChange,
+  previewChange,
+  readOnlyRunner,
+  type MakeDeps,
+} from './changes.ts';
+import { realHomeGuard } from './home-guard.ts';
+import type { SetupState } from './state-file.ts';
+import { printable } from '../printable.ts';
+import {
+  isAnswerValue,
+  QUESTION_ID,
+  type AnswerValue,
+  type Answers,
+  type Change,
+  type Check,
+  type Detected,
+  type Question,
+  type SetupContext,
+  type SetupStep,
+} from './step.ts';
+
+export interface SetupIo {
+  out: (line: string) => void;
+  err: (line: string) => void;
+  /** Whether a person is there to answer questions and confirm changes. */
+  interactive: boolean;
+  /** Reads one answer as typed (hidden for a secret); '' takes the suggestion. */
+  ask: (question: Question) => Promise<string>;
+  confirm: (question: string) => Promise<boolean>;
+  /** Shows a manual change and resolves once the person says it is done. */
+  waitForPerson: MakeDeps['waitForPerson'];
+  now: () => Date;
+}
+
+export interface EngineDeps {
+  steps: readonly SetupStep[];
+  /** The installation home: where setup-state.json is kept. */
+  home: string;
+  /** The user's home folder, for launchd agents. */
+  userHome: string;
+  uid: number;
+  env: NodeJS.ProcessEnv;
+  /** The real runner; steps only ever see it read-only. */
+  run: Runner;
+  io: SetupIo;
+  /** Who runs setup, which decides whether an approval step needs a recorded owner yes. */
+  caller: SetupCaller;
+  /** Makes one change; tests record instead. */
+  make?: (change: Change, deps: MakeDeps) => Promise<void>;
+}
+
+export interface SetupOptions {
+  dryRun: boolean;
+  yes: boolean;
+  /** Run this one step. */
+  only?: string;
+  /** Print every step's detection, questions and changes as JSON; change nothing. */
+  planJson: boolean;
+  /** From the answers file and the command line. */
+  answers: Answers;
+  /** Where `answers` came from, to name it when one is missing. */
+  answersFile?: string;
+  /** Owner approvals the lead records in this run (`--approve <step>=<digest>`). */
+  approvals?: readonly GivenApproval[];
+  /** The owner's words for those approvals (`--owner-words`). */
+  ownerWords?: string;
+}
+
+/** A run that stops: its message is printed and it exits with `code`. */
+export class SetupStop extends Error {
+  readonly code: number;
+  constructor(message: string, code: number) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const indent = (lines: readonly string[], by = '  ') =>
+  lines.map((line) => by + line);
+
+function readContext(
+  deps: EngineDeps,
+  phase: string,
+  answers?: Answers,
+  checking = false,
+): SetupContext {
+  return {
+    home: deps.home,
+    userHome: deps.userHome,
+    uid: deps.uid,
+    env: deps.env,
+    ...(answers ? { answers } : {}),
+    ...(checking ? { checking } : {}),
+    run: readOnlyRunner(deps.run, phase),
+    perform: async (change) => {
+      throw new Error(
+        `setup: ${phase} changes nothing: refused the ${change.kind} change "${change.summary}"`,
+      );
+    },
+  };
+}
+
+/** Why an answer is refused for a question, or undefined. */
+export function refusal(
+  question: Question,
+  value: AnswerValue,
+): string | undefined {
+  switch (question.kind) {
+    case 'choice': {
+      const values = (question.options ?? []).map((option) => option.value);
+      if (typeof value !== 'string' || !values.includes(value))
+        return `the answer is one of ${values.join(', ')}`;
+      break;
+    }
+    case 'text':
+      if (typeof value !== 'string' || value.trim() === '')
+        return 'the answer is a line of text';
+      break;
+    case 'boolean':
+      if (typeof value !== 'boolean') return 'the answer is true or false';
+      break;
+    case 'list':
+      if (
+        !Array.isArray(value) ||
+        !value.every((item) => typeof item === 'string' && item.trim() !== '')
+      )
+        return 'the answer is a list of names';
+      break;
+  }
+  return question.validate?.(value);
+}
+
+/** An answer as a person typed it, in the question's kind; undefined when it reads as nothing. */
+export function parseTyped(
+  question: Question,
+  typed: string,
+): AnswerValue | undefined {
+  const text = typed.trim();
+  if (text === '') return question.suggestion;
+  switch (question.kind) {
+    case 'choice': {
+      const options = question.options ?? [];
+      const index = /^\d+$/.test(text) ? Number(text) - 1 : -1;
+      return options[index]?.value ?? text;
+    }
+    case 'boolean':
+      if (/^y(es)?$/i.test(text)) return true;
+      if (/^no?$/i.test(text)) return false;
+      return text;
+    case 'list':
+      return text
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+    case 'text':
+      return question.secret ? typed : text;
+  }
+}
+
+const shown = (value: AnswerValue | undefined) =>
+  value === undefined ? '' : JSON.stringify(value);
+
+interface Settled {
+  questions: Question[];
+  open: Question[];
+  /** How many questions a person answered while settling. */
+  asked: number;
+}
+
+/**
+ * Answer what a step asks: from the answers file and the command line first,
+ * then the setup state, then a person. Each answer is saved to the state as it
+ * is given (a secret's never), so a run stopped half way asks it no more.
+ */
+class Answering {
+  readonly answers: Record<string, AnswerValue>;
+  /** Kept in memory only, for this run. */
+  readonly secrets: Record<string, AnswerValue> = {};
+  readonly secretIds = new Set<string>();
+  /** Approvals (`remember: false`) a person answered in this run. */
+  private readonly givenNow = new Set<string>();
+
+  private readonly deps: EngineDeps;
+  private readonly options: SetupOptions;
+  private readonly state: SetupState;
+  /** Writes the setup state, except in a run that changes nothing. */
+  readonly save: () => void;
+
+  constructor(
+    deps: EngineDeps,
+    options: SetupOptions,
+    state: SetupState,
+    save: () => void,
+  ) {
+    this.deps = deps;
+    this.options = options;
+    this.state = state;
+    this.save = save;
+    this.answers = { ...state.answers, ...options.answers };
+  }
+
+  all(): Answers {
+    return { ...this.answers, ...this.secrets };
+  }
+
+  private fromCommandLine(id: string) {
+    return Object.hasOwn(this.options.answers, id);
+  }
+
+  async settle(
+    step: SetupStep,
+    detected: Detected,
+    ask: boolean,
+  ): Promise<Settled> {
+    const asked = new Set<string>();
+    for (let round = 0; round < 64; round++) {
+      const questions = step.questions(detected, this.all());
+      const open: Question[] = [];
+      for (const question of questions) {
+        if (question.secret) {
+          this.secretIds.add(question.id);
+          if (this.fromCommandLine(question.id))
+            throw new SetupStop(
+              `setup: question ${question.id} (${step.id}) is a secret, which is never read from an answers file; leave it out and answer it at the prompt`,
+              2,
+            );
+          if (Object.hasOwn(this.answers, question.id)) {
+            // A state written before the question was marked secret.
+            delete this.answers[question.id];
+            delete this.state.answers[question.id];
+            this.save();
+          }
+        }
+        if (
+          question.remember === false &&
+          !this.fromCommandLine(question.id) &&
+          !this.givenNow.has(question.id) &&
+          Object.hasOwn(this.answers, question.id)
+        ) {
+          // An approval is never carried from an earlier run's state.
+          delete this.answers[question.id];
+          if (Object.hasOwn(this.state.answers, question.id)) {
+            delete this.state.answers[question.id];
+            this.save();
+          }
+        }
+        const store = question.secret ? this.secrets : this.answers;
+        if (Object.hasOwn(store, question.id)) {
+          const problem = refusal(question, store[question.id]!);
+          if (!problem) continue;
+          if (this.fromCommandLine(question.id))
+            throw new SetupStop(
+              `setup: question ${question.id} (${step.id}): ${problem}, not ${shown(store[question.id])}`,
+              2,
+            );
+          // A kept answer the step no longer takes is asked again.
+          delete store[question.id];
+          delete this.state.answers[question.id];
+        }
+        open.push(question);
+      }
+      if (open.length === 0 || !ask)
+        return { questions, open, asked: asked.size };
+      const question = open[0]!;
+      if (!this.deps.io.interactive) {
+        const where = this.options.answersFile
+          ? ` in ${this.options.answersFile}`
+          : '';
+        throw new SetupStop(
+          question.secret
+            ? `setup: question ${question.id} (${step.id}) is a secret and needs a person at the prompt: ${question.prompt}`
+            : `setup: question ${question.id} (${step.id}) has no answer${where}: ${question.prompt}`,
+          2,
+        );
+      }
+      if (asked.has(question.id))
+        throw new Error(
+          `setup: step ${step.id} asks ${question.id} again after it was answered`,
+        );
+      asked.add(question.id);
+      const value = await this.askUntilValid(step, question);
+      if (question.secret) this.secrets[question.id] = value;
+      else if (question.remember === false) {
+        this.answers[question.id] = value;
+        this.givenNow.add(question.id);
+      } else {
+        this.answers[question.id] = value;
+        this.state.answers[question.id] = value;
+        this.save();
+      }
+    }
+    throw new Error(`setup: step ${step.id}'s questions do not settle`);
+  }
+
+  private async askUntilValid(step: SetupStep, question: Question) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const value = parseTyped(question, await this.deps.io.ask(question));
+      const problem =
+        value === undefined ? 'an answer is needed' : refusal(question, value);
+      if (!problem) return value!;
+      this.deps.io.err(`  ${problem}`);
+    }
+    throw new SetupStop(
+      `setup: question ${question.id} (${step.id}) got no answer it takes`,
+      2,
+    );
+  }
+}
+
+function detectionLines(detected: Detected) {
+  return detected.lines.length ? detected.lines : ['(nothing to report)'];
+}
+
+function previewLines(changes: readonly Change[], userHome: string) {
+  if (changes.length === 0) return ['changes: none'];
+  return [
+    `changes: ${changes.length}`,
+    ...changes.flatMap((change, index) => {
+      const { heading, detail } = previewChange(change, userHome);
+      return [`  ${index + 1}. ${heading}`, ...indent(detail, '     ')];
+    }),
+  ];
+}
+
+function questionLines(open: readonly Question[]) {
+  return open.map(
+    (question) =>
+      `question ${question.id}: ${question.prompt}` +
+      (question.options
+        ? ` [${question.options.map((option) => option.value).join(', ')}]`
+        : '') +
+      (question.suggestion !== undefined && !question.secret
+        ? ` (suggested: ${shown(question.suggestion)}${question.reason ? `, ${question.reason}` : ''})`
+        : ''),
+  );
+}
+
+/** Each check's lines and a failure's fix on stdout; an error running one on stderr. */
+function reportChecks(io: SetupIo, checks: readonly Check[], by: string) {
+  for (const check of checks) {
+    for (const line of check.lines) io.out(by + line);
+    if (check.error) io.err(check.error);
+    if (!check.ok)
+      io.out(`${by}FAILED ${check.name}${check.fix ? `: ${check.fix}` : ''}`);
+  }
+}
+
+/** A phase that threw, as the failed check it stands for. */
+const thrown = (name: string, error: unknown): Check => ({
+  name,
+  ok: false,
+  lines: [],
+  error: `${name}: ${(error as Error).message}`,
+});
+
+function selectSteps(steps: readonly SetupStep[], only: string | undefined) {
+  if (only === undefined) return steps;
+  const step = steps.find((one) => one.id === only);
+  if (!step)
+    throw new SetupStop(
+      `setup: no step ${only.slice(0, 40)}; the steps are ${steps.map((one) => one.id).join(', ')}`,
+      2,
+    );
+  return [step];
+}
+
+/**
+ * Make a step's planned changes. `perform` takes each planned change once, in
+ * any order, and refuses anything else; the step must make every one.
+ */
+async function applyPlanned(
+  deps: EngineDeps,
+  step: SetupStep,
+  planned: readonly Change[],
+  answers?: Answers,
+) {
+  const left = new Map<string, number>();
+  for (const change of planned) {
+    const key = changeKey(change);
+    left.set(key, (left.get(key) ?? 0) + 1);
+  }
+  const made: Change[] = [];
+  const make = deps.make ?? makeChange;
+  const context: SetupContext = {
+    ...readContext(deps, `${step.id} apply`, answers),
+    progress: (line) => deps.io.out(`    ${line}`),
+    perform: async (change) => {
+      const key = changeKey(change);
+      const count = left.get(key) ?? 0;
+      if (count === 0)
+        throw new Error(
+          `setup: step ${step.id} tried a change it did not plan: ${previewChange(change, deps.userHome).heading}`,
+        );
+      left.set(key, count - 1);
+      // Made from the planned record, not the one passed back.
+      await make(JSON.parse(key) as Change, {
+        run: deps.run,
+        userHome: deps.userHome,
+        uid: deps.uid,
+        env: deps.env,
+        waitForPerson: deps.io.waitForPerson,
+      });
+      made.push(change);
+    },
+  };
+  await step.apply(structuredClone([...planned]), context);
+  if (made.length !== planned.length)
+    throw new Error(
+      `setup: step ${step.id} made ${made.length} of its ${planned.length} planned changes`,
+    );
+}
+
+/** The version of the `--plan --json` output (`setup/plan.schema.json`). */
+export const PLAN_JSON_VERSION = 1;
+
+/** A step's approval as the plan reports it: null for a step that needs none. */
+interface PlanApproval {
+  reason: string;
+  /** The plan's digest, or null while questions are open or nothing is to change. */
+  digest: string | null;
+  /** Whether this caller makes the changes only with the owner's recorded yes. */
+  required: boolean;
+}
+
+function planApproval(
+  step: SetupStep,
+  changes: Change[] | null,
+  caller: SetupCaller,
+): PlanApproval | null {
+  const reason = approvalReason(step, changes);
+  if (reason === undefined) return null;
+  const digest = changes?.length ? planDigest(changes) : null;
+  return {
+    reason,
+    digest,
+    required: digest !== null && caller.kind !== 'owner',
+  };
+}
+
+function approvalLines(stepId: string, approval: PlanApproval | null) {
+  if (!approval?.digest) return [];
+  return [
+    `approval: this step ${approval.reason}; plan digest ${approval.digest}`,
+    ...(approval.required
+      ? [
+          `  from a session it makes them only with the owner's yes to this preview: --approve ${stepId}=${approval.digest} --owner-words "<the owner's words>"`,
+        ]
+      : []),
+  ];
+}
+
+function planJson(
+  step: SetupStep,
+  detected: Detected,
+  settled: Settled,
+  changes: Change[] | null,
+  userHome: string,
+  approval: PlanApproval | null,
+) {
+  return {
+    id: step.id,
+    title: step.title,
+    detected,
+    questions: settled.questions.map((question) => ({
+      id: question.id,
+      prompt: question.prompt,
+      kind: question.kind,
+      ...(question.options ? { options: question.options } : {}),
+      ...(question.suggestion !== undefined && !question.secret
+        ? { suggestion: question.suggestion }
+        : {}),
+      ...(question.reason ? { reason: question.reason } : {}),
+      ...(question.secret ? { secret: true } : {}),
+      open: settled.open.includes(question),
+    })),
+    changes,
+    previews: changes?.map((change) => previewChange(change, userHome)) ?? null,
+    approval,
+  };
+}
+
+/**
+ * The owner yes that lets this caller make an approval step's planned changes:
+ * none for the owner's own shell; for the lead, the `--approve` of exactly this
+ * plan, recorded in the setup state with its time and the owner's words before
+ * any change is made; a refusal for any other session.
+ */
+function authorizeApproval(
+  deps: EngineDeps,
+  options: SetupOptions,
+  state: SetupState,
+  step: SetupStep,
+  approval: PlanApproval,
+  used: Set<string>,
+  save: () => void,
+): OwnerApproval | undefined {
+  const { caller } = deps;
+  const digest = approval.digest!;
+  if (caller.kind === 'owner') return undefined;
+  if (caller.kind === 'session')
+    throw new SetupStop(
+      `setup: step ${step.id} ${approval.reason}, so only the owner's shell or the project's lead session makes its changes`,
+      2,
+    );
+  const offered = options.approvals?.find((given) => given.step === step.id);
+  if (!offered)
+    throw new SetupStop(
+      `setup: step ${step.id} ${approval.reason}, so from a session it needs the owner's yes: show the owner the preview above, then run again with --approve ${step.id}=${digest} --owner-words "<the owner's words>"`,
+      2,
+    );
+  if (offered.digest !== digest)
+    throw new SetupStop(
+      `setup: step ${step.id} now plans ${digest}, not the ${offered.digest} the owner approved: show the owner the preview above and record their yes to it`,
+      2,
+    );
+  const record: OwnerApproval = {
+    step: step.id,
+    digest,
+    words: options.ownerWords!,
+    at: deps.io.now().toISOString(),
+    by: caller.session,
+  };
+  state.approvals.push(record);
+  used.add(step.id);
+  save();
+  return record;
+}
+
+/** Refuses approvals this run cannot record, before any step runs. */
+function checkGivenApprovals(
+  deps: EngineDeps,
+  options: SetupOptions,
+  steps: readonly SetupStep[],
+) {
+  const given = options.approvals ?? [];
+  if (!given.length) return;
+  if (deps.caller.kind === 'owner')
+    throw new SetupStop(
+      "setup: a run from the owner's shell needs no recorded approval: drop --approve and --owner-words",
+      2,
+    );
+  if (deps.caller.kind === 'session')
+    throw new SetupStop(
+      "setup: only the project's lead session records the owner's approval",
+      2,
+    );
+  if (options.ownerWords === undefined)
+    throw new SetupStop('setup: --approve needs --owner-words', 2);
+  for (const approval of given)
+    if (!steps.some((step) => step.id === approval.step))
+      throw new SetupStop(
+        `setup: --approve names ${approval.step}, which this run does not run; the steps are ${steps.map((step) => step.id).join(', ')}`,
+        2,
+      );
+}
+
+/**
+ * Previews print every field of a change, so a change may never carry a
+ * secret's value: a step stores one through the keychain, not a record.
+ */
+function refuseSecrets(
+  step: SetupStep,
+  changes: readonly Change[],
+  answering: Answering,
+) {
+  // Every string of every change, keys too, and the escaped JSON a preview
+  // of a body prints: a secret with a quote or a backslash is found in both.
+  const texts: string[] = [JSON.stringify(changes)];
+  const walk = (value: unknown) => {
+    if (typeof value === 'string') texts.push(value);
+    else if (Array.isArray(value)) value.forEach(walk);
+    else if (value && typeof value === 'object')
+      for (const [key, item] of Object.entries(value)) {
+        texts.push(key);
+        walk(item);
+      }
+  };
+  walk(changes);
+  const leaked = Object.entries(answering.secrets).filter(([, value]) => {
+    if (typeof value !== 'string' || value.length < 4) return false;
+    const escaped = JSON.stringify(value).slice(1, -1);
+    return texts.some((text) => text.includes(value) || text.includes(escaped));
+  });
+  if (leaked.length)
+    throw new SetupStop(
+      `setup: step ${step.id} planned a change that holds the secret answer to ${leaked.map(([id]) => id).join(', ')}; nothing was changed`,
+      1,
+    );
+}
+
+/** `crewmill setup`: the exit status. */
+export async function runSetup(
+  given: EngineDeps,
+  options: SetupOptions,
+): Promise<number> {
+  const deps = printing(given);
+  const { io } = deps;
+  try {
+    if (options.dryRun || options.planJson)
+      return await setupRun(deps, options);
+    // One run at a time per installation, or two would each overwrite the
+    // other's answers in the setup state.
+    const { LockBusyError, withAsyncLock } = await import('../lock.ts');
+    (await realHomeGuard(deps.env))(deps.home);
+    mkdirSync(deps.home, { recursive: true, mode: 0o700 });
+    try {
+      return await withAsyncLock(
+        join(deps.home, SETUP_LOCK),
+        () => setupRun(deps, options),
+        { timeoutMs: 1_000 },
+      );
+    } catch (error) {
+      if (error instanceof LockBusyError)
+        throw new SetupStop(
+          `setup: another crewmill setup is running on this installation (${join(deps.home, SETUP_LOCK)})`,
+          1,
+        );
+      throw error;
+    }
+  } catch (error) {
+    if (error instanceof SetupStop) {
+      io.err(error.message);
+      return error.code;
+    }
+    io.err((error as Error).message);
+    return 1;
+  }
+}
+
+/**
+ * The engine's output, made printable. Detections, previews and checks hold
+ * text from GitHub and the repository (file names, file contents, labels),
+ * so a collaborator could otherwise put escape sequences in a preview that
+ * hide or rewrite the lines a person confirms.
+ */
+/** A value with each of its strings printable, for display only. */
+function shownValue(value: AnswerValue): AnswerValue {
+  if (typeof value === 'string') return printable(value);
+  if (Array.isArray(value)) return value.map(shownValue);
+  if (value && typeof value === 'object')
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        printable(key),
+        shownValue(item),
+      ]),
+    );
+  return value;
+}
+
+/** A question as a person is shown it: every text it prints, printable. */
+function shownQuestion(question: Question): Question {
+  return {
+    ...question,
+    prompt: printable(question.prompt),
+    ...(question.reason !== undefined
+      ? { reason: printable(question.reason) }
+      : {}),
+    ...(question.options
+      ? {
+          options: question.options.map((option) => ({
+            value: printable(option.value),
+            label: printable(option.label),
+          })),
+        }
+      : {}),
+    ...(question.suggestion !== undefined
+      ? { suggestion: shownValue(question.suggestion) }
+      : {}),
+  };
+}
+
+function printing(deps: EngineDeps): EngineDeps {
+  const { io } = deps;
+  return {
+    ...deps,
+    io: {
+      ...io,
+      out: (line) => io.out(printable(line)),
+      err: (line) => io.err(printable(line)),
+      // The person sees a printable copy; the engine parses what they type
+      // against its own question, so the value taken is unchanged.
+      ask: (question) => io.ask(shownQuestion(question)),
+      confirm: (text) => io.confirm(printable(text)),
+      waitForPerson: (change) =>
+        io.waitForPerson({
+          ...change,
+          summary: printable(change.summary),
+          ...(change.url !== undefined ? { url: printable(change.url) } : {}),
+          instructions: change.instructions.map(printable),
+        }),
+    },
+  };
+}
+
+/** Held by a setup run that may change something. */
+export const SETUP_LOCK = 'setup.lock';
+
+async function setupRun(
+  deps: EngineDeps,
+  options: SetupOptions,
+): Promise<number> {
+  const { io } = deps;
+  const { loadSetupState, saveSetupState, setupStatePath } =
+    await import('./state-file.ts');
+  const steps = selectSteps(deps.steps, options.only);
+  checkGivenApprovals(deps, options, steps);
+  const state = loadSetupState(deps.home);
+  const changesNothing = options.dryRun || options.planJson;
+  const guard = await realHomeGuard(deps.env);
+  const answering: Answering = new Answering(deps, options, state, () => {
+    if (!changesNothing)
+      saveSetupState(deps.home, state, answering.secretIds, io.now(), guard);
+  });
+  const resumed = state.completed.length || Object.keys(state.answers).length;
+  if (!options.planJson) {
+    if (options.dryRun)
+      io.out('setup --dry-run: previews only, nothing is changed');
+    if (resumed)
+      io.out(
+        `setup: resuming from ${setupStatePath(deps.home)} (${Object.keys(state.answers).length} answers kept${state.completed.length ? `, completed: ${state.completed.join(', ')}` : ''})`,
+      );
+  }
+  const plans: ReturnType<typeof planJson>[] = [];
+  /** The steps whose `--approve` this run used. */
+  const usedApprovals = new Set<string>();
+  for (const [index, step] of steps.entries()) {
+    if (!options.planJson)
+      io.out(`[${index + 1}/${steps.length}] ${step.id}: ${step.title}`);
+    const detect = () =>
+      step.detect(
+        readContext(
+          deps,
+          `${step.id} detect`,
+          publicAnswers(answering),
+          changesNothing,
+        ),
+      );
+    let detected = await detect();
+    let settled = await answering.settle(step, detected, !changesNothing);
+    // A step detects with the answers it has (a path, a repository), so once
+    // a person answers one of its questions it detects again before it plans.
+    for (let round = 0; settled.asked > 0; round++) {
+      if (round === 8)
+        throw new Error(`setup: step ${step.id}'s questions do not settle`);
+      detected = await detect();
+      settled = await answering.settle(step, detected, !changesNothing);
+    }
+    const changes = settled.open.length
+      ? null
+      : step.plan(detected, answering.all());
+    if (changes) refuseSecrets(step, changes, answering);
+    const approval = planApproval(step, changes, deps.caller);
+    if (options.planJson) {
+      plans.push(
+        planJson(step, detected, settled, changes, deps.userHome, approval),
+      );
+      continue;
+    }
+    io.out('  detected:');
+    for (const line of indent(detectionLines(detected), '    ')) io.out(line);
+    if (!changes) {
+      for (const line of indent(questionLines(settled.open))) io.out(line);
+      io.out('  changes: waiting on the answers above');
+      continue;
+    }
+    for (const line of indent(previewLines(changes, deps.userHome)))
+      io.out(line);
+    for (const line of indent(approvalLines(step.id, approval))) io.out(line);
+    if (options.dryRun) continue;
+    if (changes.length > 0) {
+      if (!options.yes) {
+        if (
+          changes.some(
+            (change) => change.kind === 'command' && change.requireYes,
+          )
+        )
+          throw new SetupStop(
+            `setup: step ${step.id} has install commands that run only with --yes: run them yourself or run again with --yes`,
+            2,
+          );
+        if (!io.interactive)
+          throw new SetupStop(
+            options.answersFile
+              ? `setup: step ${step.id} has changes to make: a run from an answers file makes them only with --yes`
+              : `setup: step ${step.id} has changes to make: run again with --yes to make them, or in a terminal to confirm`,
+            2,
+          );
+        if (!(await io.confirm(`Make these ${changes.length} changes?`)))
+          throw new SetupStop(`setup: stopped before ${step.id}'s changes`, 1);
+      }
+      const approved = approval
+        ? authorizeApproval(
+            deps,
+            options,
+            state,
+            step,
+            approval,
+            usedApprovals,
+            answering.save,
+          )
+        : undefined;
+      try {
+        await applyPlanned(deps, step, changes, publicAnswers(answering));
+      } finally {
+        // Used once, even when only some of its changes were made: what is
+        // left is a new plan, for the owner to see again.
+        if (approved) {
+          approved.appliedAt = io.now().toISOString();
+          answering.save();
+        }
+      }
+      // The outcome holds once the step, detecting afresh, plans nothing more.
+      const after = await step.detect(
+        readContext(deps, `${step.id} detect`, publicAnswers(answering)),
+      );
+      const more = step.plan(after, answering.all());
+      if (more.length)
+        throw new SetupStop(
+          `setup: step ${step.id} still plans ${more.length} changes after making them: ${more.map((change) => change.summary).join('; ')}`,
+          1,
+        );
+    }
+    const checks = await step.verify(
+      readContext(deps, `${step.id} verify`, publicAnswers(answering)),
+    );
+    reportChecks(io, checks, '  ');
+    const failed = checks.filter((check) => !check.ok);
+    if (failed.length)
+      throw new SetupStop(
+        `setup: stopped at ${step.id}: ${failed.map((check) => check.name).join(', ')} failed; fix it and run crewmill setup again`,
+        1,
+      );
+    io.out(`  ${step.id}: done`);
+    if (!state.completed.includes(step.id)) state.completed.push(step.id);
+    if (
+      typeof options.answers.repo === 'string' &&
+      !answering.secretIds.has('repo')
+    )
+      state.answers.repo = options.answers.repo;
+    answering.save();
+  }
+  if (options.planJson) {
+    // One line at a time, as every other output: JSON escapes the C0
+    // controls itself, and `printing` writes the rest as `\u` escapes,
+    // which are JSON too.
+    for (const line of JSON.stringify(
+      {
+        version: PLAN_JSON_VERSION,
+        caller: deps.caller.kind,
+        steps: plans,
+        answers: publicAnswers(answering),
+      },
+      null,
+      2,
+    ).split('\n'))
+      io.out(line);
+    return 0;
+  }
+  if (options.dryRun) return 0;
+  for (const given of options.approvals ?? [])
+    if (!usedApprovals.has(given.step))
+      io.err(
+        `setup: the approval of ${given.step} plan ${given.digest} was not used: no change of this run needed it`,
+      );
+  io.out('setup: every step is done');
+  return 0;
+}
+
+/** The answers given so far, without any secret's. */
+function publicAnswers(answering: Answering) {
+  return Object.fromEntries(
+    Object.entries(answering.answers).filter(
+      ([id]) => !answering.secretIds.has(id),
+    ),
+  );
+}
+
+/** Read non-secret stored answers for `crewmill doctor` without importing log.ts. */
+function readDoctorAnswers(home: string): Answers | undefined {
+  if (!home) return undefined;
+  try {
+    const raw = JSON.parse(
+      readFileSync(join(home, 'setup-state.json'), 'utf8'),
+    ) as { version?: unknown; answers?: unknown } | null;
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      raw.version === 1 &&
+      raw.answers &&
+      typeof raw.answers === 'object' &&
+      !Array.isArray(raw.answers) &&
+      isAnswerValue(raw.answers) &&
+      Object.keys(raw.answers).every((id) => QUESTION_ID.test(id))
+    )
+      return raw.answers as Answers;
+  } catch {
+    // Missing or unreadable setup state: doctor continues without stored answers.
+  }
+  return undefined;
+}
+
+/** `crewmill doctor`: every step's detect and verify, and nothing else. */
+export async function runDoctorSteps(given: EngineDeps): Promise<number> {
+  const deps = printing(given);
+  const { io } = deps;
+  const storedAnswers = readDoctorAnswers(deps.home);
+  const failed: string[] = [];
+  for (const step of deps.steps) {
+    io.out(`${step.id}: ${step.title}`);
+    // Detect and verify each run even when the other throws, so one broken
+    // read hides no other finding.
+    const checks: Check[] = [];
+    try {
+      const detected = await step.detect(
+        readContext(deps, `${step.id} detect`, storedAnswers, true),
+      );
+      io.out('  detected:');
+      for (const line of indent(detectionLines(detected), '    ')) io.out(line);
+    } catch (error) {
+      checks.push(thrown(`${step.id} detect`, error));
+    }
+    try {
+      checks.push(
+        ...(await step.verify(
+          readContext(deps, `${step.id} verify`, storedAnswers, true),
+        )),
+      );
+    } catch (error) {
+      checks.push(thrown(`${step.id} verify`, error));
+    }
+    io.out('  verify:');
+    reportChecks(io, checks, '    ');
+    const bad = checks.filter((check) => !check.ok).map((check) => check.name);
+    io.out(`  ${step.id}: ${bad.length ? `FAILED (${bad.join(', ')})` : 'ok'}`);
+    if (bad.length) failed.push(step.id);
+  }
+  io.out(
+    failed.length
+      ? `doctor: FAILED in ${failed.join(', ')}`
+      : `doctor: ok (${deps.steps.length} ${deps.steps.length === 1 ? 'step' : 'steps'})`,
+  );
+  return failed.length ? 1 : 0;
+}

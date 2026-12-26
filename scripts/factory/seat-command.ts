@@ -1,10 +1,12 @@
 import { isBuilderRole } from './builders.ts';
+import { launchLead } from './lead-launch.ts';
 import { withLock } from './lock.ts';
-import { ensureRoot, type Paths } from './log.ts';
+import { ensureRoot, sharedRoot, type Paths } from './log.ts';
 import { readRoster } from './product.ts';
 import { assignRoster, type PaseoAgent } from './roster.ts';
-import { json, type Runner } from './runner.ts';
-import { LISTING, projectScope, scopedRunner } from './session-listing.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
+import type { Runner } from './runner.ts';
+import { projectScope } from './session-listing.ts';
 import { importSeats, writeSeatPointers } from './seat-migration.ts';
 import {
   initSeatState,
@@ -24,6 +26,7 @@ export function seatCommand(
   run: Runner,
   now: Date,
   out: (line: string) => void,
+  runtime?: AgentRuntime,
 ) {
   const [action, name, third, reason] = args;
   const caller = env.PASEO_AGENT_ID;
@@ -71,16 +74,37 @@ export function seatCommand(
       return 0;
     });
   }
+  if (action === 'launch') {
+    // A lead launching a lead is the recycle job's restart, not this.
+    if (!fromOwnerShell) {
+      out('crewmill seat launch: use the owner shell');
+      return 2;
+    }
+    if (
+      name !== 'lead' ||
+      third !== '--model' ||
+      !reason ||
+      args.length !== 4
+    ) {
+      out('usage: crewmill seat launch lead --model <route>');
+      return 2;
+    }
+    ensureRoot(paths);
+    return launchLead(
+      { paths, env, run, out, runtime, now: () => now },
+      reason,
+    );
+  }
   const role = name && commandRole(name);
   if (action === 'assign' && role && third && args.length === 3) {
     ensureRoot(paths);
     return withLock(rosterLockPath(paths.root), () => {
       // A session Paseo created late counts as listed too (session-listing.ts).
-      const agents = json<PaseoAgent[]>(
-        scopedRunner(run, projectScope()),
-        'paseo',
-        [...LISTING],
-      );
+      const agents = runtimeFor(run, {
+        runtime,
+        root: sharedRoot(paths, env),
+        env,
+      }).list({ lateStarts: projectScope() }) as PaseoAgent[];
       assignRoster(paths.root, role, third, agents);
       out(`assigned ${role} in the private factory roster`);
       return 0;
@@ -109,7 +133,7 @@ export function seatCommand(
     return 0;
   }
   out(
-    'usage: crewmill seat init | stop|start <role> --reason <reason> | assign <lead|g5|g6> <session> | import|pointers <legacy-program>',
+    'usage: crewmill seat init | stop|start <role> --reason <reason> | assign <lead|g5|g6> <session> | launch lead --model <route> | import|pointers <legacy-program>',
   );
   return 2;
 }
