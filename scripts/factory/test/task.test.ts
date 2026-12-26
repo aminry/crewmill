@@ -1,3 +1,4 @@
+import { ownerInbox } from '../inbox.ts';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runner } from '../runner.ts';
@@ -249,6 +250,31 @@ describe('crewmill-task', () => {
     });
   });
 
+  test.each(['decision', 'setup', 'signin', 'hold', 'message'])(
+    '%s owner lifecycle',
+    (kind) => {
+      const { task, paths } = setup();
+      const id = kind + '-example';
+      expect(
+        task('decision', id, '--for', 'owner', '--summary', 'Review the pending action.', '--question', 'Proceed?'),
+      ).toBe(0);
+      const list = () => ownerInbox(current(paths), 'example', new Date());
+      expect(list()).toMatchObject([{ id, kind, question: 'Proceed?' }]);
+      const errors: string[] = [];
+      expect(
+        run(['resolve', id, '--answer', 'yes'], {
+          paths,
+          env: {},
+          ownerShell: true,
+          out: () => {},
+          err: (line) => errors.push(line),
+          now: () => new Date('2026-12-01T14:01:00Z'),
+        }),
+        errors.join(),
+      ).toBe(0);
+      expect(list()).toEqual([]);
+    },
+  );
   test('a decision is answered once, by whoever rules it', () => {
     const { task, as, paths } = setup();
     expect(

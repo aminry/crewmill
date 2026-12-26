@@ -150,6 +150,7 @@ import { grantRound, GRANT_ROUND_USAGE } from './grant-round.ts';
 import { leadOrOwner } from './lead-check.ts';
 
 export interface Io {
+  ownerShell?: boolean;
   env: NodeJS.ProcessEnv;
   out: (line: string) => void;
   err: (line: string) => void;
@@ -866,7 +867,15 @@ export function run(argv: string[], io: Io): number {
       return 0;
     }
 
-    const by = writerOf(io.env);
+    if (
+      io.ownerShell &&
+      (verb !== 'resolve' ||
+        callerSessionId(io.env) ||
+        io.env.FACTORY_AGENT_ROLE)
+    )
+      throw new Usage('inbox answers require the owner shell');
+    // A terminal answer has the same standing as a lead relay, never a passkey.
+    const by = io.ownerShell ? 'lead:00000000' : writerOf(io.env);
     const base = common(parsed);
     const now = io.now ?? (() => new Date());
     if (verb === 'pr-open' || verb === 'pr-edit') {
@@ -1177,6 +1186,8 @@ export function run(argv: string[], io: Io): number {
             return {
               refuse: `${subject} is already resolved (${String(found.fields.answer)})`,
             };
+          if (io.ownerShell && found.fields.for !== 'owner')
+            return { refuse: 'Only owner questions appear in the inbox' };
           if (!mayResolve(parseWriter(by) as Writer, found.fields.for))
             return {
               refuse: `${by.split(':')[0]} may not answer an ask for ${String(found.fields.for)}`,
