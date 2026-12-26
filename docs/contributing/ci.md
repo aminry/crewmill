@@ -72,7 +72,7 @@ pnpm test:contract && pnpm typecheck:contract
 
 On an installation, `crewmill contract local [--project <id>] [--ref <factory ref>]`, run in a factory checkout, does all of this for every other enabled project, or the one named, from fresh clones in the scratch root ([Working on the factory](../../README.md#working-on-the-factory)).
 It reads the project list and each project checkout's origin as `crewmill contract-runs` does, and runs each suite with the same steps (`runSuite` in `scripts/factory/contract-runs.ts`), so a builder sees a break before review instead of on the installation's run after approval.
-It takes the same turn for each suite (`takeTurn`), on the pulls lane's terms but waiting for it, posts no status and keeps a failed suite's clones, with their path in its line, to look into.
+It takes the same turn for each suite (`takeTurn`), on the pulls lane's terms but waiting for it, posts no status, keeps no test times and keeps a failed suite's clones, with their path in its line, to look into.
 The loader resolves the project checkout's `origin/HEAD` and reads the config from that commit, including when the checkout is detached.
 Run `git -C product remote set-head origin --auto` to repair a clone with a missing or stale default-branch pointer.
 Project CI runs the contract suite against its own candidate tree and the factory's main branch.
@@ -176,6 +176,11 @@ Unlike `Factory CI result`, it is a bare commit status that no app pins, so anyt
 A red run on the base branch also sends the lead one `INCIDENT contract-red` line with the log's name, once per commit, since it means a landed factory change breaks a project.
 A red run on a pull request's head tells its owner once per head, with the failing suite, the first failing test and the log, through the check notices ([Wait for the pull request checks](../../scripts/factory/README.md#wait-for-the-pull-request-checks)).
 The full output stays in `contract-runs/` in the factory project's home, readable only by the owner, with the results in `contract-runs.json` (pull requests and the base branch) and `contract-runs-queue.json` (queue drafts).
+Each run that reached the tests also keeps the duration and time limit of every test that passed in `contract-test-times.json` in that home, for the last 20 runs of each of the installation's current projects (`scripts/factory/contract-times.ts`), since a test that creeps toward its limit is otherwise found only when it fails.
+A failed or timed-out test is left out, since its run is already red and a head that hangs its tests would otherwise use up each test's one alert, and so is a run the host starved, which measures the host and runs again.
+The duration is Vitest's, which includes the test's `beforeEach` and `afterEach` hooks, so a test with heavy hooks reads somewhat closer to its limit than its body alone runs.
+The suite's `test-times-reporter.ts` writes one line per test into the run's log while `FACTORY_TEST_TIMES=1`, which only the installation's runs set, so a project's own CI output stays as it was; a log with no such line, or one of another shape, is skipped with one line in the job's output.
+`crewmill status` lists each test whose slowest kept run used over 60% of its limit, with its median and maximum, so the lead can file it as flaky before it fails, and the watch tells the lead once for each test that passes 80% (`contract-test-slow`).
 While `contract-runs.on` is there, the merge job also requires every project to have passed, or not been affected, on the exact head, so a failed run holds the pull request as a failed `Contract of ...` job does, and only for the installation's current projects and the pull request's current pair lines.
 Until the CI job is switched off, the queue also accepts its `Contract projects` success in place of `Contract runs`, since `Factory CI result` then requires the CI's own suites.
 Switch it off once the installation runs the suites, by setting `FACTORY_CONTRACT_CI` to `off` or `FACTORY_CONTRACT_PROJECTS` to exactly `[]`: either skips `Contract projects`, so only `Contract runs` lets a draft land.

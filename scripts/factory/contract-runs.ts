@@ -55,6 +55,12 @@ import type { Project } from './project-types.ts';
 import { FACTORY, G6_NAME } from './project.ts';
 import { contractPairs } from '../ci/contract-projects.ts';
 import { queueDraftMembers } from '../ci/queue-draft.ts';
+import {
+  CONTRACT_TEST_FILE,
+  parseTestTimes,
+  recordTestTimes,
+  TEST_NAME_MAX,
+} from './contract-times.ts';
 
 export const CONTRACT_RUNS_STATE = 'contract-runs.json';
 export const CONTRACT_QUEUE_STATE = 'contract-runs-queue.json';
@@ -1728,11 +1734,44 @@ function runOne(
       product,
       env: deps.buildEnv(dir),
       note,
+      keepTestTimes,
       pace: deps.pace,
     });
     return finishLog({ ...suite, ...ran });
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+
+  /**
+   * Each test's duration and limit, kept for `crewmill status` and the watch
+   * (contract-times.ts), whether the tests passed or not; a log they cannot
+   * be read from is skipped with one line. The turn is held, so no other run
+   * writes the file meanwhile.
+   */
+  function keepTestTimes(output: string) {
+    const times = parseTestTimes(output);
+    const where = `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context}`;
+    if (!times) {
+      note('test times: none can be read');
+      deps.out(
+        `${where}: no test times can be read from ${logName}, so none are kept`,
+      );
+      return;
+    }
+    note(`test times: ${times.size} test${times.size === 1 ? '' : 's'} kept`);
+    try {
+      recordTestTimes(
+        deps.root,
+        { repo: target.repo, context: target.context },
+        { at: deps.now().toISOString(), head: item.head, log: logName },
+        times,
+        deps.targets.map(({ repo }) => repo),
+      );
+    } catch (error) {
+      deps.out(
+        `${where}: the test times cannot be kept: ${firstLine(String(error))}`,
+      );
+    }
   }
 
   function finishLog<T extends Outcome>(outcome: T): T {
@@ -1791,6 +1830,11 @@ export function runSuite(
     env: NodeJS.ProcessEnv;
     /** Adds a line to the run's log. */
     note: (line: string) => void;
+    /**
+     * Keeps each test's time from the tests' output, for a run the host did
+     * not starve (the installation's runs: contract-times.ts).
+     */
+    keepTestTimes?: (output: string) => void;
     pace?: StartPace;
   },
 ): SuiteOutcome {
@@ -1840,6 +1884,12 @@ export function runSuite(
   const stretch = worstStretch(stopPace());
   const pace = paceSummary(stretch);
   run.note(pace);
+  if (run.keepTestTimes) {
+    // A starved run measures the host, not its tests, and runs again.
+    if (starved(stretch))
+      run.note('test times: not kept, the host starved the run');
+    else run.keepTestTimes(tests.stdout);
+  }
   const types = step(
     'pnpm typecheck:contract',
     'pnpm',
@@ -1867,12 +1917,6 @@ export function runSuite(
   if (types.code) return failed('the contract suite does not typecheck');
   return { state: 'passed' };
 }
-
-/** A contract test file, as Vitest names it from the repository's root. */
-const CONTRACT_TEST_FILE =
-  /^scripts\/factory\/contract\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.test\.ts$/;
-/** At most this much of a test's name is kept. */
-const TEST_NAME_MAX = 160;
 
 /**
  * The first test a Vitest run reported failing, from its `FAIL` lines
@@ -1953,6 +1997,8 @@ export function contractBuildEnv(
     CI: '1',
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_NOSYSTEM: '1',
+    // Each test's duration and limit in the log (contract-times.ts).
+    FACTORY_TEST_TIMES: '1',
     npm_config_store_dir: join(scratch, 'contract-pnpm-store'),
   };
 }
