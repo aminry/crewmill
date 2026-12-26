@@ -14,9 +14,10 @@
 //   an open issue's claim, an open ask), of this project or of any other
 //   project of the installation. A claim names a session by the first 8
 //   characters of its ID, so any such prefix keeps every session it starts.
-//   The collector folds in no factory pull request, so an open one keeps its
-//   owner only through the home of the factory repository's own project,
-//   when that project is registered in the same installation (issue 291).
+// - Nor one that an open pull request of the factory's own repository names
+//   in its owner markers. The collector folds in no factory pull request, so
+//   no project home holds those on an installation without the factory
+//   repository's own project: each pass reads them from GitHub (issue 291).
 // - Unreadable evidence stops the whole pass before it deletes anything.
 // - `dry` lists the sessions a pass would delete; `on` deletes at most
 //   SESSION_RETENTION_BATCH of them per pass, oldest first, after inspecting
@@ -28,6 +29,7 @@
 // review archive keeps its review rows, and the factory log keeps its events.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ownerLines } from './pr-owner-markers.ts';
 import type { Roster } from './product.ts';
 import { MIN_SESSION_RETENTION_DAYS } from './project-operations.ts';
 import {
@@ -83,6 +85,12 @@ export interface SessionRetentionDeps {
    * this project's first: its state is required, another's may be absent.
    */
   homes: readonly string[];
+  /**
+   * Every open pull request of the factory's own repository, as an owner
+   * reader sees it (a fork's markers dropped, `ownerReadable`); it throws when
+   * the list cannot be read whole (`openPullsRest`).
+   */
+  factoryPulls: () => readonly { body: string }[];
   roster: () => Roster | null;
   now: () => Date;
   out: (line: string) => void;
@@ -232,6 +240,23 @@ export function sessionRetention(
   for (const [index, home] of deps.homes.entries()) {
     const problem = homeSessionNames(home, index === 0, names);
     if (problem) return refuse(problem);
+  }
+  // No project home holds them where the factory repository is no project of
+  // the installation, and an owner left out would lose its session (issue 291).
+  let factoryPulls: readonly { body: string }[];
+  try {
+    factoryPulls = deps.factoryPulls();
+  } catch (error) {
+    return refuse(
+      `the factory repository's open pull requests could not be read (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  for (const pull of factoryPulls) {
+    if (!isRecord(pull) || typeof pull.body !== 'string')
+      return refuse(
+        "the factory repository's open pull requests have an unreadable entry",
+      );
+    addSessionNames(ownerLines(pull.body), names);
   }
   addSessionNames(Object.values(roster), names);
 
