@@ -5,6 +5,7 @@
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -184,5 +185,37 @@ describe('another runtime failure fails the tick as before', () => {
       /DOUBT: the Paseo project list could not be read: nothing is done this tick\n$/,
     );
     expect(result.status).toBe(0);
+  });
+});
+
+describe('the watch command keeps the outage only from its routed job', () => {
+  const RECORD = 'watch-runtime-down.json';
+  const KEY = 'runtime-down runtime:paseo down';
+
+  test("the lead's manual read writes no outage record", () => {
+    const t = installation('no-daemon');
+    const result = t.run('watch', '--all', '--only', 'runtime-down');
+    expect(result.stderr).not.toContain('RuntimeError');
+    expect(existsSync(join(t.factory, RECORD))).toBe(false);
+  });
+
+  // The routed job's other probes fail on the stand-in `gh` and set its exit
+  // status; what is asserted is the runtime probe's record and send marks.
+  test('the routed job writes it', () => {
+    const t = installation('no-daemon');
+    t.run('watch', '--push', '--only', 'routed', '--notify');
+    expect(
+      JSON.parse(readFileSync(join(t.factory, RECORD), 'utf8')),
+    ).toMatchObject({ runtime: 'paseo', since: expect.any(String) });
+  });
+
+  test('a listing that fails for another reason keeps the send mark', () => {
+    const t = installation('other');
+    const sent = join(t.factory, 'watch-notified.json');
+    writeFileSync(sent, JSON.stringify({ [KEY]: '2026-12-26T03:00:00.000Z' }));
+    t.run('watch', '--push', '--only', 'routed', '--notify');
+    expect(JSON.parse(readFileSync(sent, 'utf8'))).toMatchObject({
+      [KEY]: '2026-12-26T03:00:00.000Z',
+    });
   });
 });
