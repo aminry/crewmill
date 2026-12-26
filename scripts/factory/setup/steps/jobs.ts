@@ -25,6 +25,7 @@ import type { RuntimeKind } from '../../runtime/runtime.ts';
 import { createScheduler, type Scheduler } from '../../platform/index.ts';
 import {
   OPTIONAL_JOBS,
+  FACTORY_JOBS,
   setupJobs,
   type JobId,
   type OptionalJobId,
@@ -508,6 +509,30 @@ export function createJobsStep(
           ],
           fix: `run ${installerPath} to install the installation and ${collectLabel}`,
         });
+      }
+      const userHome = context.userHome ?? context.env.HOME ?? homedir();
+      const command = facts.installation
+        ? `crewmill-${facts.installation}`
+        : 'crewmill';
+      const wrapper = join(userHome, '.local/bin', command);
+      if (!existsSync(wrapper)) {
+        const remaining = FACTORY_JOBS.flatMap((job) => job.agents)
+          .map((agent) => facts.prefix + agent.name)
+          .filter(
+            (label) =>
+              scheduler.defined(label) ||
+              (existsSync(scheduler.dir) && scheduler.loaded(label)),
+          );
+        if (remaining.length) {
+          checks.push({
+            name: 'orphan-jobs',
+            ok: false,
+            lines: [
+              `Missing ${wrapper} with jobs left behind: ${remaining.join(', ')}`,
+            ],
+            fix: `run ${join(facts.scriptsDir, 'install.sh')} --uninstall to finish removal`,
+          });
+        }
       }
       const recycleAgent = facts.jobs.recycle.agents[0]!;
       const reviewsAgent = facts.jobs.reviews.agents[0]!;

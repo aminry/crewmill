@@ -161,6 +161,33 @@ test('the setup step handles exactly the core and setup-offered optional jobs', 
   }
 });
 
+test('uninstall removes every systemd service for a named installation', () => {
+  const { env, bin, run } = install();
+  Object.assign(env, {
+    FACTORY_INSTALLATION: 'demo',
+    FACTORY_HOME: join(env.HOME, '.local/share/crewmill-demo'),
+    FACTORY_SCHEDULER: 'systemd',
+    XDG_CONFIG_HOME: join(env.HOME, '.config'),
+  });
+  writeFileSync(
+    join(bin, 'systemctl'),
+    '#!/bin/sh\necho LoadState=not-found\n',
+    { mode: 0o755 },
+  );
+  writeFileSync(join(bin, 'loginctl'), '#!/bin/sh\necho yes\n', {
+    mode: 0o755,
+  });
+  const dir = join(env.HOME, '.config/systemd/user');
+  for (const job of FACTORY_JOBS) {
+    run('scripts/factory/' + job.installer, ...job.install);
+  }
+  const services = () =>
+    readdirSync(dir).filter((name) => name.endsWith('.service'));
+  expect(services().length).toBe(jobsList().jobs.length);
+  run('scripts/factory/install.sh', '--uninstall');
+  expect(services()).toEqual([]);
+});
+
 test('each listed installer installs and removes exactly its listed jobs, naming the product checkout as listed', () => {
   const { env, factory, run } = install();
   const home = env.FACTORY_HOME;
@@ -226,6 +253,9 @@ test('each listed installer installs and removes exactly its listed jobs, naming
     run(installer, ...off);
     expect([relative, plists()]).toEqual([relative, before]);
   }
+  for (const [installer, jobs] of byInstaller)
+    run(installer, ...jobs[0]!.install);
+  expect(plists()).toEqual(list.jobs.map((job) => label(job.name)).sort());
   // Last, the top-level installer's own remove arguments take out its jobs
   // and the command wrappers, leaving no job behind.
   const wrapper = join(env.HOME, '.local/bin/crewmill');

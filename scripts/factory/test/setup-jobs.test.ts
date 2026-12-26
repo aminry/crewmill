@@ -2,6 +2,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -89,7 +90,12 @@ function mockWorld(
   const home = join(root, 'factory-home');
   const userHome = join(root, 'user-home');
   mkdirSync(home, { recursive: true });
-  mkdirSync(userHome, { recursive: true });
+  mkdirSync(join(userHome, '.local/bin'), { recursive: true });
+  writeFileSync(join(userHome, '.local/bin/crewmill'), '');
+  if (options.env?.FACTORY_INSTALLATION) {
+    const name = options.env.FACTORY_INSTALLATION;
+    writeFileSync(join(userHome, `.local/bin/crewmill-${name}`), '');
+  }
   if (options.appPresent !== false)
     mkdirSync(join(home, 'app', '.git'), { recursive: true });
   const uid = 501;
@@ -959,6 +965,8 @@ esac`,
 
     // Collect is owned by install.sh (the installation step); pre-mark it installed.
     const collectLabel = 'io.github.crewmill.collect';
+    mkdirSync(join(userHome, '.local/bin'), { recursive: true });
+    writeFileSync(join(userHome, '.local/bin/crewmill'), '');
     writePlist(userHome, collectLabel);
     writeFileSync(loadedFile, `${collectLabel}\n`);
 
@@ -1157,6 +1165,12 @@ describe('jobs validation and crewmill doctor', () => {
     w.out.length = 0;
     expect(await runDoctorSteps(w.deps)).toBe(0);
     expect(w.out).toContain('  jobs: ok');
+    rmSync(join(w.userHome, '.local/bin/crewmill'));
+    w.out.length = 0;
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join('\n')).toContain(
+      'jobs left behind: io.github.crewmill.collect',
+    );
   });
 
   test('doctor reads stored jobs answers from setup-state.json and ignores malformed state', async () => {

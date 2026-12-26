@@ -45,7 +45,14 @@ remove_agent() {
 
 if [[ ${1:-} == --uninstall ]]; then
   read_project
-  for label in "$collect" ${retired_agents[@]+"${retired_agents[@]}"}; do
+  suffixes=$(node --input-type=module -e '
+    const { FACTORY_JOBS } = await import(process.argv[1]);
+    console.log(FACTORY_JOBS.flatMap(job => job.agents.map(agent => agent.name)).join("\n"));
+  ' "$factory_scripts/platform/jobs.ts")
+  while IFS= read -r suffix; do
+    remove_agent "${project_jobs}$suffix"
+  done <<< "$suffixes"
+  for label in ${retired_agents[@]+"${retired_agents[@]}"}; do
     remove_agent "$label"
   done
   bash "$factory_scripts/install-commands.sh" "$home" --uninstall

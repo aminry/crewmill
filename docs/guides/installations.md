@@ -23,6 +23,15 @@ FACTORY_INSTALLATION=demo scripts/factory/dashboard/install.sh
 FACTORY_INSTALLATION=demo scripts/factory/install.sh --uninstall   # keeps the home
 ```
 
+### Remove a named installation
+
+Record the installation home and its Paseo project before removal.
+Run the uninstall command above from a separate checkout with the same installation name and any custom `FACTORY_HOME` used during setup.
+It removes the installation's core and optional jobs and command wrappers.
+Check that `launchctl list` on macOS or `systemctl --user list-timers --all` on Linux has no remaining jobs for that prefix.
+Run `crewmill installations unregister demo` from the default installation to release the registry entry and ports.
+After saving any state you need, remove the named installation's home and remove its project in Paseo after checking that no other installation uses it.
+
 - The installers write the name into each agent's environment and into the commands, so the installation's jobs, sessions and doctor all use its names.
   The default installation's agents and commands are not touched by a named install, and the other way round.
 - `crewmill installations` lists this Mac's installations with their dashboard addresses and commands (`--json` for scripts).
