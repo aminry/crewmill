@@ -1,0 +1,184 @@
+// Every job installer gives its job a PATH on which each tool resolves to the
+// program the installer found (issue 347): the real installers, with launchd
+// stand-ins, on a PATH where a later tool's folder holds a copy of every tool
+// found before it, as /usr/bin holds an older gh beside git.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { expect, test, vi } from 'vitest';
+import { runtimeCommands } from '../runtime/standalone/adapters.ts';
+import {
+  install,
+  installerTools,
+  scripts,
+  stub,
+} from './product-pin-fixture.ts';
+
+vi.setConfig({ testTimeout: 240_000 });
+
+/** Each installer that gives a job a PATH: its arguments, runtime and jobs. */
+const INSTALLERS = [
+  ['install.sh', [], 'paseo', ['collect']],
+  ['recycle/install.sh', ['on'], 'paseo', ['recycle', 'reviews']],
+  ['cost/install.sh', [], 'paseo', ['cost']],
+  ['agents/install.sh', ['on'], 'standalone', ['agents']],
+  ['dashboard/install.sh', [], 'paseo', ['dashboard', 'truth']],
+  ['workspace-sweep/install.sh', ['dry'], 'paseo', ['workspace-sweep']],
+  ['contract-runs/install.sh', ['on'], 'paseo', ['contract-runs']],
+  ['sweep/install.sh', ['on'], 'paseo', ['sweep']],
+  ['watch/install.sh', [], 'paseo', ['watch']],
+  ['backup/install.sh', ['on'], 'paseo', ['backup']],
+] as const;
+
+const source = (installer: string) =>
+  readFileSync(join(scripts, 'factory', installer), 'utf8');
+
+/** The tools an installer looks up, with its runtime's commands, each once. */
+const toolsOf = (installer: string, runtime: 'paseo' | 'standalone') => [
+  ...new Set(installerTools(source(installer), runtimeCommands(runtime))),
+];
+
+test('no installer prepends the folder of each tool it finds to its job PATH', () => {
+  const installers = execFileSync(
+    'git',
+    ['ls-files', 'scripts/factory/install.sh', 'scripts/factory/*/install.sh'],
+    { cwd: join(scripts, '..'), encoding: 'utf8' },
+  )
+    .split('\n')
+    .filter(Boolean)
+    .map((path) => path.replace(/^scripts\/factory\//, ''));
+  for (const installer of installers) {
+    const text = source(installer);
+    expect([installer, text]).not.toEqual([
+      installer,
+      expect.stringMatching(/dirname "\$found"/),
+    ]);
+    // A job PATH comes from job_path, and every such installer is run below.
+    if (text.includes('--env "PATH=$path"')) {
+      expect([installer, text]).toEqual([
+        installer,
+        expect.stringMatching(/^\s*path=\$\(job_path /m),
+      ]);
+      if (installer !== 'resets/install.sh')
+        expect(INSTALLERS.map(([name]) => name)).toContain(installer);
+    }
+  }
+});
+
+test('in every job, each tool runs as the program its installer found, though a later tool’s folder holds a copy', () => {
+  const { env, factory, root, bin } = install();
+  const home = env.FACTORY_HOME;
+  const fixturePath = env.PATH;
+  const which = (path: string, tool: string) =>
+    spawnSync('/bin/sh', ['-c', `command -v ${tool}`], {
+      env: { PATH: path, HOME: env.HOME },
+      encoding: 'utf8',
+    }).stdout.trim();
+  // The program a tool runs as. A version manager's shim (pyenv's python3)
+  // searches PATH again and would find the copy this test puts first.
+  const program = (tool: string) =>
+    tool === 'python3'
+      ? execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], {
+          env: { PATH: fixturePath, HOME: env.HOME },
+          encoding: 'utf8',
+        }).trim()
+      : which(fixturePath, tool);
+  stub(bin, 'claude', 'exit 0');
+  // The standalone supervisor and the commands every session runs.
+  const supervisor = join(
+    home,
+    'app/scripts/factory/runtime/standalone/supervisor-main.ts',
+  );
+  // install.sh, run first, writes the installation's own commands here.
+  const commands = join(env.HOME, '.local/bin');
+  const plist = (job: string) =>
+    readFileSync(
+      join(env.HOME, 'Library/LaunchAgents', `io.github.crewmill.${job}.plist`),
+      'utf8',
+    );
+  const jobPath = (job: string) =>
+    /<key>PATH<\/key><string>([^<]*)<\/string>/.exec(plist(job))![1]!;
+
+  for (const [installer, args, runtime, jobs] of INSTALLERS) {
+    const tools = toolsOf(installer, runtime).filter((tool) =>
+      which(fixturePath, tool),
+    );
+    expect(tools.length, installer).toBeGreaterThan(1);
+    // One folder per tool, in the installer's order: the tool itself, as the
+    // fixture has it, and an impostor of every tool before it.
+    const layout = join(root, 'layout', installer.replace(/\W/g, '-'));
+    const folders = tools.map((tool, index) => {
+      const folder = join(layout, `${index}-${tool}`);
+      stub(folder, tool, `exec '${program(tool)}' "$@"`);
+      for (const earlier of tools.slice(0, index))
+        stub(folder, earlier, `echo "the copy beside ${tool}" >&2; exit 97`);
+      return folder;
+    });
+    env.PATH = [...folders, fixturePath].join(':');
+    if (installer === 'agents/install.sh') {
+      mkdirSync(join(supervisor, '..'), { recursive: true });
+      writeFileSync(supervisor, '');
+    }
+    const done = spawnSync(
+      'bash',
+      [join(factory, 'scripts/factory', installer), ...args],
+      {
+        env: {
+          ...env,
+          FACTORY_PRODUCT_REPO: join(root, 'product-source'),
+          FACTORY_PRODUCT_DIR: join(root, 'product-source'),
+        },
+        encoding: 'utf8',
+        timeout: 120_000,
+      },
+    );
+    expect([installer, done.status, done.stderr]).toEqual([
+      installer,
+      0,
+      expect.any(String),
+    ]);
+    for (const job of jobs) {
+      const path = jobPath(job);
+      for (const [index, tool] of tools.entries())
+        expect
+          .soft([installer, job, tool, which(path, tool)])
+          .toEqual([installer, job, tool, join(folders[index]!, tool)]);
+      expect(path.split(':')).not.toContain('');
+    }
+    // The supervisor's sessions find the installation's own commands first.
+    if (installer === 'agents/install.sh')
+      expect(jobPath('agents').split(':')[0]).toBe(commands);
+  }
+});
+
+test('agents/install.sh refuses a provider CLI that the installation’s own commands folder would shadow', () => {
+  const { env, factory, root, bin } = install();
+  stub(bin, 'claude', 'exit 0');
+  const supervisor = join(
+    env.FACTORY_HOME,
+    'app/scripts/factory/runtime/standalone/supervisor-main.ts',
+  );
+  mkdirSync(join(supervisor, '..'), { recursive: true });
+  writeFileSync(supervisor, '');
+  // A native claude in ~/.local/bin, after the one this shell finds first.
+  const commands = join(env.HOME, '.local/bin');
+  stub(commands, 'crewmill-task', 'exit 0');
+  stub(commands, 'claude', 'exit 0');
+  const done = spawnSync(
+    'bash',
+    [join(factory, 'scripts/factory/agents/install.sh'), 'on'],
+    {
+      env: {
+        ...env,
+        PATH: `${env.PATH}:${commands}`,
+        FACTORY_PRODUCT_DIR: join(root, 'product-source'),
+      },
+      encoding: 'utf8',
+      timeout: 60_000,
+    },
+  );
+  expect(done.status).toBe(1);
+  expect(done.stderr.trim()).toBe(
+    `agents/install.sh: ${commands}, which the job searches first, has another claude than ${join(bin, 'claude')}; remove one of them, or put ${commands} before ${bin} on PATH`,
+  );
+});

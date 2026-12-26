@@ -53,6 +53,9 @@ An installer checks each tool a job runs with `command -v` and gives the job a `
 Prepending each folder in turn let a later tool's folder shadow an earlier one: on a hosted Ubuntu runner `/usr/bin`, which holds git and curl, came ahead of the folder of the `gh` found first, so the collect job ran the system's `gh` (found by `Setup on Linux`, issue 315).
 `job_path` (`scripts/factory/project-env.sh`) lists each tool's folder once, in the installing shell's `PATH` order, so every tool resolves in the job to the very program the installer found; `scripts/factory/test/job-path.test.ts` holds it.
 It matches a folder to a `PATH` entry as bash searches the entry (a leading `~`, repeated slashes, links), and stops the installer, naming the tool, when no entry names a found folder or the job's `PATH` would run another copy.
+Every job installer builds its job's `PATH` with it (issue 347), and `scripts/factory/test/job-path-installers.test.ts` runs each one on a `PATH` where every tool's folder holds a copy of each tool found before it.
+`--first <folder>` puts a folder ahead of the tools' folders, as the standalone supervisor's job needs for the installation's own commands, and stops the installer when that folder holds another copy of a tool it found.
+The dashboard's job also gets the provider CLIs and Homebrew that the installing shell finds, through the same helper.
 
 ## Check a real install on Linux
 
