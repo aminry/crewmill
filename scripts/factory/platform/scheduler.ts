@@ -146,9 +146,11 @@ export function checkLabel(label: string): string {
 export function checkJob(job: JobDefinition) {
   for (const [name, value] of Object.entries(job.limits ?? {})) {
     if (
-      !Number.isSafeInteger(value) ||
-      value < (name === 'nice' ? 0 : 1) ||
-      (name === 'nice' && value > 19)
+      !['nice', 'cpuQuotaPct', 'memoryMaxGb'].includes(name) ||
+      (value !== undefined &&
+        (!Number.isSafeInteger(value) ||
+          value < (name === 'nice' ? 0 : 1) ||
+          (name === 'nice' && value > 19)))
     )
       throw Error('invalid job limit ' + name);
   }

@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { symlinkSync, statSync, writeFileSync } from 'node:fs';
 import { it, expect } from 'vitest';
 import { mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -35,7 +35,7 @@ it('adopts a live turn and refuses stale starts', async () => {
         env: {
           ...process.env,
           CREWMILL_RUNNER_HOME: home,
-          RUNNER_STOP_PCT: '101',
+          RUNNER_STOP_PCT: '100',
         },
         stdio: 'inherit',
       },
@@ -53,26 +53,47 @@ it('adopts a live turn and refuses stale starts', async () => {
       socket.write(JSON.stringify(request) + '\n');
       let reply = '';
       for await (const data of socket) reply += data;
-      return JSON.parse(reply).result;
+      const response = JSON.parse(reply);
+      if (response.error) throw Error(response.error);
+      return response.result;
     }
     throw Error('daemon unavailable');
   }
   const first = await start();
   try {
+    expect(statSync(home).mode & 0o777).toBe(0o700);
+    expect(statSync(join(home, 'runner.sock')).mode & 0o777).toBe(0o600);
     expect(first.pid).toBeGreaterThan(0);
     await new Promise((done) => setTimeout(done, 200));
     daemon.kill('SIGKILL');
     await once(daemon, 'exit');
+    writeFileSync(join(folder, 'pid'), '0');
     daemon = boot();
     expect(await start()).toEqual({ pid: first.pid, running: true });
-    const again = handler(home, 101);
+    const again = handler(home, 100);
+    const turn = { session: 'abc', n: 2 };
+    expect(again({ version: 1, op: 'leaders', session: 'abc' })).toContain(
+      first.pid,
+    );
+    expect(
+      again({ version: 1, op: 'poll', turn, output: 0, stderr: 0 }),
+    ).toMatchObject({ running: true });
+    expect(() =>
+      again({ version: 1, op: 'poll', turn, output: -1, stderr: 0 }),
+    ).toThrow();
+    expect(() => again({ ...request, launch: { ...launch, n: 3 } })).toThrow(
+      'busy',
+    );
     expect(again(request)).toEqual({ pid: first.pid, running: true });
     expect(() => again({ ...request, launch: { ...launch, n: 1 } })).toThrow(
       'stale',
     );
+    expect(
+      again({ version: 1, op: 'signal', turn, signal: 'SIGTERM' }),
+    ).toMatchObject({ running: true });
   } finally {
     daemon.kill();
-    if (first.pid) process.kill(-first.pid, 'SIGKILL');
+    if (first.pid) killFixture(first.pid);
   }
 });
 
@@ -95,3 +116,29 @@ it('keeps active scratch and refuses writes beyond the home', () => {
   ).toThrow();
   expect(() => run({ version: 2, op: 'hello' })).toThrow();
 });
+
+it('checks disk settings, linked parents and state writes', () => {
+  const home = realpathSync(testTempDir('guard-'));
+  expect(() => handler(home, NaN)).toThrow();
+  expect(() => handler(home, 95, NaN)).toThrow();
+  const run = handler(home);
+  expect(run({ version: 1, op: 'hello' })).toMatchObject({ home, version: 1 });
+  expect(() =>
+    run({ version: 1, op: 'git', cwd: '/', args: ['status'] }),
+  ).toThrow();
+  const sync = (path: string) =>
+    run({ version: 1, op: 'sync', files: [{ path, text: 'data' }] });
+  expect(() => sync(join(home, 'sessions', 'abc', 'last'))).toThrow();
+  mkdirSync(join(home, 'shared'));
+  symlinkSync(join(home, 'missing'), join(home, 'shared', 'link'));
+  expect(() => sync(join(home, 'shared', 'link', 'file'))).toThrow();
+  expect(sync(join(home, 'shared', 'nested', 'file'))).toBe(true);
+});
+
+function killFixture(pid: number) {
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  }
+}

@@ -455,7 +455,7 @@ export function main() {
         join(folder, 'scripts', 'factory', 'crewmill-runner.ts'),
         ...args.slice(1),
       ],
-      env,
+      stagedCommand(folder, cacheRoot, args, env).env,
     );
   const staged = stagedCommand(folder, cacheRoot, args, env);
   handOver(staged.command, staged.args, staged.env);
