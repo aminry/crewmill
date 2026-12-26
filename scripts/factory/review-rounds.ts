@@ -1,7 +1,7 @@
 // How many verdicts a merged pull request took, how often a gate answered
 // CHANGES, and how many findings were new, so a change to the review rules can
 // be measured against the days before it (`crewmill cost rounds`).
-import { issueCommentsRest } from './collectors/github.ts';
+import { issueCommentsRest } from './github-reads.ts';
 import { FACTORY, PRODUCT } from './project.ts';
 import type { ReviewComment } from './review-facts.ts';
 import { earlierVerdicts, parseFindings } from './review-findings.ts';

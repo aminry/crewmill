@@ -46,7 +46,7 @@ import {
   sessionVerdicts,
   spentRereview,
 } from './review-cap.ts';
-import { issueCommentsRest } from './collectors/github.ts';
+import { issueCommentsRest } from './github-reads.ts';
 import {
   openGrant,
   readRoundGrants,

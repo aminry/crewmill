@@ -1,15 +1,8 @@
-import {
-  MAIN_HEALTH,
-  NOTICE_SETTINGS,
-  OPS_HOOKS,
-  REVIEW_SESSION_LIMITS,
-  installationJobPrefix,
-} from './project.ts';
+import { MAIN_HEALTH, OPS_HOOKS, REVIEW_SESSION_LIMITS } from './project.ts';
 import process from 'node:process';
 import { readQueueRuns } from './queue-runs.ts';
 import { contractForksLine } from './contract-runs.ts';
 import { contractTimesLines } from './contract-times.ts';
-import { mergeFreezeSeen } from './merge-freeze.ts';
 import { queueGateStatusLine } from './auto-queue.ts';
 import { mainSafetyLine } from './main-safety.ts';
 import { budgetStatusLine } from './actions-budget.ts';
@@ -27,14 +20,11 @@ import {
 } from './capacity.ts';
 import { readUsage, readUsageHistory } from './usage.ts';
 import { factoryPaths, sharedRoot } from './log.ts';
-import { rosterRefusalLines } from './roster.ts';
 import { readStoppedRoles } from './seat-state.ts';
 import { dayReport, readSnapshots } from './cost.ts';
 import { readFactoryMerge, statusLines } from './status.ts';
 import { readTaskCosts } from './task-runner.ts';
-import { autocompactRoles, watchLines } from './resets/watch.ts';
-import { queuedWaitingLines } from './approved-waiting.ts';
-import { appProductLines, readFactoryReleaseBlock } from './watch-probes.ts';
+import { readFactoryReleaseBlock } from './watch-probes.ts';
 import { readWorkspaceSweepWaiting } from './workspace-sweep.ts';
 import { ROUTES } from './recycle.ts';
 import { readReviews, reviewsEnabled } from './review-request.ts';
@@ -43,9 +33,7 @@ import { roundGrantLines } from './review-grants.ts';
 import { projectCapsOf } from './session-caps.ts';
 import { current } from './state.ts';
 import { readCollectSchedule } from './collect-schedule.ts';
-import { localScheduler } from './platform/index.ts';
-import { realRunner } from './runner.ts';
-import { collectTickCeilingMs } from './watch-jobs.ts';
+import { stateWatchLines } from './watch-state.ts';
 
 export function reportStatus(
   paths: ReturnType<typeof factoryPaths>,
@@ -131,48 +119,4 @@ export function reportStatus(
       : undefined,
     roundGrants: reviews ? roundGrantLines(paths, now) : undefined,
   });
-}
-
-/** The watch's lines the state answers: nothing is read from GitHub or sent. */
-export function stateWatchLines(
-  paths: ReturnType<typeof factoryPaths>,
-  state: ReturnType<typeof current>,
-  now: Date,
-  persistRestartHold = false,
-) {
-  const beats = Object.values(state.collectors)
-    .map((beat) => Date.parse(beat.ts))
-    .filter((ts) => Number.isFinite(ts));
-  const oldestBeatMs = beats.length ? Math.min(...beats) : undefined;
-  return [
-    ...watchLines(
-      state,
-      now,
-      autocompactRoles(paths.root),
-      readStoppedRoles(paths.root),
-      reviewsEnabled(paths),
-      mergeFreezeSeen(paths.root, now),
-      () =>
-        collectTickCeilingMs(
-          {
-            run: realRunner,
-            scheduler: localScheduler(realRunner),
-            root: paths.root,
-            now,
-          },
-          installationJobPrefix(sharedRoot(paths)),
-          NOTICE_SETTINGS.collectorStaleRestartHoldMin,
-          {
-            kind: 'collect',
-            lastActivityMs: oldestBeatMs,
-            persist: persistRestartHold,
-          },
-        ),
-      REVIEW_SESSION_LIMITS,
-      readCollectSchedule(paths.root),
-    ),
-    ...queuedWaitingLines(paths.root, state, now),
-    ...appProductLines(sharedRoot(paths)),
-    ...rosterRefusalLines(paths.root, now),
-  ];
 }

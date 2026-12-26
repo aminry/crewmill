@@ -9,7 +9,7 @@
 import { NIGHTLY_DEFERRED_JOBS, PRODUCT } from './project.ts';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { rateProblem } from './collectors/github.ts';
+import { rateProblem } from './github-reads.ts';
 import type { SubjectState } from './fold.ts';
 import type { Paths } from './log.ts';
 import { landedPulls, proofOf, UnmatchedRevert, type Proof } from './proof.ts';

@@ -1,4 +1,4 @@
-import { rateProblem } from './collectors/github.ts';
+import { rateProblem } from './github-reads.ts';
 import { liveClaim } from './claims.ts';
 import { clearWait, dependencyWait, storedWait } from './dependency-ref.ts';
 import { sharedRoot, type Paths } from './log.ts';

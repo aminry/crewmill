@@ -34,7 +34,7 @@ export default {
       return 0;
     }
     const { FACTORY, PROJECT, PROJECT_CONFIG } = await import('../project.ts');
-    const { openPullsRest } = await import('../collectors/github.ts');
+    const { openPullsRest } = await import('../github-reads.ts');
     const { sessionRetentionDays } = await import('../project-operations.ts');
     const { readRoster } = await import('../product.ts');
     const { LockBusyError, withLock } = await import('../lock.ts');

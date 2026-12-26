@@ -12,7 +12,7 @@ import {
   unownedPullsOf,
 } from './claims.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
-import { blockFacts, refsOf } from './collectors/github.ts';
+import { blockFacts, refsOf } from './pr-description.ts';
 import type { Paths } from './log.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import { readRosterWithTasks } from './product.ts';

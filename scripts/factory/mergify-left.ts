@@ -25,7 +25,7 @@ import {
   type QueueNotify,
 } from './mergify-notice.ts';
 import { PRODUCT } from './project.ts';
-import { rateProblem } from './collectors/github.ts';
+import { rateProblem } from './github-reads.ts';
 import type { Paths } from './log.ts';
 import type { Runner } from './runner.ts';
 import type { RecoverPull } from './pr-recovery.ts';

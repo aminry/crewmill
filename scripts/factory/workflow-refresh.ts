@@ -10,11 +10,7 @@ import {
 import { gatesApproved } from './review-facts.ts';
 import type { CompiledReviewPolicy } from './review-policy.ts';
 import { hasPendingQueueCommand, queueRequested } from './queue-command.ts';
-import {
-  openPullsRest,
-  rateProblem,
-  type ListedPull,
-} from './collectors/github.ts';
+import { openPullsRest, rateProblem, type ListedPull } from './github-reads.ts';
 import { inspectDraftMerge } from './pr-conflict-paths.ts';
 import { PRODUCT } from './project.ts';
 import { checkoutGit } from './project-bootstrap.ts';

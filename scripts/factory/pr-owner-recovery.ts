@@ -1,6 +1,6 @@
 import { issuesClosedBy } from '../train/fixed-issues.ts';
 import { adoptableState, builderBranch, liveClaim, namedBy } from './claims.ts';
-import { blockFacts, refsOf } from './collectors/github.ts';
+import { blockFacts, refsOf } from './pr-description.ts';
 import type { FactoryState } from './fold.ts';
 import type { Paths } from './log.ts';
 import {

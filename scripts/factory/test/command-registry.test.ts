@@ -106,6 +106,33 @@ test('the registry refuses duplicate verb registrations before a handler runs', 
   expect(result.status).toBe(1);
 });
 
+test("the reference check refuses an alias that is another module's primary name", () => {
+  const root = fixture();
+  for (const file of ['command-reference.ts', 'entry-point.ts', 'README.md'])
+    copyFileSync(join(factory, file), join(root, file));
+  writeFileSync(
+    join(root, 'commands', 'first.ts'),
+    "export default { names: ['first'], usage: ['crewmill first'], run() { process.stdout.write('first ran'); return 0; } };\n",
+  );
+  writeFileSync(
+    join(root, 'commands', 'second.ts'),
+    "export default { names: ['second', 'first'], usage: ['crewmill second'], run() { throw new Error('handler ran'); } };\n",
+  );
+  // A start loads only the module named for its verb, so that module wins.
+  const first = run(join(root, 'invoke.ts'), ['first']);
+  expect(first.stdout).toBe('first ran');
+  expect(first.status).toBe(0);
+  // The module that declares the alias checks every module, and so does the
+  // reference check Factory CI runs, which keeps the collision from landing.
+  const second = run(join(root, 'invoke.ts'), ['second']);
+  expect(second.stdout).toBe('');
+  expect(second.stderr).toContain('invalid or duplicate command name first');
+  expect(second.status).toBe(1);
+  const check = run(join(root, 'command-reference.ts'), ['--check']);
+  expect(check.stderr).toContain('invalid or duplicate command name first');
+  expect(check.status).toBe(1);
+});
+
 test('the registry refuses a command module linked outside its code directory', () => {
   const root = fixture();
   const other = join(root, 'target.ts');

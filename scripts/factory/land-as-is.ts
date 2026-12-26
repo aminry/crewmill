@@ -3,7 +3,7 @@
 // queue that exact head with the items deferred (fold-in-hold.ts). Only the
 // lead's session or the owner's shell may run it, as with `--extra-round`.
 import { parseArgs } from 'node:util';
-import { issueCommentsRest } from './collectors/github.ts';
+import { issueCommentsRest } from './github-reads.ts';
 import { pendingFoldIns, releaseComment } from './fold-in-hold.ts';
 import { repositoryAfterRename } from './legacy-installation.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';

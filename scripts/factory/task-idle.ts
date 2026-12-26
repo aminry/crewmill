@@ -9,12 +9,8 @@ import {
   heldByLabel,
   namedBy,
 } from './claims.ts';
-import {
-  blockFacts,
-  issueCommentsRest,
-  MAX_OPEN_PAGES,
-  refsOf,
-} from './collectors/github.ts';
+import { issueCommentsRest, MAX_OPEN_PAGES } from './github-reads.ts';
+import { blockFacts, refsOf } from './pr-description.ts';
 import { taskStore } from './task-store/index.ts';
 import { verdicts } from './factory-merge.ts';
 import type { FactoryState, SubjectState } from './fold.ts';

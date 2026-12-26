@@ -9,7 +9,7 @@ import {
   lostRunner,
   mayHaveHitItsLimit,
 } from './ci-jobs.ts';
-import { rateProblem } from './collectors/github.ts';
+import { rateProblem } from './github-reads.ts';
 import { jobLog } from './job-log.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';

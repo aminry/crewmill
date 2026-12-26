@@ -17,7 +17,7 @@ import { rosterPath } from '../seat-state.ts';
 import { hasParent } from '../session-caps.ts';
 import { recordBatch } from '../state.ts';
 import { writer } from '../task-runner.ts';
-import type { ListedPull } from './github.ts';
+import type { ListedPull } from '../github-reads.ts';
 
 type Sessions = readonly OwnerSession[];
 type MarkerProblem =

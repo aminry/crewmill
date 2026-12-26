@@ -1,3 +1,4 @@
+import { fixedIssueLines } from '../train/fixed-issues.ts';
 import { PLAN_ID, PRODUCT } from './project.ts';
 
 export const { start: blockStart, end: blockEnd } = PRODUCT.prCheck;
@@ -100,4 +101,66 @@ export function criterionIds(body: string): string[] {
       names === 'all' ? [] : [...names].map((name) => `${task}.${name}`),
     )
     .sort();
+}
+
+/** What a body's pr:check block says (collectors/github.ts keeps it with a pull request's facts). */
+export interface BlockFacts {
+  blockHead?: string;
+  blockMain?: string;
+  blockResult?: string;
+  blockCriteria?: string[];
+}
+
+/** The issues and plan tasks a PR declares for ownership. */
+export function refsOf(body: string, branch = ''): string[] {
+  const refs = new Set<string>();
+  const branchIssue = /(?:^|\/)issue-([1-9]\d{0,6})(?:-|$)/.exec(branch)?.[1];
+  if (branchIssue) refs.add(`issue:${branchIssue}`);
+  for (const issue of fixedIssueLines(
+    body,
+    /^ {0,3}(?:(?:Refs?|Fixes):[ \t]*|(?:No-task:[ \t]*)?Part of[ \t]+|No-task:[ \t]*)issue #?([1-9]\d{0,6})(?=$|[ \t.,(:])/i,
+  ))
+    refs.add(`issue:${issue}`);
+  // "Related task: X", "Related task X", "Refs: X.AC1, X.AC2", "Refs X.AC3":
+  // a line that opens with the keyword (a list bullet is allowed), then only
+  // the list of plan IDs right after it, stopping at the first other word. Prose
+  // after the list, such as "Related task: issue 12 (from 1a-OPS-01 item 4 ...)",
+  // names nothing: a no-task PR that mentions a task does not hold it.
+  // One blank run before the optional separator, which carries its own: two
+  // adjacent runs split the same spaces every way (quadratic, G6 on this change).
+  const id = String.raw`${PLAN_ID.source}(?:\.AC\d+)?\b`;
+  const keyword = String.raw`(?:Related tasks?|Refs?):?[ \t]+`;
+  const list = new RegExp(
+    String.raw`^[ \t]*(?:[-*][ \t]+)?${keyword}((?:${id})(?:[ \t]*(?:(?:,|;|and|&)[ \t]*)?(?:${keyword})?(?:${id}))*)`,
+    'gm',
+  );
+  for (const line of body.matchAll(list))
+    for (const named of line[1].matchAll(PLAN_ID.words))
+      refs.add(`task:${named[0]}`);
+  return [...refs].sort();
+}
+
+/** The pr:check block's facts, or nothing when the body has no block. */
+export function blockFacts(body: string): BlockFacts {
+  const start = body.indexOf(blockStart);
+  if (start < 0) return {};
+  const end = body.indexOf(blockEnd, start);
+  const block = body.slice(start, end < 0 ? undefined : end);
+  const facts: BlockFacts = {};
+  const head = headOf(body);
+  if (head) facts.blockHead = head;
+  const main = mainOf(body);
+  if (main) facts.blockMain = main;
+  const result = /^RESULT: (\w+)/m.exec(block)?.[1];
+  if (result) facts.blockResult = result;
+  try {
+    const criteria = JSON.parse(criteriaOf(body) ?? 'null') as unknown;
+    if (Array.isArray(criteria))
+      facts.blockCriteria = criteria.filter(
+        (item): item is string => typeof item === 'string',
+      );
+  } catch {
+    // A block without a readable criteria line names none.
+  }
+  return facts;
 }
