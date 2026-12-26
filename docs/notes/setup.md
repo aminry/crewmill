@@ -33,8 +33,15 @@ Only the project's seated lead (the roster's lead with `FACTORY_AGENT_ROLE=lead`
   Show the owner the preview above the message and run again with the digest it names once they say yes.
 - `now plans <digest>, not the <digest> the owner approved`: the step's plan changed since the owner saw it, often because an earlier step's changes moved what it detects.
   Nothing of that step was changed and nothing was recorded; show the owner the new preview and ask again.
+  The run exits 3 for this, so a caller can tell it from other refusals.
 - An approval is used once: a later run that plans the same changes again (after a revert, for example) needs a fresh yes.
 - A run whose `--approve` was not needed says so on stderr and records nothing for it.
+
+## When the owner applies from the dashboard
+
+The owner can apply a step from the dashboard's setup page on the tailnet with a passkey, without the lead.
+Apply signs the step's plan digest as the page shows it and runs the step alone (`--only <step> --owner-passkey -`), so the record in `setup-state.json` carries the signed passkey and `by: owner:<device>` in place of words.
+A page whose plan has changed since it loaded is refused with a prompt to reload, and so is a run whose step plans something else by the time it runs.
 
 ## What needs no approval
 
