@@ -3,6 +3,7 @@
 // verify only). The engine owns every effect: detect, plan and verify get a
 // read-only runner, and apply makes a change only through `perform`, which
 // takes nothing the step's plan did not return.
+
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runner } from '../runner.ts';
@@ -1153,8 +1154,16 @@ function readDoctorAnswers(home: string): Answers | undefined {
   return undefined;
 }
 
-/** `crewmill doctor`: every step's detect and verify, and nothing else. */
-export async function runDoctorSteps(given: EngineDeps): Promise<number> {
+/** `crewmill doctor`: collect findings before offering any repairs. */
+export async function runDoctorSteps(
+  given: EngineDeps,
+  { fix = false, dryRun = false } = {},
+): Promise<number> {
+  const repairs: {
+    step: string;
+    check: string;
+    repair: NonNullable<Check['repair']>;
+  }[] = [];
   const deps = printing(given);
   const { io } = deps;
   const storedAnswers = readDoctorAnswers(deps.home);
@@ -1184,6 +1193,16 @@ export async function runDoctorSteps(given: EngineDeps): Promise<number> {
     }
     io.out('  verify:');
     reportChecks(io, checks, '    ');
+    if (fix || dryRun) {
+      for (const check of checks) {
+        if (check.ok || !check.repair) continue;
+        const repair = check.repair;
+        io.out(
+          `    repair [${repair.access}] ${check.name}: ${repair.preview}`,
+        );
+        repairs.push({ step: step.id, check: check.name, repair });
+      }
+    }
     const bad = checks.filter((check) => !check.ok).map((check) => check.name);
     io.out(`  ${step.id}: ${bad.length ? `FAILED (${bad.join(', ')})` : 'ok'}`);
     if (bad.length) failed.push(step.id);
@@ -1193,5 +1212,82 @@ export async function runDoctorSteps(given: EngineDeps): Promise<number> {
       ? `doctor: FAILED in ${failed.join(', ')}`
       : `doctor: ok (${deps.steps.length} ${deps.steps.length === 1 ? 'step' : 'steps'})`,
   );
-  return failed.length ? 1 : 0;
+  if (!fix || dryRun || !repairs.length) return failed.length ? 1 : 0;
+  if (!io.interactive || !deps.home) {
+    io.err('doctor: repair requires a terminal and installation home');
+    return 1;
+  }
+  const { LockBusyError, withAsyncLock } = await import('../lock.ts');
+  try {
+    (await realHomeGuard(deps.env))(deps.home);
+    return await withAsyncLock(join(deps.home, SETUP_LOCK), applyRepairs, {
+      timeoutMs: 1_000,
+    });
+  } catch (error) {
+    io.err(
+      error instanceof LockBusyError
+        ? 'doctor: another setup or repair is running'
+        : String(error),
+    );
+    return 1;
+  }
+
+  async function applyRepairs() {
+    const { eventProblem, stamp } = await import('../schema.ts');
+    const { appendLines, factoryPaths } = await import('../log.ts');
+    let applied = false;
+    let errorSeen = false;
+    for (const { step, check, repair } of repairs) {
+      const allowed =
+        (deps.caller.kind === 'owner' && repair.access === 'owner-only') ||
+        (repair.access === 'lead-safe' &&
+          (deps.caller.kind === 'lead' || deps.caller.kind === 'owner'));
+      if (!allowed) {
+        io.err(
+          `${check}: ${repair.access} repair refused for ${deps.caller.kind}`,
+        );
+        errorSeen = true;
+        continue;
+      }
+      try {
+        if (!(await io.confirm(`Apply ${step}/${check}: ${repair.preview}?`)))
+          continue;
+      } catch (error) {
+        io.err(`${check}: confirmation failed: ${String(error)}`);
+        errorSeen = true;
+        break;
+      }
+      try {
+        const paths = factoryPaths({
+          ...deps.env,
+          FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
+        });
+        const event = {
+          v: 1,
+          ts: stamp(io.now()),
+          by: 'collector:doctor',
+          op: 'note',
+          subject: 'ref:doctor',
+          note: 'Applied doctor repair',
+          fields: {
+            step,
+            check,
+            access: repair.access,
+            caller: deps.caller.kind,
+          },
+        };
+        const problem = eventProblem(event);
+        if (problem) throw new Error(problem);
+        await repair.apply();
+        applied = true;
+        appendLines(paths, [JSON.stringify(event)]);
+        io.out(`${check}: repaired`);
+      } catch (error) {
+        io.err(`${check}: repair or event logging failed: ${String(error)}`);
+        errorSeen = true;
+      }
+    }
+    const result = applied ? await runDoctorSteps(given) : 1;
+    return errorSeen ? 1 : result;
+  }
 }

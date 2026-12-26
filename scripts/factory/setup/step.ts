@@ -151,6 +151,12 @@ export interface Check {
   lines: string[];
   /** What to do when it fails, as one line. */
   fix?: string;
+  /** Doctor only. Capture the exact target and recheck its preconditions on apply. */
+  repair?: {
+    access: 'lead-safe' | 'owner-only';
+    preview: string;
+    apply: () => Promise<void>;
+  };
   /** Why the check's own code could not run: printed on stderr. */
   error?: string;
 }
