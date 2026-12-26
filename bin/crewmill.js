@@ -425,7 +425,7 @@ export function main() {
   const env = process.env;
   const userHome = env.HOME || homedir();
   const installed = installationCommand(env, userHome);
-  if (installed) return handOver(installed, args, env);
+  if (installed && args[0] !== 'runner') return handOver(installed, args, env);
   const refusal = nodeRefusal(
     process.versions.node,
     readFileSync(join(PACKAGE_ROOT, '.nvmrc'), 'utf8'),
@@ -447,6 +447,16 @@ export function main() {
     );
     process.exit(1);
   }
+  if (args[0] === 'runner')
+    return handOver(
+      process.execPath,
+      [
+        ...STRIP_TYPES,
+        join(folder, 'scripts', 'factory', 'crewmill-runner.ts'),
+        ...args.slice(1),
+      ],
+      env,
+    );
   const staged = stagedCommand(folder, cacheRoot, args, env);
   handOver(staged.command, staged.args, staged.env);
 }

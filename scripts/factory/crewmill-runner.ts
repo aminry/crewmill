@@ -2,9 +2,9 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { mkdirSync } from 'node:fs';
-import { call, serve } from '../scripts/factory/runner-daemon.ts';
-import { localScheduler } from '../scripts/factory/platform/index.ts';
-import { realRunner } from '../scripts/factory/runner.ts';
+import { call, serve } from './runner-daemon.ts';
+import { localScheduler } from './platform/index.ts';
+import { realRunner } from './runner.ts';
 
 const [op, id] = process.argv.slice(2);
 if (!id || !/^[a-zA-Z0-9-]+$/.test(id))

@@ -1,6 +1,6 @@
 import { it, expect } from 'vitest';
-import { mkdtempSync, rmSync, realpathSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { realpathSync } from 'node:fs';
+import { testTempDir } from '../../testing/temp-dir.ts';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -9,7 +9,7 @@ import { handler } from '../runner-daemon.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
 
 it('adopts a live turn and refuses stale starts', async () => {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), 'run-')));
+  const home = realpathSync(testTempDir('run-'));
   const folder = join(home, 'sessions', 'abc', 'turns', '2');
   const stdin = join(folder, 'input');
   const launch = {
@@ -27,14 +27,18 @@ it('adopts a live turn and refuses stale starts', async () => {
   };
   const request = { version: 1, op: 'start', launch } as const;
   const boot = () =>
-    spawn(process.execPath, ['bin/crewmill-runner.ts', 'serve', 'test'], {
-      env: {
-        ...process.env,
-        CREWMILL_RUNNER_HOME: home,
-        RUNNER_STOP_PCT: '101',
+    spawn(
+      process.execPath,
+      ['scripts/factory/crewmill-runner.ts', 'serve', 'test'],
+      {
+        env: {
+          ...process.env,
+          CREWMILL_RUNNER_HOME: home,
+          RUNNER_STOP_PCT: '101',
+        },
+        stdio: 'inherit',
       },
-      stdio: 'inherit',
-    });
+    );
   let daemon = boot();
   async function start() {
     for (let i = 0; i < 100; i++) {
@@ -68,6 +72,5 @@ it('adopts a live turn and refuses stale starts', async () => {
   } finally {
     daemon.kill();
     if (first.pid) process.kill(-first.pid, 'SIGKILL');
-    rmSync(home, { recursive: true, force: true });
   }
 });
