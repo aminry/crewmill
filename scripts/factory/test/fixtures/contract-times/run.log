@@ -1,0 +1,24 @@
+Contract: project 1 (owner/example) on pr:7 at aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+$ pnpm test:contract
+contract tests: 2 workers at a load of 9.4 on 18 cores
+
+ RUN  v4.1.9 /scratch/contract-Ab12Cd/factory
+
+contract test time: {"file":"scripts/factory/contract/watch.test.ts","name":"the watch > sends one line","ms":412,"timeoutMs":30000,"state":"passed"}
+contract test time: {"file":"scripts/factory/contract/watch.test.ts","name":"the watch > routes a declared alert","ms":19830.4,"timeoutMs":30000,"state":"passed"}
+contract test time: {"file":"scripts/factory/contract/cutover.test.ts","name":"moves the same home and job settings","ms":30012,"timeoutMs":30000,"state":"failed"}
+contract test time: {"file":"scripts/factory/contract/cutover.test.ts","name":"its own   limit","ms":700,"timeoutMs":1000,"state":"passed"}
+contract test time: {"file":"scripts/factory/contract/cutover.test.ts","name":"waits without a limit","ms":90000,"timeoutMs":0,"state":"passed"}
+ [32m✓[39m [30m[42m contract [49m[39m scripts/factory/contract/watch.test.ts [2m([22m[2m2 tests[22m[2m)[22m[33m 20242[2mms[22m[39m
+     [33m[2m✓[22m[39m routes a declared alert [33m 19830[2mms[22m[39m
+ [31m❯[39m [30m[42m contract [49m[39m scripts/factory/contract/cutover.test.ts [2m([22m[2m3 tests[22m[2m | [22m[31m1 failed[39m[2m)[22m[33m 30712[2mms[22m[39m
+ FAIL  |contract| scripts/factory/contract/cutover.test.ts > moves the same home and job settings
+Error: Test timed out in 30000ms.
+
+ Test Files  1 failed | 1 passed (2)
+      Tests  1 failed | 4 passed (5)
+(exit 1)
+host pace: the host ran its work at 1.2x its own pace at worst over 10 s
+$ pnpm typecheck:contract
+(exit 0)
+result: failed, the contract tests failed

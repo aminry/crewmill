@@ -55,6 +55,12 @@ import type { Project } from './project-types.ts';
 import { FACTORY, G6_NAME } from './project.ts';
 import { contractPairs } from '../ci/contract-projects.ts';
 import { queueDraftMembers } from '../ci/queue-draft.ts';
+import {
+  CONTRACT_TEST_FILE,
+  parseTestTimes,
+  recordTestTimes,
+  TEST_NAME_MAX,
+} from './contract-times.ts';
 
 export const CONTRACT_RUNS_STATE = 'contract-runs.json';
 export const CONTRACT_QUEUE_STATE = 'contract-runs-queue.json';
@@ -1766,6 +1772,7 @@ function runOne(
     const stretch = worstStretch(stopPace());
     const pace = paceSummary(stretch);
     note(pace);
+    keepTestTimes(tests.stdout);
     const types = step(
       'pnpm typecheck:contract',
       'pnpm',
@@ -1798,6 +1805,37 @@ function runOne(
     rmSync(dir, { recursive: true, force: true });
   }
 
+  /**
+   * Each test's duration and limit, kept for `crewmill status` and the watch
+   * (contract-times.ts), whether the tests passed or not; a log they cannot
+   * be read from is skipped with one line. The turn is held, so no other run
+   * writes the file meanwhile.
+   */
+  function keepTestTimes(output: string) {
+    const times = parseTestTimes(output);
+    const where = `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context}`;
+    if (!times) {
+      note('test times: none can be read');
+      deps.out(
+        `${where}: no test times can be read from ${logName}, so none are kept`,
+      );
+      return;
+    }
+    note(`test times: ${times.size} test${times.size === 1 ? '' : 's'} kept`);
+    try {
+      recordTestTimes(
+        deps.root,
+        { repo: target.repo, context: target.context },
+        { at: deps.now().toISOString(), head: item.head, log: logName },
+        times,
+      );
+    } catch (error) {
+      deps.out(
+        `${where}: the test times cannot be kept: ${firstLine(String(error))}`,
+      );
+    }
+  }
+
   function finishLog<T extends Outcome>(outcome: T): T {
     const file = join(logs, logName);
     note(
@@ -1812,12 +1850,6 @@ function runOne(
     return outcome.state === 'waiting' ? outcome : { ...outcome, log: logName };
   }
 }
-
-/** A contract test file, as Vitest names it from the repository's root. */
-const CONTRACT_TEST_FILE =
-  /^scripts\/factory\/contract\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.test\.ts$/;
-/** At most this much of a test's name is kept. */
-const TEST_NAME_MAX = 160;
 
 /**
  * The first test a Vitest run reported failing, from its `FAIL` lines
@@ -1896,6 +1928,8 @@ export function contractBuildEnv(
     CI: '1',
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_NOSYSTEM: '1',
+    // Each test's duration and limit in the log (contract-times.ts).
+    FACTORY_TEST_TIMES: '1',
     npm_config_store_dir: join(scratch, 'contract-pnpm-store'),
   };
 }
