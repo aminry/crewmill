@@ -138,12 +138,7 @@ export function createStandaloneRuntime(
   const statusOf = (record: SessionRecord) => {
     let waiting: boolean;
     try {
-      waiting =
-        sessions.waiting(record.id) ||
-        // A turn the supervisor has claimed messages for but not yet
-        // recorded, as `settled` counts it.
-        (!record.turn &&
-          sessions.turnMessages(record.id, record.turns + 1).length > 0);
+      waiting = sessions.pending(record);
     } catch {
       // An inbox it cannot read holds work all the same.
       waiting = true;
@@ -247,26 +242,13 @@ export function createStandaloneRuntime(
     return { labels, sessionEnv };
   };
 
-  /**
-   * Whether a session has no turn running, starting or waiting; an archived or
-   * held session counts as settled, as no turn runs for it until `resume`.
-   */
-  const settled = (record: SessionRecord) =>
-    record.status === 'archived' ||
-    // Held first: a turn that could not start hands its messages back and holds.
-    !!record.held ||
-    (!record.turn &&
-      !sessions.inbox(record.id).length &&
-      // A turn the supervisor has claimed messages for but not yet recorded.
-      !sessions.turnMessages(record.id, record.turns + 1).length);
-
   /** Wait for the session's turns to end; a RuntimeError when they have not by the timeout. */
   const waitFor = (id: string, timeoutSeconds: number) => {
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds <= 0)
       refuse('invalid timeout for wait');
     const deadline = Date.now() + timeoutSeconds * 1000;
     for (;;) {
-      if (settled(session(id))) return;
+      if (sessions.settled(session(id))) return;
       if (Date.now() >= deadline)
         throw new RuntimeError(
           `session ${id} still has a turn running or waiting after ${timeoutSeconds} s`,
