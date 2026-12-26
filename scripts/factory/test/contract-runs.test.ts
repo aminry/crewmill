@@ -47,7 +47,9 @@ import {
   takeTurn,
   unaffecting,
   workItems,
+  type ContractState,
   type ContractTarget,
+  type HeadRecord,
   type Lane,
   type OpenPull,
 } from '../contract-runs.ts';
@@ -2641,10 +2643,33 @@ describe('a pass', () => {
         call.args.includes(`repos/${REPO}/statuses/${MAIN}`),
       ),
     ).toBe(true);
+    // The merge job names where each waiting head stands (issue 316): the
+    // one the pass planned without starting is next, the others behind it.
+    const problem = (head: string) =>
+      contractProblem(readContractState(root), head)?.problem;
+    expect(readContractState(root).order).toEqual([
+      MAIN,
+      ...[1, 2, 3, 4, 5].map((n) => sha(String(n))),
+    ]);
+    expect(problem(sha('2'))).toBeUndefined();
+    expect(problem(sha('3'))).toBe(
+      'the contract runs are queued on 33333333, next in line',
+    );
+    expect(problem(sha('4'))).toBe(
+      'the contract runs are queued on 44444444, 1 head ahead',
+    );
+    expect(problem(sha('5'))).toBe(
+      'the contract runs are queued on 55555555, 2 heads ahead',
+    );
+    // A head the pass did not take up has no place to name.
+    expect(problem(sha('6'))).toBe(
+      'the contract runs have not run on 66666666',
+    );
     world.calls = [];
     pass();
     // The other three pull requests.
     expect(testRuns()).toHaveLength(3);
+    expect(problem(sha('5'))).toBeUndefined();
     expect(
       statuses().some((call) =>
         call.args.includes(`repos/${REPO}/statuses/${MAIN}`),
@@ -3361,6 +3386,60 @@ test(`the ${FORK_TRACK_LIMIT} newest forks are tracked, by creation, whatever th
   expect(tracked.has(100)).toBe(false);
   expect(tracked.has(1)).toBe(false);
   expect(tracked.has(120)).toBe(true);
+});
+
+test("the merge job condition names a waiting head's place in the last order, counting only heads that still owe runs (issue 316)", () => {
+  const record = (results: HeadRecord['results'], posted?: string) => ({
+    subject: 'pr:7',
+    pairs: '{}',
+    contexts: ['Contract: project 1'],
+    results,
+    ...(posted ? { posted: { 'Contract: project 1': posted } } : {}),
+    at: '',
+  });
+  const passed = {
+    'Contract: project 1': { state: 'passed' as const, at: '' },
+  };
+  const state: ContractState = {
+    version: 1,
+    heads: {
+      [sha('1')]: record(passed),
+      [sha('2')]: record({}, 'running'),
+    },
+    order: [sha('1'), sha('2'), sha('3'), HEAD],
+  };
+  // One done ahead counts for nothing; one running and one not run yet do.
+  expect(contractProblem(state, HEAD)?.problem).toBe(
+    'the contract runs are queued on aaaaaaaa, 2 heads ahead',
+  );
+  expect(contractProblem(state, sha('3'))?.problem).toBe(
+    'the contract runs are queued on 33333333, 1 head ahead',
+  );
+  // First of those owing and started: running, whatever its place.
+  expect(contractProblem(state, sha('2'))).toEqual({
+    problem: 'the contract runs are still running on 22222222',
+    awaiting: true,
+  });
+  // A head that started and has heads ahead again waits for them.
+  state.order = [sha('3'), sha('2')];
+  expect(contractProblem(state, sha('2'))?.problem).toBe(
+    'the contract runs are queued on 22222222, 1 head ahead',
+  );
+  // A state from before the order was kept, or a malformed one, names none.
+  delete state.order;
+  expect(contractProblem(state, sha('3'))?.problem).toBe(
+    'the contract runs have not run on 33333333',
+  );
+  // A malformed record ahead owes runs, and reading it throws nothing.
+  state.order = [sha('4'), sha('3')];
+  (state.heads as Record<string, unknown>)[sha('4')] = { contexts: 'x' };
+  expect(contractProblem(state, sha('3'))?.problem).toBe(
+    'the contract runs are queued on 33333333, 1 head ahead',
+  );
+  (state as { order?: unknown }).order = 'x';
+  expect(contractProblem(state, sha('3'))?.problem).toBe(
+    'the contract runs have not run on 33333333',
+  );
 });
 
 test('the merge job condition: nothing run yet waits, no targets pass', () => {

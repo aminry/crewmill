@@ -44,7 +44,7 @@ import { FACTORY, PRODUCT_REPO, type Project } from '../project.ts';
 import { compiledReviewPolicy } from '../review-policy.ts';
 import { factoryPaths, type Paths } from '../log.ts';
 import { emptyState } from '../fold.ts';
-import { readFactoryMerge, statusLines } from '../status.ts';
+import { mergeJobReason, readFactoryMerge, statusLines } from '../status.ts';
 import { realRunner, type Runner } from '../runner.ts';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -4353,6 +4353,73 @@ describe('the merge queue (issue 352)', () => {
         message: expect.stringContaining('Merging the base would conflict'),
       },
     ]);
+  });
+
+  describe("the reason crewmill status gives for an approved head not queued is the merge job's own (issue 316)", () => {
+    const reason = (head = HEAD) =>
+      mergeJobReason(readFactoryMerge(paths.root), '80', head, FACTORY_REPO);
+
+    test('one waiting for its contract runs names them and its place in their order, not a gate', () => {
+      ready(80);
+      writeFileSync(join(paths.root, 'contract-runs.on'), '');
+      writeFileSync(
+        join(paths.root, 'contract-runs.json'),
+        JSON.stringify({
+          version: 1,
+          heads: {},
+          order: [sha('1'), sha('2'), sha('3'), HEAD],
+        }),
+      );
+      queuePass();
+      expect(posted()).toEqual([]);
+      expect(reason()).toBe(
+        'the contract runs are queued on aaaaaaaa, 3 heads ahead',
+      );
+      // Of another head, or another repository, the line says nothing.
+      expect(reason(OLD)).toBeNull();
+      expect(
+        mergeJobReason(readFactoryMerge(paths.root), '80', HEAD, 'org/other'),
+      ).toBeNull();
+    });
+
+    test.each([
+      [
+        'a missing approval',
+        () => {
+          world.comments[80] = [
+            { user: { login: REVIEWER }, body: g5(80, HEAD) },
+          ];
+        },
+        'G6 has not approved aaaaaaaa (it changes scripts/factory/x.ts)',
+      ],
+      [
+        'a conflict',
+        () => {
+          world.pulls[0]!.mergeable = false;
+        },
+        'merging main would conflict',
+      ],
+      [
+        'a red Factory CI result',
+        () => {
+          world.runs[HEAD] = [{ ...green(HEAD), conclusion: 'failure' }];
+        },
+        `${CI_CHECK} is failure on aaaaaaaa`,
+      ],
+      [
+        'the hold label',
+        () => {
+          world.pulls[0]!.labels = [{ name: 'hold' }];
+        },
+        'it has the hold label',
+      ],
+    ])('one with %s names it', (_, change, expected) => {
+      ready(80);
+      change();
+      queuePass();
+      expect(posted()).toEqual([]);
+      expect(reason()).toBe(expected);
+    });
   });
 
   test('an unanswered command is posted once more after 5 minutes and the lead is told once', () => {

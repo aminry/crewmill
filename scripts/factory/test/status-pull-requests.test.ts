@@ -2,10 +2,11 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { emptyState } from '../fold.ts';
-import { G6_APPROVAL, PRODUCT } from '../project.ts';
+import { FACTORY, G6_APPROVAL, PRODUCT } from '../project.ts';
 import { compiledReviewPolicy } from '../review-policy.ts';
 import type { ProjectFile, ReviewPolicy } from '../project-types.ts';
 import {
+  mergeJobReason,
   pullKind,
   pullTrouble,
   readFactoryMerge,
@@ -637,6 +638,143 @@ test('reports empty-gate, G6-only, unread, and two-gate PRs accurately under exp
     },
   ];
   expect(pullKind(codePending, undefined, freeze)).toBe('changes');
+});
+
+test("an approved head not queued gives the merge job's own reason where it lands the product's pull requests (issue 316)", () => {
+  const state = emptyState();
+  const [key, pull] = subject(
+    'pr:4131',
+    'ready',
+    { sha: HEAD },
+    {
+      draft: false,
+      g5Head: HEAD,
+      g5Verdict: 'APPROVE',
+      // The collector reads only GitHub's checks: no Review gates pass yet.
+      queueBlockers: ['gate'],
+      labels: [],
+    },
+  );
+  state.subjects[key] = pull;
+  const said = (line: string, repo = PRODUCT.repo) => ({
+    repo,
+    said: { 4131: line },
+  });
+  const approved = (factoryMerge: StatusInput['factoryMerge']) =>
+    statusLines(input({ state, factoryMerge })).find((line) =>
+      line.startsWith('  approved, not queued:'),
+    );
+  expect(pullKind(pull)).toBe('approved');
+  expect(approved(null)).toMatch(/#4131 .*\(missing passing review gate\)$/);
+  expect(
+    approved(
+      said(
+        '#4131 at aaaaaaaa: not merged, the contract runs are queued on aaaaaaaa, 3 heads ahead',
+      ),
+    ),
+  ).toMatch(
+    /#4131 .*\(the contract runs are queued on aaaaaaaa, 3 heads ahead\)$/,
+  );
+  expect(
+    approved(
+      said('#4131 at aaaaaaaa: not queued, merging main would conflict'),
+    ),
+  ).toMatch(/#4131 .*\(merging main would conflict\)$/);
+  // A long one is clipped like the merge job's own list.
+  expect(
+    approved(said(`#4131 at aaaaaaaa: not merged, ${'x'.repeat(200)}`)),
+  ).toMatch(/\(x{117}\.\.\.\)$/);
+  // A line about an earlier head, or about another repository's pull request
+  // of that number, does not speak for this one.
+  expect(
+    approved(
+      said(
+        '#4131 at bbbbbbbb: not merged, Factory CI result is failure on bbbbbbbb',
+      ),
+    ),
+  ).toMatch(/\(missing passing review gate\)$/);
+  expect(
+    approved(
+      said('#4131 at aaaaaaaa: not merged, it has the hold label', 'org/other'),
+    ),
+  ).toMatch(/\(missing passing review gate\)$/);
+  // A merge job file from before it named its repository speaks of the
+  // factory's, which is not this product's here.
+  expect(
+    approved({
+      said: { 4131: '#4131 at aaaaaaaa: not merged, it has the hold label' },
+    }),
+  ).toMatch(/\(missing passing review gate\)$/);
+  // Where the product is the factory's repository, that older file speaks
+  // for it.
+  expect(
+    mergeJobReason(
+      {
+        said: { 4131: '#4131 at aaaaaaaa: not merged, it has the hold label' },
+      },
+      '4131',
+      HEAD,
+      FACTORY.repo,
+    ),
+  ).toBe('it has the hold label');
+  // Only a refusal is a reason: a line that queued or merged the head speaks
+  // of a pull request the collector has not yet seen leave this list.
+  for (const line of [
+    '#4131 at aaaaaaaa: queued (G5 approved, Factory CI result green)',
+    '#4131 at aaaaaaaa: merged (G5 approved, Factory CI result green)',
+  ])
+    expect(approved(said(line))).toMatch(/\(missing passing review gate\)$/);
+  // GitHub refusing a direct merge is a refusal too (G6 on #343).
+  expect(
+    approved(
+      said(
+        '#4131 at aaaaaaaa: merge refused by GitHub: Head branch was modified',
+      ),
+    ),
+  ).toMatch(/\(merge refused by GitHub: Head branch was modified\)$/);
+  expect(
+    approved(said('#4131 at aaaaaaaa: not judged, could not read pulls/4131')),
+  ).toMatch(/\(not judged, could not read pulls\/4131\)$/);
+
+  // Pending fold-ins hold the head whatever else passes, so they stay named
+  // beside the merge job's reason, which it reads before them (G6 on #343).
+  pull.fields.headReviews = [
+    {
+      head: HEAD,
+      reviewer: 'G5',
+      word: 'APPROVE',
+      at: '2026-12-12T11:19:48Z',
+      id: 7650630295,
+      foldIns: 2,
+    },
+  ];
+  expect(pullKind(pull)).toBe('approved');
+  expect(
+    approved(
+      said(
+        '#4131 at aaaaaaaa: not merged, the contract runs are queued on aaaaaaaa, next in line',
+      ),
+    ),
+  ).toMatch(
+    /\(approved, fold-ins pending: 2 from G5; the contract runs are queued on aaaaaaaa, next in line\)$/,
+  );
+  // Once the merge job reaches them, it names the same, once.
+  expect(
+    approved(
+      said(
+        '#4131 at aaaaaaaa: not merged, approved, fold-ins pending: 2 from G5',
+      ),
+    ),
+  ).toMatch(/\(approved, fold-ins pending: 2 from G5\)$/);
+  // A pass older than the collector's read names another count: the
+  // collector's alone.
+  expect(
+    approved(
+      said(
+        '#4131 at aaaaaaaa: not merged, approved, fold-ins pending: 1 from G5',
+      ),
+    ),
+  ).toMatch(/\(approved, fold-ins pending: 2 from G5\)$/);
 });
 
 test('an approval that lists fold-in items reads as approved, fold-ins pending until the lead releases the head', () => {

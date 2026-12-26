@@ -213,6 +213,9 @@ The duration is Vitest's, which includes the test's `beforeEach` and `afterEach`
 The suite's `test-times-reporter.ts` writes one line per test into the run's log while `FACTORY_TEST_TIMES=1`, which only the installation's runs set, so a project's own CI output stays as it was; a log with no such line, or one of another shape, is skipped with one line in the job's output.
 `crewmill status` lists each test whose slowest kept run used over 60% of its limit, with its median and maximum, so the lead can file it as flaky before it fails, and the watch tells the lead once for each test that passes 80% (`contract-test-slow`).
 While `contract-runs.on` is there, the merge job also requires every project to have passed, or not been affected, on the exact head, so a failed run holds the pull request as a failed `Contract of ...` job does, and only for the installation's current projects and the pull request's current pair lines.
+Each pulls pass keeps the order it takes the heads in (`order` in `contract-runs.json`), so the merge job names where a head waiting its turn stands: `the contract runs are queued on <sha>, 3 heads ahead`, counting the heads ahead of it in that order that still owe a run, or `next in line`.
+A head that has started a suite and has none ahead is `still running`.
+The order is the last pass's, and the next pass sorts again, closest to landing first, so the count is an estimate that a head approved or marked ready since can move.
 Until the CI job is switched off, the queue also accepts its `Contract projects` success in place of `Contract runs`, since `Factory CI result` then requires the CI's own suites.
 Switch it off once the installation runs the suites, by setting `FACTORY_CONTRACT_CI` to `off` or `FACTORY_CONTRACT_PROJECTS` to exactly `[]`: either skips `Contract projects`, so only `Contract runs` lets a draft land.
 The job sends the lead's incident with `paseo`, so `contract-runs/install.sh on` puts it on the job's `PATH`.
