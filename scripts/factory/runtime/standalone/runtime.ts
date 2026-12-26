@@ -590,5 +590,22 @@ export function createStandaloneRuntime(
           return { alive: false, detail: `no process holds ${lock}` };
       }
     },
+
+    startedAt() {
+      // The running supervisor's lock records its start as `ps` printed it
+      // when it took the lock (lock.ts), to the second, in local time. A
+      // restart closes no session here (closed is archived), so nothing the
+      // factory revives for it depends on this; it answers for the interface.
+      const holder = lockHolder(sessions.supervisorLock);
+      const at = holder.state === 'held' ? Date.parse(holder.owner.start) : NaN;
+      if (!Number.isFinite(at) || at > now().getTime())
+        throw new RuntimeError(
+          holder.state === 'held'
+            ? 'the supervisor lock names no start time that can be read'
+            : 'no supervisor runs',
+          { reason: 'invalid-shape' },
+        );
+      return new Date(at);
+    },
   };
 }

@@ -130,6 +130,39 @@ export const paseoUsageArgs = (): string[] => [
 /** Exact `paseo` argument list for listing Paseo projects. */
 export const paseoProjectListArgs = (): string[] => ['project', 'ls', '--json'];
 
+/** Exact `paseo` argument list for reading the daemon's status. */
+export const paseoStatusArgs = (): string[] => ['status', '--json'];
+
+/**
+ * When the daemon's worker started, from `paseo status --json` (paseo
+ * 0.22.4): `startedAt` is the daemon supervisor's start, and `workerPid` the
+ * worker the sessions run under, which `paseo daemon restart` restarts alone.
+ * The later of the two, so a worker restart counts. The worker's start is
+ * what `ps` prints, to the second, in local time; it is left out when it
+ * cannot be read or is no time the worker could have started at (before
+ * the second the daemon started, or after `now`).
+ */
+export function paseoStartedAt(
+  status: unknown,
+  workerStart: (pid: number) => string,
+  now: number = Date.now(),
+): Date | undefined {
+  if (!isRecord(status) || typeof status.startedAt !== 'string')
+    return undefined;
+  const daemon = Date.parse(status.startedAt);
+  if (!Number.isFinite(daemon) || daemon > now) return undefined;
+  const pid = status.workerPid;
+  const worker =
+    typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 1
+      ? Date.parse(workerStart(pid))
+      : NaN;
+  return new Date(
+    Number.isFinite(worker) && worker >= daemon - 1000 && worker <= now
+      ? Math.max(daemon, worker)
+      : daemon,
+  );
+}
+
 /** Exact `paseo` argument list for listing Paseo schedules/heartbeats. */
 export const paseoScheduleListArgs = (): string[] => [
   'schedule',
@@ -965,6 +998,25 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
           },
         ];
       });
+    },
+
+    startedAt(): Date {
+      const args = paseoStatusArgs();
+      const result = run('paseo', args, { timeoutMs: 10_000 });
+      const at = paseoStartedAt(parseJson(args, result), (pid) => {
+        const ps = run('ps', ['-o', 'lstart=', '-p', String(pid)], {
+          timeoutMs: 10_000,
+        });
+        return ps.code === 0 && !ps.signal ? ps.stdout.trim() : '';
+      });
+      if (!at)
+        throw new RuntimeError('paseo status named no daemon start time', {
+          code: result.code,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          reason: 'invalid-shape',
+        });
+      return at;
     },
 
     schedules(): RuntimeSchedule[] {
