@@ -43,6 +43,8 @@ import {
 } from './step.ts';
 
 export interface SetupIo {
+  detecting?: <T>(detect: () => Promise<T>) => Promise<T>;
+  showDetails?: () => Promise<boolean>;
   out: (line: string) => void;
   err: (line: string) => void;
   /** Whether a person is there to answer questions and confirm changes. */
@@ -889,6 +891,9 @@ function shownQuestion(question: Question): Question {
   return {
     ...question,
     prompt: printable(question.prompt),
+    ...(question.listChoices
+      ? { listChoices: question.listChoices.map((value) => printable(value)) }
+      : {}),
     ...(question.reason !== undefined
       ? { reason: printable(question.reason) }
       : {}),
@@ -975,7 +980,7 @@ async function setupRun(
           changesNothing,
         ),
       );
-    let detected = await detect();
+    let detected = io.detecting ? await io.detecting(detect) : await detect();
     let settled = await answering.settle(step, detected, !changesNothing);
     // A step detects with the answers it has (a path, a repository), so once
     // a person answers one of its questions it detects again before it plans.
@@ -1003,8 +1008,14 @@ async function setupRun(
       io.out('  changes: waiting on the answers above');
       continue;
     }
-    for (const line of indent(previewLines(changes, deps.userHome)))
-      io.out(line);
+    if (io.showDetails && changes.length) {
+      for (const change of changes) io.out('  - ' + change.summary);
+      if (await io.showDetails())
+        for (const line of indent(previewLines(changes, deps.userHome)))
+          io.out(line);
+    } else
+      for (const line of indent(previewLines(changes, deps.userHome)))
+        io.out(line);
     const page =
       approval?.passkey && approval.required
         ? await setupPage(deps, publicAnswers(answering))
@@ -1035,7 +1046,11 @@ async function setupRun(
               : `setup: step ${step.id} has changes to make: run again with --yes to make them, or in a terminal to confirm`,
             2,
           );
-        if (!(await io.confirm(`Make these ${changes.length} changes?`)))
+        if (
+          !(await io.confirm(
+            `Make ${changes.length === 1 ? 'this change' : 'these ' + changes.length + ' changes'}?`,
+          ))
+        )
           throw new SetupStop(`setup: stopped before ${step.id}'s changes`, 1);
       }
       const approved =
