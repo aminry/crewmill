@@ -39,6 +39,9 @@ import {
   truthExitCode,
   updateTruthReport,
   type Run,
+  retryLists,
+  listFailureExit,
+  truthList,
 } from './src/truth.ts';
 
 const exec = promisify(execFile);
@@ -74,9 +77,19 @@ const readState = () => {
     : null;
 };
 
-const run: Run = async (command, args) =>
-  (await exec(command, args, { cwd: repo, maxBuffer: 16 * 1024 * 1024 }))
-    .stdout;
+const run: Run = retryLists(
+  async (command, args) =>
+    (
+      await exec(command, args, {
+        cwd: repo,
+        maxBuffer: 16 * 1024 * 1024,
+        timeout:
+          truthList(command, args) || (command === 'gh' && args[0] === 'api')
+            ? 14000
+            : undefined,
+      })
+    ).stdout,
+);
 
 const gather = async () => {
   const { retried } = await fetchBase(run, PRODUCT.base);
@@ -111,6 +124,7 @@ const collectFresh = async () =>
     { timeoutMs: 30_000 },
   );
 
+const path = join(config.dataDir, 'truth-latest.json');
 const result = await checkWithRecheck({
   readState,
   gather,
@@ -120,6 +134,8 @@ const result = await checkWithRecheck({
       `truth: fresh collect failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   },
+}).catch((error) => {
+  process.exit(listFailureExit(error, path));
 });
 
 if (!result) {
@@ -127,7 +143,6 @@ if (!result) {
   process.exit(2);
 }
 
-const path = join(config.dataDir, 'truth-latest.json');
 const { report, written } = updateTruthReport(path, result);
 if (!written) {
   console.log(`truth: retained a newer report (${path})`);
