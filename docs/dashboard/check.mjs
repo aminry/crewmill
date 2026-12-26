@@ -5,20 +5,40 @@ const browser = await chromium.launch();
 try {
   for (const width of [390, 1280]) {
     const page = await browser.newPage({ viewport: { width, height: 900 } });
-    await page.goto('http://127.0.0.1:4350');
+    const response = await page.goto('http://127.0.0.1:4350');
+    assert.equal(response?.status(), 200);
+    assert.equal(page.url(), 'http://127.0.0.1:4350/');
+    assert.equal((await page.request.post(page.url())).status(), 405);
+    assert.equal(
+      (await page.request.get(page.url() + 'constructor')).status(),
+      404,
+    );
+    assert.equal(response.headers()['x-content-type-options'], 'nosniff');
+    assert.match(
+      response.headers()['content-security-policy'],
+      /frame-ancestors 'none'/,
+    );
     for (const color of ['light', 'dark']) {
       if (color === 'dark') await page.getByLabel('Theme').click();
       for (const button of await page.locator('nav button').all()) {
         await button.click();
         const title = await page.locator('h1').innerText();
         assert(
+          ['Inbox', 'Control room', 'Agents', 'Plan', 'Analytics'].includes(
+            title,
+          ),
+        );
+        assert(
           await page.evaluate(
-            () => globalThis.document.documentElement.scrollWidth <= globalThis.innerWidth,
+            () =>
+              globalThis.document.documentElement.scrollWidth <=
+              globalThis.innerWidth,
           ),
           title,
         );
         await page.screenshot({
-          path: title.replace(' ', '-') + '-' + width + '-' + color + '.png',
+          path:
+            title.replaceAll(/\s+/g, '-') + '-' + width + '-' + color + '.png',
           fullPage: true,
         });
       }
