@@ -3,6 +3,7 @@ import { commandPaths, type Command } from '../command-registry.ts';
 
 export default {
   names: ['cost'],
+  job: true,
   usage: [
     'crewmill cost rounds <first> <last>        CHANGES rate, verdicts per pull request and new/repeat/miss findings, beside the days before one-round reviews',
     "crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)",

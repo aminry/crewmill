@@ -1126,6 +1126,7 @@ A start is data, a `SessionSpec` (role, entry, workspace, labels, environment, p
 The Paseo implementation (`runtime/paseo.ts`) is the one module that runs `paseo`: the reads (`ls`, `inspect`, `logs`, `workspace ls`, `usage ls`, `project ls`, `schedule ls`, `provider ls`, `status`), the writes (`run`, `send`, `archive`, `wait`, `workspace create` and `workspace archive`; `resume` is a queued `send`), and the setup probe (`probePaseo`), with the argument lists the factory built before.
 Its `start` runs `paseo run` as a top-level session (without the caller's `PASEO_AGENT_ID`), with `--json` before the prompt, and answers the session ID, or none when Paseo took the start without naming it (a late start); `send` and `resume` answer a delivery, and every other failed write is a `RuntimeError` with Paseo's code, output and signal.
 `inspect` of a session the runtime does not have fails with reason `not-found` (`sessionNotFound`): Paseo's `AGENT_NOT_FOUND` answer, or the standalone runtime's missing record; a daemon that does not answer (`DAEMON_NOT_RUNNING`, `DAEMON_UNREACHABLE`) or a record that cannot be read is a failed read, not a gone session.
+Such a failed read also carries `daemonDown` (the runtime and Paseo's code; `runtimeDaemonDown`), which the jobs read as a tick to skip (below).
 `startedAt()` answers when the process that runs the sessions' turns last started: on Paseo, the later of `paseo status --json`'s `startedAt` (the daemon's supervisor) and its worker's start as `ps -o lstart=` prints it (`workerPid`, which `paseo daemon restart` restarts alone and which runs every session as its child), and on the standalone runtime the running supervisor's start from its lock; a start the runtime cannot read is a `RuntimeError`.
 A dry run prints the command a write would run through `describe`.
 `test/runtime-parity.test.ts` compares each argument list with a copy of the one the factory built before, for every role, and `test/runtime-boundary.test.ts` fails when a module outside `runtime/paseo.ts` runs `paseo`.
@@ -1134,6 +1135,14 @@ Routing skips an entry the runtime cannot start.
 When the recycle job (or the review runner) first routes a role in a pass, it reads the runtime's providers (`providers()`; Paseo's `provider ls`) and keeps the reading in `runtime-providers.json` in the installation home (`runtime-providers.ts`).
 An entry whose provider the runtime lists as unavailable, or does not list, is a hard rule for the router, with the reason (for example `the paseo runtime cannot start claude: Paseo reports it unavailable`) in the route line, the `route:` event, `crewmill capacity` and the status report's capacity section.
 A reading that cannot be taken stands in from the kept one for 30 minutes, and then, or with an empty one, nothing is skipped: the start itself still fails if the runtime refuses it.
+
+A job's tick with the runtime's daemon down, as right after a host restart before the Paseo daemon is back, is a skipped tick.
+The review, cost, scratch sweep, workspace sweep and session retention passes are `job` commands (`command-registry.ts`): a `daemonDown` failure that leaves the pass ends it with `DOUBT: the paseo daemon is not running (<code>): nothing is done this tick` and exit 0 (`factory-main.ts`), and the pass reads the runtime before it writes its tick's state.
+The recycle pass prints the same line when the Paseo project list fails that way, and the collect job's `paseo` collector reports it as its failure, as for any other.
+Any other failure of the runtime fails the tick as before, which the watch raises as `job-failing`.
+The watch tells the lead once the daemon stays down (`runtime-down`, `watch-runtime.ts`): its routed job lists the runtime's sessions on every tick and keeps since when it found the daemon down in `watch-runtime-down.json`.
+After 15 minutes down it raises `INCIDENT runtime-down runtime:paseo down <minutes>`, which a lead on that runtime cannot take while it is down, so a tick that finds it back after such an outage raises `INCIDENT runtime-down runtime:paseo back <minutes it was down>` for 30 minutes; each is sent once.
+A listing that fails for another reason changes nothing and keeps the send marks, and the lead's `crewmill watch --all` reads the record without writing it.
 
 ### The standalone runtime (`runtime/standalone/`)
 
@@ -1448,6 +1457,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   A collector whose heartbeat reached the ceiling still alerts during a live tick, as does the separate GitHub collector failure lasting thirty minutes.
 - `factory-release-ci` goes to the lead once per blocked head and conclusion, using the updater’s existing factory main push-CI check.
   `crewmill status` shows the installed and blocked commits from the updater’s last verdict.
+- `runtime-down` goes to the lead once while the runtime's daemon stays down past 15 minutes, and once in the half hour after it is back (see "Agent runtimes").
 - `job-failing` goes to the desk once per failing launchd job until recovery.
   It covers installed `io.github.crewmill.*` jobs that have a failed exit or stale output and no recent successful run.
   The staleness window is three scheduled intervals, with a 10-minute minimum.

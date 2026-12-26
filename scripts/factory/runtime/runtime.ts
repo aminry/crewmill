@@ -34,6 +34,18 @@ export interface RuntimeErrorDetails {
      * opposed to a read that failed or a runtime that did not answer.
      */
     | 'not-found';
+  /**
+   * No daemon answered the runtime's command (Paseo's `DAEMON_NOT_RUNNING` or
+   * `DAEMON_UNREACHABLE`, as after a host restart before its daemon is back):
+   * the runtime and its own error code. The reason stays `command-failed`.
+   */
+  daemonDown?: DaemonDown;
+}
+
+/** The runtime whose daemon did not answer, and the code it failed with. */
+export interface DaemonDown {
+  runtime: RuntimeKind;
+  code: string;
 }
 
 /** Raised when a runtime read or write fails or returns an unreadable answer. */
@@ -43,6 +55,7 @@ export class RuntimeError extends Error {
   readonly stderr: string;
   readonly signal?: string;
   readonly reason: NonNullable<RuntimeErrorDetails['reason']>;
+  readonly daemonDown?: DaemonDown;
 
   constructor(message: string, details: RuntimeErrorDetails = {}) {
     super(message);
@@ -52,8 +65,23 @@ export class RuntimeError extends Error {
     this.stderr = details.stderr ?? '';
     if (details.signal !== undefined) this.signal = details.signal;
     this.reason = details.reason ?? 'command-failed';
+    if (details.daemonDown) this.daemonDown = details.daemonDown;
   }
 }
+
+/** Whether a runtime command failed because no daemon of the runtime answered. */
+export const runtimeDaemonDown = (
+  error: unknown,
+): error is RuntimeError & { daemonDown: DaemonDown } =>
+  error instanceof RuntimeError && error.daemonDown !== undefined;
+
+/**
+ * The one line a job's tick ends with when the runtime's daemon is not
+ * running: a skipped tick, which `DOUBT: ... nothing is done this tick` marks
+ * for the setup step that reads a job's log (setup/steps/verify.ts).
+ */
+export const daemonDownLine = ({ runtime, code }: DaemonDown): string =>
+  `DOUBT: the ${runtime} daemon is not running (${code}): nothing is done this tick`;
 
 /** Whether a runtime answered that it has no such session (`not-found`). */
 export const sessionNotFound = (error: unknown): boolean =>
