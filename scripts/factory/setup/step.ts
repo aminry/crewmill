@@ -48,6 +48,7 @@ export interface Question {
    * `list`: strings (comma separated at a prompt).
    */
   kind: 'choice' | 'text' | 'boolean' | 'list';
+  listChoices?: readonly string[];
   options?: readonly { value: string; label: string }[];
   /** The suggested answer, which a person accepts by pressing Enter. */
   suggestion?: AnswerValue;
