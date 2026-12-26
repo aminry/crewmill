@@ -171,6 +171,8 @@ interface TurnHost {
   work(sessionId: string): SessionWork[];
   /** Git in a clone or worktree there: add, status, remove. */
   git(cwd: string, args: readonly string[]): RunResult;
+  /** The scratch root's folders: name, change time, and whether a process has one open. */
+  scratch(): ScratchEntry[];
   /** Remove a folder the installation's sweep chose, only under the runner home's scratch/ or worktrees/. */
   remove(path: string): RemoveResult;
   /** Copy shared files out before a turn, and back while and after it runs. */
@@ -185,6 +187,7 @@ interface TurnHost {
 - The adapters build argument lists from a turn input whose paths (the MCP file, the turn folder) are the host's, so an adapter does not know where it runs.
 - The local host writes the turn's output straight into the installation's turn folder, as today; a remote host writes it on the remote, and `poll` returns the new bytes, which the supervisor appends to the installation's `output.jsonl` and `stderr.log`.
   Everything that reads a turn's output (`endTurn`, cost, `crewmill chat`, the dashboard) keeps reading the installation's copy.
+- `scratch` gives the installation's sweep what the local sweep reads from the folder (change times, and `lsof` for folders in use), so it applies the same rules; its answer is untrusted like every host answer, and at worst has the installation remove the host's own folders inside the two roots `remove` enforces.
 - `remove` is the only way the installation deletes anything on a host: the runner resolves the path's real path and refuses one outside its home's `scratch/` and `worktrees/` roots, a root itself, and a path that reaches outside them through a link.
 - This first step changes no behaviour: the supervisor's tests run unchanged against the `local` host.
 
@@ -253,7 +256,7 @@ Its `crewmill`, `crewmill-task`, `gh` and git's `origin` are relay clients that 
 - **When the channel is gone**: a relay client whose socket is absent waits up to 60 seconds for it, then exits with a code of its own (`75`) and `relay unavailable: nothing was sent`.
   A client never sends a request twice: once a request is sent, a lost answer exits with another code (`76`) and `outcome unknown: check before running it again`, so a command that is not idempotent (a push, a verdict, a comment) cannot run twice by a retry.
   A request the relay has taken runs to its end on the installation whether or not its client is still there.
-- **When the relay restarts**: an installation moves to a new release within minutes of each landing, so the relay restarts often; before it exits it drains: it stops taking requests (a client then waits and exits `75`), lets the running ones finish within their time limit, and only then closes the hosts' connections.
+- **When the relay restarts**: an installation moves to a new release within minutes of each landing, so the relay restarts often; before it exits it drains: it stops taking requests, answering each one it receives with `draining, not taken` (which the client reads as nothing sent, waiting for the new relay and exiting `75` if it does not come), since the forwarded socket still accepts connections while the relay drains; lets the running ones finish within their time limit, and only then closes the hosts' connections.
   The new relay reopens each host's master and forward, and clients that were waiting carry on.
 - **Which session asks**: each turn gets a random token in its environment (`CREWMILL_RELAY_TOKEN`), which the supervisor records (hashed) with the running turn.
   The relay serves a request only when its token is that of a turn running on the host whose socket it came from, and runs it with that session's `CREWMILL_SESSION_ID`, so a request can never act for a session placed elsewhere or for one whose turn ended.
@@ -306,7 +309,7 @@ A session on a host can change anything its user owns there, the runner's own re
   A quota reading feeds routing per provider account, so a forged one can mark an account every host shares as used up or as fresh; the status report names the host each account's reading came from, so a reading that disagrees with the others can be traced.
 - A shared file comes back only for a path the session's spec declared as `both`, as a regular file under a size limit, written by the installation to its own path for it; a name, a link or another path in the answer is refused.
 - A `work` answer can only delay an archive (a session that looks busy) or let it go ahead, which the archive's own checks (a clean worktree, pushed work) still guard.
-  The commands a remote session runs through the relay are processes on the installation that carry its `CREWMILL_SESSION_ID`, so before it archives a remote session the recycle job reads both the host's `work` answer and the relay's count of the session's requests in flight, which the relay keeps per session (in `relay/in-flight.json`, written as each request starts and ends): any relay request in flight, a `git push`, a verdict or a `gh` call as much as a test, holds the archive until it ends, since `session-work.ts`'s patterns would not see those as work.
+  The commands a remote session runs through the relay are processes on the installation that carry its `CREWMILL_SESSION_ID`, so before it archives a remote session the recycle job reads both the host's `work` answer and the relay's count of the session's requests in flight, which the relay keeps per session (in `relay/in-flight.json`, written atomically, by a write then a rename, as each request starts and ends, each entry naming the request's process; a starting relay drops the entries whose process is gone, so a relay that died without draining holds no archive for ever): any relay request in flight, a `git push`, a verdict or a `gh` call as much as a test, holds the archive until it ends, since `session-work.ts`'s patterns would not see those as work.
 - The host's answers never choose what the relay runs, which repository it pushes to, or what the installation writes beyond the turn folders and the declared files.
 
 ## State and recovery
@@ -346,7 +349,7 @@ A session reads and writes some files outside its worktree, and the factory read
 - Archiving a session removes its worktree on the host with `git worktree remove` when `git status` is clean and no other live session runs in it, as today, and keeps it with the reason otherwise.
 - A replacement or a resumed task opens its local workspace on its predecessor's worktree on the same host; when that host is gone, it gets a fresh worktree from the pushed branch where it is placed.
 - A review's folder (`review-<id>`) is in the host's scratch root, and the review fetches the pull request's head through the git relay.
-- The installation's workspace sweep covers each host through `TurnHost.git` and `TurnHost.remove`: it removes the host's clean worktrees that no record names (`git worktree remove`) and its old scratch folders (`remove`), on the rules it uses locally, and reports what it kept; the runner holds no records, so it never decides what to remove.
+- The installation's workspace sweep covers each host through `TurnHost.git` and `TurnHost.remove`: it removes the host's clean worktrees that no record names (`git worktree remove`) and its old scratch folders (read with `scratch`, removed with `remove`), on the rules it uses locally, and reports what it kept; the runner holds no records, so it never decides what to remove.
 
 ## Placement
 
@@ -530,7 +533,7 @@ tasks:
       - A worktree workspace placed on a host is added from that host's clone after a fetch through the git relay, and its record holds the host and folder.
       - Archiving removes a clean worktree on the host as today and keeps a dirty one with the reason.
       - TurnHost.remove refuses a path outside the runner home's scratch and worktrees roots, a root itself and a path through a link, each with a test.
-      - The installation's workspace sweep removes a host's clean worktrees no record names and its old scratch folders, and reports what it kept.
+      - The installation's workspace sweep removes a host's clean worktrees no record names and its old scratch folders, read through TurnHost.scratch on the local sweep's rules, and reports what it kept.
   - key: hosts-setup-step
     title: Install, check and upgrade remote hosts from setup and the doctor
     role: platform
@@ -559,7 +562,7 @@ tasks:
       - The task runner places a new builder on a host with room, keeps a replacement or resumed task on its predecessor's host while it is reachable, and restarts a host-unreachable task elsewhere from its pushed branch after the resume window.
       - A builder runs end to end on a scratch installation with a remote host, from claim to landing, and the run is recorded in a docs/notes page.
       - Session caps count every host's sessions as one listing.
-      - Before archiving a remote builder, the recycle job checks the host's work answer and any relay request in flight for its session, with a test.
+      - Before archiving a remote builder, the recycle job checks the host's work answer and any relay request in flight for its session, with a test, including a relay that died with a request in flight and whose successor drops the entry.
       - The status report names the host each provider account's quota reading came from.
   - key: host-watch
     title: Tell the lead when a remote host with running turns stops answering
