@@ -333,6 +333,12 @@ function checkProjectConfig(
     throw new Error(
       'project.checks.request needs a workflow for kind dispatch',
     );
+  // A dispatch run tests the branch head, not its merge with the base, and
+  // the factory reads back only pull request runs (base-recheck.ts).
+  if (checkRequest?.sourcePaths && checkRequest.kind !== 'label')
+    throw new Error(
+      'project.checks.request.sourcePaths needs kind label: a dispatch run does not test the merge with the base',
+    );
   // What the schema cannot say of product.ci: a roll-up job, or a propagated
   // (job, step), named twice would drop one entry; a checkout template must
   // match one step name per pull request and head; the run's result job, its
