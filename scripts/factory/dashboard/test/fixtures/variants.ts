@@ -3,6 +3,7 @@
  * stress the layout (nothing at all, an alpha night, a bad night with long
  * text), so a pixel pass sees every shape the page can take.
  */
+import { OPERATIONS_SUBJECT } from '../../../project-operations.ts';
 import type { FactoryEvent, FactoryState, Subject } from '../../src/types.ts';
 import { tonight } from './tonight.ts';
 
@@ -78,6 +79,24 @@ export function variant(
           'One of 13 smoke checks failed after deploy 4j; the others passed.',
         detected: '2026-12-01T10:41:00Z',
         fix: [],
+      },
+    };
+    // A long reason and the full settings it left, for the side card.
+    subjects[OPERATIONS_SUBJECT] = {
+      kind: 'ref',
+      id: 'operating-settings',
+      since: '2026-12-01T10:20:00Z',
+      updated: '2026-12-01T10:20:00Z',
+      fields: {
+        reason:
+          'Hold builder starts to two sessions while the red train is fixed, and keep both review gates on every change until main is green again',
+        operator: 'lead:lead',
+        new: {
+          maxBuilderSessions: 2,
+          startWaves: ['2a'],
+          reviewPolicy: { default: ['G5', 'G6'], maxRounds: 2 },
+          routingPolicy: { targetPct: { claude: 60, codex: 40 } },
+        },
       },
     };
   }
