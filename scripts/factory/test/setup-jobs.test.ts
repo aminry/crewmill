@@ -1,3 +1,4 @@
+import { registerInstallation } from '../installation-registry.ts';
 import {
   existsSync,
   mkdirSync,
@@ -1165,6 +1166,16 @@ describe('jobs validation and crewmill doctor', () => {
     w.out.length = 0;
     expect(await runDoctorSteps(w.deps)).toBe(0);
     expect(w.out).toContain('  jobs: ok');
+    registerInstallation(
+      'demo',
+      join(w.userHome, '.local/share/crewmill-demo'),
+      w.userHome,
+    );
+    writePlist(w.userHome, 'io.github.crewmill-demo.watch');
+    w.out.length = 0;
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join('\n')).toContain('FACTORY_INSTALLATION=demo ');
+    expect(w.out.join('\n')).toContain('io.github.crewmill-demo.watch');
     rmSync(join(w.userHome, '.local/bin/crewmill'));
     w.out.length = 0;
     expect(await runDoctorSteps(w.deps)).toBe(1);

@@ -1,3 +1,4 @@
+import { FACTORY_JOBS } from '../platform/jobs.ts';
 // The real installers on Linux: every job goes in as a systemd user unit, with
 // stand-ins for systemctl and loginctl, and comes out again.
 import { spawnSync } from 'node:child_process';
@@ -202,12 +203,21 @@ test('every job installer writes, loads and removes a systemd user unit', () => 
     ['contract-runs/install.sh', 'off', ['contract-runs']],
     ['agents/install.sh', 'off', ['agents']],
     ['dashboard/install.sh', '--uninstall', ['dashboard', 'truth']],
-    ['install.sh', '--uninstall', ['collect']],
+    [
+      'install.sh',
+      '--uninstall',
+      FACTORY_JOBS.flatMap((job) => job.agents.map((agent) => agent.name)),
+    ],
   ] as const) {
     const done = bash(script, arg);
     expect([script, done.status, done.stderr]).toEqual([script, 0, '']);
     // The dry task runner has no review job: there is no unit to reload systemd for.
-    const absent = script === 'recycle/install.sh' ? ['reviews'] : [];
+    const absent =
+      script === 'install.sh'
+        ? names.filter((name) => name !== 'collect')
+        : script === 'recycle/install.sh'
+          ? ['reviews']
+          : [];
     expect(asked()).toEqual([
       ...names.flatMap((name) =>
         absent.includes(name) ? removes(name).slice(0, 2) : removes(name),

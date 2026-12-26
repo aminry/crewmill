@@ -45,11 +45,13 @@ remove_agent() {
 
 if [[ ${1:-} == --uninstall ]]; then
   read_project
-  suffixes=$(node --input-type=module -e '
-    const { FACTORY_JOBS } = await import(process.argv[1]);
+  suffixes=$(node --disable-warning=ExperimentalWarning --experimental-strip-types --input-type=module -e '
+    const { FACTORY_JOBS } = await import((await import("node:url")).pathToFileURL(process.argv[1]).href);
     console.log(FACTORY_JOBS.flatMap(job => job.agents.map(agent => agent.name)).join("\n"));
   ' "$factory_scripts/platform/jobs.ts")
+  [[ -n $suffixes ]] || exit 1
   while IFS= read -r suffix; do
+    [[ -n $suffix ]] || exit 1
     remove_agent "${project_jobs}$suffix"
   done <<< "$suffixes"
   for label in ${retired_agents[@]+"${retired_agents[@]}"}; do

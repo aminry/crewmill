@@ -26,9 +26,9 @@ FACTORY_INSTALLATION=demo scripts/factory/install.sh --uninstall   # keeps the h
 ### Remove a named installation
 
 Record the installation home and its Paseo project before removal.
-Run the uninstall command above from a separate checkout with the same installation name and any custom `FACTORY_HOME` used during setup.
+Run the uninstall command above from a separate checkout with the same installation name and FACTORY_HOME unset.
 It removes the installation's core and optional jobs and command wrappers.
-Check that `launchctl list` on macOS or `systemctl --user list-timers --all` on Linux has no remaining jobs for that prefix.
+Check that `launchctl list` on macOS or `systemctl --user list-units --all` on Linux has no remaining jobs for that prefix.
 Run `crewmill installations unregister demo` from the default installation to release the registry entry and ports.
 After saving any state you need, remove the named installation's home and remove its project in Paseo after checking that no other installation uses it.
 

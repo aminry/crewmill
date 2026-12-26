@@ -1,3 +1,5 @@
+import { readInstallations } from '../../installation-registry.ts';
+import { jobPrefixWithName } from '../../installation.ts';
 // The `jobs` setup step (docs/plans/easy-setup-and-runtimes.md, "The steps",
 // step 10): detect the installation's jobs (launchd agents on macOS, systemd
 // user units on Linux: platform/scheduler.ts) and their switches, ask for
@@ -511,13 +513,22 @@ export function createJobsStep(
         });
       }
       const userHome = context.userHome ?? context.env.HOME ?? homedir();
-      const command = facts.installation
-        ? `crewmill-${facts.installation}`
-        : 'crewmill';
-      const wrapper = join(userHome, '.local/bin', command);
-      if (!existsSync(wrapper)) {
+      const targets = new Map([[facts.installation, facts.prefix]]);
+      if (!facts.installation) {
+        for (const { name } of readInstallations(userHome).installations) {
+          if (name !== 'default')
+            targets.set(name, jobPrefixWithName(facts.prefix, name));
+        }
+      }
+      for (const [installation, prefix] of targets) {
+        const wrapper = join(
+          userHome,
+          '.local/bin',
+          installation ? `crewmill-${installation}` : 'crewmill',
+        );
+        if (existsSync(wrapper)) continue;
         const remaining = FACTORY_JOBS.flatMap((job) => job.agents)
-          .map((agent) => facts.prefix + agent.name)
+          .map((agent) => prefix + agent.name)
           .filter(
             (label) =>
               scheduler.defined(label) ||
@@ -530,7 +541,7 @@ export function createJobsStep(
             lines: [
               `Missing ${wrapper} with jobs left behind: ${remaining.join(', ')}`,
             ],
-            fix: `run ${join(facts.scriptsDir, 'install.sh')} --uninstall to finish removal`,
+            fix: `run ${installation ? `FACTORY_INSTALLATION=${installation} ` : ''}${join(facts.scriptsDir, 'install.sh')} --uninstall to finish removal`,
           });
         }
       }
