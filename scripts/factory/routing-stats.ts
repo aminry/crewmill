@@ -39,6 +39,7 @@ export function routingFacts(
     string,
     {
       owner?: unknown;
+      g5Verdict?: unknown;
       foreign?: unknown;
       sha?: string;
       closes: boolean;
@@ -76,6 +77,7 @@ export function routingFacts(
     const f = event.fields ?? {};
     const pull = pulls.get(event.subject) ?? { closes: false, fixed: false };
     pulls.set(event.subject, pull);
+    if ('g5Verdict' in f) pull.g5Verdict = f.g5Verdict;
     if ('owner' in f) pull.owner = f.owner;
     if ('foreign_head' in f) pull.foreign = f.foreign_head;
     if (typeof event.sha === 'string') pull.sha = event.sha;
@@ -107,6 +109,7 @@ export function routingFacts(
         }
       }
     for (const gate of ['g5', 'g6'] as const) {
+      if (gate === 'g5' && pull.g5Verdict === 'WITHDRAWN') continue;
       const head = f[gate + 'Head'];
       if (typeof head === 'string' && head)
         heads[gate].add(event.subject + '/' + head);
@@ -146,7 +149,10 @@ export function routingFacts(
   };
 }
 
-export function routingReport(targets: { home: string; id: string }[]) {
+export function routingReport(
+  targets: { home: string; id: string }[],
+  warn?: (line: string) => void,
+) {
   const groups = new Map<
     string,
     {
@@ -159,7 +165,7 @@ export function routingReport(targets: { home: string; id: string }[]) {
   >();
   for (const target of targets) {
     for (const [session, task] of Object.entries(
-      readTaskCosts(target.home).finished,
+      readTaskCosts(target.home, warn).finished,
     )) {
       const routing = task.routing;
       if (!routing) continue;

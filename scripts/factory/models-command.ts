@@ -259,7 +259,7 @@ export function modelsCommand(
           return 2;
         }
       }
-    deps.out(routingReport(targets));
+    deps.out(routingReport(targets, deps.err));
     return 0;
   }
   const datasets: ProjectModelDataset[] = [];

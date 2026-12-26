@@ -219,9 +219,11 @@ it('limits abandoned outcomes to the selected registered project', () => {
       JSON.stringify({ finished: { [project.id]: archived }, told: {} }),
     );
   }
+  const warnings: string[] = [];
   let output = '';
   const deps = {
     ...realModelsDeps(),
+    err: (message: string) => warnings.push(message),
     root,
     out: (text: string) => {
       output = text;
@@ -238,6 +240,10 @@ it('limits abandoned outcomes to the selected registered project', () => {
   ]);
   expect(modelsCommand([], deps, true)).toBe(0);
   expect(JSON.parse(output)[0].tasks).toHaveLength(2);
+  writeFileSync(join(root, 'task-costs.json'), '{}');
+  expect(modelsCommand([], deps, true)).toBe(0);
+  expect(warnings).toEqual([expect.stringContaining('task-costs.json')]);
+  expect(JSON.parse(output)[0].tasks).toHaveLength(1);
 });
 
 it.each(['', 'x'.repeat(501)])(
@@ -329,4 +335,20 @@ it('requires a nonempty observed review head', () => {
     },
   };
   expect(replay([event]).rounds.g6).toBe(0);
+});
+
+it('excludes withdrawn G5 heads until a new verdict arrives', () => {
+  const withdrawn = {
+    ...base,
+    fields: { owner: sessionId, g5Verdict: 'WITHDRAWN', g5Head: 'head' },
+  };
+  const next = { ...base, fields: { g5Head: 'next' } };
+  expect(replay([withdrawn, next]).rounds.g5).toBe(0);
+  expect(
+    replay([
+      withdrawn,
+      next,
+      { ...base, fields: { g5Verdict: 'APPROVE', g5Head: 'third' } },
+    ]).rounds.g5,
+  ).toBe(1);
 });
