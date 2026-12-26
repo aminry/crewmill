@@ -5,9 +5,8 @@ import { notifyDecision } from '../decision-notice.ts';
 import { decisionsSinceTurn } from '../decision-context.ts';
 import { factoryPaths } from '../log.ts';
 import { readRoster } from '../product.ts';
-import { PRODUCT_DIR } from '../project-bootstrap.ts';
 import { PRODUCT_REPO } from '../project.ts';
-import { projectCheckout, projectHome, readRegistry } from '../projects.ts';
+import { projectStillEnabled } from './project-enabled.ts';
 import { realRunner } from '../runner.ts';
 import { rosterPath } from '../seat-state.ts';
 import { current } from '../state.ts';
@@ -43,23 +42,10 @@ const answers = new Answers({
     ),
 });
 
-function projectStillEnabled(root: string) {
-  const registry = readRegistry(root);
-  const id = process.env.FACTORY_PROJECT_ID;
-  if (!registry) return !id;
-  const entry = registry.projects.find((one) => one.id === id);
-  return (
-    entry?.enabled &&
-    entry.repo.toLowerCase() === repository &&
-    projectHome(root, entry) === paths.root &&
-    projectCheckout(root, entry) === PRODUCT_DIR
-  );
-}
-
 process.on('message', ({ id, operation, body }: AnswerRequest) => {
   const reply: AnswerReply = { id, result: null };
   try {
-    if (projectStillEnabled(installation)) {
+    if (projectStillEnabled(installation, repository, paths)) {
       if (operation === 'challenge')
         reply.result = answers.issueChallenge(body);
       if (operation === 'answer') reply.result = answers.submitAnswer(body);

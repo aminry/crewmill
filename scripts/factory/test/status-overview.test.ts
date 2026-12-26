@@ -57,6 +57,24 @@ describe('crewmill status', () => {
     );
   });
 
+  test("lists the lead's review round grants after the review queue", () => {
+    const grants = [
+      'Review round grants:',
+      `  G5 shop#1 at ${HEAD.slice(0, 12)}: granted by lead:1a2b3c4d 2026-12-10T08:00Z, open for the owner session`,
+    ];
+    const lines = statusLines(
+      input({
+        reviewSessions: 'G5 1/3 active, 1 queued; G6 0/3 active, 0 queued',
+        reviewQueue: ['  G5 queue: 1. shop#1 (4 min, full)'],
+        roundGrants: grants,
+      }),
+    );
+    const at = lines.indexOf('  G5 queue: 1. shop#1 (4 min, full)');
+    expect(at).toBeGreaterThan(0);
+    expect(lines.slice(at + 1, at + 3)).toEqual(grants);
+    expect(statusLines(input()).join('\n')).not.toContain('round grants');
+  });
+
   test('shows the fork pull requests the contract runs hold, and nothing when none waits', () => {
     const line =
       "Contract runs: 3 fork pull requests held for G6 and the lead's release; 110 more past the 20 newest wait untracked";
@@ -64,6 +82,28 @@ describe('crewmill status', () => {
     expect(
       statusLines({ ...input(), contractForks: null }).some((one) =>
         one.startsWith('Contract runs:'),
+      ),
+    ).toBe(false);
+  });
+
+  test('lists the contract tests near their time limit under their header, at most eight, and nothing when none is', () => {
+    const tests = Array.from(
+      { length: 10 },
+      (_, index) =>
+        `Contract: project 1: scripts/factory/contract/hooks.test.ts > test ${index}: slowest 25 s, median 14 s of its 30 s limit (83%) in 20 of 20 runs`,
+    );
+    const head =
+      'Contract tests near their time limit (slowest of the last 20 runs over 60%): 10';
+    const text = statusLines({ ...input(), contractTimes: [head, ...tests] });
+    const at = text.indexOf(head);
+    expect(at).toBeGreaterThan(-1);
+    expect(text.slice(at + 1, at + 9)).toEqual([
+      ...tests.slice(0, 7).map((one) => `  ${one}`),
+      '  ... and 3 more tests',
+    ]);
+    expect(
+      statusLines({ ...input(), contractTimes: [] }).some((one) =>
+        one.startsWith('Contract tests near'),
       ),
     ).toBe(false);
   });

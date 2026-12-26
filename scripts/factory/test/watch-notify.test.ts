@@ -16,6 +16,7 @@ import {
   withoutRouted,
 } from '../watch-notify.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { contractTimeAlerts, recordTestTimes } from '../contract-times.ts';
 import { PRODUCT, PROJECT, RUNNER_CONFIG } from '../project.ts';
 import { hardwareOutput } from '../hardware-hook.ts';
 import { emptyState, foldLines } from '../fold.ts';
@@ -256,6 +257,40 @@ test('factory release CI goes to the lead once per failed head and conclusion', 
   expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
 });
 
+test('a contract test over 80% of its limit goes to the lead once per test, however its numbers move', () => {
+  const t = setup();
+  const home = testTempDir('contract-times-');
+  const file = 'scripts/factory/contract/hooks.test.ts';
+  const keep = (name: string, ms: number) =>
+    recordTestTimes(
+      home,
+      { repo: 'owner/example', context: 'Contract: project 1' },
+      { at: '2026-12-25T10:00:00Z', head: 'a'.repeat(40), log: 'x.log' },
+      new Map([[`${file} > ${name}`, { ms, timeoutMs: 30_000 }]]),
+    );
+  keep('runs the hook', 25_000);
+  const first = contractTimeAlerts(home);
+  expect(first).toHaveLength(1);
+  expect(t.send(first, 0)).toEqual(first);
+  expect(t.sends[0]![1]).toBe(LEAD);
+  // Slower still, and gone for a pass and back: not again.
+  keep('runs the hook', 29_000);
+  expect(contractTimeAlerts(home)[0]).not.toBe(first[0]);
+  expect(t.send(contractTimeAlerts(home), 2)).toEqual([]);
+  expect(t.send([], 4)).toEqual([]);
+  expect(t.send(contractTimeAlerts(home), 6)).toEqual([]);
+  // Another test is told of in its own right.
+  keep('another', 27_000);
+  const other = contractTimeAlerts(home).filter(
+    (line) => !first.some((one) => one.split(' ')[2] === line.split(' ')[2]),
+  );
+  expect(other).toHaveLength(1);
+  expect(t.send(contractTimeAlerts(home), 8)).toEqual(other);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
+  // The message names the test's file, never its name.
+  expect(t.sends.flat().join('\n')).not.toContain('runs the hook');
+});
+
 test('a persistent roster refusal goes to the lead once until it clears', () => {
   const t = setup();
   const line = 'ACTION roster-refused roster:factory stale 3';
@@ -303,8 +338,10 @@ test('only the kinds in the table are ever sent', () => {
     'rm-recycle-due': 'log',
     'ask-open': 'lead',
     'issue-never-starts': 'lead',
+    'contract-test-slow': 'lead',
     'issue-no-seat': 'lead',
     'job-failing': 'lead',
+    'runtime-down': 'lead',
     'review-waiting': 'reviewer',
     'review-queued': 'lead',
     escalate: 'lead',

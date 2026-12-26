@@ -30,6 +30,7 @@ flowchart LR
 - [Operate an installation](guides/operating.md): reading the state, the switches, updates and alerts.
 - [Change a project's operating settings](guides/operating-settings.md): local overrides of seats, caps, review policy and routing.
 - [Run several installations or projects](guides/installations.md): what each owns and how they share a Mac.
+- [Set up from the npm package](guides/package.md): build the package, run setup from its tarball, and where an installation it makes keeps the factory.
 
 ## Reference
 

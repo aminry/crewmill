@@ -25,6 +25,11 @@ import {
   parseOwnerRegistry,
 } from '../../passkey.ts';
 import { projectEnv, type Registry } from '../../projects.ts';
+import { realRunner } from '../../runner.ts';
+import { SESSION_ID_VARIABLES } from '../../runtime/runtime.ts';
+import { writeInstallationSettings } from '../../runtime/settings.ts';
+import { createStandaloneRuntime } from '../../runtime/standalone/runtime.ts';
+import { createSessionStore } from '../../runtime/standalone/store.ts';
 import type { FactoryState } from '../../fold.ts';
 import type { FactoryEvent } from '../../schema.ts';
 import type { ProjectFile } from '../../project-types.ts';
@@ -364,6 +369,46 @@ test('a registry with no enabled project is an error, not the data folder', asyn
 const answerAsk = { ask: 'shipping-policy', answer: 'ack' };
 const openedAt = '2026-12-10T04:30:00Z';
 
+/**
+ * The registered owner keys as the dashboard reads them, from a test-local
+ * Git remote with real commits and fetches: a `git` on `PATH` that runs in
+ * the key repository whenever it is run in the factory's own checkout.
+ */
+function ownerKeysRemote(home: string) {
+  const keyRepo = join(home, 'keys');
+  const keyFile = join(keyRepo, OWNER_KEYS_REL);
+  mkdirSync(dirname(keyFile), { recursive: true });
+  fixtureGit(keyRepo, 'init', '--quiet', '--initial-branch=main');
+  fixtureGit(keyRepo, 'remote', 'add', 'origin', '.');
+  const key = makeKey();
+  const commitKeys = (raw: string) => {
+    writeFileSync(keyFile, raw);
+    fixtureGit(keyRepo, 'add', OWNER_KEYS_REL);
+    fixtureGit(keyRepo, 'commit', '--quiet', '-m', 'Owner key registry');
+    fixtureGit(keyRepo, 'fetch', '--quiet', 'origin', 'main');
+  };
+  commitKeys(JSON.stringify([key.ownerKey]));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  standIn(
+    join(bin, 'git'),
+    `#!/bin/sh
+if [ "$(pwd -P)" = "$TEST_FACTORY_ROOT" ]; then
+  exec "$TEST_REAL_GIT" -C "$TEST_KEY_REPO" "$@"
+fi
+exec "$TEST_REAL_GIT" "$@"
+`,
+  );
+  const keyEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    TEST_FACTORY_ROOT: realpathSync(FACTORY_ROOT),
+    TEST_REAL_GIT: execFileSync('which', ['git'], { encoding: 'utf8' }).trim(),
+    TEST_KEY_REPO: keyRepo,
+  };
+  return { key, keyFile, commitKeys, bin, keyEnv };
+}
+
 async function twoAnswerProjects() {
   const home = realpathSync(testTempDir('dashboard-passkey-projects-'));
   const registry: Registry = {
@@ -386,20 +431,7 @@ async function twoAnswerProjects() {
   projectFixture(join(home, 'projects/blog/product'), stringify(blogConfig));
   writeFileSync(join(home, 'projects.json'), JSON.stringify(registry));
 
-  // Use real commits and fetches for key loading, with a test-local Git remote.
-  const keyRepo = join(home, 'keys');
-  const keyFile = join(keyRepo, OWNER_KEYS_REL);
-  mkdirSync(dirname(keyFile), { recursive: true });
-  fixtureGit(keyRepo, 'init', '--quiet', '--initial-branch=main');
-  fixtureGit(keyRepo, 'remote', 'add', 'origin', '.');
-  const key = makeKey();
-  const commitKeys = (raw: string) => {
-    writeFileSync(keyFile, raw);
-    fixtureGit(keyRepo, 'add', OWNER_KEYS_REL);
-    fixtureGit(keyRepo, 'commit', '--quiet', '-m', 'Owner key registry');
-    fixtureGit(keyRepo, 'fetch', '--quiet', 'origin', 'main');
-  };
-  commitKeys(JSON.stringify([key.ownerKey]));
+  const { key, keyFile, commitKeys, bin, keyEnv } = ownerKeysRemote(home);
 
   const sessions = [
     {
@@ -415,19 +447,8 @@ async function twoAnswerProjects() {
       row: 'Editorial',
     },
   ];
-  const bin = join(home, 'bin');
   const notices = join(home, 'notices.jsonl');
-  mkdirSync(bin);
   writeFileSync(notices, '');
-  standIn(
-    join(bin, 'git'),
-    `#!/bin/sh
-if [ "$(pwd -P)" = "$TEST_FACTORY_ROOT" ]; then
-  exec "$TEST_REAL_GIT" -C "$TEST_KEY_REPO" "$@"
-fi
-exec "$TEST_REAL_GIT" "$@"
-`,
-  );
   standIn(
     join(bin, 'paseo'),
     `#!${process.execPath}
@@ -454,14 +475,7 @@ if (verb === 'ls') {
 }
 `,
   );
-  const env = {
-    ...process.env,
-    PATH: `${bin}:${process.env.PATH}`,
-    TEST_FACTORY_ROOT: realpathSync(FACTORY_ROOT),
-    TEST_REAL_GIT: execFileSync('which', ['git'], { encoding: 'utf8' }).trim(),
-    TEST_KEY_REPO: keyRepo,
-    TEST_NOTICES: notices,
-  };
+  const env = { ...keyEnv, TEST_NOTICES: notices };
   const projects = [];
   for (const [index, entry] of registry.projects.entries()) {
     const scoped = projectEnv(registry, home, entry, env);
@@ -739,6 +753,98 @@ test('signs and verifies an independent removal checkpoint for both project logs
     'revocation log checkpoint does not match',
   );
   expect((await t.shop.doctor()).ok).toBe(true);
+});
+
+test('the chat page reads a standalone lead and sends it the owner’s passkey-confirmed message once, through the project’s own process', async () => {
+  const home = realpathSync(testTempDir('dashboard-chat-'));
+  writeFixture(home, false, 'tonight');
+  const product = projectFixture(join(home, 'product'));
+  const team = (parse(defaultProjectYaml()) as ProjectFile).project.team;
+  const { key, keyEnv } = ownerKeysRemote(home);
+  // The owner's shell: no agent session of its own.
+  const env = { ...keyEnv };
+  for (const name of [...SESSION_ID_VARIABLES, 'FACTORY_AGENT_ROLE'])
+    delete env[name];
+  writeInstallationSettings(home, { runtime: 'standalone' }, env);
+  const sessions = createStandaloneRuntime({
+    home,
+    run: realRunner,
+    env: { ...env, FACTORY_HOME: home, FACTORY_PRODUCT_DIR: product },
+  });
+  const lead = sessions.start({
+    role: 'lead',
+    entry: { provider: 'claude', model: 'claude-opus-5-5', mode: 'auto' },
+    workspace: { folder: product },
+    labels: { team, role: 'lead', phase: '2' },
+    prompt: 'You are the lead <b>here</b>.',
+    interactive: true,
+  }).id!;
+  writeFileSync(
+    join(home, 'roster.md'),
+    `## Roster
+
+| Role | Session |
+| --- | --- |
+| Lead | ${lead} |
+`,
+  );
+  const server = await start(home, product, tailnetSettings, env);
+  const tailnetHeaders = {
+    Host: RP_ID,
+    'Tailscale-User-Login': 'owner@example.com',
+  };
+  const view = await fetch(new URL('api/chat?role=lead', server.url));
+  expect(view.status, server.output()).toBe(200);
+  const read = (await view.json()) as Record<string, unknown>;
+  expect(read.html).toContain('You are the lead &lt;b&gt;here&lt;/b&gt;.');
+  expect(read.sendable).toBe(false);
+
+  const text = 'Hello from the dashboard.';
+  const challenge = await post(server.tailnet, 'api/chat/challenge', {
+    role: 'lead',
+    text,
+  });
+  expect(challenge.status, JSON.stringify(challenge.body)).toBe(200);
+  const signed = {
+    role: 'lead',
+    text,
+    nonce: challenge.body.nonce,
+    assertion: makeAssertion(key, challenge.body.challenge as string),
+  };
+  const sent = await post(server.tailnet, 'api/chat/send', signed);
+  expect(sent.status, JSON.stringify(sent.body)).toBe(200);
+  expect((await post(server.tailnet, 'api/chat/send', signed)).status).toBe(
+    400,
+  );
+  const inbox = createSessionStore({ home, env })
+    .inbox(lead)
+    .map(({ message }) => [message.text, message.behavior]);
+  expect(inbox).toEqual([
+    ['You are the lead <b>here</b>.', 'queue'],
+    [text, 'steer'],
+  ]);
+  const after = await new Promise<string>((done, fail) =>
+    request(
+      {
+        agent: false,
+        host: '127.0.0.1',
+        port: new URL(server.tailnet).port,
+        path: '/api/chat?role=lead',
+        headers: tailnetHeaders,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => done(Buffer.concat(chunks).toString('utf8')));
+      },
+    )
+      .on('error', fail)
+      .end(),
+  );
+  const shown = JSON.parse(after) as Record<string, unknown>;
+  expect(shown.sendable).toBe(true);
+  expect(shown.html).toContain(`<p class="chat-who">You · `);
+  expect(shown.html).toContain(text);
 });
 
 const bundledFont = readFileSync(

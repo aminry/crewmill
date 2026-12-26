@@ -107,6 +107,10 @@ export function writeDispatch(paths: Pick<Paths, 'root'>, value: Dispatch) {
   writePrivate(file(paths), JSON.stringify(value) + '\n');
 }
 
+/** A round the lead granted (review-grants.ts), as the queue lines name it. */
+const grantBrief = (row: ReviewRequest) =>
+  row.grant ? `, round granted by ${row.grant.by}` : '';
+
 const clock = (time: number) =>
   `${new Date(time).toISOString().slice(11, 19)}Z`;
 
@@ -407,7 +411,7 @@ export function reviewQueueLines(
     );
     const reviewing = running.length
       ? [
-          `  ${reviewer.toUpperCase()} reviewing: ${running.map((row) => `${row.repo.slice(row.repo.indexOf('/') + 1)}#${row.number} (${scopeBrief(row.scope)})`).join(', ')}`,
+          `  ${reviewer.toUpperCase()} reviewing: ${running.map((row) => `${row.repo.slice(row.repo.indexOf('/') + 1)}#${row.number} (${scopeBrief(row.scope)}${grantBrief(row)})`).join(', ')}`,
         ]
       : [];
     if (!queued.length) {
@@ -440,7 +444,7 @@ export function reviewQueueLines(
         Date.parse(row.retryAt ?? '') > at
           ? `, start failed, retries ${clock(Date.parse(row.retryAt!))}`
           : '';
-      return `${index + 1}. ${row.repo.slice(row.repo.indexOf('/') + 1)}#${row.number} (${age} min, ${scopeBrief(row.scope)}${retry})`;
+      return `${index + 1}. ${row.repo.slice(row.repo.indexOf('/') + 1)}#${row.number} (${age} min, ${scopeBrief(row.scope)}${grantBrief(row)}${retry})`;
     });
     lines.push(
       `  ${reviewer.toUpperCase()} queue${why}: ${places.join(', ')}`,

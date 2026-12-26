@@ -33,6 +33,7 @@ import {
   createPaseoRuntime,
   createRuntime,
   createStandaloneRuntime,
+  daemonDownLine,
   DEFAULT_RUNTIME,
   INSTALLATION_SETTINGS_FILE,
   InstallationSettingsError,
@@ -44,11 +45,14 @@ import {
   paseoProjectListArgs,
   paseoRunArgs,
   paseoScheduleListArgs,
+  paseoStartedAt,
+  paseoStatusArgs,
   paseoUsageArgs,
   paseoWorkspaceCreateArgs,
   paseoWorkspaceListArgs,
   readInstallationSettings,
   RuntimeError,
+  runtimeDaemonDown,
   runtimeFor,
   sessionNotFound,
   writeInstallationSettings,
@@ -154,6 +158,9 @@ function makeStubRuntime(
     },
     archive(id, options) {
       calls.push({ method: 'archive', args: [id, options ?? {}] });
+    },
+    delete(id) {
+      calls.push({ method: 'delete', args: [id] });
     },
     resume(id, prompt) {
       calls.push({ method: 'resume', args: [id, prompt] });
@@ -501,6 +508,46 @@ describe('Paseo argument lists match today’s CLI calls', () => {
         paseoError('DAEMON_NOT_RUNNING', 'Cannot connect to daemon at home'),
       ).list(),
     ).toThrow('paseo ls --json failed: Cannot connect to daemon at home');
+  });
+
+  test('createPaseoRuntime marks a command no daemon answered, and no other failure', () => {
+    const thrown = (result: RunResult) => {
+      try {
+        createPaseoRuntime(() => result).list();
+      } catch (error) {
+        return error;
+      }
+      return expect.unreachable();
+    };
+    for (const code of ['DAEMON_NOT_RUNNING', 'DAEMON_UNREACHABLE']) {
+      const error = thrown(
+        paseoError(code, 'Cannot connect to daemon at home'),
+      );
+      // Still a failed read to every caller that only knows those.
+      expect(error).toMatchObject({
+        reason: 'command-failed',
+        daemonDown: { runtime: 'paseo', code },
+      });
+      expect(runtimeDaemonDown(error)).toBe(true);
+      expect(daemonDownLine({ runtime: 'paseo', code })).toBe(
+        `DOUBT: the paseo daemon is not running (${code}): nothing is done this tick`,
+      );
+    }
+    for (const result of [
+      paseoError('AGENT_NOT_FOUND', `Agent not found: ${SESSION_ID}`),
+      paseoError('INTERNAL', 'the listing failed'),
+      { code: 1, stdout: '', stderr: 'Cannot connect to daemon' },
+      {
+        ...paseoError('DAEMON_NOT_RUNNING', 'Cannot connect to daemon'),
+        signal: 'SIGTERM',
+      },
+    ]) {
+      const error = thrown(result);
+      expect(error).toBeInstanceOf(RuntimeError);
+      expect((error as RuntimeError).daemonDown).toBeUndefined();
+      expect(runtimeDaemonDown(error)).toBe(false);
+    }
+    expect(runtimeDaemonDown(new Error('DAEMON_NOT_RUNNING'))).toBe(false);
   });
 
   test('createPaseoRuntime reports structured errors and stubs the D2 write methods it does not run yet', () => {
@@ -1280,6 +1327,99 @@ describe('factory reads go through the AgentRuntime seam without invoking Paseo 
       readCall.lastIndex = 0;
     }
     expect(offenders).toEqual([]);
+  });
+});
+
+describe("the Paseo runtime reads its daemon's start (issue 267)", () => {
+  /** A time as `ps -o lstart=` prints it: local time, to the second. */
+  const lstart = (at: Date) =>
+    at
+      .toDateString()
+      .replace(
+        / 0?(\d+) (\d{4})$/,
+        (_, day: string, year: string) =>
+          ` ${day.padStart(2, ' ')} ${at.toTimeString().slice(0, 8)} ${year}`,
+      );
+  const STATUS = {
+    pid: 31599,
+    startedAt: '2026-12-25T20:57:00.187Z',
+    workerPid: 31602,
+    localDaemon: 'running',
+  };
+
+  test('reads paseo status, and the later start of its worker when ps can say', () => {
+    const calls: { command: string; args: string[]; timeoutMs?: number }[] = [];
+    const worker = new Date('2026-12-25T21:30:05Z');
+    const rt = createPaseoRuntime((command, args, options) => {
+      calls.push({ command, args, timeoutMs: options?.timeoutMs });
+      return command === 'ps'
+        ? { code: 0, stdout: `${lstart(worker)}\n`, stderr: '' }
+        : ok(STATUS);
+    });
+    expect(rt.startedAt!().toISOString()).toBe('2026-12-25T21:30:05.000Z');
+    expect(paseoStatusArgs()).toEqual(['status', '--json']);
+    expect(calls).toEqual([
+      { command: 'paseo', args: ['status', '--json'], timeoutMs: 10_000 },
+      {
+        command: 'ps',
+        args: ['-o', 'lstart=', '-p', '31602'],
+        timeoutMs: 10_000,
+      },
+    ]);
+  });
+
+  test("keeps the daemon's start when the worker's cannot be read or is no time it could have started at", () => {
+    const now = Date.parse('2026-12-26T00:00:00Z');
+    const daemon = '2026-12-25T20:57:00.187Z';
+    for (const printed of [
+      '',
+      'Fr 25 Dez 21:30:05 2026',
+      // The second the daemon started, as ps truncates it: not later.
+      lstart(new Date('2026-12-25T20:57:00Z')),
+      lstart(new Date('2026-12-25T20:00:00Z')),
+      lstart(new Date('2026-12-26T01:00:00Z')),
+    ])
+      expect(paseoStartedAt(STATUS, () => printed, now)?.toISOString()).toBe(
+        daemon,
+      );
+    expect(
+      paseoStartedAt(
+        { startedAt: daemon },
+        () => {
+          throw new Error('ps must not run without a worker');
+        },
+        now,
+      )?.toISOString(),
+    ).toBe(daemon);
+    expect(
+      paseoStartedAt(
+        { startedAt: daemon, workerPid: '31602' },
+        () => 'x',
+        now,
+      )?.toISOString(),
+    ).toBe(daemon);
+  });
+
+  test('an answer with no daemon start, or a daemon that does not answer, is a RuntimeError', () => {
+    for (const result of [
+      ok({ localDaemon: 'stopped' }),
+      ok({ startedAt: 'yesterday' }),
+      ok({ startedAt: '2999-01-01T00:00:00.000Z' }),
+      ok([STATUS]),
+      { code: 0, stdout: 'not json', stderr: '' },
+      {
+        code: 1,
+        stdout: '',
+        stderr: JSON.stringify({
+          error: { code: 'DAEMON_NOT_RUNNING', message: 'no daemon' },
+        }),
+      },
+    ]) {
+      const rt = createPaseoRuntime((command) =>
+        command === 'ps' ? { code: 1, stdout: '', stderr: '' } : result,
+      );
+      expect(() => rt.startedAt!()).toThrow(RuntimeError);
+    }
   });
 });
 

@@ -1,0 +1,647 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, test } from 'vitest';
+import type { ClosingIssue, Comparison, Pull } from '../factory-merge.ts';
+import { RELEASE_TEXT, releaseComment } from '../fold-in-hold.ts';
+import { FACTORY, type Project } from '../project.ts';
+import {
+  answerLine,
+  type Api,
+  type CheckDeps,
+  type GateCheck,
+  ghApi,
+  queueSwitches,
+  reviewGatesCheck,
+  type Skipped,
+  Unreadable,
+} from '../review-gates-check.ts';
+import { parseJudged } from '../../ci/review-gates-publish.ts';
+import type { Runner } from '../runner.ts';
+
+// The review-gates check judges with the merge job's own judgeGates, so these
+// cover what the check adds: reading a pull request afresh, its answer for
+// each kind of head, and refusing to answer from a partial reading.
+
+const REVIEWER = FACTORY.reviewerLogin;
+const [G5, G6] = FACTORY.reviewers as [
+  (typeof FACTORY.reviewers)[number],
+  (typeof FACTORY.reviewers)[number],
+];
+const sha = (digit: string) => digit.repeat(40);
+const HEAD = sha('a');
+const OLD = sha('b');
+const MAIN = sha('c');
+const NUMBER = 7;
+
+const g5 = (number: number, head: string, verdict = 'APPROVE') =>
+  `### G5 review of #${number} at ${head}\n\n**${verdict}.**\n`;
+const g6 = (head: string, word = 'approved') => `g6-${word} ${head}`;
+
+// A path each gate needs, and one only G5 needs, from the project's policy.
+const BOTH = 'scripts/factory/claims.ts';
+const G5_ONLY = 'README.md';
+
+const file = (filename: string, patch = '@@ -1,1 +1,1 @@\n-old\n+new') => ({
+  filename,
+  status: 'modified',
+  additions: 1,
+  deletions: 1,
+  patch,
+});
+const ahead = (files: Comparison['files']): Comparison => ({
+  status: 'ahead',
+  behind_by: 0,
+  base_commit: { sha: MAIN },
+  merge_base_commit: { sha: MAIN },
+  files,
+});
+
+const pull = (over: Partial<Pull> = {}): Pull => ({
+  number: NUMBER,
+  state: 'open',
+  head: { sha: HEAD, ref: 'branch', repo: { full_name: FACTORY.repo } },
+  base: { ref: FACTORY.base },
+  ...over,
+});
+
+interface World {
+  pull?: Pull;
+  comments?: { login?: string; body: string }[];
+  compares?: Record<string, Comparison | 404>;
+  cleanMerge?: string | null;
+  closing?: ClosingIssue[] | null;
+  frozen?: boolean;
+  queueOff?: boolean;
+}
+
+function deps(world: World) {
+  const reads: string[] = [];
+  const cleanMerges: string[][] = [];
+  const api: Api = <T>(path: string): T => {
+    reads.push(path);
+    if (path === `pulls/${NUMBER}`) return (world.pull ?? pull()) as T;
+    if (path.startsWith(`issues/${NUMBER}/comments`))
+      return [
+        (world.comments ?? []).map(({ login, body }) => ({
+          user: { login },
+          body,
+        })),
+      ] as T;
+    const compared = /^compare\/[^.]+\.\.\.([0-9a-f]{40})$/.exec(path)?.[1];
+    if (compared) {
+      const found = world.compares?.[compared];
+      if (found === undefined || found === 404)
+        throw new Unreadable('compare: Not Found (HTTP 404)', 404);
+      return found as T;
+    }
+    throw new Error(`unexpected read ${path}`);
+  };
+  const cleanMerge: CheckDeps['cleanMerge'] = (...args) => {
+    cleanMerges.push(args.map(String));
+    return world.cleanMerge ?? null;
+  };
+  const closingIssues: CheckDeps['closingIssues'] = () =>
+    world.closing === undefined ? [] : world.closing;
+  return {
+    deps: {
+      api,
+      cleanMerge,
+      closingIssues,
+      queue: { on: world.queueOff !== true, frozen: world.frozen ?? false },
+    },
+    reads,
+    cleanMerges,
+  };
+}
+
+// The queue settings of this repository's project file (factory.mergeQueue,
+// Mergify's landing queue).
+const QUEUE = {
+  engine: 'mergify',
+  bot: 'mergify[bot]',
+  branchPrefix: 'mergify/merge-queue/',
+  variable: 'FACTORY_MERGE_QUEUE',
+  value: 'mergify',
+  freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+} as const;
+const QUEUED: Project = { ...FACTORY, landingQueue: QUEUE };
+const judged = (result: GateCheck | Skipped): GateCheck => {
+  if ('skip' in result) throw new Error(result.skip);
+  return result;
+};
+const check = (world: World, project: Project = FACTORY) =>
+  judged(reviewGatesCheck(project, NUMBER, deps(world).deps));
+const by = (...bodies: string[]) =>
+  bodies.map((body) => ({ login: REVIEWER, body }));
+
+describe('the policy the check reads', () => {
+  test('the fixture paths need the gates the tests assume', () => {
+    expect([G5.needed?.(BOTH) ?? true, G6.needed?.(BOTH)]).toEqual([
+      true,
+      true,
+    ]);
+    expect([G5.needed?.(G5_ONLY) ?? true, G6.needed?.(G5_ONLY)]).toEqual([
+      true,
+      false,
+    ]);
+  });
+});
+
+describe('reviewGatesCheck', () => {
+  test('passes a head every needed gate approved', () => {
+    expect(
+      check({
+        comments: by(g5(NUMBER, HEAD), g6(HEAD)),
+        compares: { [HEAD]: ahead([file(BOTH)]) },
+      }),
+    ).toEqual({
+      head: HEAD,
+      conclusion: 'success',
+      title: 'G5 and G6 approve aaaaaaaa',
+      summary: 'G5 approved aaaaaaaa.\nG6 approved aaaaaaaa.',
+    });
+  });
+
+  test('fails a head a needed gate has not approved, naming it', () => {
+    const result = check({
+      comments: by(g5(NUMBER, HEAD)),
+      compares: { [HEAD]: ahead([file(BOTH)]) },
+    });
+    expect(result.conclusion).toBe('failure');
+    expect(result.title).toBe('Waiting for G6');
+    expect(result.summary).toMatch(/^G6 has not approved aaaaaaaa/);
+  });
+
+  test('a path G6 does not need passes on G5 alone', () => {
+    expect(
+      check({
+        comments: by(g5(NUMBER, HEAD)),
+        compares: { [HEAD]: ahead([file(G5_ONLY)]) },
+      }),
+    ).toMatchObject({ conclusion: 'success', title: 'G5 approves aaaaaaaa' });
+  });
+
+  test('the latest verdict counts: a later CHANGES or withdrawal fails the head', () => {
+    for (const comments of [
+      by(g5(NUMBER, HEAD), g6(HEAD), g5(NUMBER, HEAD, 'CHANGES')),
+      by(g5(NUMBER, HEAD), g6(HEAD), g6(HEAD, 'withdrawn')),
+    ])
+      expect(
+        check({ comments, compares: { [HEAD]: ahead([file(BOTH)]) } })
+          .conclusion,
+      ).toBe('failure');
+  });
+
+  test("only the reviewers' login posts a verdict", () => {
+    const result = check({
+      comments: [
+        { login: 'someone-else', body: g5(NUMBER, HEAD) },
+        { login: 'someone-else', body: g6(HEAD) },
+      ],
+      compares: { [HEAD]: ahead([file(BOTH)]) },
+    });
+    expect(result.conclusion).toBe('failure');
+    expect(result.title).toBe('Waiting for G5 and G6');
+  });
+
+  test('a verdict of another pull request does not count', () => {
+    expect(
+      check({
+        comments: by(g5(NUMBER + 1, HEAD), g6(HEAD)),
+        compares: { [HEAD]: ahead([file(BOTH)]) },
+      }).title,
+    ).toBe('Waiting for G5');
+  });
+
+  test('an approval of an earlier head carries when the change is the same, with the clean-merge proof for G6', () => {
+    const { deps: d, cleanMerges } = deps({
+      comments: by(g5(NUMBER, OLD), g6(OLD)),
+      compares: {
+        [HEAD]: ahead([file(BOTH)]),
+        [OLD]: ahead([file(BOTH)]),
+      },
+    });
+    const result = judged(reviewGatesCheck(FACTORY, NUMBER, d));
+    expect(result).toMatchObject({
+      conclusion: 'success',
+      summary:
+        'G5 approved bbbbbbbb, which carries to aaaaaaaa.\nG6 approved bbbbbbbb, which carries to aaaaaaaa.',
+    });
+    expect(cleanMerges).toEqual([[OLD, HEAD, MAIN, MAIN]]);
+  });
+
+  test('a carry fails when the clean-merge proof fails or the change differs', () => {
+    const compares = {
+      [HEAD]: ahead([file(BOTH)]),
+      [OLD]: ahead([file(BOTH)]),
+    };
+    const unproven = check({
+      comments: by(g5(NUMBER, OLD), g6(OLD)),
+      compares,
+      cleanMerge: 'no clean-merge proof (could not fetch the reviewed commits)',
+    });
+    expect(unproven).toMatchObject({
+      conclusion: 'failure',
+      title: 'Waiting for G6',
+    });
+    expect(unproven.summary).toContain('no clean-merge proof');
+    expect(
+      check({
+        comments: by(g5(NUMBER, OLD), g6(OLD)),
+        compares: {
+          ...compares,
+          [OLD]: ahead([file(BOTH, '@@ -1 +1 @@\n-a\n+b')]),
+        },
+      }).title,
+    ).toBe('Waiting for G5 and G6');
+  });
+
+  test('an approved head GitHub will not compare does not carry', () => {
+    expect(
+      check({
+        comments: by(g5(NUMBER, OLD), g6(OLD)),
+        compares: { [HEAD]: ahead([file(BOTH)]), [OLD]: 404 },
+      }).conclusion,
+    ).toBe('failure');
+  });
+
+  test("a fork's approval counts on its exact head alone, and needs every default gate", () => {
+    const fork = pull({
+      head: { sha: HEAD, ref: 'branch', repo: { full_name: 'someone/fork' } },
+    });
+    const { deps: d, cleanMerges } = deps({
+      pull: fork,
+      comments: by(g5(NUMBER, OLD), g6(OLD)),
+      compares: {
+        [HEAD]: ahead([file(G5_ONLY)]),
+        [OLD]: ahead([file(G5_ONLY)]),
+      },
+    });
+    const result = judged(reviewGatesCheck(FACTORY, NUMBER, d));
+    expect(result.conclusion).toBe('failure');
+    expect(result.summary).toContain(
+      "a fork's approval counts only on its exact head",
+    );
+    expect(cleanMerges).toEqual([]);
+    // On its head, a README change of a fork still needs G6.
+    expect(
+      check({
+        pull: fork,
+        comments: by(g5(NUMBER, HEAD)),
+        compares: { [HEAD]: ahead([file(G5_ONLY)]) },
+      }).title,
+    ).toBe('Waiting for G6');
+  });
+
+  test('a pull request into another base has no review gates', () => {
+    expect(
+      check({
+        pull: pull({ base: { ref: 'release' } }),
+        comments: by(g5(NUMBER, HEAD), g6(HEAD)),
+      }),
+    ).toMatchObject({ conclusion: 'failure', title: 'Not into main' });
+  });
+
+  test('a head GitHub will not compare with the base fails', () => {
+    expect(
+      check({ comments: by(g5(NUMBER, HEAD), g6(HEAD)), compares: {} }).title,
+    ).toBe('No comparison with main');
+  });
+
+  test('a pull request with no readable head, or unreadable comments, gives no answer', () => {
+    expect(() => check({ pull: pull({ head: { sha: 'nope' } }) })).toThrow(
+      Unreadable,
+    );
+    const { deps: d } = deps({});
+    const api: Api = <T>(path: string): T => {
+      if (path.startsWith('issues/'))
+        throw new Unreadable('comments: HTTP 502', 502);
+      return d.api<T>(path);
+    };
+    expect(() => reviewGatesCheck(FACTORY, NUMBER, { ...d, api })).toThrow(
+      Unreadable,
+    );
+  });
+
+  test('a transient comparison failure gives no answer instead of a refusal', () => {
+    const { deps: d } = deps({ comments: by(g5(NUMBER, HEAD), g6(HEAD)) });
+    const api: Api = <T>(path: string): T => {
+      if (path.startsWith('compare/'))
+        throw new Unreadable('compare: HTTP 502', 502);
+      return d.api<T>(path);
+    };
+    expect(() => reviewGatesCheck(FACTORY, NUMBER, { ...d, api })).toThrow(
+      Unreadable,
+    );
+  });
+
+  test('the summary is bounded', () => {
+    const result = check({
+      comments: [],
+      compares: { [HEAD]: ahead([file(BOTH)]) },
+    });
+    expect(result.summary.split('\n').length).toBeLessThanOrEqual(10);
+  });
+});
+
+describe("the merge job's other admission rules", () => {
+  const approved = {
+    comments: by(g5(NUMBER, HEAD), g6(HEAD)),
+    compares: { [HEAD]: ahead([file(BOTH)]) },
+  };
+  const foldIn = (body: string) =>
+    `${body}\n## Findings\n\n1. [new] [fold-in] a small fix.\n`;
+
+  test('an approval listing fold-ins holds its exact head', () => {
+    const held = check({
+      ...approved,
+      comments: by(g5(NUMBER, HEAD), foldIn(g6(HEAD))),
+    });
+    expect(held).toMatchObject({
+      conclusion: 'failure',
+      title: 'Fold-ins pending',
+    });
+    expect(held.summary).toBe('approved, fold-ins pending: 1 from G6');
+  });
+
+  test("the lead's release of the head lets it pass", () => {
+    expect(
+      check({
+        ...approved,
+        comments: by(
+          g5(NUMBER, HEAD),
+          foldIn(g6(HEAD)),
+          releaseComment(HEAD, 'deferred'),
+        ),
+      }).conclusion,
+    ).toBe('success');
+    // Text alone, without the factory's marker, releases nothing.
+    expect(
+      check({
+        ...approved,
+        comments: by(g5(NUMBER, HEAD), foldIn(g6(HEAD)), RELEASE_TEXT(HEAD)),
+      }).title,
+    ).toBe('Fold-ins pending');
+  });
+
+  test('the queue switched off fails every head, as the merge job then posts no queue command', () => {
+    expect(check({ ...approved, queueOff: true })).toMatchObject({
+      conclusion: 'failure',
+      title: 'Merge queue off',
+    });
+  });
+
+  test("the queue's switches are the project's variables", () => {
+    const queue = QUEUE;
+    expect(queueSwitches(QUEUED, {})).toEqual({ on: false, frozen: false });
+    // GitHub's queue has no switch variable, and no gate check is set for it.
+    expect(
+      queueSwitches(
+        {
+          landingQueue: {
+            engine: 'github',
+            branchPrefix: 'gh-readonly-queue/',
+            freezeVariable: queue.freezeVariable,
+          },
+        },
+        { [queue.variable]: queue.value },
+      ),
+    ).toEqual({ on: false, frozen: false });
+    expect(queueSwitches({}, { FACTORY_MERGE_QUEUE: 'mergify' }).on).toBe(
+      false,
+    );
+    expect(queueSwitches(QUEUED, { [queue.variable]: queue.value })).toEqual({
+      on: true,
+      frozen: false,
+    });
+    expect(queueSwitches(QUEUED, { [queue.variable]: 'other' }).on).toBe(false);
+    expect(
+      queueSwitches(QUEUED, {
+        [queue.variable]: queue.value,
+        [queue.freezeVariable]: 'on',
+      }),
+    ).toEqual({ on: true, frozen: true });
+    expect(
+      queueSwitches(QUEUED, {
+        [queue.variable]: queue.value,
+        [queue.freezeVariable]: '',
+      }).frozen,
+    ).toBe(false);
+  });
+
+  test("the queue's own drafts are not judged", () => {
+    const { deps: d } = deps({
+      pull: pull({
+        head: {
+          sha: HEAD,
+          ref: `${QUEUE.branchPrefix}main/abc`,
+          repo: { full_name: FACTORY.repo },
+        },
+      }),
+    });
+    expect(reviewGatesCheck(QUEUED, NUMBER, d)).toEqual({
+      skip: `#${NUMBER} is a merge queue draft`,
+    });
+  });
+
+  test('a freeze fails every head', () => {
+    expect(check({ ...approved, frozen: true })).toMatchObject({
+      conclusion: 'failure',
+      title: 'Merge queue frozen',
+    });
+  });
+
+  describe('a fork', () => {
+    const FORKS = { ...FACTORY, forks: true };
+    const forkPull = (over: Partial<Pull> = {}) =>
+      pull({
+        title: 'Fix a typo',
+        body: 'A small fix.',
+        head: { sha: HEAD, ref: 'branch', repo: { full_name: 'someone/fork' } },
+        base: { ref: FACTORY.base, repo: { private: false } },
+        ...over,
+      });
+    const forkApproved = { ...approved, pull: forkPull() };
+
+    test('passes with every default gate on its exact head and nothing unlinked', () => {
+      expect(check(forkApproved, FORKS).conclusion).toBe('success');
+    });
+
+    test('fails while forks are off, or the repository is private', () => {
+      expect(check(forkApproved).summary).toContain('forks are off');
+      expect(
+        check(
+          {
+            ...forkApproved,
+            pull: forkPull({
+              base: { ref: FACTORY.base, repo: { private: true } },
+            }),
+          },
+          FORKS,
+        ).summary,
+      ).toContain('only in a public repository');
+    });
+
+    test('fails on an owner-marker line in its body, or a title naming an issue', () => {
+      expect(
+        check(
+          {
+            ...forkApproved,
+            pull: forkPull({
+              body: 'Hi\n<!-- factory-owner: 3c7d9fd3-3ec5-42c7-9efb-a6b10827ca31 -->',
+            }),
+          },
+          FORKS,
+        ).summary,
+      ).toContain('owner-marker lines');
+      expect(
+        check({ ...forkApproved, pull: forkPull({ title: 'Fix #12' }) }, FORKS)
+          .summary,
+      ).toContain('its title names an issue');
+    });
+
+    test('fails while it closes an issue the lead did not link, and passes once linked', () => {
+      const closing = [
+        { repo: FACTORY.landing?.issueRepo ?? FACTORY.repo, number: 12 },
+      ];
+      expect(check({ ...forkApproved, closing }, FORKS).summary).toContain(
+        'which the lead has not linked it to',
+      );
+      expect(
+        check({ ...forkApproved, closing: null }, FORKS).summary,
+      ).toContain('GitHub would not say which issues it closes');
+      expect(
+        check(
+          {
+            ...forkApproved,
+            closing,
+            comments: [
+              ...forkApproved.comments,
+              ...by('fork-fixes 12\n\nlinked'),
+            ],
+          },
+          FORKS,
+        ).conclusion,
+      ).toBe('success');
+      // A link by another login does not count.
+      expect(
+        check(
+          {
+            ...forkApproved,
+            closing,
+            comments: [
+              ...forkApproved.comments,
+              { login: 'someone-else', body: 'fork-fixes 12' },
+            ],
+          },
+          FORKS,
+        ).conclusion,
+      ).toBe('failure');
+    });
+  });
+});
+
+describe('ghApi', () => {
+  test('reads the repository path and carries the HTTP status of a refusal', () => {
+    const calls: string[][] = [];
+    const run: Runner = (command, args) => {
+      calls.push([command, ...args]);
+      return args.at(-1)!.endsWith('/missing')
+        ? { code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)\n' }
+        : { code: 0, stdout: '{"ok":true}', stderr: '' };
+    };
+    const api = ghApi(run, 'owner/repo');
+    expect(api('pulls/1')).toEqual({ ok: true });
+    expect(calls[0]).toEqual(['gh', 'api', 'repos/owner/repo/pulls/1']);
+    api('issues/1/comments', true);
+    expect(calls[1]).toEqual([
+      'gh',
+      'api',
+      '--paginate',
+      '--slurp',
+      'repos/owner/repo/issues/1/comments',
+    ]);
+    let refused: unknown;
+    try {
+      api('missing');
+    } catch (error) {
+      refused = error;
+    }
+    expect(refused).toBeInstanceOf(Unreadable);
+    expect((refused as Unreadable).status).toBe(404);
+  });
+
+  test('an answer that is not JSON is unreadable', () => {
+    const run: Runner = () => ({ code: 0, stdout: '<html>', stderr: '' });
+    expect(() => ghApi(run, 'owner/repo')('pulls/1')).toThrow('not JSON');
+  });
+});
+
+// The real #71's comparisons (factory-merge.test.ts): G5 and G6 approved
+// 576a7d3, and its head df84c95 only merged main cleanly.
+test('the real #71 carries both approvals to its merge of main', () => {
+  const real = JSON.parse(
+    readFileSync(
+      join(import.meta.dirname, 'fixtures', 'factory-merge', 'pr-71.json'),
+      'utf8',
+    ),
+  ) as {
+    pr: number;
+    approved: string;
+    head: string;
+    approvedCompare: Comparison;
+    headCompare: Comparison;
+  };
+  const MAIN71 = 'e3ef340aa5fab7d1c88e7fc852eb0e80ba4416b5';
+  for (const side of [real.headCompare, real.approvedCompare])
+    side.base_commit = { sha: MAIN71 };
+  const api: Api = <T>(path: string): T => {
+    if (path === `pulls/${real.pr}`)
+      return pull({
+        number: real.pr,
+        head: { sha: real.head, repo: { full_name: FACTORY.repo } },
+      }) as T;
+    if (path.startsWith(`issues/${real.pr}/comments`))
+      return [
+        by(g5(real.pr, real.approved), g6(real.approved)).map(
+          ({ login, body }) => ({ user: { login }, body }),
+        ),
+      ] as T;
+    if (path.endsWith(real.head)) return real.headCompare as T;
+    if (path.endsWith(real.approved)) return real.approvedCompare as T;
+    throw new Error(`unexpected read ${path}`);
+  };
+  expect(
+    reviewGatesCheck(FACTORY, real.pr, {
+      api,
+      cleanMerge: () => null,
+      closingIssues: () => [],
+      queue: { on: true, frozen: false },
+    }),
+  ).toMatchObject({ head: real.head, conclusion: 'success' });
+});
+
+describe('the answer line', () => {
+  const answer: GateCheck = {
+    head: 'a'.repeat(40),
+    conclusion: 'success',
+    title: 'G6 approves aaaaaaaa',
+    summary: 'G6 approved aaaaaaaa.',
+  };
+  const tip = 'c'.repeat(40);
+
+  test("refuses to answer when the code that judged is not the project file's commit", () => {
+    expect(() =>
+      answerLine(answer, { app: 'd'.repeat(40), judged: tip, attempt: '1' }),
+    ).toThrow("the code at dddddddd is not the project file's commit cccccccc");
+  });
+
+  test('is the answer the publishing job takes, with the commit and the run attempt', () => {
+    const line = answerLine(answer, { app: tip, judged: tip, attempt: '3' });
+    expect(parseJudged(line)).toEqual({ ...answer, judged: tip, attempt: '3' });
+    // Run outside a workflow there is no attempt, which the publisher refuses.
+    expect(
+      parseJudged(answerLine(answer, { app: tip, judged: tip, attempt: '' })),
+    ).toBe('the run attempt is not a number');
+  });
+});

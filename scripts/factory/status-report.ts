@@ -8,6 +8,7 @@ import {
 import process from 'node:process';
 import { readQueueRuns } from './queue-runs.ts';
 import { contractForksLine } from './contract-runs.ts';
+import { contractTimesLines } from './contract-times.ts';
 import { mergeFreezeSeen } from './merge-freeze.ts';
 import { queueGateStatusLine } from './auto-queue.ts';
 import { mainSafetyLine } from './main-safety.ts';
@@ -38,6 +39,7 @@ import { readWorkspaceSweepWaiting } from './workspace-sweep.ts';
 import { ROUTES } from './recycle.ts';
 import { readReviews, reviewsEnabled } from './review-request.ts';
 import { readDispatch, reviewQueueLines } from './review-dispatch.ts';
+import { roundGrantLines } from './review-grants.ts';
 import { projectCapsOf } from './session-caps.ts';
 import { current } from './state.ts';
 import { readCollectSchedule } from './collect-schedule.ts';
@@ -74,7 +76,8 @@ export function reportStatus(
   return statusLines({
     state,
     now,
-    projectCap: projectCapsOf(process.env).project,
+    sessionCaps: projectCapsOf(process.env),
+    projectId: process.env.FACTORY_PROJECT_ID,
     collectSchedule: readCollectSchedule(paths.root),
     watch: stateWatchLines(paths, state, now),
     capacity: capacityLines(
@@ -104,6 +107,7 @@ export function reportStatus(
       : undefined,
     mainSafety: mainSafetyLine(paths.root),
     contractForks: contractForksLine(paths.root),
+    contractTimes: contractTimesLines(paths.root),
     mainHealth: MAIN_HEALTH ? mainHealthLine(paths.root, now) : undefined,
     quarantine: MAIN_HEALTH?.quarantineFile
       ? quarantineLines(paths.root, now)
@@ -125,6 +129,7 @@ export function reportStatus(
           state,
         )
       : undefined,
+    roundGrants: reviews ? roundGrantLines(paths, now) : undefined,
   });
 }
 

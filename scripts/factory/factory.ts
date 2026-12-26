@@ -20,10 +20,12 @@ if (isEntryPoint(import.meta.url)) {
         `${new Date().toISOString()} ${tickMetricsLine()}\n`,
       );
     });
+  const args = process.argv.slice(2);
+  // `crewmill --version` is the `version` command, which needs no project.
+  if (args[0] === '--version') args[0] = 'version';
   // `--installation <name>` hands the whole command to that installation's own factory.
-  const via = viaInstallation(process.argv.slice(2));
-  const routed =
-    via === null ? await routeToProject(process.argv.slice(2)) : { code: via };
+  const via = viaInstallation(args);
+  const routed = via === null ? await routeToProject(args) : { code: via };
   if ('code' in routed) {
     process.exitCode = routed.code;
   } else {

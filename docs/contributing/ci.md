@@ -70,6 +70,9 @@ bash scripts/ci/stage-contract.sh product
 pnpm test:contract && pnpm typecheck:contract
 ```
 
+On an installation, `crewmill contract local [--project <id>] [--ref <factory ref>]`, run in a factory checkout, does all of this for every other enabled project, or the one named, from fresh clones in the scratch root ([Working on the factory](../../README.md#working-on-the-factory)).
+It reads the project list and each project checkout's origin as `crewmill contract-runs` does, and runs each suite with the same steps (`runSuite` in `scripts/factory/contract-runs.ts`), so a builder sees a break before review instead of on the installation's run after approval.
+It takes the same turn for each suite (`takeTurn`), on the pulls lane's terms but waiting for it, posts no status, keeps no test times and keeps a failed suite's clones, with their path in its line, to look into.
 The loader resolves the project checkout's `origin/HEAD` and reads the config from that commit, including when the checkout is detached.
 Run `git -C product remote set-head origin --auto` to repair a clone with a missing or stale default-branch pointer.
 Project CI runs the contract suite against its own candidate tree and the factory's main branch.
@@ -121,6 +124,7 @@ A queue run claims the next turn and waits for the run in flight to end, for up 
 So a run of a pull request in flight holds a draft for as long as it takes: a hung one could outlast the merge queue's 60-minute check timeout (`checks_timeout` in `.mergify.yml`), though measured runs take 2 to 5 minutes.
 A pulls run starts only while no queue run waits or runs, and never waits itself: its pass stops, and the next pass goes on.
 So a queue draft waits for at most the one run in flight, and the turn's locks live in the factory home, so a scratch installation takes turns only with itself.
+A builder's `crewmill contract local` takes the same turn for each of its suites on the pulls lane's terms, except that it waits for the turn rather than stopping.
 
 While `pnpm test:contract` runs, a sampler (`scripts/factory/host-pace.ts`) measures every 3 seconds how much longer than its CPU time the host takes to run 300 ms of busy work, and the run's log gets a `host pace:` line naming the slowest stretch of at least 10 seconds.
 A contract test bounds a chain of real processes by the clock, while the installation's host also runs every session's own work: in bursts the load average smooths over, a test's children there ran five to twenty times slower than on a quiet host, past their test's bound (issue 148).
@@ -136,7 +140,7 @@ When no rerun fits, the suite is judged failed on its last starved run, with the
 A first run always runs, since there is nothing yet to judge.
 A draft with a failed suite runs none of its other projects' suites, since it cannot land: they would only hold back its `Contract runs` failure, maybe past its timeout, and take the turn from the drafts behind it.
 
-Each lane runs each other enabled project of the installation, in the registry's order, once per head:
+Each lane runs each other enabled project of the installation, in the registry's order, once per head (a suite that failed against a project's default branch also runs again once that branch moves, below):
 
 - in the queue lane, against each of the merge queue's draft pull requests (a draft from Mergify's bot on a `mergify/merge-queue/` branch: `isQueueDraft` in `scripts/ci/contract-projects.ts` for Factory CI and `workItems` in `scripts/factory/contract-runs.ts` here, kept in step), at the draft's own head, which already holds main and the rest of its batch, with the `Contract pair:` lines of every pull request it holds;
 - in the pulls lane, against each open factory pull request from a branch of the factory repository, at its merge ref, ready ones first, and against the base branch.
@@ -164,6 +168,16 @@ A queue draft's member that merged while the draft is still open keeps its pair 
 When GitHub cannot say what became of a member (a rate limit, the network, an answer that is no pull request), that draft gets no run and no status in that pass, the other heads run, and the pass exits non-zero as a failed list does, so a lasting failure shows as a failing job; one GitHub does not know fails the draft.
 Land the project's side right after the factory pull request, as above: until then the project's own contract check runs against a factory without the change.
 
+Each result records the factory merge tree and the project commit it ran on, and the run's log names both.
+A suite that failed on a pull request or the base branch against the project's default branch runs again once that branch is at another commit than the one the run used (`projectRerun` in `scripts/factory/contract-runs.ts`).
+So a project that lands the change a factory head's contract test needed on its default branch, rather than as a paired pull request, gets that head a new run without a push to it, and its statuses follow the new run.
+It runs again at most once for each commit the branch is at, even when the run's own fetch found the branch moved once more, and at most 3 times for one head and project (`PROJECT_RERUNS`), since a head that fails for its own reasons would otherwise run again on every commit a busy project lands, each run holding the contract turn; after that the failure stands until a new head.
+A rerun of a suite the host starved gets its starved reruns again, as a new judgement.
+The job's output names the commit the suite failed on, the one the branch is now at and which rerun of the 3 it is, and the new run's log names both commits; the `Contract runs` status goes back to running at once.
+A pass reads each project's branch at most once, with `git ls-remote`, and only for such a failure; a pass that cannot read it runs nothing again.
+A suite paired with a project pull request does not run again this way, and neither does a queue draft's, since a failed draft has left the queue.
+A base branch that fails again tells the lead nothing more, since its incident goes once per commit of the factory, and a pull request's owner already heard of its head.
+
 Each project gets a commit status `Contract: project <n>`, its place in the registry, with one word: running, passed, failed or not affected.
 No status carries a project's name, its output or a link.
 A further status, `Contract runs`, is passed once every project passed or was not affected (at once when the installation has no other project), failed once one failed, and running until then.
@@ -172,6 +186,11 @@ Unlike `Factory CI result`, it is a bare commit status that no app pins, so anyt
 A red run on the base branch also sends the lead one `INCIDENT contract-red` line with the log's name, once per commit, since it means a landed factory change breaks a project.
 A red run on a pull request's head tells its owner once per head, with the failing suite, the first failing test and the log, through the check notices ([Wait for the pull request checks](../../scripts/factory/README.md#wait-for-the-pull-request-checks)).
 The full output stays in `contract-runs/` in the factory project's home, readable only by the owner, with the results in `contract-runs.json` (pull requests and the base branch) and `contract-runs-queue.json` (queue drafts).
+Each run that reached the tests also keeps the duration and time limit of every test that passed in `contract-test-times.json` in that home, for the last 20 runs of each of the installation's current projects (`scripts/factory/contract-times.ts`), since a test that creeps toward its limit is otherwise found only when it fails.
+A failed or timed-out test is left out, since its run is already red and a head that hangs its tests would otherwise use up each test's one alert, and so is a run the host starved, which measures the host and runs again.
+The duration is Vitest's, which includes the test's `beforeEach` and `afterEach` hooks, so a test with heavy hooks reads somewhat closer to its limit than its body alone runs.
+The suite's `test-times-reporter.ts` writes one line per test into the run's log while `FACTORY_TEST_TIMES=1`, which only the installation's runs set, so a project's own CI output stays as it was; a log with no such line, or one of another shape, is skipped with one line in the job's output.
+`crewmill status` lists each test whose slowest kept run used over 60% of its limit, with its median and maximum, so the lead can file it as flaky before it fails, and the watch tells the lead once for each test that passes 80% (`contract-test-slow`).
 While `contract-runs.on` is there, the merge job also requires every project to have passed, or not been affected, on the exact head, so a failed run holds the pull request as a failed `Contract of ...` job does, and only for the installation's current projects and the pull request's current pair lines.
 Until the CI job is switched off, the queue also accepts its `Contract projects` success in place of `Contract runs`, since `Factory CI result` then requires the CI's own suites.
 Switch it off once the installation runs the suites, by setting `FACTORY_CONTRACT_CI` to `off` or `FACTORY_CONTRACT_PROJECTS` to exactly `[]`: either skips `Contract projects`, so only `Contract runs` lets a draft land.

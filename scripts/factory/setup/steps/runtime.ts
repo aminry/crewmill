@@ -7,7 +7,9 @@
 // verify (and so the doctor) fails for a logged-in CLI whose version its
 // adapter was not checked against (or could not be read), and for one its
 // adapter refuses to run on this Mac (such as Antigravity with the operator's
-// own MCP servers configured).
+// own MCP servers configured). When Paseo runs (or would run) the sessions,
+// verify warns, without failing, for each provider whose Paseo sessions would
+// load the operator's own MCP servers (`setup/user-mcp-servers.ts`).
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import {
@@ -32,6 +34,7 @@ import {
   type SetupContext,
   type SetupStep,
 } from '../step.ts';
+import { paseoUserServerWarnings } from '../user-mcp-servers.ts';
 
 export interface RuntimeFacts {
   paseo: PaseoDetection;
@@ -41,6 +44,12 @@ export interface RuntimeFacts {
   usableRuntimes: RuntimeKind[];
   recorded: RuntimeKind | null;
   settingsPath: string | null;
+  /**
+   * One warning per provider Paseo runs whose sessions would load the
+   * operator's own MCP servers (or whose servers are unknown); empty when
+   * Paseo is not usable.
+   */
+  paseoServerWarnings: string[];
 }
 
 export interface RuntimeStepOptions {
@@ -103,6 +112,9 @@ function detectRuntime(
       usableRuntimes,
       recorded,
       settingsPath,
+      paseoServerWarnings: paseoUsable
+        ? paseoUserServerWarnings(probe.paseo, context.env, userHome)
+        : [],
     },
     lines,
   };
@@ -188,6 +200,26 @@ export function cliVersionsCheck(facts: RuntimeFacts): Check {
     lines: lines.length ? lines : ['no provider CLI installed'],
     ...(ok ? {} : { fix: fixes.join('; ') }),
   };
+}
+
+/**
+ * The operator's own MCP servers that sessions Paseo starts would load, when
+ * Paseo runs the sessions (or would, with no runtime recorded): a warning, not
+ * a failure, since the operator may mean them for the factory.
+ */
+export function paseoServersChecks(facts: RuntimeFacts): Check[] {
+  const paseoRuns =
+    facts.recorded === 'paseo' ||
+    (facts.recorded === null && facts.usableRuntimes.includes('paseo'));
+  return paseoRuns && facts.paseoServerWarnings.length
+    ? [
+        {
+          name: 'Paseo MCP servers',
+          ok: true,
+          lines: facts.paseoServerWarnings,
+        },
+      ]
+    : [];
 }
 
 function runtimeOptionLabel(kind: RuntimeKind, facts: RuntimeFacts): string {
@@ -279,7 +311,7 @@ export function createRuntimeStep(
           ],
           ...(ok ? {} : { fix }),
         };
-        return [check, cliVersionsCheck(facts)];
+        return [check, cliVersionsCheck(facts), ...paseoServersChecks(facts)];
       }
       const ok = facts.usableRuntimes.length > 0;
       return [
@@ -294,6 +326,7 @@ export function createRuntimeStep(
           ...(ok ? {} : { fix }),
         },
         cliVersionsCheck(facts),
+        ...paseoServersChecks(facts),
       ];
     },
   };

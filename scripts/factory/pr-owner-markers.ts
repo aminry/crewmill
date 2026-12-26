@@ -27,6 +27,13 @@ export const withoutOwnerLines = (body: string) =>
     .filter((line) => !OWNER_TEXT.test(line))
     .join('\n');
 
+/** The lines of a body that mention an owner marker: those withoutOwnerLines drops. */
+export const ownerLines = (body: string) =>
+  body
+    .split('\n')
+    .filter((line) => OWNER_TEXT.test(line))
+    .join('\n');
+
 export interface HeadOf {
   body?: string | null;
   head?: { ref?: string; repo?: { full_name?: string } | null } | null;

@@ -7,6 +7,7 @@ import { commandPaths, type Command } from '../command-registry.ts';
 
 export default {
   names: ['workspace-sweep'],
+  job: true,
   usage: [
     'crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)',
     "crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)",

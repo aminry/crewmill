@@ -13,10 +13,12 @@
 //   crewmill collect [--only github,review-tier,actions,queue-runs,deploys,paseo,slots,plan,history,backlog,desk-issues,escapes]
 //   crewmill config show|apply       read or update project operating settings
 //   crewmill contract-runs [--write] [--lane queue|pulls]  run each other project's contract suite on the factory's merge-queue drafts, pull requests and base branch, and post a pass or fail status per project (runs only with --write and contract-runs.on in the factory home; contract-runs/tick.sh passes --write, which starts a pulls pass apart when one is due and runs the queue lane)
+//   crewmill contract local [--project <id>] [--ref <factory ref>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps a failed suite's clones
 //   crewmill cost rounds <first> <last>        CHANGES rate, verdicts per pull request and new/repeat/miss findings, beside the days before one-round reviews
 //   crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)
 //   crewmill cost reviews <first UTC day> <last UTC day>
 //   crewmill cost escapes [<first UTC day> [<last UTC day>]]
+//   crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
 //   crewmill dependency-notices
 //   crewmill doctor                   run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 //   crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
@@ -36,6 +38,7 @@
 //   crewmill installations register <name> <home> [--dashboard-config <path>]
 //   crewmill installations unregister <name>
 //   crewmill --installation <name> <command>...
+//   crewmill jobs list [--json]  every job the factory can install: its label, installer and arguments, core or optional, and whether it names the product checkout (--json: contract/jobs-list.schema.json, the stable list for a project's contract tests)
 //   crewmill land-as-is <repo>#<pr> --head <sha> [--reason <text>]  (the lead only: queue this exact head with its approval's fold-in items deferred)
 //   crewmill landed [--write]         process landings from Mergify (dry by default; the tick passes --write)
 //   crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)
@@ -54,7 +57,7 @@
 //   crewmill project remove <id>
 //   crewmill project order <id>...
 //   crewmill project enable <id> | disable <id>
-//   crewmill project cap [<id>] <n>|off
+//   crewmill project cap [<id>] <n>|off   the installation's cap (builder and review sessions of all projects) or one project's (its builder sessions); warns when a cap is below a project's maxBuilderSessions (plus its review session limits for the installation's)
 //   crewmill project each -- <command>...
 //   crewmill queue <pr> [--reason <text>]  (post a standalone Mergify command)
 //   crewmill recycle [--dry]          replace a handed-over standing seat; run the builder slots' tasks (FACTORY_RECYCLE=off|dry|on)
@@ -69,6 +72,7 @@
 //   crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
 //   crewmill seat <action>           maintain private seat assignments, intent and migration
 //   crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
+//   crewmill session-retention        delete this project's archived sessions older than sessions.retentionDays that nothing names, a batch per pass (session-retention.ts; FACTORY_SESSION_RETENTION=off|dry|on, off by default)
 //   crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words
 //   crewmill slots                    show the live shared heavy slots
 //   crewmill snapshot
@@ -78,19 +82,36 @@
 //   crewmill sweep legacy-list        read-only count, size and groups of the old agent folders in /private/tmp
 //   crewmill sweep legacy-pass --delete  the one-time deletion of those folders that pass every guard (the owner's OK, 2026-12-06); runs once
 //   crewmill verdict <repo>#<pr> --as g5|g6 APPROVE|CHANGES|WITHDRAWN --body-file <file> [--head <sha>]
+//   crewmill --version | version     the factory's version from its package.json, and the commit when it runs from a Git checkout or an installation's app
 //   crewmill watch --watch-job --notify  (the separate tick that checks the watcher itself)
 //   crewmill watch [--all]            (ACTION lines for the Haiku watcher; --all adds the probes and prints OK when clear)
 //   crewmill watch [--push] --only <kind,...|routed> [--notify]   (a job's: those kinds, `routed` = every kind in ROUTES, --push adds the staging and main push-run probes; --notify sends the routed ones to their agent, each kind at most once per its interval)
 //   crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)
 //   crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)
 // END COMMAND REFERENCE
+import process from 'node:process';
 import { commandPaths, commandRegistry } from './command-registry.ts';
 import { unknownCommand } from './legacy-usage.ts';
 
 export async function main(argv: string[]): Promise<number> {
   const [verb, ...rest] = argv;
   const command = verb && (await commandRegistry()).get(verb);
-  if (command) return command.run(rest, verb);
+  if (command && !command.job) return command.run(rest, verb);
+  if (command)
+    try {
+      return await command.run(rest, verb);
+    } catch (error) {
+      // Right after a host restart the runtime's daemon may not be back yet:
+      // the job's next tick tries again, and the watch says so if it stays
+      // down. The passes read the runtime before they record their tick.
+      const { daemonDownLine, runtimeDaemonDown } =
+        await import('./runtime/runtime.ts');
+      if (!runtimeDaemonDown(error)) throw error;
+      process.stdout.write(
+        `${new Date().toISOString()} ${daemonDownLine(error.daemonDown)}\n`,
+      );
+      return 0;
+    }
   // Unrecognised commands used to make the project home before printing usage.
   await commandPaths();
   return unknownCommand();

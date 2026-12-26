@@ -19,6 +19,14 @@ An idle session can be waiting for checks, and a notice has named an older sessi
 After a restart or power loss, compare Paseo's listing with the roster and check each open PR.
 The task runner replaces unloaded builders when it observes new work, and the standing-seat recycle path follows the handover.
 A daemon restart once left approved PRs waiting while their closed builders were absent from the idle report.
+Recycle now revives a claim-holding builder last active before the daemon's start once, in its next pass (`revived after a daemon restart` in `recycle.log`), since two builders mid-task, one with no pull request yet, sat closed until the lead messaged them.
+Paseo keeps a closed session's `updatedAt` across a restart, which is what tells the restart's closures from later ones; check by hand any session that closed again after its revival.
+
+## Let a job skip a tick while the daemon is down
+
+A new scheduled job command that reads the runtime is a `job` command (`command-registry.ts`), and a read it would otherwise turn into a refusal rethrows a `runtimeDaemonDown` error.
+Its tick then ends with one `DOUBT:` line and exit 0 while the daemon is down, and the watch's `runtime-down` line tells the lead once it stays down 15 minutes.
+After a host restart, before the Paseo daemon was back, the review and cost jobs exited 1 with a stack trace and the watch raised a job-failing incident for each, for a daemon that came back minutes later.
 
 ## Hand over at a safe point
 

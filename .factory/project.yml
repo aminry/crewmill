@@ -6,87 +6,30 @@
 # through the factory merge job (`factory:` below, `factory-merge.on` in this
 # project's home), which admits them to Mergify's merge queue while the
 # variable `factory.mergeQueue.variable` is set, and merges them itself while it
-# is not. The schema still asks for the product-only settings a web product
-# needs (health, databases, staging workflows, reset recipes, runner fleet, the
-# product merge queue). Crewmill has none of them, so those values below are
-# inert placeholders: `.invalid` hosts that never resolve, workflows and
-# databases that do not exist, and a product merge-queue variable this
-# repository never sets, so no product Mergify path starts. It declares no
-# operations hooks, so the factory runs no project code but the input command.
+# is not. Every field left out takes its documented default
+# (docs/reference/project-file-defaults.md): Crewmill has no runner fleet,
+# health endpoints, databases, staging, resets, train log or numbered plans, so
+# those parts of the factory stay off. It declares no operations hooks, so the
+# factory runs no project code but the input command.
 version: 1
 product:
   # The repository's one name: factory.repo and factory.landing.issueRepo
   # repeat it (the loader takes no YAML aliases), and the cutover to the public
   # repository replaces all three at once (docs/notes/going-public.md).
   repo: aminry/crewmill
-  owner: aminry
   name: Crewmill
   base: main
-  # The team's Paseo project and its checkout, both named for Crewmill: a clone
-  # at ~/repo/crewmill and `paseo project create` on it. The file names nothing
-  # local to one installation (docs/notes/going-public.md): the factory takes
-  # the Paseo project whose folder is the checkout, the folder Paseo keeps its
-  # worktrees in and the Claude Code memory folder of the checkout, unless the
-  # installation sets them (`local` in `crewmill config apply`). Until a Paseo
-  # project has the checkout as its folder, no session starts, which fails
-  # closed.
-  paseoProject: crewmill
-  paseoWorktreeRoot: .paseo/worktrees
-  checkout: repo/crewmill
-  programDir: .superpowers/program
-  checkoutFromProgram: ../..
-  plansDir: docs/plans
+  # The team's Paseo project and its checkout take their defaults from the
+  # repository's name: a clone at ~/repo/crewmill and `paseo project create`
+  # on it. The file names nothing local to one installation
+  # (docs/notes/going-public.md): the factory takes the Paseo project whose
+  # folder is the checkout, the folder Paseo keeps its worktrees in and the
+  # Claude Code memory folder of the checkout, unless the installation sets them
+  # (`local` in `crewmill config apply`). Until a Paseo project has the checkout
+  # as its folder, no session starts, which fails closed.
   inputScript: scripts/ci/factory-input.ts
-  teamDoc: docs/program/team.md
-  ledger: ledger.md
-  releaseLog: release-log.md
-  health:
-    production: https://production.crewmill.invalid/api/health
-    staging: https://staging.crewmill.invalid/api/health
-  workerPackage: '@crewmill/no-worker'
-  databases:
-    production: crewmill-no-database
-    search: crewmill-no-database
-    staging: crewmill-no-database
-  labels:
-    role: 'role:'
-    size: 'size:'
-    wave: 'wave:'
-    epic: 'epic:'
-    type: 'type:'
-    task: type:task
-    epicType: type:epic
-    deferred:
-      - parked
-    blocked: blocked
-    trainPriority: train-priority
-    releaseCritical: release-critical
-    flaky: flaky
-    bug: bug
-    ready: ready
-    noTask: no-task
-    needsG6: needs-g6
-    risk: 'risk:'
-    taskSession: task
-  workflows:
-    ci: ci.yml
-    staging: no-staging.yml
-    productionSmoke: no-production-smoke.yml
-    reviewGates: no-review-gates.yml
-  # No check publishes review gates here: the factory merge job reads the
-  # verdict comments itself (`factory.reviewers`). The name and app match no
-  # check: carried approvals are read from this check, and any branch's
-  # workflow can publish a GitHub Actions check of any name, so the factory
-  # refuses GitHub Actions (app 15368) here. The app ID is GraphQL's largest
-  # Int, which no installed app has.
-  reviewGates:
-    name: no-review-gates
-    appId: 2147483647
   queueChecks:
     - Factory CI result
-  prCheck:
-    start: === pr:check v1 ===
-    end: === end pr:check ===
   # Inert: the product's Mergify passes (landed, auto-queue) run only while the
   # repository variable MERGE_QUEUE is `mergify`, and this repository never sets
   # it: they need hooks this project does not declare. The merge job's own
@@ -96,108 +39,17 @@ product:
     branchPrefix: mergify/merge-queue/
     variable: MERGE_QUEUE
     value: mergify
-  trainLogIssue: 1
 # Six seats (owner, 2026-12-16), from the platform and backend roles that build
-# the factory.
+# the factory: platform-a to platform-c and backend-a to backend-c.
 builderSeats:
-  - role: platform-a
-    row: Platform A
-    key: platformA
-    label: platform
-  - role: platform-b
-    row: Platform B
-    key: platformB
-    label: platform
-  - role: platform-c
-    row: Platform C
-    key: platformC
-    label: platform
-  - role: backend-a
-    row: Backend A
-    key: backendA
-    label: backend
-  - role: backend-b
-    row: Backend B
-    key: backendB
-    label: backend
-  - role: backend-c
-    row: Backend C
-    key: backendC
-    label: backend
-project:
-  # Different from every other project of the installation, so the session cap
-  # can tell this project's builders apart.
-  team: crewmill
-  ownerBranches:
-    - owner
-  costNoteMultiple: 3
-# Crewmill plans no waves of numbered tasks yet; issues carry the criteria.
-# These read plan IDs such as `c1-ROUTER-01` should a plan ever be added.
-planId:
-  source: c[1-9]-[A-Z][A-Z0-9]*-\d{2}
-  wave:
-    source: ^c[1-9]$
-    flags: ''
-  taskWave:
-    source: ^(c[1-9])-
-    flags: ''
-  report: ^c[1-9]-[A-Z][A-Z0-9]*-[0-9]{2}$
-  exact:
-    source: ^c[1-9]-[A-Z][A-Z0-9]*-\d{2}$
-    flags: ''
-  coverageTask:
-    source: ^c[1-9]-[A-Z][A-Z0-9]*-\d{2}$
-    flags: ''
-  coverageRefs:
-    source: \brefs:?[ \t]+([\w-]+(?:\.AC\d+)?(?:(?:[ \t]*,[ \t]*|[ \t]+and[ \t]+)c[1-9]-[\w-]*(?:\.AC\d+)?)*)
-    flags: gi
-  title:
-    source: ^(c[1-9]-[A-Z][A-Z0-9]*-\d{2})\b
-    flags: ''
-  criterion:
-    source: ^(c[1-9]-[A-Z][A-Z0-9]*-\d{2})\.
-    flags: ''
-  words:
-    source: \bc[1-9]-[A-Z][A-Z0-9]*-\d{2}\b
-    flags: g
-# The installation's own folders, launchd prefix and dashboard name. The
-# installer reads them from the installation's first project; they must match
-# that project's settings, or this project's commands look in other folders.
-factoryPaths:
-  home: .local/share/crewmill
-  configDir: .config/crewmill
-  dashboardConfig: .config/crewmill/dashboard.json
-  heavySlots: crewmill-heavy
-  scratch: .cache/crewmill
+  - role: platform
+    slots: 3
+  - role: backend
+    slots: 3
+# Launchd labels of the installation's jobs, which the installer set up under
+# this prefix.
 factoryJobPrefix: io.github.aminry.crewmill.
-retiredJobs: []
-dashboardName: Crewmill
-# Factory CI runs on GitHub-hosted runners, and only the project contract
-# suites on the run-once slots with the label crewmill. Crewmill uses and
-# manages no fleet, so the fleet fields stay inert placeholders.
-runner:
-  project: crewmill-no-fleet
-  bakeProject: crewmill-no-fleet
-  userdataContext: crewmill-no-fleet
-  hosts: []
-  rootCollectorHosts: []
-  nightlyPool: crewmill-no-fleet
-  fleetLabels:
-    train: crewmill-fleet-train
-    light: crewmill-no-fleet
 review:
-  g6Approval: g6-approved
-  roles:
-    g5:
-      label: reviewer
-      header: '### G5 review of #{number} at {head}'
-    g6:
-      label: security
-      header: g6-{verdict} {head}
-      verdicts:
-        APPROVE: approved
-        CHANGES: changes
-        WITHDRAWN: withdrawn
   # Paths whose change needs no G6: docs and Markdown, the factory's tests, and
   # code that only computes and reports. Everything else, any new file included,
   # needs G6, because update.sh runs main on the factory Mac with the owner's
@@ -251,22 +103,6 @@ review:
           - source: ^scripts/
             flags: ''
         gates: [g6]
-standing:
-  reviewer:
-    role: g5
-    title: G5 quality reviewer
-    handovers:
-      - g5.md
-  security:
-    role: g6
-    title: G6 security reviewer
-    handovers:
-      - g6.md
-reportOnlyRoles:
-  - lead
-  - reviewer
-  - security
-retiredRoles: []
 factory:
   repo: aminry/crewmill
   label: Crewmill
@@ -315,6 +151,20 @@ factory:
     variable: FACTORY_MERGE_QUEUE
     value: mergify
     freezeVariable: FACTORY_MERGE_QUEUE_FREEZE
+  # The review-gates check (issue 5, docs/plans/review-gates-check.md): only
+  # this app publishes it, from main's own workflow, whose environment holds the
+  # app's key and admits main alone. Mergify's queue rules require it
+  # (.mergify.yml), so a queue command nobody admitted waits outside the queue;
+  # while the queue is on, the merge job queues only a head it passed on, asks
+  # the workflow to judge a head again, and reads the environment and main's
+  # ruleset every pass (review-gates-guard.ts).
+  gateCheck:
+    name: Review gates
+    app:
+      id: 6385785
+      slug: crewmill-review-gates
+    workflow: review-gates.yml
+    environment: review-gates
   # After a merge, a line `Fixes: issue N` closes issue N of this repository
   # with a note. The line names no repository, so no pattern naming the private
   # repository survives the move to the public one; a branch carried over
@@ -326,53 +176,19 @@ factory:
       flags: ''
 task:
   prefix: cm
-  rules: AGENTS.md
   areas: docs/notes/README.md
-  startsPerTick: 6
-  maxBuilderSessions: 6
   waveOrder: [factory]
   capabilities:
     - name: ci-host-access
       label: needs:host
       slots: [platform-a]
-  desk: lead
-  costSamples: 5
 usage:
-  pollMs: 300000
-  sessionPct: 85
-  weeklyPct: 90
-  weeklyPaceMarginPct: 15
   # Owner, 2026-12-18: balance builders across the subscriptions rather than
   # hold them back. A second builder session gets no extra margin below the
   # first's limits, and no account is kept for reviewers only. The 90% weekly
   # cutoff and warning stay; the router's handling of projected quota is
   # issue 316.
   secondSessionMarginPct: 0
-# No staging: the reset job has nothing to reset here, and this project
-# declares no staging-resets hook.
-resetRecipes:
-  database:
-    name: crewmill-no-database
-    id: 00000000-0000-0000-0000-000000000000
-  environment: staging
-  recipes:
-    queue-day:
-      meter: Queue
-      counters:
-        - queue_messages_today
-    do-day:
-      meter: Durable Object time
-      counters:
-        - do_duration_gb_seconds_today
-      sharePattern: ^do_duration_share:(\d{4}-\d{2}-\d{2}):[0-9a-z-]+$
-      switch: do_duration_paused
-      guardSwitch: do_duration_guard_paused
-  never:
-    keys:
-      - do_duration_billed_today
-      - do_duration_guard_paused
-    prefixes:
-      - 'provider:'
 workKinds:
   default: feature
   rules:
@@ -398,7 +214,9 @@ workKinds:
       paths:
         - source: ^(?:\.github/|scripts/ci/|package\.json$|pnpm-lock\.yaml$|tsconfig.*\.json$|eslint\.config\.)
           flags: ''
+# Factory CI runs on GitHub-hosted runners, and only the project contract
+# suites on the run-once slots with the label crewmill. The fleet spend report
+# is read-only data: with no report published, fleet spend shows
+# `not published`.
 ops:
-  scheduled: []
-  watchProbes: []
   fleetSpendReport: fleet/spend.json

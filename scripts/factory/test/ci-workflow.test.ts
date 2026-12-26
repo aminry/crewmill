@@ -5,6 +5,7 @@ import { describe, expect, test } from 'vitest';
 import { parse } from 'yaml';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { NO_RUNNER_FLEET } from '../project-defaults.ts';
 
 // The factory's own CI: a commit of main runs on the factory Mac only once it
 // passed (update.sh). In a public repository every job but the project
@@ -535,19 +536,21 @@ test('both installs keep their store beside the trees they link into, off the sm
     );
 });
 
-test('the workflow routes no job to the fleet label and the settings declare the spend report', () => {
+test('the settings declare no runner fleet, so the fleet watchdog stays off, and declare the spend report', () => {
   const project = parse(
     readFileSync(
       join(import.meta.dirname, '../../../.factory/project.yml'),
       'utf8',
     ),
   ) as {
-    runner: { fleetLabels: { train: string; light: string } };
+    runner?: unknown;
     ops: { fleetSpendReport?: string };
   };
-  expect(project.runner.fleetLabels.train).toBe('crewmill-fleet-train');
-  // Crewmill runs no fleet: the label stays an inert placeholder.
-  expect(workflowText).not.toContain(project.runner.fleetLabels.train);
+  // Crewmill runs no fleet: with no runner settings the fleet label is empty
+  // (NO_RUNNER_FLEET), and the watchdog reads no run for it.
+  expect(project.runner).toBeUndefined();
+  expect(NO_RUNNER_FLEET.fleetLabels.train).toBe('');
+  expect(workflowText).not.toMatch(/fleet/i);
   expect(project.ops.fleetSpendReport).toBe('fleet/spend.json');
 });
 

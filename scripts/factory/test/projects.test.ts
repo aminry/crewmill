@@ -27,12 +27,15 @@ import {
   installationProjectTeams,
   projectCommand,
   realProjectDeps,
+  reviewedLimits,
   reviewedSeats,
   reviewedTeam,
   runForProjects,
   siblingBuilders,
   type ProjectDeps,
 } from '../project-command.ts';
+import type { SessionLimits } from '../cap-warnings.ts';
+import { operationsPath } from '../project-operations.ts';
 import { gitEnvironment, FACTORY_HOME } from '../project-bootstrap.ts';
 import {
   originRepo,
@@ -429,12 +432,14 @@ function fake(root: string, env: NodeJS.ProcessEnv = {}) {
     string,
     { team: string; roles: string[]; reviewRoles?: string[] }
   > = {};
+  const limits: Record<string, SessionLimits> = {};
   const deps: ProjectDeps = {
     root,
     env,
     out: (line) => lines.push(line),
     err: (line) => errors.push(line),
     seatsOf: (checkout) => seats[checkout.split('/').slice(-2)[0]!] ?? null,
+    limitsOf: (checkout) => limits[checkout.split('/').slice(-2)[0]!] ?? null,
     preparedCheckout: () => true,
     exec: async (command, childEnv, line) => {
       ran.push({ command, env: childEnv });
@@ -443,7 +448,7 @@ function fake(root: string, env: NodeJS.ProcessEnv = {}) {
       return statuses[childEnv.FACTORY_PROJECT_ID!] ?? 0;
     },
   };
-  return { deps, lines, errors, ran, statuses, seats };
+  return { deps, lines, errors, ran, statuses, seats, limits };
 }
 
 describe('crewmill project', () => {
@@ -557,6 +562,61 @@ describe('crewmill project', () => {
     expect(read(root).maxSessions).toBeUndefined();
     expect(read(root).projects[0]?.maxSessions).toBeUndefined();
     expect(await projectCommand(['cap', 'a', '0'], f.deps)).toBe(1);
+  });
+
+  test('warns when a cap it sets holds a project below its builder and review limits (issue 266)', async () => {
+    const root = testTempDir('projects-cap-warn-');
+    const f = fake(root);
+    await projectCommand(['add', 'a', 'acme/a'], f.deps);
+    await projectCommand(['add', 'b', 'acme/b'], f.deps);
+    f.limits.a = { maxBuilderSessions: 8, reviewSessions: { g5: 2, g6: 2 } };
+    f.limits.b = { maxBuilderSessions: 2, reviewSessions: { g5: 1, g6: 1 } };
+    f.lines.length = 0;
+    expect(await projectCommand(['cap', 'a', '4'], f.deps)).toBe(0);
+    expect(f.lines).toEqual([
+      'a cap: 4',
+      "warning: a: this project's cap in the installation registry is 4 builder sessions, below its maxBuilderSessions 8, so at most 4 builders run at once; raise it with `crewmill project cap a 8`",
+    ]);
+    // The installation's cap is checked against every enabled project.
+    f.lines.length = 0;
+    expect(await projectCommand(['cap', '6'], f.deps)).toBe(0);
+    expect(f.lines).toEqual([
+      'installation cap: 6',
+      "warning: a: this project's cap in the installation registry is 4 builder sessions, below its maxBuilderSessions 8, so at most 4 builders run at once; raise it with `crewmill project cap a 8`",
+      "warning: a: the installation's cap is 6 builder and review sessions across all projects, below this project's maxBuilderSessions 8 plus its review session limits (G5 2, G6 2), 12 in all; raise it with `crewmill project cap 12`",
+    ]);
+    // Caps that leave room say nothing.
+    f.lines.length = 0;
+    expect(await projectCommand(['cap', '12'], f.deps)).toBe(0);
+    expect(f.lines).toEqual([
+      'installation cap: 12',
+      "warning: a: this project's cap in the installation registry is 4 builder sessions, below its maxBuilderSessions 8, so at most 4 builders run at once; raise it with `crewmill project cap a 8`",
+    ]);
+    f.lines.length = 0;
+    expect(await projectCommand(['cap', 'a', '8'], f.deps)).toBe(0);
+    expect(await projectCommand(['cap', 'b', '2'], f.deps)).toBe(0);
+    expect(f.lines).toEqual(['a cap: 8', 'b cap: 2']);
+    // A cap given at add warns too; a project whose settings cannot be
+    // read is not checked.
+    f.limits.c = { maxBuilderSessions: 3, reviewSessions: { g5: 1, g6: 1 } };
+    f.lines.length = 0;
+    expect(
+      await projectCommand(
+        ['add', 'c', 'acme/c', '--max-sessions', '2'],
+        f.deps,
+      ),
+    ).toBe(0);
+    expect(
+      await projectCommand(
+        ['add', 'd', 'acme/d', '--max-sessions', '1'],
+        f.deps,
+      ),
+    ).toBe(0);
+    expect(f.lines).toEqual([
+      `added c: priority 3, home ${join(root, 'projects/c')}`,
+      "warning: c: this project's cap in the installation registry is 2 builder sessions, below its maxBuilderSessions 3, so at most 2 builders run at once; raise it with `crewmill project cap c 3`",
+      `added d: priority 4, home ${join(root, 'projects/d')}`,
+    ]);
   });
 
   test('lists projects in order with their state', async () => {
@@ -2220,6 +2280,28 @@ describe('the settings of a project that counts towards the cap', () => {
 
   test('are not read from a folder that is not a project checkout', () => {
     expect(reviewedSeats(testTempDir('seats-none-'))).toBeNull();
+  });
+
+  test("give the session limits `project cap` checks, after the installation's operating settings (issue 266)", () => {
+    const root = testTempDir('limits-');
+    const checkout = exampleProjectCheckout(join(root, 'product'));
+    const before = reviewedLimits(checkout, root);
+    expect(before).toEqual({
+      maxBuilderSessions: 12,
+      reviewSessions: expect.objectContaining({
+        g5: expect.any(Number),
+        g6: expect.any(Number),
+      }),
+    });
+    writeFileSync(
+      operationsPath(root, 'acme/shop'),
+      JSON.stringify({ version: 1, current: { maxBuilderSessions: 8 } }),
+    );
+    expect(reviewedLimits(checkout, root)).toEqual({
+      ...before,
+      maxBuilderSessions: 8,
+    });
+    expect(reviewedLimits(testTempDir('limits-none-'), root)).toBeNull();
   });
 });
 

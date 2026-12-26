@@ -1,8 +1,32 @@
 {
   "name": "crewmill",
   "version": "0.0.0",
+  "description": "A software factory that runs agent sessions to build, review and land a GitHub repository's issues",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aminry/crewmill.git"
+  },
   "private": true,
   "type": "module",
+  "bin": {
+    "crewmill": "bin/crewmill.js"
+  },
+  "files": [
+    "bin/",
+    "scripts/",
+    "!scripts/**/test/",
+    "!scripts/**/*.test.ts",
+    "!scripts/testing/",
+    "!scripts/factory/example-project/",
+    "!scripts/factory/contract/",
+    "!scripts/factory/dashboard/check*.ts",
+    "!scripts/factory/dashboard/fixture.ts",
+    "!scripts/**/test_*.py",
+    "!scripts/setup.sh",
+    ".nvmrc",
+    "NOTICE"
+  ],
   "packageManager": "pnpm@10.22.0",
   "engines": {
     "node": "^22.13.0 || >=24"
@@ -11,7 +35,7 @@
     "test": "vitest run --testTimeout=30000",
     "lint": "eslint . --max-warnings 0",
     "format:check": "prettier --check .",
-    "typecheck": "tsc -p .",
+    "typecheck": "tsc -p . && tsc -p tsconfig.bin.json",
     "test:contract": "FACTORY_CONTRACT=1 vitest run --testTimeout=30000",
     "typecheck:contract": "tsc -p tsconfig.contract.json"
   },
@@ -28,6 +52,7 @@
   },
   "dependencies": {
     "ajv": "8.20.0",
+    "smol-toml": "1.9.1",
     "yaml": "2.9.1"
   }
 }

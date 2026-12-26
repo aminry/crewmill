@@ -87,7 +87,9 @@ describe('the room left to start a slot', () => {
         limits({ maxBuilders: 2 }),
         unread,
       ),
-    ).toBe('2 builder sessions run, the cap is 2');
+    ).toBe(
+      '2 builder sessions run, the builder limit is 2 (maxBuilderSessions)',
+    );
     // A seat's second session does not take a first one's place.
     expect(
       roomRefusal(
@@ -107,7 +109,9 @@ describe('the room left to start a slot', () => {
         limits({ caps: { project: 2, siblings: [] } }),
         unread,
       ),
-    ).toBe("2 builder sessions run, the cap is 2 (this project's)");
+    ).toBe(
+      "2 builder sessions run, this project's cap is 2 builder sessions (the installation registry's: crewmill project cap)",
+    );
   });
 
   test('the second-session limit counts the seats that run two', () => {
@@ -118,7 +122,7 @@ describe('the room left to start a slot', () => {
         limits({ maxSecond: 1 }),
         unread,
       ),
-    ).toBe('1 seats run a second session, the most is 1');
+    ).toBe('1 seats run a second session, the most is 1 (maxSecondSessions)');
     // A seat's first session is not a second one.
     expect(
       roomRefusal(
@@ -140,7 +144,7 @@ describe('the room left to start a slot', () => {
         usage({ ownBuilders: 1, siblingBuilders: 2 }),
       ),
     ).toBe(
-      "3 builder sessions run in all projects (2 in the others), the installation's cap is 3",
+      "3 builder sessions run in all projects (2 in the others), the installation's cap is 3 builder and review sessions (crewmill project cap)",
     );
     expect(
       roomRefusal(
@@ -155,7 +159,7 @@ describe('the room left to start a slot', () => {
         }),
       ),
     ).toBe(
-      "2 sessions run in all projects (1 builder, 1 review, reserving 1 for queued reviews), the installation's cap is 3",
+      "2 sessions run in all projects (1 builder, 1 review, reserving 1 for queued reviews), the installation's cap is 3 builder and review sessions (crewmill project cap)",
     );
     expect(
       roomRefusal(
@@ -255,7 +259,7 @@ describe("a takeover's seat start", () => {
       builder(4, 'lead'),
     ];
     expect(refusal(sessions, { maxBuilders: 1 })).toBe(
-      '1 builder sessions run, the cap is 1',
+      '1 builder sessions run, the builder limit is 1 (maxBuilderSessions)',
     );
     expect(refusal(sessions, { maxBuilders: 2 })).toBe(null);
   });
@@ -311,7 +315,7 @@ describe("a takeover's seat start", () => {
     writeFileSync(join(paths.root, REVIEW_ROLLOUT), '');
     const sessions = [builder(1, first!)];
     expect(refusal(sessions, { caps: { installation: 2, siblings: [] } })).toBe(
-      "1 sessions run in all projects (1 builder, 0 review, reserving 1 for reviews), the installation's cap is 2",
+      "1 sessions run in all projects (1 builder, 0 review, reserving 1 for reviews), the installation's cap is 2 builder and review sessions (crewmill project cap)",
     );
     expect(refusal(sessions, { caps: { installation: 3, siblings: [] } })).toBe(
       null,

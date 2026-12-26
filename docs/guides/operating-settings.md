@@ -47,6 +47,8 @@ Set an individual `queueGate` field to `null` to restore its default, or set `"q
 The patch also accepts `"mainSafety": { "dueMinutes": 30, "dueLandings": 5, "revert": true }` to override the post-merge main safety-net cadence and automatic revert switch for the selected project.
 Set an individual `mainSafety` field to `null` to restore its default, or set `"mainSafety": null` to restore all main safety-net defaults.
 A project can also supply defaults under `mainSafety` in `.factory/project.yml`.
+The patch also accepts `"sessions": { "retentionDays": 60 }`, the days an archived session of the project's team is kept before the opt-in session retention pass may delete it (an integer from 14 to 3650, default 30; see [Session retention](../../scripts/factory/README.md#session-retention)).
+Set `"sessions": null` to restore the default, which a project can also supply under `sessions` in `.factory/project.yml`.
 The patch also accepts `"reviewSessions"` to override the per-role review session limit (default 6 per role), with `"maxPerRole"` for the shared limit and optional `"g5"` and `"g6"` overrides (each an integer from 1 to 99, for example `{"reviewSessions":{"g5":10,"g6":8}}`).
 A per-role limit (`g5` or `g6`) takes precedence over `maxPerRole`, whether it comes from `.factory/project.yml` or `crewmill config apply`.
 Set an individual `reviewSessions` field to `null` to restore its default, or set `"reviewSessions": null` to restore all review session defaults.
@@ -56,6 +58,7 @@ When neither sets one, the factory takes the one Paseo project whose folder is `
 Set an individual `local` field to `null` to restore the project file's value or the derived one.
 The installation's total session cap (`maxSessions` in `projects.json`) counts fresh review sessions alongside builders and serializes capped fresh builder and review starts across jobs and sibling projects through `installation-launch.lock` and a short-lived `installation-launches.json` record in the installation root, so raising a per-role review limit or racing at the final slot cannot exceed the installation cap (in-place replacements of existing sessions start their successor before archiving the predecessor and are outside this lock).
 Builders reserve room for queued reviews and at least one review slot when review sessions are enabled, and one review may still start if builders already fill the cap with no review running.
+When the installation registry caps the project below its settings (its own `maxSessions` below `maxBuilderSessions`, or the registry's below `maxBuilderSessions` plus the G5 and G6 review session limits), `crewmill config apply` prints a `warning:` line for each cap, `crewmill config show` lists it under `warnings`, and `crewmill status` shows it as a `Session cap:` line, each naming both values and the `crewmill project cap` command that raises the cap.
 Model routes list the role's reviewed choices; the order is the tie-break when accounts are within the router's band of each other.
 Builder roles can use `sol`, `neon` and `sonnet`.
 The desk can use `antigravity-opus`, `opus` and `astra`.
