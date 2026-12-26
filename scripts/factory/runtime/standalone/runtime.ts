@@ -206,6 +206,7 @@ export function createStandaloneRuntime(
       refuse(
         `no host ${JSON.stringify(host)} is listed in ${INSTALLATION_SETTINGS_FILE}`,
       );
+    if (what === 'sessions') return;
     throw new RuntimeError(
       `the standalone runtime cannot run ${what} on host ${host} yet: it runs them only on this installation's host (${LOCAL_HOST})`,
       { reason: 'not-implemented' },
@@ -226,7 +227,9 @@ export function createStandaloneRuntime(
     if (!spec.role) refuse('a session needs a role');
     // What the CLI loads is decided by its turns' environment, the session's
     // own variables (`HOME` included) over the runtime's.
-    const hostRefusal = adapter.hostRefusal({ ...env, ...spec.env });
+    const hostRefusal =
+      hostOf(spec) === LOCAL_HOST &&
+      adapter.hostRefusal({ ...env, ...spec.env });
     if (hostRefusal) refuse(hostRefusal);
     // A role this CLI cannot give its servers or tools would hold at its first
     // turn; a roles file that does not parse holds every turn, so it is the
@@ -258,7 +261,10 @@ export function createStandaloneRuntime(
       (!Number.isInteger(spec.waitSeconds) || spec.waitSeconds <= 0)
     )
       refuse('invalid waitSeconds');
-    if (typeof spec.workspace !== 'string') {
+    if (hostOf(spec) !== LOCAL_HOST) {
+      if (typeof spec.workspace !== 'string' || !isAbsolute(spec.workspace))
+        refuse('remote session requires an absolute runner folder');
+    } else if (typeof spec.workspace !== 'string') {
       const { folder } = spec.workspace;
       if (
         !isAbsolute(folder) ||
@@ -310,7 +316,10 @@ export function createStandaloneRuntime(
 
     start(spec: SessionSpec): StartedSession {
       const { labels, sessionEnv } = checkStart(spec);
-      const place = placeWorkspace(spec.workspace);
+      const place =
+        hostOf(spec) === LOCAL_HOST
+          ? placeWorkspace(spec.workspace)
+          : { cwd: spec.workspace as string, workspaceId: undefined };
       const at = now().toISOString();
       const record: SessionRecord = {
         version: 1,
@@ -320,6 +329,7 @@ export function createStandaloneRuntime(
         labels,
         entry: { ...spec.entry },
         cwd: place.cwd,
+        ...(hostOf(spec) !== LOCAL_HOST ? { host: hostOf(spec) } : {}),
         ...(place.workspaceId ? { workspaceId: place.workspaceId } : {}),
         env: sessionEnv,
         ...(spec.interactive ? { interactive: true as const } : {}),

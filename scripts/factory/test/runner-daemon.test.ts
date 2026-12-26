@@ -237,3 +237,39 @@ it('guards launch inputs and consumes an interrupted key after exit', () => {
   writeFileSync(join(dir, 'last'), 'broken');
   expect(run({ version: 1, op: 'work', session })).toHaveProperty('work');
 });
+
+it('a batch isolates missing keys and accepts only poll fields from a cursor', () => {
+  const home = realpathSync(testTempDir('batch-'));
+  const handle = handler(home, 100);
+  const turn = { session: 'session', n: 1 };
+  const cursor = { turn, output: 0, stderr: 0 };
+  const dir = join(home, 'sessions', 'session', 'turns', '1');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'pid'), '-1');
+  const disguised = { ...cursor, op: 'hello', version: 2 };
+  expect(
+    handle({
+      version: 1,
+      op: 'batch',
+      turns: [{ ...cursor, turn: { ...turn, n: 2 } }, disguised],
+    }),
+  ).toEqual([
+    { turn: { ...turn, n: 2 }, output: 0, stderr: 0, data: { missing: true } },
+    { ...cursor, data: { pid: 0, running: false, output: '', stderr: '' } },
+  ]);
+  expect(() =>
+    handle({ version: 1, op: 'batch', turns: null as never }),
+  ).toThrow('invalid batch');
+});
+
+it('a stop delivered before a delayed launch fences the key', () => {
+  const home = realpathSync(testTempDir('stop-'));
+  const handle = handler(home, 100);
+  const turn = { session: 'session', n: 1 };
+  expect(handle({ version: 1, op: 'signal', turn, signal: 'SIGKILL' })).toEqual(
+    { pid: 0, running: false },
+  );
+  expect(() =>
+    handle({ version: 1, op: 'start', launch: { ...turn } as never }),
+  ).toThrow('cancelled turn');
+});

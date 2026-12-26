@@ -51,7 +51,8 @@ export interface TurnLaunch {
   folder: string;
 }
 
-export type TurnStart = { pid: number } | { error: string };
+export type TurnStart =
+  { pid: number } | { error: string; retryLater?: boolean };
 
 export interface TurnHost {
   /** The host's ID in records and listings; `local` for the installation's own. */
@@ -84,7 +85,9 @@ export interface TurnHost {
    * turns too: a host also sends SIGKILL then to what a SIGTERM reached below
    * a stopped CLI once the grace period has passed, whatever its CLI did.
    */
-  poll(turns: readonly TurnRef[]): boolean[];
+  poll(
+    turns: readonly TurnRef[],
+  ): (boolean | 'missing' | 'draining' | 'unavailable')[];
   /**
    * Signal a running turn's process group and every process below its CLI. A
    * SIGTERM's reach gets SIGKILL after the grace period (`poll`).

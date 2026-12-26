@@ -26,8 +26,10 @@ import { sessionWork } from './session-work.ts';
 import { realRunner } from './runner.ts';
 
 type Key = Pick<TurnRef, 'session' | 'n'>;
+export type Cursor = { turn: Key; output: number; stderr: number };
 export type Request = { version: number } & (
   | { op: 'hello' }
+  | { op: 'batch'; turns: Cursor[] }
   | { op: 'start'; launch: TurnLaunch }
   | { op: 'poll'; turn: Key; output: number; stderr: number }
   | { op: 'signal'; turn: Key; signal: 'SIGTERM' | 'SIGKILL' }
@@ -190,11 +192,29 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
     }
     return { pid, running };
   }
-  return (r: Request) => {
+  function handle(r: Request): unknown {
     if (r.version !== 1) throw Error('runner requires version 1');
     const { blocks, bavail } = statfsSync(home);
     const usedPct = 100 * (1 - bavail / blocks);
     switch (r.op) {
+      case 'batch':
+        if (!Array.isArray(r.turns)) throw Error('invalid batch');
+        return r.turns.map(({ turn, output, stderr }) => {
+          try {
+            const data = handle({
+              version: 1,
+              op: 'poll',
+              turn,
+              output,
+              stderr,
+            });
+            return { turn, output, stderr, data };
+          } catch (error) {
+            if ((error as Error).message === 'unknown turn')
+              return { turn, output, stderr, data: { missing: true } };
+            return { turn, output, stderr, data: { unavailable: true } };
+          }
+        });
       case 'hello':
         return { home, platform: process.platform, version: 1 };
       case 'leaders':
@@ -237,6 +257,9 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
           writeWhole(last, String(previous));
           rmSync(pending);
         }
+        const cancelled = join(dir, 'cancelled');
+        check(cancelled);
+        if (existsSync(cancelled)) throw Error('cancelled turn');
         if (l.n < previous) throw Error('stale turn');
         if (l.n === previous) return state(l);
         if (previous >= 0 && state({ session: l.session, n: previous }).running)
@@ -248,16 +271,26 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
           };
         if (l.folder !== dir) throw Error('invalid folder');
         if (l.cwd !== home) check(l.cwd);
-        for (const name of ['pid', 'launch', 'output.jsonl', 'stderr.log'])
+        for (const name of [
+          'pid',
+          'launch',
+          'cancelled',
+          'output.jsonl',
+          'stderr.log',
+        ])
           check(join(dir, name));
         for (const file of l.files) {
           check(file.path);
           if (
             file.path !== host.mcpConfigPath(l.session) &&
             (!file.path.startsWith(dir + sep) ||
-              ['pid', 'launch', 'output.jsonl', 'stderr.log'].includes(
-                file.path.slice(dir.length + 1).split(sep)[0]!,
-              ))
+              [
+                'pid',
+                'launch',
+                'cancelled',
+                'output.jsonl',
+                'stderr.log',
+              ].includes(file.path.slice(dir.length + 1).split(sep)[0]!))
           )
             throw Error('reserved path');
         }
@@ -284,6 +317,8 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         }
         const result = (() => {
           try {
+            const refusal = host.refusal(l.provider, l.variables);
+            if (refusal) return { error: refusal };
             return host.start(l);
           } catch (error) {
             failedStart();
@@ -312,6 +347,17 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
       case 'signal': {
         if (!['SIGTERM', 'SIGKILL'].includes(r.signal))
           throw Error('invalid signal');
+        // A lost start may still be in flight. Fence its key even if no pid arrived.
+        if (r.signal === 'SIGKILL') {
+          const dir = turnPath(r.turn.session, r.turn.n);
+          const marker = join(dir, 'cancelled');
+          check(marker);
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          writeWhole(marker, '1');
+          const pid = join(dir, 'pid');
+          check(pid);
+          if (!existsSync(pid)) return { running: false, pid: 0 };
+        }
         const current = state(r.turn);
         if (current.running && ['SIGTERM', 'SIGKILL'].includes(r.signal))
           host.signal({ ...r.turn, pid: current.pid }, r.signal);
@@ -320,7 +366,8 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
       default:
         throw Error('unknown operation');
     }
-  };
+  }
+  return handle;
 }
 
 export function privateHome(home: string) {
