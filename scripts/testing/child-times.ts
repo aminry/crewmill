@@ -43,17 +43,20 @@ export function installChildTimes() {
     'execFile',
     'fork',
   ] as const;
+  // Node's exec delegates to the exported execFile. Count the outer launch once.
+  let launching = false;
   for (const api of apis) {
     const original = childProcess[api];
     const wrapped = new Proxy(original, {
       apply(target, receiver, args) {
         const test = TestRunner.getCurrentTest();
-        if (!test || test.concurrent)
+        if (launching || !test || test.concurrent)
           return Reflect.apply(target, receiver, args);
         const time: ChildTime = { api };
         (test.meta.contractChildren ??= []).push(time);
         const start = performance.now();
         try {
+          launching = true;
           const result = Reflect.apply(target, receiver, args);
           if (result instanceof ChildProcess) {
             const done = () => {
@@ -75,6 +78,8 @@ export function installChildTimes() {
               : undefined,
           );
           throw error;
+        } finally {
+          launching = false;
         }
       },
     });

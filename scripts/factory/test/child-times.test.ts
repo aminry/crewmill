@@ -1,4 +1,5 @@
 import childProcess, {
+  exec,
   execFileSync,
   spawn,
   spawnSync,
@@ -91,3 +92,12 @@ test.each([
     }
   },
 );
+
+test('exec delegates to execFile but records just one child per call', async () => {
+  await once(exec('exit 0'), 'close');
+  await once(childProcess.execFile(process.execPath, ['-v']), 'close');
+  expect(TestRunner.getCurrentTest()?.meta.contractChildren).toEqual([
+    { api: 'exec', ms: expect.any(Number) },
+    { api: 'execFile', ms: expect.any(Number) },
+  ]);
+});
