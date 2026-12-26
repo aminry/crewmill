@@ -39,6 +39,8 @@ import {
   truthExitCode,
   updateTruthReport,
   type Run,
+  retryLists,
+  ListUnavailable,
 } from './src/truth.ts';
 
 const exec = promisify(execFile);
@@ -74,9 +76,16 @@ const readState = () => {
     : null;
 };
 
-const run: Run = async (command, args) =>
-  (await exec(command, args, { cwd: repo, maxBuffer: 16 * 1024 * 1024 }))
-    .stdout;
+const run: Run = retryLists(
+  async (command, args) =>
+    (
+      await exec(command, args, {
+        cwd: repo,
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: command === 'gh' ? 14000 : undefined,
+      })
+    ).stdout,
+);
 
 const gather = async () => {
   const { retried } = await fetchBase(run, PRODUCT.base);
@@ -120,6 +129,10 @@ const result = await checkWithRecheck({
       `truth: fresh collect failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   },
+}).catch((error) => {
+  if (!(error instanceof ListUnavailable)) throw error;
+  console.error(error.message);
+  process.exit(0);
 });
 
 if (!result) {

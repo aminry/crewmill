@@ -351,13 +351,17 @@ const TRAIN = /^(?:Hand )?Train (\d+):/;
  * shifts the rest down, so one can be met twice (kept once) or move ahead of the
  * pages already read (page 1 is read again).
  */
-export async function mergedSince(run: Run, since: number) {
+export async function mergedSince(
+  run: Run,
+  since: number,
+  base = PRODUCT.base,
+) {
   const found = new Map<number, Truth['mergedPulls'][number]>();
   const read = async (page: number) => {
     const listed = JSON.parse(
       await run('gh', [
         'api',
-        `repos/${REPO}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=${page}`,
+        `repos/${REPO}/pulls?state=closed&base=${encodeURIComponent(base)}&sort=updated&direction=desc&per_page=100&page=${page}`,
       ]),
     ) as {
       number: number;
@@ -847,4 +851,42 @@ export function updateTruthReport(
     },
     { timeoutMs },
   );
+}
+
+export class ListUnavailable extends Error {}
+
+export function retryLists(
+  run: Run,
+  pause = (ms: number) =>
+    new Promise<void>((resolve) => setTimeout(resolve, ms)),
+): Run {
+  let answered = false;
+  return async (command, args) => {
+    const list =
+      command === 'gh' &&
+      ((args[0] === 'api' && args[1]?.startsWith(`repos/${REPO}/pulls?`)) ||
+        (args[0] === 'run' && args[1] === 'list'));
+    if (!list) return run(command, args);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const output = await run(command, args);
+        answered = true;
+        return output;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const transient =
+          /HTTP 5\d\d|timeout|timed out|ETIMEDOUT|secondary rate limit/i.test(
+            message,
+          ) ||
+          (answered && /HTTP 404/i.test(message)) ||
+          (error as { killed?: boolean })?.killed;
+        if (!transient) throw error;
+        if (attempt === 2)
+          throw new ListUnavailable(
+            `truth: gh ${args.join(' ')}: ${message.trim().split(/\r?\n/).at(-1)}`,
+          );
+        await pause(5000 * (attempt + 1));
+      }
+    }
+  };
 }

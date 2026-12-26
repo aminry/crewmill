@@ -1630,3 +1630,24 @@ describe('fetchBase', () => {
     expect(waits).toEqual([]);
   });
 });
+
+test.each([1, 3])('closed list handles %i failed reads', async (failures) => {
+  const { retryLists, mergedSince, ListUnavailable } =
+    await import('../src/truth.ts');
+  let calls = 0;
+  const read = retryLists(
+    async (_, args) => {
+      if (args[1].includes('state=closed')) {
+        expect(args[1]).toContain('base=release%2Fnext&');
+        if (++calls <= failures) throw new Error('gh: Not Found (HTTP 404)');
+      }
+      return '[]';
+    },
+    async () => {},
+  );
+  await read('gh', ['api', `repos/${PRODUCT_REPO}/pulls?state=open`]);
+  const result = mergedSince(read, 0, 'release/next');
+  if (failures === 3) await expect(result).rejects.toThrow(ListUnavailable);
+  else await expect(result).resolves.toEqual([]);
+  expect(calls).toBe(failures + 1 > 3 ? 3 : 2);
+});
