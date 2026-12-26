@@ -606,6 +606,13 @@ function paseoReads(args: readonly string[]) {
   )
     return true;
   if (
+    args.length === 3 &&
+    args[0] === 'inspect' &&
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(args[1]!) &&
+    args[2] === '--json'
+  )
+    return true;
+  if (
     args.length === 4 &&
     args[0] === 'provider' &&
     args[1] === 'models' &&
