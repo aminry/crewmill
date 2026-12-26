@@ -52,12 +52,15 @@ A Mac with Homebrew's pnpm never shows this, since that pnpm switches to the pin
 An installer checks each tool a job runs with `command -v` and gives the job a `PATH` of their folders.
 Prepending each folder in turn let a later tool's folder shadow an earlier one: on a hosted Ubuntu runner `/usr/bin`, which holds git and curl, came ahead of the folder of the `gh` found first, so the collect job ran the system's `gh` (found by `Setup on Linux`, issue 315).
 `job_path` (`scripts/factory/project-env.sh`) lists each tool's folder once, in the installing shell's `PATH` order, so every tool resolves in the job to the very program the installer found; `scripts/factory/test/job-path.test.ts` holds it.
+It matches a folder to a `PATH` entry as bash searches the entry (a leading `~`, repeated slashes, links), and stops the installer, naming the tool, when no entry names a found folder or the job's `PATH` would run another copy.
 
 ## Check a real install on Linux
 
 The second step of `Setup on Linux` (`scripts/ci/linux-install.ts`) applies the `installation` step for real, as a new user from their home folder, and then lets the collect job publish the next release from `/`.
 It makes that user with `useradd` and `loginctl enable-linger`, so the install gets a home folder, a Corepack cache and a systemd user manager of its own, and removes the user at the end (`--keep` keeps it, to look into a failure).
 A scratch `HOME` for the caller's own user would not do: that user's systemd reads units from the real home, not from the scratch one.
+A hosted runner's `/etc/environment` gives every user manager the runner user's `XDG_CONFIG_HOME`, which a new user cannot read (git and pnpm warn of `Permission denied`).
+`systemctl --user unset-environment` does not remove a value the manager inherited, so the check sets the XDG default, the new user's own `~/.config`, with `set-environment` and checks that a unit started by `systemd-run` sees it.
 It needs passwordless sudo, so run it in a Lima VM or on a CI runner, never on a machine whose own installation you want to keep.
 A shallow checkout (CI's) is copied into the factory's bare repository as one commit with no parent, since `update.sh`'s local clone of a shallow app lacks the commit it fetched.
 

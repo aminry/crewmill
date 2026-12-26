@@ -79,37 +79,106 @@ pnpm_install_in() {
 # folders. So every tool resolves in the job to the very program found here:
 # a later tool's folder (git's /usr/bin) can never shadow an earlier one's
 # copy (a newer gh in a user folder), as prepending each folder in turn did.
+# A PATH entry is read as bash searches it (a leading ~, repeated slashes,
+# links), and a found folder no entry names, or a tool the job PATH would run
+# another copy of, stops the installer naming the tool.
 #   path=$(job_path <installer> <tool>...)
 job_path() {
   job_path_name=$1
   shift
+  job_path_tab=$(printf '\t')
+  # Each tool's folder, as found and as resolved: "<resolved><TAB><found>".
   job_path_found=
   for job_path_tool in "$@"; do
-    job_path_program=$(command -v -- "$job_path_tool") || {
-      echo "$job_path_name: $job_path_tool is not on PATH" >&2
-      return 1
-    }
-    case $job_path_program in
-      /*) ;;
-      *)
-        echo "$job_path_name: $job_path_tool is not a program on PATH ($job_path_program)" >&2
-        return 1
-        ;;
-    esac
-    job_path_found="$job_path_found:$(dirname -- "$job_path_program")"
+    job_path_program=$(job_path_program "$job_path_name" "$job_path_tool") || return 1
+    job_path_folder=$(job_path_trim "${job_path_program%/*}")
+    job_path_real=$(job_path_folder "$job_path_folder") || job_path_real=
+    job_path_found="$job_path_found$job_path_real$job_path_tab$job_path_folder
+"
   done
-  job_path_found="$job_path_found:"
   job_path_dirs=
   job_path_rest=$PATH:
   while [ -n "$job_path_rest" ]; do
     job_path_entry=${job_path_rest%%:*}
     job_path_rest=${job_path_rest#*:}
-    [ "$job_path_entry" = / ] || job_path_entry=${job_path_entry%/}
-    case $job_path_found in *":$job_path_entry:"*) ;; *) continue ;; esac
-    case ":$job_path_dirs:" in *":$job_path_entry:"*) continue ;; esac
-    job_path_dirs="$job_path_dirs:$job_path_entry"
+    job_path_real=$(job_path_folder "$job_path_entry") || continue
+    while IFS=$job_path_tab read -r job_path_resolved job_path_folder; do
+      [ -n "$job_path_folder" ] && [ "$job_path_resolved" = "$job_path_real" ] || continue
+      case ":$job_path_dirs:" in
+        *":$job_path_folder:"*) ;;
+        *) job_path_dirs="$job_path_dirs:$job_path_folder" ;;
+      esac
+    done <<EOF
+$job_path_found
+EOF
   done
-  printf '%s\n' "${job_path_dirs#:}:/usr/bin:/bin:/usr/sbin:/sbin"
+  job_path_dirs=${job_path_dirs#:}
+  for job_path_tool in "$@"; do
+    job_path_program=$(job_path_program "$job_path_name" "$job_path_tool") || return 1
+    job_path_folder=$(job_path_trim "${job_path_program%/*}")
+    case ":$job_path_dirs:" in
+      *":$job_path_folder:"*) ;;
+      *)
+        echo "$job_path_name: $job_path_tool is in $job_path_folder, which no PATH entry names as written; put that folder on PATH" >&2
+        return 1
+        ;;
+    esac
+    job_path_runs=$(PATH=$job_path_dirs command -v -- "$job_path_tool") || job_path_runs=
+    # The same file, however each spells its folder.
+    if [ -z "$job_path_runs" ] ||
+      [ "$(job_path_folder "${job_path_runs%/*}")" != "$(job_path_folder "$job_path_folder")" ]; then
+      echo "$job_path_name: a job would run $job_path_tool as ${job_path_runs:-nothing}, not $job_path_program" >&2
+      return 1
+    fi
+  done
+  # Then the system folders a tool's own folder does not already name.
+  for job_path_folder in /usr/bin /bin /usr/sbin /sbin; do
+    case ":$job_path_dirs:" in
+      *":$job_path_folder:"*) ;;
+      *) job_path_dirs="$job_path_dirs:$job_path_folder" ;;
+    esac
+  done
+  printf '%s\n' "${job_path_dirs#:}"
+}
+
+# The program a tool is, as this shell finds it: an absolute path, or a refusal.
+job_path_program() {
+  job_path_one=$(command -v -- "$2") || {
+    echo "$1: $2 is not on PATH" >&2
+    return 1
+  }
+  case $job_path_one in
+    /*) printf '%s\n' "$job_path_one" ;;
+    *)
+      echo "$1: $2 is not a program on PATH ($job_path_one)" >&2
+      return 1
+      ;;
+  esac
+}
+
+# A folder without trailing slashes; / stays /.
+job_path_trim() {
+  job_path_trimmed=$1
+  while :; do
+    case $job_path_trimmed in
+      */) job_path_trimmed=${job_path_trimmed%/} ;;
+      *) break ;;
+    esac
+  done
+  printf '%s\n' "${job_path_trimmed:-/}"
+}
+
+# A PATH entry's folder as bash searches it: a leading ~ is the home folder,
+# then the folder with its links resolved; nothing for an entry that is no
+# folder (an empty entry, a relative one, one that does not exist).
+job_path_folder() {
+  # shellcheck disable=SC2088 # a literal ~, which bash expands when it searches
+  case $1 in
+    "~") set -- "$HOME" ;;
+    "~/"*) set -- "$HOME/${1#"~/"}" ;;
+  esac
+  case $1 in /*) ;; *) return 1 ;; esac
+  (CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P)
 }
 
 ensure_factory_dependencies() {

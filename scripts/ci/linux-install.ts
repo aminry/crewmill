@@ -456,9 +456,9 @@ function outside(keep: boolean): number {
         ],
         { stdio: 'inherit' },
       ).status;
-    let ready = false;
-    for (let second = 0; second < 60 && !ready; second++) {
-      ready = spawnSync(
+    // Runs systemctl or systemd-run against the new user's own manager.
+    const manager = (...command: string[]) =>
+      spawnSync(
         'sudo',
         [
           '-n',
@@ -466,35 +466,54 @@ function outside(keep: boolean): number {
           user,
           'env',
           `XDG_RUNTIME_DIR=/run/user/${uid}`,
-          'systemctl',
-          '--user',
-          'show',
-          '--property=Version',
+          ...command,
         ],
         { encoding: 'utf8' },
+      );
+    let ready = false;
+    for (let second = 0; second < 60 && !ready; second++) {
+      ready = manager(
+        'systemctl',
+        '--user',
+        'show',
+        '--property=Version',
       ).stdout.startsWith('Version=');
       if (!ready) sleep(1_000);
     }
-    // A hosted runner's /etc/environment gives every user manager the runner
-    // user's XDG_CONFIG_HOME, which a new machine's user does not have.
-    spawnSync(
-      'sudo',
-      [
-        '-n',
-        '-u',
-        user,
-        'env',
-        `XDG_RUNTIME_DIR=/run/user/${uid}`,
-        'systemctl',
-        '--user',
-        'unset-environment',
-        'XDG_CONFIG_HOME',
-      ],
-      { encoding: 'utf8' },
-    );
     if (!ready) {
       console.error(
         `linux-install: ${user}'s systemd user manager did not start`,
+      );
+      return 1;
+    }
+    // A hosted runner's /etc/environment gives every user manager the runner
+    // user's XDG_CONFIG_HOME, which a new machine's user does not have.
+    // `unset-environment` leaves that inherited value in every unit, so set
+    // the XDG default, the new user's own ~/.config, and check that a unit
+    // sees it.
+    const config = `${home}/.config`;
+    const set = manager(
+      'systemctl',
+      '--user',
+      'set-environment',
+      `XDG_CONFIG_HOME=${config}`,
+    );
+    const seen = manager(
+      'systemd-run',
+      '--user',
+      '--wait',
+      '--pipe',
+      '--quiet',
+      'printenv',
+      'XDG_CONFIG_HOME',
+    );
+    if (
+      set.status !== 0 ||
+      seen.status !== 0 ||
+      seen.stdout.trim() !== config
+    ) {
+      console.error(
+        `linux-install: ${user}'s jobs would not use ${config} as XDG_CONFIG_HOME (they see ${JSON.stringify(seen.stdout.trim())}): ${set.stderr}${seen.stderr}`,
       );
       return 1;
     }

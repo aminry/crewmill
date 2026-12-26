@@ -3,8 +3,8 @@
 // folder of another tool holds a copy too (issue 315's CI run: the runner's
 // /usr/bin/gh, beside git, shadowed the gh found first).
 import { spawnSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -25,7 +25,7 @@ function folders(layout: Record<string, string[]>) {
   return made;
 }
 
-function jobPath(path: string, ...tools: string[]) {
+function jobPath(path: string, tools: string[], home = '/nonexistent') {
   return spawnSync(
     '/bin/bash',
     [
@@ -36,16 +36,32 @@ function jobPath(path: string, ...tools: string[]) {
       'test-installer',
       ...tools,
     ],
-    { env: { PATH: path }, encoding: 'utf8' },
+    { env: { PATH: path, HOME: home }, encoding: 'utf8' },
   );
 }
 
-/** Which folder's copy a tool runs from, under a PATH. */
-const which = (path: string, tool: string) =>
-  spawnSync('/bin/sh', ['-c', `command -v ${tool}`], {
-    env: { PATH: path },
+/** Which program a tool runs as, under a PATH, as bash finds it. */
+const which = (path: string, tool: string, home = '/nonexistent') =>
+  spawnSync('/bin/bash', ['-c', `command -v ${tool}`], {
+    env: { PATH: path, HOME: home },
     encoding: 'utf8',
   }).stdout.trim();
+
+/** A job PATH that runs each tool as the caller's shell finds it, with no empty entry. */
+function expectSamePrograms(
+  caller: string,
+  path: string,
+  tools: string[],
+  home?: string,
+) {
+  // The same program, however each PATH spells its folder (each stand-in
+  // links to one shared shim, so the folder decides, not the file's target).
+  const program = (found: string) =>
+    join(realpathSync(dirname(found)), basename(found));
+  for (const tool of tools)
+    expect(program(which(path, tool))).toBe(program(which(caller, tool, home)));
+  expect(path.split(':')).not.toContain('');
+}
 
 test('each tool resolves in the job to the program the installer found, whatever the order of the tools', () => {
   // A newer gh in a user folder; git and curl in another folder that also
@@ -61,11 +77,10 @@ test('each tool resolves in the job to the program the installer found, whatever
     ['gh', 'git', 'curl', 'pnpm'],
     ['pnpm', 'curl', 'git', 'gh'],
   ]) {
-    const result = jobPath(caller, ...tools);
+    const result = jobPath(caller, tools);
     expect([result.status, result.stderr]).toEqual([0, '']);
     const path = result.stdout.trim();
-    for (const tool of tools)
-      expect(which(path, tool)).toBe(which(caller, tool));
+    expectSamePrograms(caller, path, tools);
     expect(which(path, 'gh')).toBe(join(at.user!, 'gh'));
     // Each folder once, in the caller's order, then the system folders.
     expect(path).toBe(
@@ -76,23 +91,73 @@ test('each tool resolves in the job to the program the installer found, whatever
 
 test('a folder named twice, or with a trailing slash, is listed once', () => {
   const at = folders({ tools: ['gh', 'git'] });
-  const result = jobPath(`${at.tools}/:${at.tools}:/usr/bin:/bin`, 'gh', 'git');
+  const result = jobPath(`${at.tools}/:${at.tools}:/usr/bin:/bin`, [
+    'gh',
+    'git',
+  ]);
   expect(result.status).toBe(0);
   expect(result.stdout.trim()).toBe(
     `${at.tools}:/usr/bin:/bin:/usr/sbin:/sbin`,
   );
 });
 
+test('a tool found in a system folder lists that folder once, in its place', () => {
+  // git and curl from the system, as on a Linux machine, after a user's gh.
+  const at = folders({ user: ['gh'] });
+  const result = jobPath(`${at.user}:/usr/bin:/bin`, ['gh', 'env']);
+  expect(result.status).toBe(0);
+  expect(result.stdout.trim()).toBe(`${at.user}:/usr/bin:/bin:/usr/sbin:/sbin`);
+});
+
 test('a tool that is not on the PATH stops the installer, naming it', () => {
   const at = folders({ tools: ['gh'] });
-  const result = jobPath(
-    `${at.tools}:/usr/bin:/bin`,
+  const result = jobPath(`${at.tools}:/usr/bin:/bin`, [
     'gh',
     'no-such-tool-here',
-  );
+  ]);
   expect(result.status).toBe(1);
   expect(result.stdout).toBe('');
   expect(result.stderr.trim()).toBe(
     'test-installer: no-such-tool-here is not on PATH',
+  );
+});
+
+test('a PATH entry written as bash reads it (a leading ~, repeated slashes) gives the job the folder found', () => {
+  const at = folders({ 'home/.local/bin': ['gh'], other: ['gh', 'git'] });
+  const home = join(at['home/.local/bin']!, '../..');
+  // A common profile line: PATH="~/.local/bin:$PATH", unexpanded.
+  for (const caller of [
+    `~/.local/bin:${at.other}:/usr/bin:/bin`,
+    `${at['home/.local/bin']}//:${at.other}:/usr/bin:/bin`,
+  ]) {
+    // The caller's shell finds the user folder's gh, as the entry spells it.
+    expect(which(caller, 'gh', home).replace(/\/+/g, '/')).toBe(
+      join(at['home/.local/bin']!, 'gh'),
+    );
+    const result = jobPath(caller, ['gh', 'git'], home);
+    expect([result.status, result.stderr]).toEqual([0, '']);
+    expectSamePrograms(caller, result.stdout.trim(), ['gh', 'git'], home);
+  }
+});
+
+test('a found folder that no PATH entry names stops the installer, naming the tool', () => {
+  const at = folders({ tools: ['gh'], elsewhere: ['gh'] });
+  // Bash also expands `~user` entries, which the helper does not read: here
+  // the shell's search answers with a folder that no entry names as written.
+  const result = spawnSync(
+    '/bin/bash',
+    [
+      '-c',
+      `. "$1"; elsewhere=$2; command() { if [ "$*" = "-v -- gh" ]; then echo "$elsewhere/gh"; else builtin command "$@"; fi; }; job_path test-installer gh`,
+      'bash',
+      projectEnv,
+      at.elsewhere!,
+    ],
+    { env: { PATH: `${at.tools}:/usr/bin:/bin` }, encoding: 'utf8' },
+  );
+  expect(result.status).toBe(1);
+  expect(result.stdout).toBe('');
+  expect(result.stderr.trim()).toBe(
+    `test-installer: gh is in ${at.elsewhere}, which no PATH entry names as written; put that folder on PATH`,
   );
 });
