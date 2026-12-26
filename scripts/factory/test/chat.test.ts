@@ -3,7 +3,7 @@
 // reads a turn's output as its CLI writes it; the command sends the owner's
 // lines to the roster's session and shows the reply as it streams, with the
 // real supervisor running a stand-in `claude`.
-import { spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import {
   appendFileSync,
   mkdirSync,
@@ -316,6 +316,7 @@ describe('crewmill chat', () => {
       intervalMs: 100,
       signal: stop.signal,
     });
+    let chat: ChildProcess | undefined;
     try {
       const cli = resolve(import.meta.dirname, '../factory.ts');
       const child = spawn(
@@ -332,6 +333,11 @@ describe('crewmill chat', () => {
           stdio: ['pipe', 'pipe', 'pipe'],
         },
       );
+      chat = child;
+      // Listened for at once: the chat may end while the test still waits.
+      const closed = new Promise<number | null>((done) =>
+        child.on('close', done),
+      );
       let stdout = '';
       let stderr = '';
       child.stdout.setEncoding('utf8').on('data', (chunk) => (stdout += chunk));
@@ -345,9 +351,7 @@ describe('crewmill chat', () => {
       child.stdin.end('what is next? \\\nand after that?\n');
       await until(() => t.store.inbox(t.lead).length === 2);
       writeFileSync(release, '');
-      const code = await new Promise<number | null>((done) =>
-        child.on('close', done),
-      );
+      const code = await closed;
       expect([code, stderr]).toEqual([0, '']);
       const shown = stdout.split('\n');
       expect(shown[0]).toBe(
@@ -381,6 +385,9 @@ describe('crewmill chat', () => {
         realRunner('test', ['-e', join(t.root, 'paseo-called')]).code,
       ).toBe(1);
     } finally {
+      // A test that failed first leaves neither the stand-in nor the chat running.
+      writeFileSync(release, '');
+      if (chat?.exitCode === null) chat.kill();
       stop.abort();
       await supervising;
     }
