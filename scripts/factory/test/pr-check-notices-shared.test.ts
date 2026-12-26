@@ -510,7 +510,7 @@ test('a red contract run on a head tells its owner once beside the check notice,
   expect(output).toEqual([]);
   expect(notices).toEqual([
     green,
-    `Contract runs red for ${subject} at ${head}: Contract: project 1: the contract tests failed, first failing test scripts/factory/contract/hooks.test.ts > hooks > runs, log /factory-home/contract-runs/${head.slice(0, 12)}-p1-abcdef.log. The merge job does not land this head until every contract suite passes on it: read the log, fix the cause and push; a new head runs again. https://github.com/${FACTORY.repo}/pull/${number}`,
+    `Contract runs red for ${subject} at ${head}: Contract: project 1: the contract tests failed, first failing test scripts/factory/contract/hooks.test.ts > hooks > runs, log /factory-home/contract-runs/${head.slice(0, 12)}-p1-abcdef.log. The merge job does not land this head until every contract suite passes on it: read the log and fix the cause; a new head runs again, and so does a suite that failed against a project's default branch once that branch moves. https://github.com/${FACTORY.repo}/pull/${number}`,
   ]);
   expect(told).toEqual([
     expect.stringMatching(

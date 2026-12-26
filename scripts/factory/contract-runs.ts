@@ -18,7 +18,11 @@
 //   - a suite that fails while the host starved it (host-pace.ts) is not
 //     judged: it runs again, up to STARVED_RERUNS times; a queue draft's at
 //     once and only while the rerun fits before the merge queue's check
-//     timeout (rerunSlack), else it is judged on its starved run.
+//     timeout (rerunSlack), else it is judged on its starved run;
+//   - a suite that failed on a pull request or the base branch against the
+//     project's default branch runs again once that branch has moved, at most
+//     once per project commit and PROJECT_RERUNS times (projectRerun): the
+//     project may have landed the change its contract test needed.
 //
 // It posts a commit status per project with only the context and one word
 // (running, passed, failed, not affected), never log text, the project's name
@@ -165,6 +169,16 @@ export interface HeadRecord {
    * draft's check timeout, and how long it took.
    */
   lastStarved?: Record<string, { result: ContractResult; ms: number }>;
+  /**
+   * By context: the last time a failed suite was run again because the
+   * project's default branch moved (projectRerun), from the project commit it
+   * failed on to the one the branch was at, so it runs again at most once per
+   * project commit, and how many times it has, at most PROJECT_RERUNS.
+   */
+  projectReruns?: Record<
+    string,
+    { from: string; to: string; at: string; count?: number }
+  >;
   at: string;
 }
 
@@ -397,6 +411,58 @@ export function rerunSlack(
       slack = Math.min(slack, left);
   });
   return slack;
+}
+
+/**
+ * How many times one head's suite for one project runs again because the
+ * project's default branch moved (projectRerun): a head that fails for its
+ * own reasons would otherwise run again on every commit a busy project lands,
+ * each run holding the contract turn and a head slot of its pass. A project
+ * that lands the change a head needs does so in one or two commits.
+ */
+export const PROJECT_RERUNS = 3;
+
+/**
+ * The commit a project's default branch is at now, as its `HEAD` names it,
+ * or null when it cannot be read.
+ */
+export function projectBranchHead(run: Runner, url: string): string | null {
+  const remote = run('git', ['ls-remote', '--symref', '--', url, 'HEAD'], {
+    timeoutMs: FETCH_TIMEOUT_MS,
+  });
+  if (remote.code || !/^ref: refs\/heads\/\S+\tHEAD$/m.test(remote.stdout))
+    return null;
+  return /^([0-9a-f]{40})\tHEAD$/m.exec(remote.stdout)?.[1] ?? null;
+}
+
+/**
+ * The project commit a failed suite runs again for, or null (issue 265). A
+ * project may land the change its contract test needed for a factory head on
+ * its default branch rather than in a paired pull request, so a suite that
+ * failed against that branch runs again once the branch is at another commit
+ * than the one the run recorded, and once only for each such commit
+ * (`last`, the previous rerun's), PROJECT_RERUNS times at most. A pass that cannot read the branch
+ * (`branchHead` gives null) runs nothing again; `branchHead` is read only for
+ * a failure it could rerun.
+ */
+export function projectRerun(
+  result: ContractResult | undefined,
+  pair: string,
+  branchHead: () => string | null,
+  last?: { to: string; count?: number },
+): string | null {
+  if (
+    (last && (last.count ?? 1) >= PROJECT_RERUNS) ||
+    result?.state !== 'failed' ||
+    pair ||
+    typeof result.project !== 'string' ||
+    !SHA.test(result.project)
+  )
+    return null;
+  const now = branchHead();
+  return now && SHA.test(now) && now !== result.project && now !== last?.to
+    ? now
+    : null;
 }
 
 /** Markdown the factory's own scripts read (review.scriptReadMarkdown, the command reference). */
@@ -961,6 +1027,19 @@ export function contractRuns(deps: ContractRunDeps): boolean {
   };
   // The heads this pass started runs for.
   const startedHeads = new Set<string>();
+  /** Each project's default branch, read at most once a pass (projectRerun). */
+  const branchHeads = new Map<string, string | null>();
+  const branchHeadOf = (target: ContractTarget) => {
+    if (!branchHeads.has(target.context)) {
+      const head = projectBranchHead(run, target.url);
+      if (!head)
+        out(
+          `contract-runs: ${target.context}: cannot read the project's default branch, so no suite that failed against it runs again this pass`,
+        );
+      branchHeads.set(target.context, head);
+    }
+    return branchHeads.get(target.context) ?? null;
+  };
   /**
    * When a queue draft's check timeout takes it out: from when it opened, or
    * when this lane first planned its head, or now.
@@ -1094,6 +1173,49 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     };
     const post = (context: string, status: string, reason?: string) =>
       postStatus(item, record, context, status, reason);
+
+    // A suite that failed against the project's default branch runs again
+    // once that branch has moved (projectRerun). A queue draft with a failed
+    // suite has left the queue, so only pull requests and the base branch.
+    let cleared = false;
+    if (pairs && item.kind !== 'queue')
+      for (const target of deps.targets) {
+        const { context } = target;
+        const result = record.results[context];
+        const last = record.projectReruns?.[context];
+        const to = projectRerun(
+          result,
+          pairs[context] ?? '',
+          () => branchHeadOf(target),
+          last,
+        );
+        if (!to || !result?.project) continue;
+        const count = (last?.count ?? 0) + 1;
+        const why = `it failed on the project's default branch at ${result.project.slice(0, 8)}, which is now at ${to.slice(0, 8)} (project rerun ${count} of ${PROJECT_RERUNS})`;
+        const where = `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${context}`;
+        if (!writes) {
+          out(`${where} would run again, ${why}`);
+          continue;
+        }
+        (record.projectReruns ??= {})[context] = {
+          from: result.project,
+          to,
+          at: at(),
+          count,
+        };
+        delete record.results[context];
+        // A new judgement: the starved reruns count again from none.
+        delete record.starved?.[context];
+        delete record.lastStarved?.[context];
+        out(`${where} runs again, ${why}`);
+        post(context, 'running');
+        cleared = true;
+      }
+    // The aggregate status follows at once, not only once the rerun ends.
+    if (cleared) {
+      settle(item, record);
+      save();
+    }
 
     if (recordComplete(record)) {
       // A status GitHub refused earlier is posted again; nothing runs again.
@@ -1305,7 +1427,13 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           startedHeads.add(item.head);
           post(target.context, 'running');
           save();
-          outcome = runOne(deps, item, target, pairs[target.context] ?? '');
+          outcome = runOne(
+            deps,
+            item,
+            target,
+            pairs[target.context] ?? '',
+            record.projectReruns?.[target.context],
+          );
           // Asked while the turn is held, so no pulls run gets in before an
           // at-once rerun while GitHub answers.
           if (
@@ -1523,6 +1651,8 @@ function runOne(
   item: WorkItem,
   target: ContractTarget,
   pair: string,
+  /** The project move this suite runs again for (projectRerun), if any. */
+  rerun?: { from: string; to: string },
 ): Outcome {
   const { run } = deps;
   mkdirSync(deps.scratch, { recursive: true });
@@ -1536,6 +1666,10 @@ function runOne(
     .slice(0, 6)}.log`;
   const lines: string[] = [];
   const note = (line: string) => lines.push(line);
+  if (rerun)
+    note(
+      `runs again: it failed on the project's default branch at ${rerun.from}, which moved to ${rerun.to}`,
+    );
   const step = (
     name: string,
     command: string,
@@ -1725,6 +1859,9 @@ function runOne(
         reason: 'the project cannot be checked out',
       });
     const projectSha = git(['-C', product, 'rev-parse', 'HEAD']).stdout.trim();
+    note(
+      `project: ${pair ? `${pair} merged into ${projectBase}` : projectBase} at ${projectSha}`,
+    );
     const ran = { factory: merge, project: projectSha };
 
     // Build and test with nothing of the job's own environment.
