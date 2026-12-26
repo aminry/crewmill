@@ -19,7 +19,11 @@ import {
   type HistoryEntry,
   type Reading,
 } from '../usage.ts';
-import { projectUsage, projectionLines } from '../usage-projection.ts';
+import {
+  projectUsage,
+  projectionLines,
+  resetErrors,
+} from '../usage-projection.ts';
 import { PROJECT, REPORT_ONLY_ROLES, REVIEW_ROLES } from '../project.ts';
 
 // The projection is checked against the policy it was written for, not the
@@ -751,4 +755,19 @@ test('an unreadable history file reads as no history', () => {
   const root = testTempDir('shop-usage-history-');
   writeFileSync(join(root, 'usage-history.jsonl'), 'not json\n[1]\n');
   expect(readUsageHistory(root, new Date('2026-12-16T23:10:00Z'))).toEqual([]);
+});
+
+test('scores the forecast before the final day against the last weekly observation', () => {
+  const reset = Date.parse(CODEX_RESET);
+  const readings: Reading[] = [24, 1].map((hours) => ({
+    account: 'codex',
+    window: 'weekly',
+    usedPct: hours === 24 ? 60 : 75,
+    resetsAt: CODEX_RESET,
+    observedAt: new Date(reset - hours * 3600000).toISOString(),
+  }));
+  expect(resetErrors([], readings, 'codex', new Date(reset - 1))).toEqual([]);
+  expect(resetErrors([], readings, 'codex', new Date(reset))).toEqual([
+    expect.stringContaining('-5 pp'),
+  ]);
 });

@@ -336,6 +336,48 @@ const burnText = (value: number | null) =>
   known(value, (rate) => `${Number(rate.toFixed(2))}%/h`);
 
 /** The lines `crewmill capacity` prints under an account. */
+/** Replay the last forecast before the final day without using later readings. */
+export function resetErrors(
+  history: readonly HistoryEntry[],
+  current: UsageReadings,
+  account: string,
+  now: Date,
+): string[] {
+  const readings = weeklyReadings(history, current, account, now);
+  const lines: string[] = [];
+  for (let end = 0; end < readings.length; end++) {
+    const final = readings[end]!;
+    const reset = Date.parse(final.resetsAt);
+    if (
+      reset > now.getTime() ||
+      (readings[end + 1] && sameWindow(readings[end + 1]!, final.resetsAt))
+    )
+      continue;
+    const cutoff = reset - 24 * HOUR;
+    const sample = readings
+      .slice(0, end)
+      .reverse()
+      .find(
+        (one) =>
+          sameWindow(one, final.resetsAt) &&
+          Date.parse(one.observedAt) <= cutoff,
+      );
+    const forecast = sample
+      ? projectUsage([], readings.slice(0, end), new Date(sample.observedAt), [
+          { account, roles: [], paced: true },
+        ])[0]?.projectedPct
+      : null;
+    const error =
+      forecast == null || Date.parse(final.observedAt) <= cutoff
+        ? 'unknown'
+        : Number((forecast - final.usedPct).toFixed(2)) + ' pp';
+    lines.push(
+      `    reset ${final.resetsAt} forecast error (forecast minus last observed use at ${final.observedAt}): ${error}`,
+    );
+  }
+  return lines;
+}
+
 export function projectionLines(
   projection: AccountProjection,
   target = routingSettings(USAGE_POLICY).targetPct,
