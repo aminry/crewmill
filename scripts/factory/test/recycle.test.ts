@@ -5604,6 +5604,180 @@ describe('the capacity router (issue 3403)', () => {
           daemonStatus,
           ...options,
         });
+      test('doctor resumes each open builder and reviewer once on a scratch installation after a restart', async () => {
+        const f = claimant();
+        const { REVIEW_LABEL } = await import('../review-request.ts');
+        const { REVIEW_ROLES, TASK_PROJECT } = await import('../project.ts');
+        const { sessionChecks } = await import('../doctor-sessions.ts');
+        const id = '5e0e0e0e-1111-4222-8333-000000000056';
+        const updatedAt = '2026-12-01T19:00:00Z';
+        const review = {
+          id,
+          repo: FACTORY.repo,
+          number: 12,
+          reviewer: 'g5',
+          proofPlan: false,
+          head: 'a'.repeat(40),
+          requestedAt: updatedAt,
+          startedAt: updatedAt,
+          status: 'active',
+          attempts: 1,
+          agent: NEW,
+          workspace: OLD_WORKSPACE,
+          round: 1,
+        };
+        writeFileSync(
+          join(f.paths.root, 'review-sessions.json'),
+          JSON.stringify([review]),
+        );
+        const builder = {
+          id: OLD,
+          status: 'closed',
+          provider: `${SONNET.provider}/${SONNET.model}`,
+          updatedAt,
+          labels: { team: TASK_PROJECT.team, role: 'backend-a' },
+        };
+        const reviewer = {
+          id: NEW,
+          status: 'closed',
+          updatedAt,
+          workspaceId: OLD_WORKSPACE,
+          labels: {
+            team: TASK_PROJECT.team,
+            role: REVIEW_ROLES.g5.label,
+            [REVIEW_LABEL]: id,
+          },
+        };
+        let open = true;
+        let ready = false;
+        const run: typeof f.deps.run = (command, args, options) => {
+          if (command === 'gh')
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                state: open ? 'open' : 'closed',
+                head: { sha: review.head },
+              }),
+              stderr: '',
+            };
+          if (command === 'paseo' && args[0] === 'ls') {
+            if (!ready) throw new Error('daemon unavailable');
+            return {
+              code: 0,
+              stdout: JSON.stringify([builder, reviewer]),
+              stderr: '',
+            };
+          }
+          return f.deps.run(command, args, options);
+        };
+        const deps = {
+          run,
+          paths: f.paths,
+          program: f.program,
+          now: f.deps.now,
+          runtime: runtimeFor(run, { root: f.paths.root }),
+        };
+        expect(() => sessionChecks(deps)).toThrow(/unavailable/);
+        ready = true;
+        open = false;
+        expect(sessionChecks(deps)).toHaveLength(1);
+        open = true;
+        expect(sessionChecks(deps)).toHaveLength(2);
+        const stale = sessionChecks(deps).at(-1)!.repair!;
+        open = false;
+        await expect(stale.apply()).rejects.toThrow(/changed/);
+        open = true;
+        expect(f.calls.filter((call) => call.includes('send'))).toHaveLength(0);
+        // Rehearse the installed doctor's preview, approvals, audit and second pass.
+        const { runDoctorSteps } = await import('../setup/engine.ts');
+        const { recoveryStep } = await import('../setup/steps/recovery.ts');
+        const step = recoveryStep(run, f.deps.now);
+        const lines: string[] = [];
+        const doctor: import('../setup/engine.ts').EngineDeps = {
+          home: f.paths.root,
+          userHome: f.paths.root,
+          uid: 501,
+          env: {
+            ...process.env,
+            FACTORY_HOME: f.paths.root,
+            FACTORY_INSTALLATION_HOME: f.paths.root,
+            FACTORY_PROGRAM_DIR: f.program,
+            FACTORY_SCRATCH: join(f.paths.root, 'scratch'),
+            FACTORY_PASEO_WORKTREES: join(f.paths.root, 'worktrees'),
+          },
+          steps: [step],
+          run,
+          caller: { kind: 'owner' },
+          io: {
+            now: f.deps.now,
+            interactive: true,
+            out: (line) => lines.push(line),
+            err: (line) => lines.push(line),
+            confirm: async () => true,
+            ask: async () => {
+              throw new Error('unexpected question');
+            },
+            waitForPerson: async () => {
+              throw new Error('unexpected wait');
+            },
+          },
+        };
+        await runDoctorSteps(doctor, { fix: true, dryRun: true });
+        expect(
+          lines.filter((line) => line.includes('repair [lead-safe]')),
+          lines.join('\n'),
+        ).toHaveLength(2);
+        expect(f.calls.filter((call) => call.includes('send'))).toHaveLength(0);
+        await runDoctorSteps(doctor, { fix: true });
+        expect(
+          lines.filter((line) => line.endsWith(': repaired')),
+        ).toHaveLength(2);
+        expect(
+          f.calls
+            .filter((call) => call.includes('send'))
+            .map((call) => call[2]),
+        ).toEqual([OLD, NEW]);
+        expect(sessionChecks(deps)).toHaveLength(0);
+      });
+
+      test('doctor nudges before interrupting and refuses to interrupt after progress', async () => {
+        const f = claimant();
+        const { sessionChecks } = await import('../doctor-sessions.ts');
+        const runtime = runtimeFor(f.deps.run, { root: f.paths.root });
+        const session = {
+          id: OLD,
+          status: 'running',
+          updatedAt: '2026-12-01T19:00:00Z',
+          labels: { team: PROJECT_CONFIG.team, role: 'backend-a' },
+        };
+        let time = Date.parse(NOW);
+        const checks = () =>
+          sessionChecks({
+            run: f.deps.run,
+            paths: f.paths,
+            program: f.program,
+            now: () => new Date(time),
+            runtime: { ...runtime, list: () => [session] },
+          });
+        const first = checks()[0]!.repair!;
+        expect(first.preview).toContain('nudge');
+        await first.apply();
+        expect(checks()).toHaveLength(0);
+        time += 11 * 60_000;
+        const second = checks()[0]!.repair!;
+        expect(second.preview).toContain('recycle');
+        session.updatedAt = new Date(time).toISOString();
+        await expect(second.apply()).rejects.toThrow(/changed/);
+        time += 31 * 60_000;
+        await checks()[0]!.repair!.apply();
+        time += 11 * 60_000;
+        await checks()[0]!.repair!.apply();
+        expect(
+          f.calls.filter((call) => call.includes('send')).at(-1),
+        ).toContain('interrupt');
+        expect(checks()).toHaveLength(0);
+      });
+
       const REVIVED = `due: backend-a (3c7d9fd3): closed while holding claim since before the runtime daemon started at ${STARTED}: revived after a daemon restart`;
       const ASLEEP = 'asleep: holding claim, nothing new (backend-a 3c7d9fd3)';
       const revivals = (paths: Paths) =>

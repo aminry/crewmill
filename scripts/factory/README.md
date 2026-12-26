@@ -1139,6 +1139,16 @@ Any other session is refused an approval step's changes and may not record an ap
 The lead's prompt points to `docs/notes/setup.md`, which says how to run setup in conversation.
 
 `crewmill doctor` runs every step's `detect` and `verify` and nothing else.
+The doctor's recovery checks also inspect project sessions and finished worktrees.
+Use `crewmill doctor --dry-run` for a preview and `crewmill doctor --fix` to approve each repair.
+A lead or owner can resume a closed builder holding open work or an active reviewer whose pull request is still open at the requested head when the session last ran before the local daemon started.
+After 30 minutes without activity (turn output on standalone, runtime activity on Paseo), the first repair asks the session for progress.
+After another 10 minutes of silence a later pass offers to interrupt that turn and continue in the same session from its handover.
+A fresh preview checks work and progress again, and each repair rechecks immediately before sending.
+For an unused worktree with only untracked files and an exact merged pull request head, the owner can approve saving the files under `kept-changes/` in the installation and archiving the workspace.
+The sweep's session, age, path and open-file guards still apply.
+A tracked, staged or ignored change, an unconfirmed merge or changed contents keep the worktree for inspection.
+
 The `project` step names the repository the installation sets up (the `repo` answer, else the product checkout's project file, else it asks) and reports what GitHub says about it: its default branch and head, the account's permission, the owner's kind and the visibility; it fails when the repository is archived, the account cannot push to it or the default branch has no commits, and it changes nothing (cloning and registering stay with `crewmill onboard`).
 The `project-file` step leaves a repository that has `.factory/project.yml` on its default branch alone and loads that file as startup does (`setup/github-read.ts` `checkProjectText` with unknown fields ignored, and named; a link or anything but a regular file is refused, as startup refuses one).
 The starter file it writes, and the file of an open onboarding pull request, are checked strictly, as `crewmill init` checks one: a field this factory does not know fails.

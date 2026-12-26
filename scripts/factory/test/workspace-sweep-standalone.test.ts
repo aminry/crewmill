@@ -275,6 +275,60 @@ function fixture() {
   };
 }
 
+import { workspaceChecks } from '../workspace-sweep.ts';
+
+test('doctor saves only untracked leftovers at an exact merged head and rechecks the preview', async () => {
+  const f = fixture();
+  const ws = f.worktree('doctor');
+  const file = join(ws.cwd, 'notes.txt');
+  writeFileSync(file, 'keep these bytes');
+  f.archived(ws);
+  f.backdate(ws.cwd);
+  const deps = f.deps({ runtime: f.runtime });
+  const head = git(ws.cwd, 'rev-parse', 'HEAD').trim();
+  let merged = false;
+  const checks = () =>
+    workspaceChecks({
+      ...deps,
+      run: (cmd, args, options) =>
+        cmd === 'gh'
+          ? {
+              code: 0,
+              stdout: JSON.stringify([
+                {
+                  number: 42,
+                  state: 'closed',
+                  head: { sha: head },
+                  merged_at: merged ? new Date().toISOString() : null,
+                },
+              ]),
+              stderr: '',
+            }
+          : deps.run(cmd, args, options),
+    });
+  expect(checks()[0]?.repair).toBeUndefined();
+  merged = true;
+  const repair = checks()[0]!.repair!;
+  expect(repair.access).toBe('owner-only');
+  expect(readFileSync(file, 'utf8')).toBe('keep these bytes');
+  writeFileSync(join(ws.cwd, 'README.md'), 'tracked change');
+  f.backdate(ws.cwd);
+  await expect(repair.apply()).rejects.toThrow();
+  expect(checks()[0]?.repair).toBeUndefined();
+  git(ws.cwd, 'restore', 'README.md');
+  f.backdate(ws.cwd);
+  await checks()[0]!.repair!.apply();
+  expect(f.record(ws.id).archivedAt).toBeTruthy();
+  expect(existsSync(ws.cwd)).toBe(false);
+  const saved = join(f.install, KEPT_CHANGES);
+  expect(
+    readFileSync(
+      join(saved, readdirSync(saved)[0]!, 'untracked', 'notes.txt'),
+      'utf8',
+    ),
+  ).toBe('keep these bytes');
+});
+
 describe('the workspace sweep on the standalone runtime', () => {
   test('a dirty kept worktree stays, is told to the lead once, and goes once its changes are committed', () => {
     const f = fixture();

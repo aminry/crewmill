@@ -361,7 +361,7 @@ export const ALLOWED_MODES = modesOf(ROUTES);
  * null. `provider` is `vendor/model` as Paseo lists it; a session it lists with
  * none is refused, as its mode cannot be checked.
  */
-function modeRefusal(
+export function modeRefusal(
   routes: Routes,
   provider: string | undefined,
   mode: string,

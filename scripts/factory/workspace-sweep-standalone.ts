@@ -46,6 +46,9 @@ import {
   type Stats,
 } from 'node:fs';
 import { dirname, isAbsolute, join, normalize } from 'node:path';
+import { withLock } from './lock.ts';
+import type { Check } from './setup/step.ts';
+
 import { sharedRoot } from './log.ts';
 import { settleLeftWorkspace } from './runtime/standalone/archive.ts';
 import {
@@ -258,7 +261,7 @@ const hash = (...parts: (string | Buffer)[]) => {
 };
 
 /** The hash of a file's own bytes, or of a link's target; it throws on anything else. */
-function contentHash(path: string): string {
+export function contentHash(path: string): string {
   const stat = lstatSync(path);
   if (stat.isSymbolicLink())
     return hash('link', readlinkSync(path, { encoding: 'buffer' }));
@@ -451,7 +454,7 @@ function dirtyState(
 }
 
 /** The worktree's untracked files (not ignored ones), as relative paths inside it. */
-function untrackedFiles(
+export function untrackedFiles(
   deps: WorkspaceSweepDeps,
   path: string,
 ): string[] | string {
@@ -1292,4 +1295,105 @@ export function releaseStandaloneWorktree(
     `released ${id}: the worktree ${JSON.stringify(group.anchor.cwd)} with ${dirty.count} uncommitted ${dirty.count === 1 ? 'change' : 'changes'}; once every other guard lets it go, a pass saves them under ${JSON.stringify(join(homeOf(deps), KEPT_CHANGES))} and removes it, and any change to them first makes this release lapse`,
   );
   return 0;
+}
+
+/** Use the sweep's evidence, byte-for-byte backup and final removal guards.
+ * Approval authorizes exactly one snapshot, never a durable sweep release. */
+export function worktreeChecks(
+  deps: WorkspaceSweepDeps,
+  landed: (head: string) => boolean,
+): Check[] {
+  const inspect = () => {
+    const problem = checkRoot(deps);
+    if (problem) throw new Error(problem);
+    const evidence = gather(deps);
+    if (typeof evidence === 'string') throw new Error(evidence);
+    return { evidence, groups: groupRecords(evidence) };
+  };
+  const { evidence, groups } = inspect();
+  const checks: Check[] = [];
+  for (const group of groups) {
+    if (group.anchor.isolation !== 'worktree') continue;
+    const result = judgeGroup(deps, evidence, group, {});
+    if (!('keep' in result) || !result.finished) continue;
+    const name = `workspace ${group.anchor.id}`;
+    const check: Check = { name, ok: false, lines: [result.keep] };
+    checks.push(check);
+    const dirty = result.dirty;
+    if (
+      !dirty ||
+      !Object.keys(dirty.untracked).length ||
+      Object.keys(dirty.untracked).length !== dirty.count
+    )
+      continue;
+    const released = {
+      [group.anchor.id]: {
+        at: deps.now().toISOString(),
+        fingerprint: dirty.fingerprint,
+      },
+    };
+    const candidate = judgeGroup(deps, evidence, group, released);
+    if (
+      'keep' in candidate ||
+      candidate.kind !== 'release' ||
+      !candidate.worktree
+    )
+      continue;
+    const head = candidate.worktree.head;
+    const merged = () => {
+      const status = deps.run(
+        'git',
+        gitIn(
+          group.anchor.cwd,
+          'status',
+          '--porcelain=v1',
+          '--untracked-files=all',
+          '--ignored',
+        ),
+      );
+      const files = status.stdout.split('\n').filter(Boolean);
+      if (
+        status.code !== 0 ||
+        status.signal ||
+        files.length !== dirty.count ||
+        !files.every((line) => line.startsWith('?? '))
+      )
+        return false;
+      return landed(head);
+    };
+    if (!merged()) {
+      check.lines.push('No exact merged pull request head confirmed.');
+      continue;
+    }
+    check.repair = {
+      access: 'owner-only',
+      preview: `Save ${dirty.count} untracked files under ${KEPT_CHANGES}/ and archive ${group.anchor.id} at ${head}`,
+      async apply() {
+        withLock(join(deps.paths.root, 'workspace-sweep.lock'), () => {
+          if (!merged()) throw new Error('merged head could not be confirmed');
+          const fresh = inspect();
+          const tally: Tally = {
+            removed: 0,
+            archived: 0,
+            done: new Set(),
+            failed: [],
+          };
+          if (
+            settleGroup(
+              deps,
+              fresh.evidence,
+              fresh.groups,
+              candidate,
+              released,
+              tally,
+            ) !== 'done'
+          )
+            throw new Error(
+              'workspace changed or could not be saved and archived',
+            );
+        });
+      },
+    };
+  }
+  return checks;
 }
