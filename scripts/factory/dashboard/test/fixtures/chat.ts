@@ -42,7 +42,7 @@ const EVENTS: SessionEvent[] = [
   {
     kind: 'tool',
     name: 'Read',
-    detail: '/Users/owner/.local/share/crewmill/handover/lead.md',
+    detail: '.superpowers/program/handover/lead-handover-notes.md',
   },
   {
     kind: 'text',
