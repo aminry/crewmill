@@ -74,7 +74,11 @@ export interface TurnHost {
   turnFolder(session: string, n: number): string;
   /** Why the host cannot run this provider's turns for a session with these variables, from what the CLI would load there; null when it can. */
   refusal(provider: string, variables: Record<string, string>): string | null;
-  /** Start a turn's CLI; the error when none started. */
+  /**
+   * Start a turn's CLI; the error when none started. It throws only when
+   * nothing started (the turn's files could not be written), and the turn's
+   * messages then go back to the inbox.
+   */
   start(launch: TurnLaunch): TurnStart;
   /**
    * Whether each turn's CLI still runs, in order. Called once a tick, with no

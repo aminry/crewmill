@@ -59,6 +59,7 @@ import {
   STOP_GRACE_MS,
   type TurnHost,
   type TurnRef,
+  type TurnStart,
 } from './turn-host.ts';
 import { addTokens, costGrowth, turnTokens } from './usage.ts';
 import { createWorkspaceStore, type WorkspaceStore } from './workspaces.ts';
@@ -702,22 +703,30 @@ export class Supervisor {
       text === prompt ? 'prompt.txt' : 'input.txt',
     );
     const command = this.command(adapter);
-    const started = host.start({
-      session: record.id,
-      n,
-      provider: adapter.provider,
-      command,
-      args,
-      cwd: record.cwd,
-      variables,
-      turnVariables,
-      files: [
-        { path: mcpConfigPath, text: mcpConfigText(role) },
-        { path: stdin, text },
-      ],
-      stdin,
-      folder: hostFolder,
-    });
+    let started: TurnStart;
+    try {
+      started = host.start({
+        session: record.id,
+        n,
+        provider: adapter.provider,
+        command,
+        args,
+        cwd: record.cwd,
+        variables,
+        turnVariables,
+        files: [
+          { path: mcpConfigPath, text: mcpConfigText(role) },
+          { path: stdin, text },
+        ],
+        stdin,
+        folder: hostFolder,
+      });
+    } catch (error) {
+      // Nothing started (the host could not write the turn's files): the
+      // messages go back, and the next tick tries again.
+      this.store.unclaim(record.id, n);
+      throw error;
+    }
     const startedAt = this.now();
     if (!('pid' in started)) {
       // The messages reached no CLI: they go back, and turns wait for resume

@@ -381,6 +381,37 @@ describe('the turn-host seam', () => {
     expect(remote.launches).toHaveLength(1);
   });
 
+  test('a start that throws before any CLI runs puts the messages back, and the next tick starts the turn with them once', () => {
+    const t = setup();
+    const id = t.runtime.start({
+      role: 'builder',
+      entry: { provider: 'claude' },
+      workspace: t.work,
+      prompt: 'hello',
+    }).id!;
+    const remote = recordingHost();
+    const start = remote.host.start;
+    remote.host.start = () => {
+      throw new Error('ENOSPC: no space left on device');
+    };
+    const lines: string[] = [];
+    const supervisor = new Supervisor({
+      home: t.home,
+      env: t.env,
+      host: remote.host,
+      say: (line) => lines.push(line),
+    });
+    supervisor.tick();
+    expect(lines).toEqual([`session ${id}: ENOSPC: no space left on device`]);
+    expect(t.store.read(id)).toMatchObject({ turns: 0 });
+    expect(t.store.read(id).held).toBeUndefined();
+    expect(t.store.inbox(id).map((one) => one.message.text)).toEqual(['hello']);
+    remote.host.start = start;
+    supervisor.tick();
+    expect(t.store.read(id).turn).toMatchObject({ n: 1 });
+    expect(remote.launches.map((one) => one.files[1]!.text)).toEqual(['hello']);
+  });
+
   test('the local host names the installation’s own session folders and passes every session variable to the CLI', () => {
     const t = setup();
     const store = createSessionStore({ home: t.home, env: t.env });
