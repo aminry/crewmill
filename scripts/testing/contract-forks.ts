@@ -5,20 +5,27 @@ import { ForksPoolWorker } from 'vitest/node';
 // child's exit event. Record them in the parent, even for a killed child.
 export class ContractFork extends ForksPoolWorker {
   private file = '<startup>';
-  private stopping = false;
+  private stopRequested = false;
+  private terminating = false;
 
   override async start() {
     await super.start();
     this.on('exit', (code: number | null, signal?: NodeJS.Signals | null) => {
-      if (!this.stopping)
-        process.stderr.write(
-          `contract worker exited unexpectedly: file=${this.file} code=${code} signal=${signal}\n`,
-        );
+      // A fork can exit on its own before Vitest calls stop() to kill it.
+      if (
+        this.terminating ||
+        (this.stopRequested && code === 0 && signal === null)
+      )
+        return;
+      process.stderr.write(
+        `contract worker exited unexpectedly: file=${this.file} code=${code} signal=${signal}\n`,
+      );
     });
   }
 
   override send(message: Parameters<ForksPoolWorker['send']>[0]) {
-    if (message.type === 'run' || message.type === 'collect')
+    if (message?.type === 'stop') this.stopRequested = true;
+    if (message?.type === 'run' || message?.type === 'collect')
       this.file = message.context.files
         .map(({ filepath }) => relative(process.cwd(), filepath))
         .join(', ');
@@ -26,7 +33,7 @@ export class ContractFork extends ForksPoolWorker {
   }
 
   override stop() {
-    this.stopping = true;
+    this.terminating = true;
     return super.stop();
   }
 }
