@@ -17,6 +17,7 @@
 //   crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)
 //   crewmill cost reviews <first UTC day> <last UTC day>
 //   crewmill cost escapes [<first UTC day> [<last UTC day>]]
+//   crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
 //   crewmill dependency-notices
 //   crewmill doctor                   run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 //   crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)

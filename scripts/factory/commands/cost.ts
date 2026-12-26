@@ -8,6 +8,7 @@ export default {
     "crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)",
     'crewmill cost reviews <first UTC day> <last UTC day>',
     'crewmill cost escapes [<first UTC day> [<last UTC day>]]',
+    'crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks',
   ],
   async run(rest) {
     const { realRunner } = await import('../runner.ts');
@@ -69,6 +70,27 @@ export default {
         return 2;
       }
       process.stdout.write(escapeReport(state, first, last));
+      return 0;
+    }
+    if (rest[0] === 'tasks') {
+      const { MAX_DAYS, taskCostReport } =
+        await import('../task-cost-report.ts');
+      const days =
+        rest.length === 1
+          ? 7
+          : rest.length === 3 &&
+              rest[1] === '--days' &&
+              /^[1-9]\d{0,2}$/.test(rest[2]!) &&
+              Number(rest[2]) <= MAX_DAYS
+            ? Number(rest[2])
+            : undefined;
+      if (days === undefined) {
+        process.stderr.write(
+          `Usage: crewmill cost tasks [--days N] (N from 1 to ${MAX_DAYS}, default 7)\n`,
+        );
+        return 2;
+      }
+      process.stdout.write(taskCostReport(paths, state, new Date(), days));
       return 0;
     }
     if (rest[0] === 'week') {

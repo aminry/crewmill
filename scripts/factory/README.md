@@ -44,6 +44,7 @@ crewmill cost rounds <first> <last>        CHANGES rate, verdicts per pull reque
 crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)
 crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
+crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
 crewmill dependency-notices
 crewmill doctor                   run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
@@ -504,6 +505,16 @@ A landed pull request has escaped when any of three records names it, and it cou
 A pull request counts in the week it landed, so each week's rate is that cohort's and the latest weeks are still collecting escapes.
 The tier is the highest one the review tier collector recorded as `reviewTier`; pull requests that landed before it ran show as "No tier recorded".
 The denominator is the landed product pull requests as `crewmill cost reviews` counts them.
+
+### Cost per finished task
+
+`crewmill cost tasks [--days N]` (default 7, at most 90) splits each task that finished in the last N days into its builder sessions, its review sessions by gate and round, and the time from its claim to its landing.
+It prints the known total, the share of cost in review rounds beyond the first, the median task, the top 5 tasks by cost, and every task with its pull requests' review rounds.
+It reads only existing records and collects nothing: the task runner's `task-costs.json`, the review store and its archive, the folded state and the claims in `events.jsonl`.
+A task is an issue's finished builder sessions together (a resumed task has two), counted in the window by when the last one finished; an issue a live session still claims is left out and named.
+Its pull requests are those whose owner marker names one of its sessions, else those that close its issue, else (when it has none) those that name it, and each pull request counts for one task only.
+A review round is the gate's verdict number on the pull request (`r1` is the first); a round the lead allowed with `--extra-round` is marked `extra`.
+A missing record (a builder session whose cost was never read, a review session with no cost, such as a Codex one, or no claim by the task's sessions in the log) is listed under Incomplete and left out of the dollars, so the task shows what is known; the median is of complete tasks only.
 
 ### Builder model outcomes
 
