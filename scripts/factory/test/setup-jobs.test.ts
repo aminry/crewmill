@@ -11,7 +11,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { terminalAnswer } from '../setup/cli.ts';
+import { multiselect } from '@clack/prompts';
+import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
   resolveJobPrefix,
@@ -73,6 +75,8 @@ interface MockWorld {
   err: string[];
   deps: EngineDeps;
 }
+
+vi.mock('@clack/prompts', () => ({ multiselect: vi.fn() }));
 
 /**
  * A stateful mock launchd + installer runner: `launchctl print` reads `loaded`,
@@ -324,7 +328,7 @@ describe('jobs setup step previews', () => {
       }),
     ]);
 
-    // Custom preset asks with an empty suggestion and custom reason, then applies the chosen optional jobs.
+    // Custom preset asks with all jobs suggested, then applies the chosen optional jobs.
     const customCheckout = makeCheckoutWithProject(
       [
         'version: 1',
@@ -352,9 +356,8 @@ describe('jobs setup step previews', () => {
     expect(customPlan.steps[0].questions).toEqual([
       expect.objectContaining({
         id: 'jobs',
-        suggestion: [],
-        reason:
-          'custom preset: list any optional jobs to install (dashboard, cost, backup)',
+        suggestion: ['dashboard', 'cost', 'backup'],
+        reason: 'custom preset includes all optional jobs by default',
         open: true,
       }),
     ]);
@@ -862,6 +865,45 @@ describe('jobs already installed are left alone and task runner stays dry', () =
     expect(w.out.join('\n')).not.toContain('question jobs:');
   });
 
+  test.each([
+    { clear: [] },
+    { clear: ['cost'] },
+    { clear: ['dashboard', 'cost', 'backup'] },
+  ])(
+    'terminal installs the checked jobs after clearing $clear',
+    async ({ clear }) => {
+      const w = mockWorld({ interactive: true });
+      preinstallCollect(w);
+      w.deps.io.ask = terminalAnswer;
+      const prompt = vi.mocked(multiselect);
+      prompt.mockImplementationOnce(async ({ initialValues }) =>
+        initialValues!.filter((value) => !clear.includes(String(value))),
+      );
+      expect(await runSetup(w.deps, setupOptions())).toBe(0);
+      expect(prompt).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          required: false,
+          initialValues: ['dashboard', 'cost', 'backup'],
+          options: [
+            {
+              value: 'dashboard',
+              label: expect.stringContaining('15 minutes'),
+            },
+            { value: 'cost', label: expect.stringContaining('hourly') },
+            { value: 'backup', label: expect.stringContaining('disk') },
+          ],
+        }),
+      );
+      for (const job of ['dashboard', 'cost', 'backup']) {
+        expect(
+          w.ran.some(
+            (call) => call.args[0] === `${SCRIPTS_DIR}/${job}/install.sh`,
+          ),
+        ).toBe(!clear.includes(job));
+      }
+    },
+  );
+
   test('interactive TTY accepts "none" to opt out of optional jobs on team preset', async () => {
     const teamCheckout = makeCheckoutWithProject(
       [
@@ -1097,9 +1139,13 @@ esac`,
 
 describe('jobs validation and crewmill doctor', () => {
   test('validates optional job lists and preset defaults', () => {
-    expect(presetOptionalJobs('solo')).toEqual([]);
+    expect(presetOptionalJobs('solo')).toEqual(['dashboard', 'cost', 'backup']);
     expect(presetOptionalJobs('team')).toEqual(['dashboard', 'cost', 'backup']);
-    expect(presetOptionalJobs('custom')).toEqual([]);
+    expect(presetOptionalJobs('custom')).toEqual([
+      'dashboard',
+      'cost',
+      'backup',
+    ]);
     expect(validateOptionalJobs([])).toBeUndefined();
     expect(validateOptionalJobs(['none'])).toBeUndefined();
     expect(validateOptionalJobs(['dashboard', 'cost'])).toBeUndefined();

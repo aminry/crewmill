@@ -333,15 +333,18 @@ export async function terminalAnswer(question: Question): Promise<string> {
           initialValue: typeof suggestion === 'string' ? suggestion : undefined,
         }),
       );
-    if (kind === 'list')
-      return accepted(
+    if (kind === 'list') {
+      const selected = accepted(
         await ui.multiselect({
           message,
           options: choices,
           initialValues: Array.isArray(suggestion) ? suggestion : [],
-          required: true,
+          required: question.id !== 'jobs',
         }),
-      ).join(',');
+      );
+      // A blank answer accepts the suggestion, so send the explicit opt-out.
+      return selected.length ? selected.join(',') : 'none';
+    }
   }
   const fallback = Array.isArray(suggestion)
     ? suggestion.join(', ')
