@@ -384,6 +384,7 @@ esac`,
           FACTORY_SCHEDULER: 'launchd',
           // The owner's shell, unless the run names a session.
           PASEO_AGENT_ID: '',
+          CREWMILL_SESSION_ID: '',
           FACTORY_AGENT_ROLE: '',
           ...session,
         },
