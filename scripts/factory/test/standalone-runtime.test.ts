@@ -903,8 +903,11 @@ describe('the standalone runtime', () => {
     runtime.send(id, 'stop', 'interrupt');
     // The CLI exits on SIGTERM; its tool, reparented and ignoring SIGTERM, does not.
     await until(supervisor, () => !alive(pid) && t.store.read(id).turns === 2);
-    await until(supervisor, () => !alive(tool));
-    expect(t.store.read(id).lastTurn?.n).toBe(2);
+    // Turn 2 may start and end before or after the tool's SIGKILL: wait for both.
+    await until(
+      supervisor,
+      () => !alive(tool) && t.store.read(id).lastTurn?.n === 2,
+    );
   });
 
   test('a recorded pid that is no longer the turn’s CLI is never signalled', async () => {
