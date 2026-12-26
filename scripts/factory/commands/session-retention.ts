@@ -43,20 +43,11 @@ export default {
     const { runtimeFor } = await import('../runtime/index.ts');
     const { installationRoot, projectHome, readRegistry } =
       await import('../projects.ts');
-    const { callerSessionId } = await import('../runtime/index.ts');
+    const { leadOrOwner } = await import('../lead-check.ts');
 
     // Deleting runs from the job or the owner's shell, outside any session, or
     // from the current lead's session; a dry pass only reads.
-    const caller = callerSessionId(process.env);
-    if (
-      mode === 'on' &&
-      (caller || process.env.FACTORY_AGENT_ROLE) &&
-      !(
-        caller &&
-        process.env.FACTORY_AGENT_ROLE === 'lead' &&
-        caller === readRoster()?.lead
-      )
-    ) {
+    if (mode === 'on' && !leadOrOwner(process.env, () => readRoster()?.lead)) {
       process.stderr.write(
         'factory: session-retention on runs from its job, the owner shell or the current lead session; use dry to see what it would delete\n',
       );

@@ -69,9 +69,11 @@ import {
 } from '../host-pace.ts';
 import { forkReleaseBody } from '../fork-release.ts';
 import { takeLock } from '../lock.ts';
-import { FACTORY } from '../project.ts';
+import type { SubjectState } from '../fold.ts';
+import { FACTORY, G6_APPROVAL } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { approvedAt } from '../workflow-refresh.ts';
 
 const sha = (digit: string) => digit.repeat(40);
 const HEAD = sha('a');
@@ -191,6 +193,10 @@ interface World {
   turnHeldAtRead?: boolean[];
   /** Called as `pnpm test:contract` runs, with the factory ref: its exit code, in place of `testCode`. */
   onTest?: (ref: string) => number | undefined;
+  /** The collector's approvals a pass reads (ContractRunDeps.approved). */
+  approved?: (number: number, head: string) => boolean;
+  /** The pass's clock, in place of 2026-12-23T11:00:00Z. */
+  now?: string;
 }
 let world: World;
 let factoryRef = '';
@@ -353,10 +359,11 @@ const pass = (
     url: `https://github.com/${REPO}.git`,
     targets: against,
     write,
-    now: () => new Date('2026-12-23T11:00:00Z'),
+    now: () => new Date(world.now ?? '2026-12-23T11:00:00Z'),
     out: (line) => lines.push(line),
     buildEnv: (dir) => contractBuildEnv(dir, scratch, { PATH: '/bin' }),
     pace: () => () => world.pace ?? [],
+    ...(world.approved ? { approved: world.approved } : {}),
     ...(notifyLead ? { notifyLead } : {}),
     lane,
     ...(turnWaitMs === undefined ? {} : { turnWaitMs }),
@@ -382,7 +389,7 @@ beforeEach(() => {
 });
 
 describe('which heads run', () => {
-  test('merge-queue drafts come first, then ready pull requests, drafts and the base branch; a fork is held until it is released, and other bot branches never run', () => {
+  test('merge-queue drafts come first, then the base branch, ready pull requests and drafts; a fork is held until it is released, and other bot branches never run', () => {
     const items = workItems(
       [
         pull({ number: 1, headRefOid: sha('1'), isDraft: true }),
@@ -423,15 +430,16 @@ describe('which heads run', () => {
       'main',
       MAIN,
     );
+    // GitHub's update time orders nothing: a comment moves it.
     expect(items.map((item) => item.subject)).toEqual([
       'queue:5',
+      'main',
+      'pr:2',
       'pr:3',
       'pr:4',
       'pr:7',
-      'pr:2',
       'pr:1',
       'pr:8',
-      'main',
     ]);
     expect(items.find((item) => item.subject === 'pr:7')).toMatchObject({
       ref: 'refs/pull/7/merge',
@@ -450,8 +458,128 @@ describe('which heads run', () => {
       kind: 'queue',
       body: '',
     });
-    expect(items[1]!.ref).toBe('refs/pull/3/merge');
-    expect(items.at(-1)!.ref).toBe('refs/heads/main');
+    expect(items[1]!.ref).toBe('refs/heads/main');
+    expect(items[2]!.ref).toBe('refs/pull/2/merge');
+  });
+
+  test('closest to landing first: a queue draft, the base branch, approved ready pull requests, ready ones awaiting review, then drafts, each longest wait first', () => {
+    const at = (time: string) => Date.parse(`2026-12-23T${time}:00Z`);
+    const waited: Record<string, number> = {
+      [sha('1')]: at('08:00'),
+      [sha('2')]: at('10:00'),
+      [sha('3')]: at('09:00'),
+      [sha('4')]: at('07:00'),
+      [sha('5')]: at('09:00'),
+      [sha('6')]: at('06:00'),
+      // 7 is new: no pass listed it yet.
+      [sha('8')]: at('09:00'),
+      [sha('9')]: at('05:00'),
+    };
+    const approvedAsked: number[] = [];
+    const items = workItems(
+      [
+        // Drafts: the longest waiting first, whatever their number.
+        pull({ number: 1, headRefOid: sha('1'), isDraft: true }),
+        pull({ number: 6, headRefOid: sha('6'), isDraft: true }),
+        // Ready, approved: 3 before 2, its head waited longer.
+        pull({ number: 2, headRefOid: sha('2') }),
+        pull({ number: 3, headRefOid: sha('3') }),
+        // Ready, approved, and new: behind every approved one that waited.
+        pull({ number: 7, headRefOid: sha('7') }),
+        // Ready, awaiting review, waiting longer than any approved one.
+        pull({ number: 4, headRefOid: sha('4') }),
+        // Awaiting review, as long as 8: the lower number first.
+        pull({ number: 5, headRefOid: sha('5') }),
+        pull({ number: 8, headRefOid: sha('8') }),
+        // A draft approved at this head is still a draft.
+        pull({ number: 10, headRefOid: sha('0'), isDraft: true }),
+        // A queue draft waiting less than any other still runs first.
+        pull({
+          number: 9,
+          headRefOid: sha('9'),
+          headRefName: 'mergify/merge-queue/x',
+          isDraft: true,
+          author: BOT,
+        }),
+      ],
+      'main',
+      MAIN,
+      new Map(),
+      {
+        approved: (number, head) => {
+          approvedAsked.push(number);
+          return (
+            [2, 3, 7, 10].includes(number) && head === sha(String(number % 10))
+          );
+        },
+        waitingSince: (head) => waited[head],
+      },
+    );
+    expect(items.map((item) => item.subject)).toEqual([
+      'queue:9',
+      'main',
+      'pr:3',
+      'pr:2',
+      'pr:7',
+      'pr:4',
+      'pr:5',
+      'pr:8',
+      'pr:6',
+      'pr:1',
+      'pr:10',
+    ]);
+    // Only a ready pull request asks for its approval.
+    expect(approvedAsked.sort((a, b) => a - b)).toEqual([2, 3, 4, 5, 7, 8]);
+    // An approval of another head does not count.
+    expect(
+      workItems(
+        [
+          pull({ number: 1, headRefOid: sha('1') }),
+          pull({ number: 2, headRefOid: sha('2') }),
+        ],
+        'main',
+        null,
+        new Map(),
+        { approved: (number, head) => number === 2 && head === OLD_HEAD },
+      ).map((item) => item.subject),
+    ).toEqual(['pr:1', 'pr:2']);
+  });
+
+  test("the command's approval reader counts only gates that approved this exact head", () => {
+    /** A collector subject at `at` whose G5 and G6 approved `approved`. */
+    const subject = (at: string, approved: string): SubjectState => ({
+      kind: 'pr',
+      id: 'pr:7',
+      title: null,
+      state: 'review',
+      since: null,
+      updated: '2026-12-23T10:00:00Z',
+      sha: at,
+      role: null,
+      eta: null,
+      eta_by: null,
+      fields: {
+        draft: false,
+        labels: [G6_APPROVAL],
+        reviewGuarded: true,
+        g5Verdict: 'APPROVE',
+        g5Head: approved,
+        g6Head: approved,
+      },
+      links: [],
+      notes: 0,
+    });
+    const state = (one: SubjectState) => ({ subjects: { 'pr:7': one } });
+    // Both gates approved the head the collector holds, which is this one.
+    expect(approvedAt(state(subject(HEAD, HEAD)), 7, HEAD)).toBe(true);
+    // The collector holds this head, approved only at an older one.
+    expect(approvedAt(state(subject(HEAD, OLD_HEAD)), 7, HEAD)).toBe(false);
+    // The collector still holds the older, approved head: a push since then
+    // is not approved.
+    expect(approvedAt(state(subject(OLD_HEAD, OLD_HEAD)), 7, HEAD)).toBe(false);
+    // Another pull request, or none collected.
+    expect(approvedAt(state(subject(HEAD, HEAD)), 8, HEAD)).toBe(false);
+    expect(approvedAt({ subjects: {} }, 7, HEAD)).toBe(false);
   });
 
   test('only documentation and GitHub settings are not affected', () => {
@@ -566,11 +694,12 @@ describe('a pass', () => {
     world.calls = [];
     pass();
     expect(testRuns()).toEqual([]);
+    // The base branch first, as every pass takes it.
     expect(statuses().map((call) => call.args.join(' '))).toEqual([
-      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract: project 1 -f description=passed`,
-      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract runs -f description=passed`,
       `api -X POST repos/${REPO}/statuses/${MAIN} -f state=success -f context=Contract: project 1 -f description=passed`,
       `api -X POST repos/${REPO}/statuses/${MAIN} -f state=success -f context=Contract runs -f description=passed`,
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract: project 1 -f description=passed`,
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract runs -f description=passed`,
     ]);
     world.calls = [];
     pass();
@@ -2546,6 +2675,134 @@ describe('a pass', () => {
         call.args.includes(`repos/${REPO}/statuses/${MAIN}`),
       ),
     ).toBe(false);
+  });
+
+  test('an approved, ready pull request runs before a draft and one awaiting review that waited longer', () => {
+    switchOn();
+    world.pulls = [
+      pull({ number: 1, headRefOid: sha('1'), isDraft: true }),
+      pull({ number: 2, headRefOid: sha('2') }),
+      pull({ number: 3, headRefOid: sha('3') }),
+      pull({ number: 4, headRefOid: sha('4') }),
+    ];
+    world.mergedHeadOf = (ref) => sha(/refs\/pull\/(\d+)/.exec(ref)![1]!);
+    const asked: number[] = [];
+    world.approved = (number, head) => {
+      asked.push(number);
+      return (number === 3 || number === 4) && head === sha(String(number));
+    };
+    const ran: string[] = [];
+    world.onTest = (ref) => {
+      ran.push(ref);
+      return undefined;
+    };
+    // The draft and the one awaiting review were listed an hour earlier.
+    writeFileSync(
+      join(root, 'contract-runs.json'),
+      JSON.stringify({
+        version: 1,
+        heads: {},
+        waiting: {
+          [sha('1')]: '2026-12-23T10:00:00.000Z',
+          [sha('2')]: '2026-12-23T10:00:00.000Z',
+        },
+      }),
+    );
+    pass();
+    expect(ran).toEqual([
+      'refs/heads/main',
+      'refs/pull/3/merge',
+      'refs/pull/4/merge',
+    ]);
+    ran.length = 0;
+    pass();
+    expect(ran).toEqual(['refs/pull/2/merge', 'refs/pull/1/merge']);
+    // The queue lane reads no approval.
+    asked.length = 0;
+    pass(true, targets, undefined, 'queue');
+    expect(asked).toEqual([]);
+  });
+
+  test('a wait the lane did not write in its own form waits from now', () => {
+    switchOn();
+    world.mergedHeadOf = (ref) => sha(/refs\/pull\/(\d+)/.exec(ref)![1]!);
+    const ran: string[] = [];
+    world.onTest = (ref) => {
+      ran.push(ref);
+      return undefined;
+    };
+    world.pulls = [1, 2, 3, 4].map((n) =>
+      pull({ number: n, headRefOid: sha(String(n)) }),
+    );
+    // A number, a numeric string Date.parse reads as long ago, and a real
+    // wait: only 4's counts, so it runs first and the others by number.
+    writeFileSync(
+      join(root, 'contract-runs.json'),
+      JSON.stringify({
+        version: 1,
+        heads: {},
+        waiting: {
+          [sha('1')]: 5,
+          [sha('2')]: '5',
+          [sha('3')]: '2026-12-23',
+          [sha('4')]: '2026-12-23T10:00:00.000Z',
+        },
+      }),
+    );
+    pass();
+    expect(ran).toEqual([
+      'refs/heads/main',
+      'refs/pull/4/merge',
+      'refs/pull/1/merge',
+    ]);
+    expect(readContractState(root).waiting).toEqual({
+      [sha('1')]: '2026-12-23T11:00:00.000Z',
+      [sha('2')]: '2026-12-23T11:00:00.000Z',
+      [sha('3')]: '2026-12-23T11:00:00.000Z',
+      [sha('4')]: '2026-12-23T10:00:00.000Z',
+    });
+  });
+
+  test('within a class the head listed longest ago runs first, and only open heads keep a wait', () => {
+    switchOn();
+    world.mergedHeadOf = (ref) =>
+      world.pulls.find(({ number }) => ref === `refs/pull/${number}/merge`)!
+        .headRefOid;
+    const ran: string[] = [];
+    world.onTest = (ref) => {
+      ran.push(ref);
+      return undefined;
+    };
+    world.pulls = [5, 6, 7].map((n) =>
+      pull({ number: n, headRefOid: sha(String(n)) }),
+    );
+    pass();
+    // The base branch and two of the three.
+    expect(ran).toEqual([
+      'refs/heads/main',
+      'refs/pull/5/merge',
+      'refs/pull/6/merge',
+    ]);
+    // A lower number opened later waits behind 7, and a closed one's wait
+    // and an older head's are dropped.
+    world.now = '2026-12-23T11:10:00Z';
+    world.pulls = [
+      pull({ number: 1, headRefOid: sha('1') }),
+      pull({ number: 6, headRefOid: sha('9') }),
+      pull({ number: 7, headRefOid: sha('7') }),
+    ];
+    ran.length = 0;
+    pass();
+    expect(ran).toEqual([
+      'refs/pull/7/merge',
+      'refs/pull/1/merge',
+      'refs/pull/6/merge',
+    ]);
+    expect(readContractState(root).waiting).toEqual({
+      [sha('1')]: '2026-12-23T11:10:00.000Z',
+      [sha('9')]: '2026-12-23T11:10:00.000Z',
+      [sha('7')]: '2026-12-23T11:00:00.000Z',
+    });
   });
 
   test('a tick starts a pulls pass apart when one is due, and always runs the queue lane', () => {

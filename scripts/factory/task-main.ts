@@ -147,7 +147,7 @@ import { openPullsRest, type ListedPull } from './collectors/github.ts';
 import { ownerRoleOf } from './send.ts';
 import { hasParent } from './session-caps.ts';
 import { grantRound, GRANT_ROUND_USAGE } from './grant-round.ts';
-import { leadOrOwner } from './review-cap.ts';
+import { leadOrOwner } from './lead-check.ts';
 
 export interface Io {
   env: NodeJS.ProcessEnv;

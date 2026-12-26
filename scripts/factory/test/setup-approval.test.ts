@@ -654,6 +654,12 @@ describe('the caller', () => {
     ],
     [{ FACTORY_AGENT_ROLE: 'lead' }, { kind: 'session', role: 'lead' }],
     [{ PASEO_AGENT_ID: 'x' }, { kind: 'session', session: 'x' }],
+    // The standalone runtime's sessions (issue 311).
+    [
+      { CREWMILL_SESSION_ID: 'lead-1', FACTORY_AGENT_ROLE: 'lead' },
+      { kind: 'lead', session: 'lead-1' },
+    ],
+    [{ CREWMILL_SESSION_ID: 'x' }, { kind: 'session', session: 'x' }],
   ])('%j is %j', (env, expected) => {
     expect(callerFrom(env, lead)).toEqual(expected);
   });
