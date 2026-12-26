@@ -1,3 +1,4 @@
+import { hostReadings } from '../host-readings.ts';
 // The task runner's room to start a builder seat (start-room.ts, issue 121):
 // each limit through the one function the runner and the pull request
 // mover's takeover share.
@@ -35,6 +36,7 @@ vi.mock('../project.ts', async (importOriginal) => {
   };
 });
 
+afterEach(() => vi.mocked(hostReadings).mockReset());
 const STAMP = '2026-12-25T12:00:00Z';
 const NOW = new Date(STAMP);
 const id = (n: number) =>
@@ -75,6 +77,21 @@ const [first, second, third] = SEATS.map(({ role }) => role);
 const pairOf = (role: string) => pairedRole(role)!;
 
 describe('the room left to start a slot', () => {
+  test('pressure allows the first builder only and includes pending launches', () => {
+    vi.mocked(hostReadings).mockReturnValue({ cpu: 200, memory: 50, free: 50 });
+    const capped = limits({ caps: { installation: 3, siblings: [] } });
+    expect(roomRefusal(first!, [], limits(), unread)).toBeNull();
+    expect(roomRefusal(second!, [first!], limits(), unread)).toContain(
+      'CPU load',
+    );
+    expect(
+      roomRefusal(second!, [], capped, usage({ ownBuilders: 1 })),
+    ).toContain('CPU load');
+    expect(
+      roomRefusal(first!, [], capped, usage({ siblingBuilders: 1 })),
+    ).toBeNull();
+  });
+
   test('a slot under every cap has room, and the installation is not read without its cap', () => {
     expect(roomRefusal(third!, [first!, second!], limits(), unread)).toBe(null);
   });
@@ -249,6 +266,11 @@ describe("a takeover's seat start", () => {
       issues: [issue()],
       limits: limits(given),
     });
+
+  test('pressure holds a takeover while its owner is live', () => {
+    vi.mocked(hostReadings).mockReturnValue({ cpu: 0, memory: 99, free: 50 });
+    expect(refusal([builder(1, first!)])).toContain('memory use');
+  });
 
   test("counts this project's own top-level builder sessions only, the owner it would stop included", () => {
     const sessions = [

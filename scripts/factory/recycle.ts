@@ -477,6 +477,8 @@ export interface Deps {
   startsPerTick?: number;
   /** The most unarchived builder sessions; TASK_PROJECT.maxBuilderSessions when absent. */
   maxBuilderSessions?: number;
+  /** Local pressure probe for builder admission. */
+  hostHold?: () => string | null;
   /** The most seats that may run a second session; TASK_PROJECT.maxSecondSessions when absent. */
   maxSecondSessions?: number;
   /** Whether free seats start urgent issues in one tick; TASK_PROJECT.urgentFastStart when absent. */
@@ -5759,14 +5761,19 @@ function runTasks(
    * pass's archives left out.
    */
   const atCapacity = (slot: string, sessions: PaseoAgent[]) => {
-    const why = roomRefusal(slot, builderRolesOf(sessions), limits, () =>
-      installationUsage(
-        deps.paths,
-        sessions.filter((agent) => !archived.has(agent.id)),
-        limits.caps,
-        deps.now().getTime(),
-        new Set([...archived, ...replacedArchived]),
-      ),
+    const why = roomRefusal(
+      slot,
+      builderRolesOf(sessions),
+      limits,
+      () =>
+        installationUsage(
+          deps.paths,
+          sessions.filter((agent) => !archived.has(agent.id)),
+          limits.caps,
+          deps.now().getTime(),
+          new Set([...archived, ...replacedArchived]),
+        ),
+      deps.hostHold,
     );
     if (why) deps.out(`not started: ${slot}: ${why}`);
     return why !== null;

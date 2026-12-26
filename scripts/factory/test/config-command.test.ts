@@ -257,8 +257,16 @@ test('one CLI call applies two seats and a builder cap to the next process and a
   const before = JSON.parse(
     JSON.stringify(operatingSettings(loadProjectFile(f.checkout))),
   );
+  expect(before).toMatchObject({
+    maxCpuLoadPct: 150,
+    maxMemoryUsedPct: 99,
+    minFreeDiskPct: 5,
+  });
   const patch = {
     addBuilderSeats: extraSeats,
+    maxCpuLoadPct: 100000,
+    maxMemoryUsedPct: 100,
+    minFreeDiskPct: 100,
     maxBuilderSessions: before.maxBuilderSessions + 2,
     startsPerTick: 2,
     waveOrder: ['maintenance', 'launch'],
@@ -274,6 +282,9 @@ test('one CLI call applies two seats and a builder cap to the next process and a
   const after = JSON.parse(f.run(['config', 'show']).stdout);
   expect(after.builderSeats).toEqual([...before.builderSeats, ...extraSeats]);
   expect(after).toMatchObject({
+    maxCpuLoadPct: 100000,
+    maxMemoryUsedPct: 100,
+    minFreeDiskPct: 100,
     maxBuilderSessions: patch.maxBuilderSessions,
     startsPerTick: patch.startsPerTick,
     waveOrder: patch.waveOrder,
@@ -286,6 +297,7 @@ test('one CLI call applies two seats and a builder cap to the next process and a
   expect(status.stdout).toContain(
     `Builder sessions: at most ${patch.maxBuilderSessions}`,
   );
+  expect(status.stdout).toContain('Additional builder starts wait: free disk');
   expect(status.stdout).toContain('builder-c, builder-d');
   expect(status.stdout).toContain('Rehearse builder capacity');
 
@@ -399,6 +411,14 @@ test.each([
     'Only installation operating settings',
   ],
   [{ modelRoutes: { security: ['astra'] } }, 'outside the role'],
+  ...['maxCpuLoadPct', 'maxMemoryUsedPct', 'minFreeDiskPct'].flatMap((key) =>
+    [
+      0,
+      -1,
+      1.5,
+      key === 'maxCpuLoadPct' ? Number.MAX_SAFE_INTEGER + 1 : 101,
+    ].map((value): [Record<string, number>, string] => [{ [key]: value }, key]),
+  ),
   [{ maxBuilderSessions: 0 }, 'maxBuilderSessions'],
   [{ maxSecondSessions: -1 }, 'maxSecondSessions'],
 ])(

@@ -297,6 +297,9 @@ if (config.mode === 'builder') {
       checkout: config.checkout!,
       scratch: config.scratch,
       routes: ROUTES,
+      // A fork runs outside Vitest's host mock. Both contenders must reach
+      // workspace creation before either may acquire the launch lock.
+      hostHold: () => null,
       maxBuilderSessions: 9,
       projectCaps: config.projectCaps,
       launchLockOptions: config.launchLockOptions,
