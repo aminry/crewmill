@@ -722,4 +722,11 @@ export interface CheckRequestSettings {
   alsoRequired?: string[];
   /** How long after a request the `alsoRequired` checks may take to appear (default 120). */
   graceSeconds?: number;
+  /**
+   * The project's source files: a landing on the base that deletes or renames
+   * one asks `checks` again on each approved head they last passed on before
+   * it, and holds its queueing until they pass (base-recheck.ts). Absent: no
+   * such re-check.
+   */
+  sourcePaths?: RegexSpec[];
 }

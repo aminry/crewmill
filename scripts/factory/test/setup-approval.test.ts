@@ -16,6 +16,7 @@ import { parseSetupArgs } from '../setup/cli.ts';
 import {
   runDoctorSteps,
   runSetup,
+  STALE_PLAN,
   type EngineDeps,
   type SetupOptions,
 } from '../setup/engine.ts';
@@ -441,7 +442,7 @@ describe('approval steps', () => {
     expect(loadSetupState(h.home).approvals).toHaveLength(1);
   });
 
-  test('a yes to another plan is refused and not recorded', async () => {
+  test('a yes to another plan is refused as stale and not recorded', async () => {
     const h = harness([settingsStep({ label: false })], LEAD);
     const other = planDigest([{ ...LABEL, body: { name: 'role:backend' } }]);
     expect(
@@ -453,7 +454,7 @@ describe('approval steps', () => {
           ownerWords: 'yes',
         }),
       ),
-    ).toBe(2);
+    ).toBe(STALE_PLAN);
     expect(h.gh).toEqual([]);
     expect(h.err).toEqual([
       `setup: step settings now plans ${DIGEST}, not the ${other} the owner approved: show the owner the preview above and record their yes to it`,
