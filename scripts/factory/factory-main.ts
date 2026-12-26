@@ -82,6 +82,7 @@
 //   crewmill sweep legacy-list        read-only count, size and groups of the old agent folders in /private/tmp
 //   crewmill sweep legacy-pass --delete  the one-time deletion of those folders that pass every guard (the owner's OK, 2026-12-06); runs once
 //   crewmill verdict <repo>#<pr> --as g5|g6 APPROVE|CHANGES|WITHDRAWN --body-file <file> [--head <sha>]
+//   crewmill --version | version     the factory's version from its package.json, and the commit when it runs from a Git checkout or an installation's app
 //   crewmill watch --watch-job --notify  (the separate tick that checks the watcher itself)
 //   crewmill watch [--all]            (ACTION lines for the Haiku watcher; --all adds the probes and prints OK when clear)
 //   crewmill watch [--push] --only <kind,...|routed> [--notify]   (a job's: those kinds, `routed` = every kind in ROUTES, --push adds the staging and main push-run probes; --notify sends the routed ones to their agent, each kind at most once per its interval)
