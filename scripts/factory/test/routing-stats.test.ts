@@ -3,7 +3,11 @@ import { writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { emptyState } from '../fold.ts';
-import { routingFacts, routingReport } from '../routing-stats.ts';
+import {
+  routingFacts,
+  routingReport,
+  routingSession,
+} from '../routing-stats.ts';
 it('counts each observed head once and reports the archived outcome', () => {
   const root = testTempDir('routing-');
   try {
@@ -234,4 +238,95 @@ it('limits abandoned outcomes to the selected registered project', () => {
   ]);
   expect(modelsCommand([], deps, true)).toBe(0);
   expect(JSON.parse(output)[0].tasks).toHaveLength(2);
+});
+
+it.each(['', 'x'.repeat(501)])(
+  'round trips an archive with invalid labels and future creation time',
+  (label) => {
+    const root = testTempDir('routing-book-');
+    const log = join(root, 'events.jsonl');
+    writeFileSync(
+      log,
+      JSON.stringify({
+        ...base,
+        fields: { owner: sessionId, routingPaths: ['src', 'src/file'] },
+      }) + '\n',
+    );
+    const state = emptyState();
+    state.subjects['issue:1'] = {
+      ...state.subjects['issue:1']!,
+      fields: { task_role: label, size: label },
+    };
+    const end = Date.parse(ts);
+    const record = {
+      ...routingSession(
+        'codex',
+        label,
+        new Date(end + 1000).toISOString(),
+        end,
+      ),
+      ...routingFacts(
+        { root, log, state: '', lock: '' },
+        state,
+        '1',
+        sessionId,
+        'backend',
+        end,
+        end,
+      ),
+    };
+    const book = {
+      finished: {
+        old: { ...archived, routing: undefined },
+        session: { ...archived, routing: record },
+      },
+      told: {},
+      active: {},
+    };
+    const parsed = parseCostBook(JSON.parse(JSON.stringify(book)));
+    expect(parsed?.finished.old?.slot).toBe('backend');
+    expect(parsed?.finished.session?.routing).toEqual({
+      ...routing,
+      startedAt: new Date(end).toISOString(),
+      paths: ['src'],
+    });
+  },
+);
+it.each([true, 42, 'bad', []])(
+  'skips malformed fields %o without aborting the archive',
+  (fields) => {
+    expect(
+      replay([{ ...base, fields }, base, { ...base, fields: { merged: true } }])
+        .landedAt,
+    ).toBe(ts);
+  },
+);
+it.each(['closes', 'fixedIssues'])(
+  'keeps the unchanged %s link across partial updates',
+  (key) => {
+    const other = key === 'closes' ? 'fixedIssues' : 'closes';
+    const initial = { ...base, fields: { [key]: [1] } };
+    const delta = {
+      ...base,
+      fields: { [other]: [], ci: 'failure', merged: true },
+    };
+    expect(replay([initial, delta])).toMatchObject({
+      landedAt: ts,
+      ciFailures: 1,
+    });
+    expect(
+      replay([initial, { ...base, fields: { [key]: null } }, delta]).landedAt,
+    ).toBeNull();
+  },
+);
+it('requires a nonempty observed review head', () => {
+  const event = {
+    ...base,
+    sha: undefined,
+    fields: {
+      owner: sessionId,
+      headReviews: [{ reviewer: 'G6', word: 'CHANGES' }],
+    },
+  };
+  expect(replay([event]).rounds.g6).toBe(0);
 });

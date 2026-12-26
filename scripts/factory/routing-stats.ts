@@ -2,6 +2,28 @@ import type { FactoryState } from './fold.ts';
 import { readTail, type Paths } from './log.ts';
 import { readTaskCosts } from './task-runner.ts';
 
+export function routingLabel(value: unknown) {
+  return typeof value === 'string' &&
+    value.trim().length > 0 &&
+    value.length <= 500
+    ? value
+    : null;
+}
+
+export function routingSession(
+  account: string | null,
+  effort: string | undefined,
+  createdAt: string,
+  end: number,
+) {
+  const created = Date.parse(createdAt);
+  return {
+    account: routingLabel(account),
+    effort: routingLabel(effort),
+    startedAt: created <= end ? createdAt : new Date(end).toISOString(),
+  };
+}
+
 export function routingFacts(
   paths: Paths,
   state: FactoryState,
@@ -15,7 +37,13 @@ export function routingFacts(
   // Collector observations are deltas. Replay context even before the session.
   const pulls = new Map<
     string,
-    { owner?: unknown; foreign?: unknown; sha?: string; linked: boolean }
+    {
+      owner?: unknown;
+      foreign?: unknown;
+      sha?: string;
+      closes: boolean;
+      fixed: boolean;
+    }
   >();
   const heads = {
     g5: new Set<string>(),
@@ -37,25 +65,29 @@ export function routingFacts(
       !event.subject.startsWith('pr:')
     )
       continue;
+    if (
+      typeof event.ts !== 'string' ||
+      (event.fields != null &&
+        (typeof event.fields !== 'object' || Array.isArray(event.fields)))
+    )
+      continue;
     const time = Date.parse(event.ts);
     if (!(time <= end)) continue;
     const f = event.fields ?? {};
-    const pull = pulls.get(event.subject) ?? { linked: false };
+    const pull = pulls.get(event.subject) ?? { closes: false, fixed: false };
     pulls.set(event.subject, pull);
     if ('owner' in f) pull.owner = f.owner;
     if ('foreign_head' in f) pull.foreign = f.foreign_head;
     if (typeof event.sha === 'string') pull.sha = event.sha;
-    if ('closes' in f || 'fixedIssues' in f)
-      pull.linked =
-        !!issue &&
-        [f.closes, f.fixedIssues].some(
-          (refs) => Array.isArray(refs) && refs.includes(Number(issue)),
-        );
+    const linksTask = (refs: unknown) =>
+      !!issue && Array.isArray(refs) && refs.includes(Number(issue));
+    if ('closes' in f) pull.closes = linksTask(f.closes);
+    if ('fixedIssues' in f) pull.fixed = linksTask(f.fixedIssues);
     if (
       !(time >= start) ||
       pull.foreign ||
       (pull.owner == null
-        ? !pull.linked
+        ? !pull.closes && !pull.fixed
         : typeof pull.owner !== 'string' ||
           pull.owner.length < 8 ||
           !id.startsWith(pull.owner))
@@ -65,6 +97,8 @@ export function routingFacts(
       for (const review of f.headReviews) {
         if (
           (review?.word === 'CHANGES' || review?.word === 'APPROVE') &&
+          typeof review.head === 'string' &&
+          review.head.length > 0 &&
           review.head === pull.sha &&
           (review.reviewer === 'G5' || review.reviewer === 'G6')
         ) {
@@ -85,6 +119,7 @@ export function routingFacts(
           typeof path === 'string' &&
           path.length > 0 &&
           path.length <= 120 &&
+          !path.includes('/') &&
           files.size < 100
         )
           files.add(path);
@@ -102,8 +137,8 @@ export function routingFacts(
         ) ?? null;
   }
   return {
-    role: String(task?.task_role ?? slot),
-    size: String(task?.size ?? 'unknown'),
+    role: routingLabel(task?.task_role) ?? routingLabel(slot) ?? 'unknown',
+    size: routingLabel(task?.size) ?? 'unknown',
     paths: [...files].sort(),
     landedAt,
     rounds: { g5: heads.g5.size, g6: heads.g6.size },
