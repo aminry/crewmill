@@ -32,6 +32,7 @@ import type { Roster } from './product.ts';
 import { MIN_SESSION_RETENTION_DAYS } from './project-operations.ts';
 import {
   RuntimeError,
+  runtimeDaemonDown,
   sessionNotFound,
   type AgentRuntime,
   type RuntimeSession,
@@ -213,6 +214,8 @@ export function sessionRetention(
     listed = deps.runtime.list({ global: true, includeArchived: true });
     workspaces = deps.runtime.workspace.list();
   } catch (error) {
+    // A daemon that is not running skips the tick (factory-main.ts).
+    if (runtimeDaemonDown(error)) throw error;
     return refuse(
       `the runtime could not list its sessions and workspaces (${error instanceof RuntimeError ? error.message : String(error)})`,
     );

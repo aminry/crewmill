@@ -1137,7 +1137,7 @@ An entry whose provider the runtime lists as unavailable, or does not list, is a
 A reading that cannot be taken stands in from the kept one for 30 minutes, and then, or with an empty one, nothing is skipped: the start itself still fails if the runtime refuses it.
 
 A job's tick with the runtime's daemon down, as right after a host restart before the Paseo daemon is back, is a skipped tick.
-The review, cost, scratch sweep and workspace sweep jobs are `job` commands (`command-registry.ts`): a `daemonDown` failure that leaves the pass ends it with `DOUBT: the paseo daemon is not running (<code>): nothing is done this tick` and exit 0 (`factory-main.ts`), and the pass reads the runtime before it writes its tick's state.
+The review, cost, scratch sweep, workspace sweep and session retention passes are `job` commands (`command-registry.ts`): a `daemonDown` failure that leaves the pass ends it with `DOUBT: the paseo daemon is not running (<code>): nothing is done this tick` and exit 0 (`factory-main.ts`), and the pass reads the runtime before it writes its tick's state.
 The recycle pass prints the same line when the Paseo project list fails that way, and the collect job's `paseo` collector reports it as its failure, as for any other.
 Any other failure of the runtime fails the tick as before, which the watch raises as `job-failing`.
 The watch tells the lead once the daemon stays down (`runtime-down`, `watch-runtime.ts`): its routed job lists the runtime's sessions on every tick and keeps since when it found the daemon down in `watch-runtime-down.json`.

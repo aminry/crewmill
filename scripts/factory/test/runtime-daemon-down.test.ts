@@ -52,6 +52,15 @@ function installation(answer: 'no-daemon' | 'other') {
   );
   writeFileSync(join(factory, 'review-sessions.on'), '');
   writeFileSync(
+    join(factory, 'roster.md'),
+    [
+      '## Roster',
+      '| Role | Agent ID | Model |',
+      '| --- | --- | --- |',
+      '| Lead | 22222222-2222-4222-8222-222222222222 | Claude |',
+    ].join('\n'),
+  );
+  writeFileSync(
     join(factory, 'review-sessions.json'),
     `${JSON.stringify([
       {
@@ -98,6 +107,7 @@ function installation(answer: 'no-daemon' | 'other') {
           FACTORY_RECYCLE: 'on',
           FACTORY_SWEEP: 'dry',
           FACTORY_WORKSPACE_SWEEP: 'dry',
+          FACTORY_SESSION_RETENTION: 'dry',
           // The workspace sweep's folders, which a test names itself.
           FACTORY_PASEO_WORKTREES: join(home, 'worktrees'),
           FACTORY_PRODUCT_CHECKOUT: join(home, 'checkout'),
@@ -132,6 +142,7 @@ describe.each([
   ['the scratch sweep', ['sweep']],
   ['the workspace sweep', ['workspace-sweep']],
   ['recycle', ['recycle']],
+  ['the session retention pass', ['session-retention']],
 ] as const)('%s with the runtime daemon down', (_job, args) => {
   test('ends the tick with one line and exit 0, and writes nothing', () => {
     const t = installation('no-daemon');
@@ -175,6 +186,14 @@ describe('another runtime failure fails the tick as before', () => {
     const result = installation('other').run('workspace-sweep');
     expect(result.stdout).toMatch(
       /REFUSED: the workspace list could not be read; nothing was removed\n$/,
+    );
+    expect(result.status).toBe(1);
+  });
+
+  test('the session retention pass', () => {
+    const result = installation('other').run('session-retention');
+    expect(result.stdout).toMatch(
+      /session-retention dry: stopped, the runtime could not list its sessions and workspaces \(paseo ls --global failed: the listing failed\); nothing deleted\n$/,
     );
     expect(result.status).toBe(1);
   });

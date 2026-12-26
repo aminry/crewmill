@@ -5,6 +5,7 @@ import { commandPaths, type Command } from '../command-registry.ts';
 
 export default {
   names: ['session-retention'],
+  job: true,
   usage: [
     "crewmill session-retention        delete this project's archived sessions older than sessions.retentionDays that nothing names, a batch per pass (session-retention.ts; FACTORY_SESSION_RETENTION=off|dry|on, off by default)",
   ],
