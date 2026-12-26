@@ -1,0 +1,62 @@
+#!/usr/bin/env node
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+import { call, serve, privateHome } from './runner-daemon.ts';
+import { localScheduler } from './platform/index.ts';
+import { realRunner } from './runner.ts';
+
+const [op, id] = process.argv.slice(2);
+if (!id || !/^[a-zA-Z0-9-]+$/.test(id))
+  throw Error('expected installation name');
+const home = resolve(
+  process.env.CREWMILL_RUNNER_HOME ||
+    join(homedir(), '.local/share/crewmill-runner', id),
+);
+switch (op) {
+  case 'serve':
+    serve(home);
+    break;
+  case 'call':
+    call(home);
+    break;
+  case 'install': {
+    const config = JSON.parse(process.argv[4] ?? '{}');
+    if (!config || typeof config !== 'object' || Array.isArray(config))
+      throw Error('invalid limits');
+    const { diskBudgetGb = 50, diskStopPct = 95, ...limits } = config;
+    if (
+      !Number.isFinite(diskBudgetGb) ||
+      diskBudgetGb <= 0 ||
+      !Number.isFinite(diskStopPct) ||
+      diskStopPct <= 0 ||
+      diskStopPct > 100
+    )
+      throw Error('invalid disk limits');
+    privateHome(home);
+    localScheduler(realRunner).install({
+      limits,
+      label: 'crewmill.runner.' + id,
+      command: [
+        process.execPath,
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        resolve(process.argv[1]!),
+        'serve',
+        id,
+      ],
+      schedule: { keepAlive: { throttle: 10 } },
+      env: [
+        ['RUNNER_STOP_PCT', String(diskStopPct)],
+        ['RUNNER_BUDGET_GB', String(diskBudgetGb)],
+        ['HOME', homedir()],
+        ['PATH', process.env.PATH || '/usr/bin:/bin'],
+        ['CREWMILL_RUNNER_HOME', home],
+      ],
+      log: join(home, 'runner.log'),
+    });
+    break;
+  }
+  default:
+    throw Error('expected serve, call or install');
+}

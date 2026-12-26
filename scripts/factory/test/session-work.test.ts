@@ -56,3 +56,23 @@ test('finds the work of a standalone runtime session by its CREWMILL_SESSION_ID'
     ),
   ).toBeNull();
 });
+
+test('Linux reads the nearest owner from NUL-delimited proc entries', () => {
+  const run = processes('vitest run');
+  const env = (pid: number) =>
+    pid === 100 ? `PATH=/bin\0PASEO_AGENT_ID=${AGENT}\0` : 'PATH=/bin\0';
+  expect(
+    sessionWork(run, AGENT, 100, (pid) =>
+      env(pid).replace('PASEO_AGENT_ID', 'CREWMILL_SESSION_ID'),
+    ),
+  ).toMatchObject({ pid: 200 });
+  expect(sessionWork(run, AGENT, 100, env)).toEqual({
+    pid: 200,
+    what: 'a Vitest run',
+  });
+  expect(
+    sessionWork(run, AGENT, 100, () => {
+      throw Error('gone');
+    }),
+  ).toBe('unread');
+});

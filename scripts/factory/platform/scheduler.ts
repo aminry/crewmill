@@ -57,6 +57,7 @@ export type JobSchedule =
 
 /** Everything a job is: what it runs, when, with what, and where it logs. */
 export interface JobDefinition {
+  limits?: { cpuQuotaPct?: number; memoryMaxGb?: number; nice?: number };
   label: string;
   /** The program, as an absolute path, and its arguments. */
   command: readonly string[];
@@ -143,6 +144,16 @@ export function checkLabel(label: string): string {
 
 /** Throws why a job's definition cannot be written. */
 export function checkJob(job: JobDefinition) {
+  for (const [name, value] of Object.entries(job.limits ?? {})) {
+    if (
+      !['nice', 'cpuQuotaPct', 'memoryMaxGb'].includes(name) ||
+      (value !== undefined &&
+        (!Number.isSafeInteger(value) ||
+          value < (name === 'nice' ? 0 : 1) ||
+          (name === 'nice' && value > 19)))
+    )
+      throw Error('invalid job limit ' + name);
+  }
   checkLabel(job.label);
   if (job.command.length === 0 || !isAbsolute(job.command[0]!))
     throw new Error(`${job.label}: the program must be an absolute path`);
