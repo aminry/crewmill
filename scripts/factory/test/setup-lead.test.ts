@@ -88,6 +88,10 @@ function paseoReads(
     if (command !== 'paseo')
       return { code: 127, stdout: '', stderr: `${command}: not found` };
     if (line === '--version') return ok('0.19.2');
+    if (line === 'provider models claude --json')
+      return ok([{ id: 'claude-opus-5-5' }]);
+    if (line === 'provider models codex --json')
+      return ok([{ id: 'gpt-6.2-astra' }]);
     if (line === 'status --json') return ok({ ...STATUS, providers });
     if (line === 'ls --json --background --global')
       return sessions === 'down'
@@ -401,8 +405,14 @@ describe('the lead step', () => {
       expect.objectContaining({
         id: 'lead.model',
         options: [
-          { value: 'opus', label: 'opus: claude/claude-opus-5-5' },
-          { value: 'astra', label: 'astra: codex/gpt-6.2-astra' },
+          {
+            value: 'opus',
+            label: 'claude/claude-opus-5-5 (account claude) - preset: opus',
+          },
+          {
+            value: 'astra',
+            label: 'codex/gpt-6.2-astra (account codex) - preset: astra',
+          },
         ],
         suggestion: 'astra',
         reason: 'the account the accounts step chose for the lead',
@@ -429,6 +439,38 @@ describe('the lead step', () => {
     expect(refused.made).toEqual([]);
   });
 
+  test('accepts a live model outside the preset and lists it on an unknown answer', async () => {
+    const reads = paseoReads(
+      [],
+      [
+        ...STATUS.providers,
+        { provider: 'codex', available: true, error: null },
+      ],
+    );
+    const run: Runner = (cmd, args, options) =>
+      args.join(' ') === 'provider models codex --json'
+        ? ok([{ id: 'gpt-new' }])
+        : reads(cmd, args, options);
+    const t = harness([createLeadStep({ factoryCli: CLI })], run);
+    expect(
+      await runSetup(
+        t.deps,
+        t.options({ dryRun: true, answers: { 'lead.model': 'codex/gpt-new' } }),
+      ),
+    ).toBe(0);
+    expect(t.out.join(' ')).toContain(
+      'seat launch lead --setup-model codex/gpt-new',
+    );
+    const refused = harness([createLeadStep()], run);
+    expect(
+      await runSetup(
+        refused.deps,
+        refused.options({ yes: true, answers: { 'lead.model': 'unknown' } }),
+      ),
+    ).toBe(2);
+    expect(refused.err.join(' ')).toContain('opus, codex/gpt-new');
+  });
+
   test('offers no route whose account the usage policy keeps from the lead', async () => {
     const providers = [
       { provider: 'claude', available: true, error: null },
@@ -450,7 +492,12 @@ describe('the lead step', () => {
     expect(step.questions).toEqual([
       expect.objectContaining({
         id: 'lead.model',
-        options: [{ value: 'astra', label: 'astra: codex/gpt-6.2-astra' }],
+        options: [
+          {
+            value: 'astra',
+            label: 'codex/gpt-6.2-astra (account codex) - preset: astra',
+          },
+        ],
         suggestion: 'astra',
       }),
     ]);
@@ -669,7 +716,12 @@ describe('crewmill seat launch', () => {
         },
         workspace: 'wks_0a1b',
         title: `${TASK_PROJECT.name} lead`,
-        labels: { team: PROJECT.team, role: 'lead', phase: '2' },
+        labels: {
+          team: PROJECT.team,
+          role: 'lead',
+          launchPath: 'reviewed',
+          phase: '2',
+        },
         env: {
           FACTORY_AGENT_ROLE: 'lead',
           FACTORY_SCRATCH: join(t.home, 'scratch'),
@@ -714,7 +766,12 @@ describe('crewmill seat launch', () => {
     expect(readRoster(rosterPath(home))?.lead).toBe(lead!.id);
     expect(lead).toMatchObject({
       cwd: checkout,
-      labels: { team: PROJECT.team, role: 'lead', phase: '2' },
+      labels: {
+        team: PROJECT.team,
+        role: 'lead',
+        launchPath: 'reviewed',
+        phase: '2',
+      },
       workspaceId: expect.stringMatching(/^ws-[0-9a-f]{12}$/),
     });
     const store = createSessionStore({ home, env: { VITEST: '1' } });
@@ -774,6 +831,36 @@ describe('crewmill seat launch', () => {
     });
     expect(fromLead.code).toBe(2);
     expect(unused.calls.starts).toEqual([]);
+  });
+
+  test('only the owner can launch a setup model and it must still be listed', () => {
+    const fake = fakeRuntime([[]]);
+    const args = ['launch', 'lead', '--setup-model', 'claude/missing'];
+    for (const env of [
+      { FACTORY_AGENT_ROLE: 'lead' },
+      { PASEO_AGENT_ID: LEAD },
+    ]) {
+      expect(launch(fake.runtime, args, env).out.join(' ')).toContain(
+        'use the owner shell',
+      );
+    }
+    const home = testTempDir('launch-model-');
+    const out: string[] = [];
+    expect(
+      seatCommand(
+        factoryPaths({ FACTORY_HOME: home }),
+        args,
+        {},
+        paseoReads([]),
+        new Date(),
+        (line) => out.push(line),
+        fake.runtime,
+      ),
+    ).toBe(2);
+    expect(out).toEqual([
+      'REFUSED: the runtime no longer lists this lead model',
+    ]);
+    expect(fake.calls.workspaces).toEqual([]);
   });
 
   test('a session not listed in time is named for a later seat assign', () => {
@@ -988,6 +1075,7 @@ const PASEO_STUB = `state="$PASEO_STUB_STATE"
 printf '%s\\0' "$@" >> "$state/calls"; printf '\\036' >> "$state/calls"
 case "$1 $2" in
   "--version ") echo '0.19.2' ;;
+  "provider models") echo '[{"id":"claude-opus-5-5"}]' ;;
   "status --json") echo '${JSON.stringify(STATUS)}' ;;
   "ls --json") if [ -f "$state/listing" ]; then cat "$state/listing"; else echo '[]'; fi ;;
   "workspace create") echo '{"workspaceId":"wks_0a1b","cwd":"'"$6"'"}' ;;
@@ -1068,6 +1156,8 @@ describe('crewmill setup --only lead, end to end', () => {
       `team=${PROJECT.team}`,
       '--label',
       'role=lead',
+      '--label',
+      'launchPath=reviewed',
       '--label',
       'phase=2',
       '--env',
