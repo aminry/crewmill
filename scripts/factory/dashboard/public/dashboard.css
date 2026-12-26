@@ -1398,6 +1398,249 @@ body[data-view='plan'] main {
   font-size: 16px;
 }
 
+/* ---------------------------------------------------------- setup */
+
+/* The setup page: the project's setup plan, one card per step. Every string
+   in it comes from the plan, so long names and lines wrap rather than spill. */
+.topbar .home {
+  color: inherit;
+  text-decoration: none;
+}
+.alerts.back {
+  margin-left: auto;
+  text-decoration: none;
+}
+.setup-link {
+  text-decoration: none;
+}
+/* On a phone the bar has no room for the link, so it sits under the view. */
+.setup-more {
+  display: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 28px;
+  font-size: 13.5px;
+}
+.setup-more a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+.setup-more svg {
+  width: 18px;
+  height: 18px;
+}
+.setup-page main {
+  max-width: 1040px;
+}
+.setup > .head {
+  align-items: center;
+}
+.setup > .head .title {
+  font-size: 30px;
+}
+.setup-refresh {
+  flex: none;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--ink);
+  border-radius: var(--radius);
+  background: var(--ink);
+  color: var(--action-ink);
+  font: 600 13.5px/1 var(--font-ui);
+  cursor: pointer;
+}
+.setup-refresh:disabled {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--muted);
+  cursor: progress;
+}
+.setup-lede {
+  max-width: 46rem;
+  margin-bottom: 18px;
+  font-size: 14.5px;
+}
+.setup-lede,
+.setup-age,
+.setup-status span,
+.setup-steps {
+  overflow-wrap: anywhere;
+}
+.setup-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.setup-age {
+  margin-bottom: 16px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.setup-error {
+  max-width: none;
+  margin-top: 0;
+  background: var(--surface);
+}
+.setup-command > span {
+  white-space: nowrap;
+}
+.setup-error > div {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.setup-detail {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  color: var(--ink);
+  font: 400 12.5px/1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.setup-steps {
+  display: grid;
+  gap: 14px;
+}
+.setup-step {
+  min-width: 0;
+}
+.setup-step-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px 12px;
+  padding: 14px 18px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.setup-n {
+  flex: none;
+  min-width: 24px;
+  color: var(--muted);
+  font: 400 20px/1.2 var(--font-display);
+}
+.setup-step-title {
+  min-width: 0;
+}
+.setup-step-title h3 {
+  font: 600 15.5px/1.35 var(--font-ui);
+  text-wrap: pretty;
+}
+.setup-step-title p {
+  margin-top: 2px;
+  font-size: 12px;
+}
+.setup-step-head .chip {
+  justify-self: start;
+  margin-top: 1px;
+}
+.setup-step-head .chip .mark.done {
+  margin-right: 3px;
+}
+.setup-step-body {
+  display: grid;
+  gap: 8px;
+  padding: 12px 18px 16px;
+}
+.setup-step-body .kicker {
+  margin: 6px 0 0;
+}
+.setup-step-body .kicker:first-child {
+  margin-top: 0;
+}
+.setup-lines {
+  display: grid;
+  gap: 3px;
+  font-size: 14px;
+}
+.setup-lines li {
+  padding-left: 14px;
+  text-indent: -14px;
+}
+.setup-lines li::before {
+  content: '·';
+  display: inline-block;
+  width: 14px;
+  text-indent: 0;
+  color: var(--muted);
+}
+.setup-questions {
+  display: grid;
+  gap: 8px;
+}
+.setup-question {
+  display: grid;
+  gap: 5px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.setup-question.open {
+  border-color: var(--ink);
+}
+.setup-question-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.setup-prompt {
+  min-width: 0;
+  font: 600 14.5px/1.35 var(--font-ui);
+}
+.setup-question-head .chip {
+  flex: none;
+}
+.setup-id,
+.setup-why,
+.setup-note {
+  font-size: 13px;
+}
+.setup-why,
+.setup-note {
+  color: var(--muted);
+}
+.setup-answer {
+  font-size: 13.5px;
+}
+.setup-answer .kicker {
+  margin-right: 4px;
+}
+.setup-options {
+  display: grid;
+  gap: 2px;
+  font-size: 13.5px;
+}
+.setup-changes {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+}
+.setup-changes summary {
+  cursor: pointer;
+}
+.setup-changes summary::marker {
+  color: var(--muted);
+}
+.setup-approval {
+  margin-top: 4px;
+  padding: 8px 12px;
+  border-left: 2px solid var(--accent);
+  font-size: 13.5px;
+}
+
 /* ------------------------------------------------------------- widths */
 
 /* On the 7-column desktop rail, give ticket titles the full card width and up
@@ -1469,8 +1712,27 @@ body[data-view='plan'] main {
   body {
     padding-bottom: calc(72px + env(safe-area-inset-bottom));
   }
+  body.setup-page {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .setup-step-head {
+    grid-template-columns: auto minmax(0, 1fr);
+    padding-inline: 14px;
+  }
+  .setup-step-head .chip {
+    grid-column: 2;
+  }
+  .setup-step-body {
+    padding-inline: 14px;
+  }
   .topbar {
     padding: 12px 14px;
+  }
+  .topbar .setup-link {
+    display: none;
+  }
+  .setup-more {
+    display: flex;
   }
   .top-tabs {
     display: none;
