@@ -714,7 +714,9 @@ export function probePaseo(run: Runner): PaseoDetection {
 function commandFailed(args: string[], result: RunResult): RuntimeError {
   const request = args.slice(0, 2).join(' ');
   const shown = request.length > 120 ? `${request.slice(0, 117)}...` : request;
-  const firstLine = result.stderr.trim().split('\n')[0] ?? '';
+  // A `--json` command's error is a JSON object over several lines.
+  const firstLine =
+    paseoError(result)?.message ?? result.stderr.trim().split('\n')[0] ?? '';
   return new RuntimeError(
     `paseo ${shown} ${result.signal ? `was stopped by ${result.signal}` : 'failed'}: ${firstLine}`.slice(
       0,
@@ -752,6 +754,32 @@ function delivery(result: RunResult): Delivery {
   return result.code === 0 && !result.signal
     ? { delivered: true }
     : { delivered: false, error: result.stderr.trim() };
+}
+
+/**
+ * The error of a `--json` command that failed: Paseo writes
+ * `{"error":{"code":...,"message":...}}` on standard error and exits 1, with
+ * `AGENT_NOT_FOUND` for a session it does not have and `DAEMON_NOT_RUNNING`
+ * or `DAEMON_UNREACHABLE` when no daemon answered (paseo 0.22.4).
+ */
+function paseoError(
+  result: RunResult,
+): { code: string; message?: string } | undefined {
+  if (result.code === 0 || result.signal) return undefined;
+  let body: unknown;
+  try {
+    body = JSON.parse(result.stderr);
+  } catch {
+    return undefined;
+  }
+  const error = isRecord(body) ? body.error : undefined;
+  if (!isRecord(error) || typeof error.code !== 'string') return undefined;
+  return {
+    code: error.code,
+    ...(typeof error.message === 'string'
+      ? { message: error.message.split('\n')[0] }
+      : {}),
+  };
 }
 
 function parseJson(args: string[], result: RunResult): unknown {
@@ -812,6 +840,13 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
     inspect(id: string): SessionDetail {
       const args = paseoInspectArgs(id);
       const result = run('paseo', args);
+      if (paseoError(result)?.code === 'AGENT_NOT_FOUND')
+        throw new RuntimeError(`paseo has no session ${id}`, {
+          code: result.code,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          reason: 'not-found',
+        });
       const raw = parseJson(args, result);
       if (!isRecord(raw))
         throw new RuntimeError('paseo inspect did not return an object', {

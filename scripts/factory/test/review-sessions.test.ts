@@ -230,6 +230,11 @@ function fixture() {
     listingDown: false,
     inspectedAs: undefined as string | undefined,
     inspectDown: false,
+    /** Sessions Paseo answers it has not, as after a daemon restart lost them. */
+    missing: new Set<string>(),
+    /** What `paseo inspect` answers when no daemon does, as Paseo's own error code. */
+    daemon: undefined as
+      'DAEMON_NOT_RUNNING' | 'DAEMON_UNREACHABLE' | undefined,
     reads: [] as number[],
     headSource: (): HeadSource => 'same',
     duringWorkspaceCreate: (): void => undefined,
@@ -415,6 +420,28 @@ function fixture() {
         controls.duringInspect();
         if (controls.inspectDown)
           return { code: 1, stdout: '', stderr: 'no such agent' };
+        // `paseo inspect <id> --json` writes its error as JSON on standard
+        // error and exits 1 (paseo 0.22.4).
+        const answer = controls.daemon
+          ? `Cannot connect to daemon: Daemon is not running`
+          : controls.missing.has(args[1]!)
+            ? `Agent not found: ${args[1]}`
+            : undefined;
+        if (answer)
+          return {
+            code: 1,
+            stdout: '',
+            stderr: JSON.stringify(
+              {
+                error: {
+                  code: controls.daemon ?? 'AGENT_NOT_FOUND',
+                  message: answer,
+                },
+              },
+              null,
+              2,
+            ),
+          };
         return okay({
           Id: controls.inspectedAs ?? args[1],
           Archived: archived.includes(args[1]!),
@@ -2267,6 +2294,321 @@ test('a session lost after its comment was posted reports the verdict it gave', 
     `G6 posted APPROVE for ${PRODUCT_REPO}#42 at ${HEAD}: ${url(PRODUCT_REPO, 42, 100)}, but its session did not finish. Check the pull request's labels, or ask again with \`crewmill review '${PRODUCT_REPO}#42' --as g6 --head ${HEAD}\`.`,
   );
   expect(noticed(f)).not.toContain('ended without a verdict');
+});
+
+// After the agent runtime's daemon restarts, a review session that was
+// running can be gone: `paseo inspect` answers AGENT_NOT_FOUND (issue 240).
+/** A pass that tells whoever waits and keeps its log, as the recycle pass does. */
+const lostSessionPass = (f: ReturnType<typeof fixture>) => () =>
+  tickReviews({
+    paths: f.paths,
+    run: f.run,
+    now: f.now,
+    scratch: f.scratch,
+    mode: 'on',
+    routes: ROUTES,
+    accounts: {},
+    usage: [],
+    out: (line) => f.warnings.push(line),
+    lost: (review) => tellLost(f, review),
+  });
+/** The runtime loses the gate's session: no longer listed, and inspect answers it has none. */
+const loseSession = (f: ReturnType<typeof fixture>, gate: Reviewer) => {
+  const i = f.agents.findIndex(
+    (agent) => agent.labels.role === REVIEW_ROLES[gate].label,
+  );
+  const [agent] = f.agents.splice(i, 1);
+  f.controls.missing.add(agent!.id);
+  return agent!;
+};
+const askAgainCommand = (repo: string, gate: Reviewer) =>
+  `\`crewmill review '${repo}#42' --as ${gate} --head ${HEAD}\``;
+
+test('a review whose session the runtime lost fails once it stays gone, and a plain request asks again', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  f.warnings.length = 0;
+  const [asked] = readReviews(f.paths);
+  // A verdict another request posted on the same head is not this one's.
+  f.comments.push({
+    id: 99,
+    html_url: url(PRODUCT_REPO, 42, 99),
+    user: { login: FACTORY.reviewerLogin },
+    created_at: f.now().toISOString(),
+    body: `${REVIEW_ROLES.g5.header(42, HEAD)}\n\n**APPROVE**\n\n<!-- factory-review-request: ${OWNER} -->`,
+  });
+  const lost = loseSession(f, 'g5');
+  f.advance(20);
+  pass();
+  // One answer is not enough: the session has to stay gone for ten minutes,
+  // as a settled one has to stay settled.
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'active', settledAt: f.now().toISOString() },
+  ]);
+  f.advance(9);
+  pass();
+  expect(readReviews(f.paths)).toMatchObject([{ status: 'active' }]);
+  expect(f.warnings.join('\n')).not.toContain('REVIEW ACTION');
+  expect(f.sends).toEqual([]);
+  f.advance(1);
+  pass();
+  const [row] = readReviews(f.paths);
+  expect(row).toMatchObject({
+    id: asked!.id,
+    status: 'failed',
+    ended: 'agent-lost',
+    settledAt: expect.any(String),
+    finishedAt: f.now().toISOString(),
+    archivedAt: f.now().toISOString(),
+  });
+  expect(row!.verdict).toBeUndefined();
+  // There is no session left to archive, and its workspace is archived.
+  expect(f.archived).toEqual([]);
+  expect(f.archivedWorkspaces).toEqual([lost.workspaceId]);
+  expect(f.warnings).toEqual([
+    `REVIEW ACTION: g5 ${PRODUCT_REPO}#42 lost its session without a verdict at ${HEAD} (the agent runtime has no session ${lost.id}); request it again`,
+  ]);
+  expect(f.sends).toHaveLength(1);
+  expect(noticed(f)).toContain(
+    `G5 ended without a verdict for ${PRODUCT_REPO}#42 at ${HEAD}: the agent runtime no longer has its session. Ask again with ${askAgainCommand(PRODUCT_REPO, 'g5')}.`,
+  );
+  // The notice's own command asks the gate again, and a new session takes it.
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  expect(f.printed).toContain(`queued: G5 ${PRODUCT_REPO}#42 at ${HEAD}`);
+  pass();
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'failed' },
+    { status: 'active', head: HEAD, reviewer: 'g5' },
+  ]);
+  expect(f.launches).toHaveLength(2);
+});
+
+test.each([
+  ['its reply was lost', 'APPROVE'],
+  ['the pull request could not be read again', 'CHANGES'],
+] as const)(
+  'a lost session whose verdict was posted (%s) settles its row from the comment',
+  (how, word) => {
+    const f = fixture();
+    expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+    const pass = lostSessionPass(f);
+    pass();
+    // `crewmill verdict` posts and then stops short: without the comment's
+    // ID when the reply is lost, or with it recorded and the row still
+    // active when the pull request cannot be read again.
+    if (how === 'its reply was lost') f.controls.lostComment = true;
+    else f.controls.duringCommentPost = () => f.controls.broken.add(42);
+    expect(
+      f.verdict(session(f, 'g5'), PRODUCT_REPO, 42, 'g5', false, HEAD, word),
+    ).toBe(1);
+    f.controls.broken.clear();
+    expect(f.comments).toHaveLength(1);
+    expect(readReviews(f.paths)).toMatchObject([
+      {
+        status: 'active',
+        verdict: how === 'its reply was lost' ? { word } : { word, id: 100 },
+      },
+    ]);
+    if (how === 'its reply was lost')
+      expect(readReviews(f.paths)[0]!.verdict!.id).toBeUndefined();
+    loseSession(f, 'g5');
+    f.advance(20);
+    pass();
+    f.advance(10);
+    pass();
+    expect(readReviews(f.paths)).toMatchObject([
+      {
+        status: 'finished',
+        ended: 'agent-lost',
+        verdict: {
+          word,
+          id: 100,
+          findings: { round: 1, new: word === 'CHANGES' ? 1 : 0 },
+        },
+        finishedAt: f.now().toISOString(),
+        archivedAt: f.now().toISOString(),
+      },
+    ]);
+    expect(f.warnings).toContain(
+      `REVIEW ACTION: g5 ${PRODUCT_REPO}#42 lost its session after posting ${word} at ${HEAD} (comment 100); the verdict stands`,
+    );
+    // Whoever waits learns the verdict, which its session never told.
+    expect(f.sends).toHaveLength(1);
+    expect(noticed(f)).toContain(
+      `G5 posted ${word} for ${PRODUCT_REPO}#42 at ${HEAD}: ${url(PRODUCT_REPO, 42, 100)}, but its session did not finish. The verdict stands, so there is nothing to ask again.`,
+    );
+    // The posted verdict stands, so a plain request asks nobody.
+    expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+    expect(readReviews(f.paths)).toHaveLength(1);
+  },
+);
+
+test("a lost session never takes another request's verdict or one for another head", () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  const [row] = readReviews(f.paths);
+  // `crewmill verdict` saved its word and posted, but its reply was lost and
+  // the comment it posted is not on GitHub: the row holds the word alone.
+  f.controls.lostComment = true;
+  expect(f.verdict(session(f, 'g5'), PRODUCT_REPO, 42, 'g5')).toBe(1);
+  f.comments.length = 0;
+  expect(readReviews(f.paths)[0]!.verdict).toEqual({
+    word: 'APPROVE',
+    findings: expect.any(Object),
+  });
+  const posted = (id: number, head: string, request: string) =>
+    f.comments.push({
+      id,
+      html_url: url(PRODUCT_REPO, 42, id),
+      user: { login: FACTORY.reviewerLogin },
+      created_at: f.now().toISOString(),
+      body: `${REVIEW_ROLES.g5.header(42, head)}\n\n**APPROVE**\n\nVerified.\n\n<!-- factory-review-request: ${request} -->`,
+    });
+  // Another request's verdict on this head, and this request's marker on
+  // another head.
+  posted(201, HEAD, OWNER);
+  posted(202, NEXT, row!.id);
+  loseSession(f, 'g5');
+  f.advance(20);
+  pass();
+  f.advance(10);
+  pass();
+  const [lost] = readReviews(f.paths);
+  expect(lost).toMatchObject({ status: 'failed', ended: 'agent-lost' });
+  expect(lost!.verdict?.id).toBeUndefined();
+  expect(noticed(f)).toContain(
+    `G5 ended without a verdict for ${PRODUCT_REPO}#42 at ${HEAD}: the agent runtime no longer has its session.`,
+  );
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'failed' },
+    { status: 'queued' },
+  ]);
+});
+
+test("a lost session's product G6 approval still asks again, since its label may be missing", () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g6')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  f.controls.labelsDown = true;
+  expect(f.verdict(session(f, 'g6'), PRODUCT_REPO, 42, 'g6')).toBe(1);
+  loseSession(f, 'g6');
+  f.advance(20);
+  pass();
+  f.advance(10);
+  pass();
+  expect(readReviews(f.paths)).toMatchObject([
+    {
+      status: 'failed',
+      ended: 'agent-lost',
+      verdict: { word: 'APPROVE', id: 100 },
+    },
+  ]);
+  expect(f.warnings).toContain(
+    `REVIEW ACTION: g6 ${PRODUCT_REPO}#42 lost its session after posting APPROVE at ${HEAD} (comment 100); check its labels or request it again`,
+  );
+  expect(noticed(f)).toContain(
+    `G6 posted APPROVE for ${PRODUCT_REPO}#42 at ${HEAD}: ${url(PRODUCT_REPO, 42, 100)}, but its session did not finish. Check the pull request's labels, or ask again with ${askAgainCommand(PRODUCT_REPO, 'g6')}.`,
+  );
+  f.controls.labelsDown = false;
+  expect(f.ask(PRODUCT_REPO, 42, 'g6')).toBe(0);
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'failed' },
+    { status: 'queued', reviewer: 'g6' },
+  ]);
+});
+
+test("a lost session's row waits while its comments cannot be read", () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  f.controls.lostComment = true;
+  expect(f.verdict(session(f, 'g5'), PRODUCT_REPO, 42, 'g5')).toBe(1);
+  loseSession(f, 'g5');
+  f.controls.commentsDown = true;
+  f.advance(20);
+  pass();
+  f.advance(10);
+  pass();
+  // Failing it now could ask a second review of a head already answered.
+  expect(readReviews(f.paths)).toMatchObject([{ status: 'active' }]);
+  expect(f.warnings).toContain(
+    `REVIEW ACTION: could not reconcile g5 ${PRODUCT_REPO}#42`,
+  );
+  expect(f.sends).toEqual([]);
+  f.controls.commentsDown = false;
+  f.advance(1);
+  pass();
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'finished', verdict: { word: 'APPROVE', id: 100 } },
+  ]);
+});
+
+test.each(['DAEMON_NOT_RUNNING', 'DAEMON_UNREACHABLE'] as const)(
+  'a review stays active while the runtime answers %s, and is named once an hour',
+  (daemon) => {
+    const f = fixture();
+    expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+    const pass = lostSessionPass(f);
+    pass();
+    // The listing came back without it, and inspect has no daemon to ask: a
+    // daemon that is still starting must not fail every review.
+    loseSession(f, 'g5');
+    f.controls.daemon = daemon;
+    f.warnings.length = 0;
+    for (let minutes = 0; minutes < 90; minutes += 10) {
+      f.advance(10);
+      pass();
+    }
+    expect(readReviews(f.paths)).toMatchObject([{ status: 'active' }]);
+    expect(readReviews(f.paths)[0]!.ended).toBeUndefined();
+    expect(readReviews(f.paths)[0]!.settledAt).toBeUndefined();
+    expect(f.warnings).toEqual([
+      `REVIEW ACTION: could not reconcile g5 ${PRODUCT_REPO}#42`,
+      `REVIEW ACTION: could not reconcile g5 ${PRODUCT_REPO}#42`,
+    ]);
+    expect(f.sends).toEqual([]);
+  },
+);
+
+test('a session the runtime answers for again keeps its review', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  const lost = loseSession(f, 'g5');
+  f.advance(20);
+  pass();
+  expect(readReviews(f.paths)[0]!.settledAt).toBeDefined();
+  // Still unlisted, but the runtime answers for it again: the ten minutes
+  // start over, though the listing has not caught up.
+  f.controls.missing.delete(lost.id);
+  f.advance(1);
+  pass();
+  expect(readReviews(f.paths)[0]!.settledAt).toBeUndefined();
+  f.controls.missing.add(lost.id);
+  f.advance(1);
+  pass();
+  expect(readReviews(f.paths)[0]!.settledAt).toBe(f.now().toISOString());
+  // Back in the listing, working, before the ten minutes are up.
+  f.controls.missing.delete(lost.id);
+  f.agents.push(lost);
+  f.advance(5);
+  pass();
+  expect(readReviews(f.paths)[0]!.settledAt).toBeUndefined();
+  f.advance(10);
+  pass();
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'active', agent: lost.id },
+  ]);
+  expect(f.verdict(lost.id, PRODUCT_REPO, 42, 'g5')).toBe(0);
+  expect(readReviews(f.paths)).toMatchObject([{ status: 'finished' }]);
 });
 
 test('a lost session on a pull request the lead owns tells the lead', () => {
@@ -6226,6 +6568,48 @@ describe('reviews on the standalone runtime', () => {
       { archivedAt: expect.any(String) },
     ]);
     expect(s.runtime.workspace.list()).toEqual([]);
+  });
+
+  test('a standalone review whose session record is gone fails as a lost one, and a plain request asks again', async () => {
+    const f = fixture();
+    const s = standalone(f);
+    expect(f.ask(PRODUCT_REPO, 4708, 'g5')).toBe(0);
+    f.tick();
+    const [row] = readReviews(f.paths);
+    const agent = row!.agent!;
+    await s.turn(agent);
+    // The session's record and folder are gone, as a sweep or a lost home
+    // can leave it: the runtime answers that it has no such session.
+    rmSync(join(s.sessions.root, `${agent}.json`));
+    rmSync(s.sessions.folder(agent), { recursive: true });
+    expect(s.runtime.list()).toEqual([]);
+    expect(() => s.runtime.inspect(agent)).toThrow(
+      expect.objectContaining({ reason: 'not-found' }),
+    );
+    f.advance(20);
+    f.tick();
+    expect(readReviews(f.paths)).toMatchObject([{ status: 'active' }]);
+    f.advance(10);
+    f.tick();
+    expect(readReviews(f.paths)).toMatchObject([
+      {
+        status: 'failed',
+        ended: 'agent-lost',
+        finishedAt: f.now().toISOString(),
+        archivedAt: f.now().toISOString(),
+      },
+    ]);
+    expect(f.warnings).toContain(
+      `REVIEW ACTION: g5 ${PRODUCT_REPO}#4708 lost its session without a verdict at ${HEAD} (the agent runtime has no session ${agent}); request it again`,
+    );
+    expect(s.runtime.workspace.list()).toEqual([]);
+    expect(f.ask(PRODUCT_REPO, 4708, 'g5')).toBe(0);
+    f.tick();
+    expect(readReviews(f.paths).map((one) => one.status)).toEqual([
+      'failed',
+      'active',
+    ]);
+    expect(f.launches).toEqual([]);
   });
 
   test("another session's ID cannot post for a standalone review", async () => {

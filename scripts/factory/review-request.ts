@@ -20,6 +20,7 @@ import {
   PROJECT,
   REVIEW_POLICY,
   sharedRepository,
+  TASK_PROJECT,
 } from './project.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import { checksWait } from './check-request.ts';
@@ -140,6 +141,13 @@ export interface ReviewRequest extends ReviewTarget {
    * its launches (`attempts`).
    */
   unstarted?: 'other-project' | 'start-failed';
+  /**
+   * How a started review ended other than by its session's own verdict
+   * command: `agent-lost`, the agent runtime answered that its session no
+   * longer exists (a daemon restart can lose one), so the review runner
+   * settled the row from the verdict comment the session posted, or failed it.
+   */
+  ended?: 'agent-lost';
   /**
    * How many starts in a row failed before a session was asked for (a read,
    * the scratch root), and since when: a start that gets as far as its launch
@@ -341,6 +349,7 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
     (row.unstarted !== undefined &&
       row.unstarted !== 'other-project' &&
       row.unstarted !== 'start-failed') ||
+    (row.ended !== undefined && row.ended !== 'agent-lost') ||
     typeof row.head !== 'string' ||
     !SHA.test(row.head) ||
     typeof row.requestedAt !== 'string' ||
@@ -984,6 +993,15 @@ export const failedAsksAgain = (row: ReviewRequest) =>
   (row.repo === PRODUCT_REPO &&
     row.reviewer === 'g6' &&
     row.verdict.word === 'APPROVE');
+
+/**
+ * The marker that ends the verdict comment a review session posts for this
+ * request (`crewmill verdict`), and the one earlier versions wrote.
+ */
+export const reviewRequestMarkers = (id: string): [string, string] => [
+  `<!-- factory-review-request: ${id} -->`,
+  `<!-- ${TASK_PROJECT.prefix}-review-request: ${id} -->`,
+];
 
 const sameRequests = (rows: readonly ReviewRequest[], target: ReviewTarget) =>
   rows.filter((row) => sameReview(row, target));
