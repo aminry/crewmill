@@ -37,9 +37,15 @@
 //   - the finished workspaces still waiting, with why, for `crewmill status`.
 //   - on an installation set to `standalone`, a pass of its own over that
 //     runtime's records instead (workspace-sweep-standalone.ts).
+import type { Check } from './setup/step.ts';
+import { withLock } from './lock.ts';
 import { PRODUCT } from './project.ts';
 import { paseoWorktreesIn } from './local-settings.ts';
 import {
+  rmSync,
+  mkdirSync,
+  mkdtempSync,
+  cpSync,
   chmodSync,
   existsSync,
   readFileSync,
@@ -48,7 +54,7 @@ import {
   type Stats,
   writeFileSync,
 } from 'node:fs';
-import { isAbsolute, join, normalize } from 'node:path';
+import { dirname, isAbsolute, join, normalize } from 'node:path';
 import type { Roster } from './product.ts';
 import { sharedRoot, type Paths } from './log.ts';
 import { ROW } from './roster.ts';
@@ -63,6 +69,11 @@ import {
 import type { Runner } from './runner.ts';
 import { rootFault, SHARED } from './scratch.ts';
 import {
+  contentHash,
+  privateBackupRoot,
+  untrackedFiles,
+  worktreeChecks,
+  KEPT_CHANGES,
   STANDALONE_SWEEP_STATE,
   standaloneWorkspaceSweep,
 } from './workspace-sweep-standalone.ts';
@@ -145,6 +156,12 @@ const SLUG_PART = /^[A-Za-z0-9_.-]+$/;
 const ROSTER_ROLES: ReadonlySet<string> = new Set(Object.keys(ROW));
 
 export interface WorkspaceSweepDeps {
+  /** Installation resolved by the doctor, even for a secondary project. */
+  installationHome?: string;
+  /** Available only to a confirmed repair. */
+  approved?: () => WorkspaceSweepDeps;
+  /** Doctor handles only untracked leftovers, never tracked or ignored data. */
+  leftoversOnly?: boolean;
   paths: Paths;
   run: Runner;
   runtime?: AgentRuntime;
@@ -242,6 +259,8 @@ interface Evidence {
 
 /** How long a lane waits, and whether it needs a merged or closed pull request head. */
 interface Lane {
+  /** Doctor only. A preview and its exact recheck may include untracked files. */
+  doctor?: 'inspect' | 'backup';
   quick: boolean;
   unchangedMs: number;
   window: string;
@@ -313,6 +332,7 @@ interface GroupCandidate {
 }
 
 interface GroupKept {
+  dirty?: boolean;
   keep: string;
   /** The member whose own state kept the group, when it was one member. */
   by?: string;
@@ -323,7 +343,8 @@ interface GroupKept {
 }
 
 type WorktreeVerdict =
-  { keep: string; lockReason?: string; strays?: Stray[] } | WorktreeCandidate;
+  | { keep: string; dirty?: boolean; lockReason?: string; strays?: Stray[] }
+  | WorktreeCandidate;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -462,7 +483,7 @@ function checkRoots(deps: WorkspaceSweepDeps): string | null {
 function gather(deps: WorkspaceSweepDeps): Evidence | string {
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
-    root: sharedRoot(deps.paths),
+    root: deps.installationHome ?? sharedRoot(deps.paths),
   });
   let rawWorkspaces: RuntimeWorkspace[];
   try {
@@ -720,8 +741,9 @@ function insidePrHead(
  */
 function checkHeadPr(
   deps: WorkspaceSweepDeps,
-  evidence: Evidence,
+  evidence: Pick<Evidence, 'prCache'>,
   head: string,
+  exactOnly = false,
 ): PrCheck {
   const cached = evidence.prCache.get(head);
   if (cached) return cached;
@@ -773,6 +795,9 @@ function checkHeadPr(
   }
   if (merged !== null) return done({ kind: 'merged', number: merged });
   if (closed !== null) return done({ kind: 'closed', number: closed });
+
+  // Doctor previews must neither fetch refs nor accept an ancestor as proof of landing.
+  if (exactOnly) return done({ kind: 'none' });
 
   // A merged pull request first; one whose head cannot be read keeps HEAD.
   holding.sort(
@@ -959,7 +984,7 @@ function judgeWorktree(
   // The quick lane is only for a HEAD in a merged or closed pull request.
   let quickPr: PrCheck | null = null;
   if (lane.quick) {
-    quickPr = checkHeadPr(deps, evidence, entry.head);
+    quickPr = checkHeadPr(deps, evidence, entry.head, !!lane.doctor);
     if (quickPr.kind === 'error')
       return { keep: quickPr.why ?? 'PR status could not be checked' };
     if (quickPr.kind !== 'merged' && quickPr.kind !== 'closed')
@@ -978,8 +1003,8 @@ function judgeWorktree(
   ]);
   if (status.code !== 0 || status.signal)
     return { keep: 'git status could not be read' };
-  if (status.stdout.trim().length > 0)
-    return { keep: 'has uncommitted or untracked changes' };
+  if (status.stdout.trim().length > 0 && lane.doctor !== 'backup')
+    return { keep: 'has uncommitted or untracked changes', dirty: true };
 
   const gitDirRun = deps.run('git', [
     '-C',
@@ -1257,6 +1282,7 @@ function judgeGroup(
       if ('keep' in wtVerdict)
         return {
           keep: wtVerdict.keep,
+          ...(wtVerdict.dirty ? { dirty: true } : {}),
           finished: true,
           ...(wtVerdict.lockReason !== undefined
             ? {
@@ -1517,7 +1543,7 @@ function archiveGroup(
   // are archived one after another with no new look at the worktree between.
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
-    root: sharedRoot(deps.paths),
+    root: deps.installationHome ?? sharedRoot(deps.paths),
   });
   for (const ws of live.members) {
     try {
@@ -2102,7 +2128,7 @@ export function workspaceSweep(deps: WorkspaceSweepDeps): WorkspaceSweepResult {
   if (
     runtimeFor(deps.run, {
       runtime: deps.runtime,
-      root: sharedRoot(deps.paths),
+      root: deps.installationHome ?? sharedRoot(deps.paths),
     }).kind === 'standalone'
   )
     return standaloneWorkspaceSweep(deps);
@@ -2225,4 +2251,149 @@ export function readWorkspaceSweepWaiting(root: string): {
       .filter((label) => review.has(label))
       .map((label) => [label, review.get(label)!.sort()]),
   };
+}
+
+/** A doctor pass can only relax the clean-status guard, for the exact
+ * untracked contents the owner saw and the factory successfully saved. */
+export function workspaceChecks(deps: WorkspaceSweepDeps): Check[] {
+  if (deps.runtime?.kind === 'standalone')
+    return worktreeChecks(deps, (head) => {
+      const pr = checkHeadPr(deps, { prCache: new Map() }, head, true);
+      return pr.kind === 'merged' && !pr.inside;
+    });
+  const inspect = (deps: WorkspaceSweepDeps) => {
+    const unsafe = checkRoots(deps);
+    if (unsafe) throw new Error(unsafe);
+    const evidence = gatherAll(deps);
+    if (typeof evidence === 'string') throw new Error(evidence);
+    return { evidence, groups: groupWorkspaces(deps, evidence) };
+  };
+  const lane: Lane = { ...QUICK, doctor: 'backup' };
+  const { evidence, groups } = inspect(deps);
+  const checks: Check[] = [];
+  for (const group of groups) {
+    if (group.local) continue;
+    const normal = judgeGroup(deps, evidence, group, {
+      ...QUICK,
+      doctor: 'inspect',
+    });
+    if (!('keep' in normal) || !normal.finished) continue;
+    const id = group.members[0]!.workspaceId;
+    const check: Check = {
+      name: `workspace ${id}`,
+      ok: false,
+      lines: [normal.keep],
+    };
+    checks.push(check);
+    if (!normal.dirty) continue;
+    const plan = judgeGroup(deps, evidence, group, lane);
+    if ('keep' in plan || !plan.worktree) continue;
+    const { head, entry } = plan.worktree;
+    const eligible = (listing: Evidence, deps: WorkspaceSweepDeps) => {
+      const pr = checkHeadPr(deps, listing, head, true);
+      if (pr.kind !== 'merged' || pr.inside) return;
+      const status = deps.run('git', [
+        '--no-optional-locks',
+        '-C',
+        entry.path,
+        'status',
+        '--porcelain=v1',
+        '--untracked-files=all',
+        '--ignored',
+      ]);
+      const lines = status.stdout.split('\n').filter(Boolean);
+      if (
+        status.code !== 0 ||
+        status.signal ||
+        !lines.length ||
+        !lines.every((line) => line.startsWith('?? '))
+      )
+        return;
+      const files = untrackedFiles(deps, entry.path);
+      if (typeof files === 'string' || files.length !== lines.length) return;
+      try {
+        return files.map((file) => ({
+          file,
+          digest: contentHash(join(entry.path, file)),
+        }));
+      } catch {
+        // A nested repository, special file or name that vanished is local to this check.
+        return;
+      }
+    };
+    const snapshot = eligible(evidence, deps);
+    if (!snapshot) continue;
+    check.repair = {
+      access: 'owner-only',
+      preview: `Back up ${snapshot.length} untracked files under ${KEPT_CHANGES}/ and archive ${group.members.map((ws) => ws.workspaceId).join(', ')} at ${head}`,
+      async apply() {
+        withLock(join(deps.paths.root, 'workspace-sweep.lock'), () => {
+          const liveDeps = deps.approved?.() ?? deps;
+          const verify = () => {
+            const fresh = inspect(liveDeps);
+            const live = fresh.groups.find(
+              (one) => groupKey(one) === groupKey(group),
+            );
+            const verdict =
+              live && judgeGroup(liveDeps, fresh.evidence, live, lane);
+            if (
+              !verdict ||
+              'keep' in verdict ||
+              verdict.fingerprint !== plan.fingerprint ||
+              verdict.worktree?.entry.path !== entry.path ||
+              JSON.stringify(eligible(fresh.evidence, liveDeps)) !==
+                JSON.stringify(snapshot)
+            )
+              throw new Error('workspace changed after preview');
+            return fresh;
+          };
+          verify();
+          const root = privateBackupRoot(deps);
+          const folder = mkdtempSync(join(root, 'doctor-'));
+          let fresh;
+          try {
+            chmodSync(folder, 0o700);
+            for (const { file, digest } of snapshot) {
+              const dest = join(folder, 'untracked', file);
+              mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+              cpSync(join(entry.path, file), dest, {
+                verbatimSymlinks: true,
+                force: false,
+                errorOnExist: true,
+              });
+              if (contentHash(dest) !== digest)
+                throw new Error('backup verification failed');
+            }
+            writeFileSync(
+              join(folder, 'kept.json'),
+              JSON.stringify({
+                head,
+                workspace: id,
+                worktree: entry.path,
+                files: snapshot,
+              }),
+              { flag: 'wx', mode: 0o600 },
+            );
+            fresh = verify();
+          } catch (error) {
+            rmSync(folder, { recursive: true, force: true });
+            throw error;
+          }
+          // Keep the verified backup even for a partially completed archive.
+          const tally = newTally();
+          archiveGroup(
+            liveDeps,
+            fresh.evidence,
+            fresh.groups,
+            plan,
+            lane,
+            tally,
+          );
+          if (tally.archived !== group.members.length)
+            throw new Error(`archive incomplete, backup in ${folder}`);
+        });
+      },
+    };
+  }
+  return checks;
 }

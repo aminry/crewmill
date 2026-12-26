@@ -4,6 +4,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -29,6 +30,7 @@ import {
   QUICK_LISTING_GOOD_MS,
   readWorkspaceSweepWaiting,
   waitingReason,
+  workspaceChecks,
   workspaceSweep,
   WORKTREE_UNCHANGED_MS,
   type WorkspaceSweepDeps,
@@ -2117,6 +2119,152 @@ describe('the quick lane for merged or closed pull requests (issue 4904)', () =>
     ]);
     return wt;
   }
+
+  test('doctor reads the exact starts of orphan holders and reports other worktrees without stopping them', async () => {
+    const { readOnlyRunner } = await import('../setup/changes.ts');
+    const f = makeFixture();
+    const held = mergedGroup(f, 'doctor-process', 'wks_busy');
+    strayServer(f, held.path);
+    const idle = mergedGroup(f, 'doctor-next', 'wks_next');
+    writeFileSync(join(idle.path, 'notes'), 'untracked');
+    setTreeTimes(idle.path, OLD_TIME);
+    const deps = f.deps();
+    const inspected: string[][] = [];
+    const checks = workspaceChecks({
+      ...deps,
+      run: readOnlyRunner((cmd, args, opts) => {
+        if (cmd === 'ps') inspected.push([...args]);
+        return deps.run(cmd, args, opts);
+      }, 'doctor workspace'),
+    });
+    expect(inspected).toContainEqual(['-o', 'pid=,lstart=', '-p', '7001,7002']);
+    expect(
+      checks.find((one) => one.name.includes('wks_busy'))?.repair,
+    ).toBeUndefined();
+    expect(
+      checks.find((one) => one.name.includes('wks_next'))?.repair,
+    ).toBeDefined();
+    expect(f.killCalls).toHaveLength(0);
+    expect(f.archivedCalls).toHaveLength(0);
+  });
+
+  test('doctor reports tracked edits and ignored files without a repair', () => {
+    const f = makeFixture();
+    const wt = mergedGroup(f, 'doctor-dirty', 'wks_dirty');
+    writeFileSync(join(wt.path, 'untracked.txt'), 'keep');
+    const tracked = gitRun(wt.path, ['ls-files']).split('\n')[0]!;
+    writeFileSync(join(wt.path, tracked), 'tracked edit');
+    setTreeTimes(wt.path, OLD_TIME);
+    const preview = () =>
+      workspaceChecks(f.deps()).find((check) =>
+        check.name.includes('wks_dirty'),
+      );
+    expect(preview()).toMatchObject({ ok: false });
+    expect(preview()?.repair).toBeUndefined();
+    gitRun(wt.path, ['restore', '--', tracked]);
+    const ignored = join(wt.path, 'private-output');
+    writeFileSync(ignored, 'keep too');
+    const exclude = gitRun(wt.path, [
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-path',
+      'info/exclude',
+    ]);
+    writeFileSync(exclude, 'private-output\n');
+    setTreeTimes(wt.path, OLD_TIME);
+    expect(preview()?.repair).toBeUndefined();
+    expect(readFileSync(ignored, 'utf8')).toBe('keep too');
+    expect(f.archivedCalls).toEqual([]);
+  });
+
+  test('doctor isolates a nested checkout and rejects an unsafe or failed backup', async () => {
+    const f = makeFixture();
+    const nested = mergedGroup(f, 'nested', 'wks_nested');
+    const child = join(nested.path, 'embedded');
+    mkdirSync(child);
+    gitRun(child, ['init', '-q']);
+    writeFileSync(join(child, 'unpublished'), 'inside');
+    const tree = mergedGroup(f, 'backup', 'wks_backup');
+    writeFileSync(join(tree.path, 'notes.txt'), 'untouched');
+    setTreeTimes(nested.path, OLD_TIME);
+    setTreeTimes(tree.path, OLD_TIME);
+    const deps = f.deps();
+    const previews = workspaceChecks(deps);
+    expect(
+      previews.find((one) => one.name.includes('wks_nested'))?.repair,
+    ).toBeUndefined();
+    const plan = previews.find((one) =>
+      one.name.includes('wks_backup'),
+    )!.repair!;
+    const root = join(f.factoryHome, 'kept-changes');
+    const target = join(f.home, 'other');
+    mkdirSync(target);
+    symlinkSync(target, root);
+    await expect(plan.apply()).rejects.toThrow(/unsafe/);
+    expect(readdirSync(target)).toEqual([]);
+    rmSync(root);
+    mkdirSync(root, { mode: 0o700 });
+    chmodSync(root, 0o777);
+    await expect(plan.apply()).rejects.toThrow(/unsafe/);
+    chmodSync(root, 0o700);
+    const wrong = workspaceChecks({
+      ...deps,
+      lstat: (one) => {
+        const stat = deps.lstat(one);
+        if (one === root) stat.uid = deps.uid + 1;
+        return stat;
+      },
+    }).find((check) => check.name.includes('wks_backup'))!.repair!;
+    await expect(wrong.apply()).rejects.toThrow(/unsafe/);
+    const failAfterCopy = workspaceChecks({
+      ...deps,
+      run: (command, args, options) => {
+        if (
+          command === 'git' &&
+          args.includes('worktree') &&
+          args.includes('list') &&
+          readdirSync(root).length
+        )
+          throw new Error('late listing failed');
+        return deps.run(command, args, options);
+      },
+    }).find((check) => check.name.includes('wks_backup'))!.repair!;
+    await expect(failAfterCopy.apply()).rejects.toThrow(/late listing failed/);
+    expect(readdirSync(root)).toEqual([]);
+    expect(readFileSync(join(tree.path, 'notes.txt'), 'utf8')).toBe(
+      'untouched',
+    );
+    expect(readFileSync(join(child, 'unpublished'), 'utf8')).toBe('inside');
+    expect(f.archivedCalls).toEqual([]);
+  });
+
+  test('doctor archives only after saving the exact untracked leftovers of a merged worktree', async () => {
+    const f = makeFixture();
+    const wt = mergedGroup(f, 'doctor-leftovers', 'wks_doctor');
+    const file = join(wt.path, 'leftover.txt');
+    writeFileSync(file, 'untracked notes');
+    setTreeTimes(wt.path, OLD_TIME);
+    const checks = () => workspaceChecks(f.deps());
+    const repair = checks().find((one) =>
+      one.name.includes('wks_doctor'),
+    )!.repair!;
+    expect(f.archivedCalls).toEqual([]);
+    writeFileSync(file, 'new notes');
+    setTreeTimes(wt.path, OLD_TIME);
+    await expect(repair.apply()).rejects.toThrow(/changed/);
+    expect(f.archivedCalls).toEqual([]);
+    await checks()
+      .find((one) => one.name.includes('wks_doctor'))!
+      .repair!.apply();
+    expect(f.archivedCalls).toHaveLength(1);
+    const saved = join(f.factoryHome, 'kept-changes');
+    expect(
+      readFileSync(
+        join(saved, readdirSync(saved)[0]!, 'untracked', 'leftover.txt'),
+        'utf8',
+      ),
+    ).toBe('new notes');
+  });
 
   test.each(['merged', 'closed'])(
     'archives a finished group of a %s PR on the next hourly pass',
