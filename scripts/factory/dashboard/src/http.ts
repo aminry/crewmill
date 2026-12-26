@@ -487,7 +487,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         send(res, 404, 'text/plain; charset=utf-8', 'Not found.\n', noStore);
         return;
       }
-      if (!sameOrigin(listener, req)) {
+      if (!exactOrigin(listener, req, options.tailnetOrigin)) {
         send(
           res,
           403,
@@ -936,6 +936,26 @@ export function sameOrigin(listener: Listener, req: IncomingMessage) {
   const scheme = listener === 'tailnet' ? 'https:' : 'http:';
   const hostName = host.trim().toLowerCase().replace(/:\d+$/, '');
   return url.protocol === scheme && url.hostname.toLowerCase() === hostName;
+}
+
+/**
+ * Whether a request comes from this listener's own page, port included: on
+ * this Mac another local server's page shares the host name but not the port,
+ * and on the tailnet the configured origin is the page's when it is set.
+ */
+export function exactOrigin(
+  listener: Listener,
+  req: IncomingMessage,
+  tailnetOrigin?: string,
+) {
+  const origin = req.headers.origin;
+  const host = req.headers.host?.trim().toLowerCase();
+  if (!origin || !host) return false;
+  if (listener === 'tailnet' && tailnetOrigin) return origin === tailnetOrigin;
+  return (
+    origin.toLowerCase() ===
+    `${listener === 'tailnet' ? 'https' : 'http'}://${host}`
+  );
 }
 
 /** Reads a request body, refusing more than `limit` bytes. */

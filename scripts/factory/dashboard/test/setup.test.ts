@@ -304,6 +304,21 @@ describe('the plan command', () => {
     });
   });
 
+  test('kills a run that does not stop when asked', async () => {
+    const { script } = standIn(
+      `process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`,
+    );
+    const started = Date.now();
+    const result = await planCommand({
+      script,
+      repo: 'example/shop',
+      env: process.env,
+      timeoutMs: 500,
+    })();
+    expect(result.failure).toBe('it took longer than 1 s');
+    expect(Date.now() - started).toBeLessThan(15_000);
+  });
+
   test('stops a run that prints too much', async () => {
     const { script } = standIn(
       `const line = 'x'.repeat(1024); setInterval(() => process.stdout.write(line), 1);`,

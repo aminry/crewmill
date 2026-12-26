@@ -65,7 +65,8 @@ Each step shows its detection lines, every question with its suggestion and reas
 The page only reads the plan; the lead or the owner's terminal makes the changes.
 
 The plan is read with the dashboard's own release, in the project's environment, only when the owner asks: on the page's first open and on **Refresh**, never on a timer.
-A refresh is a same-origin POST to `/api/setup/refresh`, and one pressed while a read is going joins that read, so the owner's login reads GitHub once per read.
+A refresh is a POST to `/api/setup/refresh` whose `Origin` is the page's own, port included (on the tailnet, the configured origin), and one pressed while a read is going joins that read, so the owner's login reads GitHub once per read.
+A read that does not stop within five seconds of its timeout is killed.
 A read takes up to a minute and stops after three, and the page says how old the plan it shows is.
 A read that fails (the command exits non-zero, prints no plan, or prints one that does not follow `setup/plan.schema.json`) shows why and no steps, never the plan of an earlier read.
 Every string of the plan is shown as text: HTML-escaped, with each character a terminal or the browser's bidirectional layout acts on written as a `\u` escape (`printable.ts`), since names and file contents come from the repository.

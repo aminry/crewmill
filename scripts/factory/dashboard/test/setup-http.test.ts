@@ -4,7 +4,13 @@ import { request } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
 import { writeFixture } from '../fixture.ts';
-import { CSP, createDashboard, type Dashboard } from '../src/http.ts';
+import type { IncomingMessage } from 'node:http';
+import {
+  CSP,
+  createDashboard,
+  exactOrigin,
+  type Dashboard,
+} from '../src/http.ts';
 import { SetupPlans, type PlanRunResult } from '../src/setup-plan.ts';
 import { Store } from '../src/store.ts';
 import { NOW } from './fixtures/tonight.ts';
@@ -162,6 +168,11 @@ describe('the setup page', () => {
     expect((await refresh({ Origin: 'https://evil.example' })).status).toBe(
       403,
     );
+    // Another local server's page has the same host name but not the port.
+    expect((await refresh({ Origin: 'http://127.0.0.1:1' })).status).toBe(403);
+    expect(
+      (await refresh({ Origin: `https://127.0.0.1:${port}` })).status,
+    ).toBe(403);
     expect((await call('/api/setup/refresh')).status).toBe(404);
     await call('/api/setup');
     expect(held.pending).toHaveLength(0);
@@ -191,5 +202,51 @@ describe('the setup page', () => {
       ).status,
     ).toBe(404);
     expect(shop.pending).toHaveLength(1);
+  });
+});
+
+describe('the page’s own origin', () => {
+  const req = (headers: Record<string, string>) =>
+    ({ headers }) as unknown as IncomingMessage;
+  test('on the tailnet, is the configured origin when there is one', () => {
+    const origin = 'https://mac.example.ts.net:8445';
+    expect(
+      exactOrigin(
+        'tailnet',
+        req({ origin, host: 'mac.example.ts.net:8445' }),
+        origin,
+      ),
+    ).toBe(true);
+    expect(
+      exactOrigin(
+        'tailnet',
+        req({
+          origin: 'https://mac.example.ts.net:9000',
+          host: 'mac.example.ts.net:9000',
+        }),
+        origin,
+      ),
+    ).toBe(false);
+  });
+  test('without one, is https on the host the request was sent to', () => {
+    expect(
+      exactOrigin(
+        'tailnet',
+        req({
+          origin: 'https://mac.example.ts.net',
+          host: 'mac.example.ts.net',
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      exactOrigin(
+        'tailnet',
+        req({
+          origin: 'http://mac.example.ts.net',
+          host: 'mac.example.ts.net',
+        }),
+      ),
+    ).toBe(false);
+    expect(exactOrigin('local', req({ host: '127.0.0.1:8796' }))).toBe(false);
   });
 });

@@ -19,6 +19,9 @@ export const PLAN_VERSION = 1;
 /** The longest a plan may take before the run is stopped (ms). */
 export const PLAN_TIMEOUT_MS = 180_000;
 
+/** How long a stopped run has to end before it is killed (ms). */
+const KILL_AFTER_MS = 5_000;
+
 /** The most output a plan may print before the run is stopped (bytes). */
 export const PLAN_OUTPUT_LIMIT = 32 * 1024 * 1024;
 
@@ -172,9 +175,14 @@ export function planCommand(options: PlanCommandOptions): PlanRun {
       const err: Buffer[] = [];
       let size = 0;
       let failure: string | undefined;
+      let killer: NodeJS.Timeout | undefined;
       const stop = (why: string) => {
-        failure ??= why;
+        if (failure) return;
+        failure = why;
         child.kill('SIGTERM');
+        // A run that does not stop when asked is stopped outright, so the
+        // page never waits on it.
+        killer = setTimeout(() => child.kill('SIGKILL'), KILL_AFTER_MS);
       };
       const collect = (into: Buffer[]) => (chunk: Buffer) => {
         size += chunk.length;
@@ -195,6 +203,7 @@ export function planCommand(options: PlanCommandOptions): PlanRun {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        clearTimeout(killer);
         resolve({
           code,
           stdout: Buffer.concat(out).toString('utf8'),
