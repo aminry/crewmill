@@ -1324,9 +1324,17 @@ test('doctor only reconciles provider requests on a write-enabled probe', async 
   const list = () => ownerInbox(current(paths));
   expect(await runDoctorSteps(h.deps)).toBe(0);
   expect(existsSync(paths.log)).toBe(false);
+  h.deps.caller = { kind: 'session' };
+  await runDoctorSteps(h.deps, { fix: true });
+  expect(existsSync(paths.log)).toBe(false);
+  h.deps.caller = { kind: 'owner' };
   expect(await runDoctorSteps(h.deps, { fix: true })).toBe(0);
   expect(list()).toMatchObject([{ kind: 'signin' }]);
   cli.installed = false;
+  h.deps.caller = { kind: 'session' };
+  await runDoctorSteps(h.deps, { fix: true });
+  expect(list()).toMatchObject([{ kind: 'signin' }]);
+  h.deps.caller = { kind: 'lead', session: 'lead' };
   expect(await runDoctorSteps(h.deps, { fix: true })).toBe(0);
   expect(list()).toEqual([]);
   h.deps.env.FACTORY_HOME = paths.log;

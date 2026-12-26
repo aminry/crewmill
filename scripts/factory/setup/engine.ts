@@ -1230,7 +1230,14 @@ export async function runDoctorSteps(
     } catch (error) {
       checks.push(thrown(`${step.id} detect`, error));
     }
-    if (fix && deps.inbox && deps.home && !dryRun && step.id === 'runtime') {
+    if (
+      fix &&
+      !dryRun &&
+      deps.caller.kind !== 'session' &&
+      deps.inbox &&
+      deps.home &&
+      step.id === 'runtime'
+    ) {
       const facts = runtimeFacts as import('./steps/runtime.ts').RuntimeFacts;
       for (const cli of facts?.clis ?? []) {
         if (

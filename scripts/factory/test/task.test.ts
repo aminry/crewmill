@@ -1,5 +1,5 @@
 import { publishOwnerItem, ownerInbox } from '../inbox.ts';
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runner } from '../runner.ts';
 import { describe, expect, test, vi } from 'vitest';
@@ -971,6 +971,11 @@ test('inbox command refuses operational requests and forwards choice details', a
     vi.stubEnv(name, undefined);
   const error = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
+    const missing = join(paths.root, 'missing');
+    vi.stubEnv('FACTORY_HOME', missing);
+    expect(await inbox.run(['invalid'])).toBe(2);
+    expect(existsSync(missing)).toBe(false);
+    vi.stubEnv('FACTORY_HOME', paths.root);
     for (const kind of ['setup', 'signin'] as const) {
       publishOwnerItem(paths, {
         kind,
