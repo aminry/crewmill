@@ -92,8 +92,10 @@ export async function routeToProject(
     deps.err('factory: --project needs a project id');
     return { code: 2 };
   }
-  // `models` aggregates every registered project in one process and handles `--project` itself.
-  if (verb === 'models') {
+  // `models` aggregates every registered project in one process, and
+  // `contract local` runs the other projects' suites from the installation's
+  // list: both handle `--project` themselves.
+  if (verb === 'models' || verb === 'contract') {
     return {
       argv:
         flag !== undefined ? [verb, '--project', flag, ...argv.slice(1)] : argv,

@@ -41,6 +41,7 @@ import { SetupApply, type ApplyRunResult } from './src/setup-apply.ts';
 import { SetupPlans, type PlanRunResult } from './src/setup-plan.ts';
 import { Store } from './src/store.ts';
 import { VIEWS } from './src/render.ts';
+import { fixtureChat } from './test/fixtures/chat.ts';
 import { NOW } from './test/fixtures/tonight.ts';
 import { SETUP_PLAN } from './test/fixtures/setup-plan.ts';
 import { makeAssertion, makeKey, ORIGIN } from './test/passkey-fixture.ts';
@@ -63,7 +64,7 @@ const SIZES = [
 ] as const;
 // Boxes whose children must stay inside them, and that must not clip text.
 const BOXES =
-  '.setup-more, .setup-step-head, .setup-question, .setup-detail, .setup-approval, .setup-refresh, .sheet, .ask, .row, .ticket, .chip, .option, .incident, .ev, .wave, .epic, .prod, .lane .label, .station h3, .block > .head, .topbar, .fresh, .alerts, .tabs a, .top-tabs a, .projects .project, .lede, .gate-note, .stale';
+  '.setup-more, .setup-step-head, .setup-question, .setup-detail, .setup-approval, .setup-refresh, .sheet, .ask, .row, .ticket, .chip, .option, .incident, .ev, .wave, .epic, .prod, .lane .label, .station h3, .block > .head, .topbar, .fresh, .alerts, .tabs a, .top-tabs a, .projects .project, .lede, .gate-note, .stale, .chat-log, .chat-msg, .chat-actions';
 
 /** The name of the check's installation with several projects, besides the fixture variants. */
 const SEVERAL = 'projects';
@@ -117,7 +118,7 @@ try {
       ...(several
         ? {
             projects: [
-              { id: 'shop', store, setup: setupPlans() },
+              { id: 'shop', store, chat: fixtureChat(), setup: setupPlans() },
               { id: 'blog', store: storeAt(join(dir, 'blog'), 'alpha') },
               {
                 id: 'a-longer-project-name',
@@ -125,7 +126,11 @@ try {
               },
             ],
           }
-        : { projects: [{ id: '', store, setup: setupPlans() }] }),
+        : {
+            projects: [
+              { id: '', store, chat: fixtureChat(), setup: setupPlans() },
+            ],
+          }),
       access: { localPort: 0 },
       publicDir: join(here, 'public'),
       // What this installation's owner sees: its project's heading font.
@@ -183,7 +188,7 @@ try {
               `NO BELL ${where('top bar')}: the alerts button stayed hidden`,
             ),
           );
-        for (const { id } of VIEWS) {
+        for (const id of [...VIEWS.map((one) => one.id), 'chat']) {
           view = id;
           await page.evaluate((target) => {
             location.hash = target;
@@ -192,6 +197,12 @@ try {
             (target) => document.body.dataset.view === target,
             id,
           );
+          if (id === 'chat')
+            await page
+              .waitForSelector('#chat-log .chat-list', { timeout: 5000 })
+              .catch(() =>
+                report(`NO CHAT ${where(id)}: the conversation did not load`),
+              );
           await page.waitForTimeout(150);
           for (const { kind, detail } of await layoutProblems(
             page,

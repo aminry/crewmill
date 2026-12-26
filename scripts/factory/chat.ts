@@ -5,23 +5,19 @@
 // turns show as they stream: the messages each turn took, the session's text
 // and its tool calls, and how the turn ended.
 //
-// It reads the runtime's files directly (store.ts): a turn's CLI appends its
-// output to `turns/<n>/output.jsonl` while it runs, and the feed reads each
-// file from where it last stopped, a line once it is complete.
-import { closeSync, openSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+// It reads the runtime's files directly, through the session feed the
+// dashboard's chat page reads too (runtime/standalone/session-feed.ts).
 import { createInterface } from 'node:readline';
 import { sharedRoot, type Paths } from './log.ts';
 import { printable } from './printable.ts';
 import { readRoster } from './product.ts';
 import type { Roster } from './product.ts';
 import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
-import { STANDALONE_ADAPTERS } from './runtime/standalone/adapters.ts';
-import type {
-  FeedItem,
-  FeedReader,
-  ProviderAdapter,
-} from './runtime/standalone/adapter.ts';
+import type { ProviderAdapter } from './runtime/standalone/adapter.ts';
+import {
+  createSessionFeed,
+  type SessionEvent,
+} from './runtime/standalone/session-feed.ts';
 import {
   createSessionStore,
   type SessionRecord,
@@ -55,17 +51,46 @@ const indented = (first: string, text: string) =>
       index ? (line ? `  ${line}` : '') : `${first}${line}`,
     );
 
-interface TurnView {
-  /** Whether the turn's messages have been shown. */
-  opened: boolean;
-  /** How far `output.jsonl` has been read, in bytes. */
-  offset: number;
-  /** The start of a line the CLI has not finished writing. */
-  partial: string;
-  /** Whether how the turn ended has been shown. */
-  ended: boolean;
-  /** The adapter's reader of this turn's output, made at its first line. */
-  reader?: FeedReader;
+/** A session event as the lines the terminal shows, with the session called `name`. */
+export function chatEntry(event: SessionEvent, name: string): ChatEntry {
+  switch (event.kind) {
+    case 'turn':
+      return { kind: 'turn', lines: [`── turn ${event.n} ──`] };
+    case 'message':
+      return {
+        kind: 'message',
+        lines: event.own
+          ? indented('you: ', event.text)
+          : [`» ${oneLine(event.text, MESSAGE_CHARS)}`],
+      };
+    case 'text':
+      return { kind: 'text', lines: indented(`${name}: `, event.text) };
+    case 'tool':
+      return {
+        kind: 'tool',
+        lines: [
+          `  · ${event.name}${event.detail ? ` ${oneLine(event.detail, TOOL_CHARS)}` : ''}`,
+        ],
+      };
+    case 'ended':
+      return {
+        kind: 'ended',
+        lines: [
+          `── turn ${event.n} ${event.outcome}${event.costUsd ? `, $${event.costUsd.toFixed(2)}` : ''}${event.error ? `: ${oneLine(event.error, TOOL_CHARS)}` : ''} ──`,
+        ],
+      };
+    case 'held':
+      return {
+        kind: 'state',
+        lines: [
+          `${name} is held: ${event.why}; no turn starts until it is resumed`,
+        ],
+      };
+    case 'failed':
+      return { kind: 'state', lines: [`${name} failed: ${event.why}`] };
+    case 'archived':
+      return { kind: 'state', lines: [`${name} is archived`] };
+  }
 }
 
 export interface ChatFeedOptions {
@@ -83,151 +108,15 @@ export interface ChatFeedOptions {
   sent: string[];
 }
 
-/** Read what was added to a file from `offset` on: the new text and the new offset. */
-function readFrom(
-  path: string,
-  offset: number,
-): { text: string; offset: number } {
-  let fd: number;
-  try {
-    fd = openSync(path, 'r');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-      return { text: '', offset };
-    throw error;
-  }
-  try {
-    const chunks: Buffer[] = [];
-    let at = offset;
-    for (;;) {
-      const buffer = Buffer.alloc(64 * 1024);
-      const read = readSync(fd, buffer, 0, buffer.length, at);
-      if (read === 0) break;
-      chunks.push(buffer.subarray(0, read));
-      at += read;
-    }
-    return { text: Buffer.concat(chunks).toString('utf8'), offset: at };
-  } finally {
-    closeSync(fd);
-  }
-}
-
 /**
  * A session's turns as entries, read as they grow: `poll` returns what is new
  * since the last call; the first call returns everything so far.
  */
 export function createChatFeed(options: ChatFeedOptions) {
-  const { store, id, name, sent } = options;
-  const adapters = options.adapters ?? STANDALONE_ADAPTERS;
-  const turns = new Map<number, TurnView>();
-  let held: string | undefined;
-  let failed: string | undefined;
-  let archived = false;
-
-  const itemEntry = (item: FeedItem): ChatEntry =>
-    item.kind === 'text'
-      ? { kind: 'text', lines: indented(`${name}: `, item.text) }
-      : {
-          kind: 'tool',
-          lines: [
-            `  · ${item.name}${item.detail ? ` ${oneLine(item.detail, TOOL_CHARS)}` : ''}`,
-          ],
-        };
-
-  const outputEntries = (
-    record: SessionRecord,
-    n: number,
-    view: TurnView,
-    final: boolean,
-  ): ChatEntry[] => {
-    const read = readFrom(
-      join(store.turnPath(id, n), 'output.jsonl'),
-      view.offset,
-    );
-    view.offset = read.offset;
-    const lines = (view.partial + read.text).split('\n');
-    view.partial = lines.pop() ?? '';
-    // A turn that has ended writes no more: its last line counts as complete.
-    if (final && view.partial.trim()) lines.push(view.partial);
-    if (final) view.partial = '';
-    const adapter = adapters[record.entry.provider];
-    if (!adapter) return [];
-    const reader = (view.reader ??= adapter.feedReader());
-    return lines
-      .filter((line) => line.trim())
-      .flatMap((line) => reader(line).map(itemEntry));
-  };
-
+  const feed = createSessionFeed(options);
   return {
-    poll(): ChatEntry[] {
-      const record = store.read(id);
-      const entries: ChatEntry[] = [];
-      for (const n of store.turnNumbers(id)) {
-        let view = turns.get(n);
-        if (!view) {
-          view = { opened: false, offset: 0, partial: '', ended: false };
-          turns.set(n, view);
-        }
-        if (view.ended) continue;
-        const messages = store.turnMessages(id, n);
-        if (!view.opened) {
-          // A turn's folder exists once the supervisor claims its messages.
-          if (!messages.length) continue;
-          view.opened = true;
-          entries.push({ kind: 'turn', lines: [`── turn ${n} ──`] });
-          for (const message of messages) {
-            const own = sent.indexOf(message.text);
-            if (own >= 0) {
-              sent.splice(own, 1);
-              entries.push({
-                kind: 'message',
-                lines: indented('you: ', message.text),
-              });
-            } else
-              entries.push({
-                kind: 'message',
-                lines: [`» ${oneLine(message.text, MESSAGE_CHARS)}`],
-              });
-          }
-        }
-        // Ended: a later turn exists, or the record says this one ended.
-        const ended = record.turn?.n !== n && (record.lastTurn?.n ?? 0) >= n;
-        entries.push(...outputEntries(record, n, view, ended));
-        if (!ended) continue;
-        view.ended = true;
-        const last = record.lastTurn;
-        if (last?.n === n)
-          entries.push({
-            kind: 'ended',
-            lines: [
-              `── turn ${n} ${last.outcome}${last.costUsd ? `, $${last.costUsd.toFixed(2)}` : ''}${last.error ? `: ${oneLine(last.error, TOOL_CHARS)}` : ''} ──`,
-            ],
-          });
-      }
-      if (record.held !== held) {
-        held = record.held;
-        if (held)
-          entries.push({
-            kind: 'state',
-            lines: [
-              `${name} is held: ${held}; no turn starts until it is resumed`,
-            ],
-          });
-      }
-      const why =
-        record.status === 'failed' ? (record.reason ?? 'failed') : undefined;
-      if (why !== failed) {
-        failed = why;
-        if (why)
-          entries.push({ kind: 'state', lines: [`${name} failed: ${why}`] });
-      }
-      if ((record.status === 'archived') !== archived) {
-        archived = !archived;
-        if (archived)
-          entries.push({ kind: 'state', lines: [`${name} is archived`] });
-      }
-      return entries;
-    },
+    poll: (): ChatEntry[] =>
+      feed.poll().map((event) => chatEntry(event, options.name)),
   };
 }
 

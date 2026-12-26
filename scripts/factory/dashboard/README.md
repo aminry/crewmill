@@ -57,6 +57,23 @@ Each challenge signs the project's repository, and the dashboard folds the answe
 The decision appears in that project's event log and snapshot.
 The Passkeys control manages the installation's shared keys.
 
+## Chat
+
+On an installation set to the standalone runtime, the Chat view shows the conversation with a role's roster session, as `crewmill chat` shows it in a terminal: the messages each turn took, the session's replies and tool calls, how the last turn ended, and the messages still waiting in its inbox, newest last.
+A picker chooses the role (the lead by default) among the roster's seats that have a standalone session.
+Every text is shown as plain text, never as HTML or Markdown.
+The view reads the session again every 3 seconds while it is open, and keeps the latest 300 entries of it.
+Only the record's last turn says how it ended, so a turn that ended before the page first looked shows no outcome line.
+
+Both listeners show the conversation; only the tailnet page sends.
+A message is confirmed with an owner passkey over a challenge the server builds from the project's repository, the role, the session the roster names, the exact text and the configured origin, valid for 2 minutes and used once, and verified against the owner keys freshly read from factory `origin/main`, as answers are.
+It then goes through `crewmill send`'s own path (`sendToRole`), so it reaches the session by the same delivery rules as a line typed in `crewmill chat`.
+A roster that names another session by the time the passkey answers gets nothing, and the owner sends again.
+The session's log records each message with the device whose passkey confirmed it.
+
+Each project's reads and sends run in a process of its own with that project's settings loaded (`chat-process.ts`), as its answers do.
+On a Paseo installation the view says the chat lives in the Paseo app, and nothing is sent.
+
 ## The setup page
 
 `/setup` (with `?project=<id>` in an installation with several projects) shows the project's setup plan: what `crewmill setup <owner/repo> --plan --json` finds, what it still asks and the exact changes it would make.
@@ -121,6 +138,7 @@ FACTORY_DATA=/tmp/dash-data node --disable-warning=ExperimentalWarning --experim
 - `src/store.ts` is the one reader of the files. It loads the snapshot, takes the last events up to its `log_offset`, and reads on from there, so the Log never misses or repeats an event; a new `log_id` (rotation) starts the Log again.
 - `src/http.ts` serves the page, the views as JSON for the 30-second poll (`/api/views`), the same views pushed as server-sent events when anything changes (`/api/stream`), and the raw state (`/api/state`).
 - `public/client.js` swaps the views in, lets new items rise in, keeps relative times current, and falls back to polling while the stream is down.
+- `src/chat.ts` reads a project's standalone sessions and sends the owner's confirmed messages, in the project's chat process; `src/chat-view.ts` renders the conversation and `public/chat.js` swaps it in.
 - `src/access.ts` decides who may read; G6 reviews every change under `scripts/factory/` (`G6_PATHS`).
 
 ## The truth test

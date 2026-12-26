@@ -373,7 +373,7 @@ sequenceDiagram
 - **Resume**: a turn always resumes the provider's session ID, so a restart of the supervisor or the Mac loses no session; `resume` starts a turn with an optional prompt.
 - **Tools and servers**: each role gets an explicit tool and MCP server configuration (for Claude Code, `--mcp-config` with `--strict-mcp-config`), so a session does not inherit the operator's own user-scope servers or their accounts.
 - **Cost and usage**: a turn's cost comes from the CLI's own JSON output (its reported cost, or its tokens times the price table); quota readings come from each provider's usage output where it has one, and otherwise from its rate-limit errors.
-- **The owner and the lead**: `crewmill chat lead` is a terminal front end over the same inbox and log, so the owner talks to the lead without Paseo; the dashboard gets the same view later.
+- **The owner and the lead**: `crewmill chat lead` is a terminal front end over the same inbox and log, so the owner talks to the lead without Paseo; the dashboard's Chat view shows the same conversation, and sends with an owner passkey.
 
 ### Roles, caps, routing and cost with each runtime
 

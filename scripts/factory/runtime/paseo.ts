@@ -661,6 +661,8 @@ export interface PaseoDetection {
   version: string | null;
   running: boolean;
   daemonVersion: string | null;
+  /** The daemon's home (`paseo status --json`'s `home`), when it names an absolute path. */
+  home: string | null;
   providers: string[];
   usable: boolean;
 }
@@ -709,6 +711,7 @@ export function probePaseo(run: Runner): PaseoDetection {
       version: null,
       running: false,
       daemonVersion: null,
+      home: null,
       providers: [],
       usable: false,
     };
@@ -728,6 +731,13 @@ export function probePaseo(run: Runner): PaseoDetection {
   const daemonVersion =
     status && typeof status.daemonVersion === 'string'
       ? status.daemonVersion.slice(0, 40)
+      : null;
+  const home =
+    status &&
+    typeof status.home === 'string' &&
+    status.home.startsWith('/') &&
+    !/[\0\n]/.test(status.home)
+      ? status.home
       : null;
   let providers: string[] = [];
   if (running) {
@@ -750,6 +760,7 @@ export function probePaseo(run: Runner): PaseoDetection {
     version,
     running,
     daemonVersion,
+    home,
     providers,
     usable: running && providers.length > 0,
   };

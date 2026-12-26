@@ -1065,6 +1065,59 @@ test('refuses GitHub Actions as the app of the review gates check', () => {
   );
 });
 
+test('accepts an optional factory.gateCheck with a Mergify queue, and refuses GitHub Actions as its app, another queue or a missing field', () => {
+  const plain = loadProjectFile(
+    projectFixture(testTempDir('project-gate-none-'), defaultProjectYaml()),
+  );
+  expect(plain.factory.gateCheck).toBeUndefined();
+  const gateCheck = {
+    name: 'Review gates',
+    app: { id: 4242, slug: 'example-review-gates' },
+    workflow: 'review-gates.yml',
+    environment: 'review-gates',
+  };
+  const mergify = {
+    bot: 'mergify[bot]',
+    branchPrefix: 'mergify/merge-queue/',
+    variable: 'FACTORY_MERGE_QUEUE',
+    value: 'mergify',
+  };
+  const withGate = (gate: unknown, queue: object | null = mergify) => {
+    const config = parse(defaultProjectYaml()) as ProjectFile;
+    // The example's landing.queue is the product's: its factory repository is
+    // a separate one, whose queue is factory.mergeQueue.
+    delete config.landing;
+    if (queue) (config.factory as Record<string, unknown>).mergeQueue = queue;
+    (config.factory as Record<string, unknown>).gateCheck = gate;
+    return projectFixture(testTempDir('project-gate-'), stringify(config));
+  };
+  expect(loadProjectFile(withGate(gateCheck)).factory.gateCheck).toEqual(
+    gateCheck,
+  );
+  for (const app of [
+    { id: 15368, slug: 'example-review-gates' },
+    { id: 4242, slug: 'github-actions' },
+  ])
+    expect(() => loadProjectFile(withGate({ ...gateCheck, app }))).toThrow(
+      'project.factory.gateCheck.app must not be GitHub Actions',
+    );
+  expect(() =>
+    loadProjectFile(withGate({ ...gateCheck, environment: undefined })),
+  ).toThrow();
+  expect(() => loadProjectFile(withGate(gateCheck, null))).toThrow(
+    "project.factory.gateCheck needs Mergify as the factory repository's merge queue",
+  );
+  const shared = parse(defaultProjectYaml()) as ProjectFile;
+  (shared.factory as Record<string, unknown>).gateCheck = gateCheck;
+  expect(() =>
+    loadProjectFile(
+      projectFixture(testTempDir('project-gate-landing-'), stringify(shared)),
+    ),
+  ).toThrow(
+    "project.factory.gateCheck needs Mergify as the factory repository's merge queue",
+  );
+});
+
 test('accepts deprecated factory.mergeQueue with optional freezeVariable and refuses invalid fields', () => {
   const plain = loadProjectFile(
     projectFixture(
