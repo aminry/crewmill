@@ -4,7 +4,7 @@
 // for pull request comments, labels and events; those PR-only call sites (and
 // non-API URL/prompt helpers) are explicitly listed below and checked so no
 // task-issue call, `search/issues` without `is:pr`, `closingIssuesReferences`
-// outside `collectors/github.ts`, or multi-line `gh issue` call can sneak in.
+// outside `github-reads.ts`, or multi-line `gh issue` call can sneak in.
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -97,11 +97,11 @@ const PR_OR_NON_API_ALLOWLIST = new Set([
   'budget-rulings.ts',
   'check-request.ts',
   'collectors/fork-security.ts',
-  'collectors/github.ts',
   'commands/seat-hours.ts',
   'factory-merge.ts',
   'fork-link.ts',
   'fork-release.ts',
+  'github-reads.ts',
   'land-as-is.ts',
   'main-revert.ts',
   'merge-queue/mergify.ts',
@@ -151,13 +151,13 @@ function scanFile(
     }
 
     matchedAllowlist = true;
-    // Reject `closingIssuesReferences` outside `collectors/github.ts` (PR rollup batch).
+    // Reject `closingIssuesReferences` outside `github-reads.ts` (PR rollup batch).
     if (
       /\bclosingIssuesReferences\b/.test(scanned) &&
-      rel !== 'collectors/github.ts'
+      rel !== 'github-reads.ts'
     ) {
       violations.push(
-        `${rel}:${line}: closingIssuesReferences outside collectors/github.ts: ${text.trim()}`,
+        `${rel}:${line}: closingIssuesReferences outside github-reads.ts: ${text.trim()}`,
       );
       continue;
     }
@@ -268,7 +268,7 @@ describe('TaskStore boundary enforcement', () => {
       ).violations,
     ).toEqual([expect.stringContaining('non-PR search/issues call')]);
 
-    // `closingIssuesReferences` outside `collectors/github.ts`.
+    // `closingIssuesReferences` outside `github-reads.ts`.
     expect(
       scanFile(
         'factory-merge.ts',
@@ -276,7 +276,7 @@ describe('TaskStore boundary enforcement', () => {
       ).violations,
     ).toEqual([
       expect.stringContaining(
-        'closingIssuesReferences outside collectors/github.ts',
+        'closingIssuesReferences outside github-reads.ts',
       ),
     ]);
 

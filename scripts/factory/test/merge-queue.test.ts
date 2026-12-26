@@ -1433,6 +1433,7 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
       'second-session.ts',
       'collectors/github.ts',
       'collectors/pr-owner-repair.ts',
+      'github-reads.ts',
       'queue-runs.ts',
       'main-safety-github.ts',
       'main-revert.ts',
