@@ -12,6 +12,7 @@ import { type Collector, type Observation } from '../collect.ts';
 import type { FactoryState } from '../fold.ts';
 import { GOAL_LABEL } from '../goal/records.ts';
 import { MAIN_RED_LABEL } from '../main-health.ts';
+import { refsOf } from '../pr-description.ts';
 import { type MainLog, readMain } from '../proof.ts';
 import type { Runner } from '../runner.ts';
 import {
@@ -275,6 +276,7 @@ export function openPrerequisiteEnd(
   main: () => MainLog | null,
   now: Date,
   ended = false,
+  outsidePlans: (sha: string) => boolean = () => false,
 ): DependencyEnd | null | typeof UNREAD {
   const issue = prerequisite.id;
   const plan = planIdOf(prerequisite);
@@ -308,11 +310,29 @@ export function openPrerequisiteEnd(
     .flatMap((pr) => {
       const number = Number(pr.id);
       const landing = log.landings.get(number);
-      return landing &&
-        !log.reverted.has(number) &&
-        !(Date.parse(landing.at) < opened)
-        ? [{ pr: pr.id, at: landing.at, number }]
-        : [];
+      if (
+        !landing ||
+        log.reverted.has(number) ||
+        Date.parse(landing.at) < opened
+      )
+        return [];
+      const branch = pr.fields.branch;
+      const ownBranch =
+        typeof branch === 'string' &&
+        refsOf('', branch).includes(`issue:${issue}`);
+      const closes = namesIssue(
+        {
+          ...pr,
+          fields: {
+            fixedIssues: pr.fields.fixedIssues,
+            closes: pr.fields.closes,
+          },
+        },
+        issue,
+        null,
+      );
+      if (!ownBranch && !closes && !outsidePlans(landing.sha)) return [];
+      return [{ pr: pr.id, at: landing.at, number }];
     })
     .sort((a, b) => a.at.localeCompare(b.at) || a.number - b.number);
   // The latest: the landing that left no work under way.
@@ -465,6 +485,7 @@ export function collectBacklog(
   state: FactoryState,
   mainLog?: () => MainLog,
   now = new Date(),
+  outsidePlans?: (sha: string) => boolean,
 ): Observation[] {
   let main: MainLog | null | undefined;
   const mainOnce = () => {
@@ -559,7 +580,14 @@ export function collectBacklog(
     if (!openEnds.has(key))
       openEnds.set(
         key,
-        openPrerequisiteEnd(state, prerequisite, mainOnce, now, ended),
+        openPrerequisiteEnd(
+          state,
+          prerequisite,
+          mainOnce,
+          now,
+          ended,
+          outsidePlans,
+        ),
       );
     return openEnds.get(key) ?? null;
   };
@@ -661,12 +689,31 @@ export const backlog: Collector = {
   collect({ run, state, paths, now }) {
     const skipped = rateProblem(run);
     if (skipped) return { observations: [], skipped };
+    const changes = new Map<string, boolean>();
+    const outsidePlans = (sha: string) => {
+      if (!/^[0-9a-f]{40}$/.test(sha)) return false;
+      if (!changes.has(sha)) {
+        const diff = run('git', [
+          'diff',
+          '--quiet',
+          '--no-ext-diff',
+          `${sha}^1`,
+          sha,
+          '--',
+          '.',
+          ':(exclude)docs/plans/**',
+        ]);
+        changes.set(sha, diff.code === 1);
+      }
+      return changes.get(sha)!;
+    };
     return {
       observations: collectBacklog(
         taskStore(run),
         state,
         () => readMain(state, run, paths.root),
         now,
+        outsidePlans,
       ),
     };
   },

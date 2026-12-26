@@ -577,7 +577,8 @@ Any other open prerequisite also ends when a pull request naming it (its `Refs:`
 A landing that leaves such work behind is a step of the prerequisite, not its end, and a landing from before a reopening fixed what was filed then, not what the reopening says is broken.
 The issue last became open when the factory first saw it open (or saw it reopened), so a prerequisite first tracked after its pull request landed (labelled later, or in a project registered since) does not end by that landing and waits until it closes; one the factory does not track ends by any landing unless GitHub says it was reopened.
 A fork's open pull request holds no dependent, since anyone can open one.
-The backlog collector reads main's history for this once a pass, and only when such a landing exists.
+A reference alone counts only if the landing changed a path outside `docs/plans/`, so listing issues in a plan leaves their dependents waiting.
+The backlog collector reads main's history for this once a pass, and checks changed paths at most once per candidate commit per pass.
 Once a dependent has seen a prerequisite end, work started on it later (a fix for a failed check, after a reopen too) does not hold that dependent again, while a revert of every landing that names it does.
 A pass that cannot read `main` holds the dependent but keeps that its prerequisite ended, so a fix opened meanwhile does not hold it once `main` reads again.
 The live check before a start and `crewmill-task unbundle` take a landed end from the last collect without reading `main` again, so a revert that lands between a collect and a start holds the dependent from the next pass.

@@ -89,9 +89,11 @@ function world(issues: Fake[], main: string[] = [], seed: string[] = []) {
     },
   });
   const calls: string[] = [];
-  const log = { main };
+  const log = { main, plansOnly: false };
   const run: Runner = (command, args) => {
     if (command === 'git') {
+      if (args[0] === 'diff')
+        return { code: log.plansOnly ? 0 : 1, stdout: '', stderr: '' };
       calls.push('git log');
       return {
         code: 0,
@@ -174,6 +176,25 @@ const claimable = (state: ReturnType<typeof current>) =>
   candidates(state, 'platform', now).map(({ id }) => id);
 
 describe('a dependency wait ends when the prerequisite lands', () => {
+  test('a plan listing several issues releases none of their dependents', () => {
+    const w = world(
+      [
+        issue(12),
+        issue(13),
+        issue(20, { body: 'Depends on: #12' }),
+        issue(21, { body: 'Depends on: #13' }),
+      ],
+      ['Plan the work (#41)'],
+      [landed(41, 'Plan the work', { refs: ['issue:12', 'issue:13'] })],
+    );
+    w.log.plansOnly = true;
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual(['12']);
+    expect(waiting(state, 21)).toEqual(['13']);
+    expect(claimable(state)).not.toContain('20');
+    expect(claimable(state)).not.toContain('21');
+  });
+
   test('a dependent of an open issue whose pull request landed on main is dispatched', () => {
     const w = world(
       [issue(12), issue(20, { body: 'Depends on: #12' })],
