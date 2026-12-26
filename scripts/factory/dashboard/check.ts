@@ -5,13 +5,16 @@
  * or a label its box clips (ellipsis truncation is meant and allowed), and
  * saves a full-page screenshot of each for a pixel pass.
  *
+ * It renders the setup page the same way: a plan with every preview open, a
+ * failed read and a read going.
+ *
  * Then it checks the page live: a new event rises into the Log, a new
  * snapshot's ask reaches Needs you and the badge, the section links switch
  * views, and the page says "Reconnecting" while the server is down and
  * recovers by itself when it is back.
  *
- *   scripts/program/heavy.sh node --disable-warning=ExperimentalWarning \
- *     --experimental-strip-types scripts/factory/dashboard/check.ts <out dir>
+ *   node --disable-warning=ExperimentalWarning --experimental-strip-types \
+ *     scripts/factory/dashboard/check.ts <out dir> [variant ...]
  *
  * Ported from Design's mockup checker (factory/dashboard/tools/dash-shots.mjs).
  */
@@ -31,12 +34,14 @@ import { PRODUCT_DIR } from '../project-bootstrap.ts';
 import { projectDisplayFont } from './src/display-font.ts';
 import { Alerts } from './src/alerts.ts';
 import { createDashboard } from './src/http.ts';
+import { SetupPlans, type PlanRunResult } from './src/setup-plan.ts';
 import { Store } from './src/store.ts';
 import { VIEWS } from './src/render.ts';
 import { fixtureChat } from './test/fixtures/chat.ts';
 import { NOW } from './test/fixtures/tonight.ts';
+import { SETUP_PLAN } from './test/fixtures/setup-plan.ts';
 import { VARIANTS, type Variant } from './test/fixtures/variants.ts';
-import { chromium } from '@playwright/test';
+import { chromium, type Page } from '@playwright/test';
 
 const here = import.meta.dirname;
 const out = process.argv[2];
@@ -54,10 +59,30 @@ const SIZES = [
 ] as const;
 // Boxes whose children must stay inside them, and that must not clip text.
 const BOXES =
-  '.sheet, .ask, .row, .ticket, .chip, .option, .incident, .ev, .wave, .epic, .prod, .lane .label, .station h3, .block > .head, .topbar, .fresh, .alerts, .tabs a, .top-tabs a, .projects .project, .lede, .gate-note, .stale, .chat-log, .chat-msg, .chat-actions';
+  '.setup-more, .setup-step-head, .setup-question, .setup-detail, .setup-approval, .setup-refresh, .sheet, .ask, .row, .ticket, .chip, .option, .incident, .ev, .wave, .epic, .prod, .lane .label, .station h3, .block > .head, .topbar, .fresh, .alerts, .tabs a, .top-tabs a, .projects .project, .lede, .gate-note, .stale, .chat-log, .chat-msg, .chat-actions';
 
 /** The name of the check's installation with several projects, besides the fixture variants. */
 const SEVERAL = 'projects';
+/** The name of the setup page's check, besides the fixture variants. */
+const SETUP = 'setup';
+
+/** A project's setup plan that reads the fixture plan, or what `result` says. */
+function setupPlans(
+  result: PlanRunResult | 'reading' = {
+    code: 0,
+    stdout: JSON.stringify(SETUP_PLAN),
+    stderr: '',
+  },
+) {
+  return new SetupPlans({
+    repo: 'example/shop',
+    now: () => NOW,
+    run: () =>
+      result === 'reading'
+        ? new Promise<PlanRunResult>(() => {})
+        : Promise.resolve(result),
+  });
+}
 
 const scratch = mkdtempSync(join(tmpdir(), 'dash-check-'));
 let problems = 0;
@@ -83,7 +108,7 @@ try {
       ...(several
         ? {
             projects: [
-              { id: 'shop', store, chat: fixtureChat() },
+              { id: 'shop', store, chat: fixtureChat(), setup: setupPlans() },
               { id: 'blog', store: storeAt(join(dir, 'blog'), 'alpha') },
               {
                 id: 'a-longer-project-name',
@@ -91,7 +116,11 @@ try {
               },
             ],
           }
-        : { projects: [{ id: '', store, chat: fixtureChat() }] }),
+        : {
+            projects: [
+              { id: '', store, chat: fixtureChat(), setup: setupPlans() },
+            ],
+          }),
       access: { localPort: 0 },
       publicDir: join(here, 'public'),
       // What this installation's owner sees: its project's heading font.
@@ -165,71 +194,11 @@ try {
                 report(`NO CHAT ${where(id)}: the conversation did not load`),
               );
           await page.waitForTimeout(150);
-          const overflow = await page.evaluate(
-            () => document.documentElement.scrollWidth - innerWidth,
-          );
-          if (overflow > 0) report(`OVERFLOW ${where(id)}: ${overflow}px`);
-          const spills = await page.evaluate((selector) => {
-            const found: string[] = [];
-            const visible = document.querySelector(
-              '.view[data-view="' + document.body.dataset.view + '"]',
-            )!;
-            const boxes = [
-              ...visible.querySelectorAll<HTMLElement>(selector),
-              ...document.querySelectorAll<HTMLElement>(
-                '.topbar, .topbar *, .tabs a',
-              ),
-            ];
-            for (const box of new Set(boxes)) {
-              if (!box.matches(selector)) continue;
-              const b = box.getBoundingClientRect();
-              if (!b.width) continue;
-              const style = getComputedStyle(box);
-              const clips = /hidden|clip|auto|scroll/.test(style.overflowX);
-              if (
-                clips &&
-                style.textOverflow !== 'ellipsis' &&
-                box.scrollWidth > box.clientWidth + 1
-              )
-                found.push(
-                  `clipped ${box.className}: "${box.textContent!.trim().slice(0, 40)}" (${box.scrollWidth} > ${box.clientWidth})`,
-                );
-              if (clips) continue;
-              for (const el of box.querySelectorAll<HTMLElement>('*')) {
-                const r = el.getBoundingClientRect();
-                if (!r.width) continue;
-                const own = getComputedStyle(el);
-                if (own.textOverflow === 'ellipsis' || own.position === 'fixed')
-                  continue;
-                // Rail stops and status marks sit on edges by design, and the
-                // highlighter's swash hangs past the text as the mockups'.
-                if (el.matches('.stop, .mark, .mark *, .hl')) continue;
-                if (r.right > b.right + 1 || r.left < b.left - 1) {
-                  found.push(
-                    `spills ${box.className} > ${el.tagName.toLowerCase()}.${el.className}: "${el.textContent!.trim().slice(0, 40)}" by ${Math.round(Math.max(r.right - b.right, b.left - r.left))}px`,
-                  );
-                  break;
-                }
-              }
-            }
-            // Unwrapped text that runs past its own box into a neighbour.
-            for (const el of visible.querySelectorAll<HTMLElement>('*')) {
-              const style = getComputedStyle(el);
-              if (
-                style.whiteSpace !== 'nowrap' ||
-                style.textOverflow === 'ellipsis'
-              )
-                continue;
-              if (/hidden|clip/.test(style.overflowX) || !el.clientWidth)
-                continue;
-              if (el.scrollWidth > el.clientWidth + 1)
-                found.push(
-                  `overruns ${el.tagName.toLowerCase()}.${el.className}: "${el.textContent!.trim().slice(0, 40)}" (${el.scrollWidth} > ${el.clientWidth})`,
-                );
-            }
-            return [...new Set(found)];
-          }, BOXES);
-          for (const spill of spills) report(`SPILL ${where(id)}: ${spill}`);
+          for (const { kind, detail } of await layoutProblems(
+            page,
+            `.view[data-view="${id}"]`,
+          ))
+            report(`${kind} ${where(id)}: ${detail}`);
           // Playwright paints position:fixed elements at the viewport fold in
           // full-page screenshots, stamping the phone tab bar across mid-page
           // content. Anchor it to the page bottom during
@@ -258,6 +227,7 @@ try {
       }
     await dashboard.close();
   }
+  if (!only.length || only.includes(SETUP)) await setupPages();
   if (!only.length || only.includes('live')) await live();
   if (!only.length || only.includes(SEVERAL)) await liveProjects();
 } finally {
@@ -396,6 +366,179 @@ async function live() {
   }
 }
 
+/**
+ * The setup page at every size and theme: a plan with every preview open, a
+ * plan that failed to load, and a read still going. Then Refresh reads the
+ * plan again and the page follows the read until it ends.
+ */
+async function setupPages() {
+  const dir = join(scratch, SETUP);
+  writeFixture(dir, false, 'tonight');
+  const store = () =>
+    new Store({
+      statePath: join(dir, 'state.json'),
+      logPath: join(dir, 'events.jsonl'),
+      timeZone: 'America/Los_Angeles',
+      now: () => NOW,
+    });
+  const read = setupPlans();
+  await read.refresh();
+  const failed = setupPlans({
+    code: 1,
+    stdout: '',
+    stderr:
+      'setup: the project file .factory/project.yml does not load: review.policy.default must be an array of gates\n',
+  });
+  await failed.refresh();
+  const reading = setupPlans('reading');
+  void reading.refresh();
+  // Never read: the page reads it on its first open.
+  const unread = setupPlans();
+  const dashboard = createDashboard({
+    projects: [
+      { id: 'plan', store: store(), setup: read },
+      { id: 'failed', store: store(), setup: failed },
+      { id: 'reading', store: store(), setup: reading },
+      { id: 'unread', store: store(), setup: unread },
+    ],
+    access: { localPort: 0 },
+    publicDir: join(here, 'public'),
+    displayFont: projectDisplayFont(PRODUCT_DIR),
+  });
+  const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
+  try {
+    for (const [width, height, size] of SIZES)
+      for (const theme of ['light', 'dark'] as const) {
+        const context = await browser.newContext({
+          viewport: { width, height },
+          deviceScaleFactor: 2,
+          colorScheme: theme,
+        });
+        const page = await context.newPage();
+        await page.clock.setFixedTime(NOW);
+        let state = 'plan';
+        const where = () => `${SETUP} ${state} ${size} ${theme}`;
+        page.on('console', (message) => {
+          if (message.type() === 'error')
+            report(`ERROR ${where()}: ${message.text()}`);
+        });
+        page.on('pageerror', (error) =>
+          report(`PAGEERROR ${where()}: ${error.message}`),
+        );
+        for (const project of ['plan', 'failed', 'reading']) {
+          state = project;
+          await page.goto(`http://127.0.0.1:${local}/setup?project=${project}`);
+          await page.evaluate(() => document.fonts.ready);
+          await page.evaluate(() => {
+            for (const details of document.querySelectorAll('details'))
+              details.open = true;
+          });
+          for (const { kind, detail } of await layoutProblems(page, 'main'))
+            report(`${kind} ${where()}: ${detail}`);
+          await page.screenshot({
+            path: join(out, `${SETUP}-${project}-${size}-${theme}.png`),
+            fullPage: true,
+          });
+        }
+        await context.close();
+      }
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+    });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(NOW);
+    const step = async (name: string, run: () => Promise<unknown>) => {
+      try {
+        await run();
+      } catch (error) {
+        report(`SETUP ${name}: ${(error as Error).message.split('\n')[0]}`);
+      } finally {
+        // A step's stand-in answers never outlive it.
+        await page.unrouteAll();
+      }
+    };
+    try {
+      await page.goto(`http://127.0.0.1:${local}/setup?project=failed`);
+      await step('Refresh reads the plan again', async () => {
+        await page.click('#setup-refresh');
+        await page.waitForFunction(
+          () =>
+            document.getElementById('setup-view')?.dataset.state === 'error' &&
+            !(document.getElementById('setup-refresh') as HTMLButtonElement)
+              .disabled,
+          null,
+          { timeout: 5000 },
+        );
+      });
+      await step('a refused refresh says why', async () => {
+        await page.route('**/api/setup/refresh*', (route) =>
+          route.fulfill({
+            status: 403,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: 'Only the dashboard’s own page can do this.',
+            }),
+          }),
+        );
+        await page.click('#setup-refresh');
+        await page
+          .locator('.setup-refused', {
+            hasText:
+              'The plan was not read: Only the dashboard’s own page can do this.',
+          })
+          .waitFor({ timeout: 3000 });
+      });
+      await step(
+        'a refresh that cannot reach the dashboard says so',
+        async () => {
+          await page.route('**/api/setup/refresh*', (route) => route.abort());
+          await page.click('#setup-refresh');
+          await page
+            .locator('.setup-refused', {
+              hasText: 'Could not reach the dashboard',
+            })
+            .waitFor({ timeout: 3000 });
+          if (
+            await page.evaluate(
+              () =>
+                (document.getElementById('setup-refresh') as HTMLButtonElement)
+                  .disabled,
+            )
+          )
+            throw new Error('Refresh stayed disabled');
+        },
+      );
+      await step(
+        'a page never read reads the plan on its first open',
+        async () => {
+          await page.goto(`http://127.0.0.1:${local}/setup?project=unread`);
+          await page.waitForFunction(
+            () => document.getElementById('setup-view')?.dataset.state === 'ok',
+            null,
+            { timeout: 5000 },
+          );
+          await page.locator('.setup-step').first().waitFor({ timeout: 3000 });
+        },
+      );
+      await step('the dashboard links to the setup page', async () => {
+        await page.goto(`http://127.0.0.1:${local}/?project=plan`);
+        await page.click('.topbar .setup-link');
+        await page.waitForURL(/\/setup\?project=plan$/, { timeout: 3000 });
+        await page.locator('.setup-step').first().waitFor({ timeout: 3000 });
+      });
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await dashboard.close();
+  }
+}
+
+function report(line: string) {
+  problems += 1;
+  console.log(line);
+}
+
 /** The switcher of an installation with several projects follows the other projects live. */
 async function liveProjects() {
   const dir = join(scratch, 'live-projects');
@@ -461,4 +604,76 @@ async function liveProjects() {
     await dashboard.close();
   }
 }
+
+/**
+ * What is wrong with the page's layout inside `scope` (and in its bar):
+ * horizontal overflow, a child spilling out of its box, or a clipped label.
+ */
+async function layoutProblems(page: Page, scope: string) {
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - innerWidth,
+  );
+  const spills = await page.evaluate(
+    ({ selector, scope }) => {
+      const found: string[] = [];
+      const visible = document.querySelector(scope)!;
+      const boxes = [
+        ...visible.querySelectorAll<HTMLElement>(selector),
+        ...document.querySelectorAll<HTMLElement>(
+          '.topbar, .topbar *, .tabs a',
+        ),
+      ];
+      for (const box of new Set(boxes)) {
+        if (!box.matches(selector)) continue;
+        const b = box.getBoundingClientRect();
+        if (!b.width) continue;
+        const style = getComputedStyle(box);
+        const clips = /hidden|clip|auto|scroll/.test(style.overflowX);
+        if (
+          clips &&
+          style.textOverflow !== 'ellipsis' &&
+          box.scrollWidth > box.clientWidth + 1
+        )
+          found.push(
+            `clipped ${box.className}: "${box.textContent!.trim().slice(0, 40)}" (${box.scrollWidth} > ${box.clientWidth})`,
+          );
+        if (clips) continue;
+        for (const el of box.querySelectorAll<HTMLElement>('*')) {
+          const r = el.getBoundingClientRect();
+          if (!r.width) continue;
+          const own = getComputedStyle(el);
+          if (own.textOverflow === 'ellipsis' || own.position === 'fixed')
+            continue;
+          // Rail stops and status marks sit on edges by design, and the
+          // highlighter's swash hangs past the text as the mockups'.
+          if (el.matches('.stop, .mark, .mark *, .hl')) continue;
+          if (r.right > b.right + 1 || r.left < b.left - 1) {
+            found.push(
+              `spills ${box.className} > ${el.tagName.toLowerCase()}.${el.className}: "${el.textContent!.trim().slice(0, 40)}" by ${Math.round(Math.max(r.right - b.right, b.left - r.left))}px`,
+            );
+            break;
+          }
+        }
+      }
+      // Unwrapped text that runs past its own box into a neighbour.
+      for (const el of visible.querySelectorAll<HTMLElement>('*')) {
+        const style = getComputedStyle(el);
+        if (style.whiteSpace !== 'nowrap' || style.textOverflow === 'ellipsis')
+          continue;
+        if (/hidden|clip/.test(style.overflowX) || !el.clientWidth) continue;
+        if (el.scrollWidth > el.clientWidth + 1)
+          found.push(
+            `overruns ${el.tagName.toLowerCase()}.${el.className}: "${el.textContent!.trim().slice(0, 40)}" (${el.scrollWidth} > ${el.clientWidth})`,
+          );
+      }
+      return [...new Set(found)];
+    },
+    { selector: BOXES, scope },
+  );
+  return [
+    ...(overflow > 0 ? [{ kind: 'OVERFLOW', detail: `${overflow}px` }] : []),
+    ...spills.map((detail) => ({ kind: 'SPILL', detail })),
+  ];
+}
+
 process.exit(problems ? 1 : 0);

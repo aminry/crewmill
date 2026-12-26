@@ -40,6 +40,7 @@ crewmill close-tasks [--write]    close the issues of proven tasks (dry by defau
 crewmill collect [--only github,review-tier,actions,queue-runs,deploys,paseo,slots,plan,history,backlog,desk-issues,escapes]
 crewmill config show|apply       read or update project operating settings
 crewmill contract-runs [--write] [--lane queue|pulls]  run each other project's contract suite on the factory's merge-queue drafts, pull requests and base branch, and post a pass or fail status per project (runs only with --write and contract-runs.on in the factory home; contract-runs/tick.sh passes --write, which starts a pulls pass apart when one is due and runs the queue lane)
+crewmill contract local [--project <id>] [--ref <factory ref>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps a failed suite's clones
 crewmill cost rounds <first> <last>        CHANGES rate, verdicts per pull request and new/repeat/miss findings, beside the days before one-round reviews
 crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)
 crewmill cost reviews <first UTC day> <last UTC day>
@@ -1062,6 +1063,7 @@ Everything it and the doctor print, the plan JSON included, has each character a
 A run that may change something holds `setup.lock` in the installation home, so a second one stops at once instead of overwriting the first one's answers.
 It asks before a step's changes unless `--yes` is given, and without a terminal it needs `--yes`.
 `--dry-run` prints every step's detection and preview and changes nothing, the setup state included; `--plan --json` prints the same as JSON, with each question's suggestion and reason, for the lead.
+The dashboard's setup page shows the same plan, read on demand ([The setup page](dashboard/README.md#the-setup-page)).
 The JSON's format is version 1 of `setup/plan.schema.json` (tested against every registered step's real output): `version`, `caller` (`owner`, `lead` or `session`), the known non-secret `answers`, and per step its `detected` lines and facts, every question with `open`, the `changes` and their `previews` (both `null` while a question is open) and `approval`.
 `--only <step>` runs one step, and `<owner/repo>` answers the `repo` question.
 `--answers <file>` is a YAML mapping keyed by question ID, and a run with one stops at the first question it does not answer, naming its ID.

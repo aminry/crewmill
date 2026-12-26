@@ -1163,6 +1163,22 @@ function truthNote(
   return `<div class="truth" role="note">${mark('wrong')}<div>${deferred}${expired}<p>The ${check} found this page showing ${report.findings.length === 1 ? 'one thing' : `${report.findings.length} things`} differently from ${findingSources}:</p><ul>${items}${more}</ul>${pending}</div></div>`;
 }
 
+const SETUP_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h10M9 12h10M9 18h10"/><path d="m4 6 1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg>';
+
+const setupHref = (project?: string) =>
+  `/setup${project === undefined ? '' : `?project=${encodeURIComponent(project)}`}`;
+
+/** The dashboard's link to the setup page, in its bar on wider screens. */
+export function setupLink(project?: string) {
+  return `<a class="alerts setup-link" href="${setupHref(project)}" aria-label="Setup">${SETUP_ICON}<span class="label" aria-hidden="true">Setup</span></a>`;
+}
+
+/** The same link under every view on a phone, whose bar has no room for it. */
+function setupFooter(project?: string) {
+  return `<p class="setup-more"><a href="${setupHref(project)}">${SETUP_ICON}<span>Setup</span></a><span class="muted">What setup finds, asks and would change</span></p>`;
+}
+
 export interface RenderOptions {
   /** True only on the tailnet listener when passkey answering is enabled (G6 B, V5). */
   passkey?: boolean;
@@ -1174,6 +1190,8 @@ export interface RenderOptions {
   switcher?: string;
   /** The chat view's frame (`renderChatShell`), when the project has a chat page. */
   chat?: string;
+  /** Whether the bar links to the project's setup page. */
+  setup?: boolean;
 }
 
 /**
@@ -1185,11 +1203,12 @@ export interface RenderOptions {
 export function renderSwitcher(
   projects: readonly { id: string; needs: number }[],
   current: string,
+  path = '/',
 ) {
   return projects
     .map(({ id, needs }) => {
       const here = id === current;
-      return `<a class="project${here ? ' current' : ''}" href="/?project=${encodeURIComponent(id)}"${here ? ' aria-current="page"' : ''}>${esc(id)}${needs ? `<span class="count" aria-label="${needs} waiting for you">${needs}</span>` : ''}</a>`;
+      return `<a class="project${here ? ' current' : ''}" href="${path}?project=${encodeURIComponent(id)}"${here ? ' aria-current="page"' : ''}>${esc(id)}${needs ? `<span class="count" aria-label="${needs} waiting for you">${needs}</span>` : ''}</a>`;
     })
     .join('');
 }
@@ -1300,9 +1319,9 @@ export function renderPage(
 <script type="module" src="/assets/alerts.js?v=${v}"></script>${options.chat === undefined ? '' : `\n<script type="module" src="/assets/chat.js?v=${v}"></script>`}${passkeyScript}
 </head>
 <body data-view="brief" data-version="${version}"${options.project === undefined ? '' : ` data-project="${esc(options.project)}"`}>
-<header class="topbar">${wordmark}${options.switcher === undefined ? '' : `<nav class="projects" id="projects" aria-label="Projects">${options.switcher}</nav>`}${nav('top-tabs', 'brief', views.needs, chat)}<span id="fresh">${views.fresh}</span>${passkeyControl}<button type="button" class="alerts" id="alerts" hidden aria-pressed="false">${BELL}<span class="label">Alerts</span></button><div id="alerts-hint" class="alerts-hint" popover>To get alerts on this iPhone, tap Share, then Add to Home Screen, and open the dashboard from there.</div></header>
+<header class="topbar">${wordmark}${options.switcher === undefined ? '' : `<nav class="projects" id="projects" aria-label="Projects">${options.switcher}</nav>`}${nav('top-tabs', 'brief', views.needs, chat)}<span id="fresh">${views.fresh}</span>${options.setup ? setupLink(options.project) : ''}${passkeyControl}<button type="button" class="alerts" id="alerts" hidden aria-pressed="false">${BELL}<span class="label">Alerts</span></button><div id="alerts-hint" class="alerts-hint" popover>To get alerts on this iPhone, tap Share, then Add to Home Screen, and open the dashboard from there.</div></header>
 <main>
-${VIEWS.map(({ id, label }) => `<div class="view" id="view-${id}" data-view="${id}" aria-label="${label}">${views[id]}</div>`).join('\n')}${chat ? `\n<div class="view" id="view-chat" data-view="chat" aria-label="Chat">${options.chat}</div>` : ''}
+${VIEWS.map(({ id, label }) => `<div class="view" id="view-${id}" data-view="${id}" aria-label="${label}">${views[id]}</div>`).join('\n')}${chat ? `\n<div class="view" id="view-chat" data-view="chat" aria-label="Chat">${options.chat}</div>` : ''}${options.setup ? `\n${setupFooter(options.project)}` : ''}
 </main>
 ${nav('tabs', 'brief', views.needs, chat)}
 </body>

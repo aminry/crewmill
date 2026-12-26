@@ -46,7 +46,8 @@ node scripts/ci/check-private-details.ts HEAD
 - For a shell script or workflow change, also run ShellCheck and actionlint as `.github/workflows/ci.yml` does.
 - Tests run against the example project in `scripts/factory/example-project/`: to change what a test sees of a project, change the example, not the test.
 - New behaviour has a test that fails without the change.
-- When you change what the factory reads from a project, also run the contract suite from a separate clone (README, "Working on the factory").
+- When you change what the factory reads from a project, also run `crewmill contract local` in your checkout once the change is committed (README, "Working on the factory").
+  It runs every other enabled project's contract suite against your commit from fresh clones in the scratch root, as the installation's contract runs do, so a break shows before review instead of after approval.
 - Put scratch files and folders in the installation's scratch root, not in `/private/tmp`, since the scratch sweep deletes only there.
 
 ## Land a pull request
