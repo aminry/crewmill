@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { expect, test } from 'vitest';
-import { parse } from 'yaml';
+import { parse, stringify } from 'yaml';
 import { testTempDir } from '../scripts/testing/temp-dir.ts';
 import { projectFixture } from '../scripts/factory/test/project-fixture.ts';
 import {
@@ -64,6 +64,155 @@ test('a field the factory does not know fails the check of this file', () => {
 
 test('the factory loads the project file as it loads any project', () => {
   expect(load().product.repo).toBe('aminry/crewmill');
+});
+
+// What the file stated before it left these fields to their defaults
+// (docs/reference/project-file-defaults.md, issue 86). A default that changes
+// one of them changes this project's settings, so it fails here.
+const STATED_BEFORE_DEFAULTS = `
+product:
+  owner: aminry
+  paseoProject: crewmill
+  paseoWorktreeRoot: .paseo/worktrees
+  checkout: repo/crewmill
+  programDir: .superpowers/program
+  checkoutFromProgram: ../..
+  plansDir: docs/plans
+  teamDoc: docs/program/team.md
+  ledger: ledger.md
+  releaseLog: release-log.md
+  labels:
+    role: 'role:'
+    size: 'size:'
+    wave: 'wave:'
+    epic: 'epic:'
+    type: 'type:'
+    task: type:task
+    epicType: type:epic
+    deferred: [parked]
+    blocked: blocked
+    trainPriority: train-priority
+    releaseCritical: release-critical
+    flaky: flaky
+    bug: bug
+    ready: ready
+    noTask: no-task
+    needsG6: needs-g6
+    risk: 'risk:'
+    taskSession: task
+  workflows:
+    ci: ci.yml
+  prCheck:
+    start: === pr:check v1 ===
+    end: === end pr:check ===
+builderSeats:
+  - { role: platform-a, row: Platform A, key: platformA, label: platform }
+  - { role: platform-b, row: Platform B, key: platformB, label: platform }
+  - { role: platform-c, row: Platform C, key: platformC, label: platform }
+  - { role: backend-a, row: Backend A, key: backendA, label: backend }
+  - { role: backend-b, row: Backend B, key: backendB, label: backend }
+  - { role: backend-c, row: Backend C, key: backendC, label: backend }
+project:
+  team: crewmill
+  ownerBranches: [owner]
+  costNoteMultiple: 3
+factoryPaths:
+  home: .local/share/crewmill
+  configDir: .config/crewmill
+  dashboardConfig: .config/crewmill/dashboard.json
+  heavySlots: crewmill-heavy
+  scratch: .cache/crewmill
+retiredJobs: []
+dashboardName: Crewmill
+review:
+  g6Approval: g6-approved
+  roles:
+    g5:
+      label: reviewer
+      header: '### G5 review of #{number} at {head}'
+    g6:
+      label: security
+      header: g6-{verdict} {head}
+      verdicts: { APPROVE: approved, CHANGES: changes, WITHDRAWN: withdrawn }
+standing:
+  reviewer: { role: g5, title: G5 quality reviewer, handovers: [g5.md] }
+  security: { role: g6, title: G6 security reviewer, handovers: [g6.md] }
+reportOnlyRoles: [lead, reviewer, security]
+retiredRoles: []
+task:
+  rules: AGENTS.md
+  startsPerTick: 6
+  maxBuilderSessions: 6
+  desk: lead
+  costSamples: 5
+usage:
+  pollMs: 300000
+  sessionPct: 85
+  weeklyPct: 90
+  weeklyPaceMarginPct: 15
+ops:
+  scheduled: []
+  watchProbes: []
+`;
+
+/** `file` with `stated` written over it: objects merge, anything else is replaced. */
+function overlay(file: unknown, stated: unknown): unknown {
+  const isObject = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (!isObject(file) || !isObject(stated)) return stated;
+  const merged = { ...file };
+  for (const [key, value] of Object.entries(stated))
+    merged[key] = key in file ? overlay(file[key], value) : value;
+  return merged;
+}
+
+test('the fields the file leaves to their defaults load to what it stated before', () => {
+  const restated = stringify(
+    overlay(parse(yaml), parse(STATED_BEFORE_DEFAULTS)),
+  );
+  expect(load()).toStrictEqual(load(restated));
+});
+
+// The file once stated inert placeholders for these, when the schema required
+// them: `.invalid` hosts, databases and workflows that do not exist, a fleet
+// label no job runs on and plan IDs no task has. Left out, each part is off.
+test('the parts Crewmill does not use are off', () => {
+  const config = load();
+  for (const part of [
+    'health',
+    'workerPackage',
+    'databases',
+    'trainLogIssue',
+  ] as const)
+    expect(config.product[part], part).toBeUndefined();
+  expect(config.product.workflows).toEqual({
+    ci: 'ci.yml',
+    reviewGates: 'review-gates.yml',
+  });
+  // No check carries approvals here: the default's app ID is GraphQL's largest
+  // Int, which no GitHub App has, as the file stated before.
+  expect(config.product.reviewGates).toEqual({
+    name: 'Review gates',
+    appId: 2 ** 31 - 1,
+  });
+  expect(config.runner).toBeUndefined();
+  expect(config.resetRecipes).toBeUndefined();
+  expect(config.ops).toEqual({
+    scheduled: [],
+    watchProbes: [],
+    fleetSpendReport: 'fleet/spend.json',
+  });
+  for (const part of [
+    'runner',
+    'resetRecipes',
+    'planId',
+    'health',
+    'databases',
+    'workerPackage',
+    'trainLogIssue',
+    'reviewGates',
+  ])
+    expect(yaml).not.toMatch(new RegExp(`^\\s*${part}:`, 'm'));
 });
 
 // The cutover to the public repository replaces one name everywhere
