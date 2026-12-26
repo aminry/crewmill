@@ -447,7 +447,7 @@ describe('the staged copy', () => {
       '/cache/stages',
       ['setup', '--dry-run'],
       {
-        HOME: '/home/someone',
+        HOME: '/someone',
         GIT_CEILING_DIRECTORIES: '/elsewhere',
       },
     );
@@ -460,7 +460,7 @@ describe('the staged copy', () => {
       '--dry-run',
     ]);
     expect(run.env).toEqual({
-      HOME: '/home/someone',
+      HOME: '/someone',
       GIT_CEILING_DIRECTORIES: '/elsewhere:/cache/stages',
     });
     expect(
