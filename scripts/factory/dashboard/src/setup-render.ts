@@ -98,7 +98,7 @@ function question(item: PlanQuestion, answers: SetupPlan['answers']) {
 function approvalNote(step: PlanStep, approval: PlanApproval | null) {
   if (!approval) return '';
   if (approval.digest)
-    return `<p class="setup-approval">This step ${text(approval.reason)}. Plan digest <span class="mono">${text(approval.digest)}</span>${approval.required ? ': a session makes these changes only with the owner’s recorded yes to this plan.' : '.'}</p>`;
+    return `<p class="setup-approval">This step ${text(approval.reason)}. Plan digest <span class="mono">${text(approval.digest)}</span>${!approval.required ? '.' : approval.passkey ? `: it ${text(approval.passkey)}, so a session never makes these changes; only the owner’s passkey or their own shell does.` : ': a session makes these changes only with the owner’s recorded yes to this plan.'}</p>`;
   if (step.changes === null)
     return `<p class="setup-approval">This step ${text(approval.reason)}, so once its questions are answered its changes need the owner’s yes.</p>`;
   return '';
