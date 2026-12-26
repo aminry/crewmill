@@ -719,7 +719,7 @@ const id = resume || fixed || randomUUID();
 keep(id);
 const at = () => new Date().toISOString();
 const one = { total_tokens: 1160, input_tokens: 1000, output_tokens: 100, cached: 400, input: 600 };
-const stats = { ...one, duration_ms: 5, tool_calls: 0, models: { 'gemini-3.1-pro-preview': one } };
+const stats = { ...one, duration_ms: 5, tool_calls: 0, models: { [flag('--model') || 'gemini-3.1-pro-preview']: one } };
 out({ type: 'init', timestamp: at(), session_id: id, model: flag('--model') || 'auto' });
 out({ type: 'message', timestamp: at(), role: 'user', content: prompt });
 const finish = () => {
@@ -1573,6 +1573,7 @@ describe('the Gemini CLI adapter', () => {
     ];
     const reading = readGeminiOutput(
       `${lines.map((line) => JSON.stringify(line)).join('\n')}\nnot json\n`,
+      DAY,
     );
     expect(reading).toMatchObject({
       sawInit: true,
@@ -1595,6 +1596,7 @@ describe('the Gemini CLI adapter', () => {
       ]
         .map((line) => JSON.stringify(line))
         .join('\n'),
+      DAY,
     );
     expect(failed.result).toEqual({
       isError: true,
@@ -1606,6 +1608,7 @@ describe('the Gemini CLI adapter', () => {
     expect(
       readGeminiOutput(
         JSON.stringify({ type: 'message', role: 'assistant', content: 'half' }),
+        DAY,
       ),
     ).toEqual({ sawInit: false, texts: ['half'] });
   });
@@ -1762,6 +1765,37 @@ describe('the supervisor with the Gemini CLI', () => {
       .split('\n')
       .filter(Boolean)
       .map((line) => JSON.parse(line) as Record<string, string | undefined>);
+
+  test('prices a turn’s tokens on the UTC day it ended, across a price change', async () => {
+    const t = setup();
+    let clock = new Date('2026-12-31T23:00:00Z');
+    const supervisor = t.supervisor(() => clock);
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: { ...GEMINI, model: 'gemini-3.6-flash' },
+      workspace: t.work,
+      prompt: 'first task',
+    }).id!;
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    // 600 input, 400 cache reads and 160 output (with the thinking) at $0.75,
+    // $0.075 and $3.75 per million through 2026-12-31, and twice that from
+    // 2027-01-01.
+    const before = (600 * 0.75 + 400 * 0.075 + 160 * 3.75) / 1e6;
+    expect(t.store.read(id).costUsd).toBeCloseTo(before, 10);
+    clock = new Date('2026-12-31T23:59:59Z');
+    t.runtime().send(id, 'second task');
+    supervisor.tick();
+    expect(t.store.read(id).turn?.n).toBe(2);
+    clock = new Date('2027-01-01T00:00:01Z');
+    await until(
+      supervisor,
+      () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
+    );
+    const record = t.store.read(id);
+    expect(record.lastTurn).toMatchObject({ n: 2, outcome: 'completed' });
+    expect(record.lastTurn?.costUsd).toBeCloseTo(2 * before, 10);
+    expect(record.costUsd).toBeCloseTo(3 * before, 10);
+  });
 
   test('fixes the session ID up front, gives the role exactly its servers, and resumes it', async () => {
     const servers = { docs: { type: 'http', url: 'https://example.com/mcp' } };

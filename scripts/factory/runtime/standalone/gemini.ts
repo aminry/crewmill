@@ -259,12 +259,12 @@ export function hasGeminiLogin(
 }
 
 /**
- * One model's stats at list price. `input_tokens` is the prompt with its
+ * One model's stats at list price on the turn's UTC day. `input_tokens` is the prompt with its
  * cached part, and the output the CLI reports leaves out the thinking, which
  * Google bills as output: the total less the prompt is the output billed (with
  * any tool-use prompt, priced as output here).
  */
-function modelPrice(model: string, stats: unknown): number {
+function modelPrice(model: string, stats: unknown, day: string): number {
   if (!isObject(stats)) return 0;
   const prompt = tokens(stats.input_tokens);
   const read = Math.min(tokens(stats.cached), prompt);
@@ -273,27 +273,28 @@ function modelPrice(model: string, stats: unknown): number {
     tokens(stats.total_tokens) - prompt,
   );
   return (
-    standardListPrice(model, {
-      input: prompt - read,
-      write5m: 0,
-      write1h: 0,
-      read,
-      output,
-    }) ?? 0
+    standardListPrice(
+      model,
+      { input: prompt - read, write5m: 0, write1h: 0, read, output },
+      day,
+    ) ?? 0
   );
 }
 
-/** A `result` event's stats at list price, by the models it names. */
-function statsPrice(stats: unknown): number | undefined {
+/** A `result` event's stats at list price on the turn's UTC day, by the models it names. */
+function statsPrice(stats: unknown, day: string): number | undefined {
   if (!isObject(stats) || !isObject(stats.models)) return undefined;
   return Object.entries(stats.models).reduce(
-    (sum, [model, one]) => sum + modelPrice(model, one),
+    (sum, [model, one]) => sum + modelPrice(model, one, day),
     0,
   );
 }
 
-/** Read a turn's stream-json output; a line that is not JSON is skipped. */
-export function readGeminiOutput(text: string): TurnReading {
+/**
+ * Read a turn's stream-json output, its tokens priced on `day`, the UTC day
+ * the turn ended; a line that is not JSON is skipped.
+ */
+export function readGeminiOutput(text: string, day: string): TurnReading {
   const reading: TurnReading = { sawInit: false, texts: [] };
   // The assistant's text comes in deltas until a tool call or the result.
   let said = '';
@@ -333,7 +334,7 @@ export function readGeminiOutput(text: string): TurnReading {
         ...(reading.texts.length ? { text: reading.texts.at(-1)! } : {}),
         errors: failed ? [...errors, ...(message ? [message] : [])] : [],
       };
-      const cost = statsPrice(event.stats);
+      const cost = statsPrice(event.stats, day);
       if (cost !== undefined) reading.turnCostUsd = cost;
     }
   }
@@ -398,7 +399,7 @@ export const geminiAdapter: ProviderAdapter = {
   turnArgs: geminiTurnArgs,
   turnVariables: geminiTurnVariables,
   turnInput: (prompt) => prompt,
-  readOutput: readGeminiOutput,
+  readOutput: (text, _entry, day) => readGeminiOutput(text, day),
   feedReader: geminiFeedReader,
   turnEnv: geminiTurnEnv,
   available(run, env) {
