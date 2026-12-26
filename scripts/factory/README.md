@@ -1049,6 +1049,8 @@ When `task.startWaves` is configured, the `Task start wave hold` line counts ope
 A main-red or train-priority issue is not counted there, since it starts whatever its wave.
 The counts describe the open backlog in those waves, including issues that may already be claimed or blocked for another reason.
 It reads only local state (the folded log the collectors keep current, the merge job's `factory-merge.json`, the capacity and cost files): it makes no GitHub request and sends no message.
+Where the merge job lands the product's own pull requests (a project that is the factory repository), an approved pull request that is not queued shows the merge job's own reason from its last pass for that exact head (`mergeJobReason`): the first requirement it found unmet, such as a gate, `Factory CI result`, the contract runs and their place in the contract order, a conflict or the hold label.
+The collector's blockers read only GitHub's checks, so without that line, for another project, or while the merge job has not yet judged the head, the line names those instead (`missing passing review gate`, `conflict with main` and the like).
 Its first line says how fresh that state is, and names any stale collector.
 Its `refused carries` line names each open pull request whose approval of an earlier head did not carry to its head, with the reason, until that reviewer approves the head itself.
 
