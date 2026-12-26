@@ -249,6 +249,12 @@ test('status names why each urgent issue no session works on has not started, an
     '#4321: a builder seat can take it',
   );
   delete seat.fields.listed_sessions;
+  const issue = state.subjects['issue:4321']!;
+  issue.fields.task_role = 'unserved';
+  const blocked = statusLines(input({ state }));
+  expect(blocked).toContain('No seat can start: 1');
+  expect(blocked.join('\n')).toContain('#4321: no seat can start it (above)');
+  issue.fields.task_role = 'backend';
   // A standing lead request names the one slot that may start it.
   state.subjects['issue:4321']!.fields.adopt_request = {
     pr: 4334,

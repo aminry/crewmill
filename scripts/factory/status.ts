@@ -508,8 +508,18 @@ export function statusLines(input: StatusInput): string[] {
   lines.push(
     `Open bugs and flakes without a builder label: ${unlabelledDefects.map((id) => `#${id}`).join(', ') || 'none'}`,
   );
+  const dispatch = dispatchState(
+    state,
+    new Set(
+      of('agent').flatMap(({ fields }) =>
+        Array.isArray(fields.listed_sessions)
+          ? fields.listed_sessions.map(String)
+          : [],
+      ),
+    ),
+  );
   // An issue the task runner can never start, whatever the builders' load.
-  const noSeat = seatProblems(state, now).sort(
+  const noSeat = seatProblems(dispatch, now).sort(
     (a, b) => Number(a.issue.id) - Number(b.issue.id),
   );
   lines.push(
@@ -526,16 +536,6 @@ export function statusLines(input: StatusInput): string[] {
   // Every other open issue dispatch skips for a lasting cause, with the
   // cause dispatch itself names (issue 131): nothing starts it until someone
   // acts, and a held one is in its hold's own list.
-  const dispatch = dispatchState(
-    state,
-    new Set(
-      of('agent').flatMap(({ fields }) =>
-        Array.isArray(fields.listed_sessions)
-          ? fields.listed_sessions.map(String)
-          : [],
-      ),
-    ),
-  );
   const context = priorityContext(dispatch, now);
   const never = neverStarts(dispatch, now, context);
   lines.push(

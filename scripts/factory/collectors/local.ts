@@ -354,12 +354,15 @@ export const paseo: Collector = {
     // Roster rows disappear on archive, while their last agent fields survive.
     const listed = new Map<string, string[]>();
     for (const [id, agent] of agents) {
-      const role = roster.get(id) ?? agent.labels?.role;
+      const role =
+        roster.get(id) ??
+        (agent.labels?.role === 'lead'
+          ? 'lead'
+          : noticeRole(agent.labels?.role ?? ''));
       if (
         !role ||
         (!roster.has(id) && agent.labels?.team !== PROJECT.team) ||
-        !UUID.test(id) ||
-        !BUILDERS.includes(role as (typeof BUILDERS)[number])
+        !UUID.test(id)
       )
         continue;
       listed.set(role, [...(listed.get(role) ?? []), id]);
