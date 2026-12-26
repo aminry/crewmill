@@ -3802,6 +3802,25 @@ describe('the task runner starts nothing', () => {
     expect(runs(t.calls)).toEqual([]);
   });
 
+  test('starts an issue whose open blocker the collector found landed', () => {
+    const t = setup({
+      events: [
+        ready(4100, {
+          issue_dependencies: ['3564'],
+          waiting_for_issues: [],
+          dependency_ends: [{ issue: '3564', by: 'landed', pr: '41' }],
+        }),
+      ],
+      liveIssue: {
+        state: 'open',
+        labels: ['role:backend'],
+        blockedBy: [3564],
+      },
+    });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(runs(t.calls)).toHaveLength(1);
+  });
+
   test('defers a start on an unavailable issue read', () => {
     const t = setup({ events: [ready(4100)], issueReadFails: true });
     expect(recycle(t.deps, t.state)).toBe('idle');
