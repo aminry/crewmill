@@ -4373,10 +4373,22 @@ function reconcileTaskSession(
   // A wake can precede the collector's next active_at sample. Expiry
   // alone cannot establish that the builder saved its work.
   let tree = '';
-  if (mayHoldFactoryDraft && !draft && issue !== null) {
+  if (
+    mayHoldFactoryDraft &&
+    !draft &&
+    !open?.length &&
+    !verdict.leftPull &&
+    issue !== null
+  ) {
     let protect = task?.fields.claimed_by === writer(slot, agent.id);
     tree = 'unknown';
     try {
+      if (
+        !underRoots(inspected.Cwd, deps.roots) ||
+        samePath(inspected.Cwd, deps.checkout) ||
+        (again.cwd && !samePath(again.cwd, inspected.Cwd))
+      )
+        throw new Error('unverified task checkout');
       const git = (...args: string[]) =>
         execFileSync('git', ['-C', inspected.Cwd, ...args], {
           encoding: 'utf8',
