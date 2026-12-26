@@ -720,3 +720,31 @@ describe('scheduler-cli.ts install', () => {
     ).toThrow(/NAME=value/);
   });
 });
+
+test('runner resource limits are validated before rendering', () => {
+  const job: JobDefinition = {
+    label: 'crewmill.runner.test',
+    command: ['/bin/node', 'serve', 'test'],
+    schedule: { keepAlive: { throttle: 10 } },
+    env: [],
+    log: '/scratch/runner.log',
+    limits: { nice: 5, cpuQuotaPct: 150, memoryMaxGb: 4 },
+  };
+  const unit = renderUnit(job, '/scratch/exit');
+  for (const line of [
+    'CPUQuota=150%',
+    'MemoryMax=4G',
+    'Nice=5',
+    'KillMode=process',
+  ])
+    expect(unit).toContain(line);
+  expect(renderPlist(job)).toMatch(/<key>Nice<\/key>\s*<integer>5<\/integer>/);
+  for (const limits of [
+    { nice: 20 },
+    { cpuQuotaPct: 0 },
+    { memoryMaxGb: -1 },
+    { typo: 1, nice: 1 },
+  ]) {
+    expect(() => renderUnit({ ...job, limits }, '/scratch/exit')).toThrow();
+  }
+});
