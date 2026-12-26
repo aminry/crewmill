@@ -20,7 +20,7 @@ export const PLAN_VERSION = 1;
 export const PLAN_TIMEOUT_MS = 180_000;
 
 /** How long a stopped run has to end before it is killed (ms). */
-const KILL_AFTER_MS = 5_000;
+export const KILL_AFTER_MS = 5_000;
 
 /** The most output a plan may print before the run is stopped (bytes). */
 export const PLAN_OUTPUT_LIMIT = 32 * 1024 * 1024;
@@ -56,6 +56,8 @@ export interface PlanStep {
   questions: PlanQuestion[];
   changes: unknown[] | null;
   previews: PlanPreview[] | null;
+  /** The digest of the step's changes, which Apply signs; null when there is nothing to apply. */
+  digest: string | null;
   approval: PlanApproval | null;
 }
 

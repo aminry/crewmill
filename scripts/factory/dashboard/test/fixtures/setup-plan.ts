@@ -35,6 +35,7 @@ export const SETUP_PLAN: SetupPlan = {
       questions: [],
       changes: [],
       previews: [],
+      digest: null,
       approval: null,
     },
     {
@@ -67,6 +68,7 @@ export const SETUP_PLAN: SetupPlan = {
       ],
       changes: null,
       previews: null,
+      digest: null,
       approval: {
         reason: 'starts paid sessions',
         digest: null,
@@ -176,6 +178,7 @@ export const SETUP_PLAN: SetupPlan = {
           ],
         },
       ],
+      digest: '0123456789abcdef',
       approval: {
         reason: 'changes GitHub repository settings',
         digest: '0123456789abcdef',
