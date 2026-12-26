@@ -2118,6 +2118,10 @@ A slot's session is archived, with its workspace (Paseo removes a clean worktree
 - it holds no claim on its issue (it released it, never took one, or let it pass its TTL by the rule `crewmill-task` applies) and started over 15 minutes ago; or
 - it is left behind: Paseo lists it closed, it holds no claim, the collector has seen it closed (the roster session's `closed_since` or its `closed_sessions` entry), and it has been quiet for 15 minutes since then, its last update, and the runner's last draft wake.
 
+A delivered idle wake renews the same claim for four hours under the log lock, even before the collector sees activity.
+When an expired claim still names the session on an open issue, the runner logs the worktree state and archives only a clean checkout whose HEAD is reachable from a remote-tracking ref.
+For dirty, unpushed or unreadable worktrees it wakes the builder once to save and hand back, then tells the desk after 30 minutes if the work remains, or immediately if delivery fails.
+
 A session left behind is archived even with a pull request of its slot open, so its slot frees in the same pass.
 In the same pass, after archiving any finished builder session that still owns an open pull request in the product or factory repository, recycle verifies the live pull request, clears its `factory-owner` and `factory-owner-role` markers, keeping its `factory-owner-project` line, or adding this project's to a body from before that line, for the session that adopts it (and records the cleared owner on product pull requests), and releases any claim the archived session still held on its issues so the next tick starts a fresh session that adopts it (issue 314).
 A pull request held deliberately (a `hold`, `queued` or configured factory hold label, a non-adoptable state, or a recorded lead or owner decision or desk hold on its pull request or issues), a second left-behind stop on an issue already resumed once, and any pull request owned by another live session are left untouched.
