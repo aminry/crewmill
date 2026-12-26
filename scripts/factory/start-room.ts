@@ -146,10 +146,14 @@ export function roomRefusal(
       ? `${count} builder sessions run, this project's cap is ${project} builder sessions (the installation registry's: crewmill project cap)`
       : `${taken} builder sessions run, the builder limit is ${maxBuilders} (maxBuilderSessions)`;
   }
-  const pressure = count ? hostHold() : null;
-  if (pressure || !caps.installation) return pressure;
+  if (!caps.installation) return count ? hostHold() : null;
   const used = usage();
+  // A launch can be reserved before Paseo lists the session.
   const ownBuilders = Math.max(count, used.ownBuilders);
+  if (ownBuilders) {
+    const pressure = hostHold();
+    if (pressure) return pressure;
+  }
   const others = used.siblingBuilders + used.siblingReviews;
   const total = ownBuilders + used.ownReviews + others;
   if (total + used.reservedForReviews < caps.installation) return null;

@@ -1089,7 +1089,7 @@
         "startsPerTick": {
           "$ref": "#/$defs/positiveInteger"
         },
-        "maxCpuLoadPct": { "type": "integer", "minimum": 1 },
+        "maxCpuLoadPct": { "$ref": "#/$defs/positiveInteger" },
         "maxMemoryUsedPct": { "type": "integer", "minimum": 1, "maximum": 100 },
         "minFreeDiskPct": { "type": "integer", "minimum": 1, "maximum": 100 },
         "maxBuilderSessions": {

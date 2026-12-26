@@ -406,6 +406,14 @@ test.each([
     'Only installation operating settings',
   ],
   [{ modelRoutes: { security: ['astra'] } }, 'outside the role'],
+  ...['maxCpuLoadPct', 'maxMemoryUsedPct', 'minFreeDiskPct'].flatMap((key) =>
+    [
+      0,
+      -1,
+      1.5,
+      key === 'maxCpuLoadPct' ? Number.MAX_SAFE_INTEGER + 1 : 101,
+    ].map((value): [Record<string, number>, string] => [{ [key]: value }, key]),
+  ),
   [{ maxBuilderSessions: 0 }, 'maxBuilderSessions'],
   [{ maxSecondSessions: -1 }, 'maxSecondSessions'],
 ])(

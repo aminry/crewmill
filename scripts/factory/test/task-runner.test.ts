@@ -123,7 +123,10 @@ vi.mock('../project.ts', async (importOriginal) => {
   };
 });
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.mocked(hostReadings).mockReset();
+  vi.restoreAllMocks();
+});
 
 const NOW = '2026-12-10T10:00:00Z';
 const LEAD = '9cf01db2-b5de-49f5-8044-3d6fb5e0b665';
@@ -849,7 +852,6 @@ describe('starts follow project account capacity', () => {
     expect(text(held.out)).toContain('CPU load');
     load.mockReturnValue({ cpu: 0, memory: 50, free: 50 });
     expect(runs(run().calls)).toHaveLength(3);
-    load.mockReset();
   });
 
   test('live builders launched on the preceding tick debit their account so the next tick balances onto another account', () => {
