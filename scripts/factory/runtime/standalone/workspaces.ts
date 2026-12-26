@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { refuseRealSettings } from '../../installation-registry.ts';
-import type { Runner } from '../../runner.ts';
+import type { RunResult, Runner } from '../../runner.ts';
 import {
   hostOf,
   LOCAL_HOST,
@@ -65,17 +65,26 @@ const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Where the runtime adds its worktrees: `<home>/worktrees`. */
 export const worktreeRoot = (home: string): string => join(home, 'worktrees');
 
-export interface WorkspaceStoreOptions {
+export type WorkspaceStoreOptions = {
   home: string;
-  run: Runner;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
-}
+} &
+  /** Runs git on this installation's own host. */
+  (
+    | { run: Runner }
+    | {
+        /** Runs git in a folder on `host`: the supervisor's turn host (turn-host.ts). */
+        git: (cwd: string, args: readonly string[]) => RunResult;
+        /** The host that git runs on, whose workspaces alone this store can archive. */
+        host: string;
+      }
+  );
 
 export type WorkspaceStore = ReturnType<typeof createWorkspaceStore>;
 
 export function createWorkspaceStore(options: WorkspaceStoreOptions) {
-  const { home, run } = options;
+  const { home } = options;
   const now = options.now ?? (() => new Date());
   const records = join(home, 'workspaces');
   const worktrees = worktreeRoot(home);
@@ -86,8 +95,14 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
     return join(records, `${id}.json`);
   };
 
+  const gitHost = 'git' in options ? options.host : LOCAL_HOST;
+  const runGit =
+    'git' in options
+      ? options.git
+      : (cwd: string, args: readonly string[]) =>
+          options.run('git', ['-C', cwd, ...args], { timeoutMs: 120_000 });
   const git = (cwd: string, args: string[]) => {
-    const result = run('git', ['-C', cwd, ...args], { timeoutMs: 120_000 });
+    const result = runGit(cwd, args);
     if (result.code !== 0)
       throw new RuntimeError(
         `git ${args[0]} failed: ${(result.stderr || result.stdout).trim()}`,
@@ -215,8 +230,8 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       const record = store.read(id);
       if (record.archivedAt)
         return { removed: record.isolation === 'worktree' };
-      if (hostOf(record) !== LOCAL_HOST)
-        // Its folder is on another host, which no git here can reach.
+      if (hostOf(record) !== gitHost)
+        // Its folder is on another host, which this store's git cannot reach.
         return {
           removed: false,
           reason: `the workspace's folder is on host ${hostOf(record)}, where this runtime cannot archive it`,

@@ -87,6 +87,8 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 
 - On macOS, `kill(-pgid)` answers EPERM when the group's only member has exited and is not yet reaped; treat it as nothing left to signal.
 - A recorded pid may be another process after a restart, so the supervisor signals a turn only after `ps` shows its command line still holds the session's provider ID, and signals a leftover group only when it saw that CLI alive itself.
+- Every process and git call the supervisor makes goes through its turn host (`turn-host.ts`): add a new one to `TurnHost` and its local implementation, not to `supervisor.ts`, so a remote host's runner can answer it too.
+  A host's turn folder sits inside its session folder, since Codex's `last-message.txt`, Antigravity's `cli.log` and the Gemini CLI's `--policy` folder are the only paths on those CLIs' command lines that mark them as the session's.
 - The supervisor serves the whole installation and runs with only `FACTORY_HOME`: modules it imports must not load a project file at import time (`log.ts` and `project.ts` do), and a test imports them with no project checkout.
 - The supervisor moves messages between a session's inbox and a turn's folder by rename at any time, while `crewmill` commands in other processes list and read the same folders.
   A reader skips a message file that is gone between the listing and its read (the move took it to the other folder), and a check for waiting work reads the inbox again after the turn's folder, so a message handed back in between is still seen.
