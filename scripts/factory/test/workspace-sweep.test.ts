@@ -2149,6 +2149,67 @@ describe('the quick lane for merged or closed pull requests (issue 4904)', () =>
     expect(f.archivedCalls).toEqual([]);
   });
 
+  test('doctor isolates a nested checkout and rejects an unsafe or failed backup', async () => {
+    const f = makeFixture();
+    const nested = mergedGroup(f, 'nested', 'wks_nested');
+    const child = join(nested.path, 'embedded');
+    mkdirSync(child);
+    gitRun(child, ['init', '-q']);
+    writeFileSync(join(child, 'unpublished'), 'inside');
+    const tree = mergedGroup(f, 'backup', 'wks_backup');
+    writeFileSync(join(tree.path, 'notes.txt'), 'untouched');
+    setTreeTimes(nested.path, OLD_TIME);
+    setTreeTimes(tree.path, OLD_TIME);
+    const deps = f.deps();
+    const previews = workspaceChecks(deps);
+    expect(
+      previews.find((one) => one.name.includes('wks_nested'))?.repair,
+    ).toBeUndefined();
+    const plan = previews.find((one) =>
+      one.name.includes('wks_backup'),
+    )!.repair!;
+    const root = join(f.factoryHome, 'kept-changes');
+    const target = join(f.home, 'other');
+    mkdirSync(target);
+    symlinkSync(target, root);
+    await expect(plan.apply()).rejects.toThrow(/unsafe/);
+    expect(readdirSync(target)).toEqual([]);
+    rmSync(root);
+    mkdirSync(root, { mode: 0o700 });
+    chmodSync(root, 0o777);
+    await expect(plan.apply()).rejects.toThrow(/unsafe/);
+    chmodSync(root, 0o700);
+    const wrong = workspaceChecks({
+      ...deps,
+      lstat: (one) => {
+        const stat = deps.lstat(one);
+        if (one === root) stat.uid = deps.uid + 1;
+        return stat;
+      },
+    }).find((check) => check.name.includes('wks_backup'))!.repair!;
+    await expect(wrong.apply()).rejects.toThrow(/unsafe/);
+    const failAfterCopy = workspaceChecks({
+      ...deps,
+      run: (command, args, options) => {
+        if (
+          command === 'git' &&
+          args.includes('worktree') &&
+          args.includes('list') &&
+          readdirSync(root).length
+        )
+          throw new Error('late listing failed');
+        return deps.run(command, args, options);
+      },
+    }).find((check) => check.name.includes('wks_backup'))!.repair!;
+    await expect(failAfterCopy.apply()).rejects.toThrow(/late listing failed/);
+    expect(readdirSync(root)).toEqual([]);
+    expect(readFileSync(join(tree.path, 'notes.txt'), 'utf8')).toBe(
+      'untouched',
+    );
+    expect(readFileSync(join(child, 'unpublished'), 'utf8')).toBe('inside');
+    expect(f.archivedCalls).toEqual([]);
+  });
+
   test('doctor archives only after saving the exact untracked leftovers of a merged worktree', async () => {
     const f = makeFixture();
     const wt = mergedGroup(f, 'doctor-leftovers', 'wks_doctor');

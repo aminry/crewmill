@@ -1,5 +1,13 @@
+import { withLock } from './lock.ts';
+import { ensureRoot, refuseRealFactoryHome } from './log.ts';
+import {
+  readReplaced,
+  readRestartRevivals,
+  writeRestartRevivals,
+} from './recycle.ts';
+import { defaultScratchRoot } from './scratch.ts';
 import { existsSync, readFileSync, lstatSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { installationRoots, underRoots } from './session-listing.ts';
 import { closedWork, modeRefusal, ROUTES } from './recycle.ts';
@@ -26,6 +34,9 @@ interface SessionDeps {
   runtime: AgentRuntime;
   program: string;
   now: () => Date;
+  env: NodeJS.ProcessEnv;
+  userHome: string;
+  approvedRuntime: () => AgentRuntime;
 }
 
 function activeWork(deps: SessionDeps, session: RuntimeSession) {
@@ -37,41 +48,43 @@ function activeWork(deps: SessionDeps, session: RuntimeSession) {
     session.archivedAt
   )
     return;
-  if (isBuilderRole(role)) {
-    if (session.status === 'closed') {
-      // Waking an unloaded builder starts its provider again. Use the same
-      // provider, mode and installation boundary the recycle job enforces.
-      const inspected = deps.runtime.inspect(session.id);
-      if (
-        inspected.id !== session.id ||
-        inspected.archived !== false ||
-        !inspected.cwd ||
-        !inspected.mode ||
-        modeRefusal(ROUTES, session.provider, inspected.mode) ||
-        !underRoots(
-          inspected.cwd,
-          installationRoots(
-            { ...process.env, FACTORY_PROGRAM_DIR: deps.program },
-            deps.run,
-          ),
-        )
-      )
-        return;
-    }
+  const builder = isBuilderRole(role);
+  if (!builder && !session.labels?.[REVIEW_LABEL]) return;
+  const info = deps.runtime.inspect(session.id);
+  if (
+    info.id !== session.id ||
+    info.archived !== false ||
+    !info.cwd ||
+    !info.mode ||
+    modeRefusal(ROUTES, session.provider, info.mode)
+  )
+    return;
+  if (builder) {
+    const roots = installationRoots(
+      { ...deps.env, FACTORY_PROGRAM_DIR: deps.program },
+      deps.run,
+      deps.userHome,
+    );
+    if (!underRoots(info.cwd, roots)) return;
     const state = current(deps.paths);
     const work = closedWork(state, role, session.id, deps.now()).filter(
       (reason) => reason === 'claim' || reason === 'pr',
     );
     if (!work.length) return;
     const issue = claimedIssue(state, role, session.id);
-    if (issue && issue.state !== 'open') return;
+    const openIssue = issue?.state === 'open' ? issue.id : undefined;
     const handover = currentHandover(
       deps.program,
       role,
       Date.parse(session.createdAt ?? '') || 0,
     );
     if (taskDependencies(handover, []).length) return;
-    return { role, handover, target: [issue?.id, ...work].join(',') };
+    return {
+      role,
+      cwd: info.cwd,
+      handover,
+      target: [openIssue, ...work].join(','),
+    };
   }
   const review = readReviews(deps.paths).find(
     (row) =>
@@ -84,12 +97,46 @@ function activeWork(deps: SessionDeps, session: RuntimeSession) {
       REVIEW_ROLES[row.reviewer].label === role,
   );
   if (!review) return;
+  const scratch = deps.env.FACTORY_SCRATCH ?? defaultScratchRoot(deps.userHome);
+  const folder = join(scratch, `review-${review.id}`);
+  if (resolve(info.cwd) !== folder || !underRoots(info.cwd, [scratch])) return;
   const pull = getReviewPull(deps.run, review);
   if (pull.state !== 'open' || pull.head?.sha !== review.head) return;
-  return { role, handover: '', target: review.id };
+  return { role, cwd: info.cwd, handover: '', target: review.id };
 }
 
-function diagnosis(deps: SessionDeps, session: RuntimeSession, boot: number) {
+function readMarker(file: string) {
+  if (!existsSync(file)) return null;
+  const record = JSON.parse(readFileSync(file, 'utf8')) as Record<
+    string,
+    unknown
+  >;
+  if (
+    !record ||
+    typeof record.identity !== 'string' ||
+    typeof record.at !== 'number' ||
+    !Number.isFinite(record.at) ||
+    typeof record.activity !== 'number' ||
+    !Number.isFinite(record.activity) ||
+    !['resume', 'nudge', 'recycle'].includes(String(record.action)) ||
+    (record.sentUpdate !== null && typeof record.sentUpdate !== 'number')
+  )
+    throw new Error('invalid turn marker');
+  return {
+    identity: record.identity,
+    action: record.action,
+    at: record.at,
+    activity: record.activity,
+    sentUpdate: record.sentUpdate,
+  };
+}
+
+function diagnosis(
+  deps: SessionDeps,
+  session: RuntimeSession,
+  boot: number,
+  listing: RuntimeSession[],
+) {
   const { runtime, paths } = deps;
   if (session.status !== 'closed' && session.status !== 'running') return;
   const updated = Date.parse(session.updatedAt ?? '');
@@ -106,13 +153,18 @@ function diagnosis(deps: SessionDeps, session: RuntimeSession, boot: number) {
   const now = deps.now().getTime();
   const key = createHash('sha256').update(session.id).digest('hex');
   const file = join(paths.root, `doctor-turn-${key}.json`);
-  const previous = existsSync(file)
-    ? JSON.parse(readFileSync(file, 'utf8'))
-    : null;
+  refuseRealFactoryHome(file, deps.env);
+  const previous = readMarker(file);
+  if (readReplaced(deps, true).some((one) => one.old === session.id)) return;
+  if (closed) {
+    const revived = readRestartRevivals(deps, new Date(boot).toISOString());
+    if (!revived) throw new Error('unreadable restart revival record');
+    if (revived.has(session.id)) return;
+  }
   let activity = updated;
   let turn = '';
   if (!closed && runtime.kind === 'standalone') {
-    const store = createSessionStore({ home: sharedRoot(paths) });
+    const store = createSessionStore({ home: sharedRoot(paths, deps.env) });
     const running = store.read(session.id).turn;
     if (!running || running.stopping) return;
     turn = String(running.n);
@@ -141,7 +193,25 @@ function diagnosis(deps: SessionDeps, session: RuntimeSession, boot: number) {
   if (!closed && !(now - activity >= quietDeadline)) return;
   const work = activeWork(deps, session);
   if (!work) return;
+  // A fresh occupant may have taken the seat or checkout between passes.
+  if (
+    listing.some(
+      (peer) =>
+        peer.id !== session.id &&
+        peer.status !== 'closed' &&
+        !peer.archivedAt &&
+        (peer.cwd === work.cwd ||
+          (session.workspaceId && peer.workspaceId === session.workspaceId) ||
+          (isBuilderRole(work.role) &&
+            peer.labels?.team === TASK_PROJECT.team &&
+            peer.labels?.role === work.role)),
+    )
+  )
+    return;
   const identity = JSON.stringify([
+    work.cwd,
+    session.workspaceId,
+    session.provider,
     session.id,
     work.role,
     work.target,
@@ -189,7 +259,18 @@ export function sessionChecks(deps: SessionDeps): Check[] {
   const start = boot();
   const checks: Check[] = [];
   for (const session of sessions) {
-    const plan = diagnosis(deps, session, start);
+    let plan;
+    try {
+      plan = diagnosis(deps, session, start, sessions);
+    } catch (error) {
+      checks.push({
+        name: `session ${session.id}`,
+        ok: false,
+        lines: [],
+        error: String(error),
+      });
+      continue;
+    }
     if (!plan) continue;
     const name = `${plan.role} session ${session.id}`;
     checks.push({
@@ -204,46 +285,71 @@ export function sessionChecks(deps: SessionDeps): Check[] {
         access: 'lead-safe',
         preview: `${plan.action} ${name}${plan.action === 'recycle' ? ' by interrupting the turn and continuing from the handover' : ''}`,
         async apply() {
-          const live = runtime.list().find((one) => one.id === session.id);
-          const again = live && diagnosis(deps, live, boot());
-          if (
-            !again ||
-            again.identity !== plan.identity ||
-            again.action !== plan.action ||
-            again.updated !== plan.updated ||
-            again.handover !== plan.handover
-          )
-            throw new Error('session or work changed since preview');
-          const result =
-            plan.action === 'resume'
-              ? runtime.resume(session.id, plan.prompt)
-              : runtime.send(
-                  session.id,
-                  plan.prompt,
-                  plan.action === 'nudge' ? 'steer' : 'interrupt',
-                );
-          if (!result.delivered)
-            throw new Error(result.error ?? 'runtime refused repair');
-          // A lost listing after delivery must not lose the successful send.
-          let sentUpdate: string | null | undefined;
-          if (plan.action === 'nudge' && runtime.kind === 'paseo') {
-            try {
-              sentUpdate = runtime
-                .list()
-                .find((one) => one.id === session.id)?.updatedAt;
-            } catch {
-              // Uncertain activity delays a follow-up until a full quiet deadline.
-            }
-          }
-          writeWhole(
-            plan.file,
-            JSON.stringify({
-              identity: plan.identity,
-              activity: plan.activity,
-              sentUpdate: Date.parse(sentUpdate ?? ''),
-              action: plan.action,
-              at: deps.now().getTime(),
-            }),
+          ensureRoot(deps.paths);
+          refuseRealFactoryHome(plan.file, deps.env);
+          // The task runner can dispatch a review while holding its lock.
+          // Always nest the review lock inside the recycle lock.
+          withLock(
+            join(deps.paths.root, 'recycle.lock'),
+            () =>
+              withLock(
+                join(deps.paths.root, 'review-sessions.lock'),
+                () => {
+                  const listed = runtime.list();
+                  const live = listed.find((one) => one.id === session.id);
+                  const freshBoot = boot();
+                  const again =
+                    live && diagnosis(deps, live, freshBoot, listed);
+                  if (
+                    !again ||
+                    again.identity !== plan.identity ||
+                    again.action !== plan.action ||
+                    again.updated !== plan.updated ||
+                    again.handover !== plan.handover
+                  )
+                    throw new Error('session or work changed since preview');
+                  const sender = deps.approvedRuntime();
+                  const result =
+                    plan.action === 'resume'
+                      ? sender.resume(session.id, plan.prompt)
+                      : sender.send(
+                          session.id,
+                          plan.prompt,
+                          plan.action === 'nudge' ? 'steer' : 'interrupt',
+                        );
+                  if (!result.delivered)
+                    throw new Error(result.error ?? 'runtime refused repair');
+                  if (plan.action === 'resume') {
+                    const at = new Date(freshBoot).toISOString();
+                    const revived = readRestartRevivals(deps, at);
+                    if (!revived) throw new Error('unreadable revival record');
+                    writeRestartRevivals(deps, at, revived.add(session.id));
+                  }
+                  // A lost listing after delivery must not lose the successful send.
+                  let sentUpdate: string | null | undefined;
+                  if (plan.action === 'nudge' && runtime.kind === 'paseo') {
+                    try {
+                      sentUpdate = runtime
+                        .list()
+                        .find((one) => one.id === session.id)?.updatedAt;
+                    } catch {
+                      // Uncertain activity delays a follow-up until a full quiet deadline.
+                    }
+                  }
+                  writeWhole(
+                    plan.file,
+                    JSON.stringify({
+                      identity: plan.identity,
+                      activity: plan.activity,
+                      sentUpdate: Date.parse(sentUpdate ?? ''),
+                      action: plan.action,
+                      at: deps.now().getTime(),
+                    }),
+                  );
+                },
+                { timeoutMs: 0 },
+              ),
+            { timeoutMs: 0 },
           );
         },
       },

@@ -270,7 +270,8 @@ export function contentHash(path: string): string {
 }
 
 /** The installation home: the runtime's records and worktrees live there. */
-const homeOf = (deps: WorkspaceSweepDeps) => sharedRoot(deps.paths);
+const homeOf = (deps: WorkspaceSweepDeps) =>
+  deps.installationHome ?? sharedRoot(deps.paths);
 
 const statePath = (deps: WorkspaceSweepDeps) =>
   join(deps.paths.root, STANDALONE_SWEEP_STATE);
@@ -414,22 +415,37 @@ function dirtyState(
 ): Dirty | null | string {
   const status = deps.run(
     'git',
-    gitIn(path, 'status', '--porcelain=v1', '--untracked-files=all'),
+    gitIn(
+      path,
+      'status',
+      '--porcelain=v1',
+      '--untracked-files=all',
+      ...(deps.leftoversOnly ? ['--ignored'] : []),
+    ),
   );
   if (status.code !== 0 || status.signal) return 'git status could not be read';
   const lines = status.stdout.split('\n').filter((line) => line.trim());
   if (!lines.length) return null;
+  if (deps.leftoversOnly && !lines.every((line) => line.startsWith('?? ')))
+    return 'has tracked or ignored changes';
   let folder: string | undefined;
   try {
-    folder = mkdtempSync(join(homeOf(deps), READ_FOLDER));
-    chmodSync(folder, 0o700);
-    const file = join(folder, 'changes.patch');
-    const diff = deps.run('git', patchTo(path, file));
-    if (diff.code !== 0 || diff.signal || !existsSync(file))
-      return 'git diff could not be read';
-    const patch = hash(readFileSync(file));
+    // An untracked-only status proves the tracked patch is empty. Preview
+    // hashes that empty patch without asking git to create a temporary file.
+    let patch = hash('');
+    if (!deps.leftoversOnly) {
+      folder = mkdtempSync(join(homeOf(deps), READ_FOLDER));
+      chmodSync(folder, 0o700);
+      const file = join(folder, 'changes.patch');
+      const diff = deps.run('git', patchTo(path, file));
+      if (diff.code !== 0 || diff.signal || !existsSync(file))
+        return 'git diff could not be read';
+      patch = hash(readFileSync(file));
+    }
     const names = untrackedFiles(deps, path);
     if (typeof names === 'string') return names;
+    if (deps.leftoversOnly && names.length !== lines.length)
+      return 'untracked listing changed';
     const untracked: Record<string, string> = {};
     for (const rel of names)
       untracked[rel] = contentHash(join(path, ...rel.split('/')));
@@ -953,6 +969,19 @@ function settleGroup(
     );
     // The changes are saved, and the owner released them: only this removal
     // takes `--force` (once, so a locked worktree still stays).
+    // A forced removal would also drop ignored files. Check the complete
+    // snapshot after the byte-for-byte backup, immediately before git removal.
+    if (deps.leftoversOnly) {
+      if (beforeRemove(deps, verdict)) return 'kept';
+      const tree = verdict.worktree!;
+      const final = dirtyState(deps, tree.path, tree.head);
+      if (
+        !final ||
+        typeof final === 'string' ||
+        final.fingerprint !== tree.dirty?.fingerprint
+      )
+        return 'kept';
+    }
     const res = deps.run('git', [
       '-C',
       anchor.repository!,
@@ -1300,17 +1329,18 @@ export function releaseStandaloneWorktree(
 /** Use the sweep's evidence, byte-for-byte backup and final removal guards.
  * Approval authorizes exactly one snapshot, never a durable sweep release. */
 export function worktreeChecks(
-  deps: WorkspaceSweepDeps,
+  base: WorkspaceSweepDeps,
   landed: (head: string) => boolean,
 ): Check[] {
-  const inspect = () => {
+  const deps = { ...base, leftoversOnly: true };
+  const inspect = (deps: WorkspaceSweepDeps) => {
     const problem = checkRoot(deps);
     if (problem) throw new Error(problem);
     const evidence = gather(deps);
     if (typeof evidence === 'string') throw new Error(evidence);
     return { evidence, groups: groupRecords(evidence) };
   };
-  const { evidence, groups } = inspect();
+  const { evidence, groups } = inspect(deps);
   const checks: Check[] = [];
   for (const group of groups) {
     if (group.anchor.isolation !== 'worktree') continue;
@@ -1340,28 +1370,7 @@ export function worktreeChecks(
     )
       continue;
     const head = candidate.worktree.head;
-    const merged = () => {
-      const status = deps.run(
-        'git',
-        gitIn(
-          group.anchor.cwd,
-          'status',
-          '--porcelain=v1',
-          '--untracked-files=all',
-          '--ignored',
-        ),
-      );
-      const files = status.stdout.split('\n').filter(Boolean);
-      if (
-        status.code !== 0 ||
-        status.signal ||
-        files.length !== dirty.count ||
-        !files.every((line) => line.startsWith('?? '))
-      )
-        return false;
-      return landed(head);
-    };
-    if (!merged()) {
+    if (!landed(head)) {
       check.lines.push('No exact merged pull request head confirmed.');
       continue;
     }
@@ -1370,8 +1379,13 @@ export function worktreeChecks(
       preview: `Save ${dirty.count} untracked files under ${KEPT_CHANGES}/ and archive ${group.anchor.id} at ${head}`,
       async apply() {
         withLock(join(deps.paths.root, 'workspace-sweep.lock'), () => {
-          if (!merged()) throw new Error('merged head could not be confirmed');
-          const fresh = inspect();
+          const confirmed = {
+            ...(deps.approved?.() ?? deps),
+            leftoversOnly: true,
+          };
+          const fresh = inspect(confirmed);
+          if (!landed(head))
+            throw new Error('merged head could not be confirmed');
           const tally: Tally = {
             removed: 0,
             archived: 0,
@@ -1380,7 +1394,7 @@ export function worktreeChecks(
           };
           if (
             settleGroup(
-              deps,
+              confirmed,
               fresh.evidence,
               fresh.groups,
               candidate,

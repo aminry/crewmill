@@ -42,6 +42,7 @@ import { withLock } from './lock.ts';
 import { PRODUCT } from './project.ts';
 import { paseoWorktreesIn } from './local-settings.ts';
 import {
+  rmSync,
   mkdirSync,
   mkdtempSync,
   cpSync,
@@ -154,6 +155,12 @@ const SLUG_PART = /^[A-Za-z0-9_.-]+$/;
 const ROSTER_ROLES: ReadonlySet<string> = new Set(Object.keys(ROW));
 
 export interface WorkspaceSweepDeps {
+  /** Installation resolved by the doctor, even for a secondary project. */
+  installationHome?: string;
+  /** Available only to a confirmed repair. */
+  approved?: () => WorkspaceSweepDeps;
+  /** Doctor handles only untracked leftovers, never tracked or ignored data. */
+  leftoversOnly?: boolean;
   paths: Paths;
   run: Runner;
   runtime?: AgentRuntime;
@@ -475,7 +482,7 @@ function checkRoots(deps: WorkspaceSweepDeps): string | null {
 function gather(deps: WorkspaceSweepDeps): Evidence | string {
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
-    root: sharedRoot(deps.paths),
+    root: deps.installationHome ?? sharedRoot(deps.paths),
   });
   let rawWorkspaces: RuntimeWorkspace[];
   try {
@@ -1535,7 +1542,7 @@ function archiveGroup(
   // are archived one after another with no new look at the worktree between.
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
-    root: sharedRoot(deps.paths),
+    root: deps.installationHome ?? sharedRoot(deps.paths),
   });
   for (const ws of live.members) {
     try {
@@ -2120,7 +2127,7 @@ export function workspaceSweep(deps: WorkspaceSweepDeps): WorkspaceSweepResult {
   if (
     runtimeFor(deps.run, {
       runtime: deps.runtime,
-      root: sharedRoot(deps.paths),
+      root: deps.installationHome ?? sharedRoot(deps.paths),
     }).kind === 'standalone'
   )
     return standaloneWorkspaceSweep(deps);
@@ -2253,7 +2260,7 @@ export function workspaceChecks(deps: WorkspaceSweepDeps): Check[] {
       const pr = checkHeadPr(deps, { prCache: new Map() }, head, true);
       return pr.kind === 'merged' && !pr.inside;
     });
-  const inspect = () => {
+  const inspect = (deps: WorkspaceSweepDeps) => {
     const unsafe = checkRoots(deps);
     if (unsafe) throw new Error(unsafe);
     const evidence = gatherAll(deps);
@@ -2261,7 +2268,7 @@ export function workspaceChecks(deps: WorkspaceSweepDeps): Check[] {
     return { evidence, groups: groupWorkspaces(deps, evidence) };
   };
   const lane: Lane = { ...QUICK, doctor: 'backup' };
-  const { evidence, groups } = inspect();
+  const { evidence, groups } = inspect(deps);
   const checks: Check[] = [];
   for (const group of groups) {
     if (group.local) continue;
@@ -2281,7 +2288,7 @@ export function workspaceChecks(deps: WorkspaceSweepDeps): Check[] {
     const plan = judgeGroup(deps, evidence, group, lane);
     if ('keep' in plan || !plan.worktree) continue;
     const { head, entry } = plan.worktree;
-    const eligible = (listing: Evidence) => {
+    const eligible = (listing: Evidence, deps: WorkspaceSweepDeps) => {
       const pr = checkHeadPr(deps, listing, head, true);
       if (pr.kind !== 'merged' || pr.inside) return;
       const status = deps.run('git', [
@@ -2303,70 +2310,104 @@ export function workspaceChecks(deps: WorkspaceSweepDeps): Check[] {
         return;
       const files = untrackedFiles(deps, entry.path);
       if (typeof files === 'string' || files.length !== lines.length) return;
-      return files.map((file) => ({
-        file,
-        digest: contentHash(join(entry.path, file)),
-      }));
+      try {
+        return files.map((file) => ({
+          file,
+          digest: contentHash(join(entry.path, file)),
+        }));
+      } catch {
+        // A nested repository, special file or name that vanished is local to this check.
+        return;
+      }
     };
-    const snapshot = eligible(evidence);
+    const snapshot = eligible(evidence, deps);
     if (!snapshot) continue;
     check.repair = {
       access: 'owner-only',
       preview: `Back up ${snapshot.length} untracked files under ${KEPT_CHANGES}/ and archive ${group.members.map((ws) => ws.workspaceId).join(', ')} at ${head}`,
       async apply() {
         withLock(join(deps.paths.root, 'workspace-sweep.lock'), () => {
+          const liveDeps = deps.approved?.() ?? deps;
           const verify = () => {
-            const fresh = inspect();
+            const fresh = inspect(liveDeps);
             const live = fresh.groups.find(
               (one) => groupKey(one) === groupKey(group),
             );
             const verdict =
-              live && judgeGroup(deps, fresh.evidence, live, lane);
+              live && judgeGroup(liveDeps, fresh.evidence, live, lane);
             if (
               !verdict ||
               'keep' in verdict ||
               verdict.fingerprint !== plan.fingerprint ||
               verdict.worktree?.entry.path !== entry.path ||
-              JSON.stringify(eligible(fresh.evidence)) !==
+              JSON.stringify(eligible(fresh.evidence, liveDeps)) !==
                 JSON.stringify(snapshot)
             )
               throw new Error('workspace changed after preview');
             return fresh;
           };
           verify();
-          const root = join(sharedRoot(deps.paths), KEPT_CHANGES);
-          mkdirSync(root, { recursive: true, mode: 0o700 });
+          const root = join(
+            deps.installationHome ?? sharedRoot(deps.paths),
+            KEPT_CHANGES,
+          );
+          // Never create a parent path through a link, or place private bytes
+          // under a directory that another account controls.
+          try {
+            mkdirSync(root, { mode: 0o700 });
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+          }
+          const stat = deps.lstat(root);
           if (
-            !deps.lstat(root).isDirectory() ||
+            !stat.isDirectory() ||
+            stat.uid !== deps.uid ||
+            (stat.mode & 0o022) !== 0 ||
             realpathSync(root) !==
-              join(realpathSync(sharedRoot(deps.paths)), KEPT_CHANGES)
+              join(realpathSync(dirname(root)), KEPT_CHANGES)
           )
             throw new Error('unsafe backup directory');
+          chmodSync(root, 0o700);
           const folder = mkdtempSync(join(root, 'doctor-'));
-          for (const { file, digest } of snapshot) {
-            const dest = join(folder, 'untracked', file);
-            mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
-            cpSync(join(entry.path, file), dest, {
-              verbatimSymlinks: true,
-              force: false,
-              errorOnExist: true,
-            });
-            if (contentHash(dest) !== digest)
-              throw new Error('backup verification failed');
+          let fresh;
+          try {
+            chmodSync(folder, 0o700);
+            for (const { file, digest } of snapshot) {
+              const dest = join(folder, 'untracked', file);
+              mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+              cpSync(join(entry.path, file), dest, {
+                verbatimSymlinks: true,
+                force: false,
+                errorOnExist: true,
+              });
+              if (contentHash(dest) !== digest)
+                throw new Error('backup verification failed');
+            }
+            writeFileSync(
+              join(folder, 'kept.json'),
+              JSON.stringify({
+                head,
+                workspace: id,
+                worktree: entry.path,
+                files: snapshot,
+              }),
+              { flag: 'wx', mode: 0o600 },
+            );
+            fresh = verify();
+          } catch (error) {
+            rmSync(folder, { recursive: true, force: true });
+            throw error;
           }
-          writeFileSync(
-            join(folder, 'kept.json'),
-            JSON.stringify({
-              head,
-              workspace: id,
-              worktree: entry.path,
-              files: snapshot,
-            }),
-            { flag: 'wx', mode: 0o600 },
-          );
-          const fresh = verify();
+          // Keep the verified backup even for a partially completed archive.
           const tally = newTally();
-          archiveGroup(deps, fresh.evidence, fresh.groups, plan, lane, tally);
+          archiveGroup(
+            liveDeps,
+            fresh.evidence,
+            fresh.groups,
+            plan,
+            lane,
+            tally,
+          );
           if (tally.archived !== group.members.length)
             throw new Error(`archive incomplete, backup in ${folder}`);
         });

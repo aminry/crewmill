@@ -430,6 +430,31 @@ function gitSubcommand(args: readonly string[]) {
 }
 
 function gitReads(args: readonly string[]) {
+  // The workspace guards disable repository hooks and index refresh. Accept
+  // only these complete invocations, never an arbitrary -c or worktree edit.
+  const prefix = args[0] === '--no-optional-locks' ? 1 : 0;
+  const offset =
+    prefix === 1 && args[1] === '-c' && args[2] === 'core.fsmonitor=false'
+      ? 3
+      : prefix;
+  if (args[offset] === '-C' && args[offset + 1]?.startsWith('/')) {
+    const rest = args.slice(offset + 2).join(' ');
+    if (rest === 'worktree list --porcelain' && args.length === offset + 5)
+      return true;
+    if (
+      prefix === 1 &&
+      ((args.length === offset + 6 &&
+        rest === 'ls-files --others --exclude-standard -z') ||
+        (args.length === offset + 6 &&
+          rest === 'status --porcelain=v1 --untracked-files=all --ignored') ||
+        (args.length === offset + 5 &&
+          [
+            'status --porcelain=v1 --untracked-files=normal',
+            'status --porcelain=v1 --untracked-files=all',
+          ].includes(rest)))
+    )
+      return true;
+  }
   const command = gitSubcommand(args);
   if (!command) return false;
   const [sub, ...rest] = command;
@@ -557,6 +582,29 @@ function loginctlReads(args: readonly string[]) {
 }
 
 function paseoReads(args: readonly string[]) {
+  const id = args[1] ?? '';
+  if (/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/.test(id)) {
+    if (args.length === 3 && args[0] === 'inspect' && args[2] === '--json')
+      return true;
+    if (
+      args.length === 7 &&
+      args[0] === 'logs' &&
+      args.slice(2).join(' ') === '--tail 1 --filter text --json'
+    )
+      return true;
+  }
+  if (
+    args.length === 4 &&
+    args.join(' ') === 'workspace ls --json --background'
+  )
+    return true;
+  if (
+    args.length === 4 &&
+    ['ls --json --background --global', 'ls --global --all --json'].includes(
+      args.join(' '),
+    )
+  )
+    return true;
   if (
     args.length === 4 &&
     args[0] === 'provider' &&
@@ -638,6 +686,16 @@ const REPORTERS = new Set(['sw_vers', 'uname', 'whoami', 'id']);
  * factory checkout's origin/main outside this runner, as the doctor always has.
  */
 export function readsOnly(command: string, args: readonly string[]) {
+  if (command === 'lsof')
+    return args.length === 3 && args.join(' ') === '-n -P -FpRucfn';
+  if (command === 'ps')
+    return (
+      args.length === 4 &&
+      args[0] === '-o' &&
+      args[1] === 'lstart=' &&
+      args[2] === '-p' &&
+      /^[1-9]\d*$/.test(args[3]!)
+    );
   switch (command) {
     case 'gh':
       return ghReads(args);

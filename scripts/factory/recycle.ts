@@ -1156,7 +1156,7 @@ function lastTimes(deps: Deps): Record<string, string> {
   }
 }
 
-const replacedPath = (deps: Deps) =>
+const replacedPath = (deps: Pick<Deps, 'paths'>) =>
   join(deps.paths.root, 'recycle-replaced.json');
 const wakesPath = (deps: Deps) => join(deps.paths.root, 'recycle-wakes.json');
 
@@ -1230,7 +1230,7 @@ function writePendingWakes(
   writePrivate(wakesPath(deps), JSON.stringify(wakes));
 }
 
-const restartRevivalsPath = (deps: Deps) =>
+const restartRevivalsPath = (deps: Pick<Deps, 'paths'>) =>
   join(deps.paths.root, 'recycle-restart-revivals.json');
 
 /**
@@ -1238,8 +1238,8 @@ const restartRevivalsPath = (deps: Deps) =>
  * 267), so each is revived once per start: an empty set for another start or
  * no file, and undefined for a file that cannot be read, which revives none.
  */
-function readRestartRevivals(
-  deps: Deps,
+export function readRestartRevivals(
+  deps: Pick<Deps, 'paths'>,
   startedAt: string,
 ): Set<string> | undefined {
   let text: string;
@@ -1269,8 +1269,8 @@ function readRestartRevivals(
   }
 }
 
-function writeRestartRevivals(
-  deps: Deps,
+export function writeRestartRevivals(
+  deps: Pick<Deps, 'paths'>,
   startedAt: string,
   sessions: ReadonlySet<string>,
 ) {
@@ -1293,19 +1293,27 @@ interface Replaced {
   transfer?: { role: string; claim?: string; authorized: boolean };
 }
 
-function readReplaced(deps: Deps): Replaced[] {
+export function readReplaced(
+  deps: Pick<Deps, 'paths'>,
+  strict = false,
+): Replaced[] {
   try {
     const body = JSON.parse(
       readFileSync(replacedPath(deps), 'utf8'),
     ) as unknown;
-    if (!Array.isArray(body)) return [];
-    return body.filter(
+    if (!Array.isArray(body)) throw new Error('invalid replacement record');
+    const valid = body.filter(
       (one): one is Replaced =>
         typeof one?.old === 'string' &&
         typeof one.next === 'string' &&
         typeof one.at === 'string',
     );
-  } catch {
+    if (strict && valid.length !== body.length)
+      throw new Error('unreadable replacement');
+    return valid;
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT')
+      throw error;
     return [];
   }
 }

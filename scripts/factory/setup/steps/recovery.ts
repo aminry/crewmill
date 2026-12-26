@@ -6,7 +6,7 @@ import { performAll, type SetupStep, type Check } from '../step.ts';
 
 // Loaded only by doctor, after the checkout and home have been resolved.
 export function recoveryStep(
-  run: Runner,
+  writer: Runner,
   now: () => Date = () => new Date(),
 ): SetupStep {
   return {
@@ -26,16 +26,33 @@ export function recoveryStep(
         PRODUCT_DIR,
       } = await import('../../product.ts');
       const { sessionChecks } = await import('../../doctor-sessions.ts');
+      const run = context.run;
       const paths = factoryPaths(context.env);
+      const home = context.userHome ?? homedir();
+      const installationHome = sharedRoot(paths, context.env);
+      const { rosterPath } = await import('../../seat-state.ts');
+      const approvedRuntime = () =>
+        runtimeFor(writer, { root: installationHome, env: context.env });
       const runtime = runtimeFor(run, {
-        root: sharedRoot(paths, context.env),
+        root: installationHome,
         env: context.env,
       });
       const program = programDirectory(context.env);
       if (!program) throw new Error('program folder could not be located');
       const checks: Check[] = [];
       try {
-        checks.push(...sessionChecks({ paths, runtime, program, now, run }));
+        checks.push(
+          ...sessionChecks({
+            paths,
+            runtime,
+            program,
+            now,
+            run,
+            userHome: home,
+            env: context.env,
+            approvedRuntime,
+          }),
+        );
       } catch (error) {
         checks.push({
           name: 'sessions',
@@ -52,10 +69,11 @@ export function recoveryStep(
           DEFAULT_REPO_SLUG,
           DEFAULT_PRODUCT_CHECKOUT_REL,
         } = await import('../../workspace-sweep.ts');
-        const home = context.userHome ?? homedir();
+
         const repo = productWorktreeRepository();
-        checks.push(
-          ...workspaceChecks({
+        const workspace: import('../../workspace-sweep.ts').WorkspaceSweepDeps =
+          {
+            installationHome,
             paths,
             runtime,
             now,
@@ -68,18 +86,28 @@ export function recoveryStep(
             productCheckout:
               context.env.FACTORY_PRODUCT_CHECKOUT ??
               join(home, DEFAULT_PRODUCT_CHECKOUT_REL),
-            scratchRoot: context.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
+            scratchRoot:
+              context.env.FACTORY_SCRATCH ?? defaultScratchRoot(home),
             paseoWorktrees:
               context.env.FACTORY_PASEO_WORKTREES ??
               (runtime.kind === 'standalone'
                 ? ''
                 : join(home, paseoWorktreesRel(run, home, undefined, runtime))),
-            roster: () => readRoster(),
+            roster: () => readRoster(rosterPath(paths.root)),
             cwd: realpathSync(process.cwd()),
-            uid: process.getuid!(),
+            uid: context.uid ?? process.getuid?.() ?? 0,
             lstat: lstatSync,
             out: () => {},
             tell: () => false,
+          };
+        checks.push(
+          ...workspaceChecks({
+            ...workspace,
+            approved: () => ({
+              ...workspace,
+              run: writer,
+              runtime: approvedRuntime(),
+            }),
           }),
         );
       } catch (error) {
