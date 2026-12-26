@@ -109,7 +109,30 @@ export function createStateStep(
         ]);
         return { name: 'runner exposure', ok: report.ok, lines: report.lines };
       });
-      return [checkout, log, exposure];
+      const checks = [checkout, log, exposure];
+      if (context.checking && log.ok) {
+        try {
+          const { workItemChecks } = await import('../../work-item-repairs.ts');
+          const { factoryPaths } = await import('../../log.ts');
+          const { taskStore } = await import('../../task-store/index.ts');
+          const { realRunner } = await import('../../runner.ts');
+          checks.push(
+            ...workItemChecks(
+              factoryPaths(context.env),
+              taskStore(context.run),
+              () => taskStore(realRunner),
+            ),
+          );
+        } catch (error) {
+          checks.push({
+            name: 'work items',
+            ok: false,
+            lines: [],
+            error: String(error),
+          });
+        }
+      }
+      return checks;
     },
   };
 }
