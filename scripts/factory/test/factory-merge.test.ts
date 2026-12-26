@@ -5677,6 +5677,30 @@ describe('the merge queue (issue 352)', () => {
       expect(dispatches()).toEqual(['inputs[pr]=80']);
     });
 
+    test("a freeze's end asks again at once for each check its refresh turned to failing, and then every 15 minutes", () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      world.variables!.FACTORY_MERGE_QUEUE_FREEZE = 'lead: rehearsal';
+      gatePass();
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+      // The refreshed check now fails, as the frozen judgement said.
+      world.runs[HEAD]!.push(gateRun(HEAD, 'failure', 8));
+      delete world.variables!.FACTORY_MERGE_QUEUE_FREEZE;
+      const { lines } = gatePass(later(6));
+      expect(posted()).toEqual([]);
+      expect(dispatches()).toEqual(['inputs[pr]=80', 'inputs[pr]=80']);
+      expect(lines.join('\n')).toContain('asked review-gates.yml to judge it');
+      // An ordinary dispatch keeps its 15 minutes.
+      gatePass(later(12));
+      expect(dispatches()).toHaveLength(2);
+      gatePass(later(24));
+      expect(dispatches()).toHaveLength(3);
+      // The check passes again, and the head is queued.
+      world.runs[HEAD]!.push(gateRun(HEAD, 'success', 9));
+      gatePass(later(30));
+      expect(posted()).toEqual(['@mergifyio queue']);
+    });
+
     test('a refresh GitHub refuses is tried again on the next pass', () => {
       ready(80);
       world.runs[HEAD]!.push(gateRun(HEAD));
