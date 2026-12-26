@@ -1,10 +1,15 @@
 import { isBuilderRole } from './builders.ts';
+import { leadOrOwner } from './lead-check.ts';
 import { launchLead } from './lead-launch.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, sharedRoot, type Paths } from './log.ts';
 import { readRoster } from './product.ts';
 import { assignRoster, type PaseoAgent } from './roster.ts';
-import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
+import {
+  callerSessionId,
+  runtimeFor,
+  type AgentRuntime,
+} from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { projectScope } from './session-listing.ts';
 import { importSeats, writeSeatPointers } from './seat-migration.ts';
@@ -29,18 +34,15 @@ export function seatCommand(
   runtime?: AgentRuntime,
 ) {
   const [action, name, third, reason] = args;
-  const caller = env.PASEO_AGENT_ID;
   const rosterFile = rosterPath(paths.root);
-  const lead =
+  const recorded =
     readRoster(rosterFile)?.lead ??
     (action === 'import' || action === 'init'
       ? current(paths).subjects['agent:lead']?.fields.agent
       : undefined);
-  const fromOwnerShell = !caller && !env.FACTORY_AGENT_ROLE;
-  if (
-    !fromOwnerShell &&
-    !(caller && env.FACTORY_AGENT_ROLE === 'lead' && caller === lead)
-  ) {
+  const lead = typeof recorded === 'string' ? recorded : undefined;
+  const fromOwnerShell = !callerSessionId(env) && !env.FACTORY_AGENT_ROLE;
+  if (!leadOrOwner(env, () => lead)) {
     out('crewmill seat: use the owner shell or current lead session');
     return 2;
   }
