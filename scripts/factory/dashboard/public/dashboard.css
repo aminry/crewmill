@@ -1725,7 +1725,11 @@ body[data-view='plan'] main {
 .setup-result > p > span:not(.mark) {
   min-width: 0;
 }
-.setup-result:not(.applied) > p {
+/* The mark sits on the first line's middle, however many lines follow. */
+.setup-result > p > .mark {
+  margin-top: 5px;
+}
+.setup-result:not([data-outcome='applied']) > p {
   color: var(--pen);
 }
 .setup-result details {

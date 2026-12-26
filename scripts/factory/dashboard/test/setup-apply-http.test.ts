@@ -205,7 +205,7 @@ describe('Apply on the setup page', () => {
     await started.setup.refresh();
     const after = await view();
     expect(after.state).toBe('ok');
-    expect(after.html).toContain('class="setup-result applied"');
+    expect(after.html).toContain('class="setup-result" data-outcome="applied"');
     expect(after.html).toContain('with the passkey of iphone');
     expect(after.html).toContain('  github-settings: done');
   });
@@ -257,7 +257,7 @@ describe('Apply on the setup page', () => {
     await started.apply.settled();
     await started.setup.refresh();
     const { html } = await view();
-    expect(html).toContain('class="setup-result failed"');
+    expect(html).toContain('class="setup-result" data-outcome="failed"');
     expect(html).toContain(
       'setup: stopped at github-settings: &lt;img src=x onerror=alert(1)&gt; failed',
     );
@@ -265,7 +265,9 @@ describe('Apply on the setup page', () => {
     // The output of a failure is open, so the owner sees why at once.
     expect(html).toContain('<details data-key="apply:github-settings" open>');
     // This Mac's page shows the outcome too, without the button.
-    expect((await view(false)).html).toContain('class="setup-result failed"');
+    expect((await view(false)).html).toContain(
+      'class="setup-result" data-outcome="failed"',
+    );
   });
 
   test('the passkey routes exist only on the tailnet listener, from its configured origin', async () => {

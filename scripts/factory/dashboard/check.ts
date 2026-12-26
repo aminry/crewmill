@@ -6,7 +6,9 @@
  * saves a full-page screenshot of each for a pixel pass.
  *
  * It renders the setup page the same way: a plan with every preview open, a
- * failed read and a read going.
+ * failed read and a read going; and the tailnet setup page with Apply, an
+ * apply going, and the outcomes an apply can have. Then it applies a step
+ * through the page with a stand-in passkey, and a stale one.
  *
  * Then it checks the page live: a new event rises into the Log, a new
  * snapshot's ask reaches Needs you and the badge, the section links switch
@@ -27,18 +29,21 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { writeFixture } from './fixture.ts';
 import { PRODUCT_DIR } from '../project-bootstrap.ts';
 import { projectDisplayFont } from './src/display-font.ts';
 import { Alerts } from './src/alerts.ts';
-import { createDashboard } from './src/http.ts';
+import { createDashboard, type Dashboard } from './src/http.ts';
+import { SetupApply, type ApplyRunResult } from './src/setup-apply.ts';
 import { SetupPlans, type PlanRunResult } from './src/setup-plan.ts';
 import { Store } from './src/store.ts';
 import { VIEWS } from './src/render.ts';
 import { NOW } from './test/fixtures/tonight.ts';
 import { SETUP_PLAN } from './test/fixtures/setup-plan.ts';
+import { makeAssertion, makeKey, ORIGIN } from './test/passkey-fixture.ts';
 import { VARIANTS, type Variant } from './test/fixtures/variants.ts';
 import { chromium, type Page } from '@playwright/test';
 
@@ -64,6 +69,11 @@ const BOXES =
 const SEVERAL = 'projects';
 /** The name of the setup page's check, besides the fixture variants. */
 const SETUP = 'setup';
+/** The name of the check of Apply on the tailnet setup page. */
+const APPLY = 'apply';
+/** The owner's tailnet login and the Mac's tailnet name, for the apply check. */
+const APPLY_OWNER = 'owner@example.com';
+const APPLY_HOST = 'mac.example.ts.net';
 
 /** A project's setup plan that reads the fixture plan, or what `result` says. */
 function setupPlans(
@@ -217,6 +227,7 @@ try {
     await dashboard.close();
   }
   if (!only.length || only.includes(SETUP)) await setupPages();
+  if (!only.length || only.includes(APPLY)) await applyPages();
   if (!only.length || only.includes('live')) await live();
   if (!only.length || only.includes(SEVERAL)) await liveProjects();
 } finally {
@@ -520,6 +531,302 @@ async function setupPages() {
     }
   } finally {
     await dashboard.close();
+  }
+}
+
+/**
+ * The tailnet setup page with Apply: ready, an apply going, and each outcome,
+ * at every size and theme; then Apply through the page's own script with a
+ * stand-in passkey that Node signs, and Apply on a plan that changed.
+ */
+async function applyPages() {
+  const dir = join(scratch, APPLY);
+  writeFixture(dir, false, 'tonight');
+  const key = makeKey('iphone', 'cred-check-apply');
+  const step = 'github-settings';
+  const digest = SETUP_PLAN.steps.find((one) => one.id === step)!.digest!;
+  const failure = [
+    '[1/1] github-settings: GitHub labels, merge settings and the ruleset',
+    '  detected:',
+    '    labels: 3 of 12 in place',
+    ...Array.from(
+      { length: 18 },
+      (_, n) =>
+        `  GitHub POST repos/example/shop/labels: add the label area:${'x'.repeat(n * 4)}`,
+    ),
+    'setup: stopped at github-settings: labels failed; fix it and run crewmill setup again',
+  ].join('\n');
+  const project = (id: string, result: ApplyRunResult | 'held' | 'slow') => {
+    const setup = setupPlans();
+    const apply = new SetupApply({
+      origin: ORIGIN,
+      repository: 'example/shop',
+      plan: () => {
+        const last = setup.status().last;
+        return last?.ok ? last.plan : null;
+      },
+      run: () =>
+        result === 'held'
+          ? new Promise<ApplyRunResult>(() => {})
+          : result === 'slow'
+            ? new Promise<ApplyRunResult>((done) =>
+                setTimeout(
+                  () =>
+                    done({
+                      code: 0,
+                      stdout: `[1/1] ${step}: done\n  ${step}: done\n`,
+                      stderr: '',
+                    }),
+                  400,
+                ),
+              )
+            : Promise.resolve(result),
+      ended: () => void setup.refresh(),
+      loadKeys: () => ({ keys: [key.ownerKey], fetched: true }),
+      logRefusal: () => {},
+      now: () => NOW,
+    });
+    return {
+      id,
+      setup,
+      apply,
+      store: new Store({
+        statePath: join(dir, 'state.json'),
+        logPath: join(dir, 'events.jsonl'),
+        timeZone: 'America/Los_Angeles',
+        now: () => NOW,
+      }),
+    };
+  };
+  const shots = [
+    project('ready', 'slow'),
+    project('applying', 'held'),
+    project('applied', {
+      code: 0,
+      stdout: `[1/1] ${step}: GitHub labels\n  ${step}: done\n`,
+      stderr: '',
+    }),
+    project('failed', { code: 1, stdout: '', stderr: failure }),
+    project('stale', {
+      code: 3,
+      stdout: '',
+      stderr: `setup: step ${step} now plans fedcba9876543210, not the ${digest} the owner approved: reload the setup page and approve the new preview`,
+    }),
+  ];
+  const changed = project('changed', 'slow');
+  for (const one of [...shots, changed]) await one.setup.refresh();
+  // Each outcome as the owner's passkey yes leaves it.
+  for (const one of shots.slice(1)) {
+    const issued = one.apply.issueChallenge({ step, digest });
+    const body = issued.body as { nonce: string; challenge: string };
+    one.apply.submit({
+      step,
+      digest,
+      nonce: body.nonce,
+      assertion: makeAssertion(key, body.challenge),
+    });
+    if (one.id !== 'applying') await one.apply.settled();
+  }
+  // One dashboard of one project per state, as most installations have.
+  const dashboards = new Map<
+    string,
+    { dashboard: Dashboard; local: number; tailnet: number }
+  >();
+  for (const { id, setup, apply, store } of [...shots, changed]) {
+    const dashboard = createDashboard({
+      projects: [{ id: '', store, setup, setupApply: apply }],
+      access: {
+        localPort: 0,
+        ownerLogin: APPLY_OWNER,
+        tailnetHost: APPLY_HOST,
+      },
+      tailnetOrigin: ORIGIN,
+      publicDir: join(here, 'public'),
+      displayFont: projectDisplayFont(PRODUCT_DIR),
+    });
+    dashboards.set(id, {
+      dashboard,
+      ...(await dashboard.listen({ local: 0, tailnet: 0 })),
+    });
+  }
+  /** The dashboard the tailnet origin reaches now. */
+  let serving = 'ready';
+  const open = (page: Page, id: string) => {
+    serving = id;
+    return page.goto(`${ORIGIN}/setup`);
+  };
+  // The browser opens the tailnet origin; `tailscale serve` is played by a
+  // route that hands each request to the tailnet listener with its headers.
+  const serve = async (page: Page) =>
+    page.route(`${ORIGIN}/**`, async (route) => {
+      const asked = new URL(route.request().url());
+      const body = route.request().postDataBuffer();
+      const answer = await new Promise<{
+        status: number;
+        headers: Record<string, string>;
+        body: Buffer;
+      }>((done, fail) => {
+        const forwarded = httpRequest(
+          {
+            host: '127.0.0.1',
+            port: dashboards.get(serving)!.tailnet,
+            path: `${asked.pathname}${asked.search}`,
+            method: route.request().method(),
+            headers: {
+              ...route.request().headers(),
+              host: APPLY_HOST,
+              'tailscale-user-login': APPLY_OWNER,
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () =>
+              done({
+                status: res.statusCode ?? 502,
+                headers: Object.fromEntries(
+                  Object.entries(res.headers).map(([name, value]) => [
+                    name,
+                    String(value),
+                  ]),
+                ),
+                body: Buffer.concat(chunks),
+              }),
+            );
+          },
+        );
+        forwarded.on('error', fail);
+        forwarded.end(body ?? undefined);
+      });
+      await route.fulfill(answer);
+    });
+  try {
+    for (const [width, height, size] of SIZES)
+      for (const theme of ['light', 'dark'] as const) {
+        const context = await browser.newContext({
+          viewport: { width, height },
+          deviceScaleFactor: 2,
+          colorScheme: theme,
+        });
+        const page = await context.newPage();
+        await page.clock.setFixedTime(NOW);
+        await serve(page);
+        let state = 'ready';
+        const where = () => `${APPLY} ${state} ${size} ${theme}`;
+        page.on('console', (message) => {
+          if (message.type() === 'error')
+            report(`ERROR ${where()}: ${message.text()}`);
+        });
+        page.on('pageerror', (error) =>
+          report(`PAGEERROR ${where()}: ${error.message}`),
+        );
+        for (const id of [...shots.map((one) => one.id), 'local']) {
+          state = id;
+          if (id === 'local')
+            await page.goto(
+              `http://127.0.0.1:${dashboards.get('failed')!.local}/setup`,
+            );
+          else await open(page, id);
+          await page.evaluate(() => document.fonts.ready);
+          for (const { kind, detail } of await layoutProblems(page, 'main'))
+            report(`${kind} ${where()}: ${detail}`);
+          await page.screenshot({
+            path: join(out, `${APPLY}-${id}-${size}-${theme}.png`),
+            fullPage: true,
+          });
+        }
+        await context.close();
+      }
+
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+    });
+    const page = await context.newPage();
+    await serve(page);
+    // The authenticator: Node signs the challenge with the registered key.
+    await page.exposeFunction('signForCheck', (challenge: string) =>
+      makeAssertion(key, challenge),
+    );
+    await page.addInitScript(() => {
+      const bytes = (text: string) =>
+        Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) =>
+          c.charCodeAt(0),
+        ).buffer;
+      const text = (buffer: ArrayBuffer) =>
+        btoa(String.fromCharCode(...new Uint8Array(buffer)))
+          .replace(/\+/g, '-')
+          .replace(/\//g, '_')
+          .replace(/=+$/, '');
+      Object.defineProperty(navigator, 'credentials', {
+        value: {
+          get: async (options: CredentialRequestOptions) => {
+            const signed = await (
+              window as unknown as {
+                signForCheck: (challenge: string) => Promise<{
+                  credential_id: string;
+                  authenticator_data: string;
+                  client_data_json: string;
+                  signature: string;
+                }>;
+              }
+            ).signForCheck(text(options.publicKey!.challenge as ArrayBuffer));
+            return {
+              rawId: bytes(signed.credential_id),
+              response: {
+                authenticatorData: bytes(signed.authenticator_data),
+                clientDataJSON: bytes(signed.client_data_json),
+                signature: bytes(signed.signature),
+              },
+            };
+          },
+        },
+      });
+    });
+    const check = async (name: string, run: () => Promise<unknown>) => {
+      try {
+        await run();
+      } catch (error) {
+        report(`APPLY ${name}: ${(error as Error).message.split('\n')[0]}`);
+      }
+    };
+    await check('Apply runs the step and shows its outcome', async () => {
+      await open(page, 'ready');
+      await page.click('button.setup-apply');
+      await page
+        .locator('.setup-result[data-outcome="applied"]')
+        .waitFor({ timeout: 5000 });
+      await page.waitForFunction(
+        () => document.getElementById('setup-view')?.dataset.state === 'ok',
+        null,
+        { timeout: 5000 },
+      );
+    });
+    await check('Apply on a plan that changed asks to refresh', async () => {
+      await open(page, 'changed');
+      // The plan is read again and now plans something else.
+      const last = changed.setup.status().last;
+      if (!last?.ok) throw new Error('the plan did not load');
+      last.plan.steps.find((one) => one.id === step)!.digest =
+        'fedcba9876543210';
+      await page.click('button.setup-apply');
+      await page
+        .locator('.setup-apply-status .setup-reload')
+        .waitFor({ timeout: 5000 });
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({
+        path: join(out, `${APPLY}-changed-desktop-light.png`),
+        fullPage: true,
+      });
+      await page.click('.setup-apply-status .setup-reload');
+      await page.waitForFunction(
+        () => document.getElementById('setup-view')?.dataset.state === 'ok',
+        null,
+        { timeout: 5000 },
+      );
+    });
+    await context.close();
+  } finally {
+    for (const { dashboard } of dashboards.values()) await dashboard.close();
   }
 }
 

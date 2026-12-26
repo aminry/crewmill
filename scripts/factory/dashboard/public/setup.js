@@ -45,6 +45,7 @@ function apply(payload) {
     for (const el of view.querySelectorAll('details[data-key]'))
       if (open.has(el.dataset.key)) el.open = true;
   }
+  showOutputEnds();
   view.dataset.state = payload.state;
   settle();
   tick();
@@ -53,6 +54,12 @@ function apply(payload) {
 /** Whether the server is reading the plan or applying a step, which the page follows. */
 const busy = () =>
   view.dataset.state === 'running' || view.dataset.state === 'applying';
+
+/** An apply's output opens at its end, where setup says how it ended. */
+function showOutputEnds() {
+  for (const el of view.querySelectorAll('.setup-result pre'))
+    el.scrollTop = el.scrollHeight;
+}
 
 function settle() {
   const running = busy();
@@ -246,4 +253,5 @@ setInterval(tick, CLOCK_MS);
 
 settle();
 tick();
+showOutputEnds();
 if (view.dataset.state === 'unread') void refresh();

@@ -62,7 +62,7 @@ The Passkeys control manages the installation's shared keys.
 `/setup` (with `?project=<id>` in an installation with several projects) shows the project's setup plan: what `crewmill setup <owner/repo> --plan --json` finds, what it still asks and the exact changes it would make.
 The bar links to it on wider screens, and a link under every view does on a phone.
 Each step shows its detection lines, every question with its suggestion and reason (a secret's only says where it is answered), the preview of each change and why the step needs the owner's yes.
-The page only reads the plan; the lead or the owner's terminal makes the changes.
+On this Mac's port the page only reads the plan; on the tailnet the owner can apply a step with a passkey (below).
 
 The plan is read with the dashboard's own release, in the project's environment, only when the owner asks: on the page's first open and on **Refresh**, never on a timer.
 A refresh is a POST to `/api/setup/refresh` whose `Origin` is the page's own, port included (on the tailnet, the configured origin), and one pressed while a read is going joins that read, so the owner's login reads GitHub once per read.
@@ -71,6 +71,17 @@ A read takes up to a minute and stops after three, and the page says how old the
 A read that fails (the command exits non-zero, prints no plan, or prints one that does not follow `setup/plan.schema.json`) shows why and no steps, never the plan of an earlier read.
 Every string of the plan is shown as text: HTML-escaped, with each character a terminal or the browser's bidirectional layout acts on written as a `\u` escape (`printable.ts`), since names and file contents come from the repository.
 `install.sh` gives the job the tools the plan checks (those of the collect job, and Homebrew and the provider CLIs where they are installed), so it sees what a terminal does.
+
+### Apply a step with the owner's passkey
+
+On the tailnet page each step with changes to make has **Apply**, for exactly the plan the page shows (its `digest`); this Mac's page says where to find it.
+Apply asks `POST /api/setup/apply/challenge` for a one-use challenge over the project, the step and that digest, valid for two minutes, and has the owner's passkey sign it.
+`POST /api/setup/apply` checks the assertion against the owner keys on factory origin/main before anything runs, then runs `crewmill setup <owner/repo> --only <step> --yes --approve <step>=<digest> --owner-passkey -` in the project's environment with the proof on standard input (`src/setup-apply.ts`).
+Both routes exist only on the tailnet listener, from the configured origin, like owner answers.
+A digest that is not the latest plan's is refused with a prompt to refresh the plan, and so is a run whose step plans something else by the time it runs (setup exits 3).
+The setup run checks the passkey again, records the yes with its assertion in `setup-state.json` (`by: owner:<device>`), refuses one already used, and makes that step's changes only.
+One apply runs at a time per project; while it runs the page says so, and when it ends the plan is read again.
+The page keeps each step's latest outcome (applied, not applied because the plan changed, refused, or failed) with the run's output, opened at its end when it did not apply.
 
 ## Keep it running
 

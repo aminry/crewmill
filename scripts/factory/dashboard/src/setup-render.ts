@@ -154,7 +154,7 @@ function applyResult(result: ApplyOutcome, step: PlanStep, now: number) {
   const output = result.output
     ? `<details data-key="apply:${text(step.id)}"${result.outcome === 'applied' ? '' : ' open'}><summary>Output of crewmill setup</summary><pre class="setup-detail">${lines(result.output)}</pre></details>`
     : '';
-  return `<div class="setup-result ${result.outcome}" role="status"><p><span class="mark ${said.mark}" role="img" aria-label="${said.label}"></span><span>${said.words} ${rel(result.started, now)} with the passkey of ${text(result.device)}, for plan <span class="mono">${text(result.digest)}</span>.</span></p>${output}</div>`;
+  return `<div class="setup-result" data-outcome="${result.outcome}" role="status"><p><span class="mark ${said.mark}" role="img" aria-label="${said.label}"></span><span>${said.words} ${rel(result.started, now)} with the passkey of ${text(result.device)}, for plan <span class="mono">${text(result.digest)}</span>.</span></p>${output}</div>`;
 }
 
 /** Apply for one step: the running apply, the button, or where to find it. */
