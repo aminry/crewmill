@@ -3,6 +3,8 @@
 // this seam so the backing store (GitHub Issues today) is isolated in one
 // module while the public text guard and label rules stay above the interface.
 
+import { printable } from '../printable.ts';
+
 export type TaskState = 'open' | 'closed';
 
 export type TaskStateReason =
@@ -265,9 +267,10 @@ const UNREAD_LINE_MAX = 120;
 /**
  * What a task body's `Depends on:` lines say: the issue IDs the lines it reads
  * name, in their stated order without repeats, and each line that looks like
- * one but names nothing it reads (`unread`, trimmed and clipped), so a
- * dependency a reader sees is never dropped without a word (issue 362). A
- * line is read only whole: `Depends on:` at its start and nothing after the
+ * one but names nothing it reads (`unread`: trimmed, each character a
+ * terminal acts on escaped by `printable`, and clipped), so a dependency a
+ * reader sees is never dropped without a word (issue 362). A line is read
+ * only whole: `Depends on:` at its start and nothing after the
  * comma list, so `Depends on: #12, PR #456` names nothing; `Depends on: none`
  * is no dependency and no unread line.
  */
@@ -284,7 +287,8 @@ export function issueBodyDependencyLines(body: string | null | undefined): {
       for (const [, id] of listed.matchAll(new RegExp(DEPENDENCY, 'gi')))
         ids.add(id!);
     else if (!NONE_LINE.test(line)) {
-      const text = line.trim();
+      // An issue's author writes the line, and the status report shows it.
+      const text = printable(line.trim());
       unread.push(
         text.length > UNREAD_LINE_MAX
           ? `${text.slice(0, UNREAD_LINE_MAX - 3)}...`

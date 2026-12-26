@@ -69,6 +69,11 @@ describe('Depends on lines', () => {
     expect(
       issueBodyDependencyLines('Depends on: issue 7\n- Depends on: issue 8'),
     ).toEqual({ ids: ['7'], unread: ['- Depends on: issue 8'] });
+    // The author's text reaches the status report: escape sequences and
+    // bidirectional overrides are escaped, not passed to the terminal.
+    expect(
+      issueBodyDependencyLines('Depends on: \u001b[2J#12 \u202eevil').unread,
+    ).toEqual(['Depends on: \\u001b[2J#12 \\u202eevil']);
     // A long line is clipped, so a pasted paragraph stays one short line.
     const long = issueBodyDependencyLines(`Depends on: ${'x'.repeat(500)}`);
     expect(long.unread[0]).toHaveLength(120);
