@@ -39,6 +39,11 @@ on:
         required: true
         type: string
 permissions: {}
+# Every run step as bash -eo pipefail: a step with no shell runs bash -e, which
+# would let a failed stage of a pipeline pass.
+defaults:
+  run:
+    shell: bash
 jobs:
   find:
     name: Find the pull request

@@ -23,6 +23,7 @@ interface Step {
   id?: string;
   uses?: string;
   run?: string;
+  shell?: string;
   with?: Record<string, unknown>;
   env?: Record<string, string>;
 }
@@ -37,6 +38,7 @@ interface Job {
 const workflow = parse(workflowText) as {
   on: Record<string, Record<string, unknown> | null>;
   permissions: Record<string, string>;
+  defaults?: { run?: { shell?: string } };
   jobs: Record<string, Job>;
 };
 const { find, judge, publish } = workflow.jobs as {
@@ -255,7 +257,28 @@ describe('the review-gates workflow', () => {
 
 describe("find's script", () => {
   const HEAD = 'a'.repeat(40);
-  const script = find.steps.find(({ id }) => id === 'find')!.run!;
+  const findStep = find.steps.find(({ id }) => id === 'find')!;
+  const script = findStep.run!;
+  // The flags Actions runs a Linux run step with: `shell: bash` (the step's
+  // own, else the workflow's default) is bash --noprofile --norc -eo pipefail,
+  // and no shell at all is bash -e.
+  const runnerFlags = (step: Step) =>
+    (step.shell ?? workflow.defaults?.run?.shell) === 'bash'
+      ? ['--noprofile', '--norc', '-eo', 'pipefail']
+      : ['-e'];
+
+  test('runs every step as bash -eo pipefail, so no failed stage of a pipeline passes', () => {
+    expect(workflow.defaults).toEqual({ run: { shell: 'bash' } });
+    for (const job of jobs)
+      for (const step of job.steps)
+        if (step.run) expect(step.shell, step.name ?? step.run).toBeUndefined();
+    expect(runnerFlags(findStep)).toEqual([
+      '--noprofile',
+      '--norc',
+      '-eo',
+      'pipefail',
+    ]);
+  });
   // gh answers what its jq filter would leave of GitHub's list, and records
   // its arguments.
   const run = (env: Record<string, string>, found = '') => {
@@ -267,10 +290,9 @@ describe("find's script", () => {
       `#!/bin/sh\nprintf '%s\\n' "$@" >"${dir}/gh-args"\nprintf '%s\\n' "$FOUND"\n`,
     );
     const output = join(dir, 'output');
-    // As Actions runs a bash step: bash --noprofile --norc -eo pipefail.
     const out = spawnSync(
       '/bin/bash',
-      ['--noprofile', '--norc', '-eo', 'pipefail', '-c', script],
+      [...runnerFlags(findStep), '-c', script],
       {
         env: {
           PATH: `${bin}:/usr/bin:/bin`,
