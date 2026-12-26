@@ -398,7 +398,12 @@ export function userServersWarning(
       : []),
   ];
   const line = `warning: ${provider}: ${parts.join('; ')}; ${PASEO_SERVERS_FIX}`;
-  return home && home !== '/' ? line.split(`${home}/`).join('~/') : line;
+  const shown = home && home !== '/' ? line.split(`${home}/`).join('~/') : line;
+  // Plugin IDs and paths come from the operator's files and the plugins'
+  // own: a control character in one must not reach the terminal as itself.
+  return shown.replace(/[\u0000-\u001f\u007f-\u009f]/g, (character) =>
+    JSON.stringify(character).slice(1, -1),
+  );
 }
 
 /**

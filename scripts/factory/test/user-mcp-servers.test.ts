@@ -365,3 +365,25 @@ describe('Paseo warnings', () => {
     ]);
   });
 });
+
+test('a control character in a plugin ID, path or server name reaches no line as itself', () => {
+  const home = testTempDir('user-mcp-control-');
+  write(
+    join(home, '.codex', 'config.toml'),
+    [
+      '[mcp_servers."bell\\u0007name"]',
+      'command = "x"',
+      '',
+      '[plugins."esc\\u001b[31m@market"]',
+      'enabled = true',
+      '',
+    ].join('\n'),
+  );
+  const [line] = warnings(home, ['codex']);
+  expect(line).toBeDefined();
+  expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+  expect(line).toContain('"bell\\u0007name"');
+  expect(line).toContain(
+    'enabled plugin "esc\\u001b[31m@market" cannot be read',
+  );
+});
