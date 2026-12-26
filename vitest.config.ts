@@ -65,18 +65,23 @@ const factory = [
   hermetic('factory-clock-bounded', 1, clockBounded),
 ];
 
+const runContract = process.env.FACTORY_CONTRACT === '1';
+// An installation's contract run (`crewmill contract-runs`, contractBuildEnv)
+// also logs each test's duration and time limit (contract-times.ts).
+const testTimes = runContract && process.env.FACTORY_TEST_TIMES === '1';
+
 const contract = {
   test: {
     ...shared,
+    setupFiles: [
+      ...shared.setupFiles,
+      ...(testTimes ? ['./scripts/testing/child-times-setup.ts'] : []),
+    ],
     name: 'contract',
     include: ['scripts/factory/contract/**/*.test.ts'],
   },
 };
 
-const runContract = process.env.FACTORY_CONTRACT === '1';
-// An installation's contract run (`crewmill contract-runs`, contractBuildEnv)
-// also logs each test's duration and time limit (contract-times.ts).
-const testTimes = runContract && process.env.FACTORY_TEST_TIMES === '1';
 const dedicatedCi = process.env.GITHUB_ACTIONS === 'true';
 const cores = availableParallelism();
 const load = loadavg()[0]!;

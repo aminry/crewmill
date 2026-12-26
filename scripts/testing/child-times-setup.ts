@@ -1,0 +1,80 @@
+// Loaded only in timed contract workers. Patch before the test imports Node's
+// named exports and restore them before another file can reuse this worker.
+import childProcess, { ChildProcess } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { afterAll, TestRunner } from 'vitest';
+
+type ChildTime = {
+  api: string;
+  ms?: number;
+  importMs?: number;
+};
+
+declare module 'vitest' {
+  interface TaskMeta {
+    contractChildren?: ChildTime[];
+  }
+}
+
+// Never log command lines, environment, or raw child output.
+function finish(time: ChildTime, start: number, stderr?: unknown) {
+  time.ms = Math.round(performance.now() - start);
+  if (typeof stderr !== 'string' && !Buffer.isBuffer(stderr)) return;
+  const match = /^contract import ms: (\d{1,9}(?:\.\d+)?)\r?$/m.exec(
+    String(stderr),
+  );
+  if (match) time.importMs = Math.round(Number(match[1]));
+}
+
+const restore: (() => void)[] = [];
+const apis = [
+  'spawnSync',
+  'execSync',
+  'execFileSync',
+  'spawn',
+  'exec',
+  'execFile',
+  'fork',
+] as const;
+for (const api of apis) {
+  const original = childProcess[api];
+  const wrapped = new Proxy(original, {
+    apply(target, receiver, args) {
+      const test = TestRunner.getCurrentTest();
+      if (!test) return Reflect.apply(target, receiver, args);
+      const time: ChildTime = { api };
+      (test.meta.contractChildren ??= []).push(time);
+      const start = performance.now();
+      try {
+        const result = Reflect.apply(target, receiver, args);
+        if (result instanceof ChildProcess) {
+          const done = () => {
+            if (time.ms === undefined) finish(time, start);
+          };
+          result.once('exit', done);
+          // Failed spawns can close without an exit event.
+          result.once('close', done);
+        } else {
+          finish(time, start, result?.stderr);
+        }
+        return result;
+      } catch (error) {
+        finish(
+          time,
+          start,
+          error instanceof Error && 'stderr' in error
+            ? error.stderr
+            : undefined,
+        );
+        throw error;
+      }
+    },
+  });
+  Object.assign(childProcess, { [api]: wrapped });
+  restore.push(() => Object.assign(childProcess, { [api]: original }));
+}
+syncBuiltinESMExports();
+afterAll(() => {
+  for (const reset of restore) reset();
+  syncBuiltinESMExports();
+});
