@@ -20,7 +20,7 @@
     "!scripts/testing/",
     "!scripts/factory/example-project/",
     "!scripts/factory/contract/",
-    "!scripts/factory/dashboard/check.ts",
+    "!scripts/factory/dashboard/check*.ts",
     "!scripts/factory/dashboard/fixture.ts",
     "!scripts/**/test_*.py",
     "!scripts/setup.sh",

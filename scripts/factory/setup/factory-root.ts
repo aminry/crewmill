@@ -9,6 +9,21 @@ export const FACTORY_ROOT = resolve(import.meta.dirname, '../../..');
 export const isFactoryCheckout = (root = FACTORY_ROOT) =>
   existsSync(join(root, '.git'));
 
-/** How setup is run before the installation's `crewmill` exists: the way this run was started. */
-export const firstSetupCommand = (root = FACTORY_ROOT) =>
-  isFactoryCheckout(root) ? 'scripts/setup.sh' : 'npx crewmill setup';
+// From the package, the texts name no registry name: until the package is
+// published nobody owns one, and whatever it serves would run with the user's
+// login. They name the package's command, the way this run was started.
+
+/** How setup runs again before the installation's `crewmill` exists, as a phrase in a sentence. */
+export const firstSetupPhrase = (fromPackage = !isFactoryCheckout()) =>
+  fromPackage
+    ? "the package's `crewmill setup`, the way this run was started,"
+    : '`scripts/setup.sh`';
+
+/** How to give a repository an installation of its own before its `crewmill` exists. */
+export const ownInstallationText = (
+  repo: string,
+  fromPackage = !isFactoryCheckout(),
+) =>
+  fromPackage
+    ? `run the package's crewmill setup ${repo} again, the way this run was started, with FACTORY_INSTALLATION=<name>`
+    : `FACTORY_INSTALLATION=<name> scripts/setup.sh ${repo}`;

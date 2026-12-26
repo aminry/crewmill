@@ -23,7 +23,8 @@ npx /path/to/crewmill-<version>.tgz setup OWNER/REPOSITORY --dry-run
 
 `npx` installs the tarball into a folder of its own and runs its `crewmill` command, which runs `crewmill setup` exactly as [`scripts/setup.sh`](../../scripts/setup.sh) does from a checkout: the same steps, previews, questions and answers file.
 Drop `--dry-run` to set up for real, as [Getting started](../getting-started.md) describes, with `npx /path/to/crewmill-<version>.tgz setup` wherever it says `scripts/setup.sh`.
-Once the package is published, `npx crewmill setup OWNER/REPOSITORY` does the same.
+Until the owner publishes the package, no registry name is the factory's: run it only from a tarball you built, never from a name on the registry, since whatever that name serves would run with your login.
+While setup runs from the package, its messages say to run the package's `crewmill setup` again the way you started it, and name no registry package.
 
 The package needs the Node version in [`.nvmrc`](../../.nvmrc) or newer, and refuses to start on an older one.
 Setup's `prerequisites` step checks everything else (pnpm, Python 3, the GitHub CLI and its login).
@@ -31,7 +32,7 @@ Setup's `prerequisites` step checks everything else (pnpm, Python 3, the GitHub 
 ## What the tarball holds
 
 The `files` list in `package.json` decides it: the `crewmill` command (`bin/crewmill.js`), the factory's `scripts/`, `.nvmrc`, the licence files and the README.
-It leaves out every test, test fixture and test helper (`test/` folders, `*.test.ts`, `scripts/testing/`), the example project, staged contract suites, the dashboard's browser-check tools, `scripts/setup.sh` and the lockfile.
+It leaves out every test, test fixture and test helper (`test/` folders, `*.test.ts`, `scripts/testing/`), the example project, staged contract suites, the dashboard's browser-check tools (`dashboard/check*.ts`, `dashboard/fixture.ts`), `scripts/setup.sh` and the lockfile.
 [`scripts/factory/test/package.test.ts`](../../scripts/factory/test/package.test.ts) packs the repository on every CI run, lists the tarball's files and fails on any of those, on a `.factory` folder, or on a file Git ignores.
 
 ## Where an installation keeps the factory
@@ -59,11 +60,13 @@ flowchart TB
   setup --> install["setup's installation step:<br/>install.sh clones app/"]
 ```
 
-- **With an installation**, it hands every command, its arguments and its exit status to the installation's own `crewmill` (`crewmill-<name>` with `FACTORY_INSTALLATION`), so a package of any age never runs older code against a newer installation's state.
+- **With an installation**, it hands every command, its arguments and its exit status to the installation's own `crewmill` (`crewmill-<name>` with `FACTORY_INSTALLATION`, a name install-commands.sh accepts), so an older package does not run its own code against an installation that has its commands.
+  The hand-off goes by the command, as from a checkout: a home whose commands are gone (after `install.sh --uninstall`, or an install that stopped before writing them) gets the package's own setup, which finishes or repairs it.
   Only a wrapper `install-commands.sh` wrote counts, so a link to the package at that name is not handed the command back.
 - **Without one**, it runs the factory from a copy of the package.
   Node strips TypeScript types only outside `node_modules`, so the command copies the package's files once into `~/.cache/crewmill-package/<version>-<digest>`, beside links to the package's dependencies, and runs `scripts/factory/factory.ts` from there.
-  The same package always gets the same folder, so a setup preview's commands and its approval digest stay the same from run to run; a copy whose files no longer match is made again.
+  The digest covers the package's files and each dependency's name, version and folder, so the same install of a package always gets the same folder, and a setup preview's commands and its approval digest stay the same from run to run, while two installs of one tarball (npx's cache and a global install) get a copy each.
+  A copy whose files no longer match is repaired file by file, each file written beside it and moved in with one rename, and is never removed as a whole, so runs started at the same time, or one already running from it, are not disturbed.
   The folder is outside the factory's scratch root (`~/.cache/crewmill`), whose sweep deletes folders, and any copy in it can be deleted at any time.
   Since the copy is code the command runs, it refuses a `crewmill-package` folder that is a link, another user's, or writable by anyone but its user.
 

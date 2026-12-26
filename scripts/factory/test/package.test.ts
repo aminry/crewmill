@@ -2,7 +2,7 @@
 // repository packs into a tarball that holds no tests, fixtures or project
 // folders, and the tarball, installed into a folder of its own, runs
 // `crewmill --version` and setup's plan with no checkout of the factory.
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   cpSync,
@@ -12,6 +12,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -114,7 +115,7 @@ describe('the tarball', () => {
         /\.test\.ts$|(^|\/)test_[^/]*\.py$/.test(file) ||
         file.startsWith('scripts/factory/example-project/') ||
         file.startsWith('scripts/factory/contract/') ||
-        file === 'scripts/factory/dashboard/fixture.ts' ||
+        /^scripts\/factory\/dashboard\/(check[^/]*|fixture)\.ts$/.test(file) ||
         file === 'scripts/setup.sh' ||
         file === 'pnpm-lock.yaml',
     );
@@ -275,7 +276,7 @@ esac`,
       facts: {
         suggested: { path: checkout },
         suggestedReason: 'in the folder setup runs in; it is cloned there',
-        firstSetup: 'npx crewmill setup',
+        fromPackage: true,
       },
     });
     expect(installation.changes).toEqual([
@@ -334,6 +335,29 @@ esac`,
     const { home, work } = user();
     const command = join(home, '.local', 'bin', 'crewmill');
     mkdirSync(dirname(command), { recursive: true });
+    // A program of the user's own at that name, with the marker on another line.
+    writeFileSync(
+      command,
+      '#!/bin/sh\necho other\n# Crewmill command wrapper\n',
+    );
+    chmodSync(command, 0o755);
+    const plain = crewmill(['--version'], { home, cwd: work });
+    expect(plain.stdout).toBe(`crewmill ${MANIFEST.version}\n`);
+    expect(plain.status).toBe(0);
+    // A name install-commands.sh would refuse does not reach outside the folder.
+    const outside = join(home, '.local', 'crewmill-x');
+    writeFileSync(
+      outside,
+      '#!/bin/sh\n# Crewmill command wrapper\necho outside\n',
+    );
+    chmodSync(outside, 0o755);
+    const named = crewmill(['--version'], {
+      home,
+      cwd: work,
+      env: { FACTORY_INSTALLATION: '../crewmill-x' },
+    });
+    expect(named.stdout).not.toContain('outside');
+    rmSync(command);
     // npm's own link to this package, with a prefix of ~/.local.
     symlinkSync(
       join(installed, 'node_modules', 'crewmill', 'bin', 'crewmill.js'),
@@ -364,10 +388,16 @@ describe('the staged copy', () => {
         realpathSync(target),
       );
 
-    // A cache cleaner removed a file, and another changed: staged again.
+    // A cache cleaner removed a file, another changed and one was added:
+    // repaired in place.
     rmSync(join(folder, 'scripts', 'factory', 'install.sh'));
     writeFileSync(join(folder, 'scripts', 'factory', 'factory.ts'), '');
+    writeFileSync(join(folder, 'scripts', 'factory', 'planted.ts'), '');
+    chmodSync(join(folder, 'bin', 'crewmill.js'), 0o644);
     expect(stage(packageRoot, cache)).toBe(folder);
+    expect(statSync(join(folder, 'bin', 'crewmill.js')).mode & 0o777).toBe(
+      statSync(join(packageRoot, 'bin', 'crewmill.js')).mode & 0o777,
+    );
     expect(packageFiles(folder)).toEqual(packageFiles(packageRoot));
     expect(
       readFileSync(join(folder, 'scripts', 'factory', 'factory.ts')),
@@ -385,6 +415,83 @@ describe('the staged copy', () => {
     expect(realpathSync(join(folder, 'node_modules', first!))).toBe(
       realpathSync(links.get(first!)!),
     );
+  });
+
+  test('runs that stage the same package at the same moment all get the one whole copy', async () => {
+    const { packageFiles } = await loadBin();
+    const packageRoot = realpathSync(
+      join(installed, 'node_modules', 'crewmill'),
+    );
+    const cache = join(realpathSync(testTempDir('package-race-')), 'stages');
+    const binUrl = pathToFileURL(join(ROOT, 'bin', 'crewmill.js')).href;
+    // Each run waits for the same moment, then stages.
+    const stageAll = async (count: number) => {
+      const at = Date.now() + 1_500;
+      const script = `import { stage } from ${JSON.stringify(binUrl)};
+while (Date.now() < ${at});
+process.stdout.write(stage(${JSON.stringify(packageRoot)}, ${JSON.stringify(cache)}));`;
+      const runs = Array.from(
+        { length: count },
+        () =>
+          new Promise<{ code: number | null; out: string; err: string }>(
+            (done) => {
+              const child = spawn(
+                process.execPath,
+                ['--input-type=module', '-e', script],
+                { stdio: ['ignore', 'pipe', 'pipe'] },
+              );
+              let out = '';
+              let err = '';
+              child.stdout.on('data', (chunk) => (out += chunk));
+              child.stderr.on('data', (chunk) => (err += chunk));
+              child.on('close', (code) => done({ code, out, err }));
+            },
+          ),
+      );
+      return Promise.all(runs);
+    };
+    const check = (
+      results: { code: number | null; out: string; err: string }[],
+    ) => {
+      expect(results.map(({ err }) => err)).toEqual(results.map(() => ''));
+      expect(results.map(({ code }) => code)).toEqual(results.map(() => 0));
+      const folders = new Set(results.map(({ out }) => out));
+      expect(folders.size).toBe(1);
+      const [folder] = folders;
+      expect(packageFiles(folder!)).toEqual(packageFiles(packageRoot));
+      // Nothing written on the way is left: no pending folder, one copy.
+      expect(readdirSync(cache)).toEqual([folder!.split(sep).at(-1)]);
+      return folder!;
+    };
+
+    // No copy yet.
+    const folder = check(await stageAll(4));
+    // A copy a cache cleaner left half: repaired by all of them at once.
+    rmSync(join(folder, 'scripts', 'factory', 'setup'), { recursive: true });
+    writeFileSync(join(folder, 'scripts', 'factory', 'factory.ts'), '');
+    expect(check(await stageAll(4))).toBe(folder);
+  });
+
+  test('two installs of one tarball get a copy each', async () => {
+    const { stage } = await loadBin();
+    const first = realpathSync(join(installed, 'node_modules', 'crewmill'));
+    const other = realpathSync(testTempDir('package-other-install-'));
+    // A second install with its own dependencies, as a global install beside npx's.
+    cpSync(first, join(other, 'node_modules', 'crewmill'), {
+      recursive: true,
+      dereference: true,
+    });
+    for (const name of Object.keys(MANIFEST.dependencies))
+      cpSync(
+        realpathSync(join(first, '..', name)),
+        join(other, 'node_modules', name),
+        { recursive: true, dereference: true },
+      );
+    const cache = join(realpathSync(testTempDir('package-two-')), 'stages');
+    const one = stage(first, cache);
+    const two = stage(join(other, 'node_modules', 'crewmill'), cache);
+    expect(two).not.toBe(one);
+    expect(stage(first, cache)).toBe(one);
   });
 
   test('is refused where another user could write', async () => {
@@ -573,6 +680,22 @@ describe('the factory checkout', () => {
       { encoding: 'utf8' },
     ).trim();
     expect(result.stdout).toBe(`crewmill ${MANIFEST.version} (${commit})\n`);
+  });
+
+  test("setup's texts name the checkout's script, or the package's command and no registry name", async () => {
+    const { firstSetupPhrase, ownInstallationText } =
+      await import('../setup/factory-root.ts');
+    expect(firstSetupPhrase(false)).toBe('`scripts/setup.sh`');
+    expect(ownInstallationText('acme/shop', false)).toBe(
+      'FACTORY_INSTALLATION=<name> scripts/setup.sh acme/shop',
+    );
+    for (const text of [
+      firstSetupPhrase(true),
+      ownInstallationText('acme/shop', true),
+    ]) {
+      expect(text).toContain("the package's");
+      expect(text).not.toMatch(/npx|npm /);
+    }
   });
 
   test('the package names its repository as a clone URL', async () => {

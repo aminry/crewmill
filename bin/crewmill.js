@@ -61,6 +61,19 @@ const STRIP_TYPES = [
 ];
 
 /**
+ * Whether `name` is an installation name, by install-commands.sh's rule.
+ * @param {string} name
+ */
+export function installationName(name) {
+  return (
+    /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(name) &&
+    name.length <= 24 &&
+    !/^(default|app|task|slots|installations)$/.test(name) &&
+    !name.startsWith('task-')
+  );
+}
+
+/**
  * The installation's own command for this user: `~/.local/bin/crewmill`, or
  * `crewmill-<name>` with FACTORY_INSTALLATION. Only a wrapper install-commands.sh
  * wrote counts, so a link to this package at that name (an npm prefix of
@@ -70,9 +83,10 @@ const STRIP_TYPES = [
  * @returns {string | null}
  */
 export function installationCommand(env, userHome) {
-  const name = env.FACTORY_INSTALLATION
-    ? `crewmill-${env.FACTORY_INSTALLATION}`
-    : 'crewmill';
+  const installation = env.FACTORY_INSTALLATION;
+  // Only a name install-commands.sh accepts, so it cannot reach outside the folder.
+  if (installation && !installationName(installation)) return null;
+  const name = installation ? `crewmill-${installation}` : 'crewmill';
   const path = join(userHome, '.local', 'bin', name);
   let fd;
   try {
@@ -202,11 +216,89 @@ function linkTo(target, link) {
 }
 
 /**
+ * The digest a staged copy is named by: the package's files, and each
+ * dependency's name, version and folder. Two installs of one tarball (npx's
+ * cache and a global install) resolve their own dependencies, so each gets a
+ * copy of its own, whose links no run of the other points elsewhere.
+ * @param {string} filesDigestText the package files' digest
+ * @param {Map<string, string>} dependencies
+ */
+function stageDigest(filesDigestText, dependencies) {
+  const hash = createHash('sha256').update(`${filesDigestText}\0`);
+  for (const [name, folder] of [...dependencies].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  )) {
+    const { version } = JSON.parse(
+      readFileSync(join(folder, 'package.json'), 'utf8'),
+    );
+    hash.update(`${name}\0${String(version)}\0${realpathSync(folder)}\0`);
+  }
+  return hash.digest('hex').slice(0, 16);
+}
+
+/**
+ * Whether the file at `to` has the bytes and permissions of the one at `from`.
+ * @param {string} from
+ * @param {string} to
+ */
+function sameFile(from, to) {
+  try {
+    const want = statSync(from);
+    const have = lstatSync(to);
+    return (
+      have.isFile() &&
+      have.size === want.size &&
+      (have.mode & 0o777) === (want.mode & 0o777) &&
+      readFileSync(to).equals(readFileSync(from))
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Makes `folder` hold exactly the package's files, file by file: each file
+ * that differs is written beside the copy and moved in with one rename, and
+ * files the package lacks are removed. The copy is never removed or moved
+ * as a whole, so a run already started from it keeps every file it loads,
+ * and runs that repair it at the same time write the same bytes.
+ * @param {string} root
+ * @param {string} cacheRoot
+ * @param {string} folder
+ * @param {readonly string[]} files
+ */
+function materialize(root, cacheRoot, folder, files) {
+  // Outside the copy, so the copy only ever holds whole files.
+  const pending = join(
+    cacheRoot,
+    `.pending-${process.pid}-${randomBytes(4).toString('hex')}`,
+  );
+  mkdirSync(pending, { mode: 0o700 });
+  try {
+    files.forEach((file, index) => {
+      const from = join(root, file);
+      const to = join(folder, file);
+      if (sameFile(from, to)) return;
+      const written = join(pending, String(index));
+      copyFileSync(from, written);
+      chmodSync(written, statSync(from).mode & 0o777);
+      mkdirSync(dirname(to), { recursive: true });
+      renameSync(written, to);
+    });
+    const wanted = new Set(files);
+    for (const file of packageFiles(folder))
+      if (!wanted.has(file)) rmSync(join(folder, file), { force: true });
+  } finally {
+    rmSync(pending, { recursive: true, force: true });
+  }
+}
+
+/**
  * The staged copy of the package: `<cache>/crewmill-package/<version>-<digest>`,
- * made on first use and made again when its files no longer match, with
+ * made on first use and repaired when its files no longer match, with
  * `node_modules/<dependency>` linking to each of the package's dependencies.
- * The same package always stages at the same path, so a setup preview's
- * commands and their approval digest stay the same from run to run.
+ * The same install of a package always stages at the same path, so a setup
+ * preview's commands and their approval digest stay the same from run to run.
  * @param {string} root the package's folder
  * @param {string} cacheRoot the folder holding the stages
  * @returns {string}
@@ -217,7 +309,11 @@ export function stage(root, cacheRoot) {
   );
   const files = packageFiles(root);
   const digest = filesDigest(root, files);
-  const folder = join(cacheRoot, `${version}-${digest}`);
+  const dependencies = dependencyFolders(root);
+  const folder = join(
+    cacheRoot,
+    `${version}-${stageDigest(digest, dependencies)}`,
+  );
   const intact = () => {
     try {
       const staged = packageFiles(folder);
@@ -242,33 +338,13 @@ export function stage(root, cacheRoot) {
       `${cacheRoot} must be a folder of this user's that nobody else can write to`,
     );
   if (!intact()) {
-    const pending = `${folder}.partial-${process.pid}-${randomBytes(4).toString('hex')}`;
-    try {
-      for (const file of files) {
-        const to = join(pending, file);
-        mkdirSync(dirname(to), { recursive: true });
-        copyFileSync(join(root, file), to);
-        chmodSync(to, statSync(join(root, file)).mode & 0o777);
-      }
-      // A copy that still does not match, and not one another run has just
-      // made: set aside in one rename, then removed.
-      if (existsSync(folder) && !intact()) {
-        const stale = `${folder}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
-        renameSync(folder, stale);
-        rmSync(stale, { recursive: true, force: true });
-      }
-      try {
-        renameSync(pending, folder);
-      } catch (error) {
-        // Another run staged the same files first.
-        if (!intact()) throw error;
-      }
-    } finally {
-      rmSync(pending, { recursive: true, force: true });
-    }
+    materialize(root, cacheRoot, folder, files);
+    if (!intact())
+      throw new Error(`the copy in ${folder} does not match the package`);
   }
-  for (const [name, target] of dependencyFolders(root))
-    linkTo(target, join(folder, 'node_modules', name));
+  // Real paths, the ones the digest names: runs that share the copy agree.
+  for (const [name, target] of dependencies)
+    linkTo(realpathSync(target), join(folder, 'node_modules', name));
   return folder;
 }
 

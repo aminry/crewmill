@@ -35,8 +35,8 @@ import { schedulerKind, type SchedulerKind } from '../../platform/index.ts';
 import { FACTORY_SCRATCH } from '../../project-bootstrap.ts';
 import {
   FACTORY_ROOT,
-  firstSetupCommand,
   isFactoryCheckout,
+  ownInstallationText,
 } from '../factory-root.ts';
 import { PROJECT_FILE_PATH } from '../github-read.ts';
 import { resolveProductCheckout } from '../product-checkout.ts';
@@ -111,8 +111,8 @@ export interface InstallationFacts {
   suggested: CheckoutFacts | null;
   /** Why it is suggested there. */
   suggestedReason: string;
-  /** The command that runs setup again before the installation's own exists. */
-  firstSetup: string;
+  /** Whether setup runs from the npm package's copy, not a checkout of the factory. */
+  fromPackage: boolean;
   /** The project's checkout the `checkout` answer names, once it is given. */
   checkout: CheckoutFacts | null;
   installer: string;
@@ -285,7 +285,7 @@ export async function inspectInstallation(
     suggestedReason: fromCheckout
       ? 'beside this checkout of the factory; it is cloned there'
       : 'in the folder setup runs in; it is cloned there',
-    firstSetup: firstSetupCommand(options.factoryRoot ?? APP_ROOT),
+    fromPackage: !fromCheckout,
     checkout:
       needsCheckout &&
       answered !== null &&
@@ -349,7 +349,7 @@ function blocker(
     const name = facts.installation;
     return {
       line: `installation ${name ?? 'default'} serves ${facts.product.origin ?? 'another repository'}, not ${facts.repo}`,
-      fix: `add ${facts.repo} to it with crewmill${name ? `-${name}` : ''} onboard ${facts.repo} --join ${name ?? 'default'}, or give it an installation of its own: FACTORY_INSTALLATION=<name> ${facts.firstSetup} ${facts.repo}`,
+      fix: `add ${facts.repo} to it with crewmill${name ? `-${name}` : ''} onboard ${facts.repo} --join ${name ?? 'default'}, or give it an installation of its own: ${ownInstallationText(facts.repo, facts.fromPackage)}`,
     };
   }
   if (facts.product.present) return null;
