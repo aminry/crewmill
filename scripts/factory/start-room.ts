@@ -131,14 +131,19 @@ export function roomRefusal(
   ).length;
   const second = running.has(pairedRole(slot)!);
   if (second && doubled >= maxSecond)
-    return `${doubled} seats run a second session, the most is ${maxSecond}`;
+    return `${doubled} seats run a second session, the most is ${maxSecond} (maxSecondSessions)`;
   const count = roles.length;
   const project = caps.project ?? Infinity;
   const taken = count - doubled;
   const full = !second && taken >= maxBuilders;
   if (full || count >= project) {
+    // Name the limit that refused: the project's registry cap when it binds
+    // (it counts every builder session, a second one too), else
+    // maxBuilderSessions (each seat's first session).
     const byProject = count >= project && (second || project <= maxBuilders);
-    return `${byProject ? count : taken} builder sessions run, the cap is ${byProject ? project : maxBuilders}${byProject ? " (this project's)" : ''}`;
+    return byProject
+      ? `${count} builder sessions run, this project's cap is ${project} builder sessions (the installation registry's: crewmill project cap)`
+      : `${taken} builder sessions run, the builder limit is ${maxBuilders} (maxBuilderSessions)`;
   }
   if (!caps.installation) return null;
   const used = usage();
@@ -151,7 +156,7 @@ export function roomRefusal(
     used.siblingReviews === 0 &&
     used.reservedForReviews === 0
   )
-    return `${ownBuilders + others} builder sessions run in all projects (${others} in the others), the installation's cap is ${caps.installation}`;
+    return `${ownBuilders + others} builder sessions run in all projects (${others} in the others), ${installationCap(caps.installation)}`;
   const parts = [`${ownBuilders} builder`, `${used.ownReviews} review`];
   if (others)
     parts.push(
@@ -165,8 +170,12 @@ export function roomRefusal(
     parts.push(
       `reserving ${used.reservedForReviews} for ${used.queued > 0 ? 'queued reviews' : 'reviews'}`,
     );
-  return `${total} sessions run in all projects (${parts.join(', ')}), the installation's cap is ${caps.installation}`;
+  return `${total} sessions run in all projects (${parts.join(', ')}), ${installationCap(caps.installation)}`;
 }
+
+/** The installation's cap as a refusal names it, with what it counts. */
+const installationCap = (cap: number) =>
+  `the installation's cap is ${cap} builder and review sessions (crewmill project cap)`;
 
 /** A session as Paseo lists it, with whatever labels it has. */
 export interface StartSession {
