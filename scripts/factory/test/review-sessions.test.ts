@@ -2445,6 +2445,51 @@ test.each([
   },
 );
 
+test("a lost session never takes another request's verdict or one for another head", () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  const [row] = readReviews(f.paths);
+  // `crewmill verdict` saved its word and posted, but its reply was lost and
+  // the comment it posted is not on GitHub: the row holds the word alone.
+  f.controls.lostComment = true;
+  expect(f.verdict(session(f, 'g5'), PRODUCT_REPO, 42, 'g5')).toBe(1);
+  f.comments.length = 0;
+  expect(readReviews(f.paths)[0]!.verdict).toEqual({
+    word: 'APPROVE',
+    findings: expect.any(Object),
+  });
+  const posted = (id: number, head: string, request: string) =>
+    f.comments.push({
+      id,
+      html_url: url(PRODUCT_REPO, 42, id),
+      user: { login: FACTORY.reviewerLogin },
+      created_at: f.now().toISOString(),
+      body: `${REVIEW_ROLES.g5.header(42, head)}\n\n**APPROVE**\n\nVerified.\n\n<!-- factory-review-request: ${request} -->`,
+    });
+  // Another request's verdict on this head, and this request's marker on
+  // another head.
+  posted(201, HEAD, OWNER);
+  posted(202, NEXT, row!.id);
+  loseSession(f, 'g5');
+  f.advance(20);
+  pass();
+  f.advance(10);
+  pass();
+  const [lost] = readReviews(f.paths);
+  expect(lost).toMatchObject({ status: 'failed', ended: 'agent-lost' });
+  expect(lost!.verdict?.id).toBeUndefined();
+  expect(noticed(f)).toContain(
+    `G5 ended without a verdict for ${PRODUCT_REPO}#42 at ${HEAD}: the agent runtime no longer has its session.`,
+  );
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'failed' },
+    { status: 'queued' },
+  ]);
+});
+
 test("a lost session's product G6 approval still asks again, since its label may be missing", () => {
   const f = fixture();
   expect(f.ask(PRODUCT_REPO, 42, 'g6')).toBe(0);
@@ -2541,6 +2586,16 @@ test('a session the runtime answers for again keeps its review', () => {
   f.advance(20);
   pass();
   expect(readReviews(f.paths)[0]!.settledAt).toBeDefined();
+  // Still unlisted, but the runtime answers for it again: the ten minutes
+  // start over, though the listing has not caught up.
+  f.controls.missing.delete(lost.id);
+  f.advance(1);
+  pass();
+  expect(readReviews(f.paths)[0]!.settledAt).toBeUndefined();
+  f.controls.missing.add(lost.id);
+  f.advance(1);
+  pass();
+  expect(readReviews(f.paths)[0]!.settledAt).toBe(f.now().toISOString());
   // Back in the listing, working, before the ten minutes are up.
   f.controls.missing.delete(lost.id);
   f.agents.push(lost);

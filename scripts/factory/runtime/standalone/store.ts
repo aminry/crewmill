@@ -307,11 +307,17 @@ export function createSessionStore(options: SessionStoreOptions) {
     },
 
     /**
-     * Whether the store holds no record of that ID: only a folder that answers
-     * it has no such file, not one that cannot be read (`exists` is false for
-     * both).
+     * Whether the store holds no record of that ID: only a sessions folder
+     * that is there and answers it has no such file. A folder that is missing
+     * (a moved or unmounted home) or cannot be read says nothing of one
+     * (`exists` is false for all three).
      */
     gone(id: string): boolean {
+      try {
+        if (!lstatSync(root).isDirectory()) return false;
+      } catch {
+        return false;
+      }
       try {
         lstatSync(recordPath(id));
         return false;

@@ -12,6 +12,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -1750,8 +1751,10 @@ describe('the Claude Code adapter and the store', () => {
       }
       return expect.unreachable();
     };
-    // An ID of the right shape the store never held, or whose record went.
-    expect(reasonOf('00000000-0000-4000-8000-000000000000')).toBe('not-found');
+    // Before any session, there is no sessions folder to answer.
+    expect(reasonOf('00000000-0000-4000-8000-000000000000')).toBe(
+      'invalid-shape',
+    );
     const id = runtime.start({
       role: 'r',
       entry: { provider: 'claude' },
@@ -1759,6 +1762,8 @@ describe('the Claude Code adapter and the store', () => {
       prompt: 'x',
     }).id!;
     expect(runtime.inspect(id).id).toBe(id);
+    // An ID of the right shape the store never held, or whose record went.
+    expect(reasonOf('00000000-0000-4000-8000-000000000000')).toBe('not-found');
     // A folder that cannot be read says nothing of whether it holds one.
     const sessions = join(t.home, 'sessions');
     chmodSync(sessions, 0o000);
@@ -1769,6 +1774,13 @@ describe('the Claude Code adapter and the store', () => {
     }
     rmSync(join(sessions, `${id}.json`));
     expect(reasonOf(id)).toBe('not-found');
+    // Nor does a sessions folder that is not there (a moved or unmounted
+    // home): every session would read as gone.
+    renameSync(sessions, `${sessions}-moved`);
+    expect(reasonOf(id)).toBe('invalid-shape');
+    expect(reasonOf('00000000-0000-4000-8000-000000000000')).toBe(
+      'invalid-shape',
+    );
     // Not an ID at all: refused, not gone.
     expect(reasonOf('../etc')).toBe('invalid-shape');
   });

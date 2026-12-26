@@ -1057,7 +1057,12 @@ export function tickReviews(deps: Deps) {
                 missing;
               // A settled session may only be between turns, waiting for work of its
               // own: it has ended when it stays so. An archived one has ended.
-              if (review.status === 'active' && (agent || missing)) {
+              // An unlisted one the runtime still answers for is not settled,
+              // so a gone session's ten minutes start again.
+              if (
+                review.status === 'active' &&
+                (agent || (review.agent && unlisted !== 'archived'))
+              ) {
                 if (settled && !review.settledAt) {
                   editReview(review, (current, save) => {
                     if (current.status !== 'active' || current.settledAt)
