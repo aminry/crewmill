@@ -351,13 +351,17 @@ const TRAIN = /^(?:Hand )?Train (\d+):/;
  * shifts the rest down, so one can be met twice (kept once) or move ahead of the
  * pages already read (page 1 is read again).
  */
-export async function mergedSince(run: Run, since: number) {
+export async function mergedSince(
+  run: Run,
+  since: number,
+  base = PRODUCT.base,
+) {
   const found = new Map<number, Truth['mergedPulls'][number]>();
   const read = async (page: number) => {
     const listed = JSON.parse(
       await run('gh', [
         'api',
-        `repos/${REPO}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=${page}`,
+        `repos/${REPO}/pulls?state=closed&base=${encodeURIComponent(base)}&sort=updated&direction=desc&per_page=100&page=${page}`,
       ]),
     ) as {
       number: number;
@@ -847,4 +851,73 @@ export function updateTruthReport(
     },
     { timeoutMs },
   );
+}
+
+export class ListUnavailable extends Error {}
+
+export function pullList(command: string, args: string[]) {
+  return (
+    command === 'gh' &&
+    args[0] === 'api' &&
+    args[1]?.startsWith(`repos/${REPO}/pulls?`)
+  );
+}
+
+export function truthList(command: string, args: string[]) {
+  return (
+    pullList(command, args) ||
+    (command === 'gh' && args[0] === 'run' && args[1] === 'list')
+  );
+}
+
+export function retryLists(
+  run: Run,
+  pause = (ms: number) =>
+    new Promise<void>((resolve) => setTimeout(resolve, ms)),
+): Run {
+  let verified: Promise<string> | undefined;
+  return async (command, args) => {
+    if (!truthList(command, args)) return run(command, args);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const output = await run(command, args);
+        if (pullList(command, args)) verified = Promise.resolve(output);
+        return output;
+      } catch (error) {
+        const child = error as { code?: string; killed?: boolean };
+        if (child?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw error;
+        const answer = child?.killed
+          ? 'timed out after 14s'
+          : (errorText(error).trim().split(/\r?\n/).at(-1) ?? '');
+        if (/HTTP 404/i.test(answer)) {
+          if (!pullList(command, args)) throw error;
+          verified ??= run('gh', ['api', `repos/${REPO}`]);
+          await verified;
+        } else if (
+          !/HTTP 5\d\d|timeout|timed out|ETIMEDOUT|context deadline exceeded|secondary rate limit/i.test(
+            answer,
+          )
+        )
+          throw error;
+        if (attempt === 2)
+          throw new ListUnavailable(`truth: gh ${args.join(' ')}: ${answer}`);
+        await pause(5000 * (attempt + 1));
+      }
+    }
+  };
+}
+
+export function listFailureExit(
+  error: unknown,
+  path: string,
+  now = Date.now(),
+) {
+  if (!(error instanceof ListUnavailable)) throw error;
+  console.error(error.message);
+  const prior = readTruthReport(path);
+  return prior &&
+    truthExitCode(prior) === 0 &&
+    now - Date.parse(prior.deferredSince ?? prior.at) < DEFERRAL_LIMIT_MS
+    ? 0
+    : 1;
 }

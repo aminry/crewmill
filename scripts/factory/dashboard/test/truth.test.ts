@@ -1,11 +1,14 @@
-import { describe, expect, test } from 'vitest';
+import { vi, describe, expect, test } from 'vitest';
 import { join } from 'node:path';
-import { readdirSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { LockBusyError, withAsyncLock, withLock } from '../../lock.ts';
 import { testTempDir } from '../../../testing/temp-dir.ts';
 import { buildModel } from '../src/model.ts';
 import { renderViews } from '../src/render.ts';
 import {
+  listFailureExit,
+  retryLists,
+  ListUnavailable,
   checkWithRecheck,
   compare,
   confirmTruth,
@@ -1629,4 +1632,123 @@ describe('fetchBase', () => {
     expect(calls).toHaveLength(1);
     expect(waits).toEqual([]);
   });
+});
+
+test.each([1, 3])('closed list handles %i failed reads', async (failures) => {
+  const { retryLists, mergedSince, ListUnavailable } =
+    await import('../src/truth.ts');
+  let calls = 0;
+  const read = retryLists(
+    async (_, args) => {
+      if (args[1].includes('state=closed')) {
+        expect(args[1]).toContain('base=release%2Fnext&');
+        if (++calls <= failures) throw new Error('gh: Not Found (HTTP 404)');
+      }
+      return '[]';
+    },
+    async () => {},
+  );
+
+  const result = mergedSince(read, 0, 'release/next');
+  if (failures === 3) await expect(result).rejects.toThrow(ListUnavailable);
+  else await expect(result).resolves.toEqual([]);
+  expect(calls).toBe(failures + 1 > 3 ? 3 : 2);
+});
+
+test('fast concurrent 404 checks repository and preserves the last report', async () => {
+  const path = join(testTempDir('truth-outage-'), 'truth-latest.json');
+  const original = JSON.stringify({
+    at: new Date(NOW).toISOString(),
+    findings: [],
+  });
+  writeFileSync(path, original);
+  const waits: number[] = [];
+  const endpoint = `repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`;
+  const read = retryLists(
+    async (command, args) => {
+      if (args[1] === endpoint)
+        throw new Error('Command failed\ngh: Not Found (HTTP 404)');
+      if (args[1] === `repos/${PRODUCT_REPO}`) return '{}';
+      return new Promise<string>(() => {});
+    },
+    async (ms) => {
+      waits.push(ms);
+    },
+  );
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const failure = await gatherTruth(read, async () => ({}), NOW).catch(
+      (error) => error,
+    );
+    expect(failure).toBeInstanceOf(ListUnavailable);
+    expect(waits).toEqual([5000, 10000]);
+    expect(listFailureExit(failure, path, NOW)).toBe(0);
+    expect(log.mock.calls).toEqual([
+      [`truth: gh api ${endpoint}: gh: Not Found (HTTP 404)`],
+    ]);
+    expect(listFailureExit(failure, path, NOW + 3600000)).toBe(1);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+    const mismatch = JSON.stringify({
+      at: new Date(NOW).toISOString(),
+      findings: [{ view: 'home', check: 'open', shown: '1', truth: '2' }],
+    });
+    writeFileSync(path, mismatch);
+    expect(listFailureExit(failure, path, NOW)).toBe(1);
+    expect(readFileSync(path, 'utf8')).toBe(mismatch);
+
+    expect(() => listFailureExit(new Error('fatal'), path)).toThrow('fatal');
+  } finally {
+    log.mockRestore();
+  }
+});
+
+test.each([
+  'HTTP 401',
+  'HTTP 403',
+  'HTTP 404',
+  'HTTP 503',
+  'context deadline exceeded',
+  'secondary rate limit',
+  'killed',
+  'overflow',
+])('list classification %s', async (reason) => {
+  const error = Object.assign(new Error('failed'), {
+    stderr: reason,
+    killed: ['killed', 'overflow'].includes(reason),
+    code:
+      reason === 'overflow' ? 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' : undefined,
+  });
+  const run = vi.fn(async () => {
+    throw error;
+  });
+  const pause = vi.fn(async () => {});
+  const read = retryLists(run, pause);
+  const result = read('gh', ['api', `repos/${PRODUCT_REPO}/pulls?state=open`]);
+  if (['HTTP 401', 'HTTP 403', 'HTTP 404', 'overflow'].includes(reason)) {
+    await expect(result).rejects.toBe(error);
+    expect(pause).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(reason === 'HTTP 404' ? 2 : 1);
+  } else {
+    await expect(result).rejects.toThrow(
+      reason === 'killed' ? 'timed out' : reason,
+    );
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(pause.mock.calls).toEqual([[5000], [10000]]);
+  }
+});
+
+test.each([
+  ['gh', 'run', 'list', '--workflow', 'missing'],
+  ['git', 'fetch'],
+  ['gh', 'run', 'view'],
+])('permanent failure %s %s %s', async (command, ...args) => {
+  const error = new Error(
+    command === 'gh' && args[1] === 'list' ? 'HTTP 404' : 'HTTP 503',
+  );
+  const run = vi.fn(async () => {
+    throw error;
+  });
+  const read = retryLists(run, async () => {});
+  await expect(read(command, args)).rejects.toBe(error);
+  expect(run).toHaveBeenCalledTimes(1);
 });
