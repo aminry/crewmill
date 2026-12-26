@@ -147,7 +147,8 @@ export function taskOf(
  * left behind. An open pull request then no longer keeps it: recycle archives
  * it so its slot frees, and the pull request waits for whoever takes it over.
  * A closed session that still holds a claim ("closed, holding") is not left
- * behind: the replacement loop revives it when its work needs it.
+ * behind: the replacement loop revives it when its work needs it, or once
+ * when the runtime's daemon started after its last activity (issue 267).
  */
 export function leftBehind(
   state: FactoryState,
