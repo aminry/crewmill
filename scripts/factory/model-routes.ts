@@ -4,12 +4,15 @@ import type { ProjectFile } from './project-types.ts';
 
 export const ANTIGRAVITY_CLAUDE = 'antigravity-claude';
 export const ANTIGRAVITY_GEMINI = 'antigravity-gemini';
+/** Google's Gemini CLI's own account, apart from Antigravity's Gemini pool. */
+export const GEMINI_CLI = 'gemini';
 /** The owner's accounts, each printed as limited or free. */
 export const KNOWN_ACCOUNTS = [
   'claude',
   'codex',
   ANTIGRAVITY_CLAUDE,
   ANTIGRAVITY_GEMINI,
+  GEMINI_CLI,
   'devin',
 ];
 

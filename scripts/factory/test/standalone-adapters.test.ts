@@ -38,6 +38,16 @@ import {
   codexTurnArgs,
   readCodexOutput,
 } from '../runtime/standalone/codex.ts';
+import {
+  geminiAdapter,
+  geminiFeedReader,
+  geminiSystemFiles,
+  geminiSystemFilesRefusal,
+  geminiTurnArgs,
+  geminiTurnEnv,
+  hasGeminiLogin,
+  readGeminiOutput,
+} from '../runtime/standalone/gemini.ts';
 import { ROLES_FILE, type RoleConfig } from '../runtime/standalone/roles.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
@@ -549,10 +559,15 @@ describe('the Antigravity adapter', () => {
     const bin = join(folder, 'bin');
     mkdirSync(bin);
     expect(runtimeCommands('paseo')).toEqual(['paseo']);
-    expect(runtimeCommands('standalone')).toEqual(['claude', 'codex', 'agy']);
+    expect(runtimeCommands('standalone')).toEqual([
+      'claude',
+      'codex',
+      'agy',
+      'gemini',
+    ]);
     expect(neededCommands('paseo', '')).toEqual(['paseo']);
     expect(() => neededCommands('standalone', bin)).toThrow(
-      'no provider CLI the standalone runtime runs is on PATH (claude, codex, agy)',
+      'no provider CLI the standalone runtime runs is on PATH (claude, codex, agy, gemini)',
     );
     // A file that is not executable does not count.
     writeFileSync(join(bin, 'claude'), '');
@@ -588,7 +603,8 @@ const out = (event) => process.stdout.write(JSON.stringify(event) + '\\n');
 const known = (id) => fs.existsSync(process.env.FAKE_STATE + '/' + id);
 const keep = (id) => fs.writeFileSync(process.env.FAKE_STATE + '/' + id, '');
 const record = (prompt) => fs.appendFileSync(process.env.FAKE_CALLS, JSON.stringify({ args, input, prompt, cwd: process.cwd(),
-  env: { CREWMILL_SESSION_ID: process.env.CREWMILL_SESSION_ID, CLAUDECODE: process.env.CLAUDECODE, CODEX_THREAD_ID: process.env.CODEX_THREAD_ID } }) + '\\n');
+  env: { CREWMILL_SESSION_ID: process.env.CREWMILL_SESSION_ID, CLAUDECODE: process.env.CLAUDECODE, CODEX_THREAD_ID: process.env.CODEX_THREAD_ID,
+    GEMINI_CLI_IN_SHELL: process.env.GEMINI_CLI_IN_SHELL } }) + '\\n');
 const tool = (onStop) => {
   const child = spawn('sleep', ['300'], { stdio: 'ignore', detached: true });
   fs.writeFileSync(process.env.FAKE_STATE + '/tool', String(child.pid));
@@ -655,6 +671,52 @@ if (prompt.includes('SLEEP')) {
 else finish();
 `;
 
+// The Gemini CLI takes the session ID it is given (`--session-id`) and
+// refuses one it already has; `--resume` of one it never recorded fails
+// before any output. Its assistant text comes in deltas, and a stopped turn
+// still writes its `result` with the turn's stats.
+const FAKE_GEMINI = `#!/usr/bin/env node
+${COMMON}
+const prompt = input;
+record(prompt);
+fs.appendFileSync(process.env.FAKE_STATE + '/gemini-env.jsonl', JSON.stringify({
+  trust: process.env.GEMINI_CLI_TRUST_WORKSPACE, settings: process.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH }) + '\\n');
+const resume = flag('--resume');
+const fixed = flag('--session-id');
+if (resume && !known(resume)) {
+  process.stderr.write('Error resuming session: Invalid session identifier "' + resume + '".\\n  Searched for sessions in /h/.gemini/tmp/w/chats.\\n');
+  process.exit(42);
+}
+if (fixed && known(fixed)) {
+  process.stderr.write('Error starting session: Session ID "' + fixed + '" already exists. Use --resume to resume it, or provide a different ID.\\n');
+  process.exit(42);
+}
+const id = resume || fixed || randomUUID();
+keep(id);
+const at = () => new Date().toISOString();
+const one = { total_tokens: 1160, input_tokens: 1000, output_tokens: 100, cached: 400, input: 600 };
+const stats = { ...one, duration_ms: 5, tool_calls: 0, models: { 'gemini-3.1-pro-preview': one } };
+out({ type: 'init', timestamp: at(), session_id: id, model: flag('--model') || 'auto' });
+out({ type: 'message', timestamp: at(), role: 'user', content: prompt });
+const finish = () => {
+  out({ type: 'message', timestamp: at(), role: 'assistant', content: 'echo: ', delta: true });
+  out({ type: 'message', timestamp: at(), role: 'assistant', content: prompt, delta: true });
+  out({ type: 'result', timestamp: at(), status: 'success', stats });
+  process.exit(0);
+};
+if (prompt.includes('LIMIT')) {
+  const message = 'You have exhausted your capacity on this model. Your quota will reset after 2h4m.';
+  out({ type: 'error', timestamp: at(), severity: 'error', message });
+  out({ type: 'result', timestamp: at(), status: 'error', error: { type: 'Error', message }, stats });
+  process.exit(1);
+} else if (prompt.includes('SLEEP')) {
+  out({ type: 'message', timestamp: at(), role: 'assistant', content: 'Running it.', delta: true });
+  out({ type: 'tool_use', timestamp: at(), tool_name: 'run_shell_command', tool_id: 't1', parameters: { command: 'sleep 300' } });
+  tool(() => out({ type: 'result', timestamp: at(), status: 'error', error: { type: 'FatalCancellationError', message: 'Operation cancelled.' }, stats }));
+} else if (prompt.includes('SLOW')) setTimeout(finish, 1500);
+else finish();
+`;
+
 interface Call {
   args: string[];
   input: string;
@@ -700,6 +762,7 @@ function setup(roles?: unknown) {
   writeFileSync(calls, '');
   standIn(join(bin, 'codex'), FAKE_CODEX);
   standIn(join(bin, 'agy'), FAKE_AGY);
+  standIn(join(bin, 'gemini'), FAKE_GEMINI);
   if (roles !== undefined)
     writeFileSync(join(home, ROLES_FILE), JSON.stringify(roles));
   const env: NodeJS.ProcessEnv = {
@@ -712,6 +775,11 @@ function setup(roles?: unknown) {
     // A supervisor started from inside another agent's shell passes neither on.
     CLAUDECODE: '1',
     CODEX_THREAD_ID: 'parent-thread',
+    // Nor that it runs inside a Gemini CLI's shell, or its trust choice.
+    GEMINI_CLI_IN_SHELL: '1',
+    GEMINI_CLI_TRUST_WORKSPACE: 'false',
+    // No system settings of the operator's, whatever this Mac has.
+    GEMINI_CLI_SYSTEM_SETTINGS_PATH: join(root, 'no-system-settings.json'),
   };
   const lines: string[] = [];
   const supervisor = () =>
@@ -1268,5 +1336,557 @@ describe('the supervisor with a role these CLIs cannot serve', () => {
         prompt: 'task',
       }).id,
     ).toBeTruthy();
+  });
+});
+
+describe('the Gemini CLI adapter', () => {
+  const entry = {
+    provider: 'gemini',
+    model: 'gemini-3.1-pro-preview',
+    thinking: 'high',
+    mode: 'yolo',
+  };
+
+  test('fixes the session on the first turn and resumes it, with each approval mode, no extension and only the role’s servers', () => {
+    expect(geminiTurnArgs({ ...base, providerSessionId: ID, entry })).toEqual([
+      '--output-format',
+      'stream-json',
+      '--skip-trust',
+      '--extensions',
+      'none',
+      // No server: the CLI reads `""` as an allow-list naming none.
+      '--allowed-mcp-server-names',
+      '',
+      '--model',
+      'gemini-3.1-pro-preview',
+      '--approval-mode',
+      'yolo',
+      '--session-id',
+      ID,
+      '--policy',
+      '/h/sessions/s/turns/1',
+    ]);
+    const resumed = geminiTurnArgs({
+      ...base,
+      providerSessionId: ID,
+      resume: true,
+      entry: { provider: 'gemini', mode: 'autoEdit' },
+      role: {
+        ...noRole,
+        mcpServers: {
+          docs: { type: 'http', url: 'https://example.com/mcp' },
+          files: { command: 'files-mcp', args: ['--root', '/w'], env: {} },
+        },
+      },
+    });
+    expect(resumed).toEqual([
+      '--output-format',
+      'stream-json',
+      '--skip-trust',
+      '--extensions',
+      'none',
+      '--allowed-mcp-server-names',
+      'docs,files',
+      '--approval-mode',
+      'auto_edit',
+      '--resume',
+      ID,
+      '--policy',
+      '/h/sessions/s/turns/1',
+    ]);
+    for (const [mode, value] of [
+      ['default', 'default'],
+      ['plan', 'plan'],
+    ])
+      expect(
+        geminiTurnArgs({
+          ...base,
+          providerSessionId: ID,
+          entry: { provider: 'gemini', mode },
+        }),
+      ).toContain(value);
+    // A session whose ID was forgotten starts a new one the CLI names.
+    const fresh = geminiTurnArgs({ ...base, entry: { provider: 'gemini' } });
+    expect(fresh).not.toContain('--session-id');
+    expect(fresh).not.toContain('--resume');
+    // The role's servers reach the CLI as its system settings.
+    expect(
+      geminiAdapter.turnVariables!({ ...base, providerSessionId: ID, entry }),
+    ).toEqual({ GEMINI_CLI_SYSTEM_SETTINGS_PATH: '/h/sessions/s/mcp.json' });
+  });
+
+  test('refuses entries, roles and session IDs it cannot run', () => {
+    for (const [one, why] of [
+      [{ provider: 'gemini', mode: 'full-access' }, /no approval mode/],
+      [{ provider: 'gemini', thinking: 'low' }, /takes no effort per turn/],
+      [{ provider: 'gemini', model: '-p' }, /invalid model/],
+      [{ provider: 'antigravity' }, /does not run provider antigravity/],
+    ] as const)
+      expect(geminiAdapter.entryRefusal(one)).toMatch(why);
+    expect(geminiAdapter.entryRefusal({ provider: 'gemini' })).toBeNull();
+    expect(
+      geminiAdapter.roleRefusal({ ...noRole, allowedTools: ['Bash(git *)'] }),
+    ).toMatch(/takes no allowedTools/);
+    for (const [servers, why] of [
+      [{ mcp: { command: 'x' } }, /mcp\.serverCommand/],
+      [
+        { docs: { type: 'ws', url: 'wss://example.com' } },
+        /stdio, http and sse/,
+      ],
+      [
+        { docs: { command: 'x', timeout: 5 } },
+        /cannot take MCP server docs’s timeout/,
+      ],
+      [
+        { docs: { command: 'x', args: [1] } },
+        /cannot take MCP server docs’s args/,
+      ],
+      [
+        { docs: { url: 'https://example.com', headers: { a: 1 } } },
+        /docs’s headers/,
+      ],
+    ] as const)
+      expect(
+        geminiAdapter.roleRefusal({ ...noRole, mcpServers: servers }),
+      ).toMatch(why);
+    expect(
+      geminiAdapter.roleRefusal({
+        ...noRole,
+        mcpServers: {
+          docs: { type: 'sse', url: 'https://example.com/sse', headers: {} },
+          files: { type: 'stdio', command: 'files', args: [], env: { A: 'b' } },
+        },
+      }),
+    ).toBeNull();
+    expect(() =>
+      geminiTurnArgs({ ...base, providerSessionId: 'latest', entry }),
+    ).toThrow(RuntimeError);
+    expect(() => geminiTurnArgs({ ...base, resume: true, entry })).toThrow(
+      /must be a UUID/,
+    );
+  });
+
+  test('reads the session, the text around tools, a failure and the turn’s tokens at list price', () => {
+    const lines = [
+      { type: 'init', session_id: ID, model: 'auto' },
+      { type: 'message', role: 'user', content: 'do it' },
+      { type: 'message', role: 'assistant', content: 'Looking', delta: true },
+      { type: 'message', role: 'assistant', content: ' first.', delta: true },
+      {
+        type: 'tool_use',
+        tool_name: 'run_shell_command',
+        tool_id: 't1',
+        parameters: { command: 'ls' },
+      },
+      { type: 'tool_result', tool_id: 't1', status: 'success', output: 'a' },
+      { type: 'message', role: 'assistant', content: 'Done.', delta: true },
+      {
+        type: 'result',
+        status: 'success',
+        stats: {
+          total_tokens: 2660,
+          input_tokens: 2000,
+          output_tokens: 300,
+          cached: 500,
+          input: 1500,
+          models: {
+            // 600 input at $2, 400 cache reads at $0.20, 160 output (100
+            // and 60 of thinking) at $12 per million.
+            'gemini-3.1-pro-preview': {
+              total_tokens: 1160,
+              input_tokens: 1000,
+              output_tokens: 100,
+              cached: 400,
+              input: 600,
+            },
+            // A model the price list does not name is priced at nothing.
+            'gemini-unlisted': {
+              total_tokens: 1500,
+              input_tokens: 1000,
+              output_tokens: 200,
+              cached: 100,
+              input: 900,
+            },
+          },
+        },
+      },
+    ];
+    const reading = readGeminiOutput(
+      `${lines.map((line) => JSON.stringify(line)).join('\n')}\nnot json\n`,
+    );
+    expect(reading).toMatchObject({
+      sawInit: true,
+      providerSessionId: ID,
+      texts: ['Looking first.', 'Done.'],
+      result: { isError: false, subtype: 'success', text: 'Done.', errors: [] },
+    });
+    expect(reading.turnCostUsd).toBeCloseTo(0.0032, 10);
+
+    const failed = readGeminiOutput(
+      [
+        { type: 'init', session_id: ID, model: 'auto' },
+        { type: 'error', severity: 'warning', message: 'retrying' },
+        { type: 'error', severity: 'error', message: 'quota exhausted' },
+        {
+          type: 'result',
+          status: 'error',
+          error: { type: 'Error', message: 'request failed' },
+        },
+      ]
+        .map((line) => JSON.stringify(line))
+        .join('\n'),
+    );
+    expect(failed.result).toEqual({
+      isError: true,
+      subtype: 'error',
+      errors: ['quota exhausted', 'request failed'],
+    });
+    expect(failed.turnCostUsd).toBeUndefined();
+    // A turn the CLI ended before its result: its text still counts.
+    expect(
+      readGeminiOutput(
+        JSON.stringify({ type: 'message', role: 'assistant', content: 'half' }),
+      ),
+    ).toEqual({ sawInit: false, texts: ['half'] });
+  });
+
+  test('feeds a chat the assistant’s text once a tool or the result ends it, and each tool as it starts', () => {
+    const read = geminiFeedReader();
+    const feed = (event: unknown) => read(JSON.stringify(event));
+    expect(feed({ type: 'init', session_id: ID })).toEqual([]);
+    expect(
+      feed({
+        type: 'message',
+        role: 'assistant',
+        content: 'Reading',
+        delta: true,
+      }),
+    ).toEqual([]);
+    expect(
+      feed({
+        type: 'tool_use',
+        tool_name: 'read_file',
+        tool_id: 't1',
+        parameters: { file_path: 'a.ts' },
+      }),
+    ).toEqual([
+      { kind: 'text', text: 'Reading' },
+      { kind: 'tool', name: 'read_file', detail: 'a.ts' },
+    ]);
+    expect(feed({ type: 'message', role: 'user', content: 'x' })).toEqual([]);
+    feed({ type: 'message', role: 'assistant', content: 'All ', delta: true });
+    feed({ type: 'message', role: 'assistant', content: 'done.', delta: true });
+    expect(feed({ type: 'result', status: 'success' })).toEqual([
+      { kind: 'text', text: 'All done.' },
+    ]);
+    expect(read('not json')).toEqual([]);
+  });
+
+  test('runs no turn while the operator has system settings or system defaults a turn would leave out', () => {
+    const root = testTempDir('gemini-system-');
+    const settings = join(root, 'settings.json');
+    const env = { GEMINI_CLI_SYSTEM_SETTINGS_PATH: settings };
+    expect(geminiSystemFiles(env)).toEqual([
+      settings,
+      join(root, 'system-defaults.json'),
+    ]);
+    expect(geminiSystemFiles({}, 'darwin')).toEqual([
+      '/Library/Application Support/GeminiCli/settings.json',
+      '/Library/Application Support/GeminiCli/system-defaults.json',
+    ]);
+    expect(geminiSystemFiles({}, 'linux')[0]).toBe(
+      '/etc/gemini-cli/settings.json',
+    );
+    expect(geminiSystemFilesRefusal(env)).toBeNull();
+    writeFileSync(join(root, 'system-defaults.json'), '{}');
+    expect(geminiAdapter.hostRefusal(env)).toMatch(
+      /system-defaults\.json\) would be left out of each turn/,
+    );
+    // Defaults the operator names themselves stay with every turn.
+    expect(
+      geminiSystemFilesRefusal({
+        ...env,
+        GEMINI_CLI_SYSTEM_DEFAULTS_PATH: join(root, 'system-defaults.json'),
+      }),
+    ).toBeNull();
+    writeFileSync(settings, '{}');
+    expect(geminiSystemFilesRefusal(env)).toContain(settings);
+    expect(
+      geminiAdapter.available(() => ({ code: 0, stdout: '', stderr: '' }), env),
+    ).toMatchObject({
+      available: false,
+      reason: expect.stringContaining(settings),
+    });
+  });
+
+  test('is available when installed and signed in with an API key or Google, in its own home when set', () => {
+    const root = testTempDir('gemini-login-');
+    const quiet = {
+      HOME: root,
+      GEMINI_CLI_SYSTEM_SETTINGS_PATH: join(root, 'none.json'),
+    };
+    const version =
+      (code: number, stderr = ''): Runner =>
+      () => ({ code, stdout: code ? '' : '0.74.1\n', stderr });
+    expect(geminiAdapter.available(version(127, 'ENOENT'), quiet)).toEqual({
+      available: false,
+      reason: 'the gemini CLI is not installed',
+    });
+    expect(geminiAdapter.available(version(0), quiet)).toEqual({
+      available: false,
+      reason:
+        'the gemini CLI is not signed in (run gemini to sign in, or set GEMINI_API_KEY)',
+    });
+    expect(
+      geminiAdapter.available(version(0), { ...quiet, GEMINI_API_KEY: 'k' }),
+    ).toEqual({ available: true });
+    mkdirSync(join(root, '.gemini'));
+    writeFileSync(join(root, '.gemini', 'oauth_creds.json'), '{}');
+    // An empty object is no sign-in.
+    expect(hasGeminiLogin({}, root)).toBeNull();
+    writeFileSync(
+      join(root, '.gemini', 'google_accounts.json'),
+      '{"active":"someone@example.com"}',
+    );
+    expect(hasGeminiLogin({}, root)).toBe('google');
+    expect(geminiAdapter.available(version(0), quiet)).toEqual({
+      available: true,
+    });
+    // GEMINI_CLI_HOME is the CLI's home in place of HOME.
+    expect(
+      hasGeminiLogin({ GEMINI_CLI_HOME: join(root, 'elsewhere') }, root),
+    ).toBeNull();
+    expect(geminiAdapter.available(version(1), quiet)).toMatchObject({
+      available: false,
+      reason: 'gemini --version failed (exit 1)',
+    });
+  });
+
+  test('a turn drops the nesting variables and the trust override, and keeps the operator’s system settings path for the host check', () => {
+    expect(
+      geminiTurnEnv(
+        {
+          PATH: '/bin',
+          GEMINI_CLI_IN_SHELL: '1',
+          GEMINI_CLI_NESTED_SESSION: '1',
+          GEMINI_CLI_TRUST_WORKSPACE: 'false',
+          GEMINI_CLI_SYSTEM_SETTINGS_PATH: '/etc/own.json',
+        },
+        { CREWMILL_SESSION_ID: 's' },
+      ),
+    ).toEqual({
+      PATH: '/bin',
+      GEMINI_CLI_SYSTEM_SETTINGS_PATH: '/etc/own.json',
+      CREWMILL_SESSION_ID: 's',
+    });
+  });
+
+  test('knows no CLI version until the contract test passes on one', () => {
+    expect(geminiAdapter.version('0.74.1\n')).toBe('0.74.1');
+    expect(knownVersion(geminiAdapter, '0.74.1')).toBe(false);
+  });
+});
+
+const GEMINI = {
+  provider: 'gemini',
+  model: 'gemini-3.1-pro-preview',
+  thinking: 'high',
+  mode: 'yolo',
+};
+// 600 input at $2, 400 cache reads at $0.20, 160 output at $12 per million.
+const GEMINI_TURN_COST = 0.0032;
+
+describe('the supervisor with the Gemini CLI', () => {
+  const geminiEnv = (t: ReturnType<typeof setup>) =>
+    readFileSync(join(t.state, 'gemini-env.jsonl'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, string | undefined>);
+
+  test('fixes the session ID up front, gives the role exactly its servers, and resumes it', async () => {
+    const servers = { docs: { type: 'http', url: 'https://example.com/mcp' } };
+    const t = setup({
+      version: 1,
+      roles: { builder: { mcpServers: servers } },
+    });
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'first task',
+    }).id!;
+    const fixed = t.store.read(id).provider.sessionId;
+    expect(fixed).toMatch(/^[0-9a-f-]{36}$/);
+    const supervisor = t.supervisor();
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    const first = t.readCalls()[0]!;
+    expect(first.prompt).toBe('first task');
+    expect(first.cwd).toBe(t.work);
+    expect(first.env).toEqual({ CREWMILL_SESSION_ID: id });
+    expect(first.args).toEqual(
+      expect.arrayContaining(['--session-id', fixed, '--skip-trust']),
+    );
+    const allowed = first.args.indexOf('--allowed-mcp-server-names');
+    expect(first.args[allowed + 1]).toBe('docs');
+    expect(first.args[first.args.indexOf('--policy') + 1]).toBe(
+      t.store.turnPath(id, 1),
+    );
+    // The CLI's system settings are the session's role file, and it is told
+    // nothing of the supervisor's own trust choice.
+    const [env] = geminiEnv(t);
+    expect(env).toEqual({ settings: t.store.mcpConfigPath(id) });
+    expect(JSON.parse(readFileSync(t.store.mcpConfigPath(id), 'utf8'))).toEqual(
+      { mcpServers: servers },
+    );
+    const record = t.store.read(id);
+    expect(record).toMatchObject({
+      provider: { sessionId: fixed, started: true },
+      lastTurn: { n: 1, outcome: 'completed' },
+    });
+    expect(record.costUsd).toBeCloseTo(GEMINI_TURN_COST, 10);
+
+    t.runtime().send(id, 'second task');
+    await until(
+      supervisor,
+      () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
+    );
+    const second = t.readCalls()[1]!;
+    expect(second.args[second.args.indexOf('--resume') + 1]).toBe(fixed);
+    expect(second.args).not.toContain('--session-id');
+    expect(t.runtime().inspect(id).cost).toBeCloseTo(2 * GEMINI_TURN_COST, 10);
+    expect(t.runtime().logs(id, 10).messages).toEqual([
+      expect.objectContaining({ type: 'user_message', text: 'first task' }),
+      expect.objectContaining({
+        type: 'assistant_message',
+        text: 'echo: first task',
+      }),
+      expect.objectContaining({ type: 'user_message', text: 'second task' }),
+      expect.objectContaining({
+        type: 'assistant_message',
+        text: 'echo: second task',
+      }),
+    ]);
+    expect(t.lines).toEqual([]);
+  });
+
+  test('interrupt stops the turn and its tool in a group of its own, prices the stopped turn, and the next turn resumes', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'SLEEP on it',
+    }).id!;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => existsSync(join(t.state, 'tool')));
+    const turn = t.store.read(id).turn!;
+    const tool = Number(readFileSync(join(t.state, 'tool'), 'utf8'));
+    expect(alive(turn.pid) && alive(tool)).toBe(true);
+    runtime.send(id, 'stop and look at this', 'interrupt');
+    await until(
+      supervisor,
+      () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
+    );
+    expect(alive(turn.pid)).toBe(false);
+    expect(alive(tool)).toBe(false);
+    const record = t.store.read(id);
+    expect(record).toMatchObject({
+      status: 'idle',
+      provider: { started: true },
+      lastTurn: { n: 2, outcome: 'completed' },
+    });
+    const second = t.readCalls()[1]!;
+    expect(second.args[second.args.indexOf('--resume') + 1]).toBe(
+      record.provider.sessionId,
+    );
+    const log = readFileSync(t.store.logPath(id), 'utf8');
+    expect(log).toMatch(/turn 1 interrupted, \$0\.0032/);
+    expect(log).toContain('assistant: Running it.');
+    expect(record.costUsd).toBeCloseTo(2 * GEMINI_TURN_COST, 10);
+  });
+
+  test('a session the CLI has no record of is held with its ID forgotten, and resume starts one the CLI names', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'first task',
+    }).id!;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    const gone = t.store.read(id).provider.sessionId;
+    rmSync(join(t.state, gone));
+    t.runtime().send(id, 'second task');
+    await until(supervisor, () => t.store.read(id).status === 'failed');
+    const reason = `has no record of its session ${gone}, so the session starts a new one at its next turn`;
+    expect(t.store.read(id)).toMatchObject({
+      provider: { sessionId: '', started: false },
+      held: expect.stringContaining(reason),
+    });
+    expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
+      'second task',
+    ]);
+    t.runtime().resume(id, 'carry on');
+    await until(
+      supervisor,
+      () => t.store.read(id).status === 'idle' && !t.store.read(id).turn,
+    );
+    const last = t.readCalls().at(-1)!;
+    expect(last.args).not.toContain('--resume');
+    expect(last.args).not.toContain('--session-id');
+    expect(last.prompt).toContain('second task');
+    const fresh = t.store.read(id).provider;
+    expect(fresh.started).toBe(true);
+    expect(fresh.sessionId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(fresh.sessionId).not.toBe(gone);
+  });
+
+  test('a turn at the account’s limit fails the session with the CLI’s message and keeps the session for a resume', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'LIMIT reached',
+    }).id!;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => t.store.read(id).status === 'failed');
+    const record = t.store.read(id);
+    expect(record.reason).toMatch(/You have exhausted your capacity/);
+    expect(record.provider.started).toBe(true);
+    expect(record.costUsd).toBeCloseTo(GEMINI_TURN_COST, 10);
+    t.runtime().resume(id, 'limit reset, carry on');
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    const resumed = t.readCalls()[1]!.args;
+    expect(resumed[resumed.indexOf('--resume') + 1]).toBe(
+      record.provider.sessionId,
+    );
+  });
+
+  test('is refused at start and held at a turn while the operator has system settings a turn would leave out', async () => {
+    const t = setup();
+    const settings = t.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH!;
+    const start = () =>
+      t.runtime().start({
+        role: 'builder',
+        entry: GEMINI,
+        workspace: t.work,
+        prompt: 'task',
+      }).id!;
+    writeFileSync(settings, '{}');
+    expect(start).toThrow(/would be left out of each turn/);
+    rmSync(settings);
+    const id = start();
+    writeFileSync(settings, '{}');
+    const supervisor = t.supervisor();
+    await until(supervisor, () => !!t.store.read(id).held);
+    expect(t.store.read(id).held).toContain(settings);
+    expect(t.readCalls()).toEqual([]);
+    rmSync(settings);
+    t.runtime().resume(id, 'carry on');
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    expect(t.readCalls()).toHaveLength(1);
   });
 });
