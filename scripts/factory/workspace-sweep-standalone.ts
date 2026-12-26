@@ -27,6 +27,7 @@
 //     (`crewmill workspace-sweep release <workspace>`), and then its changes
 //     are saved under `kept-changes/` in the installation home first;
 //   - one summary line to the lead only when something was removed or archived.
+import { projectHome, readRegistry, registryPath } from './projects.ts';
 import { holds } from './workspace-holds.ts';
 import { createHash } from 'node:crypto';
 import {
@@ -188,6 +189,7 @@ interface State {
 }
 
 interface Evidence {
+  holdDirs: string[];
   sessionStore: SessionStore;
   workspaceStore: WorkspaceStore;
   /** The workspace records not yet archived. */
@@ -316,6 +318,19 @@ function checkRoot(deps: WorkspaceSweepDeps): string | null {
 /** Every record, session, worktree and open file; a reason to refuse when any cannot be read. */
 function gather(deps: WorkspaceSweepDeps): Evidence | string {
   const home = homeOf(deps);
+  // Recycle writes per project, but the installation sweeps all worktrees.
+  const homes = new Set([home, deps.paths.root]);
+  try {
+    const registry = readRegistry(home);
+    if (registry) {
+      for (const entry of registry.projects)
+        homes.add(projectHome(home, entry));
+    } else if (existsSync(registryPath(home))) {
+      return 'the project registry could not be read';
+    }
+  } catch {
+    return 'the project registry could not be read';
+  }
   const sessionStore = createSessionStore({ home, now: deps.now });
   const workspaceStore = createWorkspaceStore({
     home,
@@ -368,6 +383,7 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
   const read = readOpenFiles(deps.run, deps.cwd);
   if (typeof read === 'string') return read;
   return {
+    holdDirs: Array.from(homes, (root) => join(root, holds)),
     sessionStore,
     workspaceStore,
     records,
@@ -590,7 +606,14 @@ function judgeGroup(
   // workspace on that worktree until the lead resolves the hold.
   if (
     group.members.some((one) =>
-      existsSync(join(deps.paths.root, holds, one.id)),
+      evidence.holdDirs.some((dir) => {
+        try {
+          deps.lstat(join(dir, one.id));
+          return true;
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+        }
+      }),
     )
   )
     return { keep: 'held by recycle', finished: false };

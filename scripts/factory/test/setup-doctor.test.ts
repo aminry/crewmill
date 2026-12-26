@@ -148,6 +148,19 @@ function doctorDeps(
   };
 }
 
+test('doctor still reports the project home when the holds directory is unreadable', async () => {
+  const { checkout, home } = world();
+  writeFileSync(join(home, 'recycle-held-workspaces'), 'invalid');
+  const { deps, out } = doctorDeps(
+    [createStateStep({ loadKeys: keys, checkout })],
+    home,
+    exposureRunner([]),
+  );
+  expect(await runDoctorSteps(deps)).toBe(0);
+  expect(out.join('\n')).toContain('unreadable workspace holds directory');
+  expect(out.join('\n')).toContain('project home ' + home);
+});
+
 test('doctor names a finished workspace held by recycle without failing setup', async () => {
   const { checkout, home } = world();
   const dir = join(home, 'recycle-held-workspaces');
