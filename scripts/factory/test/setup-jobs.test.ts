@@ -1371,7 +1371,7 @@ describe('jobs validation and crewmill doctor', () => {
       JSON.stringify({
         home: '.local/share/old-factory',
         configDir: '.config/old-factory',
-        jobPrefix: 'io.example.old.',
+        jobPrefix: 'io.example.old-',
         repo: 'acme/old-repo',
       }),
     );
@@ -1423,13 +1423,13 @@ describe('jobs validation and crewmill doctor', () => {
     ).toBe(0);
     const preview = out.join('\n');
     expect(preview).toContain(
-      'installation: default (job prefix io.example.old.)',
+      'installation: default (job prefix io.example.old-)',
     );
-    expect(preview).toContain('label: io.example.old.watch');
+    expect(preview).toContain('label: io.example.old-watch');
     expect(preview).toContain(
-      `plist: ${launchdPlistPath(userHome, 'io.example.old.watch')}`,
+      `plist: ${launchdPlistPath(userHome, 'io.example.old-watch')}`,
     );
-    expect(preview).toContain('label: io.example.old.recycle');
+    expect(preview).toContain('label: io.example.old-recycle');
     registerInstallation(
       'demo',
       join(userHome, '.local/share/crewmill-demo'),
@@ -1439,6 +1439,20 @@ describe('jobs validation and crewmill doctor', () => {
     out.length = 0;
     expect(await runDoctorSteps(deps)).toBe(1);
     expect(out.join('\n')).toContain('io.github.crewmill-demo.watch');
+    expect(out.join('\n')).toContain('FACTORY_INSTALLATION=demo ');
+    writePlist(userHome, 'io.example.old-workspace-sweep');
+    out.length = 0;
+    await runDoctorSteps(deps);
+    expect(out.join('\n')).not.toContain('FACTORY_INSTALLATION=workspace ');
+    writePlist(userHome, 'io.example.old-demo-workspace-sweep');
+    writePlist(userHome, 'io.example.old-demo-contract-runs');
+    out.length = 0;
+    expect(await runDoctorSteps(deps)).toBe(1);
+    expect(out.join('\n')).toContain('io.example.old-demo-workspace-sweep');
+    expect(out.join('\n')).toContain('io.example.old-demo-contract-runs');
+    expect(out.join('\n')).not.toContain(
+      'FACTORY_INSTALLATION=demo-workspace ',
+    );
     expect(out.join('\n')).toContain('FACTORY_INSTALLATION=demo ');
   });
 });

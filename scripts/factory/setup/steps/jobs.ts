@@ -516,7 +516,7 @@ export function createJobsStep(
         });
       }
       const userHome = context.userHome ?? context.env.HOME ?? homedir();
-      const targets = new Map([[facts.installation, facts.prefix]]);
+      const targets = new Map([[facts.prefix, facts.installation]]);
       if (!facts.installation) {
         let entries: ReturnType<typeof readInstallations>['installations'] = [];
         try {
@@ -537,31 +537,42 @@ export function createJobsStep(
             name,
             join(home, 'product'),
           );
-          targets.set(name, settings.prefix);
+          targets.set(settings.prefix, name);
         }
         // An earlier uninstall may have released the registry entry first.
         const suffixes = new Set(
           FACTORY_JOBS.flatMap((job) => job.agents.map((agent) => agent.name)),
         );
+        const longestFirst = [...suffixes].sort((a, b) => b.length - a.length);
+        const bases = new Set([CREWMILL_JOB_PREFIX, facts.prefix]);
         for (const label of scheduler.labels()) {
-          for (const base of new Set([CREWMILL_JOB_PREFIX, facts.prefix])) {
+          for (const base of bases) {
+            if (
+              label.startsWith(base) &&
+              suffixes.has(label.slice(base.length))
+            )
+              continue;
             const stem = jobPrefixWithName(base, '');
             const start = stem.slice(0, -1);
             if (!label.startsWith(start)) continue;
-            const split = label.lastIndexOf(stem.slice(-1));
-            if (!suffixes.has(label.slice(split + 1))) continue;
-            const name = label.slice(start.length, split);
+            const suffix = longestFirst.find((agent) =>
+              label.endsWith(stem.slice(-1) + agent),
+            );
+            if (!suffix) continue;
+            const name = label.slice(
+              start.length,
+              label.length - suffix.length - 1,
+            );
             try {
               checkInstallationName(name);
             } catch {
               continue;
             }
-            if (!targets.has(name))
-              targets.set(name, jobPrefixWithName(base, name));
+            targets.set(jobPrefixWithName(base, name), name);
           }
         }
       }
-      for (const [installation, prefix] of targets) {
+      for (const [prefix, installation] of targets) {
         const wrapper = join(
           userHome,
           '.local/bin',
