@@ -46,6 +46,7 @@ function fixture() {
     'app-release.py',
     'project-cli.ts',
     'project-bootstrap.ts',
+    'compile-cache.ts',
     'legacy-installation.ts',
     'installation.ts',
   ]) {
@@ -281,6 +282,7 @@ function scheduledTick(job: string) {
     symlinkSync(join(source, '../../node_modules'), join(path, 'node_modules'));
     for (const file of [
       'project-bootstrap.ts',
+      'compile-cache.ts',
       'legacy-installation.ts',
       'installation.ts',
       'project-file.ts',

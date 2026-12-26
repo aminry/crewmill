@@ -18,10 +18,11 @@ import {
   reviewSessionSettings,
 } from './project-operations.ts';
 import {
+  defaultBranch,
   FACTORY_CI,
   FACTORY_CONFIG,
   PRODUCT_DIR,
-  ownProjectRevision,
+  settingsRevision,
 } from './project-bootstrap.ts';
 import { installationName, pathsWithName } from './installation.ts';
 import { loadProjectSnapshot } from './project-file.ts';
@@ -55,13 +56,16 @@ export type {
 } from './project-types.ts';
 export { FACTORY_CI };
 
-// The factory's own project is read at the running app's commit (project-bootstrap.ts).
+// The project file is read at the tip of the checkout's default branch, or,
+// for the factory's own project, at the running app's commit on that branch;
+// the legacy files at the same tip, resolved once for both (settingsRevision
+// and settingsBranch in project-bootstrap.ts).
 const {
   config: defaults,
   commit,
   deprecations,
   warnings,
-} = loadProjectSnapshot(PRODUCT_DIR, ownProjectRevision(PRODUCT_DIR));
+} = loadProjectSnapshot(PRODUCT_DIR, settingsRevision());
 // Legacy entrypoints stay on the one existing installation if the product
 // configuration moves ahead of the Mac cutover. Custom projects keep their paths.
 const legacy = legacyInstallation();
@@ -392,8 +396,9 @@ export function installationJobPrefix(root: string): string | undefined {
   if (home === projectHome && PRODUCT_DIR === checkout)
     return FACTORY_JOB_PREFIX;
   try {
-    const { config: rootConfig } = loadProjectSnapshot(checkout);
-    const legacy = loadLegacyInstallation(checkout);
+    const tip = defaultBranch(checkout);
+    const { config: rootConfig } = loadProjectSnapshot(checkout, tip);
+    const legacy = loadLegacyInstallation(checkout, undefined, () => tip);
     if (legacy?.repo === rootConfig.product.repo.toLowerCase())
       return undefined;
     const selected = selectLegacyInstallation({
