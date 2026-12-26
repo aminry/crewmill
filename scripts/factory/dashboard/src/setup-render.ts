@@ -9,6 +9,7 @@ import { DASHBOARD_NAME } from '../../project.ts';
 import { printable } from '../../printable.ts';
 import { ago, type Clock } from './format.ts';
 import { esc, renderSwitcher, wordmark } from './render.ts';
+import type { ApplyOutcome, ApplyStatus } from './setup-apply.ts';
 import type {
   PlanApproval,
   PlanQuestion,
@@ -48,9 +49,20 @@ const CALLER_WORDS: Record<SetupPlan['caller'], string> = {
 };
 
 /** What the view holds, for the page's script. */
-export type SetupState = 'unread' | 'running' | 'ok' | 'error';
+export type SetupState = 'unread' | 'running' | 'applying' | 'ok' | 'error';
 
-export function setupState(status: SetupStatus): SetupState {
+/** Apply as one listener shows it: the buttons only where the owner's passkey works. */
+export interface ApplyView {
+  status: ApplyStatus;
+  /** The tailnet page, where Apply asks for the owner's passkey. */
+  interactive: boolean;
+}
+
+export function setupState(
+  status: SetupStatus,
+  apply?: ApplyStatus,
+): SetupState {
+  if (apply?.running) return 'applying';
   if (status.running !== null) return 'running';
   if (!status.last) return 'unread';
   return status.last.ok ? 'ok' : 'error';
@@ -117,14 +129,69 @@ function changes(step: PlanStep) {
     .join('')}</ol>`;
 }
 
-function stepCard(step: PlanStep, index: number, plan: SetupPlan) {
+const OUTCOME: Record<
+  ApplyOutcome['outcome'],
+  { mark: string; label: string; words: string }
+> = {
+  applied: { mark: 'done', label: 'Done', words: 'Applied' },
+  stale: {
+    mark: 'wrong',
+    label: 'Went wrong',
+    words:
+      'Not applied: the plan changed before it ran. Refresh and check the new preview before applying again. Asked',
+  },
+  refused: {
+    mark: 'wrong',
+    label: 'Went wrong',
+    words: 'Refused by setup. Asked',
+  },
+  failed: { mark: 'wrong', label: 'Went wrong', words: 'Failed. Started' },
+};
+
+/** The latest apply of this step: what happened, with its output. */
+function applyResult(result: ApplyOutcome, step: PlanStep, now: number) {
+  const said = OUTCOME[result.outcome];
+  const output = result.output
+    ? `<details data-key="apply:${text(step.id)}"${result.outcome === 'applied' ? '' : ' open'}><summary>Output of crewmill setup</summary><pre class="setup-detail">${lines(result.output)}</pre></details>`
+    : '';
+  return `<div class="setup-result ${result.outcome}" role="status"><p><span class="mark ${said.mark}" role="img" aria-label="${said.label}"></span><span>${said.words} ${rel(result.started, now)} with the passkey of ${text(result.device)}, for plan <span class="mono">${text(result.digest)}</span>.</span></p>${output}</div>`;
+}
+
+/** Apply for one step: the running apply, the button, or where to find it. */
+function applyBlock(step: PlanStep, apply: ApplyView | undefined, now: number) {
+  if (!apply) return '';
+  const running = apply.status.running;
+  const parts: string[] = [];
+  if (running?.step === step.id)
+    parts.push(
+      `<p class="setup-status" role="status"><span class="mark running" aria-hidden="true"></span><span>Applying plan <span class="mono">${text(running.digest)}</span> with the passkey of ${text(running.device)}, since ${rel(running.started, now)}.</span></p>`,
+    );
+  else if (step.digest && step.changes?.length)
+    parts.push(
+      apply.interactive
+        ? `<div class="setup-apply-row"><button type="button" class="setup-apply" data-step="${text(step.id)}" data-digest="${text(step.digest)}"${running ? ' disabled' : ''}>Apply</button><p class="muted">Makes exactly the ${plural(step.changes.length, 'change')} above (plan <span class="mono">${text(step.digest)}</span>), with your passkey.</p></div><p class="setup-apply-status" role="alert" hidden></p>`
+        : `<p class="setup-apply-note muted">Apply this step from the dashboard on the tailnet, with the owner’s passkey (plan <span class="mono">${text(step.digest)}</span>).</p>`,
+    );
+  const result = apply.status.results[step.id];
+  if (result && running?.step !== step.id)
+    parts.push(applyResult(result, step, now));
+  return parts.join('');
+}
+
+function stepCard(
+  step: PlanStep,
+  index: number,
+  plan: SetupPlan,
+  apply: ApplyView | undefined,
+  now: number,
+) {
   const found = step.detected.lines.length
     ? `<ul class="setup-lines">${step.detected.lines.map((line) => `<li>${text(line)}</li>`).join('')}</ul>`
     : '<p class="empty">Nothing to report.</p>';
   const questions = step.questions.length
     ? `<h4 class="kicker">Questions</h4><ul class="setup-questions">${step.questions.map((item) => question(item, plan.answers)).join('')}</ul>`
     : '';
-  return `<li class="sheet setup-step" data-key="${text(step.id)}"><header class="setup-step-head"><span class="setup-n">${index + 1}</span><div class="setup-step-title"><h3>${text(step.title)}</h3><p class="muted mono">${text(step.id)}</p></div>${stepChip(step)}</header><div class="setup-step-body"><h4 class="kicker">Found</h4>${found}${questions}<h4 class="kicker">Changes</h4>${changes(step)}${approvalNote(step, step.approval)}</div></li>`;
+  return `<li class="sheet setup-step" data-key="${text(step.id)}"><header class="setup-step-head"><span class="setup-n">${index + 1}</span><div class="setup-step-title"><h3>${text(step.title)}</h3><p class="muted mono">${text(step.id)}</p></div>${stepChip(step)}</header><div class="setup-step-body"><h4 class="kicker">Found</h4>${found}${questions}<h4 class="kicker">Changes</h4>${changes(step)}${approvalNote(step, step.approval)}${applyBlock(step, apply, now)}</div></li>`;
 }
 
 function summary(plan: SetupPlan) {
@@ -145,7 +212,11 @@ function summary(plan: SetupPlan) {
  * or why the latest read failed. A failed read shows no steps, not even the
  * last good plan's, so the page never passes off an old plan as the current one.
  */
-export function renderSetupView(status: SetupStatus, clock: Clock) {
+export function renderSetupView(
+  status: SetupStatus,
+  clock: Clock,
+  apply?: ApplyView,
+) {
   const { now } = clock;
   // A narrow screen never breaks a flag at its hyphens; a long repository
   // name may still wrap anywhere.
@@ -161,7 +232,7 @@ export function renderSetupView(status: SetupStatus, clock: Clock) {
     return `${reading}<div class="truth setup-error" role="alert"><span class="mark wrong" role="img" aria-label="Went wrong"></span><div><p>${command} failed, as of ${rel(last.at, now)}, so no steps are shown:</p><pre class="setup-detail">${lines(last.error)}</pre></div></div>`;
   const { plan } = last;
   const age = `<p class="setup-age">Read with ${command} ${CALLER_WORDS[plan.caller]}, as of ${rel(last.at, now)}. ${summary(plan)}.</p>`;
-  return `${reading}${age}<ol class="setup-steps">${plan.steps.map((step, index) => stepCard(step, index, plan)).join('')}</ol>`;
+  return `${reading}${age}<ol class="setup-steps">${plan.steps.map((step, index) => stepCard(step, index, plan, apply, now)).join('')}</ol>`;
 }
 
 const BACK_ICON =
@@ -172,6 +243,18 @@ export interface SetupPageOptions {
   project?: string;
   /** Every project with what waits for the owner in it, when the installation has several. */
   projects?: readonly { id: string; needs: number }[];
+  /** Apply, when the dashboard can apply a step with the owner's passkey. */
+  apply?: ApplyView;
+}
+
+/** What the page says it does, by what this listener can do. */
+function lede(repo: string, apply: ApplyView | undefined) {
+  const what = `What setup finds for ${text(repo)}, what it still asks and the exact changes it would make.`;
+  if (apply?.interactive)
+    return `${what} Apply makes one step’s changes with your passkey; setup checks the plan again just before, and refuses one that changed.`;
+  if (apply)
+    return `${what} Here it only reads the plan; Apply, with the owner’s passkey, is on the dashboard on the tailnet.`;
+  return `${what} This page only reads the plan; the lead or the owner’s terminal makes the changes.`;
 }
 
 export function renderSetupPage(
@@ -210,8 +293,8 @@ export function renderSetupPage(
 <main>
 <section class="block setup" aria-labelledby="setup-title">
 <header class="head"><h1 class="title" id="setup-title">Setup</h1><button type="button" class="setup-refresh" id="setup-refresh">Refresh</button></header>
-<p class="setup-lede muted">What setup finds for ${text(status.repo)}, what it still asks and the exact changes it would make. This page only reads the plan; the lead or the owner’s terminal makes the changes.</p>
-<div id="setup-view" data-state="${setupState(status)}" aria-live="polite">${renderSetupView(status, clock)}</div>
+<p class="setup-lede muted">${lede(status.repo, options.apply)}</p>
+<div id="setup-view" data-state="${setupState(status, options.apply?.status)}" aria-live="polite">${renderSetupView(status, clock, options.apply)}</div>
 </section>
 </main>
 </body>

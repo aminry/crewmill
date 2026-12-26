@@ -23,7 +23,7 @@ import { Alerts } from './src/alerts.ts';
 import { ProjectAnswers } from './src/project-answers.ts';
 import { createDashboard, type DashboardProject } from './src/http.ts';
 import { OwnerDevices } from './src/owner-devices.ts';
-import { planCommand, SetupPlans } from './src/setup-plan.ts';
+import { projectSetup } from './src/setup-apply.ts';
 import { Store } from './src/store.ts';
 import { factoryPaths, sameFolder } from '../log.ts';
 import { PRODUCT_REPO } from '../project.ts';
@@ -130,16 +130,15 @@ const projects: DashboardProject[] = homes.map(
       }),
       answers,
       // The setup page reads the plan with this release's own command, in
-      // the project's environment, only when the owner asks for it.
-      setup: new SetupPlans({
+      // the project's environment, only when the owner asks for it; on the
+      // tailnet, Apply runs one step with the owner's passkey.
+      ...projectSetup({
+        script: join(here, '..', 'factory.ts'),
         repo,
+        env,
+        cwd: env.FACTORY_PRODUCT_DIR,
+        origin: config.tailnetOrigin,
         now: fixed === undefined ? undefined : () => fixed,
-        run: planCommand({
-          script: join(here, '..', 'factory.ts'),
-          repo,
-          env,
-          cwd: env.FACTORY_PRODUCT_DIR,
-        }),
       }),
     };
   },

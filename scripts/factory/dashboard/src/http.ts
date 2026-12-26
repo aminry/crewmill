@@ -10,6 +10,8 @@
  *   GET /setup            the setup page: the project's setup plan, read-only
  *   GET /api/setup        that page's view as JSON, while a read is going
  *   POST /api/setup/refresh   read the setup plan again (same-origin only)
+ *   POST /api/setup/apply/challenge, /api/setup/apply   apply one step's
+ *                         shown plan with the owner's passkey (tailnet only)
  *   GET /api/push/key     the public key a browser subscribes with
  *   POST /api/push/subscribe, /api/push/unsubscribe   phone alerts on or off
  *   GET /sw.js, /manifest.webmanifest, /assets/*, /fonts/*   static files
@@ -34,6 +36,7 @@ import { refusalLogger, type AnswerRoutes } from './answers.ts';
 import type { OwnerDevices } from './owner-devices.ts';
 import { readSubscription } from './push.ts';
 import { renderPage, renderSwitcher } from './render.ts';
+import type { SetupApply } from './setup-apply.ts';
 import type { SetupPlans } from './setup-plan.ts';
 import {
   renderSetupPage,
@@ -51,6 +54,8 @@ export interface DashboardProject {
   answers?: AnswerRoutes;
   /** The project's setup plan, for the setup page; without it there is no page. */
   setup?: SetupPlans;
+  /** Apply on the setup page with the owner's passkey; tailnet only. */
+  setupApply?: SetupApply;
 }
 
 export interface DashboardOptions {
@@ -104,6 +109,10 @@ const STATIC: Record<string, { file: string; type: string }> = {
   },
   '/assets/time.js': {
     file: 'time.js',
+    type: 'text/javascript; charset=utf-8',
+  },
+  '/assets/webauthn.js': {
+    file: 'webauthn.js',
     type: 'text/javascript; charset=utf-8',
   },
   '/assets/setup.js': {
@@ -233,6 +242,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     .update(files.get('/assets/alerts.js')!.body)
     .update(files.get('/assets/passkey.js')!.body)
     .update(files.get('/assets/setup.js')!.body)
+    .update(files.get('/assets/webauthn.js')!.body)
     .digest('hex')
     .slice(0, 12);
 
@@ -290,12 +300,22 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     timeZone: project.store.options.timeZone,
   });
 
+  /** What the setup page shows of Apply on this listener. */
+  const applyFor = (listener: Listener, project: DashboardProject) =>
+    project.setupApply
+      ? {
+          status: project.setupApply.status(),
+          interactive: listener === 'tailnet',
+        }
+      : undefined;
+
   /** The setup page's view, for its script. */
-  function setupPayload(project: DashboardProject) {
+  function setupPayload(listener: Listener, project: DashboardProject) {
     const status = project.setup!.status();
+    const apply = applyFor(listener, project);
     return JSON.stringify({
-      state: setupState(status),
-      html: renderSetupView(status, clockOf(project)),
+      state: setupState(status, apply?.status),
+      html: renderSetupView(status, clockOf(project), apply),
     });
   }
 
@@ -409,6 +429,12 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       listener === 'tailnet' &&
       hasAnswers &&
       ASK_POST_ROUTES.has(pathname);
+    // Apply runs setup with the owner's passkey: tailnet only, as answers.
+    const applyPost =
+      req.method === 'POST' &&
+      listener === 'tailnet' &&
+      projects.some(({ setupApply }) => setupApply) &&
+      APPLY_POST_ROUTES.has(pathname);
     const devicePost =
       req.method === 'POST' &&
       listener === 'tailnet' &&
@@ -418,7 +444,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     // Reading the setup plan again runs a command, so only the page asks.
     const setupPost =
       req.method === 'POST' && pathname === '/api/setup/refresh';
-    const post = pushPost || askPost || devicePost || setupPost;
+    const post = pushPost || askPost || applyPost || devicePost || setupPost;
     if (req.method !== 'GET' && !head && !post) {
       send(
         res,
@@ -447,6 +473,17 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       requested === null || !several
         ? projects[0]!
         : projects.find(({ id }) => id === requested);
+    if (applyPost) {
+      if (!project?.setupApply) {
+        req.resume();
+        send(res, 404, 'text/plain; charset=utf-8', 'Not found.\n', {
+          'Cache-Control': 'no-store',
+        });
+        return;
+      }
+      void receivePasskey(path, req, res, undefined, project.setupApply);
+      return;
+    }
     if (askPost || devicePost) {
       const target =
         askPost && requested !== null && projects[0]!.id
@@ -504,7 +541,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         res,
         202,
         'application/json; charset=utf-8',
-        setupPayload(project),
+        setupPayload(listener, project),
         noStore,
       );
       return;
@@ -595,7 +632,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             res,
             200,
             'application/json; charset=utf-8',
-            setupPayload(project!),
+            setupPayload(listener, project!),
             noStore,
             head,
           );
@@ -609,15 +646,18 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             project!.setup.status(),
             clockOf(project!),
             assetVersion,
-            several
-              ? {
-                  project: project!.id,
-                  projects: projects.map((one) => ({
-                    id: one.id,
-                    needs: viewsFor(listener, one)?.needs ?? 0,
-                  })),
-                }
-              : {},
+            {
+              ...(several
+                ? {
+                    project: project!.id,
+                    projects: projects.map((one) => ({
+                      id: one.id,
+                      needs: viewsFor(listener, one)?.needs ?? 0,
+                    })),
+                  }
+                : {}),
+              apply: applyFor(listener, project!),
+            },
           ),
           noStore,
           head,
@@ -779,11 +819,15 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     req: IncomingMessage,
     res: ServerResponse,
     answers?: AnswerRoutes,
+    setupApply?: SetupApply,
   ) {
-    const origin = answers?.origin ?? options.ownerDevices!.origin;
+    const origin =
+      answers?.origin ?? setupApply?.origin ?? options.ownerDevices!.origin;
     const refuse = answers
       ? answers.recordRefusal.bind(answers)
-      : deviceRefusal;
+      : setupApply
+        ? setupApply.recordRefusal
+        : deviceRefusal;
     const json = (status: number, value: unknown) =>
       send(
         res,
@@ -825,6 +869,14 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         case '/api/ask/answer': {
           const result = await answers!.submitAnswer(body);
           if (result.status === 200) refresh();
+          return json(result.status, result.body);
+        }
+        case '/api/setup/apply/challenge': {
+          const result = setupApply!.issueChallenge(body);
+          return json(result.status, result.body);
+        }
+        case '/api/setup/apply': {
+          const result = setupApply!.submit(body);
           return json(result.status, result.body);
         }
         case '/api/passkey/change': {
@@ -917,6 +969,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
 
 const POST_ROUTES = new Set(['/api/push/subscribe', '/api/push/unsubscribe']);
 const ASK_POST_ROUTES = new Set(['/api/ask/challenge', '/api/ask/answer']);
+const APPLY_POST_ROUTES = new Set([
+  '/api/setup/apply/challenge',
+  '/api/setup/apply',
+]);
 
 /**
  * Whether a request comes from the dashboard's own page: its Origin names the
