@@ -469,7 +469,10 @@ describe('crewmill setup --owner-passkey', () => {
     await expect(loadOwnerPasskey(file)).rejects.toThrow(
       'setup: the owner passkey has an unknown field "device"',
     );
-    writeFileSync(file, JSON.stringify({ ...given, origin: 'http://x' }));
+    writeFileSync(
+      file,
+      JSON.stringify({ ...given, origin: 'http://mac.example.ts.net' }),
+    );
     await expect(loadOwnerPasskey(file)).rejects.toThrow(
       'setup: the owner passkey needs the https origin it signed on',
     );
