@@ -80,7 +80,7 @@ const matching = (loaded: string[], patterns: readonly RegExp[]) =>
   loaded.filter((path) => patterns.some((pattern) => pattern.test(path)));
 
 test('a verb that names no command loads no command module', () => {
-  const { status, stderr, loaded } = start(['--version']);
+  const { status, stderr, loaded } = start(['--no-such-flag']);
   expect(stderr).toMatch(/^usage: crewmill /);
   expect(status).toBe(2);
   expect(loaded).toEqual(

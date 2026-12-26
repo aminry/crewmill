@@ -54,7 +54,8 @@ async function open(rest: string[]): Promise<number> {
   const { PRODUCT_REPO } = await import('../project.ts');
   const { readRoster } = await import('../product.ts');
   const { realRunner } = await import('../runner.ts');
-  const { isCurrentLeadSession, sendToRole } = await import('../send.ts');
+  const { isCurrentLeadSession } = await import('../lead-check.ts');
+  const { sendToRole } = await import('../send.ts');
   const { taskStore } = await import('../task-store/index.ts');
   const { goalCallerProblem, openGoal } = await import('../goal/goal.ts');
   await commandPaths();

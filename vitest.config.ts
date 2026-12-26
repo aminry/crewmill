@@ -74,6 +74,9 @@ const contract = {
 };
 
 const runContract = process.env.FACTORY_CONTRACT === '1';
+// An installation's contract run (`crewmill contract-runs`, contractBuildEnv)
+// also logs each test's duration and time limit (contract-times.ts).
+const testTimes = runContract && process.env.FACTORY_TEST_TIMES === '1';
 const dedicatedCi = process.env.GITHUB_ACTIONS === 'true';
 const cores = availableParallelism();
 const load = loadavg()[0]!;
@@ -103,5 +106,8 @@ export default defineConfig({
     ],
     projects: runContract ? [contract] : factory,
     maxWorkers,
+    ...(testTimes
+      ? { reporters: ['default', './scripts/testing/test-times-reporter.ts'] }
+      : {}),
   },
 });

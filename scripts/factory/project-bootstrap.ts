@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { enableFactoryCompileCache } from './compile-cache.ts';
 
 // The installation location and the CI checkout are needed before the project
 // exists. The checked-in config supplies the settings used to operate it.
@@ -21,10 +22,14 @@ export function productDirectory(checkout: string, env: NodeJS.ProcessEnv) {
   return existsSync(inside) ? inside : beside;
 }
 
-export const PRODUCT_DIR = productDirectory(
-  resolve(import.meta.dirname, '../..'),
-  process.env,
-);
+/** The running factory's own checkout: an installation's app, or a clone. */
+const APP_ROOT = resolve(import.meta.dirname, '../..');
+
+// Every factory process loads this module first: the modules it loads from
+// here on are compiled once per checkout, not once per start (compile-cache.ts).
+enableFactoryCompileCache(APP_ROOT);
+
+export const PRODUCT_DIR = productDirectory(APP_ROOT, process.env);
 
 export function gitEnvironment(source = process.env) {
   const env = { ...source };
@@ -73,7 +78,7 @@ let factoryRepo: { value: string | undefined } | undefined;
 
 export function installedFactoryRepo() {
   factoryRepo ??= {
-    value: originRepo(resolve(import.meta.dirname, '../..'))?.toLowerCase(),
+    value: originRepo(APP_ROOT)?.toLowerCase(),
   };
   return factoryRepo.value;
 }
@@ -127,37 +132,122 @@ export function checkoutGitWithin(
   ).toString('utf8');
 }
 
-export function defaultBranch(checkout: string) {
+export interface DefaultBranch {
+  /** `refs/remotes/origin/<branch>`, which `origin/HEAD` names. */
+  ref: string;
+  branch: string;
+  commit: string;
+}
+
+const ORIGIN_HEAD = 'refs/remotes/origin/HEAD';
+const ORIGIN_PREFIX = 'refs/remotes/origin/';
+
+/**
+ * The checkout's default branch: the branch `origin/HEAD` names and its commit.
+ * One Git run reads the top folder, the commit and the branch, so the commit is
+ * the branch's at one moment. Only when that run fails do three more runs find
+ * which part failed, for the message that says how to recover.
+ */
+export function defaultBranch(checkout: string): DefaultBranch {
+  let lines: string[] | undefined;
   try {
-    const top = checkoutGit(checkout, 'rev-parse', '--show-toplevel').trim();
-    if (realpathSync(checkout) !== realpathSync(top)) throw new Error();
+    lines = checkoutGit(
+      checkout,
+      'rev-parse',
+      '--show-toplevel',
+      ORIGIN_HEAD + '^{commit}',
+      '--symbolic-full-name',
+      ORIGIN_HEAD,
+      '--',
+    ).split('\n');
+  } catch {
+    return defaultBranchByParts(checkout);
+  }
+  const [top = '', commit = '', ref = ''] = lines;
+  checkTopFolder(checkout, () => top);
+  return branchOfOriginHead(checkout, ref, () => commit);
+}
+
+function checkTopFolder(checkout: string, top: () => string) {
+  try {
+    if (realpathSync(checkout) !== realpathSync(top())) throw new Error();
   } catch {
     throw new Error('Missing or invalid Git checkout at ' + checkout);
   }
+}
 
-  const prefix = 'refs/remotes/origin/';
-  let ref: string;
-  let commit: string;
+function branchOfOriginHead(
+  checkout: string,
+  ref: string,
+  commit: () => string,
+): DefaultBranch {
   try {
-    ref = checkoutGit(
-      checkout,
-      'symbolic-ref',
-      'refs/remotes/origin/HEAD',
-    ).trim();
-    if (!ref.startsWith(prefix) || ref.slice(prefix.length) === 'HEAD')
+    if (!ref.startsWith(ORIGIN_PREFIX) || ref === ORIGIN_HEAD)
       throw new Error();
-    commit = checkoutGit(
-      checkout,
-      'rev-parse',
-      '--verify',
-      ref + '^{commit}',
-    ).trim();
+    const resolved = commit();
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(resolved)) throw new Error();
+    return {
+      ref,
+      branch: ref.slice(ORIGIN_PREFIX.length),
+      commit: resolved,
+    };
   } catch {
     throw new Error(
       `Cannot resolve the default-branch ref origin/HEAD in ${checkout}. Run git fetch origin and git remote set-head origin --auto in that checkout.`,
     );
   }
-  return { ref, branch: ref.slice(prefix.length), commit };
+}
+
+// The same reads one by one, to name the one that fails.
+function defaultBranchByParts(checkout: string): DefaultBranch {
+  checkTopFolder(checkout, () =>
+    checkoutGit(checkout, 'rev-parse', '--show-toplevel').trim(),
+  );
+  let ref = '';
+  try {
+    ref = checkoutGit(checkout, 'symbolic-ref', ORIGIN_HEAD).trim();
+  } catch {
+    // Named below, as an unresolvable origin/HEAD.
+  }
+  return branchOfOriginHead(checkout, ref, () =>
+    checkoutGit(checkout, 'rev-parse', '--verify', ref + '^{commit}').trim(),
+  );
+}
+
+let settingsTip: { branch?: DefaultBranch; error?: unknown } | undefined;
+
+/**
+ * The product checkout's default branch as this process reads its settings,
+ * resolved once: the project file (project.ts) and the legacy files
+ * (legacy-installation.ts) are each read once per process, and so all at one
+ * commit of the branch, even while a fetch moves it.
+ */
+export function settingsBranch(): DefaultBranch {
+  if (!settingsTip)
+    try {
+      settingsTip = { branch: defaultBranch(PRODUCT_DIR) };
+    } catch (error) {
+      settingsTip = { error };
+    }
+  if (settingsTip.error !== undefined) throw settingsTip.error;
+  return settingsTip.branch!;
+}
+
+/**
+ * Where project.ts reads the product checkout's project file: the running
+ * app's commit for the factory's own project (ownProjectRevision), else the
+ * default branch. Undefined when the branch does not resolve, so the loader
+ * resolves it again and names the problem where it reads the file.
+ */
+export function settingsRevision():
+  DefaultBranch | { branch: string; commit: string } | undefined {
+  let tip: DefaultBranch;
+  try {
+    tip = settingsBranch();
+  } catch {
+    return undefined;
+  }
+  return ownProjectRevision(PRODUCT_DIR, APP_ROOT, tip) ?? tip;
 }
 
 /**
@@ -169,12 +259,17 @@ export function defaultBranch(checkout: string) {
  * that project until the release was installed by hand). Undefined reads the
  * default branch, as for every other project: also when the app's commit is not
  * on it, such as a development checkout, or the checkout is behind the app.
+ * `tip` is the checkout's default branch when the caller has resolved it.
  */
 export function ownProjectRevision(
   checkout: string,
-  appRoot = resolve(import.meta.dirname, '../..'),
+  appRoot = APP_ROOT,
+  tip?: DefaultBranch,
 ) {
-  const repo = originRepo(appRoot)?.toLowerCase();
+  const repo =
+    resolve(appRoot) === APP_ROOT
+      ? installedFactoryRepo()
+      : originRepo(appRoot)?.toLowerCase();
   if (!repo || originRepo(checkout)?.toLowerCase() !== repo) return undefined;
   let head: string;
   try {
@@ -187,7 +282,7 @@ export function ownProjectRevision(
   } catch {
     return undefined;
   }
-  const loaded = defaultBranch(checkout);
+  const loaded = tip ?? defaultBranch(checkout);
   if (head === loaded.commit) return undefined;
   try {
     checkoutGit(checkout, 'merge-base', '--is-ancestor', head, loaded.commit);

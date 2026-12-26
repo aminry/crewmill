@@ -325,6 +325,51 @@ test('reapplying matching operating settings is a no-op without writing a second
   expect(readFileSync(f.log, 'utf8')).toBe(raw);
 });
 
+test('raising maxBuilderSessions above the registry caps warns in config apply, config show and status (issue 266)', () => {
+  const f = fixture();
+  // As projectEnv gives a command of a project in an installation registry.
+  const capped = {
+    FACTORY_PROJECT_ID: 'shop',
+    FACTORY_PROJECT_MAX_SESSIONS: '4',
+    FACTORY_INSTALLATION_MAX_SESSIONS: '9',
+  };
+  const applied = f.apply({ maxBuilderSessions: 8 }, capped);
+  const { reviewSessions } = JSON.parse(f.run(['config', 'show']).stdout);
+  const sessions = 8 + reviewSessions.g5 + reviewSessions.g6;
+  const project =
+    "this project's cap in the installation registry is 4 builder sessions, below its maxBuilderSessions 8, so at most 4 builders run at once; raise it with `crewmill project cap shop 8`";
+  const installation = `the installation's cap is 9 builder and review sessions across all projects, below this project's maxBuilderSessions 8 plus its review session limits (G5 ${reviewSessions.g5}, G6 ${reviewSessions.g6}), ${sessions} in all; raise it with \`crewmill project cap ${sessions}\``;
+  expect([applied.status, applied.stdout, applied.stderr]).toEqual([
+    0,
+    `Recorded operating settings for the next tick\nwarning: ${project}\nwarning: ${installation}\n`,
+    '',
+  ]);
+  expect(JSON.parse(f.run(['config', 'show'], capped).stdout).warnings).toEqual(
+    [project, installation],
+  );
+  const status = f.run(['status'], capped);
+  expect(status.status).toBe(0);
+  expect(status.stdout).toContain(`Session cap: ${project}\n`);
+  expect(status.stdout).toContain(`Session cap: ${installation}\n`);
+
+  // Caps that leave room say nothing; reapplying still checks them.
+  const room = {
+    FACTORY_PROJECT_ID: 'shop',
+    FACTORY_PROJECT_MAX_SESSIONS: '8',
+    FACTORY_INSTALLATION_MAX_SESSIONS: String(sessions),
+  };
+  expect(f.apply({ maxBuilderSessions: 8 }, room).stdout).toBe(
+    'Operating settings already match\n',
+  );
+  expect(f.apply({ maxBuilderSessions: 8 }, capped).stdout).toBe(
+    `Operating settings already match\nwarning: ${project}\nwarning: ${installation}\n`,
+  );
+  expect(JSON.parse(f.run(['config', 'show'], room).stdout)).not.toHaveProperty(
+    'warnings',
+  );
+  expect(f.run(['status'], room).stdout).not.toContain('Session cap:');
+});
+
 test('the owner turns second sessions down or off by command (issue 4838)', () => {
   const f = fixture();
   expect(f.apply({ maxSecondSessions: 0 }).status).toBe(0);
@@ -450,6 +495,85 @@ describe('crewmill capacity --clear', () => {
     expect(result.stderr).toContain('not an account: claud');
     expect(existsSync(cleared(f.home))).toBe(false);
   });
+});
+
+describe("the lead checks on the standalone runtime's sessions (issue 311)", () => {
+  const lead = 'c94c1fdd-aa71-4ee9-8287-28db14fcf2a2';
+  const refusal = 'Use the owner shell or current lead session';
+  const forkRefusal =
+    'crewmill fork-link: only the lead or the owner links a fork';
+  // A fork-link from the lead or the owner passes the lead check and stops at
+  // the next one, which reads nothing from GitHub.
+  const forkPassed = 'crewmill fork-link: forks land only in';
+  const callers = {
+    'a standalone lead': {
+      CREWMILL_SESSION_ID: lead,
+      FACTORY_AGENT_ROLE: 'lead',
+    },
+    'a Paseo lead': { PASEO_AGENT_ID: lead, FACTORY_AGENT_ROLE: 'lead' },
+    'the owner shell': {},
+  };
+  const refused = {
+    'a standalone session with no role': {
+      CREWMILL_SESSION_ID: 'a9311f5f-example',
+    },
+    "a standalone session with no role and the lead's ID": {
+      CREWMILL_SESSION_ID: lead,
+    },
+    'a standalone builder': {
+      CREWMILL_SESSION_ID: 'a9311f5f-example',
+      FACTORY_AGENT_ROLE: 'builder-c',
+    },
+    'an unrostered standalone lead': {
+      CREWMILL_SESSION_ID: 'a9311f5f-example',
+      FACTORY_AGENT_ROLE: 'lead',
+    },
+    'a Paseo session with no role': { PASEO_AGENT_ID: 'a9311f5f-example' },
+    'a Paseo builder': {
+      PASEO_AGENT_ID: lead,
+      FACTORY_AGENT_ROLE: 'builder-c',
+    },
+  };
+
+  test.each(Object.entries(callers))(
+    '%s passes config apply, capacity --clear and fork-link',
+    (_who, identity) => {
+      const f = fixture();
+      writeLeadRoster(f.home, lead);
+      const applied = f.apply({ startsPerTick: 2 }, identity);
+      expect(applied.status, applied.stdout + applied.stderr).toBe(0);
+      const audit = JSON.parse(readFileSync(f.log, 'utf8'));
+      expect(audit.fields.operator).toEqual(
+        'PASEO_AGENT_ID' in identity || 'CREWMILL_SESSION_ID' in identity
+          ? 'lead:' + lead
+          : expect.stringMatching(/^shell:/),
+      );
+      const cleared = f.run(['capacity', '--clear', 'claude'], identity);
+      expect(cleared.status, cleared.stdout + cleared.stderr).toBe(0);
+      const linked = f.run(['fork-link', 'other/repo#80', '12'], identity);
+      expect(linked.stderr).toContain(forkPassed);
+      expect(linked.status).toBe(1);
+    },
+  );
+
+  test.each(Object.entries(refused))(
+    '%s is refused by config apply, capacity --clear and fork-link',
+    (_who, identity) => {
+      const f = fixture();
+      writeLeadRoster(f.home, lead);
+      const applied = f.apply({ startsPerTick: 2 }, identity);
+      expect(applied.status).toBe(2);
+      expect(applied.stdout).toContain(refusal);
+      expect(existsSync(f.log)).toBe(false);
+      const cleared = f.run(['capacity', '--clear', 'claude'], identity);
+      expect(cleared.status).toBe(1);
+      expect(cleared.stderr).toContain(refusal);
+      expect(existsSync(join(f.home, 'capacity-cleared.json'))).toBe(false);
+      const linked = f.run(['fork-link', 'other/repo#80', '12'], identity);
+      expect(linked.status).toBe(2);
+      expect(linked.stderr.trim()).toBe(forkRefusal);
+    },
+  );
 });
 
 test('the current lead can apply routing settings and see their defaults and audit', () => {
@@ -1066,6 +1190,31 @@ test.each([
   (bad) => {
     const f = fixture();
     expect(f.apply({ mainSafety: bad }).status).toBe(2);
+    expect(existsSync(f.log)).toBe(false);
+  },
+);
+
+test('shows the default session retention, applies a retentionDays override and resets it', () => {
+  const f = fixture();
+  const show = () => JSON.parse(f.run(['config', 'show']).stdout).sessions;
+  expect(show()).toEqual({ retentionDays: 30 });
+  expect(f.apply({ sessions: { retentionDays: 90 } }).status).toBe(0);
+  expect(show()).toEqual({ retentionDays: 90 });
+  expect(f.apply({ sessions: null }).status).toBe(0);
+  expect(show()).toEqual({ retentionDays: 30 });
+});
+
+test.each([
+  [30],
+  [{ retentionDays: 13 }],
+  [{ retentionDays: 3651 }],
+  [{ retentionDays: 20.5 }],
+  [{ extra: true }],
+])(
+  'rejects invalid sessions patch %j without writing an audit event',
+  (bad) => {
+    const f = fixture();
+    expect(f.apply({ sessions: bad }).status).toBe(2);
     expect(existsSync(f.log)).toBe(false);
   },
 );

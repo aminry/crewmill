@@ -394,6 +394,53 @@ test('gives no element an id that a section link would jump to', () => {
   for (const { id } of VIEWS) expect(html).not.toContain(`id="${id}"`);
 });
 
+describe('the Operating settings card (issue 276)', () => {
+  test('wraps its content in the padded settings sheet', () => {
+    const html = views(variant('trouble')!.state).brief;
+    const start = html.indexOf('id="operating-settings"');
+    expect(start).toBeGreaterThan(-1);
+    const card = html.slice(start, html.indexOf('</section>', start));
+    expect(card).toMatch(
+      /<div class="sheet settings"><p>Hold builder starts to two sessions [^<]*until main is green again <span class="muted by">· lead:lead<\/span><\/p><details><summary>Settings after change<\/summary><pre>\{\n {2}&quot;maxBuilderSessions&quot;: 2,[^<]*<\/pre><\/details><\/div>/,
+    );
+  });
+
+  test('escapes the reason, the operator and the settings', () => {
+    const { state } = variant('trouble')!;
+    const fields = state.subjects!['ref:operating-settings']!.fields!;
+    fields.reason = '<b>why</b>';
+    fields.operator = 'lead:<i>';
+    fields.new = { note: '</pre>' };
+    const html = views(state).brief;
+    expect(html).toContain(
+      '<p>&lt;b&gt;why&lt;/b&gt; <span class="muted by">· lead:&lt;i&gt;</span></p>',
+    );
+    expect(html).toContain('&quot;note&quot;: &quot;&lt;/pre&gt;&quot;');
+    expect(html).not.toContain('<b>why</b>');
+  });
+
+  test('dashboard.css insets and sizes it like the other side cards', () => {
+    const css = readFileSync(
+      join(import.meta.dirname, '../public/dashboard.css'),
+      'utf8',
+    );
+    const rule = (selector: string) =>
+      css.match(
+        new RegExp(`\\n${selector.replace(/[.]/g, '\\.')} \\{([^}]*)\\}`),
+      )?.[1] ?? '';
+    // The same inset and body size as The plan's sheet.
+    expect(rule('.waves')).toMatch(/padding:\s*16px 18px;/);
+    expect(rule('.settings')).toMatch(/padding:\s*16px 18px;/);
+    expect(rule('.settings')).toMatch(/font-size:\s*13\.5px;/);
+    expect(rule('.settings details')).toMatch(/color:\s*var\(--muted\);/);
+    expect(rule('.settings pre')).toMatch(/white-space:\s*pre-wrap;/);
+    // On a phone it narrows with the other side cards.
+    expect(css).toMatch(
+      /@media \(max-width: 720px\) \{[\s\S]*?\.waves,\s*\.settings,[^{]*\{\s*padding-inline:\s*14px;/,
+    );
+  });
+});
+
 test('every view renders for every variant', () => {
   for (const name of ['tonight', 'alpha', 'trouble'] as const) {
     const out = views(variant(name)!.state);

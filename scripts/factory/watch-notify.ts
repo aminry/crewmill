@@ -222,17 +222,31 @@ export function withoutRouted(
 type Sent = Record<string, string>;
 
 /**
- * What `paseo ls` lists (archived sessions are left out), or null when it
- * cannot be read. A message to a retired session revives it (G6): a
+ * What `paseo ls` lists (archived sessions are left out), or why it could not
+ * be read. A message to a retired session revives it (G6): a
  * brief that lags a recycle must wake nobody. The identity check is send.ts's;
  * unlike `crewmill send`, this timed job never reloads an unloaded session.
+ * An unreadable list is no answer about any session: a runtime's daemon that
+ * is still starting after a host restart fails the listing (issue 274).
  */
-function listedSessions(run: Runner, runtime?: AgentRuntime): unknown {
+type Listing = { sessions: unknown[] } | { unreadable: string };
+
+function listedSessions(run: Runner, runtime?: AgentRuntime): Listing {
+  let sessions: unknown;
   try {
-    return runtimeFor(run, { runtime }).list();
-  } catch {
-    return null;
+    sessions = runtimeFor(run, { runtime }).list();
+  } catch (error) {
+    // One bounded printable line: the log is read by the lead's watcher.
+    const text = error instanceof Error ? error.message : String(error);
+    const line = text
+      .split('\n')[0]!
+      .replace(/[^\x20-\x7e]/g, '?')
+      .slice(0, 120);
+    return { unreadable: line || 'no message' };
   }
+  return Array.isArray(sessions)
+    ? { sessions }
+    : { unreadable: 'the runtime did not return a session list' };
 }
 
 /**
@@ -437,14 +451,19 @@ function addressees(
                 role: 'lead',
                 hint: `dispatch never starts it: ${startDecision(line.split(' ')[3] ?? '')}`,
               }
-            : kind === 'issue-no-seat'
+            : kind === 'issue-depends-unread'
               ? {
                   role: 'lead',
-                  hint: / capability /.test(line)
-                    ? 'no builder slot has a capability it needs: change its needs label or close it'
-                    : 'no builder can start it: relabel it with a builder role or close it',
+                  hint: 'its Depends on line names nothing dispatch reads, so it starts without waiting: write Depends on: #N or Depends on: issue N (comma separated) on a line of its own, or Depends on: none (crewmill status lists the line)',
                 }
-              : { role: 'lead' },
+              : kind === 'issue-no-seat'
+                ? {
+                    role: 'lead',
+                    hint: / capability /.test(line)
+                      ? 'no builder slot has a capability it needs: change its needs label or close it'
+                      : 'no builder can start it: relabel it with a builder role or close it',
+                  }
+                : { role: 'lead' },
     ];
   if (to === 'reviewer') {
     const reviewer =
@@ -627,7 +646,17 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     for (const [key, at] of Object.entries(before))
       if (key === held || key.startsWith(`${held} `)) next[key] = at;
   }
-  let sessions: unknown;
+  let listing: Listing | undefined;
+  const list = () =>
+    (listing ??= listedSessions(
+      deps.run,
+      runtimeFor(deps.run, { runtime: deps.runtime, env: deps.env }),
+    ));
+  /** Why the session list could not be read this tick, or null. */
+  const unreadable = () => {
+    const read = list();
+    return 'unreadable' in read ? read.unreadable : null;
+  };
   const sleeping = new Map<keyof Roster, string>();
   const problems = new Map<keyof Roster, string | null>();
   const stopped = (role: keyof Roster) => {
@@ -639,13 +668,18 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     if (problems.has(role)) return problems.get(role) ?? null;
     const id = deps.roster?.[role];
     if (!id) return `the roster has no ${role}`;
+    const read = list();
+    if ('unreadable' in read) {
+      const reason = `session list unreadable: ${read.unreadable}`;
+      problems.set(role, reason);
+      return reason;
+    }
     const runtime = runtimeFor(deps.run, {
       runtime: deps.runtime,
       env: deps.env,
     });
-    if (sessions === undefined) sessions = listedSessions(deps.run, runtime);
     const why = recipientProblem(
-      sessions,
+      read.sessions,
       id,
       role,
       DEFER_ROLES.has(role)
@@ -666,6 +700,8 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
   };
   const live = (role: keyof Roster) => problem(role) === null;
   const due = new Map<keyof Roster, Due[]>();
+  /** Due lines kept for the next tick: no session could be checked for them. */
+  const kept: string[] = [];
   for (const line of lines) {
     const match = LINE.exec(line);
     const route =
@@ -685,6 +721,17 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
       deps.out(`acknowledged, not sent: ${line}`);
       next[key] = deps.now.toISOString();
       continue;
+    }
+    // Whose session is live is unknown, not "none": the line waits, with
+    // its last send kept, for a tick that can read the list.
+    if (route.to !== 'log') {
+      const why = unreadable();
+      if (why) {
+        if (!kept.length) deps.out(`not sent: session list unreadable: ${why}`);
+        deps.out(`kept for the next tick: ${line}`);
+        kept.push(key);
+        continue;
+      }
     }
     const addresseesForLine =
       route.to === 'log'
@@ -720,7 +767,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
       continue;
     const why = problem(notice.role);
     const key = deferredKey(notice);
-    if (why && !stoppedRole && sessions !== null) continue;
+    if (why && !stoppedRole && !unreadable()) continue;
     deferred.set(key, notice);
     if (stoppedRole && notice.kind === 'pr-waiting') {
       deps.out(`logged: ${noticeText(notice)}`);
@@ -752,7 +799,8 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     }
   }
   const sent = new Set<string>();
-  const refused = new Set<string>();
+  // The lead's watcher keeps what the job could not deliver.
+  const refused = new Set<string>(kept);
   const refuse = (items: Due[]) => {
     for (const item of items) refused.add(item.key);
   };

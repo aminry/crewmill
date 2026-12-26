@@ -34,17 +34,10 @@ fi
   echo "recycle/install.sh: run install.sh first ($app is missing)" >&2
   exit 1
 }
-path=/usr/bin:/bin:/usr/sbin:/sbin
 # The agent runtime's commands: `paseo`, or the standalone runtime's provider CLIs.
 runtime_text=$(runtime_tools "$factory_scripts" "$home")
 read -r -a runtime_commands <<<"$runtime_text"
-for tool in node "${runtime_commands[@]}" git gh; do
-  found=$(command -v "$tool") || {
-    echo "recycle/install.sh: $tool is not on PATH" >&2
-    exit 1
-  }
-  path="$(dirname "$found"):$path"
-done
+path=$(job_path recycle/install.sh node "${runtime_commands[@]}" git gh)
 
 # job <label> <script> <seconds> <log>
 job() {

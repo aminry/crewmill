@@ -224,6 +224,29 @@ describe('bundle scheduling', () => {
     ).toEqual(['502']);
   });
 
+  test('unbundle keeps free a member whose open GitHub blocker the last collect found landed', () => {
+    const w = world();
+    Object.assign(w.first, {
+      issue_dependencies_summary: { total_blocked_by: 1 },
+    });
+    w.sync();
+    // What the backlog collector writes once a pull request naming 502 lands.
+    record(w.paths, () => ({
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:501',
+      fields: {
+        waiting_for_issues: [],
+        dependency_ends: [{ issue: '502', by: 'landed', pr: '41' }],
+      },
+    }));
+    expect(w.task('claim', '500')).toBe(0);
+    expect(w.task('unbundle', '500', '501')).toBe(0);
+    expect(
+      current(w.paths).subjects['issue:501']?.fields.waiting_for_issues,
+    ).toEqual([]);
+  });
+
   test('unbundle holds a member that gained an open GitHub blocker since the last collect', () => {
     const w = world();
     expect(w.sync().subjects['issue:501']?.fields.issue_dependencies).toEqual(

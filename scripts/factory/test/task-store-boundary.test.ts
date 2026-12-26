@@ -108,6 +108,7 @@ const PR_OR_NON_API_ALLOWLIST = new Set([
   'mergify-landed.ts',
   'pr-priority.ts',
   'queue-command.ts',
+  'review-gates-check.ts',
   'task-idle.ts',
   'verdict.ts',
   // URL / prompt helpers (zero GitHub issue API calls):

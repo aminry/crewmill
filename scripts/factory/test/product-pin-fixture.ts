@@ -48,20 +48,34 @@ const BASE_GIT_ENV = {
 };
 
 /**
- * The tools one installer's `for tool in ...; do` loops look up. The agent
- * runtime's commands (`"${runtime_commands[@]}"`, from `runtime_tools`)
- * count as every runtime's, since an installation may run on either.
+ * The tools one installer looks up: its `for tool in ...; do` loops and its
+ * `job_path <installer> [--first <folder>] <tool>...` calls, in order. The
+ * agent runtime's commands (`"${runtime_commands[@]}"`, from `runtime_tools`)
+ * count as every runtime's, since an installation may run on either, unless
+ * `runtime` names them; another array (the tools a loop found) is left to
+ * that loop.
  */
-export function installerTools(text: string): string[] {
-  const runtime = RUNTIME_KINDS.flatMap((kind) => runtimeCommands(kind));
-  return [...text.matchAll(/^\s*for tool in ([^;]+); do$/gm)].flatMap(
-    ([, tools]) =>
-      tools!
-        .trim()
-        .split(/\s+/)
-        .flatMap((tool) =>
-          tool === '"${runtime_commands[@]}"' ? runtime : [tool],
-        ),
+export function installerTools(
+  text: string,
+  runtime: readonly string[] = RUNTIME_KINDS.flatMap((kind) =>
+    runtimeCommands(kind),
+  ),
+): string[] {
+  return [
+    ...text.matchAll(
+      /^\s*for tool in ([^;]+); do$|\$\(job_path \S+ (?:--first \S+ )?([^)]+)\)/gm,
+    ),
+  ].flatMap(([, loop, job]) =>
+    (loop ?? job)!
+      .trim()
+      .split(/\s+/)
+      .flatMap((tool) =>
+        tool === '"${runtime_commands[@]}"'
+          ? runtime
+          : tool.includes('$')
+            ? []
+            : [tool],
+      ),
   );
 }
 
@@ -152,6 +166,14 @@ function pinTemplate() {
   return cachedTemplate;
 }
 
+/**
+ * The fixture's pnpm: an install links the factory's packages into the folder
+ * it runs in. Like Corepack, which runs the pnpm the working folder pins, it
+ * refuses to be pointed at another folder (`--dir`, `-C`, `--prefix`).
+ */
+export const PNPM_STAND_IN = `case "$1" in --dir|--dir=*|-C|--prefix|--prefix=*) echo "pnpm stand-in: $1 runs the working folder's pnpm on another folder; run it from inside that folder" >&2; exit 64 ;; esac
+test "$1" != install || ln -s "$FACTORY_TEST_FACTORY_MODULES" node_modules 2>/dev/null || true`;
+
 /** A factory home installed by the real installers; the system tools are stand-ins. */
 export function install(productSource?: string) {
   const template = pinTemplate();
@@ -161,11 +183,7 @@ export function install(productSource?: string) {
   stub(bin, 'gh', 'echo success');
   stub(bin, 'launchctl', 'test "$1" != print');
   stub(bin, 'getconf', `echo ${root}/tmp/`);
-  stub(
-    bin,
-    'pnpm',
-    'test "$3" != install || ln -s "$FACTORY_TEST_FACTORY_MODULES" "$2/node_modules" 2>/dev/null || true',
-  );
+  stub(bin, 'pnpm', PNPM_STAND_IN);
   const env = {
     PATH: `${bin}:${process.env.PATH}`,
     HOME: join(root, 'home'),

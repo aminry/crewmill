@@ -7,13 +7,17 @@
 // verify (and so the doctor) fails for a logged-in CLI whose version its
 // adapter was not checked against (or could not be read), and for one its
 // adapter refuses to run on this Mac (such as Antigravity with the operator's
-// own MCP servers configured).
+// own MCP servers configured). When Paseo runs (or would run) the sessions,
+// verify warns, without failing, for each provider whose Paseo sessions would
+// load the operator's own MCP servers (`setup/user-mcp-servers.ts`).
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import {
   installationSettingsPath,
+  installationSettingsText,
   isRuntimeKind,
   readInstallationSettings,
+  type RemoteHost,
 } from '../../runtime/settings.ts';
 import {
   IMPLEMENTED_RUNTIMES,
@@ -32,6 +36,7 @@ import {
   type SetupContext,
   type SetupStep,
 } from '../step.ts';
+import { paseoUserServerWarnings } from '../user-mcp-servers.ts';
 
 export interface RuntimeFacts {
   paseo: PaseoDetection;
@@ -40,7 +45,18 @@ export interface RuntimeFacts {
   implementedRuntimes: RuntimeKind[];
   usableRuntimes: RuntimeKind[];
   recorded: RuntimeKind | null;
+  /**
+   * The remote hosts the settings list, which a recorded runtime keeps and
+   * which only the standalone runtime runs, so Paseo is not offered beside them.
+   */
+  hosts: RemoteHost[];
   settingsPath: string | null;
+  /**
+   * One warning per provider Paseo runs whose sessions would load the
+   * operator's own MCP servers (or whose servers are unknown); empty when
+   * Paseo is not usable.
+   */
+  paseoServerWarnings: string[];
 }
 
 export interface RuntimeStepOptions {
@@ -58,20 +74,23 @@ function detectRuntime(
     ...(options.implementedRuntimes ?? IMPLEMENTED_RUNTIMES),
   ];
   const probe = probeRuntimes(context.run, context.env, userHome);
-  const paseoUsable = probe.paseo.usable && implemented.includes('paseo');
+  const settingsPath = context.home
+    ? installationSettingsPath(context.home)
+    : null;
+  const settings =
+    context.home && settingsPath && existsSync(settingsPath)
+      ? readInstallationSettings(context.home)
+      : null;
+  const recorded = settings?.runtime ?? null;
+  const hosts = settings?.hosts ?? [];
+  const paseoUsable =
+    probe.paseo.usable && implemented.includes('paseo') && !hosts.length;
   const standaloneUsable =
     probe.standaloneUsable && implemented.includes('standalone');
   const usableRuntimes: RuntimeKind[] = [
     ...(paseoUsable ? (['paseo'] as const) : []),
     ...(standaloneUsable ? (['standalone'] as const) : []),
   ];
-  const settingsPath = context.home
-    ? installationSettingsPath(context.home)
-    : null;
-  const recorded =
-    context.home && settingsPath && existsSync(settingsPath)
-      ? readInstallationSettings(context.home).runtime
-      : null;
 
   const loggedInClis = probe.clis.filter(standaloneRuns).map((one) => one.cli);
   const lines: string[] = [
@@ -90,6 +109,11 @@ function detectRuntime(
           `standalone: logged in (${loggedInClis.join(', ')}), not yet implemented in this version of Crewmill`,
         ]
       : []),
+    ...(hosts.length && probe.paseo.usable && implemented.includes('paseo')
+      ? [
+          `paseo: not offered, since ${hosts.length === 1 ? 'a remote host is' : `${hosts.length} remote hosts are`} listed and only the standalone runtime runs sessions there`,
+        ]
+      : []),
     `usable runtimes: ${usableRuntimes.length ? usableRuntimes.join(', ') : 'none'}`,
     `recorded runtime: ${recorded ?? 'not set'}`,
   ];
@@ -102,7 +126,11 @@ function detectRuntime(
       implementedRuntimes: implemented,
       usableRuntimes,
       recorded,
+      hosts,
       settingsPath,
+      paseoServerWarnings: paseoUsable
+        ? paseoUserServerWarnings(probe.paseo, context.env, userHome)
+        : [],
     },
     lines,
   };
@@ -190,6 +218,26 @@ export function cliVersionsCheck(facts: RuntimeFacts): Check {
   };
 }
 
+/**
+ * The operator's own MCP servers that sessions Paseo starts would load, when
+ * Paseo runs the sessions (or would, with no runtime recorded): a warning, not
+ * a failure, since the operator may mean them for the factory.
+ */
+export function paseoServersChecks(facts: RuntimeFacts): Check[] {
+  const paseoRuns =
+    facts.recorded === 'paseo' ||
+    (facts.recorded === null && facts.usableRuntimes.includes('paseo'));
+  return paseoRuns && facts.paseoServerWarnings.length
+    ? [
+        {
+          name: 'Paseo MCP servers',
+          ok: true,
+          lines: facts.paseoServerWarnings,
+        },
+      ]
+    : [];
+}
+
 function runtimeOptionLabel(kind: RuntimeKind, facts: RuntimeFacts): string {
   if (kind === 'paseo')
     return `Paseo daemon (providers: ${facts.paseo.providers.join(', ')})`;
@@ -254,7 +302,11 @@ export function createRuntimeStep(
           kind: 'file',
           summary: `record ${chosen} runtime in installation settings`,
           path: facts.settingsPath,
-          content: `${JSON.stringify({ version: 1, runtime: chosen }, null, 2)}\n`,
+          // The hosts the file lists stay with the runtime it records.
+          content: installationSettingsText({
+            runtime: chosen,
+            hosts: facts.hosts,
+          }),
           mode: 0o600,
         },
       ];
@@ -279,7 +331,7 @@ export function createRuntimeStep(
           ],
           ...(ok ? {} : { fix }),
         };
-        return [check, cliVersionsCheck(facts)];
+        return [check, cliVersionsCheck(facts), ...paseoServersChecks(facts)];
       }
       const ok = facts.usableRuntimes.length > 0;
       return [
@@ -294,6 +346,7 @@ export function createRuntimeStep(
           ...(ok ? {} : { fix }),
         },
         cliVersionsCheck(facts),
+        ...paseoServersChecks(facts),
       ];
     },
   };

@@ -177,6 +177,7 @@ describe('read-only allowlist and installation settings', () => {
     expect(readInstallationSettings(home)).toEqual({
       version: 1,
       runtime: 'paseo',
+      hosts: [],
     });
     writeFileSync(
       installationSettingsPath(home),
@@ -186,6 +187,7 @@ describe('read-only allowlist and installation settings', () => {
     expect(readInstallationSettings(home)).toEqual({
       version: 1,
       runtime: 'standalone',
+      hosts: [],
     });
     expect(() => parseInstallationSettings('not json')).toThrow(
       /not valid JSON/,
@@ -642,6 +644,72 @@ describe('prerequisites step', () => {
       'FAILED Linux: run setup where systemctl --user answers, and keep the jobs running with loginctl enable-linger',
     );
   });
+
+  test("asks Corepack for the factory checkout's pnpm, from its cache on Linux", async () => {
+    // Corepack runs the pnpm that the package.json of the folder it runs in
+    // pins, and elsewhere wants its latest, which it may not download here: a
+    // setup run from the home folder found no pnpm (issue 270).
+    const factoryRoot = testTempDir('setup-factory-root-');
+    const userHome = testTempDir('setup-corepack-home-');
+    const cache = join(userHome, 'xdg-cache');
+    mkdirSync(join(cache, 'node', 'corepack'), { recursive: true });
+    mkdirSync(join(userHome, 'Library', 'Caches', 'node', 'corepack'), {
+      recursive: true,
+    });
+    const probes: { cwd?: string; env?: NodeJS.ProcessEnv }[] = [];
+    const tools = toolRunner({ systemd: '255.4-1ubuntu8' });
+    const run: Runner = (command, args, runOptions) => {
+      if (command === 'pnpm')
+        probes.push({ cwd: runOptions?.cwd, env: runOptions?.env });
+      return tools(command, args, runOptions);
+    };
+    const step = createPrerequisitesStep({
+      platform: 'linux',
+      nvmrcPath: nvmrcDir(),
+      factoryRoot,
+    });
+    const probe = async (env: NodeJS.ProcessEnv) => {
+      probes.length = 0;
+      const h = makeHarness([step], run, { userHome, env });
+      expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+      expect(probes).toHaveLength(1);
+      expect(probes[0]!.cwd).toBe(factoryRoot);
+      return probes[0]!.env!;
+    };
+    // Its cache under XDG_CACHE_HOME counts, so the probe reads it.
+    expect(
+      (await probe({ HOME: userHome, XDG_CACHE_HOME: cache })).COREPACK_HOME,
+    ).toBeUndefined();
+    // macOS's ~/Library holds no cache of a Linux host's Corepack: with no
+    // other cache the probe gets none, and downloads nothing.
+    expect(
+      (await probe({ HOME: userHome, XDG_CACHE_HOME: join(userHome, 'none') }))
+        .COREPACK_HOME,
+    ).toBe('/dev/null');
+  });
+
+  test("finds systemd's user manager without XDG_RUNTIME_DIR, as the jobs do", async () => {
+    const step = createPrerequisitesStep({
+      platform: 'linux',
+      nvmrcPath: nvmrcDir(),
+    });
+    const seen: (NodeJS.ProcessEnv | undefined)[] = [];
+    const tools = toolRunner({ systemd: '255.4-1ubuntu8' });
+    const run: Runner = (command, args, runOptions) => {
+      if (command === 'systemctl') seen.push(runOptions?.env);
+      return tools(command, args, runOptions);
+    };
+    const h = makeHarness([step], run, { env: { PATH: '/usr/bin' } });
+    h.deps.uid = 1000;
+    expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+    expect(seen.map((env) => env?.XDG_RUNTIME_DIR)).toEqual(['/run/user/1000']);
+    const given = makeHarness([step], run, {
+      env: { XDG_RUNTIME_DIR: '/run/user/2000' },
+    });
+    seen.length = 0;
+    expect(await runSetup(given.deps, options({ planJson: true }))).toBe(0);
+    expect(seen.map((env) => env?.XDG_RUNTIME_DIR)).toEqual(['/run/user/2000']);
+  });
 });
 
 describe('runtime step', () => {
@@ -649,6 +717,8 @@ describe('runtime step', () => {
     paseoInstalled?: boolean;
     paseoRunning?: boolean;
     paseoProviders?: string[];
+    /** The daemon's home `paseo status --json` names. */
+    paseoHome?: string;
     claude?: 'missing' | 'logged-out' | 'logged-in';
     codex?: 'missing' | 'logged-out' | 'logged-in';
     codexVersion?: string;
@@ -674,6 +744,7 @@ describe('runtime step', () => {
               daemonVersion: '0.19.2',
               localDaemon: 'running',
               connectedDaemon: 'reachable',
+              ...(spec.paseoHome ? { home: spec.paseoHome } : {}),
               providers: (spec.paseoProviders ?? ['claude', 'codex']).map(
                 (provider) => ({ provider, available: true, error: null }),
               ),
@@ -873,6 +944,78 @@ describe('runtime step', () => {
     expect(unread.text).toContain('CREWMILL_CLI_CONTRACT=codex pnpm exec');
   });
 
+  test('the doctor warns, without failing, which of the operator’s MCP servers Paseo sessions would load', async () => {
+    const userHome = testTempDir('setup-paseo-servers-home-');
+    writeFileSync(
+      join(userHome, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          'operator-tool': { command: 'x', env: { KEY: 'do-not-print-this' } },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const step = createRuntimeStep({
+      userHome,
+      implementedRuntimes: ['paseo', 'standalone'],
+    });
+    const doctor = async (runtime: string | null, paseoHome?: string) => {
+      const harness = makeHarness(
+        [step],
+        runtimeRunner({
+          paseoInstalled: true,
+          paseoRunning: true,
+          paseoProviders: ['claude', 'codex'],
+          ...(paseoHome ? { paseoHome } : {}),
+          claude: 'logged-in',
+        }),
+        { userHome },
+      );
+      if (runtime)
+        writeFileSync(
+          installationSettingsPath(harness.home),
+          `${JSON.stringify({ version: 1, runtime })}\n`,
+          { mode: 0o600 },
+        );
+      return {
+        code: await runDoctorSteps(harness.deps),
+        text: harness.out.join('\n'),
+      };
+    };
+    const warning =
+      "    warning: claude: Claude Code sessions Paseo starts would load the operator's own MCP servers into every turn, with the operator's credentials (~/.claude.json: operator-tool); run on the standalone runtime";
+
+    for (const runtime of ['paseo', null]) {
+      const paseo = await doctor(runtime);
+      expect(paseo.code).toBe(0);
+      expect(paseo.text).toContain(warning);
+      expect(paseo.text).toContain('runtime: ok');
+      expect(paseo.text).not.toContain('do-not-print-this');
+      // Codex has no configuration in this home, so it gets no line.
+      expect(paseo.text).not.toContain('warning: codex');
+    }
+
+    // The standalone runtime keeps a turn to its role's servers: no warning.
+    const standalone = await doctor('standalone');
+    expect(standalone.text).not.toContain('warning: claude');
+
+    // Paseo's own settings, in the home its status names, can point Claude
+    // Code at a configuration with no servers.
+    const paseoHome = testTempDir('setup-paseo-servers-paseo-');
+    const clean = testTempDir('setup-paseo-servers-clean-');
+    writeFileSync(
+      join(paseoHome, 'config.json'),
+      JSON.stringify({
+        agents: {
+          providers: { claude: { env: { CLAUDE_CONFIG_DIR: clean } } },
+        },
+      }),
+    );
+    const moved = await doctor('paseo', paseoHome);
+    expect(moved.code).toBe(0);
+    expect(moved.text).not.toContain('warning: claude');
+  });
+
   test('does not offer or record a runtime left out of implementedRuntimes even when provider CLIs are logged in', async () => {
     const userHome = testTempDir('setup-unimpl-home-');
     writeFileSync(join(userHome, '.claude.json'), '{}\n', { mode: 0o600 });
@@ -1044,6 +1187,72 @@ describe('runtime step', () => {
         suggestion: 'standalone',
       }),
     ]);
+  });
+
+  test('with remote hosts listed, offers only the standalone runtime and keeps the hosts', async () => {
+    const userHome = testTempDir('setup-hosts-rt-home-');
+    writeFileSync(join(userHome, '.claude.json'), '{}\n', { mode: 0o600 });
+    const step = createRuntimeStep({
+      userHome,
+      implementedRuntimes: ['paseo', 'standalone'],
+    });
+    const harness = makeHarness(
+      [step],
+      runtimeRunner({
+        paseoInstalled: true,
+        paseoRunning: true,
+        paseoProviders: ['claude', 'codex'],
+        claude: 'logged-in',
+      }),
+      { userHome },
+    );
+    const text = `${JSON.stringify({
+      version: 1,
+      runtime: 'standalone',
+      hosts: [
+        {
+          name: 'build-1',
+          ssh: 'build-1',
+          maxTurns: 2,
+          roles: ['review'],
+          providers: ['claude'],
+        },
+      ],
+    })}\n`;
+    writeFileSync(installationSettingsPath(harness.home), text, {
+      mode: 0o600,
+    });
+    // The recorded runtime stands, so nothing is asked or changed.
+    expect(await runSetup(harness.deps, options({ planJson: true }))).toBe(0);
+    const plan = JSON.parse(harness.out.join('\n'));
+    expect(plan.steps[0].questions).toEqual([]);
+    expect(JSON.stringify(plan.steps[0])).toContain(
+      'paseo: not offered, since a remote host is listed and only the standalone runtime runs sessions there',
+    );
+    expect(plan.steps[0].changes).toEqual([]);
+    // Paseo is refused as an answer, and the file stays as it was.
+    const refused = makeHarness(
+      [step],
+      runtimeRunner({
+        paseoInstalled: true,
+        paseoRunning: true,
+        paseoProviders: ['claude'],
+        claude: 'logged-in',
+      }),
+      { home: harness.home, userHome },
+    );
+    expect(
+      await runSetup(
+        refused.deps,
+        options({ yes: true, answers: { runtime: 'paseo' } }),
+      ),
+    ).toBe(2);
+    expect(refused.err[0]).toContain(
+      'the answer is one of standalone, not "paseo"',
+    );
+    expect(readFileSync(installationSettingsPath(harness.home), 'utf8')).toBe(
+      text,
+    );
   });
 
   test('fails verify when no runtime is usable', async () => {

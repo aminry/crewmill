@@ -6,15 +6,16 @@
 // that set is closed. For a wave that exists only as a label it also reads the wave's closed issues, so the dashboard counts
 // work done before the collector saw it, or labelled after it closed.
 import { PLAN_ID, PRODUCT, TASK_PROJECT } from '../project.ts';
-import { isBuilderLabel } from '../claims.ts';
+import { isBuilderLabel, liveClaim, namesIssue } from '../claims.ts';
 import { BUNDLE_LABEL, issueParent, MAX_BUNDLE_MEMBERS } from '../bundles.ts';
 import { type Collector, type Observation } from '../collect.ts';
 import type { FactoryState } from '../fold.ts';
 import { GOAL_LABEL } from '../goal/records.ts';
 import { MAIN_RED_LABEL } from '../main-health.ts';
+import { type MainLog, readMain } from '../proof.ts';
 import type { Runner } from '../runner.ts';
 import {
-  issueBodyDependencies,
+  issueBodyDependencyLines,
   taskStore,
   type Task,
   type TaskBlockers,
@@ -174,6 +175,151 @@ export function issueFactsWithBlockers(
   return { ...issueFacts(task, blockers.ids), blockers };
 }
 
+/** The plan task an issue is: only a task issue is, by its title's ID. */
+function planIdOf(task: Task): string | null {
+  return (
+    (task.labels.includes(LABELS.task) &&
+      PLAN_ID.title.exec(task.title)?.[1]) ||
+    null
+  );
+}
+
+/**
+ * How one dependency of an open issue ended for it: its issue closed as
+ * completed, a pull request naming it landed on main and main still holds it,
+ * or its plan task is done. `crewmill status` names it, so a lead can tell why
+ * a task started while its prerequisite is still open.
+ */
+export type DependencyEnd =
+  | { issue: string; by: 'closed' }
+  | { issue: string; by: 'landed'; pr: string }
+  | { issue: string; by: 'plan-task'; task: string };
+
+/** The dependency ends a subject's `dependency_ends` field holds, in its order. */
+export function dependencyEnds(value: unknown): DependencyEnd[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((raw: unknown): DependencyEnd[] => {
+    const { issue, by, pr, task } = (raw ?? {}) as Record<string, unknown>;
+    if (typeof issue !== 'string') return [];
+    if (by === 'closed') return [{ issue, by }];
+    if (by === 'landed' && typeof pr === 'string') return [{ issue, by, pr }];
+    if (by === 'plan-task' && typeof task === 'string')
+      return [{ issue, by, task }];
+    return [];
+  });
+}
+
+/**
+ * The dependencies the last collect found ended while their issue was still
+ * open (landed or plan task done). A live blocker read that sees one open is
+ * not news: it was open when it ended.
+ */
+export function endedWhileOpen(fields: Record<string, unknown>): Set<string> {
+  return new Set(
+    dependencyEnds(fields.dependency_ends)
+      .filter(({ by }) => by !== 'closed')
+      .map(({ issue }) => issue),
+  );
+}
+
+/**
+ * Whether work on an open prerequisite is still under way: a pull request of
+ * this repository that names it is open (a draft too), or a session holds a
+ * live claim on it. A landing that left such work behind is a step of the
+ * prerequisite, not its end (one of ten criteria, say, with a draft open for
+ * the rest). A fork's open pull request is not the factory's work, and anyone
+ * can open one naming any issue, so it holds no dependent.
+ */
+function workUnderWay(state: FactoryState, issue: string, now: Date) {
+  return (
+    liveClaim(state.subjects[`issue:${issue}`], now, state) !== null ||
+    Object.values(state.subjects).some(
+      (pr) =>
+        pr.kind === 'pr' &&
+        pr.state !== 'landed' &&
+        pr.state !== 'closed' &&
+        pr.fields.foreign_head !== true &&
+        namesIssue(pr, issue, null),
+    )
+  );
+}
+
+/** What main could not judge: the prerequisite's end turned on main's landings and reverts, and main was unread. */
+export const UNREAD = 'unread';
+
+/**
+ * How an open prerequisite has ended for its dependents, or null while it has
+ * not. Its plan task done ends a plan-task prerequisite, and nothing else
+ * first does: the plan marks the task done once landings on main name all its
+ * criteria, so one that names only some of them (a split's first part) leaves
+ * the rest to be done. Any other prerequisite ends once a pull request that
+ * names it (its refs, closing lines or branch) has landed on main since it
+ * last became open, no revert has taken that landing back and no work on it
+ * is still under way: a prerequisite often stays open after its code lands,
+ * for a later hosted, staging or week-long check. A landing from before a
+ * reopening fixed what was filed then, not what the reopening says is broken
+ * (claims.ts `landedBy`).
+ *
+ * `ended` says this dependent saw the prerequisite end before (closed,
+ * landed or plan task done). Then any standing landing that names it (its
+ * plan task too) keeps it ended: work started on it since, a fix for a failed
+ * check or a reopening say, is new work on the prerequisite and does not hold
+ * the dependent again, while a revert of every such landing does.
+ *
+ * `UNREAD` says the answer turned on main and main could not be read: the
+ * dependent waits, and the caller keeps what it had seen.
+ */
+export function openPrerequisiteEnd(
+  state: FactoryState,
+  prerequisite: Task,
+  main: () => MainLog | null,
+  now: Date,
+  ended = false,
+): DependencyEnd | null | typeof UNREAD {
+  const issue = prerequisite.id;
+  const plan = planIdOf(prerequisite);
+  if (plan && state.subjects[`task:${plan}`]?.state === 'done')
+    return { issue, by: 'plan-task', task: plan };
+  if (plan && !ended) return null;
+  const naming = Object.values(state.subjects).filter(
+    (pr) =>
+      pr.kind === 'pr' &&
+      pr.state === 'landed' &&
+      /^[1-9]\d*$/.test(pr.id) &&
+      namesIssue(pr, issue, plan),
+  );
+  if (!naming.length || (!ended && workUnderWay(state, issue, now)))
+    return null;
+  const log = main();
+  if (!log) return UNREAD;
+  // When it last became open: the fold's `since`, or now for one the fold
+  // still holds closed (this pass reads it reopened). One the fold does not
+  // track (no factory label) has no known time: every landing counts, unless
+  // GitHub says it was reopened, when none from before now does.
+  const subject = state.subjects[`issue:${issue}`];
+  const opened = ended
+    ? NaN
+    : subject?.state === 'open'
+      ? Date.parse(subject.since ?? '')
+      : subject || prerequisite.stateReason === 'reopened'
+        ? now.getTime()
+        : NaN;
+  const standing = naming
+    .flatMap((pr) => {
+      const number = Number(pr.id);
+      const landing = log.landings.get(number);
+      return landing &&
+        !log.reverted.has(number) &&
+        !(Date.parse(landing.at) < opened)
+        ? [{ pr: pr.id, at: landing.at, number }]
+        : [];
+    })
+    .sort((a, b) => a.at.localeCompare(b.at) || a.number - b.number);
+  // The latest: the landing that left no work under way.
+  const last = standing.at(-1);
+  return last ? { issue, by: 'landed', pr: last.pr } : null;
+}
+
 /**
  * What one open task's labels and title say. `blockers` are the IDs of
  * the tasks store dependencies name as blocking it, merged with the body's
@@ -198,7 +344,11 @@ export function issueFacts(issue: TaskInput, blockers: string[] = []) {
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
       ? value
       : null;
-  const planId = (task && PLAN_ID.title.exec(taskItem.title)?.[1]) || null;
+  const planId = planIdOf(taskItem);
+  // A plan task's dependencies are its plan's, so its body's lines are not read.
+  const lines = planId
+    ? { ids: [], unread: [] }
+    : issueBodyDependencyLines(taskItem.body);
   const ranks = labels.flatMap((label) => {
     const rank = /^rank:([1-9])$/.exec(label)?.[1];
     return rank ? [Number(rank)] : [];
@@ -232,12 +382,11 @@ export function issueFacts(issue: TaskInput, blockers: string[] = []) {
       epic: value(LABELS.epic),
       plan_id: planId,
       depends_on: task ? dependsOn(taskItem.body) : [],
-      issue_dependencies: [
-        ...new Set([
-          ...(planId ? [] : issueBodyDependencies(taskItem.body)),
-          ...blockers,
-        ]),
-      ],
+      issue_dependencies: [...new Set([...lines.ids, ...blockers])],
+      // A `Depends on:` line that names nothing the dispatcher reads, so the
+      // issue would start without waiting (issue 362): the status report and
+      // the watch's `issue-depends-unread` tell the lead.
+      depends_on_unread: lines.unread.length ? lines.unread.slice(0, 3) : null,
       rank: ranks.length ? Math.min(...ranks) : null,
       blocked_label: labels.includes(LABELS.blocked) || null,
       // Not due yet: it waits for wave 2b, or the lead parked it.
@@ -305,11 +454,31 @@ function epicTitles(tasks: Task[]) {
   };
 }
 
-/** Collect backlog observations from any TaskStore implementation. */
+/**
+ * Collect backlog observations from any TaskStore implementation. `mainLog`
+ * reads main's landings and reverts; it runs at most once a pass, and only
+ * when an open prerequisite has a landed pull request naming it. Without it,
+ * or when it throws, a landing ends no dependency.
+ */
 export function collectBacklog(
   store: TaskStore,
   state: FactoryState,
+  mainLog?: () => MainLog,
+  now = new Date(),
 ): Observation[] {
+  let main: MainLog | null | undefined;
+  const mainOnce = () => {
+    if (main === undefined)
+      try {
+        main = mainLog ? mainLog() : null;
+      } catch {
+        // An unmatched revert or an unreadable main judges no landing, so the
+        // dependents wait as they would without one (the plan collector
+        // reports an unmatched revert).
+        main = null;
+      }
+    return main;
+  };
   const all = store.list({ state: 'open' });
   const titleOf = epicTitles(all);
   // One read of a task's blockers per pass, however often it is observed.
@@ -378,6 +547,22 @@ export function collectBacklog(
       holding.add(key);
     }
   }
+  // A prerequisite read outside the open list, when it turned out open.
+  const readOpen = new Map<string, Task>();
+  // How each open prerequisite has ended, read once a pass for all its
+  // dependents that saw it end before, and once for the rest.
+  const openEnds = new Map<string, ReturnType<typeof openPrerequisiteEnd>>();
+  const openEnd = (id: string, ended: boolean) => {
+    const prerequisite = open.get(`issue:${id}`) ?? readOpen.get(id);
+    if (!prerequisite) return null;
+    const key = `${id} ${ended}`;
+    if (!openEnds.has(key))
+      openEnds.set(
+        key,
+        openPrerequisiteEnd(state, prerequisite, mainOnce, now, ended),
+      );
+    return openEnds.get(key) ?? null;
+  };
   for (const task of held) {
     const observation = facts(task);
     const dependencies = observation.fields.issue_dependencies;
@@ -385,22 +570,55 @@ export function collectBacklog(
     for (const [id, done] of blockers.get(task.id)?.completed ?? [])
       // A blocker seen open now waits, whatever an earlier read this pass said.
       if (!completed.has(id) || !done) completed.set(id, done);
+    const ends: DependencyEnd[] = [];
+    // The dependencies this issue saw end before, and still sees ended or
+    // could not judge this pass (main unread): it does not forget an end a
+    // pass without main could not confirm.
+    const earlier = state.subjects[observation.subject]?.fields;
+    const before = new Set(
+      Array.isArray(earlier?.dependencies_seen_ended)
+        ? earlier.dependencies_seen_ended.filter(
+            (id): id is string => typeof id === 'string',
+          )
+        : [],
+    );
+    const seen: string[] = [];
     const waiting = dependencies.filter((id) => {
       // Reuse this pass's open and closed lists. A prerequisite outside
       // those lists gets a single store read shared by all its dependents.
       if (!completed.has(id) && /^[1-9]\d*$/.test(id)) {
         const prerequisite = store.get(id);
+        if (prerequisite?.state === 'open') readOpen.set(id, prerequisite);
         completed.set(
           id,
           prerequisite?.state === 'closed' &&
             prerequisite.stateReason === 'completed',
         );
       }
-      return !completed.get(id);
+      if (completed.get(id)) {
+        ends.push({ issue: id, by: 'closed' });
+        seen.push(id);
+        return false;
+      }
+      const end = openEnd(id, before.has(id));
+      if (end === UNREAD) {
+        if (before.has(id)) seen.push(id);
+        return true;
+      }
+      if (end) {
+        ends.push(end);
+        seen.push(id);
+      }
+      return !end;
     });
     observations.push({
       ...observation,
-      fields: { ...observation.fields, waiting_for_issues: waiting },
+      fields: {
+        ...observation.fields,
+        waiting_for_issues: waiting,
+        dependency_ends: ends.length ? ends : null,
+        dependencies_seen_ended: seen.length ? seen : null,
+      },
     });
   }
   // A known issue outside the backlog can still close or reopen.
@@ -440,9 +658,16 @@ export function collectBacklog(
 
 export const backlog: Collector = {
   name: 'backlog',
-  collect({ run, state }) {
+  collect({ run, state, paths, now }) {
     const skipped = rateProblem(run);
     if (skipped) return { observations: [], skipped };
-    return { observations: collectBacklog(taskStore(run), state) };
+    return {
+      observations: collectBacklog(
+        taskStore(run),
+        state,
+        () => readMain(state, run, paths.root),
+        now,
+      ),
+    };
   },
 };

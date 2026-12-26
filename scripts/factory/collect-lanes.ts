@@ -9,6 +9,10 @@ import { queueRuns } from './queue-runs.ts';
 // in one lane: they may need to advance their reviewed product checkout.
 // GitHub (owner repairs), desk issues (label/answer writes), and the local
 // plan/history reads run on the parent, with the latter after the hooks.
+// The backlog reads the checkout too: `git log origin/<base>` (proof.ts
+// readMain), when a landing names an open prerequisite. It is read-only and a
+// ref read is atomic, so a hook advancing the checkout at once costs at most
+// one pass of lag against the plan collector.
 export const COLLECT_LANES = [
   [actions, deploys],
   [reviewTier, queueRuns, backlog, escapes],

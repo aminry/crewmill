@@ -293,12 +293,12 @@ export function requestChecks(options: RequestChecksOptions): number {
               },
             ],
             beforeWrite: () =>
-              settings.kind === 'label'
-                ? addLabel(run, repo, pr, settings.label!, pull.labels)
-                : dispatch(run, repo, settings.workflow!, pull.head.ref, {
-                    sha: head,
-                    pr,
-                  }),
+              askChecks(run, settings, {
+                number: pr,
+                head,
+                branch: pull.head.ref,
+                labels: pull.labels,
+              }),
           },
     { now: () => at },
   );
@@ -328,6 +328,29 @@ export function requestChecks(options: RequestChecksOptions): number {
 }
 
 /**
+ * Start the requested checks on a pull request's head: the label removed if
+ * on and added again, or the workflow dispatched on its branch. The reason
+ * GitHub refused, or undefined once asked.
+ */
+export function askChecks(
+  run: Runner,
+  settings: CheckRequestSettings,
+  pull: {
+    number: number;
+    head: string;
+    branch: string;
+    labels: readonly { name: string }[] | undefined;
+  },
+): string | undefined {
+  return settings.kind === 'label'
+    ? addLabel(run, PRODUCT.repo, pull.number, settings.label!, pull.labels)
+    : dispatch(run, PRODUCT.repo, settings.workflow!, pull.branch, {
+        sha: pull.head,
+        pr: pull.number,
+      });
+}
+
+/**
  * Remove the label if it is on, then add it: a label event per head, which
  * is what starts the heavy jobs (a push runs only the cheap stage).
  */
@@ -336,7 +359,7 @@ function addLabel(
   repo: string,
   pr: number,
   label: string,
-  labels: { name: string }[] | undefined,
+  labels: readonly { name: string }[] | undefined,
 ): string | undefined {
   if (labels?.some(({ name }) => name === label)) {
     const removed = run(

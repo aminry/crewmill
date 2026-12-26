@@ -228,6 +228,7 @@ describe('the lead step', () => {
       reason: 'starts a paid lead session and seats it',
       digest: expect.stringMatching(/^[0-9a-f]{16}$/),
       required: true,
+      passkey: null,
     });
     expect(await runSetup(t.deps, t.options({ yes: true, answers }))).toBe(2);
     expect(t.err.at(-1)).toContain(

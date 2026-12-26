@@ -9,7 +9,8 @@
 //
 //   - for each open pull request of the factory from a branch of its own
 //     repository (never a fork's: its code would run as the owner) and for the
-//     factory's base branch, at most once per head;
+//     factory's base branch, at most once per head, closest to landing
+//     first (workItems);
 //   - against each other enabled project of the installation, in the
 //     registry's order, numbered `Contract: project <n>`, at the project's
 //     default branch or the merge ref a `Contract pair:` line names;
@@ -18,7 +19,11 @@
 //   - a suite that fails while the host starved it (host-pace.ts) is not
 //     judged: it runs again, up to STARVED_RERUNS times; a queue draft's at
 //     once and only while the rerun fits before the merge queue's check
-//     timeout (rerunSlack), else it is judged on its starved run.
+//     timeout (rerunSlack), else it is judged on its starved run;
+//   - a suite that failed on a pull request or the base branch against the
+//     project's default branch runs again once that branch has moved, at most
+//     once per project commit and PROJECT_RERUNS times (projectRerun): the
+//     project may have landed the change its contract test needed.
 //
 // It posts a commit status per project with only the context and one word
 // (running, passed, failed, not affected), never log text, the project's name
@@ -48,13 +53,19 @@ import {
   worstStretch,
   type StartPace,
 } from './host-pace.ts';
-import type { Runner } from './runner.ts';
+import type { Runner, RunResult } from './runner.ts';
 import { LockBusyError, takeLock, withLock, type LockOptions } from './lock.ts';
 import { forkHold, readComments } from './fork-release.ts';
 import type { Project } from './project-types.ts';
 import { FACTORY, G6_NAME } from './project.ts';
 import { contractPairs } from '../ci/contract-projects.ts';
 import { queueDraftMembers } from '../ci/queue-draft.ts';
+import {
+  CONTRACT_TEST_FILE,
+  parseTestTimes,
+  recordTestTimes,
+  TEST_NAME_MAX,
+} from './contract-times.ts';
 
 export const CONTRACT_RUNS_STATE = 'contract-runs.json';
 export const CONTRACT_QUEUE_STATE = 'contract-runs-queue.json';
@@ -108,6 +119,8 @@ const TYPECHECK_TIMEOUT_MS = 10 * 60_000;
 const FETCH_TIMEOUT_MS = 5 * 60_000;
 
 const SHA = /^[0-9a-f]{40}$/;
+/** A wait as the pulls lane writes it (`toISOString`). */
+const WAIT_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 /** A project whose suite runs: its place gives the status its name. */
 export interface ContractTarget {
@@ -159,6 +172,16 @@ export interface HeadRecord {
    * draft's check timeout, and how long it took.
    */
   lastStarved?: Record<string, { result: ContractResult; ms: number }>;
+  /**
+   * By context: the last time a failed suite was run again because the
+   * project's default branch moved (projectRerun), from the project commit it
+   * failed on to the one the branch was at, so it runs again at most once per
+   * project commit, and how many times it has, at most PROJECT_RERUNS.
+   */
+  projectReruns?: Record<
+    string,
+    { from: string; to: string; at: string; count?: number }
+  >;
   at: string;
 }
 
@@ -180,6 +203,17 @@ export interface ContractState {
   forks?: Record<string, ForkHoldRecord>;
   /** Open fork pull requests past FORK_TRACK_LIMIT at the last pass, for `crewmill status`. */
   untrackedForks?: number;
+  /**
+   * The pulls lane's open pull request heads, each with when a pass first
+   * listed it: within a class the longest wait runs first (workItems).
+   */
+  waiting?: Record<string, string>;
+  /**
+   * The `pulls` lane's heads in the order its last pass took them (the base
+   * branch and pull requests, held ones left out), so contractProblem can say
+   * how many heads still owe runs ahead of one that waits its turn.
+   */
+  order?: string[];
 }
 
 /**
@@ -327,9 +361,15 @@ export function contractProblem(
 ): { problem: string; awaiting: boolean } | null {
   const short = head.slice(0, 8);
   const record = state.heads[head];
+  const ahead = headsAhead(state, head);
+  const queued = (count: number) =>
+    `the contract runs are queued on ${short}, ${count ? `${count} head${count === 1 ? '' : 's'} ahead` : 'next in line'}`;
   if (!record)
     return {
-      problem: `the contract runs have not run on ${short}`,
+      problem:
+        ahead === null
+          ? `the contract runs have not run on ${short}`
+          : queued(ahead),
       awaiting: true,
     };
   if (record.held)
@@ -347,12 +387,47 @@ export function contractProblem(
     if (result && result.state === 'failed')
       return { problem: `${context} failed on ${short}`, awaiting: false };
   }
-  if (!recordComplete(record))
+  if (!recordComplete(record)) {
+    // A pass that ran out of heads or time plans the next head it reaches
+    // without starting a suite for it: that one still waits its turn.
+    const started = record.contexts.some(
+      (context) =>
+        record.results[context] || record.posted?.[context] === 'running',
+    );
     return {
-      problem: `the contract runs are still running on ${short}`,
+      problem:
+        ahead !== null && (ahead > 0 || !started)
+          ? queued(ahead)
+          : `the contract runs are still running on ${short}`,
       awaiting: true,
     };
+  }
   return null;
+}
+
+/**
+ * How many heads ahead of `head` in the `pulls` lane's last order still owe
+ * runs (no record, or one without a result for every target), or null when
+ * the last pass did not take it up.
+ */
+function headsAhead(state: ContractState, head: string): number | null {
+  const order = Array.isArray(state.order) ? state.order : [];
+  const at = order.indexOf(head);
+  if (at < 0) return null;
+  return order.slice(0, at).filter((other) => {
+    const record = Object.hasOwn(state.heads, other)
+      ? (state.heads[other] as HeadRecord | null)
+      : undefined;
+    // One the file holds malformed owes runs: it never throws here.
+    return (
+      !record ||
+      typeof record !== 'object' ||
+      !Array.isArray(record.contexts) ||
+      !record.results ||
+      typeof record.results !== 'object' ||
+      !recordComplete(record)
+    );
+  }).length;
 }
 
 /** A queue draft as rerunSlack sees it. */
@@ -391,6 +466,58 @@ export function rerunSlack(
       slack = Math.min(slack, left);
   });
   return slack;
+}
+
+/**
+ * How many times one head's suite for one project runs again because the
+ * project's default branch moved (projectRerun): a head that fails for its
+ * own reasons would otherwise run again on every commit a busy project lands,
+ * each run holding the contract turn and a head slot of its pass. A project
+ * that lands the change a head needs does so in one or two commits.
+ */
+export const PROJECT_RERUNS = 3;
+
+/**
+ * The commit a project's default branch is at now, as its `HEAD` names it,
+ * or null when it cannot be read.
+ */
+export function projectBranchHead(run: Runner, url: string): string | null {
+  const remote = run('git', ['ls-remote', '--symref', '--', url, 'HEAD'], {
+    timeoutMs: FETCH_TIMEOUT_MS,
+  });
+  if (remote.code || !/^ref: refs\/heads\/\S+\tHEAD$/m.test(remote.stdout))
+    return null;
+  return /^([0-9a-f]{40})\tHEAD$/m.exec(remote.stdout)?.[1] ?? null;
+}
+
+/**
+ * The project commit a failed suite runs again for, or null (issue 265). A
+ * project may land the change its contract test needed for a factory head on
+ * its default branch rather than in a paired pull request, so a suite that
+ * failed against that branch runs again once the branch is at another commit
+ * than the one the run recorded, and once only for each such commit
+ * (`last`, the previous rerun's), PROJECT_RERUNS times at most. A pass that cannot read the branch
+ * (`branchHead` gives null) runs nothing again; `branchHead` is read only for
+ * a failure it could rerun.
+ */
+export function projectRerun(
+  result: ContractResult | undefined,
+  pair: string,
+  branchHead: () => string | null,
+  last?: { to: string; count?: number },
+): string | null {
+  if (
+    (last && (last.count ?? 1) >= PROJECT_RERUNS) ||
+    result?.state !== 'failed' ||
+    pair ||
+    typeof result.project !== 'string' ||
+    !SHA.test(result.project)
+  )
+    return null;
+  const now = branchHead();
+  return now && SHA.test(now) && now !== result.project && now !== last?.to
+    ? now
+    : null;
 }
 
 /** Markdown the factory's own scripts read (review.scriptReadMarkdown, the command reference). */
@@ -609,13 +736,38 @@ export const isQueueDraft = (pull: OpenPull) =>
   pull.author.is_bot === true;
 
 /**
- * The heads to run, most urgent first: the merge queue's drafts in queue
- * order, then ready pull requests and draft pull requests, each most recently
- * updated first, and the base branch last. Mergify opens a draft for each
- * place in the queue in turn, so the lowest number is the front one: its
- * check timeout comes first, the drafts behind it hold its pull requests, and
- * they cannot land before it. contractRuns moves the base branch to the front
- * of a pulls pass until it has a complete result. A fork's pull request, and a
+ * How close a head is to landing, from 0 (closest): a merge-queue draft, which
+ * holds the queue, the base branch, a ready pull request whose required gates
+ * approved its head, a ready one awaiting review, then a draft.
+ */
+export type WorkClass = 0 | 1 | 2 | 3 | 4;
+
+/** What orders the pull requests within workItems beyond GitHub's list. */
+export interface WorkOrder {
+  /**
+   * Whether every review gate the pull request needs approved this exact
+   * head, by the collector's state; none is approved without it.
+   */
+  approved?: (number: number, head: string) => boolean;
+  /**
+   * When the head started waiting (ms), the lane's `waiting` record; a head
+   * it does not know waits from now, behind every known one.
+   */
+  waitingSince?: (head: string) => number | undefined;
+}
+
+/**
+ * The heads to run, closest to landing first (WorkClass): the merge queue's
+ * drafts in queue order, the base branch, ready pull requests whose required
+ * gates approved the head, ready ones awaiting review, then draft pull
+ * requests, each of the last three longest wait first, then lowest number.
+ * Each pass runs only a few heads and every run takes minutes, so with many
+ * open pull requests this order decides what lands first. Mergify opens a
+ * draft for each place in the queue in turn, so the lowest number is the
+ * front one: its check timeout comes first, the drafts behind it hold its pull
+ * requests, and they cannot land before it. The base branch comes before any
+ * pull request, so steady pushes cannot hold off a red base's incident, and
+ * once it has a result it runs nothing. A fork's pull request, and a
  * queue draft holding one, is held unless `forkHolds` clears its head (null):
  * G6 approved it and the lead released it (fork-release.ts). Mergify's other
  * branches are left out.
@@ -625,6 +777,7 @@ export function workItems(
   base: string,
   baseHead: string | null,
   forkHolds: ReadonlyMap<number, string | null> = new Map(),
+  order: WorkOrder = {},
 ): WorkItem[] {
   const forkHold = (pull: OpenPull) =>
     pull.isCrossRepository !== false
@@ -639,12 +792,26 @@ export function workItems(
         QUEUE_BRANCH.test(pull.headRefName)),
   );
   const queued = isQueueDraft;
+  const classOf = new Map<OpenPull, WorkClass>(
+    own.map((pull) => [
+      pull,
+      queued(pull)
+        ? 0
+        : pull.isDraft
+          ? 4
+          : order.approved?.(pull.number, pull.headRefOid)
+            ? 2
+            : 3,
+    ]),
+  );
+  const since = (pull: OpenPull) =>
+    queued(pull)
+      ? 0
+      : (order.waitingSince?.(pull.headRefOid) ?? Number.MAX_SAFE_INTEGER);
   own.sort(
     (a, b) =>
-      Number(queued(b)) - Number(queued(a)) ||
-      (queued(a) && queued(b) ? a.number - b.number : 0) ||
-      Number(a.isDraft) - Number(b.isDraft) ||
-      Date.parse(b.updatedAt) - Date.parse(a.updatedAt) ||
+      classOf.get(a)! - classOf.get(b)! ||
+      since(a) - since(b) ||
       a.number - b.number,
   );
   const items: WorkItem[] = own.map((pull) =>
@@ -693,7 +860,7 @@ export function workItems(
         },
   );
   if (baseHead && SHA.test(baseHead))
-    items.push({
+    items.splice(items.filter((item) => item.kind === 'queue').length, 0, {
       subject: base,
       head: baseHead,
       ref: `refs/heads/${base}`,
@@ -764,6 +931,12 @@ export interface ContractRunDeps {
   turnWaitMs?: number;
   /** Measures the host's pace while the tests run; startPace by default. */
   pace?: StartPace;
+  /**
+   * Whether every review gate a pull request needs approved this exact head,
+   * by the collector's state, so an approved, ready one runs before those
+   * awaiting review (workItems); none is approved without it.
+   */
+  approved?: (number: number, head: string) => boolean;
 }
 
 /** One pass; false when something could not be read, a queue draft's member included. */
@@ -890,10 +1063,34 @@ export function contractRuns(deps: ContractRunDeps): boolean {
       `contract-runs: ${FORK_READS_PER_PASS} fork reads this pass; ${forksUnread} more stay held until a later one`,
     );
   state.forks = forks;
-  if (lane === 'pulls') state.untrackedForks = untracked;
-  const items = workItems(pulls, deps.base, baseHead, forkHolds).filter(
-    (item) => (item.kind === 'queue') === (lane === 'queue'),
-  );
+  if (lane === 'pulls') {
+    state.untrackedForks = untracked;
+    // Each open head waits from when a pass first listed it; a closed one,
+    // or an older head of a pull request, is dropped.
+    const listed = new Date(started).toISOString();
+    const since = state.waiting ?? {};
+    state.waiting = Object.fromEntries(
+      pulls
+        .filter((pull) => SHA.test(pull.headRefOid) && !isQueueDraft(pull))
+        .map(({ headRefOid }) => {
+          // Only a time this lane wrote; anything else waits from now.
+          const kept = since[headRefOid];
+          return [
+            headRefOid,
+            typeof kept === 'string' && WAIT_TIME.test(kept) ? kept : listed,
+          ];
+        }),
+    );
+  }
+  const waiting = state.waiting ?? {};
+  const items = workItems(pulls, deps.base, baseHead, forkHolds, {
+    // The queue lane runs only queue drafts, which need no approval read.
+    ...(deps.approved && lane === 'pulls' ? { approved: deps.approved } : {}),
+    waitingSince: (head) => {
+      const at = Date.parse(waiting[head] ?? '');
+      return Number.isFinite(at) ? at : undefined;
+    },
+  }).filter((item) => (item.kind === 'queue') === (lane === 'queue'));
   // Drafts GitHub could not tell all members of this pass: no status, no run.
   const unread = new Set<string>();
   for (const item of items)
@@ -939,22 +1136,30 @@ export function contractRuns(deps: ContractRunDeps): boolean {
             `member #${member.number} is not in the open list and is a fork's or may be`,
         )[0];
     }
-  // The base branch goes first until it has a result for every target, so
-  // steady pushes to pull requests cannot hold off a red base's incident.
-  const baseAt = items.findIndex((item) => item.kind === 'base');
-  if (baseAt > 0) {
-    const record = state.heads[items[baseAt]!.head];
-    const complete =
-      record &&
-      samePlan(record, contractPlan('', deps.targets)) &&
-      recordComplete(record);
-    if (!complete) items.unshift(...items.splice(baseAt, 1));
-  }
+  // The order this pass takes the heads in, which the merge job names a
+  // waiting head's place by.
+  if (lane === 'pulls')
+    state.order = items
+      .filter((item) => !item.held && !unread.has(item.head))
+      .map((item) => item.head);
   const save = () => {
     if (writes) writeContractState(root, state, lane);
   };
   // The heads this pass started runs for.
   const startedHeads = new Set<string>();
+  /** Each project's default branch, read at most once a pass (projectRerun). */
+  const branchHeads = new Map<string, string | null>();
+  const branchHeadOf = (target: ContractTarget) => {
+    if (!branchHeads.has(target.context)) {
+      const head = projectBranchHead(run, target.url);
+      if (!head)
+        out(
+          `contract-runs: ${target.context}: cannot read the project's default branch, so no suite that failed against it runs again this pass`,
+        );
+      branchHeads.set(target.context, head);
+    }
+    return branchHeads.get(target.context) ?? null;
+  };
   /**
    * When a queue draft's check timeout takes it out: from when it opened, or
    * when this lane first planned its head, or now.
@@ -1088,6 +1293,49 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     };
     const post = (context: string, status: string, reason?: string) =>
       postStatus(item, record, context, status, reason);
+
+    // A suite that failed against the project's default branch runs again
+    // once that branch has moved (projectRerun). A queue draft with a failed
+    // suite has left the queue, so only pull requests and the base branch.
+    let cleared = false;
+    if (pairs && item.kind !== 'queue')
+      for (const target of deps.targets) {
+        const { context } = target;
+        const result = record.results[context];
+        const last = record.projectReruns?.[context];
+        const to = projectRerun(
+          result,
+          pairs[context] ?? '',
+          () => branchHeadOf(target),
+          last,
+        );
+        if (!to || !result?.project) continue;
+        const count = (last?.count ?? 0) + 1;
+        const why = `it failed on the project's default branch at ${result.project.slice(0, 8)}, which is now at ${to.slice(0, 8)} (project rerun ${count} of ${PROJECT_RERUNS})`;
+        const where = `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${context}`;
+        if (!writes) {
+          out(`${where} would run again, ${why}`);
+          continue;
+        }
+        (record.projectReruns ??= {})[context] = {
+          from: result.project,
+          to,
+          at: at(),
+          count,
+        };
+        delete record.results[context];
+        // A new judgement: the starved reruns count again from none.
+        delete record.starved?.[context];
+        delete record.lastStarved?.[context];
+        out(`${where} runs again, ${why}`);
+        post(context, 'running');
+        cleared = true;
+      }
+    // The aggregate status follows at once, not only once the rerun ends.
+    if (cleared) {
+      settle(item, record);
+      save();
+    }
 
     if (recordComplete(record)) {
       // A status GitHub refused earlier is posted again; nothing runs again.
@@ -1299,7 +1547,13 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           startedHeads.add(item.head);
           post(target.context, 'running');
           save();
-          outcome = runOne(deps, item, target, pairs[target.context] ?? '');
+          outcome = runOne(
+            deps,
+            item,
+            target,
+            pairs[target.context] ?? '',
+            record.projectReruns?.[target.context],
+          );
           // Asked while the turn is held, so no pulls run gets in before an
           // at-once rerun while GitHub answers.
           if (
@@ -1517,6 +1771,8 @@ function runOne(
   item: WorkItem,
   target: ContractTarget,
   pair: string,
+  /** The project move this suite runs again for (projectRerun), if any. */
+  rerun?: { from: string; to: string },
 ): Outcome {
   const { run } = deps;
   mkdirSync(deps.scratch, { recursive: true });
@@ -1530,12 +1786,11 @@ function runOne(
     .slice(0, 6)}.log`;
   const lines: string[] = [];
   const note = (line: string) => lines.push(line);
-  const step = (
-    name: string,
-    command: string,
-    args: string[],
-    options: { timeoutMs: number; env?: NodeJS.ProcessEnv },
-  ) => {
+  if (rerun)
+    note(
+      `runs again: it failed on the project's default branch at ${rerun.from}, which moved to ${rerun.to}`,
+    );
+  const step: SuiteStep = (name, command, args, options) => {
     note(`$ ${name}`);
     // Each step in a process group of its own, killed whole when it ends.
     const result = run(command, args, { ...options, group: true });
@@ -1719,83 +1974,56 @@ function runOne(
         reason: 'the project cannot be checked out',
       });
     const projectSha = git(['-C', product, 'rev-parse', 'HEAD']).stdout.trim();
+    note(
+      `project: ${pair ? `${pair} merged into ${projectBase}` : projectBase} at ${projectSha}`,
+    );
     const ran = { factory: merge, project: projectSha };
 
     // Build and test with nothing of the job's own environment.
-    const env = deps.buildEnv(dir);
-    for (const folder of ['home', 'tmp'])
-      mkdirSync(join(dir, folder), { recursive: true });
-    const failed = (reason: string): Outcome =>
-      finishLog({ state: 'failed', reason, ...ran });
-    if (
-      step(
-        'stage the contract suite',
-        'bash',
-        [
-          '-c',
-          'cd "$1" && ln -s ../product product && bash scripts/ci/stage-contract.sh product',
-          'stage',
-          factory,
-        ],
-        { timeoutMs: FETCH_TIMEOUT_MS, env },
-      ).code
-    )
-      return failed('the contract suite cannot be staged');
-    for (const folder of [factory, product])
-      if (
-        step(
-          `pnpm install in ${folder === factory ? 'factory' : 'product'}`,
-          'pnpm',
-          ['--dir', folder, 'install', '--frozen-lockfile'],
-          { timeoutMs: INSTALL_TIMEOUT_MS, env },
-        ).code
-      )
-        return failed('the dependencies cannot be installed');
-    // The tests bound chains of real processes by the clock: what the host
-    // gave them decides whether a failure is the change's.
-    const stopPace = (deps.pace ?? startPace)(
-      join(dir, 'host-pace'),
-      TEST_TIMEOUT_MS + 60_000,
-    );
-    const tests = step(
-      'pnpm test:contract',
-      'pnpm',
-      ['--dir', factory, 'test:contract'],
-      { timeoutMs: TEST_TIMEOUT_MS, env },
-    );
-    const stretch = worstStretch(stopPace());
-    const pace = paceSummary(stretch);
-    note(pace);
-    const types = step(
-      'pnpm typecheck:contract',
-      'pnpm',
-      ['--dir', factory, 'typecheck:contract'],
-      { timeoutMs: TYPECHECK_TIMEOUT_MS, env },
-    );
-    const test = tests.code
-      ? firstFailingTest(`${tests.stdout}\n${tests.stderr}`)
-      : undefined;
-    const failedTest = test ? { test } : {};
-    // A suite that does not typecheck fails wherever it runs.
-    if (tests.code && starved(stretch) && !types.code)
-      return finishLog({
-        state: 'failed',
-        reason: 'the contract tests failed while the host starved them',
-        starved: pace,
-        ...ran,
-        ...failedTest,
-      });
-    if (tests.code)
-      return finishLog({
-        state: 'failed',
-        reason: 'the contract tests failed',
-        ...ran,
-        ...failedTest,
-      });
-    if (types.code) return failed('the contract suite does not typecheck');
-    return finishLog({ state: 'passed', ...ran });
+    const suite = runSuite(step, {
+      dir,
+      factory,
+      product,
+      env: deps.buildEnv(dir),
+      note,
+      keepTestTimes,
+      pace: deps.pace,
+    });
+    return finishLog({ ...suite, ...ran });
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+
+  /**
+   * Each test's duration and limit, kept for `crewmill status` and the watch
+   * (contract-times.ts), whether the tests passed or not; a log they cannot
+   * be read from is skipped with one line. The turn is held, so no other run
+   * writes the file meanwhile.
+   */
+  function keepTestTimes(output: string) {
+    const times = parseTestTimes(output);
+    const where = `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context}`;
+    if (!times) {
+      note('test times: none can be read');
+      deps.out(
+        `${where}: no test times can be read from ${logName}, so none are kept`,
+      );
+      return;
+    }
+    note(`test times: ${times.size} test${times.size === 1 ? '' : 's'} kept`);
+    try {
+      recordTestTimes(
+        deps.root,
+        { repo: target.repo, context: target.context },
+        { at: deps.now().toISOString(), head: item.head, log: logName },
+        times,
+        deps.targets.map(({ repo }) => repo),
+      );
+    } catch (error) {
+      deps.out(
+        `${where}: the test times cannot be kept: ${firstLine(String(error))}`,
+      );
+    }
   }
 
   function finishLog<T extends Outcome>(outcome: T): T {
@@ -1813,15 +2041,147 @@ function runOne(
   }
 }
 
-/** A contract test file, as Vitest names it from the repository's root. */
-const CONTRACT_TEST_FILE =
-  /^scripts\/factory\/contract\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.test\.ts$/;
-/** At most this much of a test's name is kept. */
-const TEST_NAME_MAX = 160;
+/**
+ * Runs one command of a contract run and notes it in the run's log: the
+ * command's name, its output and its exit.
+ */
+export type SuiteStep = (
+  name: string,
+  command: string,
+  args: string[],
+  options: {
+    timeoutMs: number;
+    env?: NodeJS.ProcessEnv;
+    /** The folder it runs in: a pnpm step's own, for Corepack (runSuite). */
+    cwd?: string;
+  },
+) => RunResult;
+
+/** What a suite's run came to, apart from the trees it ran on. */
+export type SuiteOutcome =
+  | { state: 'passed' }
+  | {
+      state: 'failed';
+      reason: string;
+      /** The first failing test, as firstFailingTest names it. */
+      test?: string;
+      /** The tests failed while the host starved them: its pace line. */
+      starved?: string;
+    };
+
+/**
+ * Stages a project's suite into a factory checkout and runs it: the staging,
+ * both installs, `pnpm test:contract` under the host pace sampler and
+ * `pnpm typecheck:contract`. `factory` and `product` are checkouts in `dir`,
+ * which gets the `home` and `tmp` folders `env` names (contractBuildEnv).
+ * Both `crewmill contract-runs` (runOne) and `crewmill contract local`
+ * (contract-local.ts) run a suite this way, so a builder's run is the
+ * installation's.
+ */
+export function runSuite(
+  step: SuiteStep,
+  run: {
+    dir: string;
+    factory: string;
+    product: string;
+    env: NodeJS.ProcessEnv;
+    /** Adds a line to the run's log. */
+    note: (line: string) => void;
+    /**
+     * Keeps each test's time from the tests' output, for a run the host did
+     * not starve (the installation's runs: contract-times.ts).
+     */
+    keepTestTimes?: (output: string) => void;
+    pace?: StartPace;
+  },
+): SuiteOutcome {
+  const { dir, factory, product, env } = run;
+  for (const folder of ['home', 'tmp'])
+    mkdirSync(join(dir, folder), { recursive: true });
+  const failed = (reason: string): SuiteOutcome => ({
+    state: 'failed',
+    reason,
+  });
+  if (
+    step(
+      'stage the contract suite',
+      'bash',
+      [
+        '-c',
+        'cd "$1" && ln -s ../product product && bash scripts/ci/stage-contract.sh product',
+        'stage',
+        factory,
+      ],
+      { timeoutMs: FETCH_TIMEOUT_MS, env },
+    ).code
+  )
+    return failed('the contract suite cannot be staged');
+  // Each pnpm step runs inside its checkout, not with --dir from the job's
+  // folder: Corepack runs the pnpm that its working folder's package.json
+  // pins, and anywhere else its latest, which refuses the checkout's pin.
+  for (const folder of [factory, product])
+    if (
+      step(
+        `pnpm install in ${folder === factory ? 'factory' : 'product'}`,
+        'pnpm',
+        ['install', '--frozen-lockfile'],
+        { timeoutMs: INSTALL_TIMEOUT_MS, env, cwd: folder },
+      ).code
+    )
+      return failed('the dependencies cannot be installed');
+  // The tests bound chains of real processes by the clock: what the host
+  // gave them decides whether a failure is the change's.
+  const stopPace = (run.pace ?? startPace)(
+    join(dir, 'host-pace'),
+    TEST_TIMEOUT_MS + 60_000,
+  );
+  const tests = step('pnpm test:contract', 'pnpm', ['test:contract'], {
+    timeoutMs: TEST_TIMEOUT_MS,
+    env,
+    cwd: factory,
+  });
+  const stretch = worstStretch(stopPace());
+  const pace = paceSummary(stretch);
+  run.note(pace);
+  if (run.keepTestTimes) {
+    // A starved run measures the host, not its tests, and runs again.
+    if (starved(stretch))
+      run.note('test times: not kept, the host starved the run');
+    else run.keepTestTimes(tests.stdout);
+  }
+  const types = step(
+    'pnpm typecheck:contract',
+    'pnpm',
+    ['typecheck:contract'],
+    { timeoutMs: TYPECHECK_TIMEOUT_MS, env, cwd: factory },
+  );
+  const test = tests.code
+    ? firstFailingTest(`${tests.stdout}\n${tests.stderr}`)
+    : undefined;
+  const failedTest = test ? { test } : {};
+  // A suite that does not typecheck fails wherever it runs.
+  if (tests.code && starved(stretch) && !types.code)
+    return {
+      state: 'failed',
+      reason: 'the contract tests failed while the host starved them',
+      starved: pace,
+      ...failedTest,
+    };
+  if (tests.code)
+    return {
+      state: 'failed',
+      reason: 'the contract tests failed',
+      ...failedTest,
+    };
+  if (types.code) return failed('the contract suite does not typecheck');
+  return { state: 'passed' };
+}
 
 /**
  * The first test a Vitest run reported failing, from its `FAIL` lines
- * (` FAIL  |contract| <file> > <describe> > <test>`), as `<file> > <name>`,
+ * (` FAIL  |contract| <file> > <describe> > <test>`, or in colour, as with
+ * `CI` set, the project as a badge: ` FAIL   contract  <file> > ...` once the
+ * colour codes go), as `<file> > <name>`,
  * or the file alone for a file that failed to load; undefined when none is
  * found. The text reaches a builder session, which acts with the owner's
  * login, and a test's name is code of the head under test, so only a
@@ -1833,7 +2193,7 @@ export function firstFailingTest(output: string): string | undefined {
   const plain = output.replace(/\x1b\[[0-9;]*m/g, '');
   for (const line of plain.split('\n')) {
     const match =
-      /^ FAIL {2}(?:\|[A-Za-z0-9_-]+\| )?(\S+)(?: > (.*)| \[ .* \])?$/.exec(
+      /^ FAIL {2}(?:\|[A-Za-z0-9_-]+\| | [A-Za-z0-9_-]+ {2})?(\S+)(?: > (.*)| \[ .* \])?$/.exec(
         line.trimEnd(),
       );
     if (!match) continue;
@@ -1896,6 +2256,8 @@ export function contractBuildEnv(
     CI: '1',
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_NOSYSTEM: '1',
+    // Each test's duration and limit in the log (contract-times.ts).
+    FACTORY_TEST_TIMES: '1',
     npm_config_store_dir: join(scratch, 'contract-pnpm-store'),
   };
 }

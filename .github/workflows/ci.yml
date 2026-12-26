@@ -111,6 +111,47 @@ jobs:
           if [[ -r /sys/fs/cgroup/memory.peak ]]; then
             echo "Container peak memory bytes: $(cat /sys/fs/cgroup/memory.peak)"
           fi
+  # A first install on Linux against the example project, on a real systemd
+  # user manager, with pnpm from Corepack. The plan (scripts/ci/linux-setup-plan.ts):
+  # setup.sh from a fresh clone, with an empty home, failing on any macOS-only
+  # command or path the plan reaches. Then the install (scripts/ci/linux-install.ts):
+  # a new user runs the installation step from their home folder, and the
+  # collect job's next update, from /. Always on a hosted image, in a private
+  # repository too: it needs a whole machine whose systemd it can start and
+  # whose users it can make, which a factory slot's container is not.
+  linux-setup:
+    name: Setup on Linux
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      # pnpm as setup.sh tells a Linux user to get it.
+      - name: Enable pnpm with Corepack
+        run: corepack enable pnpm
+      # The runner's user has no login session, so no user manager runs until
+      # it lingers.
+      - name: Start the user's systemd
+        run: |
+          sudo loginctl enable-linger "$USER"
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          for _ in $(seq 60); do
+            systemctl --user show --property=Version 2>/dev/null | grep -q '^Version=' && break
+            sleep 1
+          done
+          systemctl --user show --property=Version
+      - name: Run the setup plan from a fresh clone
+        run: node scripts/ci/linux-setup-plan.ts
+      - name: Install as a new user from a fresh clone
+        run: node scripts/ci/linux-install.ts
   # A factory change must not break a project's contract suite, so a pull
   # request runs each listed project's suite against its merge tree (README,
   # "Working on the factory"). Not on main: a project's own change must not hold
@@ -305,7 +346,7 @@ jobs:
   result:
     name: Factory CI result
     if: always()
-    needs: [checks, contract-projects, contract]
+    needs: [checks, linux-setup, contract-projects, contract]
     runs-on: ${{ github.event.repository.private && 'crewmill' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
@@ -314,12 +355,14 @@ jobs:
         env:
           CONTRACT_REQUIRED: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.FACTORY_CONTRACT_CI != 'off' && vars.FACTORY_CONTRACT_PROJECTS != '[]' && 'true' || 'false' }}
           CHECKS: ${{ needs.checks.result }}
+          LINUX_SETUP: ${{ needs.linux-setup.result }}
           PROJECTS: ${{ needs.contract-projects.result }}
           MATRIX: ${{ needs.contract-projects.outputs.matrix }}
           CONTRACT: ${{ needs.contract.result }}
         run: |
-          echo "Checks $CHECKS, contract projects $PROJECTS, contract suites $CONTRACT (required: $CONTRACT_REQUIRED)."
+          echo "Checks $CHECKS, setup on Linux $LINUX_SETUP, contract projects $PROJECTS, contract suites $CONTRACT (required: $CONTRACT_REQUIRED)."
           test "$CHECKS" = success
+          test "$LINUX_SETUP" = success
           if [[ $CONTRACT_REQUIRED == true ]]; then
             test "$PROJECTS" = success
             [[ $CONTRACT == success || ($CONTRACT == skipped && $MATRIX == '[]') ]]

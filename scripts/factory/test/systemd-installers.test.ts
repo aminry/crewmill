@@ -132,6 +132,38 @@ test('every job installer writes, loads and removes a systemd user unit', () => 
     );
   }
 
+  // The session retention pass runs in the workspace-sweep job's ticks: off
+  // unless the installer is given its mode, and only a known one.
+  expect(readFileSync(unit('workspace-sweep'), 'utf8')).not.toContain(
+    'FACTORY_SESSION_RETENTION',
+  );
+  const retention = (mode: string) =>
+    spawnSync(
+      'bash',
+      [join(factory, 'scripts/factory/workspace-sweep/install.sh'), 'dry'],
+      {
+        env: {
+          ...systemd,
+          FACTORY_PRODUCT_DIR: product,
+          FACTORY_SESSION_RETENTION: mode,
+        },
+        encoding: 'utf8',
+        timeout: 60_000,
+      },
+    );
+  expect(retention('dry').status).toBe(0);
+  expect(asked()).toEqual(loads('workspace-sweep'));
+  expect(readFileSync(unit('workspace-sweep'), 'utf8')).toContain(
+    'Environment="FACTORY_SESSION_RETENTION=dry"',
+  );
+  expect(retention('yes')).toMatchObject({
+    status: 2,
+    stderr: expect.stringContaining(
+      'FACTORY_SESSION_RETENTION is off, dry or on',
+    ),
+  });
+  expect(asked()).toEqual([]);
+
   // The kept-alive jobs: the supervisor and the dashboard run from their folders.
   const supervisor = join(
     home,
@@ -148,6 +180,14 @@ test('every job installer writes, loads and removes a systemd user unit', () => 
   const dashboard = bash('dashboard/install.sh');
   expect([dashboard.status, dashboard.stderr]).toEqual([0, expect.any(String)]);
   expect(asked()).toEqual([...loads('dashboard'), ...loads('truth')]);
+  // The setup page's plan checks the tools the collect job runs, so the
+  // dashboard finds every one of them where the collect job does.
+  const pathOf = (name: string) =>
+    new Set(
+      /PATH=([^"\n]*)/.exec(readFileSync(unit(name), 'utf8'))![1]!.split(':'),
+    );
+  const dashboardPath = pathOf('dashboard');
+  for (const dir of pathOf('collect')) expect(dashboardPath).toContain(dir);
   expect(readFileSync(unit('dashboard'), 'utf8')).toContain('KeepAlive=10');
   expect(readFileSync(unit('truth'), 'utf8')).toContain('Interval=900');
 

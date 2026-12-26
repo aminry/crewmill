@@ -37,6 +37,7 @@ import {
   roleConfig,
   ROLES_FILE,
 } from '../runtime/standalone/roles.ts';
+import { writeInstallationSettings } from '../runtime/settings.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import {
   createSessionStore,
@@ -526,6 +527,38 @@ describe('the standalone runtime', () => {
     expect(t.lines).toEqual([]);
   });
 
+  test("the runtime's start is the running supervisor's, from its lock, and a RuntimeError when none runs (issue 267)", async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    expect(() => runtime.startedAt!()).toThrow('no supervisor runs');
+    const controller = new AbortController();
+    const running = t
+      .supervisor()
+      .run({ intervalMs: 50, signal: controller.signal });
+    // This process runs the supervisor: its start, to the second.
+    const own = Date.parse(
+      spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], {
+        encoding: 'utf8',
+      }).stdout.trim(),
+    );
+    expect(Number.isFinite(own)).toBe(true);
+    expect(runtime.startedAt!().getTime()).toBe(own);
+    controller.abort();
+    await running;
+    expect(() => runtime.startedAt!()).toThrow(RuntimeError);
+
+    // A lock whose owner runs but names a start that is no time.
+    const lock = join(t.home, 'sessions', '.supervisor.lock');
+    mkdirSync(lock);
+    writeFileSync(
+      join(lock, 'owner'),
+      JSON.stringify({ pid: process.pid, start: '' }),
+    );
+    expect(() => runtime.startedAt!()).toThrow(
+      'the supervisor lock names no start time that can be read',
+    );
+  });
+
   test('the runtime reads from its lock whether a supervisor runs: held while one runs, not once it stops, its holder is gone or reused, or the lock names none', async () => {
     const t = setup();
     const runtime = t.runtime();
@@ -871,8 +904,11 @@ describe('the standalone runtime', () => {
     runtime.send(id, 'stop', 'interrupt');
     // The CLI exits on SIGTERM; its tool, reparented and ignoring SIGTERM, does not.
     await until(supervisor, () => !alive(pid) && t.store.read(id).turns === 2);
-    await until(supervisor, () => !alive(tool));
-    expect(t.store.read(id).lastTurn?.n).toBe(2);
+    // Turn 2 may start and end before or after the tool's SIGKILL: wait for both.
+    await until(
+      supervisor,
+      () => !alive(tool) && t.store.read(id).lastTurn?.n === 2,
+    );
   });
 
   test('a recorded pid that is no longer the turn’s CLI is never signalled', async () => {
@@ -1838,5 +1874,137 @@ describe('the Claude Code adapter and the store', () => {
       ]).map((m) => m.text),
     ).toEqual(['s1', 'i1', 'q1', 'q2']);
     expect(turnPrompt([message('queue', 'only')])).toBe('only');
+  });
+});
+
+describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)', () => {
+  const buildHost = {
+    name: 'build-1',
+    ssh: 'runner@build-1.example',
+    maxTurns: 2,
+    roles: ['review' as const],
+    providers: ['claude'],
+  };
+
+  test('a host other than local is refused before anything is written: unlisted as invalid, listed as not implemented yet', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const spec = {
+      role: 'reviewer',
+      entry,
+      workspace: t.work,
+      prompt: 'review',
+    };
+    const reason = (act: () => unknown) => {
+      try {
+        act();
+      } catch (error) {
+        expect(error).toBeInstanceOf(RuntimeError);
+        return [(error as RuntimeError).reason, (error as Error).message];
+      }
+      throw new Error('not refused');
+    };
+    // No settings file lists it.
+    expect(reason(() => runtime.start({ ...spec, host: 'build-1' }))).toEqual([
+      'invalid-shape',
+      'no host "build-1" is listed in installation-settings.json',
+    ]);
+    writeInstallationSettings(
+      t.home,
+      { runtime: 'standalone', hosts: [buildHost] },
+      t.env,
+    );
+    const notYet = [
+      'not-implemented',
+      "the standalone runtime cannot run sessions on host build-1 yet: it runs them only on this installation's host (local)",
+    ];
+    expect(reason(() => runtime.start({ ...spec, host: 'build-1' }))).toEqual(
+      notYet,
+    );
+    expect(
+      reason(() =>
+        runtime.describe({ kind: 'start', spec: { ...spec, host: 'build-1' } }),
+      ),
+    ).toEqual(notYet);
+    expect(reason(() => runtime.start({ ...spec, host: 'build-2' }))).toEqual([
+      'invalid-shape',
+      'no host "build-2" is listed in installation-settings.json',
+    ]);
+    const workspace: WorkspaceSpec = {
+      isolation: 'local',
+      path: t.work,
+      host: 'build-1',
+    };
+    const workspaceNotYet = [
+      'not-implemented',
+      "the standalone runtime cannot run workspaces on host build-1 yet: it runs them only on this installation's host (local)",
+    ];
+    expect(reason(() => runtime.workspace.create(workspace))).toEqual(
+      workspaceNotYet,
+    );
+    expect(
+      reason(() =>
+        runtime.describe({ kind: 'workspace.create', spec: workspace }),
+      ),
+    ).toEqual(workspaceNotYet);
+    expect(runtime.list({ includeArchived: true })).toEqual([]);
+    expect(runtime.workspace.list()).toEqual([]);
+    expect(existsSync(join(t.home, 'sessions'))).toBe(false);
+
+    // `local`, named or not, is this host, as before: the listing names no host.
+    const id = runtime.start({ ...spec, host: 'local' }).id!;
+    const opened = runtime.workspace.create({
+      isolation: 'local',
+      path: t.work,
+      host: 'local',
+    });
+    expect(runtime.list()[0]).not.toHaveProperty('host');
+    expect(opened).not.toHaveProperty('host');
+    expect(t.store.read(id)).not.toHaveProperty('host');
+  });
+
+  test('a record that names a host lists it, and the supervisor holds its turns rather than run them here', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'reviewer',
+      entry,
+      workspace: t.work,
+      prompt: 'review',
+    }).id!;
+    t.store.update(id, (record) => ({ ...record, host: 'build-1' }));
+    expect(runtime.list()[0]!.host).toBe('build-1');
+    t.supervisor().tick();
+    expect(t.readCalls()).toEqual([]);
+    expect(t.store.read(id).held).toBe(
+      'its turns run on host build-1, and this supervisor runs turns only on local',
+    );
+    expect(runtime.list()[0]!.status).toBe('error');
+
+    // A host that is not a host name makes the record unreadable.
+    t.store.update(id, (record) => ({ ...record, host: '../x' }));
+    expect(() => t.store.read(id)).toThrow('is not a readable record');
+
+    // A workspace record on another host lists it, and archiving keeps it,
+    // since no git here reaches its folder.
+    const workspace = runtime.workspace.create({
+      isolation: 'local',
+      path: t.work,
+    });
+    const file = join(t.home, 'workspaces', `${workspace.id}.json`);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...JSON.parse(readFileSync(file, 'utf8')),
+        host: 'build-1',
+      }),
+    );
+    expect(runtime.workspace.list()).toEqual([
+      expect.objectContaining({ id: workspace.id, host: 'build-1' }),
+    ]);
+    expect(() => runtime.workspace.archive(workspace.id!)).toThrow(
+      `workspace ${workspace.id} kept: the workspace's folder is on host build-1, where this runtime cannot archive it`,
+    );
+    expect(runtime.workspace.list()).toHaveLength(1);
   });
 });

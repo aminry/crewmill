@@ -9,6 +9,8 @@ import { isAbsolute, join } from 'node:path';
 import { lockHolder } from '../../lock.ts';
 import type { Runner } from '../../runner.ts';
 import {
+  hostOf,
+  LOCAL_HOST,
   RuntimeError,
   type AgentRuntime,
   type DescribedOperation,
@@ -25,6 +27,11 @@ import {
   type SessionSpec,
   type StartedSession,
 } from '../runtime.ts';
+import {
+  INSTALLATION_SETTINGS_FILE,
+  listedHost,
+  readInstallationSettings,
+} from '../settings.ts';
 import { settleArchivedWorkspace, workspaceUsers } from './archive.ts';
 import type { ProviderAdapter } from './adapter.ts';
 import { STANDALONE_ADAPTERS } from './adapters.ts';
@@ -94,6 +101,7 @@ function sessionView(
     createdAt: record.createdAt,
     updatedAt: record.lastActivityAt,
     archivedAt: record.archivedAt ?? null,
+    ...(record.host ? { host: record.host } : {}),
   };
 }
 
@@ -138,12 +146,7 @@ export function createStandaloneRuntime(
   const statusOf = (record: SessionRecord) => {
     let waiting: boolean;
     try {
-      waiting =
-        sessions.waiting(record.id) ||
-        // A turn the supervisor has claimed messages for but not yet
-        // recorded, as `settled` counts it.
-        (!record.turn &&
-          sessions.turnMessages(record.id, record.turns + 1).length > 0);
+      waiting = sessions.pending(record);
     } catch {
       // An inbox it cannot read holds work all the same.
       waiting = true;
@@ -181,8 +184,37 @@ export function createStandaloneRuntime(
     return { cwd: realpathSync(workspace) };
   };
 
+  /**
+   * A spec's host: `local`, or one installation-settings.json lists, where
+   * this runtime cannot run turns or open workspaces until it has a turn host
+   * for it (docs/plans/remote-runtime.md, "The turn-host seam"), so it is
+   * refused rather than run on this host.
+   */
+  const checkHost = (
+    spec: { host?: string },
+    what: 'sessions' | 'workspaces',
+  ) => {
+    const host = hostOf(spec);
+    if (host === LOCAL_HOST) return;
+    let listed: boolean;
+    try {
+      listed = !!listedHost(readInstallationSettings(options.home), host);
+    } catch (error) {
+      return refuse(`host ${host}: ${(error as Error).message}`);
+    }
+    if (!listed)
+      refuse(
+        `no host ${JSON.stringify(host)} is listed in ${INSTALLATION_SETTINGS_FILE}`,
+      );
+    throw new RuntimeError(
+      `the standalone runtime cannot run ${what} on host ${host} yet: it runs them only on this installation's host (${LOCAL_HOST})`,
+      { reason: 'not-implemented' },
+    );
+  };
+
   /** Everything `start` refuses, checked before it writes anything (a dry run's `describe` too). */
   const checkStart = (spec: SessionSpec) => {
+    checkHost(spec, 'sessions');
     const adapter = adapters[spec.entry.provider];
     if (!adapter)
       throw new RuntimeError(
@@ -247,26 +279,13 @@ export function createStandaloneRuntime(
     return { labels, sessionEnv };
   };
 
-  /**
-   * Whether a session has no turn running, starting or waiting; an archived or
-   * held session counts as settled, as no turn runs for it until `resume`.
-   */
-  const settled = (record: SessionRecord) =>
-    record.status === 'archived' ||
-    // Held first: a turn that could not start hands its messages back and holds.
-    !!record.held ||
-    (!record.turn &&
-      !sessions.inbox(record.id).length &&
-      // A turn the supervisor has claimed messages for but not yet recorded.
-      !sessions.turnMessages(record.id, record.turns + 1).length);
-
   /** Wait for the session's turns to end; a RuntimeError when they have not by the timeout. */
   const waitFor = (id: string, timeoutSeconds: number) => {
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds <= 0)
       refuse('invalid timeout for wait');
     const deadline = Date.now() + timeoutSeconds * 1000;
     for (;;) {
-      if (settled(session(id))) return;
+      if (sessions.settled(session(id))) return;
       if (Date.now() >= deadline)
         throw new RuntimeError(
           `session ${id} still has a turn running or waiting after ${timeoutSeconds} s`,
@@ -463,6 +482,12 @@ export function createStandaloneRuntime(
       settleArchivedWorkspace(sessions, workspaces, id);
     },
 
+    delete(id: string): void {
+      // `session` answers `not-found` for a record that is gone.
+      session(id);
+      sessions.remove(id);
+    },
+
     resume(id: string, prompt: string): Delivery {
       if (!prompt.trim()) refuse('a resume prompt needs text');
       let record: SessionRecord;
@@ -509,6 +534,7 @@ export function createStandaloneRuntime(
         }
         case 'workspace.create': {
           const { spec } = operation;
+          checkHost(spec, 'workspaces');
           return spec.isolation === 'local'
             ? `standalone workspace: local on ${spec.path}`
             : `git worktree add -b ${spec.branch} -- <home>/worktrees/${spec.slug} ${spec.base} (in the repository of ${spec.path})`;
@@ -520,6 +546,7 @@ export function createStandaloneRuntime(
 
     workspace: {
       create(spec) {
+        checkHost(spec, 'workspaces');
         return workspaces.view(workspaces.create(spec));
       },
       list() {
@@ -583,6 +610,23 @@ export function createStandaloneRuntime(
         default:
           return { alive: false, detail: `no process holds ${lock}` };
       }
+    },
+
+    startedAt() {
+      // The running supervisor's lock records its start as `ps` printed it
+      // when it took the lock (lock.ts), to the second, in local time. A
+      // restart closes no session here (closed is archived), so nothing the
+      // factory revives for it depends on this; it answers for the interface.
+      const holder = lockHolder(sessions.supervisorLock);
+      const at = holder.state === 'held' ? Date.parse(holder.owner.start) : NaN;
+      if (!Number.isFinite(at) || at > now().getTime())
+        throw new RuntimeError(
+          holder.state === 'held'
+            ? 'the supervisor lock names no start time that can be read'
+            : 'no supervisor runs',
+          { reason: 'invalid-shape' },
+        );
+      return new Date(at);
     },
   };
 }

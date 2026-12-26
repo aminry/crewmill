@@ -12,6 +12,7 @@ import { validateReviewPolicy } from './review-policy.ts';
 import { FACTORY_WATCH_KINDS } from './watch-routes.ts';
 import {
   GITHUB_ACTIONS_APP_ID,
+  factoryLandingQueue,
   withProjectDefaults,
   type ProjectFileInput,
 } from './project-defaults.ts';
@@ -336,6 +337,12 @@ function checkProjectConfig(
     throw new Error(
       'project.checks.request needs a workflow for kind dispatch',
     );
+  // A dispatch run tests the branch head, not its merge with the base, and
+  // the factory reads back only pull request runs (base-recheck.ts).
+  if (checkRequest?.sourcePaths && checkRequest.kind !== 'label')
+    throw new Error(
+      'project.checks.request.sourcePaths needs kind label: a dispatch run does not test the merge with the base',
+    );
   // What the schema cannot say of product.ci: a roll-up job, or a propagated
   // (job, step), named twice would drop one entry; a checkout template must
   // match one step name per pull request and head; the run's result job, its
@@ -383,6 +390,23 @@ function checkProjectConfig(
   if (config.product.reviewGates.appId === GITHUB_ACTIONS_APP_ID)
     throw new Error(
       'project.product.reviewGates.appId must not be GitHub Actions',
+    );
+  // The same for the factory's own review-gates check, which Mergify's queue
+  // rules require from its app alone (review-gates-guard.ts).
+  const gateApp = config.factory.gateCheck?.app;
+  if (
+    gateApp &&
+    (gateApp.id === GITHUB_ACTIONS_APP_ID || gateApp.slug === 'github-actions')
+  )
+    throw new Error('project.factory.gateCheck.app must not be GitHub Actions');
+  // Only Mergify's queue rules require the check, so with any other queue the
+  // check would hold admissions and keep nothing out.
+  if (
+    config.factory.gateCheck &&
+    factoryLandingQueue(config).engine !== 'mergify'
+  )
+    throw new Error(
+      "project.factory.gateCheck needs Mergify as the factory repository's merge queue, whose queue rules require the check",
     );
   const { g5, g6 } = config.review.roles;
   for (const { endsAt } of Object.values(config.usage.accounts ?? {})) {
@@ -571,9 +595,14 @@ function warnNotices(
   for (const line of warnings) process.stderr.write(`warning: ${line}\n`);
 }
 
+/**
+ * The project file of `checkout` at `candidate`: a commit of its default
+ * branch, or, when it is the branch's tip as `defaultBranch` gives it (with
+ * its `ref`), that tip. Without one it reads the default branch's tip.
+ */
 export function loadProjectSnapshot(
   checkout: string,
-  candidate?: { branch: string; commit: string },
+  candidate?: { branch: string; commit: string; ref?: string },
   {
     unknownFields = 'ignore',
     warnDeprecations = false,
@@ -588,11 +617,12 @@ export function loadProjectSnapshot(
   let recovery = '';
   try {
     const loaded = candidate ?? defaultBranch(checkout);
-    const { branch, commit } = loaded;
+    const { branch, commit, ref } = loaded;
     if (!COMMIT.test(commit)) throw new Error('Expected a full commit SHA');
-    const ref = 'ref' in loaded ? loaded.ref : commit;
-    location = ref + ':' + PROJECT_FILE + ' (' + checkout + ')';
-    if (!candidate) recovery = ` Check with crewmill doctor. ${refRecovery}`;
+    location = (ref ?? commit) + ':' + PROJECT_FILE + ' (' + checkout + ')';
+    // A tip of the default branch can be wrong only through its ref.
+    if (ref !== undefined)
+      recovery = ` Check with crewmill doctor. ${refRecovery}`;
     const tree = checkoutGit(checkout, 'ls-tree', commit, '--', PROJECT_FILE);
     const blob = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(tree)?.[1];
     if (!blob)

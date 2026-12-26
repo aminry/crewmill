@@ -68,6 +68,8 @@ function world(
     productOrigin?: string;
     /** What a run of install.sh leaves out, as a run that stopped half way. */
     installerStops?: boolean;
+    /** The factory setup runs from, when not this checkout: the npm package's copy. */
+    factoryRoot?: string;
     answers?: Record<string, unknown>;
   } = {},
 ): World {
@@ -184,6 +186,7 @@ function world(
   const step = createInstallationStep({
     scriptsDir: SCRIPTS_DIR,
     beside,
+    ...(options.factoryRoot ? { factoryRoot: options.factoryRoot } : {}),
     jobs: { checkout: product, scriptsDir: SCRIPTS_DIR },
   });
   return {
@@ -547,6 +550,16 @@ describe('installation setup step', () => {
     expect(text).toContain(
       `FACTORY_INSTALLATION=<name> scripts/setup.sh ${REPO}`,
     );
+  });
+
+  test('from the npm package, the way to an installation of its own names the package command and no registry name', async () => {
+    const packaged = testTempDir('setup-installation-package-');
+    const w = world({ productOrigin: 'acme/other', factoryRoot: packaged });
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join('\n')).toContain(
+      `run the package's crewmill setup ${REPO} again, the way this run was started, with FACTORY_INSTALLATION=<name>`,
+    );
+    expect(w.out.join('\n')).not.toContain('npx');
   });
 
   test('an installation that stopped half way is finished with install.sh from its product checkout', async () => {

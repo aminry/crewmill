@@ -506,11 +506,29 @@ const defaultGitExec = (file: string, args: string[], cwd: string) =>
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
+type OwnerRegistryRead = {
+  commit: string;
+  registry: NonNullable<LoadedOwnerKeys['registry']>;
+} & (
+  | { keys: OwnerKey[]; revoked: RevokedOwnerKey[]; error?: undefined }
+  | { error: string }
+);
+
+// The last registry each repository gave in this process, by the runner that
+// read it. A commit's blob cannot change, so a later load at the same commit
+// needs only the run that resolves the ref: a watch pass reads the state, and
+// so the registry, more than once.
+const registryReads = new WeakMap<
+  NonNullable<LoadKeysOptions['exec']>,
+  Map<string, OwnerRegistryRead>
+>();
+
 /**
  * Load registered owner passkeys from factory `origin/main`'s committed blob
  * after a fresh fetch (G6 condition 4 & V2). NEVER reads a working-tree file.
  * If the fetch fails (e.g. offline), falls back to the last fetched `origin/main`
  * blob; if that blob cannot be read or fails validation, fails closed (`keys: []`).
+ * The blob is read and checked once per commit in a process.
  */
 export function loadOwnerKeysFromGit(
   options: LoadKeysOptions = {},
@@ -531,32 +549,49 @@ export function loadOwnerKeysFromGit(
       fetched = false;
     }
   }
-  let registry: NonNullable<LoadedOwnerKeys['registry']>;
+  const failed = (error: unknown): LoadedOwnerKeys => ({
+    keys: [],
+    fetched,
+    error: `could not read ${ref}:${OWNER_KEYS_REL}: ${(error as Error).message}`,
+  });
+  let commit: string;
   try {
-    const commit = exec('git', ['rev-parse', '--verify', ref], repoDir).trim();
-    const tree = exec(
-      'git',
-      ['rev-parse', '--verify', `${commit}^{tree}`],
-      repoDir,
-    ).trim();
-    const raw = exec('git', ['show', `${commit}:${OWNER_KEYS_REL}`], repoDir);
-    registry = { raw, commit, tree };
+    commit = exec('git', ['rev-parse', '--verify', ref], repoDir).trim();
   } catch (error) {
-    return {
-      keys: [],
-      fetched,
-      error: `could not read ${ref}:${OWNER_KEYS_REL}: ${(error as Error).message}`,
-    };
+    return failed(error);
   }
-  try {
-    return { ...parseOwnerRegistry(registry.raw), fetched, registry };
-  } catch (error) {
-    return {
-      keys: [],
-      fetched,
-      error: (error as Error).message,
-    };
+  let reads = registryReads.get(exec);
+  if (!reads) registryReads.set(exec, (reads = new Map()));
+  const place = resolve(repoDir);
+  let read = reads.get(place);
+  if (read?.commit !== commit) {
+    let registry: OwnerRegistryRead['registry'];
+    try {
+      const tree = exec(
+        'git',
+        ['rev-parse', '--verify', `${commit}^{tree}`],
+        repoDir,
+      ).trim();
+      const raw = exec('git', ['show', `${commit}:${OWNER_KEYS_REL}`], repoDir);
+      registry = { raw, commit, tree };
+    } catch (error) {
+      // Not kept: a read that failed can pass once the objects are there.
+      return failed(error);
+    }
+    try {
+      read = { commit, registry, ...parseOwnerRegistry(registry.raw) };
+    } catch (error) {
+      read = { commit, registry, error: (error as Error).message };
+    }
+    reads.set(place, read);
   }
+  if (read.error !== undefined) return { keys: [], fetched, error: read.error };
+  return {
+    keys: [...read.keys],
+    revoked: [...read.revoked],
+    fetched,
+    registry: { ...read.registry },
+  };
 }
 
 /** Build the canonical challenge payload strictly from an ask subject's fold state. */

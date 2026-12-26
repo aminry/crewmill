@@ -3,6 +3,8 @@ import { readFileSync, statSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { capWarnings } from './cap-warnings.ts';
+import { leadOrOwner } from './lead-check.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, refuseRealFactoryHome, type Paths } from './log.ts';
 import { readRoster } from './product.ts';
@@ -21,10 +23,26 @@ import {
   OPERATIONS_SUBJECT,
   operationsPatch,
   readOperations,
+  reviewSessionSettings,
   stageOperations,
 } from './project-operations.ts';
+import type { ProjectFile } from './project-types.ts';
+import { callerSessionId } from './runtime/runtime.ts';
 import { rosterPath, validReason } from './seat-state.ts';
+import { projectCapsOf } from './session-caps.ts';
 import { recordBatch, type Draft } from './state.ts';
+
+/** The registry caps below these settings' session limits (cap-warnings.ts). */
+function sessionCapWarnings(config: ProjectFile, env: NodeJS.ProcessEnv) {
+  return capWarnings(
+    env.FACTORY_PROJECT_ID,
+    {
+      maxBuilderSessions: config.task.maxBuilderSessions,
+      reviewSessions: reviewSessionSettings(config.review),
+    },
+    projectCapsOf(env),
+  );
+}
 
 function readPatch(file: string) {
   let value: unknown;
@@ -54,6 +72,7 @@ export function configCommand(
         ...(deprecated ? [LEGACY_CAP_MESSAGE] : []),
         ...PROJECT_DEPRECATIONS,
         ...PROJECT_WARNINGS,
+        ...sessionCapWarnings(config, env),
       ];
       out(
         JSON.stringify(
@@ -79,8 +98,8 @@ export function configCommand(
         'Usage: crewmill config show | apply --file <patch.json> --reason <reason>',
       );
 
-    const caller = env.PASEO_AGENT_ID;
-    if (!leadOrOwner(env, paths))
+    const caller = callerSessionId(env);
+    if (!leadOrOwner(env, () => readRoster(rosterPath(paths.root))?.lead))
       throw new Error('Use the owner shell or current lead session');
 
     const patch = readPatch(file);
@@ -97,12 +116,15 @@ export function configCommand(
         effectiveProjectConfig(PROJECT_DEFAULTS, previous),
         previous,
       );
-      const newSettings = operatingSettings(
-        effectiveProjectConfig(PROJECT_DEFAULTS, next),
-        next,
-      );
+      const nextConfig = effectiveProjectConfig(PROJECT_DEFAULTS, next);
+      const newSettings = operatingSettings(nextConfig, next);
+      const warn = () => {
+        for (const line of sessionCapWarnings(nextConfig, env))
+          out('warning: ' + line);
+      };
       if (isDeepStrictEqual(previous, next)) {
         out('Operating settings already match');
+        warn();
         return 0;
       }
 
@@ -155,24 +177,11 @@ export function configCommand(
       if (!result.written) throw new Error(result.reason);
       commitOperations(OPERATIONS_PATH, next);
       out('Recorded operating settings for the next tick');
+      warn();
       return 0;
     });
   } catch (error) {
     out('crewmill config: ' + (error as Error).message);
     return 2;
   }
-}
-
-/** Whether the caller is the owner's shell (no agent identity) or the project's current lead session. */
-export function leadOrOwner(
-  env: NodeJS.ProcessEnv,
-  paths: { root: string },
-): boolean {
-  const caller = env.PASEO_AGENT_ID;
-  if (!caller && !env.FACTORY_AGENT_ROLE) return true;
-  return Boolean(
-    caller &&
-    env.FACTORY_AGENT_ROLE === 'lead' &&
-    caller === readRoster(rosterPath(paths.root))?.lead,
-  );
 }

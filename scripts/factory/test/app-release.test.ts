@@ -4,6 +4,7 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -45,6 +46,7 @@ function fixture() {
     'app-release.py',
     'project-cli.ts',
     'project-bootstrap.ts',
+    'compile-cache.ts',
     'legacy-installation.ts',
     'installation.ts',
   ]) {
@@ -90,7 +92,7 @@ touch "$FACTORY_HOME/install-started"
 while [ ! -e "$FACTORY_HOME/install-continue" ]; do sleep 0.02; done
 if [ "$TEST_INSTALL" = fail ]; then exit 17; fi
 "$TEST_PNPM" "$@" --offline
-if [ "$TEST_INSTALL" = broken ]; then rm "$2/node_modules/yaml"; fi
+if [ "$TEST_INSTALL" = broken ]; then rm node_modules/yaml; fi
 `,
   );
 
@@ -272,9 +274,15 @@ function scheduledTick(job: string) {
     const scripts = join(path, 'scripts/factory');
     mkdirSync(join(scripts, dirname(script)), { recursive: true });
     cpSync(join(source, script), join(scripts, script));
+    // The scripts a job's tick runs beside it (workspace-sweep's retention step).
+    if (job !== 'collect')
+      for (const name of readdirSync(join(source, job)))
+        if (name.endsWith('.sh') && name !== 'install.sh')
+          cpSync(join(source, job, name), join(scripts, job, name));
     symlinkSync(join(source, '../../node_modules'), join(path, 'node_modules'));
     for (const file of [
       'project-bootstrap.ts',
+      'compile-cache.ts',
       'legacy-installation.ts',
       'installation.ts',
       'project-file.ts',
@@ -321,7 +329,7 @@ if (process.cwd() !== process.env.FACTORY_PRODUCT_DIR) process.exit(3);
   }
   symlinkSync(previous, app);
 
-  return (publishDuring = '') => {
+  return (publishDuring = '', extra: NodeJS.ProcessEnv = {}) => {
     writeFileSync(trace, '');
     const result = spawnSync('bash', [join(app, 'scripts/factory', script)], {
       cwd: '/',
@@ -334,6 +342,7 @@ if (process.cwd() !== process.env.FACTORY_PRODUCT_DIR) process.exit(3);
         TEST_PUBLISHER: publisher,
         TEST_PUBLISH: publishDuring,
         TEST_TRACE: trace,
+        ...extra,
       },
       encoding: 'utf8',
       timeout: 10_000,
@@ -361,6 +370,16 @@ for (const [job, ...commands] of tickCommands) {
     expect(run('helper')).toEqual(tickTrace(job, 'previous', commands));
   });
 }
+
+test("workspace-sweep's retention step runs on the tick's release when the app changes during the sweep", () => {
+  const run = scheduledTick('workspace-sweep');
+  expect(run('workspace-sweep', { FACTORY_SESSION_RETENTION: 'dry' })).toEqual([
+    ...tickTrace('workspace-sweep', 'previous', ['workspace-sweep']),
+    // session-retention.sh loads the helper of the same release, then the pass.
+    'previous helper',
+    'previous session-retention',
+  ]);
+});
 
 test('watch stays on its release between Node steps and the next tick starts on the new release', () => {
   const run = scheduledTick('watch');

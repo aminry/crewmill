@@ -160,6 +160,15 @@ Actual collector and snapshot timestamps stay as observed, errors still show, an
 Preparation and watch health still run on every scheduled tick; the backlog also checks the shared 40% quota floor before reading issues.
 When changing the command order in `tick.sh`, run the shell-entrypoint fixtures as well as the collector tests, including `close-tasks.test.ts` and its exact pass-order and failure-continuation assertions.
 
+## Keep a start's Git runs counted
+
+Every command, wrapper and job start loads the project settings before it does anything, and on a busy host each Git run of that load costs tens of milliseconds.
+`settings-git-runs.test.ts` lists every Git run of the load (`project-cli.ts shell`) through a stand-in `git`, for another project and for the factory's own one.
+Read anything new at start from the one default-branch read the load already makes (`settingsBranch` in `project-bootstrap.ts`), so all of it comes from one commit, and add the run to that list.
+A value that cannot change while a process runs, such as the app's origin or a commit's blob, is read once per process.
+Starts compile the factory's modules into the checkout's `node_modules/.cache/crewmill-compile` (`compile-cache.ts`); deleting that folder only makes the next starts slower.
+The tick, update, app-release and product-pin tests build an app from a list of the modules the settings load imports, so a new import of `project-bootstrap.ts` or `project-cli.ts` goes in those lists too.
+
 
 ## Verify private-fork security reporting from the base repository
 

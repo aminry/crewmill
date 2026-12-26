@@ -10,8 +10,60 @@ The project's CI runs its candidate tree against the factory's main branch.
 The suite reads the project file as a job does, leaving out a field the factory does not know, so the project's CI also runs `node --experimental-strip-types scripts/factory/project-cli.ts validate <checkout> <commit>` from the factory checkout, which rejects one: without it a misspelt field is ignored rather than failing the pull request.
 Factory CI runs each project that `FACTORY_CONTRACT_PROJECTS` lists against a factory pull request's merge tree, at the project's default branch or the merge ref of the open pull request a `Contract pair:` line names ([Factory CI and the contract suites](../../../docs/contributing/ci.md)).
 An installation's `crewmill contract-runs` runs every other project of the installation the same way, for a factory repository whose CI cannot hold a project's key ([Contract runs on the installation](../../../docs/contributing/ci.md#contract-runs-on-the-installation)).
+A builder runs the same suites against a factory commit before review with `crewmill contract local` ([Tests and the example project](../../../docs/contributing/ci.md#tests-and-the-example-project)).
 
 The factory's own `pnpm test` suite uses the neutral example project in `scripts/factory/example-project/` and covers how the factory runs, validates and routes hooks.
+
+## Factory jobs v1
+
+A project's tests enumerate the factory's jobs with `crewmill jobs list --json` (from the factory checkout, `node --experimental-strip-types scripts/factory/factory.ts jobs list --json`).
+Searching the installers' text, such as for `install.sh` files that write a property list or call `factory_job`, is not supported: the installers change without notice, and the list does not.
+The output is version 1 of [`jobs-list.schema.json`](jobs-list.schema.json), generated from the one table of jobs (`platform/jobs.ts`) that the setup step reads too, so a job the factory can install is always in it.
+For example:
+
+```json
+{
+  "version": 1,
+  "jobs": [
+    {
+      "name": "reviews",
+      "label": "{prefix}reviews",
+      "group": "reviews",
+      "category": "core",
+      "installer": "scripts/factory/recycle/install.sh",
+      "install": ["on"],
+      "remove": ["--uninstall"],
+      "product": true,
+      "runtime": null,
+      "setup": true
+    }
+  ],
+  "hooks": [
+    {
+      "installer": "scripts/factory/fleet/install.sh",
+      "hook": "runner-fleet",
+      "install": ["on"],
+      "remove": ["off"]
+    }
+  ]
+}
+```
+
+- `jobs` has one entry per scheduler job, and `name` is unique in it.
+  An installer that installs two jobs (the dashboard and its truth job, or the task runner and its review job) has an entry for each, with the same `installer`, `install` and `remove`.
+- `label` is the job's launchd label or systemd unit name, with `{prefix}` standing for the installation's job prefix (`factoryJobPrefix`, with a named installation's name added).
+- `group` is the table entry a job belongs to, the setup step's job id for those it handles: the dashboard and its truth job share one.
+  One installer can cover more than one group (`recycle/install.sh on` puts in both `recycle` and `reviews`), so what a run of an installer does is its `installer`, `install` and `remove`, not its group.
+- `category` is `core` for the jobs every installation runs and `optional` for the ones an installation chooses.
+- `installer` is the path from the factory checkout's root; run it with `install` to install the job switched fully on, and with `remove` to remove it.
+  The top-level `scripts/factory/install.sh` installs the collect job and the app every other installer needs, so run it first; its `remove` also takes out the project's retired jobs and the `crewmill` command wrappers, so run that last.
+- `product` says whether the job's environment names the product checkout beside the app (`FACTORY_PRODUCT_DIR`).
+- `runtime` names the agent runtime a job is for alone (`paseo` or `standalone`), or is `null`.
+- `setup` says whether `crewmill setup` detects and verifies the job; the lead installs the others by hand.
+- `hooks` lists the factory's installers that run a project's scheduled operation (`hook`, such as `runner-fleet`) to install the job, whose label the project chooses.
+
+A change that would break a reader raises `version`; validate against the schema in the factory checkout under test rather than a copy, since a new field joins it.
+The factory's `jobs-list.test.ts` holds the list to every `install.sh` the factory ships and runs each installer with the listed arguments, checking the jobs it puts in and takes out and their product checkout.
 
 ## Published fleet spend v1
 

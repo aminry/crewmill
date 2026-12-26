@@ -7,7 +7,7 @@ export default {
     "crewmill land-as-is <repo>#<pr> --head <sha> [--reason <text>]  (the lead only: queue this exact head with its approval's fold-in items deferred)",
   ],
   async run(rest) {
-    const { leadOrOwner } = await import('../review-cap.ts');
+    const { leadOrOwner } = await import('../lead-check.ts');
     const { readRoster } = await import('../product.ts');
     const { realRunner } = await import('../runner.ts');
     const { landAsIs } = await import('../land-as-is.ts');

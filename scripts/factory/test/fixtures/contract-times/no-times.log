@@ -1,0 +1,7 @@
+Contract: project 1 (owner/example) on main at cccccccccccccccccccccccccccccccccccccccc
+$ pnpm test:contract
+ [32m✓[39m [30m[42m contract [49m[39m scripts/factory/contract/watch.test.ts [2m([22m[2m2 tests[22m[2m)[22m[33m 20242[2mms[22m[39m
+     [33m[2m✓[22m[39m routes a declared alert [33m 19830[2mms[22m[39m
+ Test Files  1 passed (1)
+(exit 0)
+result: passed

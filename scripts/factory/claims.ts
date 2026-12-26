@@ -705,6 +705,38 @@ function waitingForIssues(subject: SubjectState): string[] {
     : [];
 }
 
+/** An open backlog issue and the `Depends on:` lines on it dispatch does not read. */
+export interface UnreadDependsOn {
+  issue: SubjectState;
+  lines: string[];
+}
+
+/**
+ * The open backlog issues with a `Depends on:` line that names nothing
+ * dispatch reads (the collector's `depends_on_unread`, issue 362), by issue
+ * number: dispatch starts such an issue without waiting for what the line
+ * says, so the lead hears of each one.
+ */
+export function unreadDependsOn(state: FactoryState): UnreadDependsOn[] {
+  return Object.values(state.subjects)
+    .flatMap((issue) => {
+      const unread = issue.fields.depends_on_unread;
+      if (
+        issue.kind !== 'issue' ||
+        issue.state !== 'open' ||
+        issue.fields.backlog === false ||
+        !/^[1-9]\d*$/.test(issue.id) ||
+        !Array.isArray(unread)
+      )
+        return [];
+      const lines = unread.filter(
+        (line): line is string => typeof line === 'string' && line !== '',
+      );
+      return lines.length ? [{ issue, lines }] : [];
+    })
+    .sort((a, b) => Number(a.issue.id) - Number(b.issue.id));
+}
+
 function openBacklogIssue(
   state: FactoryState,
   issue: SubjectState,

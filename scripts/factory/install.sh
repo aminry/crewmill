@@ -12,7 +12,9 @@
 #   install.sh
 #   install.sh --uninstall              removes the jobs and wrappers, keeps the log and state
 #
-# Run it from any checkout of this repository; running it again updates it all.
+# Run it from any checkout of this repository, or from the npm package's staged
+# copy (bin/crewmill.js), which clones the app from the repository its
+# package.json names; running it again updates it all.
 # The first install needs FACTORY_PRODUCT_REPO=<a checkout of the product repository>,
 # unless it replaces an app from before the split, which was such a worktree.
 set -euo pipefail
@@ -158,7 +160,11 @@ else
     fi
   }
   trap cleanup_candidate EXIT
-  git clone --quiet "$(git -C "$source" remote get-url origin)" "$candidate"
+  # The factory's repository: this checkout's origin, or the one the npm
+  # package's package.json names when setup runs from the package.
+  factory_origin=$(node --disable-warning=ExperimentalWarning --experimental-strip-types \
+    "$factory_scripts/project-cli.ts" factory-origin "$source")
+  git clone --quiet "$factory_origin" "$candidate"
   project_factory_base=$(project_default_branch "$factory_scripts" "$candidate")
   latest "$candidate" "$project_factory_base"
   ensure_factory_dependencies "$candidate"
@@ -186,23 +192,16 @@ for label in ${retired_agents[@]+"${retired_agents[@]}"}; do
   remove_agent "$label"
 done
 # The scheduler starts jobs with a bare PATH: give it the directories of the tools
-# the collectors run, as they are found now. Nothing else
+# the collectors run, as they are found now (job_path). Nothing else
 # from this shell is passed on: no credential variables (G6, step 2).
-path=/usr/bin:/bin:/usr/sbin:/sbin
 # The agent runtime's commands: `paseo`, or the standalone runtime's provider CLIs.
 runtime_text=$(runtime_tools "$factory_scripts" "$home")
 read -r -a runtime_commands <<<"$runtime_text"
-for tool in python3 node gh "${runtime_commands[@]}" git curl pnpm; do
-  found=$(command -v "$tool") || {
-    echo "install.sh: $tool is not on PATH" >&2
-    exit 1
-  }
-  path="$(dirname "$found"):$path"
-done
+path=$(job_path install.sh python3 node gh "${runtime_commands[@]}" git curl pnpm)
 # The dashboard's browser check and the staging resets use the product's packages;
 # a product with no pnpm lockfile (no Node packages, or another package manager) has none to install.
 if [[ -f $product/pnpm-lock.yaml ]]; then
-  pnpm --dir "$product" install --frozen-lockfile --prefer-offline
+  pnpm_install_in "$product" --frozen-lockfile --prefer-offline
 else
   echo "install.sh: $product has no pnpm-lock.yaml, so no product packages are installed"
 fi

@@ -18,11 +18,13 @@ import { isAbsolute, join } from 'node:path';
 import { refuseRealSettings } from '../../installation-registry.ts';
 import type { Runner } from '../../runner.ts';
 import {
+  hostOf,
+  LOCAL_HOST,
   RuntimeError,
   type RuntimeWorkspace,
   type WorkspaceSpec,
 } from '../runtime.ts';
-import { writeWhole } from './store.ts';
+import { isHostName, writeWhole } from './store.ts';
 
 export interface WorkspaceRecord {
   version: 1;
@@ -34,6 +36,8 @@ export interface WorkspaceRecord {
   branch?: string;
   base?: string;
   title?: string;
+  /** The host its folder is on (WorkspaceSpec.host); omitted, `local`. */
+  host?: string;
   createdAt: string;
   archivedAt?: string;
   /** Why archiving kept the worktree. */
@@ -108,6 +112,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
     cwd: record.cwd,
     isolation: record.isolation,
     ...(record.title ? { name: record.title } : {}),
+    ...(record.host ? { host: record.host } : {}),
   });
 
   const store = {
@@ -127,7 +132,8 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
         raw.version !== 1 ||
         raw.id !== id ||
         typeof raw.cwd !== 'string' ||
-        (raw.isolation !== 'local' && raw.isolation !== 'worktree')
+        (raw.isolation !== 'local' && raw.isolation !== 'worktree') ||
+        (raw.host !== undefined && !isHostName(raw.host))
       )
         fail(`workspace record ${id} is not a readable record`);
       return raw as unknown as WorkspaceRecord;
@@ -209,6 +215,12 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       const record = store.read(id);
       if (record.archivedAt)
         return { removed: record.isolation === 'worktree' };
+      if (hostOf(record) !== LOCAL_HOST)
+        // Its folder is on another host, which no git here can reach.
+        return {
+          removed: false,
+          reason: `the workspace's folder is on host ${hostOf(record)}, where this runtime cannot archive it`,
+        };
       if (record.isolation === 'local') {
         save({ ...record, archivedAt: now().toISOString() });
         return { removed: false };

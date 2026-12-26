@@ -74,6 +74,13 @@ import { rateProblem } from './github-reads.ts';
 import type { Paths } from './log.ts';
 import { defaultScratchRoot, ensureScratchRoot } from './scratch.ts';
 import {
+  gateDispatchArgs,
+  gateDispatchDue,
+  gateRunProblem,
+  guardProblem,
+  latestGateRun,
+} from './review-gates-guard.ts';
+import {
   CONTRACT_RUNS_SWITCH,
   contractPlan,
   contractProblem,
@@ -430,6 +437,32 @@ export function forkTextProblem(pull: Pull): string | null {
   return null;
 }
 
+/**
+ * The issues the lead linked a fork's pull request to, from its comments: the
+ * factory login's whose whole first line is `fork-fixes N` (crewmill
+ * fork-link). Every factory session holds that login, the same trust as a
+ * verdict comment: only factory sessions post it, and only the lead through
+ * `crewmill fork-link`.
+ */
+export function forkLinksIn(
+  project: Pick<Project, 'reviewerLogin'>,
+  comments: readonly ({
+    body?: unknown;
+    user?: { login?: string } | null;
+  } | null)[],
+): Set<number> {
+  const linked = new Set<number>();
+  for (const note of comments) {
+    if (note?.user?.login !== project.reviewerLogin) continue;
+    const first = String(note.body ?? '').split(/\r?\n/, 1)[0];
+    const match = new RegExp(`^${FORK_LINK} ([1-9]\\d{0,6})$`).exec(
+      first ?? '',
+    );
+    if (match) linked.add(Number(match[1]));
+  }
+  return linked;
+}
+
 /** An issue GitHub will close when a pull request lands, as `owner/name#N`. */
 export interface ClosingIssue {
   repo: string;
@@ -551,7 +584,7 @@ export function carryProblem(
 }
 
 /** Ask the factory's clean-merge verifier to reproduce the merge on the pinned base. */
-function cleanMergeRefusal(
+export function cleanMergeRefusal(
   run: Runner,
   repository: string,
   approved: string,
@@ -675,6 +708,106 @@ export function verdictProblem(
   return null;
 }
 
+/** What `judgeGates` reads beyond the pull request's own change. */
+export interface GateReads {
+  /** The change of an approved earlier head; null when GitHub will not compare it. */
+  compare: (sha: string) => Comparison | null;
+  /** The change with the objects of its files without a patch (withBlobs). */
+  withObjects: (sha: string, change: Comparison) => Comparison;
+  /** Why the clean-merge proof of `approved` on the head fails, or null. */
+  cleanMerge: (
+    approved: string,
+    base: string | undefined,
+    earlierBase: string | undefined,
+  ) => string | null;
+}
+
+/** Each needed gate's judgement of one head. */
+export interface GateJudgement {
+  /** The gates that do not approve the head, with why. */
+  refused: { reviewer: string; reason: string }[];
+  /** The gates that approve it, and the head each approval was given on. */
+  approvedBy: { reviewer: string; head: string }[];
+  /** The head and every earlier head an approval was read from, with its change. */
+  reviewed: { head: string; change: ChangedFile[] }[];
+}
+
+/**
+ * Whether the gates the review policy needs for `change` approve `head`: each
+ * needed reviewer's latest verdict approves it, or approves an earlier head
+ * whose own change is the head's (carryProblem), with the clean-merge proof
+ * where the reviewer requires it. A fork's approval counts on its exact head
+ * alone. The merge job and the review-gates check (review-gates-check.ts)
+ * both judge with this, so the two cannot disagree on a head.
+ */
+export function judgeGates(
+  project: Pick<Project, 'reviewers'>,
+  {
+    head,
+    change,
+    fork,
+    found,
+  }: {
+    head: string;
+    change: Comparison;
+    fork: boolean;
+    found: ReadonlyMap<string, Verdict>;
+  },
+  reads: GateReads,
+): GateJudgement {
+  const refused: GateJudgement['refused'] = [];
+  const approvedBy: GateJudgement['approvedBy'] = [];
+  const reviewed: GateJudgement['reviewed'] = [{ head, change: change.files }];
+  for (const reviewer of project.reviewers) {
+    const needed = fork
+      ? forkNeeds(reviewer)
+      : neededFor(reviewer, change.files);
+    if (needed === null) continue;
+    const given = found.get(reviewer.name);
+    const verdict = verdictProblem(reviewer, given, head, needed);
+    if (verdict) {
+      refused.push({ reviewer: reviewer.name, reason: verdict });
+      continue;
+    }
+    // A fork's approval counts on its exact head alone: a carry would read
+    // and merge the fork's objects.
+    if (fork && given!.head !== head) {
+      refused.push({
+        reviewer: reviewer.name,
+        reason: `a fork's approval counts only on its exact head, not ${short(given!.head)}`,
+      });
+      continue;
+    }
+    const approved = given!.head;
+    const read = approved === head ? change : reads.compare(approved);
+    // Only a carry compares two heads, so only then are objects read.
+    const earlier =
+      approved === head || !read ? read : reads.withObjects(approved, read);
+    let refusal = carryProblem(
+      reviewer.name,
+      approved,
+      head,
+      approved === head ? change : reads.withObjects(head, change),
+      earlier,
+    );
+    if (refusal === null && reviewer.requiresCleanMerge && approved !== head) {
+      const reason = reads.cleanMerge(
+        approved,
+        change.base_commit?.sha,
+        earlier?.base_commit?.sha,
+      );
+      if (reason)
+        refusal = `${reviewer.name} has not approved ${short(head)}: its approval of ${short(approved)} does not carry, ${reason}`;
+    }
+    if (refusal === null)
+      approvedBy.push({ reviewer: reviewer.name, head: approved });
+    else refused.push({ reviewer: reviewer.name, reason: refusal });
+    if (earlier && !reviewed.some((side) => side.head === approved))
+      reviewed.push({ head: approved, change: earlier.files });
+  }
+  return { refused, approvedBy, reviewed };
+}
+
 interface Remembered {
   /** The pull request's `updated_at` when its reviews refused it. */
   updated: string;
@@ -768,6 +901,8 @@ interface State {
   last?: string;
   /** Each open pull request's last line. */
   said: Record<string, string>;
+  /** The repository `said` speaks of, for `crewmill status` (readFactoryMerge). */
+  repo?: string;
   /** Refusals for want of an approval, kept while nothing on the pull request changes. */
   reviews: Record<string, Remembered>;
   /** Work left after merge, by repository and factory pull request number. */
@@ -796,6 +931,10 @@ interface State {
   pendingNotices: Record<string, Record<string, PendingQueueNotice>>;
   /** Rollout floor for closed-PR audit when upgrading from a state file without `alerts`/`landedQueue`. */
   auditSince: Record<string, string>;
+  /** The last head each pull request's review-gates check was asked for, by repository and PR. */
+  gateDispatches: Record<string, Record<string, { head: string; at: string }>>;
+  /** The queue state the review-gates checks were last refreshed for, by repository. */
+  gateRefresh: Record<string, string>;
 }
 
 function isBranchPending(value: unknown): value is BranchPending {
@@ -980,6 +1119,7 @@ function readState(file: string, repo = FACTORY.repo): State {
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
       said: read.said && typeof read.said === 'object' ? read.said : {},
+      ...(typeof read.repo === 'string' ? { repo: read.repo } : {}),
       reviews:
         read.reviews && typeof read.reviews === 'object' ? read.reviews : {},
       followups:
@@ -1012,6 +1152,11 @@ function readState(file: string, repo = FACTORY.repo): State {
               read.landedQueue === undefined
             ? { [repo]: read.last }
             : {},
+      gateDispatches: records(read.gateDispatches, repo),
+      gateRefresh:
+        read.gateRefresh && typeof read.gateRefresh === 'object'
+          ? transferredRecords(read.gateRefresh, repo)
+          : {},
     };
   } catch {
     return {
@@ -1030,6 +1175,8 @@ function readState(file: string, repo = FACTORY.repo): State {
       alerts: {},
       pendingNotices: {},
       auditSince: {},
+      gateDispatches: {},
+      gateRefresh: {},
     };
   }
 }
@@ -1278,27 +1425,14 @@ export function factoryMerge(deps: MergeDeps): {
 
   const landingRules = project.landing;
   const followups = (state.followups[repo] ??= {});
-  // The issues the lead linked a fork's pull request to: the factory login's
-  // comments on it whose whole first line is `fork-fixes N` (crewmill
-  // fork-link). Every factory session holds that login, the same trust as a
-  // verdict comment: only factory sessions post it, and only the lead through
-  // `crewmill fork-link`.
+  // The issues the lead linked a fork's pull request to (forkLinksIn).
   const forkLinks = (number: string): Set<number> => {
     const pages = api<
       ({ body?: unknown; user?: { login?: string } | null } | null)[][]
     >(`issues/${number}/comments?per_page=100`, true);
     if (!Array.isArray(pages) || !pages.every(Array.isArray))
       throw new Unreadable('pull request comments');
-    const linked = new Set<number>();
-    for (const note of pages.flat()) {
-      if (note?.user?.login !== project.reviewerLogin) continue;
-      const first = String(note.body ?? '').split(/\r?\n/, 1)[0];
-      const match = new RegExp(`^${FORK_LINK} ([1-9]\\d{0,6})$`).exec(
-        first ?? '',
-      );
-      if (match) linked.add(Number(match[1]));
-    }
-    return linked;
+    return forkLinksIn(project, pages.flat());
   };
   // At admission an unreadable link is none: a fork that closes any issue
   // then waits, and one that closes none needs no link.
@@ -2391,6 +2525,124 @@ export function factoryMerge(deps: MergeDeps): {
   }
   const updateCandidates: UpdateCandidate[] = [];
 
+  // The review-gates check (review-gates-guard.ts): while the queue is on, a
+  // head is queued only once the check of the factory's app passed on it, and
+  // only while the settings that keep the app's key from every branch hold.
+  // Only Mergify's queue rules require the check (project-file.ts).
+  const gate = queueEngine?.kind === 'mergify' ? project.gateCheck : undefined;
+  const gateDispatches = (state.gateDispatches[repo] ??= {});
+  const gateRun = (head: string) => {
+    const runs = api<{ check_runs?: CheckRun[] }>(
+      `commits/${head}/check-runs?check_name=${encodeURIComponent(gate!.name)}&app_id=${gate!.app.id}&filter=all&per_page=100`,
+    ).check_runs;
+    if (!Array.isArray(runs)) throw new Unreadable('check runs: not a list');
+    return latestGateRun(gate!, runs, head);
+  };
+  /** Asks the publisher to judge `number` again; whether GitHub took it. */
+  const dispatchGate = (number: number, head: string): boolean => {
+    const asked = run(
+      'gh',
+      gateDispatchArgs(repo, project.base, gate!, number),
+    );
+    if (asked.code !== 0) {
+      failed = true;
+      say(
+        `#${number}: could not ask ${gate!.workflow} to judge it, will retry`,
+      );
+      return false;
+    }
+    gateDispatches[number] = { head, at: now.toISOString() };
+    save();
+    return true;
+  };
+  let gateGuard: string | null = null;
+  if (gate && queueOn) {
+    try {
+      gateGuard = guardProblem(
+        (path) => api(path),
+        project.base,
+        gate,
+        project.requiredChecks[0]!,
+      );
+    } catch (error) {
+      failed = true;
+      gateGuard = `the review-gates settings could not be read (${(error as Error).message})`;
+    }
+    if (gateGuard) {
+      say(`${gateGuard}: nothing is queued this pass`);
+      if (merges && !/could not be read/.test(gateGuard))
+        once(
+          `gate-guard:${gateGuard}`,
+          `INCIDENT ${repo}: ${gateGuard}, so a branch's workflow could reach the review-gates app's key. The factory queues nothing until it is put back. Put the setting back, then rotate the app's key (a new key on the app's settings page, the ${gate.environment} environment's secret replaced, the old key deleted).`,
+        );
+    } else
+      for (const key of Object.keys(alerts))
+        if (key.startsWith('gate-guard:')) delete alerts[key];
+  }
+  // Setting a variable starts no run, so a check that passed before a freeze,
+  // or before the queue was switched off, is judged again once.
+  if (gate && freezeState.kind !== 'unreadable') {
+    const queueState = !queueOn ? 'off' : frozen ? 'frozen' : 'open';
+    const refreshed = state.gateRefresh[repo];
+    if (queueState === 'open') {
+      if (refreshed !== 'open' && keeps) {
+        state.gateRefresh[repo] = 'open';
+        save();
+      }
+    } else if (refreshed !== queueState && merges) {
+      let all = true;
+      for (const pull of pulls) {
+        const number = Number(pull.number);
+        const head = String(pull.head?.sha ?? '');
+        if (!Number.isSafeInteger(number) || !SHA.test(head)) continue;
+        const prefix = queueEngine!.branchPrefix;
+        if (prefix && String(pull.head?.ref ?? '').startsWith(prefix)) continue;
+        try {
+          if (gateRun(head)?.conclusion !== 'success') continue;
+        } catch {
+          all = false;
+          continue;
+        }
+        if (dispatchGate(number, head))
+          say(
+            `#${number}: asked ${gate.workflow} to judge it again, the queue is ${queueState}`,
+          );
+        else all = false;
+      }
+      if (all) {
+        state.gateRefresh[repo] = queueState;
+        save();
+      } else failed = true;
+    }
+  }
+
+  /**
+   * A head the job refuses on its gates, fold-ins or fork rules whose app
+   * check still passed: the run that should have turned it red published
+   * nothing (its judge failed, main moved before it published, or a review
+   * policy change needs a gate the check never judged). The publisher is asked
+   * again for it, at most every 15 minutes a head. A frozen or switched-off
+   * queue is the refresh's above.
+   */
+  const staleGate = (number: number, head: string) => {
+    if (!gate || !queueOn || frozen || gateGuard || !merges) return;
+    // Read the check only when a dispatch is due.
+    if (!gateDispatchDue(gateDispatches[number], head, now)) return;
+    try {
+      if (gateRunProblem(gate, gateRun(head), head) !== null) return;
+    } catch (error) {
+      failed = true;
+      say(
+        `#${number}: could not read ${gate.name} (${(error as Error).message}), will retry`,
+      );
+      return;
+    }
+    if (dispatchGate(number, head))
+      say(
+        `#${number}: ${gate.name} passed on ${short(head)}, which is refused: asked ${gate.workflow} to judge it again`,
+      );
+  };
+
   let judged = 0;
   for (const pull of pulls) {
     const number = Number(pull.number);
@@ -2632,6 +2884,7 @@ export function factoryMerge(deps: MergeDeps): {
         };
         if (inQueue) unadmit(pull, number, head, at, verdict);
         else tell(number, `${at}: not merged, ${verdict}`);
+        staleGate(number, head);
         continue;
       }
       if (!inQueue) {
@@ -2665,6 +2918,7 @@ export function factoryMerge(deps: MergeDeps): {
       if (closes) {
         if (inQueue) unadmit(pull, number, head, at, closes);
         else tell(number, `${at}: not merged, ${closes}`);
+        staleGate(number, head);
         continue;
       }
       const needs = (reviewer: Reviewer) =>
@@ -2746,62 +3000,26 @@ export function factoryMerge(deps: MergeDeps): {
           ? null
           : `${short(head)} changes nothing`
         : baseProblem(project, change, head);
-      const refused: { reviewer: string; reason: string }[] = [];
-      const approvedBy: { reviewer: string; head: string }[] = [];
-      const reviewed = [{ head, change: change.files }];
-      for (const reviewer of project.reviewers) {
-        const needed = needs(reviewer);
-        if (needed === null) continue;
-        const given = found.get(reviewer.name);
-        const verdict = verdictProblem(reviewer, given, head, needed);
-        if (verdict) {
-          refused.push({ reviewer: reviewer.name, reason: verdict });
-          continue;
-        }
-        // A fork's approval counts on its exact head alone: a carry would read
-        // and merge the fork's objects on this machine.
-        if (fork && given!.head !== head) {
-          refused.push({
-            reviewer: reviewer.name,
-            reason: `a fork's approval counts only on its exact head, not ${short(given!.head)}`,
-          });
-          continue;
-        }
-        const approved = given!.head;
-        const read = approved === head ? change : compare(approved);
-        // Only a carry compares two heads, so only then are objects read.
-        const earlier =
-          approved === head || !read ? read : withObjects(approved, read);
-        let refusal = carryProblem(
-          reviewer.name,
-          approved,
-          head,
-          approved === head ? change : withObjects(head, change),
-          earlier,
-        );
-        if (
-          refusal === null &&
-          reviewer.requiresCleanMerge &&
-          approved !== head
-        ) {
-          const reason = cleanMergeRefusal(
-            run,
-            repo,
-            approved,
-            head,
-            change.base_commit?.sha,
-            earlier?.base_commit?.sha,
-            deps.scratch ?? process.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
-          );
-          if (reason)
-            refusal = `${reviewer.name} has not approved ${short(head)}: its approval of ${short(approved)} does not carry, ${reason}`;
-        }
-        if (refusal === null)
-          approvedBy.push({ reviewer: reviewer.name, head: approved });
-        else refused.push({ reviewer: reviewer.name, reason: refusal });
-        if (earlier && !reviewed.some((side) => side.head === approved))
-          reviewed.push({ head: approved, change: earlier.files });
-      }
+      const { refused, approvedBy, reviewed } = judgeGates(
+        project,
+        { head, change, fork, found },
+        {
+          compare,
+          withObjects,
+          cleanMerge: (approved, base, earlierBase) =>
+            cleanMergeRefusal(
+              run,
+              repo,
+              approved,
+              head,
+              base,
+              earlierBase,
+              deps.scratch ??
+                process.env.FACTORY_SCRATCH ??
+                defaultScratchRoot(),
+            ),
+        },
+      );
       const carry = (atHead: string) =>
         approvedBy.flatMap(({ reviewer, head }) =>
           head === atHead ? [] : [`${reviewer} carried from ${short(head)}`],
@@ -2832,6 +3050,7 @@ export function factoryMerge(deps: MergeDeps): {
             foldInNotice(number, head, foldIns),
             ownerOf(pull.body) ?? null,
           );
+        staleGate(number, head);
         continue;
       }
       const base = change.base_commit?.sha;
@@ -2868,6 +3087,7 @@ export function factoryMerge(deps: MergeDeps): {
         });
         continue;
       }
+      if (refused.length) staleGate(number, head);
       if (inQueue && refused.length) {
         unadmit(
           pull,
@@ -3015,6 +3235,23 @@ export function factoryMerge(deps: MergeDeps): {
             `${at}: not queued, GitHub has not yet worked out whether it merges cleanly`,
           );
           continue;
+        }
+        if (gate) {
+          if (gateGuard) {
+            tell(number, `${at}: not queued, ${gateGuard}`);
+            continue;
+          }
+          const gateProblem = gateRunProblem(gate, gateRun(head), head);
+          if (gateProblem) {
+            const asked =
+              gateDispatchDue(gateDispatches[number], head, now) &&
+              dispatchGate(number, head);
+            tell(
+              number,
+              `${at}: not queued, ${gateProblem}${asked ? `; asked ${gate.workflow} to judge it` : ''}`,
+            );
+            continue;
+          }
         }
         // Kept before the admission call, so a lost answer cannot admit twice.
         const prior = entry?.retryDue ? entry : undefined;
@@ -3406,6 +3643,7 @@ export function factoryMerge(deps: MergeDeps): {
   for (const number of Object.keys(state.told))
     if (!(number in said)) delete state.told[number];
   state.said = said;
+  state.repo = repo;
   if (merged !== null) delete state.unowned[merged];
   save();
   return { lines, failed, merged };

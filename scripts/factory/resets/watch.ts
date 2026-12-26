@@ -17,7 +17,7 @@ import { approvedConflict } from '../pr-recovery-state.ts';
 import { limitFor, priorityPull } from '../priority-labels.ts';
 import { CHECKS_NUDGE_MS, checksWait } from '../check-request.ts';
 import { trainOrder } from '../landings.ts';
-import { liveClaim, seatProblems } from '../claims.ts';
+import { liveClaim, seatProblems, unreadDependsOn } from '../claims.ts';
 import { START_CAUSE } from '../start-causes.ts';
 import { neverStarts } from '../task-runner.ts';
 import { BUILDERS } from '../builders.ts';
@@ -606,6 +606,11 @@ export function watchLines(
       lines.push(
         `ACTION issue-never-starts issue:${issue.id} ${problem.cause} 0`,
       );
+  // An open issue with a `Depends on:` line dispatch does not read, so it
+  // starts without waiting (claims.ts `unreadDependsOn`, issue 362): the lead
+  // hears once for each issue. Only the issue number is printed, never the line.
+  for (const { issue } of unreadDependsOn(state))
+    lines.push(`ACTION issue-depends-unread issue:${issue.id} unread 0`);
   // While the GitHub collector fails (the quota floor skips its runs), the
   // trains and pull requests in state are as old as its last good run: a draft
   // that merged since still reads pending. Their alarms wait for fresh data.

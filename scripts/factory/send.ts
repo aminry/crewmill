@@ -9,6 +9,7 @@
 // prompt, so it gets the message (lead, 2026-12-02) once no other session of its
 // role is awake and `paseo inspect` shows it unarchived. The watch job shares
 // the check but reloads nothing.
+import { isCurrentLeadSession, leadOrOwner } from './lead-check.ts';
 import { recordLeadMessage, sentKind } from './lead-messages.ts';
 import { factoryPaths } from './log.ts';
 import {
@@ -50,27 +51,6 @@ export const ownerRoleOf = (body: string) =>
 /** `--behavior queue` needs an agent sender; from outside one, `steer` joins the running turn. */
 export function sendBehavior(env: NodeJS.ProcessEnv): 'queue' | 'steer' {
   return callerSessionId(env) ? 'queue' : 'steer';
-}
-
-/** Whether the caller is the roster's current lead session. */
-export function isCurrentLeadSession(
-  env: NodeJS.ProcessEnv,
-  lead: string | undefined,
-): boolean {
-  const caller = callerSessionId(env);
-  return Boolean(
-    caller && lead && env.FACTORY_AGENT_ROLE === 'lead' && caller === lead,
-  );
-}
-
-/** Who may replace a running turn: the owner shell, or the roster's current lead session. */
-export function mayInterrupt(
-  env: NodeJS.ProcessEnv,
-  lead: string | undefined,
-): boolean {
-  const caller = callerSessionId(env);
-  if (!caller) return !env.FACTORY_AGENT_ROLE;
-  return isCurrentLeadSession(env, lead);
 }
 
 interface Listed {
@@ -310,7 +290,8 @@ export function sendToRole(
   // Replacing another seat's turn drops its work in progress: only the owner
   // shell or the roster's current lead session may order it, as for
   // `crewmill seat` (G6 on #195). Both checks come before anything is asked of paseo.
-  if (deps.interrupt && !mayInterrupt(deps.env, deps.roster.lead))
+  const { lead } = deps.roster;
+  if (deps.interrupt && !leadOrOwner(deps.env, () => lead))
     return fail(
       1,
       '--interrupt is for the owner shell or the current lead session',

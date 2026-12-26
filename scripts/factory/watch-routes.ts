@@ -100,7 +100,17 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // or wave label, a landing that left it open, a dependency that can no
   // longer end): once for each issue and cause.
   'issue-never-starts': { to: 'lead', everyMin: Infinity, once: true },
+  // An open issue with a `Depends on:` line that names nothing dispatch
+  // reads, so it starts without waiting (issue 362): once for each issue.
+  'issue-depends-unread': { to: 'lead', everyMin: Infinity, once: true },
+  // A contract test whose slowest of the installation's last contract runs
+  // used over 80% of its time limit (contract-times.ts): once for each test.
+  'contract-test-slow': { to: 'lead', everyMin: Infinity, once: true },
   'job-failing': { to: 'lead', everyMin: Infinity },
+  // The runtime's daemon down past its limit, which the jobs skip their
+  // ticks without (watch-runtime.ts): once while it is down, and once in the
+  // half hour after it is back, which a lead that runs on it can take.
+  'runtime-down': { to: 'lead', everyMin: Infinity },
   'review-waiting': { to: 'reviewer', everyMin: Infinity },
   // A final review request queued past `notices.reviewQueuedMin` (review-queued.ts):
   // to the lead, since a review backlog is the factory's to clear, once per

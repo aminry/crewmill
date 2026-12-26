@@ -34,14 +34,7 @@ fi
   echo "backup/install.sh: run install.sh first ($app is missing)" >&2
   exit 1
 }
-path=/usr/bin:/bin:/usr/sbin:/sbin
-for tool in node git; do
-  found=$(command -v "$tool") || {
-    echo "backup/install.sh: $tool is not on PATH" >&2
-    exit 1
-  }
-  path="$(dirname "$found"):$path"
-done
+path=$(job_path backup/install.sh node git)
 factory_job "$factory_scripts" install "$label" --every 3600 --log "$home/backup.log" \
   --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \
   --env "FACTORY_PRODUCT_DIR=$home/product" \

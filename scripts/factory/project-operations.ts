@@ -112,6 +112,19 @@ export const DEFAULT_RUNNER_POOL_WAIT_MIN = 30;
 
 export const DEFAULT_MAX_REVIEWS_PER_ROLE = 6;
 
+/**
+ * How many days an archived session of the project's team is kept before the
+ * retention pass may delete it (session-retention.ts), and the fewest a
+ * project may set: past a week, so the cost week report and every reader of
+ * a recent session's record has read it.
+ */
+export const DEFAULT_SESSION_RETENTION_DAYS = 30;
+export const MIN_SESSION_RETENTION_DAYS = 14;
+
+/** The days an archived session is kept before the retention pass may delete it. */
+export const sessionRetentionDays = (config: ProjectFile): number =>
+  config.sessions?.retentionDays ?? DEFAULT_SESSION_RETENTION_DAYS;
+
 export function mainSafetySettings(config: ProjectFile): MainSafetySettings {
   return {
     dueMinutes:
@@ -203,6 +216,7 @@ export function operationsPatch(value: unknown): Record<string, unknown> {
       key !== 'queueGate' &&
       key !== 'mainSafety' &&
       key !== 'notices' &&
+      key !== 'sessions' &&
       key !== 'local' &&
       !taskKeys.some((allowed) => allowed === key)
     )
@@ -434,6 +448,14 @@ export function effectiveProjectConfig(
             },
           }
         : {}),
+      ...(Object.hasOwn(overrides, 'sessions')
+        ? {
+            sessions: {
+              ...defaults.sessions,
+              ...sessionsPatch(overrides.sessions),
+            },
+          }
+        : {}),
     },
     defaults.product.base,
   );
@@ -493,6 +515,17 @@ function noticesPatch(value: unknown): Record<string, unknown> {
   const entries = Object.entries(value);
   if (entries.some(([key]) => !noticesKeys.has(key)))
     throw new Error('project.notices contains an unknown field');
+  return Object.fromEntries(entries);
+}
+
+const sessionsKeys = new Set(['retentionDays']);
+
+function sessionsPatch(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('Expected a sessions object');
+  const entries = Object.entries(value);
+  if (entries.some(([key]) => !sessionsKeys.has(key)))
+    throw new Error('project.sessions contains an unknown field');
   return Object.fromEntries(entries);
 }
 
@@ -640,6 +673,15 @@ export function mergeOperations(
       );
       if (Object.keys(notices).length) next[key] = notices;
       else delete next[key];
+    } else if (key === 'sessions') {
+      const sessions = Object.fromEntries(
+        Object.entries({
+          ...sessionsPatch(previous[key] ?? {}),
+          ...sessionsPatch(value),
+        }).filter(([, override]) => override !== null),
+      );
+      if (Object.keys(sessions).length) next[key] = sessions;
+      else delete next[key];
     } else if (key === 'reviewSessions') {
       const sessions = Object.fromEntries(
         Object.entries({
@@ -682,6 +724,7 @@ export function operatingSettings(
     },
     mainSafety: mainSafetySettings(config),
     notices: noticeSettings(config),
+    sessions: { retentionDays: sessionRetentionDays(config) },
     ...Object.fromEntries(
       taskKeys.map((key) => [
         key,

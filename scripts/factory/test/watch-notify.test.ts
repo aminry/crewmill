@@ -16,6 +16,7 @@ import {
   withoutRouted,
 } from '../watch-notify.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { contractTimeAlerts, recordTestTimes } from '../contract-times.ts';
 import { PRODUCT, PROJECT, RUNNER_CONFIG } from '../project.ts';
 import { hardwareOutput } from '../hardware-hook.ts';
 import { emptyState, foldLines } from '../fold.ts';
@@ -71,7 +72,10 @@ const BLOCKED = 'ACTION pr-blocked pr:1585 blocked 2';
 
 function setup(
   code = 0,
-  ls: { code: number; stdout: string } = { code: 0, stdout: LISTED },
+  ls: { code: number; stdout: string; stderr?: string } = {
+    code: 0,
+    stdout: LISTED,
+  },
   behavior: 'queue' | 'steer' = 'queue',
   ownerArchived = true,
   env?: NodeJS.ProcessEnv,
@@ -83,7 +87,7 @@ function setup(
   const out: string[] = [];
   const run: Runner = (command, args) => {
     expect(command).toBe('paseo');
-    if (args[0] === 'ls') return { ...ls, stderr: '' };
+    if (args[0] === 'ls') return { stderr: '', ...ls };
     if (args[0] === 'inspect')
       return {
         code: 0,
@@ -253,6 +257,40 @@ test('factory release CI goes to the lead once per failed head and conclusion', 
   expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
 });
 
+test('a contract test over 80% of its limit goes to the lead once per test, however its numbers move', () => {
+  const t = setup();
+  const home = testTempDir('contract-times-');
+  const file = 'scripts/factory/contract/hooks.test.ts';
+  const keep = (name: string, ms: number) =>
+    recordTestTimes(
+      home,
+      { repo: 'owner/example', context: 'Contract: project 1' },
+      { at: '2026-12-25T10:00:00Z', head: 'a'.repeat(40), log: 'x.log' },
+      new Map([[`${file} > ${name}`, { ms, timeoutMs: 30_000 }]]),
+    );
+  keep('runs the hook', 25_000);
+  const first = contractTimeAlerts(home);
+  expect(first).toHaveLength(1);
+  expect(t.send(first, 0)).toEqual(first);
+  expect(t.sends[0]![1]).toBe(LEAD);
+  // Slower still, and gone for a pass and back: not again.
+  keep('runs the hook', 29_000);
+  expect(contractTimeAlerts(home)[0]).not.toBe(first[0]);
+  expect(t.send(contractTimeAlerts(home), 2)).toEqual([]);
+  expect(t.send([], 4)).toEqual([]);
+  expect(t.send(contractTimeAlerts(home), 6)).toEqual([]);
+  // Another test is told of in its own right.
+  keep('another', 27_000);
+  const other = contractTimeAlerts(home).filter(
+    (line) => !first.some((one) => one.split(' ')[2] === line.split(' ')[2]),
+  );
+  expect(other).toHaveLength(1);
+  expect(t.send(contractTimeAlerts(home), 8)).toEqual(other);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
+  // The message names the test's file, never its name.
+  expect(t.sends.flat().join('\n')).not.toContain('runs the hook');
+});
+
 test('a persistent roster refusal goes to the lead once until it clears', () => {
   const t = setup();
   const line = 'ACTION roster-refused roster:factory stale 3';
@@ -300,8 +338,11 @@ test('only the kinds in the table are ever sent', () => {
     'rm-recycle-due': 'log',
     'ask-open': 'lead',
     'issue-never-starts': 'lead',
+    'issue-depends-unread': 'lead',
+    'contract-test-slow': 'lead',
     'issue-no-seat': 'lead',
     'job-failing': 'lead',
+    'runtime-down': 'lead',
     'review-waiting': 'reviewer',
     'review-queued': 'lead',
     escalate: 'lead',
@@ -436,8 +477,6 @@ test.each([
       ),
     },
   ],
-  ['a paseo ls that fails', { code: 1, stdout: '' }],
-  ['a paseo ls that is not JSON', { code: 0, stdout: 'nope' }],
 ])('nothing is sent to %s, and it is logged, not recorded', (_, ls) => {
   const t = setup(0, ls);
   expect(t.send([GREEN], 0)).toEqual([]);
@@ -446,6 +485,99 @@ test.each([
     `not a listed ${PROJECT.team} lead session`,
   );
   expect(JSON.parse(readFileSync(t.stateFile, 'utf8'))).toEqual({});
+});
+
+/** A Paseo daemon that is still starting (paseo 0.22.4's error on standard error). */
+const DAEMON_STARTING = {
+  code: 1,
+  stdout: '',
+  stderr:
+    '{"error":{"code":"DAEMON_NOT_RUNNING","message":"The Paseo daemon is not running"}}',
+};
+
+test.each([
+  ['a paseo ls that fails', DAEMON_STARTING, 'The Paseo daemon is not running'],
+  [
+    'a paseo ls that is not JSON',
+    { code: 0, stdout: 'nope' },
+    'did not return valid JSON',
+  ],
+])(
+  'with %s nothing is sent or marked sent, and the next readable tick delivers each line once',
+  (_, unreadable, reason) => {
+    // A host restart left the daemon starting: notices to live sessions were
+    // logged as "not a listed session" and spent (issue 274).
+    const ls = { ...unreadable };
+    const t = setup(0, ls);
+    const waiting = 'ACTION pr-waiting pr:1585 ready 121';
+    const incident = 'INCIDENT fleet-readiness-stale fleet:ci stale 0';
+    const lines = [GREEN, waiting, incident];
+    expect(t.send(lines, 0)).toEqual([]);
+    expect(t.sends).toEqual([]);
+    expect(t.out[0]).toMatch(/^not sent: session list unreadable: paseo ls /);
+    expect(t.out[0]).toContain(reason);
+    expect(t.out.slice(1)).toEqual(
+      lines.map((line) => `kept for the next tick: ${line}`),
+    );
+    expect(t.out.join('\n')).not.toContain('not a listed');
+    expect(JSON.parse(readFileSync(t.stateFile, 'utf8'))).toEqual({});
+    // The lead's watcher keeps what the job could not deliver.
+    expect(readJob(t.jobFile)?.refused.sort()).toEqual(
+      lines.map((line) => lineKey(line)!).sort(),
+    );
+    // Still unreadable a minute later: still nothing spent.
+    expect(t.send(lines, 1)).toEqual([]);
+    expect(JSON.parse(readFileSync(t.stateFile, 'utf8'))).toEqual({});
+    Object.assign(ls, { code: 0, stdout: LISTED, stderr: '' });
+    expect(t.send(lines, 2).sort()).toEqual([...lines].sort());
+    expect(t.sends.map((send) => send[1]).sort()).toEqual([OWNER, LEAD].sort());
+    expect(readJob(t.jobFile)?.refused).toEqual([]);
+    // Delivered once: the next tick repeats none of them.
+    expect(t.send(lines, 3)).toEqual([]);
+    expect(t.sends).toHaveLength(2);
+  },
+);
+
+test('an unreadable session list keeps the last send of a line that is not due yet', () => {
+  const ls: { code: number; stdout: string; stderr?: string } = {
+    code: 0,
+    stdout: LISTED,
+  };
+  const t = setup(0, ls);
+  expect(t.send([GREEN], 0)).toEqual([GREEN]);
+  const marks = JSON.parse(readFileSync(t.stateFile, 'utf8')) as unknown;
+  Object.assign(ls, DAEMON_STARTING);
+  expect(t.send([GREEN], NOTIFY_EVERY_MIN)).toEqual([]);
+  expect(JSON.parse(readFileSync(t.stateFile, 'utf8'))).toEqual(marks);
+  Object.assign(ls, { code: 0, stdout: LISTED, stderr: '' });
+  expect(t.send([GREEN], NOTIFY_EVERY_MIN + 1)).toEqual([GREEN]);
+  expect(t.sends).toHaveLength(2);
+});
+
+test('the unreadable reason is one bounded printable line', () => {
+  const t = setup(0, {
+    code: 1,
+    stdout: '',
+    stderr: `daemon \u001b[31mstarting\u0007 ${'x'.repeat(300)}\nsecond line`,
+  });
+  t.send([GREEN], 0);
+  const [first] = t.out;
+  expect(first).toMatch(/^not sent: session list unreadable: paseo ls /);
+  expect(first).not.toContain('second line');
+  expect(first).not.toMatch(/[^\x20-\x7e]/);
+  expect(first!.length).toBeLessThanOrEqual(
+    'not sent: session list unreadable: '.length + 120,
+  );
+});
+
+test('a line that needs no session is logged as before while the session list is unreadable', () => {
+  const t = setup(0, DAEMON_STARTING);
+  const idle = 'ACTION factory-idle factory:slots idle 30';
+  expect(t.send([idle], 0)).toEqual([]);
+  expect(t.out).toEqual([`logged: ${idle}`]);
+  expect(Object.keys(JSON.parse(readFileSync(t.stateFile, 'utf8')))).toEqual([
+    lineKey(idle),
+  ]);
 });
 
 test.each([
@@ -573,6 +705,34 @@ test('delivers a retained notice once when the same builder wakes on a separate 
   ls.stdout = LISTED;
   t.send([], 1);
   t.send([], 2);
+  expect(t.sends).toHaveLength(1);
+  expect(t.sends[0]?.slice(0, 2)).toEqual(['send', OWNER]);
+  expect(t.sends[0]?.[2]).toContain('pr-blocked pr:1585');
+  expect(readJob(t.jobFile)?.deferred).toBeUndefined();
+});
+
+test('a retained notice survives a tick whose session list is unreadable', () => {
+  const ls: { code: number; stdout: string; stderr?: string } = {
+    code: 0,
+    stdout: JSON.stringify([
+      {
+        id: OWNER,
+        status: 'closed',
+        labels: { team: PROJECT.team, role: 'frontend-a' },
+      },
+    ]),
+  };
+  const t = setup(0, ls, 'queue', false);
+  expect(t.send([BLOCKED], 0)).toEqual([]);
+  const retained = readJob(t.jobFile)?.deferred;
+  expect(retained).toHaveLength(1);
+  Object.assign(ls, DAEMON_STARTING);
+  t.send([], 1);
+  expect(t.sends).toEqual([]);
+  expect(readJob(t.jobFile)?.deferred).toEqual(retained);
+  Object.assign(ls, { code: 0, stdout: LISTED, stderr: '' });
+  t.send([], 2);
+  t.send([], 3);
   expect(t.sends).toHaveLength(1);
   expect(t.sends[0]?.slice(0, 2)).toEqual(['send', OWNER]);
   expect(t.sends[0]?.[2]).toContain('pr-blocked pr:1585');
@@ -1695,6 +1855,33 @@ test('an issue dispatch never starts goes to the lead once for each issue and ca
     t.send(['ACTION issue-never-starts issue:4111 no-role 0'], 24 * 60 + 6),
   ).toEqual(['ACTION issue-never-starts issue:4111 no-role 0']);
   expect(t.sends).toHaveLength(3);
+});
+
+test('an issue with an unread Depends on line goes to the lead once for each issue, with how to write it', () => {
+  const t = setup();
+  const line = 'ACTION issue-depends-unread issue:4120 unread 0';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends).toEqual([
+    [
+      'send',
+      LEAD,
+      expect.stringContaining(
+        'WATCH: ACTION issue-depends-unread issue:4120 unread 0 | its Depends on line names nothing dispatch reads, so it starts without waiting: write Depends on: #N or Depends on: issue N',
+      ),
+      '--behavior',
+      'queue',
+      '--no-wait',
+    ],
+  ]);
+  // Still there later, or gone and back: not sent again.
+  expect(t.send([line], 2)).toEqual([]);
+  expect(t.send([], 24 * 60)).toEqual([]);
+  expect(t.send([line], 24 * 60 + 2)).toEqual([]);
+  // Another issue is news.
+  expect(
+    t.send(['ACTION issue-depends-unread issue:4121 unread 0'], 24 * 60 + 4),
+  ).toEqual(['ACTION issue-depends-unread issue:4121 unread 0']);
+  expect(t.sends).toHaveLength(2);
 });
 
 test('an issue that needs a capability no slot has is told with its own hint', () => {

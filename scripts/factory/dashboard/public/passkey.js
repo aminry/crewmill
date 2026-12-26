@@ -2,28 +2,9 @@
 // (G6 rulings A/B/C and build conditions V1-V5).
 // Loaded ONLY on the tailnet listener; never loaded on 127.0.0.1:8796.
 
+import { bytesToBase64Url, requestAssertion } from './webauthn.js';
+
 const DEVICE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-
-function bytesToBase64Url(input) {
-  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 1)
-    binary += String.fromCharCode(bytes[i]);
-  return window
-    .btoa(binary)
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
-}
-
-function base64UrlToBytes(text) {
-  const padded = text.replace(/-/g, '+').replace(/_/g, '/');
-  const pad = padded.length % 4 ? '='.repeat(4 - (padded.length % 4)) : '';
-  const binary = atob(padded + pad);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
-  return out;
-}
 
 function bytesToHex(buf) {
   return [...new Uint8Array(buf)]
@@ -51,28 +32,6 @@ async function postJson(path, body) {
     data = {};
   }
   return { ok: response.ok, status: response.status, data };
-}
-
-async function requestAssertion(config) {
-  const cred = await navigator.credentials.get({
-    publicKey: {
-      challenge: base64UrlToBytes(config.challenge),
-      rpId: config.rpId,
-      timeout: config.timeoutMs,
-      userVerification: 'required',
-      allowCredentials: config.allowCredentials.map((id) => ({
-        type: 'public-key',
-        id: base64UrlToBytes(id),
-      })),
-    },
-  });
-  if (!cred?.response) throw new Error('No passkey assertion returned.');
-  return {
-    credential_id: bytesToBase64Url(cred.rawId),
-    authenticator_data: bytesToBase64Url(cred.response.authenticatorData),
-    client_data_json: bytesToBase64Url(cred.response.clientDataJSON),
-    signature: bytesToBase64Url(cred.response.signature),
-  };
 }
 
 function setCardBusy(card, busy) {
@@ -483,5 +442,84 @@ function wireDevices() {
   confirm.addEventListener('click', () => void submit());
 }
 
+// The chat view's box: each message is confirmed with a passkey, over a
+// challenge the server builds from the role, its session and the exact text.
+function wireChat() {
+  const form = document.getElementById('chat-form');
+  const input = document.getElementById('chat-text');
+  const status = document.getElementById('chat-status');
+  const button = document.getElementById('chat-send');
+  if (!form || !input || !status || !button) return;
+  let busy = false;
+
+  function setBusy(value) {
+    busy = value;
+    input.disabled = value;
+    button.disabled = value;
+  }
+
+  async function send() {
+    if (busy) return;
+    const role = document.getElementById('chat-log')?.dataset.role || 'lead';
+    const text = input.value;
+    if (!text.trim()) {
+      status.textContent = 'Write a message first.';
+      input.focus();
+      return;
+    }
+    if (!navigator.credentials?.get) {
+      status.textContent = 'This browser does not support passkeys here.';
+      return;
+    }
+    setBusy(true);
+    status.textContent = 'Requesting passkey challenge...';
+    try {
+      const ch = await postJson(withProject('/api/chat/challenge'), {
+        role,
+        text,
+      });
+      if (!ch.ok) {
+        status.textContent = ch.data.error || `Refused (${ch.status}).`;
+        return;
+      }
+      status.textContent = 'Confirm with your passkey...';
+      const assertion = await requestAssertion(ch.data);
+      status.textContent = 'Sending...';
+      const res = await postJson(withProject('/api/chat/send'), {
+        role,
+        text,
+        nonce: ch.data.nonce,
+        assertion,
+      });
+      if (!res.ok) {
+        status.textContent = res.data.error || `Refused (${res.status}).`;
+        return;
+      }
+      input.value = '';
+      status.textContent = `Sent to the ${role}.`;
+      window.dispatchEvent(new window.CustomEvent('factory:chat-refresh'));
+    } catch (err) {
+      status.textContent =
+        err && err.name === 'NotAllowedError'
+          ? 'Passkey confirmation was cancelled.'
+          : 'Could not complete passkey confirmation.';
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void send();
+  });
+  // Enter starts a new line, as in a message; Command or Control with Enter sends.
+  input.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey)) return;
+    event.preventDefault();
+    void send();
+  });
+}
+
 wireBrief();
 wireDevices();
+wireChat();

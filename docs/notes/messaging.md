@@ -81,3 +81,4 @@ When code acts on a session being gone, read it through `runtime.inspect` and `s
 `paseo inspect <id> --json` (0.22.4) writes its error as JSON on standard error and exits 1: `AGENT_NOT_FOUND` for a session it does not have, and `DAEMON_NOT_RUNNING` or `DAEMON_UNREACHABLE` when no daemon answered, so only the first is a gone session.
 After one daemon restart, review rows whose sessions were gone stayed `active` for hours, because the review pass read every failed inspect as trouble to retry (issue 240).
 The review pass still waits 10 minutes of consistent not-found answers before it fails a row, in case a starting daemon answers so for a moment.
+Likewise a session listing that fails says nothing about any session: the watch keeps every due notice for the next tick instead of logging its recipient as not listed and spending the notice (issue 274).

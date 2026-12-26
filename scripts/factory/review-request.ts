@@ -15,6 +15,7 @@ import {
   CHECK_REQUEST,
   FACTORY,
   namesTeam,
+  ownerOf,
   ownerProjectOf,
   PRODUCT_REPO,
   PROJECT,
@@ -46,6 +47,15 @@ import {
   spentRereview,
 } from './review-cap.ts';
 import { issueCommentsRest } from './github-reads.ts';
+import {
+  openGrant,
+  readRoundGrants,
+  RoundGrantGone,
+  spendGrant,
+  validGrantUse,
+  type GrantUse,
+  type RoundGrant,
+} from './review-grants.ts';
 import { earlierVerdicts, type Findings } from './review-findings.ts';
 import { g5Needed, g6Needed, labelsNeedG6 } from './review-facts.ts';
 import { readStoredTier, type StoredTier } from './review-tier.ts';
@@ -106,6 +116,11 @@ export interface ReviewTarget {
    * mode gives a pull request (`crewmill review --extra-round`, review-cap.ts).
    */
   extraRound?: true;
+  /**
+   * The lead's grant (`crewmill-task grant-round`, review-grants.ts) that this
+   * extra round spent, when the pull request's owner session asked for it.
+   */
+  grant?: GrantUse;
   /**
    * The pull request's review tier when this was asked, in shadow mode (issue
    * 4879): the highest it had had by then. It is not part of what makes two
@@ -346,6 +361,8 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
     (row.rereviewReason !== undefined &&
       !validRereviewReason(row.rereviewReason)) ||
     (row.extraRound !== undefined && row.extraRound !== true) ||
+    (row.grant !== undefined &&
+      (row.extraRound !== true || !validGrantUse(row.grant))) ||
     (row.unstarted !== undefined &&
       row.unstarted !== 'other-project' &&
       row.unstarted !== 'start-failed') ||
@@ -1125,6 +1142,9 @@ export function enqueueReview(
         status: 'queued',
         attempts: 0,
       };
+      // Spent before the row is saved: a row whose save fails leaves the
+      // lead to grant again, never a grant that pays for two rounds.
+      if (target.grant) spendGrant(paths, target.grant.id, requested.id, now);
       rows.push(requested);
       save();
       return requested;
@@ -1158,6 +1178,11 @@ interface RequestDeps {
   legacy: (target: ReviewTarget) => number;
   /** Whether the caller is the lead's session or the owner's shell, who may allow an extra G5 round. */
   lead?: boolean;
+  /**
+   * The caller's session ID (`callerSessionId`): the pull request's owner
+   * session may spend the lead's grant of an extra round (review-grants.ts).
+   */
+  session?: string;
   /** Lock options for taking the review queue lock (tests shorten the wait). */
   lockOptions?: LockOptions;
   /** The project's check request; CHECK_REQUEST when absent (tests). */
@@ -1297,6 +1322,7 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       return tier;
     };
     const extraRounds = new Set<Reviewer>();
+    const grantsSpent = new Map<Reviewer, RoundGrant>();
     const review = (gate: Reviewer, again?: string): ReviewTarget => {
       const target: ReviewTarget = {
         repo,
@@ -1306,6 +1332,15 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         head,
         ...(again !== undefined ? { rereviewReason: again } : {}),
         ...(extraRounds.has(gate) ? { extraRound: true as const } : {}),
+        ...(grantsSpent.has(gate)
+          ? {
+              grant: {
+                id: grantsSpent.get(gate)!.id,
+                by: grantsSpent.get(gate)!.by,
+                reason: grantsSpent.get(gate)!.reason,
+              },
+            }
+          : {}),
       };
       // The legacy path records no row, so it reads nothing, and a request
       // already queued for this head is returned as it is, so it reads nothing
@@ -1364,7 +1399,7 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     };
     const report = (row: ReviewRequest) =>
       deps.out(
-        `${row.status}: ${row.reviewer.toUpperCase()} ${reviewTarget(row)} at ${head}${row.scope?.from ? ` (${scopeText(row.scope)})` : ''}${row.extraRound ? ' (extra round the lead allowed)' : ''}`,
+        `${row.status}: ${row.reviewer.toUpperCase()} ${reviewTarget(row)} at ${head}${row.scope?.from ? ` (${scopeText(row.scope)})` : ''}${row.grant ? ' (extra round the lead granted)' : row.extraRound ? ' (extra round the lead allowed)' : ''}`,
       );
     // A final review asks every gate the change needs under the review policy;
     // when no explicit policy is set, G5 reviews every change and asking G6
@@ -1461,7 +1496,21 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         extraRounds.add(gate);
         return undefined;
       }
-      return rereviewRefusal(
+      // The lead's grant for this gate at this exact head, which only the
+      // pull request's owner session spends (a fork's markers name none).
+      const grant = enabled
+        ? openGrant(readRoundGrants(deps.paths), asking, deps.now())
+        : undefined;
+      const owner =
+        deps.session !== undefined &&
+        sameHeadRepo(repo, pull) &&
+        ownerOf(pull.body) === deps.session;
+      if (grant && owner) {
+        extraRounds.add(gate);
+        grantsSpent.set(gate, grant);
+        return undefined;
+      }
+      const refusal = rereviewRefusal(
         reviewTarget(asking),
         spent,
         repo,
@@ -1469,6 +1518,9 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         gate,
         REVIEW_POLICY.hasExplicitPolicy ? limit : undefined,
       );
+      return grant
+        ? `${refusal} The lead's grant of a ${gate.toUpperCase()} round at ${head} is for the pull request's owner session, which this session is not.`
+        : refusal;
     };
     if (!enabled) {
       const refusal = gateCapped(reviewer!);
@@ -1601,6 +1653,12 @@ export function requestReview(args: string[], deps: RequestDeps): number {
   } catch (error) {
     if (error instanceof LockBusyError) {
       deps.err(REVIEW_QUEUE_BUSY);
+      return 1;
+    }
+    if (error instanceof RoundGrantGone) {
+      deps.err(
+        "crewmill review: the lead's grant of this round was spent by another request while this one was made; run the same command again to see where the review stands",
+      );
       return 1;
     }
     deps.err(REVIEW_REQUEST_FAILED);

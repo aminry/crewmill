@@ -8,6 +8,13 @@ export interface Command<Name extends string = string> {
   usage: readonly string[];
   /** Available before a product checkout or project registry exists. */
   installation?: boolean;
+  /**
+   * A scheduled job's pass: a runtime whose daemon is not running ends it as
+   * a skipped tick, one line and exit 0, where any other error fails it
+   * (factory-main.ts). The watch is not one: it tells the lead when the
+   * daemon stays down (watch-runtime.ts).
+   */
+  job?: true;
   run(rest: string[], verb: Name): number | Promise<number>;
 }
 
