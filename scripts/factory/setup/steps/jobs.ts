@@ -1,3 +1,8 @@
+import { readInstallations } from '../../installation-registry.ts';
+import {
+  checkInstallationName,
+  jobPrefixWithName,
+} from '../../installation.ts';
 // The `jobs` setup step (docs/plans/easy-setup-and-runtimes.md, "The steps",
 // step 10): detect the installation's jobs (launchd agents on macOS, systemd
 // user units on Linux: platform/scheduler.ts) and their switches, ask for
@@ -25,6 +30,7 @@ import type { RuntimeKind } from '../../runtime/runtime.ts';
 import { createScheduler, type Scheduler } from '../../platform/index.ts';
 import {
   OPTIONAL_JOBS,
+  FACTORY_JOBS,
   setupJobs,
   type JobId,
   type OptionalJobId,
@@ -508,6 +514,88 @@ export function createJobsStep(
           ],
           fix: `run ${installerPath} to install the installation and ${collectLabel}`,
         });
+      }
+      const userHome = context.userHome ?? context.env.HOME ?? homedir();
+      const targets = new Map([[facts.prefix, facts.installation]]);
+      if (!facts.installation) {
+        let entries: ReturnType<typeof readInstallations>['installations'] = [];
+        try {
+          entries = readInstallations(userHome).installations;
+        } catch (error) {
+          checks.push({
+            name: 'installation-registry',
+            ok: false,
+            lines: [`Cannot read installation registry: ${String(error)}`],
+            fix: 'repair installations.json and run doctor again',
+          });
+        }
+        for (const { name, home } of entries) {
+          if (name === 'default') continue;
+          const settings = detectProjectSettings(
+            context,
+            userHome,
+            name,
+            join(home, 'product'),
+          );
+          targets.set(settings.prefix, name);
+        }
+        // An earlier uninstall may have released the registry entry first.
+        const suffixes = new Set(
+          FACTORY_JOBS.flatMap((job) => job.agents.map((agent) => agent.name)),
+        );
+        const longestFirst = [...suffixes].sort((a, b) => b.length - a.length);
+        const bases = new Set([CREWMILL_JOB_PREFIX, facts.prefix]);
+        for (const label of scheduler.labels()) {
+          for (const base of bases) {
+            if (
+              label.startsWith(base) &&
+              suffixes.has(label.slice(base.length))
+            )
+              continue;
+            const stem = jobPrefixWithName(base, '');
+            const start = stem.slice(0, -1);
+            if (!label.startsWith(start)) continue;
+            const suffix = longestFirst.find((agent) =>
+              label.endsWith(stem.slice(-1) + agent),
+            );
+            if (!suffix) continue;
+            const name = label.slice(
+              start.length,
+              label.length - suffix.length - 1,
+            );
+            try {
+              checkInstallationName(name);
+            } catch {
+              continue;
+            }
+            targets.set(jobPrefixWithName(base, name), name);
+          }
+        }
+      }
+      for (const [prefix, installation] of targets) {
+        const wrapper = join(
+          userHome,
+          '.local/bin',
+          installation ? `crewmill-${installation}` : 'crewmill',
+        );
+        if (existsSync(wrapper)) continue;
+        const remaining = FACTORY_JOBS.flatMap((job) => job.agents)
+          .map((agent) => prefix + agent.name)
+          .filter(
+            (label) =>
+              scheduler.defined(label) ||
+              (existsSync(scheduler.dir) && scheduler.loaded(label)),
+          );
+        if (remaining.length) {
+          checks.push({
+            name: 'orphan-jobs',
+            ok: false,
+            lines: [
+              `Missing ${wrapper} with jobs left behind: ${remaining.join(', ')}`,
+            ],
+            fix: `run ${installation ? `FACTORY_INSTALLATION=${installation} ` : ''}${join(facts.scriptsDir, 'install.sh')} --uninstall to finish removal`,
+          });
+        }
       }
       const recycleAgent = facts.jobs.recycle.agents[0]!;
       const reviewsAgent = facts.jobs.reviews.agents[0]!;

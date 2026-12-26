@@ -7,6 +7,7 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
+  rmSync,
   readFileSync,
   writeFileSync,
 } from 'node:fs';
@@ -161,6 +162,61 @@ test('the setup step handles exactly the core and setup-offered optional jobs', 
   }
 });
 
+test('uninstall removes every systemd service for a named installation', () => {
+  const { env, bin, run, execute } = install();
+  Object.assign(env, {
+    FACTORY_INSTALLATION: 'demo',
+    FACTORY_HOME: join(env.HOME, '.local/share/crewmill-demo'),
+    FACTORY_SCHEDULER: 'systemd',
+    XDG_CONFIG_HOME: join(env.HOME, '.config'),
+  });
+  writeFileSync(
+    join(bin, 'systemctl'),
+    `#!/bin/sh
+echo "$*" >> "$HOME/actions"
+if [ "$2" = show ] && [ -f "$HOME/fail" ]; then exit 1; fi
+echo LoadState=not-found
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(bin, 'loginctl'), '#!/bin/sh\necho yes\n', {
+    mode: 0o755,
+  });
+  const dir = join(env.HOME, '.config/systemd/user');
+  for (const job of FACTORY_JOBS) {
+    run('scripts/factory/' + job.installer, ...job.install);
+  }
+  const services = () =>
+    readdirSync(dir).filter((name) => name.endsWith('.service'));
+  const units = jobsList()
+    .jobs.map((job) => `io.github.crewmill-demo.${job.name}.service`)
+    .sort();
+  expect(services().sort()).toEqual(units);
+  const wrappers = ['crewmill-demo', 'crewmill-task-demo'].map((name) =>
+    join(env.HOME, '.local/bin', name),
+  );
+  const other = join(dir, 'io.github.crewmill.watch.service');
+  const otherWrapper = join(env.HOME, '.local/bin/crewmill');
+  writeFileSync(other, 'default');
+  writeFileSync(otherWrapper, 'default');
+  const failure = join(env.HOME, 'fail');
+  writeFileSync(failure, '');
+  expect(execute('scripts/factory/install.sh', '--uninstall').status).toBe(1);
+  for (const wrapper of wrappers) expect(existsSync(wrapper)).toBe(true);
+  rmSync(failure);
+  writeFileSync(join(env.HOME, 'actions'), '');
+  run('scripts/factory/install.sh', '--uninstall');
+  expect(services()).toEqual(['io.github.crewmill.watch.service']);
+  expect(readFileSync(otherWrapper, 'utf8')).toBe('default');
+  for (const wrapper of wrappers) expect(existsSync(wrapper)).toBe(false);
+  const actions = readFileSync(join(env.HOME, 'actions'), 'utf8').split('\n');
+  for (const verb of ['stop', 'disable']) {
+    expect(
+      actions.filter((line) => line.startsWith(`--user ${verb} `)).sort(),
+    ).toEqual(units.map((unit) => `--user ${verb} ${unit}`));
+  }
+});
+
 test('each listed installer installs and removes exactly its listed jobs, naming the product checkout as listed', () => {
   const { env, factory, run } = install();
   const home = env.FACTORY_HOME;
@@ -226,6 +282,9 @@ test('each listed installer installs and removes exactly its listed jobs, naming
     run(installer, ...off);
     expect([relative, plists()]).toEqual([relative, before]);
   }
+  for (const [installer, jobs] of byInstaller)
+    run(installer, ...jobs[0]!.install);
+  expect(plists()).toEqual(list.jobs.map((job) => label(job.name)).sort());
   // Last, the top-level installer's own remove arguments take out its jobs
   // and the command wrappers, leaving no job behind.
   const wrapper = join(env.HOME, '.local/bin/crewmill');
