@@ -18,8 +18,8 @@
 //   crewmill-task note <subject> "..."
 //   crewmill-task show <subject>
 //   crewmill-task list [--kind pr] [--state ready] [--role platform]
-//   crewmill-task pr-open <branch> --title <title> --body-file <file> [--repo factory] [--base <branch>]
-//   crewmill-task pr-edit <pr:N|factory-pr:N> --body-file <file>
+//   crewmill-task pr-open <branch> --title <title> [--body-file <file>] [--repo factory] [--base <branch>]
+//   crewmill-task pr-edit <pr:N|factory-pr:N> [--body-file <file>]
 //   crewmill-task adopt <pr:N|factory-pr:N> [--to <role> | --for <session>]  take over an orphaned PR
 //   crewmill-task request-checks <pr:N>  ask once per review round for the heavy checks on the pushed head (checks.request)
 //   crewmill-task grant-round <owner/repo>#<pr> --head <sha> --gate g5|g6 --reason "..."
@@ -131,6 +131,7 @@ import {
 import { taskStore } from './task-store/index.ts';
 import { withLock } from './lock.ts';
 import { join } from 'node:path';
+import { defaultScratchRoot } from './scratch.ts';
 import {
   adoptPull,
   anotherProjects,
@@ -874,7 +875,13 @@ export function run(argv: string[], io: Io): number {
       const allowed = open
         ? ['body-file', 'repo', 'base', 'title']
         : ['body-file'];
-      const bodyFile = one(parsed, 'body-file');
+      const session = callerSessionId(io.env)!;
+      const bodyFile =
+        one(parsed, 'body-file') ??
+        join(
+          io.env.FACTORY_SCRATCH || defaultScratchRoot(),
+          `pr-body-${session}.md`,
+        );
       if (
         !first ||
         second ||
@@ -883,14 +890,14 @@ export function run(argv: string[], io: Io): number {
       )
         throw new Usage(
           open
-            ? 'pr-open takes <branch> --title <title> --body-file <file> [--repo factory] [--base <branch>]'
-            : 'pr-edit takes <pr:N|factory-pr:N> --body-file <file>',
+            ? 'pr-open takes <branch> --title <title> [--body-file <file>] [--repo factory] [--base <branch>]'
+            : 'pr-edit takes <pr:N|factory-pr:N> [--body-file <file>]',
         );
       const options = {
         run: io.runner ?? realRunner,
         paths,
         role: io.env.FACTORY_AGENT_ROLE!,
-        session: callerSessionId(io.env)!,
+        session,
         bodyFile,
         out: io.out,
         err: io.err,

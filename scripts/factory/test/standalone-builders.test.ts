@@ -7,6 +7,7 @@
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
+  readdirSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -16,6 +17,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { BUILDERS } from '../builders.ts';
 import type { Entry, Routes } from '../capacity.ts';
+import { heldWorkspaces } from '../finished-workspace.ts';
 import { appendLines, factoryPaths } from '../log.ts';
 import { PRODUCT_REPO, PROJECT } from '../project.ts';
 import { recycle, sessionSpec, type Deps } from '../recycle.ts';
@@ -650,6 +652,113 @@ describe('the task runner on the standalone runtime', () => {
     expect(runtime.inspect(id)).toMatchObject({ archived: true });
     expect(existsSync(worktree)).toBe(true);
   });
+
+  test.each(['draft', 'pushed', 'tracked', 'committed', 'rejected'] as const)(
+    'finished worktree with %s work on a scratch installation',
+    (kind) => {
+      const t = setup({ issues: [{ id: 4100 }], cooldowns: BUILDERS });
+      const id = builder(t, 'backend-a', '4100', '2026-12-10T08:00:00.000Z');
+      const lead = t.runtime.start({
+        role: 'lead',
+        entry: SONNET,
+        workspace: { folder: t.checkout },
+        title: 'lead',
+        labels: { team: PROJECT.team, role: 'lead', phase: '2' },
+        prompt: 'start',
+      }).id!;
+      t.writeRoster({ 'backend-a': id }, lead);
+      const folder = t.runtime.inspect(id).cwd!;
+      git(folder, 'config', 'user.name', 'Factory Test');
+      git(folder, 'config', 'user.email', 'test@example.com');
+      const branch = git(folder, 'branch', '--show-current').trim();
+      const ref = 'refs/heads/' + branch;
+      const run = t.deps.run;
+      const comments: string[] = [];
+      t.deps.run = (cmd, args, options) => {
+        if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list')
+          return {
+            code: 0,
+            stderr: '',
+            stdout: JSON.stringify(
+              kind !== 'draft'
+                ? []
+                : [
+                    {
+                      headRefOid: git(folder, 'rev-parse', 'HEAD').trim(),
+                      isCrossRepository: false,
+                    },
+                  ],
+            ),
+          };
+        if (
+          cmd === 'gh' &&
+          args.includes('POST') &&
+          args.some((a) => a.endsWith('/issues/4100/comments'))
+        )
+          comments.push(args.join(' '));
+        return run(cmd, args, options);
+      };
+      const draft = kind === 'draft' || kind === 'pushed';
+      if (draft) {
+        git(folder, 'commit', '--allow-empty', '-m', 'finished');
+        if (kind === 'pushed')
+          git(folder, 'push', '-q', 'origin', 'HEAD:' + ref);
+        writeFileSync(join(folder, '.proof4100'), 'draft');
+      } else {
+        writeFileSync(join(folder, 'README.md'), 'unfinished');
+        if (kind === 'committed') git(folder, 'commit', '-am', 'local only');
+        if (kind === 'rejected') {
+          git(t.checkout, 'commit', '--allow-empty', '-m', 'another builder');
+          git(t.checkout, 'push', '-q', 'origin', 'HEAD:' + ref);
+        }
+      }
+      const state = draft
+        ? setupIssues(t, [{ id: 4100, state: 'closed' }])
+        : t.state;
+      t.deps.runtime = {
+        ...t.runtime,
+        list: (scope) =>
+          t.runtime
+            .list(scope)
+            .map((one) => (one.id === id ? { ...one, status: 'closed' } : one)),
+      };
+      expect(recycle(t.deps, state), text(t.out)).toBe('done');
+      expect(t.runtime.inspect(id).archived).toBe(true);
+      if (kind === 'rejected') {
+        expect(existsSync(folder)).toBe(true);
+        expect(git(folder, 'show', 'HEAD:README.md')).toContain('unfinished');
+        expect(heldWorkspaces(t.home).join(' ')).toContain('push failed');
+        expect(comments).toEqual([]);
+        expect(recycle(t.deps, current(t.paths))).not.toBe('failed');
+        expect(heldWorkspaces(t.home)).toHaveLength(1);
+        expect(
+          t.sessions
+            .inbox(lead)
+            .filter((one) => one.message.text.includes('git push failed')),
+        ).toHaveLength(1);
+        return;
+      }
+      expect(existsSync(folder), text(t.out)).toBe(false);
+      if (draft) {
+        expect(text(t.out)).toContain('.proof4100');
+        const saved = readdirSync(t.home).find((file) =>
+          file.startsWith('recycle-files-'),
+        )!;
+        expect(readFileSync(join(t.home, saved, '.proof4100'), 'utf8')).toBe(
+          'draft',
+        );
+        expect(comments).toEqual([]);
+      } else {
+        const sha = git(t.checkout, 'ls-remote', 'origin', ref).split('\t')[0]!;
+        expect(git(t.checkout, 'show', sha + ':README.md')).toContain(
+          'unfinished',
+        );
+        expect(comments).toHaveLength(1);
+        expect(comments[0]).toContain(branch);
+        expect(comments[0]).toContain(sha);
+      }
+    },
+  );
 
   test('recycles a finished task: archives the session, releases its claim, removes its clean worktree and starts the next issue', () => {
     const t = setup({

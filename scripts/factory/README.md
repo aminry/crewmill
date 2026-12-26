@@ -213,10 +213,12 @@ A review session that ends after such a refusal is asked once to reword and post
 
 ### Open or edit a builder pull request
 
-Push your branch, then run `crewmill-task pr-open <branch> --title <title> --body-file <file>`.
+Write your description to `$FACTORY_SCRATCH/pr-body-$PASEO_AGENT_ID.md` (use `$CREWMILL_SESSION_ID` on standalone).
+Push your branch, then run `crewmill-task pr-open <branch> --title <title>`.
 It opens a draft against the product's default branch.
 Use `--repo factory` for the factory repository or `--base <branch>` for a different base in the selected repository.
-Edit the description with `crewmill-task pr-edit pr:<number> --body-file <file>` or use `factory-pr:<number>` for a factory PR.
+Edit the description with `crewmill-task pr-edit pr:<number>` or use `factory-pr:<number>` for a factory PR.
+Both read the session file by default and accept `--body-file <file>` for an explicit path.
 These commands stamp the description with the live builder's Paseo session, its roster role and its project (the session team in `project.team`).
 Leave the owner markers out of the description file when preparing a new PR.
 An open accepts the current markers or those of an archived predecessor in the same seat, and stamps the active session.
@@ -2121,6 +2123,13 @@ It is revived once per session and start, recorded in `recycle-restart-revivals.
 A start the runtime cannot read, or a record that cannot be read, revives none for it.
 
 Its workspace goes with it only when every folder Paseo gives for it (the session list's, inspect's, the workspace list's) is known, under the reviewed roots and not the main checkout; otherwise it stays, and `recycle.log` says why.
+For a finished builder with an exclusive worktree, recycle keeps the folder while it verifies the branch head on origin or a merged pull request.
+It commits tracked edits as WIP and pushes unsaved work to the task branch without force, then posts the branch and commit on the issue.
+It moves untracked files into a private `recycle-files-*` directory in the project home and logs their names and destination.
+If inspection, publication or preservation fails, the slot is freed and the workspace stays for inspection.
+Recycle records the hold under `recycle-held-workspaces/` in the project home and sends one notice to the owning lead.
+`crewmill doctor` shows the reason and path while the folder exists.
+
 Except when left behind, it is never archived while a pull request of its slot or naming its issue is open, in review or in the merge queue, with two exceptions that free the slot at once.
 A pull request whose every named issue carries an accepted lead handoff (`desk_handoff`) is the desk's, so it neither holds the session nor, once the session is archived, counts toward the builder cap.
 A pull request of an earlier task, one that names issues but none of the session's own task (or its bundle's members) and is not owned by the session, does not hold the session, whether its own task is closed or still open.

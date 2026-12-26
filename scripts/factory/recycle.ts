@@ -53,6 +53,7 @@ import {
   openBundleMembers,
   type BundleBrief,
 } from './bundles.ts';
+import { readyToArchive } from './finished-workspace.ts';
 import { taskStore } from './task-store/index.ts';
 import {
   accountExclusion,
@@ -4502,6 +4503,9 @@ function reconcileTaskSession(
     (leftLive
       ? `it ${agent.status === 'stopped' ? 'stopped' : 'closed'} holding no claim on ${issue === null ? 'its task' : `issue ${issue}`} and left its pull request ${leftRef} open`
       : verdict.why);
+  const folder = again.workspaceId
+    ? workspaceFolders(deps)?.get(again.workspaceId)
+    : undefined;
   const workspace: ReturnType<typeof ownWorkspace> = leftOpen
     ? {
         stays: `it left pull request ${leftRef} open, and its worktree may hold work for whoever takes it over`,
@@ -4509,13 +4513,7 @@ function reconcileTaskSession(
     : ownWorkspace(again, fresh, {
         checkout: deps.checkout,
         roots: deps.roots,
-        folders: [
-          again.cwd,
-          inspected.Cwd,
-          again.workspaceId
-            ? workspaceFolders(deps)?.get(again.workspaceId)
-            : undefined,
-        ],
+        folders: [again.cwd, inspected.Cwd, folder],
       });
   const skipIssues =
     left &&
@@ -4579,7 +4577,7 @@ function reconcileTaskSession(
   if (
     archiveSession(deps, agent.id, `${slot}: ${short}`, {
       defer: false,
-      keepWorkspace: 'stays' in workspace,
+      keepWorkspace: true,
     }).code !== 0
   )
     return fail(
@@ -4706,7 +4704,31 @@ function reconcileTaskSession(
   );
   if ('stays' in workspace)
     deps.out(`the workspace of ${short} stays: ${workspace.stays}`);
-  else archiveWorkspace(deps, workspace.id, `the workspace ${workspace.id}`);
+  else if (
+    readyToArchive({
+      run: deps.run,
+      home: deps.paths.root,
+      checkout: deps.checkout,
+      folder: fullPath(folder || inspected.Cwd || again.cwd!),
+      id: workspace.id,
+      issue: issue && isIssueNumber(issue) ? issue : null,
+      slot,
+      out: deps.out,
+      report: (message) =>
+        sendToRole(
+          {
+            run: deps.run,
+            runtime: runtimeOf(deps),
+            roster,
+            env: process.env,
+            out: deps.out,
+          },
+          TASK_PROJECT.desk,
+          message,
+        ).code === 0,
+    })
+  )
+    archiveWorkspace(deps, workspace.id, `the workspace ${workspace.id}`);
   record(
     deps.paths,
     () => ({
