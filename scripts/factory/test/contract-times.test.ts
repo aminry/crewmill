@@ -291,6 +291,45 @@ describe('what the lead is shown', () => {
 });
 
 describe('the reporter', () => {
+  test('prints children for failures and passes over half the limit only', () => {
+    const reporter = new TestTimesReporter();
+    const written: string[] = [];
+    const write = process.stdout.write;
+    process.stdout.write = ((chunk: string) => {
+      written.push(chunk);
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      for (const [state, duration] of [
+        ['passed', 500],
+        ['passed', 501],
+        ['failed', 1],
+      ] as const) {
+        reporter.onTestCaseResult({
+          module: { relativeModuleId: FILE },
+          fullName: state,
+          options: { timeout: 1000 },
+          result: () => ({ state }),
+          diagnostic: () => ({ duration }),
+          meta: () => ({
+            contractChildren: [{ api: 'spawnSync', ms: 1, importMs: 1 }],
+          }),
+        } as unknown as Parameters<TestTimesReporter['onTestCaseResult']>[0]);
+      }
+    } finally {
+      process.stdout.write = write;
+    }
+    const children = written.filter((line) =>
+      line.startsWith('contract child times: '),
+    );
+    expect(children).toEqual(
+      ['passed', 'failed'].map(
+        (name) =>
+          `contract child times: ${JSON.stringify({ file: FILE, name, children: [{ api: 'spawnSync', ms: 1, importMs: 1 }] })}\n`,
+      ),
+    );
+  });
+
   test('writes one line per finished test, which the record reads back', () => {
     const written: string[] = [];
     const write = process.stdout.write;
@@ -309,6 +348,7 @@ describe('the reporter', () => {
         module: { relativeModuleId: FILE },
         fullName: name,
         options: { timeout },
+        meta: () => ({}),
         result: () => ({ state }),
         diagnostic: () => (duration === undefined ? undefined : { duration }),
       }) as unknown as Parameters<TestTimesReporter['onTestCaseResult']>[0];

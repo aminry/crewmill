@@ -14,6 +14,16 @@ A builder runs the same suites against a factory commit before review with `crew
 
 The factory's own `pnpm test` suite uses the neutral example project in `scripts/factory/example-project/` and covers how the factory runs, validates and routes hooks.
 
+## Child process timings
+
+Installation contract runs log a `contract child times:` line for a failed test or one that takes more than half its timeout and launches children through Node's child_process APIs.
+The children appear in launch order, with the API and elapsed milliseconds from launch to exit (through return for synchronous calls).
+A child still running when the test ends has no `ms` yet.
+A child launched with `spawnSync` can report its import duration by writing a line such as `contract import ms: 123.4` to captured stderr.
+The reporter records the rounded `importMs` and leaves that line in the test's stderr buffer.
+Only direct children of the test worker are timed.
+To see these diagnostics locally set `FACTORY_TEST_TIMES=1` when running `pnpm test:contract`.
+
 ## Factory jobs v1
 
 A project's tests enumerate the factory's jobs with `crewmill jobs list --json` (from the factory checkout, `node --experimental-strip-types scripts/factory/factory.ts jobs list --json`).
