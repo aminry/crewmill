@@ -536,6 +536,7 @@ A prerequisite ends when its issue closes as completed, or while it stays open (
 An open prerequisite that is a plan task ends when the plan marks the task done, which takes landings on `main` that name all of its criteria; a landing that names only some of them (a split's first part) does not end it.
 Any other open prerequisite also ends when a pull request naming it (its `Refs:` or `Fixes:` lines, its closing lines or its `issue-N` branch) has landed on `main` since the issue last became open, no revert has taken that landing back, and no work on it is under way: no open pull request of the repository names it and no session holds a live claim on it.
 A landing that leaves such work behind is a step of the prerequisite, not its end, and a landing from before a reopening fixed what was filed then, not what the reopening says is broken.
+The issue last became open when the factory first saw it open (or saw it reopened), so a prerequisite first tracked after its pull request landed (labelled later, or in a project registered since) does not end by that landing and waits until it closes; one the factory does not track ends by any landing unless GitHub says it was reopened.
 A fork's open pull request holds no dependent, since anyone can open one.
 The backlog collector reads main's history for this once a pass, and only when such a landing exists.
 Once a dependent has seen a prerequisite end, work started on it later (a fix for a failed check, after a reopen too) does not hold that dependent again, while a revert of every landing that names it does.

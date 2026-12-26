@@ -293,14 +293,15 @@ export function openPrerequisiteEnd(
   const log = main();
   if (!log) return UNREAD;
   // When it last became open: the fold's `since`, or now for one the fold
-  // still holds closed (this pass reads it reopened). One the fold has never
-  // seen has no known time, so every landing counts.
+  // still holds closed (this pass reads it reopened). One the fold does not
+  // track (no factory label) has no known time: every landing counts, unless
+  // GitHub says it was reopened, when none from before now does.
   const subject = state.subjects[`issue:${issue}`];
   const opened = ended
     ? NaN
     : subject?.state === 'open'
       ? Date.parse(subject.since ?? '')
-      : subject
+      : subject || prerequisite.stateReason === 'reopened'
         ? now.getTime()
         : NaN;
   const standing = naming

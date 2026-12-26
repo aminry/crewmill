@@ -30,6 +30,8 @@ interface Fake {
   title?: string;
   labels?: string[];
   blockedBy?: number[];
+  /** Carries no factory label, so the fold never tracks it. */
+  untracked?: boolean;
 }
 
 const issue = (number: number, extra: Partial<Fake> = {}): Fake => ({
@@ -51,7 +53,7 @@ function world(issues: Fake[], main: string[] = [], seed: string[] = []) {
   // The collector saw each open issue open well before main's landings.
   appendLines(paths, [
     ...issues
-      .filter((one) => one.state === 'open')
+      .filter((one) => one.state === 'open' && !one.untracked)
       .map((one) =>
         JSON.stringify({
           v: 1,
@@ -69,7 +71,9 @@ function world(issues: Fake[], main: string[] = [], seed: string[] = []) {
     number: one.number,
     id: 10_000 + one.number,
     title: one.title ?? `Work ${one.number}`,
-    labels: (one.labels ?? ['role:platform', 'wave:factory']).map((name) => ({
+    labels: (
+      one.labels ?? (one.untracked ? [] : ['role:platform', 'wave:factory'])
+    ).map((name) => ({
       name,
     })),
     state: one.state,
@@ -498,6 +502,27 @@ describe('a dependency wait ends when the prerequisite lands', () => {
     expect(waiting(state, 20)).toEqual([]);
     // Next pass, with the reopening folded, the new dependent still waits.
     expect(waiting(w.sync(), 21)).toEqual(['12']);
+  });
+
+  test('an untracked prerequisite GitHub says was reopened ends by no landing from before', () => {
+    const w = world(
+      [
+        issue(12, { untracked: true, state_reason: 'reopened' }),
+        issue(13, { untracked: true }),
+        issue(20, { body: 'Depends on: #12' }),
+        issue(21, { body: 'Depends on: #13' }),
+      ],
+      ['Fix the store (#41)', 'Fix the cache (#42)'],
+      [
+        landed(41, 'Fix the store', { refs: ['issue:12'] }),
+        landed(42, 'Fix the cache', { refs: ['issue:13'] }),
+      ],
+    );
+    const state = w.sync();
+    expect(state.subjects['issue:12']).toBeUndefined();
+    expect(waiting(state, 20)).toEqual(['12']);
+    // One never reopened has no known opening, so its landing counts.
+    expect(ends(state, 21)).toEqual([{ issue: '13', by: 'landed', pr: '42' }]);
   });
 
   test('a pass that cannot read main holds the dependent but keeps that its prerequisite ended', () => {
