@@ -23,6 +23,7 @@ test('the registry preserves the exact installation scope and registers distinct
       .map(([name]) => name)
       .sort(),
   ).toEqual([
+    'hosts',
     'init',
     'installations',
     'jobs',

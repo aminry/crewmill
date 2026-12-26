@@ -60,6 +60,7 @@ crewmill goal check <owner/repo>#<pr> [--dry-run] | <plan.md>  check a design pu
 crewmill goal approve <goal> [--design <pr>] [--dry-run]  approve the goal's design pull request at its current head, recorded on the goal issue: from the owner's shell it approves; from the lead's session it asks the owner on the dashboard, and records the approval once the owner answers with their passkey
 crewmill goal file <goal> [--yes]  show the issues the approved design head files, and with --yes file one issue per task under the goal (labels, Depends on lines, a marker per task), so a second run files only what is missing
 crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
+crewmill hosts [list] [--json]  the hosts sessions may run on: this installation's own (local) and each remote host installation-settings.json lists, with its turn cap, roles, providers and limits (changes nothing)
 crewmill init <owner/repo>
 crewmill installations [list] [--json]
 crewmill installations register <name> <home> [--dashboard-config <path>]
@@ -1338,6 +1339,43 @@ Claude Code reports all three; a Codex, Antigravity or Gemini CLI turn records i
 - A turn's last `rate_limit_event` is the account's quota (`quota`): its `five_hour` and `seven_day` windows are the `5-hour` and `weekly` readings `usage()` gives the collect job's poll, the newest whole one per account and window, and a refusal (`status: rejected`) is its window used up.
 - A reported dollar total a float hair (`COST_NOISE_USD`) under the last one is the same total, not a restart, for the cost and the token totals.
 - A failed turn the provider refused (`status: rejected`, whatever window it names, a per-model one included, as the same refusal's wording binds the account on Paseo) records `lastTurn.limit` with the provider's reset time; `limitOf` and `recordedLimits` read it, or the reset the turn's error names in the wording they read on Paseo, and routing rules the account out until then.
+
+### Remote hosts (`hosts` in `installation-settings.json`)
+
+An installation may list remote hosts, other machines the standalone runtime is to run builder and review sessions on, beside its own host, `local`, which is always there ([the remote runtime plan](../../docs/plans/remote-runtime.md#hosts)).
+The list is `hosts` in `installation-settings.json`, checked against `runtime/installation-settings.schema.json` and refused unless `runtime` is `standalone`:
+
+```json
+{
+  "version": 1,
+  "runtime": "standalone",
+  "hosts": [
+    {
+      "name": "build-1",
+      "ssh": "crewmill-runner@build-1.example",
+      "maxTurns": 6,
+      "roles": ["builder", "review"],
+      "providers": ["claude", "codex"],
+      "diskBudgetGb": 15,
+      "diskStopPct": 88,
+      "cpuQuotaPct": 800,
+      "nice": 10,
+      "memoryMaxGb": 32
+    }
+  ]
+}
+```
+
+- `name` is the host's ID in records and listings: a lowercase name, never `local`, and unique in the list.
+- `ssh` is a destination the installation's own SSH configuration resolves (a host name, an address or a `Host` alias, with an optional `user@`); a port or an identity goes in that configuration.
+- `maxTurns` caps the turns running there at once, `roles` names `builder` and `review` (the lead and the standing seats stay on `local`), and `providers` the CLIs signed in there by their adapter names.
+- The owner's limits are optional and change nothing when absent: `diskBudgetGb` for the runner home's whole footprint, `diskStopPct` for the root filesystem use above which no new turn starts, and `cpuQuotaPct`, `nice` and `memoryMaxGb` for the runner's scheduler job.
+- `crewmill hosts` (`hosts-command.ts`) lists `local` with its turn cap and each listed host with its cap, roles, providers and limits, or `--json` the same; with no hosts it says every session runs on `local`.
+- A setup write of the runtime keeps the listed hosts, and the `runtime` step does not offer Paseo while any are listed.
+
+`SessionSpec`, `WorkspaceSpec`, `RuntimeSession` and `RuntimeWorkspace` carry an optional `host`, which `hostOf` reads as `local` when it is omitted.
+The Paseo runtime refuses a start, a workspace or a dry run's description on any other host with reason `not-implemented`, before it runs `paseo`, so a placement never runs on the installation's host by mistake.
+Until the standalone runtime has a turn host for a remote host, it refuses the same with `not-implemented` for a listed host and as invalid for one the settings do not list, writing nothing; a session record that names another host lists it, and its supervisor holds its turns rather than run them here.
 
 ## Installing
 
