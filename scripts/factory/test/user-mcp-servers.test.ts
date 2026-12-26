@@ -501,3 +501,79 @@ test('a Codex plugin ID with a dot part, or a manifest pointing outside its plug
     ],
   });
 });
+
+describe('Paseo provider ids and settings, round 2', () => {
+  test('with Paseo’s settings unreadable, a provider with no reader is unknown, not silent', () => {
+    const home = testTempDir('user-mcp-r2-unreadable-');
+    write(join(home, '.paseo', 'config.json'), '{ not json');
+    const lines = warnings(home, ['claude', 'claude-work']);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^warning: claude: the MCP servers Claude Code/);
+    expect(lines[1]).toBe(
+      "warning: claude-work: the MCP servers claude-work sessions Paseo starts would load are unknown: Paseo's settings for claude-work cannot be read (~/.paseo/config.json cannot be read (not valid JSON)); " +
+        PASEO_SERVERS_FIX,
+    );
+  });
+
+  test('a provider named like an Object property resolves through its extends, not the prototype', () => {
+    const home = testTempDir('user-mcp-r2-proto-');
+    write(join(home, '.claude.json'), { mcpServers: { tool: {} } });
+    write(join(home, '.paseo', 'config.json'), {
+      agents: {
+        providers: {
+          constructor: { extends: 'claude' },
+          toString: { extends: 'acp' },
+        },
+      },
+    });
+    const lines = warnings(home, ['constructor', 'toString', '__proto__']);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(
+      /^warning: constructor: Claude Code sessions Paseo starts would load .*\(~\/\.claude\.json: tool\)/,
+    );
+  });
+
+  test('agents.providers that is not an object, or a chain longer than eight, is unknown', () => {
+    const home = testTempDir('user-mcp-r2-shape-');
+    write(join(home, '.paseo', 'config.json'), {
+      agents: { providers: ['claude'] },
+    });
+    expect(warnings(home, ['codex'])).toEqual([
+      "warning: codex: the MCP servers Codex sessions Paseo starts would load are unknown: Paseo's provider settings: ~/.paseo/config.json cannot be read (agents.providers is not an object); " +
+        PASEO_SERVERS_FIX,
+    ]);
+    const providers: Record<string, unknown> = { p9: { extends: 'claude' } };
+    for (let at = 0; at < 9; at += 1)
+      providers[`p${at}`] = { extends: `p${at + 1}` };
+    write(join(home, '.paseo', 'config.json'), { agents: { providers } });
+    expect(warnings(home, ['p0'])).toEqual([
+      "warning: p0: the MCP servers p0 sessions Paseo starts would load are unknown: Paseo's settings for p0 cannot be read (its extends chain is longer than 8); " +
+        PASEO_SERVERS_FIX,
+    ]);
+  });
+
+  test('a manifest path inside the plugin whose name starts with two dots is read', () => {
+    const home = testTempDir('user-mcp-r2-dots-');
+    write(
+      join(home, '.codex', 'config.toml'),
+      '[plugins."kit@market"]\nenabled = true\n',
+    );
+    const root = join(
+      home,
+      '.codex',
+      'plugins',
+      'cache',
+      'market',
+      'kit',
+      '1.0.0',
+    );
+    write(join(root, '.codex-plugin', 'plugin.json'), {
+      mcpServers: '..servers.json',
+    });
+    write(join(root, '..servers.json'), { mcpServers: { 'dots-tool': {} } });
+    expect(codexUserServers({ HOME: home })).toEqual({
+      found: [{ source: 'plugin kit@market', servers: ['dots-tool'] }],
+      unreadable: [],
+    });
+  });
+});

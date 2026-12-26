@@ -22,7 +22,7 @@
 //   servers themselves) and what its manifest's `mcpServers` names (an object,
 //   a path to such a file, or a list of either).
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import type { PaseoDetection } from '../runtime/paseo.ts';
 import { isObject } from '../runtime/standalone/adapter.ts';
@@ -148,7 +148,11 @@ class Collector implements UserMcpServers {
           // A manifest names a file of its own plugin, never one outside it.
           const path = resolve(root, one);
           const inside = relative(root, path);
-          if (inside.startsWith('..') || isAbsolute(inside))
+          if (
+            inside === '..' ||
+            inside.startsWith(`..${sep}`) ||
+            isAbsolute(inside)
+          )
             this.cannotRead(
               manifestPath,
               'mcpServers names a file outside the plugin',
@@ -343,6 +347,15 @@ export const USER_SERVER_READERS: Record<
   codex: { label: 'Codex', read: codexUserServers },
 };
 
+/** The reader for a provider id, looked up on the table's own keys only (never `constructor` and the like). */
+function readerFor(
+  provider: string,
+): (typeof USER_SERVER_READERS)[string] | undefined {
+  return Object.hasOwn(USER_SERVER_READERS, provider)
+    ? USER_SERVER_READERS[provider]
+    : undefined;
+}
+
 /** The variables of one Paseo provider entry's `env` that move a CLI's configuration. */
 function configEnvOf(entry: unknown): Partial<ConfigEnv> {
   const given = isObject(entry) ? entry.env : undefined;
@@ -380,8 +393,8 @@ export function paseoProviderBase(
     chain.push(current);
     const entry = providers[current];
     const parent = isObject(entry) ? entry.extends : undefined;
-    if (USER_SERVER_READERS[current] || parent === undefined) {
-      if (!USER_SERVER_READERS[current]) return null;
+    if (readerFor(current) || parent === undefined) {
+      if (!readerFor(current)) return null;
       // Each entry's env over its base's, the provider's own last.
       const env: Partial<ConfigEnv> = {};
       for (const id of [...chain].reverse())
@@ -480,14 +493,15 @@ export function paseoUserServerWarnings(
   const settings = paseoProviderSettings(paseoHome);
   const lines: string[] = [];
   for (const provider of paseo.providers) {
-    // With Paseo's settings unreadable, a custom provider's base is unknown;
-    // the built-in ones still get their line, which says the settings are unknown.
+    // With Paseo's settings unreadable, the CLI a provider without a reader
+    // runs is unknown (it may extend one); a provider with one still gets its
+    // line, which says the settings are unknown.
     const resolved =
       'providers' in settings
         ? paseoProviderBase(settings.providers, provider)
-        : USER_SERVER_READERS[provider]
+        : readerFor(provider)
           ? { base: provider, env: {} }
-          : null;
+          : { unknown: settings.unreadable };
     if (resolved === null) continue;
     if ('unknown' in resolved) {
       const shown = shownServerName(provider);
@@ -505,7 +519,7 @@ export function paseoUserServerWarnings(
       if (line) lines.push(line);
       continue;
     }
-    const reader = USER_SERVER_READERS[resolved.base]!;
+    const reader = readerFor(resolved.base)!;
     const configEnv: ConfigEnv = { HOME: userHome };
     for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME'] as const) {
       const value = env[key];
