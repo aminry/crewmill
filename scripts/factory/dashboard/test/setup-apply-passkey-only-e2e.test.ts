@@ -226,9 +226,15 @@ describe('a passkey-only step from the lead session to the setup page', () => {
       );
       // The page shows the same plan the lead's run was refused.
       expect(shownStep?.digest).toBe(planned.digest);
-      const shown = await tailnetCall(tailnet, '/api/setup');
-      expect(JSON.parse(shown.body).html).toContain(
+      const shown = JSON.parse(
+        (await tailnetCall(tailnet, '/api/setup')).body,
+      ) as { html: string };
+      expect(shown.html).toContain(
         `data-step="github-settings" data-digest="${planned.digest}"`,
+      );
+      // It says why the lead was refused: only the owner's passkey makes it.
+      expect(shown.html).toContain(
+        'it writes a repository ruleset, so a session never makes these changes; only the owner’s passkey or their own shell does.',
       );
 
       // The owner presses Apply and touches their passkey.

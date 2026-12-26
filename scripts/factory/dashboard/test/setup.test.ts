@@ -131,7 +131,12 @@ describe('the setup view', () => {
   test('a passkey-only step says a session never makes its changes', () => {
     const plan = structuredClone(SETUP_PLAN);
     const step = plan.steps.find((one) => one.id === 'github-settings')!;
-    step.approval!.passkey = 'writes a repository ruleset';
+    // As the dashboard reads it: the owner's plan, where no step is required.
+    step.approval = {
+      ...step.approval!,
+      required: false,
+      passkey: 'writes a repository ruleset',
+    };
     expectPlanSchema(plan);
     const view = renderSetupView(statusOf(ok(JSON.stringify(plan))), clock);
     expect(view).toContain(
