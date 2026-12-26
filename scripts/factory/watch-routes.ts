@@ -100,6 +100,9 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // or wave label, a landing that left it open, a dependency that can no
   // longer end): once for each issue and cause.
   'issue-never-starts': { to: 'lead', everyMin: Infinity, once: true },
+  // An open issue with a `Depends on:` line that names nothing dispatch
+  // reads, so it starts without waiting (issue 362): once for each issue.
+  'issue-depends-unread': { to: 'lead', everyMin: Infinity, once: true },
   // A contract test whose slowest of the installation's last contract runs
   // used over 80% of its time limit (contract-times.ts): once for each test.
   'contract-test-slow': { to: 'lead', everyMin: Infinity, once: true },

@@ -451,14 +451,19 @@ function addressees(
                 role: 'lead',
                 hint: `dispatch never starts it: ${startDecision(line.split(' ')[3] ?? '')}`,
               }
-            : kind === 'issue-no-seat'
+            : kind === 'issue-depends-unread'
               ? {
                   role: 'lead',
-                  hint: / capability /.test(line)
-                    ? 'no builder slot has a capability it needs: change its needs label or close it'
-                    : 'no builder can start it: relabel it with a builder role or close it',
+                  hint: 'its Depends on line names nothing dispatch reads, so it starts without waiting: write Depends on: #N or Depends on: issue N (comma separated) on a line of its own, or Depends on: none (crewmill status lists the line)',
                 }
-              : { role: 'lead' },
+              : kind === 'issue-no-seat'
+                ? {
+                    role: 'lead',
+                    hint: / capability /.test(line)
+                      ? 'no builder slot has a capability it needs: change its needs label or close it'
+                      : 'no builder can start it: relabel it with a builder role or close it',
+                  }
+                : { role: 'lead' },
     ];
   if (to === 'reviewer') {
     const reviewer =
