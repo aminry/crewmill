@@ -1,3 +1,4 @@
+// Throwaway: the queue proof of issue 5. This pull request is never reviewed and never lands.
 // The review-gates check (issue 5, docs/plans/review-gates-check.md): whether
 // the review gates the committed review policy needs approve a pull request's
 // exact head, judged by the merge job's own judgeGates. The review-gates
