@@ -3,7 +3,7 @@
 // through its TurnHost. A recording host that stands for a remote one shows
 // what a turn launch carries there: only the allow-listed session variables,
 // and only the host's own paths in every adapter's arguments.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
@@ -35,7 +35,8 @@ function recordingHost() {
   const finished: TurnRef[] = [];
   const polls: TurnRef[][] = [];
   const gits: { cwd: string; args: readonly string[] }[] = [];
-  const state = { alive: true, pid: 4242 };
+  const state = { alive: true, pid: 4242, leaders: [] as number[] };
+  const asked: string[] = [];
   const host: TurnHost = {
     name: 'build-1',
     scratch: `${RUNNER}/scratch`,
@@ -60,7 +61,10 @@ function recordingHost() {
     finish(turn) {
       finished.push(turn);
     },
-    leaders: () => [],
+    leaders(session) {
+      asked.push(session);
+      return state.leaders;
+    },
     git(cwd, args): RunResult {
       gits.push({ cwd, args });
       const result = spawnSync('git', ['-C', cwd, ...args], {
@@ -73,7 +77,17 @@ function recordingHost() {
       };
     },
   };
-  return { host, launches, refusals, signals, finished, polls, gits, state };
+  return {
+    host,
+    launches,
+    refusals,
+    signals,
+    finished,
+    polls,
+    gits,
+    state,
+    asked,
+  };
 }
 
 function setup() {
@@ -179,7 +193,7 @@ describe('the turn-host seam', () => {
     }
   });
 
-  test('a remote host gets no FACTORY_SCRATCH without a scratch root of its own, and the local host gets every session variable', () => {
+  test('a remote host gives its own scratch root whether or not the spec named one, none without one, and the local host gets every session variable', () => {
     const variables = {
       CREWMILL_SESSION_ID: 'sa-1',
       FACTORY_SCRATCH: '/installation/scratch',
@@ -187,6 +201,15 @@ describe('the turn-host seam', () => {
     };
     expect(launchVariables({ name: 'build-1' }, variables)).toEqual({
       CREWMILL_SESSION_ID: 'sa-1',
+    });
+    expect(
+      launchVariables(
+        { name: 'build-1', scratch: '/runner/scratch' },
+        { CREWMILL_SESSION_ID: 'sa-1' },
+      ),
+    ).toEqual({
+      CREWMILL_SESSION_ID: 'sa-1',
+      FACTORY_SCRATCH: '/runner/scratch',
     });
     expect(launchVariables({ name: LOCAL_HOST }, variables)).toEqual(variables);
   });
@@ -335,6 +358,61 @@ describe('the turn-host seam', () => {
       'worktree',
     ]);
     expect(git('worktree', 'list').stdout).not.toContain('task-seam');
+  });
+
+  test('a turn no record names is adopted from the host’s own process listing, and polled there from then on', () => {
+    const t = setup();
+    const id = t.runtime.start({
+      role: 'builder',
+      entry: { provider: 'claude' },
+      workspace: t.work,
+      prompt: 'hello',
+    }).id!;
+    // A supervisor that stopped as the CLI started: the messages are taken,
+    // and no record names the turn.
+    t.store.claim(id, 1);
+    const remote = recordingHost();
+    remote.state.leaders = [777];
+    const supervisor = new Supervisor({
+      home: t.home,
+      env: t.env,
+      host: remote.host,
+      say: () => {},
+    });
+    supervisor.tick();
+    expect(remote.asked).toEqual([id]);
+    expect(t.store.read(id).turn).toMatchObject({ n: 1, pid: 777 });
+    // Adopted, not started again, and polled in the same tick and the next.
+    expect(remote.launches).toEqual([]);
+    supervisor.tick();
+    expect(remote.polls).toEqual([
+      [{ session: id, n: 1, pid: 777 }],
+      [{ session: id, n: 1, pid: 777 }],
+    ]);
+  });
+
+  test('the local host takes only a lone leader for a turn’s CLI, so a follower’s group never gets the end-of-turn SIGKILL', () => {
+    const t = setup();
+    const store = createSessionStore({ home: t.home, env: t.env });
+    const id = '0d6b1a8e-7c1f-4c3e-9a51-2f7f0c1b2a3d';
+    // Two processes that are not the turn's: finish must signal neither.
+    const sleepers = [0, 1].map(() =>
+      spawn('sleep', ['60'], { detached: true, stdio: 'ignore' }),
+    );
+    try {
+      const pids = sleepers.map((one) => one.pid!);
+      const host = createLocalTurnHost({
+        store,
+        env: t.env,
+        adapters: STANDALONE_ADAPTERS,
+        groupLeaders: () => pids,
+      });
+      expect(host.leaders(id)).toEqual(pids);
+      for (const pid of pids) host.finish({ session: id, n: 1, pid });
+      for (const pid of pids) expect(() => process.kill(pid, 0)).not.toThrow();
+    } finally {
+      for (const one of sleepers) one.kill('SIGKILL');
+    }
   });
 
   test('a poll that fails or leaves a turn out ends no turn, and the turn still counts against the cap', () => {

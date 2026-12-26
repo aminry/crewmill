@@ -78,7 +78,7 @@ export {
 export const REDELIVERY_NOTE =
   'The previous turn ended before it finished (the supervisor or the machine stopped), so the messages below may repeat ones you already saw.';
 
-export interface SupervisorOptions {
+export type SupervisorOptions = {
   home: string;
   /** The environment turns start from; the session's own variables go on top. */
   env?: NodeJS.ProcessEnv;
@@ -87,21 +87,30 @@ export interface SupervisorOptions {
   command?: (adapter: ProviderAdapter) => string;
   now?: () => Date;
   stopGraceMs?: number;
-  /**
-   * The host every turn runs on, and that runs git for archived sessions'
-   * worktrees; the installation's own (`createLocalTurnHost`, with the
-   * options below) when omitted.
-   */
-  host?: TurnHost;
-  /** A process's full command line, or '' when it has none (the local host). */
-  processCommand?: (pid: number) => string;
-  /** The group leaders whose command line holds a marker (`groupLeadersNaming`); throws when it cannot tell (the local host). */
-  groupLeaders?: (marker: string) => number[];
   /** Where the supervisor's own lines go. */
   say?: (line: string) => void;
-  /** Runs git for archived sessions' worktrees (the local host). */
-  run?: Runner;
-}
+} & (
+  | {
+      /**
+       * The host every turn runs on, and that runs git for archived
+       * sessions' worktrees.
+       */
+      host: TurnHost;
+      processCommand?: never;
+      groupLeaders?: never;
+      run?: never;
+    }
+  | {
+      /** Without one, the installation's own (`createLocalTurnHost`), set up by the options below. */
+      host?: undefined;
+      /** A process's full command line, or '' when it has none. */
+      processCommand?: (pid: number) => string;
+      /** The group leaders whose command line holds a marker (`groupLeadersNaming`); throws when it cannot tell. */
+      groupLeaders?: (marker: string) => number[];
+      /** Runs git for archived sessions' worktrees. */
+      run?: Runner;
+    }
+);
 
 /**
  * The provider session after a turn: an ID the turn's output named fills one

@@ -143,7 +143,8 @@ function hostEnvironment(
 
 /**
  * The only session variables a turn on a remote host gets: its identity, its
- * relay token, its role and its scratch root (as the host's path). The host
+ * relay token, its role and its scratch root (always the host's own, when
+ * the host has one, and never the installation's). The host
  * builds the rest of the turn's environment from its own user's, so the
  * supervisor's environment (provider keys, a token exported to its job) and
  * the spec's other variables (installation paths such as `FACTORY_HOME`)
@@ -166,11 +167,10 @@ export function launchVariables(
   const kept: Record<string, string> = {};
   for (const name of REMOTE_SESSION_VARIABLES)
     if (Object.hasOwn(variables, name)) kept[name] = variables[name]!;
-  // The installation's scratch root means nothing there: the host's own, or none.
-  if (kept.FACTORY_SCRATCH !== undefined) {
-    if (host.scratch) kept.FACTORY_SCRATCH = host.scratch;
-    else delete kept.FACTORY_SCRATCH;
-  }
+  // The installation's scratch root means nothing there: a session gets the
+  // host's own, whether or not its spec named one, or none.
+  delete kept.FACTORY_SCRATCH;
+  if (host.scratch) kept.FACTORY_SCRATCH = host.scratch;
   return kept;
 }
 
@@ -362,9 +362,30 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
         ...launch.turnVariables,
       };
       for (const file of launch.files) writeWhole(file.path, file.text);
-      const input = openSync(launch.stdin, 'r');
-      const output = openSync(join(launch.folder, 'output.jsonl'), 'a', 0o600);
-      const errors = openSync(join(launch.folder, 'stderr.log'), 'a', 0o600);
+      // Every descriptor opened is closed, and nothing after the spawn
+      // throws, so a throw always means that no CLI started.
+      const open: number[] = [];
+      const close = () => {
+        for (const fd of open)
+          try {
+            closeSync(fd);
+          } catch {
+            // Closed already; the CLI has its own copy.
+          }
+      };
+      let input: number, output: number, errors: number;
+      try {
+        open.push((input = openSync(launch.stdin, 'r')));
+        open.push(
+          (output = openSync(join(launch.folder, 'output.jsonl'), 'a', 0o600)),
+        );
+        open.push(
+          (errors = openSync(join(launch.folder, 'stderr.log'), 'a', 0o600)),
+        );
+      } catch (error) {
+        close();
+        throw error;
+      }
       try {
         const child = spawn(launch.command, [...launch.args], {
           cwd: launch.cwd,
@@ -380,9 +401,7 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
       } catch (error) {
         return { error: (error as Error).message };
       } finally {
-        closeSync(input);
-        closeSync(output);
-        closeSync(errors);
+        close();
       }
     },
 
@@ -416,8 +435,10 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
 
     leaders(session) {
       const found = groupLeaders(marker(session));
-      // Each was seen alive as a group leader naming the session's folder.
-      for (const pid of found) seen.add(pid);
+      // The one leader naming the session's folder is the CLI the supervisor
+      // adopts, seen alive; with several (someone following a turn's output)
+      // none is adopted, and none is taken for a turn's CLI here either.
+      if (found.length === 1) seen.add(found[0]!);
       return found;
     },
 
