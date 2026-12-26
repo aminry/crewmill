@@ -303,7 +303,7 @@ export class Supervisor {
           } else polled.push(record);
         } catch (error) {
           unavailable.add(name);
-          this.offline(record, error);
+          records.set(record.id, this.offline(record, error));
         }
       }
       if (!host) continue;
@@ -318,7 +318,10 @@ export class Supervisor {
             const state = alive[i]!;
             if (state === 'draining') return;
             if (state === 'unavailable') {
-              this.offline(record, Error('runner unable to poll turn'));
+              records.set(
+                record.id,
+                this.offline(record, Error('runner unable to poll turn')),
+              );
               return;
             }
             records.set(
@@ -333,7 +336,8 @@ export class Supervisor {
       } catch (error) {
         unavailable.add(name);
         this.say('host ' + name + ': ' + (error as Error).message);
-        for (const record of polled) this.offline(record);
+        for (const record of polled)
+          records.set(record.id, this.offline(record));
       }
     }
     if (roles instanceof Error) {
@@ -768,21 +772,22 @@ export class Supervisor {
       hostOf(record) !== this.host.name &&
       this.now().getTime() >= Date.parse(record.turn!.deadline) + 600000
     )
-      this.loseRemote(record, 'host-unreachable');
+      return this.loseRemote(record, 'host-unreachable');
+    return record;
   }
 
   private loseRemote(record: SessionRecord, reason: string) {
     const n = record.turn!.n;
     this.store.unclaim(record.id, n, true);
     const endedAt = this.now().toISOString();
-    return this.store.update(record.id, (current) =>
+    const lost = this.store.update(record.id, (current) =>
       current.turn?.n !== n
         ? current
         : {
             ...current,
             turn: undefined,
             pendingStop: n,
-            status: current.status === 'archived' ? 'archived' : 'idle',
+            status: current.status === 'archived' ? 'archived' : 'failed',
             held: reason,
             reason,
             lastTurn: {
@@ -794,6 +799,9 @@ export class Supervisor {
             },
           },
     );
+    if (lost.lastTurn?.n === n)
+      this.store.log(record.id, `turn ${n} lost: ${reason}`);
+    return lost;
   }
 
   /** Only a confirmed refusal can give back a key whose start may already have run. */
@@ -817,6 +825,7 @@ export class Supervisor {
           : {
               ...current,
               turn: undefined,
+              turns: result.retryLater ? turn.n - 1 : current.turns,
               status:
                 current.status === 'archived'
                   ? 'archived'
@@ -837,6 +846,9 @@ export class Supervisor {
             turn: { ...current.turn, pid: result.pid, starting: undefined },
           },
     );
+    if (confirmed.turn?.n !== turn.n) return confirmed;
+    for (const message of this.store.turnMessages(record.id, turn.n))
+      this.store.log(record.id, `${message.behavior}: ${message.text}`);
     this.store.log(record.id, `turn ${turn.n} started (pid ${result.pid})`);
     return confirmed;
   }
@@ -945,8 +957,6 @@ export class Supervisor {
             ).toISOString(),
           },
         }));
-        for (const message of messages)
-          this.store.log(record.id, `${message.behavior}: ${message.text}`);
         return !!this.sendStart(pending, unavailable).turn;
       }
       started = host.start(launch);

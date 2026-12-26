@@ -2107,6 +2107,10 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
     expect(t.store.read(id).held).toBe('host-unreachable');
     expect(t.store.read(id).turn).toBeUndefined();
     expect(t.store.read(id).lastTurn?.outcome).toBe('lost');
+    expect(t.store.read(id).status).toBe('failed');
+    expect(readFileSync(t.store.logPath(id), 'utf8')).toContain(
+      'host-unreachable',
+    );
     expect(t.store.inbox(id).map((m) => m.message.text)).toEqual(['review']);
     expect(t.runtime().list()[0]?.status).toBe('error');
     down = false;
@@ -2280,8 +2284,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
         if (request.op === 'hello') return { version: 1, home: t.work };
         if (request.op === 'start')
           return {
-            retryLater: ++calls === 1,
-            error: calls === 1 ? 'diskStopPct' : 'refusal',
+            retryLater: ++calls <= 2,
+            error: calls <= 2 ? 'diskStopPct' : 'refusal',
           };
         throw Error('unexpected call');
       },
@@ -2290,8 +2294,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
     expect(t.store.read(id).held).toBeUndefined();
     expect(t.store.inbox(id)).toHaveLength(1);
     supervisor.tick();
-    supervisor.tick();
     expect(calls).toBe(2);
+    expect(t.store.read(id).turns).toBe(0);
+    expect(readFileSync(t.store.logPath(id), 'utf8')).not.toContain(': review');
+    supervisor.tick();
+    expect(calls).toBe(3);
     expect(t.store.read(id).held).toContain('refusal');
   });
   test('a record that names a host lists it, and the supervisor holds its turns rather than run them here', () => {

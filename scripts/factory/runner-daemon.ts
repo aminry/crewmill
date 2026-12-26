@@ -108,6 +108,23 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
     budgetGb <= 0
   )
     throw Error('invalid disk limits');
+  // A stop can arrive before the first launch, creating only fences.
+  // Keep protecting scratch for any incomplete or unrecognised launch.
+  function onlyFences(session: string) {
+    const turns = join(folder(session), 'turns');
+    check(turns);
+    const keys = readdirSync(turns);
+    return (
+      keys.length > 0 &&
+      keys.every((key) => {
+        const dir = turnPath(session, Number(key));
+        if (String(Number(key)) !== key) return false;
+        check(join(dir, 'cancelled'));
+        const files = readdirSync(dir);
+        return files.length === 1 && files[0] === 'cancelled';
+      })
+    );
+  }
   function cleanup() {
     const active: string[] = [];
     host.poll([]);
@@ -120,8 +137,10 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
           check(last);
           if (
             existsSync(join(folder(session), 'pending')) ||
-            !existsSync(last) ||
-            state({ session, n: Number(readFileSync(last, 'utf8')) }).running
+            (!existsSync(last)
+              ? !onlyFences(session)
+              : state({ session, n: Number(readFileSync(last, 'utf8')) })
+                  .running)
           )
             active.push(home);
         } catch {
@@ -199,7 +218,10 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
     switch (r.op) {
       case 'batch':
         if (!Array.isArray(r.turns)) throw Error('invalid batch');
-        return r.turns.map(({ turn, output, stderr }) => {
+        return r.turns.map((cursor) => {
+          if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor))
+            return { data: { unavailable: true } };
+          const { turn, output, stderr } = cursor;
           try {
             const data = handle({
               version: 1,
