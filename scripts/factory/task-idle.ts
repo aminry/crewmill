@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { BUNDLE_LABEL, MAX_BUNDLE_MEMBERS } from './bundles.ts';
 import { BUILDER_SEATS, isBuilderRole } from './builders.ts';
 import {
+  CLAIM_TTL_MS,
+  claimUntil,
   adoptableState,
   builderBranch,
   heldByLabel,
@@ -98,6 +100,38 @@ interface TaskEffects {
   now: () => Date;
   run: Runner;
   out: (line: string) => void;
+}
+
+export function renewAfterWake(
+  deps: TaskEffects,
+  slot: string,
+  entry: IdleRecord,
+) {
+  const holder = writer(slot, entry.session);
+  const subject = `issue:${entry.issue}`;
+  const until = deps.now().getTime() + CLAIM_TTL_MS;
+  record(
+    deps.paths,
+    (state) => {
+      const issue = state.subjects[subject];
+      if (
+        issue?.fields.claimed_by !== holder ||
+        issue.fields.claimed_at !== entry.claimedAt ||
+        claimUntil(issue) >= until
+      )
+        return { skip: 'claim changed or already renewed' };
+      return {
+        by: 'collector:recycle',
+        op: 'set',
+        subject,
+        fields: {
+          claimed_by: holder,
+          claim_until: new Date(until).toISOString(),
+        },
+      };
+    },
+    { now: deps.now },
+  );
 }
 
 export function saveIdle(deps: TaskEffects, slot: string, value: IdleRecord) {

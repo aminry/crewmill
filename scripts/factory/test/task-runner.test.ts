@@ -5421,6 +5421,53 @@ describe('the task runner archives a finished session', () => {
     );
   });
 
+  test.each(['dirty', 'unpushed', 'reassigned'])(
+    'a stale collector after a wake protects %s work',
+    (kind) => {
+      const t = setup({
+        events: [
+          {
+            ...ready(4099, {
+              claimed_by:
+                kind === 'reassigned' ? 'backend-b:1234abcd' : OLD_WRITER,
+            }),
+            claimUntil: '2026-12-10T09:00:00Z',
+          },
+        ],
+        sessions: [idle({ updated: '2026-12-10T09:59:00Z' })],
+        cooldowns: only,
+      });
+      const cwd = join(t.program, 'wt-old');
+      execFileSync('git', ['init', '-q'], { cwd });
+      execFileSync('git', ['checkout', '-qb', 'backend-a/issue-4099-test'], {
+        cwd,
+      });
+      writeFileSync(join(cwd, 'work'), 'saved locally');
+      if (kind === 'unpushed') {
+        execFileSync('git', ['add', 'work'], { cwd });
+        execFileSync(
+          'git',
+          [
+            '-c',
+            'user.name=Test',
+            '-c',
+            'user.email=test@example.org',
+            'commit',
+            '-qm',
+            'local',
+          ],
+          { cwd },
+        );
+      }
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(archives(t.calls)).toEqual([]);
+      expect(text(t.out)).toContain('woke session:');
+      expect(text(t.out)).toContain(
+        'worktree ' + (kind === 'reassigned' ? 'dirty' : kind),
+      );
+    },
+  );
+
   test.each(['idle', 'closed'])(
     'a session %s with its claim past its TTL is finished, not wedged',
     (status) => {
@@ -5434,10 +5481,31 @@ describe('the task runner archives a finished session', () => {
         sessions: [idle({ status })],
         cooldowns: only,
       });
+      const cwd = join(t.program, 'wt-old');
+      execFileSync('git', ['init', '-q'], { cwd });
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.org',
+          'commit',
+          '--allow-empty',
+          '-qm',
+          'base',
+        ],
+        { cwd },
+      );
+      execFileSync(
+        'git',
+        ['push', '-q', '.', 'HEAD:refs/remotes/origin/main'],
+        { cwd },
+      );
       expect(recycle(t.deps, t.state)).toBe('done');
       expect(archives(t.calls)).toEqual([['paseo', 'archive', OLD]]);
       expect(text(t.out)).toContain(
-        'archived backend-a (3c7d9fd3): its task is finished: it holds no claim on issue 4099 (handed back, never taken, or past its TTL)',
+        'archived backend-a (3c7d9fd3): its task is finished: it holds no claim on issue 4099 (handed back, never taken, or past its TTL); worktree clean and pushed',
       );
     },
   );
@@ -9978,6 +10046,13 @@ describe('the task runner handles an idle claim without activity', () => {
     expect(sendsTo(t.calls, OLD)).toHaveLength(0);
     now = NOW;
     pass();
+    expect(
+      Date.parse(
+        String(
+          current(t.deps.paths).subjects['issue:4099']?.fields.claim_until,
+        ),
+      ),
+    ).toBe(Date.parse('2026-12-10T14:00:00Z'));
     expect(sendsTo(t.calls, OLD)).toHaveLength(1);
     expect(sendsTo(t.calls, OLD)[0]?.[3]).toContain(
       'crewmill-task release 4099',

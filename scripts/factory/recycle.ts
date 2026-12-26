@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { DEFAULTS, MODEL_ENTRIES, modelRoutes } from './model-routes.ts';
 import { PROJECT_CONFIG } from './project.ts';
 import { paseoProjectIdAt } from './local-settings.ts';
@@ -251,6 +252,7 @@ import {
   pullHeldByDecision,
   recentMessages,
   releaseTaskClaim,
+  renewAfterWake,
   replyMarker,
   retryTaskDesk,
   saveDraftWake,
@@ -4368,6 +4370,65 @@ function reconcileTaskSession(
     : again.status === 'closed' ||
       (!closedHandoff && !left && again.status === 'idle');
   if (!stillArchiveable) return stays(`status is ${again.status} again`);
+  // A wake can precede the collector's next active_at sample. Expiry
+  // alone cannot establish that the builder saved its work.
+  let tree = '';
+  if (mayHoldFactoryDraft && !draft && issue !== null) {
+    let protect = task?.fields.claimed_by === writer(slot, agent.id);
+    tree = 'unknown';
+    try {
+      const git = (...args: string[]) =>
+        execFileSync('git', ['-C', inspected.Cwd, ...args], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 5000,
+        }).trim();
+      // Another claimant can overwrite the old holder before this tick.
+      protect ||= git('branch', '--show-current').startsWith(
+        `${slot}/issue-${issue}-`,
+      );
+      if (git('rev-parse', '--show-prefix') === '')
+        tree = git('status', '--porcelain', '--untracked-files=normal')
+          ? 'dirty'
+          : git('rev-list', '-1', 'HEAD', '--not', '--remotes')
+            ? 'unpushed'
+            : 'clean and pushed';
+    } catch {
+      // An unreadable checkout needs the same protection as local work.
+    }
+    if (protect && tree !== 'clean and pushed') {
+      const note = `${slot} (${short}) on issue ${issue}: no live claim, worktree ${tree}. Save and push your work, then hand back the issue. If another session claimed it, coordinate with the lead.`;
+      const key = `save:${agent.id}`;
+      const sentAt = book.told[key];
+      if (deps.mode === 'dry') return stays(`would request help: ${note}`);
+      if (!sentAt && runtimeOf(deps).send(agent.id, note).delivered) {
+        book.told[key] = now.toISOString();
+        writeCosts(deps, book, now);
+        return stays(`woke session: ${note}`);
+      }
+      if (
+        (!sentAt || now.getTime() - Date.parse(sentAt) >= IDLE_WAKE_MS) &&
+        !book.told['help:' + agent.id]
+      ) {
+        const sent = sendToRole(
+          {
+            run: deps.run,
+            runtime: runtimeOf(deps),
+            roster,
+            env: process.env,
+            out: deps.out,
+          },
+          TASK_PROJECT.desk,
+          `BLOCKED: ${note}`,
+        );
+        if (sent.code === 0) {
+          book.told['help:' + agent.id] = now.toISOString();
+          writeCosts(deps, book, now);
+        }
+      }
+      return stays(note);
+    }
+  }
   const sending = action !== undefined || !!draft;
   const owners = sending ? slotSessions(fresh, slot) : [];
   if (sending && (owners.length !== 1 || owners[0] !== again))
@@ -4441,7 +4502,8 @@ function reconcileTaskSession(
           deps,
           `${slot}: the ${action.kind} message could not be sent to ${short}`,
         );
-      if (action.kind === 'wake')
+      if (action.kind === 'wake') {
+        renewAfterWake(deps, slot, entry);
         entry.wake = {
           at: deps.now().getTime(),
           idleSince: Math.max(
@@ -4452,7 +4514,7 @@ function reconcileTaskSession(
           handover: textHash(action.handover),
           messageHash: textHash(message),
         };
-      else entry.dependencies = action.dependencies;
+      } else entry.dependencies = action.dependencies;
       if (!saveIdle(deps, slot, entry))
         return fail(deps, `${slot}: its idle record could not be written`);
       deps.out(`woke ${slot} (${short}) on issue ${entry.issue}`);
@@ -4586,7 +4648,9 @@ function reconcileTaskSession(
       deps,
       `${slot}: ${short} could NOT be archived: archive it by hand`,
     );
-  deps.out(`archived ${slot} (${short}): its task is finished: ${why}`);
+  deps.out(
+    `archived ${slot} (${short}): its task is finished: ${why}${tree ? `; worktree ${tree}` : ''}`,
+  );
   if (action) {
     const release = releaseTaskClaim(deps, slot, action.entry);
     if (!release.written && release.refused)
