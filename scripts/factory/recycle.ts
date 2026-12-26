@@ -8030,7 +8030,9 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         : judge(agent, inspected, found?.text, state, now);
     const revived =
       !stuck &&
-      (heldWork.length > 0 || wake.length > 0) &&
+      (heldWork.length > 0 ||
+        wake.length > 0 ||
+        restartRevival !== undefined) &&
       (slot || (baseVerdict !== undefined && !baseVerdict.due));
     const wakeNote = failedWake
       ? ' wake did not reload it,'
