@@ -2,34 +2,34 @@
 // takes them from the inbox into a turn's folder, and a turn that never started
 // hands them back, each by rename, while another process lists and reads the
 // same folder. These tests make that move happen at the one moment that
-// matters, between a folder's listing and the read of a file it named, by
-// running the real claim or unclaim from inside the store's own file read.
+// matters, such as between a folder's listing and the read of a file it named,
+// by running the real claim or unclaim from inside the store's own file read.
 import { mkdirSync, realpathSync } from 'node:fs';
 import * as fs from 'node:fs';
-import { join, sep } from 'node:path';
+import { basename, join, sep } from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { realRunner } from '../runner.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 
-/** Runs once, before the next read of a message file under `under`. */
+/** Runs once, before the next read of a file `match` takes. */
 const hook = vi.hoisted(() => ({
   beforeRead: undefined as
-    { under: string; run: (file: string) => void } | undefined,
+    | { match: (path: string) => boolean; run: (path: string) => void }
+    | undefined,
 }));
+
+/** A message file in the folder. */
+const inside = (dir: string) => (path: string) =>
+  path.startsWith(dir + sep) && path.endsWith('.json');
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   const readFileSync = ((...args: Parameters<typeof actual.readFileSync>) => {
     const [path] = args;
     const once = hook.beforeRead;
-    if (
-      once &&
-      typeof path === 'string' &&
-      path.startsWith(once.under + sep) &&
-      path.endsWith('.json')
-    ) {
+    if (once && typeof path === 'string' && once.match(path)) {
       hook.beforeRead = undefined;
       once.run(path);
     }
@@ -72,10 +72,12 @@ function setup() {
     for (const text of more) store.enqueue(id, text, 'queue');
     return id;
   };
-  const inbox = (id: string) => join(store.folder(id), 'inbox');
+  const inbox = (id: string) => inside(join(store.folder(id), 'inbox'));
   const turn = (id: string, n: number) =>
-    join(store.turnPath(id, n), 'messages');
-  return { store, runtime, start, inbox, turn };
+    inside(join(store.turnPath(id, n), 'messages'));
+  const record = (id: string) => (path: string) =>
+    path === join(store.root, `${id}.json`);
+  return { store, runtime, start, inbox, turn, record };
 }
 
 describe('the standalone store while the supervisor moves messages', () => {
@@ -83,14 +85,12 @@ describe('the standalone store while the supervisor moves messages', () => {
     const t = setup();
     const id = t.start('second');
     // A claim's rename of the first message, made after the listing named it.
+    const claimed = join(t.store.turnPath(id, 1), 'messages');
     hook.beforeRead = {
-      under: t.inbox(id),
+      match: t.inbox(id),
       run: (path) => {
-        mkdirSync(t.turn(id, 1), { recursive: true });
-        fs.renameSync(
-          path,
-          join(t.turn(id, 1), path.slice(t.inbox(id).length + 1)),
-        );
+        mkdirSync(claimed, { recursive: true });
+        fs.renameSync(path, join(claimed, basename(path)));
       },
     };
     expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
@@ -105,7 +105,7 @@ describe('the standalone store while the supervisor moves messages', () => {
   test('the inbox is empty when a whole claim ran between the listing and the read', () => {
     const t = setup();
     const id = t.start('second');
-    hook.beforeRead = { under: t.inbox(id), run: () => t.store.claim(id, 1) };
+    hook.beforeRead = { match: t.inbox(id), run: () => t.store.claim(id, 1) };
     expect(t.store.inbox(id)).toEqual([]);
     expect(hook.beforeRead).toBeUndefined();
     expect(t.store.turnMessages(id, 1)).toHaveLength(2);
@@ -116,7 +116,7 @@ describe('the standalone store while the supervisor moves messages', () => {
     const id = t.start('second');
     t.store.claim(id, 1);
     hook.beforeRead = {
-      under: t.turn(id, 1),
+      match: t.turn(id, 1),
       run: () => t.store.unclaim(id, 1),
     };
     expect(t.store.turnMessages(id, 1)).toEqual([]);
@@ -127,10 +127,15 @@ describe('the standalone store while the supervisor moves messages', () => {
   test('wait sees a turn still to run when a claim takes its messages while it reads', () => {
     const t = setup();
     const id = t.start('second');
-    // The supervisor starting the turn as wait polls: the claim lands
-    // between wait's look at the inbox and its read of what it found there.
-    hook.beforeRead = { under: t.inbox(id), run: () => t.store.claim(id, 1) };
+    // The supervisor starting the turn as wait polls: the claim lands as wait
+    // reads the record, so the record names no turn and the inbox is empty,
+    // and only the messages in turn 1's folder show the turn still to run.
+    hook.beforeRead = {
+      match: t.record(id),
+      run: () => t.store.claim(id, 1),
+    };
     expect(() => t.runtime.wait(id, 1)).toThrow(/still has a turn/);
+    expect(hook.beforeRead).toBeUndefined();
   });
 
   test('wait sees a turn still to run when a turn that never started hands its messages back while it reads', () => {
@@ -141,7 +146,7 @@ describe('the standalone store while the supervisor moves messages', () => {
     // CLI never started or that no record names after a restart.
     t.store.claim(id, 1);
     hook.beforeRead = {
-      under: t.turn(id, 1),
+      match: t.turn(id, 1),
       run: () => t.store.unclaim(id, 1),
     };
     expect(() => t.runtime.wait(id, 1)).toThrow(/still has a turn/);
