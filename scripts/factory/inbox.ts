@@ -1,0 +1,144 @@
+import { createHash } from 'node:crypto';
+import type { FactoryState } from './fold.ts';
+import type { Paths } from './log.ts';
+import { record } from './state.ts';
+import { PRODUCT_REPO } from './project.ts';
+import type { AskOption } from './schema.ts';
+
+export interface OwnerItem {
+  id: string;
+  kind: 'decision' | 'hold' | 'message' | 'setup' | 'signin';
+  project: string;
+  question: string;
+  options: AskOption[];
+  recommendation: string | null;
+  why: string | null;
+  links: string[];
+  ageSeconds: number;
+  blocks: string[];
+  preview: string[];
+  command: string;
+  digest?: string;
+  approval?: string;
+  answerKind?: string;
+}
+
+type Request = Pick<
+  OwnerItem,
+  'question' | 'command' | 'digest' | 'preview' | 'blocks'
+> & { kind: 'setup' | 'signin'; key: string };
+export function publishOwnerItem(
+  paths: Paths,
+  request: Request,
+  complete = false,
+) {
+  const subject =
+    'ref:inbox-' +
+    createHash('sha256')
+      .update(request.kind + ':' + request.key)
+      .digest('hex')
+      .slice(0, 24);
+  const result = record(paths, (state) => {
+    const previous = state.subjects[subject]?.fields.inbox as
+      Request | null | undefined;
+    if (complete && (!previous || previous.digest !== request.digest))
+      return { skip: 'no matching request' };
+    if (!complete && previous && previous.digest === request.digest)
+      return { skip: 'already waiting' };
+    return {
+      by: 'collector:inbox',
+      subject,
+      op: 'note',
+      fields: { inbox: complete ? null : request },
+    };
+  });
+  if (!result.written && result.refused) throw new Error(result.reason);
+}
+
+export function ownerInbox(
+  state: FactoryState,
+  project = PRODUCT_REPO,
+  clock = new Date(),
+): OwnerItem[] {
+  const now = clock.getTime();
+  const items: OwnerItem[] = [];
+  for (const [id, s] of Object.entries(state.subjects)) {
+    const f = s.fields;
+    const base = {
+      id,
+      project: state.repository ?? project,
+      links: s.links,
+      ageSeconds: Math.max(
+        0,
+        Math.floor((now - Date.parse(s.since ?? s.updated)) / 1000),
+      ),
+      options: [],
+      recommendation: null,
+      why: null,
+      preview: [],
+      blocks: s.links,
+    };
+    if (
+      s.kind === 'ask' &&
+      s.state === 'open' &&
+      f.for === 'owner' &&
+      state.asks_open.includes(id)
+    ) {
+      const options = (f.options ?? []) as AskOption[];
+      items.push({
+        ...base,
+        id: s.id,
+        kind: s.id.startsWith('owner-msg-') ? 'message' : 'decision',
+        question: String(f.question),
+        options,
+        recommendation:
+          options.find((o) => o.id === f.recommend)?.label ?? null,
+        why: String(f.recommend_why ?? f.summary ?? '') || null,
+        approval: typeof f.approval === 'string' ? f.approval : undefined,
+        answerKind: String(f.answer_kind),
+        links:
+          typeof f.context === 'string' ? [...s.links, f.context] : s.links,
+        command: f.approval
+          ? 'crewmill send lead "Please arrange verified approval for ask:' +
+            s.id +
+            '"'
+          : 'crewmill inbox answer ' + s.id + ' <answer>',
+      });
+    }
+    if (
+      s.kind === 'issue' &&
+      s.state === 'open' &&
+      typeof f.desk_handoff === 'string' &&
+      /\bowner\b/i.test(f.desk_handoff)
+    ) {
+      items.push({
+        ...base,
+        kind: 'hold',
+        question: f.desk_handoff,
+        blocks: [id],
+        command:
+          'crewmill send lead "Please review and lift the hold on ' + id + '"',
+      });
+    }
+    if (s.kind === 'ref' && s.id.startsWith('inbox-') && f.inbox) {
+      const request = f.inbox as Request;
+      if (
+        ['setup', 'signin'].includes(request.kind) &&
+        typeof request.question === 'string' &&
+        typeof request.command === 'string' &&
+        Array.isArray(request.preview) &&
+        Array.isArray(request.blocks)
+      )
+        items.push({
+          ...base,
+          ...request,
+          id,
+          ageSeconds: Math.max(
+            0,
+            Math.floor((now - Date.parse(s.updated)) / 1000),
+          ),
+        });
+    }
+  }
+  return items.sort((a, b) => b.ageSeconds - a.ageSeconds);
+}

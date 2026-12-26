@@ -58,6 +58,7 @@ export interface SetupIo {
 
 export interface EngineDeps {
   steps: readonly SetupStep[];
+  inbox?: boolean;
   /** The installation home: where setup-state.json is kept. */
   home: string;
   /** The user's home folder, for launchd agents. */
@@ -1012,6 +1013,24 @@ async function setupRun(
         : '';
     for (const line of indent(approvalLines(step.id, approval, page)))
       io.out(line);
+    const request =
+      deps.inbox && approval?.digest && !options.dryRun
+        ? {
+            kind: 'setup' as const,
+            key: step.id,
+            digest: approval.digest,
+            question: 'Apply ' + step.title + '?',
+            blocks: [step.id],
+            preview: [
+              approval.reason,
+              ...changes.map((change) =>
+                printable(previewChange(change, deps.userHome).heading),
+              ),
+            ],
+            command: 'crewmill setup --only ' + step.id,
+          }
+        : null;
+    if (request && approval?.required) await publish(deps, request, false);
     if (options.dryRun) continue;
     const signed = passkey ? holdsSignedPlan(step, changes, passkey) : false;
     if (signed) usedApprovals.add(step.id);
@@ -1085,6 +1104,7 @@ async function setupRun(
         `setup: stopped at ${step.id}: ${failed.map((check) => check.name).join(', ')} failed; fix it and run crewmill setup again`,
         1,
       );
+    if (request && changes.length) await publish(deps, request, true);
     io.out(`  ${step.id}: done`);
     if (!state.completed.includes(step.id)) state.completed.push(step.id);
     if (
@@ -1127,6 +1147,23 @@ function publicAnswers(answering: Answering) {
     Object.entries(answering.answers).filter(
       ([id]) => !answering.secretIds.has(id),
     ),
+  );
+}
+
+async function publish(
+  deps: EngineDeps,
+  request: Parameters<typeof import('../inbox.ts').publishOwnerItem>[1],
+  complete: boolean,
+) {
+  const { factoryPaths } = await import('../log.ts');
+  const { publishOwnerItem } = await import('../inbox.ts');
+  publishOwnerItem(
+    factoryPaths({
+      ...deps.env,
+      FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
+    }),
+    request,
+    complete,
   );
 }
 
@@ -1177,6 +1214,31 @@ export async function runDoctorSteps(
       const detected = await step.detect(
         readContext(deps, `${step.id} detect`, storedAnswers, true),
       );
+      if (deps.inbox && deps.home && !dryRun && step.id === 'runtime') {
+        const facts =
+          detected.facts as import('./steps/runtime.ts').RuntimeFacts;
+        for (const cli of facts.clis) {
+          if (
+            !cli.installed ||
+            (!cli.loggedIn && !cli.detail.startsWith('not logged in'))
+          )
+            continue;
+          await publish(
+            deps,
+            {
+              kind: 'signin',
+              key: cli.cli,
+              question: 'Sign in to ' + cli.cli + '?',
+              preview: [cli.detail],
+              blocks: [cli.cli],
+              command:
+                (cli.detail.match(/`([^`]+)`/)?.[1] ?? cli.cli) +
+                ' && crewmill doctor',
+            },
+            cli.loggedIn,
+          );
+        }
+      }
       io.out('  detected:');
       for (const line of indent(detectionLines(detected), '    ')) io.out(line);
     } catch (error) {

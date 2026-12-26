@@ -416,6 +416,7 @@ export async function realEngineDeps(
     home,
     userHome: homedir(),
     uid: process.getuid?.() ?? 0,
+    inbox: true,
     env: process.env,
     run: realRunner,
     io,
