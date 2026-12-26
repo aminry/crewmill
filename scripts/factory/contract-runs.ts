@@ -200,6 +200,12 @@ export interface ContractState {
   forks?: Record<string, ForkHoldRecord>;
   /** Open fork pull requests past FORK_TRACK_LIMIT at the last pass, for `crewmill status`. */
   untrackedForks?: number;
+  /**
+   * The `pulls` lane's heads in the order its last pass took them (the base
+   * branch and pull requests, held ones left out), so contractProblem can say
+   * how many heads still owe runs ahead of one that waits its turn.
+   */
+  order?: string[];
 }
 
 /**
@@ -347,9 +353,15 @@ export function contractProblem(
 ): { problem: string; awaiting: boolean } | null {
   const short = head.slice(0, 8);
   const record = state.heads[head];
+  const ahead = headsAhead(state, head);
+  const queued = (count: number) =>
+    `the contract runs are queued on ${short}, ${count ? `${count} head${count === 1 ? '' : 's'} ahead` : 'next in line'}`;
   if (!record)
     return {
-      problem: `the contract runs have not run on ${short}`,
+      problem:
+        ahead === null
+          ? `the contract runs have not run on ${short}`
+          : queued(ahead),
       awaiting: true,
     };
   if (record.held)
@@ -367,12 +379,39 @@ export function contractProblem(
     if (result && result.state === 'failed')
       return { problem: `${context} failed on ${short}`, awaiting: false };
   }
-  if (!recordComplete(record))
+  if (!recordComplete(record)) {
+    // A pass that ran out of heads or time plans the next head it reaches
+    // without starting a suite for it: that one still waits its turn.
+    const started = record.contexts.some(
+      (context) =>
+        record.results[context] || record.posted?.[context] === 'running',
+    );
     return {
-      problem: `the contract runs are still running on ${short}`,
+      problem:
+        ahead !== null && (ahead > 0 || !started)
+          ? queued(ahead)
+          : `the contract runs are still running on ${short}`,
       awaiting: true,
     };
+  }
   return null;
+}
+
+/**
+ * How many heads ahead of `head` in the `pulls` lane's last order still owe
+ * runs (no record, or one without a result for every target), or null when
+ * the last pass did not take it up.
+ */
+function headsAhead(state: ContractState, head: string): number | null {
+  const order = Array.isArray(state.order) ? state.order : [];
+  const at = order.indexOf(head);
+  if (at < 0) return null;
+  return order.slice(0, at).filter((other) => {
+    const record = Object.hasOwn(state.heads, other)
+      ? state.heads[other]
+      : undefined;
+    return !record || !recordComplete(record);
+  }).length;
 }
 
 /** A queue draft as rerunSlack sees it. */
@@ -1022,6 +1061,12 @@ export function contractRuns(deps: ContractRunDeps): boolean {
       recordComplete(record);
     if (!complete) items.unshift(...items.splice(baseAt, 1));
   }
+  // The order this pass takes the heads in, which the merge job names a
+  // waiting head's place by.
+  if (lane === 'pulls')
+    state.order = items
+      .filter((item) => !item.held && !unread.has(item.head))
+      .map((item) => item.head);
   const save = () => {
     if (writes) writeContractState(root, state, lane);
   };

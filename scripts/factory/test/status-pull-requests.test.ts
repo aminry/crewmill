@@ -639,6 +639,69 @@ test('reports empty-gate, G6-only, unread, and two-gate PRs accurately under exp
   expect(pullKind(codePending, undefined, freeze)).toBe('changes');
 });
 
+test("an approved head not queued gives the merge job's own reason where it lands the product's pull requests (issue 316)", () => {
+  const state = emptyState();
+  const [key, pull] = subject(
+    'pr:4131',
+    'ready',
+    { sha: HEAD },
+    {
+      draft: false,
+      g5Head: HEAD,
+      g5Verdict: 'APPROVE',
+      // The collector reads only GitHub's checks: no Review gates pass yet.
+      queueBlockers: ['gate'],
+      labels: [],
+    },
+  );
+  state.subjects[key] = pull;
+  const said = (line: string, repo = PRODUCT.repo) => ({
+    repo,
+    said: { 4131: line },
+  });
+  const approved = (factoryMerge: StatusInput['factoryMerge']) =>
+    statusLines(input({ state, factoryMerge })).find((line) =>
+      line.startsWith('  approved, not queued:'),
+    );
+  expect(pullKind(pull)).toBe('approved');
+  expect(approved(null)).toMatch(/#4131 .*\(missing passing review gate\)$/);
+  expect(
+    approved(
+      said(
+        '#4131 at aaaaaaaa: not merged, the contract runs are queued on aaaaaaaa, 3 heads ahead',
+      ),
+    ),
+  ).toMatch(
+    /#4131 .*\(the contract runs are queued on aaaaaaaa, 3 heads ahead\)$/,
+  );
+  expect(
+    approved(
+      said('#4131 at aaaaaaaa: not queued, merging main would conflict'),
+    ),
+  ).toMatch(/#4131 .*\(merging main would conflict\)$/);
+  // A line about an earlier head, or about another repository's pull request
+  // of that number, does not speak for this one.
+  expect(
+    approved(
+      said(
+        '#4131 at bbbbbbbb: not merged, Factory CI result is failure on bbbbbbbb',
+      ),
+    ),
+  ).toMatch(/\(missing passing review gate\)$/);
+  expect(
+    approved(
+      said('#4131 at aaaaaaaa: not merged, it has the hold label', 'org/other'),
+    ),
+  ).toMatch(/\(missing passing review gate\)$/);
+  // A merge job file from before it named its repository speaks of the
+  // factory's, which is not this product's here.
+  expect(
+    approved({
+      said: { 4131: '#4131 at aaaaaaaa: not merged, it has the hold label' },
+    }),
+  ).toMatch(/\(missing passing review gate\)$/);
+});
+
 test('an approval that lists fold-in items reads as approved, fold-ins pending until the lead releases the head', () => {
   const state = emptyState();
   const [key, pull] = subject(

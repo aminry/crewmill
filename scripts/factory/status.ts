@@ -109,6 +109,8 @@ export interface StatusInput {
   factoryMerge: {
     last?: string;
     said: Record<string, string>;
+    /** The repository `said` speaks of; the factory's for a file from before it was kept. */
+    repo?: string;
     /** The open pull requests with no session owner marker, by number: their branch. */
     unowned?: Record<string, string>;
   } | null;
@@ -781,15 +783,19 @@ export function statusLines(input: StatusInput): string[] {
         kind === 'approved' && pull.sha
           ? pendingFoldIns(currentHeadReviews(pull), pull.sha)
           : [];
+      // An approved head names the merge job's own reason first, where it
+      // lands these pull requests: the collector's blockers read only
+      // GitHub's checks, not the contract runs (issue 316).
       const status =
         kind === 'approved'
-          ? foldIns.length
-            ? foldInReason(foldIns)
-            : queueReason(
-                pull.fields.queueBlockers,
-                'ready for a queue request',
-                'waiting for queue conditions',
-              )
+          ? (mergeJobReason(input.factoryMerge, pull.id, pull.sha) ??
+            (foldIns.length
+              ? foldInReason(foldIns)
+              : queueReason(
+                  pull.fields.queueBlockers,
+                  'ready for a queue request',
+                  'waiting for queue conditions',
+                )))
           : kind === 'queued'
             ? draft
               ? queueDraftStatus(draft)
@@ -1223,6 +1229,35 @@ export function unmarkedFactoryLines(
     );
 }
 
+/**
+ * Why the merge job did not land a product pull request's head, in its own
+ * words from its last pass (factory-merge.ts): the first landing requirement
+ * it found unmet, such as a gate, Factory CI, the contract runs, a conflict or
+ * the hold label. Null when the merge job does not land the product's pull
+ * requests (another project's installation), or its last line is about
+ * another head or says nothing of this one.
+ */
+export function mergeJobReason(
+  factoryMerge: StatusInput['factoryMerge'],
+  id: string,
+  sha: string | null,
+  productRepo: string = PRODUCT.repo,
+): string | null {
+  if (!factoryMerge || !sha || sha.length < 8) return null;
+  const repo = factoryMerge.repo ?? FACTORY.repo;
+  if (repo.toLowerCase() !== productRepo.toLowerCase()) return null;
+  const line = Object.hasOwn(factoryMerge.said, id)
+    ? factoryMerge.said[id]
+    : undefined;
+  const prefix = `#${id} at ${sha.slice(0, 8)}: `;
+  if (!line?.startsWith(prefix)) return null;
+  const reason = line
+    .slice(prefix.length)
+    .replace(/^not (?:merged|queued), /, '')
+    .trim();
+  return reason || null;
+}
+
 /** The string entries of a record read from a state file. */
 function stringRecord(value: unknown): Record<string, string> {
   return value && typeof value === 'object'
@@ -1239,10 +1274,11 @@ export function readFactoryMerge(root: string): StatusInput['factoryMerge'] {
   try {
     const read = JSON.parse(
       readFileSync(join(root, 'factory-merge.json'), 'utf8'),
-    ) as { last?: unknown; said?: unknown; unowned?: unknown };
+    ) as { last?: unknown; said?: unknown; repo?: unknown; unowned?: unknown };
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
       said: stringRecord(read.said),
+      ...(typeof read.repo === 'string' ? { repo: read.repo } : {}),
       unowned: stringRecord(read.unowned),
     };
   } catch {
