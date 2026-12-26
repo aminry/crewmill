@@ -8,6 +8,7 @@ export default {
   ],
   async run(rest) {
     const { leadOrOwner } = await import('../review-cap.ts');
+    const { callerSessionId } = await import('../runtime/runtime.ts');
     const { readRoster } = await import('../product.ts');
     const { realRunner } = await import('../runner.ts');
     const { sendToRole } = await import('../send.ts');
@@ -20,6 +21,7 @@ export default {
       run: realRunner,
       now: () => new Date(),
       lead: leadOrOwner(process.env, () => readRoster()?.lead),
+      session: callerSessionId(process.env),
       out: (line) => process.stdout.write(`${line}\n`),
       err: (line) => process.stderr.write(`${line}\n`),
       legacy: (target) =>

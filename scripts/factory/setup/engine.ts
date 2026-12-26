@@ -751,27 +751,37 @@ async function checkOwnerPasskey(
 }
 
 /**
- * Holds the passkey's step to the plan the owner signed and records the yes
- * in the setup state before any change is made; undefined for another step.
+ * Holds the passkey's step to the plan the owner signed, before the run asks
+ * to make it: true for that step, false for another.
  */
-function recordPasskeyApproval(
-  deps: EngineDeps,
-  state: SetupState,
+function holdsSignedPlan(
   step: SetupStep,
   changes: readonly Change[],
   passkey: CheckedPasskey,
-  answering: Answering,
-): OwnerApproval | undefined {
-  if (step.id !== passkey.step) return undefined;
+): boolean {
+  if (step.id !== passkey.step) return false;
   const digest = changes.length ? planDigest(changes) : null;
   if (digest !== passkey.digest)
     throw new SetupStop(
       `setup: step ${step.id} now plans ${digest ?? 'no changes'}, not the ${passkey.digest} the owner approved: reload the setup page and approve the new preview`,
       STALE_PLAN,
     );
+  return true;
+}
+
+/**
+ * Records the passkey yes in the setup state once the run goes ahead, just
+ * before the changes: a run that stops first leaves the yes unused.
+ */
+function recordPasskeyApproval(
+  deps: EngineDeps,
+  state: SetupState,
+  passkey: CheckedPasskey,
+  answering: Answering,
+): OwnerApproval {
   const record: OwnerApproval = {
-    step: step.id,
-    digest,
+    step: passkey.step,
+    digest: passkey.digest,
     passkey: passkey.record,
     at: deps.io.now().toISOString(),
     by: `owner:${passkey.record.device}`,
@@ -1002,9 +1012,7 @@ async function setupRun(
     for (const line of indent(approvalLines(step.id, approval, page)))
       io.out(line);
     if (options.dryRun) continue;
-    const signed = passkey
-      ? recordPasskeyApproval(deps, state, step, changes, passkey, answering)
-      : undefined;
+    const signed = passkey ? holdsSignedPlan(step, changes, passkey) : false;
     if (signed) usedApprovals.add(step.id);
     if (changes.length > 0) {
       // Before asking for --yes or a confirmation, which would not help.
@@ -1031,19 +1039,20 @@ async function setupRun(
           throw new SetupStop(`setup: stopped before ${step.id}'s changes`, 1);
       }
       const approved =
-        signed ??
-        (approval
-          ? authorizeApproval(
-              deps,
-              options,
-              state,
-              step,
-              approval,
-              page,
-              usedApprovals,
-              answering.save,
-            )
-          : undefined);
+        signed && passkey
+          ? recordPasskeyApproval(deps, state, passkey, answering)
+          : approval
+            ? authorizeApproval(
+                deps,
+                options,
+                state,
+                step,
+                approval,
+                page,
+                usedApprovals,
+                answering.save,
+              )
+            : undefined;
       try {
         await applyPlanned(deps, step, changes, publicAnswers(answering));
       } finally {

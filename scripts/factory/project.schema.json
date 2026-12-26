@@ -1015,6 +1015,35 @@
           },
           "required": ["bot", "branchPrefix", "variable", "value"]
         },
+        "gateCheck": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "$ref": "#/$defs/text"
+            },
+            "app": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/positiveInteger"
+                },
+                "slug": {
+                  "$ref": "#/$defs/text"
+                }
+              },
+              "required": ["id", "slug"]
+            },
+            "workflow": {
+              "$ref": "#/$defs/text"
+            },
+            "environment": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": ["name", "app", "workflow", "environment"]
+        },
         "landing": {
           "type": "object",
           "additionalProperties": false,
@@ -1392,7 +1421,18 @@
               "uniqueItems": true,
               "items": { "$ref": "#/$defs/text" }
             },
-            "graceSeconds": { "type": "integer", "minimum": 0, "maximum": 3600 }
+            "graceSeconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "sourcePaths": {
+              "description": "The project's source files: a landing on the base that deletes or renames one asks the requested checks again on each approved head they last passed on before it, before it is queued. Absent: no such re-check.",
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 50,
+              "items": { "$ref": "#/$defs/regex" }
+            }
           },
           "required": ["kind", "checks"]
         }

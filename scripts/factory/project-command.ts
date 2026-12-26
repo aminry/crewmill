@@ -6,13 +6,14 @@
 //   crewmill project remove <id>                    stops serving it; its home stays on disk
 //   crewmill project order <id>...                  every id, once, in the new priority order
 //   crewmill project enable <id> | disable <id>
-//   crewmill project cap [<id>] <n>|off             most builder sessions: the installation's, or one project's
+//   crewmill project cap [<id>] <n>|off             most sessions: the installation's builder and review ones, or one project's builder ones
 //   crewmill project each -- <command> [args]...    run a command for each enabled project, in order
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { closeSync, existsSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
+import { capWarnings, type SessionLimits } from './cap-warnings.ts';
 import { loadProjectSnapshot } from './project-file.ts';
 import { checkoutGit, defaultBranch } from './project-bootstrap.ts';
 import { withSecondSeats } from './project-roles.ts';
@@ -20,6 +21,7 @@ import {
   effectiveProjectConfig,
   operationsPath,
   readOperations,
+  reviewSessionSettings,
 } from './project-operations.ts';
 import {
   claimCollectStart,
@@ -45,6 +47,8 @@ export interface ProjectDeps {
   err: (line: string) => void;
   /** The session team and builder roles a project's reviewed settings name, or null. */
   seatsOf: (checkout: string, root: string) => Sibling | null;
+  /** The session limits a project's reviewed settings give, or null. */
+  limitsOf: (checkout: string, root: string) => SessionLimits | null;
   /** Whether the product is at its reviewed default branch after preparation. */
   preparedCheckout: (checkout: string) => boolean;
   /** Runs a command with output lines passed to `line`; resolves its exit status. */
@@ -92,6 +96,23 @@ export function reviewedSeats(checkout: string, root?: string): Sibling | null {
           config.review.roles.g5.label,
           config.review.roles.g6.label,
         ],
+      }
+    : null;
+}
+
+/**
+ * The builder and review session limits of a project's reviewed settings,
+ * the installation's operations applied (`crewmill config show`).
+ */
+export function reviewedLimits(
+  checkout: string,
+  root: string,
+): SessionLimits | null {
+  const config = reviewedConfig(checkout, root);
+  return config
+    ? {
+        maxBuilderSessions: config.task.maxBuilderSessions,
+        reviewSessions: reviewSessionSettings(config.review),
       }
     : null;
 }
@@ -173,6 +194,7 @@ export function realProjectDeps(env = process.env): ProjectDeps {
     out: (line) => process.stdout.write(`${line}\n`),
     err: (line) => process.stderr.write(`${line}\n`),
     seatsOf: reviewedSeats,
+    limitsOf: reviewedLimits,
     preparedCheckout: (checkout) => {
       try {
         return (
@@ -520,7 +542,9 @@ async function run(
       );
     return entry;
   };
-  // Read, change and write the registry in one step under its lock.
+  // Read, change and write the registry in one step under its lock, keeping
+  // what was written.
+  let written: Registry | undefined;
   const change = (
     how: (current: Registry | null) => { next: Registry; message: string },
   ) =>
@@ -528,10 +552,30 @@ async function run(
       root,
       (current) => {
         const { next, message } = how(current);
+        written = next;
         return { next, result: message };
       },
       deps.env,
     );
+  // Say which projects the registry this command wrote caps below their own
+  // session limits (cap-warnings.ts): `ids` names them, every enabled one
+  // when absent. It only reads, after the write, so it cannot fail the change.
+  const warnCaps = (ids?: readonly string[]) => {
+    const next = written;
+    if (!next) return;
+    const entries = ids
+      ? next.projects.filter(({ id }) => ids.includes(id))
+      : enabledProjects(next);
+    for (const entry of entries) {
+      const limits = deps.limitsOf(projectCheckout(root, entry), root);
+      if (!limits) continue;
+      for (const line of capWarnings(entry.id, limits, {
+        project: entry.maxSessions,
+        installation: next.maxSessions,
+      }))
+        deps.out(`warning: ${entry.id}: ${line}`);
+    }
+  };
   switch (verb) {
     case 'list': {
       if (rest.length > 1 || (rest[0] && rest[0] !== '--json'))
@@ -599,6 +643,7 @@ async function run(
           };
         }),
       );
+      if (cap !== undefined) warnCaps([id]);
       return 0;
     }
     case 'remove': {
@@ -705,6 +750,7 @@ async function run(
           };
         }),
       );
+      warnCaps(scoped ? [first!] : undefined);
       return 0;
     }
     case 'each': {

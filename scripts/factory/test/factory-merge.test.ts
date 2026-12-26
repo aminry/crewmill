@@ -546,6 +546,17 @@ interface World {
   >;
   /** Closed pull requests, newest update first. */
   closed?: Pull[];
+  /** The review-gates environment, as GitHub answers for it; absent answers 404. */
+  environment?: unknown;
+  /** Its deployment branch policies. */
+  branchPolicies?: unknown[];
+  /** The repository's rulesets, listed and each by id. */
+  rulesets?: unknown[];
+  rulesetDetails?: Record<number, unknown>;
+  /** Workflow dispatches the pass asked for, as `gh` arguments. */
+  dispatched?: string[][];
+  /** A dispatch GitHub refuses. */
+  dispatchFails?: boolean;
   remaining: number;
   calls: string[][];
 }
@@ -765,6 +776,21 @@ const run: Runner = (command, args, options) => {
           value,
           updated_at: '2026-12-10T10:00:00Z',
         });
+  }
+  if (rest === 'environments/review-gates')
+    return world.environment
+      ? ok(world.environment)
+      : { code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' };
+  if (rest.startsWith('environments/review-gates/deployment-branch-policies?'))
+    return ok({ branch_policies: world.branchPolicies ?? [] });
+  if (rest.startsWith('rulesets?')) return ok(world.rulesets ?? []);
+  const ruleset = /^rulesets\/(\d+)$/.exec(rest);
+  if (ruleset) return ok(world.rulesetDetails?.[Number(ruleset[1])] ?? {});
+  if (/^actions\/workflows\/[^/]+\/dispatches$/.test(rest)) {
+    (world.dispatched ??= []).push(args);
+    return world.dispatchFails
+      ? { code: 1, stdout: '', stderr: 'gh: Server Error (HTTP 500)' }
+      : { code: 0, stdout: '', stderr: '' };
   }
   if (rest.startsWith('actions/runners?')) {
     const list = world.runners ?? [];
@@ -5176,6 +5202,440 @@ describe('the merge queue (issue 352)', () => {
     expect(desk).toEqual([
       `INCIDENT https://github.com/${FACTORY_REPO}/pull/79 landed on main as ${MERGE_SHA}, merged by ${QUEUE.bot}, outside the factory's queue admission. Check that G5 and, where needed, G6 approved what landed, and revert it within 15 minutes if not.`,
     ]);
+  });
+
+  describe('the review-gates check (issue 5)', () => {
+    const GATE = {
+      name: 'Review gates',
+      app: { id: 4242, slug: 'example-review-gates' },
+      workflow: 'review-gates.yml',
+      environment: 'review-gates',
+    };
+    const gated: Project = { ...project, gateCheck: GATE };
+    const gatePass = (now = NOW, on: Project = gated) =>
+      factoryMerge({
+        paths,
+        run,
+        write: true,
+        project: on,
+        factoryRepo: FACTORY_REPO,
+        scratch: join(paths.root, 'scratch'),
+        contractTargets: () => CONTRACT_TARGETS,
+        notify: (owner, message) => {
+          world.notices.push({ owner, message });
+          return true;
+        },
+        notifyDesk: (message) => {
+          desk.push(message);
+          return true;
+        },
+        now: new Date(now),
+        wait: (ms) => world.waits.push(ms),
+      });
+    const gateRun = (
+      head: string,
+      conclusion = 'success',
+      id = 7,
+      app = GATE.app,
+    ): CheckRun => ({
+      id,
+      name: GATE.name,
+      head_sha: head,
+      status: 'completed',
+      conclusion,
+      app: { ...app },
+    });
+    const dispatches = () =>
+      (world.dispatched ?? []).map((args) =>
+        args.filter((arg) => arg.startsWith('inputs[pr]=')).join(),
+      );
+    beforeEach(() => {
+      world.environment = {
+        can_admins_bypass: false,
+        deployment_branch_policy: {
+          protected_branches: false,
+          custom_branch_policies: true,
+        },
+      };
+      world.branchPolicies = [{ name: FACTORY.base, type: 'branch' }];
+      world.rulesets = [{ id: 1, target: 'branch', enforcement: 'active' }];
+      world.rulesetDetails = {
+        1: {
+          bypass_actors: [],
+          conditions: { ref_name: { include: ['~DEFAULT_BRANCH'] } },
+          rules: [
+            { type: 'deletion' },
+            { type: 'pull_request' },
+            {
+              type: 'required_status_checks',
+              parameters: {
+                required_status_checks: [
+                  { context: CI_CHECK, integration_id: ACTIONS_APP.id },
+                ],
+              },
+            },
+          ],
+        },
+      };
+    });
+
+    test("queues a head only once the app's check passed on it", () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      gatePass();
+      expect(posted()).toEqual(['@mergifyio queue']);
+      expect(world.dispatched).toBeUndefined();
+    });
+
+    test('a missing or failing check keeps it out and asks the publisher once per head every 15 minutes', () => {
+      ready(80);
+      const { lines } = gatePass();
+      expect(posted()).toEqual([]);
+      expect(lines.join('\n')).toContain(
+        `#80 at ${HEAD.slice(0, 8)}: not queued, Review gates has not run on ${HEAD.slice(0, 8)}; asked review-gates.yml to judge it`,
+      );
+      expect(world.dispatched).toEqual([
+        [
+          'api',
+          '--method',
+          'POST',
+          `repos/${FACTORY_REPO}/actions/workflows/review-gates.yml/dispatches`,
+          '-f',
+          `ref=${FACTORY.base}`,
+          '-f',
+          'inputs[pr]=80',
+        ],
+      ]);
+      world.runs[HEAD]!.push(gateRun(HEAD, 'failure'));
+      const again = gatePass(later(6));
+      expect(again.lines.join('\n')).toContain(
+        'not queued, Review gates is failure on',
+      );
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+      gatePass(later(16));
+      expect(dispatches()).toEqual(['inputs[pr]=80', 'inputs[pr]=80']);
+      expect(posted()).toEqual([]);
+      // The publisher's newer run decides.
+      world.runs[HEAD]!.push(gateRun(HEAD, 'success', 8));
+      gatePass(later(22));
+      expect(posted()).toEqual(['@mergifyio queue']);
+    });
+
+    test('a refused head whose check still passed asks the publisher again, once per head every 15 minutes', () => {
+      const pull = ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      // The withdrawal's run published nothing, so the success stands.
+      world.comments[80]!.push({
+        user: { login: REVIEWER },
+        body: `g6-changes ${HEAD}`,
+      });
+      const { lines } = gatePass();
+      expect(posted()).toEqual([]);
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+      expect(lines.join('\n')).toContain(
+        `#80: Review gates passed on ${HEAD.slice(0, 8)}, which is refused: asked review-gates.yml to judge it again`,
+      );
+      pull.updated_at = later(5);
+      gatePass(later(6));
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+      pull.updated_at = later(15);
+      gatePass(later(16));
+      expect(dispatches()).toEqual(['inputs[pr]=80', 'inputs[pr]=80']);
+      // Once the publisher's run says failure, nothing more is asked.
+      world.runs[HEAD]!.push(gateRun(HEAD, 'failure', 8));
+      pull.updated_at = later(31);
+      gatePass(later(32));
+      expect(dispatches()).toEqual(['inputs[pr]=80', 'inputs[pr]=80']);
+      expect(posted()).toEqual([]);
+    });
+
+    test('a pending fold-in with a passing check asks the publisher again', () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      world.comments[80]!.push({
+        user: { login: REVIEWER },
+        body: `${g6(HEAD)}\n\n**APPROVE**\n\n## Findings\n\n1. [new] [fold-in] scripts/factory/x.ts:12 rename the helper\n`,
+      });
+      const { lines } = gatePass();
+      expect(lines.join('\n')).toContain(
+        `#80 at ${HEAD.slice(0, 8)}: not merged, approved, fold-ins pending: 1 from G6`,
+      );
+      expect(posted()).toEqual([]);
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+    });
+
+    test('a check of the same name from GitHub Actions or another app does not count', () => {
+      ready(80);
+      world.runs[HEAD]!.push(
+        gateRun(HEAD, 'success', 9, { ...ACTIONS_APP }),
+        gateRun(HEAD, 'success', 10, { id: 77, slug: 'another-app' }),
+      );
+      gatePass();
+      expect(posted()).toEqual([]);
+    });
+
+    test('a guard setting changed queues nothing and tells the desk once, until it is put back', () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      world.environment = {
+        ...(world.environment as object),
+        can_admins_bypass: true,
+      };
+      const { lines } = gatePass();
+      expect(posted()).toEqual([]);
+      expect(lines.join('\n')).toContain(
+        'administrators may bypass the review-gates environment: nothing is queued this pass',
+      );
+      expect(desk).toHaveLength(1);
+      expect(desk[0]).toMatch(
+        /^INCIDENT .+: administrators may bypass the review-gates environment, so a branch's workflow could reach the review-gates app's key\. .+rotate the app's key/,
+      );
+      gatePass(later(6));
+      expect(desk).toHaveLength(1);
+      world.environment = {
+        ...(world.environment as object),
+        can_admins_bypass: false,
+      };
+      gatePass(later(12));
+      expect(posted()).toEqual(['@mergifyio queue']);
+    });
+
+    test.each<[string, () => void, string]>([
+      [
+        'branches beyond the base',
+        () => {
+          world.branchPolicies!.push({ name: 'release/*', type: 'branch' });
+        },
+        "the review-gates environment's branches are not exactly",
+      ],
+      [
+        'a tag policy in place of the base',
+        () => {
+          world.branchPolicies = [{ name: FACTORY.base, type: 'tag' }];
+        },
+        "the review-gates environment's branches are not exactly",
+      ],
+      [
+        'protected branches in place of chosen ones',
+        () => {
+          world.environment = {
+            can_admins_bypass: false,
+            deployment_branch_policy: {
+              protected_branches: true,
+              custom_branch_policies: false,
+            },
+          };
+        },
+        'is not limited to chosen branches',
+      ],
+      [
+        'no environment policy at all',
+        () => {
+          world.environment = {
+            can_admins_bypass: false,
+            deployment_branch_policy: null,
+          };
+        },
+        'is not limited to chosen branches',
+      ],
+      [
+        'a bypass actor on the ruleset',
+        () => {
+          (
+            world.rulesetDetails![1] as { bypass_actors: unknown[] }
+          ).bypass_actors = [
+            {
+              actor_id: 5,
+              actor_type: 'RepositoryRole',
+              bypass_mode: 'always',
+            },
+          ];
+        },
+        'no active ruleset on',
+      ],
+      [
+        'the ruleset switched to evaluate',
+        () => {
+          world.rulesets = [
+            { id: 1, target: 'branch', enforcement: 'evaluate' },
+          ];
+        },
+        'no active ruleset on',
+      ],
+      [
+        "the ruleset's required check dropped",
+        () => {
+          (world.rulesetDetails![1] as { rules: unknown[] }).rules = [
+            { type: 'pull_request' },
+          ];
+        },
+        'no active ruleset on',
+      ],
+      ...[
+        '~DEFAULT_BRANCH',
+        '~ALL',
+        `refs/heads/${FACTORY.base}`,
+        // GitHub takes fnmatch patterns in `exclude`, which may match the base.
+        'refs/heads/*',
+        'refs/heads/**',
+        `refs/heads/${FACTORY.base.slice(0, 2)}*`,
+      ].map(
+        (excluded) =>
+          [
+            `the base excluded as ${excluded}`,
+            () => {
+              (
+                world.rulesetDetails![1] as {
+                  conditions: { ref_name: { exclude?: string[] } };
+                }
+              ).conditions.ref_name.exclude = [excluded];
+            },
+            'no active ruleset on',
+          ] as [string, () => void, string],
+      ),
+      [
+        "the ruleset's pull-request rule dropped",
+        () => {
+          const detail = world.rulesetDetails![1] as {
+            rules: { type: string }[];
+          };
+          detail.rules = detail.rules.filter(
+            ({ type }) => type !== 'pull_request',
+          );
+        },
+        'no active ruleset on',
+      ],
+    ])('refuses %s', (_name, change, reason) => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      change();
+      const { lines } = gatePass();
+      expect(posted()).toEqual([]);
+      expect(lines.join('\n')).toContain(reason);
+      expect(desk).toHaveLength(1);
+    });
+
+    test("a ruleset that excludes only another branch's plain ref still guards the base", () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      (
+        world.rulesetDetails![1] as {
+          conditions: { ref_name: { exclude?: string[] } };
+        }
+      ).conditions.ref_name.exclude = ['refs/heads/release'];
+      gatePass();
+      expect(posted()).toEqual(['@mergifyio queue']);
+      expect(desk).toEqual([]);
+    });
+
+    test('a refused head with a passing check is not asked again while the guard reports a problem', () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      world.comments[80]!.push({
+        user: { login: REVIEWER },
+        body: `g6-changes ${HEAD}`,
+      });
+      world.environment = {
+        ...(world.environment as object),
+        can_admins_bypass: true,
+      };
+      gatePass();
+      expect(posted()).toEqual([]);
+      expect(world.dispatched).toBeUndefined();
+    });
+
+    test('a fork refused on the fork rules with a passing check asks the publisher again', () => {
+      const pull = ready(80);
+      pull.head = {
+        ...pull.head!,
+        repo: { full_name: 'someone/crewmill-fork' },
+      };
+      pull.base = { ...pull.base!, repo: { private: false } };
+      pull.body = 'A change.';
+      pull.title = 'Fixes #12';
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      const { lines } = gatePass(NOW, { ...gated, forks: true });
+      expect(posted()).toEqual([]);
+      expect(lines.join('\n')).toContain(
+        'not merged, its title names an issue or pull request',
+      );
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+    });
+
+    test('an unreadable guard queues nothing that pass, with no incident', () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      world.failing = (path) => path.startsWith('rulesets');
+      const { lines, failed } = gatePass();
+      expect(failed).toBe(true);
+      expect(posted()).toEqual([]);
+      expect(lines.join('\n')).toContain(
+        'the review-gates settings could not be read',
+      );
+      expect(desk).toEqual([]);
+    });
+
+    test('a freeze asks the publisher again for every passing check, once per freeze', () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      ready(81, OLD);
+      world.runs[OLD]!.push(gateRun(OLD, 'failure'));
+      gatePass();
+      expect(world.dispatched).toEqual([
+        [
+          'api',
+          '--method',
+          'POST',
+          `repos/${FACTORY_REPO}/actions/workflows/review-gates.yml/dispatches`,
+          '-f',
+          `ref=${FACTORY.base}`,
+          '-f',
+          'inputs[pr]=81',
+        ],
+      ]);
+      world.dispatched = [];
+      world.variables!.FACTORY_MERGE_QUEUE_FREEZE = 'lead: incident';
+      const { lines } = gatePass(later(6));
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+      expect(lines.join('\n')).toContain(
+        '#80: asked review-gates.yml to judge it again, the queue is frozen',
+      );
+      gatePass(later(12));
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+      delete world.variables!.FACTORY_MERGE_QUEUE_FREEZE;
+      gatePass(later(18));
+      world.variables!.FACTORY_MERGE_QUEUE_FREEZE = 'lead: again';
+      world.dispatched = [];
+      gatePass(later(24));
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+    });
+
+    test('a refresh GitHub refuses is tried again on the next pass', () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      world.variables!.FACTORY_MERGE_QUEUE_FREEZE = 'lead: incident';
+      world.dispatchFails = true;
+      expect(gatePass().failed).toBe(true);
+      world.dispatchFails = false;
+      gatePass(later(6));
+      expect(dispatches()).toEqual(['inputs[pr]=80', 'inputs[pr]=80']);
+      gatePass(later(12));
+      expect(dispatches()).toHaveLength(2);
+    });
+
+    test('with the queue off it merges by its own rules, refreshing passing checks once', () => {
+      delete world.variables;
+      mergeable(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      expect(gatePass()).toMatchObject({ merged: 80 });
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+      // No guard read while the queue is off.
+      expect(
+        world.calls.filter((call) =>
+          call.some((arg) => /environments|rulesets/.test(arg)),
+        ),
+      ).toEqual([]);
+    });
   });
 
   test('a freeze admits nothing and holds what is queued; its end lifts only its own holds', () => {

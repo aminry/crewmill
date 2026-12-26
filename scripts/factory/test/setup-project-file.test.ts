@@ -355,7 +355,13 @@ function mockGitHub(
 
 function harness(
   run: Runner,
-  options: { interactive?: boolean; typed?: string[]; home?: string } = {},
+  options: {
+    interactive?: boolean;
+    typed?: string[];
+    home?: string;
+    /** The factory setup runs from, when not this checkout: the npm package's copy. */
+    factoryRoot?: string;
+  } = {},
 ) {
   const home = options.home ?? testTempDir('setup-project-file-');
   const out: string[] = [];
@@ -368,7 +374,10 @@ function harness(
   const checkout = join(home, 'no-checkout');
   const steps: SetupStep[] = [
     createProjectStep({ checkout }) as SetupStep,
-    createProjectFileStep({ checkout }) as SetupStep,
+    createProjectFileStep({
+      checkout,
+      ...(options.factoryRoot ? { factoryRoot: options.factoryRoot } : {}),
+    }) as SetupStep,
   ];
   const io: SetupIo = {
     out: (line) => out.push(line),
@@ -480,6 +489,24 @@ describe('the starter project file', () => {
 });
 
 describe('project and project-file setup steps', () => {
+  test('from the npm package, the onboarding pull request names the package command and no registry package', async () => {
+    const gh = mockGitHub();
+    const h = harness(gh.run, {
+      interactive: true,
+      typed: ['', '', ''],
+      factoryRoot: testTempDir('setup-project-file-package-'),
+    });
+    expect(await runSetup(h.deps, options({ answers: { repo: REPO } }))).toBe(
+      1,
+    );
+    const pull = gh.writes.at(-1)!;
+    expect(`${pull.method} ${pull.path}`).toBe(`POST repos/${REPO}/pulls`);
+    expect(String(pull.body.body)).toContain(
+      "run setup again (the package's `crewmill setup`, the way this run was started, on a first install, else `crewmill setup`)",
+    );
+    expect(String(pull.body.body)).not.toMatch(/npx|npm /);
+  });
+
   test('onboard a repository with one CI workflow with no agent session, from what they detect', async () => {
     const gh = mockGitHub();
     const h = harness(gh.run, { interactive: true, typed: ['', '', ''] });
@@ -533,6 +560,9 @@ describe('project and project-file setup steps', () => {
       base: 'main',
     });
     expect(String(pull.body)).toContain('`CI result` passes on it');
+    expect(String(pull.body)).toContain(
+      'run setup again (`scripts/setup.sh` on a first install, else `crewmill setup`)',
+    );
 
     // The run stops at the open pull request, with the fix to apply.
     expect(output).toContain(

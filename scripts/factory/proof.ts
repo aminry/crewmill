@@ -113,8 +113,12 @@ function namingPulls(state: FactoryState) {
   });
 }
 
-/** Main's whole first-parent history: where each pull request landed, and the reverts. */
-function readMain(
+/**
+ * Main's whole first-parent history: where each pull request landed, and the
+ * reverts. Throws as `landedPulls` does; the backlog reads it for a landed
+ * prerequisite whether or not that landing names criteria.
+ */
+export function readMain(
   state: FactoryState,
   run: Runner,
   directory: string,

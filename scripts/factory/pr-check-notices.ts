@@ -122,6 +122,7 @@ const factoryListedChecks = FACTORY.requiredChecks
   .filter((name) => !factoryRequiredJobs.includes(name));
 const factoryJobs = [
   'Typecheck, lint and tests',
+  'Setup plan on Linux',
   'Contract projects',
   ...FACTORY.requiredChecks.map((check) => check.name),
 ];
@@ -885,12 +886,26 @@ function checksNotice(
   };
 }
 
-/** Require every admission job from the same PR-specific workflow and head. */
-export function greenPreQueueChecksSince(
+/** How a head's Pre-queue checks stand, by the newest decisive run of its Draft checks. */
+export interface PreQueueChecks {
+  result: Result;
+  /** When the earliest run read on the head was created: the manual command cutoff. */
+  since: number;
+  /** When the run that decided the result was created. */
+  decidedAt: number;
+  /** The deciding run. */
+  link: string;
+}
+
+/**
+ * Require every admission job from the same PR-specific workflow and head:
+ * the newest decisive run's result, or null while none decides it.
+ */
+export function preQueueChecks(
   run: Runner,
   pull: { number: number; headRefOid: string; headRefName: string },
   sharedBranch: boolean,
-): number | null {
+): PreQueueChecks | null {
   const product = {
     ...repositories[0]!,
     requiredJobs: [draftCheck, draftCoverage, preQueueCheck],
@@ -906,12 +921,28 @@ export function greenPreQueueChecksSince(
     sharedBranch,
     100,
   );
-  if (!complete || checkResult(api, product, runs)?.result !== 'green')
-    return null;
-  const start = Math.min(
+  if (!complete) return null;
+  const notice = checkResult(api, product, runs);
+  if (!notice) return null;
+  const since = Math.min(
     ...runs.map((run) => Date.parse(run.created_at ?? '')),
   );
-  return Number.isFinite(start) ? start : null;
+  const decidedAt = Date.parse(
+    runs.find(({ id }) => id === notice.runId)?.created_at ?? '',
+  );
+  return Number.isFinite(since) && Number.isFinite(decidedAt)
+    ? { result: notice.result, since, decidedAt, link: notice.link }
+    : null;
+}
+
+/** When the runs of a head whose Pre-queue checks are green started, or null. */
+export function greenPreQueueChecksSince(
+  run: Runner,
+  pull: { number: number; headRefOid: string; headRefName: string },
+  sharedBranch: boolean,
+): number | null {
+  const checks = preQueueChecks(run, pull, sharedBranch);
+  return checks?.result === 'green' ? checks.since : null;
 }
 
 /**

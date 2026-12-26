@@ -12,7 +12,9 @@
 #   install.sh
 #   install.sh --uninstall              removes the jobs and wrappers, keeps the log and state
 #
-# Run it from any checkout of this repository; running it again updates it all.
+# Run it from any checkout of this repository, or from the npm package's staged
+# copy (bin/crewmill.js), which clones the app from the repository its
+# package.json names; running it again updates it all.
 # The first install needs FACTORY_PRODUCT_REPO=<a checkout of the product repository>,
 # unless it replaces an app from before the split, which was such a worktree.
 set -euo pipefail
@@ -158,7 +160,11 @@ else
     fi
   }
   trap cleanup_candidate EXIT
-  git clone --quiet "$(git -C "$source" remote get-url origin)" "$candidate"
+  # The factory's repository: this checkout's origin, or the one the npm
+  # package's package.json names when setup runs from the package.
+  factory_origin=$(node --disable-warning=ExperimentalWarning --experimental-strip-types \
+    "$factory_scripts/project-cli.ts" factory-origin "$source")
+  git clone --quiet "$factory_origin" "$candidate"
   project_factory_base=$(project_default_branch "$factory_scripts" "$candidate")
   latest "$candidate" "$project_factory_base"
   ensure_factory_dependencies "$candidate"

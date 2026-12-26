@@ -5,7 +5,14 @@
 
 import { ago, until } from './time.js';
 
-const VIEWS = ['brief', 'landing', 'plan', 'log'];
+// The chat view is the page's own, filled in by chat.js, when the project has one.
+const VIEWS = [
+  'brief',
+  'landing',
+  'plan',
+  'log',
+  ...(document.getElementById('view-chat') ? ['chat'] : []),
+];
 const POLL_MS = 30_000;
 const CLOCK_MS = 30_000;
 

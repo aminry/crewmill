@@ -340,6 +340,32 @@ describe('a passkey yes from the dashboard', () => {
     expect(loadSetupState(h.home).approvals).toHaveLength(1);
   });
 
+  test('a run that stops before the changes keeps the passkey yes unused', async () => {
+    const made = { label: false };
+    const h = harness([settingsStep(made)], [key.ownerKey]);
+    const given = proof(key, { step: 'settings', digest: DIGEST });
+    const unconfirmed = apply('settings', DIGEST, given, { yes: false });
+    // Not in a terminal, then declined in one: both stop with no change.
+    expect(await runSetup(h.deps, unconfirmed)).toBe(2);
+    h.deps.io.interactive = true;
+    expect(await runSetup(h.deps, unconfirmed)).toBe(1);
+    expect(h.err).toEqual([
+      'setup: step settings has changes to make: run again with --yes to make them, or in a terminal to confirm',
+      "setup: stopped before settings's changes",
+    ]);
+    expect(h.gh).toEqual([]);
+    expect(loadSetupState(h.home).approvals).toEqual([]);
+    expect(await runSetup(h.deps, apply('settings', DIGEST, given))).toBe(0);
+    expect(made.label).toBe(true);
+    expect(loadSetupState(h.home).approvals).toEqual([
+      expect.objectContaining({
+        step: 'settings',
+        passkey: expect.objectContaining({ nonce: given.nonce }),
+        appliedAt: NOW.toISOString(),
+      }),
+    ]);
+  });
+
   test('owner keys that cannot be read stop the run before any step', async () => {
     const h = harness([settingsStep({ label: false })], [], OWNER, async () => {
       throw new Error(

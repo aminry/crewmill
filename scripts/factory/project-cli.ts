@@ -45,6 +45,17 @@ switch (process.argv[2]) {
       process.exitCode = 1;
     }
     break;
+  case 'factory-origin':
+    try {
+      if (!process.argv[3] || process.argv[4])
+        throw new Error('usage: project-cli.ts factory-origin <factory root>');
+      const { factoryOrigin } = await import('./factory-origin.ts');
+      process.stdout.write(factoryOrigin(process.argv[3]) + '\n');
+    } catch (error) {
+      process.stderr.write(`${(error as Error).message}\n`);
+      process.exitCode = 1;
+    }
+    break;
   case 'check-runtime': {
     const manifest = JSON.parse(
       readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
