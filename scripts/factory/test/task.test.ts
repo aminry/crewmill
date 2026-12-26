@@ -1,3 +1,4 @@
+import { publishOwnerItem, ownerInbox } from '../inbox.ts';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runner } from '../runner.ts';
@@ -249,6 +250,87 @@ describe('crewmill-task', () => {
     });
   });
 
+  test.each(['setup', 'signin'] as const)('verified %s completion', (kind) => {
+    const { paths } = setup();
+    const request = {
+      kind,
+      key: 'runtime',
+      question: 'Proceed?',
+      command: 'crewmill doctor',
+      blocks: ['runtime'],
+      preview: ['details'],
+      digest: kind === 'setup' ? 'abc' : undefined,
+    };
+    publishOwnerItem(paths, request);
+    const list = () => ownerInbox(current(paths));
+    expect(list()).toMatchObject([{ kind, question: 'Proceed?' }]);
+    if (kind === 'setup') {
+      publishOwnerItem(paths, { ...request, digest: 'old' }, true);
+      expect(list()).toHaveLength(1);
+    }
+    publishOwnerItem(paths, request, true);
+    expect(list()).toEqual([]);
+  });
+
+  test('owner hold follows the desk field', () => {
+    const { paths } = setup();
+    record(paths, () => ({
+      by: 'collector:backlog',
+      subject: 'issue:42',
+      op: 'set',
+      state: 'open',
+    }));
+    for (const reason of ['Waiting for owner', null]) {
+      const result = record(paths, () => ({
+        by: 'lead:12345678',
+        subject: 'issue:42',
+        op: 'set',
+        fields: { desk_handoff: reason },
+      }));
+      expect(result.written, JSON.stringify(result)).toBe(true);
+      expect(ownerInbox(current(paths)).map((item) => item.kind)).toEqual(
+        reason ? ['hold'] : [],
+      );
+    }
+  });
+
+  test.each(['decision', 'owner-msg'])('%s owner lifecycle', (kind) => {
+    const { task, paths } = setup('lead');
+    const id = kind + '-example';
+    expect(
+      task(
+        'decision',
+        id,
+        '--for',
+        'owner',
+        '--summary',
+        'Review the pending action.',
+        '--question',
+        'Proceed?',
+      ),
+    ).toBe(0);
+    const list = () => ownerInbox(current(paths), 'example', new Date());
+    expect(list()).toMatchObject([
+      {
+        id,
+        kind: kind === 'owner-msg' ? 'message' : 'decision',
+        question: 'Proceed?',
+      },
+    ]);
+    const errors: string[] = [];
+    expect(
+      run(['resolve', id, '--answer', 'yes'], {
+        paths,
+        env: {},
+        ownerShell: true,
+        out: () => {},
+        err: (line) => errors.push(line),
+        now: () => new Date('2026-12-01T14:01:00Z'),
+      }),
+      errors.join(),
+    ).toBe(0);
+    expect(list()).toEqual([]);
+  });
   test('a decision is answered once, by whoever rules it', () => {
     const { task, as, paths } = setup();
     expect(

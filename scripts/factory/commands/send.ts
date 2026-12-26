@@ -57,6 +57,28 @@ export default {
       role,
       words.join(' '),
     );
+    const message = words.join(' ').trim();
+    if (
+      sent.code === 0 &&
+      commandRole(role) === 'lead' &&
+      /^OWNER:\s*\S/.test(message)
+    ) {
+      const { randomUUID } = await import('node:crypto');
+      const { run } = await import('../task-main.ts');
+      return run(
+        [
+          'decision',
+          'owner-msg-' + randomUUID(),
+          '--for',
+          'owner',
+          '--question',
+          message,
+          '--summary',
+          'Reply to the message sent to the lead.',
+        ],
+        { paths, env: process.env, out: console.log, err: console.error },
+      );
+    }
     return sent.code;
   },
 } satisfies Command;
