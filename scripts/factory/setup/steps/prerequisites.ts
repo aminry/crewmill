@@ -16,6 +16,7 @@ import { homedir } from 'node:os';
 import { delimiter, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Runner } from '../../runner.ts';
+import { systemctlEnv } from '../../platform/systemd.ts';
 import { shellLine } from '../changes.ts';
 import {
   performAll,
@@ -25,9 +26,9 @@ import {
   type SetupStep,
 } from '../step.ts';
 
-const DEFAULT_NVMRC = fileURLToPath(
-  new URL('../../../../.nvmrc', import.meta.url),
-);
+/** This checkout of the factory, whose package.json pins its pnpm. */
+const FACTORY_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+const DEFAULT_NVMRC = join(FACTORY_ROOT, '.nvmrc');
 export const REQUIRED_GH_SCOPES = ['repo', 'workflow', 'read:org'] as const;
 
 export interface ToolStatus {
@@ -79,6 +80,8 @@ export interface PrerequisitesStepOptions {
   requiredScopes?: readonly string[];
   /** Override resolved `node` executable path, for tests. */
   nodeBinaryPath?: string | null;
+  /** The factory checkout the pnpm probe runs in; this one by default. */
+  factoryRoot?: string;
 }
 
 type Semver = readonly [number, number, number];
@@ -108,6 +111,7 @@ function versionOf(
   command: string,
   args = ['--version'],
   env?: NodeJS.ProcessEnv,
+  cwd?: string,
 ): {
   installed: boolean;
   version: string | null;
@@ -115,6 +119,7 @@ function versionOf(
   const result = run(command, args, {
     timeoutMs: 10_000,
     ...(env ? { env } : {}),
+    ...(cwd ? { cwd } : {}),
   });
   if (result.code !== 0) return { installed: false, version: null };
   const text = `${result.stdout}\n${result.stderr}`;
@@ -286,7 +291,10 @@ function detectAll(
     const shown = context.run(
       'systemctl',
       ['--user', 'show', '--property=Version'],
-      { timeoutMs: 10_000, env: context.env },
+      {
+        timeoutMs: 10_000,
+        env: systemctlEnv(context.env, context.uid ?? process.getuid?.() ?? 0),
+      },
     );
     version =
       shown.code === 0
@@ -315,8 +323,9 @@ function detectAll(
     brewFormula: string,
     checkVersion?: (version: string | null) => { ok: boolean; note?: string },
     env?: NodeJS.ProcessEnv,
+    cwd?: string,
   ): ToolStatus => {
-    const probe = versionOf(context.run, name, ['--version'], env);
+    const probe = versionOf(context.run, name, ['--version'], env, cwd);
     const install = isMac
       ? { command: 'brew', args: ['install', brewFormula] }
       : null;
@@ -415,18 +424,31 @@ function detectAll(
   };
   // Disable Corepack network downloads and pnpm auto-download so probing stays read-only.
   const userHome = context.env.HOME || homedir();
+  const cacheHome = context.env.XDG_CACHE_HOME?.startsWith('/')
+    ? context.env.XDG_CACHE_HOME
+    : join(userHome, '.cache');
   const hasCorepackCache =
     Boolean(
       context.env.COREPACK_HOME && existsSync(context.env.COREPACK_HOME),
     ) ||
-    existsSync(join(userHome, '.cache', 'node', 'corepack')) ||
-    existsSync(join(userHome, 'Library', 'Caches', 'node', 'corepack'));
-  const pnpm = simpleTool('pnpm', 'pnpm', undefined, {
-    ...context.env,
-    COREPACK_ENABLE_NETWORK: '0',
-    ...(hasCorepackCache ? {} : { COREPACK_HOME: '/dev/null' }),
-    npm_config_manage_package_manager_versions: 'false',
-  });
+    existsSync(join(cacheHome, 'node', 'corepack')) ||
+    (isMac &&
+      existsSync(join(userHome, 'Library', 'Caches', 'node', 'corepack')));
+  // From the factory checkout: Corepack runs the pnpm version that the
+  // package.json of the folder it runs in pins, and elsewhere wants its latest,
+  // which it may not download here.
+  const pnpm = simpleTool(
+    'pnpm',
+    'pnpm',
+    undefined,
+    {
+      ...context.env,
+      COREPACK_ENABLE_NETWORK: '0',
+      ...(hasCorepackCache ? {} : { COREPACK_HOME: '/dev/null' }),
+      npm_config_manage_package_manager_versions: 'false',
+    },
+    options.factoryRoot ?? FACTORY_ROOT,
+  );
   const python3 = simpleTool('python3', 'python3', (version) => {
     const semver = version ? parseSemver(version) : null;
     return semver && semver[0] === 3
