@@ -1,0 +1,423 @@
+// The turn-host seam (docs/plans/remote-runtime.md, "The turn-host seam"):
+// every spawn, signal, process listing and git call the standalone supervisor
+// makes goes through one `TurnHost`, so the same supervisor can run a
+// session's turns on the installation's own host or, in a later step, on a
+// remote host through its runner. The supervisor keeps every record; a host
+// only runs turns, says whether they still run, signals them and runs git.
+//
+// The local host here is the code the supervisor ran before the seam: a turn
+// is a provider CLI in its own process group (spawned `detached`), with its
+// output going straight to files in the session's turn folder, found again by
+// its pid, checked against its command line.
+import { execFileSync, spawn } from 'node:child_process';
+import { closeSync, openSync } from 'node:fs';
+import { join } from 'node:path';
+import { processStart } from '../../lock.ts';
+import { realRunner, type RunResult, type Runner } from '../../runner.ts';
+import { SESSION_ID_VARIABLES } from '../runtime.ts';
+import type { ProviderAdapter } from './adapter.ts';
+import { writeWhole, type SessionStore } from './store.ts';
+
+/** The installation's own host, always there. */
+export const LOCAL_HOST = 'local';
+
+/** A turn the supervisor's record names: the session, its number, and the CLI's pid on the host. */
+export interface TurnRef {
+  session: string;
+  n: number;
+  pid: number;
+}
+
+/** What starting one turn hands its host, as data. */
+export interface TurnLaunch {
+  session: string;
+  n: number;
+  /** The adapter whose `turnEnv` builds the turn's environment on the host. */
+  provider: string;
+  command: string;
+  args: readonly string[];
+  cwd: string;
+  /**
+   * The session's variables, as `launchVariables` leaves them for the host:
+   * every one on the local host, only the allow-listed ones on a remote host.
+   */
+  variables: Record<string, string>;
+  /** The adapter's variables from the turn itself (`turnVariables`), over the environment. */
+  turnVariables: Record<string, string>;
+  /** Files the host writes before the CLI starts, by their paths there: the role's MCP file and the standard input. */
+  files: readonly { path: string; text: string }[];
+  /** The file the CLI's standard input comes from, one of `files`. */
+  stdin: string;
+  /** The turn's folder on the host, where the CLI's output and standard error go. */
+  folder: string;
+}
+
+export type TurnStart = { pid: number } | { error: string };
+
+export interface TurnHost {
+  /** The host's ID in records and listings; `local` for the installation's own. */
+  readonly name: string;
+  /**
+   * The scratch root a session there gets as `FACTORY_SCRATCH`, for a remote
+   * host; the local host leaves the session's own.
+   */
+  readonly scratch?: string;
+  /** A session's folder as the host's CLI sees it: a file in it on a turn's command line marks the CLI as the session's. */
+  sessionFolder(session: string): string;
+  /** The role's MCP file of a session, as the host's CLI sees it. */
+  mcpConfigPath(session: string): string;
+  /**
+   * A turn's own folder, as the host's CLI sees it: inside the session's
+   * folder, since a file an adapter names in it may be the only path on the
+   * CLI's command line that marks it as the session's.
+   */
+  turnFolder(session: string, n: number): string;
+  /** Why the host cannot run this provider's turns for a session with these variables, from what the CLI would load there; null when it can. */
+  refusal(provider: string, variables: Record<string, string>): string | null;
+  /** Start a turn's CLI; the error when none started. */
+  start(launch: TurnLaunch): TurnStart;
+  /**
+   * Whether each turn's CLI still runs, in order. Called once a tick, with no
+   * turns too: a host also sends SIGKILL then to what a SIGTERM reached below
+   * a stopped CLI once the grace period has passed, whatever its CLI did.
+   */
+  poll(turns: readonly TurnRef[]): boolean[];
+  /**
+   * Signal a running turn's process group and every process below its CLI. A
+   * SIGTERM's reach gets SIGKILL after the grace period (`poll`).
+   */
+  signal(turn: TurnRef, signal: 'SIGTERM' | 'SIGKILL'): void;
+  /** A turn's CLI has ended: whatever it left in its group goes, when the host saw that CLI itself. */
+  finish(turn: TurnRef): void;
+  /** The process group leaders whose command line names a session's folder (adoption); throws when it cannot tell. */
+  leaders(session: string): number[];
+  /** Git in a clone or worktree there. */
+  git(cwd: string, args: readonly string[]): RunResult;
+}
+
+/**
+ * Variables that name a session of another runtime (a supervisor started
+ * from a Paseo agent's shell has them): a turn must not pass for that
+ * session, so a `crewmill verdict` it runs names its own (`CREWMILL_SESSION_ID`).
+ */
+const FOREIGN_SESSION = [
+  ...SESSION_ID_VARIABLES.filter((name) => name !== 'CREWMILL_SESSION_ID'),
+  'PASEO_AGENT_CWD',
+  'PASEO_WORKSPACE_ID',
+];
+
+/** A session's own variables for its turns: its spec's, with its identity on this runtime. */
+export function sessionVariables(record: {
+  id: string;
+  env?: Record<string, string>;
+}): Record<string, string> {
+  return {
+    ...record.env,
+    CREWMILL_RUNTIME: 'standalone',
+    CREWMILL_SESSION_ID: record.id,
+  };
+}
+
+/** A turn's environment: the adapter's, with only this session's identity. */
+export function turnEnvironment(
+  adapter: ProviderAdapter,
+  base: NodeJS.ProcessEnv,
+  record: { id: string; env?: Record<string, string> },
+): NodeJS.ProcessEnv {
+  return hostEnvironment(adapter, base, sessionVariables(record));
+}
+
+function hostEnvironment(
+  adapter: ProviderAdapter,
+  base: NodeJS.ProcessEnv,
+  variables: Record<string, string>,
+): NodeJS.ProcessEnv {
+  const env = adapter.turnEnv(base, variables);
+  for (const name of FOREIGN_SESSION) delete env[name];
+  return env;
+}
+
+/**
+ * The only session variables a turn on a remote host gets: its identity, its
+ * relay token, its role and its scratch root (as the host's path). The host
+ * builds the rest of the turn's environment from its own user's, so the
+ * supervisor's environment (provider keys, a token exported to its job) and
+ * the spec's other variables (installation paths such as `FACTORY_HOME`)
+ * stay on the installation.
+ */
+export const REMOTE_SESSION_VARIABLES = [
+  'CREWMILL_SESSION_ID',
+  'CREWMILL_RUNTIME',
+  'CREWMILL_RELAY_TOKEN',
+  'FACTORY_AGENT_ROLE',
+  'FACTORY_SCRATCH',
+] as const;
+
+/** A session's variables as a turn on this host gets them. */
+export function launchVariables(
+  host: Pick<TurnHost, 'name' | 'scratch'>,
+  variables: Record<string, string>,
+): Record<string, string> {
+  if (host.name === LOCAL_HOST) return { ...variables };
+  const kept: Record<string, string> = {};
+  for (const name of REMOTE_SESSION_VARIABLES)
+    if (Object.hasOwn(variables, name)) kept[name] = variables[name]!;
+  // The installation's scratch root means nothing there: the host's own, or none.
+  if (kept.FACTORY_SCRATCH !== undefined) {
+    if (host.scratch) kept.FACTORY_SCRATCH = host.scratch;
+    else delete kept.FACTORY_SCRATCH;
+  }
+  return kept;
+}
+
+/** A process's full command line as `ps` prints it, or '' when it is gone. */
+export function processCommand(pid: number): string {
+  try {
+    return execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Signal a turn's process group; false when nothing in it can take one. macOS
+ * answers EPERM for a group whose only member is an exited CLI not yet reaped.
+ */
+export function signalGroup(pid: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH' || code === 'EPERM') return false;
+    throw error;
+  }
+}
+
+/** Every process below `pid`, by parent pid, as `ps` lists them now. */
+export function descendants(pid: number): number[] {
+  let table: string;
+  try {
+    table = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch {
+    return [];
+  }
+  const children = new Map<number, number[]>();
+  for (const line of table.split('\n')) {
+    const [child, parent] = line.trim().split(/\s+/).map(Number);
+    if (!child || !parent) continue;
+    children.set(parent, [...(children.get(parent) ?? []), child]);
+  }
+  const found: number[] = [];
+  const queue = [...(children.get(pid) ?? [])];
+  while (queue.length) {
+    const next = queue.shift()!;
+    if (found.includes(next)) continue;
+    found.push(next);
+    queue.push(...(children.get(next) ?? []));
+  }
+  return found;
+}
+
+/**
+ * Signal a running turn: its CLI's process group, and every process below the
+ * CLI, since a CLI may run its tools in groups of their own (Claude Code does).
+ * Call it only for a CLI just checked to be the turn's own.
+ */
+export function signalTurn(pid: number, signal: NodeJS.Signals): number[] {
+  const below = descendants(pid);
+  signalGroup(pid, signal);
+  const reached: number[] = [];
+  for (const child of below)
+    try {
+      process.kill(child, signal);
+      reached.push(child);
+    } catch {
+      // Gone already, or no longer ours to signal.
+    }
+  return reached;
+}
+
+/**
+ * The process group leaders whose command line holds `marker`, as `ps` lists
+ * them now: a turn's CLI leads its own group (spawned `detached`), and its
+ * command line names a file in its session's folder. Throws when `ps` cannot
+ * list them, since an empty answer would read as no CLI running.
+ */
+export function groupLeadersNaming(marker: string): number[] {
+  const table = execFileSync('ps', ['-A', '-ww', '-o', 'pid=,pgid=,command='], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const found: number[] = [];
+  for (const line of table.split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (match && match[1] === match[2] && match[3]!.includes(marker))
+      found.push(Number(match[1]));
+  }
+  return found;
+}
+
+function exists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** How long a stopped turn's group gets between SIGTERM and SIGKILL. */
+export const STOP_GRACE_MS = 10_000;
+
+export interface LocalTurnHostOptions {
+  /** The installation's session store: the local host's paths are its folders. */
+  store: Pick<SessionStore, 'folder' | 'mcpConfigPath' | 'turnPath'>;
+  /** The environment turns start from; the session's own variables go on top. */
+  env: NodeJS.ProcessEnv;
+  adapters: Record<string, ProviderAdapter>;
+  now?: () => Date;
+  stopGraceMs?: number;
+  /** A process's full command line, or '' when it has none. */
+  processCommand?: (pid: number) => string;
+  /** The group leaders whose command line holds a marker (`groupLeadersNaming`); throws when it cannot tell. */
+  groupLeaders?: (marker: string) => number[];
+  /** Runs git. */
+  run?: Runner;
+}
+
+/** The installation's own host: today's processes, in its own session folders. */
+export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
+  const { store, env: base, adapters } = options;
+  const now = options.now ?? (() => new Date());
+  const stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
+  const command = options.processCommand ?? processCommand;
+  const groupLeaders = options.groupLeaders ?? groupLeadersNaming;
+  const run = options.run ?? realRunner;
+  /**
+   * The turn pids this host has seen alive as their CLI. Only these groups get
+   * a signal when their CLI has ended: a pid seen only in a record may belong
+   * to another process by now.
+   */
+  const seen = new Set<number>();
+  /**
+   * Processes below a stopped turn's CLI that SIGTERM reached, each with its
+   * start time: a tool may ignore SIGTERM after its CLI has exited and been
+   * reparented, where `descendants` no longer finds it, so it gets SIGKILL
+   * at the end of the grace period whatever its CLI did.
+   */
+  const stopping: { pid: number; start: string; killAt: number }[] = [];
+  const marker = (session: string) => `${store.folder(session)}/`;
+  const adapter = (provider: string) => {
+    const found = adapters[provider];
+    if (!found)
+      throw new Error(`no standalone adapter runs provider ${provider}`);
+    return found;
+  };
+
+  /** SIGKILL what SIGTERM reached below a stopped CLI and still runs past the grace period. */
+  const killLeftovers = () => {
+    const at = now().getTime();
+    for (const entry of [...stopping]) {
+      if (at < entry.killAt) continue;
+      stopping.splice(stopping.indexOf(entry), 1);
+      // The same process: a pid reused since has another start time.
+      if (!entry.start || processStart(entry.pid) !== entry.start) continue;
+      try {
+        process.kill(entry.pid, 'SIGKILL');
+      } catch {
+        // Gone already.
+      }
+    }
+  };
+
+  return {
+    name: LOCAL_HOST,
+    sessionFolder: (session) => store.folder(session),
+    mcpConfigPath: (session) => store.mcpConfigPath(session),
+    turnFolder: (session, n) => store.turnPath(session, n),
+
+    refusal(provider, variables) {
+      // The CLI's own environment, the session's variables (`HOME` included)
+      // over the supervisor's, is what decides what it loads.
+      const one = adapter(provider);
+      return one.hostRefusal(hostEnvironment(one, base, variables));
+    },
+
+    start(launch) {
+      const env = {
+        ...hostEnvironment(adapter(launch.provider), base, launch.variables),
+        ...launch.turnVariables,
+      };
+      for (const file of launch.files) writeWhole(file.path, file.text);
+      const input = openSync(launch.stdin, 'r');
+      const output = openSync(join(launch.folder, 'output.jsonl'), 'a', 0o600);
+      const errors = openSync(join(launch.folder, 'stderr.log'), 'a', 0o600);
+      try {
+        const child = spawn(launch.command, [...launch.args], {
+          cwd: launch.cwd,
+          env,
+          detached: true,
+          stdio: [input, output, errors],
+        });
+        child.on('error', () => {});
+        child.unref();
+        if (!child.pid) return { error: '' };
+        seen.add(child.pid);
+        return { pid: child.pid };
+      } catch (error) {
+        return { error: (error as Error).message };
+      } finally {
+        closeSync(input);
+        closeSync(output);
+        closeSync(errors);
+      }
+    },
+
+    poll(turns) {
+      killLeftovers();
+      return turns.map((turn) => {
+        // Alive and still that CLI, whose command line names a file in the
+        // session's folder (every adapter's turn does: Claude Code's MCP
+        // config, Codex's last message, Antigravity's log), since a
+        // provider's own session ID is not known before a first turn.
+        const alive =
+          exists(turn.pid) && command(turn.pid).includes(marker(turn.session));
+        if (alive) seen.add(turn.pid);
+        return alive;
+      });
+    },
+
+    signal(turn, signal) {
+      const reached = signalTurn(turn.pid, signal);
+      if (signal !== 'SIGTERM') return;
+      const killAt = now().getTime() + stopGraceMs;
+      for (const pid of reached)
+        stopping.push({ pid, start: processStart(pid), killAt });
+    },
+
+    finish(turn) {
+      // Whatever the CLI started and left behind goes with it, when this
+      // host saw the CLI itself (so the group is still the turn's).
+      if (seen.delete(turn.pid)) signalGroup(turn.pid, 'SIGKILL');
+    },
+
+    leaders(session) {
+      const found = groupLeaders(marker(session));
+      // Each was seen alive as a group leader naming the session's folder.
+      for (const pid of found) seen.add(pid);
+      return found;
+    },
+
+    git: (cwd, args) =>
+      run('git', ['-C', cwd, ...args], { timeoutMs: 120_000 }),
+  };
+}

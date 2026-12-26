@@ -21,12 +21,13 @@
 //   messages back to the inbox once. A turn that took messages but that no
 //   record names (a supervisor stopped as it spawned the CLI) is adopted
 //   when its CLI still runs, and its messages go back when none does.
-import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, openSync, readFileSync, renameSync } from 'node:fs';
+// - Every spawn, signal, process listing and git call goes through the
+//   supervisor's turn host (turn-host.ts): the installation's own, or, in a
+//   later step, a remote host's runner.
+import { readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
-import { processStart, takeLock } from '../../lock.ts';
-import { realRunner, type Runner } from '../../runner.ts';
-import { SESSION_ID_VARIABLES } from '../runtime.ts';
+import { takeLock } from '../../lock.ts';
+import type { Runner } from '../../runner.ts';
 import { settleArchivedWorkspace } from './archive.ts';
 import {
   UUID,
@@ -51,37 +52,26 @@ import {
   type SessionStore,
   type TurnOutcome,
 } from './store.ts';
+import {
+  createLocalTurnHost,
+  launchVariables,
+  sessionVariables,
+  STOP_GRACE_MS,
+  type TurnHost,
+  type TurnRef,
+} from './turn-host.ts';
 import { addTokens, costGrowth, turnTokens } from './usage.ts';
 import { createWorkspaceStore, type WorkspaceStore } from './workspaces.ts';
 
-/**
- * Variables that name a session of another runtime (a supervisor started
- * from a Paseo agent's shell has them): a turn must not pass for that
- * session, so a `crewmill verdict` it runs names its own (`CREWMILL_SESSION_ID`).
- */
-const FOREIGN_SESSION = [
-  ...SESSION_ID_VARIABLES.filter((name) => name !== 'CREWMILL_SESSION_ID'),
-  'PASEO_AGENT_CWD',
-  'PASEO_WORKSPACE_ID',
-];
-
-/** A turn's environment: the adapter's, with only this session's identity. */
-export function turnEnvironment(
-  adapter: ProviderAdapter,
-  base: NodeJS.ProcessEnv,
-  record: Pick<SessionRecord, 'id' | 'env'>,
-): NodeJS.ProcessEnv {
-  const env = adapter.turnEnv(base, {
-    ...record.env,
-    CREWMILL_RUNTIME: 'standalone',
-    CREWMILL_SESSION_ID: record.id,
-  });
-  for (const name of FOREIGN_SESSION) delete env[name];
-  return env;
-}
-
-/** How long a stopped turn's group gets between SIGTERM and SIGKILL. */
-export const STOP_GRACE_MS = 10_000;
+export {
+  descendants,
+  groupLeadersNaming,
+  processCommand,
+  signalGroup,
+  signalTurn,
+  STOP_GRACE_MS,
+  turnEnvironment,
+} from './turn-host.ts';
 
 /** The note a turn's prompt starts with when it carries messages a lost turn handed back. */
 export const REDELIVERY_NOTE =
@@ -96,119 +86,20 @@ export interface SupervisorOptions {
   command?: (adapter: ProviderAdapter) => string;
   now?: () => Date;
   stopGraceMs?: number;
-  /** A process's full command line, or '' when it has none. */
+  /**
+   * The host every turn runs on, and that runs git for archived sessions'
+   * worktrees; the installation's own (`createLocalTurnHost`, with the
+   * options below) when omitted.
+   */
+  host?: TurnHost;
+  /** A process's full command line, or '' when it has none (the local host). */
   processCommand?: (pid: number) => string;
-  /** The group leaders whose command line holds a marker (`groupLeadersNaming`); throws when it cannot tell. */
+  /** The group leaders whose command line holds a marker (`groupLeadersNaming`); throws when it cannot tell (the local host). */
   groupLeaders?: (marker: string) => number[];
   /** Where the supervisor's own lines go. */
   say?: (line: string) => void;
-  /** Runs git for archived sessions' worktrees. */
+  /** Runs git for archived sessions' worktrees (the local host). */
   run?: Runner;
-}
-
-/** A process's full command line as `ps` prints it, or '' when it is gone. */
-export function processCommand(pid: number): string {
-  try {
-    return execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-  } catch {
-    return '';
-  }
-}
-
-/**
- * Signal a turn's process group; false when nothing in it can take one. macOS
- * answers EPERM for a group whose only member is an exited CLI not yet reaped.
- */
-export function signalGroup(pid: number, signal: NodeJS.Signals): boolean {
-  try {
-    process.kill(-pid, signal);
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ESRCH' || code === 'EPERM') return false;
-    throw error;
-  }
-}
-
-/** Every process below `pid`, by parent pid, as `ps` lists them now. */
-export function descendants(pid: number): number[] {
-  let table: string;
-  try {
-    table = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 16 * 1024 * 1024,
-    });
-  } catch {
-    return [];
-  }
-  const children = new Map<number, number[]>();
-  for (const line of table.split('\n')) {
-    const [child, parent] = line.trim().split(/\s+/).map(Number);
-    if (!child || !parent) continue;
-    children.set(parent, [...(children.get(parent) ?? []), child]);
-  }
-  const found: number[] = [];
-  const queue = [...(children.get(pid) ?? [])];
-  while (queue.length) {
-    const next = queue.shift()!;
-    if (found.includes(next)) continue;
-    found.push(next);
-    queue.push(...(children.get(next) ?? []));
-  }
-  return found;
-}
-
-/**
- * Signal a running turn: its CLI's process group, and every process below the
- * CLI, since a CLI may run its tools in groups of their own (Claude Code does).
- * Call it only for a CLI just checked to be the turn's own.
- */
-export function signalTurn(pid: number, signal: NodeJS.Signals): number[] {
-  const below = descendants(pid);
-  signalGroup(pid, signal);
-  const reached: number[] = [];
-  for (const child of below)
-    try {
-      process.kill(child, signal);
-      reached.push(child);
-    } catch {
-      // Gone already, or no longer ours to signal.
-    }
-  return reached;
-}
-
-/**
- * The process group leaders whose command line holds `marker`, as `ps` lists
- * them now: a turn's CLI leads its own group (spawned `detached`), and its
- * command line names a file in its session's folder. Throws when `ps` cannot
- * list them, since an empty answer would read as no CLI running.
- */
-export function groupLeadersNaming(marker: string): number[] {
-  const table = execFileSync('ps', ['-A', '-ww', '-o', 'pid=,pgid=,command='], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  const found: number[] = [];
-  for (const line of table.split('\n')) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
-    if (match && match[1] === match[2] && match[3]!.includes(marker))
-      found.push(Number(match[1]));
-  }
-  return found;
-}
-
-function exists(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
 }
 
 /**
@@ -256,59 +147,55 @@ export class Supervisor {
   readonly store: SessionStore;
   private readonly workspaces: WorkspaceStore;
   private readonly home: string;
-  private readonly env: NodeJS.ProcessEnv;
   private readonly adapters: Record<string, ProviderAdapter>;
   private readonly command: (adapter: ProviderAdapter) => string;
   private readonly now: () => Date;
   private readonly stopGraceMs: number;
-  private readonly processCommand: (pid: number) => string;
-  private readonly groupLeaders: (marker: string) => number[];
+  /** Where every turn runs, and every process and git call goes. */
+  private readonly host: TurnHost;
   private readonly say: (line: string) => void;
-  /**
-   * The turn pids this supervisor has seen alive as their CLI. Only these
-   * groups get a signal when their CLI has ended: a pid seen only in a record
-   * may belong to another process by now.
-   */
-  private readonly seen = new Set<number>();
-  /**
-   * Processes below a stopped turn's CLI that SIGTERM reached, each with its
-   * start time: a tool may ignore SIGTERM after its CLI has exited and been
-   * reparented, where `descendants` no longer finds it, so it gets SIGKILL
-   * at the end of the grace period whatever its CLI did.
-   */
-  private readonly stopping: { pid: number; start: string; killAt: number }[] =
-    [];
-  /** The turn pids already sent SIGKILL, so it is sent and logged once. */
-  private readonly killed = new Set<number>();
+  /** The turns already sent SIGKILL (`<session>/<n>`), so it is sent and logged once. */
+  private readonly killed = new Set<string>();
   /** The roles file's last error, so it is said once. */
   private rolesError: string | undefined;
 
   constructor(options: SupervisorOptions) {
     this.home = options.home;
-    this.env = options.env ?? process.env;
+    const env = options.env ?? process.env;
     this.now = options.now ?? (() => new Date());
     this.store = createSessionStore({
       home: options.home,
-      env: this.env,
-      now: this.now,
-    });
-    this.workspaces = createWorkspaceStore({
-      home: options.home,
-      run: options.run ?? realRunner,
-      env: this.env,
+      env,
       now: this.now,
     });
     this.adapters = options.adapters ?? STANDALONE_ADAPTERS;
     this.command = options.command ?? ((adapter) => adapter.command);
     this.stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
-    this.processCommand = options.processCommand ?? processCommand;
-    this.groupLeaders = options.groupLeaders ?? groupLeadersNaming;
+    this.host =
+      options.host ??
+      createLocalTurnHost({
+        store: this.store,
+        env,
+        adapters: this.adapters,
+        now: this.now,
+        stopGraceMs: this.stopGraceMs,
+        ...(options.processCommand
+          ? { processCommand: options.processCommand }
+          : {}),
+        ...(options.groupLeaders ? { groupLeaders: options.groupLeaders } : {}),
+        ...(options.run ? { run: options.run } : {}),
+      });
+    this.workspaces = createWorkspaceStore({
+      home: options.home,
+      git: (cwd, args) => this.host.git(cwd, args),
+      env,
+      now: this.now,
+    });
     this.say = options.say ?? ((line) => console.log(line));
   }
 
   /** One pass over every session: end, stop and start turns as their state says. */
   tick(): void {
-    this.killLeftovers();
     let roles: RolesFile | Error;
     try {
       roles = readRolesFile(this.home);
@@ -325,12 +212,36 @@ export class Supervisor {
             record,
             roles instanceof Error ? undefined : roles,
           );
-        if (record.turn) record = this.watchTurn(record);
         records.set(id, record);
       } catch (error) {
         this.say(`session ${id}: ${(error as Error).message}`);
       }
     }
+    // One poll covers every running turn (and the host's own timers, so it
+    // runs with none too); a turn it cannot answer for stays as recorded,
+    // counted as running, until a poll does.
+    const running = [...records.values()].filter((record) => record.turn);
+    let alive: boolean[] | undefined;
+    try {
+      alive = this.host.poll(running.map((record) => this.turnRef(record)));
+      // A turn the answer leaves out is not one whose CLI has ended.
+      if (alive.length !== running.length)
+        throw new Error(
+          `answered for ${alive.length} of ${running.length} running turns`,
+        );
+    } catch (error) {
+      alive = undefined;
+      this.say(`host ${this.host.name}: ${(error as Error).message}`);
+    }
+    if (alive)
+      running.forEach((record, at) => {
+        try {
+          records.set(record.id, this.watchTurn(record, alive[at]!));
+        } catch (error) {
+          records.delete(record.id);
+          this.say(`session ${record.id}: ${(error as Error).message}`);
+        }
+      });
     if (roles instanceof Error) {
       // Said once, not every tick, until the file changes or is fixed.
       if (roles.message !== this.rolesError)
@@ -341,7 +252,7 @@ export class Supervisor {
       return;
     }
     this.rolesError = undefined;
-    let running = [...records.values()].filter((record) => record.turn).length;
+    let turns = [...records.values()].filter((record) => record.turn).length;
     // Free slots go to the sessions whose oldest waiting message is oldest
     // (inbox file names start with their time), so none waits behind the rest;
     // an interactive session (the lead the owner talks to) goes first and
@@ -362,9 +273,9 @@ export class Supervisor {
         a.first.localeCompare(b.first),
     );
     for (const { record } of waiting) {
-      if (running >= roles.maxTurns && !record.interactive) break;
+      if (turns >= roles.maxTurns && !record.interactive) break;
       try {
-        if (this.startTurn(record, roles)) running++;
+        if (this.startTurn(record, roles)) turns++;
       } catch (error) {
         this.say(`session ${record.id}: ${(error as Error).message}`);
       }
@@ -433,7 +344,7 @@ export class Supervisor {
     // Unsettled when it cannot be told which process is the turn's CLI: a
     // listing that failed, or more than one leader naming the folder (someone
     // following a turn's output), so neither a second CLI nor the wrong one.
-    const leaders = this.groupLeaders(`${this.store.folder(record.id)}/`);
+    const leaders = this.host.leaders(record.id);
     if (leaders.length > 1)
       throw new Error(
         `turn ${n} was never recorded, and processes ${leaders.join(', ')} all name the session's folder, so none is adopted as its CLI`,
@@ -449,7 +360,6 @@ export class Supervisor {
       );
       return this.store.read(record.id);
     }
-    this.seen.add(pid);
     const startedAt = this.now();
     const minutes = roles
       ? roleConfig(roles, record.role).turnMinutes
@@ -497,33 +407,9 @@ export class Supervisor {
     );
   }
 
-  /** SIGKILL what SIGTERM reached below a stopped CLI and still runs past the grace period. */
-  private killLeftovers(): void {
-    const now = this.now().getTime();
-    for (const entry of [...this.stopping]) {
-      if (now < entry.killAt) continue;
-      this.stopping.splice(this.stopping.indexOf(entry), 1);
-      // The same process: a pid reused since has another start time.
-      if (!entry.start || processStart(entry.pid) !== entry.start) continue;
-      try {
-        process.kill(entry.pid, 'SIGKILL');
-      } catch {
-        // Gone already.
-      }
-    }
-  }
-
-  /**
-   * Whether the turn's CLI still runs: its pid is alive and is still that CLI,
-   * whose command line names a file in the session's folder (every adapter's
-   * turn does: Claude Code's MCP config, Codex's last message, Antigravity's
-   * log), since a provider's own session ID is not known before a first turn.
-   */
-  private leaderAlive(record: SessionRecord, turn: ActiveTurn): boolean {
-    if (!exists(turn.pid)) return false;
-    return this.processCommand(turn.pid).includes(
-      `${this.store.folder(record.id)}/`,
-    );
+  /** The turn a record names, as its host knows it. */
+  private turnRef(record: SessionRecord): TurnRef {
+    return { session: record.id, n: record.turn!.n, pid: record.turn!.pid };
   }
 
   private stopTurn(
@@ -531,9 +417,7 @@ export class Supervisor {
     why: NonNullable<ActiveTurn['stopping']>['why'],
   ): SessionRecord {
     const turn = record.turn!;
-    const killAt = this.now().getTime() + this.stopGraceMs;
-    for (const pid of signalTurn(turn.pid, 'SIGTERM'))
-      this.stopping.push({ pid, start: processStart(pid), killAt });
+    this.host.signal(this.turnRef(record), 'SIGTERM');
     this.store.log(
       record.id,
       `turn ${turn.n}: ${why}, SIGTERM to its process group and the processes below it`,
@@ -551,19 +435,22 @@ export class Supervisor {
     );
   }
 
-  /** Check a running turn: end it when its CLI is gone, stop it when it must stop. */
-  private watchTurn(record: SessionRecord): SessionRecord {
+  /**
+   * Check a running turn, by whether its host says its CLI still runs: end it
+   * when its CLI is gone, stop it when it must stop.
+   */
+  private watchTurn(record: SessionRecord, alive: boolean): SessionRecord {
     const turn = record.turn!;
-    if (!this.leaderAlive(record, turn)) return this.endTurn(record);
-    this.seen.add(turn.pid);
+    if (!alive) return this.endTurn(record);
     const now = this.now().getTime();
+    const key = `${record.id}/${turn.n}`;
     if (turn.stopping) {
       if (
         now - Date.parse(turn.stopping.at) >= this.stopGraceMs &&
-        !this.killed.has(turn.pid)
+        !this.killed.has(key)
       ) {
-        this.killed.add(turn.pid);
-        signalTurn(turn.pid, 'SIGKILL');
+        this.killed.add(key);
+        this.host.signal(this.turnRef(record), 'SIGKILL');
         this.store.log(
           record.id,
           `turn ${turn.n}: SIGKILL to its process group and the processes below it`,
@@ -586,10 +473,8 @@ export class Supervisor {
   /** A turn's CLI has ended: read its output, settle the record, hand back what a lost turn took. */
   private endTurn(record: SessionRecord): SessionRecord {
     const turn = record.turn!;
-    // Whatever the CLI started and left behind goes with it, when this
-    // supervisor saw the CLI itself (so the group is still the turn's).
-    if (this.seen.delete(turn.pid)) signalGroup(turn.pid, 'SIGKILL');
-    this.killed.delete(turn.pid);
+    this.host.finish(this.turnRef(record));
+    this.killed.delete(`${record.id}/${turn.n}`);
     const folder = this.store.turnPath(record.id, turn.n);
     const adapter = this.adapters[record.entry.provider];
     const endedAt = this.now().toISOString();
@@ -768,16 +653,20 @@ export class Supervisor {
       );
     const n = record.turns + 1;
     const role = roleConfig(roles, record.role);
-    // The CLI's own environment, the session's variables (`HOME` included)
-    // over the supervisor's, is what decides what it loads.
-    const env = turnEnvironment(adapter, this.env, record);
-    const hostRefusal = adapter.hostRefusal(env);
+    const host = this.host;
+    // The session's variables as its host gets them: on a remote host only
+    // the allow-listed ones, so the supervisor's environment and the spec's
+    // other variables stay on the installation.
+    const variables = launchVariables(host, sessionVariables(record));
+    const hostRefusal = host.refusal(adapter.provider, variables);
     if (hostRefusal) return this.hold(record, hostRefusal);
     const roleRefusal = adapter.roleRefusal(role);
     if (roleRefusal)
       return this.hold(record, `role ${record.role}: ${roleRefusal}`);
-    const mcpConfigPath = this.store.mcpConfigPath(record.id);
-    const folder = this.store.turnPath(record.id, n);
+    // The paths the CLI is given are the host's, so an adapter does not know
+    // where its turn runs.
+    const mcpConfigPath = host.mcpConfigPath(record.id);
+    const hostFolder = host.turnFolder(record.id, n);
     // Everything that can refuse comes before the messages leave the inbox.
     const turnInput: TurnInput = {
       providerSessionId: record.provider.sessionId,
@@ -785,68 +674,62 @@ export class Supervisor {
       entry: record.entry,
       ...(record.title ? { title: record.title } : {}),
       mcpConfigPath,
-      turnFolder: folder,
+      turnFolder: hostFolder,
       role,
     };
     let args: string[];
-    let cliEnv: NodeJS.ProcessEnv;
+    let turnVariables: Record<string, string>;
     try {
       args = adapter.turnArgs(turnInput);
-      cliEnv = { ...env, ...adapter.turnVariables?.(turnInput) };
+      turnVariables = { ...adapter.turnVariables?.(turnInput) };
     } catch (error) {
       return this.hold(record, (error as Error).message);
     }
-    const marker = `${this.store.folder(record.id)}/`;
+    const marker = `${host.sessionFolder(record.id)}/`;
     if (!args.some((arg) => arg.includes(marker)))
       return this.hold(
         record,
         `the ${adapter.provider} adapter's turn names no file in the session folder, so its CLI could not be told from another process`,
       );
-    writeWhole(mcpConfigPath, mcpConfigText(role));
     const messages = this.store.claim(record.id, n);
     if (!messages.length) return false;
     const prompt = turnPrompt(messages);
-    writeWhole(join(folder, 'prompt.txt'), prompt);
+    writeWhole(join(this.store.turnPath(record.id, n), 'prompt.txt'), prompt);
     // The CLI's standard input: the prompt, or the adapter's framing of it.
-    const stdin = adapter.turnInput(prompt);
-    if (stdin !== prompt) writeWhole(join(folder, 'input.txt'), stdin);
-    const input = openSync(
-      join(folder, stdin === prompt ? 'prompt.txt' : 'input.txt'),
-      'r',
+    const text = adapter.turnInput(prompt);
+    const stdin = join(
+      hostFolder,
+      text === prompt ? 'prompt.txt' : 'input.txt',
     );
-    const output = openSync(join(folder, 'output.jsonl'), 'a', 0o600);
-    const errors = openSync(join(folder, 'stderr.log'), 'a', 0o600);
-    let pid: number | undefined;
-    let spawnError = '';
-    try {
-      const child = spawn(this.command(adapter), args, {
-        cwd: record.cwd,
-        env: cliEnv,
-        detached: true,
-        stdio: [input, output, errors],
-      });
-      child.on('error', () => {});
-      child.unref();
-      pid = child.pid;
-    } catch (error) {
-      spawnError = (error as Error).message;
-    } finally {
-      closeSync(input);
-      closeSync(output);
-      closeSync(errors);
-    }
+    const command = this.command(adapter);
+    const started = host.start({
+      session: record.id,
+      n,
+      provider: adapter.provider,
+      command,
+      args,
+      cwd: record.cwd,
+      variables,
+      turnVariables,
+      files: [
+        { path: mcpConfigPath, text: mcpConfigText(role) },
+        { path: stdin, text },
+      ],
+      stdin,
+      folder: hostFolder,
+    });
     const startedAt = this.now();
-    if (!pid) {
+    if (!('pid' in started)) {
       // The messages reached no CLI: they go back, and turns wait for resume
       // instead of failing again every tick.
       this.store.unclaim(record.id, n);
       return this.hold(
         record,
-        `turn ${n} could not start ${this.command(adapter)} in ${record.cwd}${spawnError ? `: ${spawnError}` : ''}`,
+        `turn ${n} could not start ${command} in ${record.cwd}${started.error ? `: ${started.error}` : ''}`,
         n,
       );
     }
-    this.seen.add(pid);
+    const { pid } = started;
     // The record names the turn first, so nothing after this can leave a CLI
     // no record tracks; should this write fail, the next tick adopts the CLI
     // (`settleUnrecorded`), and no turn starts for the session until then.

@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { refuseRealSettings } from '../../installation-registry.ts';
-import type { Runner } from '../../runner.ts';
+import type { RunResult, Runner } from '../../runner.ts';
 import {
   RuntimeError,
   type RuntimeWorkspace,
@@ -61,17 +61,20 @@ const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Where the runtime adds its worktrees: `<home>/worktrees`. */
 export const worktreeRoot = (home: string): string => join(home, 'worktrees');
 
-export interface WorkspaceStoreOptions {
+export type WorkspaceStoreOptions = {
   home: string;
-  run: Runner;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
-}
+} & (
+  | { run: Runner }
+  /** Runs git in a folder: the supervisor's turn host (turn-host.ts). */
+  | { git: (cwd: string, args: readonly string[]) => RunResult }
+);
 
 export type WorkspaceStore = ReturnType<typeof createWorkspaceStore>;
 
 export function createWorkspaceStore(options: WorkspaceStoreOptions) {
-  const { home, run } = options;
+  const { home } = options;
   const now = options.now ?? (() => new Date());
   const records = join(home, 'workspaces');
   const worktrees = worktreeRoot(home);
@@ -82,8 +85,13 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
     return join(records, `${id}.json`);
   };
 
+  const runGit =
+    'git' in options
+      ? options.git
+      : (cwd: string, args: readonly string[]) =>
+          options.run('git', ['-C', cwd, ...args], { timeoutMs: 120_000 });
   const git = (cwd: string, args: string[]) => {
-    const result = run('git', ['-C', cwd, ...args], { timeoutMs: 120_000 });
+    const result = runGit(cwd, args);
     if (result.code !== 0)
       throw new RuntimeError(
         `git ${args[0]} failed: ${(result.stderr || result.stdout).trim()}`,
