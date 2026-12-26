@@ -65,6 +65,7 @@ flowchart TB
   Node strips TypeScript types only outside `node_modules`, so the command copies the package's files once into `~/.cache/crewmill-package/<version>-<digest>`, beside links to the package's dependencies, and runs `scripts/factory/factory.ts` from there.
   The same package always gets the same folder, so a setup preview's commands and its approval digest stay the same from run to run; a copy whose files no longer match is made again.
   The folder is outside the factory's scratch root (`~/.cache/crewmill`), whose sweep deletes folders, and any copy in it can be deleted at any time.
+  Since the copy is code the command runs, it refuses a `crewmill-package` folder that is a link, another user's, or writable by anyone but its user.
 
 `crewmill --version` prints the version in `package.json`; from a checkout or an installation's app it adds the commit, such as `crewmill 0.0.0 (0123456789ab)`.
 

@@ -230,8 +230,18 @@ export function stage(root, cacheRoot) {
       return false;
     }
   };
+  mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
+  // The copy is code this command runs: only its user may write where it is.
+  const holder = lstatSync(cacheRoot);
+  if (
+    !holder.isDirectory() ||
+    (process.getuid !== undefined && holder.uid !== process.getuid()) ||
+    (holder.mode & 0o022) !== 0
+  )
+    throw new Error(
+      `${cacheRoot} must be a folder of this user's that nobody else can write to`,
+    );
   if (!intact()) {
-    mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
     const pending = `${folder}.partial-${process.pid}-${randomBytes(4).toString('hex')}`;
     try {
       for (const file of files) {

@@ -387,6 +387,28 @@ describe('the staged copy', () => {
     );
   });
 
+  test('is refused where another user could write', async () => {
+    const { stage } = await loadBin();
+    const packageRoot = realpathSync(
+      join(installed, 'node_modules', 'crewmill'),
+    );
+    const cache = join(
+      realpathSync(testTempDir('package-open-cache-')),
+      'stages',
+    );
+    mkdirSync(cache);
+    chmodSync(cache, 0o777);
+    expect(() => stage(packageRoot, cache)).toThrow(
+      `${cache} must be a folder of this user's that nobody else can write to`,
+    );
+    expect(readdirSync(cache)).toEqual([]);
+    rmSync(cache, { recursive: true });
+    symlinkSync(packageRoot, cache);
+    expect(() => stage(packageRoot, cache)).toThrow(
+      "must be a folder of this user's",
+    );
+  });
+
   test('finds the dependencies in npm’s flat layout as in pnpm’s', async () => {
     const { dependencyFolders } = await loadBin();
     const flat = realpathSync(testTempDir('package-flat-'));
