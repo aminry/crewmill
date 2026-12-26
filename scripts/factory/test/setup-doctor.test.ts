@@ -998,3 +998,49 @@ test('doctor uses its scratch home and injected runner only after confirmation',
   expect(out.join(' ')).not.toContain('issue:9 dependency syntax');
   expect(writes).toHaveLength(1);
 });
+
+test('doctor refuses writes during discovery and after a failed confirmed repair', async () => {
+  const { deps } = repairWorld();
+  const step = deps.steps[0]!;
+  const run = vi.fn(exposureRunner([]));
+  deps.run = run;
+  let attempt: () => void = () => {
+    throw new Error('missing runner');
+  };
+  const refused = vi.fn();
+  deps.steps = [
+    {
+      ...step,
+      verify: async (context) => {
+        attempt = () => context.repairRunner!('gh', ['issue', 'edit', '9']);
+        try {
+          attempt();
+        } catch (error) {
+          refused(String(error));
+        }
+        return [
+          {
+            name: 'scope',
+            ok: false,
+            lines: [],
+            repair: {
+              access: 'lead-safe',
+              preview: 'edit',
+              apply: async () => {
+                attempt();
+                throw new Error('failed');
+              },
+            },
+          },
+        ];
+      },
+    },
+  ];
+  for (const mode of [{}, { dryRun: true }, { fix: true }]) {
+    deps.io.confirm = async () => true;
+    await runDoctorSteps(deps, mode);
+    expect(attempt).toThrow('confirmed repair');
+  }
+  expect(refused).toHaveBeenCalledTimes(3);
+  expect(run).toHaveBeenCalledOnce();
+});

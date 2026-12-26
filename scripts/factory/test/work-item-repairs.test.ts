@@ -1,8 +1,8 @@
 import fs from 'node:fs';
-import { readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
-import { expect, test, vi, afterEach, afterAll } from 'vitest';
+import { expect, test, vi, afterEach } from 'vitest';
 
 import { factoryPaths } from '../log.ts';
 import { PRODUCT } from '../project.ts';
@@ -12,8 +12,6 @@ import type { TaskStore } from '../task-store/index.ts';
 import { normalizeDependencies, workItemChecks } from '../work-item-repairs.ts';
 import { current, record } from '../state.ts';
 
-const root = testTempDir('work-items-');
-afterAll(() => rmSync(root, { recursive: true, force: true }));
 afterEach(() => vi.clearAllMocks());
 function fixture(fields: Record<string, unknown>, body = 'Depends on: #8') {
   const paths = factoryPaths({
@@ -81,9 +79,11 @@ test('release only a mismatched handoff and retain its reason', async () => {
   expect(
     current(paths).subjects['issue:9']?.fields.desk_handoff,
   ).toBeUndefined();
-  expect(readFileSync(paths.log, 'utf8').trim().split('\n').at(-1)).toContain(
-    'collector:doctor',
+  const event = JSON.parse(
+    readFileSync(paths.log, 'utf8').trim().split('\n').at(-1)!,
   );
+  expect(event.by).toBe('collector:doctor');
+  expect(event.note).toBe(reason);
   set({ desk_handoff: 'waiting on issue:7' });
   const pending = checks()[0]!.repair!;
   set({ desk_handoff: 'waiting on issue:9' });
