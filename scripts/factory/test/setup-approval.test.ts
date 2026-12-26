@@ -1190,7 +1190,7 @@ describe('passkey-only changes', () => {
     expect(setupPageProject(two, 'Acme/Shop')).toEqual({ id: 'shop' });
     const notServed = {
       problem:
-        "the dashboard does not serve acme/other yet: it serves the projects in the installation's registry, which the project step adds it to",
+        "the dashboard does not serve acme/other yet: it serves the enabled projects of the installation's registry, which crewmill onboard acme/other --join <installation> adds it to",
     };
     // A repository the registry does not list (a new project on an
     // installation that serves others) gets no link to another's page.

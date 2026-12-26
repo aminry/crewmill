@@ -233,7 +233,7 @@ export function setupPageProject(
     : undefined;
   if (!entry)
     return {
-      problem: `the dashboard does not serve ${repo ?? 'this repository'} yet: it serves the projects in the installation's registry, which the project step adds it to`,
+      problem: `the dashboard does not serve ${repo ?? 'this repository'} yet: it serves the enabled projects of the installation's registry, which crewmill onboard ${repo ?? '<owner/repo>'} --join <installation> adds it to`,
     };
   return { id: enabled.length > 1 ? entry.id : undefined };
 }
