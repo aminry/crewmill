@@ -11,12 +11,11 @@ concurrency: crewmill-release
 
 jobs:
   package:
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && !github.event.release.prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
-      formula: ${{ steps.build.outputs.formula }}
     permissions:
       contents: read
       actions: read
@@ -45,7 +44,6 @@ jobs:
           bash scripts/ci/release/build.sh "$RUNNER_TEMP/dist"
           cd "$RUNNER_TEMP/dist"
           echo "digest=$(sha256sum release.tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "formula=$(base64 -w0 crewmill.rb)" >> "$GITHUB_OUTPUT"
       - name: Preview publication and run the packaged wizard
         run: |
           cd "$RUNNER_TEMP/dist"
@@ -54,13 +52,12 @@ jobs:
           HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/install/bin/crewmill" setup OWNER/REPOSITORY --dry-run > preview
           grep -F prerequisites preview
           cat crewmill.rb
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release
-          path: ${{ runner.temp }}/dist/release.tgz
 
   publish:
     needs: package
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+      formula: ${{ steps.publish.outputs.formula }}
     if: github.event_name == 'release' && vars.PUBLISH_RELEASE == 'true'
     environment: release
     runs-on: ubuntu-24.04
@@ -69,21 +66,28 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          name: release
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: '24.22.3'
+          node-version-file: .nvmrc
           package-manager-cache: false
-      - env:
+      - id: publish
+        env:
+          PACKAGE_NAME: ${{ vars.NPM_PACKAGE_NAME || 'crewmill' }}
           DIGEST: ${{ needs.package.outputs.digest }}
         run: |
+          bash scripts/ci/release/build.sh "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist"
           echo "$DIGEST  release.tgz" | sha256sum --check --strict
           npm publish --ignore-scripts --access public --provenance ./release.tgz
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "formula=$(base64 -w0 crewmill.rb)" >> "$GITHUB_OUTPUT"
 
   tap:
-    needs: [package, publish]
+    needs: publish
     if: github.event_name == 'release' && vars.PUBLISH_RELEASE == 'true'
     environment: release
     runs-on: ubuntu-24.04
@@ -93,8 +97,8 @@ jobs:
     steps:
       - env:
           GH_TOKEN: ${{ secrets.TAP_TOKEN }}
-          DIGEST: ${{ needs.package.outputs.digest }}
-          FORMULA: ${{ needs.package.outputs.formula }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          FORMULA: ${{ needs.publish.outputs.formula }}
           TAP: ${{ vars.HOMEBREW_TAP || format('{0}/homebrew-crewmill', github.repository_owner) }}
         run: |
           [[ $TAP =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$ && ${TAP#*/} != . && ${TAP#*/} != .. ]] || exit 1

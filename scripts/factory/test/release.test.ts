@@ -1,15 +1,9 @@
-import {
-  readFileSync,
-  writeFileSync,
-  mkdtempSync,
-  rmSync,
-  existsSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { testTempDir } from '../../testing/temp-dir.ts';
 import { resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { expect, test, onTestFinished } from 'vitest';
+import { expect, test } from 'vitest';
 import { parse } from 'yaml';
 
 const workflow = parse(readFileSync('.github/workflows/release.yml', 'utf8'));
@@ -50,40 +44,73 @@ test('only protected publication has OIDC and the tap can retry independently', 
   });
   expect(tap.permissions).toEqual({ contents: 'read' });
   expect(publish.needs).toBe('package');
-  expect(tap.needs).toEqual(['package', 'publish']);
+  expect(build.outputs.digest).toBe('${{ steps.build.outputs.digest }}');
+  expect(publish.outputs.digest).toBe('${{ steps.publish.outputs.digest }}');
+  expect(publish.outputs.formula).toBe('${{ steps.publish.outputs.formula }}');
+  expect(tap.needs).toBe('publish');
+  expect(JSON.stringify(publish)).not.toContain('secrets.');
+  for (const job of [build, publish, tap]) {
+    expect(job['runs-on']).toBe('ubuntu-24.04');
+    expect(job['timeout-minutes']).toBeGreaterThan(0);
+  }
+  expect(publish.steps[1].with).toEqual({
+    'node-version-file': '.nvmrc',
+    'package-manager-cache': false,
+  });
+  expect(publish.steps.at(-1).run).toContain('npm publish --ignore-scripts');
+  expect(tap.steps[0].env.DIGEST).toBe('${{ needs.publish.outputs.digest }}');
+  expect(tap.steps[0].env.FORMULA).toBe('${{ needs.publish.outputs.formula }}');
+  expect(tap.steps[0].run).toContain('select(.type == "file")');
+  expect(tap.steps[0].run).toContain('.sha | select(test("^[a-f0-9]{40}$"))');
+  expect(tap.steps[0].run).toContain("grep -F '(HTTP 404)' error || exit 1");
   for (const job of [publish, tap]) {
     expect(job.environment).toBe('release');
     expect(job.if).toBe(
       "github.event_name == 'release' && vars.PUBLISH_RELEASE == 'true'",
     );
   }
+  expect(publish.steps[0]).toEqual(build.steps[1]);
+  expect(publish.steps[1]).toEqual(build.steps[2]);
+  expect(publish.steps.at(-1).run).toContain(
+    'bash scripts/ci/release/build.sh',
+  );
   expect(publish.steps.at(-1).run).toContain('sha256sum --check --strict');
   expect(publish.steps.at(-1).run).toContain('--provenance ./release.tgz');
   expect(tap.steps[0].env.GH_TOKEN).toBe('${{ secrets.TAP_TOKEN }}');
 });
 
+const digest = 'a'.repeat(64);
+function validateTap(TAP: string, DIGEST = digest, checksum = digest) {
+  const run = tap.steps[0].run.split('path=')[0];
+  return spawnSync('bash', ['-eo', 'pipefail', '-c', run], {
+    env: {
+      ...process.env,
+      TAP,
+      DIGEST,
+      FORMULA: Buffer.from('  sha256 "' + checksum + '"\n').toString('base64'),
+    },
+  }).status;
+}
+
+test('accepts a valid tap and matching checksum', () => {
+  expect(validateTap('owner/homebrew-crewmill')).toBe(0);
+});
+test('rejects malformed digests even when the formula agrees', () => {
+  expect(validateTap('owner/repo', 'bad', 'bad')).toBe(1);
+});
+test('rejects a formula for a different archive', () => {
+  expect(validateTap('owner/repo', digest, 'b'.repeat(64))).toBe(1);
+});
+
 test.each(['a/..', 'a/.', 'a/b/c', 'a/b?', 'a/b#', 'a/b c', '../repo'])(
   'rejects tap %s before accessing GitHub',
-  (TAP) => {
-    const run = tap.steps[0].run.split('path=')[0];
-    const result = spawnSync('bash', ['-eo', 'pipefail', '-c', run], {
-      env: {
-        ...process.env,
-        TAP,
-        DIGEST: 'a'.repeat(64),
-        FORMULA: Buffer.from('  sha256 "' + 'a'.repeat(64) + '"\n').toString(
-          'base64',
-        ),
-      },
-    });
-    expect(result.status).toBe(1);
-    expect(result.stdout.toString()).toBe('');
+  (name) => {
+    expect(validateTap(name)).toBe(1);
   },
 );
 
 function fixture(version: string) {
-  const cwd = mkdtempSync(join(tmpdir(), 'release-'));
-  onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+  const cwd = testTempDir('release-');
   const manifest = join(cwd, 'package.json');
   writeFileSync(
     manifest,

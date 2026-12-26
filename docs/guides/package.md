@@ -79,6 +79,8 @@ Set the stable version in the private manifest before landing, wait for push CI 
 Run [Release](../../.github/workflows/release.yml) manually on that tag for a dry run.
 It checks the CI result, makes a temporary public manifest, packs it, previews publication and runs setup from a local install.
 The generated formula pins the archive by SHA-256.
+The protected publisher rebuilds from the same commit with lifecycle scripts disabled and requires the exact preview digest before publishing.
+Only the checksum and formula travel as job outputs, so the rehearsal needs no billed artifact storage.
 
 Only after owner approval, configure the following repository settings before publishing a stable GitHub release:
 
