@@ -1,3 +1,4 @@
+import { parseTyped } from '../setup/engine.ts';
 import * as ui from '@clack/prompts';
 import { expect, test, vi } from 'vitest';
 import { realSetupIo } from '../setup/cli.ts';
@@ -78,10 +79,10 @@ test('secret input is hidden and other switches keep their default', async () =>
 });
 
 test('typed lists show defaults and account lists require a selection', async () => {
-  vi.mocked(ui.text).mockResolvedValueOnce('a, b');
+  vi.mocked(ui.text).mockResolvedValueOnce('b, a');
   expect(
     await styled.ask({ ...base, kind: 'list', suggestion: ['a', 'b'] }),
-  ).toBe('a, b');
+  ).toBe('b, a');
   expect(ui.text).toHaveBeenCalledWith({
     message: 'Choose',
     placeholder: 'a, b',
@@ -145,4 +146,19 @@ test('detection releases its timer on success and failure without trapping signa
     write.mockRestore();
     vi.useRealTimers();
   }
+});
+
+test('Enter preserves a comma inside a suggested queue check', async () => {
+  const question = {
+    ...base,
+    id: 'queueChecks',
+    kind: 'list' as const,
+    suggestion: ['Typecheck, lint and tests', 'Build'],
+  };
+  vi.mocked(ui.text).mockImplementationOnce(
+    async ({ defaultValue }) => defaultValue ?? '',
+  );
+  expect(parseTyped(question, await styled.ask(question))).toEqual(
+    question.suggestion,
+  );
 });

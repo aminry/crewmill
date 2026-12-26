@@ -348,13 +348,15 @@ export async function terminalAnswer(question: Question): Promise<string> {
     : typeof suggestion === 'string'
       ? suggestion
       : undefined;
-  return accepted(
+  const answer = accepted(
     await ui.text({
       message,
       defaultValue: fallback,
       placeholder: fallback,
     }),
   );
+  // Let the engine take the original list: a check name can contain commas.
+  return Array.isArray(suggestion) && answer === fallback ? '' : answer;
 }
 
 export function realSetupIo(
