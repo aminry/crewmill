@@ -63,6 +63,7 @@ crewmill installations [list] [--json]
 crewmill installations register <name> <home> [--dashboard-config <path>]
 crewmill installations unregister <name>
 crewmill --installation <name> <command>...
+crewmill jobs list [--json]  every job the factory can install: its label, installer and arguments, core or optional, and whether it names the product checkout (--json: contract/jobs-list.schema.json, the stable list for a project's contract tests)
 crewmill land-as-is <repo>#<pr> --head <sha> [--reason <text>]  (the lead only: queue this exact head with its approval's fold-in items deferred)
 crewmill landed [--write]         process landings from Mergify (dry by default; the tick passes --write)
 crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)
@@ -1267,7 +1268,7 @@ Once this code is on `main`, run `scripts/factory/install.sh` from any checkout 
 The first install needs `FACTORY_PRODUCT_REPO=<a checkout of the project's repository>`, unless it replaces an app from before the split.
 That older app is moved to `app-before-split/` in the factory home, so it can be put back; delete it once it is no longer wanted.
 The installer fetches the project checkout's default branch first, and refuses to start a second default installation while another one is on the machine; a named installation (`FACTORY_INSTALLATION`) runs beside it.
-Then run the other installers as needed: `dashboard/`, `watch/`, `cost/`, `recycle/`, `resets/`, `sweep/`, `workspace-sweep/` and `backup/`.
+Then run the other installers as needed; `crewmill jobs list` names each with its arguments, and `platform/jobs.ts` is the one table of them that the setup step reads and a test holds to every `install.sh` here, so a new installer joins it ([Factory jobs v1](contract/README.md#factory-jobs-v1)).
 The updater moves the code but installs no new jobs: an installation that already recycles gets the review job by running `recycle/install.sh on` again.
 The installer unloads and removes the retired PR scheduler and train notifier when upgrading an older install.
 

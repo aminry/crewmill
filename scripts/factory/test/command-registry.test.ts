@@ -25,6 +25,7 @@ test('the registry preserves the exact installation scope and registers distinct
   ).toEqual([
     'init',
     'installations',
+    'jobs',
     'offboard',
     'onboard',
     'project',
