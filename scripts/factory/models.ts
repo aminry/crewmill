@@ -794,7 +794,10 @@ export function collectProjectModelData(
           oldSession.end ??= ts;
           oldSession.endWhy = `recycled: ${reason}`;
           bumpSeen(oldSid!, ts);
-          if (reason.includes('closed while holding')) {
+          // The runtime's restart closed it, not the model (issue 267).
+          if (reason.includes('revived after a daemon restart')) {
+            // No churn event.
+          } else if (reason.includes('closed while holding')) {
             oldSession.events.push({ ts, type: 'crash' });
           } else if (reason.includes('closed without activity')) {
             oldSession.events.push({ ts, type: 'idleclose' });
