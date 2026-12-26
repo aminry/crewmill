@@ -426,7 +426,9 @@ export async function setupCommand(
     process.stderr.write(`${(error as Error).message}\n`);
     return 2;
   }
-  const { repo, ownerPasskeyFile: _file, ...options } = parsed;
+  const { repo, ...rest } = parsed;
+  const options: Omit<ParsedSetupArgs, 'repo'> = { ...rest };
+  delete options.ownerPasskeyFile;
   const io = realSetupIo(interactive && !parsed.answersFile);
   let deps: EngineDeps;
   try {

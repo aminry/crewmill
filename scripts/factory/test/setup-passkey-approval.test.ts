@@ -500,8 +500,7 @@ describe('the setup state', () => {
     expect(isOwnerApproval(record)).toBe(true);
     expect(isOwnerApproval({ ...record, words: 'yes' })).toBe(false);
     expect(isOwnerApproval({ ...record, by: 'owner:laptop' })).toBe(false);
-    const { passkey: _passkey, ...bare } = record;
-    expect(isOwnerApproval(bare)).toBe(false);
+    expect(isOwnerApproval({ ...record, passkey: undefined })).toBe(false);
     expect(
       isOwnerApproval({
         ...record,

@@ -125,6 +125,12 @@ export const DIGEST = /^[0-9a-f]{16}$/;
 export const MAX_OWNER_WORDS = 2000;
 
 /**
+ * The exit status of a run refused because the plan is no longer the one the
+ * owner said yes to: show the owner the new preview.
+ */
+export const STALE_PLAN = 3;
+
+/**
  * The digest of a plan: the first 16 hex digits of the SHA-256 of its change
  * records as JSON, which is exactly what the preview prints and apply makes.
  */

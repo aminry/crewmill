@@ -9,6 +9,7 @@ import type { Runner } from '../runner.ts';
 import {
   approvalReason,
   planDigest,
+  STALE_PLAN,
   type ApprovalPasskey,
   type GivenApproval,
   type OwnerApproval,
@@ -105,11 +106,7 @@ export interface SetupOptions {
   ownerPasskey?: SetupPasskeyProof;
 }
 
-/**
- * The exit status of a run refused because the plan is no longer the one the
- * owner said yes to: show the owner the new preview.
- */
-export const STALE_PLAN = 3;
+export { STALE_PLAN } from './approval.ts';
 
 /** A run that stops: its message is printed and it exits with `code`. */
 export class SetupStop extends Error {
