@@ -159,6 +159,7 @@ Every command, wrapper and job start loads the project settings before it does a
 Read anything new at start from the one default-branch read the load already makes (`settingsBranch` in `project-bootstrap.ts`), so all of it comes from one commit, and add the run to that list.
 A value that cannot change while a process runs, such as the app's origin or a commit's blob, is read once per process.
 Starts compile the factory's modules into the checkout's `node_modules/.cache/crewmill-compile` (`compile-cache.ts`); deleting that folder only makes the next starts slower.
+The tick, update, app-release and product-pin tests build an app from a list of the modules the settings load imports, so a new import of `project-bootstrap.ts` or `project-cli.ts` goes in those lists too.
 
 
 ## Verify private-fork security reporting from the base repository
