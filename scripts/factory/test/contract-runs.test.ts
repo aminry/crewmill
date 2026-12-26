@@ -618,6 +618,12 @@ describe('a pass', () => {
         '\x1b[31m FAIL  \x1b[39m|contract| scripts/factory/contract/c.test.ts > c',
       ),
     ).toBe('scripts/factory/contract/c.test.ts > c');
+    // In colour, as Vitest prints with CI set, the project is a badge.
+    expect(
+      firstFailingTest(
+        '\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m \x1b[30m\x1b[42m contract \x1b[49m\x1b[39m scripts/factory/contract/f.test.ts\x1b[2m > \x1b[22mreads the hook',
+      ),
+    ).toBe('scripts/factory/contract/f.test.ts > reads the hook');
     // Only a contract test file, never one outside it or with `..`.
     expect(firstFailingTest(fail('docs/x.test.ts > x'))).toBeUndefined();
     expect(

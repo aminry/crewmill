@@ -51,8 +51,8 @@ const commitAll = (directory: string, message: string) => {
   return git(directory, 'rev-parse', 'HEAD');
 };
 
-// Runs each staged contract file's tests and prints a Vitest-style FAIL line
-// for each that throws, which is what the command reads the failing test from.
+// Runs each staged contract file's tests and prints Vitest's FAIL line for
+// each that throws, which is what the command reads the failing test from.
 const VITEST_STAND_IN = `import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -69,7 +69,8 @@ for (const file of readdirSync(folder).filter((name) => name.endsWith('.test.ts'
       console.log(' ✓ ' + folder + '/' + file + ' > ' + name);
     } catch (error) {
       failed += 1;
-      console.log(' FAIL  ' + folder + '/' + file + ' > ' + name);
+      // In colour, as Vitest prints with CI set: the project as a badge.
+      console.log('\\x1b[41m\\x1b[1m FAIL \\x1b[22m\\x1b[49m \\x1b[30m\\x1b[42m contract \\x1b[49m\\x1b[39m ' + folder + '/' + file + '\\x1b[2m > \\x1b[22m' + name);
       console.log(String(error));
     }
   }

@@ -1876,7 +1876,9 @@ const TEST_NAME_MAX = 160;
 
 /**
  * The first test a Vitest run reported failing, from its `FAIL` lines
- * (` FAIL  |contract| <file> > <describe> > <test>`), as `<file> > <name>`,
+ * (` FAIL  |contract| <file> > <describe> > <test>`, or in colour, as with
+ * `CI` set, the project as a badge: ` FAIL   contract  <file> > ...` once the
+ * colour codes go), as `<file> > <name>`,
  * or the file alone for a file that failed to load; undefined when none is
  * found. The text reaches a builder session, which acts with the owner's
  * login, and a test's name is code of the head under test, so only a
@@ -1888,7 +1890,7 @@ export function firstFailingTest(output: string): string | undefined {
   const plain = output.replace(/\x1b\[[0-9;]*m/g, '');
   for (const line of plain.split('\n')) {
     const match =
-      /^ FAIL {2}(?:\|[A-Za-z0-9_-]+\| )?(\S+)(?: > (.*)| \[ .* \])?$/.exec(
+      /^ FAIL {2}(?:\|[A-Za-z0-9_-]+\| | [A-Za-z0-9_-]+ {2})?(\S+)(?: > (.*)| \[ .* \])?$/.exec(
         line.trimEnd(),
       );
     if (!match) continue;
