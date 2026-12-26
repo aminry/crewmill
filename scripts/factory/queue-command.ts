@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { baseChangedAfterEvidence } from './base-change.ts';
-import { observeLandings, recheckHold } from './base-recheck.ts';
+import { observeLandings, recheckHold, rechecks } from './base-recheck.ts';
 import { batchRollups, rateProblem } from './collectors/github.ts';
 import { closesPartial, closesPartialReason } from './closing-keywords.ts';
 import { withLock } from './lock.ts';
@@ -10,15 +10,8 @@ import { landingOwner } from './mergify-landed.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import type { QueueNotify } from './mergify-notice.ts';
 import { preQueueChecks } from './pr-check-notices.ts';
-import { PRODUCT_DIR } from './project-bootstrap.ts';
 import type { CheckRequestSettings } from './project-types.ts';
-import {
-  CHECK_REQUEST,
-  isLandingBase,
-  ownerOf,
-  PRODUCT,
-  PRODUCT_CONFIG_COMMIT,
-} from './project.ts';
+import { CHECK_REQUEST, isLandingBase, ownerOf, PRODUCT } from './project.ts';
 import {
   gateRunLinks,
   isQueueGateFaultReason,
@@ -363,9 +356,6 @@ export function queueCommand(
     gate?: QueueGate;
     /** The project's requested checks; `CHECK_REQUEST` when absent. */
     checkRequest?: CheckRequestSettings | null;
-    /** The trusted product checkout and its base commit, for the re-check. */
-    checkout?: string;
-    base?: string;
     now?: Date;
   },
 ): number {
@@ -419,21 +409,29 @@ export function queueCommand(
     // head sends it back to them (base-recheck.ts), as the automatic pass does.
     const settings =
       deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
-    if (settings?.sourcePaths?.length) {
+    if (rechecks(settings)) {
+      const now = deps.now ?? new Date();
       observeLandings({
         root: deps.paths.root,
-        checkout: deps.checkout ?? PRODUCT_DIR,
-        base: deps.base ?? PRODUCT_CONFIG_COMMIT,
+        run: deps.run,
         settings,
+        now,
         out: deps.out,
       });
       const branch = pull.head?.ref ?? '';
+      // A run with no pull request on it counts for each of its branch's.
+      const branchPulls = json<unknown[]>(deps.run, 'gh', [
+        'api',
+        `repos/${PRODUCT.repo}/pulls?state=open&head=${encodeURIComponent(`${PRODUCT.owner}:${branch}`)}&per_page=2`,
+      ]);
+      if (!Array.isArray(branchPulls))
+        throw new Error('unreadable pull requests of the branch');
       const held = recheckHold(
         {
           root: deps.paths.root,
           run: deps.run,
           settings,
-          now: deps.now ?? new Date(),
+          now,
           write: true,
           out: deps.out,
         },
@@ -447,7 +445,7 @@ export function queueCommand(
         preQueueChecks(
           deps.run,
           { number, headRefOid: head, headRefName: branch },
-          false,
+          branchPulls.length > 1,
         ),
       );
       if (held) {

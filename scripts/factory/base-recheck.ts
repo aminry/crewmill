@@ -6,15 +6,18 @@
 // approved head they last passed on before it, and holds that head out of
 // the queue until they pass on the new base. A pull request already in the
 // queue stays there. What counts as a source file is the project's
-// `checks.request.sourcePaths`; a project without it is unchanged.
+// `checks.request.sourcePaths`, with `kind: label` only, since a dispatch run
+// tests the branch head and not its merge with the base; a project without
+// it is unchanged. The landings are read from GitHub, not from a checkout,
+// which moves only when it is fetched.
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { askChecks } from './check-request.ts';
 import { withLock } from './lock.ts';
 import type { PreQueueChecks } from './pr-check-notices.ts';
-import { checkoutGit } from './project-bootstrap.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import { PRODUCT } from './project.ts';
+import { json, type Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
 
 export const RECHECK_FILE = 'base-recheck.json';
@@ -28,8 +31,14 @@ const LOCK = 'base-recheck.lock';
 export const MERGE_SETTLE_MS = 2 * 60_000;
 /** GitHub's clock may run behind ours by this much. */
 const CLOCK_SLACK_MS = 60_000;
-/** Landings read in one base move; past it the newest counts as moving files. */
-const MAX_COMMITS = 200;
+/**
+ * Landings read in one base move, one commit read each; past it, or when the
+ * old base is not among the newest 100 commits, the move counts as moving
+ * files when it was seen.
+ */
+const MAX_COMMITS = 30;
+/** GitHub lists at most this many files of a commit in one read. */
+const MAX_FILES = 300;
 /** Moved files named in the log line. */
 const MAX_NAMED = 3;
 const SHA = /^[0-9a-f]{40}$/;
@@ -37,7 +46,11 @@ const SHA = /^[0-9a-f]{40}$/;
 /** The newest landing that deleted or renamed a source file. */
 export interface MovedSources {
   commit: string;
-  /** Its commit time (epoch ms): GitHub's merge time for a squash. */
+  /**
+   * From when a run is on the new base (epoch ms): the landing's commit time,
+   * which GitHub sets to the merge time for a squash, plus MERGE_SETTLE_MS,
+   * and never later than when the move was seen plus that.
+   */
   at: number;
   /** Some of the files it deleted or renamed away. */
   paths: string[];
@@ -100,89 +113,142 @@ const sourceMatcher = (settings: CheckRequestSettings) => {
   return (path: string) => patterns.some((pattern) => pattern.test(path));
 };
 
+interface ListedCommit {
+  sha?: unknown;
+  parents?: { sha?: unknown }[];
+  commit?: { committer?: { date?: unknown } };
+}
+
+interface CommitFiles extends ListedCommit {
+  files?: {
+    filename?: unknown;
+    status?: unknown;
+    previous_filename?: unknown;
+  }[];
+}
+
+const repoPath = (path: string) => `repos/${PRODUCT.repo}/${path}`;
+
+/** The base branch's head commit on GitHub. */
+function baseHead(run: Runner): string {
+  const ref = json<{ object?: { sha?: unknown } }>(run, 'gh', [
+    'api',
+    repoPath(
+      `git/ref/heads/${PRODUCT.base.split('/').map(encodeURIComponent).join('/')}`,
+    ),
+  ]).object?.sha;
+  if (typeof ref !== 'string' || !SHA.test(ref))
+    throw new Error('unreadable base head');
+  return ref;
+}
+
 /**
  * The newest first-parent landing in `before..after` that deleted a source
  * file or renamed one away (a rename is a delete of its old name), or null.
- * A range that cannot be read, or one longer than MAX_COMMITS, counts as
- * moving files at `after`, since a missed move costs queue drafts and an
- * extra one costs one run.
+ * A range it cannot follow (the old base is not among the newest 100
+ * commits, as after a forced push, or more than MAX_COMMITS landings), or a
+ * landing whose files cannot be read whole, counts as moving files, since a
+ * missed move costs queue drafts and an extra one costs one run. A failed
+ * read of the commit list throws.
  */
 export function movedSources(
-  checkout: string,
+  run: Runner,
   before: string,
   after: string,
   isSource: (path: string) => boolean,
+  seen: number,
 ): MovedSources | null {
-  const at = (commit: string) =>
-    Number(checkoutGit(checkout, 'show', '-s', '--format=%ct', commit).trim()) *
-    1000;
-  let commits: string[] | null;
-  try {
-    commits = checkoutGit(
-      checkout,
-      'rev-list',
-      '--first-parent',
-      `--max-count=${MAX_COMMITS + 1}`,
-      `${before}..${after}`,
-    )
-      .split('\n')
-      .filter(Boolean);
-  } catch {
-    // The old base is gone from the checkout, as after a forced push.
-    commits = null;
+  const listed = json<ListedCommit[]>(run, 'gh', [
+    'api',
+    repoPath(`commits?sha=${after}&per_page=100`),
+  ]);
+  if (!Array.isArray(listed)) throw new Error('unreadable base commits');
+  const bySha = new Map(listed.map((commit) => [commit.sha, commit]));
+  const moving = (commit: string, date: unknown, paths: string[]) => {
+    const landed = typeof date === 'string' ? Date.parse(date) : Number.NaN;
+    return {
+      commit,
+      at:
+        (Number.isFinite(landed) ? Math.min(landed, seen) : seen) +
+        MERGE_SETTLE_MS,
+      paths,
+    };
+  };
+  const chain: ListedCommit[] = [];
+  for (let cursor: unknown = after; cursor !== before;) {
+    const commit = bySha.get(cursor);
+    if (!commit || chain.length >= MAX_COMMITS)
+      return moving(after, undefined, []);
+    chain.push(commit);
+    cursor = commit.parents?.[0]?.sha;
   }
-  if (!commits || commits.length > MAX_COMMITS)
-    return { commit: after, at: at(after), paths: [] };
-  for (const commit of commits) {
-    const parent = checkoutGit(
-      checkout,
-      'rev-list',
-      '--parents',
-      '-n',
-      '1',
-      commit,
-    )
-      .trim()
-      .split(' ')[1];
-    if (!parent) continue;
-    const gone = checkoutGit(
-      checkout,
-      'diff-tree',
-      '-r',
-      '-z',
-      '--no-renames',
-      '--diff-filter=D',
-      '--name-only',
-      parent,
-      commit,
-    )
-      .split('\0')
-      .filter((path) => path && isSource(path));
-    if (gone.length)
-      return { commit, at: at(commit), paths: gone.slice(0, MAX_NAMED) };
+  for (const commit of chain) {
+    const sha = commit.sha as string;
+    let files: CommitFiles['files'];
+    try {
+      files = json<CommitFiles>(run, 'gh', [
+        'api',
+        repoPath(`commits/${sha}`),
+      ]).files;
+    } catch {
+      files = undefined;
+    }
+    const date = commit.commit?.committer?.date;
+    if (!Array.isArray(files) || files.length >= MAX_FILES)
+      return moving(sha, date, []);
+    const gone = files
+      .flatMap(({ filename, status, previous_filename: previous }) =>
+        status === 'removed'
+          ? [filename]
+          : status === 'renamed'
+            ? [previous]
+            : [],
+      )
+      .filter(
+        (path): path is string => typeof path === 'string' && isSource(path),
+      );
+    if (gone.length) return moving(sha, date, gone.slice(0, MAX_NAMED));
   }
   return null;
 }
 
+/** Whether a project's requested checks are asked again after such a landing. */
+export const rechecks = (
+  settings: CheckRequestSettings | null | undefined,
+): settings is CheckRequestSettings =>
+  settings?.kind === 'label' && Boolean(settings.sourcePaths?.length);
+
 /**
- * Read the base's landings since the last pass and keep the newest that
- * moved a source file. The first pass records the base only.
+ * Read the base's landings on GitHub since the last pass and keep the newest
+ * that moved a source file. The first pass records the base only. A failed
+ * read throws and records nothing, so callers hold what it would decide.
  */
 export function observeLandings(options: {
   root: string;
-  checkout: string;
-  base: string;
+  run: Runner;
   settings: CheckRequestSettings;
+  now: Date;
   out: (line: string) => void;
 }): void {
-  const { root, checkout, base, settings, out } = options;
-  if (!SHA.test(base)) throw new Error('invalid base commit');
+  const { root, run, settings, now, out } = options;
+  const head = baseHead(run);
+  if (readRecheckState(root).base === head) return;
+  // Under the lock, so the automatic pass and `crewmill queue` read one move once.
   update(root, (state) => {
-    if (state.base === base) return;
+    if (state.base === head) return;
     const before = state.base;
-    state.base = base;
-    if (!before) return;
-    const moved = movedSources(checkout, before, base, sourceMatcher(settings));
+    if (!before) {
+      state.base = head;
+      return;
+    }
+    const moved = movedSources(
+      run,
+      before,
+      head,
+      sourceMatcher(settings),
+      now.getTime(),
+    );
+    state.base = head;
     if (!moved || (state.moved && state.moved.at > moved.at)) return;
     state.moved = moved;
     out(
@@ -246,7 +312,7 @@ export function recheckHold(
   checks: PreQueueChecks | null,
 ): string | null {
   const { settings, now } = deps;
-  if (!settings?.sourcePaths?.length || pull.base !== PRODUCT.base) return null;
+  if (!rechecks(settings) || pull.base !== PRODUCT.base) return null;
   const state = readRecheckState(deps.root);
   const moved = state.moved;
   if (!moved) return null;
@@ -261,8 +327,7 @@ export function recheckHold(
   // The run asked for: created since the ask, and on the new base.
   if (
     asked &&
-    checks.decidedAt >=
-      Math.max(asked.at - CLOCK_SLACK_MS, moved.at + MERGE_SETTLE_MS)
+    checks.decidedAt >= Math.max(asked.at - CLOCK_SLACK_MS, moved.at)
   ) {
     if (checks.result === 'green') {
       if (deps.write)
@@ -286,13 +351,13 @@ export function recheckHold(
     return reason;
   }
   // Passed, or failed, on the new base already: nothing to ask.
-  if (checks.decidedAt >= moved.at + MERGE_SETTLE_MS) return null;
+  if (checks.decidedAt >= moved.at) return null;
   // A red on an older base keeps the head out of the queue by itself, and
   // only a push can change it.
   if (checks.result !== 'green') return null;
   const why = `its checks last passed before ${landing}`;
   if (asked?.commit === moved.commit) return `${why}; asked again`;
-  if (now.getTime() < moved.at + MERGE_SETTLE_MS)
+  if (now.getTime() < moved.at)
     return `${why}; asked again once GitHub's test merge has the landing`;
   if (!deps.write) return `${why}; would ask again`;
   // Asked meanwhile by another caller: true; refused: GitHub's reason.

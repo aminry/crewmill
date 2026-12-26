@@ -11,20 +11,19 @@ import { baseChangedAfterEvidence } from './base-change.ts';
 import { labelUrgency } from './revert-lane.ts';
 import { issueComments, queueSince } from './mergify-landed.ts';
 import { preQueueChecks } from './pr-check-notices.ts';
-import { PRODUCT_DIR } from './project-bootstrap.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import {
   CHECK_REQUEST,
   isLandingBase,
   ownerOf,
   PRODUCT,
-  PRODUCT_CONFIG_COMMIT,
   PROJECT_CONFIG,
 } from './project.ts';
 import {
   observeLandings,
   pruneRechecks,
   recheckHold,
+  rechecks,
   type RecheckDeps,
 } from './base-recheck.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
@@ -135,10 +134,6 @@ interface Deps {
   notify?: (owner: string | null, message: string) => boolean;
   /** The project's requested checks; `CHECK_REQUEST` when absent. */
   checkRequest?: CheckRequestSettings | null;
-  /** The trusted product checkout, whose base landings the re-check reads. */
-  checkout?: string;
-  /** That checkout's current base commit. */
-  base?: string;
 }
 
 /**
@@ -566,7 +561,7 @@ export function autoQueue(deps: Deps): boolean {
     // it back to their checks (base-recheck.ts).
     const settings =
       deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
-    const recheck: RecheckDeps | undefined = settings?.sourcePaths?.length
+    const recheck: RecheckDeps | undefined = rechecks(settings)
       ? {
           root: paths.root,
           // Its label request sends a body.
@@ -578,13 +573,16 @@ export function autoQueue(deps: Deps): boolean {
           out,
         }
       : undefined;
+    // Unread, a landing that moved files may be missed: nothing into the
+    // base is queued this pass.
+    let landingsUnread = false;
     if (recheck && write)
       try {
         observeLandings({
           root: paths.root,
-          checkout: deps.checkout ?? PRODUCT_DIR,
-          base: deps.base ?? PRODUCT_CONFIG_COMMIT,
+          run: recheck.run,
           settings: recheck.settings!,
+          now,
           out,
         });
         pruneRechecks(
@@ -593,6 +591,7 @@ export function autoQueue(deps: Deps): boolean {
         );
       } catch {
         ok = false;
+        landingsUnread = true;
         out(
           'auto-queue: could not read the landings on the base for re-checks',
         );
@@ -1018,9 +1017,12 @@ export function autoQueue(deps: Deps): boolean {
         }
 
         // Last, since asking the checks again costs a run.
-        const held = recheck
-          ? recheckHold(recheckOf(), recheckPull, checked)
-          : null;
+        const held =
+          landingsUnread && recheckPull.base === PRODUCT.base
+            ? 'could not read the landings on the base for its re-check; will retry'
+            : recheck
+              ? recheckHold(recheckOf(), recheckPull, checked)
+              : null;
         if (held) {
           out(`auto-queue: #${number} at ${head}: not queued: ${held}`);
           continue;

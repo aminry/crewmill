@@ -1908,6 +1908,16 @@ test.each([
     'sourcePaths',
   ],
   [
+    'source paths on a dispatch request',
+    {
+      kind: 'dispatch',
+      workflow: 'heavy.yml',
+      checks: ['Heavy suite'],
+      sourcePaths: [{ source: '^src/', flags: '' }],
+    },
+    'project.checks.request.sourcePaths needs kind label',
+  ],
+  [
     'an empty list of source paths',
     { kind: 'label', label: 'x', checks: ['Heavy suite'], sourcePaths: [] },
     'sourcePaths',

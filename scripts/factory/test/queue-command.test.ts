@@ -12,7 +12,7 @@ import {
 import type { QueueGate } from '../queue-gate.ts';
 import type { Runner } from '../runner.ts';
 import { observeLandings } from '../base-recheck.ts';
-import { productCheckout, recheckSettings } from './base-recheck-fixture.ts';
+import { baseHistory, recheckSettings } from './base-recheck-fixture.ts';
 
 // PR #3814: the prose command (7630754696) was ignored; the bare command
 // (7632463505) got a Mergify reaction and a queue status linking to it.
@@ -546,19 +546,16 @@ describe('a landing that deletes or renames source files', () => {
   // The head's checks ran at 19:00, the move landed at 19:10.
   function moved() {
     const made = fixture();
-    const main = productCheckout('2026-12-11T18:00:00Z');
-    observeLandings({
-      root: made.paths.root,
-      checkout: main.checkout,
-      base: main.base,
-      settings: recheckSettings,
-      out: vi.fn(),
-    });
-    main.git(['mv', 'src/cart.ts', 'src/basket.ts']);
-    const landed = main.commit('move the cart', '2026-12-11T19:10:00Z');
+    const history = baseHistory('2026-12-11T18:00:00Z');
     const checks = { created: '2026-12-11T19:00:00Z', labels: 0 };
-    const run = vi.fn<Runner>((command, args, options) => {
+    const run = history.wrap((command, args, options) => {
       const endpoint = args.find((arg) => arg.startsWith('repos/')) ?? '';
+      if (endpoint.startsWith(`repos/${PRODUCT.repo}/pulls?state=open&head=`)) {
+        expect(new URLSearchParams(endpoint.split('?')[1]).get('head')).toBe(
+          `${PRODUCT.owner}:builder/issue`,
+        );
+        return ok([world.pull]);
+      }
       if (endpoint.includes('/actions/workflows/draft-checks.yml/runs?')) {
         const event = new URLSearchParams(endpoint.split('?')[1]).get('event');
         const runs =
@@ -605,6 +602,17 @@ describe('a landing that deletes or renames source files', () => {
       }
       return made.run(command, args);
     });
+    const { world } = made;
+    observeLandings({
+      root: made.paths.root,
+      run,
+      settings: recheckSettings,
+      now: new Date('2026-12-11T18:30:00Z'),
+      out: vi.fn(),
+    });
+    const landed = history.land('2026-12-11T19:10:00Z', [
+      history.rename('src/cart.ts', 'src/basket.ts'),
+    ]);
     const command = (verb: 'queue' | 'requeue') =>
       queueCommand(verb, [String(PR)], {
         paths: made.paths,
@@ -612,8 +620,6 @@ describe('a landing that deletes or renames source files', () => {
         out: vi.fn(),
         err: made.err,
         checkRequest: recheckSettings,
-        checkout: main.checkout,
-        base: landed,
         now: new Date(AT),
       });
     return { ...made, checks, command, landed };

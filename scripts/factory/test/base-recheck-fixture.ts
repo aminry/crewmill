@@ -1,9 +1,6 @@
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { testTempDir } from '../../testing/temp-dir.ts';
 import type { CheckRequestSettings } from '../project-types.ts';
 import { PRODUCT } from '../project.ts';
+import type { RunResult, Runner } from '../runner.ts';
 
 /** Requested checks whose source files are everything under `src/`. */
 export const recheckSettings: CheckRequestSettings = {
@@ -13,37 +10,86 @@ export const recheckSettings: CheckRequestSettings = {
   sourcePaths: [{ source: '^src/', flags: '' }],
 };
 
+interface ChangedFile {
+  filename: string;
+  status: 'added' | 'modified' | 'removed' | 'renamed';
+  previous_filename?: string;
+}
+
+const ok = (value: unknown): RunResult => ({
+  code: 0,
+  stdout: JSON.stringify(value),
+  stderr: '',
+});
+const failed: RunResult = { code: 1, stdout: '', stderr: 'HTTP 502' };
+
 /**
- * A product checkout with two source files and a document, first committed
- * at `firstAt`; each later commit lands at the time it is given.
+ * The base branch's history as GitHub answers it: its head ref, its commit
+ * list and each commit's files. `wrap` answers those reads and passes every
+ * other call on.
  */
-export function productCheckout(firstAt: string) {
-  const checkout = testTempDir('base-recheck-');
-  const git = (args: string[], date = firstAt) =>
-    execFileSync('git', ['-C', checkout, ...args], {
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        GIT_AUTHOR_DATE: date,
-        GIT_COMMITTER_DATE: date,
-      },
-    }).trim();
-  const put = (path: string, text: string) => {
-    mkdirSync(dirname(join(checkout, path)), { recursive: true });
-    writeFileSync(join(checkout, path), text);
+export function baseHistory(firstAt: string) {
+  const commits: {
+    sha: string;
+    parent?: string;
+    date: string;
+    files: ChangedFile[];
+  }[] = [];
+  const world = {
+    /** The head ref and the commit list cannot be read. */
+    unreadable: false,
+    /** Commits whose files cannot be read. */
+    unreadableFiles: new Set<string>(),
+    reads: 0,
   };
-  const commit = (message: string, date: string) => {
-    git(['add', '-A'], date);
-    git(['commit', '-qm', message], date);
-    return git(['rev-parse', 'HEAD']);
+  const land = (date: string, files: ChangedFile[]) => {
+    const sha = `b${String(commits.length).padStart(39, '0')}`;
+    commits.push({ sha, parent: commits.at(-1)?.sha, date, files });
+    return sha;
   };
-  git(['init', '-q', '-b', PRODUCT.base]);
-  git(['config', 'user.name', 'Factory test']);
-  git(['config', 'user.email', 'factory@example.test']);
-  git(['config', 'commit.gpgsign', 'false']);
-  put('src/cart.ts', 'export const cart = 1;\n');
-  put('src/price.ts', 'export const price = 1;\n');
-  put('docs/cart.md', '# Cart\n');
-  const base = commit('first', firstAt);
-  return { checkout, git, put, commit, base };
+  land(firstAt, []);
+  const rename = (from: string, to: string): ChangedFile => ({
+    filename: to,
+    status: 'renamed',
+    previous_filename: from,
+  });
+  const repo = `repos/${PRODUCT.repo}`;
+  const answer = (args: string[]): RunResult | undefined => {
+    const endpoint = args.find((arg) => arg.startsWith('repos/'));
+    if (endpoint === `${repo}/git/ref/heads/${PRODUCT.base}`)
+      return world.unreadable
+        ? failed
+        : ok({ object: { sha: commits.at(-1)!.sha } });
+    if (endpoint?.startsWith(`${repo}/commits?sha=`)) {
+      world.reads++;
+      if (world.unreadable) return failed;
+      const from = new URLSearchParams(endpoint.split('?')[1]).get('sha');
+      const end = commits.findIndex(({ sha }) => sha === from);
+      return ok(
+        commits
+          .slice(Math.max(0, end - 99), end + 1)
+          .reverse()
+          .map(({ sha, parent, date }) => ({
+            sha,
+            parents: parent ? [{ sha: parent }] : [],
+            commit: { committer: { date } },
+          })),
+      );
+    }
+    const one = commits.find(
+      ({ sha }) => endpoint === `${repo}/commits/${sha}`,
+    );
+    if (one) {
+      world.reads++;
+      return world.unreadableFiles.has(one.sha)
+        ? failed
+        : ok({ sha: one.sha, files: one.files });
+    }
+    return undefined;
+  };
+  const wrap =
+    (run: Runner): Runner =>
+    (command, args, options) =>
+      answer(args) ?? run(command, args, options);
+  return { world, land, rename, wrap, head: () => commits.at(-1)!.sha };
 }
