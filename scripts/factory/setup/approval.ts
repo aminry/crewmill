@@ -155,6 +155,78 @@ export function approvalReason(
   return undefined;
 }
 
+const PASSKEY_ONLY_PATHS: readonly [RegExp, string][] = [
+  [/^repos\/[^/]+\/[^/]+\/rulesets(\/|$)/, 'writes a repository ruleset'],
+  [/^orgs\/[^/]+\/rulesets(\/|$)/, 'writes an organization ruleset'],
+  [
+    /^repos\/[^/]+\/[^/]+\/branches\/.+\/protection(\/|$)/,
+    'writes a branch protection',
+  ],
+  [
+    /^repos\/[^/]+\/[^/]+\/environments\/[^/]+\/secrets(\/|$)/,
+    'stores an environment secret',
+  ],
+  [/^repos\/[^/]+\/[^/]+\/actions\/secrets(\/|$)/, 'stores an Actions secret'],
+  [/^orgs\/[^/]+\/actions\/secrets(\/|$)/, 'stores an Actions secret'],
+];
+
+/** Why a GitHub API path is passkey-only, or undefined. */
+function pathPasskeyReason(path: string): string | undefined {
+  const normal = path
+    .split(/[?#]/)[0]!
+    .replace(/^\/+/, '')
+    .replace(/\/{2,}/g, '/')
+    .toLowerCase();
+  return PASSKEY_ONLY_PATHS.find(([pattern]) => pattern.test(normal))?.[1];
+}
+
+/**
+ * Why a change is passkey-only, or undefined: it writes a ruleset or a branch
+ * protection, or stores an Actions or environment secret, through the API or
+ * the GitHub CLI. A session could write a recorded yes for these itself, so
+ * from a session only the owner's passkey yes on the dashboard's setup page
+ * (`--owner-passkey`) applies them, never the owner's words.
+ */
+export function passkeyReason(change: Change): string | undefined {
+  if (change.kind === 'github') return pathPasskeyReason(change.path);
+  if (change.kind !== 'command') return undefined;
+  if (change.command.split('/').at(-1) !== 'gh') return undefined;
+  const [verb, action] = change.args;
+  if (verb === 'secret' && action !== 'list') return 'stores an Actions secret';
+  if (verb === 'api')
+    for (const arg of change.args.slice(1)) {
+      const reason = pathPasskeyReason(arg);
+      if (reason) return reason;
+    }
+  return undefined;
+}
+
+/** Why a plan is passkey-only, every distinct reason joined, or undefined. */
+export function planPasskeyReason(
+  changes: readonly Change[] | null,
+): string | undefined {
+  const reasons = [
+    ...new Set(
+      (changes ?? []).flatMap((change) => passkeyReason(change) ?? []),
+    ),
+  ];
+  return reasons.length ? reasons.join(' and ') : undefined;
+}
+
+/**
+ * The dashboard's setup page for a repository, where the owner applies a
+ * passkey-only step, or undefined while the dashboard has no tailnet origin.
+ */
+export function setupPageUrl(
+  origin: string | undefined,
+  repository: string | undefined,
+): string | undefined {
+  if (!origin) return undefined;
+  const url = new URL('/setup', origin);
+  if (repository) url.searchParams.set('repo', repository.toLowerCase());
+  return url.toString();
+}
+
 /** Why the owner's words are refused, or undefined. */
 export function ownerWordsRefusal(words: string): string | undefined {
   if (words.trim() === '') return '--owner-words needs the owner’s words';

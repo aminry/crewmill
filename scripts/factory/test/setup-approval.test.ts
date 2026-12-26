@@ -9,9 +9,18 @@ import {
   approvalReason,
   callerFrom,
   isOwnerApproval,
+  passkeyReason,
   planDigest,
+  planPasskeyReason,
+  setupPageUrl,
   type SetupCaller,
 } from '../setup/approval.ts';
+import {
+  ORIGIN,
+  ownerProof,
+  passkeyApply,
+  withDashboard,
+} from './setup-passkey.ts';
 import { parseSetupArgs } from '../setup/cli.ts';
 import {
   runDoctorSteps,
@@ -277,12 +286,14 @@ describe('the --plan --json schema', () => {
       reason: 'changes GitHub repository settings',
       digest: DIGEST,
       required: true,
+      passkey: null,
     });
     // An approval step with nothing to change needs no yes.
     expect(plan.steps[2].approval).toEqual({
       reason: 'changes GitHub repository settings',
       digest: null,
       required: false,
+      passkey: null,
     });
     expect(h.gh).toEqual([]);
     expect(existsSync(setupStatePath(h.home))).toBe(false);
@@ -320,6 +331,7 @@ describe('the --plan --json schema', () => {
       reason: 'installs or switches launchd jobs',
       digest: planDigest(Object.values(samples)),
       required: false,
+      passkey: null,
     });
   });
 
@@ -776,5 +788,301 @@ describe('the approval arguments and records', () => {
       );
       expect(() => loadSetupState(home)).toThrow(/not a version 1 setup state/);
     }
+  });
+});
+
+describe('passkey-only changes', () => {
+  const RULESET: Change = {
+    kind: 'github',
+    summary: 'create the default branch ruleset',
+    method: 'POST',
+    path: 'repos/acme/shop/rulesets',
+    body: { name: 'protect-main', target: 'branch' },
+  };
+  const RULESET_DIGEST = planDigest([RULESET]);
+  const REPO = { repo: 'acme/shop' };
+  const PAGE = `${ORIGIN}/setup?repo=acme%2Fshop`;
+  const EXPIRES = '2026-12-25T10:02:00Z';
+  const rulesetStep = (made: { label: boolean }) => settingsStep(made, RULESET);
+  const signed = (digest = RULESET_DIGEST) =>
+    ownerProof({ repository: 'acme/shop', step: 'settings', digest }, EXPIRES);
+
+  test.each([
+    ['POST', 'repos/acme/shop/rulesets', 'writes a repository ruleset'],
+    ['PUT', 'repos/acme/shop/rulesets/42', 'writes a repository ruleset'],
+    ['DELETE', '/repos/acme/shop/rulesets/42', 'writes a repository ruleset'],
+    ['PUT', 'Repos/Acme/Shop/RuleSets/1', 'writes a repository ruleset'],
+    ['POST', 'orgs/acme/rulesets', 'writes an organization ruleset'],
+    [
+      'PUT',
+      'repos/acme/shop/branches/main/protection',
+      'writes a branch protection',
+    ],
+    [
+      'POST',
+      'repos/acme/shop/branches/release%2F1/protection/required_status_checks/contexts',
+      'writes a branch protection',
+    ],
+    [
+      'PUT',
+      'repos/acme/shop/actions/secrets/DEPLOY_TOKEN',
+      'stores an Actions secret',
+    ],
+    ['PUT', 'orgs/acme/actions/secrets/TOKEN', 'stores an Actions secret'],
+    [
+      'PUT',
+      'repos/acme/shop/environments/production/secrets/KEY?x=1',
+      'stores an environment secret',
+    ],
+    ['POST', 'repos/acme/shop/labels', undefined],
+    ['POST', 'repos/acme/shop/actions/variables', undefined],
+    ['PATCH', 'repos/acme/shop', undefined],
+    ['PUT', 'repos/acme/shop/actions/permissions/workflow', undefined],
+  ] as const)('%s %s is %j', (method, path, reason) => {
+    expect(passkeyReason({ kind: 'github', summary: 'x', method, path })).toBe(
+      reason,
+    );
+  });
+
+  test.each([
+    [['secret', 'set', 'TOKEN'], 'stores an Actions secret'],
+    [['secret', 'delete', 'TOKEN'], 'stores an Actions secret'],
+    [['secret', 'list'], undefined],
+    [
+      ['api', '--method', 'PUT', 'repos/acme/shop/rulesets/1'],
+      'writes a repository ruleset',
+    ],
+    [['api', 'repos/acme/shop/labels'], undefined],
+    [['pr', 'create'], undefined],
+  ] as const)('gh %j is %j', (args, reason) => {
+    for (const command of ['gh', '/opt/homebrew/bin/gh'])
+      expect(
+        passkeyReason({
+          kind: 'command',
+          summary: 'x',
+          command,
+          args: [...args],
+        }),
+      ).toBe(reason);
+  });
+
+  test('a plan names every distinct reason once, and other change kinds are never passkey-only', () => {
+    expect(
+      planPasskeyReason([
+        RULESET,
+        { ...RULESET, path: 'repos/acme/shop/rulesets/7', method: 'PUT' },
+        {
+          ...RULESET,
+          path: 'repos/acme/shop/actions/secrets/A',
+          method: 'PUT',
+        },
+        LABEL,
+      ]),
+    ).toBe('writes a repository ruleset and stores an Actions secret');
+    expect(planPasskeyReason([LABEL])).toBeUndefined();
+    expect(planPasskeyReason(null)).toBeUndefined();
+    expect(
+      planPasskeyReason([
+        {
+          kind: 'file',
+          summary: 'a file',
+          path: '/x/repos/acme/shop/rulesets',
+          content: '',
+        },
+        {
+          kind: 'command',
+          summary: 'x',
+          command: 'bash',
+          args: ['repos/acme/shop/rulesets'],
+        },
+      ]),
+    ).toBeUndefined();
+  });
+
+  test('the plan marks a passkey-only step, and its preview names the dashboard setup page', async () => {
+    const plan = harness([rulesetStep({ label: false })], LEAD);
+    withDashboard(plan.deps);
+    expect(
+      await runSetup(plan.deps, options({ planJson: true, answers: REPO })),
+    ).toBe(0);
+    const parsed = JSON.parse(plan.out.join('\n'));
+    expectPlanSchema(parsed);
+    expect(parsed.steps[0].approval).toEqual({
+      reason: 'changes GitHub repository settings',
+      digest: RULESET_DIGEST,
+      required: true,
+      passkey: 'writes a repository ruleset',
+    });
+    const dry = harness([rulesetStep({ label: false })], LEAD);
+    withDashboard(dry.deps);
+    expect(
+      await runSetup(dry.deps, options({ dryRun: true, answers: REPO })),
+    ).toBe(0);
+    expect(dry.out).toContain(
+      `    it writes a repository ruleset, so from a session only the owner makes these changes, with their passkey on the dashboard's setup page, ${PAGE}`,
+    );
+    expect(dry.out.join('\n')).not.toContain('--owner-words');
+    // A step that declares no approval still needs one for a ruleset.
+    const undeclared = harness(
+      [{ ...rulesetStep({ label: false }), approval: undefined }],
+      BUILDER,
+    );
+    expect(
+      await runSetup(
+        undeclared.deps,
+        options({ planJson: true, answers: REPO }),
+      ),
+    ).toBe(0);
+    expect(JSON.parse(undeclared.out.join('\n')).steps[0].approval).toEqual({
+      reason: 'changes GitHub repository settings',
+      digest: RULESET_DIGEST,
+      required: true,
+      passkey: 'writes a repository ruleset',
+    });
+  });
+
+  test("from the lead session, the owner's words to a passkey-only plan are refused and change nothing", async () => {
+    const home = testTempDir('setup-passkey-');
+    const file = join(home, 'local.txt');
+    const made = { label: false };
+    const h = harness([fileStep(file), rulesetStep(made)], LEAD, home);
+    withDashboard(h.deps);
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          yes: true,
+          answers: REPO,
+          approvals: [{ step: 'settings', digest: RULESET_DIGEST }],
+          ownerWords: 'Yes, create the ruleset.',
+        }),
+      ),
+    ).toBe(2);
+    expect(h.err).toEqual([
+      `setup: step settings writes a repository ruleset, so from a session the owner's words do not make its changes: the owner applies them with their passkey on the dashboard's setup page, ${PAGE}, or runs crewmill setup in their own shell; the --approve of settings was not recorded`,
+    ]);
+    expect(h.gh).toEqual([]);
+    expect(made.label).toBe(false);
+    // The step before it needs no approval and was made; no yes was recorded.
+    expect(readFileSync(file, 'utf8')).toBe('on\n');
+    const state = loadSetupState(home);
+    expect(state.completed).toEqual(['files']);
+    expect(state.approvals).toEqual([]);
+
+    // Without --approve the lead gets the same pointer, and without a
+    // dashboard origin it says to set one.
+    const bare = harness([rulesetStep(made)], LEAD);
+    withDashboard(bare.deps, null);
+    expect(
+      await runSetup(bare.deps, options({ yes: true, answers: REPO })),
+    ).toBe(2);
+    expect(bare.err).toEqual([
+      "setup: step settings writes a repository ruleset, so from a session the owner's words do not make its changes: the owner applies them with their passkey on the dashboard's setup page (set the dashboard's tailnet origin first: scripts/factory/dashboard/README.md), or runs crewmill setup in their own shell",
+    ]);
+    expect(bare.gh).toEqual([]);
+  });
+
+  test('another session is pointed at the dashboard too, and makes no change', async () => {
+    const h = harness([rulesetStep({ label: false })], BUILDER);
+    withDashboard(h.deps);
+    expect(await runSetup(h.deps, options({ yes: true, answers: REPO }))).toBe(
+      2,
+    );
+    expect(h.err[0]).toContain(
+      "writes a repository ruleset, so from a session the owner's words do not make its changes",
+    );
+    expect(h.gh).toEqual([]);
+    expect(existsSync(setupStatePath(h.home))).toBe(false);
+  });
+
+  test("the owner's own shell applies a passkey-only plan as before", async () => {
+    const h = harness([rulesetStep({ label: false })], OWNER);
+    expect(await runSetup(h.deps, options({ yes: true, answers: REPO }))).toBe(
+      0,
+    );
+    expect(h.gh).toEqual([
+      ['api', '--method', 'POST', 'repos/acme/shop/rulesets', '--input', '-'],
+    ]);
+    expect(loadSetupState(h.home).approvals).toEqual([]);
+  });
+
+  test.each([
+    ['the dashboard (the owner’s job, no session)', OWNER],
+    ['the lead session carrying it', LEAD],
+    ['another session carrying it', BUILDER],
+  ])(
+    'applied with the owner’s passkey from %s, the passkey-only plan runs and is recorded',
+    async (_who, caller) => {
+      const h = harness([rulesetStep({ label: false })], caller);
+      withDashboard(h.deps);
+      const proof = signed();
+      expect(
+        await runSetup(
+          h.deps,
+          options({
+            yes: true,
+            answers: REPO,
+            ...passkeyApply('settings', RULESET_DIGEST, proof),
+          }),
+        ),
+      ).toBe(0);
+      expect(h.err).toEqual([]);
+      expect(h.gh).toEqual([
+        ['api', '--method', 'POST', 'repos/acme/shop/rulesets', '--input', '-'],
+      ]);
+      expect(loadSetupState(h.home).approvals).toEqual([
+        expect.objectContaining({
+          step: 'settings',
+          digest: RULESET_DIGEST,
+          by: 'owner:iphone',
+          passkey: expect.objectContaining({ nonce: proof.nonce }),
+          appliedAt: NOW.toISOString(),
+        }),
+      ]);
+    },
+  );
+
+  test('a passkey signed for an older preview of a passkey-only plan is refused and changes nothing', async () => {
+    const h = harness([rulesetStep({ label: false })], LEAD);
+    withDashboard(h.deps);
+    const older = planDigest([LABEL]);
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          yes: true,
+          answers: REPO,
+          ...passkeyApply('settings', older, signed(older)),
+        }),
+      ),
+    ).toBe(STALE_PLAN);
+    expect(h.gh).toEqual([]);
+    expect(loadSetupState(h.home).approvals).toEqual([]);
+  });
+
+  test("a plan with no ruleset or secret keeps the owner's words from the lead", async () => {
+    const h = harness([settingsStep({ label: false })], LEAD);
+    withDashboard(h.deps);
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          yes: true,
+          answers: REPO,
+          approvals: [{ step: 'settings', digest: DIGEST }],
+          ownerWords: 'Yes, the labels.',
+        }),
+      ),
+    ).toBe(0);
+    expect(h.gh).toHaveLength(1);
+    expect(loadSetupState(h.home).approvals).toEqual([
+      expect.objectContaining({ words: 'Yes, the labels.', by: LEAD.session }),
+    ]);
+  });
+
+  test('the setup page is on the dashboard origin, for the repository', () => {
+    expect(setupPageUrl(ORIGIN, 'Acme/Shop')).toBe(PAGE);
+    expect(setupPageUrl(ORIGIN, undefined)).toBe(`${ORIGIN}/setup`);
+    expect(setupPageUrl(undefined, 'acme/shop')).toBeUndefined();
   });
 });

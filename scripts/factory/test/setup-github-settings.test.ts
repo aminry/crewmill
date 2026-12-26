@@ -30,7 +30,14 @@ import {
   type GitHubRuleset,
   type GithubSettingsStepOptions,
 } from '../setup/steps/github-settings.ts';
+import type { SetupCaller } from '../setup/approval.ts';
 import { expectPlanSchema } from './setup-plan-schema.ts';
+import {
+  ORIGIN,
+  ownerProof,
+  passkeyApply,
+  withDashboard,
+} from './setup-passkey.ts';
 
 interface MockLabel {
   name: string;
@@ -637,20 +644,24 @@ describe('github-settings setup step', () => {
     expect(gh.writes).toEqual([]);
   });
 
-  test('from the lead session, applies only the plan the owner said yes to and records the yes', async () => {
+  test('from the lead session, a plan that writes the ruleset is refused even with the owner’s words, and the owner’s passkey yes applies it', async () => {
     const project = factoryQueueProject();
-    const gh = createMockGitHub({ repo: project.product.repo });
-    const lead = (home?: string) => {
+    const repo = project.product.repo;
+    const answers = { repo };
+    const gh = createMockGitHub({ repo });
+    const harnessAs = (caller: SetupCaller, home?: string) => {
       const h = stepHarness(gh.run, { projectFile: project }, home);
-      h.deps.caller = { kind: 'lead', session: 'lead-session-1' };
+      h.deps.caller = caller;
+      withDashboard(h.deps);
       return h;
     };
+    const lead: SetupCaller = { kind: 'lead', session: 'lead-session-1' };
 
-    // The lead reads the plan: its digest and that the owner's yes is needed.
-    const planned = lead();
-    expect(await runSetup(planned.deps, setupOptions({ planJson: true }))).toBe(
-      0,
-    );
+    // The lead reads the plan: its digest, and that only a passkey applies it.
+    const planned = harnessAs(lead);
+    expect(
+      await runSetup(planned.deps, setupOptions({ planJson: true, answers })),
+    ).toBe(0);
     const plan = JSON.parse(planned.out.join('\n'));
     expectPlanSchema(plan);
     expect(plan.caller).toBe('lead');
@@ -659,11 +670,104 @@ describe('github-settings setup step', () => {
       reason: 'changes GitHub repository settings',
       digest: expect.stringMatching(/^[0-9a-f]{16}$/),
       required: true,
+      passkey: 'writes a repository ruleset',
     });
+    const page = `${ORIGIN}/setup?repo=${encodeURIComponent(repo.toLowerCase())}`;
+
+    // Without the owner's yes, and with it, nothing is written or recorded.
+    for (const given of [
+      {},
+      {
+        approvals: [{ step: 'github-settings', digest: approval.digest }],
+        ownerWords: 'Yes, apply the GitHub settings.',
+      },
+    ]) {
+      const refused = harnessAs(lead, planned.home);
+      expect(
+        await runSetup(
+          refused.deps,
+          setupOptions({ yes: true, answers, ...given }),
+        ),
+      ).toBe(2);
+      expect(refused.err).toEqual([
+        expect.stringContaining(
+          `step github-settings writes a repository ruleset, so from a session the owner's words do not make its changes: the owner applies them with their passkey on the dashboard's setup page, ${page}, or runs crewmill setup in their own shell`,
+        ),
+      ]);
+      expect(gh.writes).toEqual([]);
+      expect(loadSetupState(planned.home).approvals).toEqual([]);
+    }
+
+    // From the dashboard, with the owner's passkey on that digest, every
+    // planned call is made, verify passes, and the state keeps the passkey.
+    const dashboard = harnessAs({ kind: 'owner' }, planned.home);
+    const proof = ownerProof(
+      { repository: repo, step: 'github-settings', digest: approval.digest },
+      '2026-12-25T05:32:00Z',
+    );
+    expect(
+      await runSetup(
+        dashboard.deps,
+        setupOptions({
+          yes: true,
+          answers,
+          ...passkeyApply('github-settings', approval.digest, proof),
+        }),
+      ),
+    ).toBe(0);
+    expect(dashboard.err).toEqual([]);
+    expect(dashboard.out).toContain('  github-settings: done');
+    expect(gh.writes.length).toBe(plan.steps[0].changes.length);
+    expect(gh.state.rulesets).toHaveLength(1);
+    expect(loadSetupState(planned.home).approvals).toEqual([
+      expect.objectContaining({
+        step: 'github-settings',
+        digest: approval.digest,
+        by: 'owner:iphone',
+        passkey: expect.objectContaining({ nonce: proof.nonce }),
+        appliedAt: '2026-12-25T05:30:00.000Z',
+      }),
+    ]);
+  });
+
+  test('from the lead session, a plan with no ruleset write applies with the owner’s words as before', async () => {
+    const project = factoryQueueProject();
+    const repo = project.product.repo;
+    const answers = { repo };
+    const gh = createMockGitHub({ repo });
+    // The owner's shell set the repository up; a label went missing since.
+    const owner = stepHarness(gh.run, { projectFile: project });
+    expect(
+      await runSetup(owner.deps, setupOptions({ yes: true, answers })),
+    ).toBe(0);
+    gh.state.labels = gh.state.labels.slice(1);
+    gh.writes.length = 0;
+    const lead = () => {
+      const h = stepHarness(gh.run, { projectFile: project }, owner.home);
+      h.deps.caller = { kind: 'lead', session: 'lead-session-1' };
+      return h;
+    };
+    const planned = lead();
+    expect(
+      await runSetup(planned.deps, setupOptions({ planJson: true, answers })),
+    ).toBe(0);
+    const plan = JSON.parse(planned.out.join('\n'));
+    const { approval } = plan.steps[0];
+    expect(approval).toEqual({
+      reason: 'changes GitHub repository settings',
+      digest: expect.stringMatching(/^[0-9a-f]{16}$/),
+      required: true,
+      passkey: null,
+    });
+    expect(plan.steps[0].changes).toEqual([
+      expect.objectContaining({ method: 'POST', path: `repos/${repo}/labels` }),
+    ]);
 
     // Without the owner's yes, nothing is written.
-    const refused = lead(planned.home);
-    expect(await runSetup(refused.deps, setupOptions({ yes: true }))).toBe(2);
+    const refused = lead();
+    expect(
+      await runSetup(refused.deps, setupOptions({ yes: true, answers })),
+    ).toBe(2);
     expect(refused.err).toEqual([
       expect.stringContaining(
         `--approve github-settings=${approval.digest} --owner-words`,
@@ -671,28 +775,28 @@ describe('github-settings setup step', () => {
     ]);
     expect(gh.writes).toEqual([]);
 
-    // With it, every planned call is made, verify passes, and the state keeps
+    // With it, the planned call is made, verify passes, and the state keeps
     // the yes with its time and words.
-    const approved = lead(planned.home);
+    const approved = lead();
     expect(
       await runSetup(
         approved.deps,
         setupOptions({
           yes: true,
+          answers,
           approvals: [{ step: 'github-settings', digest: approval.digest }],
-          ownerWords: 'Yes, apply the GitHub settings.',
+          ownerWords: 'Yes, add the label back.',
         }),
       ),
     ).toBe(0);
     expect(approved.err).toEqual([]);
     expect(approved.out).toContain('  github-settings: done');
-    expect(gh.writes.length).toBe(plan.steps[0].changes.length);
-    expect(gh.state.rulesets).toHaveLength(1);
-    expect(loadSetupState(planned.home).approvals).toEqual([
+    expect(gh.writes).toHaveLength(1);
+    expect(loadSetupState(owner.home).approvals).toEqual([
       {
         step: 'github-settings',
         digest: approval.digest,
-        words: 'Yes, apply the GitHub settings.',
+        words: 'Yes, add the label back.',
         at: '2026-12-25T05:30:00.000Z',
         by: 'lead-session-1',
         appliedAt: '2026-12-25T05:30:00.000Z',

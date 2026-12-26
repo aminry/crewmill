@@ -371,6 +371,10 @@ export async function realEngineDeps(
       ? callerFrom(process.env, () => undefined)
       : await setupCaller(process.env),
     ownerPasskeys: () => realOwnerPasskeys(process.env),
+    dashboardOrigin: async () => {
+      const { loadConfig } = await import('../dashboard/src/config.ts');
+      return loadConfig(process.env).tailnetOrigin;
+    },
   };
 }
 

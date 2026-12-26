@@ -18,6 +18,7 @@ import type { Runner } from '../runner.ts';
 import { checkRunnerExposure } from '../runner-exposure.ts';
 import { doctorCommand } from '../setup/cli.ts';
 import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
+import { loadSetupState } from '../setup/state-file.ts';
 import type { SetupStep } from '../setup/step.ts';
 import { createGithubSettingsStep } from '../setup/steps/github-settings.ts';
 import { createFirstWorkStep } from '../setup/steps/first-work.ts';
@@ -688,10 +689,45 @@ esac`,
   expect(refused.stdout).toContain(
     `  approval: this step changes GitHub repository settings; plan digest ${digest}`,
   );
+  // Its plan creates the default branch ruleset, so only the owner's passkey
+  // on the dashboard's setup page applies it from a session.
+  expect(approvals['github-settings']).toMatchObject({
+    passkey: 'writes a repository ruleset',
+  });
   expect(refused.stderr).toContain(
-    `--approve github-settings=${digest} --owner-words`,
+    "step github-settings writes a repository ruleset, so from a session the owner's words do not make its changes",
+  );
+  expect(refused.stderr).not.toContain('--approve github-settings=');
+  expect(writes()).toEqual([]);
+  // With the owner's words too: refused, and nothing is recorded.
+  const dashboardConfig = join(home, 'dashboard.json');
+  writeFileSync(
+    dashboardConfig,
+    JSON.stringify({ tailnet_host: 'mac.example.ts.net' }),
+  );
+  const dashboard = { FACTORY_DASHBOARD_CONFIG: dashboardConfig };
+  const leadYes = runAs(
+    { ...leadSession, ...dashboard },
+    'acme/shop',
+    '--only',
+    'github-settings',
+    '--yes',
+    '--answers',
+    answers,
+    '--approve',
+    `github-settings=${digest}`,
+    '--owner-words',
+    'Yes, apply the GitHub settings.',
+  );
+  expect(leadYes.status).toBe(2);
+  expect(leadYes.stdout).toContain(
+    "    it writes a repository ruleset, so from a session only the owner makes these changes, with their passkey on the dashboard's setup page, https://mac.example.ts.net:8445/setup?repo=acme%2Fshop",
+  );
+  expect(leadYes.stderr.trim()).toBe(
+    "setup: step github-settings writes a repository ruleset, so from a session the owner's words do not make its changes: the owner applies them with their passkey on the dashboard's setup page, https://mac.example.ts.net:8445/setup?repo=acme%2Fshop, or runs crewmill setup in their own shell; the --approve of github-settings was not recorded",
   );
   expect(writes()).toEqual([]);
+  expect(loadSetupState(home).approvals).toEqual([]);
   // Another session's plan says so, and it may not record a yes.
   const builder = {
     PASEO_AGENT_ID: 'builder-1',

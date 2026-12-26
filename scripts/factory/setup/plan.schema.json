@@ -216,7 +216,7 @@
     "approval": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["reason", "digest", "required"],
+      "required": ["reason", "digest", "required", "passkey"],
       "properties": {
         "reason": {
           "description": "Why the owner's yes is needed, as a phrase: changes GitHub repository settings, installs or switches launchd jobs, starts paid sessions.",
@@ -236,6 +236,17 @@
         "required": {
           "description": "Whether this caller makes these changes only with the owner's recorded yes: true from any session when there is something to change. Only the lead session records a yes (--approve <step>=<digest> --owner-words <words>); any other session is refused the step's changes.",
           "type": "boolean"
+        },
+        "passkey": {
+          "description": "Why the plan is passkey-only, as a phrase (writes a repository ruleset, writes a branch protection, stores an Actions secret, stores an environment secret); null when the owner's recorded words apply it. From a session the owner's words never apply a passkey-only plan: the owner applies it with their passkey on the dashboard's setup page (--owner-passkey), or from their own shell.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
         }
       }
     },

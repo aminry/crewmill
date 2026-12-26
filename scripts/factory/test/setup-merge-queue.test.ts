@@ -36,6 +36,12 @@ import {
   withLandingQueue,
 } from '../setup/steps/merge-queue-edits.ts';
 import { starterProjectFile } from '../setup/steps/project-file.ts';
+import {
+  ORIGIN,
+  ownerProof,
+  passkeyApply,
+  withDashboard,
+} from './setup-passkey.ts';
 
 const REPO = 'acme/shop';
 const ACTIONS = 15368;
@@ -1775,11 +1781,13 @@ describe('the merge-queue step', () => {
         }[];
       }
     ).steps[0]!;
+    // The first run opens the engine pull request: no ruleset is written yet.
     expect(approval).toEqual({
       reason:
         'changes the default branch ruleset and repository variables for the merge queue',
       digest: expect.stringMatching(/^[0-9a-f]{16}$/),
       required: true,
+      passkey: null,
     });
 
     const refused = harness(gh, { caller: lead });
@@ -1798,6 +1806,82 @@ describe('the merge-queue step', () => {
       }),
     );
     expect(writesOf(gh)).toContain('POST repos/acme/shop/pulls');
+  });
+
+  test("from the lead session the owner's words add no merge queue rule to the ruleset, and the owner's passkey yes from the dashboard does", async () => {
+    const lead: SetupCaller = { kind: 'lead', session: 'lead-session-1' };
+    const gh = mockGitHub({ landings: { count: 28, minutes: 70 } });
+    // The engine pull request is open and merged; the next run edits the ruleset.
+    expect(await runSetup(harness(gh).deps, answering('github'))).toBe(1);
+    gh.merge(gh.openPulls()[0]!.number);
+    gh.writes.length = 0;
+    const withPasskey = (h: ReturnType<typeof harness>) => {
+      withDashboard(h.deps);
+      return h;
+    };
+    const plan = withPasskey(harness(gh, { caller: lead }));
+    expect(
+      await runSetup(plan.deps, answering('github', { planJson: true })),
+    ).toBe(0);
+    const { approval } = (
+      JSON.parse(plan.out.join('\n')) as {
+        steps: {
+          approval: {
+            reason: string;
+            digest: string;
+            required: boolean;
+            passkey: string | null;
+          };
+        }[];
+      }
+    ).steps[0]!;
+    expect(approval).toEqual({
+      reason:
+        'changes the default branch ruleset and repository variables for the merge queue',
+      digest: expect.stringMatching(/^[0-9a-f]{16}$/),
+      required: true,
+      passkey: 'writes a repository ruleset',
+    });
+
+    for (const given of [
+      {},
+      {
+        approvals: [{ step: 'merge-queue', digest: approval.digest }],
+        ownerWords: 'Yes, turn the merge queue on.',
+      },
+    ]) {
+      const refused = withPasskey(harness(gh, { caller: lead }));
+      expect(await runSetup(refused.deps, answering('github', given))).toBe(2);
+      expect(gh.writes).toEqual([]);
+      expect(refused.err.join('\n')).toContain(
+        `step merge-queue writes a repository ruleset, so from a session the owner's words do not make its changes: the owner applies them with their passkey on the dashboard's setup page, ${ORIGIN}/setup?repo=acme%2Fshop`,
+      );
+      expect(refused.err.join('\n')).not.toContain('--approve merge-queue=');
+    }
+
+    const dashboard = withPasskey(harness(gh));
+    expect(
+      await runSetup(
+        dashboard.deps,
+        answering(
+          'github',
+          passkeyApply(
+            'merge-queue',
+            approval.digest,
+            ownerProof(
+              {
+                repository: REPO,
+                step: 'merge-queue',
+                digest: approval.digest,
+              },
+              '2026-12-25T08:02:00Z',
+            ),
+          ),
+        ),
+      ),
+    ).toBe(0);
+    expect(dashboard.err).toEqual([]);
+    expect(writesOf(gh)[0]).toBe('PUT repos/acme/shop/rulesets/7');
   });
 
   test('a freeze already on is left on: a switch neither sets nor lifts it', async () => {
