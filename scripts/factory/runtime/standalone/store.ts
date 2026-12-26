@@ -182,13 +182,13 @@ export function writeWhole(path: string, text: string) {
   }
 }
 
-function readJson(path: string, what: string): unknown {
+/** A file's JSON, or undefined when there is no such file. */
+function readJsonIfThere(path: string, what: string): unknown {
   let text: string;
   try {
     text = readFileSync(path, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-      throw new RuntimeError(`no ${what}`, { reason: 'invalid-shape' });
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
   try {
@@ -198,6 +198,13 @@ function readJson(path: string, what: string): unknown {
       reason: 'invalid-json',
     });
   }
+}
+
+function readJson(path: string, what: string): unknown {
+  const raw = readJsonIfThere(path, what);
+  if (raw === undefined)
+    throw new RuntimeError(`no ${what}`, { reason: 'invalid-shape' });
+  return raw;
 }
 
 function parseRecord(raw: unknown, id: string): SessionRecord {
@@ -270,6 +277,31 @@ export function createSessionStore(options: SessionStoreOptions) {
   const turnPath = (id: string, n: number) =>
     join(folder(id), 'turns', String(n));
   const lockPath = (id: string) => join(root, `${requireId(id)}.lock`);
+
+  /**
+   * The messages in a folder of them (an inbox or a turn's), in name order. The
+   * supervisor moves messages between those folders at any time, by rename, so
+   * a file gone between the listing and its read was moved to the other one
+   * and is left to it.
+   */
+  const messagesIn = (
+    dir: string,
+  ): { file: string; message: InboxMessage }[] => {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+    const found: { file: string; message: InboxMessage }[] = [];
+    for (const name of names.filter((one) => MESSAGE_FILE.test(one)).sort()) {
+      const raw = readJsonIfThere(join(dir, name), `message ${name}`);
+      if (raw !== undefined)
+        found.push({ file: name, message: parseMessage(raw, name) });
+    }
+    return found;
+  };
 
   const ensureRoot = () => {
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -429,23 +461,7 @@ export function createSessionStore(options: SessionStoreOptions) {
 
     /** The waiting messages, in arrival order. */
     inbox(id: string): { file: string; message: InboxMessage }[] {
-      let names: string[];
-      try {
-        names = readdirSync(inboxPath(id));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-        throw error;
-      }
-      return names
-        .filter((name) => MESSAGE_FILE.test(name))
-        .sort()
-        .map((name) => ({
-          file: name,
-          message: parseMessage(
-            readJson(join(inboxPath(id), name), `message ${name}`),
-            name,
-          ),
-        }));
+      return messagesIn(inboxPath(id));
     },
 
     /**
@@ -503,21 +519,42 @@ export function createSessionStore(options: SessionStoreOptions) {
 
     /** The messages turn `n` took, in delivery order. */
     turnMessages(id: string, n: number): InboxMessage[] {
-      const target = join(turnPath(id, n), 'messages');
-      let names: string[];
-      try {
-        names = readdirSync(target);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-        throw error;
-      }
       return deliveryOrder(
-        names
-          .filter((name) => MESSAGE_FILE.test(name))
-          .sort()
-          .map((name) =>
-            parseMessage(readJson(join(target, name), `message ${name}`), name),
-          ),
+        messagesIn(join(turnPath(id, n), 'messages')).map(
+          ({ message }) => message,
+        ),
+      );
+    },
+
+    /**
+     * Whether messages wait for a turn of the session: in its inbox, or
+     * claimed for a turn the supervisor has not recorded yet.
+     *
+     * The supervisor moves messages between the inbox and a turn's folder
+     * while this reads, so the inbox is read again after the turn's folder: a
+     * message a claim took is in the folder by then, and one a turn that never
+     * started handed back is in the inbox.
+     */
+    pending(record: SessionRecord): boolean {
+      return (
+        store.waiting(record.id) ||
+        (!record.turn &&
+          store.turnMessages(record.id, record.turns + 1).length > 0) ||
+        store.waiting(record.id)
+      );
+    },
+
+    /**
+     * Whether a session has no turn running, starting or waiting. An archived
+     * or held session counts as settled, as no turn runs for it until
+     * `resume`; held comes first, since a turn that could not start hands its
+     * messages back and holds.
+     */
+    settled(record: SessionRecord): boolean {
+      return (
+        record.status === 'archived' ||
+        !!record.held ||
+        (!record.turn && !store.pending(record))
       );
     },
 
