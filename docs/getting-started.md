@@ -36,6 +36,7 @@ scripts/setup.sh OWNER/REPOSITORY
 ```
 
 The script installs the factory's pinned dependencies and runs `crewmill setup` from this checkout.
+To run setup without a clone, from the factory's npm package, see [Set up from the npm package](guides/package.md).
 Setup works through its steps in order.
 Each step says what it found, asks what it cannot detect (with a suggestion you take with Enter), previews every change exactly, and asks before it makes them.
 It stops at the first step that fails, with the fix to apply, and keeps your answers, so running the same command again resumes where it stopped.

@@ -12,6 +12,7 @@
 // The `custom` preset, for a product with a fleet, staging or resets, stays the
 // agent-assisted onboarding (`crewmill init`): the step asks a person to run it.
 import { stringify } from 'yaml';
+import { firstSetupPhrase, isFactoryCheckout } from '../factory-root.ts';
 import {
   GITHUB_ACTIONS_APP_ID,
   PRESETS,
@@ -311,6 +312,8 @@ export function onboardingBody(
     roles: string[];
     checks: string[];
   },
+  /** Whether setup runs from the npm package's copy, which names no registry package. */
+  fromPackage = !isFactoryCheckout(),
 ): string {
   const seats = input.roles.length * SLOTS_PER_ROLE;
   return [
@@ -335,7 +338,7 @@ export function onboardingBody(
     '',
     '## Next',
     '',
-    'Review the files and merge this pull request, then run setup again (`scripts/setup.sh` on a first install, else `crewmill setup`): its next steps install the factory for this repository and apply the labels, the default branch ruleset and the merge settings the project file names.',
+    `Review the files and merge this pull request, then run setup again (${firstSetupPhrase(fromPackage)} on a first install, else \`crewmill setup\`): its next steps install the factory for this repository and apply the labels, the default branch ruleset and the merge settings the project file names.`,
     '',
   ].join('\n');
 }
@@ -839,7 +842,11 @@ function questionsFor(facts: ProjectFileFacts, answers: Answers): Question[] {
   ];
 }
 
-function planFor(facts: ProjectFileFacts, answers: Answers): Change[] {
+function planFor(
+  facts: ProjectFileFacts,
+  answers: Answers,
+  fromPackage: boolean,
+): Change[] {
   if (!writable(facts)) return [];
   const repository = facts.project.repository;
   const preset = presetOf(answers);
@@ -903,7 +910,7 @@ function planFor(facts: ProjectFileFacts, answers: Answers): Change[] {
       title: ONBOARD_TITLE,
       head: ONBOARD_BRANCH,
       base: repository.defaultBranch,
-      body: onboardingBody(repository, facts, files, input),
+      body: onboardingBody(repository, facts, files, input, fromPackage),
     },
   });
   return changes;
@@ -1014,8 +1021,13 @@ function verifyFor(context: SetupContext, facts: ProjectFileFacts): Check[] {
 }
 
 export function createProjectFileStep(
-  options: { checkout?: string } = {},
+  options: {
+    checkout?: string;
+    /** The factory setup runs from (tests); defaults to this one. */
+    factoryRoot?: string;
+  } = {},
 ): SetupStep<ProjectFileFacts> {
+  const fromPackage = !isFactoryCheckout(options.factoryRoot);
   return {
     id: 'project-file',
     title: 'The project file: a starter file and the onboarding pull request',
@@ -1027,7 +1039,7 @@ export function createProjectFileStep(
 
     questions: (detected, answers) => questionsFor(detected.facts, answers),
 
-    plan: (detected, answers) => planFor(detected.facts, answers),
+    plan: (detected, answers) => planFor(detected.facts, answers, fromPackage),
 
     apply: performAll,
 

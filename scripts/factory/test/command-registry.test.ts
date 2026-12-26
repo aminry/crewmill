@@ -29,6 +29,7 @@ test('the registry preserves the exact installation scope and registers distinct
     'offboard',
     'onboard',
     'project',
+    'version',
   ]);
   for (const verbs of [
     ['onboard', 'offboard'],
