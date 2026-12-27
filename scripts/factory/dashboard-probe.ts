@@ -43,6 +43,12 @@ export function isDashboardProbe(command: string, args: readonly string[]) {
   );
 }
 
+// Node copies NODE_V8_COVERAGE into even an empty child environment unless
+// it is explicitly cleared. Both the caller and the read-only gate set it.
+export function probeOptions() {
+  return { timeoutMs: 2000, env: { NODE_V8_COVERAGE: '' } };
+}
+
 // Both job checks are synchronous. Give the whole probe a deadline, including
 // connection setup and a listener which accepts TCP but never sends headers.
 export function dashboardResponds(
@@ -64,7 +70,7 @@ export function dashboardResponds(
       String(port === undefined ? DEFAULT_PORT : port),
     ];
     if (!isDashboardProbe(process.execPath, args)) return false;
-    return run(process.execPath, args, { timeoutMs: 2000, env: {} }).code === 0;
+    return run(process.execPath, args, probeOptions()).code === 0;
   } catch {
     return false;
   }

@@ -50,7 +50,7 @@ function setup(periodic = cost) {
   const run: Runner = (command, args, options) => {
     if (command === process.execPath) {
       probePort = args[2];
-      expect(options?.env).toEqual({});
+      expect(options?.env).toEqual({ NODE_V8_COVERAGE: '' });
       expect(args.join(' ')).toContain('/healthz');
       expect(options?.timeoutMs).toBe(2000);
       return { code: responds ? 0 : 1, stdout: '', stderr: '' };

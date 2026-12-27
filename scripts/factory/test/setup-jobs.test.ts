@@ -1705,13 +1705,13 @@ test('jobs verification permits only the exact local dashboard probe', () => {
   expect(
     dashboardResponds(
       (command, args, options) => {
-        expect(options?.env).toEqual({});
+        expect(options?.env).toEqual({ NODE_V8_COVERAGE: '' });
         expect(readsOnly('node', args)).toBe(false);
         expect(readsOnly(command, ['-p', ...args.slice(1)])).toBe(false);
         for (const port of ['0', '08796', '65536', '-1', 'bad'])
           expect(readsOnly(command, ['-e', args[1]!, port])).toBe(false);
         const check = readOnlyRunner((_, __, safe) => {
-          expect(safe?.env).toEqual({});
+          expect(safe?.env).toEqual({ NODE_V8_COVERAGE: '' });
           expect(safe?.timeoutMs).toBe(2000);
           return ok;
         }, 'jobs');

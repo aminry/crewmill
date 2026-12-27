@@ -2,7 +2,7 @@
 // exact call, file, agent or command; `makeChange` is the only code in setup
 // that changes anything, and the engine reaches it only through a step's
 // `context.perform`, which refuses a change the step did not plan.
-import { isDashboardProbe } from '../dashboard-probe.ts';
+import { isDashboardProbe, probeOptions } from '../dashboard-probe.ts';
 import {
   chmodSync,
   mkdirSync,
@@ -769,7 +769,7 @@ export function readOnlyRunner(run: Runner, phase: string): Runner {
       );
     // Node preload, coverage and proxy settings can change even a fixed read.
     if (isDashboardProbe(command, args))
-      return run(command, args, { timeoutMs: 2000, env: {} });
+      return run(command, args, probeOptions());
     if (command !== 'git') return run(command, args, options);
     return run(command, args, {
       ...options,
