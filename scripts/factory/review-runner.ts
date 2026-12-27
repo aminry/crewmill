@@ -109,7 +109,7 @@ interface Agent {
   host?: string;
   id: string;
   status: string;
-  workspaceId?: string;
+  workspaceId?: string | null;
   labels?: Record<string, string>;
 }
 
@@ -183,7 +183,7 @@ function askToReword(runtime: AgentRuntime, agent: string) {
   ).delivered;
 }
 
-const occupant = (agent: Agent, review: ReviewRequest) =>
+export const reviewOccupant = (agent: Agent, review: ReviewRequest) =>
   agent.labels?.team === TASK_PROJECT.team &&
   agent.labels?.role === REVIEW_ROLES[review.reviewer].label &&
   agent.labels?.[REVIEW_LABEL] === review.id &&
@@ -770,6 +770,22 @@ function postedVerdict(
   };
 }
 
+export function measuredReviewCost(
+  review: ReviewRequest,
+  detail: SessionDetail,
+  now: string,
+) {
+  const amount = detail.cost;
+  if (typeof amount === 'number' && Number.isFinite(amount) && amount > 0)
+    return {
+      amount,
+      at: now,
+      model: detail.model ?? 'unknown',
+      created: detail.createdAt ?? review.startedAt ?? now,
+    };
+  return undefined;
+}
+
 function retireReview(
   deps: Deps,
   review: ReviewRequest,
@@ -823,21 +839,11 @@ function retireReview(
     )
       return;
     if (!inspected.archived && !agent) return;
-    const amount = inspected.cost;
-    if (
-      !review.cost &&
-      typeof amount === 'number' &&
-      Number.isFinite(amount) &&
-      amount > 0
-    ) {
+    const cost = measuredReviewCost(review, inspected, now);
+    if (!review.cost && cost) {
       edit(review, (current, save) => {
         if (current.cost) return;
-        current.cost = {
-          amount,
-          at: now,
-          model: inspected.model ?? 'unknown',
-          created: inspected.createdAt ?? current.startedAt ?? now,
-        };
+        current.cost = cost;
         save();
       });
     }
@@ -1025,7 +1031,9 @@ export function tickReviews(deps: Deps) {
         for (const review of rows) {
           if (review.archivedAt || review.status === 'queued') continue;
           step(`reconcile review ${review.id}`, () => {
-            const matches = listed.filter((agent) => occupant(agent, review));
+            const matches = listed.filter((agent) =>
+              reviewOccupant(agent, review),
+            );
             if (
               matches.length > 1 ||
               (review.agent &&
