@@ -25,8 +25,19 @@ import {
 const cli = join(import.meta.dirname, '..', 'factory.ts');
 
 /** A project whose push, hardware and own probes, `gh` and `launchctl` note each call. */
-function factory() {
+function factory(freeTenths?: number, vitest = true) {
   const home = testTempDir('watch-only-probes-');
+  const preload: string[] = [];
+  if (freeTenths !== undefined) {
+    const probe = join(home, 'disk.mjs');
+    writeFileSync(
+      probe,
+      `import fs from 'node:fs';
+fs.statfsSync = () => ({ bavail: ${freeTenths}, blocks: 1000 });
+`,
+    );
+    preload.push('--import', probe);
+  }
   const product = join(home, 'product');
   const config = parse(defaultProjectYaml()) as {
     factoryJobPrefix: string;
@@ -129,14 +140,14 @@ process.exit(1);
         writeFileSync(file, '', { flag: 'w' });
       const result = spawnSync(
         process.execPath,
-        ['--experimental-strip-types', cli, 'watch', ...args],
+        ['--experimental-strip-types', ...preload, cli, 'watch', ...args],
         {
           encoding: 'utf8',
           env: {
             PATH: bin + delimiter + process.env.PATH,
             HOME: home,
             TMPDIR: process.env.TMPDIR,
-            VITEST: '1',
+            VITEST: vitest ? '1' : undefined,
             FACTORY_HOME: home,
             FACTORY_DATA: home,
             FACTORY_PRODUCT_DIR: product,
@@ -286,6 +297,18 @@ function spiedPass(
   );
   return { called, result };
 }
+
+test.each([9.9, 4.9])('only the production watch reports %d%% free', (free) => {
+  const args = ['--all', '--only', 'disk-low'];
+  const fixture = factory(free * 10).watch(...args);
+  expect(fixture.status, fixture.stderr).toBe(0);
+  expect(fixture.stdout.trim()).toBe('OK');
+
+  const production = factory(free * 10, false).watch(...args);
+  expect(production.status, production.stderr).toBe(0);
+  expect(production.stdout).toContain('ACTION disk-low factory:disk');
+  expect(production.stdout).toContain(`${free.toFixed(2)}% free`);
+});
 
 test('--all --only reads the merge bypass and the budget only for their kinds', () => {
   const quiet = {

@@ -301,10 +301,13 @@ export default {
     // when the pass keeps its kind.
     const { diskWarning } = await import('../host-pressure.ts');
     const { freeDiskPercent } = await import('../host-readings.ts');
+    // A contract test also runs the CLI in children outside Vitest's module mocks.
+    // Use the same free space as session-env-setup.ts, independent of project settings.
+    const watchFreeDisk = process.env.VITEST ? () => 50 : freeDiskPercent;
     let diskUnread = false;
     const localProbes = (jobs: 'all' | 'other') => {
       const wanted = (kind: string) => !onlySet || onlySet.has(kind);
-      const free = wanted('disk-low') ? freeDiskPercent(PRODUCT_DIR) : null;
+      const free = wanted('disk-low') ? watchFreeDisk(PRODUCT_DIR) : null;
       diskUnread =
         wanted('disk-low') && (free === null || !Number.isFinite(free));
       return [
