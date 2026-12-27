@@ -6,7 +6,11 @@ import {
   refRecovery,
 } from './project-bootstrap.ts';
 import schema from './project.schema.json' with { type: 'json' };
-import { KNOWN_ACCOUNTS, modelRouteOrder } from './model-routes.ts';
+import {
+  KNOWN_ACCOUNTS,
+  MODEL_ENTRIES,
+  modelRouteOrder,
+} from './model-routes.ts';
 import { withSecondSeats } from './project-roles.ts';
 import { validateReviewPolicy } from './review-policy.ts';
 import { FACTORY_WATCH_KINDS } from './watch-routes.ts';
@@ -445,6 +449,28 @@ function checkProjectConfig(
         'project.usage.reserved contains an unknown routing role',
       );
   const policy = config.usage.routingPolicy;
+  const reviewedProviders = new Set(
+    Object.values(MODEL_ENTRIES).map((entry) => entry.provider),
+  );
+  let floors = 0;
+  for (const [provider, bounds] of Object.entries(
+    policy?.outcomes?.providers ?? {},
+  )) {
+    if (!reviewedProviders.has(provider))
+      throw new Error(
+        'project.usage.routingPolicy.outcomes.providers contains an unknown provider',
+      );
+    if ((bounds.floorPct ?? 0) > (bounds.ceilingPct ?? 100))
+      throw new Error(
+        'project.usage.routingPolicy.outcomes floorPct exceeds ceilingPct',
+      );
+    floors += bounds.floorPct ?? 0;
+  }
+  if (floors > 100)
+    throw new Error(
+      'project.usage.routingPolicy.outcomes floors exceed 100 percent',
+    );
+
   const reserved = Object.entries(policy?.reserved ?? {});
   if (
     [
