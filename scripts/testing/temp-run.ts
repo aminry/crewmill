@@ -3,14 +3,26 @@
 // run ends: what a test, a tool or a killed worker left goes with it. It is set
 // inside the test process, so heavy.sh and pr-check keep their machine-wide
 // slot locks in the temp folder they started with.
+import { lstatSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { contractDue } from '../factory/contract-priority.ts';
-import { lstatSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { makeStandInShim } from './stand-in.ts';
 import { removeTree } from './temp-dir.ts';
 
 const prefix = 'factory-run-';
+
+// The run home's Git settings, for every Git that inherits its HOME. A commit
+// or a push otherwise starts `git maintenance run --auto`, which detaches and
+// repacks the repository after the command returns: past about 256 loose
+// objects it packs them and deletes their folders while a test copies the
+// repository, and Node's native recursive `cpSync` then aborts the whole test
+// worker (issue 461). Older Git starts `gc --auto` instead.
+const RUN_GIT_CONFIG = `[maintenance]
+\tauto = false
+[gc]
+\tauto = 0
+`;
 
 type RunRecord = {
   path: string;
@@ -101,7 +113,7 @@ export default async function setup(
   });
   await waitForContract(process.env);
   const run = createRunTemp();
-  // A fresh, empty home for the run. `crewmill status` and the collectors read
+  // A fresh home for the run, with only RUN_GIT_CONFIG. `crewmill status` and the collectors read
   // the session records under the home folder, so with the real one a test's
   // cost grew with this machine's history, and its result could depend on it.
   // A test which builds a child's environment from nothing
@@ -109,6 +121,7 @@ export default async function setup(
   const previousHome = process.env.HOME;
   const home = join(run.record.path, 'home');
   mkdirSync(home);
+  writeFileSync(join(home, '.gitconfig'), RUN_GIT_CONFIG);
   process.env.HOME = home;
   const restoreShim = makeStandInShim(run.record.path);
   const remove = () => {
