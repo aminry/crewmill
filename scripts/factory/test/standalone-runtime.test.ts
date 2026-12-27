@@ -2547,6 +2547,60 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
     expect(t.store.read(other).turn?.n).toBe(1);
   });
 
+  test('an offline host gets the full drain grace when the CLI ends at its deadline', () => {
+    const t = setup();
+    const [id] = placeTwo(t);
+    let now = new Date();
+    let offline = false;
+    const call: RemoteCall = (request) => {
+      if (offline) throw Error('offline');
+      switch (request.op) {
+        case 'hello':
+          return { version: 1, home: t.work };
+        case 'start':
+          return { pid: 100 };
+        case 'batch':
+          return request.turns.map((cursor) => ({
+            ...cursor,
+            data: {
+              running: false,
+              output: '',
+              stderr: '',
+              outputSize: cursor.output + 1,
+              stderrSize: cursor.stderr,
+            },
+          }));
+      }
+      throw Error('unexpected request');
+    };
+    const supervisor = new Supervisor({
+      home: t.home,
+      now: () => now,
+      say: () => {},
+      remoteCall: () => call,
+    });
+    supervisor.tick();
+    const deadline = Date.parse(t.store.read(id).turn!.deadline);
+    now = new Date(deadline);
+    supervisor.tick();
+    expect(t.store.read(id).turn?.exitedAt).toBe(now.toISOString());
+    offline = true;
+    for (const elapsed of [10 * 60_000, 15 * 60_000 - 1]) {
+      now = new Date(deadline + elapsed);
+      supervisor.tick();
+      expect(t.store.read(id).turn?.n).toBe(1);
+      expect(t.store.read(id).held).toBeUndefined();
+    }
+    now = new Date(deadline + 15 * 60_000);
+    supervisor.tick();
+    expect(t.store.read(id).turn).toBeUndefined();
+    expect(t.store.read(id)).toMatchObject({
+      held: 'host-unreachable',
+      pendingStop: 1,
+      status: 'failed',
+    });
+  });
+
   test('settings parse errors pause remote placement until the settings file is restored', () => {
     const t = setup();
     writeInstallationSettings(

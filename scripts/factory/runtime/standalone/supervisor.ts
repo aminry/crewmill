@@ -870,13 +870,10 @@ export class Supervisor {
   private offline(record: SessionRecord, error?: unknown) {
     if (error) this.say('host ' + hostOf(record) + ': ' + String(error));
     const turn = record.turn!;
-    const now = this.now().getTime();
-    if (
-      hostOf(record) !== this.host.name &&
-      (now >= Date.parse(turn.deadline) + 600000 ||
-        (turn.exitedAt !== undefined &&
-          now >= Date.parse(turn.exitedAt) + this.remoteLimits.drainGraceMs))
-    )
+    const expiresAt = turn.exitedAt
+      ? Date.parse(turn.exitedAt) + this.remoteLimits.drainGraceMs
+      : Date.parse(turn.deadline) + 600000;
+    if (hostOf(record) !== this.host.name && this.now().getTime() >= expiresAt)
       return this.loseRemote(record, 'host-unreachable');
     return record;
   }
