@@ -276,6 +276,7 @@ function verifyFor(facts: VerifyFacts): Check[] {
       {
         name: 'task runner',
         ok: true,
+        result: { runner: 'on' },
         lines: [`task runner (${facts.label}): on`],
       },
     ];
@@ -322,6 +323,7 @@ function verifyFor(facts: VerifyFacts): Check[] {
     {
       name: 'dry pass',
       ok: true,
+      result: { runner: 'dry' },
       lines: [
         `task runner (${facts.label}): dry, its first pass finished with exit 0; crewmill setup --only verify asks again to switch it on`,
       ],

@@ -1,7 +1,7 @@
 import { parseTyped } from '../setup/engine.ts';
 import * as ui from '@clack/prompts';
 import { expect, test, vi } from 'vitest';
-import { realSetupIo } from '../setup/cli.ts';
+import { jobLines, realSetupIo } from '../setup/cli.ts';
 import { confirm } from '@clack/prompts';
 
 vi.mock('@clack/prompts', () => ({
@@ -161,4 +161,17 @@ test('Enter preserves a comma inside a suggested queue check', async () => {
   expect(parseTyped(question, await styled.ask(question))).toEqual(
     question.suggestion,
   );
+});
+
+test('the submitted checklist gives each selected job its own line', () => {
+  const jobs = ['dashboard', 'cost', 'backup'].map((value) => ({
+    value,
+    label: value,
+  }));
+  expect(jobLines(jobs, ['dashboard', 'backup'])).toEqual([
+    '  [✓] dashboard',
+    '  [✓] backup',
+  ]);
+  expect(jobLines(jobs, [])).toEqual(['  No optional jobs']);
+  expect(jobLines(jobs, ['dashboard'], 1)).toContain('> [ ] cost');
 });

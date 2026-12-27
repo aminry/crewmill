@@ -1,3 +1,4 @@
+import { issueTemplate } from '../setup/steps/first-work.ts';
 import {
   existsSync,
   lstatSync,
@@ -1507,4 +1508,125 @@ test('command enables styled prompts only on two terminals without scripting fla
     if (input) Object.defineProperty(process.stdin, 'isTTY', input);
     else Reflect.deleteProperty(process.stdin, 'isTTY');
   }
+});
+
+test.each([true, false])(
+  'terminal keeps the command and offers the issue template (expand=%s)',
+  async (expand) => {
+    const step = fileStep(testTempDir('setup-summary-') + '/unused', 'x');
+    const template = issueTemplate('acme/shop', {
+      roles: ['role:platform'],
+      waves: [],
+      wavesLimited: false,
+      task: 'type:task',
+      rolePrefix: 'role:',
+      wavePrefix: 'wave:',
+      epicPrefix: 'epic:',
+      sizePrefix: 'size:',
+    });
+    const command = template.at(-1)!.trim();
+    const h = harness(
+      [
+        {
+          ...step,
+          id: 'first-work',
+          detect: async () => ({
+            facts: null,
+            lines: ['repository: acme/shop', 'no open tasks', ...template],
+          }),
+          plan: () => [],
+          verify: async () => [
+            {
+              name: 'first work',
+              ok: true,
+              lines: ['checked'],
+              result: { needsWork: true },
+            },
+          ],
+        },
+        {
+          ...step,
+          id: 'verify',
+          plan: () => [],
+          verify: async () => [
+            {
+              name: 'runner',
+              ok: true,
+              lines: ['checked'],
+              result: { lead: 'seat-42', dashboard: true, runner: 'on' },
+            },
+          ],
+        },
+      ],
+      { interactive: true },
+    );
+    h.deps.env.FACTORY_DASHBOARD_PORT = '9078';
+    h.deps.io.showDetails = async (message) => {
+      expect(message).toBe('Show the issue template?');
+      return expand;
+    };
+    expect(await runSetup(h.deps, options())).toBe(0);
+    expect(h.out).toContain('  ✓ ' + command);
+    expect(h.out.includes('    ' + template[0])).toBe(expand);
+    expect(h.out).not.toContain('  detected:');
+    expect(h.out.join('\n')).toContain(
+      'Lead: seat-42\n  Dashboard: http://127.0.0.1:9078/\n  Commands: crewmill, crewmill-task\n  Task runner: on\n  Next: file the first task',
+    );
+  },
+);
+
+test('terminal hides the approval digest and shows how to enable a dry runner', async () => {
+  const made = { label: false };
+  const h = harness(
+    [
+      {
+        ...labelStep(made),
+        approval: 'changes labels',
+        verify: async () => [
+          {
+            name: 'task runner',
+            ok: true,
+            lines: ['checked'],
+            result: { runner: 'dry', dashboard: false },
+          },
+        ],
+      },
+    ],
+    { interactive: true, confirm: true },
+  );
+  h.deps.run = () => {
+    made.label = true;
+    return ok;
+  };
+  h.deps.io.showDetails = async () => false;
+  expect(await runSetup(h.deps, options())).toBe(0);
+  expect(h.out.join('\n')).toContain('changes labels');
+  expect(h.out.join('\n')).not.toMatch(/digest|[a-f0-9]{16}/);
+  expect(h.out).toContain('  Task runner: dry');
+  expect(h.out.at(-1)).toContain('setup --only verify');
+});
+
+test('terminal presentation is opt-in and leaves the script and JSON plan intact', async () => {
+  const step = { ...labelStep({ label: false }), approval: 'changes labels' };
+  const plain = harness([step]);
+  expect(await runSetup(plain.deps, options({ dryRun: true }))).toBe(0);
+  expect(plain.out).toContain('  detected:');
+  expect(plain.out).toContain('    label: false');
+  expect(plain.out.join('\n')).toMatch(/plan digest [a-f0-9]{16}/);
+  const file = harness([step]);
+  expect(
+    await runSetup(
+      file.deps,
+      options({ dryRun: true, answersFile: 'setup.yml' }),
+    ),
+  ).toBe(0);
+  expect(file.out).toEqual(plain.out);
+  const json = harness([step]);
+  json.deps.io.showDetails = async () => {
+    throw new Error('unexpected prompt');
+  };
+  expect(await runSetup(json.deps, options({ planJson: true }))).toBe(0);
+  const script = harness([step]);
+  expect(await runSetup(script.deps, options({ planJson: true }))).toBe(0);
+  expect(json.out).toEqual(script.out);
 });

@@ -540,6 +540,7 @@ export function createLeadStep(
       const lead: Check = {
         name: 'lead',
         ok: facts.seated,
+        result: { lead: facts.rosterLead ?? undefined },
         lines: [
           facts.seated
             ? `lead: ${facts.rosterLead} is seated`

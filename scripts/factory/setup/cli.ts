@@ -1,3 +1,4 @@
+import { MultiSelectPrompt, wrapTextWithPrefix } from '@clack/core';
 import * as ui from '@clack/prompts';
 // The `crewmill setup` and `crewmill doctor` front ends: the arguments, the
 // answers file, and the terminal's prompts.
@@ -304,6 +305,44 @@ function accepted<T>(answer: T): Exclude<T, symbol> {
   return answer as Exclude<T, symbol>;
 }
 
+export function jobLines(
+  choices: { value: string; label: string }[],
+  selected: string[],
+  cursor?: number,
+) {
+  if (cursor === undefined && !selected.length) return ['  No optional jobs'];
+  return choices.flatMap(({ value, label }, index) => {
+    const checked = selected.includes(value);
+    if (cursor === undefined && !checked) return [];
+    const prefix = `${cursor === index ? '>' : ' '} [${checked ? '✓' : ' '}] `;
+    return [wrapTextWithPrefix(process.stdout, label, '      ', prefix)];
+  });
+}
+
+// Clack's stock multiselect joins submitted labels with commas.
+function chooseJobs(
+  message: string,
+  choices: { value: string; label: string }[],
+  initialValues: string[],
+) {
+  return new MultiSelectPrompt({
+    options: choices,
+    initialValues,
+    required: false,
+    render() {
+      if (this.state === 'cancel') return 'Cancelled';
+      const submitted = this.state === 'submit';
+      const heading = wrapTextWithPrefix(process.stdout, message, '  ');
+      const lines = jobLines(
+        choices,
+        this.value ?? [],
+        submitted ? undefined : this.cursor,
+      );
+      return [heading, ...lines].join('\n') + (submitted ? '\n' : '');
+    },
+  }).prompt();
+}
+
 export async function terminalAnswer(question: Question): Promise<string> {
   const { prompt, kind, options, suggestion } = question;
   if (question.secret)
@@ -334,12 +373,23 @@ export async function terminalAnswer(question: Question): Promise<string> {
         }),
       );
     if (kind === 'list') {
+      const initialValues = Array.isArray(suggestion) ? suggestion : [];
+      if (question.id === 'jobs') {
+        const jobs = accepted(
+          await chooseJobs(
+            message,
+            choices,
+            initialValues.filter((value) => typeof value === 'string'),
+          ),
+        );
+        return jobs?.length ? jobs.join(',') : 'none';
+      }
       const selected = accepted(
         await ui.multiselect({
           message,
           options: choices,
-          initialValues: Array.isArray(suggestion) ? suggestion : [],
-          required: question.id !== 'jobs',
+          initialValues,
+          required: true,
         }),
       );
       // A blank answer accepts the suggestion, so send the explicit opt-out.
@@ -395,10 +445,10 @@ export function realSetupIo(
               clearInterval(timer);
             }
           },
-          showDetails: async () =>
+          showDetails: async (message = 'Show full change details?') =>
             accepted(
               await ui.confirm({
-                message: 'Show full change details?',
+                message,
                 initialValue: false,
               }),
             ),
