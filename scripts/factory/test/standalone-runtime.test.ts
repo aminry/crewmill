@@ -1350,21 +1350,26 @@ describe('the standalone runtime', () => {
     const id = runtime.start({
       role: 'builder',
       entry,
-      workspace: t.work,
+      workspace: { folder: t.work },
       prompt: 'SLEEP',
     }).id!;
     const supervisor = t.supervisor();
     const update = supervisor.store.update;
     vi.spyOn(supervisor.store, 'update').mockImplementationOnce(
       (session, change) => {
-        expect(t.store.read(id).turn).toBeUndefined();
         runtime.archive(id, { force: true });
+        // Both reads let the old wait finish before this write published
+        // the PID between the wait and the assertion (issue 523).
+        expect(t.store.read(id).turn).toBeUndefined();
+        expect(runtime.workspace.list()).toEqual([]);
+        expect(existsSync(t.work)).toBe(true);
         return update(session, change);
       },
     );
     supervisor.tick();
     const turn = t.store.read(id).turn!;
     expect(alive(turn.pid)).toBe(true);
+    expect(turn.stopping).toBeUndefined();
     expect(t.store.read(id).status).toBe('archived');
     supervisor.tick();
     expect(t.store.read(id).turn?.stopping?.why).toBe('archived');
