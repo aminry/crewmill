@@ -30,6 +30,7 @@ import {
 import { foreignHead, ownerReadable, type HeadOf } from './pr-owner-markers.ts';
 import type { LandingInput, LandingPolicy } from './mergify-hook.ts';
 import {
+  statSync,
   appendFileSync,
   chmodSync,
   existsSync,
@@ -81,6 +82,7 @@ const validBase = (ref: unknown): ref is string =>
 
 interface Pull {
   number: number;
+  created_at?: string;
   updated_at?: string;
   merged_at: string | null;
   merged_by?: { login?: string } | null;
@@ -93,6 +95,8 @@ interface Pull {
 
 interface State {
   repository?: string;
+  // Preserve the original time bound until each old number has appeared.
+  receiptsBefore?: Record<string, number>;
   /** Pull requests finished: every step done and the marker comment there. */
   done: number[];
   /** Pull requests whose notices all went out (or were too old to send). */
@@ -286,10 +290,10 @@ export function tellLiveBuilder(
 const marker = (number: number) => `<!-- mergify-landed #${number} -->`;
 const fixedMarker = (number: number) =>
   `<!-- factory-merge:fixed #${number} -->`;
-function readState(file: string): State {
+export function readLandingState(file: string): State {
   try {
     const read = JSON.parse(readFileSync(file, 'utf8')) as Partial<State>;
-    if (read.repository !== REPO)
+    if (read.repository !== undefined && read.repository !== REPO)
       return {
         done: [],
         announced: [],
@@ -309,6 +313,17 @@ function readState(file: string): State {
           (role): role is string => typeof role === 'string',
         );
     return {
+      receiptsBefore: read.repository
+        ? read.receiptsBefore
+        : Object.fromEntries(
+            [
+              ...numbers(read.done),
+              ...numbers(read.announced),
+              ...numbers(read.logged),
+              ...numbers(read.trainLogged),
+              ...Object.keys(told),
+            ].map((number) => [number, statSync(file).mtimeMs]),
+          ),
       done: numbers(read.done),
       announced: numbers(read.announced),
       logged: numbers(read.logged),
@@ -493,7 +508,7 @@ export function mergifyLanded(deps: LandedDeps): {
       ? rawLogIssue
       : null;
   const stateFile = join(paths.root, 'mergify-landed.json');
-  const state = readState(stateFile);
+  const state = readLandingState(stateFile);
   const save = () => {
     if (!write) return;
     const temp = `${stateFile}.${process.pid}.tmp`;
@@ -501,6 +516,7 @@ export function mergifyLanded(deps: LandedDeps): {
       temp,
       JSON.stringify({
         repository: REPO,
+        receiptsBefore: state.receiptsBefore,
         done: keep(state.done),
         announced: keep(state.announced),
         logged: keep(state.logged),
@@ -519,6 +535,17 @@ export function mergifyLanded(deps: LandedDeps): {
   } catch (error) {
     say(`could not read the closed pull requests: ${(error as Error).message}`);
     return { lines, failed: true };
+  }
+  for (const pull of recent) {
+    const before = state.receiptsBefore?.[pull.number];
+    const created = Date.parse(pull.created_at ?? '');
+    if (before === undefined || !Number.isFinite(created)) continue;
+    if (created > before + 3 * 60_000) {
+      for (const key of ['done', 'logged', 'announced', 'trainLogged'] as const)
+        state[key] = state[key].filter((number) => number !== pull.number);
+      delete state.told[pull.number];
+    }
+    delete state.receiptsBefore![pull.number];
   }
   const merged = recent
     .filter(

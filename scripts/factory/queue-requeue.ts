@@ -6,7 +6,7 @@
 // failure, an unread job, unreadable member paths, a later draft that already
 // tested the member, or a prior requeue at the same head all leave the pull
 // request dequeued as today.
-import { existsSync, readFileSync } from 'node:fs';
+import { statSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   hitItsLimit,
@@ -784,6 +784,8 @@ interface RequeueRecord {
 }
 
 interface RequeueState {
+  repository?: string;
+  legacyBefore?: Record<string, number>;
   done: number[];
   requeued: Record<string, RequeueRecord>;
   watermark: number;
@@ -796,6 +798,8 @@ function readState(file: string): RequeueState {
     const read = JSON.parse(
       readFileSync(file, 'utf8'),
     ) as Partial<RequeueState>;
+    if (read.repository !== undefined && read.repository !== REPO)
+      return { done: [], requeued: {}, watermark: 0 };
     const done = Array.isArray(read.done) ? read.done.filter(positiveId) : [];
     const requeued: Record<string, RequeueRecord> = {};
     for (const [key, entry] of Object.entries(read.requeued ?? {})) {
@@ -834,6 +838,11 @@ function readState(file: string): RequeueState {
       }
     }
     return {
+      legacyBefore: read.repository
+        ? read.legacyBefore
+        : Object.fromEntries(
+            done.map((number) => [number, statSync(file).mtimeMs]),
+          ),
       done,
       requeued,
       watermark: Number.isFinite(read.watermark) ? Number(read.watermark) : 0,
@@ -850,7 +859,13 @@ function saveState(file: string, state: RequeueState) {
   );
   writePrivate(
     file,
-    JSON.stringify({ done, requeued, watermark: state.watermark }),
+    JSON.stringify({
+      repository: REPO,
+      legacyBefore: state.legacyBefore,
+      done,
+      requeued,
+      watermark: state.watermark,
+    }),
   );
 }
 
@@ -1195,6 +1210,14 @@ export function planStackedRequeues(
     return empty(lines, true, true);
   }
 
+  for (const pull of closed) {
+    const before = saved.legacyBefore?.[pull?.number];
+    if (
+      before !== undefined &&
+      Date.parse(pull.created_at ?? '') > before + 180_000
+    )
+      saved.done = saved.done.filter((number) => number !== pull.number);
+  }
   const drafts = closed
     .filter(
       (pull) =>
@@ -1671,7 +1694,10 @@ export function applyStackedRequeues(
   }
 
   for (const draft of plan.doneDrafts)
-    if (!incompleteDrafts.has(draft)) saved.done.push(draft);
+    if (!incompleteDrafts.has(draft)) {
+      if (saved.legacyBefore) delete saved.legacyBefore[draft];
+      saved.done.push(draft);
+    }
   saved.watermark = advanceWatermark(saved.watermark, deps.now, leftClosedAt);
   saveState(file, saved);
   return { lines, failed, requeuedKeys };

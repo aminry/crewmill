@@ -15,6 +15,8 @@ import { join } from 'node:path';
 import type { Collector, Observation } from '../collect.ts';
 import { causedByOf, ESCAPE_FIRST_DAY } from '../escapes.ts';
 import { taskStore, type Task } from '../task-store/index.ts';
+import { belongsToProduct, type FactoryState } from '../fold.ts';
+import { PRODUCT_REPO } from '../project.ts';
 import { rateProblem } from '../github-reads.ts';
 
 /** One page is 100 issues; a pass reads at most this many, and the next carries on. */
@@ -32,6 +34,7 @@ interface RestIssue {
 }
 
 interface Cache {
+  repository?: string;
   v: 1;
   /** Issues changed on or after this time have not all been read. */
   since: string;
@@ -41,23 +44,45 @@ interface Cache {
 
 const cachePath = (root: string) => join(root, 'escapes-cache.json');
 
-function readCache(root: string): Cache {
+function readCache(root: string, state: FactoryState): Cache {
   try {
     const cache = JSON.parse(
       readFileSync(cachePath(root), 'utf8'),
     ) as Partial<Cache>;
     if (
       cache.v === 1 &&
+      (!cache.repository || cache.repository === PRODUCT_REPO.toLowerCase()) &&
       typeof cache.since === 'string' &&
       Number.isFinite(Date.parse(cache.since)) &&
       cache.issues &&
       typeof cache.issues === 'object'
-    )
+    ) {
+      if (!cache.repository) {
+        if (!state.inventory?.issue || !state.inventory.pr)
+          return cache as Cache;
+        for (const [issue, causes] of Object.entries(cache.issues)) {
+          const belongs = (key: string) =>
+            belongsToProduct(
+              { subject: key, ts: cache.since! },
+              state.inventory,
+              state.issueArrival,
+            );
+          if (!belongs('issue:' + issue)) delete cache.issues[issue];
+          else cache.issues[issue] = causes.filter((n) => belongs('pr:' + n));
+        }
+        cache.repository = PRODUCT_REPO.toLowerCase();
+      }
       return cache as Cache;
+    }
   } catch {
     // A missing or damaged cache only costs a read of the issues again.
   }
-  return { v: 1, since: `${ESCAPE_FIRST_DAY}T00:00:00Z`, issues: {} };
+  return {
+    repository: PRODUCT_REPO.toLowerCase(),
+    v: 1,
+    since: `${ESCAPE_FIRST_DAY}T00:00:00Z`,
+    issues: {},
+  };
 }
 
 function writeCache(root: string, cache: Cache) {
@@ -81,7 +106,7 @@ export const escapes: Collector = {
     const skipped = rateProblem(context.run);
     if (skipped) return { observations: [], skipped };
     const store = taskStore(context.run);
-    const cache = readCache(context.paths.root);
+    const cache = readCache(context.paths.root, context.state);
     const { tasks, nextSince, complete } = store.listChanges(
       cache.since,
       ESCAPE_PAGES_PER_PASS,

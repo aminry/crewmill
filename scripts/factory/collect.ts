@@ -16,7 +16,6 @@ import {
   stamp,
   stateAllowed,
 } from './schema.ts';
-import { PRODUCT_REPO } from './project.ts';
 import { current, writeSnapshot } from './state.ts';
 
 /** What a collector saw of one subject. Fields set to null are removed. */
@@ -97,7 +96,17 @@ export function difference(
     state !== undefined &&
     state !== now &&
     !(observation.initialOnly && now !== null) &&
-    (stateAllowed(writer, parsed.kind, state, now, parsed.id) ||
+    (stateAllowed(
+      writer,
+      parsed.kind,
+      state,
+      name === 'github' &&
+        now === 'landed' &&
+        observation.fields?.github_open === true
+        ? null
+        : now,
+      parsed.id,
+    ) ||
       // A train that closed unmerged hands its members back.
       (now === 'in-train' && state === subject?.fields.in_train_from))
   ) {
@@ -296,7 +305,7 @@ export function appendCollected(
         by: 'collector:' + name,
         op: 'collect',
         subject: 'collector:' + name,
-        repository: PRODUCT_REPO,
+        ...(state.repositoryId ? { repository: state.repositoryId } : {}),
         inventory,
         ...(repaired.length
           ? {
@@ -337,7 +346,8 @@ export function appendCollected(
         );
         if (!draft) continue;
         const event: FactoryEvent = { v: SCHEMA_VERSION, ts, ...draft };
-        if (numberedSubject(event.subject)) event.repository = PRODUCT_REPO;
+        if (numberedSubject(event.subject) && state.repositoryId)
+          event.repository = state.repositoryId;
         const problem = eventProblem(event);
         if (problem) {
           // One bad observation must not stop the rest; it shows in the

@@ -520,7 +520,7 @@ export function dayReport(
   let landed = 0;
   const subjects = [
     ...Object.values(state.subjects),
-    ...Object.values(state.historicalPulls ?? {}),
+    ...Object.values(state.historicalSubjects ?? {}),
   ];
   for (const subject of subjects) {
     if (subject.kind !== 'pr' || subject.state !== 'landed') continue;

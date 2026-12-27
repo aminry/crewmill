@@ -1,10 +1,10 @@
 import { describe, expect, test } from 'vitest';
 import { emptyState, foldLines } from '../fold.ts';
 import { eventProblem } from '../schema.ts';
-import { PRODUCT_REPO } from '../project.ts';
+const REPOSITORY_ID = 123456;
 
 test('replay keeps review, landing and claim facts in the repository that wrote them', () => {
-  const repository = 'example/previous';
+  const repository = 654321;
   const old = [
     ev({
       repository,
@@ -23,13 +23,13 @@ test('replay keeps review, landing and claim facts in the repository that wrote 
   const moved = fold(
     ...old,
     ev({
-      repository: PRODUCT_REPO.toUpperCase(),
+      repository: REPOSITORY_ID,
       by: GITHUB,
       subject: 'pr:42',
       state: 'review',
     }),
     ev({
-      repository: PRODUCT_REPO,
+      repository: REPOSITORY_ID,
       by: 'collector:backlog',
       subject: 'issue:42',
       state: 'open',
@@ -60,6 +60,7 @@ function ev(fields: Record<string, unknown>) {
 
 function fold(...lines: string[]) {
   const state = emptyState();
+  state.repositoryId = REPOSITORY_ID;
   foldLines(state, lines);
   return state;
 }
@@ -74,7 +75,7 @@ test('an unmoved repository keeps the original claim, including clock skew, afte
     by: 'collector:backlog',
     op: 'collect',
     subject: 'collector:backlog',
-    repository: PRODUCT_REPO,
+    repository: REPOSITORY_ID,
     inventory: { 'issue:11': '2026-12-01T10:01:00Z' },
     fields: { ok: true, calls: 1 },
   });
@@ -95,7 +96,7 @@ test('a transferred issue cannot inherit an earlier claim through its original c
     by: 'collector:backlog',
     op: 'collect',
     subject: 'collector:backlog',
-    repository: PRODUCT_REPO,
+    repository: REPOSITORY_ID,
     inventory: {
       'issue:18': '2026-12-02T11:00:00Z',
       'issue:19': '2026-11-01T10:01:00Z',
@@ -103,7 +104,7 @@ test('a transferred issue cannot inherit an earlier claim through its original c
     fields: { ok: true, calls: 1 },
   });
   const current = ev({
-    repository: PRODUCT_REPO,
+    repository: REPOSITORY_ID,
     by: 'collector:backlog',
     subject: 'issue:19',
     state: 'open',
@@ -123,7 +124,7 @@ test('a failed read leaves a verified claim alone and a tagged claim needs no da
     by: 'collector:backlog',
     op: 'collect',
     subject: 'collector:backlog',
-    repository: PRODUCT_REPO,
+    repository: REPOSITORY_ID,
     inventory: { 'issue:23': '2026-11-04T10:01:00Z' },
     fields: { ok: true, calls: 1 },
   });
@@ -135,13 +136,57 @@ test('a failed read leaves a verified claim alone and a tagged claim needs no da
   });
   const tagged = ev({
     by: AGENT,
-    repository: PRODUCT_REPO,
+    repository: REPOSITORY_ID,
     subject: 'issue:24',
     fields: { claimed_by: AGENT },
   });
   const state = fold(claim, listing, outage, tagged);
   expect(state.subjects['issue:23'].fields.claimed_by).toBe(AGENT);
   expect(state.subjects['issue:24'].fields.claimed_by).toBe(AGENT);
+});
+
+test('replay refuses a slug in place of a numeric repository ID', () => {
+  const log = fold(
+    ev({
+      subject: 'issue:14',
+      by: GITHUB,
+      state: 'open',
+      repository: 'example/current',
+    }),
+  );
+  expect(log.problems.malformed).toBe(1);
+  expect(log.subjects['issue:14']).toBeUndefined();
+});
+
+test('an explicitly foreign queue date cannot admit a claim or carry a hold to another issue', () => {
+  const prior = ev({
+    repository: 654321,
+    by: AGENT,
+    subject: 'issue:51',
+    fields: { claimed_by: AGENT },
+  });
+  const foreign = ev({
+    repository: 654321,
+    by: 'collector:backlog',
+    subject: 'collector:backlog',
+    op: 'collect',
+    inventory: { 'issue:51': '2026-11-30T11:40:00Z' },
+    fields: { ok: true, calls: 1 },
+  });
+  const moved = fold(prior, foreign);
+  expect(moved.inventory).toBeUndefined();
+  expect(moved.subjects['issue:51']).toBeUndefined();
+});
+
+test('a failed heartbeat cannot change creation evidence even when a listing is attached', () => {
+  const event = ev({
+    subject: 'collector:github',
+    op: 'collect',
+    by: GITHUB,
+    inventory: {},
+    fields: { ok: false, calls: 1 },
+  });
+  expect(eventProblem(JSON.parse(event))).toContain('inventory');
 });
 
 test.each(['ci-tests', 'dispatcher'])(

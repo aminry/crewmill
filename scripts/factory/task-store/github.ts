@@ -1190,3 +1190,25 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
 
   return store;
 }
+
+/** Doctor compares the numbers of both kinds, including pull requests which a
+ * task store deliberately drops. This is one page of its read-only listing. */
+export function openRepositoryPage(
+  run: Runner,
+  repo: string,
+  page: number,
+): { number: number; pull_request?: object }[] {
+  const response = run('gh', [
+    'api',
+    `repos/${repo}/issues?state=open&per_page=100&page=${page}`,
+  ]);
+  if (response.code !== 0) throw new Error('Could not check open GitHub items');
+  const items: unknown = JSON.parse(response.stdout);
+  if (!Array.isArray(items)) throw new Error('Unreadable open GitHub items');
+
+  if (
+    !items.every((row) => Number.isSafeInteger(row?.number) && row.number > 0)
+  )
+    throw new Error('Missing GitHub item number');
+  return items;
+}

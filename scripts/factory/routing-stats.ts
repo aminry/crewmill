@@ -1,4 +1,4 @@
-import { belongsToProduct, type FactoryState } from './fold.ts';
+import { reportingState, belongsToProduct, type FactoryState } from './fold.ts';
 import { readTail, type Paths } from './log.ts';
 import { readTaskCosts } from './task-runner.ts';
 
@@ -33,6 +33,7 @@ export function routingFacts(
   start: number,
   end: number,
 ) {
+  state = reportingState(state);
   const task = issue ? state.subjects['issue:' + issue]?.fields : undefined;
   // Collector observations are deltas. Replay context even before the session.
   const pulls = new Map<
@@ -72,7 +73,16 @@ export function routingFacts(
         (typeof event.fields !== 'object' || Array.isArray(event.fields)))
     )
       continue;
-    if (!belongsToProduct(event, state.inventory, state.issueArrival)) continue;
+    if (
+      !belongsToProduct(
+        event,
+        state.inventory,
+        state.issueArrival,
+        state.repositoryId,
+        true,
+      )
+    )
+      continue;
     const time = Date.parse(event.ts);
     if (!(time <= end)) continue;
     const f = event.fields ?? {};

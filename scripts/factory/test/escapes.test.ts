@@ -378,6 +378,46 @@ describe('the escapes collector', () => {
     ).toEqual([10]);
   });
 
+  test('a listing of open records leaves the old closed escape cohort and landing count intact', () => {
+    const row = folded(landed(11, '2026-12-08'));
+    const report = escapeReport(row, '2026-12-01', '2026-12-12');
+    expect(landedPulls(row)).toHaveLength(1);
+    const listing = JSON.stringify({
+      v: 1,
+      op: 'collect',
+      ts: '2027-01-10T11:00:00Z',
+      subject: 'collector:github',
+      by: 'collector:github',
+      inventory: { 'pr:22': '2027-01-10T10:00:00Z' },
+      fields: { ok: true, calls: 1 },
+    });
+    const upgraded = folded(landed(11, '2026-12-08'), listing);
+    expect(upgraded.subjects['pr:11']).toBeUndefined();
+    expect(landedPulls(upgraded)).toEqual(landedPulls(row));
+    expect(escapeReport(upgraded, '2026-12-01', '2026-12-12')).toEqual(report);
+  });
+
+  test('a move cannot blame a new landing using the previous escape cursor or dates', () => {
+    const root = testTempDir('escapes-move-');
+    const file = join(root, 'escapes-cache.json');
+    const cache = {
+      v: 1,
+      since: '2026-12-08T01:00:00Z',
+      issues: { '22': [11] },
+    };
+    const state = folded(landed(11, '2026-12-08'));
+    state.inventory = {
+      pr: { 'pr:11': '2026-12-08T07:00:00Z' },
+      issue: { 'issue:22': '2026-12-08T08:00:00Z' },
+    };
+    for (const repository of ['example/other', undefined]) {
+      writeFileSync(file, JSON.stringify({ ...cache, repository }));
+      const run = makeRunner({ [FIRST]: [], [cache.since]: [] });
+      const result = escapes.collect(context(run, state, root));
+      expect(result.observations).toEqual([]);
+    }
+  });
+
   test('puts each cause on the pull request it names, open or closed issue alike, and skips pull requests and unknown numbers', () => {
     const root = testTempDir('factory-');
     const state = folded(landed(10, '2026-12-08'), landed(11, '2026-12-08'));

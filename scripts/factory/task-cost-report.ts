@@ -19,7 +19,7 @@
 // review session with no cost, no claim in the log) leaves the task shown
 // with what is known and marked incomplete, never counted as zero.
 import type { FactoryState, SubjectState } from './fold.ts';
-import { belongsToProduct } from './fold.ts';
+import { belongsToBook, reportingState, belongsToProduct } from './fold.ts';
 import type { FactoryEvent } from './schema.ts';
 import { claimUntil, namesIssue } from './claims.ts';
 import { readTail, type Paths } from './log.ts';
@@ -42,7 +42,7 @@ export const MAX_DAYS = 90;
 
 /** A builder session's claim of an issue, as the event log has it. */
 export interface Claim {
-  repository?: string;
+  repository?: number;
   issue: string;
   /** `role:id8`, the claimant's role and the first 8 hex digits of its session. */
   by: string;
@@ -131,6 +131,7 @@ export function claimsFromLog(
   lines: readonly { text: string }[],
   inventory?: FactoryState['inventory'],
   arrival?: FactoryState['issueArrival'],
+  identity?: number,
 ): Claim[] {
   const claims: Claim[] = [];
   for (const { text } of lines) {
@@ -144,7 +145,13 @@ export function claimsFromLog(
     }
     if (
       typeof event?.subject === 'string' &&
-      !belongsToProduct(event as FactoryEvent, inventory, arrival)
+      !belongsToProduct(
+        event as FactoryEvent,
+        inventory,
+        arrival,
+        identity,
+        true,
+      )
     )
       continue;
     const issue =
@@ -158,7 +165,7 @@ export function claimsFromLog(
         issue,
         by,
         at,
-        ...(typeof (event as FactoryEvent).repository === 'string'
+        ...(typeof (event as FactoryEvent).repository === 'number'
           ? { repository: (event as FactoryEvent).repository }
           : {}),
       });
@@ -434,7 +441,8 @@ export function taskCosts(inputs: {
   now: Date;
   days: number;
 }): TaskCosts {
-  const { book, reviews, state, now, days } = inputs;
+  const { book, reviews, now, days } = inputs;
+  const state = reportingState(inputs.state);
   const claims = inputs.claims.filter((claim) =>
     belongsToProduct(
       {
@@ -444,6 +452,8 @@ export function taskCosts(inputs: {
       },
       state.inventory,
       state.issueArrival,
+      state.repositoryId,
+      true,
     ),
   );
   const until = now.getTime();
@@ -461,14 +471,14 @@ export function taskCosts(inputs: {
   for (const [id, one] of Object.entries(book.finished)) {
     if (
       one.issue &&
-      !belongsToProduct(
+      !belongsToBook(
         {
           subject: 'issue:' + one.issue,
           ts: one.routing?.startedAt ?? one.at,
           repository: one.repository,
         },
-        state.inventory,
-        state.issueArrival,
+        state,
+        true,
       )
     )
       continue;
@@ -710,10 +720,12 @@ export function taskCostReport(
       `${line}, so no builder session is known and the tasks below (if any) are not all there is`,
     ),
   );
+  state = reportingState(state);
   const claims = claimsFromLog(
     readTail(paths, 0).lines,
     state.inventory,
     state.issueArrival,
+    state.repositoryId,
   );
   // A review is asked after its task's claim and retired after that, so the
   // archive is read from the earliest claim or session start of the window's tasks.

@@ -6,6 +6,7 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { readAskBodies } from './ask-bodies.ts';
+import { repositoryId } from './repository-id.ts';
 import { DEPLOYMENT_SETTINGS, PRODUCT_REPO } from './project.ts';
 import {
   applyEvent,
@@ -156,7 +157,8 @@ export function current(
   const revision = revoked.length ? ownerRegistryDigest(revoked) : undefined;
   const allowLegacyOwnerProof = allowsLegacyOwnerProof(paths);
   // Rebuild pre-upgrade snapshots once. A tail alone cannot retract an old landing.
-  const scope = `numbered-v1:${PRODUCT_REPO.toLowerCase()}:${allowLegacyOwnerProof}`;
+  const identity = repositoryId(paths);
+  const scope = `numbered-v2:${identity ?? 'unknown'}:${PRODUCT_REPO.toLowerCase()}:${allowLegacyOwnerProof}`;
   if (
     state.owner_log_scope !== scope ||
     state.owner_key_revocations !== revision ||
@@ -165,6 +167,7 @@ export function current(
   )
     state = emptyState();
 
+  state.repositoryId = identity;
   let history = loadRevocationTail(paths, state.log_offset, revoked);
   if (
     readInventory(
@@ -177,6 +180,7 @@ export function current(
     (state.log_offset > 0 && history.tail.id !== state.log_id)
   ) {
     state = emptyState();
+    state.repositoryId = identity;
     history = loadRevocationTail(paths, 0, revoked);
   }
   readInventory(state, options.listings ?? []);
@@ -270,7 +274,11 @@ export function recordBatch(
       const events = batch.drafts.map((draft): FactoryEvent => ({
         v: SCHEMA_VERSION,
         ...draft,
-        ...(numberedSubject(draft.subject) ? { repository: PRODUCT_REPO } : {}),
+        repository: undefined,
+        ...((numberedSubject(draft.subject) || draft.op === 'ask') &&
+        state.repositoryId
+          ? { repository: state.repositoryId }
+          : {}),
         ts,
       }));
       const trial: FactoryState = {

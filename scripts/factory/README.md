@@ -800,7 +800,12 @@ The GitHub collector skips its run when either `gh` limit is under 40%, so it ca
 ### After a change of repository
 
 A pull request or issue number is local to its repository.
-New numbered events record the product repository, compared without regard to case.
+A new numbered event and an ask's opening issue link carry GitHub's numeric repository ID.
+Collection looks up that ID once and saves it in `repository-id.json` in the installation home.
+A change of name triggers a new lookup.
+A rename or transfer keeps tagged claims and holds when GitHub returns the same ID.
+If the ID cannot be verified, events remain untagged until a lookup succeeds.
+The local project marker on a pull request still identifies its builder's installation.
 The normal GitHub and backlog passes record creation times from their complete open lists and reuse the identities on later passes.
 A skipped, failed or incomplete read leaves that evidence alone.
 No extra call per number is needed.
@@ -811,7 +816,10 @@ A later creation time on a lower local number is a lower bound on when this repo
 A listing alone cannot establish the exact transfer time.
 Until a number appears, its old lines stay in history only after the first complete listing of that kind.
 Replay uses the evidence saved with the collector heartbeats, so rebuilding a snapshot needs no network access and preserves the line numbers of signed decisions.
-Historical landings stay available to daily cost reports and the original event log remains append-only.
+An open or answered ask retains its signed target, but a foreign issue link cannot hold work or send an answer on a reused number.
+Reports read retired claims, review times and landings separately from dispatch.
+The queue keeps its earlier progress and checks undated receipts against the creation times in its usual closed listing.
+The event log remains append-only.
 
 A live GitHub observation corrects a finished record for an open item and logs the correction.
 An open pull request takes precedence over a matching number in commit history.

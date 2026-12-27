@@ -14393,8 +14393,14 @@ describe('the soft cost limit', () => {
         cost: estimate,
         at: new Date(NOW).toISOString(),
       };
-      expect(kept(t.home).finished[OLD]).toEqual(expected);
-      expect(parseCostBook(kept(t.home))?.finished[OLD]).toEqual(expected);
+      expect(kept(t.home).finished[OLD]).toEqual({
+        ...expected,
+        repository: PRODUCT.repo,
+      });
+      expect(parseCostBook(kept(t.home))?.finished[OLD]).toEqual({
+        ...expected,
+        repository: PRODUCT.repo,
+      });
     },
   );
 
@@ -14406,6 +14412,7 @@ describe('the soft cost limit', () => {
     });
     recycle(t.deps, t.state);
     expect(kept(t.home).finished[OLD]).toEqual({
+      repository: PRODUCT.repo,
       slot: 'backend-a',
       issue: '4099',
       routing: {

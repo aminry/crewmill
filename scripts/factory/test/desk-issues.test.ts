@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
 import { ASK_BODY_TTL_MS, MAX_ASK_BODY } from '../ask-bodies.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -161,6 +162,51 @@ function setup(initialLabels: string[] = []) {
 }
 
 describe('desk issue holds', () => {
+  test.each([true, false])(
+    'a former project ask cannot hold the new issue or post a decision (resolved: %s)',
+    (resolved) => {
+      const t = setup();
+      t.issue('123');
+      const id = '123-change-limit';
+      expect(t.decision('123', id)).toBe(0);
+      if (resolved) {
+        expect(t.lead('resolve', id, '--answer', '1')).toBe(0);
+        t.tick();
+        expect(t.posted).toHaveLength(1);
+      }
+      const prefix = readFileSync(t.paths.log, 'utf8');
+      const list = {
+        name: 'backlog',
+        collect: () => ({
+          items: [{ subject: 'issue:123', createdAt: '2027-02-14T12:30:00Z' }],
+          observations: [
+            {
+              subject: 'issue:123',
+              state: 'open',
+              fields: { backlog: true, task_role: 'platform' },
+            },
+          ],
+        }),
+      };
+      collect([list], {
+        paths: t.paths,
+        run: t.runner,
+        now: () => new Date('2027-02-14T13:00:00Z'),
+      });
+      expect(issueAnswerContext(current(t.paths), '123')).toEqual(
+        issueAnswerContext(current(t.paths), '127'),
+      );
+      expect(t.available()).toContain('123');
+      t.posted.length = 0;
+      t.tick();
+      expect(t.posted).toEqual([]);
+      expect(readFileSync(t.paths.log, 'utf8').startsWith(prefix)).toBe(true);
+      expect(current(t.paths).subjects['ask:' + id].state).toBe(
+        resolved ? 'resolved' : 'open',
+      );
+    },
+  );
+
   test.each(['factory', TASK_PROJECT.prefix])(
     'a %s-marker desk answer survives a lost response and reaches the next builder',
     (prefix) => {

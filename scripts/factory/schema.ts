@@ -496,7 +496,7 @@ export const LINK =
 export const numberedSubject = (key: string) => /^(pr|issue|train):/.test(key);
 
 export interface FactoryEvent {
-  repository?: string;
+  repository?: number;
   /** Creation times first seen on a complete GitHub listing, keyed by subject. */
   inventory?: Record<string, string>;
   v: number;
@@ -571,9 +571,11 @@ export function eventProblem(raw: unknown, replay = false): string | undefined {
   if (typeof subject === 'string') return subject;
   if (
     event.repository !== undefined &&
-    (typeof event.repository !== 'string' ||
-      !/^[\w.-]+\/[\w.-]+$/.test(event.repository) ||
+    (typeof event.repository !== 'number' ||
+      !Number.isSafeInteger(event.repository) ||
+      event.repository < 1 ||
       (!numberedSubject(String(event.subject)) &&
+        event.op !== 'ask' &&
         event.inventory === undefined))
   )
     return 'invalid repository for numbered subject';
@@ -585,8 +587,8 @@ export function eventProblem(raw: unknown, replay = false): string | undefined {
           ? 'issue:'
           : null;
     if (
-      !event.repository ||
       !prefix ||
+      event.subject !== event.by ||
       event.op !== 'collect' ||
       (event.fields as Record<string, unknown> | undefined)?.ok !== true ||
       !event.inventory ||
@@ -887,9 +889,7 @@ export function stateAllowed(
       COLLECTOR_STATES[kind].includes(state) ||
       (SCHEDULER_STATES[writer.name]?.[kind] ?? []).includes(state) ||
       ((current === null ||
-        (writer.name === 'github' &&
-          kind === 'pr' &&
-          (current === 'closed' || current === 'landed'))) &&
+        (writer.name === 'github' && kind === 'pr' && current === 'closed')) &&
         (COLLECTOR_INITIAL_STATES[kind] ?? []).includes(state))
     );
   return AGENT_STATES[kind].includes(state);

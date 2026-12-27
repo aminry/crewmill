@@ -1,3 +1,4 @@
+import { openRepositoryPage } from './task-store/github.ts';
 // crewmill doctor: inspect the event log from scratch against origin/main's
 // committed owner-keys.json (G6 High 2 & Condition C).
 // Lists every registered owner passkey fingerprint so changes are visible, and
@@ -5,6 +6,7 @@
 import { emptyState, foldLines, type Problem } from './fold.ts';
 import type { Runner } from './runner.ts';
 import { PRODUCT_REPO } from './project.ts';
+import { repositoryId } from './repository-id.ts';
 import type { Paths } from './log.ts';
 import { allowsLegacyOwnerProof, loadRevocationTail } from './state.ts';
 import {
@@ -21,14 +23,7 @@ export function openItemConflicts(
 ) {
   const conflicts: string[] = [];
   for (let page = 1; ; page++) {
-    const response = run('gh', [
-      'api',
-      `repos/${PRODUCT_REPO}/issues?state=open&per_page=100&page=${page}`,
-    ]);
-    if (response.code !== 0)
-      throw new Error('Could not check open GitHub items');
-    const items: unknown = JSON.parse(response.stdout);
-    if (!Array.isArray(items)) throw new Error('Unreadable open GitHub items');
+    const items = openRepositoryPage(run, PRODUCT_REPO, page);
     for (const item of items) {
       const key = `${item.pull_request ? 'pr' : 'issue'}:${item.number}`;
       const subject = state.subjects[key];
@@ -90,6 +85,7 @@ export function runDoctor(options: DoctorOptions): DoctorReport {
   }
 
   const state = emptyState();
+  state.repositoryId = repositoryId(options.paths);
   const unverified: Problem[] = [];
   let history: ReturnType<typeof loadRevocationTail> | undefined;
   try {

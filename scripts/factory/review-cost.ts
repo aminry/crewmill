@@ -1,4 +1,4 @@
-import { belongsToProduct, type FactoryState } from './fold.ts';
+import { reportingState, belongsToProduct, type FactoryState } from './fold.ts';
 import { readTail, type Paths } from './log.ts';
 import { PRODUCT_REPO, REVIEW_ROLES } from './project.ts';
 import {
@@ -31,6 +31,7 @@ interface TimedReview {
 export function observedReviewWait(
   lines: readonly { text: string }[],
   inventory?: FactoryState['inventory'],
+  identity?: number,
 ): TimedReview[] {
   const pulls = new Map<
     string,
@@ -56,7 +57,8 @@ export function observedReviewWait(
       !/^pr:[1-9]\d*$/.test(event.subject)
     )
       continue;
-    if (!belongsToProduct(event, inventory)) continue;
+    if (!belongsToProduct(event, inventory, undefined, identity, true))
+      continue;
     const pull = pulls.get(event.subject) ?? {};
     if (event.sha && event.sha !== pull.head) {
       pull.head = event.sha;
@@ -143,7 +145,9 @@ export function reviewTierTable(
       row.dollars += request.cost.amount;
     }
   }
-  for (const subject of Object.values(state?.subjects ?? {})) {
+  for (const subject of Object.values(
+    state ? reportingState(state).subjects : {},
+  )) {
     if (subject.kind !== 'pr' || subject.state !== 'landed') continue;
     const landedAt = subject.fields.landed_at;
     if (!inside(typeof landedAt === 'string' ? landedAt : subject.since))
@@ -186,7 +190,12 @@ export function reviewCostSummary(
   end: string,
   state?: FactoryState,
 ) {
-  const waits = observedReviewWait(readTail(paths, 0).lines, state?.inventory);
+  if (state) state = reportingState(state);
+  const waits = observedReviewWait(
+    readTail(paths, 0).lines,
+    state?.inventory,
+    state?.repositoryId,
+  );
   // Only sessions started from `start` on are counted, and a row retires
   // after it starts, so the archive is read from then.
   const since = new Date(`${start}T00:00:00.000Z`);

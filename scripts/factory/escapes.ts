@@ -17,7 +17,11 @@
 // Everything here reads the folded state, so the report and its tests need no
 // network. An escape is counted once per pull request, however many records
 // name it: one bug often leaves an issue, a revert and an attribution.
-import type { FactoryState, SubjectState } from './fold.ts';
+import {
+  reportingState,
+  type FactoryState,
+  type SubjectState,
+} from './fold.ts';
 
 export const ESCAPE_SOURCES = ['issue', 'revert', 'safety'] as const;
 export type EscapeSource = (typeof ESCAPE_SOURCES)[number];
@@ -81,6 +85,7 @@ const pullNumber = (subject: SubjectState) =>
 
 /** Landed product pull requests, by `landed_at` and else the state change, as the cost report counts them. */
 export function landedPulls(state: FactoryState): LandedPull[] {
+  state = reportingState(state);
   const pulls: LandedPull[] = [];
   for (const subject of Object.values(state.subjects)) {
     const number = pullNumber(subject);
@@ -110,6 +115,7 @@ const numbers = (value: unknown): number[] =>
  * never escapes by its own revert line.
  */
 export function escapesOf(state: FactoryState): Map<number, EscapeRecords> {
+  state = reportingState(state);
   const landed = new Set(landedPulls(state).map(({ number }) => number));
   const found = new Map<number, EscapeRecords>();
   const add = (pull: number, source: EscapeSource, ref: string) => {

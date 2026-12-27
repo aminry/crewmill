@@ -133,7 +133,7 @@ describe('a day’s cost by role', () => {
   test('a previous landing counts on its own date even after a move reuses the number', () => {
     const old = JSON.parse(landed(17, 'platform', '2026-12-01T10:00:00Z'));
     const state = stateWith(
-      JSON.stringify({ ...old, repository: 'example/previous' }),
+      JSON.stringify({ ...old, repository: 654321 }),
       JSON.stringify({ ...old, ts: '2026-12-03T10:00:00Z', state: 'review' }),
     );
     expect(state.subjects['pr:17'].state).toBe('review');

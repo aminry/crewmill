@@ -186,6 +186,35 @@ function fixture() {
 }
 
 describe('crewmill cost tasks', () => {
+  test('a first open listing keeps completed tasks and their pull requests in the report only', () => {
+    const inputs = fixture();
+    const listing = (name: string) =>
+      JSON.stringify({
+        v: 1,
+        op: 'collect',
+        ts: '2027-01-10T12:00:00Z',
+        subject: 'collector:' + name,
+        by: 'collector:' + name,
+        inventory: {},
+        fields: { ok: true, calls: 1 },
+      });
+    const lines = [
+      claimEvent('101', SESSION.a1, 31),
+      pullEvent(11, { owner: id8(SESSION.a1), closes: [101] }, 10),
+    ];
+    const build = (events: string[]) =>
+      taskCosts({ ...inputs, state: stateWith(...events), now: NOW, days: 7 });
+    const original = build(lines);
+    expect(original.tasks.find((row) => row.issue === '101')?.pulls).toContain(
+      11,
+    );
+    lines.push(listing('github'), listing('backlog'));
+    const live = stateWith(...lines);
+    expect(live.subjects['pr:11']).toBeUndefined();
+    expect(live.subjects['issue:101']).toBeUndefined();
+    expect(build(lines)).toEqual(original);
+  });
+
   test('the builder total cannot include a previous repository session or its earlier claim', () => {
     const input = fixture();
     const result = taskCosts({ ...input, now: NOW, days: 7 });

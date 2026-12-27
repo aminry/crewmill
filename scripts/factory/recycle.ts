@@ -46,7 +46,8 @@ import { factoryLandingFor, factoryRefusalPrompts } from './factory-merge.ts';
 import { outcomeRoute } from './outcome-routing.ts';
 import { routingFacts, routingSession, routingLabel } from './routing-stats.ts';
 import {
-  belongsToProduct,
+  belongsToBook,
+  reportingState,
   type FactoryState,
   type SubjectState,
 } from './fold.ts';
@@ -5066,14 +5067,13 @@ function saveStoppedHandover(
 
 /** Whether another session of the same issue was already resumed after a hard stop: this stop is its second. */
 function currentStop(state: FactoryState, stop: TaskHardStop) {
-  return belongsToProduct(
+  return belongsToBook(
     {
       subject: 'issue:' + stop.issue,
       ts: stop.startedAt,
       repository: stop.repository,
     },
-    state.inventory,
-    state.issueArrival,
+    state,
   );
 }
 
@@ -6836,17 +6836,18 @@ function builderOutcome(
   policy = router.policy.outcomes,
 ) {
   const fields = state.subjects[`issue:${issue}`]?.fields;
+  const records = reportingState(state);
   const history = Object.values(book.finished).filter(
     (row) =>
       !row.issue ||
-      belongsToProduct(
+      belongsToBook(
         {
           subject: 'issue:' + row.issue,
           ts: row.routing?.startedAt ?? row.at,
           repository: row.repository,
         },
-        state.inventory,
-        state.issueArrival,
+        records,
+        true,
       ),
   );
   const paths = new Set<string>();

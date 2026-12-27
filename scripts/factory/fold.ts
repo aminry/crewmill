@@ -61,6 +61,7 @@ export interface SubjectState {
   notes: number;
   /** The issue selected by the opening event, before any later note adds links. */
   askIssue?: string | null;
+  foreignDecision?: boolean;
   issueAnswer?: IssueAnswer;
 }
 
@@ -88,7 +89,8 @@ export interface FactoryState {
   inventory?: Inventory;
   legacyItems?: Record<string, true>;
   /** Kept out of live lookups. Cost reports count earlier landings by date. */
-  historicalPulls?: Record<string, SubjectState>;
+  historicalSubjects?: Record<string, SubjectState>;
+  repositoryId?: number;
   /** Older issue creation dates can survive a transfer into a higher number. */
   issueArrival?: Record<string, string>;
   deploymentSettings?: DeploymentSettings;
@@ -228,6 +230,24 @@ export interface FoldOptions {
   ) => void;
 }
 
+/**
+ * Reports may consult retired numbers, never live dispatch. A reused number
+ * always selects its current record, with no mixing of links across histories.
+ * Missing creation times remain unknown in the operational projection.
+ */
+export function reportingState(state: FactoryState): FactoryState {
+  if (!state.historicalSubjects) return state;
+  const subjects = { ...state.subjects };
+  for (const [key, row] of Object.entries(state.historicalSubjects)) {
+    if (!key.startsWith('legacy#')) continue;
+    const name = key.slice('legacy#'.length);
+    const items =
+      row.kind === 'issue' ? state.inventory?.issue : state.inventory?.pr;
+    if (!subjects[name] && !items?.[name]) subjects[name] = row;
+  }
+  return { ...state, subjects };
+}
+
 export type Inventory = Partial<Record<'pr' | 'issue', Record<string, string>>>;
 
 export function inventoryKind(by: string) {
@@ -255,15 +275,34 @@ function issueArrivals(inventory: Inventory) {
   return arrival;
 }
 
+// Cost and stop records are separate, pre-existing slug-keyed files. No
+// event may use that convention, including report readers of the raw log.
+export function belongsToBook(
+  row: Pick<FactoryEvent, 'subject' | 'ts'> & { repository?: string },
+  state: FactoryState,
+  historyOnly = false,
+) {
+  if (row.repository !== undefined)
+    return row.repository.toLowerCase() === PRODUCT_REPO.toLowerCase();
+  return belongsToProduct(
+    { subject: row.subject, ts: row.ts },
+    state.inventory,
+    state.issueArrival,
+    undefined,
+    historyOnly,
+  );
+}
+
 export function belongsToProduct(
   event: Pick<FactoryEvent, 'subject' | 'ts' | 'repository'>,
   inventory?: Inventory,
   arrival?: FactoryState['issueArrival'],
+  identity?: number,
+  historyOnly = false,
 ) {
   if (event.repository !== undefined)
     return (
-      typeof event.repository === 'string' &&
-      event.repository.toLowerCase() === PRODUCT_REPO.toLowerCase()
+      typeof event.repository === 'number' && event.repository === identity
     );
   if (typeof event.subject !== 'string') return false;
   const items = event.subject.startsWith('issue:')
@@ -275,7 +314,8 @@ export function belongsToProduct(
   const created =
     arrival?.[event.subject] ??
     items[event.subject.replace(/^train:pr-/, 'pr:')];
-  return !!created && Date.parse(event.ts) >= Date.parse(created) - 3 * 60_000;
+  if (!created) return historyOnly;
+  return Date.parse(event.ts) >= Date.parse(created) - 3 * 60_000;
 }
 
 /** Creation times in a later listing also decide the earlier, untagged lines. */
@@ -293,7 +333,7 @@ export function readInventory(state: FactoryState, lines: readonly string[]) {
     if (
       !event?.inventory ||
       eventProblem(event, true) ||
-      !belongsToProduct(event)
+      !belongsToProduct(event, undefined, undefined, state.repositoryId)
     )
       continue;
     const kind = inventoryKind(event.by);
@@ -359,11 +399,18 @@ export function foldLines(
     if (!event.repository && numberedSubject(event.subject))
       (state.legacyItems ??= {})[event.subject.replace(/^train:pr-/, 'pr:')] =
         true;
-    if (!belongsToProduct(event, state.inventory, state.issueArrival)) {
-      if (event.subject.startsWith('pr:')) {
-        const key =
-          (event.repository?.toLowerCase() ?? 'legacy') + '#' + event.subject;
-        const archive = (state.historicalPulls ??= {});
+    if (
+      event.op !== 'ask' &&
+      !belongsToProduct(
+        event,
+        state.inventory,
+        state.issueArrival,
+        state.repositoryId,
+      )
+    ) {
+      if (/^(issue|pr):/.test(event.subject)) {
+        const key = (event.repository ?? 'legacy') + '#' + event.subject;
+        const archive = (state.historicalSubjects ??= {});
         const history = emptyState();
         if (archive[key]) history.subjects[event.subject] = archive[key];
         applyEvent(history, event, { line });
@@ -541,7 +588,9 @@ export function applyEvent(
       return [`${event.subject} takes only the answer "ack"`];
     if (kindOf === 'text' && !answer.trim())
       return [`${event.subject} needs non-empty answer text`];
-    const issue = decisionIssue(existing);
+    // Verify the originally signed target, even if the opening no longer
+    // routes an answer to this installation's issue.
+    const issue = existing.askIssue ?? decisionIssue(existing);
     const destination =
       writer.type === 'owner'
         ? (event.fields?.passkey as PasskeyField | undefined)?.issue
@@ -705,6 +754,20 @@ export function applyEvent(
 
   if (event.op === 'ask') {
     subject.askIssue = linkedIssue(event.links);
+    delete subject.foreignDecision;
+    if (subject.askIssue) {
+      const subjectKey = 'issue:' + subject.askIssue;
+      if (!event.repository) (state.legacyItems ??= {})[subjectKey] = true;
+      if (
+        !belongsToProduct(
+          { ...event, subject: subjectKey },
+          state.inventory,
+          state.issueArrival,
+          state.repositoryId,
+        )
+      )
+        subject.foreignDecision = true;
+    }
     const instance =
       options.line !== undefined
         ? options.line

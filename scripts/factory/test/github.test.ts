@@ -25,6 +25,8 @@ import {
   openPullsRest,
 } from '../github-reads.ts';
 import { blockFacts } from '../pr-description.ts';
+import { identifyRepository } from '../repository-id.ts';
+import { emptyState, foldLines } from '../fold.ts';
 import { runDoctor } from '../doctor.ts';
 import { Store } from '../dashboard/src/store.ts';
 import { compare, openPulls } from '../dashboard/src/truth.ts';
@@ -408,6 +410,7 @@ let clock: number;
 beforeEach(() => {
   const home = testTempDir('shop-github-');
   paths = factoryPaths({ FACTORY_HOME: home });
+  identifyRepository(paths, () => ({ code: 0, stderr: '', stdout: '123456' }));
   clock = Date.parse('2026-12-01T14:00:00Z');
   // No real roster in tests: an empty brief.
   const brief = join(home, 'roster.md');
@@ -570,6 +573,71 @@ test("keeps a shared head's fork status out of same-repository CI", () => {
   );
 });
 
+test('renames keep holds and claims, moves with reused numbers do not, and a failed lookup writes no guess', () => {
+  const lookup = vi.fn(() => ({ stdout: '1111', code: 0, stderr: '' }));
+  expect(identifyRepository(paths, lookup)).toBe(123456);
+  expect(lookup).not.toHaveBeenCalled();
+  const first = current(paths);
+  expect(first.repositoryId).toBe(123456);
+  record(paths, () => ({
+    op: 'set',
+    by: 'collector:backlog',
+    subject: 'issue:11',
+    state: 'open',
+    fields: { blocked_label: true },
+  }));
+  record(paths, () => ({
+    op: 'set',
+    by: 'platform:a0b0c0d0',
+    subject: 'issue:11',
+    fields: { claimed_by: 'platform:a0b0c0d0' },
+  }));
+  const read = (repositoryId?: number) => {
+    const state = emptyState();
+    state.repositoryId = repositoryId;
+    foldLines(state, readFileSync(paths.log, 'utf8').trim().split('\n'));
+    return state.subjects['issue:11'];
+  };
+  const same = identifyRepository(
+    paths,
+    () => ({ stdout: '123456', code: 0, stderr: '' }),
+    'example/renamed',
+  );
+  expect(read(same).fields).toMatchObject({
+    claimed_by: 'platform:a0b0c0d0',
+    blocked_label: true,
+  });
+  expect(identifyRepository(paths, lookup, 'example/renamed')).toBe(same);
+  expect(lookup).not.toHaveBeenCalled();
+  expect(
+    identifyRepository(
+      paths,
+      () => ({ code: 1, stdout: '123456', stderr: 'offline' }),
+      'example/elsewhere',
+    ),
+  ).toBeUndefined();
+  expect(read()).toBeUndefined();
+  const moved = identifyRepository(paths, lookup, 'example/new');
+  expect(lookup).toHaveBeenCalledTimes(1);
+  expect(read(moved)).toBeUndefined();
+  const offline = vi.fn(() => ({ code: 1, stdout: '', stderr: 'offline' }));
+  expect(identifyRepository(paths, offline)).toBeUndefined();
+  expect(identifyRepository(paths, offline)).toBeUndefined();
+  expect(offline).toHaveBeenCalledTimes(1);
+  const outcome = record(paths, () => ({
+    subject: 'issue:12',
+    op: 'set',
+    by: 'collector:backlog',
+    state: 'open',
+  }));
+  expect(outcome.written).toBe(true);
+  const last = JSON.parse(
+    readFileSync(paths.log, 'utf8').trim().split('\n').at(-1)!,
+  );
+  expect(last.repository).toBeUndefined();
+  expect(readFileSync(paths.log, 'utf8')).not.toContain(PRODUCT_REPO);
+});
+
 test('a repository move reuses a landing number and replays the untouched log when missing items appear', () => {
   const legacy = (data: object) =>
     JSON.stringify({
@@ -587,7 +655,7 @@ test('a repository move reuses a landing number and replays the untouched log wh
     }) +
     legacy({ subject: 'issue:33', state: 'closed', by: 'collector:backlog' }) +
     legacy({ subject: 'pr:52', state: 'landed' }) +
-    legacy({ subject: 'pr:71', state: 'landed', repository: 'example/old' });
+    legacy({ subject: 'pr:71', state: 'landed', repository: 654321 });
   writeFileSync(paths.log, prefix);
   const createdAt = '2026-12-01T13:30:00Z';
   const pulls: FakePull[] = [
@@ -821,7 +889,7 @@ describe('landed PRs and task offers', () => {
       pulls[0]!.body = body;
       if (landing === 'already recorded') {
         append({
-          repository: PRODUCT_REPO,
+          repository: 123456,
           v: 1,
           ts: stamp(new Date(clock)),
           by: 'collector:github',
@@ -1982,7 +2050,7 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
     pulls[0]!.state = 'MERGED';
     writeFileSync(
       paths.log,
-      `${JSON.stringify({ repository: PRODUCT_REPO, v: 1, ts: '2026-12-01T14:00:20Z', by: 'collector:history', op: 'set', subject: 'pr:12', state: 'landed', fields: { merged: true } })}\n`,
+      `${JSON.stringify({ repository: 123456, v: 1, ts: '2026-12-01T14:00:20Z', by: 'collector:history', op: 'set', subject: 'pr:12', state: 'landed', fields: { merged: true } })}\n`,
       { flag: 'a' },
     );
     pass(fake.run);
@@ -2229,7 +2297,7 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
       numbers
         .map(
           (number) =>
-            `${JSON.stringify({ repository: PRODUCT_REPO, v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:history', op: 'set', subject: `pr:${number}`, state: 'landed', fields: { merged: true } })}\n`,
+            `${JSON.stringify({ repository: 123456, v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:history', op: 'set', subject: `pr:${number}`, state: 'landed', fields: { merged: true } })}\n`,
         )
         .join(''),
       { flag: 'a' },
@@ -2332,7 +2400,7 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
     // and #3374; #100 landed long before the cost report's two weeks.
     const history = (number: number, landedAt: string) =>
       JSON.stringify({
-        repository: PRODUCT_REPO,
+        repository: 123456,
         v: 1,
         ts: '2026-12-01T13:00:00Z',
         by: 'collector:history',
@@ -2343,7 +2411,7 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
       });
     const criteria = (number: number) =>
       JSON.stringify({
-        repository: PRODUCT_REPO,
+        repository: 123456,
         v: 1,
         ts: '2026-12-01T13:00:01Z',
         by: 'collector:github',
@@ -2455,7 +2523,7 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
   test("a landed read clears a role recorded for another project's pull request (issue 342)", () => {
     writeFileSync(
       paths.log,
-      `${JSON.stringify({ repository: PRODUCT_REPO, v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:github', op: 'set', subject: 'pr:31', state: 'landed', fields: { merged: true, owner_role: 'realtime' } })}\n`,
+      `${JSON.stringify({ repository: 123456, v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:github', op: 'set', subject: 'pr:31', state: 'landed', fields: { merged: true, owner_role: 'realtime' } })}\n`,
       { flag: 'a' },
     );
     pass(
@@ -2550,7 +2618,7 @@ describe('the pull requests a body says it reverts', () => {
   test('a landed pull request never read is read for them', () => {
     writeFileSync(
       paths.log,
-      `${JSON.stringify({ repository: PRODUCT_REPO, v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:history', op: 'set', subject: 'pr:13', state: 'landed', fields: { merged: true } })}\n`,
+      `${JSON.stringify({ repository: 123456, v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:history', op: 'set', subject: 'pr:13', state: 'landed', fields: { merged: true } })}\n`,
       { flag: 'a' },
     );
     pass(

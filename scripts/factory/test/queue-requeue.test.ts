@@ -1,4 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+  utimesSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -505,6 +511,56 @@ describe('verifyMergifySpine', () => {
 });
 
 describe('requeueStackedDrafts end-to-end', () => {
+  test.each(['example/retired', undefined])(
+    'a reused queue number cannot inherit completion from %s',
+    (repository) => {
+      const world = stackedWorld();
+      const h = harness(world);
+      const file = join(h.paths.root, 'queue-requeue.json');
+      const before = Date.parse(CREATED_AT) - 86400_000;
+      writeFileSync(
+        file,
+        JSON.stringify({ done: [DRAFT], watermark: before, repository }),
+      );
+      utimesSync(file, new Date(before), new Date(before));
+      const result = requeueStackedDrafts({
+        stepConfig: TEST_STEP_CONFIG,
+        paths: h.paths,
+        run: h.run,
+        now: NOW,
+        write: true,
+        state: h.state,
+        readAreas: () => TEST_AREAS,
+      });
+      expect(result.failed).toBe(false);
+      expect(h.posts).toHaveLength(2);
+      expect(JSON.parse(readFileSync(file, 'utf8')).repository).toBe(REPO);
+    },
+  );
+
+  test('an old requeue receipt on the same repository keeps a completed draft quiet', () => {
+    const h = harness(stackedWorld());
+    writeFileSync(
+      join(h.paths.root, 'queue-requeue.json'),
+      JSON.stringify({
+        done: [DRAFT],
+        watermark: Date.parse(CLOSED_AT) - 60_000,
+      }),
+    );
+    expect(
+      requeueStackedDrafts({
+        stepConfig: TEST_STEP_CONFIG,
+        paths: h.paths,
+        run: h.run,
+        now: NOW,
+        write: true,
+        state: h.state,
+        readAreas: () => TEST_AREAS,
+      }).failed,
+    ).toBe(false);
+    expect(h.posts).toHaveLength(0);
+  });
+
   test('requeues the innocent member once with one explanatory comment and bare requeue command', () => {
     const world = stackedWorld();
     const h = harness(world);
