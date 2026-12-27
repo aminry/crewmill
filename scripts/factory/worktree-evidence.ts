@@ -6,6 +6,41 @@ import { existsSync, readdirSync, realpathSync, type Stats } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import type { Runner } from './runner.ts';
 
+// Removal itself can invoke git status to check for local changes.
+export const cleanupGit = ['--no-optional-locks', '-c', 'core.fsmonitor=false'];
+export const cleanupStatus = (
+  cwd?: string,
+  untracked: 'all' | 'normal' = 'all',
+) => [
+  ...cleanupGit,
+  ...(cwd ? ['-C', cwd] : []),
+  'status',
+  '--porcelain=v1',
+  '--untracked-files=' + untracked,
+];
+
+export type ExpectedWorktree =
+  'missing' | { head: string; branch: string | null };
+
+export function worktreeIdentity(
+  listing: string,
+  repository: string,
+  path: string,
+): ExpectedWorktree {
+  const entries = parseWorktrees(listing);
+  if (entries[0]?.path !== repository) throw Error('unknown repository');
+  const entry = entries.find((one) => one.path === path);
+  if (!entry || entry.prunable) return 'missing';
+  if (
+    entry.main ||
+    entry.bare ||
+    !entry.head ||
+    !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(entry.head)
+  )
+    throw Error('invalid worktree registration');
+  return { head: entry.head, branch: entry.branch ?? null };
+}
+
 export const PASS_EVERY_MS = 24 * 60 * 60_000;
 export const AGENT_IDLE_MS = 24 * 60 * 60_000;
 export const WORKTREE_UNCHANGED_MS = 48 * 60 * 60_000;
