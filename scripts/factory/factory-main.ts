@@ -70,6 +70,7 @@
 //   crewmill release-freeze off
 //   crewmill requeue <pr> [--reason <text>]  (post a standalone Mergify command)
 //   crewmill reset-end <gate>-<recipe> --reason <why>   (the lead only: end an unfinished reset as failed)
+//   crewmill retire-review <session-id>  the lead or owner: archive an idle review session of a retired repository
 //   crewmill review-tier replay <first UTC day> <last UTC day> [--write <file>]   the review tiers over merged pull requests, to check the rules (shadow mode)
 //   crewmill review <repo>#<pr> [--as g5|g6] [--head <sha>] [--again <reason>] [--extra-round] [--checklist]  (--extra-round: the lead only, a G5 round past one-review mode's one re-review)
 //   crewmill reviews                  the review job's pass: start queued reviews in free slots (recycle/reviews-tick.sh; FACTORY_RECYCLE=on)
