@@ -25,6 +25,7 @@ import {
 import { schedulerKind } from '../platform/index.ts';
 import type { Runner } from '../runner.ts';
 import { textProblem } from '../schema.ts';
+import { claimedIssue, labelledTask } from '../task-runner.ts';
 import { rosterRoles } from './roster.ts';
 
 /**
@@ -73,6 +74,10 @@ export const slots: Collector = {
 };
 
 interface PaseoAgent {
+  provider?: string;
+  model?: string;
+  cost?: number;
+  createdAt?: string | null;
   id: string;
   name: string;
   status: string;
@@ -83,6 +88,7 @@ interface PaseoAgent {
 }
 
 interface RecordedReview {
+  task?: string;
   reviewer: Reviewer;
   retiring: boolean;
 }
@@ -265,6 +271,7 @@ export const paseo: Collector = {
           const age = now.getTime() - Date.parse(review.finishedAt ?? '');
           recordedReviews.set(review.agent, {
             reviewer: review.reviewer,
+            task: `Review ${review.repo}#${review.number}`,
             retiring:
               review.status === 'finished' &&
               !review.archivedAt &&
@@ -369,13 +376,33 @@ export const paseo: Collector = {
       listed.set(role, [...(listed.get(role) ?? []), id]);
     }
     for (const role of new Set([...agentRoles, ...listed.keys()])) {
+      const ids = listed.get(role)?.sort();
+      // Keep the listing's public facts only. Names, paths and arbitrary labels
+      // can contain private prompts or host details.
+      const details = ids?.map((id) => {
+        const agent = agents.get(id)!;
+        const issue = claimedIssue(state, role, id)?.id ?? labelledTask(agent);
+        const [provider, ...model] = (agent.provider ?? '').split('/');
+        return {
+          id,
+          status: agent.status,
+          provider: provider || null,
+          model: model.join('/') || agent.model || null,
+          createdAt: agent.createdAt ?? null,
+          cost: typeof agent.cost === 'number' ? agent.cost : null,
+          task: recordedReviews.get(id)?.task ?? (issue ? `#${issue}` : null),
+        };
+      });
       if (
         listed.has(role) ||
         state.subjects[`agent:${role}`]?.fields.listed_sessions
       )
         observations.push({
           subject: `agent:${role}`,
-          fields: { listed_sessions: listed.get(role)?.sort() ?? null },
+          fields: {
+            listed_sessions: ids ?? null,
+            session_details: details ?? null,
+          },
         });
     }
     // Reviewers can have live sessions after their standing roster row is gone.

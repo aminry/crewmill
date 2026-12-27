@@ -248,6 +248,44 @@ describe('the page of an installation with several projects', () => {
     blogStream.close();
   });
 
+  test('a session change reaches Agents in another project even when the ask count stays put', async () => {
+    const shop = project('shop', 'tonight');
+    const blog = project('blog', 'alpha');
+    const { local } = await serve([shop.entry, blog.entry]);
+    const events = stream(local, '/api/stream?project=shop');
+    try {
+      await events.opened;
+      const path = join(blog.dir, 'state.json');
+      const snapshot = JSON.parse(readFileSync(path, 'utf8'));
+      snapshot.subjects['agent:lead'] = {
+        kind: 'agent',
+        id: 'lead',
+        fields: {
+          session_details: [
+            {
+              id: '12345678-1111-4222-8333-444444444444',
+              status: 'idle',
+              provider: 'codex',
+            },
+          ],
+        },
+      };
+      writeFileSync(path, JSON.stringify(snapshot));
+      await expect
+        .poll(
+          () =>
+            events.messages
+              .at(-1)
+              ?.projects?.find((project) => project.id === 'blog')?.agents,
+          { timeout: 5000 },
+        )
+        .toMatchObject([{ role: 'lead', status: 'idle', provider: 'codex' }]);
+      expect(events.messages.at(-1)!.version).toBe(shop.store.version);
+    } finally {
+      events.close();
+    }
+  });
+
   test('tells only the streams of a project about a change that stays inside it', async () => {
     const shop = project('shop', 'tonight');
     const blog = project('blog', 'alpha');

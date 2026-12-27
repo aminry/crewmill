@@ -9,6 +9,8 @@
  * the tailnet listener sets: the routes that answer stay on that listener
  * whatever the page shows (G6 ruling B).
  */
+import { accountOf } from '../../model-routes.ts';
+import type { AgentRow } from '../ui/data.ts';
 import { safeGithubUrl } from '../../ask-links.ts';
 import { trainName } from '../../train-name.ts';
 import { parseHttpsOrigin } from '../../passkey.ts';
@@ -347,6 +349,42 @@ export interface ViewOptions {
   project?: string;
 }
 
+export function agentRows(
+  subjects: { kind: string; id: string; fields?: Record<string, unknown> }[],
+): AgentRow[] {
+  const rows: AgentRow[] = [];
+  for (const subject of subjects) {
+    const details = subject.fields?.session_details;
+    if (subject.kind !== 'agent' || !Array.isArray(details)) continue;
+    for (const session of details) {
+      if (typeof session?.id !== 'string' || typeof session.status !== 'string')
+        continue;
+      const role = subject.id;
+      const provider =
+        typeof session.provider === 'string' ? session.provider : null;
+      const model = typeof session.model === 'string' ? session.model : null;
+      rows.push({
+        id: session.id,
+        role,
+        status: session.status,
+        task: typeof session.task === 'string' ? session.task : null,
+        provider,
+        model,
+        account: provider ? accountOf(provider, model) : null,
+        createdAt:
+          typeof session.createdAt === 'string' ? session.createdAt : null,
+        cost:
+          typeof session.cost === 'number' && Number.isFinite(session.cost)
+            ? session.cost
+            : null,
+      });
+    }
+  }
+  return rows.sort(
+    (a, b) => a.role.localeCompare(b.role) || a.id.localeCompare(b.id),
+  );
+}
+
 /** Every view's data for one snapshot, for both listeners. */
 export function buildViews(
   snapshot: Snapshot,
@@ -372,6 +410,7 @@ export function buildViews(
     };
   const { state } = snapshot;
   return {
+    agents: agentRows(Object.values(state.subjects ?? {})),
     now: clock.now,
     timeZone: clock.timeZone,
     status: 'ok',

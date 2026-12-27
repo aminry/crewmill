@@ -279,6 +279,9 @@ describe('the standalone runtime', () => {
     await until(first, () => t.store.read(id).status === 'idle');
     const [call] = t.readCalls();
     const record = t.store.read(id);
+    expect(t.runtime().list()).toMatchObject([
+      { id, cost: record.costUsd, createdAt: record.createdAt },
+    ]);
     expect(call!.args).toEqual([
       '-p',
       '--output-format',

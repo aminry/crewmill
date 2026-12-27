@@ -36,6 +36,10 @@ import { statusLines } from '../status.ts';
 import { factoryPaths, type Paths } from '../log.ts';
 import type { Runner } from '../runner.ts';
 import { noteCommand, tickMetrics } from '../tick-metrics.ts';
+import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
+import { writeInstallationSettings } from '../runtime/settings.ts';
+import { TASK_LABEL } from '../task-runner.ts';
+import { agentRows } from '../dashboard/src/views.ts';
 import { current } from '../state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
@@ -538,6 +542,38 @@ describe('this Mac', () => {
 });
 
 describe('live sessions', () => {
+  test('Agents agrees with a standalone listing, including two sessions in one seat', () => {
+    const env = { FACTORY_HOME: home, FACTORY_INSTALLATION_HOME: home };
+    writeInstallationSettings(home, { runtime: 'standalone' }, env);
+    const runtime = createStandaloneRuntime({ home, env, run: none });
+    for (const role of ['lead', 'platform', 'platform']) {
+      runtime.start({
+        role,
+        labels: { team: PROJECT.team, role, [TASK_LABEL]: '42' },
+        entry: { provider: 'claude', model: 'claude-sonnet-4-6' },
+        workspace: { folder: home },
+        prompt: 'Read the issue',
+      });
+    }
+    const listing = runtime.list();
+    expect(listing).toHaveLength(3);
+    pass([paseo], none, env);
+    const rows = agentRows(Object.values(current(paths).subjects));
+    expect(rows).toHaveLength(listing.length);
+    for (const session of listing) {
+      expect(rows.find((row) => row.id === session.id)).toMatchObject({
+        role: session.labels?.role,
+        status: session.status,
+        task: '#42',
+        provider: 'claude',
+        model: 'claude-sonnet-4-6',
+        account: 'claude',
+        createdAt: session.createdAt,
+        cost: session.cost,
+      });
+    }
+  });
+
   const session = (
     id: string,
     role: string,
@@ -941,7 +977,12 @@ describe('live sessions', () => {
     const OTHER_TEAM = 'c3d7be5d-1111-4222-8333-444444444444';
     const lead = '12345678-1111-4222-8333-444444444444';
     let listed = [
-      session(lead, 'lead', 'idle', '~/wt/lead'),
+      {
+        ...session(lead, 'lead', 'idle', '~/wt/lead'),
+        provider: 'codex/model-a',
+        cost: 1.25,
+        createdAt: '2026-12-01T13:00:00Z',
+      },
       session(ROSTERED, 'platform', 'closed', '~/wt/platform'),
       session(SECOND, 'backend-a-2', 'closed', '~/wt/a2'),
       session(OTHER_TEAM, 'backend-d', 'closed', '~/wt/d', 'other-team'),
@@ -956,6 +997,17 @@ describe('live sessions', () => {
     const first = '2026-12-01T14:01:00.000Z';
     let state = current(paths);
     expect(state.subjects['agent:lead'].fields.listed_sessions).toEqual([lead]);
+    expect(state.subjects['agent:lead'].fields.session_details).toEqual([
+      {
+        id: lead,
+        provider: 'codex',
+        model: 'model-a',
+        status: 'idle',
+        cost: 1.25,
+        createdAt: '2026-12-01T13:00:00Z',
+        task: null,
+      },
+    ]);
     expect(state.subjects['agent:platform'].fields.listed_sessions).toEqual([
       ROSTERED,
     ]);

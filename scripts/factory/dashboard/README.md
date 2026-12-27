@@ -63,6 +63,15 @@ To reach it from the owner's phone, publish the tailnet port on the tailnet with
 tailscale serve --bg --https=8445 http://127.0.0.1:8791
 ```
 
+## Agents
+
+Open `#agents` to see the sessions the last successful runtime collection listed for every enabled project.
+Filter by project, role, provider and state together.
+Each row shows the session ID prefix, current claim or review, model, quota account, age since creation and cumulative reported cost in USD.
+Closed sessions stay visible until archived.
+A missing cost means the runtime did not report one.
+The collector uses the same listing as status, so opening the page makes no runtime calls.
+
 ## Several projects
 
 In an installation with a project registry (`projects.json`, see [Several projects in one installation](../../../docs/guides/installations.md#several-projects-in-one-installation)) the dashboard reads each enabled project from its own home and serves them from the one process.
