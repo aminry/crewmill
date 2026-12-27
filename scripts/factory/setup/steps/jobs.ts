@@ -336,9 +336,11 @@ function lastJobLine(path: string): string | undefined {
       const stat = fstatSync(fd);
       if (!stat.isFile()) return;
       const tail = Buffer.alloc(Math.min(stat.size, 8192));
-      const bytes = readSync(fd, tail, 0, tail.length, stat.size - tail.length);
-      const line = tail.toString('utf8', 0, bytes).trimEnd().split('\n').at(-1);
-      if (stat.size > bytes && !tail.includes(10)) return '[line too long]';
+      const offset = stat.size - tail.length;
+      const bytes = readSync(fd, tail, 0, tail.length, offset);
+      const text = tail.toString('utf8', 0, bytes).trimEnd();
+      if (offset > 0 && !text.includes('\n')) return '[line too long]';
+      const line = text.split('\n').at(-1);
       return line && secretIn(line) ? '[redacted]' : line?.slice(0, 500);
     } finally {
       closeSync(fd);

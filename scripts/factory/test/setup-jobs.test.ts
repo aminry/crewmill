@@ -1205,6 +1205,15 @@ describe('jobs validation and crewmill doctor', () => {
     };
     writeFileSync(file, 'password=' + 'x'.repeat(12));
     expect(await diagnose(file)).toContain('[redacted]');
+    writeFileSync(file, 'password=' + 'x'.repeat(9000) + '\n');
+    const truncated = await diagnose(file);
+    expect(truncated).toContain('[line too long]');
+    expect(truncated).not.toContain('xxxxxxxx');
+    const visible = 'x'.repeat(500);
+    writeFileSync(file, visible + 'hidden suffix\n');
+    const capped = await diagnose(file);
+    expect(capped).toContain(visible);
+    expect(capped).not.toContain('hidden suffix');
     writeFileSync(file, 'private test line');
     const alias = join(w.userHome, 'alias');
     symlinkSync(w.home, alias);
