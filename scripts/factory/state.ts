@@ -57,6 +57,7 @@ function loadSnapshot(paths: Paths): FactoryState {
   // the log holds (it was truncated) is void: fold from the start.
   if (
     snapshot.v !== SCHEMA_VERSION ||
+    (snapshot.boundary && !snapshot.repositoryIds) ||
     !id ||
     snapshot.log_id !== id ||
     !Number.isInteger(snapshot.log_offset)
@@ -225,6 +226,8 @@ export function writeSnapshot(
   state.generated_at = stamp(now);
   state.deploymentSettings = DEPLOYMENT_SETTINGS;
   state.repository = PRODUCT_REPO;
+  // Distinguish a single boundary from snapshots predating the name history.
+  if (state.boundary) state.repositoryIds ??= {};
   const askBodies = readAskBodies(paths.root, state.asks_open);
   if (Object.keys(askBodies).length) state.ask_bodies = askBodies;
   else delete state.ask_bodies;

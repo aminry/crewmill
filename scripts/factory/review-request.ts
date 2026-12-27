@@ -10,6 +10,7 @@ import {
   reviewArchiveFiles,
   type ReviewHistoryScope,
 } from './review-archive.ts';
+import { savedRepository, repositoryRows } from './repository-name.ts';
 import { repositoryAfterRename } from './legacy-installation.ts';
 import {
   CHECK_REQUEST,
@@ -345,12 +346,11 @@ const TERMINAL_STATUSES = new Set<ReviewRequest['status']>([
 function parseReviewRow(raw: unknown): ReviewRequest | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const row = raw as ReviewRequest;
-  if (typeof row.repo !== 'string') return undefined;
-  const repo = repositoryAfterRename(FACTORY.repo, row.repo);
   if (
+    typeof row.repo !== 'string' ||
     typeof row.id !== 'string' ||
     !UUID.test(row.id) ||
-    ![FACTORY.repo, PRODUCT_REPO].includes(repo) ||
+    !/^[\w.-]+\/[\w.-]+$/.test(row.repo) ||
     !Number.isSafeInteger(row.number) ||
     row.number < 1 ||
     !['g5', 'g6'].includes(row.reviewer) ||
@@ -396,35 +396,38 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
   const kept = readStoredScope(scope);
   return {
     ...rest,
-    repo,
     ...(stored ? { tier: stored } : {}),
     ...(kept ? { scope: kept } : {}),
   };
 }
 
 export function readReviews(paths: Paths): ReviewRequest[] {
+  return reviewQueue(paths).rows;
+}
+
+function reviewQueue(paths: Paths) {
   let contents: string;
   try {
     contents = readFileSync(reviewsFile(paths), 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+      return {
+        rows: [] as ReviewRequest[],
+        stored: (live: ReviewRequest[]) => live,
+      };
     throw error;
   }
   const raw = JSON.parse(contents) as unknown;
   if (!Array.isArray(raw)) throw new Error('Unreadable review session state');
-  const rows: ReviewRequest[] = [];
-  for (const item of raw) {
-    const parsed = parseReviewRow(item);
-    if (!parsed) throw new Error('Unreadable review session state');
-    rows.push(parsed);
-  }
-  return rows;
+  return repositoryRows(
+    paths,
+    raw.map((item) => {
+      const parsed = parseReviewRow(item);
+      if (!parsed) throw new Error('Unreadable review session state');
+      return parsed;
+    }),
+  );
 }
-
-/** Whether two repository names are one, as `parseReviewRow` reads a row's. */
-const sameRepo = (a: string, b: string) =>
-  repositoryAfterRename(FACTORY.repo, a).toLowerCase() ===
-  repositoryAfterRename(FACTORY.repo, b).toLowerCase();
 
 /** The rows read of one archive file, and how far it was read. */
 interface ArchivedRead {
@@ -445,6 +448,9 @@ function readArchived(
   earlier?: ReadonlyMap<string, ArchivedRead>,
 ): Map<string, ArchivedRead> {
   const read = new Map<string, ArchivedRead>();
+  const resolve = savedRepository(paths);
+  const sameRepo = (a: string, b: string) =>
+    resolve(a)?.toLowerCase() === b.toLowerCase();
   for (const file of reviewArchiveFiles(paths.root, scope, sameRepo)) {
     const before = earlier?.get(file);
     const grown = before !== undefined && archiveFileSize(file) >= before.bytes;
@@ -452,7 +458,11 @@ function readArchived(
     const rows = grown ? [...before.rows] : [];
     for (const value of slice.values) {
       const row = parseReviewRow(value);
-      if (row && match(row)) rows.push(row);
+      if (!row) continue;
+      const repo = resolve(row.repo);
+      if (!repo) continue;
+      row.repo = repo;
+      if (match(row)) rows.push(row);
     }
     read.set(file, { rows, bytes: slice.bytes });
   }
@@ -650,9 +660,9 @@ export function withReviews<T>(
   return withLock(
     join(paths.root, 'review-sessions.lock'),
     () => {
-      const rows = readReviews(paths);
+      const { rows, stored } = reviewQueue(paths);
       return action(rows, () =>
-        writePrivate(reviewsFile(paths), JSON.stringify(rows) + '\n'),
+        writePrivate(reviewsFile(paths), JSON.stringify(stored(rows)) + '\n'),
       );
     },
     { timeoutMs: REVIEW_LOCK_WAIT, ...options },

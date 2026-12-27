@@ -88,6 +88,8 @@ export interface DeploymentSettings {
 }
 
 export interface FactoryState {
+  /** Most recent numeric ID for each earlier name. The latest is in boundary. */
+  repositoryIds?: Record<string, number>;
   boundary?: {
     id: number;
     slug: string;
@@ -437,6 +439,9 @@ export function applyEvent(
       slug: string;
       cut?: string;
     };
+    if (state.boundary)
+      (state.repositoryIds ??= {})[state.boundary.slug.toLowerCase()] =
+        state.boundary.id;
     state.boundary = {
       ...state.boundary,
       id,

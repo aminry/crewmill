@@ -47,6 +47,7 @@ import { defaultContextDirs, type ContextDirs } from './context.ts';
 import { factoryLandingFor, factoryRefusalPrompts } from './factory-merge.ts';
 import { outcomeRoute } from './outcome-routing.ts';
 import { routingFacts, routingSession, routingLabel } from './routing-stats.ts';
+import { pullRecords } from './repository-name.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import {
   endedWhileOpen,
@@ -3858,13 +3859,14 @@ function silenceEnded(
     return true;
   if (taskBackstopAnswer(join(program, HANDOVER_DIR, `${notice.slot}.md`), id))
     return true;
-  return Object.entries(notice.heads ?? {}).some(([key, head]) => {
-    const number = key.startsWith(`${PRODUCT.repo}#`)
-      ? key.slice(PRODUCT.repo.length + 1)
-      : undefined;
-    const sha = number ? state.subjects[`pr:${number}`]?.sha : undefined;
-    return typeof sha === 'string' && sha !== head;
-  });
+  return Object.entries(pullRecords(state, notice.heads ?? {})).some(
+    ([key, head]) => {
+      const [repo, number] = key.split('#');
+      if (repo !== PRODUCT.repo) return false;
+      const sha = number ? state.subjects[`pr:${number}`]?.sha : undefined;
+      return typeof sha === 'string' && sha !== head;
+    },
+  );
 }
 
 /** Retry pending desk deliveries even when the builder has since finished or been replaced. */
@@ -3930,10 +3932,11 @@ function tellDeskOfBackstops(
     // A head that changed since the notice last looked is the builder at work.
     // A pull request missing from the recorded heads was opened since: a move.
     const heads = pullHeads(pulls);
+    const previous = notice.heads && pullRecords(state, notice.heads);
     const pushed =
       heads !== null &&
-      notice.heads !== undefined &&
-      Object.entries(heads).some(([key, sha]) => notice.heads?.[key] !== sha);
+      previous !== undefined &&
+      Object.entries(heads).some(([key, sha]) => previous[key] !== sha);
     const movedAt = pushed ? now.toISOString() : notice.movedAt;
     const lastMove = Math.max(
       Date.parse(movedAt ?? '') || 0,
@@ -4007,7 +4010,7 @@ function tellDeskOfBackstops(
             byLabel: notices.runnerPoolWaitMinByLabel,
           },
           readRuns,
-          ...(notice.pools ? { known: notice.pools } : {}),
+          ...(notice.pools ? { known: pullRecords(state, notice.pools) } : {}),
         },
         pulls ?? [],
         now,

@@ -39,6 +39,7 @@ import { overdueOwnerSummary } from './decision-context.ts';
 import { deskHoldReasons, issueDecisions } from './issue-decisions.ts';
 import { deskLimit, deskLimitStatus } from './desk-limit.ts';
 import type { Report } from './cost.ts';
+import { savedRepository } from './repository-name.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { trainOrder } from './landings.ts';
 import { OPERATIONS_SUBJECT } from './project-operations.ts';
@@ -1349,10 +1350,15 @@ export function readFactoryMerge(root: string): StatusInput['factoryMerge'] {
     const read = JSON.parse(
       readFileSync(join(root, 'factory-merge.json'), 'utf8'),
     ) as { last?: unknown; said?: unknown; repo?: unknown; unowned?: unknown };
+    const repo =
+      typeof read.repo === 'string'
+        ? savedRepository({ root })(read.repo)
+        : undefined;
+    if (typeof read.repo === 'string' && !repo) return null;
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
       said: stringRecord(read.said),
-      ...(typeof read.repo === 'string' ? { repo: read.repo } : {}),
+      ...(repo ? { repo } : {}),
       unowned: stringRecord(read.unowned),
     };
   } catch {

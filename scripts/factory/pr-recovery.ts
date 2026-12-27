@@ -7,6 +7,7 @@ import { BUILDER_SEATS } from './builders.ts';
 import { taskStore } from './task-store/index.ts';
 import { readTail, type Paths } from './log.ts';
 import { LockBusyError, withLock } from './lock.ts';
+import { repositoryName } from './repository-name.ts';
 import type { FactoryState } from './fold.ts';
 import { readOwnerMarkers, readOwnerPull } from './pr-owner-markers.ts';
 import {
@@ -120,6 +121,25 @@ function readTarget(
 
 function alertsPath(paths: Paths) {
   return join(paths.root, 'unowned-pr-alerts.json');
+}
+
+function alerted(
+  alerts: Record<string, string[]>,
+  state: FactoryState,
+  repo: string,
+  number: number,
+  head: string,
+) {
+  const resolve = repositoryName(state);
+  return Object.entries(alerts).some(([key, heads]) => {
+    const [saved, id] = key.split('#');
+    return (
+      saved &&
+      resolve(saved) === repo &&
+      id === String(number) &&
+      heads.includes(head)
+    );
+  });
 }
 
 function readAlerts(paths: Paths): Record<string, string[]> | undefined {
@@ -269,7 +289,7 @@ export function recoverObservedPulls(
         ({ id, status }) => id === pr.fields.owner && !sessionGone(status),
       ) ||
       pullRecovery(pr) ||
-      alerts?.[`${PRODUCT.repo}#${pr.id}`]?.includes(pr.sha)
+      (alerts && alerted(alerts, state, PRODUCT.repo, Number(pr.id), pr.sha))
     )
       continue;
     const dequeued =
@@ -549,8 +569,8 @@ export function recoverPull(
           const alerts = readAlerts(paths);
           if (!alerts) return false;
           const told = alerts[alertKey] ?? [];
-          if (told.includes(head)) return true;
           const state = current(paths);
+          if (alerted(alerts, state, repo, number, head)) return true;
           if (
             !sameIssues(state) ||
             pullHeldByDecision(repo, number, issues, state) ||
