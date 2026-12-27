@@ -3,17 +3,19 @@ import { serve, privateHome } from '../runner-daemon.ts';
 import {
   lstatSync,
   readFileSync,
+  renameSync,
   symlinkSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import { mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { createConnection, createServer } from 'node:net';
+import { createConnection, createServer, type Socket } from 'node:net';
 import { handler, diskUsage, relayClients } from '../runner-daemon.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
 import { REMOTE_TURN_LIMITS } from '../runtime/standalone/remote-limits.ts';
@@ -471,6 +473,9 @@ it('a poll serves at most the bytes asked for and the stream sizes, and refuses 
 it('a stop delivered before a delayed launch fences the key', () => {
   const home = realpathSync(testTempDir('stop-'));
   const handle = handler(home, 100, 1e-9);
+  const scratch = join(home, 'scratch', 'idle');
+  mkdirSync(scratch, { recursive: true });
+  writeFileSync(join(scratch, 'message'), 'keep');
   const cache = join(home, 'cache', 'old');
   mkdirSync(cache, { recursive: true });
   const turn = { session: 'session', n: 1 };
@@ -482,7 +487,141 @@ it('a stop delivered before a delayed launch fences the key', () => {
   ).toThrow('cancelled turn');
   handle({ version: 1, op: 'work', session: turn.session });
   expect(existsSync(cache)).toBe(false);
+  expect(existsSync(join(scratch, 'message'))).toBe(true);
 });
+
+it.each(['git', 'work'])(
+  'serves poll, signal and relay reset during %s',
+  async (op) => {
+    const home = realpathSync(testTempDir('io-'));
+    const turn = { session: 'busy', n: 1 };
+    const dir = join(home, 'sessions', turn.session, 'turns', '1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'pid'), '-1');
+    writeFileSync(join(dir, 'output.jsonl'), 'abc');
+    const repo = join(home, 'repo');
+    mkdirSync(repo);
+    const oldest = join(home, 'cache', 'oldest');
+    const tree = join(home, 'cache', 'tree');
+    if (op === 'work') {
+      writeFileSync(join(home, 'sessions', turn.session, 'last'), '1');
+      mkdirSync(tree, { recursive: true });
+      writeFileSync(oldest, 'old');
+      utimesSync(oldest, 1, 1);
+      for (let i = 0; i < 1500; i++)
+        writeFileSync(join(tree, String(i)), 'data');
+      vi.stubEnv('RUNNER_BUDGET_GB', '1e-9');
+    }
+    // Move the socket before close so Node cannot unlink it on cleanup.
+    const path = join(home, 'relay.sock');
+    const stale = createServer().listen(join(home, 'old.sock'));
+    await once(stale, 'listening');
+    try {
+      renameSync(join(home, 'old.sock'), path);
+    } finally {
+      stale.close();
+    }
+    expect(lstatSync(path).isSocket()).toBe(true);
+    const server = serve(home);
+    vi.unstubAllEnvs();
+    const connect = () => createConnection(join(home, 'runner.sock'));
+    const frame = (fields: object) =>
+      JSON.stringify({ version: 1, ...fields }) + '\n';
+    async function readReply(socket: Socket) {
+      let reply = '';
+      for await (const data of socket) reply += data;
+      const response = JSON.parse(reply);
+      if (response.error) throw Error(response.error);
+      return response.result;
+    }
+    async function request(fields: object) {
+      const socket = connect();
+      socket.end(frame(fields));
+      return readReply(socket);
+    }
+    await once(server, 'listening');
+    const release = join(repo, 'release');
+    try {
+      const socket = connect();
+      const marker = join(repo, 'started');
+      socket.write(
+        frame(
+          op === 'git'
+            ? {
+                op,
+                cwd: repo,
+                args: [
+                  '-c',
+                  'alias.slow=!printf 1 >> started && for i in $(seq 1 200); do if test -f release; then test -f ../sessions/new/turns/2/cancelled; exit $?; fi; sleep 0.05; done; exit 1',
+                  'slow',
+                ],
+              }
+            : { op, session: turn.session },
+        ),
+      );
+      let done = false;
+      const result = readReply(socket).finally(() => {
+        done = true;
+      });
+      // Wait for Git to enter the alias or the scan to begin oldest-first eviction.
+      while (!done && (op === 'git' ? !existsSync(marker) : existsSync(oldest)))
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      const next = { session: 'new', n: 2 };
+      let start;
+      if (op === 'git') {
+        // A second frame delivered while the first awaits Git must have no effect.
+        socket.end(
+          frame({
+            op: 'signal',
+            turn: { session: 'ignored', n: 1 },
+            signal: 'SIGKILL',
+          }),
+        );
+        const accepted = once(server, 'connection');
+        start = expect(request({ op: 'start', launch: next })).rejects.toThrow(
+          'cancelled turn',
+        );
+        const [peer] = await accepted;
+        await once(peer, 'data');
+      } else {
+        socket.end();
+        expect(existsSync(tree)).toBe(true);
+      }
+      const [poll, signal, reset] = await Promise.all([
+        request({ op: 'poll', turn, output: 0, stderr: 0 }),
+        request({ op: 'signal', turn: next, signal: 'SIGKILL' }),
+        request({ op: 'relay-reset' }),
+      ]);
+      expect(reset).toEqual({ path });
+      expect(existsSync(path)).toBe(false);
+      const pending = !done;
+      writeFileSync(release, '');
+      expect(await result).toMatchObject(
+        op === 'git' ? { code: 0 } : { bytes: expect.any(Number) },
+      );
+      if (op === 'git') {
+        await start;
+        expect(existsSync(join(home, 'sessions', 'ignored'))).toBe(false);
+        // A rejected launch must leave the mutation queue usable.
+        expect(
+          await request({ op: 'git', cwd: repo, args: ['init', '-q'] }),
+        ).toMatchObject({ code: 0 });
+        expect(existsSync(join(repo, '.git'))).toBe(true);
+        expect(readFileSync(marker, 'utf8')).toBe('1');
+      } else {
+        expect(existsSync(tree)).toBe(false);
+      }
+      expect(pending).toBe(true);
+      expect(poll).toMatchObject({ output: 'YWJj' });
+      expect(signal).toEqual({ running: false, pid: 0 });
+    } finally {
+      writeFileSync(release, '');
+      server.close();
+      await once(server, 'close');
+    }
+  },
+  20000,
+);
 
 it("puts the relay clients first on a turn's PATH, with the relay socket, and resets a socket a forward left", async () => {
   const home = realpathSync(testTempDir('relay-'));
