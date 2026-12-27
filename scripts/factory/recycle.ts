@@ -7479,7 +7479,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     ).code === 0;
   if (deps.mode === 'on') {
     const recover = recoverPull(deps.paths, deps.run, deps.now, tellLead);
-    if (recoverObservedPulls(deps.paths, state, found.listed, recover))
+    if (recoverObservedPulls(deps.paths, state, found.listed, recover, now))
       state = current(deps.paths);
     if (
       handOffPulls({

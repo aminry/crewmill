@@ -327,11 +327,7 @@ const CONFLICT = /^ACTION pr-conflict pr:([1-9]\d{0,9}) [0-9a-f]{40} 0$/;
 const WAITING =
   /^ACTION approved-waiting pr:([1-9]\d{0,9}) ([0-9a-f]{40}):([\w.=,-]{1,300}) (\d+)$/;
 /** Owner kinds whose line, with no live owner, waits for one instead of being spent. */
-const UNTIL_TOLD = new Set([
-  'pr-conflict',
-  'checks-not-requested',
-  'checks-missing',
-]);
+const UNTIL_TOLD = new Set(['pr-conflict']);
 const CHECKS =
   /^ACTION checks-(?:not-requested|missing) pr:([1-9]\d{0,9}) ([0-9a-f]{40}) (\d+)$/;
 const POOL_WAIT =
@@ -714,14 +710,22 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     if (match[1] === 'pr-conflict' && !CONFLICT.test(line)) continue;
     // Resolve checks before deduplication. An owner receipt must not hide
     // the desk's first notice if that session has since closed.
-    const checks = CHECKS.test(line);
+    const key = lineKey(line)!;
+    const checks = route.to !== 'log' && CHECKS.test(line);
+    const unknown = checks && unreadable();
     const recipients =
-      checks && !unreadable()
+      checks && !unknown
         ? addressees(match[1]!, match[2]!, line, deps, live)
         : undefined;
-    const key = lineKey(line)!;
-    const receipt = recipients?.[0]?.role === 'lead' ? `${key} desk` : key;
-    const last = route.once ? next[receipt] : before[receipt];
+    const desk = `${key} desk`;
+    // During an outage keep both destinations' receipts, including timed
+    // routes. A fresh desk delivery already covers the lead's watcher.
+    if (checks && !route.once && before[key]) next[key] = before[key];
+    const receipts = route.once ? next : before;
+    const useDesk =
+      recipients?.[0]?.role === 'lead' || (unknown && receipts[desk]);
+    const receipt = useDesk ? desk : key;
+    const last = receipts[receipt];
     // A line still present keeps its last send, so it is not repeated early.
     if (last) next[receipt] = last;
     const waited = last
@@ -731,7 +735,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
       continue;
     if (deps.acknowledged?.(match[1]!)) {
       deps.out(`acknowledged, not sent: ${line}`);
-      next[key] = deps.now.toISOString();
+      next[receipt] = deps.now.toISOString();
       continue;
     }
     // Whose session is live is unknown, not "none": the line waits, with

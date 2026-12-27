@@ -2023,6 +2023,42 @@ test('a check request nudge and stall go once per head to the live owner or the 
   expect(unowned.sends.map((send) => send[1])).toEqual([LEAD]);
 });
 
+test('a log-only check notice spends one receipt without reading sessions', () => {
+  const kind = 'checks-missing';
+  const original = ROUTES[kind]!;
+  try {
+    Object.assign(ROUTES, { [kind]: { ...original, to: 'log' } });
+    const ls = Object.defineProperty({ code: 0, stdout: '' }, 'stdout', {
+      enumerable: true,
+      get() {
+        throw new Error('unexpected session listing');
+      },
+    });
+    const t = setup(0, ls);
+    const line = `ACTION checks-missing pr:1585 ${'1'.repeat(40)} 20`;
+    t.send([line], 0);
+    t.send([line], 2);
+    expect(
+      t.out.filter((message) => message === `logged: ${line}`),
+    ).toHaveLength(1);
+    expect(t.sends).toEqual([]);
+  } finally {
+    Object.assign(ROUTES, { [kind]: original });
+  }
+});
+
+test('an unreadable session list keeps the desk receipt and leaves the watcher quiet', () => {
+  const ls = without(OWNER);
+  const t = setup(0, ls);
+  const line = `ACTION checks-missing pr:1585 ${'1'.repeat(40)} 20`;
+  expect(t.send([line], 0)).toEqual([line]);
+  const receipt = readFileSync(t.stateFile, 'utf8');
+  Object.assign(ls, DAEMON_STARTING);
+  expect(t.send([line], 2)).toEqual([]);
+  expect(readJob(t.jobFile)?.refused).toEqual([]);
+  expect(readFileSync(t.stateFile, 'utf8')).toEqual(receipt);
+});
+
 test('a closed owner leaves the desk its own once-per-head checks notice', () => {
   const ls = without();
   const t = setup(0, ls);

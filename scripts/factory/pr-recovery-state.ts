@@ -187,6 +187,15 @@ export function recoveryMatches(
 
 export function pullRecovery(pr: SubjectState): PullRecovery | undefined {
   const recovery = readRecovery(pr.fields.pr_recovery);
+  if (
+    (recovery?.notice.kind === 'checks-missing' ||
+      recovery?.notice.kind === 'checks-not-requested') &&
+    pr.fields.requestedChecks === 'success' &&
+    (pr.fields.requiredChecksMissing == null ||
+      (Array.isArray(pr.fields.requiredChecksMissing) &&
+        pr.fields.requiredChecksMissing.length === 0))
+  )
+    return;
   if (recovery?.notice.kind === 'changes') {
     const { reviewer, comment, foldIns } = recovery.notice;
     // A release from the lead, or a later approval without them, ends a

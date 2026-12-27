@@ -75,7 +75,7 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   'approved-waiting': { to: 'owner', everyMin: Infinity, once: true },
   // Under a check request (check-request.ts): a green head nobody asked
   // checks for past the hand-off wait, and a requested head a required check
-  // never ran on. Once per head, to its live owner only: the lead is not told.
+  // never ran on. Once per head to its live owner, then to the desk if the owner closes.
   'checks-not-requested': { to: 'owner', everyMin: Infinity, once: true },
   'checks-missing': { to: 'owner', everyMin: Infinity, once: true },
   // A pull request's CI job queued past its pool's limit while every runner

@@ -289,16 +289,16 @@ export function recoverObservedPulls(
     if (!notice) {
       const at = now.getTime();
       const checks = checkNotice(pr, at, checksWait(pr, at, settings));
-      if (
-        !checks ||
-        !(
-          gatesApproved(pr) ||
-          (Array.isArray(pr.fields.labels) &&
-            pr.fields.labels.includes('queued')) ||
-          queueRequested(paths.root, Number(pr.id), pr.sha, at)
-        )
-      )
-        continue;
+      if (!checks) continue;
+      if (!gatesApproved(pr)) {
+        try {
+          if (!queueRequested(paths.root, Number(pr.id), pr.sha, at)) continue;
+        } catch {
+          // Unreadable command state proves nothing about this head. Leave
+          // it for the next scan and keep recycling other seats.
+          continue;
+        }
+      }
       notice = {
         kind:
           checks.kind === 'missing' ? 'checks-missing' : 'checks-not-requested',

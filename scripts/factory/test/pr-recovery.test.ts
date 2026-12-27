@@ -17,6 +17,7 @@ import type { Runner } from '../runner.ts';
 import { mergifyLeft } from '../mergify-left.ts';
 import type { IssueComment } from '../mergify-landed.ts';
 import {
+  pullRecovery,
   readRecovery,
   recoveryMessage,
   type PullRecovery,
@@ -781,12 +782,45 @@ describe('actionable notices for an ownerless pull request', () => {
         { kind: 'label', label: 'run-heavy', checks: ['Heavy suite'] },
       );
     };
+    const commands = join(t.paths.root, 'queue-commands.json');
+    writeFileSync(commands, '{broken');
+    expect(scan(HEAD)).toBe(false);
+    expect(
+      current(t.paths).subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
+    ).toBeUndefined();
+    writeFileSync(commands, '[]');
     expect(scan('b'.repeat(40))).toBe(false);
     expect(scan(HEAD)).toBe(true);
     expect(
       current(t.paths).subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
     ).toMatchObject({ head: HEAD, notice: { kind: 'checks-not-requested' } });
   });
+
+  test.each(['checks-missing', 'checks-not-requested'] as const)(
+    '%s ends when the same head passes every required check',
+    (kind) => {
+      const t = setup({ ownerStatus: 'closed' });
+      expect(t.notice({ kind })).toBe(true);
+      const pr = current(t.paths).subjects[`pr:${PR}`]!;
+      const recovery = pullRecovery(pr)!;
+      expect(recoveryMessage(recovery)).toContain(
+        `https://github.com/${PRODUCT.repo}/pull/${PR} at ${HEAD}`,
+      );
+      expect(recoveryMessage(recovery)).toContain(
+        `crewmill-task request-checks pr:${PR}`,
+      );
+      expect(
+        readRecovery({ ...recovery, notice: { kind, extra: true } }),
+      ).toBeUndefined();
+      pr.fields.requestedChecks = 'success';
+      pr.fields.requiredChecksMissing = ['Cheap checks'];
+      expect(pullRecovery(pr)).toEqual(recovery);
+      pr.fields.requiredChecksMissing = [];
+      expect(pullRecovery(pr)).toBeUndefined();
+      delete pr.fields.requiredChecksMissing;
+      expect(pullRecovery(pr)).toBeUndefined();
+    },
+  );
 
   test('an approved head with missing checks and a closed owner goes to a successor', () => {
     const t = setup({ ownerStatus: 'closed' });
