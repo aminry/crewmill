@@ -203,6 +203,11 @@ test('serves each enabled project of a registry from its own home, the first by 
     JSON.parse((await page(`api/views?project=${name}`)).body) as {
       model: unknown;
     };
+  // Each project independently fills in the loading page.
+  for (const name of ['blog', 'shop'])
+    await expect
+      .poll(async () => (await views(name)).model, { timeout: 10000 })
+      .toBeTruthy();
   expect((await views('blog')).model).not.toEqual((await views('shop')).model);
   expect(second.status).toBe(200);
   expect((await page('?project=quiet')).status).toBe(404);

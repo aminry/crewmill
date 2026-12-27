@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import type { Runner } from '../runner.ts';
+import type { Runner } from './runner.ts';
 
 // 8790 is taken on the owner's Mac (another dashboard, already on tailscale serve).
 export const DEFAULT_PORT = 8796;
@@ -50,17 +50,22 @@ export function dashboardResponds(
   config: string,
   env = process.env,
 ) {
-  let port: number;
   try {
-    port = Number(
-      env.FACTORY_DASHBOARD_PORT ?? readSettings(config).port ?? DEFAULT_PORT,
-    );
+    const port = env.FACTORY_DASHBOARD_PORT ?? readSettings(config).port;
+    if (
+      port !== undefined &&
+      typeof port !== 'number' &&
+      typeof port !== 'string'
+    )
+      return false;
+    const args = [
+      '-e',
+      probe,
+      String(port === undefined ? DEFAULT_PORT : port),
+    ];
+    if (!isDashboardProbe(process.execPath, args)) return false;
+    return run(process.execPath, args, { timeoutMs: 2000, env: {} }).code === 0;
   } catch {
     return false;
   }
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
-  return (
-    run(process.execPath, ['-e', probe, String(port)], { timeoutMs: 2000 })
-      .code === 0
-  );
 }

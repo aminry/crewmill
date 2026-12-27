@@ -1,4 +1,4 @@
-import { DEFAULT_PORT, readSettings } from '../probe.ts';
+import { DEFAULT_PORT, readSettings } from '../../dashboard-probe.ts';
 /**
  * Where the dashboard reads from and how it listens. The data paths are
  * Platform's (step1-design.md section 1); the owner's settings live outside

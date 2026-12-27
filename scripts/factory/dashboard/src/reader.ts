@@ -5,18 +5,33 @@ import { Store } from './store.ts';
 
 const port = parentPort!;
 const { fixed, ...options } = workerData;
-const store = new Store({
-  ...options,
-  now: fixed === undefined ? undefined : () => fixed,
-});
+const createStore = () =>
+  new Store({
+    ...options,
+    now: fixed === undefined ? undefined : () => fixed,
+  });
+
+let store = createStore();
+export type ReaderUpdate =
+  Pick<Store, 'snapshot' | 'model' | 'views'> | 'failed' | 'unchanged';
 
 function publish(tick: boolean) {
   const before = store.snapshot;
-  const changed = store.refresh(tick);
-  // /api/state can change even when every displayed field stays identical.
-  if (!changed && before === store.snapshot) return;
-  const { snapshot, model, views, version } = store;
-  port.postMessage({ snapshot, model, views, version });
+  try {
+    const changed = store.refresh(tick);
+    // An unchanged check still acknowledges the poll for the health deadline.
+    if (!changed && before === store.snapshot) {
+      port.postMessage('unchanged');
+      return;
+    }
+    const { snapshot, model, views } = store;
+    port.postMessage({ snapshot, model, views });
+  } catch {
+    // Rotation can race open(). Discard any partially advanced cursor and
+    // retry from the snapshot on the next poll.
+    store = createStore();
+    port.postMessage('failed');
+  }
 }
 
 let timer: NodeJS.Timeout | undefined;

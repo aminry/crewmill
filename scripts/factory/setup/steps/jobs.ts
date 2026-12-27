@@ -1,4 +1,4 @@
-import { dashboardResponds } from '../../dashboard/probe.ts';
+import { dashboardResponds } from '../../dashboard-probe.ts';
 import { pathsWithName } from '../../installation.ts';
 import { readInstallations } from '../../installation-registry.ts';
 import {

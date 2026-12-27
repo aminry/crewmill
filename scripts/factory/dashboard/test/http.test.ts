@@ -1,7 +1,10 @@
+import { Worker } from 'node:worker_threads';
+import type { Alerts } from '../src/alerts.ts';
 import { execFileSync } from 'node:child_process';
 import { open } from 'node:fs/promises';
 import {
   appendFileSync,
+  mkdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -10,7 +13,7 @@ import {
 } from 'node:fs';
 import { get, request } from 'node:http';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { writeFixture } from '../fixture.ts';
 import { CSP, createDashboard, type Dashboard } from '../src/http.ts';
 import { logIdOf } from '../src/log.ts';
@@ -282,6 +285,19 @@ describe('the page and the API', () => {
       'Tailscale-User-Login': 'owner@example.com',
     };
     expect(
+      (await call('/healthz', { port: ports.tailnet, headers: serve })).status,
+    ).toBe(404);
+    expect(
+      (
+        await call('/healthz', {
+          port: ports.tailnet,
+          headers: { ...serve, 'Tailscale-User-Login': 'guest@example.com' },
+        })
+      ).status,
+    ).toBe(403);
+    expect((await call('/healthz', { headers: serve })).status).toBe(421);
+    expect((await call('/healthz', { method: 'POST' })).status).toBe(405);
+    expect(
       (await call('/', { port: ports.tailnet, headers: serve })).status,
     ).toBe(200);
     expect(
@@ -393,6 +409,15 @@ test('answers during the initial background read and streams the finished views'
   await start({ background: true, fixture: false });
   const page = await call('/');
   const health = await call('/healthz');
+  const deadline = vi
+    .spyOn(performance, 'now')
+    .mockReturnValue(performance.now() + 31_000);
+  let stalled;
+  try {
+    stalled = await call('/healthz');
+  } finally {
+    deadline.mockRestore();
+  }
   const feed = stream();
   await feed.opened;
   try {
@@ -405,6 +430,7 @@ test('answers during the initial background read and streams the finished views'
     expect(page.status).toBe(200);
     expect(page.body).toContain('Loading dashboard');
     expect(health.status).toBe(204);
+    expect(stalled.status).toBe(503);
     await until(() => feed.messages.some((m) => m.version > 1), 10000);
     expect(JSON.parse((await call('/api/views')).body).status).toBe('ok');
   } finally {
@@ -427,4 +453,92 @@ test('unchanged polls skip the model until a clock tick', () => {
   expect(store.model).toBe(model);
   store.refresh(true);
   expect(store.model).not.toBe(model);
+});
+
+test('read errors turn health red and retry from a clean cursor', async () => {
+  writeFixture(dir, false, 'tonight');
+  const log = join(dir, 'events.jsonl');
+  renameSync(log, log + '.saved');
+  mkdirSync(log);
+  await start({ background: true, fixture: false });
+  const feed = stream();
+  await feed.opened;
+  try {
+    await until(() => feed.messages.some((m) => m.version === 2), 10000);
+    expect((await call('/healthz')).status).toBe(503);
+    expect(JSON.parse((await call('/api/views')).body).status).toBe('error');
+    rmSync(log, { recursive: true });
+    renameSync(log + '.saved', log);
+    dashboard.refresh();
+    await until(() => feed.messages.some((m) => m.version > 2), 10000);
+    expect((await call('/healthz')).status).toBe(204);
+    expect(JSON.parse((await call('/api/views')).body).status).toBe('ok');
+  } finally {
+    feed.close();
+  }
+});
+
+test('only a changed project is woken and a reader exit recovers on the next poll', async () => {
+  const announce = vi.fn();
+  const alerts = { announce, announceDeskLimit: vi.fn() } as unknown as Alerts;
+  const projects = ['one', 'two'].map((id) => {
+    const home = join(dir, id);
+    mkdirSync(home);
+    writeFixture(home, false, 'tonight');
+    return {
+      id,
+      store: new Store({
+        statePath: join(home, 'state.json'),
+        logPath: join(home, 'events.jsonl'),
+        timeZone: 'UTC',
+        now: () => NOW,
+      }),
+    };
+  });
+  const one = join(dir, 'one');
+  dashboard = createDashboard({
+    projects,
+    background: true,
+    alerts,
+    access: { localPort: 0 },
+    publicDir: join(here, '../public'),
+    bundle,
+    watchDir: one + '/',
+    watchDirs: [one, join(dir, 'two')],
+    pollMs: 60000,
+    tickMs: 60000,
+  });
+  expect(announce).not.toHaveBeenCalled();
+  ports = await dashboard.listen({ local: 0, tailnet: 0 });
+  await until(() => projects.every((p) => p.store.model), 10000);
+  expect(announce).toHaveBeenCalledTimes(1);
+  const posts = vi.spyOn(Worker.prototype, 'postMessage');
+  try {
+    writeFileSync(join(one, 'unrelated'), 'noise');
+    await new Promise((done) => setTimeout(done, 200));
+    expect(posts).not.toHaveBeenCalled();
+    appendFileSync(join(one, 'events.jsonl'), event(123, 'Only one'));
+    await until(() => projects[0]!.store.version > 2, 10000);
+    expect(new Set(posts.mock.contexts).size).toBe(1);
+    expect(projects[1]!.store.version).toBe(2);
+    const reader = posts.mock.contexts[0]! as Worker;
+    reader.emit('error', new Error('test reader failed'));
+    expect((await call('/healthz')).status).toBe(503);
+    await reader.terminate();
+    expect((await call('/healthz')).status).toBe(503);
+    const version = projects[0]!.store.version;
+    dashboard.refresh();
+    await until(() => projects[0]!.store.version > version, 10000);
+    expect((await call('/healthz')).status).toBe(204);
+    expect(projects[0]!.store.snapshot.status).toBe('ok');
+    const next = posts.mock.contexts.at(-1)! as Worker;
+    const closing = dashboard.close();
+    const count = announce.mock.calls.length;
+    next.emit('message', { snapshot: { status: 'empty' }, model: null });
+    await closing;
+    expect(announce).toHaveBeenCalledTimes(count);
+    expect(projects[1]!.store.snapshot.status).toBe('ok');
+  } finally {
+    posts.mockRestore();
+  }
 });

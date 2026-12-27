@@ -151,7 +151,7 @@ export class Store {
    * Re-reads what changed and re-renders. Returns true when the views
    * changed. Safe to call often: unchanged files are not read.
    */
-  refresh(tick = false): boolean {
+  refresh(tick = this.views?.now !== this.now()): boolean {
     let changed = tick;
     const scheduleStamp = stamp(
       join(dirname(this.options.statePath), 'collect-schedule'),

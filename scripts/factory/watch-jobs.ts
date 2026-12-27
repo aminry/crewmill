@@ -1,4 +1,4 @@
-import { dashboardResponds } from './dashboard/probe.ts';
+import { dashboardResponds } from './dashboard-probe.ts';
 import { homedir } from 'node:os';
 // Watch the installation's loaded jobs, through the scheduler that runs them
 // (platform/scheduler.ts: launchd on macOS, systemd user units on Linux).
@@ -42,6 +42,8 @@ export interface JobDeps {
   scheduler: Scheduler;
   root: string;
   /** The collector watches the watch job, using its own state. */
+  env?: NodeJS.ProcessEnv;
+  userHome?: string;
   scope: 'watch' | 'other' | 'all';
 }
 
@@ -320,14 +322,22 @@ export function jobLines(deps: JobDeps): string[] {
     if (
       label === `${FACTORY_JOB_PREFIX}dashboard` &&
       read.state.running &&
-      read.state.pid &&
-      !dashboardResponds(
-        deps.run,
-        process.env.FACTORY_DASHBOARD_CONFIG ??
-          join(homedir(), FACTORY_PATHS.dashboardConfig),
-      )
+      read.state.pid
     ) {
-      lines.push(`INCIDENT job-failing ${subject} dashboard unresponsive`);
+      const env = deps.env ?? process.env;
+      const config =
+        env.FACTORY_DASHBOARD_CONFIG ??
+        join(
+          deps.userHome ?? env.HOME ?? homedir(),
+          FACTORY_PATHS.dashboardConfig,
+        );
+      // A release restart bundles the UI before binding. Only defer a refused
+      // probe for a PID whose start we can positively date.
+      if (
+        !dashboardResponds(deps.run, config, env) &&
+        (elapsedMs(deps.run, read.state.pid) ?? Infinity) >= 10_000
+      )
+        lines.push(`INCIDENT job-failing ${subject} dashboard unresponsive`);
     }
     const runs = read.state.runs ?? NaN;
     if (!Number.isSafeInteger(runs)) continue;
