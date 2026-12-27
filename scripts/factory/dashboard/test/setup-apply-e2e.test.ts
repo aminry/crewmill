@@ -65,7 +65,7 @@ describe('Apply from the setup page to a real setup run', () => {
         join(home, 'setup-state.json'),
         JSON.stringify({
           version: 1,
-          answers: { 'lead.model': 'opus' },
+          answers: { repo: PRODUCT_REPO, 'lead.model': 'opus' },
           completed: [],
           approvals: [],
         }),

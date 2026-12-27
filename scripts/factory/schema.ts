@@ -48,6 +48,7 @@ export const OPS = [
   'resolve',
   'withdraw',
   'collect',
+  'repository',
 ] as const;
 export type Op = (typeof OPS)[number];
 
@@ -241,6 +242,7 @@ export const COLLECTOR_FIELDS = new Set([
   // The pull requests a body says it reverts.
   'reverts',
   // The issues whose `Caused by:` line names this pull request (collectors/escapes.ts).
+  'github_open',
   'escape_issues',
   'ready_sha',
   'ready_by',
@@ -567,6 +569,27 @@ export function eventProblem(raw: unknown, replay = false): string | undefined {
     (op !== 'set' || event.by !== 'collector:config')
   )
     return 'only the config command writes operating settings events';
+  if (event.subject === 'collector:repository' || op === 'repository') {
+    const fields = event.fields as Record<string, unknown> | undefined;
+    if (
+      event.by !== 'collector:repository' ||
+      event.subject !== event.by ||
+      op !== 'repository' ||
+      !Number.isSafeInteger(fields?.id) ||
+      Number(fields?.id) < 1 ||
+      typeof fields?.slug !== 'string' ||
+      !/^[\w.-]+\/[\w.-]+$/.test(fields.slug) ||
+      (fields.author !== undefined &&
+        fields.author !== 'owner' &&
+        fields.author !== 'lead') ||
+      (fields.cut !== undefined &&
+        (typeof fields.cut !== 'string' ||
+          !TS.test(fields.cut) ||
+          !(Date.parse(fields.cut) <= Date.parse(event.ts))))
+    )
+      return 'invalid repository boundary';
+    return;
+  }
   if ((op === 'collect') !== (subject.kind === 'collector'))
     return 'only a `collect` heartbeat names a collector, and it names nothing else';
   if (op === 'collect' && writer.type !== 'collector')

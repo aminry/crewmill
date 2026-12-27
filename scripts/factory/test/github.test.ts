@@ -1,8 +1,9 @@
+import { runDoctor } from '../doctor.ts';
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { checksWait } from '../check-request.ts';
-import { candidates, claimAlive, landedBy } from '../claims.ts';
+import { candidates, claimAlive, landedBy, unownedPull } from '../claims.ts';
 import { collect } from '../collect.ts';
 import { writeRefreshState } from '../workflow-refresh-state.ts';
 import { FORK_SECURITY_STATUS } from '../collectors/fork-security.ts';
@@ -559,6 +560,96 @@ test("keeps a shared head's fork status out of same-repository CI", () => {
   expect(fake.calls).not.toContain(
     `gh api repos/${PRODUCT.repo}/actions/permissions/fork-pr-workflows-private-repos`,
   );
+});
+
+test('GitHub restores an open pull over an inherited landing and offers it for takeover', () => {
+  const pull = { number: 3722, head: sha('a'), branch: 'platform/issue-24' };
+  const fake = fakeGitHub([pull]);
+  const landing = {
+    subject: 'pr:3722',
+    state: 'landed',
+    fields: { merged: true, landed_at: '2026-11-01T00:00:00Z' },
+  };
+  const history = {
+    name: 'history',
+    collect: () => ({ observations: [landing] }),
+  };
+  collect([history], { paths, run: fake.run });
+  expect(current(paths).subjects['pr:3722'].state).toBe('landed');
+  const issue = {
+    name: 'backlog',
+    collect: () => ({
+      observations: [
+        {
+          subject: 'issue:25',
+          state: 'closed',
+          fields: { issue_closed_at: '2026-11-20T00:00:00Z' },
+        },
+      ],
+    }),
+  };
+  collect([issue], { paths, run: fake.run });
+  const diagnose = () =>
+    runDoctor({
+      paths,
+      loadKeys: () => ({ keys: [], fetched: false }),
+      checkOpen: (_program, args) => ({
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify(
+          args[1]?.includes('state=all')
+            ? [
+                {
+                  number: 3722,
+                  state: 'open',
+                  created_at: '2020-01-01T00:00:00Z',
+                },
+              ]
+            : [{ number: 3722, pull_request: {} }, { number: 25 }],
+        ),
+      }),
+    });
+  const failedRead = runDoctor({
+    paths,
+    loadKeys: () => ({ keys: [], fetched: false }),
+    checkOpen: () => ({ code: 1, stdout: '', stderr: 'offline' }),
+  });
+  expect(failedRead.ok).toBe(false);
+  expect(failedRead.lines.join(' ')).toContain('unverified owner resolves: 0');
+  expect(failedRead.lines.join(' ')).toContain('Repository check:');
+  expect(diagnose().lines.join(' ')).toContain('pr:3722 is open');
+  expect(pass(fake.run)[0]?.ok).toBe(true);
+  expect(diagnose().lines.join(' ')).toContain('issue:25 is open');
+  collect(
+    [
+      {
+        name: 'backlog',
+        collect: () => ({
+          observations: [
+            {
+              subject: 'issue:25',
+              state: 'open',
+              fields: { issue_closed_at: null },
+            },
+          ],
+        }),
+      },
+    ],
+    { paths, run: fake.run },
+  );
+  expect(
+    current(paths).subjects['issue:25'].fields.issue_closed_at,
+  ).toBeUndefined();
+  expect(readFileSync(paths.log, 'utf8')).toContain('closed to open');
+  expect(diagnose().ok).toBe(true);
+  const open = current(paths).subjects['pr:3722'];
+  expect(open.state).toBe('review');
+  expect(open.fields.merged).toBeUndefined();
+  expect(open.fields.landed_at).toBeUndefined();
+  expect(unownedPull(open)).toBe(true);
+  expect(readFileSync(paths.log, 'utf8')).toContain('landed to review');
+  collect([github, history], { paths, run: fake.run });
+  expect(current(paths).subjects['pr:3722'].state).toBe('review');
 });
 
 test.each([

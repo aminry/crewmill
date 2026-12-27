@@ -1,4 +1,6 @@
 import { gitEnvironment } from './project-bootstrap.ts';
+import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
+
 import { execFileSync } from 'node:child_process';
 import { DEFAULTS, MODEL_ENTRIES, modelRoutes } from './model-routes.ts';
 import { PROJECT_CONFIG } from './project.ts';
@@ -2119,8 +2121,14 @@ function isArchived(
     const seen = inspect(deps, id);
     return seen ? seen.Archived : null;
   }
-  const active = workspaceFolders(deps);
-  return active ? !active.has(id) : null;
+  try {
+    // Workspace IDs are installation-wide even when the paths belong to another host.
+    return !runtimeOf(deps)
+      .workspace.list()
+      .some((one) => one.id === id);
+  } catch {
+    return null;
+  }
 }
 
 interface ArchiveOptions {
@@ -3157,7 +3165,9 @@ function workspaceFolders(deps: Deps): Map<string, string> | null {
     const body = runtime.workspace.list();
     return new Map(
       body.flatMap((one) =>
-        typeof one.id === 'string' && typeof one.cwd === 'string'
+        hostOf(one) === LOCAL_HOST &&
+        typeof one.id === 'string' &&
+        typeof one.cwd === 'string'
           ? [[one.id, one.cwd] as [string, string]]
           : [],
       ),

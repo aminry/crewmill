@@ -107,6 +107,41 @@ export default {
       await withAsyncLock(
         join(paths.root, 'collect.lock'),
         async () => {
+          const { collectRepository } =
+            await import('../repository-boundary.ts');
+          const { current } = await import('../state.ts');
+          const state = current(paths);
+          if (
+            !rest.length ||
+            state.boundary ||
+            chosen.some((name) =>
+              [
+                'backlog',
+                'github',
+                'history',
+                'escapes',
+                'desk-issues',
+              ].includes(name),
+            )
+          ) {
+            const { sendToRole, deskTag } = await import('../send.ts');
+            const { readRoster } = await import('../product.ts');
+            collectRepository(
+              paths,
+              realRunner,
+              (message) =>
+                sendToRole(
+                  {
+                    run: realRunner,
+                    roster: readRoster(),
+                    env: process.env,
+                    out: () => {},
+                  },
+                  'lead',
+                  deskTag('lead', process.env) + message,
+                ).code === 0,
+            );
+          }
           const started = Date.now();
           const options = {
             paths,

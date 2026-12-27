@@ -13,6 +13,20 @@ export default {
       const { realAutoRepairPass } = await import('../auto-repairs.ts');
       return realAutoRepairPass();
     }
+    if (rest[0] === '--repository-boundary') {
+      const { readRoster } = await import('../product.ts');
+      const { commandPaths } = await import('../command-registry.ts');
+      const { boundaryCommand } = await import('../repository-boundary.ts');
+      const { realRunner } = await import('../runner.ts');
+      return boundaryCommand(
+        await commandPaths(),
+        realRunner,
+        rest.slice(1),
+        process.env,
+        () => readRoster()?.lead,
+        (line) => console.log(line),
+      );
+    }
     const { doctorCommand } = await import('../setup/cli.ts');
     return doctorCommand(rest);
   },

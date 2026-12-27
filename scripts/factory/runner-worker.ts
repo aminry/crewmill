@@ -3,5 +3,5 @@ import { handler, workReport, type Job } from './runner-daemon.ts';
 
 const { home, job }: { home: string; job: Job } = workerData;
 parentPort!.postMessage(
-  job.op === 'git' ? handler(home)(job) : workReport(home, job),
+  job.op === 'work' ? workReport(home, job) : handler(home)(job),
 );

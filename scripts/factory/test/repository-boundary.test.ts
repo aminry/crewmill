@@ -1,0 +1,460 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { expect, test, vi } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { factoryPaths, appendLines } from '../log.ts';
+import { dayReport } from '../cost.ts';
+import { collect } from '../collect.ts';
+import { current, writeSnapshot } from '../state.ts';
+import { emptyState, foldLines } from '../fold.ts';
+import {
+  collectRepository,
+  boundaryCommand,
+  requireVerifiedRepository,
+  ensureRepository,
+  preview,
+} from '../repository-boundary.ts';
+import { stamp } from '../schema.ts';
+import { decisionIssue } from '../issue-decisions.ts';
+
+const pathsOf = () => factoryPaths({ FACTORY_HOME: testTempDir('boundary-') });
+const old = '2025-01-01T00:00:00Z';
+const fresh = '2025-02-01T00:00:00Z';
+const now = new Date('2025-03-01T00:00:00Z');
+const row = (n: number, ts = old) =>
+  JSON.stringify({
+    v: 1,
+    ts,
+    by: 'collector:backlog',
+    op: 'set',
+    subject: 'issue:' + n,
+    state: 'open',
+    fields: { labels: ['hold'] },
+  });
+const item = (number: number, created_at = fresh) => ({
+  number,
+  created_at,
+  state: 'open',
+});
+const reply = (body: unknown) => ({
+  code: 0,
+  stderr: '',
+  stdout: JSON.stringify(body),
+});
+const api = (id: number, items: unknown = []) =>
+  vi.fn((_cmd: string, args: string[]) =>
+    reply(args[1]?.includes('?') ? items : { id }),
+  );
+const offline = () => ({ code: 1, stdout: '', stderr: 'offline' });
+const slug = 'example/one';
+
+test('a single high number leaves collection and dispatch available with one lead notice', () => {
+  const paths = pathsOf();
+  appendLines(paths, [row(1), row(99)]);
+  const message = vi.fn<(line: string) => boolean>(() => true);
+  const run = api(101, [item(1, old)]);
+  const before = readFileSync(paths.log, 'utf8');
+  const passes: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    collectRepository(paths, run, message, slug);
+    if (!i) expect(readFileSync(paths.log, 'utf8')).toBe(before);
+    const reports = collect(
+      ['github', 'backlog', 'history'].map((name) => ({
+        name,
+        collect: () => ({ observations: [] }),
+      })),
+      { paths, run },
+    );
+    expect(reports.every((r) => r.ok)).toBe(true);
+    requireVerifiedRepository(paths, slug);
+    passes.push('collected');
+  }
+  expect(passes).toHaveLength(2);
+  expect(current(paths).boundary).toBeUndefined();
+  expect(current(paths).subjects['issue:99'].fields.labels).toContain('hold');
+  expect(message).toHaveBeenCalledTimes(1);
+  expect(message.mock.calls[0]?.[0]).toContain('unmoved');
+});
+
+test('a later hold or landing on a previous high number needs a decision, once per installation', () => {
+  const paths = pathsOf();
+  const later = '2025-02-01T12:00:00Z';
+  appendLines(paths, [
+    row(1),
+    row(90, later),
+    JSON.stringify({
+      v: 1,
+      ts: later,
+      by: 'collector:history',
+      op: 'set',
+      subject: 'pr:91',
+      state: 'landed',
+    }),
+  ]);
+  const run = api(101, [item(1, '2025-02-01T10:00:00Z')]);
+  const message = vi.fn(() => true);
+  const before = readFileSync(paths.log, 'utf8');
+  for (let pass = 0; pass < 5; pass++)
+    collectRepository(paths, run, message, slug);
+  expect(readFileSync(paths.log, 'utf8')).toBe(before);
+  expect(current(paths).boundary).toBeUndefined();
+  expect(message).toHaveBeenCalledTimes(1);
+  expect(message).toHaveBeenCalledWith(expect.stringContaining(later));
+  expect(run).toHaveBeenCalledTimes(2);
+  requireVerifiedRepository(paths, slug);
+});
+
+test('a late reused-number proof can fall within the clock margin of the earliest creation', () => {
+  const paths = pathsOf();
+  const proof = '2025-02-01T10:00:00Z';
+  appendLines(paths, [row(1), row(5, proof)]);
+  ensureRepository(
+    paths,
+    api(101, [
+      item(1, '2025-02-01T10:02:00Z'),
+      item(5, '2025-02-01T10:10:00Z'),
+    ]),
+    slug,
+    now,
+  );
+  expect(current(paths).boundary?.cut).toBe(proof);
+  expect(current(paths).subjects['issue:5']).toBeUndefined();
+});
+
+test('the listing maximum is applied only to log lines already there at the start of pagination', () => {
+  const paths = pathsOf();
+  appendLines(paths, [row(1)]);
+  const run = api(101)
+    .mockImplementationOnce(() => reply({ id: 101 }))
+    .mockImplementationOnce(() => {
+      appendLines(paths, [row(55, '2025-02-02T12:00:00Z')]);
+      return reply([item(1)]);
+    });
+  ensureRepository(paths, run, slug, now);
+  expect(current(paths).boundary?.cut).toBe(old);
+  expect(current(paths).subjects['issue:55'].fields.labels).toContain('hold');
+});
+
+test('a later title change does not hide an old active block in the preview', () => {
+  const paths = pathsOf();
+  appendLines(paths, [
+    row(4),
+    JSON.stringify({
+      v: 1,
+      ts: old,
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:4',
+      fields: { blocked_label: true },
+    }),
+    row(4, fresh),
+  ]);
+  expect(current(paths).subjects['issue:4'].updated).toBe(fresh);
+  expect(preview(paths, old)).toContain('issue:4 blocked');
+});
+test('a proved move retires higher numbers through the last old write, including an append while paging', () => {
+  const paths = pathsOf();
+  appendLines(paths, [row(1)]);
+  const late = '2025-01-23T00:00:00Z';
+  const run = api(101)
+    .mockImplementationOnce(() => reply({ id: 101 }))
+    .mockImplementationOnce(() => {
+      appendLines(paths, [
+        row(90, late),
+        JSON.stringify({
+          v: 1,
+          ts: late,
+          by: 'collector:history',
+          op: 'set',
+          subject: 'pr:91',
+          state: 'landed',
+        }),
+      ]);
+      return reply([item(1)]);
+    });
+  ensureRepository(paths, run, slug, now);
+  expect(current(paths).boundary).toMatchObject({
+    cut: late,
+    recorded: stamp(now),
+  });
+  expect(current(paths).subjects['pr:91']).toBeUndefined();
+  expect(current(paths).subjects['issue:90']).toBeUndefined();
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+test('only the owner shell and roster lead may confirm and the boundary names the writer', () => {
+  const lead = () => 'live-lead';
+  for (const role of ['builder', 'g6', 'lead']) {
+    const paths = pathsOf();
+    const env = { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: 'other' };
+    expect(() =>
+      boundaryCommand(
+        paths,
+        offline,
+        ['unmoved', '--confirm'],
+        env,
+        lead,
+        () => {},
+      ),
+    ).toThrow('current lead');
+    expect(current(paths).log_lines).toBe(0);
+  }
+  for (const author of ['lead', 'owner']) {
+    const paths = pathsOf();
+    const env =
+      author === 'owner'
+        ? {}
+        : { FACTORY_AGENT_ROLE: 'lead', PASEO_AGENT_ID: 'live-lead' };
+    appendLines(paths, [row(99)]);
+    const before = readFileSync(paths.log, 'utf8');
+    const out = vi.fn();
+    expect(boundaryCommand(paths, offline, ['unmoved'], env, lead, out)).toBe(
+      0,
+    );
+    expect(out).toHaveBeenCalled();
+    expect(readFileSync(paths.log, 'utf8')).toBe(before);
+    expect(
+      boundaryCommand(
+        paths,
+        api(101),
+        ['unmoved', '--confirm'],
+        env,
+        lead,
+        out,
+      ),
+    ).toBe(0);
+    const event = JSON.parse(
+      readFileSync(paths.log, 'utf8').trim().split('\n').at(-1)!,
+    );
+    expect(event.fields.author).toBe(author);
+    expect(event.fields.cut).toBeUndefined();
+    expect(current(paths).subjects['issue:99'].fields.labels).toContain('hold');
+  }
+});
+
+test('the preview preserves the original owner hold time through later label refreshes', () => {
+  const paths = pathsOf();
+  const hold = (issue: number, fields: Record<string, unknown>) =>
+    JSON.stringify({
+      v: 1,
+      by: 'lead:12345678',
+      ts: old,
+      op: 'set',
+      subject: `issue:${issue}`,
+      fields,
+    });
+  appendLines(paths, [
+    row(6),
+    hold(6, { desk_handoff: 'Waiting for owner', handoff_for: 'owner' }),
+    row(6, fresh),
+    row(7),
+    hold(7, { desk_handoff: 'after owner approval' }),
+  ]);
+  writeSnapshot(paths);
+  const snapshot = JSON.parse(readFileSync(paths.state, 'utf8'));
+  delete snapshot.subjects['issue:6'].fields.desk_handoff_since;
+  writeFileSync(paths.state, JSON.stringify(snapshot));
+  expect(preview(paths, old)).toContain('issue:6 held for owner');
+  expect(preview(paths, old)).not.toContain('issue:7 held for owner');
+  ensureRepository(paths, api(101, [item(6)]), slug, now);
+  expect(
+    current(paths).subjects['issue:6'].fields.desk_handoff,
+  ).toBeUndefined();
+});
+
+test('the cutoff preview excludes a closed block with or without the label', () => {
+  const paths = pathsOf();
+  for (const n of [17, 18, 19]) {
+    const subject = 'issue:' + n;
+    const set = (ts: string, fields: Record<string, unknown>, state: string) =>
+      JSON.stringify({
+        v: 1,
+        ts,
+        by: 'collector:backlog',
+        op: 'set',
+        subject,
+        state,
+        fields,
+      });
+    appendLines(paths, [
+      set(old, { blocked_label: true }, 'open'),
+      set(
+        fresh,
+        n === 18 ? { blocked_label: null } : {},
+        n === 19 ? 'open' : 'closed',
+      ),
+    ]);
+  }
+  const before = current(paths);
+  expect(before.subjects['issue:17'].state).toBe('closed');
+  expect(before.subjects['issue:17'].fields.blocked_label).toBe(true);
+  expect(before.subjects['issue:18'].state).toBe('closed');
+  expect(
+    preview(paths, old).filter((line) => line.endsWith(' blocked')),
+  ).toEqual(['issue:19 blocked']);
+});
+
+test('a quiet upgrade keeps the entire working projection and retries are local', () => {
+  const paths = pathsOf();
+  const lines = Array.from({ length: 100 }, (_, i) => row(i + 1, fresh));
+  appendLines(paths, lines);
+  const before = emptyState();
+  foldLines(before, lines);
+  const run = api(101);
+  run
+    .mockImplementationOnce(() => reply({ id: 101 }))
+    .mockImplementationOnce(() => reply(lines.map((_, i) => item(i + 1, old))))
+    .mockImplementationOnce(() => reply([]));
+  ensureRepository(paths, run, slug, now);
+  expect(run).toHaveBeenCalledTimes(3);
+  const { boundary, log_offset, log_id, log_lines, owner_log_scope, ...after } =
+    current(paths);
+  expect({ ...after, log_offset: 0, log_id: '', log_lines: 100 }).toEqual(
+    before,
+  );
+  expect(boundary).toEqual({ id: 101, slug });
+  expect(log_lines).toBe(101);
+  expect(log_offset).toBeGreaterThan(0);
+  expect(log_id).toBeTruthy();
+  expect(owner_log_scope).toBeTruthy();
+  ensureRepository(paths, offline, slug);
+  expect(current(paths).log_lines).toBe(log_lines);
+});
+
+test('replay retires the last old row inclusively and retains later claims, even with a snapshot', () => {
+  const paths = pathsOf();
+  appendLines(paths, [
+    row(1),
+    JSON.stringify({
+      v: 1,
+      by: 'collector:history',
+      ts: old,
+      op: 'set',
+      subject: 'pr:2',
+      state: 'landed',
+    }),
+    row(3, fresh),
+  ]);
+  writeSnapshot(paths);
+  const original = readFileSync(paths.log, 'utf8');
+  ensureRepository(paths, api(101, [item(1), item(2), item(3)]), slug, now);
+  const state = current(paths);
+  expect(state.boundary?.cut).toBe(old);
+  expect(state.subjects['issue:1']).toBeUndefined();
+  expect(state.subjects['pr:2']).toBeUndefined();
+  expect(state.archives?.[0].subjects?.['pr:2'].state).toBe('landed');
+  expect(dayReport([], state, old.slice(0, 10)).landed).toBe(1);
+  expect(state.subjects['issue:3'].fields.labels).toEqual(['hold']);
+  expect(readFileSync(paths.log, 'utf8').startsWith(original)).toBe(true);
+});
+
+test('move then rename then move retains the prior cut until the next move', () => {
+  const paths = pathsOf();
+  ensureRepository(paths, api(101), slug, now);
+  appendLines(paths, [row(4)]);
+  ensureRepository(paths, api(102), 'example/two', now);
+  appendLines(paths, [row(4, stamp(now))]);
+  ensureRepository(paths, api(102), 'example/renamed', now);
+  expect(current(paths).boundary).toMatchObject({
+    id: 102,
+    cut: stamp(now),
+    slug: 'example/renamed',
+  });
+  expect(current(paths).subjects['issue:4'].fields.labels).toEqual(['hold']);
+  ensureRepository(
+    paths,
+    api(103),
+    'example/three',
+    new Date(now.getTime() + 10000),
+  );
+  expect(current(paths).boundary?.id).toBe(103);
+  expect(
+    current(paths).archives?.map(
+      (period) => period.subjects['issue:4'].updated,
+    ),
+  ).toEqual([old, stamp(now)]);
+  expect(current(paths).subjects['issue:4']).toBeUndefined();
+});
+
+test('overlap and a higher number alone need the lead, gaps and clock skew do not', () => {
+  for (const items of [[item(3), item(8, '2024-01-01T00:00:00Z')], [item(2)]]) {
+    const paths = pathsOf();
+    appendLines(paths, [row(3)]);
+    const before = readFileSync(paths.log, 'utf8');
+    expect(() => ensureRepository(paths, api(101, items), slug, now)).toThrow(
+      '--repository-boundary',
+    );
+    expect(preview(paths, old).join(' ')).toContain('1 numbered');
+    expect(readFileSync(paths.log, 'utf8')).toBe(before);
+    ensureRepository(paths, api(101), slug, now, old);
+    expect(current(paths).subjects['issue:3']).toBeUndefined();
+  }
+  const paths = pathsOf();
+  appendLines(paths, [row(1), row(3)]);
+  ensureRepository(
+    paths,
+    api(101, [item(3, '2025-01-01T00:02:10Z')]),
+    slug,
+    now,
+  );
+  expect(current(paths).boundary?.cut).toBeUndefined();
+});
+
+test('failed identification, listing and rename preserve both the log and the active state', () => {
+  const paths = pathsOf();
+  appendLines(paths, [row(1)]);
+  const before = readFileSync(paths.log, 'utf8');
+  for (const run of [
+    offline,
+    api(101, [{}]),
+    api(101)
+      .mockImplementationOnce(() => reply({ id: 101 }))
+      .mockImplementationOnce(offline),
+  ]) {
+    expect(() => ensureRepository(paths, run, slug, now)).toThrow();
+    expect(readFileSync(paths.log, 'utf8')).toBe(before);
+  }
+  ensureRepository(paths, api(101, [item(1, old)]), slug, now);
+  const healthy = current(paths);
+  expect(() =>
+    collectRepository(paths, offline, () => true, 'example/next'),
+  ).toThrow('paused');
+  expect(() => ensureRepository(paths, offline, 'example/next', now)).toThrow();
+  expect(current(paths)).toEqual(healthy);
+  expect(() => requireVerifiedRepository(paths, slug)).not.toThrow();
+  expect(() => requireVerifiedRepository(paths, 'example/next')).toThrow(
+    'paused',
+  );
+});
+
+test('a retired decision cannot hold a reused issue', () => {
+  const paths = pathsOf();
+  const by = 'platform:b1b75648';
+  appendLines(paths, [
+    row(8),
+    JSON.stringify({
+      v: 1,
+      by,
+      ts: old,
+      op: 'set',
+      subject: 'issue:8',
+      fields: { claimed_by: by, claimed_at: old },
+    }),
+    JSON.stringify({
+      v: 1,
+      by,
+      ts: old,
+      op: 'ask',
+      subject: 'ask:waiting',
+      links: ['issue:8'],
+      fields: { for: 'owner', question: 'Proceed?', answer_kind: 'ack' },
+    }),
+  ]);
+  const ask = 'ask:waiting';
+  expect(decisionIssue(current(paths).subjects[ask])).toBe('8');
+  expect(preview(paths, old).join(' ')).toContain('claimed by ' + by);
+  expect(preview(paths, old).join(' ')).toContain('holds issue:8');
+  ensureRepository(paths, api(101, [item(8)]), slug, now);
+  appendLines(paths, [row(8, fresh)]);
+  expect(decisionIssue(current(paths).subjects[ask])).toBeNull();
+  expect(current(paths).subjects['issue:8'].fields.claimed_by).toBeUndefined();
+});

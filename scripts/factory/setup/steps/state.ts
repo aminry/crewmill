@@ -120,6 +120,9 @@ export function createStateStep(
             ...context.env,
             FACTORY_HOME: context.env.FACTORY_HOME || context.home,
           }),
+          ...(!options.repairsOnly && context.checking
+            ? { checkOpen: context.run }
+            : {}),
           ...(options.loadKeys ? { loadKeys: options.loadKeys } : {}),
         });
         return { name: 'event log', ok: report.ok, lines: report.lines };

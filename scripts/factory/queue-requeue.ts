@@ -1,3 +1,4 @@
+import { expired } from './repository-boundary.ts';
 // Requeue a member pull request once when a stacked Mergify queue draft fails
 // only on test areas touched by another member of the draft and untouched by
 // the member itself (issue 470).
@@ -791,7 +792,8 @@ interface RequeueState {
 
 const statePath = (root: string) => join(root, 'queue-requeue.json');
 
-function readState(file: string): RequeueState {
+function readState(file: string, cut?: string): RequeueState {
+  if (expired(file, cut)) return { done: [], requeued: {}, watermark: 0 };
   try {
     const read = JSON.parse(
       readFileSync(file, 'utf8'),
@@ -1181,7 +1183,7 @@ export function planStackedRequeues(
   }
   if (since === null) return empty();
 
-  const saved = readState(statePath(paths.root));
+  const saved = readState(statePath(paths.root), state.boundary?.recorded);
   const readFloor = Math.max(
     since,
     saved.watermark,
@@ -1564,7 +1566,7 @@ export function applyStackedRequeues(
   if (write) {
     const file = statePath(deps.paths.root);
     if (existsSync(file)) {
-      const existing = readState(file);
+      const existing = readState(file, deps.state.boundary?.recorded);
       if (deliverPendingNotices(file, existing, deps, say)) failed = true;
     }
   }
@@ -1581,7 +1583,7 @@ export function applyStackedRequeues(
 
   ensureRoot(deps.paths);
   const file = statePath(deps.paths.root);
-  const saved = readState(file);
+  const saved = readState(file, deps.state.boundary?.recorded);
   const nowMs = deps.now.getTime();
   const incompleteDrafts = new Set<number>();
   const leftClosedAt = [...plan.leftDraftClosedAt];

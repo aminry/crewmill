@@ -5,6 +5,41 @@ For what the factory is and how a project connects to it, read the [repository R
 
 Agents record workflow state in an append-only event log instead of sending status messages, and the collectors, watchers and task runner below read and write that log.
 
+## Moving the product repository
+
+The first full collection records the GitHub repository ID and the configured owner/repository in one log entry.
+On upgrade the collector reads every page of GitHub's all-state issues listing, including pull requests.
+A numbered event more than three minutes older than the item with that number proves that a move occurred.
+After proof, the cutoff is the later of the proof itself and the last numbered event outside the three-minute margin before the first creation.
+An overlap, a number above the current maximum without proof, or a higher number still active after that proposed cutoff needs a decision.
+The collector disregards new numbers filed during pagination when checking the maximum.
+The tick keeps running, and one successful lead notice suppresses further automatic listing for that name.
+Doctor reads the evidence independently and shows the preview command until the lead or owner decides.
+A missing number below the maximum is inconclusive because issues can be deleted or transferred.
+GitHub can retain the original creation date of a transferred issue.
+
+A move into an older repository can leave no signal when its numbers cover all the earlier ones.
+The lead can also use the following command in that case.
+Replace the timestamp with the last UTC second belonging to the previous repository.
+
+```sh
+crewmill doctor --repository-boundary 2025-01-01T00:00:00Z
+```
+
+Review the count, claims and holds before repeating the command with `--confirm`.
+The command appends one entry and leaves the original log available for reports.
+The current lead session or the owner's shell can preview and confirm.
+If one stray number or a deleted newest issue triggered the alert on an unmoved installation, run `crewmill doctor --repository-boundary unmoved` first.
+Append `--confirm` to accept the repository without retiring anything.
+The log records whether the lead or owner confirmed it.
+While the choice is pending, normal collection, landing and dispatch continue.
+Only a changed slug whose repository ID is unreadable pauses collection and dispatch.
+
+After initialization only a change of the configured name needs a new identity lookup.
+A rename with the same ID keeps active records and any earlier cutoff.
+A changed ID starts a fresh set of issue and pull request records.
+If the lookup fails, verify GitHub access and retry `crewmill collect` before dispatching work.
+
 ## Where things live
 
 - The log is `~/.local/share/crewmill/events.jsonl`, one JSON event per line, never inside a worktree.
@@ -1159,6 +1194,14 @@ The JSON's format is version 1 of `setup/plan.schema.json` (tested against every
 `--only <step>` runs one step, and `<owner/repo>` answers the `repo` question.
 `--answers <file>` is a YAML mapping keyed by question ID, and a run with one stops at the first question it does not answer, naming its ID.
 Each answer a person gives is written at once to `setup-state.json` in the installation home (mode 0600), with the steps that completed, so a run stopped half way resumes and asks nothing it already asked.
+Setup keeps one repository's answers and completed steps at a time.
+When an older snapshot names no repository and a repository is selected, setup and doctor in a shared project home warn you to run setup again before reusing repository answers.
+Read-only doctor in a single project still checks legacy choices such as the merge queue.
+Doctor keeps checking installation-wide jobs across project homes while their answers are on disk.
+Rerun setup for that repository to restore choices such as optional jobs that doctor should check.
+An explicit repository selects the run, otherwise setup and doctor check the product checkout before reading saved answers.
+Changing repositories starts fresh at the next save, while the installation keeps every approval record.
+Before the clone exists, setup can resume at the same product path or with the same explicit repository.
 A question marked `remember: false` is an approval: its answer counts only in the run that gives it, from the prompt, the answers file or the command line, and is never written to or read from the setup state.
 After a person answers a question, the step detects again before it plans, so an answer that names something on disk (the `installation` step's `checkout`) is planned from what is there.
 A question marked `secret` is asked at a hidden prompt only: it is never read from an answers file and never written to the setup state, and the state writer refuses one.
@@ -1454,7 +1497,7 @@ The list is `hosts` in `installation-settings.json`, checked against `runtime/in
 
 #### Installing a remote runner
 
-1. As the operator, use a dedicated non-root account on a Linux or macOS host with Git, Node 24 and pnpm on its non-interactive SSH PATH.
+1. As the operator, use a dedicated non-root account on a Linux or macOS host with Git, Node 24, pnpm and lsof on its non-interactive SSH PATH.
    On Linux check `systemctl --user show --property=Version` as that account, and on macOS sign in to the account's desktop for its launchd domain.
    The installer uses the user scheduler without sudo.
    Check the host's SSH policy with its operator first.
@@ -2558,6 +2601,13 @@ Any change to the changes after the release makes it lapse, and the worktree sta
 Nothing removes `kept-changes/`: what is in it is the owner's to keep or delete.
 A read of the changes uses a private `.workspace-sweep-read-*` folder in the installation home, removed after the read; a later pass removes one a stopped pass left behind once it is an hour old.
 Ignored files go with a removed worktree, as with every `git worktree remove`.
+
+On a standalone installation with runners, the daily workspace pass lists each host separately.
+An open workspace record keeps its runner worktree, including a dirty one left at archive.
+The pass lists clean linked worktrees without an owner and unused scratch folders unchanged for at least 24 hours.
+It logs the reasons it kept other folders.
+Only an armed pass can remove a folder from the previous listing, after checking its owners, changes and runner path again.
+A runner that cannot be reached keeps its folders.
 
 ### Session retention
 

@@ -415,7 +415,38 @@ export function taskCosts(inputs: {
   now: Date;
   days: number;
 }): TaskCosts {
-  const { book, reviews, state, claims, now, days } = inputs;
+  const { book, reviews, now, days, state, claims } = inputs;
+  const latest = state.archives?.at(-1);
+  if (latest) {
+    const { cut } = latest;
+    const partition = (old: boolean) =>
+      taskCosts({
+        ...inputs,
+        book: {
+          finished: Object.fromEntries(
+            Object.entries(book.finished).filter(
+              ([, row]) => row.at <= cut === old,
+            ),
+          ),
+        },
+        reviews: reviews.filter((row) => row.requestedAt <= cut === old),
+        claims: claims.filter((row) => row.at <= cut === old),
+        state: {
+          ...state,
+          archives: old ? state.archives?.slice(0, -1) : undefined,
+          subjects: old ? latest.subjects : state.subjects,
+        },
+      });
+    const before = partition(true);
+    const after = partition(false);
+    return {
+      ...after,
+      coveredFrom: coveredFrom(book),
+      tasks: [...before.tasks, ...after.tasks].sort(
+        (a, b) => b.total - a.total,
+      ),
+    };
+  }
   const until = now.getTime();
   const from = until - days * DAY_MS;
   const groups = new Map<

@@ -1,3 +1,4 @@
+import { cuts } from './fold.ts';
 // Per-model builder outcome reports by work type (role label and project-configured
 // work kind), for `crewmill models` and the weekly cost report (issue #348).
 //
@@ -195,6 +196,8 @@ export interface AnalyzedOutcome {
   project: string;
   model: string;
   issue: string;
+  /** Stable internal key when two repositories used the same number. */
+  historicalIssue?: string;
   owned: boolean;
   outcome: OutcomeKind;
   handedReason?: HandedReason;
@@ -702,8 +705,23 @@ export function collectProjectModelData(
   };
 
   const eventsPath = join(home, 'events.jsonl');
-  if (existsSync(eventsPath)) {
-    for (const line of readFileSync(eventsPath, 'utf8').split('\n')) {
+  const lines = existsSync(eventsPath)
+    ? readFileSync(eventsPath, 'utf8').split('\n')
+    : [];
+  const partitions = cuts(lines);
+  // Only current numbers join the current checkout and slug-keyed review files.
+  // Prefix retired numbers internally so reports can still display the original number.
+  const scope = (number: string, ts?: string, position = 0) => {
+    const period =
+      ts &&
+      partitions.find(
+        (p) => position < p.line && Date.parse(ts) <= Date.parse(p.cut),
+      );
+    return period ? period.line + ':' + number : number;
+  };
+  const visible = (value: string) => value.split(':').at(-1)!;
+  if (lines.length) {
+    for (const [index, line] of lines.entries()) {
       if (!line.trim()) continue;
       let raw: unknown;
       try {
@@ -730,7 +748,9 @@ export function collectProjectModelData(
       const eventNote = typeof event.note === 'string' ? event.note : '';
       const colon = subject.indexOf(':');
       const kind = colon >= 0 ? subject.slice(0, colon) : subject;
-      const key = colon >= 0 ? subject.slice(colon + 1) : '';
+      const local = (number: string) => scope(number, ts, index + 1);
+      const number = colon >= 0 ? subject.slice(colon + 1) : '';
+      const key = kind === 'issue' || kind === 'pr' ? local(number) : number;
       const fields =
         event.fields &&
         typeof event.fields === 'object' &&
@@ -767,7 +787,7 @@ export function collectProjectModelData(
           session.role ??= role;
           session.start ??= ts;
           session.model ??= normalizeModel(rawModel);
-          addIssue(session, issueNum!);
+          addIssue(session, local(issueNum!));
           bumpSeen(sid!, ts);
           const hs = RE_HARDSTOP_OF.exec(extra ?? '');
           if (hs) {
@@ -891,7 +911,7 @@ export function collectProjectModelData(
           if (typeof fields.branch === 'string' && fields.branch) {
             pr.branch = fields.branch;
             const bm = RE_BRANCH_ISSUE.exec(fields.branch);
-            if (bm) pr.linkedIssues.add(bm[1]!);
+            if (bm) pr.linkedIssues.add(local(bm[1]!));
           }
           if (Array.isArray(fields.labels)) {
             pr.labels = fields.labels.filter(
@@ -908,8 +928,8 @@ export function collectProjectModelData(
               for (const item of arr) {
                 const match = RE_ISSUE_REF.exec(String(item));
                 if (match) {
-                  pr.closingIssues.add(match[1]!);
-                  pr.linkedIssues.add(match[1]!);
+                  pr.closingIssues.add(local(match[1]!));
+                  pr.linkedIssues.add(local(match[1]!));
                 }
               }
             }
@@ -917,7 +937,7 @@ export function collectProjectModelData(
           if (Array.isArray(fields.refs)) {
             for (const item of fields.refs) {
               const match = RE_ISSUE_REF.exec(String(item));
-              if (match) pr.linkedIssues.add(match[1]!);
+              if (match) pr.linkedIssues.add(local(match[1]!));
             }
           }
           if (
@@ -968,7 +988,7 @@ export function collectProjectModelData(
     if (entry.model && (!session.model || session.model === 'unknown')) {
       session.model = normalizeModel(entry.model);
     }
-    if (entry.issue) addIssue(session, String(entry.issue));
+    if (entry.issue) addIssue(session, scope(String(entry.issue), entry.at));
     if (!session.start && entry.at) {
       session.start =
         typeof entry.elapsedMs === 'number' && entry.elapsedMs > 0
@@ -982,7 +1002,11 @@ export function collectProjectModelData(
     const session = getSession(sid);
     session.fullId ??= fullId;
     if (entry.slot) session.role ??= entry.slot;
-    if (entry.issue) addIssue(session, String(entry.issue));
+    if (entry.issue)
+      addIssue(
+        session,
+        scope(String(entry.issue), entry.startedAt ?? entry.archivedAt),
+      );
     if (entry.startedAt) session.start ??= entry.startedAt;
     if (entry.archivedAt) session.end ??= entry.archivedAt;
     const stopType: SessionEventType =
@@ -1276,7 +1300,8 @@ export function collectProjectModelData(
         outcomes.push({
           project: id,
           model,
-          issue: iss,
+          issue: visible(iss),
+          ...(iss.includes(':') ? { historicalIssue: iss } : {}),
           owned: owner === model,
           outcome: model === holder ? 'landed' : 'handed',
           ...(model === holder ? {} : { handedReason: 'other-model' as const }),
@@ -1297,7 +1322,8 @@ export function collectProjectModelData(
           outcomes.push({
             project: id,
             model,
-            issue: iss,
+            issue: visible(iss),
+            ...(iss.includes(':') ? { historicalIssue: iss } : {}),
             owned: owner === model,
             outcome: model === currentHolder ? 'inflight' : 'handed',
             ...(model === currentHolder
@@ -1313,7 +1339,8 @@ export function collectProjectModelData(
           outcomes.push({
             project: id,
             model,
-            issue: iss,
+            issue: visible(iss),
+            ...(iss.includes(':') ? { historicalIssue: iss } : {}),
             owned: owner === model,
             outcome: 'handed',
             handedReason: reason,
@@ -1404,7 +1431,10 @@ export function collectProjectModelData(
     if (g5Local.has(prNum)) {
       rounds = g5Rounds.get(prNum) ?? 0;
       hasChanges = g5Changes.has(prNum);
-    } else if (!useLocalOnly && pr.g5EventVerdicts.size > 0) {
+    } else if (
+      (!useLocalOnly || prNum.includes(':')) &&
+      pr.g5EventVerdicts.size > 0
+    ) {
       const heads = new Set(
         [...pr.g5EventVerdicts].map((entry) => entry.split('|', 1)[0]!),
       );
@@ -1419,7 +1449,7 @@ export function collectProjectModelData(
     reviews.push({
       project: id,
       model,
-      pr: prNum,
+      pr: visible(prNum),
       rounds,
       hasChanges,
       role: wt.role,
@@ -1444,7 +1474,7 @@ export function collectProjectModelData(
     escapes.push({
       project: id,
       model,
-      pr: prNum,
+      pr: visible(prNum),
       issues: [...pr.escapeIssues].sort(),
       role: wt.role,
       kind: wt.kind,
@@ -1458,7 +1488,9 @@ export function collectProjectModelData(
     mixedIssues,
     totalIssues,
     landedIssues,
-    sessions: analyzedSessions,
+    sessions: partitions.length
+      ? analyzedSessions.map((s) => ({ ...s, issues: s.issues.map(visible) }))
+      : analyzedSessions,
     outcomes,
     reviews,
     escapes,
@@ -1539,7 +1571,7 @@ function computeMetrics(
   let closedNotCompleted = 0;
   let open = 0;
   for (const o of outcomes) {
-    const key = `${o.project}\0${o.issue}`;
+    const key = `${o.project}\0${o.historicalIssue ?? o.issue}`;
     issueKeys.add(key);
     if (o.owned) ownedKeys.add(key);
     if (o.outcome === 'landed') landed += 1;

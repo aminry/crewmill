@@ -90,6 +90,7 @@ export function productWorktreeRepository(checkout = PRODUCT_DIR) {
 export function programDirectory(
   env: NodeJS.ProcessEnv = process.env,
   checkout = PRODUCT_DIR,
+  programDir = PRODUCT.programDir,
 ) {
   if (env.FACTORY_PROGRAM_DIR) return resolve(env.FACTORY_PROGRAM_DIR);
   try {
@@ -99,7 +100,7 @@ export function programDirectory(
       '--path-format=absolute',
       '--git-common-dir',
     ).trim();
-    return join(dirname(common), PRODUCT.programDir);
+    return join(dirname(common), programDir);
   } catch {
     return null;
   }

@@ -23,6 +23,8 @@ import {
 import {
   parseTyped,
   refusal,
+  runAutoRepairs,
+  runDoctorSteps,
   runSetup,
   SETUP_LOCK,
   type EngineDeps,
@@ -36,6 +38,7 @@ import {
   parseSetupArgs,
   setupCommand,
 } from '../setup/cli.ts';
+import { projectFixture } from './project-fixture.ts';
 import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
 import {
   performAll,
@@ -546,6 +549,126 @@ describe('apply makes only what plan returned', () => {
         writes.filter((call) => !readsOnly(call[0]!, call.slice(1))),
       ).toEqual([]);
     }
+  });
+});
+
+describe('repository selection before resuming stored answers', () => {
+  const approval = {
+    step: 'jobs',
+    digest: '0123456789abcdef',
+    words: 'yes',
+    at: '2026-12-24T23:00:00Z',
+    by: 'lead',
+  };
+
+  test.each([
+    {
+      name: 'matching checkout',
+      repo: 'ACME/Shop',
+      installed: true,
+      resume: true,
+    },
+    {
+      name: 'another checkout',
+      repo: 'acme/other',
+      installed: true,
+      resume: false,
+    },
+    {
+      name: 'another path before cloning',
+      repo: 'acme/other',
+      installed: false,
+      resume: false,
+    },
+    {
+      name: 'legacy answers in a shared installation',
+      routed: true,
+      repo: undefined,
+      installed: true,
+      resume: false,
+    },
+    {
+      name: 'legacy answers for a single project check only',
+      routed: false,
+      repo: undefined,
+      installed: true,
+      resume: false,
+    },
+  ])('$name', async ({ repo, installed, resume, routed }) => {
+    const seen: (Answers | undefined)[] = [];
+    const step: SetupStep = {
+      id: 'probe',
+      title: 'read scoped answers',
+      detect: async () => ({ facts: {}, lines: [] }),
+      questions: () => [],
+      plan: () => [],
+      apply: performAll,
+      verify: async (context) => {
+        seen.push(context.answers);
+        return [{ name: 'scope', ok: true, lines: [] }];
+      },
+    };
+    const h = harness([step]);
+    const checkout = join(h.home, 'product');
+    h.deps.env.FACTORY_PRODUCT_DIR = checkout;
+    if (installed) projectFixture(checkout);
+    if (routed) h.deps.env.FACTORY_HOME = testTempDir('selected-home-');
+    const answers = {
+      jobs: ['cost'],
+      mergeQueue: 'github',
+      ...(repo ? { repo } : {}),
+    };
+    writeFileSync(
+      setupStatePath(h.home),
+      JSON.stringify({
+        version: 1,
+        answers,
+        ...(!installed ? { pendingCheckout: join(h.home, 'previous') } : {}),
+        completed: ['jobs'],
+        approvals: [approval],
+      }),
+    );
+
+    expect(await runDoctorSteps(h.deps)).toBe(0);
+    expect(seen[0]?.jobs).toEqual(['cost']);
+    expect(seen[0]?.mergeQueue).toBe(
+      resume || routed === false ? 'github' : undefined,
+    );
+    expect(await runAutoRepairs(h.deps, 'dry')).toMatchObject({
+      unchecked: [],
+    });
+    expect(seen).toHaveLength(2);
+    expect(seen[1]?.jobs).toEqual(['cost']);
+    expect(seen[1]?.mergeQueue).toBe(resume ? 'github' : undefined);
+    expect(await runSetup(h.deps, options({ yes: true }))).toBe(0);
+    const saved = loadSetupState(h.home);
+    expect(saved.approvals).toEqual([approval]);
+    expect(saved.completed).toEqual(resume ? ['jobs', 'probe'] : ['probe']);
+    expect(saved.answers.jobs).toEqual(resume ? ['cost'] : undefined);
+    if (!repo) {
+      const warning =
+        /saved setup answers.*no repository.*run crewmill setup again/i;
+      expect(h.err.filter((line) => warning.test(line))).toHaveLength(
+        routed ? 3 : 2,
+      );
+    }
+  });
+
+  test('an invalid requested repository stops before replacing the saved snapshot', async () => {
+    const h = harness([]);
+    const path = setupStatePath(h.home);
+    const previous = JSON.stringify({
+      version: 1,
+      answers: { repo: 'acme/shop', jobs: ['cost'] },
+      completed: ['jobs'],
+      approvals: [approval],
+    });
+    writeFileSync(path, previous);
+    expect(
+      await runSetup(h.deps, options({ answers: { repo: 'typo' }, yes: true })),
+    ).toBe(2);
+    expect(h.err).toContain('setup: repo must be a GitHub owner/repository');
+    expect(readFileSync(path, 'utf8')).toBe(previous);
   });
 });
 

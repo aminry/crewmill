@@ -186,6 +186,20 @@ function fixture() {
 }
 
 describe('crewmill cost tasks', () => {
+  test('task costs still have their own pull requests and reviews after archival', () => {
+    const before = fixture();
+    const state = {
+      ...before.state,
+      boundary: { slug: 'example/after', id: 2, cut: NOW.toISOString() },
+      subjects: {},
+      archives: [
+        { cut: NOW.toISOString(), line: 90, subjects: before.state.subjects },
+      ],
+    };
+    expect(taskCosts({ ...before, state, now: NOW, days: 7 }).tasks).toEqual(
+      taskCosts({ ...before, now: NOW, days: 7 }).tasks,
+    );
+  });
   test('the split adds up to the task total, and rounds beyond the first are counted apart', () => {
     const result = taskCosts({ ...fixture(), now: NOW, days: 7 });
     const task = result.tasks.find((one) => one.issue === '101')!;

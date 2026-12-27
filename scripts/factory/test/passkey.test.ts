@@ -11,6 +11,11 @@ import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { OwnerDevices } from '../dashboard/src/owner-devices.ts';
 import type { OwnerKeyPr } from '../dashboard/src/owner-key-pr.ts';
+import {
+  decisionIssue,
+  issueDecisions,
+  issueAnswerContext,
+} from '../issue-decisions.ts';
 import { runDoctor } from '../doctor.ts';
 import { applyEvent, emptyState, foldLines } from '../fold.ts';
 import { factoryPaths, ownerLogPrefix } from '../log.ts';
@@ -568,11 +573,13 @@ describe('fold verification, condition 6, and crewmill doctor', () => {
       answer_kind?: 'choice' | 'text' | 'ack';
       answer_text?: string;
       signOverrides?: Parameters<typeof signAssertion>[2];
+      target?: { issue: string; repository: string };
     } = {},
   ) {
     const nonce = encodeBase64Url(Buffer.alloc(32, 0x22));
     const expires_at = '2026-12-10T05:02:00Z';
     const payload = buildAskChallengePayload({
+      ...overrides.target,
       ask: slug,
       instance,
       question: overrides.question ?? 'Enable fleet routing?',
@@ -592,6 +599,7 @@ describe('fold verification, condition 6, and crewmill doctor', () => {
     });
     const assertion = signAssertion(key, payload, overrides.signOverrides);
     const passkey: PasskeyField = {
+      ...overrides.target,
       ...assertion,
       origin: ORIGIN,
       nonce,
@@ -613,6 +621,92 @@ describe('fold verification, condition 6, and crewmill doctor', () => {
       },
     };
   }
+
+  test.each(['desk', 'passkey'] as const)(
+    'replays the retired %s resolve against its own issue without delivering it to a reused number',
+    (via) => {
+      const paths = factoryPaths({
+        FACTORY_HOME: testTempDir('historical-answer-'),
+      });
+      const key = makeTestKey();
+      const cut = '2026-12-10T05:01:00Z';
+      const subject = 'ask:history';
+      const start = { ...askEvent('history'), links: ['issue:31'] };
+      const answer = (issue: string) =>
+        via === 'desk'
+          ? {
+              v: 1,
+              ts: cut,
+              by: 'lead:12345678',
+              op: 'resolve',
+              subject,
+              fields: { answer: '1', issue },
+            }
+          : makeOwnerResolve(key, 'history', 1, '1', '', {
+              target: { issue, repository: PRODUCT_REPO.toLowerCase() },
+            });
+      const retired = {
+        v: 1,
+        ts: cut,
+        by: 'collector:repository',
+        op: 'repository',
+        subject: 'collector:repository',
+        fields: { id: 61, slug: 'example/new', cut },
+      };
+      const reused = {
+        v: 1,
+        ts: '2026-12-11T00:00:00Z',
+        by: 'collector:desk-issues',
+        op: 'set',
+        subject: 'issue:31',
+        fields: { desk_answers: [2] },
+      };
+      const check = (target: string) => {
+        const lines = [start, answer(target), retired, reused].map((event) =>
+          JSON.stringify(event),
+        );
+        writeFileSync(paths.log, lines.join('\n') + '\n');
+        const state = emptyState();
+        foldLines(state, lines, {
+          ownerKeys: [key.ownerKey],
+          ownerOrigin: ORIGIN,
+        });
+        const report = runDoctor({
+          paths,
+          loadKeys: () => ({ keys: [key.ownerKey], fetched: false }),
+          ownerOrigin: ORIGIN,
+        });
+        return { state, report, ask: state.subjects[subject] };
+      };
+      const valid = check('31');
+      expect(valid.state.asks_open).toEqual([]);
+      expect(valid.state.problems.recent).toEqual([]);
+      expect(valid.state.problems.ignored).toBe(0);
+      expect(valid.ask).toMatchObject({
+        state: 'resolved',
+        askIssue: '31',
+        foreignDecision: true,
+        issueAnswer: { via, line: 2, answer: '1' },
+      });
+      expect(valid.state.subjects['issue:31'].fields.desk_answers).toEqual([2]);
+      expect(decisionIssue(valid.ask)).toBeNull();
+      expect(issueDecisions(valid.state).size).toBe(0);
+      expect(issueAnswerContext(valid.state, '31')).toBe('');
+      expect(valid.report.ok).toBe(true);
+      expect(valid.report.unverifiedOwnerResolves).toHaveLength(0);
+
+      const wrong = check('32');
+      expect(wrong.ask.state).toBe('open');
+      expect(wrong.ask.issueAnswer).toBeUndefined();
+      expect(wrong.state.problems.ignored).toBe(1);
+      expect(wrong.state.problems.recent[0]?.reason).toContain(
+        'different issue than its opening',
+      );
+      expect(issueDecisions(wrong.state).size).toBe(0);
+      if (via === 'passkey')
+        expect(wrong.report.unverifiedOwnerResolves).toHaveLength(1);
+    },
+  );
 
   test('verifies a valid owner resolve in foldLines and records receipt metadata', () => {
     const key = makeTestKey('iphone');
