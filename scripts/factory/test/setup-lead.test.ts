@@ -67,7 +67,7 @@ const session = (
 ): RuntimeSession => ({
   id,
   name: 'lead',
-  provider: 'claude/claude-opus-5-5',
+  provider: 'claude/claude-opus-5-6',
   status,
   labels,
 });
@@ -91,7 +91,7 @@ function paseoReads(
       return { code: 127, stdout: '', stderr: `${command}: not found` };
     if (line === '--version') return ok('0.19.2');
     if (line === 'provider models claude --json')
-      return ok([{ id: 'claude-opus-5-5' }]);
+      return ok([{ id: 'claude-opus-5-6' }]);
     if (line === 'provider models codex --json')
       return ok([{ id: 'gpt-6.2-astra' }]);
     if (line === 'status --json') return ok({ ...STATUS, providers });
@@ -162,7 +162,7 @@ function writeRoster(home: string, lead: string) {
       '<!-- roster:begin -->',
       '| Role or slot | Current agent ID | Model |',
       '| --- | --- | --- |',
-      `| Lead | ${lead} | Claude Opus 5.5 |`,
+      `| Lead | ${lead} | Claude Opus 5.6 |`,
       '<!-- roster:end -->',
       '',
     ].join('\n'),
@@ -195,7 +195,7 @@ describe('the lead step', () => {
       },
     ]);
     expect(step.detected.lines).toContain(
-      `lead: ${LEAD} is seated (claude/claude-opus-5-5, idle)`,
+      `lead: ${LEAD} is seated (claude/claude-opus-5-6, idle)`,
     );
 
     saveSeatState(t.home, []);
@@ -216,7 +216,7 @@ describe('the lead step', () => {
     ).toBe(0);
     expect(t.made).toEqual([]);
     expect(t.out).toContain(
-      `    2. run ${process.execPath} ${seatArgs('launch', 'lead', '--model', 'opus').join(' ')}: start the lead session on claude/claude-opus-5-5 and seat it`,
+      `    2. run ${process.execPath} ${seatArgs('launch', 'lead', '--model', 'opus').join(' ')}: start the lead session on claude/claude-opus-5-6 and seat it`,
     );
     expect(existsSync(join(t.home, 'seat-state.json'))).toBe(false);
     expect(existsSync(join(t.home, 'setup-state.json'))).toBe(false);
@@ -256,7 +256,7 @@ describe('the lead step', () => {
     // happen, so the step's re-detect stops the run), and the yes is kept.
     expect(t.made.map((change) => change.summary)).toEqual([
       'initialize the private seat state',
-      'start the lead session on claude/claude-opus-5-5 and seat it',
+      'start the lead session on claude/claude-opus-5-6 and seat it',
     ]);
     expect(loadSetupState(t.home).approvals).toEqual([
       expect.objectContaining({
@@ -290,7 +290,7 @@ describe('the lead step', () => {
     expect(planned.changes.map((change: Change) => change.summary)).toEqual([
       'initialize the private seat state',
       `register ${checkout} as a Paseo project, which the lead and the task runner start their sessions in`,
-      'start the lead session on claude/claude-opus-5-5 and seat it',
+      'start the lead session on claude/claude-opus-5-6 and seat it',
     ]);
     expect(planned.changes[1]).toMatchObject({
       command: 'paseo',
@@ -409,7 +409,7 @@ describe('the lead step', () => {
         options: [
           {
             value: 'opus',
-            label: 'claude/claude-opus-5-5 (account claude) - preset: opus',
+            label: 'claude/claude-opus-5-6 (account claude) - preset: opus',
           },
           {
             value: 'astra',
@@ -489,7 +489,7 @@ describe('the lead step', () => {
     expect(await runSetup(t.deps, t.options({ planJson: true }))).toBe(0);
     const [step] = JSON.parse(t.out.join('\n')).steps;
     expect(step.detected.lines).toContain(
-      'lead routes: antigravity-opus (antigravity/claude-opus-5-5, no account), opus (claude/claude-opus-5-5, subscription ended at 2026-12-01T00:00:00Z), astra (codex/gpt-6.2-astra)',
+      'lead routes: antigravity-opus (antigravity/claude-opus-5-5, no account), opus (claude/claude-opus-5-6, subscription ended at 2026-12-01T00:00:00Z), astra (codex/gpt-6.2-astra)',
     );
     expect(step.questions).toEqual([
       expect.objectContaining({
@@ -552,8 +552,8 @@ describe('the lead step', () => {
       expect.objectContaining({
         id: 'lead.session',
         options: [
-          { value: LEAD, label: `${LEAD} (claude/claude-opus-5-5, idle)` },
-          { value: OTHER, label: `${OTHER} (claude/claude-opus-5-5, running)` },
+          { value: LEAD, label: `${LEAD} (claude/claude-opus-5-6, idle)` },
+          { value: OTHER, label: `${OTHER} (claude/claude-opus-5-6, running)` },
         ],
         open: true,
       }),
@@ -694,7 +694,7 @@ describe('crewmill seat launch', () => {
     ]);
     const t = launch(runtime);
     expect(t.out).toEqual([
-      `started lead ${STARTED} on claude/claude-opus-5-5 in wks_0a1b`,
+      `started lead ${STARTED} on claude/claude-opus-5-6 in wks_0a1b`,
       'assigned lead in the private factory roster',
     ]);
     expect(t.code).toBe(0);
@@ -712,7 +712,7 @@ describe('crewmill seat launch', () => {
         role: 'lead',
         entry: {
           provider: 'claude',
-          model: 'claude-opus-5-5',
+          model: 'claude-opus-5-6',
           thinking: 'high',
           mode: 'auto',
         },
@@ -762,7 +762,7 @@ describe('crewmill seat launch', () => {
     expect(t.code, t.out.join('\n')).toBe(0);
     const [lead] = runtime.list();
     expect(t.out).toEqual([
-      `started lead ${lead!.id} on claude/claude-opus-5-5 in ${lead!.workspaceId}`,
+      `started lead ${lead!.id} on claude/claude-opus-5-6 in ${lead!.workspaceId}`,
       'assigned lead in the private factory roster',
     ]);
     expect(readRoster(rosterPath(home))?.lead).toBe(lead!.id);
@@ -942,7 +942,7 @@ describe('crewmill seat launch', () => {
     expect(
       launchLead(
         { ...deps, exclusion: () => 'reserved' },
-        'claude/claude-opus-5-5',
+        'claude/claude-opus-5-6',
         true,
       ),
     ).toBe(1);
@@ -951,7 +951,7 @@ describe('crewmill seat launch', () => {
     expect(
       launchLead(
         { ...deps, exclusion: () => null },
-        'claude/claude-opus-5-5',
+        'claude/claude-opus-5-6',
         true,
       ),
     ).toBe(0);
@@ -1111,7 +1111,7 @@ describe('crewmill seat launch', () => {
     expect(kept.code).toBe(0);
     expect(used.calls.archived).toEqual([]);
     expect(kept.out[0]).toBe(
-      `started lead ${STARTED} on claude/claude-opus-5-5 in wks_0a1b`,
+      `started lead ${STARTED} on claude/claude-opus-5-6 in wks_0a1b`,
     );
 
     const refused = fakeRuntime([[], [lead]], [STARTED], () => {
@@ -1150,7 +1150,7 @@ describe('crewmill seat launch', () => {
     const t = direct(runtime);
     expect(t.code).toBe(1);
     expect(t.out).toEqual([
-      `started lead ${STARTED} on claude/claude-opus-5-5 in wks_0a1b`,
+      `started lead ${STARTED} on claude/claude-opus-5-6 in wks_0a1b`,
       `REFUSED: the sessions could not be read (Cannot connect to daemon): once it is listed, run crewmill seat assign lead ${STARTED}`,
     ]);
     expect(existsSync(rosterPath(t.home))).toBe(false);
@@ -1200,11 +1200,11 @@ const PASEO_STUB = `state="$PASEO_STUB_STATE"
 printf '%s\\0' "$@" >> "$state/calls"; printf '\\036' >> "$state/calls"
 case "$1 $2" in
   "--version ") echo '0.19.2' ;;
-  "provider models") echo '[{"id":"claude-opus-5-5"}]' ;;
+  "provider models") echo '[{"id":"claude-opus-5-6"}]' ;;
   "status --json") echo '${JSON.stringify(STATUS)}' ;;
   "ls --json") if [ -f "$state/listing" ]; then cat "$state/listing"; else echo '[]'; fi ;;
   "workspace create") echo '{"workspaceId":"wks_0a1b","cwd":"'"$6"'"}' ;;
-  "run --no-wait") echo '[{"id":"${STARTED}","name":"Acme Shop lead","provider":"claude/claude-opus-5-5","status":"running","labels":{"team":"${PROJECT.team}","role":"lead","phase":"2"},"workspaceId":"wks_0a1b"}]' > "$state/listing"
+  "run --no-wait") echo '[{"id":"${STARTED}","name":"Acme Shop lead","provider":"claude/claude-opus-5-6","status":"running","labels":{"team":"${PROJECT.team}","role":"lead","phase":"2"},"workspaceId":"wks_0a1b"}]' > "$state/listing"
     echo '{"agentId":"${STARTED}"}' ;;
   *) echo "unexpected paseo call: $*" >&2; exit 1 ;;
 esac`;
@@ -1270,7 +1270,7 @@ describe('crewmill setup --only lead, end to end', () => {
       '--title',
       `${TASK_PROJECT.name} lead`,
       '--provider',
-      'claude/claude-opus-5-5',
+      'claude/claude-opus-5-6',
       '--thinking',
       'high',
       '--mode',

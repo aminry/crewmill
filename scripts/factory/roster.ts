@@ -40,7 +40,7 @@ const TABLE = [
   '| --- | --- | --- |',
 ];
 
-/** `claude/claude-opus-5-5` as the brief writes it: "Claude Opus 5.5". */
+/** `claude/claude-opus-5-6` as the brief writes it: "Claude Opus 5.6". */
 export function modelText(provider: string): string {
   const [vendor, model = ''] = provider.split('/');
   const name = vendor.charAt(0).toUpperCase() + vendor.slice(1);
