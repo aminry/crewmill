@@ -4,6 +4,10 @@
 // Only the roster's lead session may grant, as only it may pass
 // `--extra-round`; every session posts as the same GitHub account, so this
 // keeps the round the lead's decision and is no security boundary.
+import {
+  requireVerifiedRepository,
+  UnverifiedRepository,
+} from './repository-boundary.ts';
 import { randomUUID } from 'node:crypto';
 import { repositoryAfterRename } from './legacy-installation.ts';
 import type { LockOptions } from './lock.ts';
@@ -100,6 +104,7 @@ export function grantRound(
     return 1;
   }
   try {
+    if (repo === PRODUCT_REPO) requireVerifiedRepository(deps.paths);
     if (!reviewsEnabled(deps.paths)) {
       deps.err(
         `${PREFIX}: a grant is spent through the review session queue, which is off here; ask with crewmill review --as ${reviewer} --head ${head} --extra-round instead`,
@@ -139,6 +144,7 @@ export function grantRound(
       deps.paths,
       () => {
         const now = deps.now();
+        if (repo === PRODUCT_REPO) requireVerifiedRepository(deps.paths);
         const grants = readRoundGrants(deps.paths);
         if (openGrant(grants, target, now)) {
           deps.out(
@@ -162,6 +168,10 @@ export function grantRound(
       deps.lockOptions,
     );
   } catch (error) {
+    if (error instanceof UnverifiedRepository) {
+      deps.err(error.message);
+      return 1;
+    }
     deps.err(
       error instanceof LockBusyError
         ? `${PREFIX}: the review queue is busy; run the same command again`

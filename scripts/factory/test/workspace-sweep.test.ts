@@ -2951,6 +2951,9 @@ test('outside both roots only an old, unchanged, saved worktree can go after a d
   expect(f.removeCalls[0]).toEqual([
     '-C',
     f.productCheckout,
+    '--no-optional-locks',
+    '-c',
+    'core.fsmonitor=false',
     'worktree',
     'remove',
     '--',

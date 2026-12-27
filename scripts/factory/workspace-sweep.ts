@@ -98,6 +98,8 @@ import {
   parseWorktrees,
   PASS_EVERY_MS,
   readOpenFiles,
+  cleanupGit,
+  cleanupStatus,
   real,
   sameLocation,
   strictlyUnder,
@@ -1063,12 +1065,7 @@ function judgeWorktree(
   // `--no-optional-locks` keeps the read-only check from refreshing `.git/index`
   // or racing with a concurrent git command.
   const status = deps.run('git', [
-    '--no-optional-locks',
-    '-C',
-    entry.path,
-    'status',
-    '--porcelain=v1',
-    '--untracked-files=normal',
+    ...cleanupStatus(entry.path, 'normal'),
     ...(outside ? ['--ignored=matching'] : []),
   ]);
   if (status.code !== 0 || status.signal)
@@ -2182,6 +2179,7 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     const res = deps.run('git', [
       '-C',
       deps.repo,
+      ...cleanupGit,
       'worktree',
       'remove',
       '--',
@@ -2574,12 +2572,7 @@ export function workspaceChecks(deps: WorkspaceSweepDeps): Check[] {
       const pr = checkHeadPr(deps, listing, head, true);
       if (pr.kind !== 'merged' || pr.inside) return;
       const status = deps.run('git', [
-        '--no-optional-locks',
-        '-C',
-        entry.path,
-        'status',
-        '--porcelain=v1',
-        '--untracked-files=all',
+        ...cleanupStatus(entry.path),
         '--ignored',
       ]);
       const lines = status.stdout.split('\n').filter(Boolean);

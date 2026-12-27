@@ -89,6 +89,9 @@ import {
   LISTING_GOOD_MS,
   overlaps,
   parseWorktrees,
+  cleanupGit,
+  cleanupStatus,
+  type ExpectedWorktree,
   PASS_EVERY_MS,
   readOpenFiles,
   real,
@@ -119,9 +122,7 @@ const COMMIT_SHA = /^[0-9a-f]{40}$/;
  * command of the repository's choosing runs.
  */
 const gitIn = (path: string, ...args: string[]) => [
-  '--no-optional-locks',
-  '-c',
-  'core.fsmonitor=false',
+  ...cleanupGit,
   '-C',
   path,
   ...args,
@@ -495,16 +496,10 @@ function dirtyState(
   path: string,
   head: string,
 ): Dirty | null | string {
-  const status = deps.run(
-    'git',
-    gitIn(
-      path,
-      'status',
-      '--porcelain=v1',
-      '--untracked-files=all',
-      ...(deps.leftoversOnly ? ['--ignored'] : []),
-    ),
-  );
+  const status = deps.run('git', [
+    ...cleanupStatus(path),
+    ...(deps.leftoversOnly ? ['--ignored'] : []),
+  ]);
   if (status.code !== 0 || status.signal) return 'git status could not be read';
   const lines = status.stdout.split('\n').filter((line) => line.trim());
   if (!lines.length) return null;
@@ -1116,6 +1111,7 @@ function settleGroup(
     const res = deps.run('git', [
       '-C',
       anchor.repository!,
+      ...cleanupGit,
       'worktree',
       'remove',
       '--force',
@@ -1235,7 +1231,7 @@ function retainedWorktrees(
     current: Ownership,
     group: Group,
     listed: string[],
-  ): { keep: string } | { print: string } {
+  ): { keep: string } | { print: string; expected: ExpectedWorktree } {
     const { anchor, members } = group;
     const owners = judgeOwners(deps, current, group);
     if ('keep' in owners) return owners;
@@ -1270,7 +1266,10 @@ function retainedWorktrees(
     if (!listed.includes(anchor.cwd)) {
       if (entry && !entry.prunable)
         return { keep: 'git still lists its worktree' };
-      return { print: owners.print([...identity, 'missing']) };
+      return {
+        print: owners.print([...identity, 'missing']),
+        expected: 'missing',
+      };
     }
     if (
       !entry ||
@@ -1282,17 +1281,13 @@ function retainedWorktrees(
       entry.branch !== 'refs/heads/' + anchor.branch
     )
       return { keep: 'runner worktree registration changed or locked' };
-    const status = host.git(anchor.cwd, [
-      '--no-optional-locks',
-      '-c',
-      'core.fsmonitor=false',
-      'status',
-      '--porcelain=v1',
-      '--untracked-files=all',
-    ]);
+    const status = host.git(anchor.cwd, cleanupStatus());
     if (status.code) return { keep: 'git status unavailable' };
     if (status.stdout) return { keep: 'uncommitted changes' };
-    return { print: owners.print([...identity, entry.head]) };
+    return {
+      print: owners.print([...identity, entry.head]),
+      expected: { head: entry.head, branch: entry.branch },
+    };
   }
   const initial = snapshot();
   const candidates: RemoteCandidate[] = [];
@@ -1325,6 +1320,7 @@ function retainedWorktrees(
             current.sessionStore,
             current.workspaceStore,
             anchor.id,
+            checked.expected,
           );
           if (!result.archived) return result.reason ?? 'archive refused';
           for (const member of live.members)

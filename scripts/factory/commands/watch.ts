@@ -116,6 +116,7 @@ export default {
     const { sendToRole } = await import('../send.ts');
     const { deliveredResult } = await import('../pr-check-notices.ts');
     const { readyPulls } = await import('../ready-pulls.ts');
+    const { pressureWatchLines } = await import('../cpu-pressure.ts');
     const { current } = await import('../state.ts');
     const { decisionsSinceTurn } = await import('../decision-context.ts');
     const { opsCheckout } = await import('../command-operations.ts');
@@ -603,6 +604,9 @@ export default {
     // --only <kind,...> is a job's: just those kinds (--notify sends the routed ones).
     const queuesReviews = notify && reviewsEnabled(paths);
     lines = kindLines(lines, onlySet, queuesReviews);
+    lines = pressureWatchLines(paths.root, lines, now, notify, (line) =>
+      process.stdout.write(`${line}\n`),
+    );
     if (notify) {
       const state = current(paths);
       if (queuesReviews)

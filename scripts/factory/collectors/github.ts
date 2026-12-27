@@ -922,7 +922,32 @@ function collectGithub(
 
   // Pull requests that left the open list since the last run: trains first,
   // because a landed train's bot-closed members landed with it.
-  const gone = cache.open.filter((number) => !openNow.has(number));
+  const previouslyOpen = new Set(cache.open);
+  const unfinishedDrafts = new Set<number>();
+  const missingDrafts = new Set<number>();
+  // A move invalidates the cache. A draft first observed after the cut but
+  // closed before verification still needs its final read, even on later passes.
+  if (state.boundary?.cut) {
+    for (const [key, subject] of Object.entries(state.subjects)) {
+      if (subject.state === 'closed' || subject.state === 'landed') continue;
+      const draft = /^train:q([1-9]\d{0,6})$/.exec(key);
+      if (!draft) continue;
+      const number = Number(draft[1]);
+      unfinishedDrafts.add(number);
+      if (!previouslyOpen.has(number)) missingDrafts.add(number);
+      previouslyOpen.add(number);
+    }
+  }
+  const closeDraft = (number: number) =>
+    observations.push({ subject: `train:q${number}`, state: 'closed' });
+  for (const pull of pulls) {
+    if (
+      unfinishedDrafts.has(pull.number) &&
+      trainOf(pull.headRefName, pull.number) !== `q${pull.number}`
+    )
+      closeDraft(pull.number);
+  }
+  const gone = [...previouslyOpen].filter((number) => !openNow.has(number));
   const landedTrains = new Set<string>();
   const closedTrains = new Set<string>();
   const vanished: {
@@ -937,20 +962,59 @@ function collectGithub(
     handoffs: string[];
     foreignHead: boolean;
   }[] = [];
+  // A state-only draft can belong to the previous repository. A cached
+  // draft has live members whose outcome depends on this response.
+  const lastRead = (number: number) => {
+    const args = ['api', `repos/${REPO}/pulls/${number}`];
+    if (!unfinishedDrafts.has(number)) {
+      const view = json<RestPullItem>(run, 'gh', args);
+      return { view, stateText: restPullState(view) };
+    }
+    const response = run('gh', args);
+    if (
+      response.code !== 0 &&
+      /\bHTTP 404\b|could not resolve to a pullrequest/i.test(response.stderr)
+    )
+      return 'gone';
+    try {
+      if (response.code !== 0) throw new Error('draft read failed');
+      const view = JSON.parse(response.stdout) as RestPullItem;
+      const stateText = restPullState(view);
+      if (
+        !['OPEN', 'CLOSED', 'MERGED'].includes(stateText) ||
+        typeof view.head?.ref !== 'string'
+      )
+        throw new Error('unreadable draft');
+      return { view, stateText };
+    } catch (error) {
+      if (missingDrafts.has(number)) return 'retry';
+      // Abort without publishing a disposition or retiring any cached member.
+      throw new Error(
+        `failed to read queue draft #${number}, retrying next pass`,
+        { cause: error },
+      );
+    }
+  };
   for (const number of gone) {
     assertPullNumber(number);
-    const view = json<RestPullItem>(run, 'gh', [
-      'api',
-      `repos/${REPO}/pulls/${number}`,
-    ]);
-    const stateText = restPullState(view);
+    const answer = lastRead(number);
+    if (answer === 'retry') continue;
+    if (answer === 'gone') {
+      closeDraft(number);
+      continue;
+    }
+    const { view, stateText } = answer;
+    const train = trainOf(view.head.ref, number);
+    if (unfinishedDrafts.has(number) && train !== `q${number}`) {
+      closeDraft(number);
+      if (missingDrafts.has(number)) continue;
+    }
     if (stateText === 'OPEN' || isRefreshClosure(context.paths.root, view)) {
       // The list can race a reopen. Keep this PR in the cache so a later
       // genuine close is still detected.
       openNow.add(number);
       continue;
     }
-    const train = trainOf(view.head.ref, number);
     const foreignHead = view.head.repo?.full_name !== REPO;
     vanished.push({
       number,
