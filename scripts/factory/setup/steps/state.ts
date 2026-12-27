@@ -59,6 +59,9 @@ export function createStateStep(
           ...context.env,
           FACTORY_HOME: context.env.FACTORY_HOME || context.home,
         });
+        const { heldWorkspaces } = await import('../../workspace-holds.ts');
+        for (const hold of heldWorkspaces(paths.root))
+          lines.push(`warning: ${hold}`);
         lines.push(
           `project home ${paths.root}: ${present(existsSync(paths.root))}`,
           `event log ${paths.log}: ${present(existsSync(paths.log))}`,

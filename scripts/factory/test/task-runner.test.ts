@@ -6036,6 +6036,25 @@ describe('the task runner archives a finished session', () => {
     expect(ownWorkspace(old, [old], place([join(roots[0]!, 'gone')]))).toEqual({
       stays: 'its folder is outside the reviewed roots',
     });
+    expect(ownWorkspace(old, [old], place([inside, undefined]))).toEqual({
+      stays: 'the workspace list gives no folder',
+    });
+    const adjacent = join(roots[0]!, 'adjacent');
+    mkdirSync(adjacent);
+    expect(ownWorkspace(old, [old], place([inside, adjacent]))).toEqual({
+      stays: 'the workspace folders disagree',
+    });
+    const subdir = join(inside, 'nested');
+    mkdirSync(subdir);
+    const guest = {
+      ...old,
+      id: 'abcdef12',
+      workspaceId: 'ws-0123456789ab',
+      cwd: subdir,
+    };
+    expect(ownWorkspace(old, [old, guest], place([inside]))).toEqual({
+      stays: 'session abcdef12 also runs in it',
+    });
     expect(ownWorkspace(old, [old], place([undefined, inside]))).toEqual({
       id: OLD_WORKSPACE,
     });
@@ -11100,8 +11119,8 @@ console.log(JSON.stringify(prompts));`,
         'Keep /p/handover/platform.md current for this task at each milestone (push, review verdict, queue change): if you stop at a usage limit, a fresh session continues your task from it.',
         "Work to the issue's completion criteria and take the time to finish properly. There is no token limit to plan around. The factory checks in after three hours with your elapsed time. At eight hours it asks for a final handover and stops the session after a short grace period.",
         'Build it, open its pull request, and answer the review verdicts, queue failures and landing notice that come to you as messages. ' +
-          'Open builder drafts with `crewmill-task pr-open <branch> --title <title> --body-file <file>` (add `--repo factory` for a factory PR). ' +
-          'Edit descriptions with `crewmill-task pr-edit <pr:N|factory-pr:N> --body-file <file>`. Both commands stamp the owner markers from your Paseo session.',
+          'Open builder drafts with `crewmill-task pr-open <branch> --title <title>` (add `--repo factory` for a factory PR). ' +
+          'Edit descriptions with `crewmill-task pr-edit <pr:N|factory-pr:N>`. Both read your description from $FACTORY_SCRATCH/pr-body-$PASEO_AGENT_ID.md outside the worktree. Both commands stamp the owner markers from your Paseo session.',
         "Before you ask for a final review, run `crewmill review '<owner/repo>#<pr>' --checklist`, check your diff against every item and record the result in the pull request body. Then ask once with `crewmill review '<owner/repo>#<pr>' --head <sha>`, which asks every gate the change needs, and wait for each of them to answer before you push a fix.",
         'After pushing, wait for the factory notice with the check result for your current head, including while the PR is a draft. Do not poll GitHub or ask the lead for the result. Once your pull request is approved and green, take your own landing step as the rules say (mark a draft ready; queue it where its repository has a merge queue), then end your turn and wait for the message that comes to you (the landing, a queue failure, or why GitHub refused the merge): do not watch logs, poll GitHub or check the merge yourself.',
         'If the task ends waiting for an owner decision, post the question and options on issue #4100 and ask the desk to record the decision with `--link issue:4100` so the factory holds it. If your pull request lands and the remaining work belongs to the lead, post a `### Handoff to the lead` comment with a `Blocked reason:` line and ask the desk to accept it. For other handoffs, post the reason and add the blocked label. After the hold is recorded, run `crewmill-task release 4100`, and end. For one dependency, use `crewmill-task wait issue:123`, `pr:456`, or `factory-pr:456`. For multiple dependencies, put a line like "Depends on: #123, PR #456" in the current section of your handover or your last reply.',
