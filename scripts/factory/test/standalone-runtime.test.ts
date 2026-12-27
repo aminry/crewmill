@@ -2070,6 +2070,8 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     );
     const home = join(t.root, 'runner');
     const invoke = handler(home);
+    let offline = false;
+    let drop = false;
     const repo = join(home, 'checkouts', 'factory');
     mkdirSync(repo, { recursive: true });
     const git = (...args: string[]) => {
@@ -2096,6 +2098,11 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       run: realRunner,
       env: t.env,
       remoteCall: () => (request) => {
+        if (offline) throw Error('offline');
+        if (request.op === 'remove' && drop) {
+          invoke(request);
+          throw Error('lost response');
+        }
         if (request.op === 'git' && request.args[0] === 'fetch') {
           expect(request.token).toBeTruthy();
           expect(request.cwd).toBe(repo);
@@ -2159,6 +2166,16 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     expect(t.store.read(second).workspaceKept?.reason).toContain('dirty');
     expect(existsSync(join(cwd, 'dirty'))).toBe(true);
     rmSync(join(cwd, 'dirty'));
+    offline = true;
+    runtime.archive(second);
+    expect(existsSync(cwd)).toBe(true);
+    expect(runtime.workspace.list()).toHaveLength(1);
+    offline = false;
+    drop = true;
+    runtime.archive(second);
+    expect(existsSync(cwd)).toBe(false);
+    expect(runtime.workspace.list()).toHaveLength(1);
+    drop = false;
     runtime.archive(second);
     expect(existsSync(cwd)).toBe(false);
     expect(runtime.workspace.list()).toEqual([]);
@@ -2190,6 +2207,7 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
               ],
             }
           : invoke(req),
+      () => '',
     );
     expect(candidates.map((one) => JSON.parse(one.key)[1])).toEqual([
       old,
@@ -2198,7 +2216,38 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     expect(lines.join(' ')).toMatch(
       /changed in the last 24 h.*holds a git checkout.*uncommitted changes/,
     );
-    candidates[1]!.remove();
+    const remove = candidates[1]!.remove;
+    const owner = runtime.start({
+      host: buildHost.name,
+      role: 'reviewer',
+      entry,
+      workspace: orphan,
+      prompt: 'review',
+    }).id!;
+    expect(remove).toThrow('now owned');
+    runtime.archive(owner);
+    const oldHead = spawnSync('git', ['-C', orphan, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).stdout.trim();
+    const commit = spawnSync('git', [
+      '-C',
+      orphan,
+      '-c',
+      'user.name=test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '--allow-empty',
+      '-qm',
+      'moved',
+    ]);
+    expect(commit.status).toBe(0);
+    expect(remove).toThrow('changed');
+    expect(existsSync(orphan)).toBe(true);
+    expect(
+      spawnSync('git', ['-C', orphan, 'switch', '--detach', oldHead]).status,
+    ).toBe(0);
+    remove();
     expect(existsSync(orphan)).toBe(false);
     expect(existsSync(dirty)).toBe(true);
   });

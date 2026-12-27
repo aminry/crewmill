@@ -1,7 +1,8 @@
 // The installation owns the records and retention policy. A runner reports
 // observations only. Its paths are never opened on the installation.
 import { basename, dirname, join } from 'node:path';
-import { hostOf } from './runtime/runtime.ts';
+import { names } from './scratch-tree.ts';
+import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
 import { readInstallationSettings } from './runtime/settings.ts';
 import { sshHost, sshCall, type Call } from './runtime/standalone/ssh.ts';
 import type { SessionStore } from './runtime/standalone/store.ts';
@@ -15,6 +16,9 @@ export function remoteCandidates(
   now: Date,
   out: (line: string) => void,
   connect?: (name: string) => Call,
+  handovers: () => string = () => {
+    throw Error('handover source missing');
+  },
 ) {
   const candidates: { key: string; print: string; remove: () => void }[] = [];
   for (const config of readInstallationSettings(home).hosts) {
@@ -25,15 +29,20 @@ export function remoteCandidates(
         sessions,
         connect?.(name) ?? sshCall(home, config),
       );
-      const folders = host.scratchEntries();
+      const folders = host.scratchEntries((reason) =>
+        out('kept an entry on ' + name + ': ' + reason),
+      );
       function owners() {
-        const records = workspaces.list().filter((one) => hostOf(one) === name);
+        // A renamed runner or a second SSH alias can still own this path.
+        const records = workspaces
+          .list()
+          .filter((one) => hostOf(one) !== LOCAL_HOST);
         const live = sessions
           .ids()
           .map((id) => sessions.read(id))
           .filter(
             (one) =>
-              hostOf(one) === name &&
+              hostOf(one) !== LOCAL_HOST &&
               (one.status !== 'archived' ||
                 sessions.activeTurn(one) !== undefined),
           );
@@ -51,6 +60,7 @@ export function remoteCandidates(
           );
       }
       const owned = owners();
+      const notes = folders.scratch.length ? handovers() : '';
       const root = join(host.scratch!, '..', 'checkouts');
       for (const item of [
         ...folders.scratch,
@@ -68,6 +78,10 @@ export function remoteCandidates(
           continue;
         }
         if (item.newest !== undefined) {
+          if (names(notes, basename(path))) {
+            keep('a current handover names it');
+            continue;
+          }
           if (item.keep !== undefined) {
             keep(JSON.stringify(item.keep));
             continue;
@@ -80,7 +94,8 @@ export function remoteCandidates(
             key,
             print: String(item.newest),
             remove() {
-              if (owners()(path)) throw Error('now owned');
+              if (owners()(path) || names(handovers(), basename(path)))
+                throw Error('now owned');
               host.remove({ path, newest: item.newest });
             },
           });
@@ -108,7 +123,8 @@ export function remoteCandidates(
               remove() {
                 if (owners()(path) || git('rev-parse', 'HEAD') !== head)
                   throw Error('now owned or changed');
-                host.remove({ path, repository });
+                if (host.remove({ path, repository }) === 'dirty')
+                  throw Error('worktree became dirty');
               },
             });
           } catch {

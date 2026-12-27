@@ -47,6 +47,10 @@ export function workspaceGit(
       mkdirSync(cwd, { recursive: true, mode: 0o700 });
       const init = run(['init', '-q']);
       if (init.code) return init;
+    }
+    const remotes = run(['remote']);
+    if (remotes.code) return remotes;
+    if (!remotes.stdout.split('\n').includes('origin')) {
       const added = run(['remote', 'add', 'origin', origin]);
       if (added.code) return added;
     }
@@ -55,6 +59,28 @@ export function workspaceGit(
       throw Error('unexpected checkout origin');
   }
   return run(args);
+}
+
+function inUse(home: string, active: string[], path: string) {
+  return active.some(
+    (one) => one === home || one === path || one.startsWith(path + '/'),
+  );
+}
+
+function openPaths(run: Runner) {
+  const files = run('lsof', ['-n', '-P', '-Fn']);
+  const open = files.stdout
+    .split('\n')
+    .filter((line) => line.startsWith('n/'))
+    .map((line) => line.slice(1));
+  if (
+    files.signal ||
+    files.stderr.startsWith('Error:') ||
+    !open.includes(process.cwd())
+  )
+    return undefined;
+  return (path: string) =>
+    open.some((file) => file === path || file.startsWith(path + '/'));
 }
 
 export function inspectFolders(
@@ -68,25 +94,14 @@ export function inspectFolders(
   const scratchFolders = only ? [only] : folders(scratch);
   if (!scratchFolders.length) return { scratch: [], worktrees: folders(trees) };
   const ps = run('ps', ['-axww', '-o', 'command=']);
-  const files = run('lsof', ['-n', '-P', '-Fn']);
-  const open = files.stdout
-    .split('\n')
-    .filter((line) => line.startsWith('n/'))
-    .map((line) => line.slice(1));
+  const open = openPaths(run);
   function inspect(path: string): FolderReading {
     const hold = (keep: string) => ({ path, newest: 0, keep });
-    if (active.includes(home)) return hold('a turn is running');
+    if (inUse(home, active, path)) return hold('a turn is running');
     if (lstatSync(path).uid !== process.getuid?.())
       return hold('another user owns it');
-    if (
-      ps.code ||
-      files.signal ||
-      files.stderr.startsWith('Error:') ||
-      !open.includes(process.cwd())
-    )
-      return hold('process evidence unavailable');
-    if (open.some((file) => file === path || file.startsWith(path + '/')))
-      return hold('a process has it open');
+    if (ps.code || !open) return hold('process evidence unavailable');
+    if (open(path)) return hold('a process has it open');
     if (names(ps.stdout, basename(path)))
       return hold('a running command names it');
     const tree = walk({ lstat: lstatSync }, scratch, path, Infinity);
@@ -114,13 +129,13 @@ export function removeFolder(
   if (lstatSync(home).isSymbolicLink()) throw Error('linked runner home');
   if (
     path !== resolve(path) ||
-    !['scratch', 'worktrees'].some(
-      (name) => dirname(path) === root(home, name),
-    ) ||
-    !lstatSync(path).isDirectory()
+    !['scratch', 'worktrees'].some((name) => dirname(path) === root(home, name))
   )
     throw Error('unsafe removal path');
+  const found = lstatSync(path, { throwIfNoEntry: false });
+  if (found && !found.isDirectory()) throw Error('unsafe removal path');
   if (dirname(path) === join(home, 'scratch')) {
+    if (!found) throw Error('missing scratch path');
     if (!('newest' in item)) throw Error('missing scratch reading');
     const entry = inspectFolders(home, active, run, path).scratch[0];
     if (!entry || entry.keep || entry.newest !== item.newest)
@@ -134,12 +149,32 @@ export function removeFolder(
       !lstatSync(item.repository).isDirectory()
     )
       throw Error('invalid repository');
-    if (
-      active.some(
-        (one) => one === home || one === path || one.startsWith(path + '/'),
+    if (inUse(home, active, path)) throw Error('worktree in use');
+    if (!found) {
+      // A previous remove may have committed but its reply was lost.
+      // Verify the clone and forget only this registration, if still there.
+      const list = workspaceGit(home, item.repository, [
+        'worktree',
+        'list',
+        '--porcelain',
+        '-z',
+      ]);
+      if (
+        list.code ||
+        !list.stdout.startsWith('worktree ' + item.repository + '\0')
       )
-    )
-      throw Error('worktree in use');
+        throw Error('unknown repository');
+      if (list.stdout.split('\0').includes('worktree ' + path)) {
+        const forgotten = workspaceGit(home, item.repository, [
+          'worktree',
+          'remove',
+          '--',
+          path,
+        ]);
+        if (forgotten.code) throw Error('cannot forget missing worktree');
+      }
+      return { removed: true };
+    }
     if (
       lstatSync(path).dev !== lstatSync(join(home, 'worktrees')).dev ||
       lstatSync(path).uid !== process.getuid?.()
@@ -163,8 +198,10 @@ export function removeFolder(
       '--porcelain=v1',
       '--untracked-files=all',
     ]);
-    if (status.code || status.stdout)
-      throw Error('worktree dirty or unreadable');
+    if (status.code) throw Error('worktree unreadable');
+    if (status.stdout) return { removed: false, dirty: true };
+    const open = openPaths(run);
+    if (!open || open(path)) throw Error('worktree open or unreadable');
     const removed = workspaceGit(home, item.repository, [
       'worktree',
       'remove',

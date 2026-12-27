@@ -53,6 +53,7 @@ import type { Check } from './setup/step.ts';
 
 import { sharedRoot } from './log.ts';
 import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
+import { currentHandovers } from './sweep.ts';
 import { remoteCandidates } from './remote-workspace-sweep.ts';
 import { settleLeftWorkspace } from './runtime/standalone/archive.ts';
 import {
@@ -1213,6 +1214,11 @@ export function standaloneWorkspaceSweep(
     evidence.workspaceStore,
     now,
     deps.out,
+    deps.remoteCall,
+    () => {
+      if (!deps.program) throw Error('no handover directory');
+      return currentHandovers(deps.program, deps.paths.root);
+    },
   );
   const prior = fresh ? strings(state.remote) : {};
   const would = (one: Candidate) =>

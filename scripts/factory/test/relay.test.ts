@@ -23,6 +23,7 @@ import { testTempDir } from '../../testing/temp-dir.ts';
 import { standIn } from '../../testing/stand-in.ts';
 import {
   issueFetchGrant,
+  permitsFetch,
   issueGitProbe,
   permitsHead,
 } from '../relay/git-probe.ts';
@@ -646,6 +647,14 @@ test('reports an upstream refresh error without disclosing the installation path
 test('a workspace grant can fetch only its own project before the first turn and ends after the fetch', async () => {
   const { t, checkout, local, git, remote } = await gitFixture();
   const grant = issueFetchGrant(t.home, 'b1', 'factory');
+  expect(permitsFetch(t.home, 'b2', 'factory', grant.token)).toBe(false);
+  expect(permitsFetch(t.home, 'b1', 'factory', grant.token)).toBe(true);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120001);
+  try {
+    expect(permitsFetch(t.home, 'b1', 'factory', grant.token)).toBe(false);
+  } finally {
+    clock.mockRestore();
+  }
   try {
     await git(grant.token, 'clone', 'crewmill::factory', remote);
     expect(local(remote, 'rev-parse', 'HEAD')).toBe(

@@ -159,7 +159,10 @@ const COMMIT_SHA = /^[0-9a-f]{40}$/;
 const SLUG_PART = /^[A-Za-z0-9_.-]+$/;
 const ROSTER_ROLES: ReadonlySet<string> = new Set(Object.keys(ROW));
 
+import type { Call as RunnerCall } from './runtime/standalone/ssh.ts';
 export interface WorkspaceSweepDeps {
+  program?: string;
+  remoteCall?: (name: string) => RunnerCall;
   /** Installation resolved by the doctor, even for a secondary project. */
   installationHome?: string;
   /** Available only to a confirmed repair. */

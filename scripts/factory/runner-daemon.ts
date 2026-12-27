@@ -193,7 +193,7 @@ export function handler(
     throw Error('invalid disk limits');
   // A stop can arrive before the first launch, creating only fences.
   // Keep protecting cache and logs for any incomplete or unrecognised launch.
-  function onlyFences(session: string) {
+  function noLaunch(session: string) {
     const turns = join(folder(session), 'turns');
     check(turns);
     const keys = readdirSync(turns);
@@ -204,11 +204,16 @@ export function handler(
         if (String(Number(key)) !== key) return false;
         check(join(dir, 'cancelled'));
         const files = readdirSync(dir);
-        return files.length === 1 && files[0] === 'cancelled';
+        if (files.length === 1 && files[0] === 'cancelled') return true;
+        // failedStart leaves the launch input for a retry, but clears the
+        // pid and pending key. An incomplete or unknown turn still holds.
+        check(join(dir, 'launch'));
+        check(join(dir, 'pid'));
+        return files.includes('launch') && !files.includes('pid');
       })
     );
   }
-  function activePaths(worktrees = false) {
+  function activePaths(foldersOnly = false) {
     const active: string[] = [];
     host.poll([]);
     const sessions = join(home, 'sessions');
@@ -218,22 +223,31 @@ export function handler(
         try {
           const last = join(folder(session), 'last');
           check(last);
+          const pending = join(folder(session), 'pending');
+          check(pending);
           if (
-            existsSync(join(folder(session), 'pending')) ||
+            existsSync(pending) ||
             (!existsSync(last)
-              ? !onlyFences(session)
+              ? !noLaunch(session)
               : state({ session, n: Number(readFileSync(last, 'utf8')) })
                   .running)
           ) {
-            if (!worktrees) active.push(home);
+            if (!foldersOnly) active.push(home);
             else {
               const launch = join(
-                turnPath(session, Number(readFileSync(last, 'utf8'))),
+                turnPath(
+                  session,
+                  Number(
+                    readFileSync(existsSync(pending) ? pending : last, 'utf8'),
+                  ),
+                ),
                 'launch',
               );
               check(launch);
               const { cwd } = JSON.parse(readFileSync(launch, 'utf8'));
-              active.push(typeof cwd === 'string' ? cwd : home);
+              active.push(
+                typeof cwd === 'string' && resolve(cwd) === cwd ? cwd : home,
+              );
             }
           }
         } catch {
@@ -456,8 +470,7 @@ export function handler(
       }
       case 'scratch':
       case 'remove': {
-        const owners = () =>
-          activePaths(r.op === 'remove' && 'repository' in r.item);
+        const owners = () => activePaths(true);
         const active = runJob ? owners() : (r.active ?? owners());
         if (runJob) return runJob(home, { ...r, active });
         return r.op === 'scratch'

@@ -317,26 +317,23 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       }
       if (remote) {
         if (!remote.remove) throw Error('runner cannot remove worktrees');
-        let why = 'is in use or could not be removed';
+        let why: string;
         try {
-          const status = remote.git(record.cwd, [
-            'status',
-            '--porcelain=v1',
-            '--untracked-files=all',
-          ]);
-          if (status.code) throw Error('git status failed');
-          if (status.stdout) {
-            why = 'is dirty; commit or discard the changes and archive again';
-            throw Error(why);
+          const outcome = remote.remove({
+            path: record.cwd,
+            repository: record.repository!,
+          });
+          if (outcome !== 'dirty') {
+            save({ ...record, archivedAt: now().toISOString() });
+            return { removed: true };
           }
-          remote.remove({ path: record.cwd, repository: record.repository! });
+          why = 'is dirty; commit or discard the changes and archive again';
         } catch {
-          const reason = `the worktree ${record.cwd} on ${target} ${why}`;
-          save({ ...record, kept: { at: now().toISOString(), reason } });
-          return { removed: false, reason };
+          why = 'is in use or could not be removed';
         }
-        save({ ...record, archivedAt: now().toISOString() });
-        return { removed: true };
+        const reason = `the worktree ${record.cwd} on ${target} ${why}`;
+        save({ ...record, kept: { at: now().toISOString(), reason } });
+        return { removed: false, reason };
       }
       if (!existsSync(record.cwd)) {
         // Already gone (removed by hand): let git forget it, then record the archive.

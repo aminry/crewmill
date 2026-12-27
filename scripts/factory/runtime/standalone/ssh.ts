@@ -462,25 +462,36 @@ export function sshHost(
         stderr: answer.stderr,
       };
     },
-    scratchEntries() {
+    scratchEntries(skip) {
       const reply = call({ version: 1, op: 'scratch' });
-
       if (
         !object(reply) ||
         !Array.isArray(reply.scratch) ||
-        !Array.isArray(reply.worktrees) ||
-        !reply.worktrees.every((path) => child(path, 'worktrees')) ||
-        !reply.scratch.every(
-          (entry) =>
-            object(entry) &&
-            child(entry.path, 'scratch') &&
-            typeof entry.newest === 'number' &&
-            Number.isFinite(entry.newest) &&
-            (entry.keep === undefined || typeof entry.keep === 'string'),
-        )
+        !Array.isArray(reply.worktrees)
       )
         throw Error('invalid folder answer');
-      return { scratch: reply.scratch, worktrees: reply.worktrees };
+      const scratch: import('../../runner-folders.ts').FolderReading[] = [];
+      const worktrees: string[] = [];
+      for (const entry of reply.scratch) {
+        if (
+          object(entry) &&
+          child(entry.path, 'scratch') &&
+          typeof entry.newest === 'number' &&
+          Number.isFinite(entry.newest) &&
+          (entry.keep === undefined || typeof entry.keep === 'string')
+        ) {
+          scratch.push({
+            path: entry.path as string,
+            newest: entry.newest,
+            keep: entry.keep as string | undefined,
+          });
+        } else skip?.('unsafe scratch entry');
+      }
+      for (const path of reply.worktrees) {
+        if (child(path, 'worktrees')) worktrees.push(path);
+        else skip?.('unsafe worktree entry');
+      }
+      return { scratch, worktrees };
     },
     remove(item) {
       if (
@@ -491,6 +502,13 @@ export function sshHost(
       )
         throw Error('unsafe removal path');
       const reply = call({ version: 1, op: 'remove', item });
+      if (
+        object(reply) &&
+        reply.removed === false &&
+        reply.dirty === true &&
+        'repository' in item
+      )
+        return 'dirty';
       if (!object(reply) || reply.removed !== true)
         throw Error('runner refused removal');
     },

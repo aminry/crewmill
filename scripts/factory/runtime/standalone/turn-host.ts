@@ -127,9 +127,12 @@ export interface TurnHost {
   /** Git in a clone or worktree there. */
   git(cwd: string, args: readonly string[], token?: string): RunResult;
   /** A remote runner reports evidence. The installation applies its retention policy. */
-  scratchEntries?(): { scratch: FolderReading[]; worktrees: string[] };
+  scratchEntries?(skip?: (reason: string) => void): {
+    scratch: FolderReading[];
+    worktrees: string[];
+  };
   /** Revalidate the installation's choice on the runner before deleting. */
-  remove?(item: Removal): void;
+  remove?(item: Removal): void | 'dirty';
 }
 
 /**

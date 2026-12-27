@@ -16,7 +16,11 @@ import { dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createConnection, createServer, type Socket } from 'node:net';
-import { inspectFolders, removeFolder } from '../runner-folders.ts';
+import {
+  inspectFolders,
+  removeFolder,
+  workspaceGit,
+} from '../runner-folders.ts';
 import { handler, diskUsage, relayClients } from '../runner-daemon.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
 import { REMOTE_TURN_LIMITS } from '../runtime/standalone/remote-limits.ts';
@@ -174,6 +178,104 @@ it('keeps active scratch and refuses writes beyond the home', () => {
   expect(() => run({ version: 2, op: 'hello' })).toThrow();
 });
 
+it('a refused first start does not hold unrelated scratch or block worktree removal', () => {
+  const home = realpathSync(testTempDir('bad-start-'));
+  const run = handler(home, 100);
+  const folder = join(home, 'sessions', 'failed', 'turns', '1');
+  const stdin = join(folder, 'input');
+  const cwd = join(home, 'scratch', 'failed');
+  mkdirSync(cwd, { recursive: true });
+  const result = run({
+    version: 1,
+    op: 'start',
+    launch: {
+      session: 'failed',
+      n: 1,
+      folder,
+      stdin,
+      files: [{ path: stdin, text: '' }],
+      command: join(home, 'absent-cli'),
+      args: [stdin],
+      cwd,
+      variables: {},
+      turnVariables: {},
+      provider: Object.keys(STANDALONE_ADAPTERS)[0]!,
+    },
+  });
+  expect(result).toHaveProperty('error');
+  expect(existsSync(join(folder, 'launch'))).toBe(true);
+  expect(existsSync(join(folder, 'pid'))).toBe(false);
+  expect(run({ version: 1, op: 'upgrade-ready' })).toBe(true);
+  expect(run({ version: 1, op: 'scratch' })).toMatchObject({
+    scratch: [expect.not.objectContaining({ keep: 'a turn is running' })],
+  });
+  const item = {
+    path: join(home, 'worktrees', 'unused'),
+    repository: join(home, 'checkouts', 'repo'),
+  };
+  mkdirSync(item.repository, { recursive: true });
+  const git = (...args: string[]) => workspaceGit(home, item.repository, args);
+  expect(git('init', '-q').code).toBe(0);
+  expect(run({ version: 1, op: 'remove', item })).toEqual({ removed: true });
+});
+
+it('refuses an active, foreign, open or newly dirty linked worktree', () => {
+  const home = realpathSync(testTempDir('linked-'));
+  const repository = join(home, 'checkouts', 'project');
+  const path = join(home, 'worktrees', 'unclaimed');
+  const other = join(home, 'checkouts', 'other');
+  for (const folder of [repository, other, dirname(path)])
+    mkdirSync(folder, { recursive: true });
+  const git = (...args: string[]) =>
+    expect(workspaceGit(home, repository, args).code).toBe(0);
+  git('init', '-q');
+  git(
+    '-c',
+    'user.name=t',
+    '-c',
+    'user.email=t@example.com',
+    'commit',
+    '-qm',
+    'first',
+    '--allow-empty',
+  );
+  git('worktree', 'add', '-q', '--detach', path, 'HEAD');
+  const item = { path, repository };
+  const open = (file: string) => () => ({
+    code: 0,
+    stdout: 'n' + process.cwd() + '\nn' + file + '\n',
+    stderr: '',
+  });
+  expect(() =>
+    removeFolder(home, item, [join(path, 'child')], open(home)),
+  ).toThrow('worktree in use');
+  expect(() =>
+    removeFolder(home, { path, repository: other }, [], open(home)),
+  ).toThrow('foreign worktree');
+  expect(() =>
+    removeFolder(home, item, [], open(join(path, 'tracked'))),
+  ).toThrow('worktree open');
+  writeFileSync(join(path, 'late'), 'new');
+  expect(removeFolder(home, item, [], open(home))).toEqual({
+    removed: false,
+    dirty: true,
+  });
+  expect(existsSync(join(path, 'late'))).toBe(true);
+});
+
+it('a retry finishes an interrupted clone but refuses a different remote', () => {
+  const home = realpathSync(testTempDir('resume-'));
+  const checkout = join(home, 'checkouts', 'factory');
+  mkdirSync(checkout, { recursive: true });
+  const run = (...args: string[]) => workspaceGit(home, checkout, args);
+  expect(run('init', '-q').code).toBe(0);
+  const resume = () =>
+    workspaceGit(home, checkout, ['remote', 'get-url', 'origin'], 'grant');
+  expect(resume().stdout.trim()).toBe('crewmill::factory');
+  expect(run('remote', 'set-url', 'origin', 'crewmill::other').code).toBe(0);
+  expect(resume).toThrow('unexpected checkout origin');
+});
+
 it('reports nested checkouts and the newest change deep in scratch without following links', () => {
   const home = realpathSync(testTempDir('inspect-'));
   const scratch = join(home, 'scratch');
@@ -218,9 +320,23 @@ it('rechecks a scratch reading before removing just the chosen folder', () => {
     stdout: 'n' + process.cwd() + '\n',
     stderr: '',
   });
-  const read = () => inspectFolders(home, [], evidence).scratch[0]!;
+  const read = () =>
+    inspectFolders(home, [], evidence).scratch.find(
+      (one) => one.path === path,
+    )!;
   const first = read();
   expect(first.keep).toBeUndefined();
+  const unrelated = join(home, 'scratch', 'active');
+  mkdirSync(unrelated);
+  const readings = inspectFolders(
+    home,
+    [join(unrelated, 'nested')],
+    evidence,
+  ).scratch;
+  expect(readings.find((one) => one.path === unrelated)?.keep).toBe(
+    'a turn is running',
+  );
+  expect(readings.find((one) => one.path === path)?.keep).toBeUndefined();
   expect(() => removeFolder(home, first, [home], evidence)).toThrow(
     'scratch changed',
   );

@@ -144,6 +144,13 @@ function forms(path: string): string[] {
 }
 
 /** What says a folder is in use, or why the pass must not run. */
+export function currentHandovers(program: string, root: string) {
+  return (
+    handoverText(join(program, HANDOVER_DIR)) +
+    handoverText(join(root, HANDOVER_DIR), readSeatState(root) === null)
+  );
+}
+
 function handoverText(folder: string, optional = false) {
   let stat: Stats;
   try {
@@ -222,12 +229,7 @@ function gather(deps: SweepDeps): Evidence | string {
   if (git.code !== 0) return 'the git worktrees could not be read';
   let handovers: string;
   try {
-    const builder = handoverText(join(deps.program, HANDOVER_DIR));
-    const standing = handoverText(
-      join(deps.paths.root, HANDOVER_DIR),
-      readSeatState(deps.paths.root) === null,
-    );
-    handovers = builder + standing;
+    handovers = currentHandovers(deps.program, deps.paths.root);
   } catch {
     return 'the handovers could not be read';
   }
