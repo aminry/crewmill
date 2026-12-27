@@ -532,7 +532,12 @@ export class Supervisor {
 
   /** The turn a record names, as its host knows it. */
   private turnRef(record: SessionRecord): TurnRef {
-    return { session: record.id, n: record.turn!.n, pid: record.turn!.pid };
+    return {
+      session: record.id,
+      n: record.turn!.n,
+      pid: record.turn!.pid,
+      ...(record.files?.length ? { files: record.files } : {}),
+    };
   }
 
   private stopTurn(
@@ -810,7 +815,7 @@ export class Supervisor {
     const host = this.hosts.get(hostOf(record))!;
     const result = (() => {
       try {
-        return host.start(turn.starting!);
+        return host.start(turn.starting!, record.files);
       } catch (error) {
         if (error instanceof RunnerRefusal) return { error: error.message };
         throw error;

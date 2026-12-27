@@ -19,6 +19,8 @@ import {
   type ListScope,
   type LogMessage,
   type LogsOptions,
+  type HostPaths,
+  LOCAL_PATHS,
   type ProviderInfo,
   type RuntimeSession,
   type SendBehavior,
@@ -31,12 +33,15 @@ import {
   INSTALLATION_SETTINGS_FILE,
   listedHost,
   readInstallationSettings,
+  type RemoteHost,
 } from '../settings.ts';
 import { settleArchivedWorkspace, workspaceUsers } from './archive.ts';
 import type { ProviderAdapter } from './adapter.ts';
 import { STANDALONE_ADAPTERS } from './adapters.ts';
 import { readClaudeOutput } from './claude.ts';
 import { readRolesFile, roleConfig } from './roles.ts';
+import { sharedFilesRefusal } from './shared-files.ts';
+import { sshCall, sshHost, type Call } from './ssh.ts';
 import { createSessionStore, SESSION_ID, type SessionRecord } from './store.ts';
 import { quotaReadings } from './usage.ts';
 import { createWorkspaceStore } from './workspaces.ts';
@@ -52,6 +57,8 @@ export interface StandaloneRuntimeOptions {
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
   adapters?: Record<string, ProviderAdapter>;
+  /** How `paths` reaches a host's runner; omitted, over SSH (ssh.ts). */
+  remoteCall?: (host: RemoteHost) => Call;
 }
 
 const refuse = (message: string): never => {
@@ -261,6 +268,8 @@ export function createStandaloneRuntime(
       (!Number.isInteger(spec.waitSeconds) || spec.waitSeconds <= 0)
     )
       refuse('invalid waitSeconds');
+    const filesRefusal = sharedFilesRefusal(spec.files);
+    if (filesRefusal) refuse(filesRefusal);
     if (hostOf(spec) !== LOCAL_HOST) {
       if (typeof spec.workspace !== 'string' || !isAbsolute(spec.workspace))
         refuse('remote session requires an absolute runner folder');
@@ -303,6 +312,31 @@ export function createStandaloneRuntime(
   return {
     kind: 'standalone',
 
+    paths(host: string): HostPaths {
+      if (host === LOCAL_HOST) return LOCAL_PATHS;
+      let config: RemoteHost | undefined;
+      try {
+        config = listedHost(readInstallationSettings(options.home), host);
+      } catch (error) {
+        return refuse(`host ${host}: ${(error as Error).message}`);
+      }
+      if (!config)
+        refuse(
+          `no host ${JSON.stringify(host)} is listed in ${INSTALLATION_SETTINGS_FILE}`,
+        );
+      const call = (
+        options.remoteCall ??
+        ((one: RemoteHost) => sshCall(options.home, one, env))
+      )(config!);
+      try {
+        return sshHost(host, sessions, call).paths();
+      } catch (error) {
+        throw new RuntimeError(
+          `host ${host}: its runner did not say where its files are: ${(error as Error).message}`,
+        );
+      }
+    },
+
     providers(): ProviderInfo[] {
       return Object.values(adapters).map((adapter): ProviderInfo => {
         const availability = adapter.available(options.run, env);
@@ -332,6 +366,14 @@ export function createStandaloneRuntime(
         ...(hostOf(spec) !== LOCAL_HOST ? { host: hostOf(spec) } : {}),
         ...(place.workspaceId ? { workspaceId: place.workspaceId } : {}),
         env: sessionEnv,
+        ...(spec.files?.length
+          ? {
+              files: spec.files.map(({ path, direction }) => ({
+                path,
+                direction,
+              })),
+            }
+          : {}),
         ...(spec.interactive ? { interactive: true as const } : {}),
         // A CLI that takes no session ID up front names it in its first turn.
         provider: {

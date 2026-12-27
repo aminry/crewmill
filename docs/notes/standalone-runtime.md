@@ -93,6 +93,17 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 - The supervisor moves messages between a session's inbox and a turn's folder by rename at any time, while `crewmill` commands in other processes list and read the same folders.
   A reader skips a message file that is gone between the listing and its read (the move took it to the other folder), and a check for waiting work reads the inbox again after the turn's folder, so a message handed back in between is still seen.
 
+## Files a session shares with the factory
+
+- A spec declares every file outside the worktree that its prompt names (`SessionSpec.files`): a builder's slot handover as `both`, and a stopped session's saved handover and a bundle's members file as `in` (`slotFiles` in `task-runner.ts`).
+  A new file a prompt names on the installation goes in that list, and the prompt names it through `HostPaths.file`, or a session on a remote host is told a path it cannot open.
+- A session on a remote host opens a copy under its runner home's `shared/`, at the file's installation path below it (`runtime/standalone/shared-files.ts`).
+  Every start carries the installation's copies, and each poll brings back a `both` file the session changed, which the installation writes whole to its own path, never through a link there.
+- While a turn runs the session's copy wins, and between turns the installation's does.
+  A factory write to a shared file while a turn runs reaches the host only at the next start; when the session changes the file in that turn too, its copy replaces the factory's and the session's log says so.
+  So a factory writer of a shared file writes it between its session's turns; at the time of writing no factory code writes a slot's handover at all (issue 354 checked every writer).
+- A host's answer is untrusted: a copy for a path the poll did not ask about refuses the whole answer, and a link, a non-regular file or one over the size limit is refused for that file alone, with one log line a turn.
+
 ## Who a caller is
 
 - Read the caller's session through `callerSessionId` and decide a lead-only command with `leadOrOwner` (`scripts/factory/lead-check.ts`), never from `PASEO_AGENT_ID` alone.
