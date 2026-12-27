@@ -1,8 +1,8 @@
 /**
  * Times as the owner reads them: clock times in their own time zone, and
- * relative times ("5 min ago", "in 1 h 20 min"). The page's small clock
- * script (`public/client.js`) repeats `ago` and `until` so relative times stay
- * true between updates; `test/format.test.ts` keeps the two in step.
+ * relative times ("5 min ago", "in 1 h 20 min"). The server and the app's
+ * bundle both use these, so the page's clock keeps relative times true
+ * between updates with the same words the server chose.
  */
 
 export const DEFAULT_TIME_ZONE = 'America/Los_Angeles';

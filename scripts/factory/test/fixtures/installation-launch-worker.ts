@@ -64,7 +64,7 @@ const config = JSON.parse(
 const NOW = '2026-12-10T10:00:00Z';
 const SONNET: Entry = {
   provider: 'claude',
-  model: 'claude-sonnet-5-5',
+  model: 'claude-sonnet-5-6',
   thinking: 'high',
   mode: 'auto',
 };
@@ -182,7 +182,7 @@ const run: Runner = (command, args): RunResult => {
       const labels = parseLabels(args);
       const workspaceId = flagValue(args, '--workspace');
       const provider =
-        flagValue(args, '--provider') ?? 'claude/claude-sonnet-5-5';
+        flagValue(args, '--provider') ?? 'claude/claude-sonnet-5-6';
       const name =
         flagValue(args, '--title') ??
         `${TASK_PROJECT.prefix} ${labels.role ?? ''}`;
@@ -210,7 +210,7 @@ const run: Runner = (command, args): RunResult => {
           Id: args[1],
           Name: target?.name ?? 'agent',
           Mode: 'auto',
-          Model: 'claude-sonnet-5-5',
+          Model: 'claude-sonnet-5-6',
           Cwd: config.checkout ?? config.scratch,
           Archived: !target,
           CreatedAt: NOW,

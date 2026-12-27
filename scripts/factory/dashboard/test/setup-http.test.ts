@@ -16,6 +16,8 @@ import { Store } from '../src/store.ts';
 import { NOW } from './fixtures/tonight.ts';
 import { SETUP_PLAN } from './fixtures/setup-plan.ts';
 import { testTempDir } from '../../../testing/temp-dir.ts';
+import { bundle } from './bundle.ts';
+import { appOf, bootOf, setupHtml } from './page.tsx';
 
 const here = import.meta.dirname;
 let dashboard: Dashboard | undefined;
@@ -68,6 +70,7 @@ async function start(
       : { localPort: 0 },
     ...(tailnet ? { tailnetOrigin: TAILNET_ORIGIN } : {}),
     publicDir: join(here, '../public'),
+    bundle,
     pollMs: 60_000,
     heartbeatMs: 60_000,
   });
@@ -128,11 +131,16 @@ describe('the setup page', () => {
     expect(page.headers['content-type']).toBe('text/html; charset=utf-8');
     expect(page.headers['content-security-policy']).toBe(CSP);
     expect(page.headers['cache-control']).toBe('no-store');
-    expect(page.body).toContain('data-state="unread"');
+    expect(bootOf(page.body).config.setup).toBe(true);
+    expect(JSON.parse((await call('/api/setup')).body).state).toBe('unread');
     // Opening the page reads nothing: only the page's own POST does.
     expect(held.pending).toHaveLength(0);
-    expect((await call('/')).body).toContain('href="/setup"');
-    const script = await call('/assets/setup.js');
+    const app = appOf((await call('/')).body);
+    expect(app).toContain('href="/setup"');
+    // One project: no select, and the brand keeps its name.
+    expect(app).toContain('<header class="bar">');
+    expect(app).not.toContain('project-pick');
+    const script = await call('/assets/app.js');
     expect(script.status).toBe(200);
     expect(script.headers['content-type']).toBe(
       'text/javascript; charset=utf-8',
@@ -157,10 +165,10 @@ describe('the setup page', () => {
     await new Promise((resolve) => setImmediate(resolve));
     const view = JSON.parse((await call('/api/setup')).body);
     expect(view.state).toBe('ok');
-    expect(view.html).toContain('class="sheet setup-step"');
-    const page = await call('/setup');
-    expect(page.body).toContain('data-state="ok"');
-    expect(page.body).toContain('GitHub POST repos/example/shop/labels');
+    const html = setupHtml(view);
+    expect(html).toContain('class="sheet setup-step"');
+    expect(html).toContain('data-state="ok"');
+    expect(html).toContain('GitHub POST repos/example/shop/labels');
 
     // A failed read replaces the plan: the error shows, and no stale steps.
     expect((await refresh()).status).toBe(202);
@@ -172,8 +180,8 @@ describe('the setup page', () => {
     await new Promise((resolve) => setImmediate(resolve));
     const failed = JSON.parse((await call('/api/setup')).body);
     expect(failed.state).toBe('error');
-    expect(failed.html).toContain('setup: gh is not logged in');
-    expect(failed.html).not.toContain('setup-step');
+    expect(setupHtml(failed)).toContain('setup: gh is not logged in');
+    expect(setupHtml(failed)).not.toContain('setup-step');
   });
 
   test('refuses a refresh from any other page, and a GET does not read', async () => {
@@ -213,12 +221,14 @@ describe('the setup page', () => {
     expect(held.pending).toHaveLength(0);
     expect((await tailnet(OWNER)).status).toBe(202);
     expect(held.pending).toHaveLength(1);
-    const page = await call('/setup', {
-      port: tailnetPort,
-      headers: { Host: 'mac.example.ts.net', 'Tailscale-User-Login': OWNER },
-    });
+    const headers = {
+      Host: 'mac.example.ts.net',
+      'Tailscale-User-Login': OWNER,
+    };
+    const page = await call('/setup', { port: tailnetPort, headers });
     expect(page.status).toBe(200);
-    expect(page.body).toContain('data-state="running"');
+    const view = await call('/api/setup', { port: tailnetPort, headers });
+    expect(JSON.parse(view.body).state).toBe('running');
   });
 
   test('is per project, and missing where the project has no plan', async () => {
@@ -226,12 +236,16 @@ describe('the setup page', () => {
     await start([{ id: 'shop', setup: plans(shop.run) }, { id: 'blog' }]);
     const page = await call('/setup?project=shop');
     expect(page.status).toBe(200);
-    expect(page.body).toContain('data-project="shop"');
-    expect(page.body).toContain('href="/setup?project=blog"');
-    expect((await call('/?project=shop')).body).toContain(
+    expect(bootOf(page.body).config.project).toBe('shop');
+    expect(appOf(page.body, '/setup?project=shop')).toContain(
+      '<option value="blog">blog (3 waiting)</option>',
+    );
+    expect(appOf((await call('/?project=shop')).body)).toContain(
       'href="/setup?project=shop"',
     );
-    expect((await call('/?project=blog')).body).not.toContain('setup-link');
+    const blog = (await call('/?project=blog')).body;
+    expect(bootOf(blog).config.setup).toBe(false);
+    expect(appOf(blog)).not.toContain('href="/setup');
     expect((await call('/setup?project=blog')).status).toBe(404);
     expect((await call('/api/setup?project=blog')).status).toBe(404);
     expect((await call('/setup?project=nope')).status).toBe(404);

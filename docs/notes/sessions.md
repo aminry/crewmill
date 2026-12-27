@@ -52,6 +52,11 @@ When retiring a seat for good, verify that its worktree is clean and its commits
 Check for other live agents and local changes before any bulk cleanup.
 An audit found dozens of workspaces still holding worktrees after the agents had been archived.
 
+A finished builder may leave a draft even after a squash merge deletes the remote branch.
+Recycle verifies the exact merged head, moves untracked files outside the worktree and logs their names and location.
+For a workspace listed by `crewmill doctor`, check the local branch, the remote tip and the issue comment before resolving the hold.
+A rejected push can leave a clean worktree with a local WIP commit that still needs publishing.
+
 ## Reorient after Claude Code compaction
 
 When a seat appears in the factory home's `autocompact-roles`, the Claude Code hook resolves the Paseo role, names the checkout rules and handover, and asks the seat to check live state.

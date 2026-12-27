@@ -874,8 +874,8 @@ export function slotPrompt(options: SlotPrompt): string {
     (options.recovery
       ? 'Continue the adopted pull request and answer the review verdicts, queue failures and landing notice that come to you as messages. '
       : 'Build it, open its pull request, and answer the review verdicts, queue failures and landing notice that come to you as messages. ' +
-        'Open builder drafts with `crewmill-task pr-open <branch> --title <title> --body-file <file>` (add `--repo factory` for a factory PR). ') +
-    `Edit descriptions with \`crewmill-task pr-edit <pr:N|factory-pr:N> --body-file <file>\`. Both commands stamp the owner markers from your ${options.runtime === 'standalone' ? '' : 'Paseo '}session.`;
+        'Open builder drafts with `crewmill-task pr-open <branch> --title <title>` (add `--repo factory` for a factory PR). ') +
+    `Edit descriptions with \`crewmill-task pr-edit <pr:N|factory-pr:N>\`. Both read your description from $FACTORY_SCRATCH/pr-body-$${options.runtime === 'standalone' ? 'CREWMILL_SESSION_ID' : 'PASEO_AGENT_ID'}.md outside the worktree. Both commands stamp the owner markers from your ${options.runtime === 'standalone' ? '' : 'Paseo '}session.`;
   const checkRequest =
     options.checkRequest === undefined ? CHECK_REQUEST : options.checkRequest;
   // Under a check request the heavy checks run only when asked (check-request.ts).
@@ -1008,7 +1008,7 @@ export interface TaskCost {
   };
   slot: string;
   issue: string | null;
-  /** The provider and model Paseo lists for the session (`claude`, `claude-sonnet-5-5`), or null. */
+  /** The provider and model Paseo lists for the session (`claude`, `claude-sonnet-5-6`), or null. */
   provider: string | null;
   model: string | null;
   /** Paseo dollars or the priced Codex subtotal at archive time. Null when unknown. */

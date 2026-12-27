@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { installationName, withName } from './installation.ts';
@@ -63,6 +63,16 @@ switch (process.argv[2]) {
     // Exercise module loading without depending on the current product config.
     for (const dependency of Object.keys(manifest.dependencies)) {
       await import(dependency);
+    }
+    // The dashboard bundles its page from the release's sources when it
+    // starts, with only the production dependencies installed here: a page
+    // that does not build would take the dashboard down on its restart.
+    const bundle = new URL('./dashboard/src/bundle.ts', import.meta.url);
+    if (existsSync(bundle)) {
+      const { bundleUi } = (await import(
+        bundle.href
+      )) as typeof import('./dashboard/src/bundle.ts');
+      await bundleUi();
     }
     break;
   }

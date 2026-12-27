@@ -416,6 +416,7 @@ function fixture(repo = PRODUCT.repo, archived = repo === FACTORY.repo) {
       env: {
         FACTORY_AGENT_ROLE: identity.role,
         PASEO_AGENT_ID: identity.session,
+        FACTORY_SCRATCH: paths.root,
       },
       out: (text) => messages.push(text),
       err: (text) => messages.push(text),
@@ -620,6 +621,20 @@ test('keeps interactive collection read-only and refuses repair when Paseo is un
   replay.collectNow();
   expect(replay.pull.body).toBe(body(mistyped));
   expect(replay.writes).toEqual([]);
+});
+
+test('builder opens and edits read the current session draft in scratch', () => {
+  const replay = fixture();
+  const file = join(replay.paths.root, `pr-body-${claimant}.md`);
+  writeFileSync(file, prose);
+  expect(
+    replay.command('pr-open', frontendBranch, '--title', 'One header'),
+  ).toBe(0);
+  expect(replay.writes[0]?.payload.body).toContain(prose);
+  replay.pull.body = stamped(claimant);
+  writeFileSync(file, 'Updated description.\n\nRefs: issue 4566');
+  expect(replay.command('pr-edit', 'pr:4601')).toBe(0);
+  expect(replay.pull.body).toContain('Updated description.');
 });
 
 test('builder PR commands reject a mistyped owner and stamp opens and edits from the session', () => {
