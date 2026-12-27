@@ -195,6 +195,21 @@ test.each([
   expect(current(paths).subjects['pr:4601']).toBeUndefined();
 });
 
+test('a worktree on a remote host is checked by the head its relay client sends, not the checkout here', () => {
+  // The checkout the relay runs in is dirty and elsewhere: it is not the
+  // session's worktree, so git is not asked.
+  const world = fixture({ dirty: ' M a.ts\n', local: next });
+  expect(world.ask(label, 'pr:4601', '--worktree-head', head)).toBe(0);
+  expect(world.calls.filter(([command]) => command === 'git')).toEqual([]);
+  expect(
+    current(world.paths).subjects['pr:4601']?.fields.checks_requested_head,
+  ).toBe(head);
+  const behind = fixture();
+  expect(behind.ask(label, 'pr:4601', '--worktree-head', next)).toBe(1);
+  expect(behind.err.join('\n')).toContain('push your commits');
+  expect(writes(behind.calls)).toEqual([]);
+});
+
 test('a project without the setting refuses and reads nothing', () => {
   const { ask, calls, err } = fixture();
   expect(ask(null)).toBe(1);

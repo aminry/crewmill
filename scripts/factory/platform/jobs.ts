@@ -24,7 +24,7 @@ export type OptionalJobId = (typeof OPTIONAL_JOBS)[number];
 export type JobId = CoreJobId | OptionalJobId;
 
 /** The optional jobs the lead installs by hand, which setup leaves alone. */
-export const MANUAL_JOBS = ['contract-runs', 'resets'] as const;
+export const MANUAL_JOBS = ['contract-runs', 'resets', 'relay'] as const;
 export type ManualJobId = (typeof MANUAL_JOBS)[number];
 
 export type FactoryJobId = JobId | ManualJobId;
@@ -225,6 +225,19 @@ export const FACTORY_JOBS: readonly FactoryJob[] = [
     remove: UNINSTALL,
     product: true,
     agents: [{ name: 'resets', modeEnv: 'FACTORY_RESETS' }],
+  },
+  {
+    // The command relay for the turns on remote hosts (relay/server.ts),
+    // for a standalone installation that lists hosts; the hosts setup step
+    // installs it once it has a host to serve.
+    id: 'relay',
+    category: 'optional',
+    installer: 'relay/install.sh',
+    install: ['on'],
+    remove: UNINSTALL,
+    product: true,
+    runtime: 'standalone',
+    agents: [{ name: 'relay' }],
   },
 ];
 

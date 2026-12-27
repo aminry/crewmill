@@ -24,9 +24,11 @@
 // - Every spawn, signal, process listing and git call goes through the
 //   supervisor's turn host (turn-host.ts): the installation's own, or, in a
 //   later step, a remote host's runner.
+import { randomBytes } from 'node:crypto';
 import { readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { takeLock } from '../../lock.ts';
+import { relayTokenHash as tokenHash } from '../../relay/protocol.ts';
 import type { Runner } from '../../runner.ts';
 import { readInstallationSettings, type RemoteHost } from '../settings.ts';
 import { RunnerRefusal, sshHost, sshCall, type Call } from './ssh.ts';
@@ -58,6 +60,7 @@ import {
 import {
   createLocalTurnHost,
   launchVariables,
+  LOCAL_HOST,
   sessionVariables,
   STOP_GRACE_MS,
   type TurnHost,
@@ -878,6 +881,15 @@ export class Supervisor {
     // the allow-listed ones, so the supervisor's environment and the spec's
     // other variables stay on the installation.
     const variables = launchVariables(host, sessionVariables(record));
+    // A turn on a remote host reaches the installation only through the
+    // relay, with a token of its own that the record holds as a hash: the
+    // relay serves it only while this turn runs (relay/server.ts). The
+    // record keeps the token itself only in the start it may send again.
+    let relayTokenHash: string | undefined;
+    if (host.name !== LOCAL_HOST) {
+      variables.CREWMILL_RELAY_TOKEN = randomBytes(32).toString('base64url');
+      relayTokenHash = tokenHash(variables.CREWMILL_RELAY_TOKEN);
+    } else delete variables.CREWMILL_RELAY_TOKEN;
     const hostRefusal = host.refusal(adapter.provider, variables);
     if (hostRefusal) return this.hold(record, hostRefusal);
     const roleRefusal = adapter.roleRefusal(role);
@@ -951,6 +963,7 @@ export class Supervisor {
             n,
             pid: 0,
             starting: launch,
+            ...(relayTokenHash ? { relayTokenHash } : {}),
             startedAt: at.toISOString(),
             deadline: new Date(
               at.getTime() + role.turnMinutes * 60000,
@@ -993,6 +1006,7 @@ export class Supervisor {
         deadline: new Date(
           startedAt.getTime() + role.turnMinutes * 60_000,
         ).toISOString(),
+        ...(relayTokenHash ? { relayTokenHash } : {}),
       },
       lastActivityAt: startedAt.toISOString(),
     }));

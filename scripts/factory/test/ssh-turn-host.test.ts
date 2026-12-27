@@ -8,7 +8,13 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
-import { sshHost, sshCall } from '../runtime/standalone/ssh.ts';
+import {
+  masterUp,
+  sshCall,
+  sshHost,
+  sshTarget,
+} from '../runtime/standalone/ssh.ts';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
@@ -75,7 +81,7 @@ test.each([
   ).toBe(false);
 });
 
-test('strict SSH uses only installation pins and rotates the master after trust', () => {
+test("strict SSH uses only installation pins, only over the relay's master, and rotates the master after trust", async () => {
   const home = testTempDir('ssh-pins-');
   const dir = join(home, 'hosts');
   mkdirSync(dir);
@@ -88,27 +94,47 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
 `,
     { mode: 0o700 },
   );
+  const masters: ChildProcess[] = [];
+  /**
+   * The relay's master for a host: a socket at its control path
+   * (relay/link.ts), which is relative to the hosts folder, as ssh's is.
+   */
+  const up = async (h: string, c: typeof config) => {
+    const { dir: at, control } = sshTarget(h, c);
+    if (masterUp(at, control)) return;
+    const master = spawn(
+      process.execPath,
+      ['-e', "require('net').createServer().listen(process.argv[1])", control],
+      { cwd: at, stdio: 'ignore' },
+    );
+    masters.push(master);
+    while (!masterUp(at, control))
+      await new Promise((done) => setTimeout(done, 20));
+  };
   const before = process.env.PATH;
+  const config = {
+    name: 'build',
+    ssh: 'build',
+    maxTurns: 1,
+    roles: ['review' as const],
+    providers: ['claude'],
+  };
   try {
     process.env.PATH = home + ':' + before;
-    const config = {
-      name: 'build',
-      ssh: 'build',
-      maxTurns: 1,
-      roles: ['review' as const],
-      providers: ['claude'],
-    };
     const call = sshCall(home, config);
     const args = () => call({ version: 1, op: 'hello' }) as string[];
     expect(args).toThrow();
     writeFileSync(pin, 'original');
+    // With no master the relay holds, no call reaches ssh at all.
+    expect(args).toThrow(/the relay holds no connection/);
+    await up(home, config);
     const first = args();
     expect(first).toEqual(
       expect.arrayContaining([
         'StrictHostKeyChecking=yes',
         'GlobalKnownHostsFile=none',
         'UserKnownHostsFile="' + pin + '"',
-        'ControlMaster=auto',
+        'ControlMaster=no',
         'BatchMode=yes',
         'ForwardAgent=no',
         'ForwardX11=no',
@@ -121,20 +147,28 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
         'ServerAliveCountMax=2',
       ]),
     );
+    // A call never opens or keeps a master of its own.
+    expect(first.some((a) => a.startsWith('ControlPersist='))).toBe(false);
+    expect(first).not.toContain('ControlMaster=auto');
     const control = () => args().find((a) => a.startsWith('ControlPath='));
     const initial = control();
     expect(control()).toBe(initial);
     writeFileSync(pin, 'replacement');
+    // A new pin names a new master, which the relay has not opened yet.
+    expect(args).toThrow(/the relay holds no connection/);
+    await up(home, config);
     expect(control()).not.toBe(initial);
     expect(statSync(dir).mode & 0o777).toBe(0o700);
-    const pathFor = (name: string, ssh: string) =>
-      (
+    const pathFor = async (name: string, ssh: string) => {
+      await up(home, { ...config, name, ssh });
+      return (
         sshCall(home, { ...config, name, ssh })({
           version: 1,
           op: 'hello',
         }) as string[]
       ).find((a) => a.startsWith('ControlPath='));
-    expect(pathFor('a', 'bc')).not.toBe(pathFor('ab', 'c'));
+    };
+    expect(await pathFor('a', 'bc')).not.toBe(await pathFor('ab', 'c'));
     writeFileSync(bin, '#!/bin/sh\nexit 255\n');
     expect(args).toThrow(/connection failed/);
     const other = join(home, 'other');
@@ -147,6 +181,7 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
     );
   } finally {
     process.env.PATH = before;
+    for (const master of masters) master.kill();
   }
 });
 

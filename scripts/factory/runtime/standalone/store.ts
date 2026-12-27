@@ -56,6 +56,11 @@ export interface ActiveTurn {
   startedAt: string;
   /** When the role's time limit ends the turn. */
   deadline: string;
+  /**
+   * The sha256 of the turn's `CREWMILL_RELAY_TOKEN`, on a remote host: the
+   * relay serves a request only for the running turn whose token it is.
+   */
+  relayTokenHash?: string;
   /** Set once the supervisor sent the group SIGTERM, and why. */
   stopping?: { at: string; why: 'interrupted' | 'timed-out' | 'archived' };
 }

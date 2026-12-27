@@ -93,6 +93,16 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 - The supervisor moves messages between a session's inbox and a turn's folder by rename at any time, while `crewmill` commands in other processes list and read the same folders.
   A reader skips a message file that is gone between the listing and its read (the move took it to the other folder), and a check for waiting work reads the inbox again after the turn's folder, so a message handed back in between is still seen.
 
+## Remote hosts and the relay
+
+- Only the relay opens a host's SSH master; every other call passes `ControlMaster=no` and first checks that the control socket is there (`masterUp`).
+  With no control socket, `ControlMaster=no` quietly opens a direct connection, which works but carries no relay forward, so a turn started over it could not reach the relay.
+- A Unix socket's path is at most 103 bytes on macOS (107 on Linux), and `listen` fails with `EINVAL`: the relay refuses a longer path with its own message, ssh is run from the hosts folder with a relative `ControlPath`, and tests use a short home (`testTempDir('r-')`) and short host names.
+- Node runs the factory's `.ts` files with `--experimental-strip-types`, which refuses syntax that needs code generated (a constructor's parameter properties, `enum`, `namespace`) with `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`, only once the module loads.
+  vitest transpiles them and passes, so `tsconfig.json` sets `erasableSyntaxOnly`, and `pnpm typecheck` reports them (TS1294).
+- A relayed command must not read the installation's working folder for the session: `gh` forms that infer the branch get the session's branch from its workspace record, and `crewmill-task request-checks` takes the worktree's head as `--worktree-head` from the client.
+- Rehearse the relay with a stand-in `ssh` that runs `crewmill-runner call` locally and forwards `-O forward -R` with a small socket proxy, a scratch installation and a hand-written turn record, and the clients in the runner home's `bin/` run with `env -i` and only the token: it shows the clients, the policy, the drain and reopen and an ended turn's refusal without starting a provider turn.
+
 ## Who a caller is
 
 - Read the caller's session through `callerSessionId` and decide a lead-only command with `leadOrOwner` (`scripts/factory/lead-check.ts`), never from `PASEO_AGENT_ID` alone.

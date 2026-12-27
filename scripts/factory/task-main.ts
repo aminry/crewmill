@@ -204,6 +204,7 @@ const VALUED = new Set([
   'base',
   'head',
   'gate',
+  'worktree-head',
 ]);
 
 const FLAGS = new Set(['force']);
@@ -938,8 +939,15 @@ export function run(argv: string[], io: Io): number {
       throw new Usage('--body-file, --repo and --base are for PR descriptions');
     if (verb === 'request-checks') {
       const [, pr] = /^pr:([1-9]\d{0,6})$/.exec(first ?? '') ?? [];
-      if (!pr || second || parsed.options.size)
-        throw new Usage('request-checks takes <pr:N>');
+      const worktreeHead = one(parsed, 'worktree-head');
+      if (
+        !pr ||
+        second ||
+        [...parsed.options.keys()].some((key) => key !== 'worktree-head')
+      )
+        throw new Usage(
+          'request-checks takes <pr:N> [--worktree-head <sha>] (the relay client sends the head of a worktree on a remote host)',
+        );
       // The pull request's owner asks, whatever its role: the command checks
       // the live owner marker against this session.
       return requestChecks({
@@ -948,6 +956,7 @@ export function run(argv: string[], io: Io): number {
         by,
         session: callerSessionId(io.env)!,
         pr: Number(pr),
+        ...(worktreeHead === undefined ? {} : { worktreeHead }),
         now,
         sleep: io.sleep ?? sleepSync,
         out: io.out,

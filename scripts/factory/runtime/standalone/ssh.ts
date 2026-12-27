@@ -7,6 +7,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  lstatSync,
   openSync,
   mkdirSync,
   readFileSync,
@@ -41,85 +42,155 @@ function pins(path: string) {
 
 export class RunnerRefusal extends Error {}
 
-export function sshCall(
+/**
+ * How the installation reaches a host over SSH: the folder its connections
+ * run in (`hosts/` in the home, which holds the installation's own pins), the
+ * master's control socket there, named after the home, the host, the
+ * installation and the pinned keys (a new pin names a new master), and the
+ * options every connection takes: only the installation's pins, checked
+ * strictly, and nothing of the operator's agent, display or local commands.
+ */
+export function sshTarget(
   home: string,
   host: RemoteHost,
   env: NodeJS.ProcessEnv = process.env,
-): Call {
+): { dir: string; control: string; options: string[] } {
   const dir = join(home, 'hosts');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   const quote = (path: string) =>
     '"' + path.replaceAll('%', '%%').replaceAll('"', '\\"') + '"';
-  return (request) => {
-    const pin = join(dir, 'known_hosts');
-    const stamp = createHash('sha256')
-      .update(
-        JSON.stringify([home, host.name, host.ssh, installationName(env)]),
-      )
-      .update(pins(pin))
-      .digest('hex')
-      .slice(0, 32);
-    const { status, stdout } = spawnSync(
-      'ssh',
-      [
-        '-o',
-        'BatchMode=yes',
-        '-o',
-        'ForwardAgent=no',
-        '-o',
-        'ForwardX11=no',
-        '-o',
-        'ClearAllForwardings=yes',
-        '-o',
-        'PermitLocalCommand=no',
-        '-o',
-        'RequestTTY=no',
-        '-o',
-        'ServerAliveInterval=2',
-        '-o',
-        'ServerAliveCountMax=2',
-
-        '-o',
-        'VerifyHostKeyDNS=no',
-        '-o',
-        'CheckHostIP=no',
-        '-o',
-        'StrictHostKeyChecking=yes',
-        '-o',
-        'GlobalKnownHostsFile=none',
-        '-o',
-        'UpdateHostKeys=no',
-        '-o',
-        'UserKnownHostsFile=' + quote(pin),
-        '-o',
-        'ControlMaster=auto',
-        '-o',
-        'ControlPersist=60',
-        '-o',
-        'ControlPath=' + stamp,
-        '-o',
-        'ConnectTimeout=4',
-        '--',
-        host.ssh,
-        'crewmill-runner call ' + (installationName(env) ?? 'default'),
-      ],
-      {
-        cwd: dir,
-        input: JSON.stringify(request) + '\n',
-        encoding: 'utf8',
-        timeout: 10000,
-        maxBuffer: 32 * 1024 * 1024,
-      },
-    );
-    if (status !== 0) throw Error('runner connection failed');
-    const reply = JSON.parse(stdout);
-    if (!object(reply)) throw Error('invalid runner reply');
-    if (!Object.hasOwn(reply, 'result'))
-      throw new RunnerRefusal('runner refused request');
-    return reply.result;
+  const pin = join(dir, 'known_hosts');
+  const control = createHash('sha256')
+    .update(JSON.stringify([home, host.name, host.ssh, installationName(env)]))
+    .update(pins(pin))
+    .digest('hex')
+    .slice(0, 32);
+  return {
+    dir,
+    // Relative to `dir`, so the socket's path stays within the length a
+    // Unix socket's name may have.
+    control,
+    options: [
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'ForwardAgent=no',
+      '-o',
+      'ForwardX11=no',
+      '-o',
+      'PermitLocalCommand=no',
+      '-o',
+      'RequestTTY=no',
+      '-o',
+      'VerifyHostKeyDNS=no',
+      '-o',
+      'CheckHostIP=no',
+      '-o',
+      'StrictHostKeyChecking=yes',
+      '-o',
+      'GlobalKnownHostsFile=none',
+      '-o',
+      'UpdateHostKeys=no',
+      '-o',
+      'UserKnownHostsFile=' + quote(pin),
+      '-o',
+      'ControlPath=' + control,
+      '-o',
+      'ConnectTimeout=4',
+    ],
   };
 }
+
+/** Whether the relay's master connection to a host is up: its control socket is there. */
+export function masterUp(dir: string, control: string): boolean {
+  return (
+    lstatSync(join(dir, control), { throwIfNoEntry: false })?.isSocket() ??
+    false
+  );
+}
+
+/**
+ * The command line of one call to a host's runner, over the master
+ * connection the relay holds (relay/link.ts) and never one of its own.
+ */
+export function runnerCallCommand(
+  home: string,
+  host: RemoteHost,
+  env: NodeJS.ProcessEnv = process.env,
+): { dir: string; control: string; args: string[] } {
+  const { dir, control, options } = sshTarget(home, host, env);
+  return {
+    dir,
+    control,
+    args: [
+      ...options,
+      '-o',
+      'ClearAllForwardings=yes',
+      '-o',
+      'ServerAliveInterval=2',
+      '-o',
+      'ServerAliveCountMax=2',
+      '-o',
+      'ControlMaster=no',
+      '--',
+      host.ssh,
+      'crewmill-runner call ' + (installationName(env) ?? 'default'),
+    ],
+  };
+}
+
+/** A runner's answer, read: its result, or a refusal. */
+export function runnerReply(stdout: string): unknown {
+  const reply = JSON.parse(stdout);
+  if (!object(reply)) throw Error('invalid runner reply');
+  if (!Object.hasOwn(reply, 'result'))
+    throw new RunnerRefusal('runner refused request');
+  return reply.result;
+}
+
+/**
+ * Calls to a host's runner, each one short request over the master
+ * connection the relay holds, so a turn never starts on a host whose relay
+ * forward is down: with no master, a call fails and the host counts as
+ * unreachable.
+ */
+export function sshCall(
+  home: string,
+  host: RemoteHost,
+  env: NodeJS.ProcessEnv = process.env,
+): Call {
+  return (request) => {
+    const { dir, control, args } = runnerCallCommand(home, host, env);
+    if (!masterUp(dir, control))
+      throw Error('runner connection failed: the relay holds no connection');
+    const { status, stdout } = spawnSync('ssh', args, {
+      cwd: dir,
+      input: JSON.stringify(request) + '\n',
+      encoding: 'utf8',
+      timeout: 10000,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    if (status !== 0) throw Error('runner connection failed');
+    return runnerReply(stdout);
+  };
+}
+
+/** The runner's home on its host, from its `hello` answer, checked. */
+export function checkedRunnerHome(hello: unknown): string {
+  if (
+    !object(hello) ||
+    hello.version !== 1 ||
+    typeof hello.home !== 'string' ||
+    !/^\/[\w./ -]+$/.test(hello.home) ||
+    hello.home.includes('..')
+  )
+    throw Error('invalid runner home');
+  return hello.home;
+}
+
+const runnerHome = (call: Call) =>
+  checkedRunnerHome(call({ version: 1, op: 'hello' }));
 
 function bytes(value: unknown) {
   if (typeof value !== 'string' || value.length > 87384)
@@ -137,21 +208,7 @@ export function sshHost(
 ): TurnHost {
   let root: string;
   function home() {
-    if (!root) {
-      const hello = call({ version: 1, op: 'hello' }) as {
-        home: string;
-        version: number;
-      };
-      if (
-        !object(hello) ||
-        hello.version !== 1 ||
-        typeof hello.home !== 'string' ||
-        !/^\/[\w./ -]+$/.test(hello.home) ||
-        hello.home.includes('..')
-      )
-        throw Error('invalid runner home');
-      root = hello.home;
-    }
+    if (!root) root = runnerHome(call);
     return root;
   }
   const sessionFolder = (id: string) => join(home(), 'sessions', id);
