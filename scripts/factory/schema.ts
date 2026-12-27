@@ -263,6 +263,7 @@ export const COLLECTOR_FIELDS = new Set([
   // The closed sessions Paseo still lists, by role (collectors/local.ts).
   'closed_sessions',
   'listed_sessions',
+  'session_details',
   'status',
   'pid',
   'command',

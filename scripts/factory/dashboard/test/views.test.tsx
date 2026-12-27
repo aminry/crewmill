@@ -13,6 +13,7 @@ import { buildModel } from '../src/model.ts';
 import { buildViews } from '../src/views.ts';
 import type { TruthReport } from '../src/truth.ts';
 import type { ViewData } from '../ui/data.ts';
+import { AgentsView } from '../ui/agents.tsx';
 import { ActivityView } from '../ui/activity.tsx';
 import { ControlView } from '../ui/control.tsx';
 import { InboxView } from '../ui/inbox.tsx';
@@ -141,4 +142,79 @@ describe('the shell shows everything the earlier views showed', () => {
       expect(missing).toEqual([]);
     });
   }
+});
+
+test('Agents keeps concurrent sessions distinct with their own tasks and costs', () => {
+  const state = variant('tonight')!.state;
+  const session = {
+    id: '12345678-1111-4222-8333-444444444444',
+    status: 'running',
+    provider: 'antigravity',
+    model: 'gemini-pro',
+    createdAt: new Date(NOW - 5 * 60000).toISOString(),
+    task: '#42',
+    cost: 0.25,
+  };
+  state.subjects!['agent:platform'] = {
+    kind: 'agent',
+    id: 'platform',
+    fields: {
+      session_details: [
+        session,
+        {
+          ...session,
+          id: 'aaaaaaaa-1111-4222-8333-444444444444',
+          status: 'closed',
+          task: null,
+          cost: null,
+        },
+      ],
+    },
+  };
+  const views = {
+    ...buildViews({ status: 'ok', state }, buildModel(state, NOW), [], clock),
+    version: 1,
+    interactive: false,
+  };
+  expect(views.agents).toMatchObject([
+    {
+      id: session.id,
+      role: 'platform',
+      task: '#42',
+      account: 'antigravity-gemini',
+    },
+    { status: 'closed', task: null, cost: null },
+  ]);
+  const html = renderToString(
+    <ClockContext.Provider value={clock}>
+      <AgentsView
+        views={{
+          ...views,
+          projects: [
+            { id: 'one', needs: 0, agents: views.agents },
+            { id: 'two', needs: 0, agents: views.agents?.slice(0, 1) },
+            { id: 'offline', needs: 0, status: 'error' },
+          ],
+        }}
+      />
+    </ClockContext.Provider>,
+  );
+  for (const text of [
+    '3 of 3 sessions',
+    'offline has no readable snapshot.',
+    'one',
+    'two',
+    'Project',
+    'Role',
+    'Provider',
+    'State',
+    'running',
+    'closed',
+    '5 min',
+    '$0.25',
+    'Cost unavailable',
+    '#42',
+    'antigravity-gemini',
+  ])
+    expect(html).toContain(text);
 });
