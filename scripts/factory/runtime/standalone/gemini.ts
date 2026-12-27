@@ -34,7 +34,7 @@
 //   over) at list price, per model. A turn stopped by a signal still ends with
 //   a `result` that carries its stats.
 import { statSync } from 'node:fs';
-import { userInfo } from 'node:os';
+import { geminiHome, geminiKeyPresent, storeGeminiKey } from './gemini-key.ts';
 import { dirname, join } from 'node:path';
 import type { SessionEntrySpec } from '../runtime.ts';
 import { standardListPrice } from '../../prices.ts';
@@ -230,34 +230,6 @@ export function geminiSystemFilesRefusal(
     : null;
 }
 
-function nonEmptyFile(path: string): boolean {
-  try {
-    const stat = statSync(path);
-    return stat.isFile() && stat.size > 2;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Whether the Gemini CLI has a sign-in in this home: an API key in the
- * environment, or its Google sign-in files under `GEMINI_CLI_HOME` (the
- * CLI's own home, when set) or `home`.
- */
-export function hasGeminiLogin(
-  env: NodeJS.ProcessEnv,
-  home: string | undefined,
-): 'api-key' | 'google' | null {
-  if (env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim())
-    return 'api-key';
-  const root = env.GEMINI_CLI_HOME || home;
-  if (!root) return null;
-  return nonEmptyFile(join(root, '.gemini', 'oauth_creds.json')) ||
-    nonEmptyFile(join(root, '.gemini', 'google_accounts.json'))
-    ? 'google'
-    : null;
-}
-
 /**
  * One model's stats at list price on the turn's UTC day. `input_tokens` is the prompt with its
  * cached part, and the output the CLI reports leaves out the thinking, which
@@ -338,6 +310,15 @@ export function readGeminiOutput(text: string, day: string): TurnReading {
       if (cost !== undefined) reading.turnCostUsd = cost;
     }
   }
+  if (
+    reading.result?.isError &&
+    reading.result.errors.some((message) =>
+      /RESOURCE_EXHAUSTED|\b429\b|quota (?:exceeded|exhausted|will reset)|exceeded your (?:current )?quota|rate limit exceeded|exhausted your capacity/i.test(
+        message,
+      ),
+    )
+  )
+    reading.quota = { windows: [], rejected: {} };
   // A response cut off before its result still said what it said.
   flush();
   return reading;
@@ -405,7 +386,14 @@ export const geminiAdapter: ProviderAdapter = {
   available(run, env) {
     const refusal = geminiSystemFilesRefusal(env);
     if (refusal) return { available: false, reason: refusal };
-    const result = run('gemini', ['--version'], { timeoutMs: 30_000 });
+    const result = run('gemini', ['--version'], {
+      timeoutMs: 30_000,
+      env: {
+        ...env,
+        GEMINI_CLI_HOME: geminiHome(env.HOME),
+        GEMINI_API_KEY: undefined,
+      },
+    });
     if (result.code === 127 || /ENOENT|command not found/i.test(result.stderr))
       return { available: false, reason: 'the gemini CLI is not installed' };
     if (result.code !== 0)
@@ -413,12 +401,11 @@ export const geminiAdapter: ProviderAdapter = {
         available: false,
         reason: `gemini --version failed (exit ${result.code})`,
       };
-    return hasGeminiLogin(env, env.HOME || userInfo().homedir)
+    return geminiKeyPresent(env.HOME)
       ? { available: true }
       : {
           available: false,
-          reason:
-            'the gemini CLI is not signed in (run gemini to sign in, or set GEMINI_API_KEY)',
+          reason: `Gemini API key missing. Run ${storeGeminiKey}`,
         };
   },
 };

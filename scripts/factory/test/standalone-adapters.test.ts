@@ -1,3 +1,10 @@
+import { recordedLimits } from '../limit-resume.ts';
+import { storeGeminiKey } from '../runtime/standalone/gemini-key.ts';
+// Exercise the private-file store even on a Mac with a real login keychain.
+vi.mock('node:os', async (original) => ({
+  ...(await original<typeof import('node:os')>()),
+  platform: () => 'linux',
+}));
 // The standalone runtime's Codex and Antigravity adapters
 // (docs/plans/easy-setup-and-runtimes.md, "Turns"): each entry mode mapped to
 // the CLI's flags, the output read as the real CLIs wrote it, and sessions
@@ -5,6 +12,7 @@
 // `codex` and `agy` that answer in their shapes. Neither CLI takes a session
 // ID up front: the first turn's output names it, and the next turn resumes it.
 import {
+  statSync,
   readFileSync,
   realpathSync,
   mkdirSync,
@@ -14,7 +22,7 @@ import {
   rmSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { realRunner, type Runner } from '../runner.ts';
@@ -45,7 +53,6 @@ import {
   geminiSystemFilesRefusal,
   geminiTurnArgs,
   geminiTurnEnv,
-  hasGeminiLogin,
   readGeminiOutput,
 } from '../runtime/standalone/gemini.ts';
 import { ROLES_FILE, type RoleConfig } from '../runtime/standalone/roles.ts';
@@ -705,6 +712,9 @@ const prompt = input;
 record(prompt);
 fs.appendFileSync(process.env.FAKE_STATE + '/gemini-env.jsonl', JSON.stringify({
   trust: process.env.GEMINI_CLI_TRUST_WORKSPACE, settings: process.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH }) + '\\n');
+if (process.env.GEMINI_API_KEY !== 'fixture-key' || process.env.GEMINI_CLI_HOME !== process.env.HOME + '/.crewmill-gemini') process.exit(41);
+process.stderr.write(process.env.GEMINI_API_KEY);
+console.log(process.env.GEMINI_API_KEY);
 const resume = flag('--resume');
 const fixed = flag('--session-id');
 if (resume && !known(resume)) {
@@ -782,6 +792,9 @@ function setup(roles?: unknown) {
   const state = join(root, 'state');
   const work = join(root, 'work');
   for (const folder of [home, bin, state, work]) mkdirSync(folder);
+  writeFileSync(join(root, '.crewmill-gemini-key'), 'fixture-key', {
+    mode: 0o600,
+  });
   const calls = join(root, 'calls.jsonl');
   writeFileSync(calls, '');
   standIn(join(bin, 'codex'), FAKE_CODEX);
@@ -1682,7 +1695,7 @@ describe('the Gemini CLI adapter', () => {
     });
   });
 
-  test('is available when installed and signed in with an API key or Google, in its own home when set', () => {
+  test('requires a stored key even with an ambient key or Google login', () => {
     const root = testTempDir('gemini-login-');
     const quiet = {
       HOME: root,
@@ -1697,28 +1710,24 @@ describe('the Gemini CLI adapter', () => {
     });
     expect(geminiAdapter.available(version(0), quiet)).toEqual({
       available: false,
-      reason:
-        'the gemini CLI is not signed in (run gemini to sign in, or set GEMINI_API_KEY)',
+      reason: `Gemini API key missing. Run ${storeGeminiKey}`,
     });
     expect(
-      geminiAdapter.available(version(0), { ...quiet, GEMINI_API_KEY: 'k' }),
-    ).toEqual({ available: true });
+      geminiAdapter.available(version(0), { ...quiet, GEMINI_API_KEY: 'k' })
+        .available,
+    ).toBe(false);
     mkdirSync(join(root, '.gemini'));
-    writeFileSync(join(root, '.gemini', 'oauth_creds.json'), '{}');
-    // An empty object is no sign-in.
-    expect(hasGeminiLogin({}, root)).toBeNull();
     writeFileSync(
       join(root, '.gemini', 'google_accounts.json'),
       '{"active":"someone@example.com"}',
     );
-    expect(hasGeminiLogin({}, root)).toBe('google');
+    expect(geminiAdapter.available(version(0), quiet).available).toBe(false);
+    writeFileSync(join(root, '.crewmill-gemini-key'), 'fixture-key', {
+      mode: 0o600,
+    });
     expect(geminiAdapter.available(version(0), quiet)).toEqual({
       available: true,
     });
-    // GEMINI_CLI_HOME is the CLI's home in place of HOME.
-    expect(
-      hasGeminiLogin({ GEMINI_CLI_HOME: join(root, 'elsewhere') }, root),
-    ).toBeNull();
     expect(geminiAdapter.available(version(1), quiet)).toMatchObject({
       available: false,
       reason: 'gemini --version failed (exit 1)',
@@ -1827,6 +1836,15 @@ describe('the supervisor with the Gemini CLI', () => {
     );
     // The CLI's system settings are the session's role file, and it is told
     // nothing of the supervisor's own trust choice.
+    for (const file of readdirSync(t.home, {
+      recursive: true,
+      encoding: 'utf8',
+    })) {
+      const path = join(t.home, file);
+      if (statSync(path).isFile())
+        expect(readFileSync(path, 'utf8')).not.toContain('fixture-key');
+    }
+    expect(JSON.stringify(t.readCalls())).not.toContain('fixture-key');
     const [env] = geminiEnv(t);
     expect(env).toEqual({ settings: t.store.mcpConfigPath(id) });
     expect(JSON.parse(readFileSync(t.store.mcpConfigPath(id), 'utf8'))).toEqual(
@@ -1948,6 +1966,12 @@ describe('the supervisor with the Gemini CLI', () => {
     const supervisor = t.supervisor();
     await until(supervisor, () => t.store.read(id).status === 'failed');
     const record = t.store.read(id);
+    expect(record.lastTurn?.limit).toEqual({});
+    expect(
+      recordedLimits({ ...t.env, FACTORY_HOME: t.home }, new Date(), 'UTC', []),
+    ).toContainEqual(
+      expect.objectContaining({ account: 'gemini', session: id }),
+    );
     expect(record.reason).toMatch(/You have exhausted your capacity/);
     expect(record.provider.started).toBe(true);
     expect(record.costUsd).toBeCloseTo(GEMINI_TURN_COST, 10);

@@ -11,7 +11,9 @@
 // its pid, checked against its command line.
 import type { FolderReading, Removal } from '../../runner-folders.ts';
 import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, openSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { closeSync, openSync, writeFileSync } from 'node:fs';
+import { geminiCredentials } from './gemini-key.ts';
 import { join } from 'node:path';
 import { processStart } from '../../lock.ts';
 import { realRunner, type RunResult, type Runner } from '../../runner.ts';
@@ -174,6 +176,7 @@ function hostEnvironment(
 ): NodeJS.ProcessEnv {
   const env = adapter.turnEnv(base, variables);
   for (const name of FOREIGN_SESSION) delete env[name];
+  delete env.GEMINI_API_KEY;
   return env;
 }
 
@@ -403,6 +406,12 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
         ...hostEnvironment(adapter(launch.provider), base, launch.variables),
         ...launch.turnVariables,
       };
+      const key =
+        launch.provider === 'gemini' ? geminiCredentials(base.HOME) : undefined;
+      if (key) {
+        delete env.GOOGLE_API_KEY;
+        Object.assign(env, key);
+      }
       for (const file of launch.files) writeWhole(file.path, file.text);
       // Every descriptor opened is closed, and nothing after the spawn
       // throws, so a throw always means that no CLI started.
@@ -433,15 +442,39 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
           cwd: launch.cwd,
           env,
           detached: true,
-          stdio: [input, output, errors],
+          stdio: key ? [input, 'pipe', 'pipe'] : [input, output, errors],
         });
         child.on('error', () => {});
         child.unref();
         if (!child.pid) return { error: '' };
         const pid = child.pid;
-        if (options.waitForExit) {
+        if (key) {
+          // Buffer a line across pipe chunks before persisting either stream.
+          for (const [stream, fd] of [
+            [child.stdout!, output],
+            [child.stderr!, errors],
+          ] as const) {
+            open.splice(open.indexOf(fd), 1);
+            const lines = createInterface({
+              input: stream,
+              crlfDelay: Infinity,
+            });
+            lines.on('line', (line) => {
+              try {
+                writeFileSync(
+                  fd,
+                  line.replaceAll(key.GEMINI_API_KEY, '[redacted]') + '\n',
+                );
+              } catch {
+                child.kill();
+              }
+            });
+            lines.once('close', () => closeSync(fd));
+          }
+        }
+        if (options.waitForExit || key) {
           children.set(pid, launch.session);
-          child.once('exit', () => children.delete(pid));
+          child.once(key ? 'close' : 'exit', () => children.delete(pid));
         }
         seen.add(pid);
         return { pid };
