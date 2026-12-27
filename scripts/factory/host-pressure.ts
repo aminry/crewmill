@@ -3,8 +3,8 @@ import { PRODUCT_DIR } from './project-bootstrap.ts';
 import { hostDefaults } from './project-operations.ts';
 import { TASK_PROJECT } from './project.ts';
 
-export function hostHold(): string | null {
-  const { cpu, memory, free } = hostReadings(PRODUCT_DIR);
+export function hostHold(reading = hostReadings(PRODUCT_DIR)): string | null {
+  const { cpu, memory, free, pressure } = reading;
   const { maxCpuLoadPct, maxMemoryUsedPct, minFreeDiskPct } = {
     ...hostDefaults,
     ...TASK_PROJECT,
@@ -13,10 +13,24 @@ export function hostHold(): string | null {
   if (!Number.isFinite(memory)) return 'memory use unavailable';
   if (cpu >= maxCpuLoadPct)
     return `CPU load ${cpu.toFixed(1)}% reaches ${maxCpuLoadPct}%`;
+  if (pressure && pressure !== 'normal')
+    return `macOS memory pressure ${pressure}`;
   if (memory >= maxMemoryUsedPct)
     return `memory use ${memory.toFixed(1)}% reaches ${maxMemoryUsedPct}%`;
   if (free === null || !Number.isFinite(free)) return 'free disk unavailable';
   if (free <= minFreeDiskPct)
     return `free disk ${free.toFixed(1)}% at or below ${minFreeDiskPct}%`;
   return null;
+}
+
+export function hostStatus() {
+  const reading = hostReadings(PRODUCT_DIR);
+  const { memory, source, pressure } = reading;
+  const available = Number.isFinite(memory)
+    ? `${(100 - memory).toFixed(1)}% available`
+    : 'unavailable';
+  return {
+    hold: hostHold(reading),
+    summary: `Host memory: ${available}${source ? ` (${source})` : ''}${pressure ? `, pressure ${pressure}` : ''}`,
+  };
 }
