@@ -3,9 +3,10 @@
 // the installer and a separately scheduled relay can share it.
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { withLock } from '../lock.ts';
 import { writeWhole } from '../runtime/standalone/store.ts';
 import { relayTokenHash } from './protocol.ts';
 
@@ -18,13 +19,28 @@ function grant(home: string, host: string, project: string) {
   );
 }
 
+type Grant = { hash: string; until: number };
+
+function activeGrants(file: string): Grant[] {
+  if (!existsSync(file)) return [];
+  // A relay upgrading from the single-grant format may still see one object.
+  const saved: Grant | Grant[] = JSON.parse(readFileSync(file, 'utf8'));
+  const grants = Array.isArray(saved) ? saved : [saved];
+  const now = Date.now();
+  return grants.filter(
+    ({ until }) => Number.isSafeInteger(until) && now < until,
+  );
+}
+
 export function issueGitProbe(home: string, host: string, project: string) {
   const token = randomBytes(32).toString('base64url');
   mkdirSync(join(home, 'relay', 'probes'), { recursive: true, mode: 0o700 });
-  writeWhole(
-    grant(home, host, project),
-    JSON.stringify({ hash: relayTokenHash(token), until: Date.now() + 60000 }),
-  );
+  const file = grant(home, host, project);
+  withLock(file + '.lock', () => {
+    const grants = activeGrants(file);
+    grants.push({ hash: relayTokenHash(token), until: Date.now() + 60000 });
+    writeWhole(file, JSON.stringify(grants));
+  });
   return token;
 }
 
@@ -35,13 +51,9 @@ export function permitsHead(
   token: string,
 ) {
   try {
-    const { hash, until } = JSON.parse(
-      readFileSync(grant(home, host, project), 'utf8'),
-    );
-    return (
-      hash === relayTokenHash(token) &&
-      Number.isSafeInteger(until) &&
-      Date.now() < until
+    const hash = relayTokenHash(token);
+    return activeGrants(grant(home, host, project)).some(
+      (one) => one.hash === hash,
     );
   } catch {
     return false;

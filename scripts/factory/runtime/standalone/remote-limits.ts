@@ -16,7 +16,7 @@ export interface RemoteTurnLimits {
   chunkMinBytes: number;
   /** The most one stream is asked for in a poll, and the most a runner serves. */
   chunkMaxBytes: number;
-  /** How long a CLI that has ended may take to hand over the rest of its output. */
+  /** Minimum time a CLI that has ended gets to hand over the rest of its output. */
   drainGraceMs: number;
   /** How long a turn may still run after SIGKILL before the supervisor stops waiting for it. */
   killGraceMs: number;
@@ -36,8 +36,7 @@ export const REMOTE_TURN_LIMITS: Readonly<RemoteTurnLimits> = Object.freeze({
   pollBytes: 2 * MIB,
   chunkMinBytes: 64 * 1024,
   chunkMaxBytes: MIB,
-  // A turn alone on its host drains 1 MiB a tick, so its whole output cap
-  // in under 10 minutes; a draining turn holds no slot meanwhile.
+  // Leave at least this long for an outage near the CLI's exit.
   drainGraceMs: 15 * 60_000,
   // SIGKILL cannot be ignored on the runner's host: a turn that still runs a
   // minute later is one the runner cannot stop or will not admit stopped.

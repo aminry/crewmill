@@ -101,7 +101,7 @@ export interface TurnHost {
    * a stopped CLI once the grace period has passed, whatever its CLI did.
    * A remote host also answers `missing` for a turn its runner does not know,
    * `unavailable` for one it could not read, `draining` for a CLI that has
-   * ended with output still to hand over, and `output-cap` or `stderr-cap`
+   * ended with the byte count of its larger remaining stream, and `output-cap` or `stderr-cap`
    * for a turn whose stream passed its cap (remote-limits.ts).
    */
   poll(
@@ -109,7 +109,7 @@ export interface TurnHost {
   ): (
     | boolean
     | 'missing'
-    | 'draining'
+    | { draining: number }
     | 'unavailable'
     | 'output-cap'
     | 'stderr-cap'

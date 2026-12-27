@@ -8,6 +8,9 @@ import type { RelayCommand } from './policy.ts';
 /** The relay protocol's version, in every request and greeting. */
 export const RELAY_PROTOCOL = 1;
 
+/** Git forwards the helper's stderr but replaces its exit code. */
+export const GIT_REFUSAL = 'crewmill relay refused: ';
+
 /** A client that sent nothing: no relay answered, or it was draining. */
 export const EXIT_UNAVAILABLE = 75;
 /** A client that sent its request and lost the answer: it may have run. */

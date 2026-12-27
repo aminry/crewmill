@@ -235,15 +235,17 @@ function inspectHost(home: string, host: RemoteHost, env: NodeJS.ProcessEnv) {
   const project = registry
     ? registry.projects.find((one) => one.enabled)?.id
     : 'factory';
-  if (!project) return fail('enable a project to check Git through the relay');
+  // An empty probe still lets the operator diagnose and repair the runner.
   // Keep the grant off both command lines, the forced command and logs.
-  const token = issueGitProbe(home, host.name, project);
+  const headProbe = project
+    ? { project, token: issueGitProbe(home, host.name, project) }
+    : {};
   const checked = remote(
     home,
     host,
     'crewmill-runner check ' + id + ' ' + host.providers.join(','),
     env,
-    Buffer.from(JSON.stringify({ project, token })),
+    Buffer.from(JSON.stringify(headProbe)),
   );
   if (checked.status !== 0)
     return fail(
@@ -285,7 +287,10 @@ function inspectHost(home: string, host: RemoteHost, env: NodeJS.ProcessEnv) {
     );
     if (!signed) ok = false;
   });
-  if (report.relay !== true || report.gitProbe !== true) {
+  if (!project) {
+    ok = false;
+    lines.push(host.name + ': enable a project to check Git through the relay');
+  } else if (report.relay !== true || report.gitProbe !== true) {
     ok = false;
     lines.push(
       host.name +
@@ -325,7 +330,12 @@ function inspectHost(home: string, host: RemoteHost, env: NodeJS.ProcessEnv) {
     );
     ok = false;
   }
-  return { ok, install: outdated, relayMissing: report.relay !== true, lines };
+  return {
+    ok,
+    install: outdated,
+    relayMissing: !!project && report.relay !== true,
+    lines,
+  };
 }
 
 export function checkHost(

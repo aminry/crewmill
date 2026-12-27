@@ -20,6 +20,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  truncateSync,
   watch,
   writeFileSync,
 } from 'node:fs';
@@ -2922,6 +2923,126 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
       await sleep(25);
     }
     expect(t.store.read(other).lastTurn?.outcome).toBe('completed');
+  });
+
+  test('six turns share a host after an outage and a large backlog survives the base grace across a restart', () => {
+    const t = setup();
+    writeInstallationSettings(
+      t.home,
+      { runtime: 'standalone', hosts: [{ ...buildHost, maxTurns: 6 }] },
+      t.env,
+    );
+    const ids = Array.from(
+      { length: 6 },
+      (_, i) =>
+        t.runtime().start({
+          role: 'reviewer',
+          entry,
+          workspace: t.work,
+          prompt: `turn ${i}`,
+          host: buildHost.name,
+        }).id!,
+    );
+    const large = ids[0]!;
+    const slow = ids[1]!;
+    let now = new Date();
+    let offline = true;
+    // Scale all byte counts by 1024 to exercise a 200 MiB backlog cheaply.
+    const size = 200 * 1024;
+    const output = Buffer.alloc(size, 32);
+    output.write(
+      '{"type":"result","subtype":"success","is_error":false,"result":"done"}',
+      size - 90,
+    );
+    output[size - 91] = 10;
+    const call: RemoteCall = (request) => {
+      switch (request.op) {
+        case 'hello':
+          return { version: 1, home: t.work };
+        case 'start':
+          return { pid: 100 };
+        case 'batch':
+          if (offline) throw Error('offline');
+          return request.turns.map((cursor) => {
+            if (cursor.turn.session === slow) {
+              return {
+                ...cursor,
+                data: {
+                  running: false,
+                  output: 'IA==',
+                  outputSize: cursor.output === 0 ? size : 2 * size,
+                  stderr: '',
+                  stderrSize: 0,
+                },
+              };
+            }
+            const busy = cursor.turn.session === large;
+            return {
+              ...cursor,
+              data: {
+                running: !busy,
+                output: busy
+                  ? output
+                      .subarray(cursor.output, cursor.output + cursor.limit!)
+                      .toString('base64')
+                  : '',
+                outputSize: busy ? size : 0,
+                stderr: '',
+                stderrSize: 0,
+              },
+            };
+          });
+      }
+      throw Error('unexpected request');
+    };
+    const tick = () =>
+      new Supervisor({
+        remoteLimits: {
+          pollBytes: 2048,
+          chunkMinBytes: 64,
+          chunkMaxBytes: 1024,
+        },
+        home: t.home,
+        now: () => now,
+        say: () => {},
+        remoteCall: () => call,
+      }).tick();
+    tick();
+    now = new Date(now.getTime() + 60_000);
+    offline = false;
+    tick();
+    const exited = now.getTime();
+    expect(t.store.read(large).turn?.exitedAt).toBe(now.toISOString());
+    // A second outage after the base grace still gets the saved allowance.
+    offline = true;
+    now = new Date(exited + 16 * 60_000);
+    tick();
+    expect(t.store.read(large).turn?.n).toBe(1);
+    expect(t.store.read(large).held).toBeUndefined();
+    offline = false;
+    // Skip ahead to the last two polls at the six-turn rate.
+    const path = join(t.store.turnPath(large, 1), 'output.jsonl');
+    const share = Math.floor(2048 / 12);
+    expect(statSync(path).size).toBe(share);
+    truncateSync(path, size - 2 * share);
+    now = new Date(exited + Math.floor(size / share) * 1000);
+    tick();
+    expect(t.store.read(large).turn?.n).toBe(1);
+    now = new Date(now.getTime() + 1000);
+    tick();
+    expect(statSync(path).size).toBe(size);
+    expect(t.store.read(large).held).toBeUndefined();
+    expect(t.store.read(large).lastTurn?.outcome).toBe('completed');
+
+    // The slow runner doubles its claim after exit and sends a byte a poll.
+    const end = exited + Math.ceil((size - 1) / 64) * 2000;
+    now = new Date(end - 1);
+    tick();
+    expect(t.store.read(slow).turn?.n).toBe(1);
+    now = new Date(end);
+    tick();
+    expect(t.store.read(slow).lastTurn?.outcome).toBe('lost');
+    expect(t.store.read(slow).held).toContain('stopped waiting');
   });
 
   test('a host that never finishes handing over an ended turn holds it after the drain grace, which a restart does not renew', () => {
