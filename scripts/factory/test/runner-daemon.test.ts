@@ -11,10 +11,10 @@ import { it, expect } from 'vitest';
 import { mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { dirname, join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { createConnection } from 'node:net';
-import { handler, diskUsage } from '../runner-daemon.ts';
+import { createConnection, createServer } from 'node:net';
+import { handler, diskUsage, relayClients } from '../runner-daemon.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
 import { REMOTE_TURN_LIMITS } from '../runtime/standalone/remote-limits.ts';
 import {
@@ -482,4 +482,66 @@ it('a stop delivered before a delayed launch fences the key', () => {
   ).toThrow('cancelled turn');
   handle({ version: 1, op: 'work', session: turn.session });
   expect(existsSync(cache)).toBe(false);
+});
+
+it("puts the relay clients first on a turn's PATH, with the relay socket, and resets a socket a forward left", async () => {
+  const home = realpathSync(testTempDir('relay-'));
+  const clients = relayClients(home, 'i1');
+  expect(clients.map((path) => path.slice(home.length + 1)).sort()).toEqual([
+    'bin/crewmill',
+    'bin/crewmill-i1',
+    'bin/crewmill-task',
+    'bin/crewmill-task-i1',
+    'bin/gh',
+  ]);
+  expect(statSync(join(home, 'bin')).mode & 0o777).toBe(0o700);
+  for (const path of clients) expect(statSync(path).mode & 0o777).toBe(0o700);
+  // A client in a shell that is not a remote turn's sends nothing.
+  const ran = spawnSync(join(home, 'bin', 'gh'), ['pr', 'view', '1'], {
+    env: { PATH: process.env.PATH },
+    encoding: 'utf8',
+  });
+  expect(ran.status).toBe(75);
+  expect(ran.stderr).toMatch(/relay unavailable: .*nothing was sent/);
+
+  const run = handler(home, 100);
+  // A socket an earlier connection's forward left behind.
+  const stale = createServer().listen(join(home, 'relay.sock'));
+  await once(stale, 'listening');
+  stale.close();
+  expect(run({ version: 1, op: 'relay-reset' })).toEqual({
+    path: join(home, 'relay.sock'),
+  });
+  expect(existsSync(join(home, 'relay.sock'))).toBe(false);
+
+  const folder = join(home, 'sessions', 'abc', 'turns', '1');
+  const stdin = join(folder, 'input');
+  const seen = join(folder, 'seen');
+  run({
+    version: 1,
+    op: 'start',
+    launch: {
+      session: 'abc',
+      n: 1,
+      folder,
+      stdin,
+      files: [{ path: stdin, text: '' }],
+      command: process.execPath,
+      args: [
+        '-e',
+        "require('fs').writeFileSync(process.argv[1], JSON.stringify([process.env.PATH, process.env.CREWMILL_RELAY_SOCKET, process.env.CREWMILL_RELAY_TOKEN]))",
+        seen,
+        stdin,
+      ],
+      cwd: home,
+      variables: { CREWMILL_RELAY_TOKEN: 'turn-token' },
+      turnVariables: {},
+      provider: Object.keys(STANDALONE_ADAPTERS)[0]!,
+    },
+  });
+  while (!existsSync(seen)) await new Promise((done) => setTimeout(done, 20));
+  const [path, socket, token] = JSON.parse(readFileSync(seen, 'utf8'));
+  expect(path.split(':')[0]).toBe(join(home, 'bin'));
+  expect(socket).toBe(join(home, 'relay.sock'));
+  expect(token).toBe('turn-token');
 });

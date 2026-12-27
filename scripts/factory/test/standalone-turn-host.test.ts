@@ -8,6 +8,7 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { relayTokenHash } from '../relay/protocol.ts';
 import type { RunResult } from '../runner.ts';
 import type { AgentRuntime } from '../runtime/runtime.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
@@ -180,13 +181,19 @@ describe('the turn-host seam', () => {
     expect(launch!.variables).toEqual({
       CREWMILL_SESSION_ID: id,
       CREWMILL_RUNTIME: 'standalone',
-      CREWMILL_RELAY_TOKEN: 'relay-token-1',
+      // The turn's own relay token, never one a spec names; the record
+      // holds only its hash.
+      CREWMILL_RELAY_TOKEN: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
       FACTORY_AGENT_ROLE: 'builder',
       // The host's scratch root, not the installation's.
       FACTORY_SCRATCH: `${RUNNER}/scratch`,
     });
     expect(Object.keys(launch!.variables).sort()).toEqual(
       [...REMOTE_SESSION_VARIABLES].sort(),
+    );
+    expect(launch!.variables.CREWMILL_RELAY_TOKEN).not.toBe('relay-token-1');
+    expect(t.store.read(id).turn?.relayTokenHash).toBe(
+      relayTokenHash(launch!.variables.CREWMILL_RELAY_TOKEN!),
     );
     // The host's refusal check sees the same variables, and nothing else.
     expect(remote.refusals).toEqual([

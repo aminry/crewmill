@@ -1,0 +1,1309 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { createConnection, createServer, type Socket } from 'node:net';
+import { join } from 'node:path';
+import { afterEach, describe, expect, test } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { runClient } from '../relay/client.ts';
+import { HostLinks, sshLink, type OpenLink } from '../relay/link.ts';
+import {
+  EXIT_REFUSED,
+  EXIT_TIMED_OUT,
+  EXIT_UNAVAILABLE,
+  EXIT_UNKNOWN,
+  RELAY_PROTOCOL,
+  relayTokenHash,
+} from '../relay/protocol.ts';
+import { Relay, relaySocket } from '../relay/server.ts';
+import type { RemoteHost } from '../runtime/settings.ts';
+import { masterUp, sshCall, sshTarget } from '../runtime/standalone/ssh.ts';
+import {
+  createSessionStore,
+  type SessionRecord,
+} from '../runtime/standalone/store.ts';
+
+const hostConfig = (name: string): RemoteHost => ({
+  name,
+  ssh: name,
+  maxTurns: 2,
+  roles: ['builder', 'review'],
+  providers: ['claude'],
+});
+
+/**
+ * A stand-in for every relayed program: it prints what it was run with (its
+ * arguments, folder, environment, standard input and each temporary file it
+ * was handed), waits for `wait:<path>` to exist, and writes `mark:<path>` as
+ * it ends.
+ */
+const STAND_IN = `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const files = {};
+for (const arg of args) {
+  const path = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : arg;
+  if (path.includes('crewmill-relay-') && fs.existsSync(path)) {
+    const dir = path.slice(0, path.lastIndexOf('/'));
+    files[path] = {
+      text: fs.readFileSync(path, 'utf8'),
+      mode: fs.statSync(path).mode & 0o777,
+      dirMode: fs.statSync(dir).mode & 0o777,
+    };
+  }
+}
+const words = args.flatMap((arg) => arg.split(' '));
+const start = words.find((arg) => arg.startsWith('start:'));
+if (start) fs.writeFileSync(start.slice(6), '');
+const wait = words.find((arg) => arg.startsWith('wait:'));
+const mark = words.find((arg) => arg.startsWith('mark:'));
+const finish = () => {
+  if (mark) fs.writeFileSync(mark.slice(5), 'ran');
+  process.stdout.write(JSON.stringify({
+    args,
+    cwd: process.cwd(),
+    env: process.env,
+    stdin: fs.readFileSync(0, 'utf8'),
+    files,
+  }));
+  process.stderr.write('stand-in stderr\\n');
+  process.exitCode = Number(process.env.STAND_IN_EXIT ?? 0);
+};
+if (wait) {
+  const timer = setInterval(() => {
+    if (fs.existsSync(wait.slice(5))) { clearInterval(timer); finish(); }
+  }, 20);
+} else finish();
+`;
+
+const relays: Relay[] = [];
+afterEach(async () => {
+  await Promise.all(relays.splice(0).map((relay) => relay.drain()));
+});
+
+function setup(
+  options: Partial<
+    Pick<
+      ConstructorParameters<typeof Relay>[0],
+      'timeoutMs' | 'graceMs' | 'perSession' | 'total' | 'programs'
+    >
+  > = {},
+) {
+  // A short home: the relay's sockets are in it, and a Unix socket's name
+  // is at most 103 bytes.
+  const root = realpathSync(testTempDir('r-'));
+  const home = root;
+  mkdirSync(join(home, 'product'), { recursive: true });
+  const standIn = join(root, 'stand-in.cjs');
+  writeFileSync(standIn, STAND_IN);
+  const program = [process.execPath, standIn];
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    HOME: root,
+    TMPDIR: process.env.TMPDIR,
+    VITEST: '1',
+    // The relay job's own variables, which no relayed command may act on.
+    PASEO_AGENT_ID: 'relay-paseo-agent',
+    CREWMILL_SESSION_ID: 'relay-session',
+    FACTORY_AGENT_ROLE: 'lead',
+    FACTORY_PROJECT_ID: 'relay-project',
+    FACTORY_INSTALLATION_HOME: '/elsewhere',
+    FACTORY_HOME: '/elsewhere/home',
+    GH_TOKEN: 'relay-gh-token',
+    RELAY_JOB_SECRET: 'relay-job-secret',
+  };
+  const store = createSessionStore({ home, env });
+  const opens: string[] = [];
+  const closes: string[] = [];
+  const open: OpenLink = async (host) => {
+    opens.push(host.name);
+    let end = () => {};
+    const closed = new Promise<void>((done) => (end = done));
+    return {
+      closed,
+      close: () => {
+        closes.push(host.name);
+        end();
+      },
+    };
+  };
+  const says: string[] = [];
+  const make = () => {
+    const relay = new Relay({
+      home,
+      env,
+      open,
+      programs: { crewmill: program, 'crewmill-task': program, gh: program },
+      say: (line) => says.push(line),
+      ...options,
+    });
+    relays.push(relay);
+    return relay;
+  };
+  /** A session placed on `host` with a running turn whose token is returned. */
+  const session = (
+    host: string,
+    fields: Partial<SessionRecord> = {},
+  ): { id: string; token: string } => {
+    const id = randomUUID();
+    const token = randomBytes(32).toString('base64url');
+    const at = new Date().toISOString();
+    store.create({
+      version: 1,
+      id,
+      role: 'backend-a',
+      labels: { team: 'example', role: 'backend-a' },
+      entry: { provider: 'claude' },
+      cwd: '/srv/runner/worktrees/x',
+      env: { FACTORY_AGENT_ROLE: 'backend-a' },
+      provider: { sessionId: '', started: false },
+      status: 'running',
+      costUsd: 0,
+      turns: 1,
+      turn: {
+        n: 1,
+        pid: 4242,
+        startedAt: at,
+        deadline: new Date(Date.now() + 3600_000).toISOString(),
+        relayTokenHash: relayTokenHash(token),
+      },
+      host,
+      createdAt: at,
+      updatedAt: at,
+      lastActivityAt: at,
+      ...fields,
+    });
+    return { id, token };
+  };
+  const client = async (
+    host: string,
+    token: string,
+    command: string,
+    args: string[],
+    extra: {
+      stdin?: string;
+      waitMs?: number;
+      cwd?: string;
+      env?: NodeJS.ProcessEnv;
+    } = {},
+  ) => {
+    let out = '';
+    let err = '';
+    const code = await runClient({
+      command,
+      args,
+      env: {
+        ...extra.env,
+        CREWMILL_RELAY_TOKEN: token,
+        CREWMILL_RELAY_SOCKET: relaySocket(home, host),
+      },
+      stdin: () => Buffer.from(extra.stdin ?? ''),
+      out: (data) => (out += data.toString('utf8')),
+      err: (text) => (err += text),
+      waitMs: extra.waitMs ?? 2000,
+      git: (gitArgs) =>
+        gitArgs[0] === 'status' ? '' : 'c0ffee'.padEnd(40, '0') + '\n',
+    });
+    let ran: {
+      args: string[];
+      cwd: string;
+      env: Record<string, string>;
+      stdin: string;
+      files: Record<string, { text: string; mode: number; dirMode: number }>;
+    } | null;
+    try {
+      ran = JSON.parse(out);
+    } catch {
+      ran = null;
+    }
+    return { code, out, err, ran };
+  };
+  const log = () =>
+    existsSync(join(home, 'relay.log'))
+      ? readFileSync(join(home, 'relay.log'), 'utf8').trim().split('\n')
+      : [];
+  return {
+    root,
+    home,
+    env,
+    store,
+    make,
+    session,
+    client,
+    log,
+    opens,
+    closes,
+    says,
+  };
+}
+
+describe('the command relay', () => {
+  test('serves a socket per host and runs a request only for a turn running on that host, by its token', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1'), hostConfig('b2')]);
+    expect(t.opens.sort()).toEqual(['b1', 'b2']);
+    for (const host of ['b1', 'b2'])
+      expect(statSync(relaySocket(t.home, host)).mode & 0o777).toBe(0o600);
+    expect(statSync(join(t.home, 'relay')).mode & 0o777).toBe(0o700);
+
+    const one = t.session('b1');
+    const ran = await t.client('b1', one.token, 'crewmill-task', [
+      'show',
+      'pr:4',
+    ]);
+    expect(ran.code).toBe(0);
+    expect(ran.ran?.args).toEqual(['show', 'pr:4']);
+    expect(ran.err).toBe('stand-in stderr\n');
+    expect(ran.ran?.env.CREWMILL_SESSION_ID).toBe(one.id);
+
+    // The same token on another host's socket.
+    const other = await t.client('b2', one.token, 'crewmill-task', [
+      'show',
+      'pr:4',
+    ]);
+    expect(other.code).toBe(EXIT_REFUSED);
+    expect(other.err).toMatch(/no turn running on host b2 holds this token/);
+    // A token no turn holds.
+    const unknown = await t.client(
+      'b1',
+      randomBytes(32).toString('base64url'),
+      'crewmill-task',
+      ['show', 'pr:4'],
+    );
+    expect(unknown.code).toBe(EXIT_REFUSED);
+    // The turn ends: its token is refused from then on.
+    t.store.update(one.id, (record) => {
+      const rest = { ...record };
+      delete rest.turn;
+      return { ...rest, status: 'idle' };
+    });
+    const ended = await t.client('b1', one.token, 'crewmill-task', [
+      'show',
+      'pr:4',
+    ]);
+    expect(ended.code).toBe(EXIT_REFUSED);
+    expect(ended.err).toMatch(/no turn running on host b1/);
+    expect(t.log()).toHaveLength(4);
+
+    // A turn whose CLI ended on its host with output still to hand over, and
+    // one sent SIGKILL that the supervisor still waits for: neither acts.
+    const at = new Date().toISOString();
+    for (const turn of [
+      { exitedAt: at },
+      { stopping: { at, why: 'timed-out' as const, killedAt: at } },
+    ]) {
+      const { id, token } = t.session('b1');
+      const live = await t.client('b1', token, 'crewmill-task', [
+        'show',
+        'pr:4',
+      ]);
+      expect(live.code).toBe(0);
+      t.store.update(id, (record) => ({
+        ...record,
+        turn: { ...record.turn!, ...turn },
+      }));
+      const after = await t.client('b1', token, 'crewmill-task', [
+        'show',
+        'pr:4',
+      ]);
+      expect(after.code, JSON.stringify(turn)).toBe(EXIT_REFUSED);
+      expect(after.err).toMatch(/no turn running on host b1/);
+    }
+    // One stopping at SIGTERM still finishes its commands.
+    const { id, token } = t.session('b1');
+    t.store.update(id, (record) => ({
+      ...record,
+      turn: { ...record.turn!, stopping: { at, why: 'interrupted' } },
+    }));
+    expect(
+      (await t.client('b1', token, 'crewmill-task', ['show', 'pr:4'])).code,
+    ).toBe(0);
+  });
+
+  test("runs as the session's record says, with no environment, folder or shell from the request", async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const marker = join(t.root, 'shell-ran');
+    const { id, token } = t.session('b1', {
+      env: { FACTORY_AGENT_ROLE: 'backend-c', FACTORY_PROJECT_ID: 'alpha' },
+    });
+    // A registry naming the session's project and its checkout.
+    mkdirSync(join(t.home, 'projects', 'alpha', 'product'), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(t.home, 'projects.json'),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          {
+            id: 'alpha',
+            repo: 'owner/alpha',
+            home: 'projects/alpha',
+            enabled: true,
+          },
+        ],
+      }),
+    );
+    // A request that names an environment and a folder of its own, and an
+    // argument a shell would run.
+    const socket = relaySocket(t.home, 'b1');
+    const answer = await rawRequest(socket, {
+      version: RELAY_PROTOCOL,
+      token,
+      command: 'crewmill-task',
+      args: ['note', 'pr:4', `$(touch ${marker}); touch ${marker}`],
+      env: { FACTORY_AGENT_ROLE: 'lead', PATH: '/evil' },
+      cwd: '/',
+    });
+    expect(answer.exit).toBe(0);
+    const ran = JSON.parse(
+      Buffer.from(answer.stdout ?? '', 'base64').toString(),
+    );
+    expect(ran.args).toEqual([
+      'note',
+      'pr:4',
+      `$(touch ${marker}); touch ${marker}`,
+    ]);
+    expect(existsSync(marker)).toBe(false);
+    expect(ran.cwd).toBe(join(t.home, 'projects', 'alpha', 'product'));
+    expect(ran.env).toMatchObject({
+      CREWMILL_SESSION_ID: id,
+      CREWMILL_RUNTIME: 'standalone',
+      FACTORY_AGENT_ROLE: 'backend-c',
+      FACTORY_PROJECT_ID: 'alpha',
+      FACTORY_HOME: t.home,
+      FACTORY_PRODUCT_DIR: join(t.home, 'product'),
+      PATH: t.env.PATH,
+    });
+    for (const name of ['PASEO_AGENT_ID', 'FACTORY_INSTALLATION_HOME'])
+      expect(ran.env[name]).toBeUndefined();
+
+    // gh gets the login's variables and none of the job's others, so --jq
+    // or a template has nothing else to read.
+    const gh = await t.client('b1', token, 'gh', ['issue', 'view', '4']);
+    expect(gh.code).toBe(0);
+    expect(gh.ran?.env.GH_TOKEN).toBe('relay-gh-token');
+    expect(gh.ran?.env.GH_PROMPT_DISABLED).toBe('1');
+    for (const name of [
+      'RELAY_JOB_SECRET',
+      'CREWMILL_SESSION_ID',
+      'FACTORY_HOME',
+    ])
+      expect(gh.ran?.env[name]).toBeUndefined();
+
+    // A project the registry does not name.
+    const stray = t.session('b1', {
+      env: { FACTORY_AGENT_ROLE: 'backend-c', FACTORY_PROJECT_ID: 'beta' },
+    });
+    const refused = await t.client('b1', stray.token, 'crewmill', ['status']);
+    expect(refused.code).toBe(EXIT_REFUSED);
+    expect(refused.err).toMatch(/project beta is not registered here/);
+  });
+
+  test('refuses what the allow-list does not name, by session kind, before anything runs', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const marker = join(t.root, 'ran');
+    const builder = t.session('b1');
+    const review = t.session('b1', {
+      role: 'review-g5',
+      labels: { team: 'example', role: 'review-g5', review: 'rv-1' },
+      env: { FACTORY_AGENT_ROLE: 'g5' },
+    });
+    const body = join(t.root, 'verdict.md');
+    writeFileSync(body, 'Looks fine.');
+    const verdict = (as: string) => [
+      'verdict',
+      'o/r#1',
+      '--as',
+      as,
+      'APPROVE',
+      '--body-file',
+      body,
+      '--head',
+      `mark:${marker}`,
+    ];
+    for (const [token, command, args, reason] of [
+      [
+        builder.token,
+        'crewmill',
+        ['fork-release', 'o/r#1', '--head', `mark:${marker}`],
+        /the lead's/,
+      ],
+      [builder.token, 'crewmill', verdict('g6'), /not for a builder session/],
+      [builder.token, 'crewmill', ['factory-merge', '--write'], /merge job/],
+      [builder.token, 'crewmill', ['landed', '--write'], /merge job/],
+      [
+        builder.token,
+        'gh',
+        ['pr', 'merge', '4', '--body', `mark:${marker}`],
+        /merge job/,
+      ],
+      [builder.token, 'gh', ['auth', 'token'], /reads the login/],
+      [
+        builder.token,
+        'gh',
+        ['pr', 'create', '--title', `mark:${marker}`],
+        /pr-open/,
+      ],
+      [builder.token, 'gh', ['pr', 'status'], /gh pr view/],
+      [review.token, 'crewmill', verdict('g6'), /only --as g5/],
+      [
+        review.token,
+        'crewmill-task',
+        ['claim', `mark:${marker}`],
+        /not for a review session/,
+      ],
+    ] as const) {
+      const ran = await t.client('b1', token, command, [...args]);
+      expect(ran.code, `${command} ${args.join(' ')}`).toBe(EXIT_REFUSED);
+      expect(ran.err).toMatch(reason);
+    }
+    // The relay refuses them itself, whatever a client on the host sends.
+    for (const args of [
+      ['auth', 'token'],
+      ['pr', 'merge', '4'],
+      ['api', '-X', 'POST', 'repos/o/r/keys', '-f', `title=mark:${marker}`],
+    ]) {
+      const answer = await rawRequest(relaySocket(t.home, 'b1'), {
+        version: RELAY_PROTOCOL,
+        token: builder.token,
+        command: 'gh',
+        args,
+      });
+      expect(answer.refused, args.join(' ')).toMatch(
+        /reads the login|merge job/,
+      );
+    }
+    expect(existsSync(marker)).toBe(false);
+    const allowed = await t.client(
+      'b1',
+      review.token,
+      'crewmill',
+      verdict('g5'),
+    );
+    expect(allowed.code).toBe(0);
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  test('file arguments travel as content into a private temporary file, removed after the command', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { token } = t.session('b1');
+    const body = join(t.root, 'body.md');
+    writeFileSync(body, 'The pull request body.\n');
+    const ran = await t.client('b1', token, 'crewmill-task', [
+      'pr-open',
+      'backend-a/issue-7',
+      '--title',
+      'A title',
+      '--body-file',
+      body,
+    ]);
+    expect(ran.code).toBe(0);
+    const path = ran.ran!.args[5]!;
+    // Not the host's path: a file of the relay's own, private to it.
+    expect(path).not.toBe(body);
+    expect(ran.ran!.files[path]).toEqual({
+      text: 'The pull request body.\n',
+      mode: 0o600,
+      dirMode: 0o700,
+    });
+    expect(existsSync(path)).toBe(false);
+
+    // Standard input goes only where an argument reads it.
+    const piped = await t.client(
+      'b1',
+      token,
+      'gh',
+      ['pr', 'comment', '4', '--body-file=-'],
+      { stdin: 'from standard input' },
+    );
+    expect(piped.code).toBe(0);
+    expect(piped.ran!.args).toEqual(['pr', 'comment', '4', '--body-file=-']);
+    expect(piped.ran!.stdin).toBe('from standard input');
+    const none = await t.client('b1', token, 'gh', ['issue', 'view', '4'], {
+      stdin: 'never read',
+    });
+    expect(none.ran!.stdin).toBe('');
+
+    // A request whose file content does not match its file arguments.
+    const socket = relaySocket(t.home, 'b1');
+    const forged = await rawRequest(socket, {
+      version: RELAY_PROTOCOL,
+      token,
+      command: 'crewmill-task',
+      args: ['pr-edit', 'pr:4', '--body-file', '/etc/hosts'],
+    });
+    expect(forged.refused).toMatch(/exactly the content of its file arguments/);
+
+    // pr-open and pr-edit with no --body-file read the session's own file in
+    // its scratch root on the host, which the client sends as any file.
+    const scratch = join(t.root, 'host-scratch');
+    mkdirSync(scratch);
+    const session = randomUUID();
+    writeFileSync(join(scratch, `pr-body-${session}.md`), 'From scratch.\n');
+    const hostEnv = { FACTORY_SCRATCH: scratch, CREWMILL_SESSION_ID: session };
+    const edit = await t.client(
+      'b1',
+      token,
+      'crewmill-task',
+      ['pr-edit', 'pr:4'],
+      {
+        env: hostEnv,
+      },
+    );
+    expect(edit.code, edit.err).toBe(0);
+    expect(edit.ran!.args.slice(0, 3)).toEqual([
+      'pr-edit',
+      'pr:4',
+      '--body-file',
+    ]);
+    expect(edit.ran!.files[edit.ran!.args[3]!]?.text).toBe('From scratch.\n');
+    // A word after --title is the title, so the default is still added.
+    const open = await t.client(
+      'b1',
+      token,
+      'crewmill-task',
+      ['pr-open', 'backend-a/issue-7', '--title', '--body-file'],
+      { env: hostEnv },
+    );
+    expect(open.code, open.err).toBe(0);
+    expect(open.ran!.args.slice(0, 5)).toEqual([
+      'pr-open',
+      'backend-a/issue-7',
+      '--title',
+      '--body-file',
+      '--body-file',
+    ]);
+    expect(open.ran!.files[open.ran!.args[5]!]?.text).toBe('From scratch.\n');
+    // With no scratch root to find it in, nothing is sent.
+    const lost = await t.client('b1', token, 'crewmill-task', [
+      'pr-edit',
+      'pr:4',
+    ]);
+    expect(lost.code).toBe(EXIT_REFUSED);
+    expect(lost.err).toMatch(/needs --body-file, or FACTORY_SCRATCH/);
+    // A raw request without one never reads the installation's scratch root.
+    const bare = await rawRequest(socket, {
+      version: RELAY_PROTOCOL,
+      token,
+      command: 'crewmill-task',
+      args: ['pr-edit', 'pr:4'],
+    });
+    expect(bare.refused).toMatch(/pr-edit needs --body-file/);
+    // Only gh reads - as standard input.
+    const dash = await t.client(
+      'b1',
+      token,
+      'crewmill-task',
+      ['pr-edit', 'pr:4', '--body-file', '-'],
+      { stdin: 'piped' },
+    );
+    expect(dash.code).toBe(EXIT_REFUSED);
+    expect(dash.err).toMatch(/not standard input/);
+    // An option off the list and a field read from a path.
+    expect(
+      (
+        await t.client('b1', token, 'crewmill-task', [
+          'pr-edit',
+          'pr:4',
+          '--body',
+          'x',
+        ])
+      ).err,
+    ).toMatch(/--body is not on the allow-list/);
+    expect(
+      (
+        await t.client('b1', token, 'gh', [
+          'api',
+          'repos/o/r/issues/4/comments',
+          '-F',
+          'body=@/etc/hosts',
+        ])
+      ).err,
+    ).toMatch(/reads no field from a file/);
+  });
+
+  test('every request writes one line to relay.log, with no output, field or body value', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { id, token } = t.session('b1');
+    const body = join(t.root, 'b.md');
+    writeFileSync(body, 'twelve bytes');
+    await t.client('b1', token, 'gh', [
+      'api',
+      'repos/o/r/issues/4/comments',
+      '-f',
+      'body=private words',
+    ]);
+    await t.client('b1', token, 'gh', [
+      'pr',
+      'comment',
+      '4',
+      '--body',
+      'secret body',
+    ]);
+    await t.client('b1', token, 'crewmill-task', [
+      'pr-edit',
+      'pr:4',
+      '--body-file',
+      body,
+    ]);
+    // Refused by the relay: a builder's verdict, whose file shows by size.
+    await t.client('b1', token, 'crewmill', [
+      'verdict',
+      'o/r#1',
+      '--as',
+      'g6',
+      'APPROVE',
+      '--body-file',
+      body,
+    ]);
+    const lines = t.log();
+    expect(lines).toHaveLength(4);
+    for (const line of lines) {
+      expect(line).toContain(`host=b1 session=${id}`);
+      expect(line).not.toMatch(
+        /private words|secret body|stand-in|relay-gh-token/,
+      );
+    }
+    expect(lines[0]).toContain(
+      'args=["api","repos/o/r/issues/4/comments","-f","<cut>"] exit=0',
+    );
+    expect(lines[1]).toContain('"--body","<cut>"');
+    expect(lines[2]).toContain('"--body-file","<file 12 bytes>"');
+    expect(lines[3]).toContain(
+      'command=crewmill args=["verdict","o/r#1","--as","g6","APPROVE","--body-file","<file 12 bytes>"] refused="crewmill verdict is not for a builder session"',
+    );
+  });
+
+  test('refuses an argument with a NUL byte, and logs a command it could not start', async () => {
+    const t = setup({
+      programs: { crewmill: [''], 'crewmill-task': [''], gh: [''] },
+    });
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { id, token } = t.session('b1');
+    const socket = relaySocket(t.home, 'b1');
+    const nul = await rawRequest(socket, {
+      version: RELAY_PROTOCOL,
+      token,
+      command: 'gh',
+      args: ['issue', 'view', '4\0'],
+    });
+    expect(nul.refused).toBe('an argument holds a NUL byte');
+    // spawn throws for a program it cannot take: the answer and the log say so.
+    const failed = await rawRequest(socket, {
+      version: RELAY_PROTOCOL,
+      token,
+      command: 'gh',
+      args: ['issue', 'view', '4'],
+    });
+    expect(failed.refused).toMatch(/^the relay failed: /);
+    const lines = t.log();
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('refused="an argument holds a NUL byte"');
+    expect(lines[1]).toContain(
+      `host=b1 session=${id} command=gh args=["issue","view","4"] failed=`,
+    );
+  });
+
+  test("branch-inferring gh forms get the session's branch from its workspace record", async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const workspace = 'ws-0123456789ab';
+    mkdirSync(join(t.home, 'workspaces'), { recursive: true });
+    writeFileSync(
+      join(t.home, 'workspaces', `${workspace}.json`),
+      JSON.stringify({
+        version: 1,
+        id: workspace,
+        isolation: 'worktree',
+        cwd: '/srv/runner/worktrees/x',
+        branch: 'backend-a/issue-7-20261226',
+        host: 'b1',
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    const { token } = t.session('b1', { workspaceId: workspace });
+    for (const form of [
+      ['pr', 'view'],
+      ['pr', 'checks'],
+      ['pr', 'diff'],
+    ]) {
+      const ran = await t.client('b1', token, 'gh', form);
+      expect(ran.code).toBe(0);
+      expect(ran.ran!.args).toEqual([...form, 'backend-a/issue-7-20261226']);
+    }
+    const status = await t.client('b1', token, 'gh', ['pr', 'status']);
+    expect(status.code).toBe(EXIT_REFUSED);
+    const create = await t.client('b1', token, 'gh', [
+      'pr',
+      'create',
+      '--fill',
+    ]);
+    expect(create.code).toBe(EXIT_REFUSED);
+    expect(create.err).toMatch(/crewmill-task pr-open/);
+  });
+
+  test('request-checks carries the worktree head the client read on the host', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { token } = t.session('b1');
+    const ran = await t.client('b1', token, 'crewmill-task', [
+      'request-checks',
+      'pr:4',
+    ]);
+    expect(ran.code).toBe(0);
+    expect(ran.ran!.args).toEqual([
+      'request-checks',
+      'pr:4',
+      '--worktree-head',
+      'c0ffee'.padEnd(40, '0'),
+    ]);
+    const forged = await t.client('b1', token, 'crewmill-task', [
+      'request-checks',
+      'pr:4',
+      '--worktree-head',
+      'a'.repeat(40),
+    ]);
+    expect(forged.code).toBe(EXIT_REFUSED);
+  });
+
+  test('drains before it restarts: running requests finish, new ones are refused, then the next relay reopens every host', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1'), hostConfig('b2')]);
+    const { token } = t.session('b1');
+    const release = join(t.root, 'release');
+    const done = join(t.root, 'done');
+    const started = join(t.root, 'started');
+    const running = t.client('b1', token, 'crewmill-task', [
+      'note',
+      'pr:4',
+      `wait:${release} start:${started} mark:${done}`,
+    ]);
+    // Wait until the relay runs it.
+    while (!existsSync(started)) await pause(20);
+    const order: string[] = [];
+    const drained = relay.drain().then(() => order.push('drained'));
+    await pause(100);
+    // A new request is not taken: its client reads nothing as sent.
+    const refused = await t.client(
+      'b1',
+      token,
+      'crewmill-task',
+      ['show', 'pr:4'],
+      {
+        waitMs: 300,
+      },
+    );
+    expect(refused.code).toBe(EXIT_UNAVAILABLE);
+    expect(refused.err).toMatch(
+      /relay unavailable: the relay is draining: nothing was sent/,
+    );
+    // The hosts' connections stay up while a request runs.
+    expect(t.closes).toEqual([]);
+    expect(order).toEqual([]);
+    writeFileSync(release, '');
+    const finished = await running;
+    order.push('request');
+    await drained;
+    expect(finished.code).toBe(0);
+    expect(existsSync(done)).toBe(true);
+    expect(order).toEqual(['request', 'drained']);
+    expect(t.closes.sort()).toEqual(['b1', 'b2']);
+    expect(existsSync(relaySocket(t.home, 'b1'))).toBe(false);
+    // Only the request that ran wrote a line: the refused one was never taken.
+    expect(t.log()).toHaveLength(1);
+
+    // The next relay opens every host's connection and forward again.
+    const next = t.make();
+    await next.serve([hostConfig('b1'), hostConfig('b2')]);
+    expect(t.opens.sort()).toEqual(['b1', 'b1', 'b2', 'b2']);
+    const again = await t.client('b1', token, 'crewmill-task', [
+      'show',
+      'pr:4',
+    ]);
+    expect(again.code).toBe(0);
+  });
+
+  test('a serve that races a drain opens nothing after it', async () => {
+    const t = setup();
+    const relay = t.make();
+    const serving = relay.serve([hostConfig('b1'), hostConfig('b2')]);
+    await relay.drain();
+    await serving;
+    await relay.serve([hostConfig('b1')]);
+    for (const host of ['b1', 'b2'])
+      expect(existsSync(relaySocket(t.home, host)), host).toBe(false);
+    expect([...t.closes].sort()).toEqual([...t.opens].sort());
+  });
+
+  test('caps the requests one session and the whole relay run at once', async () => {
+    const release = join(testTempDir('r-'), 'go');
+    // Each request waits until the test lets it end.
+    const waits = [
+      '/bin/sh',
+      '-c',
+      `while [ ! -e '${release}' ]; do sleep 0.05; done`,
+      'sh',
+    ];
+    const t = setup({
+      perSession: 1,
+      total: 2,
+      programs: { crewmill: waits, 'crewmill-task': waits, gh: waits },
+    });
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const socket = relaySocket(t.home, 'b1');
+    const [a, b, c] = [t.session('b1'), t.session('b1'), t.session('b1')];
+    const ask = (token: string) =>
+      rawRequest(socket, {
+        version: RELAY_PROTOCOL,
+        token,
+        command: 'gh',
+        args: ['issue', 'view', '4'],
+      });
+    const first = ask(a.token);
+    await pause(300);
+    expect((await ask(a.token)).refused).toBe(
+      'the session already runs 1 relayed commands at once',
+    );
+    const second = ask(b.token);
+    await pause(300);
+    expect((await ask(c.token)).refused).toBe(
+      'the relay already runs 2 commands at once',
+    );
+    writeFileSync(release, '');
+    expect((await first).exit).toBe(0);
+    expect((await second).exit).toBe(0);
+    // Once they end, the session may run another.
+    expect((await ask(a.token)).exit).toBe(0);
+  }, 20_000);
+
+  test('stops a request past its time limit: 124, SIGTERM to its group, then SIGKILL to what is left', async () => {
+    const dir = testTempDir('r-');
+    const pidFile = join(dir, 'pid');
+    // The leader ends at SIGTERM; a process below it ignores SIGTERM.
+    const stubborn = [
+      '/bin/sh',
+      '-c',
+      `${JSON.stringify(process.execPath)} -e "process.on('SIGTERM',()=>{});require('fs').writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000)" '${pidFile}' & wait`,
+      'sh',
+    ];
+    const t = setup({
+      timeoutMs: 500,
+      graceMs: 300,
+      programs: { crewmill: stubborn, 'crewmill-task': stubborn, gh: stubborn },
+    });
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { token } = t.session('b1');
+    const answer = await rawRequest(relaySocket(t.home, 'b1'), {
+      version: RELAY_PROTOCOL,
+      token,
+      command: 'gh',
+      args: ['issue', 'view', '4'],
+    });
+    expect(answer.exit).toBe(EXIT_TIMED_OUT);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const deadline = Date.now() + 5000;
+    while (alive() && Date.now() < deadline) await pause(50);
+    expect(alive()).toBe(false);
+    expect(t.log()[0]).toContain('exit=124 timed-out');
+  }, 20_000);
+
+  test('a request whose client went away runs to its end', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { token } = t.session('b1');
+    const release = join(t.root, 'release');
+    const done = join(t.root, 'done');
+    const socket = createConnection(relaySocket(t.home, 'b1'));
+    await new Promise<void>((ready) =>
+      socket.once('data', () => {
+        socket.write(
+          JSON.stringify({
+            version: RELAY_PROTOCOL,
+            token,
+            command: 'crewmill-task',
+            args: ['note', 'pr:4', `wait:${release} mark:${done}`],
+          }) + '\n',
+        );
+        ready();
+      }),
+    );
+    await pause(200);
+    socket.destroy();
+    await pause(100);
+    writeFileSync(release, '');
+    while (!existsSync(done)) await pause(20);
+    while (!t.log().length) await pause(20);
+    expect(t.log()[0]).toMatch(/exit=0/);
+  });
+});
+
+describe('the relay client', () => {
+  test('with no relay it waits, then exits 75 having sent nothing', async () => {
+    const t = setup();
+    const { token } = t.session('b1');
+    // No socket at all.
+    const absent = await t.client('b1', token, 'crewmill', ['status'], {
+      waitMs: 200,
+    });
+    expect(absent.code).toBe(EXIT_UNAVAILABLE);
+    expect(absent.err).toMatch(/relay unavailable: .*nothing was sent/);
+    // A socket whose far side never greets (the forward is up, the relay is not).
+    const received: Buffer[] = [];
+    const server = await listen(join(t.root, 's.sock'), (socket) =>
+      socket.on('data', (data) => received.push(data)),
+    );
+    let err = '';
+    const code = await runClient({
+      command: 'crewmill',
+      args: ['status'],
+      env: {
+        CREWMILL_RELAY_TOKEN: token,
+        CREWMILL_RELAY_SOCKET: join(t.root, 's.sock'),
+      },
+      stdin: () => Buffer.alloc(0),
+      out: () => {},
+      err: (text) => (err += text),
+      waitMs: 300,
+    });
+    server.close();
+    expect(code).toBe(EXIT_UNAVAILABLE);
+    expect(err).toMatch(/nothing was sent/);
+    expect(Buffer.concat(received).length).toBe(0);
+    // And with no token in the shell.
+    const noToken = await runClient({
+      command: 'gh',
+      args: ['pr', 'view', '1'],
+      env: {},
+      stdin: () => Buffer.alloc(0),
+      out: () => {},
+      err: () => {},
+    });
+    expect(noToken).toBe(EXIT_UNAVAILABLE);
+  });
+
+  test('a lost answer exits 76 and is never sent again', async () => {
+    const t = setup();
+    const path = join(t.root, 'lost.sock');
+    let connections = 0;
+    const requests: string[] = [];
+    const server = await listen(path, (socket) => {
+      connections++;
+      socket.write(
+        JSON.stringify({ relay: RELAY_PROTOCOL, ready: true }) + '\n',
+      );
+      socket.on('data', (data) => {
+        requests.push(data.toString());
+        socket.destroy();
+      });
+    });
+    let err = '';
+    const code = await runClient({
+      command: 'gh',
+      args: ['pr', 'comment', '4', '--body', 'once'],
+      env: {
+        CREWMILL_RELAY_TOKEN: 'x'.repeat(43),
+        CREWMILL_RELAY_SOCKET: path,
+      },
+      stdin: () => Buffer.alloc(0),
+      out: () => {},
+      err: (text) => (err += text),
+      waitMs: 2000,
+    });
+    await pause(300);
+    server.close();
+    expect(code).toBe(EXIT_UNKNOWN);
+    expect(err).toBe('outcome unknown: check before running it again\n');
+    expect(connections).toBe(1);
+    expect(requests).toHaveLength(1);
+  });
+});
+
+describe('host links', () => {
+  test('reopen a connection that ends, and close every one on stop', async () => {
+    const ends: (() => void)[] = [];
+    let opens = 0;
+    const open: OpenLink = async () => {
+      opens++;
+      if (opens === 2) throw Error('host unreachable');
+      let end = () => {};
+      const closed = new Promise<void>((done) => (end = done));
+      ends.push(end);
+      return { closed, close: end };
+    };
+    const says: string[] = [];
+    const links = new HostLinks(open, (line) => says.push(line));
+    links.keep(hostConfig('b1'), '/x.sock');
+    while (opens < 1) await pause(10);
+    ends[0]!();
+    // A failed reopen waits, then tries again.
+    while (opens < 3) await pause(50);
+    expect(says).toEqual([
+      'host b1: connected, relay forward open',
+      'host b1: connection ended, reopening',
+      'host b1: host unreachable, retry in 1s',
+      'host b1: connected, relay forward open',
+    ]);
+    await links.stop();
+    expect(links.names()).toEqual([]);
+  }, 15_000);
+
+  test("reopen a host's link when its settings change, and keep it when they do not", async () => {
+    const opened: string[] = [];
+    const closed: string[] = [];
+    const open: OpenLink = async (host) => {
+      opened.push(host.ssh);
+      let end = () => {};
+      const ended = new Promise<void>((done) => (end = done));
+      return {
+        closed: ended,
+        close: () => {
+          closed.push(host.ssh);
+          end();
+        },
+      };
+    };
+    const links = new HostLinks(open, () => {});
+    links.keep({ ...hostConfig('b1'), ssh: 'runner@old' }, '/x.sock');
+    while (opened.length < 1) await pause(10);
+    links.keep({ ...hostConfig('b1'), ssh: 'runner@old' }, '/x.sock');
+    links.keep({ ...hostConfig('b1'), ssh: 'runner@new' }, '/x.sock');
+    while (opened.length < 2) await pause(10);
+    await pause(50);
+    expect(opened).toEqual(['runner@old', 'runner@new']);
+    expect(closed).toEqual(['runner@old']);
+    await links.stop();
+    expect(closed).toEqual(['runner@old', 'runner@new']);
+  });
+});
+
+/** Send one request on a relay socket as a client would, with whatever fields; the answer. */
+function rawRequest(
+  path: string,
+  request: object,
+): Promise<{
+  exit?: number;
+  stdout?: string;
+  refused?: string;
+  draining?: boolean;
+}> {
+  return new Promise((done, fail) => {
+    const socket = createConnection(path);
+    let buffer = '';
+    let greeted = false;
+    socket.setEncoding('utf8');
+    socket.on('error', fail);
+    socket.on('data', (data: string) => {
+      buffer += data;
+      if (!greeted && buffer.includes('\n')) {
+        greeted = true;
+        buffer = buffer.slice(buffer.indexOf('\n') + 1);
+        socket.write(JSON.stringify(request) + '\n');
+      }
+      if (greeted && buffer.includes('\n')) {
+        socket.destroy();
+        done(JSON.parse(buffer.slice(0, buffer.indexOf('\n'))));
+      }
+    });
+  });
+}
+
+function listen(path: string, onConnection: (socket: Socket) => void) {
+  const server = createServer(onConnection);
+  return new Promise<typeof server>((done) =>
+    server.listen(path, () => done(server)),
+  );
+}
+
+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+describe('the SSH link', () => {
+  /** An ssh stand-in: a master listens on its control path until SIGTERM, `-O` answers, and a call answers the runner's hello and relay-reset. */
+  const FAKE_SSH = `#!/usr/bin/env node
+const fs = require('node:fs');
+const net = require('node:net');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_SSH_LOG, JSON.stringify(args) + '\\n');
+const option = (name) =>
+  args.find((arg, i) => args[i - 1] === '-o' && arg.startsWith(name + '='))?.slice(name.length + 1);
+if (args.includes('-N')) {
+  fs.writeFileSync(process.env.FAKE_SSH_LOG + '.master', String(process.pid));
+  const server = net.createServer().listen(option('ControlPath'));
+  process.on('SIGTERM', () => server.close(() => process.exit(0)));
+} else if (args.includes('-O')) {
+  const op = args[args.indexOf('-O') + 1];
+  process.exit(op === 'forward' && process.env.FAKE_SSH_REFUSE ? 1 : 0);
+} else {
+  const request = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const result =
+    request.op === 'hello'
+      ? { home: '/srv/runner/i1', version: 1 }
+      : request.op === 'relay-reset'
+        ? { path: '/srv/runner/i1/relay.sock' }
+        : null;
+  process.stdout.write(JSON.stringify({ result }));
+}
+`;
+
+  function sshSetup() {
+    const root = realpathSync(testTempDir('ssh-link-'));
+    mkdirSync(join(root, 'hosts'), { mode: 0o700 });
+    writeFileSync(join(root, 'hosts', 'known_hosts'), 'b1 ssh-ed25519 AAAA');
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'ssh'), FAKE_SSH, { mode: 0o700 });
+    const log = join(root, 'ssh.log');
+    writeFileSync(log, '');
+    const before = {
+      PATH: process.env.PATH,
+      FAKE_SSH_LOG: process.env.FAKE_SSH_LOG,
+    };
+    process.env.PATH = `${bin}:${process.env.PATH}`;
+    process.env.FAKE_SSH_LOG = log;
+    const calls = () =>
+      readFileSync(log, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as string[]);
+    const restore = () => {
+      process.env.PATH = before.PATH;
+      if (before.FAKE_SSH_LOG === undefined) delete process.env.FAKE_SSH_LOG;
+      else process.env.FAKE_SSH_LOG = before.FAKE_SSH_LOG;
+      delete process.env.FAKE_SSH_REFUSE;
+    };
+    return { root, calls, restore };
+  }
+
+  test("owns the master and its forward, shares it with the supervisor's calls, and closes it when the pin changes", async () => {
+    const t = sshSetup();
+    try {
+      const host = hostConfig('b1');
+      const open = sshLink({ home: t.root, env: process.env, pinCheckMs: 50 });
+      // With no master, the supervisor's calls fail before reaching ssh.
+      expect(() => sshCall(t.root, host)({ version: 1, op: 'hello' })).toThrow(
+        /the relay holds no connection/,
+      );
+      const link = await open(host, '/srv/inst/relay/b1.sock');
+      const [master, hello, reset, forward] = t.calls();
+      expect(master).toEqual(
+        expect.arrayContaining([
+          '-N',
+          'ControlMaster=yes',
+          'ControlPersist=no',
+          'ExitOnForwardFailure=yes',
+          'StrictHostKeyChecking=yes',
+          'ForwardAgent=no',
+          'b1',
+        ]),
+      );
+      // No forward the operator's ssh configuration names goes to the host.
+      expect(master).toContain('ClearAllForwardings=yes');
+      for (const call of [hello, reset])
+        expect(call).toEqual(
+          expect.arrayContaining([
+            'ControlMaster=no',
+            'ProxyCommand=false',
+            'crewmill-runner call default',
+          ]),
+        );
+      expect(forward!.slice(-6)).toEqual([
+        '-O',
+        'forward',
+        '-R',
+        '/srv/runner/i1/relay.sock:/srv/inst/relay/b1.sock',
+        '--',
+        'b1',
+      ]);
+      // The supervisor's calls go over the relay's master.
+      expect(sshCall(t.root, host)({ version: 1, op: 'hello' })).toEqual({
+        home: '/srv/runner/i1',
+        version: 1,
+      });
+      // A new pin: the master was for a key no longer trusted.
+      writeFileSync(
+        join(t.root, 'hosts', 'known_hosts'),
+        'b1 ssh-ed25519 BBBB',
+      );
+      await link.closed;
+      const { dir, control } = sshTarget(t.root, host);
+      expect(masterUp(dir, control)).toBe(false);
+    } finally {
+      t.restore();
+    }
+  });
+
+  test('a master killed with SIGKILL leaves no control socket for the supervisor to take as a connection', async () => {
+    const t = sshSetup();
+    try {
+      const host = hostConfig('b1');
+      const link = await sshLink({ home: t.root, env: process.env })(
+        host,
+        '/srv/inst/relay/b1.sock',
+      );
+      const { dir, control } = sshTarget(t.root, host);
+      expect(masterUp(dir, control)).toBe(true);
+      process.kill(
+        Number(readFileSync(process.env.FAKE_SSH_LOG + '.master', 'utf8')),
+        'SIGKILL',
+      );
+      await link.closed;
+      expect(masterUp(dir, control)).toBe(false);
+      expect(() => sshCall(t.root, host)({ version: 1, op: 'hello' })).toThrow(
+        /the relay holds no connection/,
+      );
+    } finally {
+      t.restore();
+    }
+  });
+
+  test('a refused forward closes the master, and a stale master is asked to exit first', async () => {
+    const t = sshSetup();
+    try {
+      const host = hostConfig('b1');
+      const { dir, control } = sshTarget(t.root, host);
+      writeFileSync(join(dir, control), 'left by a relay that was killed');
+      process.env.FAKE_SSH_REFUSE = '1';
+      await expect(
+        sshLink({ home: t.root, env: process.env })(
+          host,
+          '/srv/inst/relay/b1.sock',
+        ),
+      ).rejects.toThrow(/the forward was refused/);
+      expect(t.calls()[0]!.slice(-4)).toEqual(['-O', 'exit', '--', 'b1']);
+      expect(masterUp(dir, control)).toBe(false);
+    } finally {
+      t.restore();
+    }
+  });
+});

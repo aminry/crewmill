@@ -116,6 +116,14 @@ const PR_OR_NON_API_ALLOWLIST = new Set([
   'review-prompt.ts',
 ]);
 
+/**
+ * Allow-lists of the commands a session may run, which make no GitHub call of
+ * their own: the relay's policy names the `gh issue` forms and the issue
+ * comment and label endpoints a remote session may ask it to run, as a local
+ * session runs them.
+ */
+const SESSION_COMMAND_POLICIES = new Set(['relay/policy.ts']);
+
 function lineOfOffset(text: string, offset: number): number {
   let line = 1;
   for (let i = 0; i < offset; i += 1) if (text[i] === '\n') line += 1;
@@ -130,6 +138,13 @@ function scanFile(
   const violations: string[] = [];
   let matchedAllowlist = false;
   const stripped = stripComments(source);
+  if (SESSION_COMMAND_POLICIES.has(rel))
+    return {
+      violations,
+      matchedAllowlist:
+        DIRECT_ISSUE_ENDPOINT.test(stripped) ||
+        new RegExp(DIRECT_GH_ISSUE_CLI.source).test(stripped),
+    };
 
   // Check multi-line `gh issue <verb>` invocations across the whole comment-stripped file.
   for (const match of stripped.matchAll(DIRECT_GH_ISSUE_CLI)) {
@@ -205,7 +220,10 @@ describe('TaskStore boundary enforcement', () => {
 
     expect(violations).toEqual([]);
     // Keep the allowlist honest: every allowlisted file must still match.
-    for (const rel of PR_OR_NON_API_ALLOWLIST) {
+    for (const rel of [
+      ...PR_OR_NON_API_ALLOWLIST,
+      ...SESSION_COMMAND_POLICIES,
+    ]) {
       expect(matchedAllowlist.has(rel), `stale allowlist entry: ${rel}`).toBe(
         true,
       );
