@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isOwnerHandoff } from './fold.ts';
 import type { Paths } from './log.ts';
 import { record } from './state.ts';
 import { PRODUCT_REPO } from './project.ts';
@@ -129,8 +130,7 @@ export function ownerInbox(
     if (
       s.kind === 'issue' &&
       s.state === 'open' &&
-      typeof f.desk_handoff === 'string' &&
-      /\bowner\b/i.test(f.desk_handoff)
+      isOwnerHandoff(f.desk_handoff)
     ) {
       items.push({
         ...base,

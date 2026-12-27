@@ -39,6 +39,10 @@ import {
   type RevokedOwnerKey,
 } from './passkey.ts';
 
+export function isOwnerHandoff(value: unknown): value is string {
+  return typeof value === 'string' && /\bowner\b/i.test(value);
+}
+
 export interface SubjectState {
   kind: Kind;
   id: string;
@@ -737,7 +741,7 @@ export function applyEvent(
         // An owner hold starts when the desk names the owner, even on an
         // issue opened days ago. Repeated observations keep the original time.
         if (key === 'desk_handoff') {
-          if (typeof value === 'string' && /\bowner\b/i.test(value))
+          if (isOwnerHandoff(value))
             subject.fields.desk_handoff_since ??= event.ts;
           else delete subject.fields.desk_handoff_since;
         }
