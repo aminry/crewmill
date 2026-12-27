@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import type { ComponentChildren } from 'preact';
 import { renderToString } from 'preact-render-to-string';
 import { describe, expect, test } from 'vitest';
+import { planShape } from '../../goal/goal.ts';
+import type { GoalGraph } from '../../goal/graph.ts';
 import { buildModel } from '../src/model.ts';
 import type { Clock } from '../src/format.ts';
 import { renderShell } from '../src/shell.ts';
@@ -1387,4 +1389,66 @@ describe('answer on the card: local link, tailnet controls and Seattle answered 
     // 2026-12-01T11:30:00Z is Dec 1, 3:30 AM PST in Seattle even when clock is UTC.
     expect(answeredRow).toContain('Dec 1, 3:30 AM PST');
   });
+});
+
+test('Plan shows the critical path, widths, dependencies and PR history without waves', () => {
+  const { state } = tonight();
+  for (const [key, s] of Object.entries(state.subjects!))
+    if (s.kind === 'wave') delete state.subjects![key];
+  const graph = state.subjects!['issue:41']!.fields!.goal_plan as GoalGraph;
+  const report = planShape(
+    graph.steps.flat().map((task) => ({ ...task, acceptance: [], line: 1 })),
+  );
+  expect(report[0]).toContain(graph.critical.join(' -> '));
+  graph.steps.forEach((step, index) =>
+    expect(report[index + 1]).toContain('width ' + step.length + ','),
+  );
+  const html = views(state).plan;
+  expect(html).toContain('Critical path · read-model → page → docs');
+  expect(html).toContain('Step 2 · Width 2');
+  expect(html.match(/class="goal-task critical"/g)).toHaveLength(3);
+  expect(html).toContain('href="#plan/goal-41-read-model"');
+  expect(html).toContain('PR #1390');
+  expect(html).toContain('<summary>');
+  const goal = state.subjects!['issue:41']!;
+  goal.fields!.goal_plan = { error: 'cycle <bad>' };
+  expect(views(state).plan).toContain(escText('cycle <bad>'));
+  expect(views(state).plan).not.toContain('<bad>');
+  goal.fields!.goal_plan = null;
+  expect(views(state).plan).not.toContain('class="sheet goal"');
+});
+
+test('unknown task states cannot inject markup or inherit a mark', () => {
+  const { state } = tonight();
+  const graph = state.subjects!['issue:41']!.fields!.goal_plan as GoalGraph;
+  const attack = '" onclick="show(1)"><em>bad</em>';
+  Object.assign(graph.steps[0]![0]!, { state: attack });
+  Object.assign(graph.steps[1]![0]!, { state: 'constructor' });
+  const html = views(state).plan;
+  expect(html).toContain('class="mark waiting"');
+  expect(html).toContain(escText(attack));
+  expect(html).not.toContain(attack);
+  expect(html).not.toContain('mark constructor');
+});
+
+test('Plan ignores malformed folded graphs without losing the other views', () => {
+  const { state } = tonight();
+  const fields = state.subjects!['issue:41']!.fields!;
+  const graph = fields.goal_plan as GoalGraph;
+  const task = graph.steps[0]![0]!;
+  for (const bad of [
+    true,
+    1,
+    'bad',
+    { error: [] },
+    { ...graph, critical: null },
+    { ...graph, steps: {} },
+    { ...graph, steps: [null], critical: ['a'] },
+    { ...graph, steps: [[null]], critical: ['a'] },
+    { ...graph, steps: [[{ ...task, depends: 'bad' }]], critical: ['a'] },
+  ]) {
+    fields.goal_plan = bad;
+    expect(views(state).plan).not.toContain('class="sheet goal"');
+    expect(views(state).plan).toContain('gantt');
+  }
 });

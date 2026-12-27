@@ -470,8 +470,7 @@ export function designStatus(
 }
 
 /** Earliest starts on the validated DAG, assuming one step per task and enough seats. */
-export function planShape(tasks: readonly PlanTask[]): string[] {
-  if (!tasks.length) return [];
+export function planLayers(tasks: readonly PlanTask[]) {
   const visiting = new Set<string>();
   const byKey = new Map(tasks.map((task) => [task.key, task]));
   const paths = new Map<string, string[]>();
@@ -494,11 +493,20 @@ export function planShape(tasks: readonly PlanTask[]): string[] {
     return best;
   }
   const critical = longest([...byKey.keys()]);
-  const steps = critical.map(() => new Map<string, number>());
-  for (const task of tasks) {
-    const seats = steps[paths.get(task.key)!.length - 1]!;
-    seats.set(task.role, (seats.get(task.role) ?? 0) + 1);
-  }
+  const layers = critical.map((): PlanTask[] => []);
+  for (const task of tasks) layers[paths.get(task.key)!.length - 1]!.push(task);
+  return { critical, layers };
+}
+
+export function planShape(tasks: readonly PlanTask[]): string[] {
+  if (!tasks.length) return [];
+  const { critical, layers } = planLayers(tasks);
+  const steps = layers.map((layer) => {
+    const seats = new Map<string, number>();
+    for (const task of layer)
+      seats.set(task.role, (seats.get(task.role) ?? 0) + 1);
+    return seats;
+  });
   const lines = [
     `Critical path (${critical.length} step${critical.length === 1 ? '' : 's'}): ${critical.join(' -> ')}`,
   ];
