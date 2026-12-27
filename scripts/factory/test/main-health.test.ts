@@ -4921,6 +4921,28 @@ describe('GitHub evidence of main push runs and queue drafts (issue 19)', () => 
     expect(check(failedRun(6, { logged: [] }), 'cancelled').join()).toContain(
       'missing',
     );
+    for (const jobs of [
+      [],
+      [
+        {
+          id: 91,
+          name: 'Queue failure list',
+          conclusion: 'skipped',
+          run_attempt: 1,
+        },
+        { id: 90, name: 'Web tests', conclusion: 'cancelled', run_attempt: 1 },
+      ],
+    ]) {
+      expect(
+        check(
+          (args) =>
+            args[1]?.includes('/runs/6/jobs')
+              ? ok({ total_count: jobs.length, jobs })
+              : list(args),
+          'cancelled',
+        ),
+      ).toEqual([]);
+    }
     expect(check(list)).toEqual([]);
   });
 

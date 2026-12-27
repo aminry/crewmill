@@ -930,6 +930,13 @@ export function healthGitHub(
     const listed = failureList(item, source.evidenceJob, listedJobs);
     if (listed === 'unread') return { ...empty, ...passed, unread: true };
     if (listed === 'none') return { ...empty, ...passed };
+    // A newer draft can supersede this one before it runs any tests.
+    if (
+      item.conclusion === 'cancelled' &&
+      (listed === 'missing' || listed === 'skipped') &&
+      !listedJobs.some((job) => RED.has(job.conclusion ?? ''))
+    )
+      return empty;
     empty.evidence = {
       job: source.evidenceJob,
       result:
