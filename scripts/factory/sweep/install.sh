@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # The scratch sweep job (scripts/factory/sweep.ts), separate from
 # install.sh. It deletes agent scratch folders in /private/tmp that nothing
-# uses, once a day.
+# uses, starting daily and continuing hourly.
 #
 #   sweep/install.sh off         no job (the default, and what --uninstall means)
-#   sweep/install.sh dry         once a day: logs what it would delete, deletes nothing
-#   sweep/install.sh on          a dry day first, then deletes, unless a listed folder was used again
+#   sweep/install.sh dry         daily and hourly while work remains: logs what it would delete, deletes nothing
+#   sweep/install.sh on          lists and rechecks in full before deleting, holds on reuse in the dry rotation
 #   sweep/install.sh --uninstall
 #
 # `touch $FACTORY_HOME/scratch-sweep.off` stops it without uninstalling.
@@ -37,7 +37,7 @@ fi
 # The agent runtime's commands: `paseo`, or the standalone runtime's provider CLIs.
 runtime_text=$(runtime_tools "$factory_scripts" "$home")
 read -r -a runtime_commands <<<"$runtime_text"
-path=$(job_path sweep/install.sh node "${runtime_commands[@]}" git lsof python3)
+path=$(job_path sweep/install.sh node "${runtime_commands[@]}" git gh lsof python3)
 factory_job "$factory_scripts" install "$label" --every 3600 --log "$home/scratch-sweep.log" \
   --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \
   --env "FACTORY_PRODUCT_DIR=$home/product" --env "FACTORY_SWEEP=$mode" \

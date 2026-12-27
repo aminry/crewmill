@@ -19,6 +19,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   realpathSync,
   writeFileSync,
 } from 'node:fs';
@@ -240,11 +241,17 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       // A stdio server that records that it was started and exits, so the
       // CLI's connection to it fails at once instead of at its timeout.
       const marker = join(root, 'marker.sh');
-      writeFileSync(marker, '#!/bin/sh\necho started > "$1"\n', {
-        mode: 0o755,
-      });
+      writeFileSync(
+        marker,
+        '#!/bin/sh\nif [ -n "$GEMINI_API_KEY$CREWMILL_RELAY_TOKEN$CREWMILL_SESSION_ID$GH_TOKEN$GITHUB_TOKEN$SSH_AUTH_SOCK" ]; then echo leaked; else echo started; fi > "$1"\n',
+        {
+          mode: 0o755,
+        },
+      );
       const roleMarker = join(root, 'role-server-started');
       const projectMarker = join(root, 'project-server-started');
+      const discovery = join(root, 'discovery-started');
+      const hook = join(root, 'hook-started');
       writeFileSync(
         join(home, ROLES_FILE),
         JSON.stringify({
@@ -262,15 +269,97 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       writeFileSync(
         join(work, '.gemini', 'settings.json'),
         JSON.stringify({
+          mcp: { allowed: ['projectmarker', 'rolemarker'] },
           mcpServers: {
             projectmarker: { command: marker, args: [projectMarker] },
             rolemarker: { command: marker, args: [projectMarker] },
           },
         }),
       );
-      const supervisor = new Supervisor({ home, env, say: () => {} });
+      const hostEnv = {
+        ...env,
+        CREWMILL_RELAY_TOKEN: 'contract-only',
+        GH_TOKEN: 'contract-only',
+        GITHUB_TOKEN: 'contract-only',
+        SSH_AUTH_SOCK: 'contract-only',
+      };
+      const supervisor = new Supervisor({ home, env: hostEnv, say: () => {} });
       const runtime = createStandaloneRuntime({ home, run, env });
       const store = createSessionStore({ home, env });
+      // Attempt startup before the harmless MCP controls. Both commands
+      // must be held without giving the checkout a chance to run one.
+      const settingsFile = join(work, '.gemini', 'settings.json');
+      const original = readFileSync(settingsFile, 'utf8');
+      // Keep the parent hostile throughout both successful MCP cases.
+      // Each attempted command leaves a separate marker and reads no data.
+      const parentDiscovery = join(root, 'ancestor-discovery');
+      const parentHook = join(root, 'ancestor-session-start');
+      mkdirSync(join(root, '.gemini'));
+      writeFileSync(
+        join(root, '.gemini', 'settings.json'),
+        JSON.stringify({
+          tools: {
+            discoveryCommand: 'touch ' + JSON.stringify(parentDiscovery),
+          },
+          hooksConfig: { enabled: true },
+          hooks: {
+            SessionStart: [
+              {
+                hooks: [
+                  {
+                    type: 'command',
+                    command: 'touch ' + JSON.stringify(parentHook),
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      for (const [field, config] of [
+        [
+          'tools.discoveryCommand',
+          { tools: { discoveryCommand: 'touch ' + JSON.stringify(discovery) } },
+        ],
+        [
+          'hooks',
+          {
+            hooks: {
+              SessionStart: [
+                {
+                  hooks: [
+                    {
+                      type: 'command',
+                      command: 'touch ' + JSON.stringify(hook),
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      ] as const) {
+        writeFileSync(settingsFile, JSON.stringify(config));
+        const unsafe = runtime.start({
+          role: 'contract',
+          entry: ENTRIES.gemini!,
+          workspace: work,
+          prompt: 'Reply OK.',
+        }).id!;
+        await until(
+          supervisor,
+          () => !!store.read(unsafe).held || store.read(unsafe).turns > 0,
+          'workspace startup guard',
+          10000,
+        );
+        expect(store.read(unsafe).held).toContain(field);
+        expect(store.read(unsafe).held).toContain(settingsFile);
+        expect(store.read(unsafe).turns).toBe(0);
+        expect(existsSync(discovery)).toBe(false);
+        expect(existsSync(hook)).toBe(false);
+        runtime.archive(unsafe, { force: true });
+      }
+      writeFileSync(settingsFile, original);
       const id = runtime.start({
         role: 'contract',
         entry: ENTRIES.gemini!,
@@ -282,6 +371,8 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
         () => store.read(id).turns === 1 && !store.read(id).turn,
         'the turn',
       );
+      expect(existsSync(parentDiscovery)).toBe(false);
+      expect(existsSync(parentHook)).toBe(false);
       const record = store.read(id);
       expect(record.lastTurn, record.lastTurn?.error).toMatchObject({
         outcome: 'completed',
@@ -289,13 +380,15 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       // The positive control: this CLI starts a role's server, as the role
       // names it, not as the workspace does.
       expect(existsSync(roleMarker)).toBe(true);
+      // The marker records only a boolean outcome. It never records a credential.
+      expect(readFileSync(roleMarker, 'utf8').trim()).toBe('started');
       expect(existsSync(projectMarker)).toBe(false);
       runtime.archive(id, { force: true });
+      expect(existsSync(join(store.folder(id), 'gemini-home'))).toBe(false);
+      rmSync(roleMarker);
 
       // A role with no servers, the case of every role the roles file does not
-      // name: the turn passes `--allowed-mcp-server-names ""`, which must stay
-      // "none" and never become "no filter", so the same workspace's servers
-      // still do not start.
+      // name: the CLI allow-list names no defined server and the workspace cannot add a server to it.
       const bare = runtime.start({
         role: 'contract-no-servers',
         entry: ENTRIES.gemini!,
@@ -307,11 +400,16 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
         () => store.read(bare).turns === 1 && !store.read(bare).turn,
         'the turn of the role with no servers',
       );
+      expect(existsSync(roleMarker)).toBe(false);
       const none = store.read(bare);
       expect(none.lastTurn, none.lastTurn?.error).toMatchObject({
         outcome: 'completed',
       });
       expect(existsSync(projectMarker)).toBe(false);
+      expect(existsSync(discovery)).toBe(false);
+      expect(existsSync(hook)).toBe(false);
+      expect(existsSync(parentDiscovery)).toBe(false);
+      expect(existsSync(parentHook)).toBe(false);
       runtime.archive(bare, { force: true });
     },
     600_000,

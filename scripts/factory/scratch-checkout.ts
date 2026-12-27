@@ -14,6 +14,17 @@ export function checkoutHold(folder: string, run: Runner): string | null {
     [
       'commondir',
       'modules',
+      'worktrees',
+      'rebase-apply',
+      'rebase-merge',
+      'MERGE_HEAD',
+      'CHERRY_PICK_HEAD',
+      'REVERT_HEAD',
+      'index.lock',
+      'BISECT_LOG',
+      'sequencer',
+      'refs/bisect',
+      'info/grafts',
       'objects/info/alternates',
       'objects/info/http-alternates',
     ].some((file) => stat(file)) ||
@@ -130,6 +141,13 @@ export function checkoutHold(folder: string, run: Runner): string | null {
     localGit('worktree', 'list', '--porcelain')?.split('worktree ').length !== 2
   )
     return 'linked worktrees';
+  const flags = localGit('ls-files', '-v', '-z');
+  if (
+    flags === null ||
+    flags.split('\0').some((line) => line && !line.startsWith('H ')) ||
+    localGit('for-each-ref', 'refs/replace') !== ''
+  )
+    return 'uncertain index or replacement refs';
   const tips = git('ls-remote', '--refs', origin);
   const refs = localGit('for-each-ref', '--format=%(objectname)');
   const head = localGit('rev-parse', '--verify', 'HEAD');
@@ -139,7 +157,7 @@ export function checkoutHold(folder: string, run: Runner): string | null {
   );
   const local = new Set([head, ...refs.split('\n').filter(Boolean)]);
   for (const tip of published) if (tip) local.delete(tip);
-  if (!local.size) return null;
+
   // A shallow checkout may not know every advertised tip. Only a locally
   // present, freshly verified published tip can cover an older local commit.
   const known = localGit('rev-list', '--no-walk', '--all');
@@ -147,7 +165,16 @@ export function checkoutHold(folder: string, run: Runner): string | null {
   const present = known.split('\n').filter((tip) => published.has(tip));
   if (
     !present.length ||
-    localGit('rev-list', '--max-count=1', ...local, '--not', ...present) !== ''
+    localGit(
+      'rev-list',
+      '--max-count=1',
+      '--all',
+      '--reflog',
+      'HEAD',
+      ...local,
+      '--not',
+      ...present,
+    ) !== ''
   )
     return 'unpushed commit';
   return null;

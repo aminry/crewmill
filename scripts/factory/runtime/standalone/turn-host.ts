@@ -11,8 +11,20 @@
 // its pid, checked against its command line.
 import type { FolderReading, Removal } from '../../runner-folders.ts';
 import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, openSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  closeSync,
+  openSync,
+  mkdirSync,
+  lstatSync,
+  accessSync,
+  constants,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { geminiWorkspaceRefusal } from './gemini.ts';
+import { geminiCredentials } from './gemini-key.ts';
+import { basename, isAbsolute, join, resolve, delimiter } from 'node:path';
 import { processStart } from '../../lock.ts';
 import { realRunner, type RunResult, type Runner } from '../../runner.ts';
 import {
@@ -87,7 +99,11 @@ export interface TurnHost {
    */
   turnFolder(session: string, n: number): string;
   /** Why the host cannot run this provider's turns for a session with these variables, from what the CLI would load there; null when it can. */
-  refusal(provider: string, variables: Record<string, string>): string | null;
+  refusal(
+    provider: string,
+    variables: Record<string, string>,
+    turn?: Pick<TurnLaunch, 'cwd' | 'args'>,
+  ): string | null;
   /**
    * Start a turn's CLI; the error when none started. It throws only when
    * nothing started (the turn's files could not be written), and the turn's
@@ -177,6 +193,7 @@ function hostEnvironment(
 ): NodeJS.ProcessEnv {
   const env = adapter.turnEnv(base, variables);
   for (const name of FOREIGN_SESSION) delete env[name];
+  delete env.GEMINI_API_KEY;
   return env;
 }
 
@@ -401,11 +418,13 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
     mcpConfigPath: (session) => store.mcpConfigPath(session),
     turnFolder: (session, n) => store.turnPath(session, n),
 
-    refusal(provider, variables) {
+    refusal(provider, variables, turn) {
       // The CLI's own environment, the session's variables (`HOME` included)
       // over the supervisor's, is what decides what it loads.
       const one = adapter(provider);
-      return one.hostRefusal(hostEnvironment(one, base, variables));
+      const why = one.hostRefusal(hostEnvironment(one, base, variables));
+      if (why || provider !== 'gemini' || !turn) return why;
+      return geminiWorkspaceRefusal(turn.cwd, turn.args);
     },
 
     start(launch) {
@@ -413,7 +432,80 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
         ...hostEnvironment(adapter(launch.provider), base, launch.variables),
         ...launch.turnVariables,
       };
-      for (const file of launch.files) writeWhole(file.path, file.text);
+      let command = launch.command;
+      let args = [...launch.args];
+      if (launch.provider === 'gemini') {
+        // Node starts the filter even when there is no Gemini executable.
+        // Hold the messages before claiming a successful launch in that case.
+        const search = (env.PATH ?? '/usr/bin:/bin')
+          .split(delimiter)
+          .filter(isAbsolute);
+        // A node shebang may resolve its interpreter through PATH too.
+        env.PATH = search.join(delimiter);
+        const paths = command.includes('/')
+          ? isAbsolute(command)
+            ? ['']
+            : []
+          : search;
+        const executable = paths
+          .map((dir) => resolve(dir, command))
+          .find((path) => {
+            try {
+              accessSync(path, constants.X_OK);
+              return statSync(path).isFile();
+            } catch {
+              return false;
+            }
+          });
+        if (!executable)
+          return {
+            error: 'Gemini CLI is missing or not executable on the turn host',
+          };
+        command = executable;
+        const conflict = geminiWorkspaceRefusal(launch.cwd, args);
+        if (conflict) return { error: conflict };
+        args = [
+          '--disable-warning=ExperimentalWarning',
+          '--experimental-strip-types',
+          fileURLToPath(new URL('./gemini-turn.ts', import.meta.url)),
+          command,
+          ...args,
+        ];
+        command = process.execPath;
+      }
+      for (const file of launch.files) {
+        if (
+          launch.provider !== 'gemini' ||
+          file.path !== store.mcpConfigPath(launch.session)
+        ) {
+          writeWhole(file.path, file.text);
+          continue;
+        }
+        const home = join(store.folder(launch.session), 'gemini-home');
+        const workspace = realpathSync(launch.cwd);
+        const canonical = join(
+          realpathSync(store.folder(launch.session)),
+          'gemini-home',
+        );
+        if (
+          workspace === canonical ||
+          canonical.startsWith(workspace === '/' ? '/' : workspace + '/')
+        )
+          return { error: 'Gemini settings must live outside the workspace' };
+        env.GEMINI_CLI_HOME = home;
+        const settings = join(home, '.gemini');
+        for (const dir of [home, settings]) {
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          const stat = lstatSync(dir);
+          if (
+            !stat.isDirectory() ||
+            stat.mode & 0o077 ||
+            stat.uid !== process.getuid?.()
+          )
+            return { error: 'Gemini settings require an owner-only directory' };
+        }
+        writeWhole(join(settings, 'settings.json'), file.text);
+      }
       // Every descriptor opened is closed, and nothing after the spawn
       // throws, so a throw always means that no CLI started.
       const open: number[] = [];
@@ -439,7 +531,15 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
         throw error;
       }
       try {
-        const child = spawn(launch.command, [...launch.args], {
+        if (launch.provider === 'gemini') {
+          const credentials = geminiCredentials(base.HOME);
+          if (credentials.error) return { error: credentials.error };
+          delete env.GOOGLE_API_KEY;
+          Object.assign(env, credentials);
+          const conflict = geminiWorkspaceRefusal(launch.cwd, launch.args);
+          if (conflict) return { error: conflict };
+        }
+        const child = spawn(command, args, {
           cwd: launch.cwd,
           env,
           detached: true,

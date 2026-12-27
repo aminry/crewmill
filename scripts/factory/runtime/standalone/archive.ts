@@ -8,6 +8,8 @@
 // worked in a local workspace on such a worktree's folder (a replacement's, or
 // a resumed task's) settles the worktree too, once no other live session runs
 // in it: the worktree is left to such sessions, not held by them.
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
 import type { ExpectedWorktree } from '../../worktree-evidence.ts';
 import { hostOf } from '../runtime.ts';
 import type { SessionRecord, SessionStore } from './store.ts';
@@ -85,6 +87,15 @@ export function settleArchivedWorkspace(
   expected?: ExpectedWorktree,
 ): void {
   const record = sessions.read(id);
+  if (
+    record.entry.provider === 'gemini' &&
+    record.status === 'archived' &&
+    sessions.activeTurn(record) === undefined
+  )
+    rmSync(join(sessions.folder(id), 'gemini-home'), {
+      recursive: true,
+      force: true,
+    });
   if (
     record.status !== 'archived' ||
     sessions.activeTurn(record) !== undefined ||

@@ -408,6 +408,7 @@ export interface ProjectFile {
     paseoWorktreeRoot: string;
     /** Installation-local (local-settings.ts): derived when absent. */
     paseoWorktrees?: string;
+    worktreeKeep?: string[];
     checkout: string;
     programDir: string;
     checkoutFromProgram: string;

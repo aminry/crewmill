@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto';
+import { processStart } from '../lock.ts';
+import { PRODUCT_REPO } from '../project.ts';
+import { CommitProof } from '../sweep-checkout.ts';
 // Real folders in a temporary root; only paseo, lsof, ps, git and df answer
 // from the test. A file's ctime cannot be set, so the clock runs ahead.
 import {
@@ -13,14 +17,15 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import {
   saveOwner,
   adoptScratch,
@@ -46,10 +51,9 @@ import {
   retired,
   scratchStatus,
 } from '../retire-scratch.ts';
-import { realRunner } from '../runner.ts';
 import type { SessionSpec, RuntimeSession } from '../runtime/runtime.ts';
 import { factoryPaths } from '../log.ts';
-import type { Runner, RunResult } from '../runner.ts';
+import { realRunner, type Runner, type RunResult } from '../runner.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import {
   retirementGuard,
@@ -165,6 +169,7 @@ function setup() {
       run,
       now: () => new Date(world.now),
       mode,
+      checkoutLimit: 32,
       root,
       home: join(base, 'user-home'),
       repo: join(base, 'repo'),
@@ -216,6 +221,1035 @@ const snapshot = (dir: string): string[] => {
   return all;
 };
 
+describe('checkout evidence in the marked root', () => {
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync(
+      'git',
+      [
+        '-C',
+        cwd,
+        '-c',
+        'user.name=Sweep',
+        '-c',
+        'user.email=test@example.org',
+        ...args,
+      ],
+      { encoding: 'utf8' },
+    ).trim();
+  function clones() {
+    const t = setup();
+    const source = join(t.base, 'repo');
+    mkdirSync(source);
+    git(source, 'init', '-q', '-b', 'main');
+    writeFileSync(join(source, 'file'), 'saved');
+    git(source, 'add', 'file');
+    git(source, 'commit', '-qm', 'saved');
+    const clone = (name: string) => {
+      const dir = join(t.root, name);
+      git(source, 'clone', '-q', '--no-local', source, dir);
+      return dir;
+    };
+    const run: Runner = (command, args, options) =>
+      command === 'git' && args[0] === '-C' && args[1] !== source
+        ? realRunner(command, args, options)
+        : t.run(command, args, options);
+    const pass = (
+      override: Runner = run,
+      projects: SweepDeps['projects'] = [],
+    ) => t.pass('on', { run: override, projects });
+    return { ...t, source, clone, pass, run, installed: t.pass };
+  }
+  test('deletes only a clean clone and rechecks the proof on the armed pass', () => {
+    const t = clones();
+    const clean = t.clone('clean');
+    const dirty = t.clone('dirty');
+    writeFileSync(join(dirty, 'file'), 'edited');
+    const untracked = t.clone('untracked');
+    writeFileSync(join(untracked, 'notes'), 'keep');
+    const stash = t.clone('stashed');
+    writeFileSync(join(stash, 'file'), 'stashed');
+    git(stash, 'stash', 'push', '-q');
+    const local = t.clone('unpushed');
+    git(local, 'commit', '--allow-empty', '-qm', 'local');
+    const linked = t.clone('linked');
+    git(
+      linked,
+      'worktree',
+      'add',
+      '--lock',
+      '--detach',
+      join(t.base, 'locked'),
+    );
+    const later = t.clone('changed');
+    expect(t.pass()).toBe('dry');
+    expect(t.out.join('\n')).toContain(JSON.stringify(clean));
+    t.world.now += 24 * HOUR;
+    t.world.onDf = () => {
+      writeFileSync(join(later, 'late'), 'unsaved');
+    };
+    expect(t.pass()).toBe('swept');
+    expect(existsSync(clean)).toBe(false);
+    for (const path of [dirty, untracked, stash, local, linked, later])
+      expect(existsSync(path)).toBe(true);
+  });
+
+  test('keeps loose files beside a checkout outside a review', () => {
+    const t = clones();
+    const mixed = t.folder('task-work', { 'notes.md': 'only copy' });
+    git(t.source, 'clone', '-q', t.source, join(mixed, 'code'));
+    t.pass();
+    t.world.now += 24 * HOUR;
+    t.pass();
+    expect(readFileSync(join(mixed, 'notes.md'), 'utf8')).toBe('only copy');
+  });
+
+  function rotation() {
+    const t = clones();
+    const clean = t.clone('example');
+    const copied = new Map<string, string>();
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd === 'git' && args[0] === '-C' && args[1] !== t.source) {
+        const key = args.slice(2).join(' ');
+        if (!copied.has(key)) {
+          const result = t.run(cmd, ['-C', clean, ...args.slice(2)], opts);
+          if (result.code !== 0 || result.stderr)
+            throw new Error('could not record clean clone');
+          copied.set(key, result.stdout);
+        }
+        return {
+          code: 0,
+          stdout: copied.get(key)!.replaceAll(clean, args[1]!),
+          stderr: '',
+        };
+      }
+      return t.run(cmd, args, opts);
+    };
+    const dirs = [clean];
+    for (let i = 1; i < 70; i++) {
+      const folder = t.folder('copy-' + i, {});
+      mkdirSync(join(folder, '.git'));
+      dirs.push(folder);
+    }
+    return { ...t, dirs, run };
+  }
+
+  test('the installed slice prioritizes listed work and finishes a thousand checkouts in eleven ticks', () => {
+    const t = rotation();
+    const before = t.world.now;
+    for (let i = 70; i < 1000; i++) {
+      const folder = t.folder('copy-' + i, {});
+      mkdirSync(join(folder, '.git'));
+      t.dirs.push(folder);
+    }
+    const run = (tick: number) => {
+      t.world.now = before + tick * HOUR;
+      t.installed('on', { checkoutLimit: undefined, run: t.run });
+    };
+    // Use the installed default via the unmodified sweep entry point.
+    for (let i = 0; i < 11; i++) {
+      run(i);
+      expect(t.out.join('\n')).toContain(
+        'dry: ' + Math.min(96, 1000 - i * 96) + ' folders',
+      );
+    }
+    for (let h = 24; h < 34; h++) {
+      run(h);
+      expect(t.dirs.every((path) => existsSync(path))).toBe(true);
+    }
+    run(34);
+    expect(t.dirs.filter(existsSync)).toHaveLength(960);
+    const first = t.folder('000-first-seen', {});
+    mkdirSync(join(first, '.git'));
+    run(48);
+    expect(t.dirs.filter(existsSync)).toHaveLength(864);
+    expect(existsSync(first)).toBe(true);
+    expect(t.out.join('\n')).toContain('checkout deferred');
+  });
+
+  test('unchanged unsaved clones skip Git, but a file edit invalidates that hold', () => {
+    const t = clones();
+    const dir = t.clone('work');
+    writeFileSync(join(dir, 'file'), 'only copy');
+    const sibling = t.clone('zz-sibling');
+    writeFileSync(join(sibling, 'file'), 'other copy');
+    let siblingCalls = 0;
+    let calls = 0;
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd === 'git' && args[1] === dir) calls++;
+      if (cmd === 'git' && args[1] === sibling) siblingCalls++;
+      return t.run(cmd, args, opts);
+    };
+    const slice = () => t.installed('on', { run, checkoutLimit: 1 });
+    slice();
+    expect(calls).toBeGreaterThan(0);
+    calls = 0;
+    t.world.now += HOUR;
+    slice();
+    expect(t.out.join('\n')).not.toContain('checkout deferred');
+    expect(siblingCalls).toBeGreaterThan(0);
+    siblingCalls = 0;
+    t.folder('unrelated');
+    t.world.now += 24 * HOUR;
+    slice();
+    expect(t.out.join('\n')).toContain('checkout deferred');
+    t.world.now += HOUR;
+    slice();
+    expect(siblingCalls).toBe(0);
+    expect(readFileSync(join(sibling, 'file'), 'utf8')).toBe('other copy');
+    expect(calls).toBe(0);
+    expect(readFileSync(join(dir, 'file'), 'utf8')).toBe('only copy');
+    writeFileSync(join(dir, 'file'), 'saved');
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(calls).toBeGreaterThan(0);
+    expect(existsSync(dir)).toBe(true);
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  test('70 clean folders and one oversized folder drain in exactly eleven uneven invocations with no early deletion', () => {
+    const t = rotation();
+    const huge = t.folder('000-too-many', {});
+    for (let i = 0; i < 33; i++)
+      mkdirSync(join(huge, String(i), '.git'), { recursive: true });
+    const plain = t.folder('plain');
+    const other = t.folder('notes');
+    t.world.open.push(join(other, 'a'));
+    const start = t.world.now;
+    // The first listing spends a tick on the oversized folder. Every
+    // subsequent deletion requires a completed dry recheck of this rotation.
+    const tick = (hour: number) => {
+      t.world.now = start + hour * HOUR + (hour % 2 === 0 ? 900 : 0);
+      t.pass(t.run);
+      return t.dirs.filter((path) => existsSync(path)).length;
+    };
+    for (const hour of [0, 1, 2, 3, 24, 25, 26]) {
+      expect(tick(hour)).toBe(70);
+      if (hour === 0)
+        expect(t.out.join('\n')).toContain('folder exceeds checkout budget');
+      expect(existsSync(plain)).toBe(true);
+    }
+    const rest = tick(27);
+    expect(
+      rest,
+      t.out
+        .filter((line) => !line.includes('largest'))
+        .slice(-5)
+        .join('\n'),
+    ).toBe(64);
+    expect(existsSync(plain)).toBe(true);
+    expect(tick(48)).toBe(64);
+    expect(existsSync(plain)).toBe(false);
+    expect(tick(49)).toBe(32);
+    expect(tick(50)).toBe(0);
+    expect(existsSync(huge)).toBe(true);
+    expect(existsSync(other)).toBe(true);
+    expect(
+      readdirSync(t.root)
+        .filter((name) => name !== MARKER)
+        .sort(),
+    ).toEqual(['000-too-many', 'notes']);
+  });
+
+  test('a slow candidate leaves the next hourly slice free and its reason is logged', () => {
+    const t = rotation();
+    const slow = t.folder('000-too-slow', {});
+    mkdirSync(join(slow, '.git'));
+    const original = Date.now;
+    let time = original();
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => time);
+    try {
+      const run: Runner = (cmd, args, opts) => {
+        if (cmd === 'git' && args[1] === slow) time += 61_000;
+        return t.run(cmd, args, opts);
+      };
+      t.pass(run);
+      expect(t.out.join('\n')).toContain(
+        JSON.stringify(slow) + ': folder exceeds time limit',
+      );
+      t.world.now += HOUR;
+      t.pass(run);
+      expect(t.out.join('\n')).toContain('dry: 32 folders');
+      expect(existsSync(slow)).toBe(true);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  test('hourly work survives a rotation beyond 48 hours and a short gap between ticks', () => {
+    const t = rotation();
+    const start = t.world.now;
+    const left = (hour: number) => {
+      t.world.now = start + hour * HOUR;
+      t.pass(t.run);
+      return t.dirs.filter(existsSync).length;
+    };
+    // Twenty-hour gaps keep the tail in progress. A pass covers three
+    // slices, so the first listing is 60 hours old at its next turn.
+    for (const hour of [0, 20, 40, 60, 80]) expect(left(hour)).toBe(70);
+    expect(left(100)).toBe(64);
+    expect(left(120)).toBe(32);
+    expect(left(140)).toBe(0);
+  });
+
+  test('a late dry slice noticing reuse holds all the slices', () => {
+    const t = rotation();
+    for (let i = 0; i < 3; i++) {
+      t.pass(t.run);
+      t.world.now += HOUR;
+    }
+    const victim = [...t.dirs].sort().at(-1)!;
+    writeFileSync(join(victim, 'new'), 'unsaved');
+    t.world.now += 21 * HOUR;
+    for (let i = 0; i < 3; i++) {
+      t.pass(t.run);
+      t.world.now += HOUR;
+    }
+    expect(t.out.join('\n')).toContain('held:');
+    expect(t.dirs.every((path) => existsSync(path))).toBe(true);
+  });
+
+  test.each([true, false])(
+    'partial GraphQL answers require a scoped error (path %s)',
+    (scoped) => {
+      const good = 'a'.repeat(40);
+      const bad = 'b'.repeat(40);
+      const meter = { limit: 5000, remaining: 4500 };
+      const proof = new CommitProof((_cmd, args) => {
+        if (args[1] !== 'graphql')
+          return {
+            code: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              resources: { core: meter, graphql: meter },
+            }),
+          };
+        const reply = {
+          data: {
+            r0: { object: { oid: good } },
+            r1: { object: { oid: bad } },
+            p0: { pullRequest: { number: 3, state: 'CLOSED' } },
+          },
+          errors: [
+            {
+              type: 'NOT_FOUND',
+              path: scoped ? ['p0', 'pullRequest'] : undefined,
+            },
+            { path: ['r1', 'object'] },
+          ],
+        };
+        return {
+          code: 1,
+          stderr: 'gh: unresolved',
+          stdout: JSON.stringify(reply),
+        };
+      });
+      proof.check(PRODUCT_REPO, good);
+      proof.check(PRODUCT_REPO, bad);
+      proof.pull(PRODUCT_REPO, 3, good);
+      proof.resolve();
+      expect(proof.check(PRODUCT_REPO, good)).toBe(scoped);
+      expect(proof.check(PRODUCT_REPO, bad)).toBe(false);
+      expect(proof.pull(PRODUCT_REPO, 3, good)).toBe(false);
+    },
+  );
+
+  test('a warm commit receipt never replaces the final local or process checks', () => {
+    const t = clones();
+    const dirs = ['clean', 'edited', 'stashed', 'branch', 'busy'].map((name) =>
+      t.clone(name),
+    );
+    const [clean, edited, stashed, branch, busy] = dirs as [
+      string,
+      string,
+      string,
+      string,
+      string,
+    ];
+    for (const dir of dirs) {
+      git(
+        dir,
+        'remote',
+        'set-url',
+        'origin',
+        'https://github.com/' + PRODUCT_REPO + '.git',
+      );
+      git(dir, 'checkout', '--detach', '-q');
+    }
+    git(clean, 'commit', '--allow-empty', '-qm', 'confirmed');
+    for (const dir of dirs.slice(1)) {
+      git(dir, 'fetch', '-q', clean, 'HEAD');
+      git(dir, 'checkout', '--detach', '-q', 'FETCH_HEAD');
+    }
+    const oid = git(clean, 'rev-parse', 'HEAD');
+    let requests = 0;
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd !== 'gh') return t.run(cmd, args, opts);
+      requests++;
+      const meter = { limit: 5000, remaining: 4500 };
+      const reply =
+        args[1] === 'graphql'
+          ? {
+              data: {
+                r0: {
+                  id: 'R_local',
+                  nameWithOwner: PRODUCT_REPO,
+                  object: { oid },
+                },
+              },
+            }
+          : { resources: { core: meter, graphql: meter } };
+      return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+    };
+    t.pass(run);
+    expect(requests).toBeGreaterThan(0);
+    requests = 0;
+    t.world.now += 24 * HOUR;
+    t.world.onDf = () => {
+      t.world.onDf = () => {};
+      writeFileSync(join(edited, 'file'), 'changed');
+      writeFileSync(join(stashed, 'file'), 'mine');
+      git(stashed, 'stash', 'push', '-q');
+      git(branch, 'checkout', '-qb', 'new-local');
+      git(branch, 'commit', '--allow-empty', '-qm', 'private');
+      git(branch, 'checkout', '--detach', '-q', oid);
+      t.world.open.push(join(busy, 'file'));
+    };
+    t.pass(run);
+    expect(requests).toBe(0);
+    expect(dirs.map((path) => existsSync(path))).toEqual([
+      false,
+      true,
+      true,
+      true,
+      true,
+    ]);
+  });
+
+  test('positive receipts last a week, are scoped to the remote ID, and go cold on corruption', () => {
+    const t = clones();
+    const repo = PRODUCT_REPO.toLowerCase();
+    const first = t.clone('cached');
+    git(first, 'checkout', '--detach', '-q');
+    git(first, 'commit', '--allow-empty', '-qm', 'cached');
+    const oid = git(first, 'rev-parse', 'HEAD');
+    const file = join(t.home, 'scratch-sweep-commits.json');
+    let asks = 0;
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd !== 'gh') return t.run(cmd, args, opts);
+      const meter = { limit: 5000, remaining: 4500 };
+      const response =
+        args[1] === 'graphql'
+          ? {
+              data: {
+                r0: { id: 'R_known', nameWithOwner: repo, object: { oid } },
+              },
+            }
+          : { resources: { core: meter, graphql: meter } };
+      if (args[1] === 'graphql') asks++;
+      return { code: 0, stdout: JSON.stringify(response), stderr: '' };
+    };
+    const now = t.world.now;
+    const proof = new CommitProof(run, file, now);
+    expect(proof.check(repo, oid)).toBe(false);
+    proof.resolve();
+    proof.persist();
+    const warm = new CommitProof(run, file, now + 6 * 24 * HOUR);
+    expect(warm.check(repo, oid)).toBe(true);
+    warm.resolve();
+    expect(asks).toBe(1);
+    expect(warm.check('example/another', oid)).toBe(false);
+    expect(warm.check(repo, '0'.repeat(40))).toBe(false);
+    expect(
+      new CommitProof(run, file, now + 7 * 24 * HOUR).check(repo, oid),
+    ).toBe(false);
+    writeFileSync(
+      file,
+      readFileSync(file, 'utf8').replace('R_known', 'R_forged'),
+    );
+    expect(new CommitProof(run, file, now).check(repo, oid)).toBe(false);
+    writeFileSync(file, '{');
+    expect(new CommitProof(run, file, now).check(repo, oid)).toBe(false);
+  });
+
+  test('batches detached heads, saves API quota, and keeps uncertain answers and stashes', () => {
+    const t = clones();
+    const detached = (name: string) => {
+      const dir = t.clone(name);
+      git(
+        dir,
+        'remote',
+        'set-url',
+        'origin',
+        'https://github.com/' + PRODUCT_REPO + '.git',
+      );
+      git(dir, 'checkout', '--detach', '-q');
+      git(dir, 'commit', '-qm', name, '--allow-empty');
+      return dir;
+    };
+    const first = detached('first');
+    for (let i = 0; i < 41; i++)
+      git(first, 'commit', '--allow-empty', '-qm', 'chain-' + i);
+    const parent = git(first, 'rev-parse', 'HEAD^');
+    const second = detached('second');
+    const pair = t.folder('two-checkouts', {});
+    const third = detached('no-answer');
+    const shallow = t.clone('shallow');
+    git(
+      shallow,
+      'remote',
+      'set-url',
+      'origin',
+      'https://github.com/' + PRODUCT_REPO + '.git',
+    );
+    git(shallow, 'checkout', '-qb', 'side');
+    git(shallow, 'commit', '-qm', 'side', '--allow-empty');
+    git(shallow, 'checkout', '-qb', 'tip', 'HEAD^');
+    git(shallow, 'commit', '-qm', 'tip', '--allow-empty');
+    git(shallow, 'merge', '--no-ff', '-qm', 'shallow merge', 'side');
+    const parents = git(shallow, 'show', '-s', '--format=%P', 'HEAD').split(
+      ' ',
+    );
+    writeFileSync(join(shallow, '.git', 'shallow'), parents.join('\n') + '\n');
+    const mergeTip = git(shallow, 'rev-parse', 'HEAD');
+    // Simulate a shallow PR checkout with only the detached tip in the
+    // local log. Both parent commits are the two shallow boundaries.
+    git(shallow, 'reflog', 'expire', '--expire=now', '--all');
+    const stash = detached('stash');
+    writeFileSync(join(stash, 'file'), 'local');
+    git(stash, 'stash', 'push', '-q');
+    const ids = [first, second, third].map((dir) =>
+      git(dir, 'rev-parse', 'HEAD'),
+    );
+    renameSync(first, join(pair, 'first'));
+    renameSync(second, join(pair, 'second'));
+    let calls = 0;
+    let remaining = 100;
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd !== 'gh') return t.run(cmd, args, opts);
+      const meter = { limit: 5000, remaining };
+      let reply: unknown = { resources: { core: meter, graphql: meter } };
+      if (args[1] === 'graphql') {
+        calls++;
+        const ask = args.at(-1)!;
+        expect(ask).not.toContain(git(stash, 'rev-parse', 'HEAD'));
+        expect(ask).not.toContain(parent);
+        const data: Record<string, unknown> = {};
+        for (const match of ask.matchAll(
+          /(r[0-9]+):repository.*?object\(oid:"([a-f0-9]+)"/g,
+        )) {
+          const oid = match[2]!;
+          if (ids.slice(0, 2).includes(oid) || oid === mergeTip)
+            data[match[1]!] = {
+              id: 'R_local',
+              nameWithOwner: PRODUCT_REPO,
+              object: { oid },
+            };
+        }
+        reply = { data };
+      }
+      return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+    };
+    t.pass(run);
+    expect(calls).toBe(0);
+    const plain = t.folder('other');
+    remaining = 4500;
+    t.world.now += 24 * HOUR;
+    expect(t.pass(run)).toBe('swept');
+    // Cold-cache outage: no receipt can stand in for a missing reply.
+    unlinkSync(join(t.home, 'scratch-sweep-commits.json'));
+    remaining = 0;
+    t.world.now += 24 * HOUR;
+    expect(t.pass(run)).toBe('swept');
+    expect(existsSync(join(pair, 'first'))).toBe(true);
+    expect(existsSync(plain)).toBe(false);
+    remaining = 4500;
+    for (let i = 0; i < 2; i++) {
+      t.world.now += 24 * HOUR;
+      t.pass(run);
+    }
+    expect(calls).toBe(3);
+    expect(existsSync(shallow)).toBe(false);
+    expect(existsSync(join(pair, 'first'))).toBe(false);
+    expect(existsSync(join(pair, 'second'))).toBe(false);
+    expect(existsSync(pair)).toBe(false);
+    expect(existsSync(third)).toBe(true);
+    expect(existsSync(stash)).toBe(true);
+  });
+
+  test('checks both sides of a same-file merge without touching checkout objects', () => {
+    const t = clones();
+    const lines = Array.from({ length: 25 }, (_, i) => String(i) + '\n');
+    const file = join(t.source, 'file');
+    writeFileSync(file, lines.join(''));
+    git(t.source, 'commit', '-qam', 'start');
+    git(t.source, 'checkout', '-qb', 'feature');
+    writeFileSync(file, lines.join('').replace(/^0/, 'side'));
+    git(t.source, 'commit', '-qam', 'side');
+    git(t.source, 'checkout', '-q', 'main');
+    writeFileSync(file, lines.join('').replace('24', 'tip'));
+    git(t.source, 'commit', '-qam', 'tip');
+    const merged = t.clone('same-file');
+    git(
+      merged,
+      'remote',
+      'set-url',
+      'origin',
+      'https://github.com/' + PRODUCT_REPO + '.git',
+    );
+    git(merged, 'merge', '--no-ff', '-qm', 'temporary', 'origin/feature');
+    const before = snapshot(merged);
+    t.pass();
+    expect(snapshot(merged).every((line) => before.includes(line))).toBe(true);
+    t.world.now += 24 * HOUR;
+    t.pass();
+    expect(existsSync(merged), t.out.join('\n')).toBe(false);
+  });
+
+  test('checks a clean merge against both saved parents and retains a merge with a local edit', () => {
+    const t = clones();
+    git(t.source, 'checkout', '-qb', 'feature');
+    writeFileSync(join(t.source, 'second'), 'pushed');
+    git(t.source, 'add', 'second');
+    git(t.source, 'commit', '-qm', 'feature');
+    git(t.source, 'checkout', '-q', 'main');
+    writeFileSync(join(t.source, 'first'), 'base');
+    git(t.source, 'add', 'first');
+    git(t.source, 'commit', '-qm', 'base');
+    const merged = t.clone('merged');
+    const edited = t.clone('extra');
+    for (const path of [merged, edited]) {
+      git(
+        path,
+        'remote',
+        'set-url',
+        'origin',
+        'https://github.com/' + PRODUCT_REPO + '.git',
+      );
+      git(path, 'merge', '--no-ff', '-qm', 'temporary', 'origin/feature');
+    }
+    writeFileSync(join(edited, 'second'), 'only here');
+    git(edited, 'commit', '-qam', 'extra', '--amend');
+    const before = snapshot(merged);
+    t.pass();
+    expect(
+      snapshot(merged)
+        .filter((line) => !before.includes(line))
+        .map((line) => line.split(' ')[0]),
+    ).toEqual([]);
+
+    t.world.now += 24 * HOUR;
+    t.pass();
+    expect(existsSync(merged), t.out.join('\n')).toBe(false);
+    expect(existsSync(edited)).toBe(true);
+  });
+
+  test('advances past the checkout budget even when the first group cannot be removed', () => {
+    const t = clones();
+    const seen = new Set<string>();
+    // The first unreadable git answer holds each checkout. An old folder
+    // without a checkout still follows the usual two passes.
+    const run: Runner = (cmd, args, options) => {
+      if (cmd === 'git' && args[0] === '-C' && args[1] !== t.source) {
+        seen.add(args[1]!);
+        return { code: 1, stdout: '', stderr: 'unavailable' };
+      }
+      return t.run(cmd, args, options);
+    };
+    const other = t.folder('ordinary');
+    for (let i = 0; i < 40; i++) mkdirSync(join(t.folder('code-' + i), '.git'));
+    t.pass(run);
+    expect(seen.size, t.out.join('\n')).toBe(32);
+    t.world.now += HOUR;
+    t.pass(run);
+    expect(seen.size).toBe(40);
+    t.world.now += 23 * HOUR;
+    t.pass(run);
+    expect(existsSync(other)).toBe(true);
+    t.world.now += HOUR;
+    expect(t.pass(run)).toBe('swept');
+    const late = t.folder('later');
+    t.world.now += 23 * HOUR;
+    t.pass(run);
+    expect(existsSync(other)).toBe(false);
+    expect(existsSync(late)).toBe(true);
+    t.world.now += HOUR;
+    t.pass(run);
+    t.world.now += 23 * HOUR;
+    t.pass(run);
+    expect(t.out.join('\n')).toContain('checkout deferred to next pass');
+    expect(existsSync(late)).toBe(false);
+    expect(
+      readdirSync(t.root).filter((name) => name.startsWith('code-')),
+    ).toHaveLength(40);
+  });
+
+  test('a crashed local run leaves only its private log after two checks of its owner and open files', () => {
+    const t = setup();
+    const run = t.folder('contract-local-abC123', {});
+    chmodSync(run, 0o700);
+    const suite = (i: number, kind: string) => {
+      const part = 'p' + i;
+      const dir = join(run, part);
+      mkdirSync(dir, { mode: 0o700 });
+      mkdirSync(join(dir, 'factory', '.git'), { recursive: true });
+      const marker =
+        JSON.stringify({
+          pid: process.pid,
+          start:
+            kind === 'live' ? processStart(process.pid) : 'different start',
+          run: 'contract-local-abC123',
+          part,
+          token: randomUUID(),
+        }) + '\n';
+      const log = join(run, part + '.log');
+      const owner = join(dir, 'owner');
+      writeFileSync(log, kind === 'wrong' ? 'different' : marker, {
+        mode: 0o600,
+      });
+      if (kind === 'symlink') symlinkSync(log, owner);
+      else if (kind !== 'unmarked')
+        writeFileSync(owner, marker, { mode: 0o600 });
+      return dir;
+    };
+    const crash = suite(1, 'dead');
+    const live = suite(2, 'live');
+    const other = suite(3, 'unmarked');
+    const wrong = suite(4, 'wrong');
+    const link = suite(5, 'symlink');
+    const open = suite(6, 'open');
+    const noPid = suite(7, 'dead');
+    const gone =
+      JSON.stringify({
+        pid: 2147483647,
+        start: 'a previous start',
+        run: 'contract-local-abC123',
+        part: 'p7',
+        token: randomUUID(),
+      }) + '\n';
+    writeFileSync(join(noPid, 'owner'), gone);
+    writeFileSync(join(run, 'p7.log'), gone);
+    const outside = join(t.base, 'outside');
+    mkdirSync(outside);
+    symlinkSync(outside, join(run, 'p8'));
+    t.world.open.push(join(open, 'factory', 'file'));
+    t.world.now = Date.now() + 23 * HOUR;
+    t.pass();
+    expect(t.out.join('\n')).not.toContain(
+      'would delete ' + JSON.stringify(crash),
+    );
+    t.world.now += 24 * HOUR;
+    t.pass();
+    expect(existsSync(crash)).toBe(true);
+    t.world.now += 24 * HOUR;
+    t.pass();
+    expect(existsSync(crash)).toBe(false);
+    expect(existsSync(noPid)).toBe(false);
+    for (const dir of [
+      live,
+      other,
+      wrong,
+      link,
+      open,
+      outside,
+      join(run, 'p8'),
+    ])
+      expect(existsSync(dir)).toBe(true);
+    for (let n = 1; n <= 7; n++)
+      expect(existsSync(join(run, 'p' + n + '.log'))).toBe(true);
+  });
+
+  test('kept reviews cannot spend a pull alias before an eligible folder', () => {
+    const t = clones();
+    const rows = [1, 2].map((number) => {
+      const id = '12345678-1234-4234-8234-' + String(number).padStart(12, '0');
+      const folder = t.folder('review-' + id, { 'notes.md': 'notes' });
+      const clone = join(folder, 'code');
+      git(t.source, 'clone', '-q', '--no-local', t.source, clone);
+      writeFileSync(join(clone, 'file'), 'unsaved');
+      return {
+        id,
+        repo: PRODUCT_REPO,
+        number,
+        reviewer: 'g5',
+        proofPlan: false,
+        head: git(t.source, 'rev-parse', 'HEAD'),
+        status: 'failed',
+        requestedAt: '2026-11-02T00:00:00.000Z',
+        attempts: 1,
+        agent: LIVE.replace(/^a/, '1'),
+        archivedAt: '2026-11-03T00:00:00.000Z',
+      };
+    });
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+    const calls: string[] = [];
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd !== 'gh') return t.run(cmd, args, opts);
+      calls.push(args.at(-1)!);
+      const meter = { limit: 5000, remaining: 4500 };
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          resources: { core: meter, graphql: meter },
+          data: { p0: { pullRequest: { number: 2, state: 'CLOSED' } } },
+        }),
+      };
+    };
+    t.pass(run);
+    expect(calls).toEqual([]);
+    const later = join(t.root, 'review-' + rows[1]!.id);
+    writeFileSync(join(later, 'code', 'file'), 'saved');
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toContain('p0:repository');
+    expect(calls[1]).toContain('pullRequest(number:2)');
+    expect(calls[1]).not.toContain('pullRequest(number:1)');
+    expect(t.out.join('\n')).toContain('would delete ' + JSON.stringify(later));
+  });
+
+  test('per-project history combines live and monthly records and isolates an unreadable row or source', () => {
+    const t = clones();
+    const other = join(t.base, 'second');
+    mkdirSync(other);
+    const live = join(other, 'review-sessions.json');
+    const archive = join(other, 'review-sessions-archive-2026-11.jsonl');
+    const make = (n: number) => {
+      const id = '12345678-1234-4234-8234-' + String(n).padStart(12, '0');
+      const dir = t.folder('review-' + id, { 'notes.md': 'test' });
+      git(t.source, 'clone', '-q', '--no-local', t.source, join(dir, 'code'));
+      return { id, dir };
+    };
+    const unknown = t.folder('review-76543210-0000-4000-8000-000000000042', {
+      'notes.md': 'unconfirmed',
+    });
+    const ids = Array.from({ length: 11 }, (_, i) => make(i));
+    const archived = (i: number) => ({
+      id: ids[i]!.id,
+      repo: 'example/other',
+      number: i + 1,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: git(t.source, 'rev-parse', 'HEAD'),
+      status: 'finished',
+      requestedAt: '2026-11-02T00:00:00.000Z',
+      attempts: 1,
+      agent: LIVE.replace(/^a/, '1'),
+      archivedAt: '2026-11-03T00:00:00.000Z',
+      verdict: { word: 'APPROVE', id: 42 },
+    });
+    const undecided = (i: number) => ({
+      ...archived(i),
+      verdict: undefined,
+      status: 'failed',
+    });
+    writeFileSync(join(t.home, 'review-sessions.json'), 'invalid');
+    writeFileSync(
+      join(t.home, 'review-sessions-archive.jsonl'),
+      JSON.stringify({ ...archived(9), repo: PRODUCT_REPO }) + '\n',
+    );
+    writeFileSync(
+      live,
+      JSON.stringify([
+        archived(0),
+        { ...archived(1), head: 'damaged' },
+        { ...archived(3), archivedAt: undefined, status: 'active' },
+        {
+          ...archived(7),
+          head: 'f'.repeat(40),
+          number: 7,
+          requestedAt: '2026-11-04T00:00:00Z',
+        },
+      ]),
+    );
+    writeFileSync(
+      archive,
+      [
+        archived(2),
+        'damaged',
+        archived(3),
+        undecided(4),
+        undecided(5),
+        undecided(6),
+        undecided(8),
+        undecided(10),
+      ]
+        .map((item) => (item === 'damaged' ? '{' : JSON.stringify(item)))
+        .join('\n') + '\n',
+    );
+    const warm = t.clone('receipt');
+    git(
+      warm,
+      'remote',
+      'set-url',
+      'origin',
+      'https://github.com/' + PRODUCT_REPO + '.git',
+    );
+    git(warm, 'checkout', '--detach', '-q');
+    git(warm, 'commit', '--allow-empty', '-qm', 'receipt');
+    const tip = git(warm, 'rev-parse', 'HEAD');
+    let outage = false;
+    let checks = 0;
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd !== 'gh') return t.run(cmd, args, opts);
+      const meter = { limit: 5000, remaining: outage ? 100 : 4500 };
+      let reply: unknown = { resources: { core: meter, graphql: meter } };
+      if (args[1] === 'graphql') {
+        checks++;
+        const data: Record<string, unknown> = {};
+        if (args.at(-1)!.includes(tip))
+          data.r0 = {
+            id: 'R_warm',
+            nameWithOwner: PRODUCT_REPO,
+            object: { oid: tip },
+          };
+        for (const m of args
+          .at(-1)!
+          .matchAll(/(p[0-9]+):repository.*?pullRequest\(number:([0-9]+)\)/g)) {
+          const n = Number(m[2]);
+          if ([5, 6].includes(n))
+            data[m[1]!] = {
+              pullRequest: { number: n, state: n === 5 ? 'MERGED' : 'CLOSED' },
+            };
+        }
+        reply = { data };
+      }
+      return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+    };
+    const pass = () => t.pass(run, [{ repo: 'example/other', home: other }]);
+    rmSync(join(ids[8]!.dir, 'code'), { recursive: true });
+    pass();
+    expect(t.out.join('\n')).toContain('live table');
+    expect(t.out.join('\n')).toContain(ids[1]!.id);
+    expect(t.out.join('\n')).toContain('line 2');
+    t.world.now += 24 * HOUR;
+    outage = true;
+    expect(pass()).toBe('swept');
+    expect(existsSync(warm)).toBe(false);
+    expect(existsSync(ids[4]!.dir)).toBe(true);
+    expect(existsSync(ids[8]!.dir)).toBe(true);
+    const before = checks;
+    outage = false;
+    for (let n = 0; n < 2; n++) {
+      t.world.now += 24 * HOUR;
+      pass();
+      expect(checks).toBeGreaterThan(before);
+      expect(existsSync(ids[4]!.dir)).toBe(n === 0);
+    }
+    expect(existsSync(unknown)).toBe(true);
+    expect(existsSync(ids[9]!.dir)).toBe(true);
+    for (const [i, one] of ids.entries())
+      expect(
+        existsSync(one.dir),
+        'fixture ' +
+          i +
+          ' ' +
+          t.out.filter((v) => v.includes(one.id)).join(' '),
+      ).toBe([1, 3, 8, 9, 10].includes(i));
+  });
+
+  test('a new live request during the deletion pass protects notes even after archived proof', () => {
+    const t = clones();
+    const id = randomUUID();
+    const dir = t.folder('review-' + id, { 'notes.md': 'keep' });
+    const file = join(t.home, 'review-sessions.json');
+    const row = {
+      id,
+      repo: PRODUCT_REPO,
+      number: 5,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: git(t.source, 'rev-parse', 'HEAD'),
+      status: 'finished',
+      requestedAt: '2026-11-02T00:00:00Z',
+      attempts: 1,
+      agent: LIVE,
+      archivedAt: '2026-11-03T00:00:00Z',
+      verdict: { word: 'APPROVE', id: 42 },
+    };
+    writeFileSync(file, JSON.stringify([row]));
+    t.pass();
+    expect(t.out.join('\n')).toContain('would delete ' + JSON.stringify(dir));
+    t.world.now += 24 * HOUR;
+    t.world.onDf = () =>
+      writeFileSync(
+        file,
+        JSON.stringify([
+          {
+            ...row,
+            archivedAt: undefined,
+            verdict: undefined,
+            status: 'active',
+          },
+        ]),
+      );
+    t.pass();
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  test('only an archived review with a verdict can leave scratch notes beside a clean checkout', () => {
+    const t = clones();
+    const id = '12345678-1234-4234-8234-123456789012';
+    const review = t.folder('review-' + id, { 'notes.md': 'experiment' });
+    git(t.source, 'clone', '-q', '--no-local', t.source, join(review, 'code'));
+    const row = {
+      id,
+      repo: PRODUCT_REPO,
+      number: 1,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: git(t.source, 'rev-parse', 'HEAD'),
+      status: 'finished',
+      requestedAt: new Date().toISOString(),
+      attempts: 1,
+      verdict: { word: 'APPROVE', id: 123 },
+    };
+    const archivedAt = new Date().toISOString();
+    const retired = ['stale', 'failed', 'withdrawn'].map((name, i) => {
+      const key = id.slice(0, -1) + String(5 + i);
+      const dir = t.folder('review-' + key);
+      if (name === 'withdrawn')
+        git(t.source, 'clone', '-q', t.source, join(dir, 'code'));
+      return {
+        dir,
+        row: {
+          ...row,
+          id: key,
+          archivedAt,
+          status: name === 'withdrawn' ? 'finished' : name,
+          verdict:
+            name === 'withdrawn' ? { word: 'WITHDRAWN', id: 345 } : undefined,
+        },
+      };
+    });
+    const file = join(t.home, 'review-sessions.json');
+    writeFileSync(
+      file,
+      JSON.stringify([row, ...retired.map((item) => item.row)]),
+    );
+    t.pass();
+    expect(t.out.join('\n')).not.toContain(
+      'would delete ' + JSON.stringify(review),
+    );
+    writeFileSync(
+      file,
+      JSON.stringify([
+        { ...row, archivedAt: new Date().toISOString() },
+        ...retired.map((item) => item.row),
+      ]),
+    );
+    t.world.now += 24 * HOUR;
+    t.pass();
+    expect(existsSync(review)).toBe(true);
+    t.world.now += 24 * HOUR;
+    t.pass();
+    expect(existsSync(review), t.out.join('\n')).toBe(false);
+    for (const item of retired) expect(existsSync(item.dir)).toBe(false);
+  });
+});
+
 describe('the scratch sweep', () => {
   test.runIf(process.platform === 'darwin')(
     'APFS clones contribute shared blocks to neither folder',
@@ -259,6 +1293,38 @@ describe('the scratch sweep', () => {
       bytes(rows.find((line) => line.includes('/small-0"'))!),
     ).toBeLessThan(1048576);
     expect(rows[0]).toContain('changed in the last 24 h');
+  });
+
+  test('a deferred size is explicit and an exhausted tick skips measurement', () => {
+    const t = setup();
+    t.folder('busy');
+    const report = execFileSync(
+      'python3',
+      ['-I', join(import.meta.dirname, '../sweep-size.py'), t.root, '0'],
+      { input: JSON.stringify([t.root]), encoding: 'utf8' },
+    );
+    expect(report.trim()).toBe('deferred');
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      for (const elapsed of [169999.9999999, 170000]) {
+        let tick = 0;
+        clock.mockImplementation(() => tick);
+        t.pass('dry', {
+          out: (line: string) => {
+            t.out.push(line);
+            if (line.startsWith('dry:')) tick = elapsed;
+          },
+        });
+        expect(t.out.join('\n')).toContain(
+          elapsed === 170000
+            ? 'kept sizes unavailable: tick time budget spent'
+            : 'kept sizes incomplete',
+        );
+        t.world.now += 24 * HOUR;
+      }
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test('an unreadable directory leaves the size unavailable', () => {
@@ -659,6 +1725,16 @@ describe('the scratch sweep', () => {
     expect(t.pass()).toBe('swept');
     expect(existsSync(path)).toBe(true);
     expect(existsSync(idle)).toBe(false);
+  });
+
+  test('the off switch wins when set between listing and deletion', () => {
+    const t = setup();
+    const folder = t.folder('stop-before-removal');
+    expect(t.pass()).toBe('dry');
+    t.world.now += 24 * HOUR;
+    t.world.onDf = () => writeFileSync(join(t.home, 'scratch-sweep.off'), '');
+    expect(t.pass()).toBe('off');
+    expect(existsSync(folder)).toBe(true);
   });
 
   test('each folder is looked at again right before it is deleted', () => {

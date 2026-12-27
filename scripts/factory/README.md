@@ -78,7 +78,7 @@ crewmill close-tasks [--write]    close the issues of proven tasks (dry by defau
 crewmill collect [--only github,review-tier,actions,queue-runs,deploys,paseo,slots,plan,history,backlog,desk-issues,escapes]
 crewmill config show|apply       read or update project operating settings
 crewmill contract-runs [--write] [--lane queue|pulls]  run each other project's contract suite on the factory's merge-queue drafts, pull requests and base branch, and post a pass or fail status per project (runs only with --write and contract-runs.on in the factory home; contract-runs/tick.sh passes --write, which starts a pulls pass apart when one is due and runs the queue lane)
-crewmill contract local [--project <id>] [--ref <factory ref>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps a failed suite's clones
+crewmill contract local [--project <id>] [--ref <factory ref>] [--project-ref <project SHA>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps only the logs
 crewmill cost rounds <first> <last>        CHANGES rate, verdicts per pull request and new/repeat/miss findings, beside the days before one-round reviews
 crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)
 crewmill cost reviews <first UTC day> <last UTC day>
@@ -157,6 +157,8 @@ crewmill --version | version     the factory's version from its package.json, an
 crewmill watch --watch-job --notify  (the separate tick that checks the watcher itself)
 crewmill watch [--all]            (ACTION lines for the Haiku watcher; --all adds the probes and prints OK when clear)
 crewmill watch [--push] --only <kind,...|routed> [--notify]   (a job's: those kinds, `routed` = every kind in ROUTES, --push adds the staging and main push-run probes; --notify sends the routed ones to their agent, each kind at most once per its interval)
+crewmill workspace-sweep lock <absolute-path> issue <number> | until <YYYY-MM-DD>   give a registered worktree a lock with an end
+crewmill workspace-sweep unlock <absolute-path>   release a registered worktree lock (lead or owner)
 crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)
 crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)
 ```
@@ -757,6 +759,17 @@ When all linked issues are closed or the pull request names no issue, the lead g
 `claim` reads Paseo's session list only when that decides the claim, with its own time budget, and refuses the claim when it cannot read it.
 In the collected state such a pull request holds its issue until the factory records an actionable recovery or clears its owner marker: the task runner resumes the task of a session it archived as left behind (below), and the lead hands any other to a seat with `crewmill-task adopt --to`.
 `crewmill status` lists these issues under "Unowned PR, claimable".
+
+The recycle tick checks cheap kernel identity fields before reading up to 32 old processes at low priority, continuing from its saved pid on the next tick.
+It considers only a process over ten minutes old reparented to pid 1 without a controlling terminal, group leadership or children, carrying the session, role, scratch and project environment of an archived agent.
+A live or unverifiable session keeps its work, including when the operating system hides a protected executable's environment.
+macOS can hide the environment of system find, grep and du, and a detached shell that execs a search can leave it leading its own group.
+On Linux the reader cannot cover systemd-managed turns with an inherited service invocation marker or a user manager as the adopting parent.
+Dry mode advances the cursor and lists without arming.
+In on mode the first observation records a pid, kernel start time, session and digest of the executable and arguments in `orphan-processes.json`.
+On a later match the tick checks the identity again before sending SIGTERM to one read-only search (a recognized find with safe predicates, grep, rg without a preprocessor or external decompressor, or du).
+Other matching commands and searches still running on a later tick after SIGTERM get one lead notice with session, age, CPU and available disk byte counts.
+Only a known tool name or a fixed description leaves the reader.
 
 Recycle also looks for open product pull requests nobody will move (`orphaned-pulls.json`); a pull request whose owner session is live is left to it:
 
@@ -1363,7 +1376,7 @@ Everything it knows is in the installation home:
 | `sessions/<id>.log`                  | One line per event: messages delivered, turns started and ended with their outcome and cost, the assistant's text, signals sent, workspaces removed or kept.                                                                                                                         |
 | `sessions/<id>/inbox/`               | Messages waiting for the next turn, one file each.                                                                                                                                                                                                                                   |
 | `sessions/<id>/turns/<n>/`           | A turn's messages, its prompt (`prompt.txt`, and `input.txt` when the CLI takes it framed), the CLI's JSON output and standard error, and a file of the CLI's own (Codex's `last-message.txt`, Antigravity's `cli.log`).                                                             |
-| `sessions/<id>/mcp.json`             | The role's MCP servers, written before each turn; a Gemini CLI turn reads it as its system settings.                                                                                                                                                                                 |
+| `sessions/<id>/mcp.json`             | The role's MCP servers for Claude Code.                                                                                                                                                                                                                                              |
 | `workspaces/<id>.json`, `worktrees/` | Workspaces: a local folder, or a worktree added with `git worktree add -b <branch>` in `worktrees/<slug>`.                                                                                                                                                                           |
 | `runtime-roles.json`                 | Each role's MCP servers, allowed and denied tools and turn limit (`turnMinutes`, default 240), a `default` entry, and `maxTurns` (default 4).                                                                                                                                        |
 
@@ -1373,7 +1386,11 @@ Everything it knows is in the installation home:
 - A Claude Code turn is `claude -p --output-format stream-json --verbose` with `--session-id` on the first turn and `--resume` after it, the entry's `--model`, `--effort` and `--permission-mode`, `--strict-mcp-config --mcp-config <mcp.json>`, the role's `--allowed-tools` and `--disallowed-tools`, and the prompt on standard input.
 - A Codex turn is `codex exec --json --ignore-user-config --skip-git-repo-check` on the first turn and `codex exec resume --json ... <thread>` after it, with the entry's `-m` and `-c model_reasoning_effort`, the role's MCP servers as one `-c mcp_servers={...}` table, `-o <turn>/last-message.txt`, and the prompt on standard input (`-`); `--ignore-user-config` leaves out the operator's `config.toml` and its servers, and the login stays in `CODEX_HOME`.
 - An Antigravity turn is `agy --no-server --input-format stream-json --output-format stream-json -p=` with `--conversation <id>` after the first turn, the entry's `--model` and `--effort`, `--log-file <turn>/cli.log`, and the prompt as one stream-json `user` message on standard input; `--no-server` keeps the turn in its own process instead of a shared CLI server.
-- A Gemini CLI turn is `gemini --output-format stream-json --skip-trust --extensions none --allowed-mcp-server-names <the role's servers>` with `--session-id` on the first turn and `--resume` after it, the entry's `--model` and `--approval-mode`, `--policy <turn>`, and the prompt on standard input; its system settings are the session's `mcp.json` (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, an adapter's `turnVariables`), and `--policy` loads the turn's folder, which holds no policy file, so the path marks the process as the turn.
+- A Gemini CLI turn has `--session-id` on its first turn and `--resume` after it, the entry's model and approval mode, `--policy <turn>` to mark its process, and the prompt on standard input.
+  The CLI reads the role's private settings at `sessions/<id>/gemini-home/.gemini/settings.json`.
+  The detached filter removes this owner-only file on normal exit.
+  A forced kill can leave the file until the next launch or local archive.
+  Archive removes the local CLI home.
   The CLI takes no effort per turn, so a `gemini` entry names `high` (its models' own default) or none.
 - Codex and Antigravity take no session ID up front: the record's provider session ID is empty until the first turn's output names it (`thread.started`, `init`), and a turn resumes once it is known.
 - Every adapter's turn names a file in the session's folder on its command line, which is how the supervisor tells a turn's CLI from a process that took its pid.
@@ -1402,14 +1419,35 @@ Everything it knows is in the installation home:
 - Codex, Antigravity and the Gemini CLI report tokens, not dollars: a turn's cost is its own usage at the list price in effect on the UTC day the turn ended (`prices.ts`, the Gemini CLI's per model, its thinking counted as output); Antigravity's and the Gemini CLI's stopped turns still report their usage, and a Codex turn stopped by a signal reports none.
 - A role gets exactly its own MCP servers: a role with no entry, in an installation with no roles file, gets none, and never the operator's user-scope or plugin servers.
 - Antigravity reads MCP servers only from the operator's own configuration (`~/.gemini/config/mcp_config.json` and each plugin's `~/.gemini/config/plugins/<name>/mcp_config.json`), with no flag to replace them for one turn, so while any of those files names a server (or cannot be read) the adapter runs no Antigravity turn: it is not available (routing falls through to the next entry), `start` refuses it, and a session's turns are held with the files and server names as the reason; it also refuses a role with its own `mcpServers` (at `start`, and held at a turn).
-- A Gemini CLI turn loads no extension and starts only the servers its role names, as the role's file defines them (system settings outrank the operator's user settings and the workspace's), and the adapter refuses a role server key the CLI's own server settings do not take, and a server named `mcp` (the name the CLI gives the operator's `mcp.serverCommand`).
-  The role's file replaces the operator's own system settings and the system defaults beside them, so while either file is there (`/Library/Application Support/GeminiCli/` on macOS, or `GEMINI_CLI_SYSTEM_SETTINGS_PATH`) the adapter runs no Gemini CLI turn, as Antigravity's MCP check does; system defaults the operator names with `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` stay with every turn.
+- Store a Gemini API key on each turn host as the user running the job.
+  On macOS run `security add-generic-password -U -s crewmill-gemini -a gemini -w` and enter the key at the password prompt.
+  On Linux run `systemd-ask-password "Gemini API key" | (umask 077 && cat > ~/.crewmill-gemini-key)` and enter the key at the prompt.
+  The host reads the key for each Gemini turn and sets `GEMINI_API_KEY` and a dedicated `GEMINI_CLI_HOME` under that session for that CLI.
+  A Keychain presence check sees the item metadata only.
+  If the turn host cannot read the password, it holds the session until resume.
+  The detached Gemini turn filters both streams across supervisor restarts and allows 250 ms for remaining output after CLI exit if a tool keeps its pipes open.
+  The host enables the CLI's environment filter for tools and refuses workspace settings that replace this filter.
+  A quota refusal marks the Gemini account limited for the normal fallback interval.
+- A Gemini CLI turn loads no extension and allows only its role's MCP servers.
+  Since workspace settings take precedence over user settings, the runtime prefixes each server name with a random value kept across that session's turns.
+  A role without servers passes a fresh, undefined private name as its sole allowed server.
+  The runtime refuses administrator files that could supersede these choices.
+  A workspace may give `context.fileName` a single Markdown basename.
+  It may list MCP names in `mcp.allowed` or `mcp.excluded`, and declare a server with just a literal command and a string argument array.
+  The CLI ignores those workspace servers because its command-line filter names only the private role namespace.
+  Unverifiable settings, any other field, a dollar sign in a string or a workspace server claiming the private prefix hold the turn.
+  The reason identifies the file and setting.
+  Startup files such as `.env` or a project command folder also hold a turn (see the standalone runtime note).
+  Shell tools can use the relay token and the SSH agent.
+  The tool allow list includes `GH_TOKEN` and `GITHUB_TOKEN`, but the CLI still filters values resembling GitHub access tokens before it checks that list.
+  Use the relay for authenticated GitHub commands.
+  A stdio server keeps the credentials its role sets explicitly and loses inherited session and relay credentials.
 - Codex, Antigravity and the Gemini CLI refuse a role with `allowedTools` or `disallowedTools`, which name Claude Code's tools.
 - A resumed turn whose CLI says it has no record of the session (Codex's `no rollout found`, Antigravity's `conversation ... not found`, the Gemini CLI's `Invalid session identifier`) forgets the provider session ID, puts the turn's messages back in the inbox and holds the session's turns, so `resume` starts a new provider session without the old one's history.
-- `providers()` asks each CLI whether it is logged in (`claude auth status`, `codex login status`, `agy usage` when Antigravity's sign-in token is there and its own MCP configuration names no server, since any other `agy` command writes its state folders into an empty home, and for `gemini` its version and then an API key or its Google sign-in files under `GEMINI_CLI_HOME` or `HOME`).
+- `providers()` asks each CLI whether it is logged in (`claude auth status`, `codex login status`, `agy usage` when Antigravity's sign-in token is there and its own MCP configuration names no server, since any other `agy` command writes its state folders into an empty home, and for `gemini` its version and the presence of a stored API key).
 - Each adapter lists the `major.minor` lines of its CLI it was checked against (`knownVersions`), and the `runtime` setup step, and so `crewmill doctor`, reports an installed version outside them, a version it could not read, and a CLI its adapter refuses to run on this Mac (Antigravity with the operator's own MCP servers, the Gemini CLI with the operator's own system settings); on an installation set to `standalone` each of those fails the step's `provider CLIs` check for a logged-in CLI.
 - The CLI contract test runs the installed CLIs for real through the supervisor (start, resume, and an interrupt in the middle of a tool, and for Codex and the Gemini CLI that a turn starts the role's MCP server and not one the workspace's `.codex/config.toml` or `.gemini/settings.json` names), and spends a few cents of quota each, so it runs only when asked: `CREWMILL_CLI_CONTRACT=claude,codex,antigravity,gemini pnpm exec vitest run scripts/factory/test/standalone-cli-contract.test.ts`; once it passes on a new version, add that version's line to the adapter's `knownVersions`.
-  The Gemini CLI adapter knows no version yet: it was built from the CLI's published source (0.74.1) and stand-ins, and the doctor reports every installed `gemini` as a version it does not know until the contract test passes on one.
+  Gemini CLI 0.74.1 passed both contract cases.
 - `archive` needs `force` while a turn runs, and the supervisor then stops the turn; once no turn runs, a worktree the session ran in goes with `git worktree remove` when `git status` is clean and no other live session runs in it (by workspace or by a folder inside it), and otherwise stays; a local workspace is only a record on a folder that stays, so it is archived with its last session of that workspace whoever else works in the folder (the lead's successor on the same checkout), with the reason (git's own refusal included) in the record's `workspaceKept`; archiving again tries again.
 - `agents/install.sh on` installs the supervisor as the `agents` launchd agent (kept alive, run from the app release, log `agents.log`), and `off` removes it; it exits when `app` moves to a new release, so launchd starts the new code.
   Its `PATH` starts with the installation's own commands in `~/.local/bin` (it refuses without `crewmill-task` there), since every session runs `crewmill` and `crewmill-task`, then the folders of `git`, `node`, `gh` and the provider CLIs; the `jobs` setup step installs it on a standalone installation, first.
@@ -1989,7 +2027,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   The Antigravity third-party warning limits Claude models on Antigravity until the native error's timestamp plus its reported duration.
   Paseo displays that warning as assistant text, so the factory reads the provider error step from the local conversation database.
   Automatic session replacement and resumption still require Paseo to report the session in error.
-  Gemini's own quota wording and Devin's are still unknown.
+  The Gemini CLI reports API quota errors on a failed turn, and Devin's quota wording is still unknown.
   A session in `error` at its usage limit with its reset more than an hour away, in a role with another entry that has room, is replaced from its handover on that entry, with no `RECYCLE-OK` line to wait for, under the same guards as any replacement; a nearer reset is left to the watch's resume.
   A builder that is idle on Antigravity (whose own limit text the factory cannot read) or closed while holding a claim or PR is replaced the same way when its account is at a known limit: one seen in an error or `capacity.json`, or a reading at 100% current use (the rule the router refuses an account by).
   A closed one is replaced rather than woken there, but only past the same gates as any closed session (a wake still in its grace, a finished task, no work held); a closed one that cannot move (a near or past reset, no other entry with room) gets the ordinary closed handling, and one whose state changes before the start is left alone.
@@ -2580,7 +2618,8 @@ Shared review and queue overhead is outside these task-session readings.
 
 ## Scratch sweep
 
-Each daily pass logs up to ten largest retained scratch folders and why they stayed.
+Each slice logs up to ten largest measured retained scratch folders and why they stayed.
+Size measurement has a 30-second budget after the retention decisions. If that runs out the report marks incomplete coverage and keeps the completed sizes.
 On macOS it reads private bytes with getattrlist (ATTR_CMNEXT_PRIVATESIZE), excluding blocks shared between folders even when deleting both could release them.
 Elsewhere it labels apparent bytes, and an unavailable measurement is marked explicitly.
 The measurements are for diagnosis only.
@@ -2604,15 +2643,45 @@ The sweep also retries completed work when enabled.
 A `scratch-sweep.off` file pauses these removals too.
 
 `crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root outside the session records.
-A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a git checkout, a registered worktree or a mounted volume, or anything in it cannot be read.
+A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.
+Each hourly tick takes the next slice of the daily listing, admitting at most 96 checkout candidates, one at a time, with due listings first.
+The installed command runs at lower CPU priority.
+It reads session, handover and host activity together and refreshes that evidence when a deletion is due.
+Each deletion repeats the local guards including worktree, untracked and ignored files, stash and unpushed refs.
+An unchanged dirty checkout can reuse its previous refusal while a digest over all paths and metadata, including the Git directory, still matches.
+That evidence can only prevent deletion.
+A continuation accepts up to five minutes of scheduler jitter.
+A prior listing that is a few seconds short of a full day waits in the tail for another tick.
+Each folder waits a full day from its own listing.
+A tick that reaches the end of the rotation waits for the next daily pass.
+The sweep first checks the files, stash, linked worktrees and commits against origin tracking branches without fetching.
+It asks GitHub about remaining commits in one batch of at most 96 when both quotas have room above the shared floor.
+A successful answer records the repository node ID and full commit SHA for up to seven days.
+The private commit cache has an integrity digest and a damaged or unreadable file starts cold.
+The cache cannot prove that a folder is inactive or unchanged.
+A clean two-parent merge also qualifies when Git reproduces its exact tree and both parents are saved.
+It keeps the folder on uncertain evidence.
+The sweep reads each registered project's current review table, legacy history and monthly archives.
+A bad record is identified in the log and cannot qualify its folder.
+An archived verdict, including a withdrawal, makes files beside clean review checkouts disposable.
+For a recorded archived session without a verdict, a later request on another head of that pull or a quota-checked report of closure, merge or a new head also proves completion.
+A missing session with no record stays.
+The same Git and activity checks apply to every checkout in a finished review.
+A local contract run keeps its logs even if its process is killed.
+The sweep lists a project directory only if its private owner marker matches its log, the original PID and start time are gone and nothing holds it open.
+Only that marked project directory can go on a later pass.
 A live session is one on the roster, or one Paseo lists as anything but closed.
 When Paseo, the roster, `lsof`, `ps`, git or the handovers cannot be read, or Paseo lists no session at all, the pass deletes nothing and runs again an hour later.
 
-`sweep/install.sh off|dry|on` installs the launchd job, which ticks hourly and acts once a day, logging to `scratch-sweep.log` in the factory home.
-With `on`, the first pass is a dry run, and the pass a day later deletes unless a folder it listed was used again.
+`sweep/install.sh off|dry|on` installs the launchd job, which starts a daily rotation and resumes unfinished portions hourly, logging to `scratch-sweep.log` in the factory home.
+With `on`, the first rotation lists every candidate and the second rechecks every listing before arming.
+Using a listed folder again before arming holds deletion for the whole installation.
 Then it stays dry and says so, until a person removes `scratch-sweep.json`.
-A pass deletes only the folders the pass before it listed that have not changed since, so every deletion is logged as `would delete` at least a day earlier.
-A listing older than 48 hours counts for nothing: the next pass only lists again.
+Each deletion needs its own unchanged fingerprint, a listing at least a day old, and fresh local evidence just before removal.
+After arming, reuse restarts the wait for that folder alone.
+A folder keeps its listing and its own timestamp until its next turn.
+A pause longer than 48 hours invalidates all listings.
+A folder that exceeds its own limit of 32 clones or one minute is logged and kept until the next rotation.
 `scratch-sweep.off` in the factory home stops it.
 
 Each deletion's size counts a hard-linked file only when every link is inside the folder.
@@ -2620,12 +2689,25 @@ APFS clones cannot be told apart, so the `df` figures before and after a pass ar
 
 ## Workspace sweep
 
-`crewmill workspace-sweep` (`workspace-sweep.ts`) runs once a day, with an hourly quick lane, to archive finished Paseo workspaces of the project's Paseo project (`product.paseoProject`, under `product.checkout` or the project's Paseo worktree folder: `product.paseoWorktrees`, the installation's `local.paseoWorktrees`, or the folder Paseo lists the project's worktrees in) and remove unused project git worktrees under the scratch root and the project's Paseo worktree folder.
+`crewmill workspace-sweep` (`workspace-sweep.ts`) runs once a day, with an hourly quick lane, to archive finished Paseo workspaces of the project's Paseo project (`product.paseoProject`, under `product.checkout` or the project's Paseo worktree folder: `product.paseoWorktrees`, the installation's `local.paseoWorktrees`, or the folder Paseo lists the project's worktrees in) and judge each linked worktree registered in the product repository, wherever it lives.
+The main checkout, enabled project checkouts, installation homes and their app and product folders stay protected, as do worktrees containing these paths.
+To protect a worktree or a whole folder, use `crewmill config apply` with `{"local":{"worktreeKeep":["/absolute/path"]}}`.
+The daily pass reads the global session list, so a live session in another project keeps its worktree too.
+Outside the scratch and project Paseo folders the daily pass considers up to 32 new paths at a time, then continues in path order on later days and revisits its previous listing.
+These worktrees need seven days without changes, a successful notice to the lead naming the path and branch, and at least 24 hours after that notice before removal.
+The hourly lane stays within the usual roots.
+Use Git 2.36 or later for the NUL-separated registration list (`git worktree list --porcelain -z`).
+The sweep checks sessions and open files again for each outside tree due for removal.
+The scheduled tick uses background CPU and disk priority and processes one removal at a time.
+The standalone sweep still judges only its own records.
+The keep list protects both sweeps, doctor and explicit standalone release.
+A release refusal names the matching entry, so the lead can check the setting before considering release again.
+An invalid or unreadable setting stops the sweep.
 A project workspace is archived with `paseo workspace archive <id>` (never `--force`) only when it has no non-archived agent, or every non-archived agent in it has been `closed` for 24 hours or more and carries neither a roster role label (`roster.ts`) nor the `lead` role.
 Every non-local workspace whose folder is one registered worktree, or inside it, is judged with the others on that worktree as one group: the group is archived only when every member qualifies, and then every member is archived in the same pass, because Paseo removes a worktree only with the last active workspace on it.
 Because `paseo workspace archive` also removes a clean worktree on disk, any non-local group whose worktree exists on disk or in git must also pass every worktree safety guard (excluding only its own workspaces and their verified agents) and stay unchanged in its fingerprint across the two passes.
 It never archives the lead's workspace, any workspace holding a current roster agent or a running/idle agent, or any workspace with an agent labelled `purpose=owner-brainstorm`.
-A project git worktree under the scratch root or the project's Paseo worktree folder is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours, and its `HEAD` is on an `origin/*` branch, is the head commit of a merged or closed pull request, or is inside one.
+A registered worktree is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours (seven days outside those roots), and its `HEAD` is on an `origin/*` branch, is the head commit of a merged or closed pull request, or is inside one.
 `HEAD` is inside a merged or closed pull request when GitHub lists that pull request for the commit and `git merge-base --is-ancestor` finds `HEAD` an ancestor of its final head, fetched as `refs/pull/<n>/head` (which GitHub keeps after the branch is deleted, writing no ref, not even one a configured fetch refspec would update, and no `FETCH_HEAD`) when it is not already in the checkout.
 A worktree often stops a few commits short of its pull request's final head, when a later session or a merge of the base branch pushed the last commit.
 A fetch that fails, or a final head that cannot be read, keeps the worktree.
@@ -2636,7 +2718,14 @@ A process left running in a finished group's worktree is a stray when it is this
 A process started from a terminal, an editor or a live session has an ancestor working elsewhere, and a shared daemon born in the worktree (a tmux server, a helper for several worktrees) has a descendant or a file elsewhere, so neither is ever a stray.
 When strays are all that keep a finished group, a pass lists them with their identity (pid, parent, command, folder and `ps` start time), and a later armed pass of the same lane gathers again, re-judges the group with every guard and sends `kill -TERM` (never `KILL`) to each one still the same process, logging every stop.
 A dry, held or not yet armed pass only logs `would stop process`.
-A locked worktree whose workspaces are all finished, and which every other guard would let go, is told to the lead once per lock reason, in dry and armed passes alike; what was told is saved at once, and removing `workspace-sweep.json` forgets it.
+The lead or owner can run `crewmill workspace-sweep lock /absolute/path issue 123` or `crewmill workspace-sweep lock /absolute/path until 2027-01-31`.
+These write the Git lock reason `issue #123` or `until 2027-01-31`.
+An otherwise eligible locked worktree, including one without a workspace, gets one notice to the lead after the project's issue closes or after the final UTC day passes.
+An unreadable issue stays pending.
+A lock with no recognized end gets one notice so the lead can give it one.
+The sweep records delivered notices per path and reason in `workspace-sweep.json` and never unlocks anything.
+After checking the work, the lead or owner can run `crewmill workspace-sweep unlock /absolute/path` under the same pass lock.
+The unlocked worktree then needs the normal listing and recheck.
 
 There are two lanes, each with its own part of `workspace-sweep.json`.
 The daily lane runs once a day over everything else and keeps `lastPass`, its listing, `held` and `armed`.

@@ -1,3 +1,4 @@
+import { geminiPrefix } from './gemini-workspace.ts';
 // The standalone runtime's supervisor (docs/plans/easy-setup-and-runtimes.md,
 // "Supervisor" and "Turns"): one long-running process (the `agents` launchd
 // agent) that runs each session as a series of turns.
@@ -24,6 +25,7 @@
 // - Every spawn, signal, process listing and git call goes through the
 //   supervisor's turn host (turn-host.ts): the installation's own, or, in a
 //   later step, a remote host's runner.
+import { geminiSettingsError } from './gemini.ts';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
@@ -819,8 +821,18 @@ export class Supervisor {
       sawInit: false,
       texts: [],
     };
-    const stderr = tail(readText(join(folder, 'stderr.log')));
-    const result = reading.result;
+    const diagnostics = readText(join(folder, 'stderr.log'));
+    const stderr = tail(diagnostics);
+    const settingsFailure =
+      record.entry.provider === 'gemini' &&
+      diagnostics.split('\n').find(geminiSettingsError);
+    const result = settingsFailure
+      ? {
+          ...reading.result,
+          isError: true,
+          errors: [...(reading.result?.errors ?? []), tail(settingsFailure)],
+        }
+      : reading.result;
     let outcome: TurnOutcome;
     if (turn.stopping)
       outcome = turn.stopping.why === 'timed-out' ? 'timed-out' : 'interrupted';
@@ -1141,6 +1153,29 @@ export class Supervisor {
       );
     const n = record.turns + 1;
     const role = roleConfig(roles, record.role);
+    const roleRefusal = adapter.roleRefusal(role);
+    if (roleRefusal)
+      return this.hold(record, `role ${record.role}: ${roleRefusal}`);
+    let geminiServerPrefix: string | undefined;
+    if (adapter.provider === 'gemini') {
+      // Workspace settings override user servers by name. Keep a private,
+      // stable namespace across restarts even for pre-existing records.
+      const prefix =
+        record.geminiServerPrefix ??
+        this.store.update(record.id, (current) => ({
+          ...current,
+          geminiServerPrefix:
+            current.geminiServerPrefix ??
+            geminiPrefix + randomBytes(16).toString('hex') + '_',
+        })).geminiServerPrefix!;
+      geminiServerPrefix = prefix;
+      role.mcpServers = Object.fromEntries(
+        Object.entries(role.mcpServers).map(([name, server]) => [
+          prefix + name,
+          server,
+        ]),
+      );
+    }
 
     // The session's variables as its host gets them: on a remote host only
     // the allow-listed ones, so the supervisor's environment and the spec's
@@ -1155,11 +1190,6 @@ export class Supervisor {
       variables.CREWMILL_RELAY_TOKEN = randomBytes(32).toString('base64url');
       relayTokenHash = tokenHash(variables.CREWMILL_RELAY_TOKEN);
     } else delete variables.CREWMILL_RELAY_TOKEN;
-    const hostRefusal = host.refusal(adapter.provider, variables);
-    if (hostRefusal) return this.hold(record, hostRefusal);
-    const roleRefusal = adapter.roleRefusal(role);
-    if (roleRefusal)
-      return this.hold(record, `role ${record.role}: ${roleRefusal}`);
     // The paths the CLI is given are the host's, so an adapter does not know
     // where its turn runs.
     const mcpConfigPath = host.mcpConfigPath(record.id);
@@ -1171,6 +1201,7 @@ export class Supervisor {
       entry: record.entry,
       ...(record.title ? { title: record.title } : {}),
       mcpConfigPath,
+      geminiServerPrefix,
       turnFolder: hostFolder,
       role,
     };
@@ -1182,6 +1213,11 @@ export class Supervisor {
     } catch (error) {
       return this.hold(record, (error as Error).message);
     }
+    const hostRefusal = host.refusal(adapter.provider, variables, {
+      cwd: record.cwd,
+      args,
+    });
+    if (hostRefusal) return this.hold(record, hostRefusal);
     const marker = `${host.sessionFolder(record.id)}/`;
     if (!args.some((arg) => arg.includes(marker)))
       return this.hold(
@@ -1211,7 +1247,7 @@ export class Supervisor {
         variables,
         turnVariables,
         files: [
-          { path: mcpConfigPath, text: mcpConfigText(role) },
+          { path: mcpConfigPath, text: mcpConfigText(role, adapter.provider) },
           { path: stdin, text },
         ],
         stdin,

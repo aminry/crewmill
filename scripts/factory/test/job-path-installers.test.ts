@@ -189,3 +189,48 @@ test('agents/install.sh refuses a provider CLI that the installation’s own com
     `agents/install.sh: ${commands}, which the job searches first, has another claude than ${join(bin, 'claude')}; remove one of them, or put ${commands} before ${bin} on PATH`,
   );
 });
+
+test('the installed dry sweep tick resolves gh with only its job environment', () => {
+  const { env, run, root } = install();
+  run('scripts/factory/install.sh');
+  const cli = join(root, 'isolated-gh');
+  stub(cli, 'gh', 'echo isolated-gh');
+  const job = join(
+    env.HOME,
+    'Library/LaunchAgents/io.github.crewmill.sweep.plist',
+  );
+  const result = spawnSync(
+    'bash',
+    [join(env.FACTORY_HOME, 'app/scripts/factory/sweep/install.sh'), 'dry'],
+    { env: { ...env, PATH: cli + ':' + env.PATH }, encoding: 'utf8' },
+  );
+  expect([result.status, result.stderr]).toEqual([0, expect.any(String)]);
+  const xml = readFileSync(job, 'utf8');
+  const values = xml
+    .split('<key>EnvironmentVariables</key>')[1]!
+    .split('</dict>')[0]!;
+  const fields = Array.from(
+    values.matchAll(/<key>([^<]+)<\/key>\s*<string>([^<]*)<\/string>/g),
+    (m) => m[1] + '=' + m[2],
+  );
+  expect(fields).toContain('FACTORY_SWEEP=dry');
+  // Use the installed shell entry point and exercise tool lookup at the CLI
+  // boundary without querying a real repository or running a live sweep.
+  writeFileSync(
+    join(env.FACTORY_HOME, 'app/scripts/factory/factory.ts'),
+    `import {execFileSync} from 'node:child_process';
+if(process.argv[2]!=='sweep'||process.env.FACTORY_SWEEP!=='dry')process.exit(2);
+execFileSync('gh',['api','rate_limit'],{stdio:'inherit'});`,
+  );
+  const tick = execFileSync(
+    '/usr/bin/env',
+    [
+      '-i',
+      ...fields,
+      '/bin/bash',
+      join(env.FACTORY_HOME, 'app/scripts/factory/sweep/tick.sh'),
+    ],
+    { encoding: 'utf8' },
+  );
+  expect(tick.trim()).toBe('isolated-gh');
+});

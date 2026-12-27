@@ -28,6 +28,8 @@ export interface TurnInput {
    */
   turnFolder: string;
   role: RoleConfig;
+  /** Private allow-list sentinel for a Gemini turn with no servers. */
+  geminiServerPrefix?: string;
 }
 
 export interface TurnResult {

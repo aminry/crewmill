@@ -127,8 +127,9 @@ export function inspectFolders(
       path,
       Infinity,
       session === basename(path)
-        ? (folder) => checkoutHold(folder, run)
+        ? (folder) => checkoutHold(folder, run) ?? undefined
         : undefined,
+      session === basename(path),
     );
     return 'keep' in tree ? hold(tree.keep) : { path, newest: tree.newest };
   }

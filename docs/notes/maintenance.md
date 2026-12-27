@@ -107,6 +107,36 @@ Time synchronous child_process calls in the preload and call `syncBuiltinESMExpo
 Count only the outer call when one API delegates to another, and log only durations and command categories.
 Compare the same cases with the same compile cache state, keeping fixture setup outside the direct child measurement.
 
+## Count the commands each watch starts
+
+In issue 623 the queue draft routing case took 39.882 seconds against its 30 second limit.
+Its three watch processes accounted for 33.670 seconds.
+To repeat the comparison on the queue tree, run the staged case matching `watch --all` in `watch-quota.test.ts` six times in sequence and then start six copies together, each with one Vitest worker and a fresh compile cache shared by its three watches.
+Use the preload above and mark entry to the watch command, the start and end of the project snapshot read, and the end of the watch imports.
+For the settings interval, start just before `settingsRevision()` and stop when `loadProjectSnapshot` returns.
+For dispatch, start before the watch parses its flags and stop on process exit.
+
+These are mean milliseconds per start on one 18-core Mac with Node 24.22.3, with isolated and concurrent times in each cell.
+The first column of timings includes process startup, CLI imports and routing through entry to the watch command.
+The settings column covers revision selection and snapshot loading.
+The remaining imports include the rest of project initialization.
+Round each mean independently.
+
+| Watch arguments | Start to command | Settings | Remaining imports | Dispatch through exit | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--all` | 92 / 102 | 243 / 319 | 170 / 216 | 1392 / 1587 | 1897 / 2224 |
+| `--push --only routed` | 53 / 61 | 145 / 180 | 76 / 107 | 1241 / 1388 | 1515 / 1737 |
+| `--push --only main-push-red` | 56 / 59 | 141 / 177 | 90 / 102 | 203 / 230 | 490 / 569 |
+
+The three watches together spent 3901 ms alone and 4529 ms under contention, excluding fixture setup.
+Synchronous Git calls across all phases accounted for 1742 and 2111 ms respectively, or 369 ms of the 628 ms increase.
+Other synchronous commands added 89 ms to the increase.
+In a separate trace, 80 of the 137 synchronous calls came from checking 20 operation launches.
+Each launch resolves HEAD, reads the tree entry, hashes the deployed file and checks checkout status, since the preceding hook could have changed the checkout.
+The excluded watch made just 13 synchronous calls, so use the actual mix of modes when estimating the cost of a case.
+All twelve cases passed with the original assertions and deadline.
+The failed run recorded only direct child durations, so attributing its delay to any one phase would require a trace during a comparable stall.
+
 ## Keep the reason a child command failed
 
 Put the child's own last line of error output in the error a command reports, and remove scratch folders so that a failed removal cannot replace the body's error.

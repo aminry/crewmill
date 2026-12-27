@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, type Stats } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, readdirSync, type Stats } from 'node:fs';
+import { basename, join } from 'node:path';
 export interface Size {
   own: number;
   linked: Map<string, { blocks: number; links: number; seen: number }>;
@@ -31,16 +31,21 @@ export function walk(
   root: string,
   top: string,
   changedSince: number,
-  checkout?: (path: string) => string | null,
+  inspect?: (directory: string) => string | undefined,
+  disposableNotes = false,
+  until = Infinity,
 ): Tree {
   const size = emptySize();
   let newest = 0;
-  const stack = [top];
+  let checkout = false;
+  let loose = false;
+  const stack = [{ path: top, inside: false }];
   try {
     // The root's, so a volume mounted on the folder itself is seen too.
     const device = deps.lstat(root).dev;
     while (stack.length) {
-      const path = stack.pop()!;
+      if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
+      const { path, inside } = stack.pop()!;
       const found = deps.lstat(path);
       if (found.dev !== device) return { keep: 'holds a mounted volume' };
       const changed = Math.max(found.mtimeMs, found.ctimeMs);
@@ -48,37 +53,53 @@ export function walk(
       newest = Math.max(newest, changed);
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
-        for (const name of readdirSync(path)) {
-          if (
-            checkout &&
-            name === 'HEAD' &&
-            existsSync(join(path, 'objects')) &&
-            existsSync(join(path, 'refs')) &&
-            !path.toLowerCase().endsWith('/.git')
-          )
-            return { keep: 'bare repository' };
-          if (name === '.git' || (checkout && name.toLowerCase() === '.git')) {
-            const keep = checkout ? checkout(path) : 'holds a git checkout';
+        const entries = readdirSync(path);
+        const tracked = inside || entries.includes('.git');
+        for (const name of entries) {
+          if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
+          if (name.toLowerCase() === '.git') {
+            checkout = true;
+            if (!inspect) return { keep: 'holds a git checkout' };
+            const keep = inspect(path);
             if (keep) return { keep };
           }
-          stack.push(join(path, name));
+          // A bare store has no checkout whose files and refs we can prove.
+          if (
+            name === 'HEAD' &&
+            basename(path) !== '.git' &&
+            lstatSync(join(path, 'objects'), {
+              throwIfNoEntry: false,
+            })?.isDirectory()
+          )
+            return {
+              keep:
+                changedSince === Infinity
+                  ? 'bare repository'
+                  : 'possible bare repository',
+            };
+          stack.push({ path: join(path, name), inside: tracked });
         }
-      } else if (found.nlink < 2) size.own += found.blocks * 512;
-      else {
-        const key = `${found.dev}:${found.ino}`;
-        const file = size.linked.get(key);
-        if (file) file.seen += 1;
-        else
-          size.linked.set(key, {
-            blocks: found.blocks,
-            links: found.nlink,
-            seen: 1,
-          });
+      } else {
+        if (!inside) loose = true;
+        if (found.nlink < 2) size.own += found.blocks * 512;
+        else {
+          const key = `${found.dev}:${found.ino}`;
+          const file = size.linked.get(key);
+          if (file) file.seen += 1;
+          else
+            size.linked.set(key, {
+              blocks: found.blocks,
+              links: found.nlink,
+              seen: 1,
+            });
+        }
       }
     }
   } catch {
     return { keep: 'something in it could not be read' };
   }
+  if (checkout && loose && !disposableNotes)
+    return { keep: 'files outside a checkout' };
   return { newest, size };
 }
 

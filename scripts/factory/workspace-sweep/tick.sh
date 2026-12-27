@@ -16,7 +16,14 @@ if [[ -f $log ]] && (($(wc -c <"$log") > 2000000)); then
 fi
 cd "$product"
 status=0
-node --disable-warning=ExperimentalWarning --experimental-strip-types \
+# Let interactive work take both CPU and disk first.
+priority=(nice -n 10)
+if command -v taskpolicy >/dev/null; then
+  priority=(taskpolicy -b "${priority[@]}")
+elif command -v ionice >/dev/null; then
+  priority=(ionice -c 3 "${priority[@]}")
+fi
+"${priority[@]}" node --disable-warning=ExperimentalWarning --experimental-strip-types \
   "$factory_scripts/factory.ts" workspace-sweep || status=$?
 # The session retention pass, once for each project (session-retention.sh). It
 # runs after the sweep, whose own failure does not hold it back, and the tick

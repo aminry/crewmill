@@ -14,7 +14,16 @@ export async function sweepInputs(
     await import('../product.ts');
   const { realRunner } = await import('../runner.ts');
   const { defaultContextDirs } = await import('../context.ts');
+  const { installationRoot, projectHome, readRegistry } =
+    await import('../projects.ts');
+  const installation = installationRoot();
+  const registry = readRegistry(installation);
+  const projects = registry ? registry.projects : [];
   return {
+    projects: projects.map((entry) => ({
+      repo: entry.repo,
+      home: projectHome(installation, entry),
+    })),
     paths,
     run: realRunner,
     now: () => new Date(),
