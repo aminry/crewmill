@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import type { Roster } from '../product.ts';
 import { realRunner, type Runner } from '../runner.ts';
@@ -3380,4 +3380,167 @@ test('an issue lock stays through an unreadable response and an open issue, then
     'locked issue #42',
   );
   expect(f.removeCalls).toHaveLength(0);
+});
+
+test('batch rotation never clears a real hold on a workspace or orphan that was used again', () => {
+  const f = makeFixture();
+  const orphan = manualTree(f, 'held-alpha');
+  const grouped = manualTree(f, 'held-beta');
+  // Fill the rest of the first 32 slots and leave a second batch.
+  for (let index = 0; index < 31; index++) {
+    const path = join(f.home, 'manual', 'zz-' + String(index).padStart(2, '0'));
+    gitRun(f.productCheckout, [
+      'worktree',
+      'add',
+      '-q',
+      '--detach',
+      '--no-checkout',
+      path,
+    ]);
+  }
+  const other = addPaseoWorktree(f, 'unrelated');
+  addFinished(f, 'wks_batch_hold', grouped.path);
+  f.advance(7 * DAY);
+  const deps = f.deps();
+  expect(workspaceSweep(deps)).toBe('dry');
+  writeFileSync(join(orphan.path, 'new.txt'), 'working');
+  writeFileSync(join(grouped.path, 'new.txt'), 'working');
+  f.advance(PASS_EVERY_MS + 1000);
+  expect(workspaceSweep(deps)).toBe('held');
+  const held = readState(f);
+  expect(held.held).toEqual(
+    expect.arrayContaining([
+      'workspace:wks_batch_hold',
+      'worktree:' + orphan.path,
+    ]),
+  );
+  // One full rotation lists the names from the start and then defers
+  // the two real holds. Recreate all dependencies as after a restart.
+  expect(held.scanAfter).toBe('');
+  f.advance(PASS_EVERY_MS + 1000);
+  expect(workspaceSweep(f.deps())).toBe('held');
+  expect(readState(f).scanAfter).toBeTruthy();
+  f.advance(PASS_EVERY_MS + 1000);
+  expect(workspaceSweep(f.deps())).toBe('held');
+  expect(readState(f).scanAfter).toBe('');
+  expect(readState(f).held).toEqual(held.held);
+  f.advance(PASS_EVERY_MS + 1000);
+  expect(workspaceSweep(f.deps())).toBe('held');
+  expect(readState(f).held).toEqual(held.held);
+  expect(existsSync(other.path)).toBe(true);
+  expect(f.removeCalls).toHaveLength(0);
+  expect(f.archivedCalls).toHaveLength(0);
+}, 30000);
+
+test.each([
+  'product',
+  'source',
+  'app',
+  'enabled product',
+  'enabled program',
+] as const)(
+  'resuming a local workspace on the protected %s checkout holds every deletion',
+  (kind) => {
+    const f = makeFixture();
+    const wt = addPaseoWorktree(f, 'other');
+    const id = 'wks_checkout';
+    const install = join(f.home, 'installation');
+    const other = join(install, 'enabled');
+    const checkout = join(other, 'product');
+    const program = join(f.home, 'enabled-program');
+    const source = join(f.home, 'program-repo');
+    mkdirSync(checkout, { recursive: true });
+    writeFileSync(
+      join(install, 'projects.json'),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          { id: 'enabled', repo: 'other/repo', home: 'enabled', enabled: true },
+        ],
+      }),
+    );
+    const keepFolders = installationCheckouts(f.home, install, (path) =>
+      path === checkout ? program : path,
+    );
+    const paths = {
+      product: join(install, 'product'),
+      source,
+      app: join(install, 'app'),
+      'enabled product': checkout,
+      'enabled program': program,
+    };
+    const cwd = paths[kind];
+    mkdirSync(cwd, { recursive: true });
+    if (kind !== 'source') expect(keepFolders).toContain(cwd);
+    addFinished(f, id, cwd);
+    f.workspaces.find((one) => one.workspaceId === id)!.isolation = 'local';
+    const deps = f.deps({
+      productCheckout: cwd,
+      protectedRepos: [source],
+      keepFolders,
+    });
+    expect(workspaceSweep(deps)).toBe('dry');
+    expect(readState(f).listedWorkspaces).toHaveProperty(id);
+    const agent = f.agents.find((one) => one.workspaceId === id)!;
+    agent.archivedAt = null;
+    agent.status = 'running';
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(deps)).toBe('held');
+    expect(readState(f).held).toEqual(['workspace:' + id]);
+    expect(f.removeCalls).toHaveLength(0);
+    expect(f.archivedCalls).toHaveLength(0);
+    expect(existsSync(wt.path)).toBe(true);
+  },
+);
+
+test('the Paseo command passes the installation and enabled checkouts to the registered worktree guards', async () => {
+  const f = makeFixture();
+  const cli = (await import('../commands/workspace-sweep.ts')).default;
+  const sweep = await import('../workspace-sweep.ts');
+  const install = join(f.home, 'installation');
+  const checkout = join(install, 'enabled', 'product');
+  const program = join(f.home, 'linked-program');
+  mkdirSync(checkout, { recursive: true });
+  gitRun(checkout, ['init', '-q']);
+  gitRun(checkout, ['config', '--local', 'crewmill.programRoot', program]);
+  writeFileSync(
+    join(install, 'projects.json'),
+    JSON.stringify({
+      version: 1,
+      projects: [
+        { id: 'enabled', repo: 'other/repo', home: 'enabled', enabled: true },
+      ],
+    }),
+  );
+  const env = {
+    FACTORY_HOME: f.factoryHome,
+    FACTORY_INSTALLATION_HOME: install,
+    FACTORY_DATA: f.factoryHome,
+    FACTORY_PRODUCT_CHECKOUT: f.productCheckout,
+    FACTORY_PASEO_WORKTREES: f.paseoWorktrees,
+    FACTORY_WORKSPACE_SWEEP_REPO: f.productCheckout,
+    FACTORY_WORKSPACE_SWEEP: 'dry',
+    FACTORY_SCRATCH: f.scratchRoot,
+    FACTORY_PROGRAM_DIR: join(f.home, 'program'),
+  };
+  for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+  try {
+    const run = vi.spyOn(sweep, 'workspaceSweep').mockReturnValue('dry');
+    expect(await cli.run([])).toBe(0);
+    expect(run).toHaveBeenCalledTimes(1);
+    const deps = run.mock.calls[0]![0];
+    expect(deps.repo).toBe(f.productCheckout);
+    expect(deps.keepFolders).toEqual(
+      expect.arrayContaining([
+        install,
+        join(install, 'app'),
+        join(install, 'product'),
+        checkout,
+        program,
+      ]),
+    );
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  }
 });

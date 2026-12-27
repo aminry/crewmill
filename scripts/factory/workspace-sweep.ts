@@ -1927,21 +1927,27 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     listingFresh &&
     (listedWorkspaces !== undefined || listedWorktrees !== undefined);
 
-  // A group that moved to the quick lane was not used again.
-  // Deferred entries have no fresh evidence. A keep entry deliberately
-  // withdraws the listing, so neither case is evidence of renewed use.
-  const exempt = (path: string) =>
-    deferred.has(path) || keepReason(path, deps.keepFolders) !== null;
-  const exemptIds = new Set(
-    allGroups
-      .filter((group) => exempt(group.cwd))
-      .flatMap((group) => group.members.map((ws) => ws.workspaceId)),
-  );
+  // Deferral skips only this comparison. Only protection can withdraw an
+  // existing hold. A local workspace archives a record, so it still needs
+  // its own use check even when the checkout itself is protected.
+  const protectedPath = (path: string) =>
+    keepReason(path, deps.keepFolders) !== null;
+  const protectedIds = new Set<string>();
+  const deferredIds = new Set<string>();
+  for (const group of allGroups) {
+    if (group.local) continue;
+    const kept = protectedPath(group.cwd);
+    for (const member of group.members) {
+      if (kept) protectedIds.add(member.workspaceId);
+      if (deferred.has(group.cwd)) deferredIds.add(member.workspaceId);
+    }
+  }
   const usedWorkspaces = Object.entries(listedWorkspaces ?? {})
     .filter(
       ([id, was]) =>
         activeWsIds.has(id) &&
-        !exemptIds.has(id) &&
+        !protectedIds.has(id) &&
+        !deferredIds.has(id) &&
         !quickWsIds.has(id) &&
         wsFingerprints.get(id) !== was,
     )
@@ -1949,7 +1955,10 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
   const usedWorktrees = Object.entries(listedWorktrees ?? {})
     .filter(
       ([path, was]) =>
-        existsSync(path) && !exempt(path) && wtFingerprints.get(path) !== was,
+        existsSync(path) &&
+        !deferred.has(path) &&
+        !protectedPath(path) &&
+        wtFingerprints.get(path) !== was,
     )
     .map(([path]) => `worktree:${path}`);
   const used = [...usedWorkspaces, ...usedWorktrees];
@@ -1957,9 +1966,9 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     ? state.held.filter((id) => {
         if (typeof id !== 'string') return true;
         if (id.startsWith('workspace:'))
-          return !exemptIds.has(id.slice('workspace:'.length));
+          return !protectedIds.has(id.slice('workspace:'.length));
         if (id.startsWith('worktree:'))
-          return !exempt(id.slice('worktree:'.length));
+          return !protectedPath(id.slice('worktree:'.length));
         return true;
       })
     : [];
