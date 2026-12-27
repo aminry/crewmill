@@ -20,7 +20,7 @@ fi
 cd "$product"
 # wrangler comes from the product checkout's install; follow its lockfile when main's changed.
 if [[ ! -d node_modules ]] || [[ pnpm-lock.yaml -nt node_modules/.modules.yaml ]]; then
-  pnpm install --frozen-lockfile --prefer-offline >>"$log" 2>&1
+  pnpm install --frozen-lockfile --prefer-offline 9<&- >>"$log" 2>&1
 fi
 exec node --disable-warning=ExperimentalWarning --experimental-strip-types \
   "$factory_scripts/factory.ts" staging-reset

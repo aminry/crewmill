@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { keepRelease } from './release-lock.ts';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -6,6 +7,7 @@ import { call, serve, privateHome, relayClients } from './runner-daemon.ts';
 import { localScheduler } from './platform/index.ts';
 import { realRunner } from './runner.ts';
 
+keepRelease(resolve(import.meta.dirname, '../..'));
 const [op, id] = process.argv.slice(2);
 if (!id || !/^[a-zA-Z0-9-]+$/.test(id))
   throw Error('expected installation name');

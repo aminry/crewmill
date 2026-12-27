@@ -1530,7 +1530,10 @@ The updater prepares a separate `app-release.*` checkout and uses the shared pnp
 A fresh install creates the live symlink before it schedules any jobs.
 For an older installation with an in-place app directory, the first update exchanges that directory with a release symlink.
 Subsequent updates atomically replace the symlink.
-`app-previous` points to the previous checkout for rollback, and a successful update removes the older checkout.
+`app-previous` points to the previous checkout for rollback, and a successful update removes the older checkout once its jobs have exited.
+Shell ticks, detached commands and services hold shared locks on their release’s `scripts/factory/project-env.sh`.
+If the updater cannot take the exclusive lock, it records the retired checkout and retries on later update ticks, even when the app is current.
+Process exit releases the lock even after a crash.
 If provisioning or the startup check fails, jobs keep using the previous live checkout.
 Each shell tick resolves a physical release directory for its helper, project settings and Node steps.
 After collect refreshes the app and sees a different release directory, it starts that release's tick before collecting.
