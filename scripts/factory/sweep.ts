@@ -56,7 +56,6 @@ const legacyName = (name: string) =>
   LEGACY_ROLES.some((pattern) => pattern.test(name));
 
 import { sweepReviews } from './sweep-reviews.ts';
-import { UUID } from './review-request.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';
 import {
   CHECKOUTS_PER_TICK,
@@ -455,12 +454,14 @@ export function sweep(deps: SweepDeps): SweepResult {
   for (const repo of [deps.repo, ...(deps.protectedRepos ?? [])])
     projects.add(repo);
 
+  const readReviews = () =>
+    sweepReviews(
+      new Set([deps.paths.root, ...(deps.projects ?? []).map((p) => p.home)]),
+      projects,
+      deps.out,
+    );
   const reviews = all.some((one) => one.name.startsWith('review-'))
-    ? sweepReviews(
-        new Set([deps.paths.root, ...(deps.projects ?? []).map((p) => p.home)]),
-        projects,
-        deps.out,
-      )
+    ? readReviews()
     : () => undefined;
   const inspect = (dir: string, limit = Date.now() + 60_000) =>
     checkoutProblem(deps.run, dir, deps.root, projects, proof, limit);
@@ -474,6 +475,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       {
         lstat: (path) => {
           const stat = deps.lstat(path);
+          if (path === deps.root) return stat;
           hash.update(
             JSON.stringify([
               path,
@@ -557,10 +559,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       continue;
     }
     const review = reviews(folder.name, proof);
-    if (
-      review === 'unavailable' &&
-      UUID.test(folder.name.slice('review-'.length))
-    ) {
+    if (review === 'unavailable') {
       record(folder, { keep: 'review verdict or archive unavailable' });
       continue;
     }
@@ -579,8 +578,6 @@ export function sweep(deps: SweepDeps): SweepResult {
       evidence,
       folder,
       (dir) => {
-        if (review === 'unavailable')
-          return 'review verdict or archive unavailable';
         if (inFolder >= 32) return 'folder exceeds checkout budget';
         if (remaining <= 0 || Date.now() >= deadline) {
           if (fresh) return 'folder exceeds checkout budget';
@@ -617,19 +614,15 @@ export function sweep(deps: SweepDeps): SweepResult {
   }
   proof.resolve();
   proof.persist();
-  for (const folder of pending)
+  for (const folder of pending) {
+    const review = reviews(folder.name, proof);
     record(
       folder,
-      proof.saved.size || proof.retired.size
-        ? judge(
-            deps,
-            evidence,
-            folder,
-            inspect,
-            reviews(folder.name, proof) === 'verified',
-          )
-        : { keep: 'commit unconfirmed' },
+      review === 'pending'
+        ? { keep: 'review unconfirmed' }
+        : judge(deps, evidence, folder, inspect, review === 'verified'),
     );
+  }
   for (const [path, reason] of kept)
     if (reason.startsWith('folder exceeds '))
       deps.out(`kept ${JSON.stringify(path)}: ${reason}`);
@@ -653,7 +646,9 @@ export function sweep(deps: SweepDeps): SweepResult {
       ([path, was]) =>
         existsSync(path) &&
         newest.get(path) !== was &&
-        kept.get(path) !== 'commit unconfirmed',
+        kept.get(path) !== 'commit unconfirmed' &&
+        kept.get(path) !== 'review unconfirmed' &&
+        kept.get(path) !== 'review verdict or archive unavailable',
     )
     .map(([path]) => path);
   const held = state.held?.length ? state.held : used;
@@ -676,8 +671,9 @@ export function sweep(deps: SweepDeps): SweepResult {
       queue,
       tick: now.toISOString(),
       refusal: Object.fromEntries([
-        ...Object.entries(state.refusal ?? {}).filter(([dir]) =>
-          carried.has(relative(deps.root, dir).split('/')[0]!),
+        ...Object.entries(state.refusal ?? {}).filter(
+          ([dir]) =>
+            waiting && !waiting.has(relative(deps.root, dir).split('/')[0]!),
         ),
         ...refusal,
       ]),
@@ -719,7 +715,7 @@ export function sweep(deps: SweepDeps): SweepResult {
         String(left),
       ],
       {
-        timeout: left + 1000,
+        timeout: Math.ceil(left) + 1000,
         input: JSON.stringify(paths),
         encoding: 'utf8',
       },
@@ -784,6 +780,13 @@ export function sweep(deps: SweepDeps): SweepResult {
   // Looked at again right before deleting: sizing takes a while.
   // All candidates share one installation snapshot. Only a pass that
   // might remove a listed folder must refresh it after the initial checks.
+  // Reread the live tables and archives after listing. Retirement is
+  // transient, so even a successful first query cannot authorize removal.
+  const needsReviews = due.some((one) => one.name.startsWith('review-'));
+  const requests = needsReviews ? readReviews() : () => undefined;
+  const retirement = new CommitProof(deps.run);
+  for (const one of due) requests(one.name, retirement);
+  retirement.resolve();
   const again = due.length ? gather(deps) : evidence;
   if (typeof again === 'string') {
     deps.out(`REFUSED: ${again}; nothing was deleted`);
@@ -794,15 +797,15 @@ export function sweep(deps: SweepDeps): SweepResult {
     deps.out(`REFUSED: ${faulted} (${deps.root}); nothing was deleted`);
     return 'refused';
   }
+  const finalReviews = needsReviews ? readReviews() : requests;
   let deleted = 0;
   for (const one of due) {
-    const tree = judge(
-      deps,
-      again,
-      one,
-      inspect,
-      reviews(one.name, proof) === 'verified',
-    );
+    const review = finalReviews(one.name, retirement);
+    if (review === 'pending' || review === 'live' || review === 'unavailable') {
+      kept.set(one.path, 'review unconfirmed');
+      continue;
+    }
+    const tree = judge(deps, again, one, inspect, review === 'verified');
     if ('keep' in tree) {
       kept.set(one.path, tree.keep);
       deps.out(`kept after all ${JSON.stringify(one.path)}: ${tree.keep}`);
@@ -810,6 +813,12 @@ export function sweep(deps: SweepDeps): SweepResult {
     }
     // Right before each delete: the root is still the marked root, and this
     // folder is a real folder directly in it, not a link or a moved thing.
+    if (existsSync(join(deps.paths.root, 'scratch-sweep.off'))) {
+      deps.out(
+        'off: scratch-sweep.off appeared during the pass, stopping deletions',
+      );
+      return 'off';
+    }
     const unsafe =
       one.root === deps.root
         ? beforeDelete(deps, one.path)

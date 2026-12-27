@@ -154,9 +154,12 @@ export class CommitProof {
     try {
       const api = (args: string[]) => {
         const result = this.run('gh', ['api', ...args], { timeoutMs: 10000 });
-        if (result.code !== 0 || result.signal || result.stderr)
+        const partial = args[0] === 'graphql' && result.code === 1;
+        if (result.signal || (!partial && (result.code !== 0 || result.stderr)))
           throw new Error('GitHub unavailable');
-        return JSON.parse(result.stdout);
+        const reply = JSON.parse(result.stdout);
+        if (partial && !reply.errors?.length) throw new Error('failed query');
+        return reply;
       };
       const limits = api(['rate_limit']).resources;
       for (const kind of ['core', 'graphql']) {
@@ -188,8 +191,30 @@ export class CommitProof {
         '-f',
         `query=query { ${fields.join(' ')} }`,
       ]);
-      if (reply.errors) return;
+      // gh exits 1 on partial GraphQL responses. A path scopes the
+      // uncertainty to one field, even if it has a plausible data value.
+      if (
+        !reply.data ||
+        typeof reply.data !== 'object' ||
+        Array.isArray(reply.data)
+      )
+        return;
+      const failed = new Set<string>();
+      if (reply.errors !== undefined) {
+        if (!Array.isArray(reply.errors)) return;
+        for (const error of reply.errors) {
+          const alias = error?.path?.[0];
+          if (
+            !Array.isArray(error?.path) ||
+            typeof alias !== 'string' ||
+            !/^[pr]\d+$/.test(alias)
+          )
+            return;
+          failed.add(alias);
+        }
+      }
       pulls.forEach((key, i) => {
+        if (failed.has('p' + i)) return;
         const pr = reply.data?.['p' + i]?.pullRequest;
         if (!pr || pr.number !== Number(key.split(':')[1])) return;
         for (const head of this.pulls.get(key)!)
@@ -204,6 +229,7 @@ export class CommitProof {
       });
       entries.forEach((key, i) => {
         const [repository, oid] = key.split(':');
+        if (failed.has('r' + i)) return;
         const answer = reply.data?.['r' + i];
         if (!repository || !oid || answer?.object?.oid !== oid) return;
         if (

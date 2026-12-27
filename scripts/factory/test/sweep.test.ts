@@ -328,9 +328,15 @@ describe('checkout evidence in the marked root', () => {
       if (cmd === 'git' && args[1] === dir) calls++;
       return t.run(cmd, args, opts);
     };
-    t.pass(run);
+    t.clone('zz-sibling');
+    const slice = () => t.installed('on', { run, checkoutLimit: 1 });
+    slice();
     expect(calls).toBeGreaterThan(0);
     calls = 0;
+    t.world.now += HOUR;
+    slice();
+    expect(t.out.join('\n')).not.toContain('checkout deferred');
+    t.folder('unrelated');
     t.world.now += 24 * HOUR;
     t.pass(run);
     expect(calls).toBe(0);
@@ -446,6 +452,51 @@ describe('checkout evidence in the marked root', () => {
     expect(t.out.join('\n')).toContain('held:');
     expect(t.dirs.every((path) => existsSync(path))).toBe(true);
   });
+
+  test.each([true, false])(
+    'partial GraphQL answers require a scoped error (path %s)',
+    (scoped) => {
+      const good = 'a'.repeat(40);
+      const bad = 'b'.repeat(40);
+      const meter = { limit: 5000, remaining: 4500 };
+      const proof = new CommitProof((_cmd, args) => {
+        if (args[1] !== 'graphql')
+          return {
+            code: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              resources: { core: meter, graphql: meter },
+            }),
+          };
+        const reply = {
+          data: {
+            r0: { object: { oid: good } },
+            r1: { object: { oid: bad } },
+            p0: { pullRequest: { number: 3, state: 'CLOSED' } },
+          },
+          errors: [
+            {
+              type: 'NOT_FOUND',
+              path: scoped ? ['p0', 'pullRequest'] : undefined,
+            },
+            { path: ['r1', 'object'] },
+          ],
+        };
+        return {
+          code: 1,
+          stderr: 'gh: unresolved',
+          stdout: JSON.stringify(reply),
+        };
+      });
+      proof.check(PRODUCT_REPO, good);
+      proof.check(PRODUCT_REPO, bad);
+      proof.pull(PRODUCT_REPO, 3, good);
+      proof.resolve();
+      expect(proof.check(PRODUCT_REPO, good)).toBe(scoped);
+      expect(proof.check(PRODUCT_REPO, bad)).toBe(false);
+      expect(proof.pull(PRODUCT_REPO, 3, good)).toBe(false);
+    },
+  );
 
   test('a warm commit receipt never replaces the final local or process checks', () => {
     const t = clones();
@@ -867,7 +918,7 @@ describe('checkout evidence in the marked root', () => {
     const unknown = t.folder('review-76543210-0000-4000-8000-000000000042', {
       'notes.md': 'unconfirmed',
     });
-    const ids = Array.from({ length: 10 }, (_, i) => make(i));
+    const ids = Array.from({ length: 11 }, (_, i) => make(i));
     const archived = (i: number) => ({
       id: ids[i]!.id,
       repo: 'example/other',
@@ -916,16 +967,37 @@ describe('checkout evidence in the marked root', () => {
         undecided(5),
         undecided(6),
         undecided(8),
+        undecided(10),
       ]
         .map((item) => (item === 'damaged' ? '{' : JSON.stringify(item)))
         .join('\n') + '\n',
     );
+    const warm = t.clone('receipt');
+    git(
+      warm,
+      'remote',
+      'set-url',
+      'origin',
+      'https://github.com/' + PRODUCT_REPO + '.git',
+    );
+    git(warm, 'checkout', '--detach', '-q');
+    git(warm, 'commit', '--allow-empty', '-qm', 'receipt');
+    const tip = git(warm, 'rev-parse', 'HEAD');
+    let outage = false;
+    let checks = 0;
     const run: Runner = (cmd, args, opts) => {
       if (cmd !== 'gh') return t.run(cmd, args, opts);
-      const meter = { limit: 5000, remaining: 4500 };
+      const meter = { limit: 5000, remaining: outage ? 100 : 4500 };
       let reply: unknown = { resources: { core: meter, graphql: meter } };
       if (args[1] === 'graphql') {
+        checks++;
         const data: Record<string, unknown> = {};
+        if (args.at(-1)!.includes(tip))
+          data.r0 = {
+            id: 'R_warm',
+            nameWithOwner: PRODUCT_REPO,
+            object: { oid: tip },
+          };
         for (const m of args
           .at(-1)!
           .matchAll(/(p[0-9]+):repository.*?pullRequest\(number:([0-9]+)\)/g)) {
@@ -940,13 +1012,27 @@ describe('checkout evidence in the marked root', () => {
       return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
     };
     const pass = () => t.pass(run, [{ repo: 'example/other', home: other }]);
+    rmSync(join(ids[8]!.dir, 'code'), { recursive: true });
     pass();
     expect(t.out.join('\n')).toContain('live table');
     expect(t.out.join('\n')).toContain(ids[1]!.id);
     expect(t.out.join('\n')).toContain('line 2');
     t.world.now += 24 * HOUR;
-    pass();
+    outage = true;
+    expect(pass()).toBe('swept');
+    expect(existsSync(warm)).toBe(false);
+    expect(existsSync(ids[4]!.dir)).toBe(true);
+    expect(existsSync(ids[8]!.dir)).toBe(true);
+    const before = checks;
+    outage = false;
+    for (let n = 0; n < 2; n++) {
+      t.world.now += 24 * HOUR;
+      pass();
+      expect(checks).toBeGreaterThan(before);
+      expect(existsSync(ids[4]!.dir)).toBe(n === 0);
+    }
     expect(existsSync(unknown)).toBe(true);
+    expect(existsSync(ids[9]!.dir)).toBe(true);
     for (const [i, one] of ids.entries())
       expect(
         existsSync(one.dir),
@@ -954,7 +1040,46 @@ describe('checkout evidence in the marked root', () => {
           i +
           ' ' +
           t.out.filter((v) => v.includes(one.id)).join(' '),
-      ).toBe([1, 3, 8].includes(i));
+      ).toBe([1, 3, 8, 9, 10].includes(i));
+  });
+
+  test('a new live request during the deletion pass protects notes even after archived proof', () => {
+    const t = clones();
+    const id = randomUUID();
+    const dir = t.folder('review-' + id, { 'notes.md': 'keep' });
+    const file = join(t.home, 'review-sessions.json');
+    const row = {
+      id,
+      repo: PRODUCT_REPO,
+      number: 5,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: git(t.source, 'rev-parse', 'HEAD'),
+      status: 'finished',
+      requestedAt: '2026-11-02T00:00:00Z',
+      attempts: 1,
+      agent: LIVE,
+      archivedAt: '2026-11-03T00:00:00Z',
+      verdict: { word: 'APPROVE', id: 42 },
+    };
+    writeFileSync(file, JSON.stringify([row]));
+    t.pass();
+    expect(t.out.join('\n')).toContain('would delete ' + JSON.stringify(dir));
+    t.world.now += 24 * HOUR;
+    t.world.onDf = () =>
+      writeFileSync(
+        file,
+        JSON.stringify([
+          {
+            ...row,
+            archivedAt: undefined,
+            verdict: undefined,
+            status: 'active',
+          },
+        ]),
+      );
+    t.pass();
+    expect(existsSync(dir)).toBe(true);
   });
 
   test('only an archived review with a verdict can leave scratch notes beside a clean checkout', () => {
@@ -1061,6 +1186,38 @@ describe('the scratch sweep', () => {
       bytes(rows.find((line) => line.includes('/small-0"'))!),
     ).toBeLessThan(1048576);
     expect(rows[0]).toContain('changed in the last 24 h');
+  });
+
+  test('a deferred size is explicit and an exhausted tick skips measurement', () => {
+    const t = setup();
+    t.folder('busy');
+    const report = execFileSync(
+      'python3',
+      ['-I', join(import.meta.dirname, '../sweep-size.py'), t.root, '0'],
+      { input: JSON.stringify([t.root]), encoding: 'utf8' },
+    );
+    expect(report.trim()).toBe('deferred');
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      for (const elapsed of [169999.9999999, 170000]) {
+        let tick = 0;
+        clock.mockImplementation(() => tick);
+        t.pass('dry', {
+          out: (line: string) => {
+            t.out.push(line);
+            if (line.startsWith('dry:')) tick = elapsed;
+          },
+        });
+        expect(t.out.join('\n')).toContain(
+          elapsed === 170000
+            ? 'kept sizes unavailable: tick time budget spent'
+            : 'kept sizes incomplete',
+        );
+        t.world.now += 24 * HOUR;
+      }
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test('an unreadable directory leaves the size unavailable', () => {
@@ -1461,6 +1618,16 @@ describe('the scratch sweep', () => {
     expect(t.pass()).toBe('swept');
     expect(existsSync(path)).toBe(true);
     expect(existsSync(idle)).toBe(false);
+  });
+
+  test('the off switch wins when set between listing and deletion', () => {
+    const t = setup();
+    const folder = t.folder('stop-before-removal');
+    expect(t.pass()).toBe('dry');
+    t.world.now += 24 * HOUR;
+    t.world.onDf = () => writeFileSync(join(t.home, 'scratch-sweep.off'), '');
+    expect(t.pass()).toBe('off');
+    expect(existsSync(folder)).toBe(true);
   });
 
   test('each folder is looked at again right before it is deleted', () => {

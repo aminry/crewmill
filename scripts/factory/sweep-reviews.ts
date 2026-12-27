@@ -82,6 +82,7 @@ export function sweepReviews(
       }
     } catch {
       out('unreadable ' + source + ' live table');
+      continue;
     }
     try {
       for (const archive of reviewArchiveFiles(home)) {
