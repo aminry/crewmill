@@ -2512,6 +2512,36 @@ test('a check notice with every refusal approved since says nothing of carry', (
   expect(notices[0]).toEqual(greenMessage(incidents[0]!));
 });
 
+function pendingFleetCancellation(stateFile: string, runId: number) {
+  const watchdogFile = join(dirname(stateFile), FLEET_WATCHDOG_STATE);
+  writeFileSync(
+    watchdogFile,
+    JSON.stringify({
+      version: 1,
+      runs: {
+        [String(runId)]: {
+          state: 'cancelling',
+          attempt: 1,
+          cancelledAt: Date.now(),
+        },
+      },
+      nonFleetAttempts: {},
+    }),
+  );
+}
+
+test('a pending fleet cancellation suppresses a required failure during the run', () => {
+  const { deps, events, notices, tick } = fixture();
+  events[0]!.open = false;
+  const factory = events[1]!;
+  factory.status = 'in_progress';
+  factory.conclusion = null;
+  factory.jobs = [completed('Setup on Linux', 'failure')];
+  pendingFleetCancellation(deps.stateFile, factory.runId);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+});
+
 test('defers reporting a cancelled Factory CI run while fleet-watchdog is waiting to re-run it', () => {
   const { deps, events, notices, tick } = fixture();
   const [, factory] = events;
@@ -2521,21 +2551,7 @@ test('defers reporting a cancelled Factory CI run while fleet-watchdog is waitin
     completed('Typecheck, lint and tests', 'cancelled'),
     completed('Factory CI result', 'cancelled'),
   ];
-  const watchdogFile = join(dirname(deps.stateFile), FLEET_WATCHDOG_STATE);
-  writeFileSync(
-    watchdogFile,
-    JSON.stringify({
-      version: 1,
-      runs: {
-        [String(factory!.runId)]: {
-          state: 'cancelling',
-          attempt: 1,
-          cancelledAt: Date.now(),
-        },
-      },
-      nonFleetAttempts: {},
-    }),
-  );
+  pendingFleetCancellation(deps.stateFile, factory!.runId);
   expect(tick()).toBe(true);
   expect(notices).toEqual([greenMessage(incidents[0]!)]);
 });

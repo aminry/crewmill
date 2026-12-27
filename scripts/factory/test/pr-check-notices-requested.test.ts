@@ -44,6 +44,7 @@ interface Run {
   status?: string;
   conclusion: string | null;
   jobs: Job[];
+  totalCount?: number;
   /** The run's head repository and branch, when not the pull request's own. */
   repo?: string;
   branch?: string;
@@ -140,7 +141,10 @@ function fixture(settings: CheckRequestSettings | null = label) {
           one.id === Number(jobs[1]) && (one.attempt ?? 1) === Number(jobs[2]),
       );
     if (found)
-      return answer({ jobs: found.jobs, total_count: found.jobs.length });
+      return answer({
+        jobs: found.jobs,
+        total_count: found.totalCount ?? found.jobs.length,
+      });
     throw new Error(`unexpected call ${path}`);
   });
   const tick = () =>
@@ -426,6 +430,28 @@ const pendingRun = (id: number, status = 'queued'): Run => ({
   status,
   conclusion: null,
   jobs: [],
+});
+
+test('a partial page of jobs defers a required failure until the list is complete', () => {
+  const { runs, notices, tick } = fixture();
+  const active = pendingRun(101, 'in_progress');
+  runs.push(active);
+  active.jobs.push(job('Heavy suite', 'failure'));
+  active.totalCount = 101;
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  delete active.totalCount;
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(1);
+});
+
+test('a cancelled required job waits for the run to finish', () => {
+  const { runs, notices, tick } = fixture();
+  const active = pendingRun(101, 'in_progress');
+  runs.push(active);
+  active.jobs.push(job('Heavy suite', 'cancelled'));
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
 });
 
 test('the first required failure wakes the owner once while other jobs run', () => {
