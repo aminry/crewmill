@@ -1,3 +1,4 @@
+import { PRODUCT } from './project.ts';
 import { taskStore } from './task-store/index.ts';
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
@@ -46,6 +47,34 @@ export function installationCheckouts(
     }
   }
   return [...protectedPaths];
+}
+
+/** The command, doctor and both runtimes read the same effective operating settings. */
+export function keepProblem(extra: readonly string[] | undefined) {
+  for (const paths of [PRODUCT.worktreeKeep, extra]) {
+    if (paths === undefined) continue;
+    if (
+      !Array.isArray(paths) ||
+      paths.some(
+        (path) =>
+          typeof path !== 'string' || !isAbsolute(path) || path.includes('\0'),
+      )
+    )
+      return 'invalid local.worktreeKeep: expected a list of absolute paths';
+  }
+  return null;
+}
+
+export function keepReason(path: string, extra?: readonly string[]) {
+  const fault = keepProblem(extra);
+  if (fault) return fault;
+  const kept = PRODUCT.worktreeKeep?.find((folder) =>
+    overlapsLocation(folder, path),
+  );
+  if (kept) return 'protected by local.worktreeKeep ' + JSON.stringify(kept);
+  const checkout = extra?.find((folder) => overlapsLocation(folder, path));
+  if (checkout) return 'overlaps protected folder ' + JSON.stringify(checkout);
+  return null;
 }
 
 export function protectedWorktree(path: string, entries: WorktreeEntry[]) {
@@ -105,7 +134,10 @@ export function changeWorktreeLock(
   const git = (...parts: string[]) =>
     run('git', ['-C', repo, 'worktree', ...parts]);
   const list = git('list', '--porcelain', '-z');
-  if (list.code !== 0 || list.signal) return 1;
+  if (list.code !== 0 || list.signal) {
+    out('git worktree list failed (Git 2.36+ required): ' + list.stderr.trim());
+    return 1;
+  }
   const tree = parseWorktrees(list.stdout).find(
     (entry) => !entry.main && !entry.bare && entry.path === path,
   );
@@ -121,7 +153,7 @@ export function changeWorktreeLock(
     path,
   );
   if (result.code !== 0 || result.signal) {
-    out(`git worktree ${verb} failed`);
+    out(`git worktree ${verb} failed: ${result.stderr.trim()}`);
     return 1;
   }
   out(`${verb}ed ${JSON.stringify(path)}`);
@@ -170,4 +202,10 @@ export function outsideBatch(
     scanAfter: selected.length === limit ? selected.at(-1)! : '',
     deferred: new Set(paths.filter((path) => !batch.has(path))),
   };
+}
+
+/** POSIX shell argument for a path in an operator notice. */
+export function unlockCommand(path: string) {
+  const quoted = "'" + path.replaceAll("'", "'\\''") + "'";
+  return `crewmill workspace-sweep unlock ${quoted}`;
 }

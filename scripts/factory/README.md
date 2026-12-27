@@ -2557,8 +2557,13 @@ The daily pass reads the global session list, so a live session in another proje
 Outside the scratch and project Paseo folders the daily pass considers up to 32 new paths at a time, then continues in path order on later days and revisits its previous listing.
 These worktrees need seven days without changes, a successful notice to the lead naming the path and branch, and at least 24 hours after that notice before removal.
 The hourly lane stays within the usual roots.
+Use Git 2.36 or later for the NUL-separated registration list (`git worktree list --porcelain -z`).
+The sweep checks sessions and open files again for each outside tree due for removal.
 The scheduled tick uses background CPU and disk priority and processes one removal at a time.
-The standalone sweep still judges only its own records and keeps its existing owner release procedure.
+The standalone sweep still judges only its own records.
+The keep list protects both sweeps, doctor and explicit standalone release.
+A release refusal names the matching entry, so the lead can check the setting before considering release again.
+An invalid or unreadable setting stops the sweep.
 A project workspace is archived with `paseo workspace archive <id>` (never `--force`) only when it has no non-archived agent, or every non-archived agent in it has been `closed` for 24 hours or more and carries neither a roster role label (`roster.ts`) nor the `lead` role.
 Every non-local workspace whose folder is one registered worktree, or inside it, is judged with the others on that worktree as one group: the group is archived only when every member qualifies, and then every member is archived in the same pass, because Paseo removes a worktree only with the last active workspace on it.
 Because `paseo workspace archive` also removes a clean worktree on disk, any non-local group whose worktree exists on disk or in git must also pass every worktree safety guard (excluding only its own workspaces and their verified agents) and stay unchanged in its fingerprint across the two passes.

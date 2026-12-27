@@ -3,6 +3,7 @@
 // records whose folders are gone, under the Paseo sweep's two-pass,
 // fingerprinted, dry-first rules. Real git worktrees, real session and
 // workspace records in a scratch installation home; only lsof is a stand-in.
+import { PRODUCT } from '../project.ts';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
@@ -1403,4 +1404,39 @@ describe('the workspace sweep on the standalone runtime', () => {
     expect(state.released).toEqual({});
     expect(state.held ?? []).toEqual([]);
   });
+});
+
+test('the same operating keep protects a clean standalone record, doctor and explicit release', () => {
+  const f = fixture();
+  const wt = f.worktree('kept');
+  f.archived(wt, { keepWorkspace: true });
+  f.backdate(wt.cwd);
+  const deps = f.deps({ runtime: f.runtime });
+  const old = PRODUCT.worktreeKeep;
+  try {
+    PRODUCT.worktreeKeep = ['relative'];
+    expect(f.pass()).toBe('refused');
+    PRODUCT.worktreeKeep = [wt.cwd];
+    expect(f.pass()).toBe('dry');
+    expect(f.pass()).toBe('swept');
+    expect(existsSync(wt.cwd)).toBe(true);
+    expect(f.record(wt.id).archivedAt).toBeUndefined();
+    expect(f.removes).toEqual([]);
+    writeFileSync(join(wt.cwd, 'notes.txt'), 'kept bytes');
+    const item = workspaceChecks(deps).find(
+      (one) => one.name === `workspace ${wt.id}`,
+    );
+    expect(item?.lines).toContain(
+      'protected by local.worktreeKeep ' + JSON.stringify(wt.cwd),
+    );
+    expect(item?.repair).toBeUndefined();
+    expect(releaseStandaloneWorktree(deps, wt.id)).toBe(1);
+    expect(f.logs.at(-1)).toContain(
+      'local.worktreeKeep ' + JSON.stringify(wt.cwd),
+    );
+    expect(readFileSync(join(wt.cwd, 'notes.txt'), 'utf8')).toBe('kept bytes');
+  } finally {
+    if (old === undefined) delete PRODUCT.worktreeKeep;
+    else PRODUCT.worktreeKeep = old;
+  }
 });

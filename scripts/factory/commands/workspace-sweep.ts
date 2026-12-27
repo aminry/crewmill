@@ -51,7 +51,7 @@ export default {
     const editLock = rest[0] === 'lock' || rest[0] === 'unlock';
     if (rest.length && !release && !editLock) {
       process.stderr.write(
-        'usage: crewmill workspace-sweep [release <workspace>]\n',
+        'usage: crewmill workspace-sweep [lock <path> issue <number> | lock <path> until <YYYY-MM-DD> | unlock <path> | release <workspace>]\n',
       );
       return 2;
     }
@@ -215,15 +215,11 @@ export default {
     ) {
       const { installationCheckouts } = await import('../worktree-policy.ts');
       const { installationRoot } = await import('../projects.ts');
-      const { PRODUCT } = await import('../project.ts');
-      deps.keepFolders = [
-        ...installationCheckouts(
-          home,
-          installationRoot(),
-          productWorktreeRepository,
-        ),
-        ...(PRODUCT.worktreeKeep ?? []),
-      ];
+      deps.keepFolders = installationCheckouts(
+        home,
+        installationRoot(),
+        productWorktreeRepository,
+      );
     }
     try {
       const result = withLock(

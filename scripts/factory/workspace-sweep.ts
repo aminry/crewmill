@@ -40,6 +40,9 @@ import {
   DAY,
   lockEnd,
   protectedWorktree,
+  keepReason,
+  keepProblem,
+  unlockCommand,
   noticeTime,
   outsideBatch,
   type WorktreeNotice,
@@ -132,8 +135,8 @@ export const GUARDED_PASEO_WORKTREES_REL =
 /**
  * The project's Paseo worktree folder relative to the home folder: the
  * configured one, else the one Paseo lists the project's worktrees in
- * (local-settings.ts), else a folder that does not exist, so the sweep removes
- * no Paseo worktree it cannot place.
+ * (local-settings.ts), else an absent folder. Only the slower daily lane
+ * may act on registered trees in an unresolved Paseo folder.
  */
 export function paseoWorktreesRel(
   run: WorkspaceSweepDeps['run'],
@@ -191,8 +194,9 @@ export interface WorkspaceSweepDeps {
   home: string;
   /** A checkout or worktree of the product repo for `git worktree` commands. */
   repo: string;
-  /** Additional checkouts that must stay protected alongside repo. */
+  /** Installation folders and enabled checkout paths, in addition to local.worktreeKeep. */
   keepFolders?: readonly string[];
+  /** Additional checkouts that must stay protected alongside repo. */
   protectedRepos?: readonly string[];
   /** GitHub owner/repo slug for merged/closed PR head checks. */
   repoSlug: string;
@@ -421,6 +425,8 @@ function forbiddenRootPath(
 
 /** Validate both allowed worktree roots and repo slug; returns a refusal message or null. */
 function checkRoots(deps: WorkspaceSweepDeps): string | null {
+  const invalid = keepProblem(deps.keepFolders);
+  if (invalid) return invalid;
   if (!validRepoSlug(deps.repoSlug))
     return `invalid repo slug (${deps.repoSlug})`;
 
@@ -588,7 +594,7 @@ function gather(deps: WorkspaceSweepDeps, doctor = false): Evidence | string {
     ...(doctor ? [] : ['-z']),
   ]);
   if (git.code !== 0 || git.signal)
-    return 'the git worktrees could not be read';
+    return 'the git worktrees could not be read (workspace-sweep requires Git 2.36+ for -z)';
   const worktrees = parseWorktrees(git.stdout);
   if (
     !worktrees.length ||
@@ -684,8 +690,7 @@ function isInScopeWorktree(
   entry: WorktreeEntry,
 ): { realPath: string } | null {
   if (entry.main || entry.bare) return null;
-  if (deps.keepFolders?.some((folder) => overlapsLocation(folder, entry.path)))
-    return null;
+  if (keepReason(entry.path, deps.keepFolders)) return null;
   if (!isAbsolute(entry.path)) return null;
   try {
     const stat = deps.lstat(entry.path);
@@ -1346,6 +1351,8 @@ function judgeGroup(
   // must pass every worktree safety guard and include its worktree fingerprint.
   let worktree: WorktreeCandidate | undefined;
   if (!group.local) {
+    const kept = keepReason(group.cwd, deps.keepFolders);
+    if (kept) return { keep: kept, finished: true };
     const matchedEntry = groupEntry(evidence, group);
     const hasPath =
       matchedEntry !== undefined || pathExistsNoFollow(deps, group.cwd);
@@ -1580,28 +1587,30 @@ function reportLocks(
     if (!entry?.locked || told[path] !== (entry.lockReason ?? ''))
       delete told[path];
   }
-  const fresh = [
-    ...new Map(locks.map((lock) => [lock.path, lock])).values(),
-  ].filter((lock) => {
-    if (told[lock.path] === lock.reason) return false;
-    delete told[lock.path];
+  const fresh = [];
+  for (const lock of new Map(locks.map((lock) => [lock.path, lock])).values()) {
+    if (told[lock.path] === lock.reason) continue;
     const end = lockEnd(lock.reason, ctx.now, deps.repoSlug, deps.run);
-    if (!end)
+    if (end) fresh.push({ ...lock, end });
+    else
       deps.out(
         'kept lock: end pending or unreadable ' + JSON.stringify(lock.path),
       );
-    return end !== null;
-  });
+  }
   if (!fresh.length) return told;
   const text = fresh
-    .map(
-      (lock) =>
-        `${JSON.stringify(lock.path)} is locked (${lock.reason ? JSON.stringify(lock.reason) : 'no reason given'}) ${lock.names.length ? `and every agent of ${lock.names.join(', ')} is finished` : 'and otherwise eligible'}`,
-    )
-    .join('; ');
-  const sent = deps.tell(
-    `workspace-sweep: ${text}; the sweep keeps a locked worktree, so unlock it (git worktree unlock) if nothing needs it any more`,
-  );
+    .map((lock) => {
+      const who = lock.names.length
+        ? 'every agent of ' + lock.names.join(', ') + ' is finished'
+        : 'otherwise eligible';
+      const how =
+        lock.end === 'no end'
+          ? ' To set an end, unlock it first and then use crewmill workspace-sweep lock.'
+          : '';
+      return `${JSON.stringify(lock.path)} is locked (${lock.reason ? JSON.stringify(lock.reason) : 'no reason given'}); ${who}; ${lock.end}. If nothing needs it, run ${unlockCommand(lock.path)}.${how}`;
+    })
+    .join(' ');
+  const sent = deps.tell('workspace-sweep: ' + text);
   for (const lock of fresh) {
     deps.out(
       `${sent ? 'told the lead' : 'could not tell the lead'}: worktree ${JSON.stringify(lock.path)} is locked (${JSON.stringify(lock.reason)})`,
@@ -1791,9 +1800,8 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     state.scanAfter,
     state.outsideListed,
   );
-  const groups = groupWorkspaces(deps, evidence, true).filter(
-    (group) => !deferred.has(group.cwd),
-  );
+  const allGroups = groupWorkspaces(deps, evidence, true);
+  const groups = allGroups.filter((group) => !deferred.has(group.cwd));
   const quickGroups = new Set(
     groups.filter((group) => quickEligible(deps, evidence, group)),
   );
@@ -1844,6 +1852,11 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
   for (const entry of evidence.worktrees) {
     if (deferred.has(entry.path)) {
       deps.out('deferred to a later daily batch ' + JSON.stringify(entry.path));
+      continue;
+    }
+    const kept = keepReason(entry.path, deps.keepFolders);
+    if (kept) {
+      deps.out('kept worktree ' + JSON.stringify(entry.path) + ': ' + kept);
       continue;
     }
     const scoped = isInScopeWorktree(deps, entry);
@@ -1915,21 +1928,42 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     (listedWorkspaces !== undefined || listedWorktrees !== undefined);
 
   // A group that moved to the quick lane was not used again.
+  // Deferred entries have no fresh evidence. A keep entry deliberately
+  // withdraws the listing, so neither case is evidence of renewed use.
+  const exempt = (path: string) =>
+    deferred.has(path) || keepReason(path, deps.keepFolders) !== null;
+  const exemptIds = new Set(
+    allGroups
+      .filter((group) => exempt(group.cwd))
+      .flatMap((group) => group.members.map((ws) => ws.workspaceId)),
+  );
   const usedWorkspaces = Object.entries(listedWorkspaces ?? {})
     .filter(
       ([id, was]) =>
         activeWsIds.has(id) &&
+        !exemptIds.has(id) &&
         !quickWsIds.has(id) &&
         wsFingerprints.get(id) !== was,
     )
     .map(([id]) => `workspace:${id}`);
   const usedWorktrees = Object.entries(listedWorktrees ?? {})
     .filter(
-      ([path, was]) => existsSync(path) && wtFingerprints.get(path) !== was,
+      ([path, was]) =>
+        existsSync(path) && !exempt(path) && wtFingerprints.get(path) !== was,
     )
     .map(([path]) => `worktree:${path}`);
   const used = [...usedWorkspaces, ...usedWorktrees];
-  const held = state.held?.length ? state.held : used;
+  const previousHolds = Array.isArray(state.held)
+    ? state.held.filter((id) => {
+        if (typeof id !== 'string') return true;
+        if (id.startsWith('workspace:'))
+          return !exemptIds.has(id.slice('workspace:'.length));
+        if (id.startsWith('worktree:'))
+          return !exempt(id.slice('worktree:'.length));
+        return true;
+      })
+    : [];
+  const held = previousHolds.length ? previousHolds : used;
   const armed =
     deps.mode === 'on' &&
     (state.armed === true || (hasFreshListing && !held.length));
@@ -2075,8 +2109,24 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
       });
   };
 
+  // A seven-day candidate can be the last tree of a slow batch. Refresh
+  // global evidence for that deletion, including removal by workspace archive.
+  const refresh = (wt: WorktreeCandidate | undefined) => {
+    if (!wt || inAllowedWorktreeRoot(deps, wt.realPath)) return again;
+    const current = gatherAll(deps);
+    if (typeof current === 'string')
+      deps.out('REFUSED: ' + current + '; nothing more was removed');
+    return current;
+  };
   for (const one of dueWs) {
-    const done = archiveGroup(deps, again, againGroups, one, DAILY, tally);
+    const live = refresh(one.worktree);
+    if (typeof live === 'string') {
+      summary(true);
+      return 'refused';
+    }
+    const liveGroups =
+      live === again ? againGroups : groupWorkspaces(deps, live, true);
+    const done = archiveGroup(deps, live, liveGroups, one, DAILY, tally);
     if (done === 'refused') {
       summary(true);
       return 'refused';
@@ -2086,7 +2136,12 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     stopStrays(deps, again, againGroups, stop, listedStops, DAILY, tally);
 
   for (const one of dueWt) {
-    const liveEntry = again.worktrees.find(
+    const current = refresh(one);
+    if (typeof current === 'string') {
+      summary(true);
+      return 'refused';
+    }
+    const liveEntry = current.worktrees.find(
       (entry) => isInScopeWorktree(deps, entry)?.realPath === one.realPath,
     );
     if (!liveEntry) continue;
@@ -2096,7 +2151,13 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
       summary(true);
       return 'refused';
     }
-    const verdict = judgeWorktree(deps, again, liveEntry, one.realPath, DAILY);
+    const verdict = judgeWorktree(
+      deps,
+      current,
+      liveEntry,
+      one.realPath,
+      DAILY,
+    );
     if ('keep' in verdict) {
       deps.out(
         `kept worktree after all ${JSON.stringify(one.entry.path)}: ${verdict.keep}`,
@@ -2188,6 +2249,17 @@ function quickPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
       'listed for the next quick pass',
       'daily pass',
     );
+    // Only the daily pass can reassess groups outside the quick lane.
+    const quickKeys = new Set(groups.map(groupKey));
+    const dailyOutside = groupWorkspaces(deps, evidence, true).filter(
+      (group) => !quickKeys.has(groupKey(group)),
+    );
+    const dailyWaiting = strings(state.waiting?.workspaces);
+    for (const group of dailyOutside)
+      for (const member of group.members) {
+        const reason = dailyWaiting[member.workspaceId];
+        if (reason) waiting.workspaces[member.workspaceId] = reason;
+      }
     for (const id of archivedIds) delete waiting.workspaces[id];
     ctx.save({
       ...state,
@@ -2316,6 +2388,11 @@ function quickPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
 
 export function workspaceSweep(deps: WorkspaceSweepDeps): WorkspaceSweepResult {
   if (deps.mode === 'off') return 'off';
+  const invalid = keepProblem(deps.keepFolders);
+  if (invalid) {
+    deps.out('REFUSED: ' + invalid);
+    return 'refused';
+  }
   // The standalone runtime's own records have a pass of their own, with the
   // same two-pass, fingerprinted, dry-first rules (workspace-sweep-standalone.ts).
   if (
@@ -2449,6 +2526,8 @@ export function readWorkspaceSweepWaiting(root: string): {
 /** A doctor pass can only relax the clean-status guard, for the exact
  * untracked contents the owner saw and the factory successfully saved. */
 export function workspaceChecks(deps: WorkspaceSweepDeps): Check[] {
+  const invalid = keepProblem(deps.keepFolders);
+  if (invalid) throw new Error(invalid);
   if (deps.runtime?.kind === 'standalone')
     return worktreeChecks(deps, (head) => {
       const pr = checkHeadPr(deps, { prCache: new Map() }, head, true);

@@ -2519,6 +2519,7 @@ test('an installation sets, shows and resets its own installation-local product 
   ).toBeNull();
   // Only these fields, and only values the schema allows.
   expect(f.apply({ local: { repo: 'other/shop' } }).status).not.toBe(0);
+  expect(f.apply({ local: { worktreeKeep: ['relative'] } }).status).not.toBe(0);
   expect(f.apply({ local: { paseoWorktrees: '/absolute' } }).status).not.toBe(
     0,
   );
@@ -2579,4 +2580,38 @@ test('doctor --auto with the switch off runs no pass and writes nothing', () => 
   expect(readFileSync(f.log, 'utf8')).toBe(before);
   expect(existsSync(join(f.home, 'auto-repairs.json'))).toBe(false);
   expect(existsSync(join(f.home, 'repairs.log'))).toBe(false);
+});
+
+test('lock edits refuse a builder even for a valid registered checkout', () => {
+  const f = fixture();
+  writeLeadRoster(f.home, 'a8680010-ca2e-45a0-b97c-ad78498ad2e8');
+  for (const args of [
+    ['lock', f.checkout, 'issue', '20'],
+    ['unlock', f.checkout],
+  ]) {
+    const result = f.run(['workspace-sweep', ...args], {
+      FACTORY_SCRATCH: join(f.home, 'scratch'),
+      FACTORY_PRODUCT_CHECKOUT: f.checkout,
+      FACTORY_PASEO_WORKTREES: join(f.home, 'paseo'),
+      PASEO_AGENT_ID: 'db646f4d-adf0-49ff-9277-767c285d7218',
+      FACTORY_AGENT_ROLE: 'builder-c',
+    });
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain('Only the lead or owner');
+  }
+});
+
+test('unreadable settings stop workspace-sweep at startup before it can gather evidence', () => {
+  const f = fixture();
+  const path = operationsPath(f.home, 'acme/shop');
+  mkdirSync(path, { recursive: true });
+  const result = f.run(['workspace-sweep'], {
+    FACTORY_WORKSPACE_SWEEP: 'on',
+    FACTORY_SCRATCH: join(f.home, 'scratch'),
+    FACTORY_PRODUCT_CHECKOUT: f.checkout,
+    FACTORY_PASEO_WORKTREES: join(f.home, 'paseo'),
+  });
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/EISDIR|directory|settings/i);
+  expect(existsSync(join(f.home, 'workspace-sweep.json'))).toBe(false);
 });

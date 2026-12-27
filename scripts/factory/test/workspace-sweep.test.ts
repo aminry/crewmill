@@ -5,7 +5,7 @@ import {
   installationCheckouts,
   outsideBatch,
 } from '../worktree-policy.ts';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -2001,7 +2001,11 @@ describe('processes left running in a finished worktree (issue 4904)', () => {
 describe('locked worktree of a finished group (issue 4904)', () => {
   test('tells the lead once about a locked worktree of a finished group', () => {
     const f = makeFixture();
-    const wt = addPaseoWorktree(f, 'shop-backend-b-4177');
+    const wt = f.addWorktree(
+      join(f.paseoWorktrees, 'held for review'),
+      'ops/held',
+      { push: true, extraCommit: true },
+    );
     addFinished(f, 'wks_locked_named', wt.path);
     addFinished(f, 'wks_locked_seat', wt.path);
     gitRun(f.productCheckout, [
@@ -2015,7 +2019,7 @@ describe('locked worktree of a finished group (issue 4904)', () => {
     // Told on a dry pass, since it removes nothing.
     expect(workspaceSweep(f.deps({ mode: 'dry' }))).toBe('dry');
     expect(f.told).toEqual([
-      `workspace-sweep: ${JSON.stringify(wt.path)} is locked ("backend-b 4177") and every agent of "Shop wks_locked_named", "Shop wks_locked_seat" is finished; the sweep keeps a locked worktree, so unlock it (git worktree unlock) if nothing needs it any more`,
+      `workspace-sweep: ${JSON.stringify(wt.path)} is locked ("backend-b 4177"); every agent of "Shop wks_locked_named", "Shop wks_locked_seat" is finished; no end. If nothing needs it, run crewmill workspace-sweep unlock '${wt.path}'. To set an end, unlock it first and then use crewmill workspace-sweep lock.`,
     ]);
     expect(f.logs.join('\n')).toContain(
       'kept workspace wks_locked_seat ("Shop wks_locked_seat"): worktree is locked',
@@ -2870,6 +2874,9 @@ test('outside both roots only an old, unchanged, saved worktree can go after a d
     });
   const done = tree('finished');
   const dirty = tree('dirty', { dirtyTracked: true });
+  const ignored = tree('ignored', { ignoredNodeModules: true });
+  const moved = tree('moved');
+  const unknown = tree('unknown');
   const unpublished = tree('unpublished', { push: false });
   const busy = tree('busy');
   const kept = tree('keep/one');
@@ -2880,7 +2887,18 @@ test('outside both roots only an old, unchanged, saved worktree can go after a d
   f.setOpenPaths([f.cwd, join(open.path, 'README.md')]);
   f.advance(6 * DAY);
   setTreeTimes(recent.path, BASE_TIME + 6 * DAY);
+  const real = f.deps().run;
+  const run: Runner = (command, args, options) => {
+    if (command === 'git' && args.includes('--git-dir')) {
+      if (args.includes(moved.path))
+        return { code: 0, stdout: unknown.gitDir, stderr: '' };
+      if (args.includes(unknown.path))
+        return { code: 0, stdout: join(f.home, 'missing'), stderr: '' };
+    }
+    return real(command, args, options);
+  };
   const deps = f.deps({
+    run,
     keepFolders: [
       join(outside, 'keep'),
       checkout.path,
@@ -2899,6 +2917,28 @@ test('outside both roots only an old, unchanged, saved worktree can go after a d
   f.advance(PASS_EVERY_MS + 1000);
   expect(workspaceSweep(deps)).toBe('swept');
   expect(f.told).toHaveLength(1);
+  const why = (path: string) =>
+    f.logs.find((line) =>
+      line.startsWith('kept worktree ' + JSON.stringify(path)),
+    ) ?? '';
+  for (const changed of [dirty, ignored])
+    expect(why(changed.path)).toContain('uncommitted or untracked');
+  expect(why(moved.path)).toContain('registration changed');
+  expect(why(unknown.path)).toContain('registration could not be proven');
+  expect(why(unpublished.path)).toContain('HEAD is not on origin');
+  expect(why(busy.path)).toContain('live session');
+  expect(why(open.path)).toContain('process has it open');
+  expect(why(kept.path)).toContain(join(outside, 'keep'));
+  expect(why(checkout.path)).toContain('protected');
+  expect(why(parent.path)).toContain('protected');
+  expect(why(recent.path)).toContain('last 7 days');
+  expect(
+    f.logs.some((line) =>
+      line.startsWith(
+        'would remove worktree ' + JSON.stringify(f.productCheckout),
+      ),
+    ),
+  ).toBe(false);
   expect(f.told[0]).toContain(done.path);
   expect(f.told[0]).toContain('finished');
   expect(f.removeCalls).toHaveLength(0);
@@ -2919,6 +2959,9 @@ test('outside both roots only an old, unchanged, saved worktree can go after a d
   expect(existsSync(done.path)).toBe(false);
   for (const item of [
     dirty,
+    ignored,
+    moved,
+    unknown,
     unpublished,
     busy,
     kept,
@@ -2933,25 +2976,44 @@ test('outside both roots only an old, unchanged, saved worktree can go after a d
 
 test('a passed date reports once and only an explicit unlock starts normal listing', () => {
   const f = makeFixture();
-  const tree = f.addWorktree(join(f.scratchRoot, 'dated'), 'dated', {
-    push: true,
-    extraCommit: true,
-  });
+  const tree = f.addWorktree(
+    join(f.scratchRoot, "team's dated tree"),
+    'dated',
+    {
+      push: true,
+      extraCommit: true,
+    },
+  );
   const deps = f.deps();
   const change = (...args: string[]) =>
     changeWorktreeLock(deps.run, deps.repo, args, deps.out);
   expect(change('lock', tree.path, 'until', '2025-02-29')).toBe(2);
   expect(change('lock', tree.path, 'until', '2025-02-01')).toBe(0);
+  expect(change('lock', tree.path, 'issue', '42')).toBe(1);
+  expect(f.logs.join('\n')).toContain('already locked');
   f.advance(3 * DAY);
   workspaceSweep(deps);
   f.advance(PASS_EVERY_MS + 1000);
   workspaceSweep(deps);
   expect(f.told).toHaveLength(1);
-  expect(f.told[0]).toContain(tree.path);
+  expect(f.told[0]).toContain(JSON.stringify(tree.path));
+  expect(f.told[0]).toContain('date passed');
   expect(gitRun(deps.repo, ['worktree', 'list', '--porcelain'])).toContain(
     'locked until 2025-02-01',
   );
-  expect(change('unlock', tree.path)).toBe(0);
+  // The operator can paste the whole notice command into a shell. Capture
+  // the arguments the shell passed to the CLI and run them against real Git.
+  const printed = f.told[0]!.split('run ')[1]!.slice(0, -1);
+  const argv = execFileSync(
+    '/bin/sh',
+    ['-c', `crewmill() { printf '%s\\0' "$@"; }\n${printed}`],
+    { encoding: 'utf8' },
+  )
+    .split('\0')
+    .slice(0, -1);
+  expect(argv).toEqual(['workspace-sweep', 'unlock', tree.path]);
+  expect(change(...argv.slice(1))).toBe(0);
+
   f.advance(3 * DAY);
   workspaceSweep(deps);
   expect(existsSync(tree.path)).toBe(true);
@@ -3027,4 +3089,295 @@ test('the next bounded daily batch continues after the last name and rechecks li
   const third = outsideBatch(paths, second.scanAfter);
   expect(third.deferred.has(paths[66]!)).toBe(false);
   expect(third.scanAfter).toBe('');
+});
+
+function manualTree(f: Fixture, name: string) {
+  return f.addWorktree(join(f.home, 'manual', name), name, {
+    push: true,
+    extraCommit: true,
+  });
+}
+
+test('a listing made during the pass cannot authorize removal at 23 hours, and changing branches restarts the notice', () => {
+  const f = makeFixture();
+  const wt = manualTree(f, 'notice');
+  f.advance(6 * DAY);
+  const deps = f.deps();
+  let delay = 2 * 3600000;
+
+  // Delivery itself may take time after the job sampled its clock.
+  deps.tell = (message) => {
+    f.told.push(message);
+    f.advance(delay);
+    delay = 0;
+    return true;
+  };
+  workspaceSweep(deps);
+  expect(f.told).toHaveLength(1);
+  f.advance(22 * 3600000 + 1000);
+  workspaceSweep(deps);
+  expect(f.told).toHaveLength(1);
+  expect(f.removeCalls).toHaveLength(0);
+  expect(existsSync(wt.path)).toBe(true);
+  gitRun(wt.path, ['branch', '-m', 'second-branch']);
+  f.advance(8 * DAY);
+  workspaceSweep(deps);
+  expect(f.told).toHaveLength(2);
+  expect(f.told[1]).toContain('second-branch');
+  gitRun(wt.path, ['reset', '--hard', 'HEAD^']);
+  f.advance(8 * DAY);
+  workspaceSweep(deps);
+  expect(f.told).toHaveLength(3);
+  expect(f.removeCalls).toHaveLength(0);
+});
+
+test('unknown session locations, nested registrations and linked ancestors keep otherwise eligible outside worktrees', () => {
+  const f = makeFixture();
+  const parent = manualTree(f, 'nested');
+  const child = f.addWorktree(join(parent.path, 'child'), 'child', {
+    push: true,
+  });
+  const linked = manualTree(f, 'linked');
+  const orphan = manualTree(f, 'orphan');
+  f.advance(7 * DAY);
+  const alias = join(f.home, 'alias');
+  symlinkSync(join(f.home, 'manual'), alias);
+  const deps = f.deps();
+  const run: Runner = (cmd, args, options) => {
+    const result = deps.run(cmd, args, options);
+    if (cmd === 'git' && args.includes('worktree') && args.includes('list'))
+      return {
+        ...result,
+        stdout: result.stdout.replace(linked.path, join(alias, 'linked')),
+      };
+    return result;
+  };
+  const unplaced = {
+    ...f.agents[0]!,
+    id: BACKEND_B_ID,
+    workspaceId: 'missing',
+    cwd: '',
+  };
+  f.agents.push(unplaced);
+  workspaceSweep({ ...deps, run });
+  expect(f.logs.join('\n')).toContain('live session could not be placed');
+  f.agents.pop();
+  f.advance(PASS_EVERY_MS + 1000);
+  workspaceSweep({ ...deps, run });
+  for (const wt of [parent, child])
+    expect(
+      f.logs.find(
+        (line) =>
+          line.includes(JSON.stringify(wt.path)) &&
+          line.includes('another worktree'),
+      ),
+    ).toBeTruthy();
+  expect(f.logs.join('\n')).toContain('linked ancestor');
+  expect(f.told).toHaveLength(1);
+  expect(f.told[0]).toContain(orphan.path);
+  expect(f.removeCalls).toHaveLength(0);
+});
+
+test('the keep setting protects doctor, a listed tree and a finished group without holding another listing', () => {
+  const f = makeFixture();
+  const orphan = manualTree(f, 'keeper');
+  const wt = addPaseoWorktree(f, 'keep-group');
+  const other = addPaseoWorktree(f, 'go');
+  addFinished(f, 'wks_keep_group', wt.path);
+  f.advance(6 * DAY);
+  expect(workspaceSweep(f.deps())).toBe('dry');
+  const old = PRODUCT.worktreeKeep;
+  try {
+    PRODUCT.worktreeKeep = [orphan.path, wt.path];
+    const checks = workspaceChecks(f.deps());
+    expect(
+      checks.find((check) => check.name === 'workspace wks_keep_group'),
+    ).toMatchObject({ lines: [expect.stringContaining(wt.path)] });
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.archivedCalls).toEqual([]);
+    expect(existsSync(wt.path)).toBe(true);
+    expect(existsSync(orphan.path)).toBe(true);
+    expect(existsSync(other.path)).toBe(false);
+  } finally {
+    if (old === undefined) delete PRODUCT.worktreeKeep;
+    else PRODUCT.worktreeKeep = old;
+  }
+});
+
+test('an invalid keep setting refuses the whole Paseo pass', () => {
+  const f = makeFixture();
+  const deps = f.deps({ keepFolders: ['relative'] });
+  expect(workspaceSweep(deps)).toBe('refused');
+  expect(f.logs.join('\n')).toContain('invalid local.worktreeKeep');
+  expect(() => workspaceChecks(deps)).toThrow('invalid local.worktreeKeep');
+});
+
+test('an outside workspace stays out of the hourly and doctor lanes, including a merged HEAD', () => {
+  const f = makeFixture();
+  const wt = manualTree(f, 'outside-quick');
+  addFinished(f, 'wks_outside', wt.path);
+  f.prBySha.set(wt.head, [
+    {
+      number: 124,
+      state: 'closed',
+      merged_at: iso(OLD_TIME),
+      head: { sha: wt.head },
+    },
+  ]);
+  f.advance(6 * DAY);
+  const deps = f.deps();
+  workspaceSweep(deps);
+  f.advance(QUICK_EVERY_MS + 1000);
+  workspaceSweep(deps);
+  expect(f.archivedCalls).toEqual([]);
+  expect(readWorkspaceSweepWaiting(f.factoryHome)?.count).toBe(1);
+  expect(JSON.stringify(readWorkspaceSweepWaiting(f.factoryHome))).toContain(
+    'daily pass',
+  );
+
+  expect(f.told).toHaveLength(1);
+  expect(f.told[0]).toContain(wt.path);
+  expect(f.logs.join('\n')).not.toContain(
+    'would archive workspace wks_outside ("Shop wks_outside") in the quick',
+  );
+  expect(
+    workspaceChecks(deps).some(
+      (one) => one.name === 'workspace wks_outside' && one.repair,
+    ),
+  ).toBe(false);
+  expect(existsSync(wt.path)).toBe(true);
+});
+
+test('the daily pass keeps a live member and leaves outside orphan processes alone', () => {
+  const f = makeFixture();
+  const busy = manualTree(f, 'holder');
+  const live = manualTree(f, 'own');
+  addFinished(f, 'wks_leftover', busy.path);
+  addFinished(f, 'wks_person', live.path);
+  const owner = f.agents.find((agent) => agent.workspaceId === 'wks_person')!;
+  owner.archivedAt = null;
+  owner.updatedAt = iso(OLD_TIME);
+  strayServer(f, busy.path);
+  f.advance(7 * DAY);
+  for (let pass = 0; pass < 2; pass++) {
+    workspaceSweep(f.deps());
+    f.advance(PASS_EVERY_MS + 1000);
+  }
+  expect(f.killCalls).toEqual([]);
+  expect(f.archivedCalls).toEqual([]);
+  expect(f.logs.join('\n')).toContain('a process has it open');
+  expect(f.logs.join('\n')).toContain('used by a live session');
+  expect(f.logs.join('\n')).not.toContain('would stop process');
+});
+
+test('a new protected scope at the final recheck cancels removal', () => {
+  const f = makeFixture();
+  const tree = manualTree(f, 'changed-scope');
+  f.advance(7 * DAY);
+  const deps = f.deps();
+  workspaceSweep(deps);
+  f.advance(PASS_EVERY_MS + 1000);
+  let checked = 0;
+  const keep: string[] = [];
+  const result = workspaceSweep({
+    ...deps,
+    keepFolders: keep,
+    lstat: (path) => {
+      const stat = deps.lstat(path);
+      if (path === tree.path && ++checked === 5) keep.push(tree.path);
+      return stat;
+    },
+  });
+  expect(result).toBe('refused');
+  expect(f.removeCalls).toEqual([]);
+  expect(existsSync(tree.path)).toBe(true);
+});
+
+test('fresh global evidence before each outside removal protects a session that claimed the second tree', () => {
+  const f = makeFixture();
+  const first = manualTree(f, 'batch-1');
+  const second = manualTree(f, 'batch-2');
+  f.advance(7 * DAY);
+  const deps = f.deps();
+  workspaceSweep(deps);
+  f.advance(PASS_EVERY_MS + 1000);
+  const run: Runner = (command, args, options) => {
+    const result = deps.run(command, args, options);
+    if (
+      command === 'git' &&
+      args.includes('remove') &&
+      args.includes(first.path)
+    )
+      f.setOpenPaths([f.cwd, second.path]);
+    return result;
+  };
+  workspaceSweep({ ...deps, run });
+  expect(existsSync(first.path)).toBe(false);
+  expect(existsSync(second.path)).toBe(true);
+  expect(f.logs.join('\n')).toContain('a process has it open');
+  expect(f.removeCalls).toHaveLength(1);
+});
+
+test('deferred trees and groups can miss a dry listing without holding the next batch', () => {
+  const f = makeFixture();
+  const bare = manualTree(f, 'manual-bare');
+  const group = manualTree(f, 'manual-group');
+  addFinished(f, 'wks_defer', group.path);
+  f.advance(7 * DAY);
+  expect(workspaceSweep(f.deps({ mode: 'dry' }))).toBe('dry');
+  const file = join(f.factoryHome, 'workspace-sweep.json');
+  const listed = JSON.parse(readFileSync(file, 'utf8'));
+  expect(listed.listedWorktrees[bare.path]).toBeDefined();
+  expect(listed.listedWorkspaces.wks_defer).toBeDefined();
+  // The stored cursor can be ahead of both paths after a full batch.
+  writeFileSync(
+    file,
+    JSON.stringify({ ...listed, scanAfter: group.path, outsideListed: [] }),
+  );
+  f.advance(PASS_EVERY_MS + 1000);
+  expect(workspaceSweep(f.deps({ mode: 'dry' }))).toBe('dry');
+  expect(f.logs.join('\n')).toContain(
+    'deferred to a later daily batch ' + JSON.stringify(bare.path),
+  );
+  f.advance(PASS_EVERY_MS + 1000);
+  expect(workspaceSweep(f.deps())).toBe('swept');
+  expect(f.archivedCalls).toEqual([]);
+  expect(f.removeCalls).toEqual([]);
+});
+
+test('an issue lock stays through an unreadable response and an open issue, then tells once without unlocking', () => {
+  const f = makeFixture();
+  const wt = addPaseoWorktree(f, 'waiting-on-issue');
+  const deps = f.deps();
+  expect(
+    changeWorktreeLock(
+      deps.run,
+      deps.repo,
+      ['lock', wt.path, 'issue', '42'],
+      deps.out,
+    ),
+  ).toBe(0);
+  f.advance(3 * DAY);
+  let state = 'open';
+  const run: Runner = (command, args, options) => {
+    if (command === 'gh' && args[1] === `repos/${PRODUCT_REPO}/issues/42`)
+      return {
+        code: 0,
+        stdout: state === '?' ? '' : JSON.stringify({ number: 42, state }),
+        stderr: '',
+      };
+    return deps.run(command, args, options);
+  };
+  for (const value of ['?', 'open', 'closed', 'closed']) {
+    state = value;
+    workspaceSweep({ ...deps, run });
+    expect(f.told).toHaveLength(value === 'closed' ? 1 : 0);
+    f.advance(PASS_EVERY_MS + 1000);
+  }
+  expect(f.told[0]).toContain('issue closed');
+  expect(gitRun(deps.repo, ['worktree', 'list', '--porcelain'])).toContain(
+    'locked issue #42',
+  );
+  expect(f.removeCalls).toHaveLength(0);
 });
