@@ -1,10 +1,24 @@
-// Run in a dedicated process: the lock covers refresh, advertisement, the
-// upstream push and receive-pack's own ref transaction, across relay restarts.
+// Run in a dedicated process: readers hold the lock only for refresh.
+// The hook takes it again for the upstream push on behalf of this process,
+// which releases it once receive-pack has finished its local ref update.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  writeSync,
+  rmSync,
+  renameSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { withLock } from '../lock.ts';
+import {
+  LockBusyError,
+  processStart,
+  releaseHeldBy,
+  withLock,
+} from '../lock.ts';
 import { writeWhole } from '../runtime/standalone/store.ts';
 
 const [service, dir] = process.argv.slice(2);
@@ -21,72 +35,111 @@ const git = (...args: string[]) =>
 const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
 
 mkdirSync(dir, { recursive: true, mode: 0o700 });
-withLock(
-  join(dir, 'relay.lock'),
-  () => {
-    const origin = git('remote', 'get-url', 'origin');
-    const push = git('remote', 'get-url', '--push', 'origin');
-    const objects = git(
-      'rev-parse',
-      '--path-format=absolute',
-      '--git-path',
-      'objects',
-    );
-    const bare = (...args: string[]) => git('--git-dir', dir, ...args);
-    const stamp = join(dir, 'last-fetch');
-    if (base && !statSync(join(dir, 'HEAD'), { throwIfNoEntry: false })) {
-      git('init', '--bare', '--initial-branch', base, dir);
-    }
-    bare('config', 'remote.origin.url', origin);
-    bare('config', 'remote.origin.pushurl', push);
-    writeFileSync(join(dir, 'objects/info/alternates'), objects + '\n');
-    const last = statSync(stamp, { throwIfNoEntry: false })?.mtimeMs;
-    if (last === undefined || Date.now() - last >= 30_000) {
-      // Record a failed attempt too. A broken upstream must never cause a
-      // burst of refreshes or make the next caller silently use stale refs.
-      writeWhole(stamp, 'pending');
-      bare(
-        'fetch',
-        '--atomic',
-        '--prune',
-        '--no-tags',
-        '--',
-        'origin',
-        '+refs/heads/*:refs/heads/*',
-        '+refs/pull/*/head:refs/pull/*/head',
+const lock = join(dir, 'relay.lock');
+const hooks = join(dir, 'hooks');
+let failure = 'preparation failed';
+try {
+  withLock(
+    lock,
+    () => {
+      const origin = git('remote', 'get-url', 'origin');
+      const push = git('remote', 'get-url', '--push', 'origin');
+      const objects = git(
+        'rev-parse',
+        '--path-format=absolute',
+        '--git-path',
+        'objects',
       );
-      writeWhole(stamp, 'ready');
-    } else if (readFileSync(stamp, 'utf8') !== 'ready')
-      throw Error('previous git refresh failed');
-    const hooks = join(dir, 'hooks');
-    mkdirSync(hooks, { recursive: true });
-    const hook = join(hooks, 'pre-receive');
-    const policy = fileURLToPath(new URL('./git-policy.ts', import.meta.url));
-    writeFileSync(
-      hook,
-      '#!/bin/sh\nexec ' +
-        quote(process.execPath) +
-        ' --experimental-strip-types ' +
-        quote(policy) +
-        '\n',
-      { mode: 0o700 },
-    );
-    const result = spawnSync(
-      'git',
-      [
-        '-c',
-        'core.hooksPath=' + hooks,
-        '-c',
-        'receive.fsckObjects=true',
-        service.slice(4),
-        dir,
-      ],
-      {
-        stdio: 'inherit',
-        env: { ...process.env, CREWMILL_CHECKOUT: checkout },
+      const bare = (...args: string[]) => git('--git-dir', dir, ...args);
+      const stamp = join(dir, 'last-fetch');
+      if (base && !statSync(join(dir, 'HEAD'), { throwIfNoEntry: false })) {
+        git('init', '--bare', '--initial-branch', base, dir);
+      }
+      bare('config', 'remote.origin.url', origin);
+      bare('config', 'remote.origin.pushurl', push);
+      const alternates = join(dir, 'objects/info/alternates');
+      const last = statSync(stamp, { throwIfNoEntry: false })?.mtimeMs;
+      if (last === undefined || Date.now() - last >= 30_000) {
+        // Record a failed attempt too. A broken upstream must never cause a
+        // burst of refreshes or make the next caller silently use stale refs.
+        writeWhole(stamp, 'pending');
+        failure = 'upstream refresh failed';
+        // Borrow only to negotiate the first fetch. The checkout can prune a
+        // pull head that is still the parent of a ref in the relay repository.
+        if (last === undefined) writeFileSync(alternates, objects + '\n');
+        bare(
+          'fetch',
+          '--quiet',
+          '--atomic',
+          '--prune',
+          '--no-tags',
+          '--',
+          'origin',
+          '+refs/heads/*:refs/heads/*',
+          '+refs/pull/*/head:refs/pull/*/head',
+        );
+        if (statSync(alternates, { throwIfNoEntry: false })) {
+          bare('repack', '-a', '-d');
+          rmSync(alternates);
+        }
+        writeWhole(stamp, 'ready');
+      } else if (readFileSync(stamp, 'utf8') !== 'ready') {
+        failure = 'previous refresh failed';
+        throw Error(failure);
+      }
+      failure = 'policy setup failed';
+      mkdirSync(hooks, { recursive: true });
+      const hook = join(hooks, 'pre-receive');
+      const policy = fileURLToPath(new URL('./git-policy.ts', import.meta.url));
+      writeFileSync(
+        hook + '.next',
+        '#!/bin/sh\nexec ' +
+          quote(process.execPath) +
+          ' --experimental-strip-types ' +
+          quote(policy) +
+          '\n',
+        { mode: 0o700 },
+      );
+      renameSync(hook + '.next', hook);
+    },
+    { timeoutMs: 60_000 },
+  );
+} catch (error) {
+  console.error(error instanceof LockBusyError ? 'repository busy' : failure);
+  process.exit(1);
+}
+
+const owner = { pid: process.pid, start: processStart(process.pid) };
+const outcome = join(dir, 'result-' + process.pid);
+rmSync(outcome, { force: true });
+try {
+  // The parent forwards this header before the first Git packet.
+  writeSync(1, '{"connected":true}\n');
+  const result = spawnSync(
+    'git',
+    [
+      '-c',
+      'core.hooksPath=' + hooks,
+      '-c',
+      'receive.fsckObjects=true',
+      service.slice(4),
+      dir,
+    ],
+    {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        CREWMILL_RECEIVER: String(owner.pid),
+        CREWMILL_RESULT: outcome,
+        CREWMILL_CHECKOUT: checkout,
       },
-    );
-    process.exitCode = result.status ?? 1;
-  },
-  { timeoutMs: 60_000 },
-);
+    },
+  );
+  process.exitCode = result.status ?? 1;
+  if (process.exitCode !== 0) console.error('pack service failed');
+  else if (statSync(outcome, { throwIfNoEntry: false }))
+    console.error(readFileSync(outcome, 'utf8'));
+} finally {
+  releaseHeldBy(lock, owner);
+  rmSync(outcome, { force: true });
+}

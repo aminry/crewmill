@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
@@ -280,8 +280,186 @@ async function gitFixture() {
         timeout: 20000,
       })
     ).stdout.trim();
-  return { t, checkout, upstream, local, remote, git, trace };
+  return { t, checkout, upstream, local, remote, git, trace, runner, relay };
 }
+
+test('the helper retries an explicit drain after its header and stops on refusal', async () => {
+  const home = realpathSync(testTempDir('g-'));
+  relayClients(home, 'default');
+  let count = 0;
+  const sock = join(home, 'relay.sock');
+  const server = createServer((client) => {
+    client.write(JSON.stringify({ relay: RELAY_PROTOCOL, ready: true }) + '\n');
+    client.once('data', () =>
+      client.end(
+        JSON.stringify(
+          ++count === 1 ? { draining: true } : { refused: 'wrong host' },
+        ) + '\n',
+      ),
+    );
+  });
+  await new Promise<void>((done) => server.listen(sock, done));
+  try {
+    await expect(
+      promisify(execFile)('git', ['ls-remote', 'crewmill::factory', 'HEAD'], {
+        cwd: home,
+        env: {
+          HOME: home,
+          PATH: join(home, 'bin') + ':' + process.env.PATH,
+          CREWMILL_RELAY_TOKEN: randomBytes(32).toString('base64url'),
+        },
+        timeout: 10000,
+      }),
+    ).rejects.toThrow('wrong host');
+    expect(count).toBe(2);
+  } finally {
+    server.close();
+  }
+});
+
+test('a turn ending between receive-pack advertisement and the update revokes the push', async () => {
+  const { t, git, remote, upstream, local } = await gitFixture();
+  const workspaceId = 'ws-123456789abc';
+  mkdirSync(join(t.home, 'workspaces'));
+  writeFileSync(
+    join(t.home, 'workspaces', workspaceId + '.json'),
+    JSON.stringify({ branch: 'topic', host: 'b1' }),
+  );
+  const { id, token } = t.session('b1', { workspaceId });
+  await git(token, 'clone', 'crewmill::factory', remote);
+  // pre-push runs after receive-pack advertises its refs.
+  standIn(
+    join(remote, '.git/hooks/pre-push'),
+    '#!/bin/sh\ntouch advertised\nwhile test ! -f proceed; do sleep 0.05; done\n',
+  );
+  const pushing = expect(
+    git(token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic'),
+  ).rejects.toThrow('turn no longer active');
+  try {
+    await vi.waitFor(
+      () => expect(existsSync(join(remote, 'advertised'))).toBe(true),
+      { timeout: 10000 },
+    );
+    t.store.update(id, (record) => {
+      const ended = { ...record };
+      delete ended.turn;
+      return { ...ended, status: 'idle' };
+    });
+  } finally {
+    writeFileSync(join(remote, 'proceed'), '');
+    await pushing;
+  }
+  expect(local(upstream, 'branch', '--list', 'topic')).toBe('');
+});
+
+test('a stalled receiver leaves other readers free and EOF and draining end the service', async () => {
+  const { t, runner, relay, git } = await gitFixture();
+  const { token } = t.session('b1');
+  const open = async () => {
+    const client = spawn(
+      join(runner, 'bin', 'git-remote-crewmill'),
+      ['origin', 'factory'],
+      {
+        cwd: runner,
+        env: { ...t.env, CREWMILL_RELAY_TOKEN: token },
+      },
+    );
+    const exit = new Promise<void>((resolve) =>
+      client.once('close', () => resolve()),
+    );
+    client.stdin.on('error', () => {});
+    client.stdin.write('connect git-receive-pack\n');
+    let answer = '';
+    for await (const chunk of client.stdout.iterator({
+      destroyOnReturn: false,
+    })) {
+      answer += chunk.toString();
+      if (answer.endsWith('0000')) break;
+    }
+    expect(answer).toContain('refs/heads/main');
+    client.stdout.resume();
+    return { client, exit };
+  };
+  const one = await open();
+  try {
+    const other = t.session('b1');
+    expect(
+      await git(other.token, 'ls-remote', 'crewmill::factory', 'HEAD'),
+    ).toContain('HEAD');
+    one.client.stdin.end();
+    await one.exit;
+  } finally {
+    one.client.kill();
+  }
+  const idle = await open();
+  try {
+    await relay.drain();
+    await idle.exit;
+  } finally {
+    idle.client.kill();
+  }
+});
+
+test('the product can prune a parent after a relay refresh without breaking pack traversal', async () => {
+  const { t, git, checkout, local, remote } = await gitFixture();
+  const { token } = t.session('b1');
+  const commit = (parent: string) =>
+    local(
+      checkout,
+      '-c',
+      'user.name=Builder',
+      '-c',
+      'user.email=builder@example.org',
+      'commit-tree',
+      'HEAD^{tree}',
+      '-p',
+      parent,
+      '-m',
+      'pull',
+    );
+  const parent = commit('HEAD');
+  const publish = (hash: string) =>
+    local(checkout, 'push', '--quiet', 'origin', hash + ':refs/pull/7/head');
+  publish(parent);
+  await git(token, 'ls-remote', 'crewmill::factory', 'HEAD');
+  const child = commit(parent);
+  publish(child);
+  utimesSync(
+    join(t.home, 'relay/b1/factory.git/last-fetch'),
+    new Date(0),
+    new Date(0),
+  );
+  await git(token, 'ls-remote', 'crewmill::factory', 'HEAD');
+  local(checkout, 'gc', '--prune=now');
+  expect(() => local(checkout, 'cat-file', '-e', parent)).toThrow();
+  local(t.root, 'init', '--quiet', remote);
+  await git(
+    token,
+    '-C',
+    remote,
+    'fetch',
+    'crewmill::factory',
+    'refs/pull/7/head',
+  );
+  expect(local(remote, 'rev-parse', 'FETCH_HEAD^')).toBe(parent);
+});
+
+test('reports an upstream refresh error without disclosing the installation path', async () => {
+  const { t, git, local, checkout } = await gitFixture();
+  const { token } = t.session('b1');
+  local(
+    checkout,
+    'remote',
+    'set-url',
+    'origin',
+    join(t.root, 'inaccessible.git'),
+  );
+  await expect(
+    git(token, 'ls-remote', 'crewmill::factory', 'HEAD'),
+  ).rejects.toThrow('upstream refresh failed');
+  expect(t.log().join('\n')).toContain('upstream refresh failed');
+  expect(t.log().join('\n')).not.toContain('inaccessible.git');
+});
 
 test('a host probe reads only HEAD through the installed helper without a running turn', async () => {
   const { t, checkout, local, git, remote } = await gitFixture();
@@ -384,10 +562,30 @@ test('real git clients clone, fetch pull heads and push through the host socket 
   await expect(
     git(review.token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic'),
   ).rejects.toThrow('only builders');
-  for (const ref of ['refs/tags/new', 'refs/heads/main', 'refs/heads/other'])
-    await expect(run('push', 'origin', 'HEAD:' + ref)).rejects.toThrow(
-      /only branches|base branch|workspace branch/,
-    );
+  const lead = t.session('b1', {
+    workspaceId,
+    role: 'lead',
+    env: { FACTORY_AGENT_ROLE: 'lead' },
+  });
+  await expect(
+    git(lead.token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic'),
+  ).rejects.toThrow('only builders');
+  await expect(run('push', 'origin', 'HEAD:refs/tags/new')).rejects.toThrow(
+    'only branches',
+  );
+  await expect(run('push', 'origin', 'HEAD:refs/heads/other')).rejects.toThrow(
+    'workspace branch',
+  );
+  const path = join(t.home, 'workspaces', workspaceId + '.json');
+  const original = readFileSync(path, 'utf8');
+  writeFileSync(
+    path,
+    JSON.stringify({ ...JSON.parse(original), branch: 'main' }),
+  );
+  await expect(run('push', 'origin', 'HEAD:refs/heads/main')).rejects.toThrow(
+    'base branch',
+  );
+  writeFileSync(path, original);
   await run('push', 'origin', 'HEAD:refs/heads/topic');
   expect(local(upstream, 'rev-parse', 'refs/heads/topic')).toBe(
     local(remote, 'rev-parse', 'HEAD'),
@@ -405,11 +603,11 @@ test('real git clients clone, fetch pull heads and push through the host socket 
     fields: Record<string, unknown>,
     state?: string,
   ) => JSON.stringify({ v: 1, ts: now, by, subject, op: 'set', fields, state });
-  const pull = (n: number, branch: string, fork: boolean) =>
+  const pull = (n: number, branch: string, fork: boolean, owner?: string) =>
     event(
       'collector:github',
       'pr:' + n,
-      { branch, foreign_head: fork, refs: ['issue:7'] },
+      { branch, foreign_head: fork, refs: ['issue:7'], owner },
       'draft',
     );
   writeFileSync(
@@ -423,6 +621,7 @@ test('real git clients clone, fetch pull heads and push through the host socket 
       }),
       pull(1, 'backend-b/fork', true),
       pull(2, 'backend-b/adopted', false),
+      pull(3, 'backend-b/owned', false, review.id),
       '',
     ].join('\n'),
   );
@@ -439,13 +638,12 @@ test('real git clients clone, fetch pull heads and push through the host socket 
       'HEAD:refs/heads/backend-b/adopted',
     ),
   ).rejects.toThrow('claimed same-repository');
+  await expect(
+    run('push', 'origin', 'HEAD:refs/heads/backend-b/owned'),
+  ).rejects.toThrow('claimed same-repository');
   await run('push', 'origin', 'HEAD:refs/heads/backend-b/adopted');
   expect(local(upstream, 'rev-parse', 'backend-b/adopted')).toBe(
     local(remote, 'rev-parse', 'HEAD'),
-  );
-  standIn(
-    join(upstream, 'hooks/pre-receive'),
-    '#!/bin/sh\necho upstream-denial >&2\nexit 1\n',
   );
   await run(
     '-c',
@@ -456,6 +654,26 @@ test('real git clients clone, fetch pull heads and push through the host socket 
     '--allow-empty',
     '-m',
     'again',
+  );
+  local(
+    checkout,
+    'push',
+    '--quiet',
+    '--force',
+    'origin',
+    'HEAD:refs/heads/backend-b/adopted',
+  );
+  for (const flag of [[], ['--force']]) {
+    await expect(
+      run('push', ...flag, 'origin', 'HEAD:refs/heads/backend-b/adopted'),
+    ).rejects.toThrow('stale info');
+  }
+  expect(local(upstream, 'rev-parse', 'backend-b/adopted')).toBe(
+    local(checkout, 'rev-parse', 'HEAD'),
+  );
+  standIn(
+    join(upstream, 'hooks/pre-receive'),
+    '#!/bin/sh\necho upstream-denial >&2\nexit 1\n',
   );
   await expect(run('push', 'origin', 'HEAD:refs/heads/topic')).rejects.toThrow(
     'upstream-denial',

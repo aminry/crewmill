@@ -41,12 +41,29 @@ async function connect(service: string, project: string) {
     const socket = createConnection(path);
     socket.on('error', () => {});
     socket.setTimeout(5000, () => socket.destroy());
+    let sent = false;
     try {
       const hello = JSON.parse(await line(socket));
-      if (hello.ready && hello.relay === RELAY_PROTOCOL)
-        return { socket, token, service, project };
-    } catch {
-      // Only a connection that sent nothing may be tried again.
+      if (hello.ready && hello.relay === RELAY_PROTOCOL) {
+        socket.setTimeout(0);
+        sent = true;
+        socket.write(
+          JSON.stringify({ version: RELAY_PROTOCOL, token, service, project }) +
+            '\n',
+        );
+        const answer = JSON.parse(await line(socket));
+        if (answer.connected) return socket;
+        if (!answer.draining)
+          throw Error(answer.refused ?? 'git relay refused the connection');
+        // A draining header answer explicitly guarantees no service ran.
+        sent = false;
+      }
+    } catch (error) {
+      if (sent) {
+        socket.destroy();
+        process.exitCode = EXIT_UNKNOWN;
+        throw error;
+      }
     }
     socket.destroy();
     await delay(500);
@@ -68,19 +85,11 @@ async function main() {
   )
     throw Error('unsupported git service');
   process.exitCode = EXIT_UNAVAILABLE;
-  const { socket, token, service } = await connect(request.slice(8), project);
+  const socket = await connect(request.slice(8), project);
+  process.exitCode = EXIT_UNKNOWN;
   try {
-    socket.setTimeout(0);
-    process.exitCode = EXIT_UNKNOWN;
-    socket.write(
-      JSON.stringify({ version: RELAY_PROTOCOL, token, service, project }) +
-        '\n',
-    );
-    const answer = JSON.parse(await line(socket));
-    if (!answer.connected)
-      throw Error(answer.refused ?? 'git relay refused the connection');
     writeSync(1, '\n');
-    process.stdin.pipe(socket, { end: false });
+    process.stdin.pipe(socket);
     socket.pipe(process.stdout);
     await new Promise<void>((done, fail) => {
       socket.once('end', done);

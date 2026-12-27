@@ -284,6 +284,7 @@ export class Relay {
   private readonly servers = new Map<string, Server>();
   private readonly running = new Map<string, number>();
   private readonly inFlight = new Set<Promise<unknown>>();
+  private readonly gitSockets = new Set<Socket>();
   private draining = false;
   private serving: Promise<void> = Promise.resolve();
 
@@ -366,7 +367,9 @@ export class Relay {
     // socket here is one a relay that did not stop cleanly left.
     if (lstatSync(path, { throwIfNoEntry: false })?.isSocket())
       rmSync(path, { force: true });
-    const server = createServer((socket) => this.connection(name, socket));
+    const server = createServer({ allowHalfOpen: true }, (socket) =>
+      this.connection(name, socket),
+    );
     await new Promise<void>((done, fail) => {
       server.once('error', fail);
       server.listen(path, () => {
@@ -385,6 +388,7 @@ export class Relay {
    */
   async drain(): Promise<void> {
     this.draining = true;
+    for (const socket of this.gitSockets) socket.setTimeout(3000);
     await this.serving;
     while (this.inFlight.size) await Promise.allSettled([...this.inFlight]);
     await this.links.stop();
@@ -404,6 +408,9 @@ export class Relay {
     const chunks: Buffer[] = [];
     let size = 0;
     let taken = false;
+    socket.on('end', () => {
+      if (!taken) socket.end();
+    });
     socket.setTimeout(30_000, () => {
       if (!taken) socket.destroy();
     });
@@ -469,7 +476,7 @@ export class Relay {
         outcome: 'refused=' + JSON.stringify(refused),
         started,
       });
-      socket.end(JSON.stringify({ refused }) + '\n');
+      socket.end(JSON.stringify({ refused }) + '\n', () => socket.destroy());
     };
     if (!valid)
       return refuse('expected a git request naming a project and token');
@@ -516,6 +523,10 @@ export class Relay {
     const env = this.environment('crewmill', record, role);
     env.FACTORY_HOME = dirname(checkout);
     env.FACTORY_PRODUCT_DIR = checkout;
+    env.CREWMILL_GIT_HOME = this.home;
+    env.CREWMILL_GIT_HOST = host;
+    env.CREWMILL_GIT_WORKSPACE = record.workspaceId ?? '';
+    env.CREWMILL_GIT_TURN = record.turn!.relayTokenHash!;
     env.CREWMILL_BRANCH = this.branchOf(record) ?? '';
     env.CREWMILL_REVIEW = record.labels.review ? '1' : '0';
     const dir = join(this.home, 'relay', host, id + '.git');
@@ -534,7 +545,7 @@ export class Relay {
           cwd: checkout,
           env,
           detached: true,
-          stdio: ['pipe', 'pipe', 'ignore'],
+          stdio: 'pipe',
         },
       );
       child.stdin.on('error', () => {});
@@ -547,34 +558,78 @@ export class Relay {
             /* already gone */
           }
       };
-      const timer = setTimeout(stop, this.timeoutMs);
+      let sent = false;
+      let reason = '';
+      this.gitSockets.add(socket);
+      // Before the first packet the service can still be refreshing from the upstream.
+      socket.once('timeout', () => {
+        reason = 'idle git connection';
+        socket.destroy();
+        stop();
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        // Only our fixed categories may cross to the host or relay log.
+        // Git and Node diagnostics can contain origin credentials and paths.
+        const category = chunk.toString().trim();
+        if (
+          [
+            'repository busy',
+            'preparation failed',
+            'upstream refresh failed',
+            'previous refresh failed',
+            'policy setup failed',
+            'pack service failed',
+            'push refused',
+            'upstream rejected the push',
+            'push outcome unknown',
+            'policy failed',
+          ].includes(category)
+        )
+          reason = category;
+      });
+      const timer = setTimeout(() => {
+        reason = 'git timed out';
+        stop();
+      }, this.timeoutMs);
       const exit = await new Promise<number>((done) => {
         child.once('error', () => done(127));
         child.once('close', (code) => done(code ?? 1));
         child.once('spawn', () => {
-          socket.write('{"connected":true}\n');
+          // The service answers connected only after a successful refresh.
           socket.pipe(child.stdin);
+          if (socket.readableEnded || socket.destroyed) child.stdin.end();
           socket.once('close', () => {
             child.stdin.end();
             // Drain the pack even when the host leaves before the service ends.
             child.stdout.unpipe(socket);
             child.stdout.resume();
           });
+          child.stdout.once('data', () => {
+            socket.setTimeout(this.draining ? 3000 : 30000);
+            sent = true;
+          });
           child.stdout.pipe(socket, { end: false });
         });
       });
       clearTimeout(timer);
+      socket.setTimeout(0);
+      if (!sent && !socket.destroyed)
+        socket.write(
+          JSON.stringify({ refused: reason || 'git service failed' }) + '\n',
+        );
       this.log({
         host,
         session: record.id,
         command: 'git',
         args: [service, id],
-        outcome: 'exit=' + exit,
+        outcome:
+          'exit=' + exit + (reason ? ' reason=' + JSON.stringify(reason) : ''),
         started,
       });
       socket.resume();
-      socket.end();
+      socket.end(() => socket.destroy());
     } finally {
+      this.gitSockets.delete(socket);
       this.finished(record.id);
     }
   }

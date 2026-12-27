@@ -1,9 +1,17 @@
 // pre-receive runs before the relay changes a ref. Keep the quarantine
 // readable to git push so it can send the proposed objects to the upstream.
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { takeLock, processStart } from '../lock.ts';
+import { createSessionStore } from '../runtime/standalone/store.ts';
+import { hostOf } from '../runtime/runtime.ts';
 
-function refuse(reason: string): never {
+const outcome = process.env.CREWMILL_RESULT!;
+writeFileSync(outcome, 'policy failed', { mode: 0o600 });
+
+function refuse(reason: string, category = 'push refused'): never {
+  writeFileSync(outcome, category);
   console.error(reason);
   process.exit(1);
 }
@@ -29,6 +37,17 @@ if (!isBuilderRole(role) || env.CREWMILL_REVIEW === '1')
   refuse('only builders can push');
 const branch = ref.slice('refs/heads/'.length);
 if (branch === PRODUCT.base) refuse('cannot push the base branch');
+// Never hold the refresh lock waiting for the client to send a pack.
+// The service process owns this lock through receive-pack's ref transaction.
+const pid = Number(env.CREWMILL_RECEIVER);
+try {
+  takeLock(join(cwd, 'relay.lock'), {
+    self: { pid, start: processStart(pid) },
+    timeoutMs: 60000,
+  });
+} catch {
+  refuse('repository busy', 'repository busy');
+}
 if (branch !== env.CREWMILL_BRANCH) {
   const { heldIssues, namesIssue } = await import('../claims.ts');
   const { current } = await import('../state.ts');
@@ -44,6 +63,7 @@ if (branch !== env.CREWMILL_BRANCH) {
       pr.kind === 'pr' &&
       pr.state !== 'closed' &&
       pr.state !== 'landed' &&
+      (!pr.fields.owner || pr.fields.owner === env.CREWMILL_SESSION_ID) &&
       pr.fields.branch === branch &&
       pr.fields.foreign_head === false &&
       issues.some((issue) => namesIssue(pr, issue.id, issue.fields.plan_id)),
@@ -65,6 +85,24 @@ if (
   (actual.status === 0 && actual.stdout.trim() !== old)
 )
   refuse('the relay branch has changed');
+// The token might have been retired, or replaced on a resumed turn, while
+// the client prepared its pack. Compare the same hash again at the write.
+const live = createSessionStore({ home: env.CREWMILL_GIT_HOME! }).read(
+  env.CREWMILL_SESSION_ID!,
+);
+if (
+  !live.turn ||
+  live.turn.exitedAt ||
+  live.turn.stopping?.killedAt ||
+  live.turn.relayTokenHash !== env.CREWMILL_GIT_TURN ||
+  hostOf(live) !== env.CREWMILL_GIT_HOST ||
+  live.labels.review ||
+  (live.env.FACTORY_AGENT_ROLE ?? live.role) !== role ||
+  live.env.FACTORY_PROJECT_ID !== env.FACTORY_PROJECT_ID ||
+  (live.workspaceId ?? '') !== env.CREWMILL_GIT_WORKSPACE
+)
+  refuse('builder turn no longer active');
+writeFileSync(outcome, 'push outcome unknown');
 const pushed = spawnSync(
   'git',
   [
@@ -87,5 +125,11 @@ if (pushed.status !== 0) {
     if (line.startsWith('remote:')) console.error(line);
   for (const line of (pushed.stdout ?? '').split('\n'))
     if (line.startsWith('!')) console.error(line);
-  refuse('upstream rejected the push');
+  if (pushed.stdout?.split('\n').some((row) => row.startsWith('!')))
+    refuse('upstream rejected the push', 'upstream rejected the push');
+  refuse(
+    'upstream communication failed: push outcome unknown, check before retrying',
+    'push outcome unknown',
+  );
 }
+rmSync(outcome);

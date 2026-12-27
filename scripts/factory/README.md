@@ -1485,8 +1485,9 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
 - The supervisor mints a random token for every turn it starts on a remote host (`CREWMILL_RELAY_TOKEN`) and records only its SHA-256 (`relayTokenHash` on the running turn); the relay serves a request only when its token is that of a turn running now on the host whose socket it came in on, and not once that turn's CLI has ended with output still to hand over or the turn was sent SIGKILL.
 - A runner clone uses `crewmill::<project-id>` as its origin (`crewmill::factory` for an installation without a project registry).
   Git finds `git-remote-crewmill` on the turn's PATH and sends the project ID and service over the authenticated socket, then streams Git's pack protocol.
-  The installation serves a bare repository in `relay/<host>/<project-id>.git` with the product checkout's objects as alternates.
-  A lock there covers the entire request, including the refresh of branches and pull request heads from the checkout's upstream at most every 30 seconds.
+  The installation serves a bare repository in `relay/<host>/<project-id>.git`, borrowing the product checkout's objects for the initial fetch and copying the reachable objects into its own packs before serving.
+  A lock serializes refreshes of branches and pull request heads from the upstream at most once every 30 seconds.
+  The relay releases the lock before advertising refs, then the pre-receive hook takes it again for the upstream push until receive-pack has updated the local branch.
   A builder can push one branch at a time, either the workspace branch or the same-repository head of an open pull request naming an issue that session holds.
   The pre-receive hook rejects reviews, the project base, other refs and deletions, and sends an allowed update upstream with a lease on its previous value before accepting it here.
   After an interrupted push, check both ends before trying again.
