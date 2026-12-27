@@ -55,7 +55,10 @@ export function createStateStep(
       try {
         // log.ts reads the project's settings, which may refuse to load.
         const { factoryPaths } = await import('../../log.ts');
-        paths = factoryPaths(context.env);
+        paths = factoryPaths({
+          ...context.env,
+          FACTORY_HOME: context.env.FACTORY_HOME || context.home,
+        });
         const { heldWorkspaces } = await import('../../workspace-holds.ts');
         for (const hold of heldWorkspaces(paths.root))
           lines.push(`warning: ${hold}`);
@@ -97,7 +100,10 @@ export function createStateStep(
         const { runDoctor } = await import('../../doctor.ts');
         const { factoryPaths } = await import('../../log.ts');
         const report = runDoctor({
-          paths: factoryPaths(context.env),
+          paths: factoryPaths({
+            ...context.env,
+            FACTORY_HOME: context.env.FACTORY_HOME || context.home,
+          }),
           ...(options.loadKeys ? { loadKeys: options.loadKeys } : {}),
         });
         return { name: 'event log', ok: report.ok, lines: report.lines };
@@ -112,7 +118,45 @@ export function createStateStep(
         ]);
         return { name: 'runner exposure', ok: report.ok, lines: report.lines };
       });
-      return [checkout, log, exposure];
+      const checks = [checkout, log, exposure];
+      if (context.checking && log.ok) {
+        try {
+          const { workItemChecks } = await import('../../work-item-repairs.ts');
+          const { factoryPaths } = await import('../../log.ts');
+          const { taskStore } = await import('../../task-store/index.ts');
+          const env = {
+            ...context.env,
+            FACTORY_HOME: context.env.FACTORY_HOME || context.home,
+          };
+          const paths = factoryPaths(env);
+          const { runtimeFor } = await import('../../runtime/index.ts');
+          const { sharedRoot } = await import('../../log.ts');
+          const runtime = runtimeFor(context.run, {
+            root: sharedRoot(paths, env),
+            env,
+          });
+          checks.push(
+            ...workItemChecks(
+              paths,
+              taskStore(context.run),
+              () => {
+                if (!context.repairRunner)
+                  throw new Error('missing doctor runner');
+                return taskStore(context.repairRunner);
+              },
+              (id) => runtime.inspect(id),
+            ),
+          );
+        } catch (error) {
+          checks.push({
+            name: 'work items',
+            ok: false,
+            lines: [],
+            error: String(error),
+          });
+        }
+      }
+      return checks;
     },
   };
 }

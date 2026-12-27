@@ -108,6 +108,7 @@ crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <st
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
 crewmill staging-reset [--dry]    (the launchd resets job; FACTORY_RESETS=off|dry|on)
+crewmill stats routing [--project <id>]  archived routing outcomes by model and task kind
 crewmill status                   how things are going, for the owner's desk: claims, pull requests, landings, red items, incidents, capacity, cost (reads local state only, sends nothing)
 crewmill sweep                    delete unused folders in the scratch root (sweep.ts; FACTORY_SWEEP)
 crewmill sweep legacy-list        read-only count, size and groups of the old agent folders in /private/tmp
@@ -579,7 +580,8 @@ Any other open prerequisite also ends when a pull request naming it (its `Refs:`
 A landing that leaves such work behind is a step of the prerequisite, not its end, and a landing from before a reopening fixed what was filed then, not what the reopening says is broken.
 The issue last became open when the factory first saw it open (or saw it reopened), so a prerequisite first tracked after its pull request landed (labelled later, or in a project registered since) does not end by that landing and waits until it closes; one the factory does not track ends by any landing unless GitHub says it was reopened.
 A fork's open pull request holds no dependent, since anyone can open one.
-The backlog collector reads main's history for this once a pass, and only when such a landing exists.
+A reference alone counts only if the landing changed a path outside `docs/plans/`, so listing issues in a plan leaves their dependents waiting.
+The backlog collector reads main's history for this once a pass, and checks changed paths at most once per candidate commit per pass.
 Once a dependent has seen a prerequisite end, work started on it later (a fix for a failed check, after a reopen too) does not hold that dependent again, while a revert of every landing that names it does.
 A pass that cannot read `main` holds the dependent but keeps that its prerequisite ended, so a fix opened meanwhile does not hold it once `main` reads again.
 The live check before a start and `crewmill-task unbundle` take a landed end from the last collect without reading `main` again, so a revert that lands between a collect and a start holds the dependent from the next pass.
@@ -1141,6 +1143,16 @@ Any other session is refused an approval step's changes and may not record an ap
 The lead's prompt points to `docs/notes/setup.md`, which says how to run setup in conversation.
 
 `crewmill doctor` runs every step's `detect` and `verify` and nothing else.
+The doctor's recovery checks also inspect project sessions and finished worktrees.
+Use `crewmill doctor --dry-run` for a preview and `crewmill doctor --fix` to approve each repair.
+A lead or owner can resume a closed builder holding open work or an active reviewer whose pull request is still open at the requested head when the session last ran before the local daemon started.
+After 30 minutes without activity (turn output on standalone, runtime activity on Paseo), the first repair asks the session for progress.
+After another 10 minutes of silence a later pass offers to interrupt that turn and continue in the same session from its handover.
+A fresh preview checks work and progress again, and each repair rechecks immediately before sending.
+For an unused worktree with only untracked files and an exact merged pull request head, the owner can approve saving the files under `kept-changes/` in the installation and archiving the workspace.
+The sweep's session, age, path and open-file guards still apply.
+A tracked, staged or ignored change, an unconfirmed merge or changed contents keep the worktree for inspection.
+
 The `project` step names the repository the installation sets up (the `repo` answer, else the product checkout's project file, else it asks) and reports what GitHub says about it: its default branch and head, the account's permission, the owner's kind and the visibility; it fails when the repository is archived, the account cannot push to it or the default branch has no commits, and it changes nothing (cloning and registering stay with `crewmill onboard`).
 The `project-file` step leaves a repository that has `.factory/project.yml` on its default branch alone and loads that file as startup does (`setup/github-read.ts` `checkProjectText` with unknown fields ignored, and named; a link or anything but a regular file is refused, as startup refuses one).
 The starter file it writes, and the file of an open onboarding pull request, are checked strictly, as `crewmill init` checks one: a field this factory does not know fails.
@@ -1164,7 +1176,10 @@ The merge job recognizes that pull request and leaves it in the queue, frozen or
 `mergify` links the app install as a manual change and sets its switch variable only once Mergify has reported a check on one of the repository's pull requests.
 `none` changes nothing and verifies that the default branch's rules allow only the project's merge method and require its queue checks.
 `verify` also fails on a merge queue rule or Mergify switch left on beside another engine, and while admission is frozen.
-The `jobs` step detects the installation's jobs and their switches through the scheduler, suggests the preset's optional jobs (`solo`: core only; `team`: core plus `dashboard`, `cost` and `backup`; `custom`: asked), previews every job label and definition (plist or unit file) each missing job's installer will load, leaves jobs already installed (or with an existing definition on disk) alone, verifies `collect` (installed by `install.sh`), and installs the task runner (`recycle`) in `dry` mode so only the `verify` step switches it `on` (along with `reviews`) after the owner says yes.
+The `jobs` step detects the installation's jobs and their switches through the scheduler, suggests all optional jobs for every preset, previews every job label and definition (plist or unit file) each missing job's installer will load, leaves jobs already installed (or with an existing definition on disk) alone, verifies `collect` (installed by `install.sh`), and installs the task runner (`recycle`) in `dry` mode so only the `verify` step switches it `on` (along with `reviews`) after the owner says yes.
+The terminal starts with `dashboard`, `cost` and `backup` checked.
+Use the arrow keys to move, Space to toggle a job and Enter to accept the selection.
+An answers file takes a list such as `jobs: [dashboard, backup]` or `jobs: [none]` to skip all optional jobs.
 The `lead` step replaces the manual lead start, `crewmill seat assign lead` and `crewmill seat init`: it plans `crewmill seat init` when `seat-state.json` is missing, keeps a lead the roster names while its session is listed with the project's team label, seats a live session that already runs as the lead with `crewmill seat assign lead` (asking `lead.session` when there are several), and otherwise asks `lead.model` (the desk role's reviewed routes the runtime has an account for, suggesting the `accounts` step's lead account) and plans `crewmill seat launch lead --model <route>`.
 With the Paseo runtime it also finds the one Paseo project whose folder is the project's checkout, which the lead and the task runner start their sessions in, unless the project file names one (`product.paseoProjectId`): when none has that folder it plans `paseo project create <checkout>` before the launch, and when several do it starts no lead and fails its `Paseo project` check with how to keep one.
 `crewmill seat launch lead --model <route>`, from the owner shell only, starts the lead through the agent runtime as the recycle job's desk restart starts one (a local workspace on the product checkout in the team's Paseo project, the route's entry, and the team, role and phase labels), waits for it to be listed, and writes the roster's Lead row; it keeps a listed lead and refuses beside a live unseated one, without the private seat state, on a route whose account is excluded for the lead, and without a Paseo project or product checkout.
@@ -2105,6 +2120,10 @@ A slot's session is archived, with its workspace (Paseo removes a clean worktree
 - it holds no claim on its issue (it released it, never took one, or let it pass its TTL by the rule `crewmill-task` applies) and started over 15 minutes ago; or
 - it is left behind: Paseo lists it closed, it holds no claim, the collector has seen it closed (the roster session's `closed_since` or its `closed_sessions` entry), and it has been quiet for 15 minutes since then, its last update, and the runner's last draft wake.
 
+A delivered idle wake renews the same claim for four hours under the log lock, even before the collector sees activity.
+When an expired claim still names the session on an open issue, the runner logs the worktree state and archives only a clean checkout whose HEAD is reachable from a remote-tracking ref.
+For dirty, unpushed or unreadable worktrees it wakes the builder once to save and hand back, then tells the desk after 30 minutes if the work remains, or immediately if delivery fails.
+
 A session left behind is archived even with a pull request of its slot open, so its slot frees in the same pass.
 In the same pass, after archiving any finished builder session that still owns an open pull request in the product or factory repository, recycle verifies the live pull request, clears its `factory-owner` and `factory-owner-role` markers, keeping its `factory-owner-project` line, or adding this project's to a body from before that line, for the session that adopts it (and records the cleared owner on product pull requests), and releases any claim the archived session still held on its issues so the next tick starts a fresh session that adopts it (issue 314).
 A pull request held deliberately (a `hold`, `queued` or configured factory hold label, a non-adoptable state, or a recorded lead or owner decision or desk hold on its pull request or issues), a second left-behind stop on an issue already resumed once, and any pull request owned by another live session are left untouched.
@@ -2360,3 +2379,28 @@ A folder without a builder `handover/` directory is refused, so a wrong path nev
 `backup/install.sh on|off` installs the launchd job (hourly check, acts once a day, log `backup.log` in the factory home); `backup.off` there stops it.
 To restore, copy out of a snapshot (`cp -a backup/program/<date>/. <folder>/`) and never edit a snapshot in place, because unchanged files are shared between days.
 The copy is done in Node, not with rsync, which the CI image lacks.
+
+### Builder outcome routing
+
+Each task start logs an `outcomes dry` recommendation in the route reason by default.
+Read the proposed provider/model after the issue number and the actual one in the route event's entry.
+The default preserves headroom routing, including its reservations, usage accounting and dwell time.
+Replacements continuing a handover or escaping a limit always log a dry comparison because the transfer already has a destination.
+
+Set `usage.routingPolicy.outcomes` in the project file or apply the same object as `routingPolicy.outcomes` through operating settings.
+For example, `{"mode":"dry","explorationPct":10,"providers":{"codex":{"floorPct":20,"ceilingPct":70}}}` reserves ten percent of issue numbers for exploration and targets a 20 to 70 percent share for that provider.
+Use `mode: on` (the JSON string `"on"`) to apply recommendations to new tasks.
+The default exploration share is 10 percent and the allowed range is 1 to 100.
+Exploration picks the least sampled eligible model, with a stable draw for each issue so retries agree.
+
+The router considers the first reviewed model per eligible account, applying the builder's hard limits and last-resort rules first.
+It checks projected provider shares against ceilings before preferring accounts within quota target and then gives the largest floor shortfall priority.
+Shares count archived tasks with routing data and a known provider across this project's cost book, including tasks with missing prices.
+Concurrent starts can see the same history until they archive.
+A zero ceiling excludes the provider.
+When no eligible provider has room even after rounding its allowance up to a whole session, dry mode logs the fallback and active mode waits.
+If whole tasks cannot meet positive ceilings, the smallest excess wins until the next archive permits a closer split.
+Among eligible models the score is landed sessions divided by total measured dollars including abandoned attempts, skipping zero, missing or partial prices.
+It matches role and size and, when a linked pull request or earlier attempt supplies paths, requires a shared top-level path.
+New issues without paths use role and size alone.
+Ties prefer the headroom choice when eligible.

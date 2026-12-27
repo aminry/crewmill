@@ -49,6 +49,7 @@ export type TurnOutcome =
 
 /** The turn a session is running now. */
 export interface ActiveTurn {
+  starting?: import('./turn-host.ts').TurnLaunch;
   n: number;
   /** The CLI's pid, which leads the turn's own process group. */
   pid: number;
@@ -117,6 +118,8 @@ export interface SessionRecord {
   costUsd: number;
   turns: number;
   turn?: ActiveTurn;
+  /** A lost SSH launch may still have a live process on its runner. */
+  pendingStop?: number;
   lastTurn?: EndedTurn;
   /** A worktree that archiving kept, and why. */
   workspaceKept?: WorkspaceKept;

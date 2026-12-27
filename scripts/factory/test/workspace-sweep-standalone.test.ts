@@ -275,6 +275,175 @@ function fixture() {
   };
 }
 
+import { workspaceChecks } from '../workspace-sweep.ts';
+
+test('doctor saves only untracked leftovers at an exact merged head and rechecks the preview', async () => {
+  const f = fixture();
+  const ws = f.worktree('doctor');
+  const file = join(ws.cwd, 'notes.txt');
+  writeFileSync(file, 'keep these bytes');
+  f.archived(ws);
+  f.backdate(ws.cwd);
+  const deps = f.deps({ runtime: f.runtime });
+  const head = git(ws.cwd, 'rev-parse', 'HEAD').trim();
+  let merged = false;
+  let inside = false;
+  const { readOnlyRunner } = await import('../setup/changes.ts');
+  const { readsOnly } = await import('../setup/changes.ts');
+  const previewed: string[] = [];
+  const runReadOnly = readOnlyRunner((command, args, options) => {
+    previewed.push(command + ' ' + args.join(' '));
+    return deps.run(command, args, options);
+  }, 'doctor');
+  const checks = () =>
+    workspaceChecks({
+      ...deps,
+      approved: () => deps,
+      run: (cmd, args, options) =>
+        cmd === 'gh'
+          ? {
+              code: 0,
+              stdout: JSON.stringify([
+                {
+                  number: 42,
+                  state: 'closed',
+                  head: { sha: inside ? 'b'.repeat(40) : head },
+                  merged_at: merged ? new Date().toISOString() : null,
+                },
+              ]),
+              stderr: '',
+            }
+          : runReadOnly(cmd, args, options),
+    });
+  const homeBefore = readdirSync(f.install).sort();
+  expect(checks()[0]?.repair).toBeUndefined();
+  expect(previewed.some((cmd) => cmd.includes('--output'))).toBe(false);
+  expect(readdirSync(f.install).sort()).toEqual(homeBefore);
+  expect(readsOnly('git', ['-C', ws.cwd, 'worktree', 'remove', ws.cwd])).toBe(
+    false,
+  );
+  merged = true;
+  inside = true;
+  expect(checks()[0]?.repair).toBeUndefined();
+  inside = false;
+  const ignored = join(ws.cwd, 'node_modules');
+  mkdirSync(ignored);
+  writeFileSync(join(ignored, 'ignored.txt'), 'keep me too');
+  f.backdate(ws.cwd);
+  expect(checks()[0]?.repair).toBeUndefined();
+  expect(checks()[0]?.lines.join(' ')).toMatch(/ignored/);
+  rmSync(ignored, { recursive: true });
+  f.backdate(ws.cwd);
+  // Exercise a path replacement at the approval boundary. Every git -C
+  // status or diff must still be behind the ownership and root guards.
+  const changed = checks()[0]!.repair!;
+  writeFileSync(file, 'other bytes');
+  f.backdate(ws.cwd);
+  await expect(changed.apply()).rejects.toThrow();
+  expect(readFileSync(file, 'utf8')).toBe('other bytes');
+  writeFileSync(file, 'keep these bytes');
+  f.backdate(ws.cwd);
+  const preview = checks()[0]!.repair!;
+  const escape = join(f.install, 'unsafe-preview');
+  renameSync(ws.cwd, escape);
+  symlinkSync(escape, ws.cwd);
+  const gitBefore = f.removes.length;
+  const reads = previewed.length;
+  await expect(preview.apply()).rejects.toThrow();
+  expect(f.removes).toHaveLength(gitBefore);
+  expect(previewed.slice(reads).filter((cmd) => cmd.includes(ws.cwd))).toEqual(
+    [],
+  );
+  rmSync(ws.cwd);
+  renameSync(escape, ws.cwd);
+  f.backdate(ws.cwd);
+  const repair = checks()[0]!.repair!;
+  expect(repair.access).toBe('owner-only');
+  expect(readFileSync(file, 'utf8')).toBe('keep these bytes');
+  writeFileSync(join(ws.cwd, 'README.md'), 'tracked change');
+  f.backdate(ws.cwd);
+  await expect(repair.apply()).rejects.toThrow();
+  expect(checks()[0]?.repair).toBeUndefined();
+  git(ws.cwd, 'restore', 'README.md');
+  f.backdate(ws.cwd);
+  const backup = join(f.install, KEPT_CHANGES);
+  const elsewhere = join(f.base, 'outside-backup');
+  mkdirSync(elsewhere, { mode: 0o755 });
+  const originalMode = lstatSync(elsewhere).mode;
+  symlinkSync(elsewhere, backup);
+  await expect(checks()[0]!.repair!.apply()).rejects.toThrow();
+  expect(readdirSync(elsewhere)).toEqual([]);
+  expect(lstatSync(elsewhere).mode).toBe(originalMode);
+  rmSync(backup);
+  mkdirSync(backup, { mode: 0o700 });
+  chmodSync(backup, 0o777);
+  await expect(checks()[0]!.repair!.apply()).rejects.toThrow();
+  expect(readdirSync(backup)).toEqual([]);
+  chmodSync(backup, 0o700);
+  const wrongUser = workspaceChecks({
+    ...deps,
+    lstat: (name) => {
+      const info = deps.lstat(name);
+      if (name === backup) info.uid = deps.uid + 1;
+      return info;
+    },
+    run: (cmd, args, options) =>
+      cmd === 'gh'
+        ? {
+            code: 0,
+            stdout: JSON.stringify([
+              {
+                number: 42,
+                state: 'closed',
+                head: { sha: head },
+                merged_at: '2026-12-01T18:00:00Z',
+              },
+            ]),
+            stderr: '',
+          }
+        : deps.run(cmd, args, options),
+  })[0]!.repair!;
+  await expect(wrongUser.apply()).rejects.toThrow();
+  expect(readdirSync(backup)).toEqual([]);
+  expect(f.removes).toHaveLength(0);
+  const late = checks()[0]!.repair!;
+  // After the sweep reads the patch for its verified copy, introduce an
+  // ignored change. The final check must keep it along with the untracked file.
+  let added = false;
+  f.after((command, args) => {
+    if (
+      !added &&
+      command === 'git' &&
+      args.some(
+        (arg) => arg.startsWith('--output=') && arg.includes(KEPT_CHANGES),
+      )
+    ) {
+      added = true;
+      mkdirSync(ignored);
+      writeFileSync(join(ignored, 'late.txt'), 'do not remove');
+    }
+  });
+  await expect(late.apply()).rejects.toThrow();
+  f.after(null);
+  expect(added).toBe(true);
+  expect(readdirSync(backup)).toEqual([]);
+  expect(f.removes).toHaveLength(0);
+  expect(readFileSync(join(ignored, 'late.txt'), 'utf8')).toBe('do not remove');
+  expect(readFileSync(file, 'utf8')).toBe('keep these bytes');
+  rmSync(ignored, { recursive: true });
+  f.backdate(ws.cwd);
+  await checks()[0]!.repair!.apply();
+  expect(f.record(ws.id).archivedAt).toBeTruthy();
+  expect(existsSync(ws.cwd)).toBe(false);
+  const saved = join(f.install, KEPT_CHANGES);
+  expect(
+    readFileSync(
+      join(saved, readdirSync(saved)[0]!, 'untracked', 'notes.txt'),
+      'utf8',
+    ),
+  ).toBe('keep these bytes');
+});
+
 describe('the workspace sweep on the standalone runtime', () => {
   test('a dirty kept worktree stays, is told to the lead once, and goes once its changes are committed', () => {
     const f = fixture();

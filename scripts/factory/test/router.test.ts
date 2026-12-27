@@ -1,3 +1,5 @@
+import { outcomeRoute } from '../outcome-routing.ts';
+import type { TaskCost } from '../task-runner.ts';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { Accounts, Entry, Routes } from '../capacity.ts';
 import { emptyState, foldLines, type FactoryState } from '../fold.ts';
@@ -1354,5 +1356,195 @@ describe('an entry the agent runtime cannot start (issue 102)', () => {
     expect(lines).toContain(
       '  reviewer would wait: no account has room: antigravity-gemini has no weekly reading (the paseo runtime cannot start antigravity: Paseo reports it unavailable)',
     );
+  });
+});
+
+describe('builder outcomes', () => {
+  const kind = { role: 'backend', size: 'M', paths: ['api'] };
+  const task = (entry: Entry, cost: number, landed = true): TaskCost => ({
+    slot: 'backend-a',
+    issue: '1',
+    provider: entry.provider,
+    model: entry.model,
+    cost,
+    at: NOW.toISOString(),
+    routing: {
+      ...kind,
+      account: entry.provider,
+      effort: null,
+      startedAt: NOW.toISOString(),
+      landedAt: landed ? NOW.toISOString() : null,
+      rounds: { g5: 0, g6: 0 },
+      ciFailures: 0,
+    },
+  });
+  const route = started(
+    router({
+      routes: { 'backend-a': [SOL, OPUS] },
+      policy: { ...routePolicy(), builderLastResort: [], preferred: [] },
+    }).builderRoute('backend-a'),
+  );
+  const first = route.entry;
+  const other = first.provider === SOL.provider ? OPUS : SOL;
+  const history = [task(first, 1), task(first, 8, false), task(other, 4)];
+  const on = { mode: 'on', explorationPct: 1 } as const;
+
+  test('dry records the alternative without changing the account or hold', () => {
+    const result = outcomeRoute(route, history, '410', kind, NOW);
+    expect(result).toEqual({
+      ...route,
+      reason: expect.stringContaining(
+        'outcomes dry issue 410: ' + other.provider + '/' + other.model,
+      ),
+    });
+    expect(result.reason).toContain('0.250 landed/$');
+  });
+  test('abandoned spend counts, and different kinds and incomplete prices do not', () => {
+    const tasks = [
+      ...history,
+      ...[{ role: 'platform' }, { size: 'S' }, { paths: ['docs'] }].map(
+        (change) => ({
+          ...task(other, 100),
+          routing: { ...task(other, 100).routing!, ...change },
+        }),
+      ),
+      { ...task(other, 100), unpricedRequests: 1 },
+      task(other, 0),
+    ];
+    const result = outcomeRoute(route, tasks, '410', kind, NOW, on);
+    expect(result.entry).toEqual(other);
+    expect(result.reason).toContain('0.250 landed/$ from 1');
+    expect(
+      outcomeRoute(route, tasks, '410', { ...kind, paths: [] }, NOW, on).entry,
+    ).toEqual(first);
+  });
+  test('a ceiling can prevent every choice only in active mode', () => {
+    const providers = {
+      [first.provider]: { ceilingPct: 0 },
+      [other.provider]: { ceilingPct: 0 },
+    };
+    expect(
+      outcomeRoute(route, history, '410', kind, NOW, { providers }).entry,
+    ).toEqual(first);
+    expect(
+      outcomeRoute(route, history, '410', kind, NOW, { ...on, providers })
+        .entry,
+    ).toBeNull();
+  });
+
+  test('a positive ceiling admits whole starts, including the default entry', () => {
+    const fallback = { ...route, candidates: [] };
+    const providers = {
+      [first.provider]: { ceilingPct: 70 },
+      [other.provider]: { ceilingPct: 70 },
+    };
+    expect(outcomeRoute(fallback, [], '410', kind, NOW, on).entry).toEqual(
+      first,
+    );
+    expect(outcomeRoute(fallback, [], '410', kind, NOW).reason).toContain(
+      'paths',
+    );
+    expect(
+      outcomeRoute(route, [], '410', kind, NOW, { ...on, providers }).entry,
+    ).toEqual(first);
+    expect(
+      outcomeRoute(route, [task(first, 1)], '410', kind, NOW, {
+        ...on,
+        providers,
+      }).entry,
+    ).toEqual(other);
+    expect(
+      outcomeRoute(fallback, [], '410', kind, NOW, {
+        ...on,
+        providers: { [first.provider]: { ceilingPct: 0 } },
+      }).entry,
+    ).toBeNull();
+  });
+
+  test('the only provider within its ceiling can project over target', () => {
+    const projected = {
+      ...route,
+      candidates: route.candidates.map((c) => ({
+        ...c,
+        over: c.entry.provider === other.provider,
+      })),
+    };
+    const held = {
+      account: route.account,
+      since: new Date(NOW.getTime() - 10000).toISOString(),
+    };
+    const result = outcomeRoute(
+      projected,
+      history,
+      '410',
+      kind,
+      NOW,
+      { ...on, providers: { [first.provider]: { ceilingPct: 0 } } },
+      held,
+    );
+    expect(result).toMatchObject({
+      entry: other,
+      switchedFrom: route.account,
+      since: NOW.toISOString(),
+    });
+    expect(
+      outcomeRoute(route, history, '410', kind, NOW, on, {
+        ...held,
+        account: other.provider,
+      }),
+    ).toMatchObject({ entry: other, switchedFrom: null, since: held.since });
+  });
+
+  test('a limited route is reported in dry mode and deferred when active', () => {
+    const limited = { ...route, room: false };
+    expect(outcomeRoute(limited, history, '410', kind, NOW).entry).toEqual(
+      first,
+    );
+    expect(
+      outcomeRoute(limited, history, '410', kind, NOW, on).entry,
+    ).toBeNull();
+  });
+  test('floor and ceiling precede both scoring and exploration', () => {
+    for (const explorationPct of [1, 100]) {
+      for (const providers of [
+        { [first.provider]: { floorPct: 60 } },
+        { [other.provider]: { ceilingPct: 40 } },
+      ]) {
+        expect(
+          outcomeRoute(route, history, '410', kind, NOW, {
+            ...on,
+            explorationPct,
+            providers,
+          }).entry,
+        ).toEqual(first);
+      }
+    }
+  });
+  test('exploration samples the less tried model while respecting exclusions', () => {
+    const tasks = [task(first, 1), task(first, 1), task(other, 9)];
+    expect(outcomeRoute(route, tasks, '410', kind, NOW, on).entry).toEqual(
+      first,
+    );
+    expect(
+      outcomeRoute(route, tasks, '410', kind, NOW, {
+        ...on,
+        explorationPct: 100,
+      }).entry,
+    ).toEqual(other);
+    for (const exclusion of [
+      { hard: 'limit' },
+      { lastResort: true },
+      { over: true },
+    ]) {
+      const limited = {
+        ...route,
+        candidates: route.candidates.map((c) =>
+          c.entry === other ? { ...c, ...exclusion } : c,
+        ),
+      };
+      expect(
+        outcomeRoute(limited, history, '410', kind, NOW, on).entry,
+      ).toEqual(first);
+    }
   });
 });

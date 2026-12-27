@@ -184,6 +184,8 @@ export interface SetupContext {
    * there for something to finish.
    */
   checking?: boolean;
+  /** Supplied only by doctor for the confirmed repair closure. */
+  repairRunner?: Runner;
   /** Read-only during detect, plan and verify: a `gh` write is refused. */
   run: Runner;
   /**

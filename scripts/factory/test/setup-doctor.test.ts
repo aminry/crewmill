@@ -974,3 +974,106 @@ esac`,
   );
   expect(writes()).toEqual([]);
 });
+
+test('doctor uses its scratch home and injected runner only after confirmation', async () => {
+  const { checkout, home } = world();
+  const paths = factoryPaths({ FACTORY_HOME: home });
+  const { record } = await import('../state.ts');
+  record(paths, () => ({
+    by: 'collector:backlog',
+    op: 'set',
+    subject: 'issue:9',
+    state: 'open',
+    fields: { backlog: true, depends_on_unread: ['Depends on: 8'] },
+  }));
+  const reads = exposureRunner([]);
+  const writes: string[][] = [];
+  const run: Runner = (command, args, options) => {
+    if (command === 'gh' && args[1]?.endsWith('/issues/9')) {
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          number: 9,
+          title: 'Work',
+          body: 'Depends on: 8',
+          state: 'open',
+          labels: [{ name: PRODUCT.labels.task }],
+        }),
+      };
+    }
+    if (command === 'gh' && args.includes('PATCH')) {
+      expect(options?.env?.FACTORY_HOME).toBe(home);
+      writes.push(args);
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    return reads(command, args, options);
+  };
+  const { deps, out } = doctorDeps(
+    [createStateStep({ checkout, loadKeys: keys })],
+    home,
+    run,
+  );
+  delete deps.env.FACTORY_HOME;
+  deps.io.interactive = true;
+  deps.io.confirm = async () => true;
+  const before = snapshot(home);
+  await runDoctorSteps(deps, { dryRun: true });
+  expect(out.join(' ')).toContain('issue:9 dependency syntax');
+  expect(writes).toEqual([]);
+  expect(snapshot(home)).toEqual(before);
+  await runDoctorSteps(deps, { fix: true });
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toContain('body=Depends on: #8');
+  writeFileSync(paths.log, 'broken log\n');
+  out.length = 0;
+  await runDoctorSteps(deps, { fix: true });
+  expect(out.join(' ')).not.toContain('issue:9 dependency syntax');
+  expect(writes).toHaveLength(1);
+});
+
+test('doctor refuses writes during discovery and after a failed confirmed repair', async () => {
+  const { deps } = repairWorld();
+  const step = deps.steps[0]!;
+  const run = vi.fn(exposureRunner([]));
+  deps.run = run;
+  let attempt: () => void = () => {
+    throw new Error('missing runner');
+  };
+  const refused = vi.fn();
+  deps.steps = [
+    {
+      ...step,
+      verify: async (context) => {
+        attempt = () => context.repairRunner!('gh', ['issue', 'edit', '9']);
+        try {
+          attempt();
+        } catch (error) {
+          refused(String(error));
+        }
+        return [
+          {
+            name: 'scope',
+            ok: false,
+            lines: [],
+            repair: {
+              access: 'lead-safe',
+              preview: 'edit',
+              apply: async () => {
+                attempt();
+                throw new Error('failed');
+              },
+            },
+          },
+        ];
+      },
+    },
+  ];
+  for (const mode of [{}, { dryRun: true }, { fix: true }]) {
+    deps.io.confirm = async () => true;
+    await runDoctorSteps(deps, mode);
+    expect(attempt).toThrow('confirmed repair');
+  }
+  expect(refused).toHaveBeenCalledTimes(3);
+  expect(run).toHaveBeenCalledOnce();
+});

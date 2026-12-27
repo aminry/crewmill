@@ -25,7 +25,8 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
+import { homedir } from 'node:os';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { BUILDER_SEATS, BUILDERS, SEATS } from '../builders.ts';
 import {
@@ -68,6 +69,7 @@ import {
   PENDING_OWNER_CLEARS,
   readPendingOwnerClears,
   releaseTaskClaim,
+  saveIdle,
 } from '../task-idle.ts';
 import {
   costNote,
@@ -90,6 +92,7 @@ import { testTempDir } from '../../testing/temp-dir.ts';
 
 import { saveSeatState } from '../seat-state.ts';
 import { REVIEW_LABEL, REVIEW_ROLLOUT } from '../review-request.ts';
+import { Router } from '../router.ts';
 import { collectUsage } from '../usage.ts';
 
 vi.mock('../project.ts', async (importOriginal) => {
@@ -122,6 +125,18 @@ vi.mock('../project.ts', async (importOriginal) => {
     },
   };
 });
+
+function activeOutcomes(providers: Record<string, { ceilingPct: number }>) {
+  const previous = USAGE_POLICY.routingPolicy;
+  USAGE_POLICY.routingPolicy = {
+    ...previous,
+    outcomes: { mode: 'on', providers },
+  };
+  return () => {
+    if (previous === undefined) delete USAGE_POLICY.routingPolicy;
+    else USAGE_POLICY.routingPolicy = previous;
+  };
+}
 
 afterEach(() => {
   vi.mocked(hostReadings).mockReset();
@@ -834,6 +849,103 @@ describe('starts follow project account capacity', () => {
         expect(text(t.out)).toContain(
           'every account with room projects over target',
         );
+    },
+  );
+
+  test('active routing launches and charges the selected account, and can defer a start', () => {
+    const restore = activeOutcomes({
+      claude: { ceilingPct: 0 },
+      antigravity: { ceilingPct: 0 },
+    });
+    try {
+      const debit = vi.spyOn(Router.prototype, 'started');
+      const t = setup({ events: [ready(4100)] });
+      t.deps.routes = ROUTES;
+      weeklyBudget(t.home, 40, 40);
+      recycle(t.deps, t.state);
+      const selected = ROUTES['backend-a']!.find(
+        (entry) => entry.provider === 'codex',
+      )!;
+      expect(runs(t.calls).map((call) => flag(call, '--provider'))).toEqual([
+        'codex/' + selected.model,
+      ]);
+      expect(debit).toHaveBeenCalledWith(
+        'backend-a',
+        expect.objectContaining({ entry: selected, account: 'codex' }),
+        'collector:recycle',
+      );
+      expect(
+        current(t.deps.paths).subjects['route:backend-a']?.fields.account,
+      ).toBe('codex');
+      debit.mockClear();
+      const blocked = setup({ events: [ready(4100)] });
+      recycle(blocked.deps, blocked.state);
+      expect(debit).not.toHaveBeenCalled();
+      expect(runs(blocked.calls)).toHaveLength(0);
+      expect(text(blocked.out)).toContain('within ceilings');
+      expect(
+        current(blocked.deps.paths).subjects['route:backend-a'],
+      ).toBeUndefined();
+    } finally {
+      restore();
+    }
+  });
+
+  test('active routing launches the role default and defers a limited first choice', () => {
+    const restore = activeOutcomes({});
+    try {
+      const t = setup({ events: [ready(4100)] });
+      // No backend-a route, but the reviewed default mode is still listed.
+      t.deps.routes = { 'backend-b': [SONNET] };
+      recycle(t.deps, t.state);
+      expect(runs(t.calls)).toHaveLength(1);
+      expect(text(t.out)).not.toContain('within ceilings');
+      const unreviewed = setup({ events: [ready(4100)] });
+      unreviewed.deps.routes = {};
+      recycle(unreviewed.deps, unreviewed.state);
+      expect(runs(unreviewed.calls)).toHaveLength(0);
+      expect(text(unreviewed.out)).toContain(
+        'provider is not in the reviewed list',
+      );
+      const limited = setup({ events: [ready(4100)] });
+      const pick = Router.prototype.builderRoute;
+      vi.spyOn(Router.prototype, 'builderRoute').mockImplementation(function (
+        this: Router,
+        role,
+        margin,
+      ) {
+        const route = pick.call(this, role, margin);
+        return route?.entry ? { ...route, room: false } : route;
+      });
+      recycle(limited.deps, limited.state);
+      expect(runs(limited.calls)).toHaveLength(0);
+      expect(text(limited.out)).toContain('limited route');
+    } finally {
+      restore();
+    }
+  });
+
+  test.each([true, false])(
+    'only local linked pull paths narrow evidence (foreign %s)',
+    (foreign) => {
+      const t = setup({
+        events: [
+          ready(4100),
+          {
+            subject: 'pr:900',
+            state: 'closed',
+            fields: {
+              fixedIssues: [4100],
+              foreign_head: foreign,
+              routingPaths: ['api'],
+            },
+          },
+        ],
+      });
+      recycle(t.deps, t.state);
+      expect(text(t.out)).toContain(
+        foreign ? 'paths unknown' : 'matching paths',
+      );
     },
   );
 
@@ -4049,6 +4161,7 @@ describe('the task runner starts nothing', () => {
       });
       recycle(t.deps, t.state);
       expect(runs(t.calls)).toEqual([]);
+      expect(text(t.out).includes('outcomes dry issue 4100:')).toBe(attempted);
       expect(text(t.out).includes('route: backend-a:')).toBe(attempted);
     },
   );
@@ -4378,6 +4491,24 @@ describe('the task runner starts nothing', () => {
     expect(text(t.out)).toContain(
       'not started: backend-b: 1 builder sessions run, the builder limit is 1 (maxBuilderSessions)',
     );
+  });
+
+  test('an active policy compares a handover once in dry mode and keeps its destination', () => {
+    const restore = activeOutcomes({ claude: { ceilingPct: 0 } });
+    try {
+      const t = revivalTick([], { events: [] });
+      recycle(t.deps, t.state);
+      expect(runs(t.calls).map((call) => flag(call, '--provider'))).toEqual([
+        SONNET.provider + '/' + SONNET.model,
+      ]);
+      const lines = t.out.filter((line) =>
+        line.startsWith('route: backend-a:'),
+      );
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('outcomes dry issue 4099:');
+    } finally {
+      restore();
+    }
   });
 
   test.each([false, true])(
@@ -5421,6 +5552,235 @@ describe('the task runner archives a finished session', () => {
     );
   });
 
+  function expiredCase(options: Options = {}) {
+    const t = setup({
+      events: [
+        {
+          ...ready(4099, { claimed_by: OLD_WRITER }),
+          claimUntil: '2026-12-10T09:00:00Z',
+        },
+      ],
+      sessions: [idle()],
+      cooldowns: only,
+      ...options,
+    });
+    const cwd = join(t.program, 'wt-old');
+    const sends = (id: string) =>
+      t.calls.filter((call) => call[1] === 'send' && call[2] === id);
+    const pass = () => recycle(t.deps, t.state);
+    return { ...t, cwd, sends, pass };
+  }
+
+  test.each([
+    'outside',
+    'checkout',
+    'mismatch',
+    'nonrepo',
+    'subdir',
+    'foreign gitdir',
+    'closed',
+    'peer',
+    'changed',
+    'moved',
+    'failed',
+    'dry',
+    'timeout',
+    'shortened',
+  ])('save request respects %s', (kind) => {
+    const t = expiredCase({
+      folder: kind === 'outside' || kind === 'checkout' ? kind : 'own',
+      sessions: [
+        idle({ status: kind === 'closed' ? 'closed' : 'idle' }),
+        ...(kind === 'peer' ? [idle({ id: NEW, status: 'running' })] : []),
+      ],
+      mode: kind === 'dry' ? 'dry' : 'on',
+    });
+    const cwd = t.cwd;
+    if (kind !== 'nonrepo')
+      execFileSync('git', ['init', '-q'], {
+        cwd: kind === 'subdir' ? t.program : cwd,
+      });
+    if (kind === 'foreign gitdir') {
+      const elsewhere = testTempDir('foreign-git-');
+      execFileSync(
+        'git',
+        ['init', '-q', '--separate-git-dir', join(elsewhere, 'git')],
+        { cwd: t.newTree },
+      );
+      writeFileSync(join(t.newTree, 'file'), 'work');
+    }
+    writeFileSync(join(cwd, 'work'), 'work');
+    let inspections = 0;
+    let attempts = 0;
+    const run = t.deps.run;
+    t.deps.run = (command, args, opts) => {
+      if (command === 'paseo' && args[0] === 'send' && args[1] === OLD) {
+        attempts++;
+        if (kind === 'failed')
+          return { code: 1, stdout: '', stderr: 'offline' };
+      }
+      const result = run(command, args, opts);
+      if (command === 'paseo' && args[0] === 'ls' && kind === 'foreign gitdir')
+        return { ...result, stdout: result.stdout.replaceAll(cwd, t.newTree) };
+      if (
+        command === 'paseo' &&
+        args[0] === 'ls' &&
+        (kind === 'shortened' || kind === 'mismatch')
+      )
+        return {
+          ...result,
+          stdout: result.stdout.replaceAll(
+            cwd,
+            kind === 'shortened' ? '~/' + relative(homedir(), cwd) : t.newTree,
+          ),
+        };
+      if (command === 'paseo' && args[0] === 'inspect' && args[1] === OLD) {
+        const row = JSON.parse(result.stdout) as Inspected;
+        if (kind === 'changed' && ++inspections === 2) row.UpdatedAt = NOW;
+        if (
+          kind === 'foreign gitdir' ||
+          (kind === 'moved' && ++inspections > 1)
+        )
+          row.Cwd = t.newTree;
+        return { ...result, stdout: JSON.stringify(row) };
+      }
+      return result;
+    };
+    t.pass();
+    expect(archives(t.calls)).toEqual([]);
+    expect(attempts).toBe(
+      ['shortened', 'failed', 'timeout'].includes(kind) ? 1 : 0,
+    );
+    if (kind === 'timeout' || kind === 'failed') {
+      t.pass();
+      expect(attempts).toBe(1);
+      expect(t.sends(LEAD)).toHaveLength(kind === 'failed' ? 1 : 0);
+      t.deps.now = () => new Date('2026-12-10T10:30:00Z');
+      t.pass();
+      t.pass();
+      expect(t.sends(LEAD)).toHaveLength(1);
+      expect(t.sends(LEAD)[0]?.[3]).toContain('BLOCKED:');
+      expect(attempts).toBe(1);
+    } else if (kind === 'changed') {
+      expect(t.sends(LEAD)).toHaveLength(0);
+      t.pass();
+      expect(attempts).toBe(1);
+      expect(t.sends(LEAD)).toHaveLength(0);
+    } else if (kind === 'dry') expect(t.sends(LEAD)).toHaveLength(0);
+    else if (kind !== 'shortened' && kind !== 'peer')
+      expect(t.sends(LEAD)).toHaveLength(1);
+  });
+
+  test('recovery ignores inherited Git overrides and disables repository fsmonitor and optional index writes', () => {
+    const t = expiredCase();
+    const cwd = t.cwd;
+    execFileSync('git', ['init', '-q'], { cwd });
+    const hook = join(cwd, 'monitor');
+    writeFileSync(hook, '#!/bin/sh\ntouch invoked\n', { mode: 0o755 });
+    execFileSync('git', ['config', 'core.fsmonitor', hook], { cwd });
+    execFileSync('git', ['add', 'monitor'], { cwd });
+    rmSync(join(cwd, 'invoked'), { force: true });
+    const index = join(cwd, '.git', 'index');
+    const before = readFileSync(index);
+    vi.stubEnv('GIT_DIR', join(t.program, 'wrong'));
+    vi.stubEnv('GIT_CONFIG_PARAMETERS', 'invalid');
+    try {
+      t.pass();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(t.sends(OLD)).toHaveLength(1);
+    expect(existsSync(join(cwd, 'invoked'))).toBe(false);
+    expect(readFileSync(index)).toEqual(before);
+    expect(existsSync(index + '.lock')).toBe(false);
+  });
+
+  test.each(['reassigned', 'new attempt', 'later', 'closed'])(
+    'wake under lock preserves %s claim',
+    (kind) => {
+      const t = setup({
+        events: [
+          {
+            ...ready(4099, {
+              claimed_by:
+                kind === 'reassigned' ? 'backend-b:1234abcd' : OLD_WRITER,
+            }),
+            state: kind === 'closed' ? 'closed' : 'open',
+            claimUntil:
+              kind === 'later'
+                ? '2026-12-10T16:00:00Z'
+                : '2026-12-10T11:00:00Z',
+          },
+        ],
+      });
+      appendLines(t.deps.paths, t.lines);
+      const before = current(t.deps.paths).subjects['issue:4099']!;
+      expect(
+        saveIdle(
+          t.deps,
+          'backend-a',
+          {
+            session: OLD,
+            issue: '4099',
+            claimedAt:
+              kind === 'new attempt' ? NOW : String(before.fields.claimed_at),
+          },
+          true,
+        ),
+      ).toBe(true);
+      const after = current(t.deps.paths).subjects['issue:4099']!;
+      expect(after.fields.claim_until).toBe(before.fields.claim_until);
+      expect(after.fields.claimed_by).toBe(before.fields.claimed_by);
+    },
+  );
+
+  test.each(['dirty', 'unpushed', 'reassigned'])(
+    'a stale collector after a wake protects %s work',
+    (kind) => {
+      const t = setup({
+        events: [
+          {
+            ...ready(4099, {
+              claimed_by:
+                kind === 'reassigned' ? 'backend-b:1234abcd' : OLD_WRITER,
+            }),
+            claimUntil: '2026-12-10T09:00:00Z',
+          },
+        ],
+        sessions: [idle({ updated: '2026-12-10T09:59:00Z' })],
+        cooldowns: only,
+      });
+      const cwd = join(t.program, 'wt-old');
+      execFileSync('git', ['init', '-q'], { cwd });
+      execFileSync('git', ['checkout', '-qb', 'backend-a/issue-4099'], {
+        cwd,
+      });
+      writeFileSync(join(cwd, 'work'), 'saved locally');
+      if (kind === 'unpushed') {
+        execFileSync('git', ['add', 'work'], { cwd });
+        execFileSync(
+          'git',
+          [
+            '-c',
+            'user.name=Test',
+            '-c',
+            'user.email=test@example.org',
+            'commit',
+            '-qm',
+            'local',
+          ],
+          { cwd },
+        );
+      }
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(archives(t.calls)).toEqual([]);
+      expect(text(t.out)).toContain('woke session:');
+      expect(text(t.out)).toContain(
+        'worktree ' + (kind === 'reassigned' ? 'dirty' : kind),
+      );
+    },
+  );
+
   test.each(['idle', 'closed'])(
     'a session %s with its claim past its TTL is finished, not wedged',
     (status) => {
@@ -5434,10 +5794,31 @@ describe('the task runner archives a finished session', () => {
         sessions: [idle({ status })],
         cooldowns: only,
       });
+      const cwd = join(t.program, 'wt-old');
+      execFileSync('git', ['init', '-q'], { cwd });
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.org',
+          'commit',
+          '--allow-empty',
+          '-qm',
+          'base',
+        ],
+        { cwd },
+      );
+      execFileSync(
+        'git',
+        ['push', '-q', '.', 'HEAD:refs/remotes/origin/main'],
+        { cwd },
+      );
       expect(recycle(t.deps, t.state)).toBe('done');
       expect(archives(t.calls)).toEqual([['paseo', 'archive', OLD]]);
       expect(text(t.out)).toContain(
-        'archived backend-a (3c7d9fd3): its task is finished: it holds no claim on issue 4099 (handed back, never taken, or past its TTL)',
+        'archived backend-a (3c7d9fd3): its task is finished: it holds no claim on issue 4099 (handed back, never taken, or past its TTL); worktree clean and pushed',
       );
     },
   );
@@ -9997,6 +10378,13 @@ describe('the task runner handles an idle claim without activity', () => {
     expect(sendsTo(t.calls, OLD)).toHaveLength(0);
     now = NOW;
     pass();
+    expect(
+      Date.parse(
+        String(
+          current(t.deps.paths).subjects['issue:4099']?.fields.claim_until,
+        ),
+      ),
+    ).toBe(Date.parse('2026-12-10T14:00:00Z'));
     expect(sendsTo(t.calls, OLD)).toHaveLength(1);
     expect(sendsTo(t.calls, OLD)[0]?.[3]).toContain(
       'crewmill-task release 4099',
@@ -13690,6 +14078,17 @@ describe('the soft cost limit', () => {
       const expected = {
         slot: 'backend-a',
         issue: '4099',
+        routing: {
+          account: 'codex',
+          effort: null,
+          startedAt: '2026-12-10T08:00:00Z',
+          role: 'backend',
+          size: 'unknown',
+          paths: [],
+          landedAt: null,
+          rounds: { g5: 0, g6: 0 },
+          ciFailures: 0,
+        },
         provider: 'codex',
         model,
         elapsedMs: 2 * 60 * 60_000,
@@ -13717,6 +14116,17 @@ describe('the soft cost limit', () => {
     expect(kept(t.home).finished[OLD]).toEqual({
       slot: 'backend-a',
       issue: '4099',
+      routing: {
+        account: 'claude',
+        effort: null,
+        startedAt: '2026-12-10T08:00:00Z',
+        role: 'backend',
+        size: 'unknown',
+        paths: [],
+        landedAt: null,
+        rounds: { g5: 0, g6: 0 },
+        ciFailures: 0,
+      },
       provider: 'claude',
       model: 'claude-sonnet-5-5',
       cost: 7.5,

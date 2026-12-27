@@ -180,6 +180,7 @@ export const COLLECTOR_FIELDS = new Set([
   'requestedChecks',
   'headAt',
   'requiredChecksMissing',
+  'routingPaths',
   'reviewGuarded',
   'reviewGates',
   // The required queue checks Mergify waits on for good (approved-waiting.ts).

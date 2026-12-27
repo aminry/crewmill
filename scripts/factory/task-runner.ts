@@ -952,6 +952,17 @@ export function slotPrompt(options: SlotPrompt): string {
 
 /** What a finished task session cost, kept for the median. */
 export interface TaskCost {
+  routing?: {
+    account: string | null;
+    effort: string | null;
+    startedAt: string;
+    role: string;
+    size: string;
+    paths: string[];
+    landedAt: string | null;
+    rounds: { g5: number; g6: number };
+    ciFailures: number;
+  };
   slot: string;
   issue: string | null;
   /** The provider and model Paseo lists for the session (`claude`, `claude-sonnet-5-5`), or null. */
@@ -1078,6 +1089,36 @@ const time = (value: unknown) =>
 const count = (value: unknown) =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
+function validRouting(value: unknown, at: string) {
+  if (!isRecord(value)) return false;
+  const label = (v: unknown) =>
+    typeof v === 'string' && v.length > 0 && v.length <= 500;
+  return (
+    Object.keys(value).length === 9 &&
+    (value.account === null || label(value.account)) &&
+    (value.effort === null || label(value.effort)) &&
+    label(value.role) &&
+    label(value.size) &&
+    Array.isArray(value.paths) &&
+    value.paths.length <= 100 &&
+    value.paths.every(
+      (path) => label(path) && path.length <= 120 && !path.includes('/'),
+    ) &&
+    time(value.startedAt) &&
+    Date.parse(String(value.startedAt)) <= Date.parse(at) &&
+    (value.landedAt === null ||
+      (time(value.landedAt) &&
+        Date.parse(String(value.landedAt)) >=
+          Date.parse(String(value.startedAt)) &&
+        Date.parse(String(value.landedAt)) <= Date.parse(at))) &&
+    isRecord(value.rounds) &&
+    Object.keys(value.rounds).length === 2 &&
+    count(value.rounds.g5) &&
+    count(value.rounds.g6) &&
+    count(value.ciFailures)
+  );
+}
+
 export const DIGEST_KEY =
   /^(?:cost|backstop):[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
@@ -1101,6 +1142,8 @@ export function parseCostBook(body: unknown): CostBook | null {
         (typeof one.cost === 'number' && Number.isFinite(one.cost))
       ) ||
       !time(one.at) ||
+      (one.routing !== undefined &&
+        !validRouting(one.routing, String(one.at))) ||
       (one.unpricedRequests !== undefined && !count(one.unpricedRequests)) ||
       (one.bundleMembers !== undefined &&
         (!Array.isArray(one.bundleMembers) ||
