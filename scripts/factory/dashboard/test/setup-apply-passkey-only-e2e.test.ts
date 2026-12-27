@@ -28,6 +28,8 @@ import {
   TAILNET_OWNER as OWNER,
   tailnetCall,
 } from './setup-apply-fixture.ts';
+import { bundle } from './bundle.ts';
+import { setupHtml } from './page.tsx';
 
 const key = makeKey('iphone', 'cred-apply-ruleset');
 const LEAD = '33333333-3333-4333-8333-333333333333';
@@ -211,6 +213,7 @@ describe('a passkey-only step from the lead session to the setup page', () => {
         access: { localPort: 0, ownerLogin: OWNER, tailnetHost: HOST },
         tailnetOrigin: ORIGIN,
         publicDir: join(import.meta.dirname, '../public'),
+        bundle,
         pollMs: 60_000,
         heartbeatMs: 60_000,
       });
@@ -227,14 +230,15 @@ describe('a passkey-only step from the lead session to the setup page', () => {
       );
       // The page shows the same plan the lead's run was refused.
       expect(shownStep?.digest).toBe(planned.digest);
-      const shown = JSON.parse(
-        (await tailnetCall(tailnet, '/api/setup')).body,
-      ) as { html: string };
-      expect(shown.html).toContain(
+      const shown = setupHtml(
+        JSON.parse((await tailnetCall(tailnet, '/api/setup')).body),
+        true,
+      );
+      expect(shown).toContain(
         `data-step="github-settings" data-digest="${planned.digest}"`,
       );
       // It says why the lead was refused: only the owner's passkey makes it.
-      expect(shown.html).toContain(
+      expect(shown).toContain(
         'it writes a repository ruleset, so a session never makes these changes; only the owner’s passkey or their own shell does.',
       );
 

@@ -285,6 +285,40 @@ describe('the command relay', () => {
     expect(ended.code).toBe(EXIT_REFUSED);
     expect(ended.err).toMatch(/no turn running on host b1/);
     expect(t.log()).toHaveLength(4);
+
+    // A turn whose CLI ended on its host with output still to hand over, and
+    // one sent SIGKILL that the supervisor still waits for: neither acts.
+    const at = new Date().toISOString();
+    for (const turn of [
+      { exitedAt: at },
+      { stopping: { at, why: 'timed-out' as const, killedAt: at } },
+    ]) {
+      const { id, token } = t.session('b1');
+      const live = await t.client('b1', token, 'crewmill-task', [
+        'show',
+        'pr:4',
+      ]);
+      expect(live.code).toBe(0);
+      t.store.update(id, (record) => ({
+        ...record,
+        turn: { ...record.turn!, ...turn },
+      }));
+      const after = await t.client('b1', token, 'crewmill-task', [
+        'show',
+        'pr:4',
+      ]);
+      expect(after.code, JSON.stringify(turn)).toBe(EXIT_REFUSED);
+      expect(after.err).toMatch(/no turn running on host b1/);
+    }
+    // One stopping at SIGTERM still finishes its commands.
+    const { id, token } = t.session('b1');
+    t.store.update(id, (record) => ({
+      ...record,
+      turn: { ...record.turn!, stopping: { at, why: 'interrupted' } },
+    }));
+    expect(
+      (await t.client('b1', token, 'crewmill-task', ['show', 'pr:4'])).code,
+    ).toBe(0);
   });
 
   test("runs as the session's record says, with no environment, folder or shell from the request", async () => {

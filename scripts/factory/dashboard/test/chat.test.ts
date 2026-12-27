@@ -20,11 +20,13 @@ import {
 import { projectFixture } from '../../test/project-fixture.ts';
 import { writeFixture } from '../fixture.ts';
 import { Chat, chatText, type ChatOptions } from '../src/chat.ts';
-import { renderChatLog, type ChatRoutes } from '../src/chat-view.ts';
+import type { ChatRoutes } from '../src/chat-view.ts';
+import { appOf, bootOf, chatHtml } from './page.tsx';
 import { createDashboard, type Dashboard } from '../src/http.ts';
 import { Store } from '../src/store.ts';
 import { NOW } from './fixtures/tonight.ts';
 import { makeAssertion, makeKey, ORIGIN, RP_ID } from './passkey-fixture.ts';
+import { bundle } from './bundle.ts';
 
 const ENTRY = { provider: 'claude', model: 'claude-opus-5-5', mode: 'auto' };
 const CLOCK = { now: NOW, timeZone: 'America/Los_Angeles' };
@@ -150,7 +152,11 @@ afterEach(async () => {
   dashboard = undefined;
 });
 
-async function serve(t: Installation, chat: Chat) {
+async function serve(
+  t: Installation,
+  chat: Chat,
+  override: Partial<ChatRoutes> = {},
+) {
   const data = join(t.root, 'data');
   writeFixture(data, false, 'tonight');
   const store = new Store({
@@ -160,13 +166,14 @@ async function serve(t: Installation, chat: Chat) {
     now: () => NOW,
   });
   dashboard = createDashboard({
-    projects: [{ id: '', store, chat: routes(chat) }],
+    projects: [{ id: '', store, chat: { ...routes(chat), ...override } }],
     access: {
       ownerLogin: 'owner@example.com',
       tailnetHost: RP_ID,
       localPort: 0,
     },
     publicDir: join(import.meta.dirname, '../public'),
+    bundle,
     pollMs: 60_000,
     heartbeatMs: 60_000,
   });
@@ -270,7 +277,7 @@ describe('the chat log', () => {
     expect(body.roles).toEqual(['lead', 'platform']);
     // The local page reads the conversation and sends nothing.
     expect(body.sendable).toBe(false);
-    const html = body.html as string;
+    const html = chatHtml(body, CLOCK);
     const shown = [
       'Turn 1',
       'You are the lead.',
@@ -293,7 +300,7 @@ describe('the chat log', () => {
     // Read again, nothing changed: the same version, and nothing read twice.
     const again = (await call(ports.local, '/api/chat?role=lead')).json();
     expect(again.version).toBe(body.version);
-    expect(again.html).toBe(html);
+    expect(chatHtml(again, CLOCK)).toBe(html);
     expect(html.split('Looking at main.').length).toBe(2);
   });
 
@@ -304,11 +311,11 @@ describe('the chat log', () => {
     const { chat } = chatFor(t);
     const view = chat.view('platform');
     expect(view.session?.id).toBe(t.builder);
-    expect(renderChatLog(view, CLOCK)).toContain('Claimed issue 7.');
-    expect(renderChatLog(view, CLOCK)).not.toContain('You are the lead.');
+    expect(chatHtml(view, CLOCK)).toContain('Claimed issue 7.');
+    expect(chatHtml(view, CLOCK)).not.toContain('You are the lead.');
     const g5 = chat.view('g5');
     expect(g5.session).toBeUndefined();
-    expect(renderChatLog(g5, CLOCK)).toContain(
+    expect(chatHtml(g5, CLOCK)).toContain(
       'The roster names no standalone g5 session',
     );
   });
@@ -329,15 +336,17 @@ describe('the chat log', () => {
     }));
     const { chat } = chatFor(t);
     const ports = await serve(t, chat);
-    const html = (await call(ports.local, '/api/chat?role=lead')).json()
-      .html as string;
-    expect(html).toContain(
-      'see &lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &lt;b&gt;this&lt;/b&gt;',
+    const html = chatHtml(
+      (await call(ports.local, '/api/chat?role=lead')).json(),
+      CLOCK,
     );
     expect(html).toContain(
-      '&lt;script&gt;alert(&quot;reply&quot;)&lt;/script&gt;\n**not markdown** either',
+      'see &lt;img src=x onerror=&quot;alert(1)&quot;> &amp; &lt;b>this&lt;/b>',
     );
-    expect(html).toContain('&lt;i&gt;no CLI&lt;/i&gt;');
+    expect(html).toContain(
+      '&lt;script>alert(&quot;reply&quot;)&lt;/script>\n**not markdown** either',
+    );
+    expect(html).toContain('&lt;i>no CLI&lt;/i>');
     expect(html).not.toMatch(/<(img|script|b|i|strong)\b/);
   });
 
@@ -348,7 +357,7 @@ describe('the chat log', () => {
     const body = (
       await call(ports.tailnet, '/api/chat?role=lead', { headers: TAILNET })
     ).json();
-    expect(body.html).toContain(
+    expect(chatHtml(body, CLOCK)).toContain(
       'This installation runs its sessions on Paseo, so the chat with the lead lives in the Paseo app.',
     );
     expect(body.sendable).toBe(false);
@@ -402,8 +411,8 @@ describe('sending from the chat page', () => {
       await call(ports.tailnet, '/api/chat?role=lead', { headers: TAILNET })
     ).json();
     expect(after.version).not.toBe(view.version);
-    expect(after.html).toMatch(
-      /chat-msg own"><p class="chat-who">You · <time[^>]*>[^<]*<\/time> · not read yet<\/p><p class="chat-text">what is left\?\nand &lt;b&gt;why&lt;\/b&gt;\?<\/p>/,
+    expect(chatHtml(after, CLOCK)).toMatch(
+      /chat-msg own"><p class="chat-who">You · <time[^>]*>[^<]*<\/time> · not read yet<\/p><p class="chat-text">what is left\?\nand &lt;b>why&lt;\/b>\?<\/p>/,
     );
     // Once a turn takes it, it is still the owner's, and the page following
     // the session shows how that turn ended.
@@ -672,18 +681,38 @@ describe('the chat view on the page', () => {
     const t = installation();
     const { chat } = chatFor(t);
     const ports = await serve(t, chat);
-    const tailnet = (await call(ports.tailnet, '/', { headers: TAILNET })).text;
-    expect(tailnet).toContain('<a href="#chat" data-view="chat">');
-    expect(tailnet).toContain('id="view-chat"');
-    expect(tailnet).toContain('<form class="chat-form" id="chat-form" hidden>');
-    expect(tailnet).toContain('/assets/chat.js?v=');
-    const local = (await call(ports.local, '/')).text;
-    expect(local).toContain('id="view-chat"');
-    expect(local).not.toContain('id="chat-form"');
+    const tailnetPage = (await call(ports.tailnet, '/', { headers: TAILNET }))
+      .text;
+    expect(bootOf(tailnetPage).config.chat).toEqual({ send: true });
+    const tailnet = appOf(tailnetPage, '/#chat');
+    expect(tailnet).toContain('aria-label="Lead chat"');
+    // The box shows once the chat says it is sendable (the send test below).
+    expect(tailnet).not.toContain('Sending a message needs your passkey');
+    const localPage = (await call(ports.local, '/')).text;
+    expect(bootOf(localPage).config.chat).toEqual({ send: false });
+    const local = appOf(localPage, '/#chat');
+    expect(local).toContain('aria-label="Lead chat"');
+    expect(local).not.toContain('class="chat-form"');
     expect(local).toContain(
-      `Sending a message needs your passkey, on <a href="${ORIGIN}/#chat">the tailnet page</a>.`,
+      `Sending a message needs your passkey, on <a href="${ORIGIN}/#chat" rel="noopener noreferrer">the tailnet page</a>.`,
     );
-    expect((await call(ports.local, '/assets/chat.js')).status).toBe(200);
+  });
+
+  test('links the tailnet page only at an https origin', async () => {
+    const t = installation();
+    const { chat } = chatFor(t);
+    for (const origin of ['javascript:alert(1)', 'http://mac.example.ts.net']) {
+      const ports = await serve(t, chat, { origin });
+      const page = (await call(ports.local, '/')).text;
+      expect(bootOf(page).config.tailnetOrigin).toBeUndefined();
+      const local = appOf(page, '/#chat');
+      expect(local).toContain(
+        'Sending a message needs your passkey, on the tailnet page.',
+      );
+      expect(local).not.toContain(origin);
+      await dashboard!.close();
+      dashboard = undefined;
+    }
   });
 });
 

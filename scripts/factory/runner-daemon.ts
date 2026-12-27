@@ -14,6 +14,7 @@ import {
   openSync,
   readSync,
   closeSync,
+  fstatSync,
   statfsSync,
 } from 'node:fs';
 import {
@@ -34,13 +35,20 @@ import {
 import { writeWhole } from './runtime/standalone/store.ts';
 import { sessionWork } from './session-work.ts';
 import { realRunner } from './runner.ts';
+import { REMOTE_TURN_LIMITS } from './runtime/standalone/remote-limits.ts';
 
 type Key = Pick<TurnRef, 'session' | 'n'>;
-/** What a poll asks of one turn: the output it holds, and the hashes of its `both` files it last agreed on. */
+/**
+ * Where the installation's copy of a turn's two streams ends, and how many
+ * bytes of each it asks for (`chunkBytes`); a poll without `limit` gets the
+ * least a poll asks for.
+ * The shared cursors identify the last agreed hashes of mirrored files.
+ */
 export type Cursor = {
   turn: Key;
   output: number;
   stderr: number;
+  limit?: number;
   shared?: SharedCursor[];
 };
 export type Request = { version: number } & (
@@ -54,17 +62,27 @@ export type Request = { version: number } & (
   | { op: 'relay-reset' }
 );
 
-function chunk(path: string, offset: number) {
+/**
+ * Up to `limit` bytes of a turn's stream from `offset`, and the stream's size
+ * now, so the installation can tell a CLI that has ended with output still to
+ * hand over from one whose output has all arrived.
+ */
+function chunk(path: string, offset: number, limit: number) {
   if (!Number.isSafeInteger(offset) || offset < 0)
     throw Error('invalid offset');
-  if (!existsSync(path)) return '';
+  if (!existsSync(path)) return { data: '', size: 0 };
   if (!lstatSync(path).isFile()) throw Error('invalid stream');
   const fd = openSync(path, 'r');
   try {
-    const bytes = Buffer.alloc(65536);
-    return bytes
-      .subarray(0, readSync(fd, bytes, 0, bytes.length, offset))
-      .toString('base64');
+    const size = fstatSync(fd).size;
+    const bytes = Buffer.alloc(Math.min(limit, Math.max(0, size - offset)));
+    const read = bytes.length
+      ? readSync(fd, bytes, 0, bytes.length, offset)
+      : 0;
+    return {
+      data: bytes.subarray(0, read).toString('base64'),
+      size: Math.max(size, offset + read),
+    };
   } finally {
     closeSync(fd);
   }
@@ -319,7 +337,7 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         return r.turns.map((cursor) => {
           if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor))
             return { data: { unavailable: true } };
-          const { turn, output, stderr, shared } = cursor;
+          const { turn, output, stderr, limit, shared } = cursor;
           try {
             const data = handle({
               version: 1,
@@ -327,6 +345,7 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
               turn,
               output,
               stderr,
+              ...(limit === undefined ? {} : { limit }),
               ...(shared === undefined ? {} : { shared }),
             });
             return { turn, output, stderr, data };
@@ -470,14 +489,27 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         return result;
       }
       case 'poll': {
+        const limit = r.limit ?? REMOTE_TURN_LIMITS.chunkMinBytes;
+        if (
+          !Number.isSafeInteger(limit) ||
+          limit < 1 ||
+          limit > REMOTE_TURN_LIMITS.chunkMaxBytes
+        )
+          throw Error('invalid limit');
         const dir = turnPath(r.turn.session, r.turn.n);
         check(join(dir, 'output.jsonl'));
         check(join(dir, 'stderr.log'));
         const asked = sharedCursors(r.shared);
+        // The state first: output a CLI writes as it ends is in the sizes read after.
+        const current = state(r.turn);
+        const output = chunk(join(dir, 'output.jsonl'), r.output, limit);
+        const stderr = chunk(join(dir, 'stderr.log'), r.stderr, limit);
         return {
-          ...state(r.turn),
-          output: chunk(join(dir, 'output.jsonl'), r.output),
-          stderr: chunk(join(dir, 'stderr.log'), r.stderr),
+          ...current,
+          output: output.data,
+          stderr: stderr.data,
+          outputSize: output.size,
+          stderrSize: stderr.size,
           ...(r.shared === undefined ? {} : { shared: changedShared(asked) }),
         };
       }

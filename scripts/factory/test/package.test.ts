@@ -106,7 +106,10 @@ describe('the tarball', () => {
       'scripts/factory/update.sh',
       'scripts/factory/setup/plan.schema.json',
       'scripts/factory/project.schema.json',
-      'scripts/factory/dashboard/public/client.js',
+      // The app's sources: the dashboard bundles them when it starts.
+      'scripts/factory/dashboard/ui/main.tsx',
+      'scripts/factory/dashboard/ui/style.css',
+      'scripts/factory/dashboard/src/bundle.ts',
     ])
       expect(files).toContain(needed);
     const refused = files.filter(
@@ -114,7 +117,7 @@ describe('the tarball', () => {
         /(^|\/)(test|tests|fixtures|testing|node_modules|\.factory)\//.test(
           file,
         ) ||
-        /\.test\.ts$|(^|\/)test_[^/]*\.py$/.test(file) ||
+        /\.test\.tsx?$|(^|\/)test_[^/]*\.py$/.test(file) ||
         file.startsWith('scripts/factory/example-project/') ||
         file.startsWith('scripts/factory/contract/') ||
         /^scripts\/factory\/dashboard\/(check[^/]*|fixture)\.ts$/.test(file) ||
@@ -201,6 +204,32 @@ describe('the installed command', () => {
         new RegExp(`^${MANIFEST.version.replaceAll('.', '\\.')}-[0-9a-f]{16}$`),
       ),
     ]);
+  });
+
+  test("the staged copy's check-runtime bundles the dashboard from the packed files and production dependencies", () => {
+    const { home, work } = user();
+    expect(crewmill(['--version'], { home, cwd: work }).status).toBe(0);
+    const cache = join(home, '.cache', 'crewmill-package');
+    const [stage] = readdirSync(cache);
+    // As update.sh checks a release: a UI file the tarball leaves out, or an
+    // import of a development-only package, fails the bundle here.
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        join(cache, stage!, 'scripts', 'factory', 'project-cli.ts'),
+        'check-runtime',
+      ],
+      {
+        cwd: work,
+        encoding: 'utf8',
+        timeout: 60_000,
+        env: { PATH: NODE_PATH, HOME: home },
+      },
+    );
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
   });
 
   test('crewmill setup --plan --json plans setup for the example project from the package', () => {

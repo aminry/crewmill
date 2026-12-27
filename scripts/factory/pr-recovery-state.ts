@@ -24,6 +24,7 @@ export type RecoveryNotice =
       /** The comment is an approval that lists fold-in items still to push (fold-in-hold.ts). */
       foldIns?: true;
     }
+  | { kind: 'checks-missing' | 'checks-not-requested' }
   | { kind: 'conflict' }
   /**
    * A draft's Self-check names another head than this one, and the change
@@ -116,6 +117,9 @@ export function recoveryMessage(recovery: PullRecovery): string {
       if (notice.foldIns)
         return `${notice.reviewer} approved ${url} at ${head} with fold-in items still to push: ${url}#issuecomment-${notice.comment}. The factory does not queue that head. ${recovery.handoff ? `Check whether the other required gate has answered before pushing. Fold in every [fold-in] item in that comment, push, then ask the re-review with crewmill review '${repo}#${number}' --head <your new head>; the factory queues it once every required gate approves.` : 'Check whether the other required gate has answered before pushing.'}`;
       return `${notice.reviewer} CHANGES for ${url} at ${head}: ${url}#issuecomment-${notice.comment}. ${recovery.handoff ? `Check whether the other required gate has answered before pushing. Fix every finding in that comment, push, then ask the re-review with crewmill review '${repo}#${number}' --head <your new head>; the factory queues it once every required gate approves.` : 'Check whether the other required gate has answered before pushing.'}`;
+    case 'checks-missing':
+    case 'checks-not-requested':
+      return `Checks were ${notice.kind === 'checks-missing' ? 'missing after a request' : 'never requested'} on ${url} at ${head}. Check the current runs and use crewmill-task request-checks pr:${number} if still needed.`;
     case 'conflict':
       return `${url} was approved at ${head} and now conflicts with ${PRODUCT.base}. Merge ${PRODUCT.base} into its branch, resolve the conflicts without other changes, push, then ask the re-review the review gates need with crewmill review '${repo}#${number}' --head <your new head>; the factory queues it once approved.`;
     case 'self-check':
@@ -149,7 +153,10 @@ export function readRecovery(value: unknown): PullRecovery | undefined {
       (notice.reviewer === 'G5' || notice.reviewer === 'G6') &&
       id(notice.comment) &&
       (notice.foldIns === undefined || notice.foldIns === true)) ||
-    (notice?.kind === 'conflict' && Object.keys(notice).length === 1) ||
+    ((notice?.kind === 'checks-missing' ||
+      notice?.kind === 'checks-not-requested' ||
+      notice?.kind === 'conflict') &&
+      Object.keys(notice).length === 1) ||
     (notice?.kind === 'self-check' &&
       Object.keys(notice).length === 2 &&
       (notice.stated === null ||
@@ -180,6 +187,15 @@ export function recoveryMatches(
 
 export function pullRecovery(pr: SubjectState): PullRecovery | undefined {
   const recovery = readRecovery(pr.fields.pr_recovery);
+  if (
+    (recovery?.notice.kind === 'checks-missing' ||
+      recovery?.notice.kind === 'checks-not-requested') &&
+    pr.fields.requestedChecks === 'success' &&
+    (pr.fields.requiredChecksMissing == null ||
+      (Array.isArray(pr.fields.requiredChecksMissing) &&
+        pr.fields.requiredChecksMissing.length === 0))
+  )
+    return;
   if (recovery?.notice.kind === 'changes') {
     const { reviewer, comment, foldIns } = recovery.notice;
     // A release from the lead, or a later approval without them, ends a

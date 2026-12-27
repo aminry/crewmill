@@ -42,6 +42,9 @@ Set `"reviewPolicy": null` to restore the repository's `review.policy` (or the l
 The patch also accepts `"notices"` for the lead-notice settings a project can also supply under `notices` in `.factory/project.yml`, such as `"reviewQueuedMin"`, the minutes a review request may stay queued before the lead is told why (an integer from 0 to 1440, default 60, where 0 turns the notice off).
 The same goes for `"runnerPoolWaitMin"`, the minutes a pull request's CI job may wait for a runner of a full self-hosted pool before its owner is told (an integer from 0 to 1440, default 30, where 0 turns the line off), and `"runnerPoolWaitMinByLabel"`, a pool's own limit by one of its runner labels, such as `{ "ci-heavy": 90 }`, where the smallest limit that applies to a job wins.
 Set an individual `notices` field to `null` to restore its default, or set `"notices": null` to restore all notice defaults.
+The patch also accepts `"watchRepairs"`, the switch for the watch job's lead-safe doctor repairs (also configurable under `watch.repairs` in `.factory/project.yml`): `"off"`, `"dry"` (the default, which logs what it would repair to `repairs.log` in the project home and changes nothing) or `"on"` (which applies them, logs each one and tells the lead).
+Set `"watchRepairs": null` to restore the project's value or the default.
+See [the watch job's repairs](../../scripts/factory/README.md#the-watch-jobs-repairs-crewmill-doctor---auto).
 The patch also accepts `"queueGate": { "waitLimitMinutes": 60, "maxCapacityWaitMinutes": 90 }` to override the queue gate's wait limit or capacity-wait excuse bound for the selected project.
 Set an individual `queueGate` field to `null` to restore its default, or set `"queueGate": null` to restore all queue gate defaults.
 The patch also accepts `"mainSafety": { "dueMinutes": 30, "dueLandings": 5, "revert": true }` to override the post-merge main safety-net cadence and automatic revert switch for the selected project.

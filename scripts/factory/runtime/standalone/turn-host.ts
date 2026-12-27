@@ -98,15 +98,27 @@ export interface TurnHost {
    * Whether each turn's CLI still runs, in order. Called once a tick, with no
    * turns too: a host also sends SIGKILL then to what a SIGTERM reached below
    * a stopped CLI once the grace period has passed, whatever its CLI did.
+   * A remote host also answers `missing` for a turn its runner does not know,
+   * `unavailable` for one it could not read, `draining` for a CLI that has
+   * ended with output still to hand over, and `output-cap` or `stderr-cap`
+   * for a turn whose stream passed its cap (remote-limits.ts).
    */
   poll(
     turns: readonly TurnRef[],
-  ): (boolean | 'missing' | 'draining' | 'unavailable')[];
+  ): (
+    | boolean
+    | 'missing'
+    | 'draining'
+    | 'unavailable'
+    | 'output-cap'
+    | 'stderr-cap'
+  )[];
   /**
    * Signal a running turn's process group and every process below its CLI. A
-   * SIGTERM's reach gets SIGKILL after the grace period (`poll`).
+   * SIGTERM's reach gets SIGKILL after the grace period (`poll`). A remote
+   * host answers whether its runner still sees the turn running.
    */
-  signal(turn: TurnRef, signal: 'SIGTERM' | 'SIGKILL'): void;
+  signal(turn: TurnRef, signal: 'SIGTERM' | 'SIGKILL'): boolean | void;
   /** A turn's CLI has ended: whatever it left in its group goes, when the host saw that CLI itself. */
   finish(turn: TurnRef): void;
   /** The process group leaders whose command line names a session's folder (adoption); throws when it cannot tell. */

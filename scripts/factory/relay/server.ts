@@ -451,6 +451,10 @@ export class Relay {
         continue;
       }
       const hash = record.turn?.relayTokenHash;
+      // A turn whose CLI has ended (only its output is still to come) or
+      // that was sent SIGKILL acts no more: a process of it that outlived
+      // either is refused, as once the supervisor stops waiting for it.
+      if (record.turn?.exitedAt || record.turn?.stopping?.killedAt) continue;
       if (
         hostOf(record) === host &&
         typeof hash === 'string' &&

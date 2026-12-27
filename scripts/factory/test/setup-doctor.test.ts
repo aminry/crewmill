@@ -16,12 +16,13 @@ import type { LoadedOwnerKeys } from '../passkey.ts';
 import { FACTORY, PRODUCT } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { checkRunnerExposure } from '../runner-exposure.ts';
-import { withAsyncLock } from '../lock.ts';
+import { LockBusyError, withAsyncLock } from '../lock.ts';
 import { eventProblem } from '../schema.ts';
 import { rosterPath } from '../seat-state.ts';
 import { doctorCommand, realEngineDeps } from '../setup/cli.ts';
 import {
   SETUP_LOCK,
+  runAutoRepairs,
   runDoctorSteps,
   type EngineDeps,
 } from '../setup/engine.ts';
@@ -147,6 +148,39 @@ function doctorDeps(
     },
   };
 }
+
+test('doctor still reports the project home when the holds directory is unreadable', async () => {
+  const { checkout, home } = world();
+  writeFileSync(join(home, 'recycle-held-workspaces'), 'invalid');
+  const { deps, out } = doctorDeps(
+    [createStateStep({ loadKeys: keys, checkout })],
+    home,
+    exposureRunner([]),
+  );
+  expect(await runDoctorSteps(deps)).toBe(0);
+  expect(out.join('\n')).toContain('unreadable workspace holds directory');
+  expect(out.join('\n')).toContain('project home ' + home);
+});
+
+test('doctor names a finished workspace held by recycle without failing setup', async () => {
+  const { checkout, home } = world();
+  const dir = join(home, 'recycle-held-workspaces');
+  mkdirSync(dir);
+  mkdirSync(join(dir, 'bad-entry'));
+  writeFileSync(
+    join(dir, 'ws-123456789abc'),
+    checkout + '\nRecycle held workspace ws-123456789abc: git push failed',
+  );
+  const { deps, out } = doctorDeps(
+    [createStateStep({ loadKeys: keys, checkout })],
+    home,
+    exposureRunner([]),
+  );
+  expect(await runDoctorSteps(deps)).toBe(0);
+  expect(out.join('\n')).toContain('ws-123456789abc: git push failed');
+  expect(out.join('\n')).toContain('unreadable workspace hold bad-entry');
+  expect(out.join('\n')).toContain('project home ' + home);
+});
 
 test("reports everything the doctor reported before steps, plus the state step's verify result, and changes nothing", async () => {
   const { checkout, home } = world();
@@ -534,7 +568,7 @@ esac`,
     'paseo',
     `case "$*" in
   "--version") echo '0.19.2' ;;
-  "provider models claude --json") echo '[{"id":"claude-opus-5-5"}]' ;;
+  "provider models claude --json") echo '[{"id":"claude-opus-5-6"}]' ;;
   "status --json") echo '{"pid":4242,"daemonVersion":"0.19.2","localDaemon":"running","providers":[{"provider":"claude","available":true,"error":null}]}' ;;
   "usage ls --refresh --json"|"usage ls --json") echo '[]' ;;
   "ls --json --background --global") echo '[]' ;;
@@ -665,11 +699,11 @@ esac`,
     '    seat state: not initialized',
     `    Paseo project: ${PRODUCT.paseoProjectId} (product.paseoProjectId)`,
     '    lead: none seated',
-    '    lead routes: antigravity-opus (antigravity/claude-opus-5-5, no account), opus (claude/claude-opus-5-5), astra (codex/gpt-6.2-astra, no account)',
+    '    lead routes: antigravity-opus (antigravity/claude-opus-5-5, no account), opus (claude/claude-opus-5-6), astra (codex/gpt-6.2-astra, no account)',
     '  changes: 2',
     `    1. run ${seat} init: initialize the private seat state`,
     `       creates ${home}/seat-state.json and ${home}/handover/`,
-    `    2. run ${seat} launch lead --model opus: start the lead session on claude/claude-opus-5-5 and seat it`,
+    `    2. run ${seat} launch lead --model opus: start the lead session on claude/claude-opus-5-6 and seat it`,
     '       starts a paid session through the runtime, in a local workspace on the product checkout',
     `       labels: team and role=lead; writes the Lead row of ${home}/roster.md`,
     // From the owner's shell the digest is shown, with no --approve needed.
@@ -779,7 +813,7 @@ esac`,
         options: [
           {
             value: 'opus',
-            label: 'claude/claude-opus-5-5 (account claude) - preset: opus',
+            label: 'claude/claude-opus-5-6 (account claude) - preset: opus',
           },
         ],
         suggestion: 'opus',
@@ -1043,4 +1077,235 @@ test('doctor refuses writes during discovery and after a failed confirmed repair
   }
   expect(refused).toHaveBeenCalledTimes(3);
   expect(run).toHaveBeenCalledOnce();
+});
+
+test('the watch pass reports lead-safe repairs dry and changes nothing', async () => {
+  const { deps, home, done } = repairWorld();
+  const before = snapshot(home);
+  const report = await runAutoRepairs(deps, 'dry');
+  expect(report).toEqual({
+    repairs: [
+      {
+        step: 'state',
+        check: 'lead-safe',
+        preview: 'restore lead-safe',
+        outcome: 'would',
+      },
+    ],
+    unchecked: [],
+    ownerOnly: [
+      {
+        step: 'state',
+        check: 'owner-only',
+        preview: 'restore owner-only',
+        outcome: 'would',
+      },
+    ],
+  });
+  expect(done.size).toBe(0);
+  expect(snapshot(home)).toEqual(before);
+});
+
+test('the watch pass applies only lead-safe repairs and logs each as the watch', async () => {
+  const { deps, done } = repairWorld();
+  const report = await runAutoRepairs(deps, 'on');
+  expect([...done]).toEqual(['lead-safe']);
+  expect(report.repairs).toEqual([
+    expect.objectContaining({ check: 'lead-safe', outcome: 'applied' }),
+  ]);
+  expect(report.ownerOnly).toHaveLength(1);
+  const events = readFileSync(factoryPaths(deps.env).log, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  expect(events).toHaveLength(1);
+  expect(eventProblem(events[0])).toBeUndefined();
+  expect(events[0]).toMatchObject({
+    by: 'collector:doctor',
+    subject: 'ref:doctor',
+    fields: {
+      step: 'state',
+      check: 'lead-safe',
+      access: 'lead-safe',
+      caller: 'watch',
+    },
+  });
+});
+
+test('the seated lead running the pass is recorded as the lead', async () => {
+  const { deps, done } = repairWorld();
+  deps.caller = { kind: 'lead', session: 'lead-session' };
+  expect((await runAutoRepairs(deps, 'on')).repairs).toEqual([
+    expect.objectContaining({ check: 'lead-safe', outcome: 'applied' }),
+  ]);
+  expect([...done]).toEqual(['lead-safe']);
+  const [event] = readFileSync(factoryPaths(deps.env).log, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  expect(event.fields.caller).toBe('lead');
+});
+
+test('a repair whose event record fails after it applied is a failure, not a deferral', async () => {
+  const { deps, done } = repairWorld();
+  // The event log cannot be appended to once the repair has made its change.
+  mkdirSync(factoryPaths(deps.env).log);
+  const report = await runAutoRepairs(deps, 'on');
+  expect([...done]).toEqual(['lead-safe']);
+  expect(report.repairs).toEqual([
+    expect.objectContaining({
+      check: 'lead-safe',
+      outcome: 'failed',
+      error: expect.stringContaining(
+        'the repair was applied, but its event log record failed',
+      ),
+    }),
+  ]);
+});
+
+test('the watch pass records no failed repair, refuses sessions and waits for a held lock', async () => {
+  const { deps, home, done } = repairWorld();
+  const step = deps.steps[0]!;
+  deps.steps = [
+    {
+      ...step,
+      verify: async (context) =>
+        (await step.verify(context)).map((check) => ({
+          ...check,
+          repair: {
+            ...check.repair!,
+            apply: async () => {
+              throw new Error('target moved');
+            },
+          },
+        })),
+    },
+  ];
+  const before = snapshot(home);
+  const report = await runAutoRepairs(deps, 'on');
+  expect(report.repairs).toEqual([
+    expect.objectContaining({
+      check: 'lead-safe',
+      outcome: 'failed',
+      error: 'Error: target moved',
+    }),
+  ]);
+  expect(snapshot(home)).toEqual(before);
+  deps.steps = [
+    {
+      ...step,
+      verify: async (context) =>
+        (await step.verify(context)).map((check) => ({
+          ...check,
+          repair: {
+            ...check.repair!,
+            apply: async () => {
+              throw new LockBusyError('recycle.lock is busy');
+            },
+          },
+        })),
+    },
+  ];
+  expect((await runAutoRepairs(deps, 'on')).repairs).toEqual([
+    expect.objectContaining({ check: 'lead-safe', outcome: 'deferred' }),
+  ]);
+  expect(snapshot(home)).toEqual(before);
+  deps.steps = [step];
+  await withAsyncLock(join(home, SETUP_LOCK), async () => {
+    const held = await runAutoRepairs(deps, 'on');
+    expect(held.busy).toBe(true);
+    expect(held.repairs).toEqual([]);
+  });
+  expect(done.size).toBe(0);
+  deps.caller = { kind: 'session', role: 'builder-a' };
+  await expect(runAutoRepairs(deps, 'dry')).rejects.toThrow('watch job');
+  expect(done.size).toBe(0);
+  expect(snapshot(home)).toEqual(before);
+});
+
+test('the watch pass says when the event log replay kept the work items from being checked', async () => {
+  const { checkout, home } = world();
+  const { deps } = doctorDeps(
+    [
+      createStateStep({
+        checkout,
+        repairsOnly: true,
+        loadKeys: () => ({
+          keys: [],
+          fetched: false,
+          error: 'could not read origin/main:scripts/factory/owner-keys.json',
+        }),
+      }),
+    ],
+    home,
+    () => {
+      throw new Error('no reads expected');
+    },
+  );
+  expect(await runAutoRepairs(deps, 'dry')).toEqual({
+    repairs: [],
+    unchecked: [
+      'state/event log: the event log replay failed, so no work item was checked: owner-keys: ERROR (could not read origin/main:scripts/factory/owner-keys.json)',
+    ],
+    ownerOnly: [],
+  });
+});
+
+test('the watch pass repairs a dependency line from the state step without its other checks', async () => {
+  const { checkout, home } = world();
+  const paths = factoryPaths({ FACTORY_HOME: home });
+  const { record } = await import('../state.ts');
+  record(paths, () => ({
+    by: 'collector:backlog',
+    op: 'set',
+    subject: 'issue:9',
+    state: 'open',
+    fields: { backlog: true, depends_on_unread: ['Depends on: 8'] },
+  }));
+  const calls: string[][] = [];
+  const run: Runner = (command, args) => {
+    calls.push([command, ...args]);
+    if (command === 'gh' && args[1]?.endsWith('/issues/9'))
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          number: 9,
+          title: 'Work',
+          body: 'Depends on: 8',
+          state: 'open',
+          labels: [{ name: PRODUCT.labels.task }],
+        }),
+      };
+    if (command === 'gh' && args.includes('PATCH'))
+      return { code: 0, stdout: '', stderr: '' };
+    throw new Error(`unexpected ${command} ${args.join(' ')}`);
+  };
+  const { deps } = doctorDeps(
+    [createStateStep({ checkout, loadKeys: keys, repairsOnly: true })],
+    home,
+    run,
+  );
+  const before = snapshot(home);
+  const dry = await runAutoRepairs(deps, 'dry');
+  expect(dry.repairs).toEqual([
+    expect.objectContaining({
+      step: 'state',
+      check: 'issue:9 dependency syntax',
+      outcome: 'would',
+    }),
+  ]);
+  expect(calls.filter((call) => call.includes('PATCH'))).toEqual([]);
+  expect(snapshot(home)).toEqual(before);
+  const on = await runAutoRepairs(deps, 'on');
+  expect(on.repairs).toEqual([expect.objectContaining({ outcome: 'applied' })]);
+  const writes = calls.filter((call) => call.includes('PATCH'));
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toContain('body=Depends on: #8');
+  // No runner exposure or checkout reads: only the issue and its edit.
+  expect(
+    calls.every(
+      (call) => call[0] === 'gh' && call.join(' ').includes('/issues/9'),
+    ),
+  ).toBe(true);
 });

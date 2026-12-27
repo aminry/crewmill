@@ -54,6 +54,7 @@ export default {
       return 2;
     }
     const { FACTORY } = await import('../project.ts');
+    const { contractDue } = await import('../contract-priority.ts');
     const { contractBuildEnv, takeTurn } = await import('../contract-runs.ts');
     const { enabledProjects, installationRoot, projectHome, readRegistry } =
       await import('../projects.ts');
@@ -118,7 +119,8 @@ export default {
       ...(turnHome && existsSync(turnHome)
         ? {
             turn: {
-              take: () => takeTurn(turnHome, 'pulls'),
+              take: () =>
+                contractDue(checked.root) ? null : takeTurn(turnHome, 'pulls'),
               retryMs: TURN_RETRY_MS,
               maxWaitMs: TURN_WAIT_MS,
               sleep: (ms: number) => void Atomics.wait(sleeper, 0, 0, ms),

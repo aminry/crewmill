@@ -1,7 +1,7 @@
 import { MAIN_HEALTH, OPS_HOOKS, REVIEW_SESSION_LIMITS } from './project.ts';
 import process from 'node:process';
 import { readQueueRuns } from './queue-runs.ts';
-import { contractForksLine } from './contract-runs.ts';
+import { contractForksLine, contractWaitLine } from './contract-runs.ts';
 import { contractTimesLines } from './contract-times.ts';
 import { queueGateStatusLine } from './auto-queue.ts';
 import { mainSafetyLine } from './main-safety.ts';
@@ -94,6 +94,7 @@ export function reportStatus(
       ? queueGateStatusLine(paths.root, now)
       : undefined,
     mainSafety: mainSafetyLine(paths.root),
+    contractWait: contractWaitLine(paths.root, now),
     contractForks: contractForksLine(paths.root),
     contractTimes: contractTimesLines(paths.root),
     mainHealth: MAIN_HEALTH ? mainHealthLine(paths.root, now) : undefined,

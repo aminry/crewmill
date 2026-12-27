@@ -16,6 +16,11 @@ import {
 import { join } from 'node:path';
 import type { Cursor, Request } from '../../runner-daemon.ts';
 import type { RemoteHost } from '../settings.ts';
+import {
+  chunkBytes,
+  REMOTE_TURN_LIMITS,
+  type RemoteTurnLimits,
+} from './remote-limits.ts';
 import type { HostPaths } from '../runtime.ts';
 import {
   checkSharedAnswer,
@@ -209,19 +214,28 @@ export function checkedRunnerHome(hello: unknown): string {
   return hello.home;
 }
 
-function bytes(value: unknown) {
-  if (typeof value !== 'string' || value.length > 87384)
+/** A stream's chunk from a poll answer: canonical base64 of at most `limit` bytes. */
+function bytes(value: unknown, limit: number) {
+  if (typeof value !== 'string' || value.length > 4 * Math.ceil(limit / 3))
     throw Error('invalid stream');
   const data = Buffer.from(value, 'base64');
-  if (data.length > 65536 || data.toString('base64') !== value)
+  if (data.length > limit || data.toString('base64') !== value)
     throw Error('invalid stream');
   return data;
+}
+
+/** A stream's size from a poll answer: at least what the installation holds and the chunk brings. */
+function streamSize(value: unknown, offset: number, chunk: Buffer) {
+  if (!Number.isSafeInteger(value) || (value as number) < offset + chunk.length)
+    throw Error('invalid stream size');
+  return value as number;
 }
 
 export function sshHost(
   name: string,
   store: SessionStore,
   call: Call,
+  limits: RemoteTurnLimits = REMOTE_TURN_LIMITS,
 ): TurnHost & { paths(): HostPaths } {
   let hello: { home: string; release?: string } | undefined;
   const absolute = (value: unknown): value is string =>
@@ -306,6 +320,7 @@ export function sshHost(
       });
       const size = (path: string) =>
         statSync(path, { throwIfNoEntry: false })?.size ?? 0;
+      const limit = chunkBytes(limits, turns.length);
       // A turn's `both` files, by their host paths, and what was last agreed on.
       const mirrors = turns.map((t) => {
         const asked = new Map<string, string>();
@@ -328,6 +343,7 @@ export function sshHost(
         return {
           turn: { session, n },
           output: size(paths[i]![0]),
+          limit,
           stderr: size(paths[i]![1]),
           ...(shared.length ? { shared } : {}),
         };
@@ -353,10 +369,14 @@ export function sshHost(
           throw Error('invalid poll key or offset');
         if (item.data.unavailable === true) return 'unavailable' as const;
         if (item.data.missing === true) return 'missing' as const;
+        const output = bytes(item.data.output, limit);
+        const stderr = bytes(item.data.stderr, limit);
         return {
           running: item.data.running as boolean,
-          output: bytes(item.data.output),
-          stderr: bytes(item.data.stderr),
+          output,
+          stderr,
+          outputSize: streamSize(item.data.outputSize, expected.output, output),
+          stderrSize: streamSize(item.data.stderrSize, expected.stderr, stderr),
           shared: checkSharedAnswer(
             item.data.shared,
             new Set(mirrors[i]!.asked.keys()),
@@ -365,19 +385,35 @@ export function sshHost(
       });
       return chunks.map((chunk, i) => {
         if (typeof chunk === 'string') return chunk;
-        const { running, output, stderr, shared } = chunk;
+        const { running, output, stderr, outputSize, stderrSize, shared } =
+          chunk;
+        // A stream past its cap keeps none of this answer: what it holds
+        // stays, and the turn is stopped (docs/plans/remote-runtime.md,
+        // "Bounds on a remote turn").
+        if (outputSize > limits.outputBytes) return 'output-cap' as const;
+        if (stderrSize > limits.stderrBytes) return 'stderr-cap' as const;
         const [out, err] = paths[i]!;
         appendFileSync(out, output, { mode: 0o600 });
         appendFileSync(err, stderr, { mode: 0o600 });
         if (shared.length) takeShared(turns[i]!, mirrors[i]!, shared);
         if (running) return true;
-        return output.length === 65536 || stderr.length === 65536
+        const cursor = cursors[i]!;
+        return cursor.output + output.length < outputSize ||
+          cursor.stderr + stderr.length < stderrSize
           ? ('draining' as const)
           : false;
       });
     },
     signal({ session, n }, signal) {
-      call({ version: 1, op: 'signal', turn: { session, n }, signal });
+      const answer = call({
+        version: 1,
+        op: 'signal',
+        turn: { session, n },
+        signal,
+      });
+      if (!object(answer) || typeof answer.running !== 'boolean')
+        throw Error('invalid signal answer');
+      return answer.running;
     },
     finish() {
       /* runner settles the group before answering */

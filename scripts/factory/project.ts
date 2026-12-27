@@ -12,6 +12,7 @@ import {
   effectiveProjectConfig,
   mainSafetySettings,
   mainSafetySuiteRoots,
+  watchRepairMode,
   noticeSettings,
   operationsPath,
   readOperations,
@@ -556,6 +557,8 @@ export const TASK_PROJECT = {
 };
 
 export const WATCH_ROUTE_OVERRIDES = config.watch?.routes ?? {};
+/** Whether the watch job runs lead-safe doctor repairs: off, dry or on. */
+export const WATCH_REPAIRS = watchRepairMode(config);
 
 export const DEPLOYMENT_SETTINGS = {
   stagingHealth: Boolean(PRODUCT.health?.staging),

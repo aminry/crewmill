@@ -2210,6 +2210,485 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
     expect(t.store.read(id).turn?.n).toBe(2);
   });
 
+  // The bounds on a remote turn (docs/plans/remote-runtime.md, "Bounds on a
+  // remote turn"): a host that answers that a turn still runs, or that hands
+  // over output, for ever, holds neither a slot nor the installation's disk.
+  const onlyHost = { ...buildHost, maxTurns: 1 };
+  const placeTwo = (t: ReturnType<typeof setup>) => {
+    writeInstallationSettings(
+      t.home,
+      { runtime: 'standalone', hosts: [onlyHost] },
+      t.env,
+    );
+    const start = (prompt: string) =>
+      t.runtime().start({
+        role: 'reviewer',
+        entry,
+        workspace: t.work,
+        prompt,
+        host: onlyHost.name,
+      }).id!;
+    return [start('first'), start('second')] as const;
+  };
+
+  test('a turn that outlives SIGKILL holds its session after the kill grace, frees its slot, and keeps its stop key until the host answers', () => {
+    const t = setup();
+    const [stuck, other] = placeTwo(t);
+    let now = new Date();
+    let down = false;
+    // The sessions whose turn the runner answers still runs after a SIGKILL.
+    const ignores = new Set([stuck]);
+    const signals: string[] = [];
+    const call: RemoteCall = (request) => {
+      if (down) throw Error('offline');
+      switch (request.op) {
+        case 'hello':
+          return { version: 1, home: t.work };
+        case 'start':
+          return { pid: 100 };
+        case 'batch':
+          return request.turns.map((cursor) => ({
+            ...cursor,
+            data: {
+              running: true,
+              output: '',
+              stderr: '',
+              outputSize: cursor.output,
+              stderrSize: cursor.stderr,
+            },
+          }));
+        case 'signal':
+          signals.push(`${request.turn.session} ${request.signal}`);
+          return { pid: 100, running: ignores.has(request.turn.session) };
+      }
+      throw Error('unexpected request');
+    };
+    const create = () =>
+      new Supervisor({
+        home: t.home,
+        now: () => now,
+        say: () => {},
+        stopGraceMs: 10_000,
+        remoteCall: () => call,
+      });
+    const supervisor = create();
+    supervisor.tick();
+    expect(t.store.read(stuck).turn?.n).toBe(1);
+    expect(t.store.read(other).turn).toBeUndefined();
+    const deadline = Date.parse(t.store.read(stuck).turn!.deadline);
+    now = new Date(deadline);
+    supervisor.tick();
+    now = new Date(deadline + 10_000);
+    supervisor.tick();
+    expect(signals).toEqual([`${stuck} SIGTERM`, `${stuck} SIGKILL`]);
+    expect(t.store.read(stuck).turn?.stopping?.killedAt).toBe(
+      now.toISOString(),
+    );
+    // A restart neither renews the kill grace nor ends it early.
+    const restarted = create();
+    now = new Date(deadline + 10_000 + 59_999);
+    restarted.tick();
+    expect(t.store.read(stuck).turn?.n).toBe(1);
+    expect(t.store.read(other).turn).toBeUndefined();
+
+    now = new Date(deadline + 10_000 + 60_000);
+    restarted.tick();
+    const held = t.store.read(stuck);
+    expect(held.turn).toBeUndefined();
+    expect(held).toMatchObject({
+      status: 'failed',
+      pendingStop: 1,
+      held: 'turn 1 still ran on host build-1 60 seconds after SIGKILL: stopped waiting for it',
+      lastTurn: { n: 1, outcome: 'lost' },
+    });
+    expect(
+      t
+        .runtime()
+        .list()
+        .find((r) => r.id === stuck)?.status,
+    ).toBe('error');
+    expect(readFileSync(t.store.logPath(stuck), 'utf8')).toContain(
+      'turn 1 lost: turn 1 still ran on host build-1 60 seconds after SIGKILL',
+    );
+    expect(t.store.inbox(stuck).map((m) => m.message.text)).toEqual(['first']);
+    // The freed slot goes to the other session in the same tick.
+    expect(t.store.read(other).turn?.n).toBe(1);
+
+    // The stop key: SIGKILL to it at the next tick, and again once a kill
+    // grace while the host answers that the turn still runs.
+    signals.length = 0;
+    restarted.tick();
+    restarted.tick();
+    expect(signals).toEqual([`${stuck} SIGKILL`]);
+    expect(t.store.read(stuck).pendingStop).toBe(1);
+    now = new Date(now.getTime() + 60_000);
+    restarted.tick();
+    expect(signals).toEqual([`${stuck} SIGKILL`, `${stuck} SIGKILL`]);
+    // An unreachable host keeps the key for the reconnect.
+    now = new Date(now.getTime() + 60_000);
+    down = true;
+    restarted.tick();
+    expect(t.store.read(stuck).pendingStop).toBe(1);
+    down = false;
+    ignores.delete(stuck);
+    restarted.tick();
+    expect(signals).toHaveLength(3);
+    expect(t.store.read(stuck).pendingStop).toBeUndefined();
+    expect(readFileSync(t.store.logPath(stuck), 'utf8')).toContain(
+      'turn 1: host build-1 answers that it no longer runs',
+    );
+  });
+
+  test('a host whose every signal fails still meets the kill grace, and its stop key waits for an answer', () => {
+    const t = setup();
+    const [stuck, other] = placeTwo(t);
+    let now = new Date();
+    const lines: string[] = [];
+    let answer: unknown = 'not an answer';
+    const supervisor = new Supervisor({
+      home: t.home,
+      now: () => now,
+      say: (line) => lines.push(line),
+      stopGraceMs: 10_000,
+      remoteCall: () => (request) => {
+        switch (request.op) {
+          case 'hello':
+            return { version: 1, home: t.work };
+          case 'start':
+            return { pid: 100 };
+          case 'batch':
+            return request.turns.map((cursor) => ({
+              ...cursor,
+              data: {
+                running: true,
+                output: '',
+                stderr: '',
+                outputSize: cursor.output,
+                stderrSize: cursor.stderr,
+              },
+            }));
+          case 'signal':
+            return answer;
+        }
+        throw Error('unexpected request');
+      },
+    });
+    supervisor.tick();
+    const deadline = Date.parse(t.store.read(stuck).turn!.deadline);
+    now = new Date(deadline);
+    supervisor.tick();
+    expect(t.store.read(stuck).turn?.stopping?.at).toBe(now.toISOString());
+    now = new Date(deadline + 10_000);
+    supervisor.tick();
+    expect(t.store.read(stuck).turn?.stopping?.killedAt).toBe(
+      now.toISOString(),
+    );
+    expect(
+      lines.filter((line) => line.includes('invalid signal answer')),
+    ).toEqual([
+      `session ${stuck} on host build-1: SIGTERM to turn 1 failed: invalid signal answer`,
+      `session ${stuck} on host build-1: SIGKILL to turn 1 failed: invalid signal answer`,
+    ]);
+    now = new Date(deadline + 70_000);
+    supervisor.tick();
+    expect(t.store.read(stuck)).toMatchObject({
+      pendingStop: 1,
+      held: 'turn 1 still ran on host build-1 60 seconds after SIGKILL: stopped waiting for it',
+    });
+    expect(t.store.read(other).turn?.n).toBe(1);
+    // A malformed answer to the stop key keeps it.
+    supervisor.tick();
+    expect(t.store.read(stuck).pendingStop).toBe(1);
+    answer = { pid: 100, running: false };
+    supervisor.tick();
+    expect(t.store.read(stuck).pendingStop).toBeUndefined();
+  });
+
+  test('an endless full stream stops at its cap with what arrived kept, and the runner kills it through the stop key', async () => {
+    const t = setup();
+    const [endless, other] = placeTwo(t);
+    const handle = handler(t.work, 100);
+    const cli = join(t.work, 'cli');
+    standIn(
+      cli,
+      `#!/bin/sh
+case "$(cat)" in
+  *first*) while :; do head -c 32768 /dev/zero | tr '\\000' ' '; echo; sleep 0.02; done ;;
+esac
+echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"result":"done"}'
+`,
+    );
+    const cap = 256 * 1024;
+    let stops = 0;
+    const supervisor = new Supervisor({
+      home: t.home,
+      command: () => cli,
+      say: () => {},
+      remoteLimits: { outputBytes: cap, killGraceMs: 100 },
+      remoteCall: () => (request) => {
+        if (request.op === 'signal') stops++;
+        return handle(request);
+      },
+    });
+    try {
+      await until(supervisor, () => !!t.store.read(endless).held);
+      const record = t.store.read(endless);
+      expect(record.turn).toBeUndefined();
+      expect(record.held).toBe(
+        'turn 1 on host build-1 wrote more than the 256 KiB cap on its output.jsonl: stopped it and kept what arrived',
+      );
+      // Bounded: no byte past the cap, and every byte kept is the runner's own.
+      const kept = readFileSync(
+        join(t.store.turnPath(endless, 1), 'output.jsonl'),
+      );
+      expect(kept.length).toBeGreaterThan(0);
+      expect(kept.length).toBeLessThanOrEqual(cap);
+      const spool = join(t.work, 'sessions', endless, 'turns', '1');
+      expect(
+        readFileSync(join(spool, 'output.jsonl'))
+          .subarray(0, kept.length)
+          .equals(kept),
+      ).toBe(true);
+      // The other session gets the slot and completes; the stop key reaches the
+      // runner, which kills the endless CLI and says so.
+      await until(
+        supervisor,
+        () =>
+          t.store.read(other).lastTurn?.outcome === 'completed' &&
+          t.store.read(endless).pendingStop === undefined,
+      );
+      expect(stops).toBeGreaterThan(0);
+      const pid = Number(readFileSync(join(spool, 'pid'), 'utf8'));
+      expect(pid).toBe(-1);
+      const size = statSync(join(spool, 'output.jsonl')).size;
+      await sleep(200);
+      expect(statSync(join(spool, 'output.jsonl')).size).toBe(size);
+      expect(
+        statSync(join(t.store.turnPath(endless, 1), 'output.jsonl')).size,
+      ).toBe(kept.length);
+    } finally {
+      // Never leave the endless CLI running, whatever failed.
+      try {
+        handle({
+          version: 1,
+          op: 'signal',
+          turn: { session: endless, n: 1 },
+          signal: 'SIGKILL',
+        });
+      } catch {
+        // Never started.
+      }
+    }
+  });
+
+  test('a large turn that completes at its deadline drains past it and frees its slot meanwhile', async () => {
+    const t = setup();
+    const [large, other] = placeTwo(t);
+    const handle = handler(t.work, 100);
+    const cli = join(t.work, 'cli');
+    // Over 3 MiB of output lines, more than three polls' worth, then a result.
+    standIn(
+      cli,
+      `#!/bin/sh
+cat >/dev/null
+i=0
+while [ $i -lt 50 ]; do head -c 65536 /dev/zero | tr '\\000' ' '; echo; i=$((i+1)); done
+echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"result":"done"}'
+`,
+    );
+    let now = new Date();
+    const supervisor = new Supervisor({
+      home: t.home,
+      command: () => cli,
+      now: () => now,
+      say: () => {},
+      remoteCall: () => handle,
+    });
+    supervisor.tick();
+    const turn = t.store.read(large).turn!;
+    expect(turn.n).toBe(1);
+    const spool = join(t.work, 'sessions', large, 'turns', '1');
+    for (let i = 0; i < 400; i++) {
+      const output = join(spool, 'output.jsonl');
+      if (
+        existsSync(output) &&
+        readFileSync(output, 'utf8').includes('"result"')
+      )
+        break;
+      await sleep(25);
+    }
+    await sleep(100);
+    // The CLI ended at its deadline, with most of its output still on the
+    // runner: no stop, and the turn drains.
+    now = new Date(Date.parse(turn.deadline));
+    supervisor.tick();
+    expect(t.store.read(large).turn).toMatchObject({
+      n: 1,
+      exitedAt: now.toISOString(),
+    });
+    expect(t.store.read(large).turn?.stopping).toBeUndefined();
+    // Its slot is free at once: the other session starts beside it.
+    expect(t.store.read(other).turn?.n).toBe(1);
+    for (let i = 0; i < 20 && t.store.read(large).turn; i++) {
+      now = new Date(now.getTime() + 1000);
+      supervisor.tick();
+    }
+    expect(t.store.read(large)).toMatchObject({
+      status: 'idle',
+      costUsd: 0.01,
+      lastTurn: { n: 1, outcome: 'completed' },
+    });
+    expect(t.store.read(large).held).toBeUndefined();
+    for (const file of ['output.jsonl', 'stderr.log'])
+      expect(
+        readFileSync(join(t.store.turnPath(large, 1), file)).equals(
+          readFileSync(join(spool, file)),
+        ),
+      ).toBe(true);
+    expect(statSync(join(spool, 'output.jsonl')).size).toBeGreaterThan(
+      3 * 1024 * 1024,
+    );
+    expect(readFileSync(t.store.logPath(large), 'utf8')).not.toContain(
+      'SIGTERM',
+    );
+    // The other session's turn ends too, so no CLI outlives the test.
+    for (let i = 0; i < 400 && !t.store.read(other).lastTurn; i++) {
+      now = new Date(now.getTime() + 1000);
+      supervisor.tick();
+      await sleep(25);
+    }
+    expect(t.store.read(other).lastTurn?.outcome).toBe('completed');
+  });
+
+  test('a host that never finishes handing over an ended turn holds it after the drain grace, which a restart does not renew', () => {
+    const t = setup();
+    const [draining, other] = placeTwo(t);
+    let now = new Date();
+    let flip = false;
+    const call: RemoteCall = (request) => {
+      switch (request.op) {
+        case 'hello':
+          return { version: 1, home: t.work };
+        case 'start':
+          return { pid: 100 };
+        case 'batch':
+          // Ended, with always one chunk more to come; or, contradicting
+          // itself, running again.
+          return request.turns.map((cursor) => ({
+            ...cursor,
+            data:
+              cursor.turn.session === draining
+                ? {
+                    running: flip,
+                    output: Buffer.alloc(10).toString('base64'),
+                    stderr: '',
+                    outputSize: cursor.output + 20,
+                    stderrSize: cursor.stderr,
+                  }
+                : {
+                    running: true,
+                    output: '',
+                    stderr: '',
+                    outputSize: cursor.output,
+                    stderrSize: cursor.stderr,
+                  },
+          }));
+        case 'signal':
+          return { pid: 100, running: false };
+      }
+      throw Error('unexpected request');
+    };
+    const supervisor = () =>
+      new Supervisor({
+        home: t.home,
+        now: () => now,
+        say: () => {},
+        remoteCall: () => call,
+      });
+    supervisor().tick();
+    expect(t.store.read(other).turn).toBeUndefined();
+    const started = now.getTime();
+    now = new Date(started + 1000);
+    supervisor().tick();
+    expect(t.store.read(draining).turn?.exitedAt).toBe(now.toISOString());
+    expect(t.store.read(other).turn?.n).toBe(1);
+    flip = true;
+    now = new Date(started + 1000 + 15 * 60_000 - 1);
+    supervisor().tick();
+    expect(t.store.read(draining).turn?.n).toBe(1);
+    flip = false;
+    now = new Date(started + 1000 + 15 * 60_000);
+    supervisor().tick();
+    const held = t.store.read(draining);
+    expect(held.turn).toBeUndefined();
+    expect(held).toMatchObject({
+      status: 'failed',
+      held: 'turn 1 ended on host build-1, but the rest of its output did not arrive within 15 minutes: stopped waiting for it',
+      pendingStop: 1,
+    });
+    // What arrived stays.
+    expect(
+      statSync(join(t.store.turnPath(draining, 1), 'output.jsonl')).size,
+    ).toBeGreaterThan(0);
+    supervisor().tick();
+    expect(t.store.read(draining).pendingStop).toBeUndefined();
+    expect(t.store.read(other).turn?.n).toBe(1);
+  });
+
+  test('an offline host gets the full drain grace when the CLI ends at its deadline', () => {
+    const t = setup();
+    const [id] = placeTwo(t);
+    let now = new Date();
+    let offline = false;
+    const call: RemoteCall = (request) => {
+      if (offline) throw Error('offline');
+      switch (request.op) {
+        case 'hello':
+          return { version: 1, home: t.work };
+        case 'start':
+          return { pid: 100 };
+        case 'batch':
+          return request.turns.map((cursor) => ({
+            ...cursor,
+            data: {
+              running: false,
+              output: '',
+              stderr: '',
+              outputSize: cursor.output + 1,
+              stderrSize: cursor.stderr,
+            },
+          }));
+      }
+      throw Error('unexpected request');
+    };
+    const supervisor = new Supervisor({
+      home: t.home,
+      now: () => now,
+      say: () => {},
+      remoteCall: () => call,
+    });
+    supervisor.tick();
+    const deadline = Date.parse(t.store.read(id).turn!.deadline);
+    now = new Date(deadline);
+    supervisor.tick();
+    expect(t.store.read(id).turn?.exitedAt).toBe(now.toISOString());
+    offline = true;
+    for (const elapsed of [10 * 60_000, 15 * 60_000 - 1]) {
+      now = new Date(deadline + elapsed);
+      supervisor.tick();
+      expect(t.store.read(id).turn?.n).toBe(1);
+      expect(t.store.read(id).held).toBeUndefined();
+    }
+    now = new Date(deadline + 15 * 60_000);
+    supervisor.tick();
+    expect(t.store.read(id).turn).toBeUndefined();
+    expect(t.store.read(id)).toMatchObject({
+      held: 'host-unreachable',
+      pendingStop: 1,
+      status: 'failed',
+    });
+  });
+
   test('settings parse errors pause remote placement until the settings file is restored', () => {
     const t = setup();
     writeInstallationSettings(
@@ -2286,7 +2765,13 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
           return request.turns.map((cursor, i) => ({
             ...cursor,
             data: i
-              ? { running: true, output: '', stderr: '' }
+              ? {
+                  running: true,
+                  output: '',
+                  stderr: '',
+                  outputSize: 0,
+                  stderrSize: 0,
+                }
               : { missing: true },
           }));
         }

@@ -65,13 +65,7 @@ export function landingsOf(log: string): Landing[] {
   return landings.reverse();
 }
 
-/** How a train subject's id reads to a person: `pr-N` and `qN` are no train. */
-export function trainName(id: string): string {
-  if (id.startsWith('pr-')) return `#${id.slice(3)}`;
-  // A merge queue draft that is open, by its own pull request number.
-  if (/^q\d+$/.test(id)) return `Queue #${id.slice(1)}`;
-  return `Train ${id}`;
-}
+export { trainName } from './train-name.ts';
 
 /** Newer is higher; every queue draft is newer than every numbered train. */
 export function trainOrder(id: string): number {

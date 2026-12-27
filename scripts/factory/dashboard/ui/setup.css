@@ -1,0 +1,369 @@
+/*
+ * The setup page: the project's setup plan, one sheet per step. Every string
+ * in it comes from the plan, so long names and lines wrap rather than spill,
+ * and a preview, an error or a run's output scrolls inside its own block.
+ */
+
+.view-setup {
+  max-width: 860px;
+  margin: 0 auto;
+}
+.setup-refresh svg.lucide {
+  color: var(--muted);
+}
+.setup-refresh:hover:not(:disabled) svg.lucide {
+  color: inherit;
+}
+.setup-refresh[aria-busy='true'] {
+  cursor: progress;
+}
+.setup-lede {
+  max-width: 46rem;
+  margin-bottom: 20px;
+  font-size: 14.5px;
+}
+.setup-lede,
+.setup-age,
+.setup-status span,
+.setup-steps {
+  overflow-wrap: anywhere;
+}
+.setup-command > span {
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------- status and plan age */
+
+.setup-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 14px;
+  color: var(--muted);
+}
+.setup-status > span:not(.mark) {
+  min-width: 0;
+}
+.setup-refused {
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--red-wash);
+  color: var(--red);
+  font-size: 13px;
+}
+.setup-refused .mark {
+  margin-top: 4px;
+}
+.setup-age {
+  margin-bottom: 16px;
+  color: var(--muted);
+}
+.setup-error {
+  margin: 0;
+  font-size: 14px;
+}
+.setup-error > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.setup-detail {
+  max-height: 24rem;
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--sunk);
+  color: var(--ink);
+  font: 400 12.5px/1.55 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+
+/* --------------------------------------------------------------- steps */
+
+.setup-steps {
+  display: grid;
+  gap: 16px;
+}
+.setup-step {
+  min-width: 0;
+}
+.setup-step-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px 14px;
+  padding: 18px 24px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.setup-n {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--wash);
+  color: var(--accent);
+  font: 700 13px/1 var(--ui);
+}
+.setup-step-title {
+  min-width: 0;
+}
+.setup-step-title h3 {
+  font: 650 17px/1.35 var(--display);
+  letter-spacing: -0.015em;
+  text-wrap: pretty;
+}
+.setup-step-title p {
+  margin-top: 2px;
+  font-size: 12px;
+}
+.setup-step-head .chip {
+  justify-self: start;
+  margin-top: 3px;
+}
+.setup-waiting {
+  background: var(--amber-wash);
+  border-color: transparent;
+  color: var(--amber);
+}
+.setup-done {
+  background: var(--mint-wash);
+  border-color: transparent;
+  color: var(--ink);
+}
+.setup-done .mark.done {
+  width: 10px;
+  height: 10px;
+  margin: 0 2px 0 0;
+}
+.setup-pending {
+  background: var(--wash);
+  border-color: transparent;
+  color: var(--accent);
+}
+.setup-step-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 16px 24px 20px;
+}
+.setup-step-body h4.kicker {
+  margin: 8px 0 0;
+}
+.setup-step-body h4.kicker:first-child {
+  margin-top: 0;
+}
+.setup-step-body .empty {
+  padding: 0;
+}
+.setup-lines {
+  display: grid;
+  gap: 3px;
+}
+.setup-lines li {
+  padding-left: 14px;
+  text-indent: -14px;
+}
+.setup-lines li::before {
+  content: '·';
+  display: inline-block;
+  width: 14px;
+  text-indent: 0;
+  color: var(--faint);
+}
+
+/* ----------------------------------------------------------- questions */
+
+.setup-questions {
+  display: grid;
+  gap: 8px;
+}
+.setup-question {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--sunk);
+}
+.setup-question.open {
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--line));
+  background: var(--paper);
+}
+.setup-question-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.setup-prompt {
+  min-width: 0;
+  font-weight: 600;
+}
+.setup-question-head .chip {
+  flex: none;
+}
+.setup-open {
+  background: var(--amber-wash);
+  border-color: transparent;
+  color: var(--amber);
+}
+.setup-id,
+.setup-why,
+.setup-note,
+.setup-answer,
+.setup-options {
+  font-size: 13px;
+}
+.setup-why,
+.setup-note {
+  color: var(--muted);
+}
+.setup-answer .kicker {
+  margin-right: 4px;
+}
+.setup-options {
+  display: grid;
+  gap: 2px;
+}
+
+/* ------------------------------------------------------------- changes */
+
+.setup-changes {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.setup-changes > li {
+  min-width: 0;
+}
+.setup-changes summary {
+  /* A long heading wraps under its own first word, not under the marker. */
+  padding-left: 15px;
+  text-indent: -15px;
+  cursor: pointer;
+}
+.setup-changes summary::marker {
+  color: var(--faint);
+}
+.setup-changes summary:hover {
+  color: var(--accent);
+}
+.setup-heading {
+  padding-left: 15px;
+}
+.setup-approval {
+  margin-top: 6px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--wash);
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------------------- apply */
+
+.setup-step-body > .setup-status {
+  margin: 10px 0 0;
+}
+.setup-apply-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-top: 10px;
+  font-size: 13.5px;
+}
+.setup-apply-row p {
+  flex: 1 1 16rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.setup-apply {
+  flex: none;
+}
+.setup-apply-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 4px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--red-wash);
+  color: var(--red);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.setup-apply-status .mark {
+  margin-top: 0;
+}
+.setup-apply-status > span:not(.mark) {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+.setup-reload {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 13px;
+}
+.setup-apply-note {
+  margin-top: 10px;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+.setup-result {
+  min-width: 0;
+  margin-top: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--red-wash);
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+.setup-result[data-outcome='applied'] {
+  background: var(--mint-wash);
+}
+.setup-result > p {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.setup-result > p > span:not(.mark) {
+  min-width: 0;
+}
+.setup-result:not([data-outcome='applied']) > p {
+  color: var(--red);
+}
+.setup-result details {
+  margin-top: 8px;
+}
+.setup-result summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.setup-result .setup-detail {
+  background: var(--paper);
+}
+
+@media (max-width: 700px) {
+  .setup-step-head {
+    grid-template-columns: auto minmax(0, 1fr);
+    padding: 14px 16px 12px;
+    gap: 6px 12px;
+  }
+  .setup-step-head .chip {
+    grid-column: 2;
+    margin-top: 0;
+  }
+  .setup-step-body {
+    padding: 14px 16px 16px;
+  }
+  .setup-question {
+    padding: 10px 12px;
+  }
+}

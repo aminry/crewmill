@@ -10,8 +10,11 @@ import {
 import { spawn, spawnSync } from 'node:child_process';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { beforeEach, describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { parse } from 'yaml';
+import { contractDue, reserveContract } from '../contract-priority.ts';
+import { ensureScratchRoot } from '../scratch.ts';
+import { homedir } from 'node:os';
 import {
   CONTRACT_RUNS_LOGS,
   CONTRACT_RUNS_SWITCH,
@@ -24,6 +27,7 @@ import {
   FORK_READS_PER_PASS,
   FORK_TRACK_LIMIT,
   contractForksLine,
+  contractWaitLine,
   stateFile,
   isQueueDraft,
   listOpenPulls,
@@ -68,7 +72,7 @@ import {
   type PaceSample,
 } from '../host-pace.ts';
 import { forkReleaseBody } from '../fork-release.ts';
-import { takeLock } from '../lock.ts';
+import { takeLock, LockBusyError } from '../lock.ts';
 import type { SubjectState } from '../fold.ts';
 import { FACTORY, G6_APPROVAL } from '../project.ts';
 import type { Runner } from '../runner.ts';
@@ -385,6 +389,11 @@ const testRuns = () =>
   world.calls.filter(
     (call) => call.command === 'pnpm' && call.args.includes('test:contract'),
   );
+function markScratch() {
+  expect(
+    ensureScratchRoot(scratch, { uid: process.getuid!(), home: homedir() }),
+  ).toEqual({ root: scratch });
+}
 const switchOn = () => writeFileSync(join(root, CONTRACT_RUNS_SWITCH), '');
 
 beforeEach(() => {
@@ -963,6 +972,131 @@ describe('a pass', () => {
       .map((name) =>
         readFileSync(join(root, CONTRACT_RUNS_LOGS, name), 'utf8'),
       );
+
+  test.each(['held', 'unreadable'])(
+    'a %s priority signal cannot end a lane pass or bypass its suite',
+    (kind) => {
+      switchOn();
+      markScratch();
+      world.baseUnlisted = true;
+      world.pulls = [pull()];
+      const release =
+        kind === 'held' ? reserveContract(scratch, 'pulls') : undefined;
+      if (!release) {
+        const folder = join(scratch, 'contract-priority-pulls.lock');
+        mkdirSync(folder);
+        writeFileSync(join(folder, 'owner'), 'broken');
+      }
+      try {
+        const warnings: string[] = [];
+        const ok = lockedPass(
+          root,
+          () => {
+            const attempt = pass();
+            warnings.push(...attempt.lines);
+            return attempt.ok;
+          },
+          (line) => warnings.push(line),
+        );
+        expect(ok).toBe(true);
+        expect(warnings.join('\n')).toContain(
+          'priority lock is busy or unreadable',
+        );
+        expect(warnings.join('\n')).not.toContain('pass is still running');
+        expect(testRuns()).toHaveLength(1);
+        expect(
+          readContractState(root).heads[HEAD]!.results['Contract: project 1']
+            ?.state,
+        ).toBe('passed');
+        expect(contractDue(scratch)).toBe(kind === 'held');
+      } finally {
+        release?.();
+      }
+    },
+  );
+
+  test('a lock failure inside a pass escapes and the lane is free again', () => {
+    const failed = new LockBusyError('inner lock');
+    expect(() =>
+      lockedPass(
+        root,
+        () => {
+          throw failed;
+        },
+        () => {},
+      ),
+    ).toThrow(failed);
+    expect(
+      lockedPass(
+        root,
+        () => false,
+        () => {},
+      ),
+    ).toBe(false);
+  });
+
+  test('an approved head reserves the host, records slow retries and clears its wait after a pass', () => {
+    markScratch();
+    switchOn();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.approved = () => true;
+    world.pace = paced(5);
+    world.onTest = () => {
+      expect(contractDue(scratch)).toBe(true);
+      return 1;
+    };
+    pass();
+    expect(contractDue(scratch)).toBe(false);
+    const first = readContractState(root).runs![0]!;
+    expect(first).toMatchObject({
+      head: HEAD,
+      start: '2026-12-23T11:00:00.000Z',
+      end: '2026-12-23T11:00:00.000Z',
+      load1: expect.any(Number),
+      slowest: 5,
+      starved: true,
+      state: 'failed',
+    });
+    expect(first.rerunOf).toBeUndefined();
+    world.now = '2026-12-23T11:09:00Z';
+    expect(contractWaitLine(root, new Date(world.now))).toContain(
+      'pr:7 for 9 min',
+    );
+    world.onTest = () => 0;
+    world.pace = paced(1);
+    pass();
+    expect(readContractState(root).runs?.[1]).toMatchObject({
+      rerunOf: first.log,
+      rerunKind: 'starved',
+      slowest: 1,
+      starved: false,
+      state: 'passed',
+    });
+    expect(contractWaitLine(root, new Date(world.now))).toContain(
+      'none waiting; 1 starvation rerun',
+    );
+    const history = readContractState(root);
+    for (const run of history.runs!) run.load1 = 25;
+    writeFileSync(join(root, stateFile('pulls')), JSON.stringify(history));
+    expect(contractWaitLine(root, new Date(world.now))).toContain(
+      '1 of 2 starved at load >= 25',
+    );
+    writeFileSync(
+      join(root, stateFile('pulls')),
+      JSON.stringify({
+        ...history,
+        runs: [
+          ...history.runs!,
+          { start: world.now, load1: 25 },
+          { start: world.now, slowest: 5 },
+        ],
+      }),
+    );
+    expect(contractWaitLine(root, new Date(world.now))).toContain(
+      '1 of 2 starved at load >= 25',
+    );
+  });
 
   test(`a suite that fails while the host starved it is not judged: it runs again, ${STARVED_RERUNS} times at most, and is then judged with the starving in its reason`, () => {
     switchOn();
@@ -3052,6 +3186,14 @@ describe("a failed suite and the project's default branch", () => {
     world.projectAt = MOVED;
     world.calls = [];
     const { lines } = pass();
+    const attempts = readContractState(root).runs!;
+    expect(attempts.at(-1)).toMatchObject({
+      rerunOf: attempts.at(-2)!.log,
+      rerunKind: 'project',
+    });
+    expect(contractWaitLine(root, new Date())).toContain(
+      `${STARVED_RERUNS} starvation reruns`,
+    );
     expect(testRuns()).toHaveLength(1);
     // Starved again: not judged, it runs again in a later pass.
     expect(
@@ -3599,6 +3741,49 @@ release();`,
     world.calls = [];
     pass();
     expect(testRuns()).toHaveLength(2);
+  });
+
+  test('a queue draft reserves capacity while still waiting for the active suite', () => {
+    switchOn();
+    markScratch();
+    world.pulls = [queueDraft(), pull({ number: 7, headRefOid: sha('7') })];
+    const release = holdOther(TURN_LOCK);
+    let seen = false;
+    const pause = vi.spyOn(Atomics, 'wait').mockImplementation(() => {
+      if (
+        existsSync(join(root, QUEUE_NEXT_LOCK)) &&
+        existsSync(join(root, TURN_LOCK))
+      )
+        seen = contractDue(scratch);
+      return 'timed-out';
+    });
+    try {
+      pass(true, targets, undefined, 'queue', 50);
+      expect(seen).toBe(true);
+      expect(testRuns()).toHaveLength(0);
+    } finally {
+      pause.mockRestore();
+      release();
+    }
+    expect(contractDue(scratch)).toBe(false);
+  });
+
+  test('a waiting queue draft reports its age and clears the wait when the draft disappears', () => {
+    switchOn();
+    world.pulls = [queueDraft(), pull({ number: 7, headRefOid: sha('7') })];
+    const release = holdOther(TURN_LOCK);
+    try {
+      pass(true, targets, undefined, 'queue', 1);
+      expect(
+        contractWaitLine(root, new Date('2026-12-23T11:12:00Z')),
+      ).toContain('queue:30 for 12 min');
+    } finally {
+      release();
+    }
+    expect(contractDue(scratch)).toBe(false);
+    world.noQueueBranches = true;
+    pass(true, targets, undefined, 'queue');
+    expect(contractWaitLine(root, new Date())).toBeNull();
   });
 
   test('a queue run that waited its time for the turn runs nothing and ends its pass for a later tick', () => {

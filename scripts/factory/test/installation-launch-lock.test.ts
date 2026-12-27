@@ -49,7 +49,7 @@ const HOLDER_OWNER = { pid: HOLDER_PID, start: 'Tue Dec  1 06:00:00 2026' };
 
 const SONNET: Entry = {
   provider: 'claude',
-  model: 'claude-sonnet-5-5',
+  model: 'claude-sonnet-5-6',
   thinking: 'high',
   mode: 'auto',
 };
