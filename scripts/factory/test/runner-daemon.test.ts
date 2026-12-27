@@ -1,13 +1,13 @@
 import { chmodSync, rmSync, appendFileSync } from 'node:fs';
 import { serve, privateHome } from '../runner-daemon.ts';
 import { symlinkSync, statSync, writeFileSync } from 'node:fs';
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import { mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createConnection } from 'node:net';
+import { createConnection, type Socket } from 'node:net';
 import { handler, diskUsage } from '../runner-daemon.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
 
@@ -294,58 +294,108 @@ it.each(['git', 'work'])(
     writeFileSync(join(dir, 'output.jsonl'), 'abc');
     const repo = join(home, 'repo');
     mkdirSync(repo);
+    const oldest = join(home, 'cache', 'oldest');
+    const tree = join(home, 'cache', 'tree');
     if (op === 'work') {
+      writeFileSync(join(home, 'sessions', turn.session, 'last'), '1');
+      mkdirSync(tree, { recursive: true });
+      writeFileSync(oldest, 'old');
       for (let i = 0; i < 1500; i++)
-        writeFileSync(join(repo, String(i)), 'data');
+        writeFileSync(join(tree, String(i)), 'data');
+      vi.stubEnv('RUNNER_BUDGET_GB', '1e-9');
     }
     const server = serve(home);
-    async function request(fields: object) {
-      const socket = createConnection(join(home, 'runner.sock'));
-      await once(socket, 'connect');
-      socket.end(JSON.stringify({ version: 1, ...fields }) + '\n');
+    vi.unstubAllEnvs();
+    const connect = () => createConnection(join(home, 'runner.sock'));
+    const frame = (fields: object) =>
+      JSON.stringify({ version: 1, ...fields }) + '\n';
+    async function readReply(socket: Socket) {
       let reply = '';
       for await (const data of socket) reply += data;
       const response = JSON.parse(reply);
       if (response.error) throw Error(response.error);
       return response.result;
     }
+    async function request(fields: object) {
+      const socket = connect();
+      socket.end(frame(fields));
+      return readReply(socket);
+    }
     await once(server, 'listening');
+    const release = join(repo, 'release');
     try {
-      // The real git alias waits for the signal's cancellation fence.
-      const slow =
-        op === 'git'
-          ? request({
-              op,
-              cwd: repo,
-              args: [
-                '-c',
-                'alias.slow=!touch started && for i in $(seq 1 100); do test -f ../sessions/new/turns/2/cancelled && exit 0; sleep 0.05; done; exit 1',
-                'slow',
-              ],
-            })
-          : request({ op, session: turn.session });
+      const socket = connect();
+      const marker = join(repo, 'started');
+      socket.write(
+        frame(
+          op === 'git'
+            ? {
+                op,
+                cwd: repo,
+                args: [
+                  '-c',
+                  'alias.slow=!touch started && for i in $(seq 1 200); do if test -f release; then test -f ../sessions/new/turns/2/cancelled; exit $?; fi; sleep 0.05; done; exit 1',
+                  'slow',
+                ],
+              }
+            : { op, session: turn.session },
+        ),
+      );
       let done = false;
-      const result = slow.finally(() => {
+      const result = readReply(socket).finally(() => {
         done = true;
       });
+      // Wait for Git to enter the alias or the scan to begin oldest-first eviction.
+      while (!done && (op === 'git' ? !existsSync(marker) : existsSync(oldest)))
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      const next = { session: 'new', n: 2 };
+      let start;
       if (op === 'git') {
-        while (!existsSync(join(repo, 'started')) && !done)
-          await new Promise((resolve) => setTimeout(resolve, 10));
+        // A second frame delivered while the first awaits Git must have no effect.
+        socket.end(
+          frame({
+            op: 'signal',
+            turn: { session: 'ignored', n: 1 },
+            signal: 'SIGKILL',
+          }),
+        );
+        const accepted = once(server, 'connection');
+        start = expect(request({ op: 'start', launch: next })).rejects.toThrow(
+          'cancelled turn',
+        );
+        const [peer] = await accepted;
+        await once(peer, 'data');
+      } else {
+        socket.end();
+        expect(existsSync(tree)).toBe(true);
       }
       const poll = await request({ op: 'poll', turn, output: 0, stderr: 0 });
       const signal = await request({
         op: 'signal',
-        turn: { session: 'new', n: 2 },
+        turn: next,
         signal: 'SIGKILL',
       });
       const pending = !done;
+      writeFileSync(release, '');
       expect(await result).toMatchObject(
         op === 'git' ? { code: 0 } : { bytes: expect.any(Number) },
       );
+      if (op === 'git') {
+        await start;
+        expect(existsSync(join(home, 'sessions', 'ignored'))).toBe(false);
+        const path = join(home, 'shared', 'after-error');
+        expect(
+          await request({ op: 'sync', files: [{ path, text: 'ok' }] }),
+        ).toBe(true);
+        expect(existsSync(path)).toBe(true);
+      } else {
+        expect(existsSync(tree)).toBe(false);
+      }
       expect(pending).toBe(true);
       expect(poll).toMatchObject({ output: 'YWJj' });
       expect(signal).toEqual({ running: false, pid: 0 });
     } finally {
+      writeFileSync(release, '');
       server.close();
       await once(server, 'close');
     }

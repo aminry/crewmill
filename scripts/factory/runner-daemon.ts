@@ -471,11 +471,16 @@ export function serve(home: string) {
   const lock = join(home, 'daemon.lock');
   const unlock = takeLock(lock, { timeoutMs: 100 });
   rmSync(socket, { force: true });
+  let maintaining = false;
   const timer = setInterval(async () => {
+    if (maintaining) return;
+    maintaining = true;
     try {
       await handle({ version: 1, op: 'work', session: 'maintenance' });
     } catch {
       console.error('runner maintenance failed');
+    } finally {
+      maintaining = false;
     }
   }, 180000);
   timer.unref();
@@ -513,6 +518,8 @@ export function serve(home: string) {
         );
       } catch (error) {
         client.end(JSON.stringify({ error: String(error) }) + '\n');
+      } finally {
+        client.setTimeout(30000);
       }
     });
   })
