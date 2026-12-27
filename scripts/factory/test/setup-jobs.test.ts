@@ -1155,6 +1155,83 @@ describe('jobs validation and crewmill doctor', () => {
     expect(validateOptionalJobs(['fleet'])).toContain('unknown optional job');
   });
 
+  test('doctor refuses a loaded job whose status read fails after detection', async () => {
+    const w = mockWorld();
+    preinstallCollect(w);
+    const run = w.deps.run;
+    let reads = 0;
+    w.deps.run = (command, args, options) => {
+      if (
+        command === 'launchctl' &&
+        args[1]?.endsWith('.collect') &&
+        ++reads === 3
+      )
+        return { ...fail, stderr: 'input/output error' };
+      return run(command, args, options);
+    };
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    const text = w.out.join('\n');
+    expect(text).toContain(
+      'io.github.crewmill.collect: could not read job status: input/output error',
+    );
+    expect(text).toContain(
+      `launchctl print gui/${w.uid}/io.github.crewmill.collect`,
+    );
+  });
+
+  test('a signal fails the job and doctor shows only safe local log tails', async () => {
+    const w = mockWorld();
+    preinstallCollect(w);
+    const run = w.deps.run;
+    const file = join(w.home, 'collect.log');
+    let log = file;
+    w.deps.run = (command, args, options) => {
+      if (command === 'launchctl' && args[1]?.endsWith('.collect'))
+        return {
+          ...ok,
+          stdout: `\tlast terminating signal = TERM\n\tstdout path = ${log}\n`,
+        };
+      return run(command, args, options);
+    };
+    const diagnose = async (path: string) => {
+      log = path;
+      w.out.length = 0;
+      expect(await runDoctorSteps(w.deps)).toBe(1);
+      const text = w.out.join('\n');
+      expect(text).toContain(
+        'io.github.crewmill.collect: terminated by signal',
+      );
+      return text;
+    };
+    writeFileSync(file, 'password=' + 'x'.repeat(12));
+    expect(await diagnose(file)).toContain('[redacted]');
+    writeFileSync(file, 'password=' + 'x'.repeat(9000) + '\n');
+    const truncated = await diagnose(file);
+    expect(truncated).toContain('[line too long]');
+    expect(truncated).not.toContain('xxxxxxxx');
+    const visible = 'x'.repeat(500);
+    writeFileSync(file, visible + 'hidden suffix\n');
+    const capped = await diagnose(file);
+    expect(capped).toContain(visible);
+    expect(capped).not.toContain('hidden suffix');
+    writeFileSync(file, 'private test line');
+    const alias = join(w.userHome, 'alias');
+    symlinkSync(w.home, alias);
+    expect(await diagnose(join(alias, 'collect.log'))).toContain(
+      'private test line',
+    );
+    const link = join(w.home, 'link.log');
+    symlinkSync(file, link);
+    const outside = join(w.userHome, 'outside.log');
+    const other = join(w.home, 'other.txt');
+    const directory = join(w.home, 'folder.log');
+    mkdirSync(directory);
+    for (const path of [outside, other])
+      writeFileSync(path, 'private test line');
+    for (const path of [outside, other, link, directory])
+      expect(await diagnose(path)).not.toContain('private test line');
+  });
+
   test('doctor reports switches, pause files, missing reviews, unloaded optional plists, and non-looping fixes', async () => {
     const w = mockWorld();
     for (const [name, env] of [
@@ -1215,6 +1292,25 @@ describe('jobs validation and crewmill doctor', () => {
     w.out.length = 0;
     expect(await runDoctorSteps(w.deps)).toBe(0);
     expect(w.out).toContain('  jobs: ok');
+    const log = join(w.home, 'backup.log');
+    writeFileSync(log, 'earlier pass\nrefused: missing handovers\n');
+    const run = w.deps.run;
+    w.deps.run = (command, args, options) => {
+      if (command === 'launchctl' && args[1]?.endsWith('.backup'))
+        return {
+          ...ok,
+          stdout: `\tlast exit code = 1\n\tstdout path = ${log}\n`,
+        };
+      return run(command, args, options);
+    };
+    w.out.length = 0;
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join('\n')).toContain(
+      'io.github.crewmill.backup: last exit 1',
+    );
+    expect(w.out.join('\n')).toContain('refused: missing handovers');
+    expect(w.out.join('\n')).not.toContain('earlier pass');
+    w.deps.run = run;
     registerInstallation(
       'demo',
       join(w.userHome, '.local/share/crewmill-demo'),

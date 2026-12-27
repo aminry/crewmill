@@ -153,6 +153,9 @@ if [[ ! -d $product ]]; then
     git -C "$product_candidate" remote set-head origin "$project_product_base"
     git -C "$product_candidate" config --local crewmill.programRoot "$program_root"
     git -C "$product_candidate" checkout --quiet --detach "origin/$project_product_base"
+    # Initialize with the provisioned app's settings. Keep the marker across
+    # provisioning failures so a retry can finish the first installation.
+    git -C "$product_candidate" config --local crewmill.initializeProgram true
     # Rename to the exact path, even if another install created it meanwhile.
     python3 -I -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$product_candidate" "$product"
   )
@@ -187,6 +190,39 @@ factory_scripts=$(CDPATH='' cd -- "$app/scripts/factory" && pwd -P)
 # shellcheck source=scripts/factory/project-env.sh
 . "$factory_scripts/project-env.sh"
 read_project
+
+# Once initialized, lost handovers must stay missing so sweep refuses deletion.
+if [[ $(git -C "$product" config --local --get crewmill.initializeProgram || true) == true ]]; then
+  program_root=$(git -C "$product" config --local --get crewmill.programRoot)
+  python3 -I - "$program_root" "$project_program" <<'PYTHON'
+import os, pathlib, subprocess, sys
+
+root = pathlib.Path(sys.argv[1]).resolve(strict=True)
+program = pathlib.Path(sys.argv[2])
+folder = root / program / 'handover'
+if not program.parts or program.is_absolute() or '..' in program.parts or '.git' in program.parts:
+    sys.exit('install.sh: expected a relative program directory inside the checkout')
+if folder.resolve() != folder:
+    sys.exit('install.sh: refused a link in the program directory')
+
+# A local exclude keeps private notes out of Git even on a project without
+# a matching .gitignore. Check the source checkout, which owns the notes.
+ignored = subprocess.run(['git', 'check-ignore', '-q', '--', f'{program}/'], cwd=root)
+if ignored.returncode == 1:
+    exclude = root / '.git/info/exclude'
+    if exclude.resolve() != exclude:
+        sys.exit('install.sh: refused a link in the Git exclude path')
+    exclude.parent.mkdir(exist_ok=True)
+    fd = os.open(exclude, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'a') as file:
+        file.write(f'\n/{program}/\n')
+elif ignored.returncode:
+    sys.exit('install.sh: could not check whether Git ignores the program directory')
+for directory in (folder.parent, folder):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+PYTHON
+  git -C "$product" config --local --unset crewmill.initializeProgram
+fi
 
 # A named installation is listed once its checkouts are in place, with the ports
 # its dashboard will use; a failed install above leaves no entry behind.
