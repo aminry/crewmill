@@ -304,7 +304,9 @@ export default {
     // A contract test also runs the CLI in children outside Vitest's module mocks.
     // Use the same free space as session-env-setup.ts, independent of project settings.
     const watchFreeDisk =
-      process.env.CREWMILL_TEST_WATCH === '1' ? () => 50 : freeDiskPercent;
+      process.env.VITEST || process.env.CREWMILL_TEST_WATCH === '1'
+        ? () => 50
+        : freeDiskPercent;
     let diskUnread = false;
     const localProbes = (jobs: 'all' | 'other') => {
       const wanted = (kind: string) => !onlySet || onlySet.has(kind);

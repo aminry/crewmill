@@ -6,7 +6,6 @@ import { installWatchFixture } from './child-times.ts';
 import { clearSessionEnv } from './session-env.ts';
 
 clearSessionEnv(process.env);
-process.env.CREWMILL_TEST_WATCH = '1';
 afterAll(installWatchFixture());
 
 // Running the suite can itself push the host above the builder thresholds.
