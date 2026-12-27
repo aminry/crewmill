@@ -209,6 +209,41 @@ export function readyForReview(state: string | null, draft: unknown): boolean {
   );
 }
 
+export function checkNotice(
+  subject: SubjectState,
+  at: number,
+  checks: ReturnType<typeof checksWait>,
+) {
+  if (!checks) return;
+  const pullLabels = Array.isArray(subject.fields.labels)
+    ? subject.fields.labels
+    : [];
+  const held = pullLabels.includes('hold');
+  if (
+    checks === 'not-requested' &&
+    readyForReview(subject.state, subject.fields.draft) &&
+    subject.fields.ci === 'success' &&
+    !held &&
+    typeof subject.fields.headAt === 'string'
+  ) {
+    const age = minutes(subject.fields.headAt, at);
+    if (
+      age * MINUTE >=
+      CHECKS_NUDGE_MS[priorityPull(pullLabels) ? 'priority' : 'normal']
+    )
+      return { kind: checks, age };
+  }
+  if (
+    checks === 'missing' &&
+    !held &&
+    typeof subject.fields.checks_requested_at === 'string'
+  )
+    return {
+      kind: checks,
+      age: minutes(subject.fields.checks_requested_at, at),
+    };
+}
+
 export function watchLines(
   state: FactoryState,
   now: Date,
@@ -258,33 +293,15 @@ export function watchLines(
     // pull requests waiting in Mergify's queue for hours.
     // Under a check request, a head nobody asked checks for, or whose
     // requested checks have not passed, has no review to ask: its owner's
-    // next step is the request, and a stall is said to the owner, not the lead.
+    // next step is the request, and a stall goes to the owner or the desk.
     const checks =
       /^pr:[1-9]\d{0,9}$/.test(key) && !DONE_PR.has(subject.state ?? '')
         ? checksWait(subject, at, checkRequest)
         : null;
-    const held = pullLabels.includes('hold');
-    if (
-      checks === 'not-requested' &&
-      readyForReview(subject.state, subject.fields.draft) &&
-      subject.fields.ci === 'success' &&
-      !held &&
-      typeof subject.fields.headAt === 'string'
-    ) {
-      const age = minutes(subject.fields.headAt, at);
-      if (
-        age * MINUTE >=
-        CHECKS_NUDGE_MS[priorityPull(pullLabels) ? 'priority' : 'normal']
-      )
-        lines.push(`ACTION checks-not-requested ${key} ${subject.sha} ${age}`);
-    }
-    if (
-      checks === 'missing' &&
-      !held &&
-      typeof subject.fields.checks_requested_at === 'string'
-    )
+    const notice = checkNotice(subject, at, checks);
+    if (notice)
       lines.push(
-        `ACTION checks-missing ${key} ${subject.sha} ${minutes(subject.fields.checks_requested_at, at)}`,
+        `ACTION checks-${notice.kind} ${key} ${subject.sha} ${notice.age}`,
       );
     const g6Said =
       !checks &&
