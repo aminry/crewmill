@@ -352,6 +352,11 @@ export interface NoticeSettings {
 
 /** Weekly routing preferences and gate reservations, editable by the lead. */
 export interface RoutingSettings {
+  outcomes?: {
+    mode?: 'dry' | 'on';
+    explorationPct?: number;
+    providers?: Record<string, { floorPct?: number; ceilingPct?: number }>;
+  };
   targetPct: number;
   secondSessionMarginPct: number;
   preferred: readonly string[];
