@@ -52,7 +52,7 @@ import {
   writeFileSync,
   type Stats,
 } from 'node:fs';
-import { dirname, isAbsolute, join, normalize } from 'node:path';
+import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { withLock } from './lock.ts';
 import type { Check } from './setup/step.ts';
 
@@ -206,7 +206,7 @@ interface State {
   waiting?: WaitingSummary;
 }
 
-interface Evidence {
+interface Ownership {
   holdDirs: string[];
   sessionStore: SessionStore;
   workspaceStore: WorkspaceStore;
@@ -215,6 +215,9 @@ interface Evidence {
   sessions: SessionRecord[];
   leadId: string;
   rosterIds: Set<string>;
+}
+
+interface Evidence extends Ownership {
   /** Each worktree record's repository's worktrees; null when the repository is gone. */
   worktrees: Map<string, WorktreeEntry[] | null>;
   open: OpenFile[];
@@ -355,8 +358,11 @@ function checkRoot(deps: WorkspaceSweepDeps): string | null {
   return null;
 }
 
-/** Every record, session, worktree and open file; a reason to refuse when any cannot be read. */
-function gather(deps: WorkspaceSweepDeps): Evidence | string {
+/** Refresh users and holds without opening any runner paths on this machine. */
+function readOwnership(
+  deps: WorkspaceSweepDeps,
+  runner?: ReturnType<typeof sshHost>,
+): Ownership | string {
   const home = homeOf(deps);
   // Recycle writes per project, but the installation sweeps all worktrees.
   const homes = new Set([home, deps.paths.root]);
@@ -374,12 +380,17 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
   const sessionStore = createSessionStore({ home, now: deps.now });
   const workspaceStore = createWorkspaceStore({
     home,
+    remote: (name) => (name === runner?.name ? runner : undefined),
     run: deps.run,
     now: deps.now,
   });
   let records: WorkspaceRecord[];
   try {
-    records = workspaceStore.list().filter((one) => hostOf(one) === LOCAL_HOST);
+    // A runner may have a second alias. Include other runners' records
+    // and sessions when checking for a conflicting owner.
+    records = workspaceStore
+      .list()
+      .filter((one) => (hostOf(one) !== LOCAL_HOST) === Boolean(runner));
   } catch {
     return 'a workspace record could not be read';
   }
@@ -387,7 +398,7 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
   try {
     for (const id of sessionStore.ids()) {
       const session = sessionStore.read(id);
-      if (hostOf(session) === LOCAL_HOST) sessions.push(session);
+      sessions.push(session);
     }
   } catch {
     return 'a session record could not be read';
@@ -400,6 +411,24 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
   const rosterIds = new Set<string>(
     Object.values(roster).filter((id): id is string => Boolean(id)),
   );
+  return {
+    holdDirs: Array.from(homes, (root) => join(root, holds)),
+    sessionStore,
+    workspaceStore,
+    records,
+    sessions: sessions.filter(
+      (one) => (hostOf(one) !== LOCAL_HOST) === Boolean(runner),
+    ),
+    leadId,
+    rosterIds,
+  };
+}
+
+/** Every local record, session, worktree and open file, or a reason to refuse. */
+function gather(deps: WorkspaceSweepDeps): Evidence | string {
+  const ownership = readOwnership(deps);
+  if (typeof ownership === 'string') return ownership;
+  const { records } = ownership;
   const worktrees = new Map<string, WorktreeEntry[] | null>();
   for (const record of records) {
     if (record.isolation !== 'worktree') continue;
@@ -426,20 +455,14 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
   const read = readOpenFiles(deps.run, deps.cwd);
   if (typeof read === 'string') return read;
   return {
-    holdDirs: Array.from(homes, (root) => join(root, holds)),
-    sessionStore,
-    workspaceStore,
-    records,
-    sessions,
-    leadId,
-    rosterIds,
+    ...ownership,
     worktrees,
     open: read.open,
   };
 }
 
 /** Each worktree record with the local records inside it, then every other local record alone. */
-function groupRecords(evidence: Evidence): Group[] {
+function groupRecords(evidence: Ownership): Group[] {
   const groups: Group[] = evidence.records
     .filter((record) => record.isolation === 'worktree')
     .map((record) => ({ key: record.id, anchor: record, members: [record] }));
@@ -551,7 +574,7 @@ export function untrackedFiles(
 }
 
 /** The live sessions that keep a group: in one of its records, or in its worktree's folder. */
-function liveUser(evidence: Evidence, group: Group): { keep: string } | null {
+function liveUser(evidence: Ownership, group: Group): { keep: string } | null {
   const ids = new Set(group.members.map((record) => record.id));
   for (const one of evidence.sessions) {
     const inRecord = one.workspaceId !== undefined && ids.has(one.workspaceId);
@@ -584,14 +607,17 @@ function liveUser(evidence: Evidence, group: Group): { keep: string } | null {
 /** Whether a group's sessions let it go: every one archived, no turn stopping, no seat, none recent. */
 function judgeSessions(
   deps: WorkspaceSweepDeps,
-  evidence: Evidence,
+  evidence: Ownership,
   group: Group,
 ): { keep: string; finished: boolean } | { own: SessionRecord[] } {
   const live = liveUser(evidence, group);
   if (live) return { ...live, finished: false };
   const ids = new Set(group.members.map((record) => record.id));
   const own = evidence.sessions.filter(
-    (one) => one.workspaceId !== undefined && ids.has(one.workspaceId),
+    (one) =>
+      (one.workspaceId !== undefined && ids.has(one.workspaceId)) ||
+      (group.anchor.isolation === 'worktree' &&
+        inside(one.cwd, group.anchor.cwd)),
   );
   const stopping = own.find(
     (one) => evidence.sessionStore.activeTurn(one) !== undefined,
@@ -664,7 +690,7 @@ function worktreeGuards(
 
 function judgeOwners(
   deps: WorkspaceSweepDeps,
-  evidence: Evidence,
+  evidence: Ownership,
   group: Group,
 ) {
   // A rejected push can leave a clean local commit. Retain every
@@ -1175,33 +1201,28 @@ const strings = (value: unknown): Record<string, string> =>
       )
     : {};
 
+function directChild(path: string, root: string) {
+  return (
+    typeof path === 'string' &&
+    resolve(path) === path &&
+    dirname(path) === root &&
+    !/[\p{Cc}]/u.test(path)
+  );
+}
+
 /** Retry runtime archives only after two matching readings of the records and runner. */
 function retainedWorktrees(
   deps: WorkspaceSweepDeps,
-  evidence: Evidence,
   host: ReturnType<typeof sshHost>,
   paths: string[],
 ): RemoteCandidate[] {
-  const store = createWorkspaceStore({
-    home: homeOf(deps),
-    run: deps.run,
-    now: deps.now,
-    remote: (name) => (name === host.name ? host : undefined),
-  });
-  function snapshot(): Evidence {
-    return {
-      ...evidence,
-      workspaceStore: store,
-      // Include aliases when looking for a successor or a conflicting owner.
-      records: store.list().filter((one) => hostOf(one) !== LOCAL_HOST),
-      sessions: evidence.sessionStore
-        .ids()
-        .map((id) => evidence.sessionStore.read(id))
-        .filter((one) => hostOf(one) !== LOCAL_HOST),
-    };
+  function snapshot(): Ownership {
+    const fresh = readOwnership(deps, host);
+    if (typeof fresh === 'string') throw Error(fresh);
+    return fresh;
   }
   function inspect(
-    current: Evidence,
+    current: Ownership,
     group: Group,
     listed: string[],
   ): { keep: string } | { print: string } {
@@ -1221,15 +1242,18 @@ function retainedWorktrees(
     const root = join(host.scratch!, '..');
     if (
       !repository ||
-      dirname(repository) !== join(root, 'checkouts') ||
-      dirname(anchor.cwd) !== join(root, 'worktrees')
+      !directChild(repository, join(root, 'checkouts')) ||
+      !directChild(anchor.cwd, join(root, 'worktrees'))
     )
       return { keep: 'outside runner workspace roots' };
+    if (typeof anchor.branch !== 'string' || !anchor.branch.trim())
+      return { keep: 'missing runner branch' };
     const listing = host.git(repository, ['worktree', 'list', '--porcelain']);
     const entries = parseWorktrees(listing.stdout);
     if (listing.code || entries[0]?.path !== repository)
       return { keep: 'runner repository unavailable' };
     const entry = entries.find((one) => one.path === anchor.cwd);
+    if (entry?.locked) return { keep: 'runner worktree locked' };
     const identity = [host.name, anchor.cwd, repository, anchor.branch];
     // A lost removal reply leaves the record but no folder. The runner
     // verifies the repository and registration again when archiving.
@@ -1243,7 +1267,6 @@ function retainedWorktrees(
       entry.main ||
       entry.bare ||
       entry.prunable ||
-      entry.locked ||
       !entry.head ||
       !COMMIT_SHA.test(entry.head) ||
       entry.branch !== 'refs/heads/' + anchor.branch
@@ -1290,13 +1313,17 @@ function retainedWorktrees(
           if (checked.print !== reading.print) return 'workspace changed';
           const result = settleLeftWorkspace(
             current.sessionStore,
-            store,
+            current.workspaceStore,
             anchor.id,
           );
           if (!result.archived) return result.reason ?? 'archive refused';
           for (const member of live.members)
             if (member !== live.anchor)
-              settleLeftWorkspace(current.sessionStore, store, member.id);
+              settleLeftWorkspace(
+                current.sessionStore,
+                current.workspaceStore,
+                member.id,
+              );
         },
       });
       deps.out('listed ' + key + ' for archive');
@@ -1391,7 +1418,7 @@ export function standaloneWorkspaceSweep(
     deps.out,
     deps.remoteCall,
     () => installationHandovers(deps),
-    (host, paths) => retainedWorktrees(deps, evidence, host, paths),
+    (host, paths) => retainedWorktrees(deps, host, paths),
   );
   const prior = fresh ? strings(state.remote) : {};
   const would = (one: Candidate) =>

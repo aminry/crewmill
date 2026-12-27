@@ -30,9 +30,10 @@ export function remoteCandidates(
     paths: string[],
   ) => RemoteCandidate[],
 ) {
-  const candidates: RemoteCandidate[] = [];
+  const all: RemoteCandidate[] = [];
   for (const config of readInstallationSettings(home).hosts) {
     const { name } = config;
+    const candidates: RemoteCandidate[] = [];
     try {
       const host = sshHost(
         name,
@@ -144,9 +145,10 @@ export function remoteCandidates(
         }
         out('listed ' + key + ' for removal');
       }
+      all.push(...candidates);
     } catch {
       out('kept folders on ' + name + ': runner or records unavailable');
     }
   }
-  return candidates;
+  return all;
 }
