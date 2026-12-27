@@ -20,8 +20,7 @@ import { stamp } from './schema.ts';
 
 // An inactive name alone proves nothing. Identify the repository in effect
 // when the request was made, including a name later used by another ID.
-function retiredRepository(paths: Paths) {
-  const state = repositoryState(paths);
+function retiredRepository(state: ReturnType<typeof repositoryState>) {
   const { boundary, repositoryHistory } = state;
   const resolve = repositoryName(state);
   return (row: ReviewRequest) => {
@@ -52,11 +51,17 @@ function retiredRepository(paths: Paths) {
   };
 }
 
-export function retiredReviewLines(paths: Paths, list: () => RuntimeSession[]) {
-  const saved = storedReviews(paths);
-  if (!saved.length) return [];
-  const retired = retiredRepository(paths);
-  const rows = saved.filter(
+export function retiredReviewLines(
+  paths: Paths,
+  list: () => RuntimeSession[],
+  state = repositoryState(paths),
+) {
+  // Before the first move a seat roster may have only a session ID and status.
+  // There is no retired repository to report and no need for a full queue.
+  if (!state.repositoryHistory?.some((one) => one.id !== state.boundary?.id))
+    return [];
+  const retired = retiredRepository(state);
+  const rows = storedReviews(paths).filter(
     (row) => row.agent && !row.archivedAt && retired(row),
   );
   if (!rows.length) return [];
@@ -80,7 +85,11 @@ export function retiredReviewLines(paths: Paths, list: () => RuntimeSession[]) {
 function selected(paths: Paths, rows: ReviewRequest[], id: string) {
   const matches = rows.filter((row) => row.agent === id);
   const row = matches[0];
-  if (!row || matches.length !== 1 || !retiredRepository(paths)(row))
+  if (
+    !row ||
+    matches.length !== 1 ||
+    !retiredRepository(repositoryState(paths))(row)
+  )
     throw new Error('Cannot verify a unique review of a retired repository');
   return row;
 }
@@ -120,7 +129,7 @@ export function retireReviewSession(
           throw new Error(
             'Review session must be idle with no background work',
           );
-        if (!retiredRepository(paths)(row))
+        if (!retiredRepository(repositoryState(paths))(row))
           throw new Error('Repository changed while checking session');
         runtime.archive(id, { keepWorkspace: true });
       }

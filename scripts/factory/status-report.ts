@@ -147,8 +147,10 @@ export function reportStatus(
     roundGrants: reviews ? roundGrantLines(paths, now) : undefined,
   });
   return lines.concat(
-    retiredReviewLines(paths, () =>
-      runtimeFor(realRunner, { root: sharedRoot(paths) }).list(),
+    retiredReviewLines(
+      paths,
+      () => runtimeFor(realRunner, { root: sharedRoot(paths) }).list(),
+      state,
     ),
   );
 }

@@ -689,6 +689,22 @@ test('compacting a renamed session retains the original archive key', () => {
   ).toBe(PRODUCT_REPO);
 });
 
+test('status before a move accepts a seat listing without review request details', () => {
+  const paths = pathsOf();
+  const list = vi.fn(() => []);
+  writeFileSync(
+    join(paths.root, 'review-sessions.json'),
+    JSON.stringify([
+      { agent: '40000000-0000-4000-8000-000000000000', status: 'active' },
+    ]),
+  );
+  expect(retiredReviewLines(paths, list)).toEqual([]);
+  ensureRepository(paths, api(101), slug, new Date(old));
+  ensureRepository(paths, api(101), PRODUCT_REPO, new Date(fresh));
+  expect(retiredReviewLines(paths, list)).toEqual([]);
+  expect(list).not.toHaveBeenCalled();
+});
+
 test('only the explicitly selected idle session of a proven retired repository is archived once', () => {
   const paths = pathsOf();
   const id = '30000000-0000-4000-8000-000000000000';
