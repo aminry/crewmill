@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { withLock } from './lock.ts';
-import type { Paths } from './log.ts';
+import { refuseRealFactoryHome, type Paths } from './log.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';
 import { repositoryState, repositoryName } from './repository-name.ts';
 import {
@@ -90,6 +90,7 @@ export function retireReviewSession(
   id: string,
   runtime: Pick<AgentRuntime, 'list' | 'inspect' | 'archive'>,
 ) {
+  refuseRealFactoryHome(paths.root);
   // Serialize with dispatch and other retirements, but keep runtime calls
   // outside the queue lock used by verdicts and new requests.
   return withLock(
