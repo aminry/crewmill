@@ -1,13 +1,26 @@
+import { retireReviewSession, retiredReviewLines } from '../retired-reviews.ts';
+import * as retirement from '../retired-reviews.ts';
+import command from '../commands/retire-review.ts';
+import { rosterPath } from '../seat-state.ts';
+import { SESSION_ID_VARIABLES } from '../runtime/runtime.ts';
+
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readTaskCosts, taskCostsPath } from '../task-runner.ts';
-import { PRODUCT_REPO } from '../project.ts';
+import {
+  FACTORY,
+  REVIEW_ROLES,
+  TASK_PROJECT,
+  PRODUCT_REPO,
+} from '../project.ts';
 import { readFactoryMerge } from '../status.ts';
 import {
   appendReviewArchive,
   reviewArchiveMonthFile,
 } from '../review-archive.ts';
 import {
+  storedReviews,
+  REVIEW_LABEL,
   readAllReviews,
   readReviews,
   withReviews,
@@ -674,4 +687,198 @@ test('compacting a renamed session retains the original archive key', () => {
   expect(
     readAllReviews(paths, { pulls: { repo: PRODUCT_REPO, from: 42 } })[0]?.repo,
   ).toBe(PRODUCT_REPO);
+});
+
+test('status before a move accepts a seat listing without review request details', () => {
+  const paths = pathsOf();
+  const list = vi.fn(() => []);
+  writeFileSync(
+    join(paths.root, 'review-sessions.json'),
+    JSON.stringify([
+      { agent: '40000000-0000-4000-8000-000000000000', status: 'active' },
+    ]),
+  );
+  expect(retiredReviewLines(paths, list)).toEqual([]);
+  ensureRepository(paths, api(101), slug, new Date(old));
+  ensureRepository(paths, api(101), PRODUCT_REPO, new Date(fresh));
+  expect(retiredReviewLines(paths, list)).toEqual([]);
+  expect(list).not.toHaveBeenCalled();
+});
+
+test('only the explicitly selected idle session of a proven retired repository is archived once', () => {
+  const paths = pathsOf();
+  const id = '30000000-0000-4000-8000-000000000000';
+  const agent = '40000000-0000-4000-8000-000000000000';
+  const workspace = 'wks_abcdef';
+  const row = {
+    repo: slug,
+    number: 42,
+    head: 'a'.repeat(40),
+    reviewer: 'g5',
+    id,
+    agent,
+    workspace,
+    proofPlan: false,
+    requestedAt: old,
+    status: 'finished',
+    attempts: 1,
+    finishedAt: fresh,
+  };
+  const file = join(paths.root, 'review-sessions.json');
+  const session = {
+    id: agent,
+    status: 'idle',
+    workspaceId: workspace,
+    host: 'local',
+    updatedAt: old,
+    labels: {
+      team: TASK_PROJECT.team,
+      role: REVIEW_ROLES.g5.label,
+      [REVIEW_LABEL]: id,
+    },
+    backgroundWork: { count: 0 },
+  };
+  const detail = { id: agent, archived: false, cost: 1.25, status: 'idle' };
+  const runtime = {
+    list: () => [session],
+    inspect: () => detail,
+    archive: vi.fn(),
+  };
+  const retire = () => retireReviewSession(paths, agent, runtime);
+  writeFileSync(file, JSON.stringify([row]));
+  expect(retire).toThrow(/retired repository/);
+  expect(runtime.archive).not.toHaveBeenCalled();
+  expect(storedReviews(paths)).toEqual([row]);
+  ensureRepository(paths, api(101), FACTORY.repo, new Date(old));
+  ensureRepository(paths, api(101), slug, new Date(old));
+  ensureRepository(paths, api(101), PRODUCT_REPO, new Date(fresh));
+  writeFileSync(file, JSON.stringify([row]));
+  expect(retiredReviewLines(paths, runtime.list)).toEqual([]);
+  expect(retire).toThrow(/retired repository/);
+  ensureRepository(paths, api(102), 'example/new', now);
+  expect(retire).toThrow(/retired repository/);
+  ensureRepository(
+    paths,
+    api(102),
+    PRODUCT_REPO,
+    new Date(now.getTime() + 1000),
+  );
+  writeFileSync(file, JSON.stringify([{ ...row, repo: FACTORY.repo }]));
+  expect(retire).toThrow(/retired repository/);
+  writeFileSync(file, JSON.stringify([{ ...row, repo: 'example/unknown' }]));
+  expect(retire).toThrow(/retired repository/);
+  writeFileSync(file, JSON.stringify([row]));
+  expect(retiredReviewLines(paths, runtime.list)).toEqual([
+    `Retired repository: G5 ${slug}#42 session ${agent} last activity ${old}`,
+  ]);
+  detail.status = 'running';
+  expect(retire).toThrow(/idle/);
+  detail.status = 'idle';
+  session.host = 'remote';
+  expect(retire).toThrow(/ownership/);
+  session.host = 'local';
+  session.status = 'running';
+  expect(retire).toThrow(/idle/);
+  session.status = 'idle';
+  session.backgroundWork.count = 1;
+  expect(retire).toThrow(/background/);
+  session.backgroundWork.count = 0;
+  session.labels.role = 'lead';
+  expect(retire).toThrow(/ownership/);
+  session.labels.role = REVIEW_ROLES.g5.label;
+  expect(runtime.archive).not.toHaveBeenCalled();
+  expect(storedReviews(paths)).toEqual([row]);
+  expect(() =>
+    retireReviewSession(paths, agent, {
+      ...runtime,
+      archive: () => {
+        throw new Error('archive refused');
+      },
+    }),
+  ).toThrow(/archive refused/);
+  expect(storedReviews(paths)).toEqual([row]);
+  expect(retire()).toBe('Archived');
+  expect(retiredReviewLines(paths, runtime.list)).toEqual([]);
+  const saved = readFileSync(file, 'utf8');
+  expect(retire()).toBe('Already archived');
+  expect(readFileSync(file, 'utf8')).toBe(saved);
+  expect(runtime.archive).toHaveBeenCalledExactlyOnceWith(agent, {
+    keepWorkspace: true,
+  });
+  expect(storedReviews(paths)).toEqual([
+    {
+      ...row,
+      archivedAt: expect.any(String),
+      cost: expect.objectContaining({ amount: 1.25 }),
+    },
+  ]);
+
+  // An interrupted archive already reached the runtime. Only its queue stamp is owed.
+  const original = {
+    ...row,
+    verdict: { word: 'APPROVE', id: 1 },
+    cost: { amount: 2.5, model: 'original', at: fresh, created: old },
+  };
+  writeFileSync(file, JSON.stringify([original]));
+  detail.archived = true;
+  expect(retire()).toBe('Archived');
+  expect(runtime.archive).toHaveBeenCalledTimes(1);
+  expect(storedReviews(paths)).toEqual([
+    { ...original, archivedAt: expect.any(String) },
+  ]);
+});
+
+test('retire-review requires one full session ID and the owner shell or current lead', async () => {
+  const paths = pathsOf();
+  const lead = '50000000-0000-4000-8000-000000000000';
+  const agent = '60000000-0000-4000-8000-000000000000';
+  writeFileSync(
+    rosterPath(paths.root),
+    `## Roster
+
+| Role | Agent ID |
+| --- | --- |
+| Lead | ${lead} |
+`,
+  );
+  const file = join(paths.root, 'review-sessions.json');
+  writeFileSync(file, '[]');
+  const retire = vi
+    .spyOn(retirement, 'retireReviewSession')
+    .mockReturnValue('Archived');
+  const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  try {
+    vi.stubEnv('FACTORY_HOME', paths.root);
+    vi.stubEnv('FACTORY_INSTALLATION_HOME', paths.root);
+    for (const key of SESSION_ID_VARIABLES) vi.stubEnv(key, undefined);
+    vi.stubEnv('FACTORY_AGENT_ROLE', undefined);
+    expect(await command.run([])).toBe(2);
+    expect(await command.run([agent, lead])).toBe(2);
+    expect(await command.run(['invalid'])).toBe(2);
+    vi.stubEnv('PASEO_AGENT_ID', lead);
+    vi.stubEnv('FACTORY_AGENT_ROLE', 'builder');
+    expect(await command.run([agent])).toBe(1);
+    vi.stubEnv('PASEO_AGENT_ID', agent);
+    vi.stubEnv('FACTORY_AGENT_ROLE', 'lead');
+    expect(await command.run([agent])).toBe(1);
+    expect(retire).not.toHaveBeenCalled();
+    expect(readFileSync(file, 'utf8')).toBe('[]');
+    vi.stubEnv('PASEO_AGENT_ID', lead);
+    expect(await command.run([agent])).toBe(0);
+    expect(retire).toHaveBeenCalledExactlyOnceWith(
+      paths,
+      agent,
+      expect.anything(),
+    );
+    vi.stubEnv('PASEO_AGENT_ID', undefined);
+    vi.stubEnv('FACTORY_AGENT_ROLE', undefined);
+    expect(await command.run([agent])).toBe(0);
+    expect(retire).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.unstubAllEnvs();
+    retire.mockRestore();
+    stdout.mockRestore();
+    stderr.mockRestore();
+  }
 });
