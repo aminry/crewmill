@@ -17,6 +17,7 @@ import { Store } from '../src/store.ts';
 import { SETUP_PLAN } from './fixtures/setup-plan.ts';
 import { NOW } from './fixtures/tonight.ts';
 import { makeAssertion, makeKey, ORIGIN } from './passkey-fixture.ts';
+import { bundle } from './bundle.ts';
 
 const here = import.meta.dirname;
 const OWNER = 'owner@example.com';
@@ -87,6 +88,7 @@ async function start(
     access: { localPort: 0, ownerLogin: OWNER, tailnetHost: HOST },
     tailnetOrigin: ORIGIN,
     publicDir: join(here, '../public'),
+    bundle,
     pollMs: 60_000,
     heartbeatMs: 60_000,
   });

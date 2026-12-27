@@ -59,7 +59,7 @@ const factory = [
   hermetic(
     'factory',
     0,
-    ['scripts/**/*.test.ts', '.factory/*.test.ts'],
+    ['scripts/**/*.test.{ts,tsx}', '.factory/*.test.ts'],
     clockBounded,
   ),
   hermetic('factory-clock-bounded', 1, clockBounded),

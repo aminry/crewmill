@@ -16,6 +16,7 @@ import { RECENT_EVENTS, Store } from '../src/store.ts';
 import { NOW } from './fixtures/tonight.ts';
 import type { Variant } from './fixtures/variants.ts';
 import { testTempDir } from '../../../testing/temp-dir.ts';
+import { bundle } from './bundle.ts';
 
 const here = import.meta.dirname;
 let dir: string;
@@ -41,6 +42,7 @@ async function start(
       localPort: 0,
     },
     publicDir: join(here, '../public'),
+    bundle,
     pollMs: 50,
     heartbeatMs: 60_000,
   });
@@ -84,7 +86,7 @@ function call(
 
 /** Opens the stream and collects its `views` messages. */
 function stream() {
-  const messages: { version: number; log: string; brief: string }[] = [];
+  const messages: { version: number; log: string; needs: number }[] = [];
   let close = () => {};
   const opened = new Promise<void>((ready, fail) => {
     const req = get(
@@ -102,8 +104,11 @@ function stream() {
             const data = block
               .split('\n')
               .find((line) => line.startsWith('data: '));
-            if (block.includes('event: views') && data)
-              messages.push(JSON.parse(data.slice(6)));
+            if (block.includes('event: views') && data) {
+              const views = JSON.parse(data.slice(6));
+              // The Log's lines as one text, to find a note in it.
+              messages.push({ ...views, log: JSON.stringify(views.log) });
+            }
           }
           ready();
         });
@@ -150,22 +155,40 @@ describe('the page and the API', () => {
     expect(res.headers['content-security-policy']).toBe(CSP);
     expect(res.headers['x-frame-options']).toBe('DENY');
     expect(res.headers['cache-control']).toBe('no-store');
-    expect(res.body).toContain('3 things need you.');
-    expect(res.body).toMatch(/<body data-view="brief" data-version="\d+">/);
+    // The page is the app's shell with its first views in the boot block.
+    expect(res.body).toContain('<script type="module" src="/assets/app.js?v=');
+    const boot = JSON.parse(
+      /<script type="application\/json" id="boot">(.*?)<\/script>/s.exec(
+        res.body,
+      )![1]!,
+    );
+    expect(boot.views.needs).toBe(3);
+    expect(boot.views.asks).toHaveLength(3);
+    expect(boot.views.interactive).toBe(false);
+    expect(boot.config.listener).toBe('local');
   });
 
   test('gives every view as JSON for the poll, and the raw state', async () => {
     await start();
     const views = JSON.parse((await call('/api/views')).body);
     expect(Object.keys(views).sort()).toEqual([
-      'brief',
+      'asks',
       'fresh',
-      'landing',
+      'generatedAt',
+      'interactive',
       'log',
+      'model',
       'needs',
-      'plan',
+      'now',
+      'stale',
+      'status',
+      'timeZone',
+      'truth',
       'version',
     ]);
+    expect(views.model.rail.map((lane: { label: string }) => lane.label)).toEqual(
+      ['Review', 'Approved', 'Checks', 'In a train', 'Main', 'Staging', 'Production'],
+    );
     expect(views.needs).toBe(3);
     const state = JSON.parse((await call('/api/state')).body);
     expect(state.v).toBe(1);
@@ -174,7 +197,8 @@ describe('the page and the API', () => {
 
   test('says there is no data yet before Platform writes any', async () => {
     await start({ fixture: false });
-    expect((await call('/')).body).toContain('No data yet.');
+    const views = JSON.parse((await call('/api/views')).body);
+    expect([views.status, views.model]).toEqual(['empty', null]);
     expect((await call('/api/state')).status).toBe(503);
   });
 
@@ -189,15 +213,23 @@ describe('the page and the API', () => {
 
   test('serves the allowlisted assets with an ETag', async () => {
     await start();
-    const css = await call('/assets/dashboard.css');
+    const css = await call('/assets/app.css');
     expect(css.status).toBe(200);
-    expect(css.body).toBe(
-      readFileSync(join(here, '../public/dashboard.css'), 'utf8'),
-    );
-    const again = await call('/assets/dashboard.css', {
+    expect(css.body).toBe(bundle.css.toString('utf8'));
+    expect(css.headers['content-type']).toBe('text/css; charset=utf-8');
+    const again = await call('/assets/app.css', {
       headers: { 'If-None-Match': String(css.headers.etag) },
     });
     expect(again.status).toBe(304);
+    const js = await call('/assets/app.js');
+    expect([js.status, js.headers['content-type']]).toEqual([
+      200,
+      'text/javascript; charset=utf-8',
+    ]);
+    expect(js.body).toBe(bundle.js.toString('utf8'));
+    // The scripts the page had before the app are gone.
+    for (const old of ['/assets/client.js', '/assets/dashboard.css'])
+      expect((await call(old)).status).toBe(404);
     for (const path of ['/fonts/display.woff2', '/fonts/inter-tight.woff2']) {
       const font = await call(path);
       expect([font.status, font.headers['content-type']]).toEqual([
@@ -236,7 +268,7 @@ describe('the stream', () => {
     const sse = stream();
     await sse.opened;
     await until(() => sse.messages.length >= 1);
-    expect(sse.messages[0]!.brief).toContain('3 things need you.');
+    expect(sse.messages[0]!.needs).toBe(3);
     appendFileSync(join(dir, 'events.jsonl'), event(1, 'Shard 4 started'));
     dashboard.refresh();
     await until(() =>
@@ -302,15 +334,15 @@ describe('the stream', () => {
     dashboard.refresh();
     const body = (await call('/api/views')).body;
     expect(body).toContain(`Bulk ${RECENT_EVENTS + 19}`);
-    expect(body).not.toContain('Bulk 19<');
+    expect(body).not.toContain('Bulk 19"');
   });
 });
 
 test('the Log keeps what matters to the owner when the plan seeding floods the log', async () => {
   await start({ variant: 'collector' });
-  const { log } = JSON.parse((await call('/api/views')).body);
+  const log = JSON.stringify(JSON.parse((await call('/api/views')).body).log);
   expect(log).toContain('Deploy 4j: 209388c6');
   expect(log).toContain('Staging runs 47196754');
   expect(log).not.toContain('task 1');
-  expect(log).not.toMatch(/>idle</);
+  expect(log).not.toMatch(/"word":"idle"/);
 });

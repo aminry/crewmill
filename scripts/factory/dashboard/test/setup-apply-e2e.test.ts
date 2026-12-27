@@ -31,6 +31,7 @@ import {
   TAILNET_OWNER as OWNER,
   tailnetCall,
 } from './setup-apply-fixture.ts';
+import { bundle } from './bundle.ts';
 
 const key = makeKey('iphone', 'cred-apply-e2e');
 
@@ -103,6 +104,7 @@ describe('Apply from the setup page to a real setup run', () => {
         access: { localPort: 0, ownerLogin: OWNER, tailnetHost: HOST },
         tailnetOrigin: ORIGIN,
         publicDir: join(import.meta.dirname, '../public'),
+        bundle,
         pollMs: 60_000,
         heartbeatMs: 60_000,
       });

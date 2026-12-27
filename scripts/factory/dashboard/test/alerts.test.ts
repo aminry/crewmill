@@ -13,6 +13,7 @@ import { Store } from '../src/store.ts';
 import type { FactoryState } from '../src/types.ts';
 import { NOW } from './fixtures/tonight.ts';
 import { testTempDir } from '../../../testing/temp-dir.ts';
+import { bundle } from './bundle.ts';
 
 const here = import.meta.dirname;
 // A P-256 public key and auth secret a browser would send (RFC 8291's).
@@ -262,6 +263,7 @@ describe('the routes', () => {
       access: { localPort: 0 },
       pollMs: 20,
       publicDir: join(here, '../public'),
+      bundle,
       alerts,
     });
     ({ local: port } = await dashboard.listen({ local: 0, tailnet: 0 }));
@@ -308,6 +310,7 @@ describe('the routes', () => {
       }),
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
       alerts: again,
     });
     await again.pending;

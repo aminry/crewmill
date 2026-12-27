@@ -28,6 +28,7 @@ import {
   TAILNET_OWNER as OWNER,
   tailnetCall,
 } from './setup-apply-fixture.ts';
+import { bundle } from './bundle.ts';
 
 const key = makeKey('iphone', 'cred-apply-ruleset');
 const LEAD = '33333333-3333-4333-8333-333333333333';
@@ -211,6 +212,7 @@ describe('a passkey-only step from the lead session to the setup page', () => {
         access: { localPort: 0, ownerLogin: OWNER, tailnetHost: HOST },
         tailnetOrigin: ORIGIN,
         publicDir: join(import.meta.dirname, '../public'),
+        bundle,
         pollMs: 60_000,
         heartbeatMs: 60_000,
       });

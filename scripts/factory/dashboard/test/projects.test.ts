@@ -15,6 +15,7 @@ import { renderSwitcher } from '../src/render.ts';
 import { Store } from '../src/store.ts';
 import { NOW } from './fixtures/tonight.ts';
 import type { Variant } from './fixtures/variants.ts';
+import { bundle } from './bundle.ts';
 
 const here = import.meta.dirname;
 let dashboard: Dashboard | undefined;
@@ -49,6 +50,7 @@ async function serve(
       localPort: 0,
     },
     publicDir: join(here, '../public'),
+    bundle,
     pollMs: 30,
     heartbeatMs: 60_000,
     ...extra,
@@ -251,6 +253,7 @@ describe('a single project', () => {
       store: one.store,
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
     });
     const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
     expect((await call(local, '/')).body).toContain(one.store.views!.brief);
@@ -260,6 +263,7 @@ describe('a single project', () => {
     const options = {
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
     };
     expect(() => createDashboard(options)).toThrow(/needs a store/);
     const a = project('a', 'alpha').entry;
@@ -295,6 +299,7 @@ describe('phone alerts across projects', () => {
       projects: [shop.entry, blog.entry],
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
       alerts: { announce, announceDeskLimit: vi.fn() } as unknown as Alerts,
     });
     const asks = shop.store.model!.asks;
@@ -342,6 +347,7 @@ describe('phone alerts across projects', () => {
       projects: [shop.entry, blog.entry],
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
       alerts: { announce: vi.fn(), announceDeskLimit } as unknown as Alerts,
     });
     expect(announceDeskLimit.mock.calls).toEqual([
@@ -357,6 +363,7 @@ describe('phone alerts across projects', () => {
       store: one.store,
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
       alerts: { announce, announceDeskLimit: vi.fn() } as unknown as Alerts,
     });
     expect(announce.mock.calls.at(-1)![0]).toEqual(one.store.model!.asks);

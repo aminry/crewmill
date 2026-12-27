@@ -25,6 +25,7 @@ import { createDashboard, type Dashboard } from '../src/http.ts';
 import { Store } from '../src/store.ts';
 import { NOW } from './fixtures/tonight.ts';
 import { makeAssertion, makeKey, ORIGIN, RP_ID } from './passkey-fixture.ts';
+import { bundle } from './bundle.ts';
 
 const ENTRY = { provider: 'claude', model: 'claude-opus-5-5', mode: 'auto' };
 const CLOCK = { now: NOW, timeZone: 'America/Los_Angeles' };
@@ -167,6 +168,7 @@ async function serve(t: Installation, chat: Chat) {
       localPort: 0,
     },
     publicDir: join(import.meta.dirname, '../public'),
+    bundle,
     pollMs: 60_000,
     heartbeatMs: 60_000,
   });

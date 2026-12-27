@@ -16,6 +16,7 @@ import { Store } from '../src/store.ts';
 import { NOW } from './fixtures/tonight.ts';
 import { SETUP_PLAN } from './fixtures/setup-plan.ts';
 import { testTempDir } from '../../../testing/temp-dir.ts';
+import { bundle } from './bundle.ts';
 
 const here = import.meta.dirname;
 let dashboard: Dashboard | undefined;
@@ -68,6 +69,7 @@ async function start(
       : { localPort: 0 },
     ...(tailnet ? { tailnetOrigin: TAILNET_ORIGIN } : {}),
     publicDir: join(here, '../public'),
+    bundle,
     pollMs: 60_000,
     heartbeatMs: 60_000,
   });

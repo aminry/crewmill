@@ -24,6 +24,7 @@ import {
   RP_ID,
   type KeyPair,
 } from './passkey-fixture.ts';
+import { bundle } from './bundle.ts';
 
 const here = import.meta.dirname;
 
@@ -223,6 +224,7 @@ async function setup(opts: { key?: KeyPair; issue?: string } = {}) {
       localPort: 0,
     },
     publicDir: join(here, '../public'),
+    bundle,
   });
   running = dashboard;
   const ports = await dashboard.listen({ local: 0, tailnet: 0 });
