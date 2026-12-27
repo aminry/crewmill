@@ -1,7 +1,8 @@
+import { reservedSession } from './scratch-root.ts';
 // crewmill sweep (the lead, 2026-12-04, after the factory Mac's disk reached
 // 99%; the owner, 2026-12-06: only what our agents provably made): in daily rotations,
 // delete unused scratch folders in the factory scratch root (scratch.ts,
-// `FACTORY_SCRATCH`), and nowhere else. The root must carry its marker file; a
+// the shared parent of a session's `FACTORY_SCRATCH`), and nowhere else. The root must carry its marker file; a
 // folder goes only when it is a real folder of this user directly in the
 // root, nothing in it changed for 24 hours, the first four hex of no live
 // session's ID are in its name, no process has it open or names it, no live
@@ -43,7 +44,6 @@ import {
   type AgentRuntime,
 } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
-import { sessionName, SESSION_MARKER } from './scratch-root.ts';
 import { rootFault } from './scratch.ts';
 import { HANDOVER_DIR, readSeatState } from './seat-state.ts';
 
@@ -197,7 +197,7 @@ function handoverText(folder: string, optional = false) {
   return text;
 }
 
-function gather(deps: SweepDeps, retiring = false): Evidence | string {
+function gather(deps: SweepDeps): Evidence | string {
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
@@ -211,7 +211,7 @@ function gather(deps: SweepDeps, retiring = false): Evidence | string {
     return 'the session list could not be read';
   }
   // An empty list is a wrong answer here: this job runs among live sessions.
-  if (!agents.length && !retiring) return 'the session list could not be read';
+  if (!agents.length) return 'the session list could not be read';
   const roster = deps.roster();
   if (!roster) return 'the roster could not be read';
   const running = agents.filter((one) => one.status !== 'closed');
@@ -276,7 +276,6 @@ function judge(
   inspect?: (directory: string) => string | undefined,
   notes = false,
   until = Date.now() + 60_000,
-  retiring = false,
 ): Tree {
   if (evidence.ids.some((id) => name.toLowerCase().includes(id)))
     return { keep: 'a live session’s ID is in its name' };
@@ -290,7 +289,7 @@ function judge(
     return { keep: 'holds a registered git worktree' };
   if (names(evidence.handovers, name))
     return { keep: 'a current handover names it' };
-  const cutoff = retiring ? Infinity : deps.now().getTime() - UNCHANGED_MS;
+  const cutoff = deps.now().getTime() - UNCHANGED_MS;
   if (root !== deps.root && inspect) {
     if (!abandonedProject(path, deps.uid, cutoff))
       return { keep: 'contract run active or its ownership unproved' };
@@ -312,7 +311,17 @@ function judge(
       true,
     );
   }
-  return walk(deps, root, path, cutoff, inspect, notes, until);
+  const tree = walk(deps, root, path, cutoff, inspect, notes, until);
+  // Keep the checkout proof and its more specific refusal on a nested
+  // clone. A quiet process list cannot establish that a session has ended.
+  if ('keep' in tree) return tree;
+  try {
+    if (root === deps.root && reservedSession(path))
+      return { keep: 'reserved for a session' };
+  } catch {
+    return { keep: 'session marker unreadable' };
+  }
+  return tree;
 }
 
 interface Folder {
@@ -360,33 +369,6 @@ function free(deps: SweepDeps, root: string): number | null {
   const row = result.stdout.trim().split('\n').at(-1)?.split(/\s+/);
   const blocks = Number(row?.[3]);
   return result.code === 0 && Number.isFinite(blocks) ? blocks * 1024 : null;
-}
-
-// The archive job supplies task completion instead of the sweep's two age samples.
-export function retirementGuard(
-  deps: SweepDeps,
-  checkout: (path: string) => string | null,
-) {
-  const fault = rootFault(deps.root, rootCheck(deps));
-  const evidence = fault ?? gather(deps, true);
-  return (name: string) => {
-    if (typeof evidence === 'string') return evidence;
-    const path = join(deps.root, name);
-    const reason = beforeDelete(deps, path, deps.root, true, true);
-    if (reason) return reason;
-    const tree = judge(
-      deps,
-      evidence,
-      { root: deps.root, path, name },
-      (dir) => checkout(dir) ?? undefined,
-      true,
-      Date.now() + 60_000,
-      true,
-    );
-    return 'keep' in tree
-      ? tree.keep
-      : beforeDelete(deps, path, deps.root, true, true);
-  };
 }
 
 export function sweep(deps: SweepDeps): SweepResult {
@@ -453,7 +435,6 @@ export function sweep(deps: SweepDeps): SweepResult {
     deps.root,
     (name) => !waiting || waiting.has(name),
   )) {
-    if (reserved(one.path)) continue;
     if (!one.name.startsWith(LOCAL_RUN_PREFIX)) {
       all.push(one);
       continue;
@@ -894,26 +875,13 @@ export function sweep(deps: SweepDeps): SweepResult {
  * `marked` is whether `root` must still be the marked scratch root; the legacy
  * folder of the one-time pass has no marker and is checked as a folder only.
  */
-function reserved(path: string) {
-  try {
-    return (
-      sessionName(basename(path)) &&
-      !!lstatSync(join(path, SESSION_MARKER), { throwIfNoEntry: false })
-    );
-  } catch {
-    return true;
-  }
-}
-
 function beforeDelete(
   deps: SweepDeps,
   path: string,
   root = deps.root,
   marked = true,
-  retiring = false,
 ): string | null {
   if (marked) {
-    if (!retiring && reserved(path)) return 'reserved for a session';
     const fault = rootFault(root, rootCheck(deps));
     if (fault) return `${fault} (${root})`;
   }

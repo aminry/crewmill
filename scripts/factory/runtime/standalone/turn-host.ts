@@ -1,3 +1,4 @@
+import { sessionName } from '../../scratch-root.ts';
 // The turn-host seam (docs/plans/remote-runtime.md, "The turn-host seam"):
 // every spawn, signal, process listing and git call the standalone supervisor
 // makes goes through one `TurnHost`, so the same supervisor can run a
@@ -143,10 +144,7 @@ export interface TurnHost {
   /** Git in a clone or worktree there. */
   git(cwd: string, args: readonly string[], token?: string): RunResult;
   /** A remote runner reports evidence. The installation applies its retention policy. */
-  scratchEntries?(
-    skip?: (reason: string) => void,
-    session?: string,
-  ): {
+  scratchEntries?(skip?: (reason: string) => void): {
     scratch: FolderReading[];
     worktrees: string[];
   };
@@ -228,7 +226,7 @@ export function launchVariables(
   delete kept.FACTORY_SCRATCH;
   if (host.scratch) {
     const folder = basename(variables.FACTORY_SCRATCH ?? '');
-    kept.FACTORY_SCRATCH = /^(session|review)-[a-zA-Z0-9_-]+$/.test(folder)
+    kept.FACTORY_SCRATCH = sessionName(folder)
       ? join(host.scratch, folder)
       : host.scratch;
     if (kept.FACTORY_SCRATCH !== host.scratch)

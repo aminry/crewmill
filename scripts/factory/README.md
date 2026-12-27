@@ -135,6 +135,7 @@ crewmill refresh-workflows --write
 crewmill release-freeze off
 crewmill requeue <pr> [--reason <text>]  (post a standalone Mergify command)
 crewmill reset-end <gate>-<recipe> --reason <why>   (the lead only: end an unfinished reset as failed)
+crewmill retire-review <session-id>  the lead or owner: archive an idle review session of a retired repository
 crewmill review-tier replay <first UTC day> <last UTC day> [--write <file>]   the review tiers over merged pull requests, to check the rules (shadow mode)
 crewmill review <repo>#<pr> [--as g5|g6] [--head <sha>] [--again <reason>] [--extra-round] [--checklist]  (--extra-round: the lead only, a G5 round past one-review mode's one re-review)
 crewmill reviews                  the review job's pass: start queued reviews in free slots (recycle/reviews-tick.sh; FACTORY_RECYCLE=on)
@@ -494,6 +495,13 @@ The job runs each pass as a child in its own process group under time bounds (`p
 A pass past a bound is killed with any command it runs, and its locks are removed.
 The job logs `REVIEW ACTION: reviews pass hung:` with the step it was in, and exits 0, so the next pass runs on the job's interval.
 `crewmill verdict` likewise holds `review-sessions.lock` only to read and save its row, never across GitHub or Paseo calls, and serializes concurrent verdicts for the same request under a per-request lock (`review-verdict-<id>.lock`) with a re-read and comparison before every save.
+After a repository move, `crewmill status` lists the old repository's unarchived review sessions with their IDs, roles, pull requests and last activity.
+If the runtime cannot supply an activity time, the report marks the latest recorded queue timestamp.
+The lead or owner can run `crewmill retire-review <session-id>` for one idle session with no background work.
+The command checks the request against the verified repository history and the session against its review labels and workspace, then archives the session and retains its workspace, review record, verdict and cost.
+Repeating the command leaves an archived row alone.
+Dispatch leaves sessions of retired repositories alone.
+
 On each dispatch pass, retired rows (`finished`, `stale` or `failed` with `archivedAt`, after verdict and cost are recorded) older than 24 hours move out of `review-sessions.json` into the review archive so every lock hold reads and writes a small live file.
 The archive is one append-only file per UTC month of the rows' `archivedAt` (`review-sessions-archive-YYYY-MM.jsonl`, `0o600`, fsynced before the live file is rewritten), plus `review-sessions-archive-index.json`, which holds each file's highest pull request number per repository (`review-archive.ts`).
 The single `review-sessions-archive.jsonl` of earlier versions is never written again and is still read.
@@ -1464,7 +1472,7 @@ On an installation set to `standalone`, the review job (`crewmill reviews`, `rec
 - The supervisor runs its turn; its `crewmill verdict` names the session by `CREWMILL_SESSION_ID`, so the verdict is checked against the review row as a Paseo agent's is.
 - The verdict notice goes to the builder through the runtime's inbox, as any `crewmill send` does there.
 - Review slots count the review rows as on Paseo, and the installation cap counts the runtime's listing, which holds every session of the installation's projects in its home, by their labels; the supervisor's `maxTurns` also caps the turns running at once, and a review waiting for a turn lists as `running`.
-- Once the verdict is in and the session is idle, the job archives the session and then its workspace record (the archive job checks the folder for removal), and records the cost the CLI reported for its turns.
+- Once the verdict is in and the session is idle, the job archives the session and then its workspace record (the folder stays for the scratch sweep), and records the cost the CLI reported for its turns.
 - The supervisor must run (`agents/install.sh on`), with the installation's `crewmill` command on its `PATH`, since a review session runs `crewmill verdict`.
 - The runtime reads whether it runs from its lock (`sessions/.supervisor.lock`, held for as long as it runs) through `AgentRuntime.supervisor()`: alive while the lock's holder runs with the start time it wrote, and not when no lock is there, its holder is gone or its pid now runs another process, or it names no holder.
 - With the supervisor not running and any review queued or in a session, a pass starts no review session (a new one would only wait for a turn too), records since when in `review-dispatch.json` (`supervisorDown`, which `crewmill status` and the `review-queued` notice read as the wait), and once it has stayed down two minutes (launchd restarts it in seconds for a new app release) prints `REVIEW ACTION: the standalone supervisor is not running (...)` with the lock's reading, when a pass first found it down, and how many reviews wait, at most once an hour; the first pass that finds it running starts the held reviews and drops the record.
@@ -2626,23 +2634,20 @@ The measurements are for diagnosis only.
 
 ### Session scratch
 
-For builders, leads and reviewers, `FACTORY_SCRATCH` and `TMPDIR` point at the session's private folder.
-Keep every scratch file there.
-The runner uses the same folder name under its own root.
-The project home records the folder, project, role, task and owning sessions in `session-scratch/`.
-A replacement assigned the same issue or review inherits the folder, including holds from earlier sessions.
-Lead notes and pre-existing scratch stay where they are.
+Builders, leads and reviewers receive a private folder for `FACTORY_SCRATCH` and `TMPDIR`.
+Keep all session files there.
+A runner opens a matching folder under its own scratch root.
+The project home saves the launch reservation before creating the folder and records the project, role, task and session IDs under `session-scratch/`.
+A replacement assigned the same issue or review inherits the folder and its ownership history.
+Existing lead notes and earlier scratch stay in place.
+Commands that coordinate across sessions resolve the installation root from the marked private child.
 
-The review and recycle jobs retry cleanup from those records after an interruption.
-A review needs a verdict and a confirmed archive.
-A builder needs a closed issue, all related pull requests landed or closed and every owner archived.
-A registered worktree, dirty checkout, stash, untracked file, unpublished commit, running session, open file, handover reference or unavailable evidence keeps the folder.
-`crewmill status` reports scratch size and each waiting folder with its reason.
-On macOS the size counts private bytes and elsewhere it reports apparent bytes.
-The sweep also retries completed work when enabled.
-A `scratch-sweep.off` file pauses these removals too.
+The hourly sweep measures the installation root at low priority with a four-minute budget.
+`crewmill status` shows the last complete size, its age in minutes and the recorded session folders.
+Until a measurement completes, it reports that the first reading is pending.
+The daily sweep and runner still inspect nested checkouts and retain private folders between turns.
 
-`crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root outside the session records.
+`crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root that are outside private sessions.
 A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.
 Each hourly tick takes the next slice of the daily listing, admitting at most 96 checkout candidates, one at a time, with due listings first.
 The installed command runs at lower CPU priority.

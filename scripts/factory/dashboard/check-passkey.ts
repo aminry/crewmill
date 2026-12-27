@@ -44,7 +44,7 @@ import {
   shortFingerprint,
   type OwnerKey,
 } from '../passkey.ts';
-import { defaultScratchRoot } from '../scratch.ts';
+import { sharedScratchRoot } from '../scratch.ts';
 import { current, writeSnapshot } from '../state.ts';
 import { Answers } from './src/answers.ts';
 import { bundleUi } from './src/bundle.ts';
@@ -60,7 +60,7 @@ function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`FAIL: ${msg}`);
 }
 
-const scratchRoot = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+const scratchRoot = sharedScratchRoot();
 mkdirSync(scratchRoot, { recursive: true });
 const scratch = mkdtempSync(join(scratchRoot, 'dash-passkey-e2e-'));
 try {

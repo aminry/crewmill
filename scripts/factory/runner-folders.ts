@@ -1,8 +1,7 @@
+import { reservedSession } from './scratch-root.ts';
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { realRunner, type Runner } from './runner.ts';
-import { markedSession } from './scratch-root.ts';
-import { checkoutHold } from './scratch-checkout.ts';
 import { names, walk } from './scratch-tree.ts';
 import {
   cleanupGit,
@@ -17,7 +16,7 @@ export interface FolderReading {
   keep?: string;
 }
 export type Removal =
-  | { path: string; newest: number; session?: string }
+  | { path: string; newest: number }
   | { path: string; repository: string; expected: ExpectedWorktree };
 
 function root(home: string, name: string) {
@@ -97,7 +96,6 @@ export function inspectFolders(
   active: string[],
   run: Runner = realRunner,
   only?: string,
-  session?: string,
 ) {
   const scratch = root(home, 'scratch');
   const trees = root(home, 'worktrees');
@@ -114,24 +112,12 @@ export function inspectFolders(
     if (open(path)) return hold('a process has it open');
     if (names(ps.stdout, basename(path)))
       return hold('a running command names it');
-    if (session && session !== basename(path)) return hold('another session');
-    const marker = join(path, '.factory-session');
-    if (lstatSync(marker, { throwIfNoEntry: false })) {
-      if (!session || session !== basename(path) || !markedSession(path))
-        return hold('reserved for a session');
-    } else if (session === basename(path))
-      return hold('missing session marker');
-    const tree = walk(
-      { lstat: lstatSync },
-      scratch,
-      path,
-      Infinity,
-      session === basename(path)
-        ? (folder) => checkoutHold(folder, run) ?? undefined
-        : undefined,
-      session === basename(path),
-    );
-    return 'keep' in tree ? hold(tree.keep) : { path, newest: tree.newest };
+    // Keep the existing nested checkout check even for a session whose
+    // supervisor is between turns and therefore absent from the process list.
+    const tree = walk({ lstat: lstatSync }, scratch, path, Infinity);
+    if ('keep' in tree) return hold(tree.keep);
+    if (reservedSession(path)) return hold('reserved for a session');
+    return { path, newest: tree.newest };
   }
   function folders(dir: string) {
     return existsSync(dir)
@@ -148,8 +134,6 @@ export function removeFolder(
   item: Removal,
   active: string[],
   run: Runner = realRunner,
-  finish: (path: string, commit: () => void) => void = (_path, commit) =>
-    commit(),
 ) {
   const { path } = item;
   // Only direct children qualify. Check the roots and child again on
@@ -165,25 +149,10 @@ export function removeFolder(
   if (dirname(path) === join(home, 'scratch')) {
     if (!found) throw Error('missing scratch path');
     if (!('newest' in item)) throw Error('missing scratch reading');
-    if (item.session && !/^(session|review)-[a-zA-Z0-9_-]+$/.test(item.session))
-      throw Error('invalid scratch name');
-    const entry = inspectFolders(home, active, run, path, item.session)
-      .scratch[0];
+    const entry = inspectFolders(home, active, run, path).scratch[0];
     if (!entry || entry.keep || entry.newest !== item.newest)
       throw Error('scratch changed or in use');
-    finish(path, () => {
-      const final = lstatSync(path);
-      if (
-        found.dev !== final.dev ||
-        found.ino !== final.ino ||
-        !final.isDirectory() ||
-        final.uid !== process.getuid?.()
-      )
-        throw Error('scratch replaced');
-      if (item.session && !markedSession(path))
-        throw Error('invalid session marker');
-      rmSync(path, { recursive: true });
-    });
+    rmSync(path, { recursive: true });
   } else {
     if (
       !('repository' in item) ||

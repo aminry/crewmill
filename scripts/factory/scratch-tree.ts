@@ -71,12 +71,7 @@ export function walk(
               throwIfNoEntry: false,
             })?.isDirectory()
           )
-            return {
-              keep:
-                changedSince === Infinity
-                  ? 'bare repository'
-                  : 'possible bare repository',
-            };
+            return { keep: 'possible bare repository' };
           stack.push({ path: join(path, name), inside: tracked });
         }
       } else {

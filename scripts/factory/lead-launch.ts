@@ -41,7 +41,7 @@ import {
 } from './runtime/index.ts';
 import type { RuntimeSession } from './runtime/runtime.ts';
 import type { Runner } from './runner.ts';
-import { defaultScratchRoot, ensureScratchRoot } from './scratch.ts';
+import { sharedScratchRoot, ensureScratchRoot } from './scratch.ts';
 import {
   readSeatState,
   rosterLockPath,
@@ -309,7 +309,7 @@ export function launchLead(
       }
     }
     const made = ensureScratchRoot(
-      deps.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
+      sharedScratchRoot(deps.env.FACTORY_SCRATCH),
       { uid: process.getuid!(), home: homedir() },
     );
     if ('refused' in made)

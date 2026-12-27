@@ -4,45 +4,6 @@ import type { SweepDeps } from '../sweep.ts';
 import { homedir } from 'node:os';
 import { commandPaths, type Command } from '../command-registry.ts';
 
-export async function sweepInputs(
-  paths: SweepDeps['paths'],
-  scratch: string,
-  mode: SweepDeps['mode'],
-  program: string,
-): Promise<SweepDeps> {
-  const { readRoster, PRODUCT_DIR, productWorktreeRepository } =
-    await import('../product.ts');
-  const { realRunner } = await import('../runner.ts');
-  const { defaultContextDirs } = await import('../context.ts');
-  const { installationRoot, projectHome, readRegistry } =
-    await import('../projects.ts');
-  const installation = installationRoot();
-  const registry = readRegistry(installation);
-  const projects = registry ? registry.projects : [];
-  return {
-    projects: projects.map((entry) => ({
-      repo: entry.repo,
-      home: projectHome(installation, entry),
-    })),
-    paths,
-    run: realRunner,
-    now: () => new Date(),
-    mode: mode as SweepDeps['mode'],
-    root: scratch,
-    home: homedir(),
-    repo: productWorktreeRepository(),
-    protectedRepos: [PRODUCT_DIR],
-    program: program,
-    roster: () => readRoster(),
-    agentsDir: defaultContextDirs().agentsDir,
-    cwd: realpathSync(process.cwd()),
-    uid: process.getuid!(),
-    lstat: (path) => lstatSync(path),
-    out: (line) =>
-      process.stdout.write(`${new Date().toISOString()} ${line}\n`),
-  };
-}
-
 export default {
   names: ['sweep'],
   job: true,
@@ -52,10 +13,17 @@ export default {
     "crewmill sweep legacy-pass --delete  the one-time deletion of those folders that pass every guard (the owner's OK, 2026-12-06); runs once",
   ],
   async run(rest) {
-    const { programDirectory } = await import('../product.ts');
+    const {
+      readRoster,
+      programDirectory,
+      PRODUCT_DIR,
+      productWorktreeRepository,
+    } = await import('../product.ts');
     const { realHomes, sameFolder } = await import('../log.ts');
+    const { realRunner } = await import('../runner.ts');
+    const { defaultContextDirs } = await import('../context.ts');
     const { legacyList, legacyPass, sweep } = await import('../sweep.ts');
-    const { defaultScratchRoot, scratchRoots } = await import('../scratch.ts');
+    const { sharedScratchRoot, scratchRoots } = await import('../scratch.ts');
 
     const legacyDelete =
       rest.length === 2 && rest[0] === 'legacy-pass' && rest[1] === '--delete';
@@ -88,7 +56,7 @@ export default {
       return 2;
     }
     // A test never acts in the real scratch root either (G6 N2).
-    const scratch = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+    const scratch = sharedScratchRoot();
     if (
       process.env.VITEST &&
       realHomes()
@@ -108,23 +76,44 @@ export default {
       );
       return 2;
     }
-    const deps = await sweepInputs(
+    const { installationRoot, projectHome, readRegistry } =
+      await import('../projects.ts');
+    const installation = installationRoot();
+    const registry = readRegistry(installation);
+    const projects = registry ? registry.projects : [];
+    const deps: SweepDeps = {
+      projects: projects.map((entry) => ({
+        repo: entry.repo,
+        home: projectHome(installation, entry),
+      })),
       paths,
-      scratch,
-      mode as SweepDeps['mode'],
-      program,
-    );
+      run: realRunner,
+      now: () => new Date(),
+      mode: mode as SweepDeps['mode'],
+      root: scratch,
+      home: homedir(),
+      repo: productWorktreeRepository(),
+      protectedRepos: [PRODUCT_DIR],
+      program: program,
+      roster: () => readRoster(),
+      agentsDir: defaultContextDirs().agentsDir,
+      cwd: realpathSync(process.cwd()),
+      uid: process.getuid!(),
+      lstat: (path) => lstatSync(path),
+      out: (line) =>
+        process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+    };
     // Read-only: the old agent folders in /private/tmp, for a person to decide on.
     if (rest[0] === 'legacy-list')
       return legacyList(deps, '/private/tmp') === 'refused' ? 1 : 0;
     // The owner's one-time OK (2026-12-06), only with the explicit flag.
     if (legacyDelete)
       return legacyPass(deps, '/private/tmp') === 'refused' ? 1 : 0;
-    if (mode === 'on') {
-      const { retireScratch } = await import('../retire-scratch.ts');
-      await retireScratch(paths, program);
-    }
     const result = sweep(deps);
+    if (mode !== 'off' && result !== 'refused' && result !== 'off') {
+      const { measureScratch } = await import('../scratch-report.ts');
+      measureScratch(paths.root, scratch);
+    }
     return result === 'refused' ? 1 : 0;
   },
 } satisfies Command;

@@ -5,7 +5,7 @@ import {
   readRestartRevivals,
   writeRestartRevivals,
 } from './recycle.ts';
-import { defaultScratchRoot } from './scratch.ts';
+import { sharedScratchRoot, defaultScratchRoot } from './scratch.ts';
 import { existsSync, readFileSync, lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -112,7 +112,10 @@ function activeWork(deps: SessionDeps, session: RuntimeSession) {
       REVIEW_ROLES[row.reviewer].label === role,
   );
   if (!review) return;
-  const scratch = deps.env.FACTORY_SCRATCH ?? defaultScratchRoot(deps.userHome);
+  const scratch = sharedScratchRoot(
+    deps.env.FACTORY_SCRATCH,
+    defaultScratchRoot(deps.userHome),
+  );
   const folder = join(scratch, `review-${review.id}`);
   if (resolve(info.cwd) !== folder || !underRoots(info.cwd, [scratch])) return;
   const pull = getReviewPull(deps.run, review);

@@ -1,15 +1,13 @@
-import { REVIEW_FOLDER } from './runtime/runtime.ts';
 import {
   workspaceGit,
   inspectFolders,
   removeFolder,
   type Removal,
 } from './runner-folders.ts';
-
-import { markedSession } from './scratch-root.ts';
+import { markedSession, sessionName, SESSION_MARKER } from './scratch-root.ts';
 import { Worker } from 'node:worker_threads';
-import { withLock, takeLock } from './lock.ts';
-import { chmodSync } from 'node:fs';
+import { takeLock } from './lock.ts';
+import { chmodSync, writeFileSync } from 'node:fs';
 import { createServer, createConnection } from 'node:net';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +16,6 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
-  writeFileSync,
   existsSync,
   rmSync,
   realpathSync,
@@ -43,6 +40,7 @@ import {
   type SharedCopy,
   type SharedCursor,
 } from './runtime/standalone/shared-files.ts';
+import { REVIEW_FOLDER } from './runtime/runtime.ts';
 import { writeWhole } from './runtime/standalone/store.ts';
 import { sessionWork } from './session-work.ts';
 import { realRunner } from './runner.ts';
@@ -71,7 +69,7 @@ export type Request = { version: number } & (
   | { op: 'signal'; turn: Key; signal: 'SIGTERM' | 'SIGKILL' }
   | { op: 'leaders' | 'work'; session: string }
   | { op: 'git'; cwd: string; args: string[]; token?: string }
-  | { op: 'scratch'; active?: string[]; session?: string }
+  | { op: 'scratch'; active?: string[] }
   | { op: 'remove'; item: Removal; active?: string[] }
   | { op: 'relay-reset' }
 );
@@ -217,7 +215,6 @@ export function handler(
       })
     );
   }
-  const turnLock = join(home, 'scratch-turn.lock');
   function activePaths(foldersOnly = false) {
     const active: string[] = [];
     host.poll([]);
@@ -484,21 +481,8 @@ export function handler(
         const active = runJob ? owners() : (r.active ?? owners());
         if (runJob) return runJob(home, { ...r, active });
         return r.op === 'scratch'
-          ? inspectFolders(home, active, undefined, undefined, r.session)
-          : removeFolder(home, r.item, active, undefined, (path, commit) =>
-              withLock(turnLock, () => {
-                if (
-                  owners().some(
-                    (one) =>
-                      one === home ||
-                      one === path ||
-                      one.startsWith(path + sep),
-                  )
-                )
-                  throw Error('scratch in use');
-                commit();
-              }),
-            );
+          ? inspectFolders(home, active)
+          : removeFolder(home, r.item, active);
       }
       case 'git':
         check(r.cwd);
@@ -516,166 +500,164 @@ export function handler(
         pauseStartsUntil = Date.now() + 120000;
         return true;
       }
-      case 'start':
-        return withLock(turnLock, () => {
-          if (
-            Date.now() < pauseStartsUntil ||
-            (process.env.RUNNER_BUILD && !published())
-          )
-            return { error: 'runner upgrading', retryLater: true };
-          const l = r.launch;
-          const dir = turnPath(l.session, l.n);
-          const last = join(folder(l.session), 'last');
-          check(last);
-          check(join(folder(l.session), 'pending'));
-          const pending = join(folder(l.session), 'pending');
-          let previous = existsSync(last)
-            ? Number(readFileSync(last, 'utf8'))
-            : -1;
-          if (existsSync(pending)) {
-            // A crash can hide both the spawn and its exit. Consume the key
-            // even when the leader has already disappeared.
-            const n = Number(readFileSync(pending, 'utf8'));
-            turnPath(l.session, n);
-            previous = Math.max(previous, n);
-            writeWhole(last, String(previous));
-            rmSync(pending);
-          }
-          const cancelled = join(dir, 'cancelled');
-          check(cancelled);
-          if (existsSync(cancelled)) throw Error('cancelled turn');
-          if (l.n < previous) throw Error('stale turn');
-          if (l.n === previous) return state(l);
-          if (
-            previous >= 0 &&
-            state({ session: l.session, n: previous }).running
-          )
-            throw Error('session busy');
-          if (!Number.isFinite(usedPct) || usedPct >= stopPct)
-            return {
-              retryLater: true,
-              error: 'runner filesystem reached diskStopPct',
-            };
-          if (l.folder !== dir) throw Error('invalid folder');
-          if (l.cwd !== home) check(l.cwd);
-          const runnerRoot = join(home, 'scratch');
-          const freshReview =
-            dirname(l.cwd) === runnerRoot &&
-            !lstatSync(l.cwd, { throwIfNoEntry: false });
-          if (
-            dirname(l.cwd) === runnerRoot &&
-            REVIEW_FOLDER.test(l.cwd.slice(runnerRoot.length + 1))
-          ) {
-            mkdirSync(l.cwd, { recursive: true, mode: 0o700 });
-            check(l.cwd);
-            const dirInfo = lstatSync(l.cwd);
-            if (
-              !dirInfo.isDirectory() ||
-              dirInfo.uid !== process.getuid!() ||
-              dirInfo.mode & 0o077
-            )
-              throw Error('unsafe review folder');
-          }
-          for (const name of [
-            'pid',
-            'launch',
-            'cancelled',
-            'output.jsonl',
-            'stderr.log',
-          ])
-            check(join(dir, name));
-          for (const file of l.files) {
-            check(file.path);
-            if (
-              file.path !== host.mcpConfigPath(l.session) &&
-              (!file.path.startsWith(dir + sep) ||
-                [
-                  'pid',
-                  'launch',
-                  'cancelled',
-                  'output.jsonl',
-                  'stderr.log',
-                ].includes(file.path.slice(dir.length + 1).split(sep)[0]!))
-            )
-              throw Error('reserved path');
-          }
-          if (!l.stdin.startsWith(dir + sep)) throw Error('invalid stdin');
-          check(l.stdin);
-          check(dir);
-          const shared = sharedCopies(l.shared);
-          const scratch =
-            l.variables.TMPDIR === l.variables.FACTORY_SCRATCH
-              ? l.variables.FACTORY_SCRATCH
-              : undefined;
-          if (scratch) {
-            if (
-              dirname(scratch) !== join(home, 'scratch') ||
-              !/^(session|review)-[a-zA-Z0-9_-]+$/.test(basename(scratch))
-            )
-              throw Error('invalid session scratch');
-            check(scratch);
-            const made = mkdirSync(scratch, { recursive: true, mode: 0o700 });
-            check(scratch);
-            const info = lstatSync(scratch);
-            if (info.uid !== process.getuid?.() || info.mode & 0o077)
-              throw Error('unsafe scratch permissions');
-            const marker = join(scratch, '.factory-session');
-            if (made || (freshReview && scratch === l.cwd))
-              writeFileSync(marker, basename(scratch), {
-                mode: 0o600,
-                flag: 'wx',
-              });
-            if (!markedSession(scratch)) throw Error('unowned scratch');
-          }
-          mkdirSync(dir, { recursive: true, mode: 0o700 });
-          writeWhole(
-            join(dir, 'launch'),
-            JSON.stringify({
-              session: l.session,
-              n: l.n,
-              command: l.command,
-              args: l.args,
-              cwd: l.cwd,
-              scratch,
-            }),
-          );
-          // The installation's copies, before the CLI can read them.
-          for (const file of shared) {
-            mkdirSync(dirname(file.path), { recursive: true, mode: 0o700 });
-            check(dirname(file.path));
-            if (file.data === null) {
-              if (
-                lstatSync(file.path, { throwIfNoEntry: false })?.isDirectory()
-              )
-                throw Error('invalid shared file');
-              rmSync(file.path, { force: true });
-            } else writeWhole(file.path, file.data);
-          }
-          writeWhole(join(dir, 'pid'), '0');
-          writeWhole(join(folder(l.session), 'pending'), String(l.n));
-          function failedStart() {
-            rmSync(join(dir, 'pid'), { force: true });
-            rmSync(pending, { force: true });
-          }
-          const result = (() => {
-            try {
-              const refusal = host.refusal(l.provider, l.variables);
-              if (refusal) return { error: refusal };
-              return host.start(l);
-            } catch (error) {
-              failedStart();
-              throw error;
-            }
-          })();
-          if ('error' in result) {
-            failedStart();
-            return result;
-          }
-          writeWhole(last, String(l.n));
-          if ('pid' in result) writeWhole(join(dir, 'pid'), String(result.pid));
+      case 'start': {
+        if (
+          Date.now() < pauseStartsUntil ||
+          (process.env.RUNNER_BUILD && !published())
+        )
+          return { error: 'runner upgrading', retryLater: true };
+        const l = r.launch;
+        const dir = turnPath(l.session, l.n);
+        const last = join(folder(l.session), 'last');
+        check(last);
+        check(join(folder(l.session), 'pending'));
+        const pending = join(folder(l.session), 'pending');
+        let previous = existsSync(last)
+          ? Number(readFileSync(last, 'utf8'))
+          : -1;
+        if (existsSync(pending)) {
+          // A crash can hide both the spawn and its exit. Consume the key
+          // even when the leader has already disappeared.
+          const n = Number(readFileSync(pending, 'utf8'));
+          turnPath(l.session, n);
+          previous = Math.max(previous, n);
+          writeWhole(last, String(previous));
           rmSync(pending);
+        }
+        const cancelled = join(dir, 'cancelled');
+        check(cancelled);
+        if (existsSync(cancelled)) throw Error('cancelled turn');
+        if (l.n < previous) throw Error('stale turn');
+        if (l.n === previous) return state(l);
+        if (previous >= 0 && state({ session: l.session, n: previous }).running)
+          throw Error('session busy');
+        if (!Number.isFinite(usedPct) || usedPct >= stopPct)
+          return {
+            retryLater: true,
+            error: 'runner filesystem reached diskStopPct',
+          };
+        if (l.folder !== dir) throw Error('invalid folder');
+        if (l.cwd !== home) check(l.cwd);
+        const scratch = join(home, 'scratch');
+        const freshReview =
+          dirname(l.cwd) === scratch &&
+          !lstatSync(l.cwd, { throwIfNoEntry: false });
+        if (
+          dirname(l.cwd) === scratch &&
+          REVIEW_FOLDER.test(l.cwd.slice(scratch.length + 1))
+        ) {
+          mkdirSync(l.cwd, { recursive: true, mode: 0o700 });
+          check(l.cwd);
+          const dirInfo = lstatSync(l.cwd);
+          if (
+            !dirInfo.isDirectory() ||
+            dirInfo.uid !== process.getuid!() ||
+            dirInfo.mode & 0o077
+          )
+            throw Error('unsafe review folder');
+        }
+        for (const name of [
+          'pid',
+          'launch',
+          'cancelled',
+          'output.jsonl',
+          'stderr.log',
+        ])
+          check(join(dir, name));
+        for (const file of l.files) {
+          check(file.path);
+          if (
+            file.path !== host.mcpConfigPath(l.session) &&
+            (!file.path.startsWith(dir + sep) ||
+              [
+                'pid',
+                'launch',
+                'cancelled',
+                'output.jsonl',
+                'stderr.log',
+              ].includes(file.path.slice(dir.length + 1).split(sep)[0]!))
+          )
+            throw Error('reserved path');
+        }
+        if (!l.stdin.startsWith(dir + sep)) throw Error('invalid stdin');
+        check(l.stdin);
+        check(dir);
+        const shared = sharedCopies(l.shared);
+        const privateFolder =
+          l.variables.TMPDIR === l.variables.FACTORY_SCRATCH
+            ? l.variables.FACTORY_SCRATCH
+            : undefined;
+        if (privateFolder) {
+          if (
+            dirname(privateFolder) !== join(home, 'scratch') ||
+            !sessionName(basename(privateFolder))
+          )
+            throw Error('invalid session scratch');
+          check(privateFolder);
+          const made = mkdirSync(privateFolder, {
+            recursive: true,
+            mode: 0o700,
+          });
+          check(privateFolder);
+          const info = lstatSync(privateFolder);
+          if (info.uid !== process.getuid?.() || info.mode & 0o077)
+            throw Error('unsafe scratch permissions');
+          const marker = join(privateFolder, SESSION_MARKER);
+          if (made || (freshReview && privateFolder === l.cwd))
+            writeFileSync(marker, basename(privateFolder), {
+              mode: 0o600,
+              flag: 'wx',
+            });
+          if (!markedSession(privateFolder)) throw Error('unowned scratch');
+        }
+
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeWhole(
+          join(dir, 'launch'),
+          JSON.stringify({
+            session: l.session,
+            n: l.n,
+            command: l.command,
+            args: l.args,
+            cwd: l.cwd,
+            scratch: l.variables.FACTORY_SCRATCH,
+          }),
+        );
+        // The installation's copies, before the CLI can read them.
+        for (const file of shared) {
+          mkdirSync(dirname(file.path), { recursive: true, mode: 0o700 });
+          check(dirname(file.path));
+          if (file.data === null) {
+            if (lstatSync(file.path, { throwIfNoEntry: false })?.isDirectory())
+              throw Error('invalid shared file');
+            rmSync(file.path, { force: true });
+          } else writeWhole(file.path, file.data);
+        }
+        writeWhole(join(dir, 'pid'), '0');
+        writeWhole(join(folder(l.session), 'pending'), String(l.n));
+        function failedStart() {
+          rmSync(join(dir, 'pid'), { force: true });
+          rmSync(pending, { force: true });
+        }
+        const result = (() => {
+          try {
+            const refusal = host.refusal(l.provider, l.variables);
+            if (refusal) return { error: refusal };
+            return host.start(l);
+          } catch (error) {
+            failedStart();
+            throw error;
+          }
+        })();
+        if ('error' in result) {
+          failedStart();
           return result;
-        });
+        }
+        writeWhole(last, String(l.n));
+        if ('pid' in result) writeWhole(join(dir, 'pid'), String(result.pid));
+        rmSync(pending);
+        return result;
+      }
       case 'poll': {
         const limit = r.limit ?? REMOTE_TURN_LIMITS.chunkMinBytes;
         if (

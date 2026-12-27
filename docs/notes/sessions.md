@@ -73,8 +73,8 @@ The interactive dry run has its own environment and once reported recycling off 
 
 Keep every scratch file in your session's `FACTORY_SCRATCH`, including temporary clones and verdict files.
 A successor on the same issue receives that folder, even when the builder slot changes.
-Leave the `.factory-session` ownership marker in place so archive cleanup can verify the folder.
+Leave the `.factory-session` ownership marker in place so commands can identify the shared root.
 Only the installation scratch root holds `.factory-scratch-root`.
 A session folder cannot serve as another scratch root.
-Check `crewmill status` for a folder held by a process, a handover or work still to publish.
+Check `crewmill status` for the last measured scratch size, its age and your project's folders.
 A session's temporary directory also lives there, while the installation's contract reservation remains shared.

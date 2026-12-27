@@ -7,6 +7,14 @@ import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 export const SESSION_MARKER = '.factory-session';
 export const sessionName = (name: string) =>
   /^(session|review)-[a-zA-Z0-9_-]+$/.test(name);
+// A marker of the wrong kind still reserves the path. The more restrictive
+// markedSession check is required before giving a session access.
+export function reservedSession(path: string) {
+  return (
+    basename(path).startsWith('session-') ||
+    !!lstatSync(join(path, SESSION_MARKER), { throwIfNoEntry: false })
+  );
+}
 export function markedSession(path: string) {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (

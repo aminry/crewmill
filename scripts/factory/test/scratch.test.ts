@@ -22,8 +22,9 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import {
+  sharedScratchRoot,
   defaultScratchRoot,
   ensureScratchRoot,
   MARKER,
@@ -455,6 +456,12 @@ describe('the watcher’s line for a root recycle would refuse', () => {
     const clean = join(t.base, 'clean-scratch');
     ensureScratchRoot(clean, t.check);
     expect(runWatch(t, ['--all'], { FACTORY_SCRATCH: clean })).toBe('OK\n');
+    const privateSeat = join(clean, 'session-watch');
+    mkdirSync(privateSeat, { mode: 0o700 });
+    writeFileSync(join(privateSeat, '.factory-session'), 'session-watch');
+    expect(runWatch(t, ['--all'], { FACTORY_SCRATCH: privateSeat })).toBe(
+      'OK\n',
+    );
     expect(
       runWatch(t, ['--push', '--only', 'routed'], { FACTORY_SCRATCH: clean }),
     ).toBe('');
@@ -472,3 +479,62 @@ describe('the watcher’s line for a root recycle would refuse', () => {
     ).toBe(`${line('can-be-written-by-others')}\n`);
   }, 30_000);
 });
+
+// Start the job commands with a real private root. Stop at their first
+// installation lookup, before dispatch, Git or host inspection can begin.
+test.each([
+  ['contract-runs', () => import('../commands/contract-runs.ts')],
+  ['recycle', () => import('../commands/recycle.ts')],
+  ['reviews', () => import('../commands/reviews.ts')],
+  ['sweep', () => import('../commands/sweep.ts')],
+  ['workspace-sweep', () => import('../commands/workspace-sweep.ts')],
+])(
+  '%s uses the installation root from a private session',
+  async (_name, load) => {
+    const t = setup();
+    ensureScratchRoot(t.root, t.check);
+    const child = join(t.root, 'session-seat');
+    mkdirSync(child, { mode: 0o700 });
+    writeFileSync(join(child, '.factory-session'), 'session-seat');
+    const scratch = await import('../scratch.ts');
+    const stop = Error('shared path reached');
+    try {
+      vi.stubEnv('FACTORY_SCRATCH', child);
+      vi.stubEnv('FACTORY_HOME', t.home);
+      vi.stubEnv('FACTORY_DATA', t.home);
+      vi.stubEnv('FACTORY_RECYCLE', 'off');
+      vi.stubEnv('FACTORY_SWEEP', 'off');
+      vi.stubEnv('FACTORY_WORKSPACE_SWEEP', 'dry');
+      const observed: string[] = [];
+      const resolve = sharedScratchRoot;
+      vi.spyOn(scratch, 'sharedScratchRoot').mockImplementation((...args) => {
+        observed.push(resolve(...args));
+        throw stop;
+      });
+      if (_name === 'reviews') {
+        const watchdog = await import('../pass-watchdog.ts');
+        const boundary = await import('../repository-boundary.ts');
+        vi.stubEnv('FACTORY_RECYCLE', 'on');
+        vi.stubEnv(watchdog.PASS_STEP_FD, '1');
+        vi.spyOn(boundary, 'requireVerifiedRepository').mockImplementation(
+          () => {},
+        );
+        vi.spyOn(watchdog, 'passSteps').mockReturnValue(watchdog.untimedSteps);
+      }
+      if (_name === 'contract-runs') {
+        const project = await import('../project.ts');
+        vi.doMock('../project.ts', () => ({
+          ...project,
+          PRODUCT: { ...project.PRODUCT, repo: project.FACTORY.repo },
+        }));
+      }
+      const command = (await load()).default;
+      await expect(command.run([])).rejects.toBe(stop);
+      expect(observed).toEqual([t.root]);
+    } finally {
+      vi.doUnmock('../project.ts');
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    }
+  },
+);

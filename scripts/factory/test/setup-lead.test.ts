@@ -669,13 +669,17 @@ describe('crewmill seat launch', () => {
     env: NodeJS.ProcessEnv = {},
   ) {
     const home = testTempDir('seat-launch-');
+    const child = join(home, 'scratch', 'session-parent');
+    mkdirSync(child, { mode: 0o700, recursive: true });
+    writeFileSync(join(child, '.factory-session'), 'session-parent');
     saveSeatState(home, []);
+
     const paths = factoryPaths({ FACTORY_HOME: home });
     const out: string[] = [];
     const code = seatCommand(
       paths,
       args,
-      { FACTORY_SCRATCH: join(home, 'scratch'), ...env },
+      { FACTORY_SCRATCH: child, ...env },
       () => {
         throw new Error('the injected runtime is used');
       },

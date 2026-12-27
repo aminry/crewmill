@@ -3515,6 +3515,9 @@ test('the Paseo command passes the installation and enabled checkouts to the reg
       ],
     }),
   );
+  const privateSeat = join(f.scratchRoot, 'session-sweeper');
+  mkdirSync(privateSeat, { mode: 0o700 });
+  writeFileSync(join(privateSeat, '.factory-session'), 'session-sweeper');
   const env = {
     FACTORY_HOME: f.factoryHome,
     FACTORY_INSTALLATION_HOME: install,
@@ -3523,7 +3526,7 @@ test('the Paseo command passes the installation and enabled checkouts to the reg
     FACTORY_PASEO_WORKTREES: f.paseoWorktrees,
     FACTORY_WORKSPACE_SWEEP_REPO: f.productCheckout,
     FACTORY_WORKSPACE_SWEEP: 'dry',
-    FACTORY_SCRATCH: f.scratchRoot,
+    FACTORY_SCRATCH: privateSeat,
     FACTORY_PROGRAM_DIR: join(f.home, 'program'),
   };
   for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
@@ -3532,6 +3535,7 @@ test('the Paseo command passes the installation and enabled checkouts to the reg
     expect(await cli.run([])).toBe(0);
     expect(run).toHaveBeenCalledTimes(1);
     const deps = run.mock.calls[0]![0];
+    expect(deps.scratchRoot).toBe(f.scratchRoot);
     expect(deps.repo).toBe(f.productCheckout);
     expect(deps.keepFolders).toEqual(
       expect.arrayContaining([

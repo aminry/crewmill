@@ -1,4 +1,4 @@
-import { lockHolder, withLock } from './lock.ts';
+import { withLock } from './lock.ts';
 import { randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -6,12 +6,11 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { join, isAbsolute, normalize } from 'node:path';
 import { writePrivate } from './seat-state.ts';
-import { markedSession, sessionName } from './scratch-root.ts';
+import { markedSession, sessionName, SESSION_MARKER } from './scratch-root.ts';
 import {
   RuntimeError,
   LOCAL_HOST,
@@ -26,14 +25,13 @@ export interface Owner {
   project: string;
   role: string;
   roles: string[];
-  deleting?: string;
+  creating?: true;
   issue?: string;
   review?: string;
   pull?: string;
   sessions: string[];
   pending?: string;
   hosts?: string[];
-  waiting?: string;
 }
 
 const directory = (home: string) => join(home, 'session-scratch');
@@ -53,14 +51,15 @@ function validOwner(row: Owner, file: string) {
     field(row.root) &&
     isAbsolute(row.root) &&
     normalize(row.root) === row.root &&
-    /^-?\d+:\d+$/.test(row.inode) &&
+    (row.creating ? row.inode === '' : /^-?\d+:\d+$/.test(row.inode)) &&
     field(row.project) &&
     field(row.role) &&
     fields(row.roles) &&
     row.roles.includes(row.role) &&
     fields(row.sessions) &&
     (row.hosts === undefined || fields(row.hosts)) &&
-    [row.waiting, row.pending, row.deleting, row.pull].every(
+    (row.creating === undefined || row.creating === true) &&
+    [row.pending, row.pull].every(
       (item) => item === undefined || field(item),
     ) &&
     (row.issue === undefined ||
@@ -83,13 +82,11 @@ export function owners(home: string): Owner[] {
     });
 }
 export function saveOwner(home: string, row: Owner) {
+  if (!validOwner(row, row.name + '.json'))
+    throw Error('Invalid scratch ownership');
   mkdirSync(directory(home), { recursive: true, mode: 0o700 });
   writePrivate(join(directory(home), row.name + '.json'), JSON.stringify(row));
 }
-export function forgetOwner(home: string, row: Owner) {
-  rmSync(join(directory(home), row.name + '.json'), { force: true });
-}
-
 // The launch response may be lost. Only the launcher's own unique
 // workspace match can attach that late session to the existing task.
 export function adoptScratch(
@@ -114,6 +111,78 @@ export function adoptScratch(
     const row = pending[0]!;
     delete row.pending;
     if (id && !row.sessions.includes(id)) row.sessions.push(id);
+    saveOwner(home, row);
+  });
+}
+
+function prepareFolder(home: string, owner: Owner, fresh: boolean) {
+  const folder = join(owner.root, owner.name);
+  // Save intent before mkdir. After a crash the same task can finish an
+  // empty reservation or verify the marker written before the interruption.
+  if (!sessionName(owner.name)) throw Error('Invalid scratch name');
+  if (fresh) {
+    const existing = lstatSync(folder, { throwIfNoEntry: false });
+    if (existing && (!existing.isDirectory() || readdirSync(folder).length))
+      throw Error('Unowned scratch is not empty');
+    owner.creating = true;
+    saveOwner(home, owner);
+  }
+  if (owner.creating && !lstatSync(folder, { throwIfNoEntry: false }))
+    mkdirSync(folder, { mode: 0o700 });
+  const stat = lstatSync(folder);
+  if (
+    !stat.isDirectory() ||
+    stat.uid !== process.getuid!() ||
+    stat.mode & 0o077
+  )
+    throw Error('Unsafe session scratch folder');
+  if (!owner.creating && owner.inode !== stat.dev + ':' + stat.ino)
+    throw Error('Session scratch changed');
+  owner.inode = stat.dev + ':' + stat.ino;
+  if (owner.creating && !markedSession(folder)) {
+    if (readdirSync(folder).length) throw Error('Unowned scratch is not empty');
+    writeFileSync(join(folder, SESSION_MARKER), owner.name, {
+      flag: 'wx',
+      mode: 0o600,
+    });
+  }
+  if (!markedSession(folder)) throw Error('Session scratch ownership changed');
+  delete owner.creating;
+}
+
+// A review workspace can be opened before the provider is selected. Reserve
+// its local folder first, using the same protocol as a normal session start.
+export function reserveReviewScratch(
+  home: string,
+  root: string,
+  project: string,
+  role: string,
+  review: string,
+  pull: string,
+) {
+  withLock(join(home, 'session-scratch.lock'), () => {
+    const name = 'review-' + review;
+    if (!sessionName(name)) throw Error('Invalid scratch name');
+    const previous = owners(home).find((row) => row.name === name);
+    if (
+      previous &&
+      (previous.project !== project ||
+        previous.root !== root ||
+        previous.pull !== pull)
+    )
+      throw Error('Review scratch ownership changed');
+    const row: Owner = previous ?? {
+      root,
+      inode: '',
+      name,
+      project,
+      role,
+      roles: [role],
+      sessions: [],
+      review,
+      pull,
+    };
+    prepareFolder(home, row, !previous);
     saveOwner(home, row);
   });
 }
@@ -151,49 +220,17 @@ export function startWithScratch(
       sessions: [],
       ...task,
     };
-    const recovering = !!owner.deleting;
-    if (owner.deleting) {
-      const holder = lockHolder(join(home, owner.name + '.retire.lock'));
-      if (holder.state === 'free' || holder.state === 'stale')
-        delete owner.deleting;
-    }
-    if (owner.pending || owner.deleting)
+    if (owner.pending)
       throw new RuntimeError('Session scratch is busy', {
         reason: 'invalid-shape',
       });
-    if (!sessionName(owner.name)) throw Error('Invalid scratch name');
-    const folder = join(root, owner.name);
     if (previous && previous.root !== root) throw Error('Scratch root changed');
-    const create =
-      (!task.review || (spec.host && spec.host !== LOCAL_HOST)) &&
-      (!previous ||
-        (recovering && !lstatSync(folder, { throwIfNoEntry: false })));
-    if (create) mkdirSync(folder, { mode: 0o700 });
-    const stat = lstatSync(folder);
-    if (
-      !stat.isDirectory() ||
-      stat.uid !== process.getuid!() ||
-      stat.mode & 0o077
-    )
-      throw Error('Unsafe session scratch folder');
-    if (previous && !create && previous.inode !== stat.dev + ':' + stat.ino)
-      throw Error('Session scratch changed');
-    owner.inode = stat.dev + ':' + stat.ino;
-    if (!previous || create) {
-      if (task.review && readdirSync(folder).length)
-        throw Error('Unowned review scratch is not empty');
-      writeFileSync(join(folder, '.factory-session'), owner.name, {
-        flag: 'wx',
-        mode: 0o600,
-      });
-    }
-    if (!markedSession(folder))
-      throw Error('Session scratch ownership changed');
+    if (previous && previous.pull !== task.pull)
+      throw Error('Scratch target changed');
     if (!owner.roles.includes(spec.role)) owner.roles.push(spec.role);
     owner.role = spec.role;
-    delete owner.waiting;
-    // Persist the launch intent before calling the daemon. A lost response
-    // must never make the previous owner's archive enough to remove the folder.
+    prepareFolder(home, owner, !previous);
+    // A launch response can arrive after a restart.
     owner.pending =
       typeof spec.workspace === 'string'
         ? spec.workspace

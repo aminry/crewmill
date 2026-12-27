@@ -463,12 +463,8 @@ export function sshHost(
         stderr: answer.stderr,
       };
     },
-    scratchEntries(skip, session) {
-      const reply = call({
-        version: 1,
-        op: 'scratch',
-        ...(session ? { session } : {}),
-      });
+    scratchEntries(skip) {
+      const reply = call({ version: 1, op: 'scratch' });
       if (
         !object(reply) ||
         !Array.isArray(reply.scratch) ||

@@ -43,7 +43,7 @@ export default {
     const { realRunner } = await import('../runner.ts');
     const { readRoster } = await import('../product.ts');
     const { sendToRole } = await import('../send.ts');
-    const { defaultScratchRoot, ensureScratchRoot } =
+    const { sharedScratchRoot, ensureScratchRoot } =
       await import('../scratch.ts');
     const { current } = await import('../state.ts');
     const { approvedAt } = await import('../workflow-refresh.ts');
@@ -51,7 +51,7 @@ export default {
     const paths = await commandPaths(false);
     // Only the factory's own project runs the factory's contract checks.
     if (PRODUCT.repo.toLowerCase() !== FACTORY.repo.toLowerCase()) return 0;
-    const scratch = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+    const scratch = sharedScratchRoot();
     const checked = ensureScratchRoot(scratch, {
       uid: process.getuid!(),
       home: homedir(),

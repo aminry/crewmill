@@ -10,8 +10,6 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { collectReviews } from '../retire-scratch.ts';
-import { sweepInputs } from '../commands/sweep.ts';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { handler, relayClients } from '../runner-daemon.ts';
@@ -7202,7 +7200,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     expect(readReviews(f.paths)).toMatchObject([{ status: 'finished' }]);
 
     // The next pass retires it: the session and its workspace are archived
-    // and cost is recorded. Simulate a crash before the folder is retired.
+    // and cost is recorded. The folder stays.
     f.tick();
     expect(readReviews(f.paths)).toMatchObject([
       {
@@ -7215,19 +7213,6 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     expect(s.runtime.workspace.list()).toEqual([]);
     expect(existsSync(folder)).toBe(true);
     expect(f.launches).toEqual([]);
-    mkdirSync(join(f.paths.root, 'handover'), { recursive: true });
-    const cleanup = await sweepInputs(f.paths, f.scratch, 'on', f.paths.root);
-    await collectReviews({
-      ...cleanup,
-      runtime: s.runtime,
-      roster: () => ({}) as ReturnType<typeof cleanup.roster>,
-      run: (command) => ({
-        code: 0,
-        stdout: command === 'lsof' ? 'p1\nn' + cleanup.cwd + '\n' : '',
-        stderr: '',
-      }),
-    });
-    expect(existsSync(folder)).toBe(false);
   });
 
   test('with the supervisor not running, the review job says so and starts no review, until one runs again', async () => {

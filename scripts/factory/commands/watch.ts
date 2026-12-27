@@ -98,7 +98,7 @@ export default {
     const { backupCheckoutLines } = await import('../backup.ts');
     const { SLOW_KIND, contractTimeAlerts } =
       await import('../contract-times.ts');
-    const { defaultScratchRoot, scratchRootLines } =
+    const { sharedScratchRoot, scratchRootLines } =
       await import('../scratch.ts');
     const { sendBehavior } = await import('../send.ts');
     const { escalationLines } = await import('../escalate.ts');
@@ -191,7 +191,7 @@ export default {
     };
     // The root recycle gives its sessions, named as the recycle verb names it.
     const scratch = () =>
-      scratchRootLines(process.env.FACTORY_SCRATCH ?? defaultScratchRoot(), {
+      scratchRootLines(sharedScratchRoot(), {
         uid: process.getuid!(),
         home: homedir(),
       });
@@ -364,8 +364,7 @@ export default {
                   const behavior = sendBehavior(process.env);
                   return mainRevert({
                     paths,
-                    scratch:
-                      process.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
+                    scratch: sharedScratchRoot(),
                     now,
                     failure,
                     run: realRunner,
@@ -817,7 +816,7 @@ export default {
             revert: (landing, passedLater) =>
               mainSafetyRevert({
                 paths,
-                scratch: process.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
+                scratch: sharedScratchRoot(),
                 now: new Date(),
                 landing,
                 run: realRunner,

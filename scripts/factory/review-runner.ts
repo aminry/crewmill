@@ -1,4 +1,8 @@
-import { adoptScratch, startWithScratch } from './session-scratch.ts';
+import {
+  adoptScratch,
+  reserveReviewScratch,
+  startWithScratch,
+} from './session-scratch.ts';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -581,6 +585,15 @@ function startReview(
     delete current.failingSince;
     save();
   });
+  const role = REVIEW_ROLES[review.reviewer].label;
+  reserveReviewScratch(
+    deps.paths.root,
+    root.root,
+    process.env.FACTORY_PROJECT_ID || TASK_PROJECT.team,
+    role,
+    review.id,
+    review.repo + '#' + review.number,
+  );
   const workspace =
     review.workspace ?? openWorkspace(deps, cwd, title, undefined, host);
   if (!workspace) throw new Error('The review workspace could not be opened');
@@ -609,7 +622,6 @@ function startReview(
       delete current.startedAt;
       save();
     });
-  const role = REVIEW_ROLES[review.reviewer].label;
   if (
     accountExclusion(
       accountOf(entry.provider, entry.model),

@@ -76,7 +76,8 @@ export function recoveryStep(
       }
       if (!worktrees) return checks;
       try {
-        const { defaultScratchRoot } = await import('../../scratch.ts');
+        const { sharedScratchRoot, defaultScratchRoot } =
+          await import('../../scratch.ts');
         const {
           workspaceChecks,
           paseoWorktreesRel,
@@ -100,8 +101,10 @@ export function recoveryStep(
             productCheckout:
               context.env.FACTORY_PRODUCT_CHECKOUT ??
               join(home, DEFAULT_PRODUCT_CHECKOUT_REL),
-            scratchRoot:
-              context.env.FACTORY_SCRATCH ?? defaultScratchRoot(home),
+            scratchRoot: sharedScratchRoot(
+              context.env.FACTORY_SCRATCH,
+              defaultScratchRoot(home),
+            ),
             paseoWorktrees:
               context.env.FACTORY_PASEO_WORKTREES ??
               (runtime.kind === 'standalone'

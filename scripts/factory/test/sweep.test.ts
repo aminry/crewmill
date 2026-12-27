@@ -23,45 +23,28 @@ import {
 } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import {
-  saveOwner,
   adoptScratch,
   startWithScratch,
   owners,
+  saveOwner,
+  reserveReviewScratch,
 } from '../session-scratch.ts';
-import { checkoutHold } from '../scratch-checkout.ts';
 import {
   rootFault,
   SESSION_MARKER,
   installationScratch,
 } from '../scratch-root.ts';
-import { RuntimeError } from '../runtime/runtime.ts';
-import { emptyState, type SubjectState } from '../fold.ts';
+import { RuntimeError, type SessionSpec } from '../runtime/runtime.ts';
+import { homedir } from 'node:os';
 import { withLock } from '../lock.ts';
-import {
-  verifyAndRemove,
-  insideRunner,
-  builderComplete,
-  inspectHosts,
-  removeScratch,
-  collectFinished,
-  retired,
-  scratchStatus,
-} from '../retire-scratch.ts';
-import type { SessionSpec, RuntimeSession } from '../runtime/runtime.ts';
+import { scratchStatus, measureScratch } from '../scratch-report.ts';
 import { factoryPaths } from '../log.ts';
 import { realRunner, type Runner, type RunResult } from '../runner.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
-import {
-  retirementGuard,
-  legacyList,
-  legacyPass,
-  sweep,
-  type SweepDeps,
-} from '../sweep.ts';
+import { legacyList, legacyPass, sweep, type SweepDeps } from '../sweep.ts';
 import { saveSeatState } from '../seat-state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
@@ -162,9 +145,9 @@ function setup() {
       writeFileSync(join(path, file), text);
     return path;
   };
-  const inputs = (mode: SweepDeps['mode'] = 'on', change = {}): SweepDeps => {
+  const pass = (mode: SweepDeps['mode'] = 'on', change = {}) => {
     out.length = 0;
-    return {
+    return sweep({
       paths: factoryPaths({ FACTORY_HOME: home }),
       run,
       now: () => new Date(world.now),
@@ -181,29 +164,15 @@ function setup() {
       lstat: (path) => lstatSync(path),
       out: (line) => out.push(line),
       ...change,
-    };
+    });
   };
-  const pass = (mode: SweepDeps['mode'] = 'on', change = {}) =>
-    sweep(inputs(mode, change));
   /** The dry day, then the pass that deletes. */
   const twice = () => {
     const first = pass();
     world.now += 24 * HOUR;
     return [first, pass()];
   };
-  return {
-    base,
-    root,
-    home,
-    program,
-    world,
-    out,
-    folder,
-    pass,
-    twice,
-    run,
-    inputs,
-  };
+  return { base, root, home, program, world, out, folder, pass, twice, run };
 }
 
 /** Every path under a folder with its type, size, mtime and bytes, to show nothing moved. */
@@ -291,6 +260,37 @@ describe('checkout evidence in the marked root', () => {
     expect(existsSync(clean)).toBe(false);
     for (const path of [dirty, untracked, stash, local, linked, later])
       expect(existsSync(path)).toBe(true);
+  });
+
+  test('the daily checkout proof sees nested session clones and keeps a quiet live owner', () => {
+    const t = clones();
+    const folder = t.folder('session-work', {
+      '.factory-session': 'session-work',
+    });
+    const nested = join(folder, 'source');
+    git(t.source, 'clone', '-q', '--no-local', t.source, nested);
+    const inspected: string[] = [];
+    const run: Runner = (cmd, args, options) => {
+      if (cmd === 'git' && args[1] === nested && args.includes('status'))
+        inspected.push(nested);
+      return t.run(cmd, args, options);
+    };
+    t.pass(run);
+    expect(inspected).toEqual([nested]);
+    expect(t.out.join('\n')).toContain('files outside a checkout');
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(inspected).toEqual([nested, nested]);
+    expect(existsSync(nested)).toBe(true);
+
+    // The name still protects the folder between turns if a tool moves the marker.
+    rmSync(join(folder, '.factory-session'));
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(t.out.join('\n')).toContain('reserved for a session');
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(existsSync(nested)).toBe(true);
   });
 
   test('keeps loose files beside a checkout outside a review', () => {
@@ -2364,172 +2364,6 @@ describe('crewmill sweep arguments', () => {
   });
 });
 
-test('two finished tasks recover after archive, preserve replacements and retry an open folder', () => {
-  const t = setup();
-  const deps = t.inputs();
-  const archived: RuntimeSession[] = [];
-  function launch(id: string, issue?: string, review?: string) {
-    const spec: SessionSpec = {
-      role: 'builder',
-      entry: { provider: 'claude' },
-      workspace: 'example',
-      labels: { team: 'example' },
-      env: { FACTORY_SCRATCH: t.root },
-      prompt: 'work',
-    };
-    if (review) mkdirSync(join(t.root, 'review-' + review), { mode: 0o700 });
-    let own = '';
-    startWithScratch(t.home, spec, { issue, review }, (actual) => {
-      own = actual.env!.FACTORY_SCRATCH!;
-      expect(actual.env!.TMPDIR).toBe(own);
-      return { id };
-    });
-    return own;
-  }
-  const first = launch('one', '1');
-  const second = launch('two', '2');
-  expect(launch('one', '1')).toBe(first);
-  const review = launch('three', undefined, 'abc');
-  const lead = launch('four');
-  writeFileSync(join(lead, 'notes'), 'keep');
-  expect(first).not.toEqual(second);
-  expect(launch('replacement', '1')).toBe(first);
-  for (const id of ['one', 'two', 'three', 'replacement'])
-    archived.push({
-      id,
-      status: 'archived',
-      archivedAt: new Date().toISOString(),
-    });
-  const owner = owners(t.home).find((one) => one.issue === '1')!;
-  expect(retired(owner, archived.slice(0, 3))).toBe(false);
-  expect(retired(owner, archived)).toBe(true);
-  expect(
-    retired(owner, [
-      ...archived,
-      { id: 'neighbor', status: 'idle', cwd: join(first, 'live') },
-    ]),
-  ).toBe(false);
-  const link = join(t.base, 'linked-session');
-  symlinkSync(first, link);
-  expect(
-    retired(owner, [...archived, { id: 'linked', status: 'idle', cwd: link }]),
-  ).toBe(false);
-  expect(
-    retired(owner, [...archived, { id: 'other', cwd: first, status: 'idle' }]),
-  ).toBe(false);
-  expect(retired({ ...owner, pending: 'start' }, archived)).toBe(false);
-  const busy = join(first, 'busy');
-  writeFileSync(busy, 'scratch');
-  t.world.open.push(busy);
-  deps.runtime = {
-    list: ({ includeArchived }: { includeArchived?: boolean }) =>
-      includeArchived ? archived : [{ id: LIVE, status: 'idle' }],
-  } as SweepDeps['runtime'];
-  writeFileSync(join(t.home, 'scratch-sweep.off'), 'paused');
-  collectFinished(deps, 'builder', () => true);
-  expect(existsSync(second)).toBe(true);
-  rmSync(join(t.home, 'scratch-sweep.off'));
-  // A new pass reads only durable records after the archive process died.
-  collectFinished(deps, 'builder', () => false);
-  expect(existsSync(second)).toBe(true);
-  collectFinished(deps, 'review', () => true);
-  collectFinished(deps, 'builder', () => true);
-  expect(existsSync(review)).toBe(false);
-  expect(existsSync(second)).toBe(false);
-  expect(owners(t.home).find((one) => one.issue === '1')?.waiting).toBe(
-    'a process has it open',
-  );
-  const oldRoot = process.env.FACTORY_SCRATCH;
-  try {
-    process.env.FACTORY_SCRATCH = first;
-    expect(scratchStatus(t.home).join('\n')).toContain('1 waiting');
-    expect(scratchStatus(t.home).join('\n')).toContain('a process has it open');
-  } finally {
-    if (oldRoot === undefined) delete process.env.FACTORY_SCRATCH;
-    else process.env.FACTORY_SCRATCH = oldRoot;
-  }
-  t.world.open.length = 0;
-  collectFinished(deps, 'builder', () => true);
-  expect(existsSync(first)).toBe(false);
-  expect(readFileSync(join(lead, 'notes'), 'utf8')).toBe('keep');
-});
-
-test('a real clean checkout with a local commit, stash or untracked file stays', () => {
-  const t = setup();
-  const path = t.folder('repo');
-  const git = (...args: string[]) => {
-    const result = realRunner('git', ['-C', path, ...args]);
-    expect(result.code).toBe(0);
-    return result.stdout.trim();
-  };
-  git('init', '-q');
-  git('config', 'user.name', 'Tester');
-  git('config', 'user.email', 'test@example.invalid');
-  git('config', 'commit.gpgsign', 'false');
-  git('remote', 'add', 'origin', 'https://github.com/example/example.git');
-  git('add', 'a');
-  git('commit', '-qm', 'published');
-  const linked = join(t.root, 'linked');
-  git('worktree', 'add', '--detach', linked, 'HEAD');
-  expect(checkoutHold(linked, realRunner)).toBe('linked worktree');
-  git('worktree', 'remove', linked);
-  const bare = t.folder('session-bare', { HEAD: 'ref: refs/heads/main' });
-  mkdirSync(join(bare, 'objects'));
-  mkdirSync(join(bare, 'refs'));
-  expect(retirementGuard(t.inputs(), () => null)('session-bare')).toBe(
-    'bare repository',
-  );
-  const published = git('rev-parse', 'HEAD');
-  const run: Runner = (command, args, opts) =>
-    args.includes('ls-remote')
-      ? { code: 0, stdout: published + '\trefs/heads/main\n', stderr: '' }
-      : realRunner(command, args, opts);
-  expect(checkoutHold(path, run)).toBeNull();
-  git('sparse-checkout', 'init', '--cone');
-  expect(checkoutHold(path, run)).toBeNull();
-  const subtree = join(path, '.git', 'config.worktree');
-  const initial = readFileSync(subtree, 'utf8');
-  writeFileSync(subtree, initial + '\n[core]\nworktree = /\n');
-  expect(checkoutHold(path, run)).toContain('untrusted worktree');
-  writeFileSync(subtree, initial);
-  const trusted = readFileSync(join(path, '.git', 'config'), 'utf8');
-  rmSync(join(path, '.git', 'config'));
-  symlinkSync(join(t.home, 'absent'), join(path, '.git', 'config'));
-  expect(checkoutHold(path, run)).toContain('untrusted');
-  rmSync(join(path, '.git', 'config'));
-  writeFileSync(join(path, '.git', 'config'), trusted);
-  git('remote', 'set-url', 'origin', 'https://example.invalid/archive.git');
-  expect(checkoutHold(path, run)).toContain('origin');
-  git('remote', 'set-url', 'origin', 'https://github.com/example/example.git');
-  for (const key of [
-    'core.worktree',
-    'core.sshCommand',
-    'credential.helper',
-    'filter.local.clean',
-    'remote.origin.uploadpack',
-    'include.path',
-  ]) {
-    const config = join(path, '.git', 'config');
-    const clean = readFileSync(config, 'utf8');
-    git('config', key, 'unsafe');
-    const attempted: string[] = [];
-    expect(
-      checkoutHold(path, (command, args, opts) => {
-        attempted.push(args[0]!);
-        return run(command, args, opts);
-      }),
-    ).toContain('untrusted');
-    expect(attempted).toEqual(['config', 'config']);
-    writeFileSync(config, clean);
-  }
-  git('commit', '--allow-empty', '-qm', 'local');
-  expect(checkoutHold(path, run)).toBe('unpushed commit');
-  writeFileSync(join(path, 'extra'), 'save');
-  expect(checkoutHold(path, run)).toContain('untracked');
-  git('stash', 'push', '-u');
-  expect(checkoutHold(path, run)).toContain('stash');
-});
-
 function scratchCase() {
   const t = setup();
   const spec: SessionSpec = {
@@ -2613,9 +2447,6 @@ test('only a private, marked task folder can pass ownership checks', () => {
     rootFault(t.path, { uid: process.getuid!(), home: homedir() }),
   ).toContain('session');
   expect(installationScratch(t.path)).toBe(t.root);
-  expect(removeScratch({ ...t.row, inode: '0:0' }, () => null)).toBe(
-    'ownership changed',
-  );
   expect(() => t.launch('root', { env: { FACTORY_SCRATCH: t.base } })).toThrow(
     'Scratch root changed',
   );
@@ -2623,20 +2454,13 @@ test('only a private, marked task folder can pass ownership checks', () => {
   expect(() => t.launch('mode')).toThrow('Unsafe');
   chmodSync(t.path, 0o700);
   rmSync(t.marker);
-  expect(removeScratch(t.row, () => null)).toBe('ownership changed');
   symlinkSync(join(t.base, 'gone'), t.marker);
   expect(installationScratch(t.path)).toBe(t.path);
   expect(() => t.launch('marker')).toThrow('ownership changed');
-  expect(removeScratch(t.row, () => null)).toBe('ownership changed');
   rmSync(t.marker);
   writeFileSync(t.marker, t.row.name);
-  expect(
-    removeScratch(t.row, () => {
-      renameSync(t.path, t.path + '.saved');
-      mkdirSync(t.path, { mode: 0o700 });
-      return null;
-    }),
-  ).toBe('folder changed');
+  renameSync(t.path, t.path + '.saved');
+  mkdirSync(t.path, { mode: 0o700 });
   expect(() => t.launch('inode')).toThrow('Session scratch changed');
   mkdirSync(join(t.root, 'review-old'), { mode: 0o700 });
   writeFileSync(join(t.root, 'review-old', 'notes'), 'keep');
@@ -2666,272 +2490,6 @@ test('daily sweep reserves session children with broken links and handles ordina
   }
 });
 
-test('an earlier slot can still have an open pull request after takeover', () => {
-  const t = scratchCase();
-  t.launch('second', { role: 'replacement' });
-  const row = owners(t.home)[0]!;
-  expect(row.roles).toEqual(['builder', 'replacement']);
-  const state = emptyState();
-  const task = {
-    kind: 'issue',
-    id: '1',
-    state: 'open',
-    fields: {},
-  } as SubjectState;
-  state.subjects['issue:1'] = task;
-  expect(builderComplete(row, state)).toBe(false);
-  task.state = 'closed';
-  const pr = {
-    kind: 'pr',
-    id: '2',
-    role: 'builder',
-    fields: { owner: 'first' },
-    state: 'open',
-  } as unknown as SubjectState;
-  state.subjects['pr:2'] = pr;
-  expect(builderComplete(row, state)).toBe(false);
-  pr.state = 'landed';
-  expect(builderComplete(row, state)).toBe(true);
-  pr.state = 'closed';
-  expect(builderComplete(row, state)).toBe(true);
-});
-
-test('every runner and the installation must agree before any removal', () => {
-  const t = scratchCase();
-  const row = { ...t.row, hosts: ['alpha', 'beta'] };
-  const removed: string[] = [];
-  let busy = true;
-  let workdir = '';
-  const evidence = {
-    owned: (path: string) =>
-      insideRunner(workdir, path) ? 'live workspace' : null,
-    connect: (name: string) => ({
-      scratch: '/runner/scratch',
-      scratchEntries: () => ({
-        scratch: [
-          {
-            path: join('/runner/scratch', row.name),
-            newest: 1,
-            ...(name === 'beta' && busy ? { keep: 'busy' } : {}),
-          },
-        ],
-        worktrees: [],
-      }),
-      remove: () => {
-        removed.push(name);
-      },
-    }),
-  } as unknown as Parameters<typeof inspectHosts>[1];
-  function check() {
-    const actions = inspectHosts(row, evidence);
-    if (typeof actions === 'string') return actions;
-    for (const act of actions) act();
-    return null;
-  }
-  expect(removeScratch(row, () => null, check)).toBe('busy');
-  expect(removed).toEqual([]);
-  busy = false;
-  workdir = join('/runner/scratch', row.name, 'sub');
-  expect(removeScratch(row, () => null, check)).toBe('live workspace');
-  workdir = '';
-  expect(removeScratch(row, () => 'local evidence missing', check)).toBe(
-    'local evidence missing',
-  );
-  expect(removed).toEqual([]);
-  expect(removeScratch(row, () => null, check)).toBeNull();
-  expect(removed).toEqual(['alpha', 'beta']);
-  expect(existsSync(t.path)).toBe(false);
-});
-
-test('archive checks refresh per candidate and remain fenced during slow inspection', () => {
-  const t = scratchCase();
-  t.launch('second', { labels: { team: 'two' } });
-  const rows = owners(t.home);
-  const second = rows[1]!;
-  const path = join(t.root, second.name);
-  const archived = rows
-    .flatMap((row) => row.sessions)
-    .map((id) => ({
-      id,
-      status: 'closed',
-      archivedAt: new Date().toISOString(),
-    }));
-  let reads = 0;
-  const deps = t.inputs();
-  deps.runtime = {
-    list: ({ includeArchived }: { includeArchived?: boolean }) => {
-      if (includeArchived) return archived;
-      reads++;
-      if (reads === 2) {
-        withLock(join(t.home, 'session-scratch.lock'), () => {}, {
-          timeoutMs: 1,
-        });
-        expect(() =>
-          t.launch('racing', { labels: { team: rows[0]!.project } }),
-        ).toThrow('busy');
-        t.world.open.push(join(path, 'later'));
-      }
-      return [{ id: LIVE, status: 'idle' }];
-    },
-  } as SweepDeps['runtime'];
-  collectFinished(deps, 'builder', () => true);
-  expect(existsSync(join(t.root, rows[0]!.name))).toBe(false);
-  expect(existsSync(path)).toBe(true);
-  expect(owners(t.home)[0]!.waiting).toContain('open');
-});
-
-test('a working session or an incomplete list holds cleanup on archive retry', () => {
-  const t = scratchCase();
-  const deps = t.inputs();
-  deps.runtime = {
-    list: () => [{ id: 'first', status: 'closed' }],
-    inspect: () => {
-      throw Error('daemon unavailable');
-    },
-  } as unknown as SweepDeps['runtime'];
-  collectFinished(deps, 'builder', () => true);
-  expect(owners(t.home)[0]!.waiting).toContain('inspection');
-  expect(existsSync(t.path)).toBe(true);
-  deps.runtime = {
-    list: ({ includeArchived }: { includeArchived?: boolean }) =>
-      includeArchived
-        ? [{ id: 'first', status: 'closed', archivedAt: 'now' }]
-        : [{ id: LIVE, status: 'idle' }],
-  } as SweepDeps['runtime'];
-  t.world.spoiled.ps = { code: 1 };
-  collectFinished(deps, 'builder', () => true);
-  expect(owners(t.home)[0]!.waiting).toContain('process');
-  expect(existsSync(t.path)).toBe(true);
-});
-
-test('a gitlink cannot run a nested filter through status on the installation', () => {
-  const t = setup();
-  const path = t.folder('parent');
-  const git = (...args: string[]) => {
-    const result = realRunner('git', ['-C', path, ...args]);
-    expect(result.code).toBe(0);
-    return result.stdout.trim();
-  };
-  git('init', '-q');
-  git('config', 'user.name', 'Tester');
-  git('config', 'user.email', 'test@example.invalid');
-  git('config', 'commit.gpgsign', 'false');
-  git('remote', 'add', 'origin', 'https://github.com/example/example.git');
-  git('add', 'a');
-  git('commit', '-qm', 'public');
-  const nested = join(path, 'child');
-  mkdirSync(nested);
-  const gitIn = (...args: string[]) => git('-C', nested, ...args);
-  gitIn('init', '-q');
-  gitIn('config', 'user.name', 'Tester');
-  gitIn('config', 'user.email', 'test@example.invalid');
-  gitIn('config', 'commit.gpgsign', 'false');
-  writeFileSync(join(nested, 'data'), 'clean');
-  gitIn('add', 'data');
-  gitIn('commit', '-qm', 'child');
-  git(
-    'update-index',
-    '--add',
-    '--cacheinfo',
-    '160000,' + gitIn('rev-parse', 'HEAD') + ',child',
-  );
-  writeFileSync(join(nested, '.gitattributes'), 'data filter=private\n');
-  gitIn('config', 'filter.private.clean', 'touch ran-filter && cat');
-  writeFileSync(join(nested, 'data'), 'changed input for the child filter');
-  expect(existsSync(join(path, '.gitmodules'))).toBe(false);
-  expect(existsSync(join(path, '.git', 'modules'))).toBe(false);
-  expect(checkoutHold(path, realRunner)).toBe('contains a gitlink');
-  expect(existsSync(join(nested, 'ran-filter'))).toBe(false);
-  // HEAD alone also retains a gitlink after its staged removal.
-  git('commit', '-qm', 'embedded checkout');
-  git('update-index', '--force-remove', 'child');
-  expect(checkoutHold(path, realRunner)).toBe('contains a gitlink');
-  expect(existsSync(join(nested, 'ran-filter'))).toBe(false);
-});
-
-function archivedCase() {
-  const t = scratchCase();
-  const deps = t.inputs();
-  deps.runtime = {
-    list: ({ includeArchived }: { includeArchived?: boolean }) => [
-      { id: LIVE, status: 'idle', cwd: t.program },
-      ...(includeArchived
-        ? owners(t.home).flatMap((row) =>
-            row.sessions.map((id) => ({
-              id,
-              status: 'closed',
-              archivedAt: 'now',
-            })),
-          )
-        : []),
-    ],
-  } as SweepDeps['runtime'];
-  return { ...t, deps };
-}
-
-test('crash after local removal with an unrelated live session resumes both kinds of cleanup', () => {
-  const t = archivedCase();
-  rmSync(t.path, { recursive: true });
-  expect(verifyAndRemove(t.deps, t.row, () => true)).toBeNull();
-  const owned = { ...t.row, hosts: ['distant'] };
-  const remotePath = join('/runner/scratch', owned.name);
-  let live = true;
-  let present = true;
-  const hosts = () =>
-    ({
-      owned: () => (live ? 'workspace in use' : null),
-      connect: () => ({
-        scratch: '/runner/scratch',
-        scratchEntries: () => ({
-          scratch: present ? [{ path: remotePath, newest: 1 }] : [],
-          worktrees: [],
-        }),
-        remove: () => {
-          present = false;
-        },
-      }),
-    }) as unknown as ReturnType<
-      typeof import('../retire-scratch.ts').hostEvidence
-    >;
-  expect(verifyAndRemove(t.deps, owned, () => true, hosts)).toBe(
-    'workspace in use',
-  );
-  expect(present).toBe(true);
-  live = false;
-  expect(verifyAndRemove(t.deps, owned, () => true, hosts)).toBeNull();
-  expect(present).toBe(false);
-  expect(verifyAndRemove(t.deps, owned, () => true, hosts)).toBeNull();
-  collectFinished(t.deps, 'builder', () => true);
-  expect(owners(t.home)).toEqual([]);
-});
-
-test('reopen recovers a dead removal fence, even when sweeping has been switched off', () => {
-  const t = archivedCase();
-  saveOwner(t.home, { ...t.row, deleting: 'claim' });
-  writeFileSync(join(t.home, 'scratch-sweep.off'), 'pause');
-  collectFinished(t.deps, 'builder', () => false);
-  t.launch('resumed');
-  expect(owners(t.home)[0]?.sessions).toEqual(['first', 'resumed']);
-  expect(owners(t.home)[0]?.deleting).toBeUndefined();
-  expect(owners(t.home)[0]?.name).toBe(t.row.name);
-  saveOwner(t.home, { ...owners(t.home)[0]!, deleting: 'after-remove' });
-  rmSync(t.path, { recursive: true });
-  t.launch('recovered');
-  expect(existsSync(t.path)).toBe(true);
-  expect(owners(t.home)[0]?.sessions).toContain('recovered');
-});
-
-test('one busy retirement cannot block the next task', () => {
-  const t = archivedCase();
-  t.launch('second', { labels: { team: 'other' } });
-  const [busy, ready] = owners(t.home);
-  withLock(join(t.home, busy!.name + '.retire.lock'), () => {
-    collectFinished(t.deps, 'builder', () => true);
-    expect(existsSync(join(t.root, busy!.name))).toBe(true);
-    expect(existsSync(join(t.root, ready!.name))).toBe(false);
-  });
-});
-
 test('two starts sharing a local workspace settle only their own named launch', () => {
   const t = scratchCase();
   const all = { ...t.spec, workspace: { folder: t.base } };
@@ -2946,4 +2504,63 @@ test('two starts sharing a local workspace settle only their own named launch', 
     'inside',
     'outside',
   ]);
+});
+
+test('a saved creation intent is recoverable on either side of writing the marker', () => {
+  const t = scratchCase();
+  const saved = { ...t.row, creating: true as const, inode: '', sessions: [] };
+  const disk = join(t.home, 'session-scratch', t.row.name + '.json');
+  // Simulate a stopped process retaining only the first durable publication.
+  expect(readFileSync(disk, 'utf8')).toContain(t.row.name);
+  saveOwner(t.home, saved);
+  rmSync(t.marker);
+  t.launch('recovered');
+  expect(owners(t.home)[0]).toMatchObject({
+    inode: t.row.inode,
+    sessions: ['recovered'],
+  });
+  saveOwner(t.home, saved);
+  t.launch('marked');
+  expect(owners(t.home)[0]).toMatchObject({
+    inode: t.row.inode,
+    sessions: ['marked'],
+  });
+  reserveReviewScratch(t.home, t.root, 'one', 'reviewer', 'abc', 'org/repo#1');
+  expect(owners(t.home).find((row) => row.review === 'abc')?.inode).toMatch(
+    /:/,
+  );
+});
+
+test('status reads a dated measurement from the sweep while inside a private session', () => {
+  const t = scratchCase();
+  writeFileSync(join(t.path, 'payload'), Buffer.alloc(65536, 1));
+  const prior = process.env.FACTORY_SCRATCH;
+  try {
+    process.env.FACTORY_SCRATCH = t.path;
+    expect(scratchStatus(t.home)[0]).toContain('awaiting first measurement');
+    measureScratch(t.home, t.root);
+    const reading = JSON.parse(
+      readFileSync(join(t.home, 'scratch-size.json'), 'utf8'),
+    );
+    expect(reading.root).toBe(t.root);
+    expect(reading.bytes).toBeGreaterThan(0);
+    // A missing tree cannot force status to scan the installation again.
+    process.env.FACTORY_SCRATCH = t.root;
+    renameSync(t.root, t.root + '.moved');
+    const lines = scratchStatus(t.home, new Date(reading.at + 600000));
+    expect(lines[0]).toContain('10 min ago');
+    renameSync(t.root + '.moved', t.root);
+    expect(scratchStatus(t.home, new Date(reading.at + 600000))[0]).toContain(
+      '10 min ago',
+    );
+    expect(scratchStatus(t.home)[1]).toContain(t.row.name);
+    mkdirSync(join(t.root, '.git'));
+    measureScratch(t.home, t.root);
+    expect(
+      JSON.parse(readFileSync(join(t.home, 'scratch-size.json'), 'utf8')),
+    ).toEqual(reading);
+  } finally {
+    if (prior === undefined) delete process.env.FACTORY_SCRATCH;
+    else process.env.FACTORY_SCRATCH = prior;
+  }
 });

@@ -20,7 +20,7 @@ export default {
       supervisePass,
       timedRunner,
     } = await import('../pass-watchdog.ts');
-    const { defaultScratchRoot } = await import('../scratch.ts');
+    const { sharedScratchRoot } = await import('../scratch.ts');
     const { ROUTES } = await import('../recycle.ts');
     const { lostReviewNotice } = await import('../verdict.ts');
     const { dispatchReviews } = await import('../review-runner.ts');
@@ -58,7 +58,7 @@ export default {
         paths,
         run,
         now: () => new Date(),
-        scratch: process.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
+        scratch: sharedScratchRoot(),
         routes: ROUTES,
         seenLimits: () => recordedLimits(process.env, new Date()),
         out,
@@ -70,10 +70,6 @@ export default {
         steps,
       }),
     );
-    const { retireScratch } = await import('../retire-scratch.ts');
-    const { programDirectory } = await import('../product.ts');
-    const program = programDirectory();
-    if (program) await retireScratch(paths, program, 'review');
     return 0;
   },
 } satisfies Command;
