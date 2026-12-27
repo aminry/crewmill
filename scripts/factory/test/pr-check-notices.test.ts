@@ -19,7 +19,7 @@ interface Job {
   id?: number;
   name: string;
   status: string;
-  conclusion: string;
+  conclusion: string | null;
   started_at?: string;
   completed_at?: string;
   steps?: { name: string; status?: string; conclusion: string | null }[];
@@ -99,7 +99,7 @@ function fixture() {
     runHead: item.head,
     runHeadRepo: item.repo,
     status: 'completed',
-    conclusion: 'success',
+    conclusion: 'success' as string | null,
     attempt: 1,
     open: true,
     includeOtherRun: false,
@@ -330,6 +330,35 @@ test('each recorded draft run delivers one green note to its marked owner', () =
   expect(tick()).toBe(true);
   expect(tick()).toBe(true);
   expect(notices).toEqual(incidents.map(greenMessage));
+});
+
+test('a failing factory job reaches only the owner of the current head', () => {
+  const { events, notices, tick } = fixture();
+  events[0]!.open = false;
+  const factory = events[1]!;
+  factory.status = 'in_progress';
+  factory.conclusion = null;
+  factory.jobs = [
+    completed('Setup on Linux', 'failure'),
+    {
+      ...completed('Typecheck, lint and tests'),
+      status: 'in_progress',
+      conclusion: null,
+    },
+  ];
+  factory.latestHead = nextHead;
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  factory.latestHead = factory.head;
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [
+      factory.owner,
+      expect.stringContaining(
+        'Failed in Setup on Linux. Other jobs are still running.',
+      ),
+    ],
+  ]);
 });
 
 test('PR 4458 sends one green notice for the latest workflow run', () => {

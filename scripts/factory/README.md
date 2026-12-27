@@ -272,6 +272,9 @@ Under `checks.request`, the requested checks are read beside them, and a skipped
 Nothing is rerun for such a head.
 It sends the PR reference, full head SHA, result and run link to the live builder session named by the PR's `factory-owner` marker.
 A failure names the workflow's failed jobs when GitHub reports them.
+While a run is in progress, the watcher reads one page of up to 100 jobs per attempt per pass until it reports red.
+When a required job fails or times out, the owner gets the job name and link while other jobs are still running.
+The same red receipt suppresses later failures and the closing red, and a draft-slot refusal waits for the retry decision.
 A run of the head that has not finished holds an older run's green, but not an older run that ended in `failure` or `timed_out`: that red is sent at once and names the newest unfinished run, whose later green is sent too (under `checks.request`, only a green that ran the requested checks).
 An older cancelled run or draft-slot refusal still waits for the newer run, since a concurrency group cancels the run a newer one replaces.
 When the run that red named is then refused a draft slot, it still gets the head's one retry, and no second red is sent.
