@@ -50,8 +50,9 @@ On a merge queue, main health needs the same failure on two drafts with disjoint
 Configure the test area map so the factory can check those paths.
 
 Run the evidence job even when tests fail.
-Log one line such as `MAIN_SAFETY_SPECS [{"suite":"unit","file":"test/add.test.ts","test":"adds"}]` for tests that failed every attempt.
+Log one line such as `MAIN_SAFETY_SPECS [{"suite":"web","file":"apps/web/test/a.test.ts","test":"adds"}]` for tests that failed every attempt.
 Unit tests omit `project`.
+Use a suite and path from `mainSafety.suiteRoots` or the built-in roots.
 Log `MAIN_SAFETY_SPECS []` for an empty list.
 
 Project validation, `crewmill doctor` and `crewmill status` warn when main health lacks a push source or a configured queue lacks a queue source.
