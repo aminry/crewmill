@@ -1,3 +1,4 @@
+import { Worker } from 'node:worker_threads';
 /**
  * The dashboard's HTTP server. It does nothing on the owner's behalf without
  * the owner's passkey: the writes are a device turning phone alerts on or
@@ -35,7 +36,7 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { deskLimit } from '../../desk-limit.ts';
 import { parseHttpsOrigin } from '../../passkey.ts';
 import { DASHBOARD_NAME, PRODUCT } from '../../project.ts';
@@ -70,6 +71,8 @@ export interface DashboardProject {
 }
 
 export interface DashboardOptions {
+  /** Keep the listening process free while each project builds its views. */
+  background?: boolean;
   /** The one project of a single-project factory; with `projects` it is not given. */
   store?: Store;
   /** The enabled projects of an installation, in the registry's order; the first is the default. */
@@ -246,6 +249,8 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   const watchers: FSWatcher[] = [];
   const timers: NodeJS.Timeout[] = [];
 
+  const readers = new Map<DashboardProject, Worker>();
+  const loading = new Set<DashboardProject>();
   for (const project of projects) {
     const configuredOrigin =
       project.store.options.tailnetOrigin ??
@@ -255,7 +260,28 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       project.store.options.tailnetOrigin = configuredOrigin;
     if (several && project.store.options.project === undefined)
       project.store.options.project = project.id;
-    project.store.refresh();
+    const { store } = project;
+    if (!options.background) {
+      store.refresh();
+      continue;
+    }
+    store.render();
+    loading.add(project);
+    const { now, ...paths } = store.options;
+    const reader = new Worker(new URL('./reader.ts', import.meta.url), {
+      workerData: { ...paths, fixed: now?.() },
+    });
+    readers.set(project, reader);
+    reader.on(
+      'message',
+      (update: Pick<Store, 'snapshot' | 'model' | 'views' | 'version'>) => {
+        // The loading screen already used the first stream version.
+        Object.assign(store, update, { version: update.version + 1 });
+        loading.delete(project);
+        pushChanges([project]);
+        announce();
+      },
+    );
   }
   announce();
 
@@ -266,6 +292,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   function viewsFor(listener: Listener, project: DashboardProject): ViewData {
     return {
       ...project.store.views!,
+      ...(loading.has(project) ? { message: 'Loading dashboard data…' } : {}),
       version: project.store.version,
       interactive: interactiveFor(listener, project),
       // The project switcher: every project with what waits for the owner in it.
@@ -350,7 +377,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   }
 
   function announce() {
-    if (!options.alerts) return;
+    if (!options.alerts || loading.size) return;
     const first = projects[0]!.store;
     const now = (first.options.now ?? Date.now)();
     // The asks of all projects are announced together, so one project's pass
@@ -410,6 +437,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     shared = next;
   }
   function refresh() {
+    if (options.background) {
+      for (const reader of readers.values()) reader.postMessage('refresh');
+      return;
+    }
     pushChanges(projects.filter(({ store }) => store.refresh()));
     announce();
   }
@@ -501,6 +532,11 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         { 'Cache-Control': 'no-store' },
         head,
       );
+      return;
+    }
+    if (listener === 'local' && pathname === '/healthz') {
+      res.writeHead(204, { ...BASE_HEADERS, 'Cache-Control': 'no-store' });
+      res.end();
       return;
     }
     const path = pathname;
@@ -670,7 +706,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     const store = project?.store as Store;
     switch (path) {
       case '/':
-        store.render();
+        if (!options.background) store.render();
         send(
           res,
           200,
@@ -710,7 +746,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           );
           return;
         }
-        store.render();
+        if (!options.background) store.render();
         send(
           res,
           200,
@@ -727,7 +763,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         );
         return;
       case '/api/views':
-        store.render();
+        if (!options.background) store.render();
         send(
           res,
           200,
@@ -769,7 +805,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           // Ask proxies (Tailscale Serve included) not to buffer the stream.
           'X-Accel-Buffering': 'no',
         });
-        store.render();
+        if (!options.background) store.render();
         res.write(
           `retry: 5000\nid: ${store.version}\nevent: views\ndata: ${payload(listener, project!)}\n\n`,
         );
@@ -1139,7 +1175,24 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       ...(options.watchDirs ?? []),
     ]) {
       try {
-        const watcher = watch(dir, () => refresh());
+        const watcher = watch(dir, (_, name) => {
+          if (
+            !name ||
+            [
+              'state.json',
+              'events.jsonl',
+              'truth-latest.json',
+              'collect-schedule',
+            ].includes(name)
+          ) {
+            if (!options.background) refresh();
+            else
+              for (const [project, reader] of readers) {
+                if (dirname(project.store.options.statePath) === dir)
+                  reader.postMessage('refresh');
+              }
+          }
+        });
         watcher.on('error', () => undefined);
         watchers.push(watcher);
       } catch {
@@ -1149,7 +1202,9 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     timers.push(setInterval(refresh, options.pollMs ?? 2000));
     timers.push(
       setInterval(() => {
-        pushChanges(projects.filter(({ store }) => store.render()));
+        if (options.background) {
+          for (const reader of readers.values()) reader.postMessage('tick');
+        } else pushChanges(projects.filter(({ store }) => store.render()));
       }, options.tickMs ?? 30_000),
     );
     timers.push(
@@ -1166,6 +1221,9 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     for (const watcher of watchers) watcher.close();
     for (const res of streams.keys()) res.end();
     streams.clear();
+    await Promise.all(
+      [...readers.values()].map((reader) => reader.terminate()),
+    );
     await Promise.all(
       servers.map(
         (server) =>

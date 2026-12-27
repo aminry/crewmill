@@ -529,13 +529,15 @@ export function App({ boot }: { boot: Boot }) {
           title={
             views.status === 'error'
               ? 'The factory’s state can’t be read.'
-              : 'No data yet.'
+              : (views.message ?? 'No data yet.')
           }
         />
         <p>
           {views.status === 'error'
             ? `${views.message}. The page tries again by itself.`
-            : 'The factory’s collector hasn’t written its state yet. This page fills in by itself once it does.'}
+            : views.message
+              ? ''
+              : 'The factory’s collector hasn’t written its state yet. This page fills in by itself once it does.'}
         </p>
       </div>
     );

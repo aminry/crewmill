@@ -1,3 +1,5 @@
+import { dashboardResponds } from '../../dashboard/probe.ts';
+import { pathsWithName } from '../../installation.ts';
 import { readInstallations } from '../../installation-registry.ts';
 import {
   checkInstallationName,
@@ -29,6 +31,7 @@ import {
 } from '../../legacy-installation.ts';
 import {
   CREWMILL_JOB_PREFIX,
+  FACTORY_CONFIG,
   FACTORY_HOME,
   PRODUCT_DIR,
 } from '../../project-bootstrap.ts';
@@ -89,6 +92,7 @@ export interface DetectedJob {
 export interface JobsFacts {
   installation: string | null;
   prefix: string;
+  dashboardConfig: string;
   userHome: string;
   /** launchd or systemd. */
   scheduler: Scheduler['kind'];
@@ -159,7 +163,11 @@ function detectProjectSettings(
   userHome: string,
   installation: string | undefined,
   checkoutOverride?: string,
-): { prefix: string; detectedPreset: Preset | null } {
+): { prefix: string; dashboardConfig: string; detectedPreset: Preset | null } {
+  let paths = {
+    configDir: FACTORY_CONFIG,
+    dashboardConfig: join(FACTORY_CONFIG, 'dashboard.json'),
+  };
   let configuredPrefix = CREWMILL_JOB_PREFIX;
   let legacyPrefix: string | undefined;
   let detectedPreset: Preset | null = null;
@@ -173,11 +181,12 @@ function detectProjectSettings(
     try {
       const { config } = loadProjectSnapshot(checkout);
       detectedPreset = config.preset ?? null;
+      paths = config.factoryPaths;
       configuredPrefix = config.factoryJobPrefix;
       if (!installation) {
         try {
           const legacy = loadLegacyInstallation(checkout);
-          legacyPrefix = selectLegacyInstallation({
+          const selected = selectLegacyInstallation({
             legacy,
             productRepo: config.product.repo,
             configuredHome: config.factoryPaths.home,
@@ -185,7 +194,18 @@ function detectProjectSettings(
             userHome,
             factoryHome: context.env.FACTORY_HOME,
             checkout,
-          })?.jobPrefix;
+          });
+          legacyPrefix = selected?.jobPrefix;
+          if (
+            selected &&
+            paths.dashboardConfig.startsWith(FACTORY_CONFIG + '/')
+          )
+            paths = {
+              ...paths,
+              dashboardConfig:
+                selected.configDir +
+                paths.dashboardConfig.slice(FACTORY_CONFIG.length),
+            };
         } catch {
           // Ignore invalid legacy declarations while detecting job prefixes.
         }
@@ -198,7 +218,18 @@ function detectProjectSettings(
     legacyPrefix,
     installation,
   });
-  return { prefix, detectedPreset };
+  const dashboardConfig = installation
+    ? pathsWithName(
+        { ...paths, home: '', heavySlots: '', scratch: '' },
+        installation,
+      ).dashboardConfig
+    : paths.dashboardConfig;
+  return {
+    prefix,
+    detectedPreset,
+    dashboardConfig:
+      context.env.FACTORY_DASHBOARD_CONFIG ?? join(userHome, dashboardConfig),
+  };
 }
 
 function isPreset(value: unknown): value is Preset {
@@ -406,7 +437,7 @@ export function createJobsStep(
     async detect(context): Promise<Detected<JobsFacts>> {
       const userHome = context.userHome ?? context.env.HOME ?? homedir();
       const installation = installationName(context.env) ?? null;
-      const { prefix, detectedPreset } = detectProjectSettings(
+      const { prefix, detectedPreset, dashboardConfig } = detectProjectSettings(
         context,
         userHome,
         installation ?? undefined,
@@ -463,6 +494,7 @@ export function createJobsStep(
       const facts: JobsFacts = {
         installation,
         prefix,
+        dashboardConfig,
         userHome,
         scheduler: scheduler.kind,
         definitionsDir: scheduler.dir,
@@ -805,7 +837,13 @@ export function createJobsStep(
           continue;
         }
 
-        const ok = state.installed;
+        // Setup may have just installed the job. Probe the running service on doctor passes.
+        const unresponsive =
+          context.checking === true &&
+          spec.id === 'dashboard' &&
+          state.installed &&
+          !dashboardResponds(context.run, facts.dashboardConfig, context.env);
+        const ok = state.installed && !unresponsive;
         const line = detectJobLine(spec, state, recycleAgent, word);
         const anyDefined = hasExistingDefinition(state);
         const anyLoaded = state.agents.some((agent) => agent.loaded);
@@ -819,7 +857,9 @@ export function createJobsStep(
           ...installerArgs,
         ].join(' ');
         let fix: string | undefined;
-        if (!ok) {
+        if (unresponsive) {
+          fix = 'check the dashboard log and its configured local port';
+        } else if (!ok) {
           if (!facts.appPresent) {
             fix = `run ${join(facts.scriptsDir, 'install.sh')} first, then crewmill setup --only jobs`;
           } else if (anyDefined || anyLoaded) {
@@ -840,7 +880,9 @@ export function createJobsStep(
             ? { result: { dashboard: state.installed } }
             : {}),
           ok,
-          lines: [line],
+          lines: unresponsive
+            ? [line, 'dashboard did not answer its local HTTP probe']
+            : [line],
           ...(fix ? { fix } : {}),
         });
       }

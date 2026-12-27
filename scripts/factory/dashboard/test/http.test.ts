@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { open } from 'node:fs/promises';
 import {
   appendFileSync,
   readFileSync,
@@ -24,7 +26,12 @@ let dashboard: Dashboard;
 let ports: { local: number; tailnet: number };
 
 async function start(
-  options: { ownerLogin?: string; fixture?: boolean; variant?: Variant } = {},
+  options: {
+    background?: boolean;
+    ownerLogin?: string;
+    fixture?: boolean;
+    variant?: Variant;
+  } = {},
 ) {
   if (options.fixture !== false)
     writeFixture(dir, false, options.variant ?? 'tonight');
@@ -36,6 +43,7 @@ async function start(
   });
   dashboard = createDashboard({
     store,
+    background: options.background,
     access: {
       ownerLogin: options.ownerLogin,
       tailnetHost: 'mac.example.ts.net',
@@ -373,4 +381,50 @@ test('the Log keeps what matters to the owner when the plan seeding floods the l
   expect(log).toContain('Staging runs 47196754');
   expect(log).not.toContain('task 1');
   expect(log).not.toMatch(/"word":"idle"/);
+});
+
+test('answers during the initial background read and streams the finished views', async () => {
+  // Hold the worker in readFileSync until both HTTP requests have returned.
+  writeFixture(dir, false, 'tonight');
+  const state = join(dir, 'state.json');
+  const content = readFileSync(state);
+  rmSync(state);
+  execFileSync('mkfifo', [state]);
+  await start({ background: true, fixture: false });
+  const page = await call('/');
+  const health = await call('/healthz');
+  const feed = stream();
+  await feed.opened;
+  try {
+    const writer = await open(state, 'w');
+    // Later polls read the normal file.
+    rmSync(state);
+    writeFileSync(state, content);
+    await writer.writeFile(content);
+    await writer.close();
+    expect(page.status).toBe(200);
+    expect(page.body).toContain('Loading dashboard');
+    expect(health.status).toBe(204);
+    await until(() => feed.messages.some((m) => m.version > 1), 10000);
+    expect(JSON.parse((await call('/api/views')).body).status).toBe('ok');
+  } finally {
+    feed.close();
+  }
+});
+
+test('unchanged polls skip the model until a clock tick', () => {
+  writeFixture(dir, false, 'tonight');
+  const store = new Store({
+    statePath: join(dir, 'state.json'),
+    logPath: join(dir, 'events.jsonl'),
+    timeZone: 'UTC',
+    now: () => NOW,
+  });
+  store.refresh();
+  const model = store.model;
+  expect(model).toBeTruthy();
+  expect(store.refresh()).toBe(false);
+  expect(store.model).toBe(model);
+  store.refresh(true);
+  expect(store.model).not.toBe(model);
 });

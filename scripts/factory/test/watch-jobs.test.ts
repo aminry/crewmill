@@ -41,7 +41,13 @@ function setup(periodic = cost) {
   let costPid: number | null = null;
   let elapsed = '';
   let interval = '3600';
-  const run: Runner = (command, args) => {
+  let responds = true;
+  const run: Runner = (command, args, options) => {
+    if (command === process.execPath) {
+      expect(args.join(' ')).toContain('/healthz');
+      expect(options?.timeoutMs).toBe(2000);
+      return { code: responds ? 0 : 1, stdout: '', stderr: '' };
+    }
     const label = args[1]?.split('/').at(-1);
     let stdout: string;
     if (command === 'launchctl') {
@@ -91,6 +97,9 @@ function setup(periodic = cost) {
         scheduler,
         now: new Date(start + minutes * 60_000),
       }),
+    hang: () => {
+      responds = false;
+    },
     setDashboardPid: (pid: number | null) => {
       dashboardPid = pid;
     },
@@ -530,4 +539,12 @@ test('first tick after a launchd restart holds collector-stale for 15 minutes an
     ...lines,
     'ACTION collector-stale collector:watch-job stale 140',
   ]);
+});
+
+test('watch reports a dashboard with a live PID that fails the HTTP deadline', () => {
+  const t = setup();
+  t.hang();
+  expect(t.read(0)).toContain(
+    `INCIDENT job-failing job:${dashboard} dashboard unresponsive`,
+  );
 });

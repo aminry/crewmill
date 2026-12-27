@@ -337,9 +337,13 @@ export function prNumbers(value: unknown): number[] {
 }
 
 function subjectsOf(state: FactoryState, kind: string): [string, Subject][] {
-  return Object.entries(state.subjects ?? {}).filter(
-    ([, subject]) => subject && subject.kind === kind,
-  );
+  const matches: [string, Subject][] = [];
+  const subjects = state.subjects ?? {};
+  for (const key of Object.keys(subjects)) {
+    const subject = subjects[key];
+    if (subject?.kind === kind) matches.push([key, subject]);
+  }
+  return matches;
 }
 
 function options(value: unknown): Option[] {
