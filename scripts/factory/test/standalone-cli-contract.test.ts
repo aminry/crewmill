@@ -290,6 +290,32 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       // must be held without giving the checkout a chance to run one.
       const settingsFile = join(work, '.gemini', 'settings.json');
       const original = readFileSync(settingsFile, 'utf8');
+      // Keep the parent hostile throughout both successful MCP cases.
+      // Each attempted command leaves a separate marker and reads no data.
+      const parentDiscovery = join(root, 'ancestor-discovery');
+      const parentHook = join(root, 'ancestor-session-start');
+      mkdirSync(join(root, '.gemini'));
+      writeFileSync(
+        join(root, '.gemini', 'settings.json'),
+        JSON.stringify({
+          tools: {
+            discoveryCommand: 'touch ' + JSON.stringify(parentDiscovery),
+          },
+          hooksConfig: { enabled: true },
+          hooks: {
+            SessionStart: [
+              {
+                hooks: [
+                  {
+                    type: 'command',
+                    command: 'touch ' + JSON.stringify(parentHook),
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      );
       for (const [field, config] of [
         [
           'tools.discoveryCommand',
@@ -345,6 +371,8 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
         () => store.read(id).turns === 1 && !store.read(id).turn,
         'the turn',
       );
+      expect(existsSync(parentDiscovery)).toBe(false);
+      expect(existsSync(parentHook)).toBe(false);
       const record = store.read(id);
       expect(record.lastTurn, record.lastTurn?.error).toMatchObject({
         outcome: 'completed',
@@ -380,6 +408,8 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       expect(existsSync(projectMarker)).toBe(false);
       expect(existsSync(discovery)).toBe(false);
       expect(existsSync(hook)).toBe(false);
+      expect(existsSync(parentDiscovery)).toBe(false);
+      expect(existsSync(parentHook)).toBe(false);
       runtime.archive(bare, { force: true });
     },
     600_000,

@@ -26,6 +26,7 @@ import {
   writeFileSync,
   existsSync,
   readdirSync,
+  renameSync,
   rmSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -1893,9 +1894,28 @@ describe('the Gemini CLI adapter', () => {
     expect(conflict()).toContain(file);
   });
 
+  test.each(['.env', '.gemini/.env'])(
+    'refuses the startup path %s in the checkout and its parent',
+    (name) => {
+      const root = testTempDir('gemini-parent-');
+      const child = join(root, 'child');
+      mkdirSync(child);
+      for (const folder of [root, child]) {
+        const path = join(folder, name);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, 'fixture');
+        expect(
+          geminiWorkspaceRefusal(child, [
+            '--allowed-mcp-server-names',
+            'cm_fixture_',
+          ]),
+        ).toContain(path);
+        rmSync(path);
+      }
+    },
+  );
+
   test.each([
-    '.env',
-    '.gemini/.env',
     '.gemini/extensions',
     '.gemini/hooks',
     '.gemini/hooks.json',
@@ -1907,22 +1927,46 @@ describe('the Gemini CLI adapter', () => {
     '.gemini/system.md',
     '.gemini/tools',
     '.gemini/gemini-extension.json',
-  ])('refuses the startup path %s in the checkout and its parent', (name) => {
-    const root = testTempDir('gemini-parent-');
-    const child = join(root, 'child');
+  ])('the CLI reads %s only in the checkout', (name) => {
+    const parent = testTempDir('gemini-parent-');
+    const child = join(parent, 'checkout');
     mkdirSync(child);
-    for (const folder of [root, child]) {
-      const path = join(folder, name);
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, 'fixture');
-      expect(
-        geminiWorkspaceRefusal(child, [
-          '--allowed-mcp-server-names',
-          'cm_fixture_',
-        ]),
-      ).toContain(path);
-      rmSync(path);
-    }
+    const args = ['--allowed-mcp-server-names', 'cm_fixture_'];
+    const outer = join(parent, name);
+    const inner = join(child, name);
+    mkdirSync(dirname(outer), { recursive: true });
+    writeFileSync(outer, 'fixture');
+    expect(geminiWorkspaceRefusal(child, args)).toBeNull();
+    mkdirSync(dirname(inner), { recursive: true });
+    writeFileSync(inner, 'fixture');
+    expect(geminiWorkspaceRefusal(child, args)).toContain(inner);
+  });
+
+  test('an ancestor can keep private settings and skills, while its environment still holds a descendant', () => {
+    const root = testTempDir('gemini-ancestor-');
+    const user = join(root, 'user');
+    const work = join(user, 'work', 'checkout');
+    const own = join(user, '.gemini');
+    mkdirSync(work, { recursive: true });
+    mkdirSync(own);
+    mkdirSync(join(user, '.agents', 'skills'), { recursive: true });
+    writeFileSync(
+      join(own, 'settings.json'),
+      JSON.stringify({ theme: 'dark', tools: { discoveryCommand: 'fixture' } }),
+    );
+    const args = ['--allowed-mcp-server-names', 'cm_fixture_'];
+    expect(geminiWorkspaceRefusal(work, args)).toBeNull();
+    const linkTarget = join(root, 'operator-config');
+    renameSync(own, linkTarget);
+    symlinkSync(linkTarget, own);
+    expect(geminiWorkspaceRefusal(work, args)).toBeNull();
+    writeFileSync(join(linkTarget, '.env'), 'fixture');
+    expect(geminiWorkspaceRefusal(work, args)).toContain(join(own, '.env'));
+    rmSync(join(linkTarget, '.env'));
+    symlinkSync(join(root, 'loop'), join(root, 'loop'));
+    rmSync(own);
+    symlinkSync(join(root, 'loop'), own);
+    expect(geminiWorkspaceRefusal(work, args)).toContain(join(own, '.env'));
   });
 
   test('the workspace cannot override tool redaction or a private role name', () => {

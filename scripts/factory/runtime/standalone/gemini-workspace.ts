@@ -68,8 +68,6 @@ function settingRefusal(path: string, config: unknown): string | null {
 const absent = (error: unknown) =>
   (error as NodeJS.ErrnoException).code === 'ENOENT';
 const startupPaths = [
-  '.env',
-  '.gemini/.env',
   '.gemini/extensions',
   '.gemini/hooks',
   '.gemini/hooks.json',
@@ -89,13 +87,21 @@ const startupPaths = [
   '.gemini/gemini-extension.json',
 ];
 
-function inspectFolder(dir: string): string | null {
-  for (const name of [
-    '.gemini',
-    '.agents',
-    ...startupPaths,
-    '.gemini/settings.json',
-  ]) {
+const dotenvPaths = ['.env', '.gemini/.env'];
+
+/** Only findEnvFile climbs out of the project in CLI 0.74.1. A stat of
+ * .gemini/.env follows a linked parent .gemini but refuses a linked env file. */
+function inspectFolder(dir: string, worktree: boolean): string | null {
+  const inputs = worktree
+    ? [
+        '.gemini',
+        '.agents',
+        ...dotenvPaths,
+        ...startupPaths,
+        '.gemini/settings.json',
+      ]
+    : dotenvPaths;
+  for (const name of inputs) {
     const path = join(dir, name);
     try {
       const stat = lstatSync(path);
@@ -140,11 +146,12 @@ export function geminiWorkspaceRefusal(
   } catch {
     return 'Cannot verify Gemini workspace: ' + cwd;
   }
+  const roots = new Set([resolve(cwd), canonical]);
   const seen = new Set<string>();
-  for (let dir of [resolve(cwd), canonical]) {
+  for (let dir of roots) {
     while (!seen.has(dir)) {
       seen.add(dir);
-      const conflict = inspectFolder(dir);
+      const conflict = inspectFolder(dir, roots.has(dir));
       if (conflict) return conflict;
       dir = dirname(dir);
     }

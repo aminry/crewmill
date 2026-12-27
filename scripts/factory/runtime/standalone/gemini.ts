@@ -16,8 +16,8 @@
 //   server, and holds every approval mode at `default`.
 // - A role gets exactly its own MCP servers. `--extensions none` loads no
 //   extension (each may bring servers of its own), `--allowed-mcp-server-names`
-//   names only the role's servers under a private prefix. The user settings
-//   in the session's isolated home disable MCP for a role with no servers.
+//   names only the role's servers under a private prefix, or a private name
+//   with no definition when the role has no servers.
 //   System files take precedence, so the host refuses those as before.
 // - `--policy <turn folder>` loads the turn's folder as a policy folder, which
 //   holds no `.toml` file and so adds no rule; its path on the command line

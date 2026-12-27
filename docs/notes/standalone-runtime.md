@@ -87,6 +87,12 @@ It reports a new version, so never treat a green availability probe alone as pro
 - `findEnvFile` walks up from the working folder for `.gemini/.env` and `.env` and can fall back to the same paths under the account home.
   Refuse either on the way to the filesystem root, including the host user's home on that path.
   The private CLI home has no shared login or extensions.
+  In 0.74.1 only `findEnvFile` walks the parents for startup configuration.
+  `Storage.getWorkspaceSettingsPath`, project commands, policy, agents and skill folders resolve against the working directory.
+  `GEMINI_CLI_HOME` points the user lookups at the private session home.
+  A parent folder with ordinary user settings, skills or a linked `.gemini` folder is common on a turn host.
+  Hold a linked parent's `.gemini/.env` too if it exists or the check fails.
+  The installed CLI contract keeps discovery and session-start markers in the parent's settings while the nested workspace runs both role controls.
 - The CLI's storage paths name `.gemini/commands`, `.gemini/policies`, `.gemini/agents`, `.gemini/skills` and `.agents/skills`.
   Command discovery, policy compilation, project agents and both skill sources are refused, even when a noninteractive run would skip a particular loader.
   The turn's own `--policy` folder is outside the checkout.
