@@ -89,6 +89,12 @@ describe('crewmill status', () => {
     ).toBe(false);
   });
 
+  test('shows the wait for contract runs and the rerun count', () => {
+    const line =
+      'Contract runs: 2 waiting, longest queue:7 for 4 min; 1 starvation rerun';
+    expect(statusLines({ ...input(), contractWait: line })).toContain(line);
+  });
+
   test('lists the contract tests near their time limit under their header, at most eight, and nothing when none is', () => {
     const tests = Array.from(
       { length: 10 },

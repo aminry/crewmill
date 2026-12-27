@@ -142,12 +142,25 @@ So a run of a pull request in flight holds a draft for as long as it takes: a hu
 A pulls run starts only while no queue run waits or runs, and never waits itself: its pass stops, and the next pass goes on.
 So a queue draft waits for at most the one run in flight, and the turn's locks live in the factory home, so a scratch installation takes turns only with itself.
 A builder's `crewmill contract local` takes the same turn for each of its suites on the pulls lane's terms, except that it waits for the turn rather than stopping.
+Each installation lane takes a priority lock in the shared scratch root when a suite is due, before asking for its turn, and releases it when that attempt finishes or gives up the turn.
+While either lane holds one, the task runner defers new builders across projects, local contract runs wait and builder Vitest runs wait before starting workers.
+Work already running finishes normally.
+A dead holder stops counting, and the next run reclaims its lock.
+A lane that finds the priority lock busy or unreadable warns and takes the usual installation turn, which still serializes suites.
+Builders honor only an approved scratch root.
+A local Vitest start prints its wait and exits with an error after an hour if the reservation persists.
 
 While `pnpm test:contract` runs, a sampler (`scripts/factory/host-pace.ts`) measures every 3 seconds how much longer than its CPU time the host takes to run 300 ms of busy work, and the run's log gets a `host pace:` line naming the slowest stretch of at least 10 seconds.
 A contract test bounds a chain of real processes by the clock, while the installation's host also runs every session's own work: in bursts the load average smooths over, a test's children there ran five to twenty times slower than on a quiet host, past their test's bound (issue 148).
 So a suite that fails while the host ran work at a third of its speed or slower over such a stretch is not judged: its status stays running, the job's log says it runs again, and a later pass runs it again, up to twice (`STARVED_RERUNS`).
 A failure on a host that ran it at its own pace is judged at once, and a head the host starves on every run is judged failed on its third, with the starving in its reason, so a lasting shortage of capacity still shows as a failure.
 The suite also takes fewer Vitest workers the busier the host is when it starts (`testWorkers` in `scripts/testing/workers.ts`): it keeps back as many free cores as the load average for the host's other work, since a suite that took every free core ran its own chains of processes up to twice as slow, and the log's `contract tests:` line names the workers and load it started with.
+Each lane keeps its last 250 suite attempts in its contract state file under `runs`.
+Each row names the head, context, private log, start and end in UTC, one-minute load at test start (`load1`), slowest measured stretch as a slowdown factor (`slowest`, null without enough samples), outcome and whether the failure qualified for the starvation policy.
+A retry names the earlier log in `rerunOf` and records the cause in `rerunKind` (starvation or a project branch move).
+`crewmill status` counts approved heads and queue drafts waiting for suites since first seen eligible, names the longest wait, and counts actual starvation retries in the retained history.
+It also reports starved failures among the latest 20 measured suites starting at a load of at least 25, combining the lanes by start time.
+
 A queue draft's reruns must also fit inside the merge queue's 60-minute check timeout (`checks_timeout` in `.mergify.yml`, `QUEUE_CHECKS_TIMEOUT_MS`), counted from when the draft opened: Mergify takes out a draft still pending then, with no reason anyone can act on (issue 172).
 So the queue lane runs the drafts in queue order, lowest number first, since the front draft's timeout comes first and the drafts behind it hold its pull requests and cannot land before it.
 A draft the host starved runs again at once, before the lane moves on and whatever the pass budget, so a pulls run cannot take the turn between two ticks; it first asks GitHub whether the draft is still open at that head, and one Mergify closed or rebuilt meanwhile does not run again.

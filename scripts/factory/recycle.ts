@@ -178,6 +178,7 @@ import type { RunResult, Runner } from './runner.ts';
 import { ROLE_NAMES, sendToRole } from './send.ts';
 import { sessionWork } from './session-work.ts';
 import { eventProblem, isRetiredRole, stamp } from './schema.ts';
+import { contractDue } from './contract-priority.ts';
 import { ensureScratchRoot } from './scratch.ts';
 import { current, record } from './state.ts';
 import {
@@ -2605,6 +2606,10 @@ function startSession(
   | 'refused'
   | 'uncertain'
   | null {
+  if (isBuilderRole(role) && contractDue(deps.scratch)) {
+    deps.out(`not started: ${role}: a contract run has priority`);
+    return 'deferred';
+  }
   // The scratch root the session is told of; one that cannot be made is said
   // so and the session starts without it.
   const made = ensureScratchRoot(deps.scratch, {
