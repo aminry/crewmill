@@ -653,7 +653,14 @@ describe('the task runner on the standalone runtime', () => {
     expect(existsSync(worktree)).toBe(true);
   });
 
-  test.each(['draft', 'pushed', 'tracked', 'committed', 'rejected'] as const)(
+  test.each([
+    'draft',
+    'pushed',
+    'tracked',
+    'committed',
+    'rejected',
+    'reassigned',
+  ] as const)(
     'finished worktree with %s work on a scratch installation',
     (kind) => {
       const t = setup({ issues: [{ id: 4100 }], cooldowns: BUILDERS });
@@ -722,6 +729,17 @@ describe('the task runner on the standalone runtime', () => {
             .list(scope)
             .map((one) => (one.id === id ? { ...one, status: 'closed' } : one)),
       };
+      if (kind === 'reassigned') {
+        state.subjects['issue:4100']!.fields.claimed_by = 'backend-b:1234abcd';
+        expect(recycle(t.deps, state), text(t.out)).toBe('idle');
+        expect(t.runtime.inspect(id).archived).toBe(false);
+        expect(readFileSync(join(folder, 'README.md'), 'utf8')).toBe(
+          'unfinished',
+        );
+        expect(git(t.checkout, 'ls-remote', 'origin', ref).trim()).toBe('');
+        expect(comments).toEqual([]);
+        return;
+      }
       expect(recycle(t.deps, state), text(t.out)).toBe('done');
       expect(t.runtime.inspect(id).archived).toBe(true);
       if (kind === 'rejected') {

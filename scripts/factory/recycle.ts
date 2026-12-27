@@ -4394,9 +4394,14 @@ function reconcileTaskSession(
   if (!stillArchiveable) return stays(`status is ${again.status} again`);
   // A wake can precede the collector's next active_at sample. Expiry
   // alone cannot establish that the builder saved its work.
+  // A closed builder on a task with no recorded owner cannot be woken.
+  // Let the guarded workspace save below preserve its local work.
+  const closedWithoutOwner =
+    again.status === 'closed' && task && task.fields.claimed_by === undefined;
   let tree = '';
   if (
     mayHoldFactoryDraft &&
+    !closedWithoutOwner &&
     !draft &&
     !open?.length &&
     !verdict.leftPull &&
