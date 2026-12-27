@@ -56,8 +56,18 @@ export interface ActiveTurn {
   startedAt: string;
   /** When the role's time limit ends the turn. */
   deadline: string;
-  /** Set once the supervisor sent the group SIGTERM, and why. */
-  stopping?: { at: string; why: 'interrupted' | 'timed-out' | 'archived' };
+  /** Set once the supervisor sent the group SIGTERM, and why; `killedAt` once it sent SIGKILL. */
+  stopping?: {
+    at: string;
+    why: 'interrupted' | 'timed-out' | 'archived';
+    killedAt?: string;
+  };
+  /**
+   * When a remote host first answered that the turn's CLI had ended with
+   * output still to hand over: the turn holds no slot from then, and gets
+   * the drain grace to hand the rest over (remote-limits.ts).
+   */
+  exitedAt?: string;
 }
 
 export interface EndedTurn {
@@ -118,7 +128,12 @@ export interface SessionRecord {
   costUsd: number;
   turns: number;
   turn?: ActiveTurn;
-  /** A lost SSH launch may still have a live process on its runner. */
+  /**
+   * A remote turn the supervisor stopped waiting for, which may still run on
+   * its host: SIGKILL goes to its key every tick, through a host that was
+   * unreachable too, until the host answers that it no longer runs. No turn
+   * starts for the session meanwhile.
+   */
   pendingStop?: number;
   lastTurn?: EndedTurn;
   /** A worktree that archiving kept, and why. */

@@ -1402,7 +1402,37 @@ The list is `hosts` in `installation-settings.json`, checked against `runtime/in
 
 `SessionSpec`, `WorkspaceSpec`, `RuntimeSession` and `RuntimeWorkspace` carry an optional `host`, which `hostOf` reads as `local` when it is omitted.
 The Paseo runtime refuses a start, a workspace or a dry run's description on any other host with reason `not-implemented`, before it runs `paseo`, so a placement never runs on the installation's host by mistake.
-Until the standalone runtime has a turn host for a remote host, it refuses the same with `not-implemented` for a listed host and as invalid for one the settings do not list, writing nothing; a session record that names another host lists it, and its supervisor holds its turns rather than run them here.
+The standalone runtime starts a session on a listed host and runs its turns there through the host's runner, refuses a workspace there with `not-implemented` until remote workspaces exist, and refuses a host the settings do not list as invalid, writing nothing; a session record that names a host this supervisor does not have lists it, and its supervisor holds its turns rather than run them here.
+
+#### Bounds on a remote turn
+
+A host's answers are untrusted, so the supervisor bounds what one remote turn can cost the installation ([the plan](../../docs/plans/remote-runtime.md#bounds-on-a-remote-turn)).
+The numbers are `REMOTE_TURN_LIMITS` in `runtime/standalone/remote-limits.ts`:
+
+| Bound                                                                  | Value                                        |
+| ---------------------------------------------------------------------- | -------------------------------------------- |
+| A turn's `output.jsonl` on the installation                            | 512 MiB                                      |
+| A turn's `stderr.log` on the installation                              | 16 MiB                                       |
+| One poll of a host, both streams of all its turns                      | 2 MiB, each stream asked for 64 KiB to 1 MiB |
+| Drain grace, from the first answer that the CLI ended with output left | 15 minutes                                   |
+| Kill grace, after the SIGKILL that follows SIGTERM's grace             | 60 seconds                                   |
+
+- Each poll answer gives each stream's new bytes and its size on the runner, so a CLI that has ended with output still to hand over (`draining`) is told from one whose output has all arrived, however full the last chunk.
+- A draining turn takes no slot of its host's `maxTurns` and has no deadline, since its CLI has ended.
+  Its drain grace is kept in the record (`turn.exitedAt`), so a restart does not renew it, and a host that answers that the turn runs again gets only the rest of it.
+- An answer whose stream size on the runner passes that stream's cap keeps none of its bytes.
+- On a cap, the drain grace, or a turn that still runs a kill grace after its SIGKILL (`turn.stopping.killedAt`), the supervisor stops waiting: the turn ends as `lost`, its messages go back to the inbox marked as possibly repeated, and the session is held with the reason, such as `turn 3 on host build-1 wrote more than the 512 MiB cap on its output.jsonl: stopped it and kept what arrived`.
+  Its slot is free in the same tick, and the bytes that arrived stay in the turn's folder.
+- The turn's key stays as `pendingStop`: SIGKILL goes to it at the next tick and, while the host answers that the turn still runs, again once a kill grace, through an outage too, until the host answers that it no longer runs.
+  No turn of the session starts until then, `resume` or not, and the session's log says when the host confirms.
+- A local turn needs none of these: its CLI writes its own output files, and no process can ignore SIGKILL on the installation's own host.
+
+Why these numbers:
+
+- The largest whole Claude Code session transcript on the factory's Mac, many turns of a long builder session, was 278 MB on 2026-12-26, and one turn writes less than its session's transcript; the CLIs write next to nothing on standard error.
+- A 2 MiB poll answer is about 2.7 MiB of base64, well inside the SSH call's 10-second limit on a slow link and its 32 MiB output buffer.
+- A turn alone on its host drains 1 MiB a tick, so its whole output cap in under ten minutes, inside the drain grace; sixteen turns or more on one host get 64 KiB a stream each.
+- A runner answers a SIGKILL'd turn ended at its next poll, a second later; a minute leaves room for a slow link without holding the session for long.
 
 ## Installing
 

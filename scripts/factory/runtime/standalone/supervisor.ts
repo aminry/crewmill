@@ -30,6 +30,11 @@ import { takeLock } from '../../lock.ts';
 import type { Runner } from '../../runner.ts';
 import { readInstallationSettings, type RemoteHost } from '../settings.ts';
 import { RunnerRefusal, sshHost, sshCall, type Call } from './ssh.ts';
+import {
+  formatBytes,
+  REMOTE_TURN_LIMITS,
+  type RemoteTurnLimits,
+} from './remote-limits.ts';
 import { hostOf } from '../runtime.ts';
 import { settleArchivedWorkspace } from './archive.ts';
 import {
@@ -91,6 +96,8 @@ export type SupervisorOptions = {
   command?: (adapter: ProviderAdapter) => string;
   now?: () => Date;
   stopGraceMs?: number;
+  /** The bounds on a remote host's turns (remote-limits.ts); tests use smaller ones. */
+  remoteLimits?: Partial<RemoteTurnLimits>;
   /** Where the supervisor's own lines go. */
   say?: (line: string) => void;
 } & (
@@ -167,6 +174,12 @@ export class Supervisor {
   private readonly command: (adapter: ProviderAdapter) => string;
   private readonly now: () => Date;
   private readonly stopGraceMs: number;
+  private readonly remoteLimits: RemoteTurnLimits;
+  /**
+   * When a pending stop's SIGKILL goes again (`<session>/<n>`), after a host
+   * answered that the turn still runs: once a kill grace, not every tick.
+   */
+  private readonly stopRetryAt = new Map<string, number>();
   /** Where every turn runs, and every process and git call goes. */
   private readonly host: TurnHost;
   private readonly say: (line: string) => void;
@@ -190,6 +203,7 @@ export class Supervisor {
     this.adapters = options.adapters ?? STANDALONE_ADAPTERS;
     this.command = options.command ?? ((adapter) => adapter.command);
     this.stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
+    this.remoteLimits = { ...REMOTE_TURN_LIMITS, ...options.remoteLimits };
     this.host =
       options.host ??
       createLocalTurnHost({
@@ -231,7 +245,12 @@ export class Supervisor {
         limits.set(config.name, config.maxTurns);
         this.hosts.set(
           config.name,
-          sshHost(config.name, this.store, this.remoteCall(config)),
+          sshHost(
+            config.name,
+            this.store,
+            this.remoteCall(config),
+            this.remoteLimits,
+          ),
         );
       }
     } catch (error) {
@@ -268,17 +287,36 @@ export class Supervisor {
       if (settingsFailed && name !== this.host.name) continue;
       for (const record of records.values()) {
         if (hostOf(record) !== name || !record.pendingStop || !host) continue;
+        const n = record.pendingStop;
+        const key = `${record.id}/${n}`;
+        if ((this.stopRetryAt.get(key) ?? 0) > this.now().getTime()) continue;
         try {
-          host.signal(
-            { session: record.id, n: record.pendingStop, pid: 0 },
+          // The key stays until the host answers that the turn no longer
+          // runs, so a host that was unreachable, or whose turn ignored a
+          // SIGKILL, gets it again.
+          const stillRuns = host.signal(
+            { session: record.id, n, pid: 0 },
             'SIGKILL',
           );
+          if (stillRuns !== false) {
+            this.stopRetryAt.set(
+              key,
+              this.now().getTime() + this.remoteLimits.killGraceMs,
+            );
+            continue;
+          }
+          this.stopRetryAt.delete(key);
           records.set(
             record.id,
-            this.store.update(record.id, (current) => ({
-              ...current,
-              pendingStop: undefined,
-            })),
+            this.store.update(record.id, (current) =>
+              current.pendingStop === n
+                ? { ...current, pendingStop: undefined }
+                : current,
+            ),
+          );
+          this.store.log(
+            record.id,
+            `turn ${n}: host ${name} answers that it no longer runs`,
           );
         } catch (error) {
           this.say('pending stop ' + record.id + ': ' + String(error));
@@ -316,7 +354,19 @@ export class Supervisor {
         polled.forEach((record, i) => {
           try {
             const state = alive[i]!;
-            if (state === 'draining') return;
+            if (state === 'output-cap' || state === 'stderr-cap') {
+              records.set(record.id, this.overCap(record, state));
+              return;
+            }
+            // A CLI that has ended cannot run again: a host that answers
+            // so after it said the CLI ended gets only the drain grace.
+            if (
+              state === 'draining' ||
+              (state === true && record.turn?.exitedAt)
+            ) {
+              records.set(record.id, this.drain(record));
+              return;
+            }
             if (state === 'unavailable') {
               records.set(
                 record.id,
@@ -350,9 +400,11 @@ export class Supervisor {
       return;
     }
     this.rolesError = undefined;
+    // A turn whose CLI has ended and is handing over the rest of its output
+    // takes no slot: the next turn can start beside it.
     const counts = new Map<string, number>();
     for (const record of records.values())
-      if (record.turn)
+      if (record.turn && !record.turn.exitedAt)
         counts.set(hostOf(record), (counts.get(hostOf(record)) ?? 0) + 1);
     // Free slots go to the sessions whose oldest waiting message is oldest
     // (inbox file names start with their time), so none waits behind the rest;
@@ -578,7 +630,35 @@ export class Supervisor {
           record.id,
           `turn ${turn.n}: SIGKILL to its process group and the processes below it`,
         );
+        if (turn.stopping.killedAt) return record;
+        return this.store.update(record.id, (current) =>
+          current.turn?.n === turn.n && current.turn.stopping
+            ? {
+                ...current,
+                turn: {
+                  ...current.turn,
+                  stopping: {
+                    ...current.turn.stopping,
+                    killedAt: new Date(now).toISOString(),
+                  },
+                },
+              }
+            : current,
+        );
       }
+      // Only a remote host's answer can say that a turn outlived SIGKILL;
+      // past the kill grace the supervisor stops waiting for it, and its
+      // key keeps getting SIGKILL (`pendingStop`).
+      const killedAt = turn.stopping.killedAt;
+      if (
+        hostOf(record) !== this.host.name &&
+        killedAt &&
+        now - Date.parse(killedAt) >= this.remoteLimits.killGraceMs
+      )
+        return this.loseRemote(
+          record,
+          `turn ${turn.n} still ran on host ${hostOf(record)} ${Math.round(this.remoteLimits.killGraceMs / 1000)} seconds after SIGKILL: stopped waiting for it`,
+        );
       return record;
     }
     if (record.status === 'archived') return this.stopTurn(record, 'archived');
@@ -768,12 +848,60 @@ export class Supervisor {
 
   private offline(record: SessionRecord, error?: unknown) {
     if (error) this.say('host ' + hostOf(record) + ': ' + String(error));
+    const turn = record.turn!;
+    const now = this.now().getTime();
     if (
       hostOf(record) !== this.host.name &&
-      this.now().getTime() >= Date.parse(record.turn!.deadline) + 600000
+      (now >= Date.parse(turn.deadline) + 600000 ||
+        (turn.exitedAt !== undefined &&
+          now >= Date.parse(turn.exitedAt) + this.remoteLimits.drainGraceMs))
     )
       return this.loseRemote(record, 'host-unreachable');
     return record;
+  }
+
+  /**
+   * A remote turn whose CLI has ended with output still to hand over: it
+   * holds no slot from the first such answer, and gets the drain grace,
+   * counted from that answer (in the record, so a restart does not renew it).
+   */
+  private drain(record: SessionRecord): SessionRecord {
+    const turn = record.turn!;
+    const now = this.now();
+    if (!turn.exitedAt)
+      return this.store.update(record.id, (current) =>
+        current.turn?.n === turn.n
+          ? {
+              ...current,
+              turn: { ...current.turn, exitedAt: now.toISOString() },
+            }
+          : current,
+      );
+    if (
+      now.getTime() - Date.parse(turn.exitedAt) <
+      this.remoteLimits.drainGraceMs
+    )
+      return record;
+    return this.loseRemote(
+      record,
+      `turn ${turn.n} ended on host ${hostOf(record)}, but the rest of its output did not arrive within ${Math.round(this.remoteLimits.drainGraceMs / 60_000)} minutes: stopped waiting for it`,
+    );
+  }
+
+  /** A remote turn whose stream passed its cap: what arrived stays, and the turn is stopped. */
+  private overCap(
+    record: SessionRecord,
+    state: 'output-cap' | 'stderr-cap',
+  ): SessionRecord {
+    const turn = record.turn!;
+    const [file, cap] =
+      state === 'output-cap'
+        ? ['output.jsonl', this.remoteLimits.outputBytes]
+        : ['stderr.log', this.remoteLimits.stderrBytes];
+    return this.loseRemote(
+      record,
+      `turn ${turn.n} on host ${hostOf(record)} wrote more than the ${formatBytes(cap)} cap on its ${file}: stopped it and kept what arrived`,
+    );
   }
 
   private loseRemote(record: SessionRecord, reason: string) {
