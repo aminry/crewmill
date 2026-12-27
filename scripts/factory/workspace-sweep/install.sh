@@ -5,7 +5,7 @@
 # and the project worktree directory.
 #
 #   workspace-sweep/install.sh off         no job (the default, and what --uninstall means)
-#   workspace-sweep/install.sh dry         logs what it would archive, remove or stop, changes nothing
+#   workspace-sweep/install.sh dry         logs what it would archive, remove or stop for workspaces
 #   workspace-sweep/install.sh on          a dry day first, then acts, unless a listed item was used again
 #   workspace-sweep/install.sh --uninstall
 #
@@ -13,6 +13,10 @@
 # deletes nothing unless FACTORY_SESSION_RETENTION is dry or on when this runs:
 #   FACTORY_SESSION_RETENTION=dry workspace-sweep/install.sh on
 #
+# Branch cleanup is independent of the workspace mode, even with dry.
+# FACTORY_BRANCH_SWEEP=off|dry|on defaults to off. Only the owner may enable
+# FACTORY_BRANCH_REMOTE=owner-approved for GitHub deletion (default off).
+# A project's branch-sweep.off stops its branch pass.
 # `touch $FACTORY_HOME/workspace-sweep.off` stops it without uninstalling.
 set -euo pipefail
 mode=${1:-off}
@@ -61,4 +65,4 @@ factory_job "$factory_scripts" install "$label" --every 3600 --log "$home/worksp
   --env-if-set FACTORY_BRANCH_SWEEP --env-if-set FACTORY_BRANCH_REMOTE --env-if-set FACTORY_BRANCH_KEEP \
   --env "FACTORY_PRODUCT_DIR=$home/product" --env "FACTORY_WORKSPACE_SWEEP=$mode" \
   -- /bin/bash "$app/scripts/factory/workspace-sweep/tick.sh"
-echo "the workspace sweep: $mode, session retention: ${FACTORY_SESSION_RETENTION:-off} ($label, log $home/workspace-sweep.log)"
+echo "the workspace sweep: $mode, session retention: ${FACTORY_SESSION_RETENTION:-off}, branch sweep: ${FACTORY_BRANCH_SWEEP:-off}, remote deletion: ${FACTORY_BRANCH_REMOTE:-off} ($label, log $home/workspace-sweep.log)"

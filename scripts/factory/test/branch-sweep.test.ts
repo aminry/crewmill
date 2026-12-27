@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { renameSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { standIn } from '../../testing/stand-in.ts';
+import { projectFixture } from './project-fixture.ts';
 import { sweepBranches } from '../branch-sweep.ts';
 import { realRunner, type Runner } from '../runner.ts';
 
@@ -185,7 +186,13 @@ test('recheck every exclusion after a listing', () => {
   git('branch', 'release/1');
   git('worktree', 'add', '-q', repo + '-linked', 'topic');
   pass();
-  expect(logs.some((line) => line.startsWith('kept release/1'))).toBe(true);
+  expect(
+    logs.some(
+      (line) =>
+        line.startsWith('kept release/1') &&
+        line.endsWith('default, release or keep list'),
+    ),
+  ).toBe(true);
   expect(heads()).toContain('topic');
   expect(pushes).toEqual([]);
 });
@@ -288,20 +295,110 @@ test('a local branch already absent upstream needs the retained pull ref', () =>
   expect(deps.remote).toBe(false);
 });
 
-test('a session cannot install the remote switch', () => {
-  const result = realRunner(
-    'bash',
-    [join(import.meta.dirname, '../workspace-sweep/install.sh'), 'on'],
+test.each(['CREWMILL_SESSION_ID', 'PASEO_AGENT_ID', 'FACTORY_AGENT_ROLE'])(
+  'a session identified by %s cannot install the remote switch',
+  (id) => {
+    const result = realRunner(
+      'bash',
+      [join(import.meta.dirname, '../workspace-sweep/install.sh'), 'on'],
+      {
+        env: {
+          ...process.env,
+          FACTORY_HOME: testTempDir('branch-job-'),
+          PASEO_AGENT_ID: '',
+          CREWMILL_SESSION_ID: '',
+          FACTORY_AGENT_ROLE: '',
+          ...{ [id]: 'builder' },
+          FACTORY_BRANCH_REMOTE: 'owner-approved',
+          FACTORY_PRODUCT_DIR: join(import.meta.dirname, '../example-project'),
+        },
+      },
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain('only the owner shell');
+  },
+);
+
+test.each(['before the pass', 'after the listing read'])(
+  'a linked checkout %s prevents even the first remote push',
+  (when) => {
+    const { deps, git, repo, pass, pushes, logs } = fixture();
+    deps.remote = true;
+    pass();
+    const checkout = () =>
+      git('worktree', 'add', '-q', repo + '-linked', 'topic');
+    if (when === 'before the pass') checkout();
+    else {
+      const run = deps.run;
+      deps.run = (cmd, args, opts) => {
+        if (args.includes('refs/pull/7/head')) checkout();
+        return run(cmd, args, opts);
+      };
+    }
+    pass();
+    expect(pushes).toEqual([]);
+    expect(
+      logs.some(
+        (line) => line.startsWith('kept topic ') && line.includes('worktree'),
+      ),
+    ).toBe(true);
+  },
+);
+
+test('skip a symbolic head by name while progressing on ordinary heads', () => {
+  const { pass, logs, git, heads } = fixture();
+  git('symbolic-ref', 'refs/heads/alias', 'refs/heads/main');
+  pass();
+  pass();
+  expect(
+    logs.some(
+      (line) =>
+        line.startsWith('kept alias ') &&
+        line.endsWith('symbolic local branch'),
+    ),
+  ).toBe(true);
+  expect(heads()).toEqual(['alias', 'main']);
+});
+
+test('an unreadable registration names the worktree and Git failure and keeps all branches', () => {
+  const { git, repo, pass, pushes } = fixture();
+  pass();
+  const linked = repo + '-missing';
+  git('worktree', 'add', '-q', '--detach', linked);
+  renameSync(linked, linked + '-moved');
+  expect(pass).toThrow(/git rev-parse failed for worktree .*missing.*fatal:/);
+  expect(pushes).toEqual([]);
+});
+
+function job(home: string, checkout: string) {
+  return realRunner(
+    process.execPath,
+    [join(import.meta.dirname, '../branch-sweep-job.ts')],
     {
       env: {
         ...process.env,
-        FACTORY_HOME: testTempDir('branch-job-'),
         CREWMILL_SESSION_ID: 'builder',
+        FACTORY_BRANCH_SWEEP: 'on',
         FACTORY_BRANCH_REMOTE: 'owner-approved',
-        FACTORY_PRODUCT_DIR: join(import.meta.dirname, '../example-project'),
+        FACTORY_HOME: home,
+        FACTORY_PRODUCT_DIR: checkout,
       },
     },
   );
+}
+test.each(['workspace-sweep.off', 'branch-sweep.off'])(
+  '%s stops the armed job before it needs a checkout',
+  (file) => {
+    const home = testTempDir('stopped-');
+    writeFileSync(join(home, file), '');
+    const result = job(home, join(home, 'absent'));
+    expect(result.stderr).toBe('');
+    expect(result.code).toBe(0);
+  },
+);
+test('the armed entry point refuses a session', () => {
+  const home = testTempDir('armed-');
+  const result = job(home, projectFixture(join(home, 'checkout')));
+  expect(result.stderr).toContain('requires the job or owner shell');
   expect(result.code).not.toBe(0);
-  expect(result.stderr).toContain('only the owner shell');
 });

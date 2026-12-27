@@ -5,13 +5,12 @@ import {
   renameSync,
   rmSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { isEntryPoint } from './entry-point.ts';
+import { stopped } from './branch-stop.ts';
 import { gitEnvironment } from './project-bootstrap.ts';
 import { RATE_FLOOR } from './github-reads.ts';
-import { realRunner, type Runner } from './runner.ts';
+import type { Runner } from './runner.ts';
 
 type Sweep = {
   repo: string;
@@ -29,9 +28,27 @@ type State = { cursor: string; listed: [string, string][] };
 const batch = 12;
 const headPrefix = 'refs/heads/';
 
+class WorktreeError extends Error {}
+
 function read(command: string, args: string[], run: Runner) {
   const result = run(command, args, { timeoutMs: 15000 });
-  if (result.code !== 0) throw new Error(command + ' ' + args[0] + ' failed');
+  if (result.code !== 0) {
+    // A worktree diagnostic needs the registered path. Avoid echoing a
+    // remote's stderr, which can include authentication details.
+    if (command === 'git' && args.includes('rev-parse')) {
+      const folder = args[args.lastIndexOf('-C') + 1];
+      throw new WorktreeError(
+        'git rev-parse failed for worktree ' +
+          JSON.stringify(folder) +
+          ': ' +
+          result.stderr.trim().split('\n').at(-1),
+      );
+    }
+    const verb = args.find((arg) =>
+      ['worktree', 'for-each-ref', 'remote', 'init', 'ls-remote'].includes(arg),
+    );
+    throw new Error(command + ' ' + (verb ?? args[0]) + ' failed');
+  }
   return result.stdout.replace(/\n+$/, '');
 }
 
@@ -55,7 +72,7 @@ function deleteBranch(
 ) {
   const ref = headPrefix + name;
   const receive =
-    'git -c receive.denyDeleteCurrent=refuse -c receive.denyCurrentBranch=refuse -c core.hooksPath=/dev/null -c gc.auto=0 receive-pack';
+    'git -c receive.denyDeleteCurrent=refuse -c receive.denyCurrentBranch=refuse -c core.hooksPath=/dev/null -c maintenance.auto=false -c gc.auto=0 receive-pack';
   const args = [
     ...guards,
     '-C',
@@ -217,18 +234,19 @@ export function sweepBranches(d: Sweep) {
         ],
         isolated,
       );
+    const symbolic = new Set<string>();
     const refs = new Map<string, { local?: string; remote?: string }>();
     function add(lines: string, side: 'local' | 'remote') {
       for (const line of lines.split('\n').filter(Boolean)) {
         const [sha, ref, symref] = line.split('\t');
         if (
-          symref ||
           !/^[a-f0-9]{40}$/.test(sha) ||
           !ref.startsWith(headPrefix) ||
           ref.includes('\ufffd')
         )
-          throw new Error('invalid branch listing');
+          throw new Error('invalid branch listing ' + JSON.stringify(ref));
         const name = ref.slice(headPrefix.length);
+        if (symref) symbolic.add(name);
         refs.set(name, { ...refs.get(name), [side]: sha });
       }
     }
@@ -268,6 +286,10 @@ export function sweepBranches(d: Sweep) {
           d.keep.includes(name)
         ) {
           keep('default, release or keep list');
+          continue;
+        }
+        if (symbolic.has(name)) {
+          keep('symbolic local branch');
           continue;
         }
         if (local && remote && local !== remote) {
@@ -358,6 +380,10 @@ export function sweepBranches(d: Sweep) {
         }
         // Stop on a remote refusal so the local copy survives a lost lease.
         for (const side of ['remote', 'local'] as const) {
+          if (stopped(home)) {
+            keep('stop file');
+            return;
+          }
           if (side === 'remote' ? !remote || !d.remote : !local) continue;
           if (busy(git).has(name)) {
             keep('worktree in use');
@@ -409,6 +435,7 @@ export function sweepBranches(d: Sweep) {
         }
       } catch (error) {
         if (
+          error instanceof WorktreeError ||
           (error as NodeJS.ErrnoException).code === 'EIO' ||
           (error as NodeJS.ErrnoException).code === 'ENOSPC'
         )
@@ -421,48 +448,5 @@ export function sweepBranches(d: Sweep) {
     renameSync(path + '.new', path);
   } finally {
     rmSync(sender, { recursive: true, force: true });
-  }
-}
-
-if (isEntryPoint(import.meta.url)) {
-  const mode = process.env.FACTORY_BRANCH_SWEEP ?? 'off';
-  const remote = process.env.FACTORY_BRANCH_REMOTE ?? 'off';
-  if (
-    !['off', 'dry', 'on'].includes(mode) ||
-    !['off', 'owner-approved'].includes(remote)
-  )
-    throw new Error('invalid branch sweep settings');
-  if (mode !== 'off') {
-    const { factoryPaths } = await import('./log.ts');
-    const { productWorktreeRepository } = await import('./product.ts');
-    const { PRODUCT_REPO } = await import('./project.ts');
-    const { withLock } = await import('./lock.ts');
-    const { callerSessionId } = await import('./runtime/runtime.ts');
-    const home = factoryPaths().root;
-    if (
-      mode === 'on' &&
-      (callerSessionId(process.env) || process.env.FACTORY_AGENT_ROLE)
-    )
-      throw new Error('branch sweep requires the job or owner shell');
-    withLock(join(home, 'branch-sweep.lock'), () => {
-      sweepBranches({
-        home,
-        repo: productWorktreeRepository(),
-        slug: PRODUCT_REPO,
-        now: Date.now(),
-        armed: mode === 'on',
-        remote: remote === 'owner-approved',
-        keep: (process.env.FACTORY_BRANCH_KEEP ?? '')
-          .split(',')
-          .map((name) => name.trim()),
-        run: realRunner,
-        log: (line) => {
-          writeSync(
-            1,
-            new Date().toISOString() + ' branch-sweep ' + line + '\n',
-          );
-        },
-      });
-    });
   }
 }

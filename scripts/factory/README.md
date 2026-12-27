@@ -2637,11 +2637,18 @@ Any of these files, the roster, that list or the runtime's session and workspace
 A delete that fails ends the pass there and fails the tick, and the next tick tries again.
 A pass holds `session-retention.lock` in the factory home and logs to `workspace-sweep.log`, and it tells nobody.
 
+What a deletion loses is the runtime's own record of the session: its transcript (Paseo's timeline, or the standalone runtime's turns and log), its labels and its times.
+The factory's own records keep their own copies: the cost snapshots (`cost-snapshots.jsonl`) hold each session's cost, role and tokens as they were read while it ran, the review archive holds its review rows with their costs, and the event log holds its events.
+A provider's own transcript outside the runtime (Claude Code's under `~/.claude/projects`, Codex's rollouts) stays.
+Past the retention, a cost report finds a deleted session's role in the snapshots rather than in the runtime's record, which the 7-day week report never needs, since the retention is at least 14 days.
+
 ### Branches of finished pull requests
 
 The hourly workspace job also runs an optional branch sweep for each enabled project, including on standalone installations.
 Set `FACTORY_BRANCH_SWEEP=dry workspace-sweep/install.sh on` to list candidates in `workspace-sweep.log`, then use `FACTORY_BRANCH_SWEEP=on` on installation to allow local deletion.
 Omit the variable or set it to `off` to stop the pass.
+Touch `workspace-sweep.off` in the installation home to stop workspace and branch cleanup, or `branch-sweep.off` in a project home to stop just that project's branch cleanup.
+The workspace mode controls only workspaces, so an explicitly enabled branch pass can delete branches even with `workspace-sweep/install.sh dry`.
 Only with the owner's approval, set `FACTORY_BRANCH_REMOTE=owner-approved` when installing the job to include GitHub branches.
 Remote deletion defaults to off and requires both switches, even for branches already listed locally.
 Set `FACTORY_BRANCH_KEEP` to comma-separated exact branch names to keep across the installation, including any custom release lines.
@@ -2654,11 +2661,6 @@ The head must still match GitHub's pull ref, even where the upstream branch is g
 A protected GitHub branch, an open pull using the name as head or base, a worktree using it (including a rebase or bisect), differing heads or an uncertain read keeps the branch.
 The job logs the branch name, commit and pull number before a leased deletion.
 To recover in a scratch clone, run `git fetch origin refs/pull/<number>/head`, compare `git rev-parse FETCH_HEAD` with the logged commit, then run `git branch <name> FETCH_HEAD` only on an exact match.
-
-What a deletion loses is the runtime's own record of the session: its transcript (Paseo's timeline, or the standalone runtime's turns and log), its labels and its times.
-The factory's own records keep their own copies: the cost snapshots (`cost-snapshots.jsonl`) hold each session's cost, role and tokens as they were read while it ran, the review archive holds its review rows with their costs, and the event log holds its events.
-A provider's own transcript outside the runtime (Claude Code's under `~/.claude/projects`, Codex's rollouts) stays.
-Past the retention, a cost report finds a deleted session's role in the snapshots rather than in the runtime's record, which the 7-day week report never needs, since the retention is at least 14 days.
 
 ## Program folder backup
 

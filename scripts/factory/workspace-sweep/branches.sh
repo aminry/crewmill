@@ -14,4 +14,4 @@ else
   exit 0
 fi
 exec "${priority[@]}" node --disable-warning=ExperimentalWarning --experimental-strip-types \
-  "$factory_scripts/branch-sweep.ts"
+  "$factory_scripts/branch-sweep-job.ts"
