@@ -19,6 +19,7 @@ import { join, relative, resolve } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { LOCAL_RUN_PREFIX } from '../contract-local.ts';
 import { QUEUE_NEXT_LOCK, TURN_LOCK } from '../contract-runs.ts';
+import { reserveContract } from '../contract-priority.ts';
 import { takeLock } from '../lock.ts';
 import { gitEnvironment } from '../project-bootstrap.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
@@ -339,13 +340,17 @@ describe('crewmill contract local', { timeout: 90_000 }, () => {
   });
 
   test.each([
+    ['has a due pulls run before it takes the turn', 'reservation'],
     ['runs a suite', TURN_LOCK],
     ['claimed the next turn for a queue draft', QUEUE_NEXT_LOCK],
   ])(
     'waits, running no suite, while the installation %s',
     async (_, lock) => {
       const w = world();
-      const release = takeLock(join(turnHome(w), lock));
+      const release =
+        lock === 'reservation'
+          ? reserveContract(w.scratch, 'pulls')
+          : takeLock(join(turnHome(w), lock));
       let released = false;
       try {
         const child = spawn(process.execPath, cliArgs([]), {
