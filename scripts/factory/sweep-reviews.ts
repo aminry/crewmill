@@ -2,6 +2,8 @@ import { readFileSync, lstatSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { parseReviewRow, UUID, type ReviewRequest } from './review-request.ts';
 import { readArchiveSlice, reviewArchiveFiles } from './review-archive.ts';
+import { FACTORY } from './project.ts';
+import { repositoryAfterRename } from './legacy-installation.ts';
 import type { CommitProof } from './sweep-checkout.ts';
 
 const retired = (one: ReviewRequest) =>
@@ -27,7 +29,12 @@ export function sweepReviews(
     const local = new Map<string, ReviewRequest | null>();
     const live = new Set<string>();
     const accept = (value: unknown, where: string, current: boolean) => {
-      const item = parseReviewRow(value, projects);
+      const parsed = parseReviewRow(value);
+      const repo = parsed && repositoryAfterRename(FACTORY.repo, parsed.repo);
+      const item =
+        parsed && repo && projects.has(repo.toLowerCase())
+          ? { ...parsed, repo }
+          : undefined;
       const raw = (value as Partial<ReviewRequest> | null)?.id;
       const id = typeof raw === 'string' && UUID.test(raw) ? raw : undefined;
       if (!current && id && live.has(id)) return;

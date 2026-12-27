@@ -1,3 +1,6 @@
+import type { FactoryState } from './fold.ts';
+import { current } from './state.ts';
+import { receiptBook, repositoryState } from './repository-name.ts';
 import { repositoryAfterRename } from './legacy-installation.ts';
 // `crewmill factory-merge [--write]`: a repository merges its own pull
 // requests, so nobody has to ask the lead to. Today that is
@@ -103,6 +106,7 @@ import { taskStore } from './task-store/index.ts';
 import { CLAIM_TTL_MS } from './claims.ts';
 import {
   FACTORY,
+  PRODUCT_REPO,
   type Project,
   type RequiredCheck,
   type Reviewer,
@@ -955,7 +959,7 @@ function isBranchPending(value: unknown): value is BranchPending {
 
 function readPending(
   raw: unknown,
-  repo: string,
+  names: MergeNames,
 ): Record<string, Record<string, BranchPending>> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const normalized: Record<string, Record<string, BranchPending>> = {};
@@ -970,7 +974,7 @@ function readPending(
       if (Object.keys(entries).length) normalized[key] = entries;
     }
   }
-  return transferredWork(normalized, repo);
+  return transferredWork(normalized, names);
 }
 
 function readTold(raw: unknown): State['told'] {
@@ -1089,73 +1093,167 @@ function onlineCiSlots(run: Runner, repo: string): CiSlotReading {
   return { kind: 'slots', count: online.size };
 }
 
-function transferredRecords<T>(
-  from: Record<string, T>,
-  repo: string,
-): Record<string, T> {
-  return Object.fromEntries(
-    Object.entries(from)
-      .filter(([key]) => key !== repo)
-      .map(([key, value]) => [repositoryAfterRename(repo, key), value])
-      .concat(Object.hasOwn(from, repo) ? [[repo, from[repo]!]] : []),
-  );
+const scopedRecords = [
+  'followups',
+  'refusals',
+  'pending',
+  'reviewHeads',
+  'queue',
+  'dequeues',
+  'landedQueue',
+  'held',
+  'alerts',
+  'pendingNotices',
+  'auditSince',
+  'gateDispatches',
+  'gateRefresh',
+] as const;
+
+interface MergeNames {
+  repo: string;
+  matches: (key: string) => boolean;
+  writes: Map<object, () => unknown>;
 }
 
-function transferredWork<T>(
-  from: Record<string, Record<string, T>>,
-  repo: string,
-) {
-  const result = transferredRecords(from, repo);
-  for (const [key, records] of Object.entries(from)) {
-    if (key !== repo && repositoryAfterRename(repo, key) === repo)
-      result[repo] = { ...records, ...from[repo] };
+function transferredRecords<T>(
+  from: Record<string, T>,
+  names: MergeNames,
+): Record<string, T> {
+  const { repo } = names;
+  const result = { ...from };
+  const key =
+    Object.hasOwn(from, repo) && names.matches(repo)
+      ? repo
+      : Object.keys(from).find(names.matches);
+  delete result[repo];
+  if (key) result[repo] = from[key]!;
+  if (key && key !== repo) {
+    names.writes.set(result, () => {
+      const stored = { ...result };
+      delete stored[repo];
+      if (Object.hasOwn(result, repo)) stored[key] = result[repo]!;
+      else delete stored[key];
+      return stored;
+    });
   }
   return result;
 }
 
-function readState(file: string, repo = FACTORY.repo): State {
+/** A merge pass sees one repository. Preserve the original storage key for
+ * each PR on save. The configured name wins only if it is unambiguous. */
+function transferredWork<T>(
+  from: Record<string, Record<string, T>>,
+  names: MergeNames,
+) {
+  const { repo } = names;
+  const keys = Object.keys(from).filter(names.matches);
+  const view: Record<string, T> = Object.create(null);
+  const owners = new Map<string, string>();
+  for (const key of keys) {
+    for (const [number, record] of Object.entries(from[key] ?? {})) {
+      if (key !== repo && owners.get(number) === repo) continue;
+      owners.set(number, key);
+      view[number] = record;
+    }
+  }
+  const result: Record<string, Record<string, T>> = { ...from };
+  delete result[repo];
+  if (keys.length) result[repo] = view;
+  if (keys.some((key) => key !== repo)) {
+    names.writes.set(result, () => {
+      const stored = { ...result };
+      delete stored[repo];
+      for (const key of keys) stored[key] = Object.create(null);
+      for (const [number, entry] of Object.entries(result[repo] ?? {})) {
+        const key =
+          owners.get(number) ?? (names.matches(repo) ? repo : keys[0]!);
+        (stored[key] ??= {})[number] = entry;
+      }
+      return stored;
+    });
+  }
+  return result;
+}
+
+function readState(
+  paths: Paths,
+  repo = FACTORY.repo,
+  writes: MergeNames['writes'] = new Map(),
+  book = receiptBook(paths.root, repositoryState(paths), 'factory-merge', repo),
+): State {
+  const { source: file, resolve } = book;
+  const names: MergeNames = {
+    repo,
+    writes,
+    matches: (key) =>
+      repo === PRODUCT_REPO || repo === FACTORY.repo
+        ? resolve(key) === repo
+        : repositoryAfterRename(repo, key) === repo,
+  };
   try {
     const read = JSON.parse(readFileSync(file, 'utf8')) as Partial<State>;
+    if (book.seed) {
+      // Copy only names the old file can identify. In particular, a reused
+      // configured key is never copied into the new ID's namespace.
+      for (const key of scopedRecords) {
+        const entries = read[key];
+        if (entries && typeof entries === 'object')
+          for (const name of Object.keys(entries))
+            if (!book.resolve(name)) delete entries[name];
+      }
+    }
+    if (
+      (book.seed && typeof read.repo !== 'string') ||
+      (typeof read.repo === 'string' && !names.matches(read.repo))
+    ) {
+      delete read.said;
+      delete read.reviews;
+      delete read.told;
+      delete read.unowned;
+      delete read.last;
+    }
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
       said: read.said && typeof read.said === 'object' ? read.said : {},
-      ...(typeof read.repo === 'string' ? { repo: read.repo } : {}),
+      ...(typeof read.repo === 'string' && names.matches(read.repo)
+        ? { repo: read.repo }
+        : {}),
       reviews:
         read.reviews && typeof read.reviews === 'object' ? read.reviews : {},
       followups:
         read.followups && typeof read.followups === 'object'
-          ? transferredWork(read.followups, repo)
+          ? transferredWork(read.followups, names)
           : {},
       told: readTold(read.told),
       refusals:
         read.refusals && typeof read.refusals === 'object'
-          ? transferredWork(read.refusals, repo)
+          ? transferredWork(read.refusals, names)
           : {},
-      pending: readPending(read.pending, repo),
+      pending: readPending(read.pending, names),
       reviewHeads:
         read.reviewHeads && typeof read.reviewHeads === 'object'
-          ? transferredWork(read.reviewHeads, repo)
+          ? transferredWork(read.reviewHeads, names)
           : {},
       unowned:
         read.unowned && typeof read.unowned === 'object' ? read.unowned : {},
-      queue: records(read.queue, repo),
-      dequeues: records(read.dequeues, repo),
-      landedQueue: records(read.landedQueue, repo),
-      held: readHeld(read.held, repo),
-      alerts: records(read.alerts, repo),
-      pendingNotices: records(read.pendingNotices, repo),
+      queue: records(read.queue, names),
+      dequeues: records(read.dequeues, names),
+      landedQueue: records(read.landedQueue, names),
+      held: readHeld(read.held, names),
+      alerts: records(read.alerts, names),
+      pendingNotices: records(read.pendingNotices, names),
       auditSince:
         read.auditSince && typeof read.auditSince === 'object'
-          ? transferredRecords(read.auditSince, repo)
+          ? transferredRecords(read.auditSince, names)
           : typeof read.last === 'string' &&
               read.alerts === undefined &&
               read.landedQueue === undefined
             ? { [repo]: read.last }
             : {},
-      gateDispatches: records(read.gateDispatches, repo),
+      gateDispatches: records(read.gateDispatches, names),
       gateRefresh:
         read.gateRefresh && typeof read.gateRefresh === 'object'
-          ? transferredRecords(read.gateRefresh, repo)
+          ? transferredRecords(read.gateRefresh, names)
           : {},
     };
   } catch {
@@ -1183,16 +1281,16 @@ function readState(file: string, repo = FACTORY.repo): State {
 
 function records<T>(
   raw: Record<string, Record<string, T>> | undefined,
-  repo: string,
+  names: MergeNames,
 ): Record<string, Record<string, T>> {
   return raw && typeof raw === 'object' && !Array.isArray(raw)
-    ? transferredWork(raw, repo)
+    ? transferredWork(raw, names)
     : {};
 }
 
 function readHeld(
   raw: Record<string, number[]> | undefined,
-  repo: string,
+  names: MergeNames,
 ): Record<string, number[]> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const normalized: Record<string, number[]> = {};
@@ -1207,7 +1305,7 @@ function readHeld(
       ),
     ];
   }
-  return transferredRecords(normalized, repo);
+  return transferredRecords(normalized, names);
 }
 
 /**
@@ -1248,8 +1346,14 @@ export function unownedPulls(
 export function factoryLandingFor(
   paths: Paths,
   owner: string,
+  state?: FactoryState,
 ): FactoryLanding | undefined {
-  const followups = readState(join(paths.root, 'factory-merge.json')).followups;
+  const followups = readState(
+    paths,
+    FACTORY.repo,
+    new Map(),
+    state && receiptBook(paths.root, state, 'factory-merge', FACTORY.repo),
+  ).followups;
   return Object.entries(followups[FACTORY.repo] ?? {})
     .flatMap(([number, job]) =>
       job.landing?.owner === owner
@@ -1289,8 +1393,14 @@ export function factoryRefusalPrompts(
   after: number,
   now: Date,
   isCurrent: (number: number, head: string) => boolean = () => true,
+  state?: FactoryState,
 ): string[] {
-  const refusals = readState(join(paths.root, 'factory-merge.json')).refusals;
+  const refusals = readState(
+    paths,
+    FACTORY.repo,
+    new Map(),
+    state && receiptBook(paths.root, state, 'factory-merge', FACTORY.repo),
+  ).refusals;
   return Object.entries(refusals[FACTORY.repo] ?? {}).flatMap(
     ([number, refusal]) => {
       if (
@@ -1365,8 +1475,20 @@ export function factoryMerge(deps: MergeDeps): {
   let failed = false;
   let merged: number | null = null;
   const say = (line: string) => lines.push(`factory-merge: ${line}`);
-  const stateFile = join(paths.root, 'factory-merge.json');
-  const state = readState(stateFile, repo);
+
+  const writes: MergeNames['writes'] = new Map();
+  const observed = current(paths);
+  if (
+    repo === PRODUCT_REPO &&
+    observed.boundary &&
+    observed.boundary.slug.toLowerCase() !== repo.toLowerCase()
+  ) {
+    say('waiting for collect to verify ' + repo);
+    return { lines, failed: true, merged };
+  }
+  const book = receiptBook(paths.root, observed, 'factory-merge', repo);
+  const stateFile = book.file;
+  const state = readState(paths, repo, writes, book);
   const switchedOn = existsSync(join(paths.root, 'factory-merge.on'));
   // A writing pass keeps its state and paces itself; it merges only when switched on.
   const keeps = deps.write;
@@ -1380,7 +1502,11 @@ export function factoryMerge(deps: MergeDeps): {
   const save = () => {
     if (!keeps) return;
     const temp = `${stateFile}.${process.pid}.tmp`;
-    writeFileSync(temp, JSON.stringify(state), { mode: 0o600 });
+    writeFileSync(
+      temp,
+      JSON.stringify(state, (_key, value) => writes.get(value)?.() ?? value),
+      { mode: 0o600 },
+    );
     chmodSync(temp, 0o600);
     renameSync(temp, stateFile);
   };
@@ -3654,7 +3780,7 @@ export function factoryMerge(deps: MergeDeps): {
   for (const number of Object.keys(state.told))
     if (!(number in said)) delete state.told[number];
   state.said = said;
-  state.repo = repo;
+  state.repo ??= repo;
   if (merged !== null) delete state.unowned[merged];
   save();
   return { lines, failed, merged };

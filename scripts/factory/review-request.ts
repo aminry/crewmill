@@ -1,3 +1,7 @@
+import {
+  requireVerifiedRepository,
+  UnverifiedRepository,
+} from './repository-boundary.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -10,6 +14,7 @@ import {
   reviewArchiveFiles,
   type ReviewHistoryScope,
 } from './review-archive.ts';
+import { savedRepository, repositoryRows } from './repository-name.ts';
 import { repositoryAfterRename } from './legacy-installation.ts';
 import {
   CHECK_REQUEST,
@@ -342,23 +347,16 @@ const TERMINAL_STATUSES = new Set<ReviewRequest['status']>([
   'failed',
 ]);
 
-// A normal project process accepts just its own two repositories. The
-// installation sweep supplies the registry because it reads every archive.
-export function parseReviewRow(
-  raw: unknown,
-  installationRepos?: ReadonlySet<string>,
-): ReviewRequest | undefined {
+// Structural parsing only. Queue readers apply repositoryRows and the
+// installation sweep checks the registry before accepting any evidence.
+export function parseReviewRow(raw: unknown): ReviewRequest | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const row = raw as ReviewRequest;
-  if (typeof row.repo !== 'string') return undefined;
-  const repo = repositoryAfterRename(FACTORY.repo, row.repo);
   if (
+    typeof row.repo !== 'string' ||
     typeof row.id !== 'string' ||
     !UUID.test(row.id) ||
-    !(
-      [FACTORY.repo, PRODUCT_REPO].includes(repo) ||
-      installationRepos?.has(repo.toLowerCase())
-    ) ||
+    !/^[\w.-]+\/[\w.-]+$/.test(row.repo) ||
     !Number.isSafeInteger(row.number) ||
     row.number < 1 ||
     !['g5', 'g6'].includes(row.reviewer) ||
@@ -404,35 +402,45 @@ export function parseReviewRow(
   const kept = readStoredScope(scope);
   return {
     ...rest,
-    repo,
     ...(stored ? { tier: stored } : {}),
     ...(kept ? { scope: kept } : {}),
   };
 }
 
 export function readReviews(paths: Paths): ReviewRequest[] {
+  return reviewQueue(paths).rows;
+}
+
+// Persist the original name on archival as well as on queue saves.
+const originalNames = new WeakMap<ReviewRequest, string>();
+
+function reviewQueue(paths: Paths) {
   let contents: string;
   try {
     contents = readFileSync(reviewsFile(paths), 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+      return {
+        rows: [] as ReviewRequest[],
+        stored: (live: ReviewRequest[]) => live,
+      };
     throw error;
   }
   const raw = JSON.parse(contents) as unknown;
   if (!Array.isArray(raw)) throw new Error('Unreadable review session state');
-  const rows: ReviewRequest[] = [];
-  for (const item of raw) {
-    const parsed = parseReviewRow(item);
-    if (!parsed) throw new Error('Unreadable review session state');
-    rows.push(parsed);
-  }
-  return rows;
+  const queue = repositoryRows(
+    paths,
+    raw.map((item) => {
+      const parsed = parseReviewRow(item);
+      if (!parsed) throw new Error('Unreadable review session state');
+      return parsed;
+    }),
+    (row) => row.requestedAt,
+  );
+  for (const row of queue.rows)
+    originalNames.set(row, queue.original(row).repo);
+  return queue;
 }
-
-/** Whether two repository names are one, as `parseReviewRow` reads a row's. */
-const sameRepo = (a: string, b: string) =>
-  repositoryAfterRename(FACTORY.repo, a).toLowerCase() ===
-  repositoryAfterRename(FACTORY.repo, b).toLowerCase();
 
 /** The rows read of one archive file, and how far it was read. */
 interface ArchivedRead {
@@ -453,6 +461,12 @@ function readArchived(
   earlier?: ReadonlyMap<string, ArchivedRead>,
 ): Map<string, ArchivedRead> {
   const read = new Map<string, ArchivedRead>();
+  const resolve = savedRepository(paths);
+  const sameRepo = (a: string, b: string) => {
+    const name = resolve(a);
+    // A reused name needs the row's date. The index only has a name.
+    return name ? name.toLowerCase() === b.toLowerCase() : b === PRODUCT_REPO;
+  };
   for (const file of reviewArchiveFiles(paths.root, scope, sameRepo)) {
     const before = earlier?.get(file);
     const grown = before !== undefined && archiveFileSize(file) >= before.bytes;
@@ -460,7 +474,11 @@ function readArchived(
     const rows = grown ? [...before.rows] : [];
     for (const value of slice.values) {
       const row = parseReviewRow(value);
-      if (row && match(row)) rows.push(row);
+      if (!row) continue;
+      const repo = resolve(row.repo, row.requestedAt);
+      if (!repo) continue;
+      row.repo = repo;
+      if (match(row)) rows.push(row);
     }
     read.set(file, { rows, bytes: slice.bytes });
   }
@@ -580,7 +598,11 @@ export function compactLoadedReviews(
   }
   if (!toArchive.length) return 0;
   ensureRoot(paths);
-  appendReviewArchive(paths.root, toArchive, now, (path) =>
+  const stored = toArchive.map((row) => ({
+    ...row,
+    repo: originalNames.get(row) ?? row.repo,
+  }));
+  appendReviewArchive(paths.root, stored, now, (path) =>
     refuseRealFactoryHome(path),
   );
   const previous = [...rows];
@@ -658,9 +680,9 @@ export function withReviews<T>(
   return withLock(
     join(paths.root, 'review-sessions.lock'),
     () => {
-      const rows = readReviews(paths);
+      const { rows, stored } = reviewQueue(paths);
       return action(rows, () =>
-        writePrivate(reviewsFile(paths), JSON.stringify(rows) + '\n'),
+        writePrivate(reviewsFile(paths), JSON.stringify(stored(rows)) + '\n'),
       );
     },
     { timeoutMs: REVIEW_LOCK_WAIT, ...options },
@@ -1113,6 +1135,7 @@ export function enqueueReview(
   return withReviews(
     paths,
     (rows, save) => {
+      if (target.repo === PRODUCT_REPO) requireVerifiedRepository(paths);
       // A compaction since may have appended to a file or begun a new one.
       const archived = [
         ...readArchived(paths, scope, match, before).values(),
@@ -1275,6 +1298,8 @@ export function requestReview(args: string[], deps: RequestDeps): number {
   }
 
   try {
+    if (repo === PRODUCT_REPO && !checklist)
+      requireVerifiedRepository(deps.paths);
     const enabled = reviewsEnabled(deps.paths);
     if (reason !== undefined && !enabled) {
       deps.err('crewmill review: --again requires the review session queue');
@@ -1659,6 +1684,10 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     if (!asks) deps.out(`No gate owes a verdict on ${head}`);
     return 0;
   } catch (error) {
+    if (error instanceof UnverifiedRepository) {
+      deps.err(error.message);
+      return 1;
+    }
     if (error instanceof LockBusyError) {
       deps.err(REVIEW_QUEUE_BUSY);
       return 1;

@@ -30,7 +30,7 @@ import type { Accounts } from '../capacity.ts';
 import { costSnapshots } from '../cost.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { processStart, type LockOptions } from '../lock.ts';
-import { factoryPaths } from '../log.ts';
+import { appendLines, factoryPaths } from '../log.ts';
 import {
   FACTORY,
   NOTICE_SETTINGS,
@@ -3414,6 +3414,41 @@ describe("the lead's grant of an extra round (issue 264)", () => {
       readReviews(f.paths).filter((row) => row.head === head);
     return { f, grant, g5At, out, err, rows };
   };
+
+  test('a pending repository change cannot create a hidden request or round grant', () => {
+    const { f, grant, g5At, err } = capped();
+    appendLines(f.paths, [
+      JSON.stringify({
+        v: 1,
+        ts: f
+          .now()
+          .toISOString()
+          .replace(/\.\d{3}Z$/, 'Z'),
+        by: 'collector:repository',
+        op: 'repository',
+        subject: 'collector:repository',
+        fields: { id: 101, slug: 'example/earlier' },
+      }),
+    ]);
+    const rows = readFileSync(
+      join(f.paths.root, 'review-sessions.json'),
+      'utf8',
+    );
+    expect(
+      f.request([`${PRODUCT_REPO}#42`, '--as', 'g5', '--head', THIRD]),
+    ).toBe(1);
+    expect(f.warnings.join(' ')).toContain('collect verifies');
+    expect(
+      readFileSync(join(f.paths.root, 'review-sessions.json'), 'utf8'),
+    ).toBe(rows);
+    const args = g5At(THIRD);
+    args[0] = `${PRODUCT_REPO}#42`;
+    expect(grant(args)).toBe(1);
+    expect(err.join(' ')).toContain('collect verifies');
+    expect(existsSync(join(f.paths.root, 'review-round-grants.json'))).toBe(
+      false,
+    );
+  });
 
   test('the owner session spends it once, and the next round is refused again', () => {
     const { f, grant, g5At, out, rows } = capped();
