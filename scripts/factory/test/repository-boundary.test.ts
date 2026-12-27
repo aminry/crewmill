@@ -253,6 +253,38 @@ test('the preview preserves the original owner hold time through later label ref
   ).toBeUndefined();
 });
 
+test('the cutoff preview excludes a closed block with or without the label', () => {
+  const paths = pathsOf();
+  for (const n of [17, 18, 19]) {
+    const subject = 'issue:' + n;
+    const set = (ts: string, fields: Record<string, unknown>, state: string) =>
+      JSON.stringify({
+        v: 1,
+        ts,
+        by: 'collector:backlog',
+        op: 'set',
+        subject,
+        state,
+        fields,
+      });
+    appendLines(paths, [
+      set(old, { blocked_label: true }, 'open'),
+      set(
+        fresh,
+        n === 18 ? { blocked_label: null } : {},
+        n === 19 ? 'open' : 'closed',
+      ),
+    ]);
+  }
+  const before = current(paths);
+  expect(before.subjects['issue:17'].state).toBe('closed');
+  expect(before.subjects['issue:17'].fields.blocked_label).toBe(true);
+  expect(before.subjects['issue:18'].state).toBe('closed');
+  expect(
+    preview(paths, old).filter((line) => line.endsWith(' blocked')),
+  ).toEqual(['issue:19 blocked']);
+});
+
 test('a quiet upgrade keeps the entire working projection and retries are local', () => {
   const paths = pathsOf();
   const lines = Array.from({ length: 100 }, (_, i) => row(i + 1, fresh));

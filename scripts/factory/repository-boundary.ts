@@ -243,7 +243,6 @@ export function preview(paths: Paths, cut: string) {
       String(row.fields.desk_handoff_since ?? row.updated) <= cut
     )
       lines.push(key + ' held for owner');
-    if (row.kind === 'issue' && !row.fields.blocked_label) held.delete(key);
     if (
       row.kind === 'issue' &&
       row.fields.claimed_by &&
@@ -259,6 +258,10 @@ export function preview(paths: Paths, cut: string) {
     )
       lines.push(key + ' holds issue:' + row.askIssue);
   }
-  for (const key of held) lines.push(key + ' blocked');
+  for (const key of held) {
+    const issue = state.subjects[key];
+    if (issue?.state === 'open' && issue.fields.blocked_label)
+      lines.push(key + ' blocked');
+  }
   return lines;
 }

@@ -504,7 +504,11 @@ export function applyEvent(
       return [`${event.subject} takes only the answer "ack"`];
     if (kindOf === 'text' && !answer.trim())
       return [`${event.subject} needs non-empty answer text`];
-    const issue = decisionIssue(existing);
+    // A signed or relayed answer must name the original opening even when
+    // its issue has retired. Keep the scheduling filter on the ask itself.
+    const issue = existing.foreignDecision
+      ? existing.askIssue
+      : decisionIssue(existing);
     const destination =
       writer.type === 'owner'
         ? (event.fields?.passkey as PasskeyField | undefined)?.issue
