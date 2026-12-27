@@ -5,6 +5,7 @@
 //
 // Under launchd it runs from a published factory app release; when `app`
 // points at another release, it exits so launchd (KeepAlive) starts the new code.
+import { keepRelease } from '../../release-lock.ts';
 import { realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +16,7 @@ const home = installationRoot(process.env);
 const here = realpathSync(dirname(fileURLToPath(import.meta.url)));
 // scripts/factory/runtime/standalone -> the app checkout
 const release = resolve(here, '../../../..');
+keepRelease(release);
 
 function releaseMoved(): boolean {
   if (!basename(release).startsWith('app-release.')) return false;

@@ -1,3 +1,4 @@
+import { ownerRequests } from '../src/views.ts';
 import { describe, expect, test } from 'vitest';
 import {
   buildModel,
@@ -925,4 +926,53 @@ test('answeredOwnerAsks formats other-answer free text for choice asks', () => {
     answerLabel: 'Other: Keep separate until after freeze',
     relayed: false,
   });
+});
+
+test('owner requests have stable alert targets and only a label for the lock screen', () => {
+  const updated = new Date(NOW).toISOString();
+  const state: FactoryState = {
+    v: 1,
+    subjects: {
+      'issue:2': {
+        kind: 'issue',
+        id: '2',
+        state: 'open',
+        since: new Date(NOW - 10 * 86400000).toISOString(),
+        updated: new Date(NOW + 60000).toISOString(),
+        fields: {
+          desk_handoff_since: updated,
+          desk_handoff: 'Owner must review',
+        },
+      },
+      'ref:inbox-abc': {
+        kind: 'ref',
+        id: 'inbox-abc',
+        updated,
+        fields: {
+          inbox: {
+            kind: 'signin',
+            question: 'Private request',
+            preview: [],
+            blocks: [],
+            command: 'private',
+          },
+        },
+      },
+    },
+  };
+  expect(ownerRequests(state)).toMatchObject([
+    {
+      key: 'issue:2',
+      slug: 'issue-2',
+      since: updated,
+      title: 'Owner hold issue:2',
+    },
+    {
+      key: 'ref:inbox-abc',
+      slug: 'ref-inbox-abc',
+      since: updated,
+      title: 'Provider sign-in',
+      question: 'Private request',
+    },
+  ]);
 });

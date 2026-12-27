@@ -25,6 +25,7 @@ const label: CheckRequestSettings = {
 };
 
 interface Job {
+  id?: number;
   name: string;
   status: string;
   conclusion: string | null;
@@ -43,6 +44,7 @@ interface Run {
   status?: string;
   conclusion: string | null;
   jobs: Job[];
+  totalCount?: number;
   /** The run's head repository and branch, when not the pull request's own. */
   repo?: string;
   branch?: string;
@@ -139,7 +141,10 @@ function fixture(settings: CheckRequestSettings | null = label) {
           one.id === Number(jobs[1]) && (one.attempt ?? 1) === Number(jobs[2]),
       );
     if (found)
-      return answer({ jobs: found.jobs, total_count: found.jobs.length });
+      return answer({
+        jobs: found.jobs,
+        total_count: found.totalCount ?? found.jobs.length,
+      });
     throw new Error(`unexpected call ${path}`);
   });
   const tick = () =>
@@ -426,6 +431,69 @@ const pendingRun = (id: number, status = 'queued'): Run => ({
   conclusion: null,
   jobs: [],
 });
+
+test('a partial page of jobs defers a required failure until the list is complete', () => {
+  const { runs, notices, tick } = fixture();
+  const active = pendingRun(101, 'in_progress');
+  runs.push(active);
+  active.jobs.push(job('Heavy suite', 'failure'));
+  active.totalCount = 101;
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  delete active.totalCount;
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(1);
+});
+
+test('a cancelled required job waits for the run to finish', () => {
+  const { runs, notices, tick } = fixture();
+  const active = pendingRun(101, 'in_progress');
+  runs.push(active);
+  active.jobs.push(job('Heavy suite', 'cancelled'));
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+});
+
+test('the first required failure wakes the owner once while other jobs run', () => {
+  const { runs, notices, tick } = fixture();
+  const active = pendingRun(101, 'in_progress');
+  runs.push(active);
+  active.jobs.push(job('Optional', 'failure'), {
+    name: 'Draft checks',
+    status: 'in_progress',
+    conclusion: null,
+  });
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  active.jobs.push({ ...job('Heavy suite', 'failure'), id: 123 });
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]).toContain('Failed in Heavy suite.');
+  expect(notices[0]).toContain('Other jobs are still running');
+  expect(notices[0]).toContain('/actions/runs/101/job/123');
+  active.jobs[1] = job('Draft checks', 'failure');
+  expect(tick()).toBe(true);
+  active.status = 'completed';
+  active.conclusion = 'failure';
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(1);
+});
+
+test('a draft slot refusal waits for the automatic retry while other jobs run', () => {
+  const { runs, notices, tick } = fixture(null);
+  const active = pendingRun(101, 'in_progress');
+  runs.push(active);
+  active.jobs.push(
+    {
+      ...job('Draft checks', 'failure'),
+      steps: [{ name: 'Require a draft slot', conclusion: 'failure' }],
+    },
+    { name: 'Other', status: 'in_progress', conclusion: null },
+  );
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+});
+
 const finish = (run: Run, done: Run) => Object.assign(run, done);
 
 test.each(['failure', 'timed_out'])(

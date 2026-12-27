@@ -1,8 +1,10 @@
+import { ownerRequests } from '../src/views.ts';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { writeFixture } from '../fixture.ts';
+import type { InboxAlerts } from '../../runtime/settings.ts';
 import { Alerts } from '../src/alerts.ts';
 import { createDashboard, type Dashboard } from '../src/http.ts';
 import type { AskView } from '../src/model.ts';
@@ -42,8 +44,10 @@ const fetcher: Fetch = async (url) => {
   sent.push({ url, status: answer });
   return { status: answer };
 };
-const make = () =>
+const make = (schedule?: InboxAlerts) =>
   new Alerts({
+    schedule,
+    timeZone: 'America/Los_Angeles',
     keysPath: join(dir, 'push-keys.json'),
     statePath: join(dir, 'push-state.json'),
     subject: 'https://mac.example.ts.net',
@@ -59,6 +63,175 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 describe('announcing asks', () => {
+  test('defers new items and the digest overnight, lets incidents through and persists attempts', async () => {
+    const schedule = {
+      quietHours: { start: '22:00', end: '07:00' },
+      digestTime: '06:00',
+      reminderMinutes: 30,
+    };
+    const start = Date.parse('2026-12-01T05:59:00Z');
+    const morning = Date.parse('2026-12-01T15:00:00Z');
+    const alerts = make(schedule);
+    alerts.announce([], start);
+    alerts.subscribe(phone);
+    await alerts.pending;
+    const deliver = vi.spyOn(push, 'deliver');
+    try {
+      const item = {
+        ...ask('shop:ask:choice', '[shop] Choose'),
+        slug: 'choice',
+        project: 'shop',
+        since: new Date(start).toISOString(),
+      };
+      const incident = { key: 'incident:a', title: 'Outage', incident: true };
+      alerts.announce([item, incident, ask('closed')], start + 60_000);
+      alerts.announce([item, incident], morning - 1);
+      await alerts.pending;
+      expect(deliver.mock.calls.map(([, message]) => message.tag)).toEqual([
+        'incident:a',
+      ]);
+      const again = make(schedule);
+      again.announce([item, incident], morning);
+      await again.pending;
+      expect(deliver.mock.calls.slice(1).map(([, message]) => message)).toEqual(
+        [
+          {
+            title: 'Needs you',
+            body: item.title,
+            tag: item.key,
+            url: '/?project=shop#ask-choice',
+          },
+          {
+            title: 'Inbox: 1 open',
+            body: item.title,
+            tag: 'inbox-digest',
+            url: '/?project=shop#brief',
+          },
+        ],
+      );
+      const restarted = make(schedule);
+      const boundary = morning + schedule.reminderMinutes * 60_000;
+      restarted.announce([item], morning + 1000);
+      restarted.announce([item], boundary - 1);
+      expect(deliver).toHaveBeenCalledTimes(3);
+      restarted.announce([item], boundary);
+      await restarted.pending;
+      expect(
+        deliver.mock.calls.slice(3).map(([, message]) => message.body),
+      ).toEqual(['[shop] Choose (waiting 9h 31m)']);
+      make(schedule).announce([item], boundary + 1);
+      expect(deliver).toHaveBeenCalledTimes(4);
+    } finally {
+      deliver.mockRestore();
+    }
+  });
+
+  test('a hold on an old issue waits from the alert and sorts by handoff time', async () => {
+    const now = Date.parse('2026-12-01T17:00:00Z');
+    const state: FactoryState = {
+      v: 1,
+      subjects: {
+        'issue:42': {
+          kind: 'issue',
+          id: '42',
+          state: 'open',
+          since: new Date(now - 86400000).toISOString(),
+          updated: new Date(now).toISOString(),
+          fields: {
+            desk_handoff: 'Owner must choose',
+            desk_handoff_since: new Date(now).toISOString(),
+          },
+        },
+      },
+    };
+    const [hold] = ownerRequests(state);
+    const items = [
+      hold!,
+      {
+        ...ask('ask:older', 'Earlier'),
+        since: new Date(now - 60000).toISOString(),
+      },
+    ];
+    const alerts = make({ digestTime: '09:01', reminderMinutes: 10 });
+    alerts.announce([], now);
+    alerts.subscribe(phone);
+    await alerts.pending;
+    const deliver = vi.spyOn(push, 'deliver');
+    try {
+      alerts.announce(items, now);
+      alerts.announce(items, now + 2000);
+      expect(deliver).toHaveBeenCalledTimes(2);
+      alerts.announce(items, now + 60000);
+      await alerts.pending;
+      expect(deliver.mock.calls[2]![1].body).toBe(
+        'Earlier\nOwner hold issue:42',
+      );
+      alerts.announce(items, now + 600000);
+      await alerts.pending;
+      expect(deliver.mock.calls[3]![1].body).toBe(
+        'Owner hold issue:42 (waiting 10m)',
+      );
+    } finally {
+      deliver.mockRestore();
+    }
+  });
+
+  test('upgrades a pre-inbox file once without replaying inherited items or the digest', async () => {
+    const now = Date.parse('2026-12-01T19:00:00Z');
+    push.savePushState(join(dir, 'push-state.json'), {
+      subscriptions: [phone],
+      primed: true,
+      announced: ['ask:a'],
+      reminded: ['ask:a'],
+    });
+    const existing = [
+      ask('ask:a'),
+      ask('issue:9'),
+      ask('ref:inbox-old'),
+      { key: 'incident:x', title: 'CI', incident: true },
+    ];
+    const alerts = make();
+    alerts.announce(existing, now);
+    make().announce(existing, now + 2000);
+    expect(sent).toHaveLength(0);
+    const again = make();
+    const open = [...existing, ask('issue:10')];
+    again.announce(open, now + 3000);
+    await again.pending;
+    expect(sent).toHaveLength(1);
+    again.announce(open, now + ASK_REMINDER_MS);
+    await again.pending;
+    expect(sent).toHaveLength(3);
+  });
+
+  test('lists titles oldest first once per local day, dropping closed items', async () => {
+    const schedule = { digestTime: '09:15' };
+    const at = Date.parse('2026-12-01T17:15:00Z');
+    const alerts = make(schedule);
+    const items = [ask('new'), ask('old')].map((item, i) => ({
+      ...item,
+      since: new Date(at - i * 60000).toISOString(),
+      question: 'private',
+    }));
+    alerts.announce(items, at - 1);
+    alerts.subscribe(phone);
+    await alerts.pending;
+    const deliver = vi.spyOn(push, 'deliver');
+    try {
+      alerts.announce(items, at);
+      await alerts.pending;
+      const again = make(schedule);
+      again.announce(items, at + 1);
+      again.announce([], at + 86400000);
+      await again.pending;
+      expect(deliver.mock.calls.map(([, message]) => message.body)).toEqual([
+        'old\nnew',
+      ]);
+    } finally {
+      deliver.mockRestore();
+    }
+  });
+
   test('the first start takes the asks already open as known, and sends nothing', async () => {
     const alerts = make();
     alerts.announce([ask('ask:old')]);
@@ -253,7 +426,7 @@ describe('the routes', () => {
 
   beforeEach(async () => {
     writeFixture(join(dir, 'data'));
-    alerts = make();
+    alerts = make({ quietHours: { start: '00:00', end: '07:00' } });
     dashboard = createDashboard({
       store: new Store({
         statePath: join(dir, 'data', 'state.json'),
@@ -270,6 +443,28 @@ describe('the routes', () => {
     ({ local: port } = await dashboard.listen({ local: 0, tailnet: 0 }));
   });
   afterEach(() => dashboard.close());
+
+  test('a new snapshot incident breaks quiet hours once and a resolved incident stays silent', async () => {
+    alerts.subscribe(phone);
+    await alerts.pending;
+    sent = [];
+    const file = join(dir, 'data', 'state.json');
+    const snapshot = JSON.parse(readFileSync(file, 'utf8')) as FactoryState;
+    for (const state of ['open', 'resolved']) {
+      snapshot.subjects!['incident:' + state] = {
+        kind: 'incident',
+        id: state,
+        title: 'Test ' + state,
+        state,
+        since: new Date(NOW).toISOString(),
+      };
+    }
+    writeFileSync(file, JSON.stringify(snapshot));
+    dashboard.refresh();
+    dashboard.refresh();
+    await alerts.pending;
+    expect(sent).toEqual([{ url: phone.endpoint, status: 201 }]);
+  });
 
   test('a folded desk incident sends one push across updates and restart', async () => {
     alerts.subscribe(phone);

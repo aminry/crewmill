@@ -94,6 +94,12 @@ export function Tip({
 
 export function WaveSummary({ wave }: { wave: WaveView }) {
   const clock = useClock();
+  const only = wave.epics.length === 1 ? wave.epics[0] : undefined;
+  const sameProgress =
+    wave.state !== 'done' &&
+    only &&
+    only.done === wave.done &&
+    only.total === wave.total;
   return (
     <div class={`wave ${wave.state}`}>
       <div class="top">
@@ -102,7 +108,9 @@ export function WaveSummary({ wave }: { wave: WaveView }) {
           {wave.done}/{wave.total}
         </span>
       </div>
-      <Meter done={wave.done} total={wave.total} state={wave.state} />
+      {sameProgress ? null : (
+        <Meter done={wave.done} total={wave.total} state={wave.state} />
+      )}
       <SplitLine counts={wave} />
       <div class="top sub">
         <span>{WAVE_STATE[wave.state] ?? wave.state}</span>
@@ -471,7 +479,7 @@ export function PlanView({ views }: { views: ViewData }) {
     <div class="view-plan">
       <PageHead title="Plan" />
       <StaleNote text={views.stale.plan} />
-      {open.length ? (
+      {dated && open.length ? (
         <div class="wave-cards">
           {open.map((wave) => (
             <div class="sheet" key={wave.key}>

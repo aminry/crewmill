@@ -8,6 +8,7 @@
 // `draining`, lets running ones finish, closes the hosts' connections) and
 // exits, so the scheduler (KeepAlive) starts the new code, which reopens
 // every host's master and forward. SIGTERM drains the same way.
+import { keepRelease } from '../release-lock.ts';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,8 +19,10 @@ import { Relay } from './server.ts';
 
 const home = installationRoot(process.env);
 const here = realpathSync(dirname(fileURLToPath(import.meta.url)));
+
 // scripts/factory/relay -> the app checkout
 const release = resolve(here, '../../..');
+keepRelease(release);
 
 function releaseMoved(): boolean {
   if (!basename(release).startsWith('app-release.')) return false;

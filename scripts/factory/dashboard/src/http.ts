@@ -1,3 +1,5 @@
+import type { ReaderUpdate } from './reader.ts';
+import { Worker } from 'node:worker_threads';
 /**
  * The dashboard's HTTP server. It does nothing on the owner's behalf without
  * the owner's passkey: the writes are a device turning phone alerts on or
@@ -35,7 +37,7 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { deskLimit } from '../../desk-limit.ts';
 import { parseHttpsOrigin } from '../../passkey.ts';
 import { DASHBOARD_NAME, PRODUCT } from '../../project.ts';
@@ -70,6 +72,8 @@ export interface DashboardProject {
 }
 
 export interface DashboardOptions {
+  /** Keep the listening process free while each project builds its views. */
+  background?: boolean;
   /** The one project of a single-project factory; with `projects` it is not given. */
   store?: Store;
   /** The enabled projects of an installation, in the registry's order; the first is the default. */
@@ -246,6 +250,73 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   const watchers: FSWatcher[] = [];
   const timers: NodeJS.Timeout[] = [];
 
+  const readers = new Map<DashboardProject, Worker>();
+  const loading = new Set<DashboardProject>();
+  const failed = new Set<DashboardProject>();
+  const pending = new Map<DashboardProject, number>();
+  let closing = false;
+
+  function readerFailed(project: DashboardProject, reason: string) {
+    if (closing || failed.has(project)) return;
+    loading.delete(project);
+    failed.add(project);
+    console.error(
+      `Dashboard reader for ${project.id || 'default'} failed: ${reason}`,
+    );
+    const { store } = project;
+    store.snapshot = {
+      status: 'error',
+      message: 'The dashboard reader is unavailable',
+    };
+    store.render();
+    pushChanges([project]);
+    announce();
+  }
+
+  function requestRead(project: DashboardProject, reason: 'refresh' | 'tick') {
+    if (closing) return;
+    if (!pending.has(project)) pending.set(project, performance.now());
+    const active = readers.get(project);
+    if (active) {
+      active.postMessage(reason);
+      return;
+    }
+    // An unexpected exit retires just this reader. The next poll starts it
+    // from its own saved snapshot, with the HTTP stream version kept here.
+    const { now, ...paths } = project.store.options;
+    const reader = new Worker(new URL('./reader.ts', import.meta.url), {
+      workerData: { ...paths, fixed: now?.() },
+    });
+    readers.set(project, reader);
+    reader.on('message', (update: ReaderUpdate) => {
+      if (closing || readers.get(project) !== reader) return;
+      pending.delete(project);
+      if (update === 'unchanged') return;
+      if ('failure' in update) return readerFailed(project, update.failure);
+      project.store.accept(update);
+      failed.delete(project);
+      loading.delete(project);
+      pushChanges([project]);
+      announce();
+    });
+    function retire(reason: string) {
+      if (closing || readers.get(project) !== reader) return;
+      readers.delete(project);
+      pending.delete(project);
+      readerFailed(project, reason);
+    }
+    reader.once('error', (error: Error) => retire(error.message));
+    reader.once('exit', (code) => retire(`worker exited with code ${code}`));
+  }
+
+  function healthy() {
+    if (failed.size) return false;
+    // Loading is healthy until a reader misses the current-data deadline.
+    for (const since of pending.values())
+      if (performance.now() - since >= 30_000) return false;
+    return true;
+  }
+
   for (const project of projects) {
     const configuredOrigin =
       project.store.options.tailnetOrigin ??
@@ -255,7 +326,14 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       project.store.options.tailnetOrigin = configuredOrigin;
     if (several && project.store.options.project === undefined)
       project.store.options.project = project.id;
-    project.store.refresh();
+    const { store } = project;
+    if (!options.background) {
+      store.refresh();
+      continue;
+    }
+    store.render();
+    loading.add(project);
+    requestRead(project, 'refresh');
   }
   announce();
 
@@ -266,6 +344,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   function viewsFor(listener: Listener, project: DashboardProject): ViewData {
     return {
       ...project.store.views!,
+      ...(loading.has(project) ? { message: 'Loading dashboard data…' } : {}),
       version: project.store.version,
       interactive: interactiveFor(listener, project),
       // The project switcher: every project with what waits for the owner in it.
@@ -350,7 +429,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   }
 
   function announce() {
-    if (!options.alerts) return;
+    if (!options.alerts || loading.size) return;
     const first = projects[0]!.store;
     const now = (first.options.now ?? Date.now)();
     // The asks of all projects are announced together, so one project's pass
@@ -364,7 +443,12 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     )
       options.alerts.announce(
         projects.flatMap(({ id, store }) =>
-          (store.model?.asks ?? []).map((ask) =>
+          [
+            ...(store.model?.asks ?? []),
+            ...(store.views?.requests ?? []).map(
+              ({ key, title, since, slug }) => ({ key, title, since, slug }),
+            ),
+          ].map((ask) =>
             several
               ? {
                   ...ask,
@@ -376,6 +460,15 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           ),
         ),
         now,
+        projects.flatMap(({ id, store }) =>
+          (store.model?.incidents ?? [])
+            .filter((item) => item.state !== 'resolved')
+            .map((item) => ({
+              key: several ? `${id}:${item.key}` : item.key,
+              title: several ? `[${id}] ${item.title}` : item.title,
+              project: several ? id : undefined,
+            })),
+        ),
       );
     for (const { id, store } of projects) {
       if (store.snapshot.status !== 'ok') continue;
@@ -410,6 +503,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     shared = next;
   }
   function refresh() {
+    if (options.background) {
+      for (const project of projects) requestRead(project, 'refresh');
+      return;
+    }
     pushChanges(projects.filter(({ store }) => store.refresh()));
     announce();
   }
@@ -501,6 +598,14 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         { 'Cache-Control': 'no-store' },
         head,
       );
+      return;
+    }
+    if (listener === 'local' && pathname === '/healthz') {
+      res.writeHead(healthy() ? 204 : 503, {
+        ...BASE_HEADERS,
+        'Cache-Control': 'no-store',
+      });
+      res.end();
       return;
     }
     const path = pathname;
@@ -670,7 +775,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     const store = project?.store as Store;
     switch (path) {
       case '/':
-        store.render();
+        if (!options.background) store.render();
         send(
           res,
           200,
@@ -710,7 +815,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           );
           return;
         }
-        store.render();
+        if (!options.background) store.render();
         send(
           res,
           200,
@@ -727,7 +832,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         );
         return;
       case '/api/views':
-        store.render();
+        if (!options.background) store.render();
         send(
           res,
           200,
@@ -769,7 +874,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           // Ask proxies (Tailscale Serve included) not to buffer the stream.
           'X-Accel-Buffering': 'no',
         });
-        store.render();
+        if (!options.background) store.render();
         res.write(
           `retry: 5000\nid: ${store.version}\nevent: views\ndata: ${payload(listener, project!)}\n\n`,
         );
@@ -1134,12 +1239,29 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         typeof address === 'object' && address ? address.port : 0;
       if (listener === 'local') options.access.localPort = bound.local;
     }
-    for (const dir of [
+    const directories = [
       ...(options.watchDir ? [options.watchDir] : []),
       ...(options.watchDirs ?? []),
-    ]) {
+    ];
+    for (const dir of new Set(directories.map((path) => resolve(path)))) {
+      const watched = projects.filter(
+        ({ store }) => dirname(resolve(store.options.statePath)) === dir,
+      );
       try {
-        const watcher = watch(dir, () => refresh());
+        const watcher = watch(dir, (_, name) => {
+          if (
+            !name ||
+            [
+              'state.json',
+              'events.jsonl',
+              'truth-latest.json',
+              'collect-schedule',
+            ].includes(name)
+          ) {
+            if (!options.background) refresh();
+            else for (const project of watched) requestRead(project, 'refresh');
+          }
+        });
         watcher.on('error', () => undefined);
         watchers.push(watcher);
       } catch {
@@ -1149,7 +1271,9 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     timers.push(setInterval(refresh, options.pollMs ?? 2000));
     timers.push(
       setInterval(() => {
-        pushChanges(projects.filter(({ store }) => store.render()));
+        if (options.background) {
+          for (const project of projects) requestRead(project, 'tick');
+        } else pushChanges(projects.filter(({ store }) => store.render()));
       }, options.tickMs ?? 30_000),
     );
     timers.push(
@@ -1162,10 +1286,15 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   }
 
   async function close() {
+    closing = true;
+    for (const reader of readers.values()) reader.removeAllListeners('message');
     for (const timer of timers) clearInterval(timer);
     for (const watcher of watchers) watcher.close();
     for (const res of streams.keys()) res.end();
     streams.clear();
+    await Promise.all(
+      [...readers.values()].map((reader) => reader.terminate()),
+    );
     await Promise.all(
       servers.map(
         (server) =>

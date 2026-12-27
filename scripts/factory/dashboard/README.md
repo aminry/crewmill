@@ -12,7 +12,7 @@ Registered passkey public keys live in `scripts/factory/owner-keys.json` and are
 
 The page is one app with four views and a setup page, the same on a phone and a desktop, in light and dark (the system's, or the one the theme button picks):
 
-- **Inbox** (`#inbox`): a briefing of what needs the owner and what lands next, the truth check's note, every open ask with its options and the way to answer it, the asks answered in the last day, and the operating settings.
+- **Inbox** (`#inbox`): a briefing of what needs the owner and what lands next, the truth check's note, every item in `crewmill inbox` with the recommended option first and the way to answer it, the asks answered in the last day, and the operating settings.
 - **Control room** (`#control`): the pull requests on the line by stage, the trains and what lands next, what landed in the last day, production with its smoke run, and the heavy slots.
 - **Plan** (`#plan`): each wave's progress, the waves as a Gantt chart whose axis has dates and whose bars give their exact numbers on hover or focus, and each epic split into plan and follow-ups.
 - **Activity** (`#activity`): the event log, newest first, and the incidents of the last day.
@@ -39,6 +39,10 @@ node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/fa
 
 It reads `~/.local/share/crewmill/state.json` and `events.jsonl` (or the directory in `FACTORY_DATA`).
 With neither file yet, the page says there is no data and fills in by itself when the collector writes them.
+
+While the first snapshot loads, the page shows a loading message and receives the completed views over the event stream.
+Each project reads its own files in a worker and groups changes over 100 ms.
+Doctor and watch give the local listener two seconds to answer `GET /healthz` with HTTP 204, including while those readers are busy.
 
 It listens on two ports, both on `127.0.0.1` only:
 
@@ -82,9 +86,42 @@ With one project, or with no registry, nothing changes: no picker and no query.
 A registry with no enabled project is an error at startup, not a reason to serve the data folder.
 
 Phone alerts cover all projects through the same devices.
+Tap an alert to open the item's card in its project.
+A reminder follows once four hours after the initial alert if the item is still open.
+Its waiting time and the digest order use the age of the request, including time held overnight.
+When upgrading, the first snapshot starts the reminder clock for existing items and preserves previous reminder attempts.
+At 09:00 in the dashboard's time zone, a daily digest lists open titles oldest first, with a count of any that do not fit.
+It opens the project with the oldest item and skips empty inboxes.
+The first start treats existing items as known and skips a digest whose time has already passed.
+
+To change that schedule, add this field alongside `version` in the installation's `installation-settings.json` and restart the dashboard.
+
+```json
+{
+  "version": 1,
+  "inboxAlerts": {
+    "reminderMinutes": 240,
+    "digestTime": "09:00",
+    "quietHours": { "start": "22:00", "end": "07:00" }
+  }
+}
+```
+
+Each setting is optional.
+An invalid schedule logs a warning and the dashboard uses the defaults until you correct the file and restart.
+Run `crewmill doctor` for the settings error.
+Use 24-hour local times and a reminder age in whole minutes from 1 to 525600.
+Quiet hours start at the first time and end just before the second, wrapping across midnight if needed.
+Omit them or set equal times for alerts around the clock.
+The dashboard sends held alerts for items still open when quiet hours end.
+Incidents and desk usage limits go through immediately.
 With several projects, an ask or desk usage-limit alert names its project (`[shop] ...`) and opens that project's dashboard.
 
 On the tailnet page the owner can answer routine asks in the selected project with an installation passkey.
+Choosing an option or acknowledging a message opens the passkey prompt directly.
+Choosing Other or adding a note shows the text for review before signing.
+For setup, open the current plan from the card and verify the step before applying it with your passkey.
+Provider sign-ins show the terminal command and holds show what to send the lead.
 Each challenge signs the project's repository, and the dashboard folds the answer and sends its notice in a process that loads that project's settings.
 The decision appears in that project's event log and snapshot.
 The Passkeys panel manages the installation's shared keys.

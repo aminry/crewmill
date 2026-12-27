@@ -2,8 +2,8 @@
 // runTasks), shared with the pull request mover's takeover (pr-mover.ts,
 // issue 121), so a seat counts as free for a takeover only when the runner
 // could start it: no cap reached (the builder cap, the project's, the
-// installation's with the room it keeps for reviews) and nothing holding a
-// fresh start on the issue (its waves, main health's pause). The runner's
+// installation's with the room it keeps for reviews) and valid issue ids.
+// Both wave and main health pauses let takeovers through. The runner's
 // second-session limit is here too, but a takeover never meets it: the
 // mover offers only a seat with no session in either of its roles.
 //
@@ -203,7 +203,7 @@ const capAgent = ({ id, labels }: StartSession): CapAgent => ({
 /**
  * Why the task runner could not start this builder seat's session on these
  * issues now, for a takeover of their pull request (so as its recovery), or
- * null: a fresh start held on one of them, or no room left with the sessions
+ * null: an invalid issue id, or no room left with the sessions
  * Paseo lists now (`sessions`, the owner a takeover would stop included: it
  * runs until the runner archives it).
  */

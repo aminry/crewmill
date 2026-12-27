@@ -307,19 +307,21 @@ describe("a takeover's seat start", () => {
     expect(refusal([builder(1, first!)])).toBe(null);
   });
 
-  test('an empty start wave list holds every fresh start, a takeover included', () => {
+  test('an empty start wave list holds a fresh start but allows a takeover', () => {
     vi.spyOn(TASK_PROJECT, 'startWaves', 'get').mockReturnValue([]);
-    expect(refusal([builder(1, first!)])).toBe(
-      'issue 40 gets no fresh start: task.startWaves is empty, so no fresh task session starts',
+    expect(freshStartHolds(state, NOW)(issue())).toBe(
+      'task.startWaves is empty, so no fresh task session starts',
     );
+    expect(refusal([builder(1, first!)])).toBe(null);
   });
 
-  test("a start wave list without the issue's wave holds its takeover, and one with it does not", () => {
+  test("a takeover starts whether or not the list includes the issue's wave", () => {
     const waves = vi.spyOn(TASK_PROJECT, 'startWaves', 'get');
     waves.mockReturnValue(['alpha']);
-    expect(refusal([builder(1, first!)])).toBe(
-      'issue 40 gets no fresh start: its wave is not in task.startWaves',
+    expect(freshStartHolds(state, NOW)(issue())).toBe(
+      'its wave is not in task.startWaves',
     );
+    expect(refusal([builder(1, first!)])).toBe(null);
     foldLines(state, [
       JSON.stringify({
         v: 1,
@@ -330,6 +332,8 @@ describe("a takeover's seat start", () => {
         fields: { wave: 'alpha' },
       }),
     ]);
+    expect(refusal([builder(1, first!)])).toBe(null);
+    waves.mockReturnValue(['beta']);
     expect(refusal([builder(1, first!)])).toBe(null);
   });
 
