@@ -22,7 +22,11 @@ import { ROLE_LABEL } from '../send.ts';
 import { exampleProjectCheckout } from '../../testing/example-project.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { standIn } from '../../testing/stand-in.ts';
-import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
+import {
+  defaultProjectYaml,
+  projectFixture,
+  seedRepository,
+} from './project-fixture.ts';
 import {
   installationProjectTeams,
   projectCommand,
@@ -1876,6 +1880,7 @@ exit 1
       });
 
     expect(command(['--project', 'draft', 'seat', 'init']).status).toBe(0);
+    seedRepository(draftHome, 'acme/draft');
 
     // Unset FACTORY_RECYCLE: explains the mode came from the default, not the installation.
     const defaulted = command(['--project', 'draft', 'recycle', '--dry']);

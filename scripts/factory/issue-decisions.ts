@@ -21,9 +21,11 @@ export function linkedIssue(links: readonly string[] = []): string | null {
 }
 
 export function decisionIssue(ask: {
+  foreignDecision?: boolean;
   askIssue?: string | null;
   links?: readonly string[];
 }): string | null {
+  if (ask.foreignDecision) return null;
   if (ask.askIssue === undefined) return linkedIssue(ask.links);
   return ask.askIssue && ISSUE_NUMBER.test(ask.askIssue) ? ask.askIssue : null;
 }

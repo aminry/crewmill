@@ -1,7 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reviewTierTable } from '../review-cost.ts';
+import { landedBetween } from '../seat-hours.ts';
 import { describe, expect, test } from 'vitest';
 import {
   ESCAPE_PAGES_PER_PASS,
@@ -116,6 +118,36 @@ describe('tierOf and weekOf', () => {
 });
 
 describe('escapesOf: one record per source', () => {
+  test('reused pulls keep the original safety miss and review tier in their landing window', () => {
+    const time = '2026-12-10T00:00:00Z';
+    const cut = line({
+      by: 'collector:repository',
+      op: 'repository',
+      subject: 'collector:repository',
+      fields: { id: 209, slug: 'example/new', cut: time },
+    });
+    const state = folded(
+      landed(10, '2026-12-08', {}, 2),
+      incident('main-safety-attribution-77', { pull_request: 10 }),
+      cut,
+      landed(10, '2026-12-11', {}, 1),
+    );
+    expect(escapesOf(state).size).toBe(0);
+    expect(
+      landedBetween(state, Date.parse('2026-12-07'), Date.parse('2026-12-12')),
+    ).toBe(2);
+    const prior = folded(
+      landed(10, '2026-12-08', {}, 2),
+      incident('main-safety-attribution-77', { pull_request: 10 }),
+    );
+    expect(escapeReport(state, '2026-12-07', '2026-12-09')).toEqual(
+      escapeReport(prior, '2026-12-07', '2026-12-09'),
+    );
+    expect(reviewTierTable([], state, '2026-12-07', '2026-12-09')).toEqual(
+      reviewTierTable([], prior, '2026-12-07', '2026-12-09'),
+    );
+  });
+
   test('an issue names a landed pull request through escape_issues', () => {
     const state = folded(
       landed(10, '2026-12-08', { escape_issues: [200, 201] }),
@@ -362,6 +394,41 @@ describe('the escapes collector', () => {
     now: new Date(now),
   });
   const FIRST = '2026-12-07T00:00:00Z';
+
+  test('only a newer dated move resets the issue cursor, including before the first open pass', () => {
+    const root = testTempDir('boundary-escapes-');
+    const file = join(root, 'escapes-cache.json');
+    const state = folded(landed(10, '2026-12-08'));
+    const source = {
+      v: 1,
+      since: '2026-12-08T01:00:00Z',
+      issues: { '23': [10] },
+    };
+    const install = () => {
+      writeFileSync(file, JSON.stringify(source));
+      utimesSync(file, new Date(source.since), new Date(source.since));
+    };
+    const run = makeRunner({ [FIRST]: [], [source.since]: [] });
+    install();
+    state.boundary = { id: 1, slug: 'example/one' };
+    expect(
+      escapes.collect(context(run, state, root)).observations,
+    ).toContainEqual({ subject: 'pr:10', fields: { escape_issues: [23] } });
+    install();
+    state.boundary = {
+      id: 2,
+      slug: 'example/two',
+      cut: '2026-12-07T00:00:00Z',
+      recorded: '2026-12-09T00:00:00Z',
+    };
+    expect(escapes.collect(context(run, state, root)).observations).toEqual([]);
+    expect(JSON.parse(readFileSync(file, 'utf8')).issues).toEqual({});
+    install();
+    const rebuilt = makeRunner({ [FIRST]: [[issue(24, 'Caused by: #10')]] });
+    expect(escapes.collect(context(rebuilt, state, root)).observations).toEqual(
+      [{ subject: 'pr:10', fields: { escape_issues: [24] } }],
+    );
+  });
 
   test('an issue closed as not planned or as a duplicate is no cause', () => {
     expect(issueCauses(issue(1, 'Caused by: #10'))).toEqual([10]);
