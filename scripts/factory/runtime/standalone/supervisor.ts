@@ -455,10 +455,13 @@ export class Supervisor {
             // A CLI that has ended cannot run again: a host that answers
             // so after it said the CLI ended gets only the drain grace.
             if (
-              state === 'draining' ||
+              typeof state === 'object' ||
               (state === true && record.turn?.exitedAt)
             ) {
-              records.set(record.id, this.drain(record));
+              records.set(
+                record.id,
+                this.drain(record, state === true ? 0 : state.draining),
+              );
               return;
             }
             if (state === 'unavailable') {
@@ -978,7 +981,8 @@ export class Supervisor {
       );
     const turn = record.turn!;
     const expiresAt = turn.exitedAt
-      ? Date.parse(turn.exitedAt) + this.remoteLimits.drainGraceMs
+      ? Date.parse(turn.exitedAt) +
+        (turn.drainGraceMs ?? this.remoteLimits.drainGraceMs)
       : Date.parse(turn.deadline) + 600000;
     if (hostOf(record) !== this.host.name && this.now().getTime() >= expiresAt)
       return this.loseRemote(record, 'host-unreachable');
@@ -990,26 +994,35 @@ export class Supervisor {
    * holds no slot from the first such answer, and gets the drain grace,
    * counted from that answer (in the record, so a restart does not renew it).
    */
-  private drain(record: SessionRecord): SessionRecord {
+  private drain(record: SessionRecord, remaining: number): SessionRecord {
     const turn = record.turn!;
     const now = this.now();
-    if (!turn.exitedAt)
+    if (!turn.exitedAt) {
+      // Both streams advance in parallel. Allow two seconds per poll at
+      // the smallest share even if more turns join this host later.
+      const polls = Math.ceil(remaining / this.remoteLimits.chunkMinBytes);
+      const drainGraceMs = Math.max(
+        this.remoteLimits.drainGraceMs,
+        polls * 2000,
+      );
       return this.store.update(record.id, (current) =>
         current.turn?.n === turn.n
           ? {
               ...current,
-              turn: { ...current.turn, exitedAt: now.toISOString() },
+              turn: {
+                ...current.turn,
+                exitedAt: now.toISOString(),
+                drainGraceMs,
+              },
             }
           : current,
       );
-    if (
-      now.getTime() - Date.parse(turn.exitedAt) <
-      this.remoteLimits.drainGraceMs
-    )
-      return record;
+    }
+    const grace = turn.drainGraceMs ?? this.remoteLimits.drainGraceMs;
+    if (now.getTime() - Date.parse(turn.exitedAt) < grace) return record;
     return this.loseRemote(
       record,
-      `turn ${turn.n} ended on host ${hostOf(record)}, but the rest of its output did not arrive within ${Math.round(this.remoteLimits.drainGraceMs / 60_000)} minutes: stopped waiting for it`,
+      `turn ${turn.n} ended on host ${hostOf(record)}, but the rest of its output did not arrive within ${Math.round(grace / 60_000)} minutes: stopped waiting for it`,
     );
   }
 
