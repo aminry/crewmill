@@ -13424,6 +13424,99 @@ describe('the soft cost limit', () => {
       sends(calls).filter((call) => call[2] === LEAD);
     const prompt = (calls: string[][]) => runs(calls)[0]!.at(-1)!;
 
+    test.each(['free', 'offline'] as const)(
+      'resumes a hard stop on its runner or fetches its branch when the runner is %s',
+      (work) => {
+        const t = setup({
+          events: [ready(4099), openPull()],
+          cooldowns: only,
+          costs: {
+            ...book([]),
+            hardStops: { [OLD]: stopped({ deskAt: '2026-12-10T09:56:00Z' }) },
+          },
+        });
+        appendLines(t.deps.paths, t.lines);
+        const inner = createPaseoRuntime(t.deps.run);
+        const branch = 'backend-a/issue-4099-20261210-0200';
+        const cwd = '/runner/worktrees/assigned';
+        const host = 'build';
+        writeInstallationSettings(t.home, {
+          runtime: 'standalone',
+          hosts:
+            work === 'offline'
+              ? []
+              : [
+                  {
+                    name: host,
+                    ssh: 'build',
+                    roles: ['builder'],
+                    providers: ['claude'],
+                    maxTurns: 2,
+                  },
+                ],
+        });
+        writeFileSync(
+          join(t.home, 'runtime-roles.json'),
+          JSON.stringify({ version: 1, maxTurns: 6, roles: {} }),
+        );
+        const create = vi.fn<typeof inner.workspace.create>(() => ({
+          id: NEW_WORKSPACE,
+          cwd: work === 'offline' ? t.newTree : cwd,
+        }));
+        const start = vi.fn<typeof inner.start>(() => ({ id: NEW }));
+        const old = {
+          id: OLD,
+          workspaceId: OLD_WORKSPACE,
+          cwd,
+          host,
+          status: 'closed',
+          createdAt: stopped().startedAt,
+          held: 'host-unreachable',
+          heldAt: '2026-12-10T06:00:00Z',
+        };
+        t.deps.runtime = {
+          ...inner,
+          kind: 'standalone',
+          start,
+          list: (scope) => (scope?.includeArchived ? [old] : inner.list(scope)),
+          inspect: (id) => ({
+            ...inner.inspect(id),
+            cwd,
+            createdAt: old.createdAt,
+            archived: true,
+          }),
+          remoteWork: () => work,
+          paths: () => ({
+            file: (path) => '/runner/shared' + path,
+            scratch: '/runner/scratch',
+          }),
+          workspace: {
+            ...inner.workspace,
+            create,
+            list: () => [{ id: OLD_WORKSPACE, cwd, host, branch }],
+          },
+        };
+        recycle(t.deps, t.state);
+        expect(create, t.out.join('\n')).toHaveBeenCalledTimes(1);
+        if (work === 'free') {
+          expect(create.mock.calls[0]![0]).toMatchObject({
+            isolation: 'local',
+            path: cwd,
+            host,
+          });
+          expect(start.mock.calls[0]![0].host).toBe(host);
+        } else {
+          expect(create.mock.calls[0]![0]).toMatchObject({
+            isolation: 'worktree',
+            branch,
+            base: 'origin/' + branch,
+          });
+          expect(start.mock.calls[0]?.[0].prompt, t.out.join('\n')).toContain(
+            'Unpushed commits',
+          );
+        }
+      },
+    );
     test('a replay of a stop the desk already heard of starts the slot on the next tick with the claim and the saved handover', () => {
       const t = setup({
         events: [ready(4099), openPull()],

@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { processAlive, processStart, withLock, type Owner } from '../lock.ts';
 
@@ -20,8 +26,28 @@ function update(
     let requests: Record<string, RequestOwner> = {};
     try {
       requests = JSON.parse(readFileSync(file, 'utf8'));
+      if (
+        !requests ||
+        typeof requests !== 'object' ||
+        Array.isArray(requests) ||
+        Object.values(requests).some(
+          (owner) =>
+            !owner ||
+            typeof owner.session !== 'string' ||
+            !Number.isSafeInteger(owner.pid) ||
+            owner.pid <= 1 ||
+            typeof owner.start !== 'string',
+        )
+      )
+        throw Error('invalid request owner');
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+        throw Error(
+          'cannot read ' +
+            file +
+            '. Restore a valid copy before restarting the relay or recycling builders.',
+          { cause: error },
+        );
     }
     const before = JSON.stringify(requests);
     for (const [id, owner] of Object.entries(requests)) {
@@ -53,8 +79,10 @@ export function relayBusy(home: string, session?: string): boolean {
 export function trackRequest(home: string, session: string, pid: number) {
   const id = randomUUID();
   const start = processStart(pid);
-  if (!start && processAlive(pid))
-    throw Error('cannot read relay child start time');
+  if (!start) {
+    if (processAlive(pid)) throw Error('cannot read relay child start time');
+    return () => {};
+  }
   update(home, (requests) => {
     requests[id] = { session, pid, start };
   });
@@ -62,4 +90,32 @@ export function trackRequest(home: string, session: string, pid: number) {
     update(home, (requests) => {
       delete requests[id];
     });
+}
+
+/** Only the hard stop of a running turn cancels requests. An upstream
+ * write may have already happened. Preserve that uncertainty across restarts. */
+export function terminateRequests(home: string, session: string) {
+  update(home, (requests) => {
+    for (const owner of Object.values(requests)) {
+      if (
+        owner.session !== session ||
+        !owner.start ||
+        processStart(owner.pid) !== owner.start
+      )
+        continue;
+      try {
+        process.kill(-owner.pid, 'SIGKILL');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      }
+      appendFileSync(
+        join(home, 'relay.log'),
+        new Date().toISOString() +
+          ' session=' +
+          session +
+          ' forced stop: outcome unknown\n',
+        { mode: 0o600 },
+      );
+    }
+  });
 }

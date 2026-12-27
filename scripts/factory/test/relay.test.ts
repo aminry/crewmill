@@ -1,4 +1,8 @@
-import { relayBusy, trackRequest } from '../relay/in-flight.ts';
+import {
+  terminateRequests,
+  relayBusy,
+  trackRequest,
+} from '../relay/in-flight.ts';
 import { drainRunners, upgradeMessage } from '../relay/upgrade.ts';
 import { readProbeHead } from '../runner-health.ts';
 import { execFile, execFileSync, spawn } from 'node:child_process';
@@ -1537,6 +1541,61 @@ describe('the command relay', () => {
     expect(forged.code).toBe(EXIT_REFUSED);
   });
 
+  test('a forced stop cancels an in-flight command and logs an unknown outcome', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { id, token } = t.session('b1');
+    const started = join(t.root, 'started');
+    const released = join(t.root, 'release');
+    const running = t.client('b1', token, 'crewmill-task', [
+      'note',
+      'pr:4',
+      `wait:${released} start:${started}`,
+    ]);
+    try {
+      await vi.waitFor(() => expect(existsSync(started)).toBe(true), {
+        timeout: 10000,
+      });
+      t.store.update(id, (current) => ({
+        ...current,
+        status: 'archived',
+        archivedAt: new Date().toISOString(),
+      }));
+      terminateRequests(t.home, id);
+      expect((await running).code).toBe(EXIT_UNKNOWN);
+      expect(
+        t
+          .log()
+          .some(
+            (line) => line.includes(id) && line.includes('outcome unknown'),
+          ),
+      ).toBe(true);
+      expect(
+        t
+          .log()
+          .some((line) => line.includes(id) && /exit=|refused=/.test(line)),
+      ).toBe(false);
+    } finally {
+      writeFileSync(released, '');
+      await running;
+    }
+  });
+
+  test('an unreadable ledger reports outcome unknown', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { token } = t.session('b1');
+    const file = join(t.home, 'relay', 'in-flight.json');
+    writeFileSync(file, 'broken');
+    expect(() => relayBusy(t.home, 'abc')).toThrow('Restore a valid copy');
+    const answer = await t.client('b1', token, 'crewmill-task', ['claim', '1']);
+    expect(answer.code).toBe(EXIT_UNKNOWN);
+    expect(t.log().at(-1)).toContain('outcome unknown');
+    writeFileSync(file, '{}');
+  });
+
   test('a restarted relay reaps a dead request and observes a surviving request until exit', async () => {
     const t = setup();
     const { id } = t.session('b1');
@@ -1549,10 +1608,19 @@ describe('the command relay', () => {
     );
     try {
       trackRequest(t.home, id, child.pid!);
-      trackRequest(t.home, 'dead', 2147483647);
+      const ledger = join(t.home, 'relay', 'in-flight.json');
+      const contents = JSON.parse(readFileSync(ledger, 'utf8'));
+      contents.dead = { session: 'dead', pid: 2147483647, start: 'dead child' };
+      contents.reused = {
+        session: 'reused',
+        pid: process.pid,
+        start: 'different start',
+      };
+      writeFileSync(ledger, JSON.stringify(contents));
       const next = t.make();
       await next.serve([hostConfig('b1')]);
       expect(relayBusy(t.home, 'dead')).toBe(false);
+      expect(relayBusy(t.home, 'reused')).toBe(false);
       expect(relayBusy(t.home, id)).toBe(true);
       child.stdin.end();
       await exited;

@@ -111,6 +111,7 @@ import {
   issueUrgency,
   issueWaits,
   liveClaim,
+  claimedHeads,
   openPullOf,
   resumableIssue,
   otherRolePullOf,
@@ -439,8 +440,16 @@ function resumeWaitOver(agent: Pick<PaseoAgent, 'heldAt' | 'held'>, now: Date) {
 
 function pushedBranch(
   runtime: AgentRuntime,
-  agent: Pick<RuntimeSession, 'host' | 'cwd' | 'workspaceId'>,
+  agent: Pick<RuntimeSession, 'id' | 'host' | 'cwd' | 'workspaceId'>,
+  state: FactoryState,
+  role: string,
+  issue: string,
+  now: Date,
 ) {
+  const heads = claimedHeads(state, role, agent.id, now, issue);
+  // Two different live heads are ambiguous. Leave the claim in place.
+  if (heads.size > 1) return;
+  for (const head of heads) return head;
   const workspaces = runtime.workspace.list();
   const previous = workspaces.find(
     (one) =>
@@ -6565,7 +6574,7 @@ function runTasks(
     const host = destination?.slot.name ?? LOCAL_HOST;
     const pushed =
       predecessor && host !== previousHost
-        ? pushedBranch(runtime, predecessor)
+        ? pushedBranch(runtime, predecessor, state, slot, issue, now)
         : undefined;
     if (predecessor && host !== previousHost && !pushed) {
       deps.out(`waiting: ${slot}: cannot recover the last pushed branch`);
@@ -8298,6 +8307,9 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         ? (deps.limit?.(agent.id) ??
           accountDown(agent.provider, role, accounts, now, usage))
         : null;
+    const oldHost = hostOf(agent);
+    const affinity =
+      reset && slot ? builderHosts(deps, now, oldHost) : undefined;
     let stuck: { route: Route & { entry: Entry }; reset: Date } | undefined;
     if (reset) {
       const { provider, model } = providerModel(agent.provider);
@@ -8305,6 +8317,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         role,
         reset,
         provider ? accountOf(provider, model) : undefined,
+        undefined,
+        affinity?.accepts,
       );
       if (!('why' in move)) stuck = { route: move.route, reset };
       else if (!closed) {
@@ -8903,7 +8917,6 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     }
     const why = verdict.why;
     deps.out(`due: ${role} (${agent.id.slice(0, 8)}): ${why}`);
-    const oldHost = hostOf(agent);
     const hosts = slot
       ? builderHosts(deps, now, relocate ? undefined : oldHost)
       : undefined;
@@ -8951,7 +8964,10 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     }
     const host = slot ? (destination?.slot.name ?? LOCAL_HOST) : oldHost;
     if (host !== oldHost && !relocate) continue;
-    const pushed = host !== oldHost ? pushedBranch(runtime, agent) : undefined;
+    const pushed =
+      host !== oldHost && taskIssue
+        ? pushedBranch(runtime, agent, state, role, taskIssue, now)
+        : undefined;
     if (host !== oldHost && (!pushed || !taskIssue)) {
       deps.out(`waiting: ${role}: cannot recover the previous pushed branch`);
       continue;

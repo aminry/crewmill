@@ -6171,13 +6171,36 @@ describe('the capacity router (issue 3403)', () => {
         ) as unknown;
 
       test.each([
-        ['offline', 119, false],
-        ['busy', 121, false],
-        ['offline', 121, true],
+        ['offline', 119, false, undefined, false],
+        ['busy', 121, false, undefined, false],
+        ['offline', 121, true, 'adopted/topic', false],
+        ['offline', 121, true, 'foreign/topic', true],
+        ['offline', 121, true, undefined, false],
       ] as const)(
         'an unreachable builder with work reply %s after %i minutes moves only with its pushed branch',
-        (work, age, move) => {
-          const t = claimant();
+        (work, age, move, adopted, foreign) => {
+          const t = claimant(
+            adopted
+              ? {
+                  events: [
+                    ...openIssueClaim,
+                    {
+                      subject: 'pr:2660',
+                      state: 'draft',
+                      by: 'collector:slots',
+                      fields: {
+                        refs: ['issue:2656'],
+                        owner: OLD,
+                        owner_role: 'backend-a',
+                        foreign_head: foreign,
+                        branch: adopted,
+                      },
+                    },
+                  ],
+                }
+              : {},
+          );
+
           const inner = runtimeFor(t.deps.run, { root: t.paths.root });
           mkdirSync(join(t.program, 'wt-new'), { recursive: true });
           const create = vi.fn<typeof inner.workspace.create>(() => ({
@@ -6225,10 +6248,11 @@ describe('the capacity router (issue 3403)', () => {
           recycle(t.deps, t.state);
           expect(create, t.out.join('\n')).toHaveBeenCalledTimes(move ? 1 : 0);
           if (move) {
+            const expected = adopted && !foreign ? adopted : branch;
             expect(create.mock.calls[0]![0]).toMatchObject({
               isolation: 'worktree',
-              branch,
-              base: 'origin/' + branch,
+              branch: expected,
+              base: 'origin/' + expected,
             });
             expect(start.mock.calls[0]?.[0].prompt, t.out.join('\n')).toContain(
               'Unpushed commits',

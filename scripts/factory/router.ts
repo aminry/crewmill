@@ -589,6 +589,7 @@ export class Router {
     reset: Date,
     account?: string,
     gapMs = REPLACE_GAP_MS,
+    placement?: (entry: Entry) => boolean,
   ): { entry: Entry; route: Route & { entry: Entry } } | { why: string } {
     const now = this.input.now;
     const gap = reset.getTime() - now.getTime();
@@ -600,7 +601,7 @@ export class Router {
       return {
         why: `its usage limit resets at ${reset.toISOString()}, and its role has no other entry to move to: the watch job resumes it`,
       };
-    const route = this.route(role, 0, account);
+    const route = this.route(role, 0, account, placement);
     return route?.entry && route.room
       ? { entry: route.entry, route }
       : {

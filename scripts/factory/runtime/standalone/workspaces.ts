@@ -231,6 +231,12 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       if (isolation !== 'worktree')
         fail(`unknown workspace isolation ${JSON.stringify(isolation)}`);
       const { branch, base, slug } = spec;
+      const resume = base === 'origin/' + branch;
+      // Fetch into the branch with a non-forced refspec. Git refuses if
+      // another worktree holds it or the upstream lacks any local commit.
+      // This also retries an add whose workspace was later deferred.
+      const head = 'refs/heads/' + branch;
+      const fetchHead = ['fetch', '--no-tags', 'origin', head + ':' + head];
       if (!branch || branch.startsWith('-'))
         fail('a worktree workspace needs a new branch name');
       if (!remote) git(path, ['check-ref-format', '--branch', branch]);
@@ -267,12 +273,14 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
         const grant = issueFetchGrant(home, target, project);
         try {
           run(
-            [
-              'fetch',
-              '--prune',
-              'origin',
-              '+refs/heads/*:refs/remotes/origin/*',
-            ],
+            resume
+              ? fetchHead
+              : [
+                  'fetch',
+                  '--prune',
+                  'origin',
+                  '+refs/heads/*:refs/remotes/origin/*',
+                ],
             grant.token,
           );
         } finally {
@@ -280,15 +288,17 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
         }
         run(['check-ref-format', '--branch', branch]);
         run(['check-ref-format', 'refs/heads/' + ref]);
-        run([
-          'worktree',
-          'add',
-          '-b',
-          branch,
-          '--',
-          cwd,
-          'refs/remotes/origin/' + ref,
-        ]);
+        if (resume) run(['worktree', 'add', '--', cwd, branch]);
+        else
+          run([
+            'worktree',
+            'add',
+            '-b',
+            branch,
+            '--',
+            cwd,
+            'refs/remotes/origin/' + ref,
+          ]);
         return save({
           version: 1,
           id,
@@ -306,16 +316,11 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       mkdirSync(worktrees, { recursive: true, mode: 0o700 });
       // The slug keeps the folder inside worktrees/; git refuses a non-empty one there, as it does a branch name taken.
       const cwd = join(worktrees, slug);
-      // A new branch from the base; git refuses a branch name already taken.
-      // A moved task must start at the upstream head, even when this
-      // checkout has an older tracking ref. Fail if the branch was never pushed.
-      if (base === 'origin/' + branch)
-        git(repository, [
-          'fetch',
-          'origin',
-          '+refs/heads/' + branch + ':refs/remotes/origin/' + branch,
-        ]);
-      git(repository, ['worktree', 'add', '-b', branch, '--', cwd, base]);
+      if (resume) {
+        git(repository, fetchHead);
+        git(repository, ['worktree', 'add', '--', cwd, branch]);
+      } else
+        git(repository, ['worktree', 'add', '-b', branch, '--', cwd, base]);
       return save({
         version: 1,
         id,

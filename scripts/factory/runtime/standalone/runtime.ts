@@ -43,8 +43,8 @@ import { readClaudeOutput } from './claude.ts';
 import { readRolesFile, roleConfig } from './roles.ts';
 import { sharedFilesRefusal } from './shared-files.ts';
 import { BUILDER_RESUME_WAIT_MS } from './remote-limits.ts';
-import { relayBusy } from '../../relay/in-flight.ts';
-import { sshCall, sshHost, type Call } from './ssh.ts';
+import { terminateRequests, relayBusy } from '../../relay/in-flight.ts';
+import { RunnerOffline, sshCall, sshHost, type Call } from './ssh.ts';
 import { createSessionStore, SESSION_ID, type SessionRecord } from './store.ts';
 import { quotaReadings } from './usage.ts';
 import { createWorkspaceStore } from './workspaces.ts';
@@ -370,7 +370,8 @@ export function createStandaloneRuntime(
       let answer: unknown;
       try {
         answer = call({ version: 1, op: 'work', session: id });
-      } catch {
+      } catch (error) {
+        if (!(error instanceof RunnerOffline)) return 'unread';
         return relayBusy(options.home, id) ? 'busy' : 'offline';
       }
       if (!answer || typeof answer !== 'object' || !('work' in answer))
@@ -574,13 +575,19 @@ export function createStandaloneRuntime(
       archiveOptions: { force?: boolean; keepWorkspace?: boolean } = {},
     ): void {
       const record = session(id);
-      // Remote builders work in a managed branch checkout. Review sessions
-      // use private scratch folders and do not have a branch.
+      // Guard task sessions as well as a replacement carrying a team
+      // label while its claim is being transferred. The workspace sweeper
+      // archives its own bookkeeping records without a builder turn.
+      const forceStop =
+        archiveOptions.force &&
+        sessions.activeTurn(record) !== undefined &&
+        hostOf(record) !== LOCAL_HOST &&
+        record.status !== 'archived';
       if (
+        !forceStop &&
         hostOf(record) !== LOCAL_HOST &&
         record.status !== 'archived' &&
-        record.workspaceId &&
-        workspaces.read(record.workspaceId).branch
+        (record.labels.task || (record.labels.team && !record.labels.review))
       ) {
         const work = remoteWork(id);
         // Only a turn the supervisor already gave up on may leave its runner behind.
@@ -617,6 +624,7 @@ export function createStandaloneRuntime(
         else delete next.keepWorkspace;
         return next;
       });
+      if (firstArchive && forceStop) terminateRequests(options.home, id);
       if (firstArchive)
         sessions.log(
           id,

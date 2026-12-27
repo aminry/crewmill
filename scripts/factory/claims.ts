@@ -1335,3 +1335,33 @@ export function heldIssues(state: FactoryState, by: string, now: Date) {
       liveClaim(subject, now, state) === by,
   );
 }
+
+/** The same-repository heads a builder can push outside its workspace
+ * branch. A lost builder resumes from that same head after PR adoption. */
+export function claimedHeads(
+  state: FactoryState,
+  role: string,
+  session: string,
+  now: Date,
+  issueId?: string,
+) {
+  const writer =
+    role + ':' + session.replaceAll('-', '').slice(0, 8).toLowerCase();
+  const issues = heldIssues(state, writer, now).filter(
+    (issue) => !issueId || issue.id === issueId,
+  );
+  return new Set(
+    Object.values(state.subjects).flatMap((pr) =>
+      pr.kind === 'pr' &&
+      pr.state !== 'closed' &&
+      pr.state !== 'landed' &&
+      (!pr.fields.owner || pr.fields.owner === session) &&
+      (!pr.fields.owner_role || pr.fields.owner_role === role) &&
+      pr.fields.foreign_head === false &&
+      typeof pr.fields.branch === 'string' &&
+      issues.some((issue) => namesIssue(pr, issue.id, issue.fields.plan_id))
+        ? [pr.fields.branch]
+        : [],
+    ),
+  );
+}

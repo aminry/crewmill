@@ -1,6 +1,11 @@
 import { remoteCandidates } from '../remote-workspace-sweep.ts';
 import { createWorkspaceStore } from '../runtime/standalone/workspaces.ts';
 import { handler } from '../runner-daemon.ts';
+import {
+  RunnerOffline,
+  RunnerRefusal,
+  runnerReply,
+} from '../runtime/standalone/ssh.ts';
 import type { Call as RemoteCall } from '../runtime/standalone/ssh.ts';
 // The standalone runtime core (docs/plans/easy-setup-and-runtimes.md, "The
 // standalone runtime"): session records, the inbox, the supervisor's turns in
@@ -1511,6 +1516,60 @@ describe('standalone workspaces', () => {
     return { repo, git };
   }
 
+  test('a local move retries from the pushed head and preserves a held branch and unpushed commits', () => {
+    const t = setup();
+    const { repo, git } = repository(t.root);
+    const upstream = join(t.root, 'upstream.git');
+    git('clone', '--bare', '-q', repo, upstream);
+    git('remote', 'add', 'origin', upstream);
+    git('push', '-q', 'origin', 'HEAD:refs/heads/saved');
+    const runtime = t.runtime();
+    const open = () =>
+      runtime.workspace.create({
+        isolation: 'worktree',
+        path: repo,
+        base: 'origin/saved',
+        branch: 'saved',
+        slug: 'retry',
+      });
+    const first = open();
+    expect(() => open()).toThrow();
+    runtime.workspace.archive(first.id!);
+    git(
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.net',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'later',
+    );
+    git('push', '-q', 'origin', 'HEAD:refs/heads/saved');
+    const next = open();
+    expect(git('-C', next.cwd!, 'rev-parse', 'HEAD')).toBe(
+      git('rev-parse', 'HEAD'),
+    );
+    git(
+      '-C',
+      next.cwd!,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.net',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'private',
+    );
+    const unpublished = git('rev-parse', 'saved');
+    runtime.workspace.archive(next.id!);
+    expect(() => open()).toThrow();
+    expect(git('rev-parse', 'saved')).toBe(unpublished);
+  });
+
   test('a clean worktree survives a claimed start until the archived CLI exits', async () => {
     const t = setup();
     const { repo, git } = repository(t.root);
@@ -2153,8 +2212,12 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       run: realRunner,
       env: t.env,
       remoteCall: () => (request) => {
-        if (offline) throw Error('offline');
-        if (request.op === 'work') return { work };
+        if (offline) throw new RunnerOffline('offline');
+        if (request.op === 'work') {
+          if (work instanceof Error) throw work;
+          if (work === 'bad-json') return runnerReply('{');
+          return { work };
+        }
         if (request.op === 'remove' && drop) {
           invoke(request);
           throw Error('lost response');
@@ -2164,9 +2227,14 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
           expect(request.cwd).toBe(repo);
           expect(request.args[2]).toBe('origin');
           // The relay test exercises the real remote helper. Supply its upstream locally here.
+          const moving = request.args[3]?.endsWith(':refs/heads/saved');
           return invoke({
             ...request,
-            args: ['fetch', repo, request.args[3]!],
+            args: [
+              'fetch',
+              repo,
+              moving ? 'refs/heads/main:refs/heads/saved' : request.args[3]!,
+            ],
           });
         }
         return invoke(request);
@@ -2181,6 +2249,40 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       slug: 'work',
     };
     const ws = runtime.workspace.create(spec);
+    const retry = () =>
+      runtime.workspace.create({
+        ...spec,
+        slug: 'retry',
+        branch: 'saved',
+        base: 'origin/saved',
+      });
+    const opened = retry();
+    expect(() => retry()).toThrow();
+    runtime.workspace.archive(opened.id!);
+    const retryAgain = retry();
+    expect(retryAgain.cwd).toBe(opened.cwd);
+    git(
+      '-C',
+      retryAgain.cwd!,
+      '-c',
+      'user.email=t@example.org',
+      '-c',
+      'user.name=t',
+      'commit',
+      '--allow-empty',
+      '-m',
+      'only on this runner',
+    );
+    const localHead = spawnSync('git', ['-C', repo, 'rev-parse', 'saved'], {
+      encoding: 'utf8',
+    });
+    expect(localHead.status).toBe(0);
+    runtime.workspace.archive(retryAgain.id!);
+    expect(() => retry()).toThrow();
+    const after = spawnSync('git', ['-C', repo, 'rev-parse', 'saved'], {
+      encoding: 'utf8',
+    });
+    expect(after.stdout).toBe(localHead.stdout);
     const cwd = join(home, 'worktrees', 'work');
     expect(runtime.workspace.list()).toEqual([
       expect.objectContaining({ cwd, host: buildHost.name }),
@@ -2235,12 +2337,48 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     }).id!;
     work = { pid: 42, what: 'a test' };
     expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    for (const refusal of [
+      new RunnerRefusal('refused'),
+      'bad-json',
+      new Error('invalid reply'),
+    ]) {
+      work = refusal;
+      expect(runtime.remoteWork?.(builder)).toBe('unread');
+    }
     work = 'unread';
     expect(() => runtime.archive(builder)).toThrow('runner or relay');
     work = null;
     offline = true;
     expect(() => runtime.archive(builder)).toThrow('runner or relay');
     offline = false;
+    const forced = runtime.start({
+      role: 'backend-a',
+      labels: { task: '1' },
+      host: buildHost.name,
+      entry,
+      workspace: successor.id!,
+      prompt: 'stop this builder',
+    }).id!;
+    t.store.update(forced, (one) => ({
+      ...one,
+      turns: 1,
+      status: 'running',
+      turn: {
+        n: 1,
+        pid: 42,
+        startedAt: one.createdAt,
+        deadline: one.createdAt,
+      },
+    }));
+    expect(() => runtime.archive(forced)).toThrow('runner or relay');
+    runtime.archive(forced, { force: true, keepWorkspace: true });
+    expect(t.store.read(forced)).toMatchObject({
+      status: 'archived',
+      turn: { n: 1 },
+      keepWorkspace: true,
+    });
+    t.store.update(forced, (one) => ({ ...one, turn: undefined }));
+    runtime.archive(forced);
     const finished = trackRequest(t.home, builder, process.pid);
     expect(relayBusy(t.home, builder)).toBe(true);
     expect(() => runtime.archive(builder)).toThrow('runner or relay');

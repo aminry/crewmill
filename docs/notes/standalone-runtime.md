@@ -171,6 +171,9 @@ After the wait, when the runner still cannot be reached, a replacement can fetch
 Push before handing over because only pushed work follows the builder.
 A runner reporting work or an unreadable process list still holds the archive.
 An active relay command or Git transfer also holds the archive, including across a relay restart.
+The hard stop of a running turn cancels the request's process group and records its outcome as unknown.
+Read the issue, pull request or upstream ref before retrying a write.
+An idle builder on an offline host keeps its seat until the operator release in issue 643 is available.
 The installation checks each child PID and start time in `relay/in-flight.json`.
 
 ### Scratch builder run on 2026-12-27
