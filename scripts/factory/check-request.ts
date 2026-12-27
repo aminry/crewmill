@@ -215,6 +215,12 @@ export interface RequestChecksOptions {
   by: string;
   session: string;
   pr: number;
+  /**
+   * The worktree's clean head, for a session whose worktree is on a remote
+   * host: its relay client read it there (relay/client.ts), since the
+   * command runs in the installation's checkout.
+   */
+  worktreeHead?: string;
   now: () => Date;
   sleep: (ms: number) => void;
   out: (text: string) => void;
@@ -257,13 +263,19 @@ export function requestChecks(options: RequestChecksOptions): number {
     ownerOf(pull.body) !== options.session
   )
     return refuse(`pr:${pr} is not an open pull request this session owns`);
-  const status = run('git', ['status', '--porcelain'], { timeoutMs: 15_000 });
-  if (status.code !== 0 || status.stdout.trim())
-    return refuse(
-      'the worktree has uncommitted work; commit and push it, then ask',
-    );
-  const local = run('git', ['rev-parse', 'HEAD'], { timeoutMs: 5_000 });
-  if (local.code !== 0 || local.stdout.trim() !== head)
+  let localHead = options.worktreeHead;
+  if (localHead === undefined) {
+    const status = run('git', ['status', '--porcelain'], {
+      timeoutMs: 15_000,
+    });
+    if (status.code !== 0 || status.stdout.trim())
+      return refuse(
+        'the worktree has uncommitted work; commit and push it, then ask',
+      );
+    const local = run('git', ['rev-parse', 'HEAD'], { timeoutMs: 5_000 });
+    localHead = local.code === 0 ? local.stdout.trim() : '';
+  }
+  if (localHead !== head)
     return refuse(
       `the local HEAD is not the pull request's head ${head}; push your commits, then ask`,
     );

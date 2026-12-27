@@ -2,6 +2,7 @@ import { takeLock } from './lock.ts';
 import { chmodSync } from 'node:fs';
 import { createServer, createConnection } from 'node:net';
 import { dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   readdirSync,
   lstatSync,
@@ -58,6 +59,7 @@ export type Request = { version: number } & (
   | { op: 'signal'; turn: Key; signal: 'SIGTERM' | 'SIGKILL' }
   | { op: 'leaders' | 'work'; session: string }
   | { op: 'git'; cwd: string; args: string[] }
+  | { op: 'relay-reset' }
 );
 
 /**
@@ -192,13 +194,21 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
     if (!Number.isSafeInteger(n) || n < 0) throw Error('invalid turn');
     return join(folder(id), 'turns', String(n));
   };
+  const relaySocket = join(home, 'relay.sock');
   const host = createLocalTurnHost({
     store: {
       folder,
       turnPath,
       mcpConfigPath: (id) => join(folder(id), 'mcp.json'),
     },
-    env: process.env,
+    // A turn's crewmill, crewmill-task and gh are the relay clients in
+    // `bin/` (relayClients), which reach the installation through the
+    // socket the relay forwards here.
+    env: {
+      ...process.env,
+      PATH: [join(home, 'bin'), process.env.PATH].filter(Boolean).join(':'),
+      CREWMILL_RELAY_SOCKET: relaySocket,
+    },
     adapters: STANDALONE_ADAPTERS,
   });
   function check(path: string) {
@@ -354,6 +364,13 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         };
       case 'leaders':
         return host.leaders(r.session);
+      case 'relay-reset':
+        // A forward of an earlier connection left its socket behind, which
+        // the host's sshd would not bind again: only the relay's new
+        // connection forwards here, and it asks for this first.
+        if (lstatSync(relaySocket, { throwIfNoEntry: false })?.isSocket())
+          rmSync(relaySocket);
+        return { path: relaySocket };
       case 'work':
         return {
           work: sessionWork(realRunner, r.session),
@@ -520,6 +537,46 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
     }
   }
   return handle;
+}
+
+/** Quote a word for sh. */
+const sh = (word: string) => `'${word.replaceAll("'", `'\\''`)}'`;
+
+/**
+ * The relay clients first on every turn's PATH: `crewmill`, `crewmill-task`
+ * and `gh` (and a named installation's own command names), each the
+ * release's relay client for that command, written whole on every start so
+ * they follow the runner's release.
+ */
+export function relayClients(home: string, installation: string): string[] {
+  const bin = join(home, 'bin');
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  chmodSync(bin, 0o700);
+  const client = fileURLToPath(new URL('./relay/client.ts', import.meta.url));
+  const names: [string, string][] = [
+    ['crewmill', 'crewmill'],
+    ['crewmill-task', 'crewmill-task'],
+    ['gh', 'gh'],
+  ];
+  if (installation !== 'default')
+    names.push(
+      [`crewmill-${installation}`, 'crewmill'],
+      [`crewmill-task-${installation}`, 'crewmill-task'],
+    );
+  for (const [name, command] of names) {
+    const path = join(bin, name);
+    writeWhole(
+      path,
+      [
+        '#!/bin/sh',
+        '# Crewmill relay client: the command runs on the installation.',
+        `CREWMILL_RELAY_SOCKET=${sh(join(home, 'relay.sock'))} exec ${sh(process.execPath)} --disable-warning=ExperimentalWarning --experimental-strip-types ${sh(client)} ${command} "$@"`,
+        '',
+      ].join('\n'),
+    );
+    chmodSync(path, 0o700);
+  }
+  return names.map(([name]) => join(bin, name));
 }
 
 export function privateHome(home: string) {

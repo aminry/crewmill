@@ -22,6 +22,7 @@ const INSTALLERS = [
   ['recycle/install.sh', ['on'], 'paseo', ['recycle', 'reviews']],
   ['cost/install.sh', [], 'paseo', ['cost']],
   ['agents/install.sh', ['on'], 'standalone', ['agents']],
+  ['relay/install.sh', ['on'], 'standalone', ['relay']],
   ['dashboard/install.sh', [], 'paseo', ['dashboard', 'truth']],
   ['workspace-sweep/install.sh', ['dry'], 'paseo', ['workspace-sweep']],
   ['contract-runs/install.sh', ['on'], 'paseo', ['contract-runs']],
@@ -89,6 +90,7 @@ test('in every job, each tool runs as the program its installer found, though a 
     home,
     'app/scripts/factory/runtime/standalone/supervisor-main.ts',
   );
+  const relay = join(home, 'app/scripts/factory/relay/relay-main.ts');
   // install.sh, run first, writes the installation's own commands here.
   const commands = join(env.HOME, '.local/bin');
   const plist = (job: string) =>
@@ -118,6 +120,10 @@ test('in every job, each tool runs as the program its installer found, though a 
     if (installer === 'agents/install.sh') {
       mkdirSync(join(supervisor, '..'), { recursive: true });
       writeFileSync(supervisor, '');
+    }
+    if (installer === 'relay/install.sh') {
+      mkdirSync(join(relay, '..'), { recursive: true });
+      writeFileSync(relay, '');
     }
     const done = spawnSync(
       'bash',

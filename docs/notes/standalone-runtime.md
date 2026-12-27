@@ -93,6 +93,18 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 - The supervisor moves messages between a session's inbox and a turn's folder by rename at any time, while `crewmill` commands in other processes list and read the same folders.
   A reader skips a message file that is gone between the listing and its read (the move took it to the other folder), and a check for waiting work reads the inbox again after the turn's folder, so a message handed back in between is still seen.
 
+## Remote hosts and the relay
+
+- Only the relay opens a host's SSH master; every other call passes `ControlMaster=no` and `ProxyCommand=false`, and first checks that the control socket is there (`masterUp`).
+  With no live master behind the control socket (none, or one a SIGKILL left), `ControlMaster=no` quietly opens a direct connection, which works but carries no relay forward, so a turn started over it could not reach the relay; ssh tries the master before the proxy command, so `ProxyCommand=false` fails only that fallback, and it outranks an operator's `ProxyJump`.
+- `ClearAllForwardings=yes` on the master drops the forwards an ssh configuration names, and `ssh -O forward -R` through it still works (checked against a scratch sshd).
+- The relay's policy must read a command line as the command does: `crewmill` and `crewmill-task` take `--project` from anywhere before their parser runs, `gh api` sends `-f` fields before `-F` ones (a later `query` wins), and GraphQL's block strings take `\"""` as four characters; each mismatch let a request run something the policy never saw.
+- A Unix socket's path is at most 103 bytes on macOS (107 on Linux), and `listen` fails with `EINVAL`: the relay refuses a longer path with its own message, ssh is run from the hosts folder with a relative `ControlPath`, and tests use a short home (`testTempDir('r-')`) and short host names.
+- Node runs the factory's `.ts` files with `--experimental-strip-types`, which refuses syntax that needs code generated (a constructor's parameter properties, `enum`, `namespace`) with `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`, only once the module loads.
+  vitest transpiles them and passes, so `tsconfig.json` sets `erasableSyntaxOnly`, and `pnpm typecheck` reports them (TS1294).
+- A relayed command must not read the installation's working folder for the session: `gh` forms that infer the branch get the session's branch from its workspace record, and `crewmill-task request-checks` takes the worktree's head as `--worktree-head` from the client.
+- Rehearse the relay with a stand-in `ssh` that runs `crewmill-runner call` locally and forwards `-O forward -R` with a small socket proxy, a scratch installation and a hand-written turn record, and the clients in the runner home's `bin/` run with `env -i` and only the token: it shows the clients, the policy, the drain and reopen and an ended turn's refusal without starting a provider turn.
+
 ## Files a session shares with the factory
 
 - A spec declares every file outside the worktree that its prompt names (`SessionSpec.files`): a builder's slot handover as `both`, and a stopped session's saved handover and a bundle's members file as `in` (`slotFiles` in `task-runner.ts`).
