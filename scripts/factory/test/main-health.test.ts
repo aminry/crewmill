@@ -1,3 +1,4 @@
+import { signalWarnings } from '../main-health-state.ts';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -4869,6 +4870,88 @@ describe('GitHub evidence of main push runs and queue drafts (issue 19)', () => 
         failedRun(2, { logged: [unit], job: 'Full-run criterion coverage' }),
       ).signal!(runOf(2)),
     ).toMatchObject({ verdict: 'skip', tests: [] });
+  });
+
+  test('a failed draft warns about missing evidence until a valid empty list is logged', () => {
+    const root = testTempDir('source-warnings-');
+    const run = runOf(6, { source: 'queue' });
+    const check = (answer: (args: string[]) => RunResult | undefined) => {
+      const record = github(answer).signal!(run);
+      writeFileSync(
+        join(root, 'main-health.json'),
+        JSON.stringify({ records: [], reasons: [], signals: [record] }),
+      );
+      return signalWarnings(root, new Date(now), config.sources);
+    };
+    const list = failedRun(6, { logged: [], job: 'Queue failure list' });
+    expect(check(failedRun(6, { logged: [] })).join()).toContain('missing');
+    expect(
+      check((args) =>
+        args[1]?.includes('/jobs/91/logs') ? ok('done') : list(args),
+      ).join(),
+    ).toContain('MAIN_SAFETY_SPECS');
+    expect(
+      check((args) =>
+        args[1]?.includes('/runs/6/jobs')
+          ? ok({
+              total_count: 1,
+              jobs: [
+                {
+                  id: 91,
+                  name: 'Queue failure list',
+                  conclusion: 'skipped',
+                  run_attempt: 1,
+                },
+              ],
+            })
+          : list(args),
+      ).join(),
+    ).toContain('skipped');
+    expect(check(list)).toEqual([]);
+  });
+
+  test('a unit failure logged on two unrelated drafts turns main red', () => {
+    const h = harness();
+    h.setAreas(
+      readTestAreas(OPS_HOOKS.testAreas!, {
+        product: PRODUCT_DIR,
+        productCommit: PRODUCT_CONFIG_COMMIT,
+      }),
+    );
+    h.run(1, 0);
+    for (const id of [6, 7]) {
+      const list = failedRun(id, {
+        logged: [{ ...unit, test: 'adds' }],
+        job: 'Queue failure list',
+      });
+      const api = github((args) => {
+        if (args[1] === `repos/o/r/pulls/${1000 + id}`)
+          return ok({
+            number: 1000 + id,
+            title: `merge queue: checking #${id} on main`,
+            user: { login: 'queue-bot[bot]' },
+            head: { ref: `queue/draft/main/${id}`, sha: sha(id) },
+            base: { ref: 'main' },
+            changed_files: 1,
+          });
+        if (args[1]?.includes('/files?'))
+          return ok([{ filename: `services/api/${id}.ts` }]);
+        return list(args);
+      });
+      const record = api.signal!(
+        runOf(id, {
+          source: 'queue',
+          draft: 1000 + id,
+          created: iso(start + (id - 4) * HOUR),
+        }),
+      )!;
+      expect(record.tests).toEqual([{ ...unit, title: 'adds' }]);
+      h.signals.set(id, record);
+      expect(h.tick(id - 3).status).toBe(id === 6 ? 'green' : 'red');
+    }
+    expect(readHealth(h.root)?.failing).toMatchObject([
+      { ...unit, runs: [6, 7] },
+    ]);
   });
 
   test('a queue draft names its pull requests and its changed paths', () => {

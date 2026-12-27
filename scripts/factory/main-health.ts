@@ -5,8 +5,17 @@
 // severe red pauses affected product task starts for at most two hours
 // (task-runner.ts), one standing issue records the streak, and the watch tells
 // the lead. A project opts in with `mainHealth` in its `.factory/project.yml`.
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  stateFile,
+  offFile,
+  byStart,
+  readHealth,
+  signalFloor,
+  SIGNAL_COUNT_MS,
+} from './main-health-state.ts';
+export { readHealth, SIGNAL_COUNT_MS } from './main-health-state.ts';
 import { withLock } from './lock.ts';
 import { appendLines, ensureRoot, type Paths } from './log.ts';
 import { eventProblem, stamp, textProblem } from './schema.ts';
@@ -60,11 +69,6 @@ const UNREAD_WAIT_MS = 2 * HOUR;
  * completion (`FullRun.updated`) falls back to its attempt-1 verdict.
  */
 export const RETRY_WAIT_MS = HOUR;
-/**
- * A main push run or queue draft names a failing test for this long: a
- * failure that follows main fails again in later runs and drafts.
- */
-export const SIGNAL_COUNT_MS = 24 * HOUR;
 /** Source runs are kept this long, and this many, so none is read twice. */
 const SIGNAL_KEEP_MS = SIGNAL_COUNT_MS + HOUR;
 const KEPT_SIGNALS = 400;
@@ -163,6 +167,11 @@ export interface SignalRecord extends SignalRun {
   verdict: 'green' | 'red' | 'skip';
   /** What failed every try, as the project's failure list names it. */
   tests: FailedTest[];
+  /** A completed evidence check can name no tests even when correctly wired. */
+  evidence?: {
+    job: string;
+    result: 'missing' | 'skipped' | 'no marker' | 'logged';
+  };
   /** A queue draft's member pull requests. */
   pulls?: DraftPull[];
   /** A queue draft's changed paths, or null when they could not be read whole. */
@@ -305,9 +314,6 @@ export interface HealthLabels {
   trainPriority: string;
 }
 
-const stateFile = (root: string) => join(root, 'main-health.json');
-const offFile = (root: string) => join(root, 'main-health.off');
-
 const emptyState = (): HealthState => ({
   checked: 0,
   status: 'unknown',
@@ -318,19 +324,6 @@ const emptyState = (): HealthState => ({
   records: [],
   labelled: {},
 });
-
-export function readHealth(root: string): HealthState | null {
-  try {
-    const value = JSON.parse(
-      readFileSync(stateFile(root), 'utf8'),
-    ) as HealthState;
-    return Array.isArray(value.records) && Array.isArray(value.reasons)
-      ? value
-      : null;
-  } catch {
-    return null;
-  }
-}
 
 export const testKey = ({ suite, file, project, title }: FailedTest) =>
   JSON.stringify([suite, file, project ?? '', title]);
@@ -404,12 +397,6 @@ export const hoursSince = (since: string | undefined, now: Date) =>
   since === undefined
     ? null
     : Math.max(0, Math.floor((now.getTime() - Date.parse(since)) / HOUR));
-
-/** Oldest first; a dispatch's commit is main's head at its creation. */
-const byStart = (
-  a: Pick<RunRecord, 'created' | 'id'>,
-  b: Pick<RunRecord, 'created' | 'id'>,
-) => Date.parse(a.created) - Date.parse(b.created) || a.id - b.id;
 
 /** The reader's unread jobs are unresolved coverage, even when the tests it
  * did read are quarantined. Older partial records may have no job names. A
@@ -1494,10 +1481,7 @@ function readSignals(state: HealthState, github: HealthGitHub, now: Date) {
   let reads = SIGNAL_READS_PER_TICK;
   // Nothing that started before the newest green full run, or a day ago,
   // can count or clear what counts.
-  const greenFull = state.records
-    .filter(({ verdict }) => verdict === 'green')
-    .map(({ created }) => Date.parse(created));
-  const floor = Math.max(now.getTime() - SIGNAL_COUNT_MS, ...greenFull);
+  const floor = signalFloor(state, now);
   const newest = [...listed]
     .filter(({ created }) => Date.parse(created) > floor)
     .sort(
@@ -1537,7 +1521,7 @@ function latestUnreadable(records: readonly RunRecord[]): string | undefined {
     : `run ${latest!.id}: report unreadable (${code(reason)})`;
 }
 
-/** `crewmill status`: the health, the hours since green and whether starts are paused. */
+/** Current main health for status. */
 export function mainHealthLine(root: string, now: Date): string {
   const state = readHealth(root);
   const infra = state && latestInfra(state.records);

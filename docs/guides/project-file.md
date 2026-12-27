@@ -29,6 +29,35 @@ A project without a runner fleet, deployments, staging resets or a train log lea
 `preset` (`solo`, `team` or `custom`) picks the review policy a project takes when it sets none ([Presets](../reference/project-file-defaults.md#presets)).
 Declare the health endpoints and deployment workflows the dashboard should check.
 
+## Main health on pushes and merge queue drafts
+
+Add `sources` under `mainHealth` to read failures between full runs.
+Use the exact Actions job name for each event.
+
+```yaml
+mainHealth:
+  evidenceJob: Full run coverage
+  checkSteps: []
+  sources:
+    push:
+      evidenceJob: Push failure list
+    queue:
+      evidenceJob: Queue failure list
+```
+
+A test that fails every attempt on a push to the base branch can turn main red.
+On a merge queue, main health needs the same failure on two drafts with disjoint pull requests and changed files outside the test's area.
+Configure the test area map so the factory can check those paths.
+
+Run the evidence job even when tests fail.
+Log one line such as `MAIN_SAFETY_SPECS [{"suite":"unit","file":"test/add.test.ts","test":"adds"}]` for tests that failed every attempt.
+Unit tests omit `project`.
+Log `MAIN_SAFETY_SPECS []` for an empty list.
+
+Project validation, `crewmill doctor` and `crewmill status` warn when main health lacks a push source or a configured queue lacks a queue source.
+They also report a missing or skipped job or an invalid or absent marker from the latest checked failure for each configured job in the past day since the last green full run.
+These warnings leave the file valid.
+
 ## Project-declared hooks
 
 The factory never imports project code.

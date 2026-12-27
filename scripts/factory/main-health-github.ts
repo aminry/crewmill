@@ -741,7 +741,13 @@ export function healthGitHub(
     item: SignalRun,
     evidenceJob: string,
     listed: readonly Job[],
-  ): { tests: FailedTest[] } | 'unread' | 'none' {
+  ):
+    | { tests: FailedTest[] }
+    | 'unread'
+    | 'none'
+    | 'missing'
+    | 'skipped'
+    | 'no marker' {
     const age = now.getTime() - Date.parse(item.updated);
     const later = () => (age < LOG_WAIT_MS ? 'unread' : 'none');
     const latest = Math.max(
@@ -749,10 +755,10 @@ export function healthGitHub(
       ...listed.map((job) => (isId(job.run_attempt) ? job.run_attempt : 0)),
     );
     const evidence = listed.find((job) => job.name === evidenceJob);
+    if (!evidence) return 'missing';
+    if (evidence.conclusion === 'skipped') return 'skipped';
     if (
-      !evidence ||
       evidence.conclusion === null ||
-      evidence.conclusion === 'skipped' ||
       evidence.conclusion === 'cancelled' ||
       (latest > 0 && evidence.run_attempt !== latest) ||
       (item.attempt !== undefined && latest > 0 && item.attempt !== latest)
@@ -761,7 +767,7 @@ export function healthGitHub(
     const log = jobLog(run, repo, evidence.id);
     if (log.code !== 0) return later();
     const marker = markerTests(log.stdout);
-    if (!marker) return 'none';
+    if (!marker) return 'no marker';
     const browser = report(item.id);
     if (browser === null) return later();
     const published = browser?.evidence;
@@ -922,10 +928,15 @@ export function healthGitHub(
     if (green) return { ...empty, verdict: 'green', ...passed };
     const listed = failureList(item, source.evidenceJob, listedJobs);
     if (listed === 'unread') return { ...empty, ...passed, unread: true };
+    if (listed === 'none') return { ...empty, ...passed };
+    empty.evidence = {
+      job: source.evidenceJob,
+      result: typeof listed === 'string' ? listed : 'logged',
+    };
     // A run the Actions budget or artifact quota stopped names nothing. It is
     // judged only once it names a test: most cancelled drafts name none.
     if (
-      listed === 'none' ||
+      typeof listed === 'string' ||
       !listed.tests.length ||
       budget?.(item.id)?.verdict === 'budget'
     )

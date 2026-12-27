@@ -507,6 +507,17 @@ describe('project and project-file setup steps', () => {
     expect(String(pull.body.body)).not.toMatch(/npx|npm /);
   });
 
+  test('suggests both main health sources for a failure list check', async () => {
+    const gh = mockGitHub({
+      checks: [{ name: 'CI failure list', appId: ACTIONS }],
+    });
+    const h = harness(gh.run, { interactive: true, typed: ['', '', ''] });
+    await runSetup(h.deps, options({ answers: { repo: REPO } }));
+    expect(h.out.join('\n')).toContain(
+      'mainHealth.sources.push.evidenceJob and mainHealth.sources.queue.evidenceJob to CI failure list',
+    );
+  });
+
   test('onboard a repository with one CI workflow with no agent session, from what they detect', async () => {
     const gh = mockGitHub();
     const h = harness(gh.run, { interactive: true, typed: ['', '', ''] });
@@ -768,6 +779,18 @@ describe('project and project-file setup steps', () => {
       ),
     ).toBe(0);
     expect(h.out).toContain("    checks: build (on main's head)");
+  });
+
+  test('doctor reports absent main health sources while passing the project file check', async () => {
+    const file =
+      SOLO_FILE.replace('engine: none', 'engine: github') +
+      '\nmainHealth:\n  evidenceJob: Coverage\n  checkSteps: []\n';
+    const gh = mockGitHub({ files: { '.factory/project.yml': file } });
+    const h = harness(gh.run);
+    expect(
+      await runSetup(h.deps, options({ yes: true, answers: { repo: REPO } })),
+    ).toBe(0);
+    expect(h.out.join('\n')).toContain('mainHealth.sources.queue.evidenceJob');
   });
 
   test('leave a repository that has a project file alone, valid or not', async () => {

@@ -11,6 +11,7 @@ import {
   DEPRECATED_WARNED_ENV,
   FIELDS_WARNED_ENV,
   loadProjectFile,
+  checkProjectData,
   loadProjectSnapshot,
 } from '../project-file.ts';
 import { effectiveProjectConfig } from '../project-operations.ts';
@@ -1866,6 +1867,26 @@ test('mainSafety.suiteRoots accepts folder roots and refuses bad suite names and
     { web: 'apps/web/' },
   ])
     expect(withRoots(bad), JSON.stringify(bad)).toThrow();
+});
+
+test('main health warns about missing push and configured queue sources without rejecting the file', () => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  config.landing = {
+    queue: { engine: 'github', branchPrefix: 'gh-readonly-queue/' },
+  };
+  config.mainHealth = { evidenceJob: 'Coverage', checkSteps: [] };
+  const warnings = () => checkProjectData(config, 'main', 'reject').warnings;
+  expect(warnings().join(' ')).toContain('mainHealth.sources.push.evidenceJob');
+  expect(warnings().join(' ')).toContain(
+    'mainHealth.sources.queue.evidenceJob',
+  );
+  config.mainHealth.sources = { push: { evidenceJob: 'Push failure list' } };
+  expect(warnings()).toHaveLength(1);
+  config.mainHealth.sources.queue = { evidenceJob: 'Queue failure list' };
+  expect(warnings()).toEqual([]);
+  config.landing = { queue: { engine: 'none' } };
+  delete config.mainHealth.sources.queue;
+  expect(warnings()).toEqual([]);
 });
 
 test('mainHealth.sources names a failure list job for main push runs and queue drafts only', async () => {

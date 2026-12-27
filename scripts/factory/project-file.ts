@@ -247,9 +247,13 @@ export function checkProjectData(
   data: unknown,
   branch: string,
   unknownFields: UnknownFields,
-): { config: ProjectFile; ignored: string[] } {
-  const { config, ignored } = checkProjectConfig(data, branch, unknownFields);
-  return { config, ignored };
+): { config: ProjectFile; ignored: string[]; warnings: string[] } {
+  const { config, ignored, warnings } = checkProjectConfig(
+    data,
+    branch,
+    unknownFields,
+  );
+  return { config, ignored, warnings };
 }
 
 /** Checks a whole project file and rejects a field this app does not know. */
@@ -311,6 +315,21 @@ function checkProjectConfig(
   const config = withProjectDefaults(checked.config);
   // Settings the factory runs with but that a reader should know of.
   const warnings: string[] = [];
+  if (config.mainHealth) {
+    const { sources } = config.mainHealth;
+    if (!sources?.push)
+      warnings.push(
+        'Main health reads no base branch pushes. Add mainHealth.sources.push.evidenceJob.',
+      );
+    if (
+      !sources?.queue &&
+      (config.product.mergeQueue ||
+        (config.landing && config.landing.queue.engine !== 'none'))
+    )
+      warnings.push(
+        'Main health reads no merge queue drafts. Add mainHealth.sources.queue.evidenceJob.',
+      );
+  }
   // A value derived from another (the checkout from the repository's name)
   // holds to its own field's pattern, as it would if the file stated it.
   if (!validator()(config))

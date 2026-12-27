@@ -11,6 +11,7 @@
 //
 // The `custom` preset, for a product with a fleet, staging or resets, stays the
 // agent-assisted onboarding (`crewmill init`): the step asks a person to run it.
+import { signalWarnings } from '../../main-health-state.ts';
 import { stringify } from 'yaml';
 import { firstSetupPhrase, isFactoryCheckout } from '../factory-root.ts';
 import {
@@ -83,6 +84,7 @@ export type ExistingFile =
       preset: Preset | null;
       /** Where it has a field this factory version does not know, which startup ignores. */
       ignored: string[];
+      warnings: string[];
     }
   | { state: 'invalid'; problem: string };
 
@@ -622,6 +624,7 @@ function emptyFacts(project: ProjectFacts): ProjectFileFacts {
 function existingFile(
   read: Extract<FileRead, { state: 'file' }>,
   repository: RepositoryFacts,
+  home: string,
 ): ExistingFile {
   const checked = checkProjectText(
     read.text,
@@ -634,6 +637,14 @@ function existingFile(
         state: 'valid',
         preset: checked.config.preset ?? null,
         ignored: checked.ignored,
+        warnings: [
+          ...checked.warnings,
+          ...signalWarnings(
+            home,
+            new Date(),
+            checked.config.mainHealth?.sources,
+          ),
+        ],
       }
     : { state: 'invalid', problem: checked.error };
 }
@@ -659,7 +670,7 @@ export function inspectProjectFile(
     return facts;
   }
   if (base.state === 'file') {
-    facts.existing = existingFile(base, repository);
+    facts.existing = existingFile(base, repository, context.home);
     return facts;
   }
   const pull = readOnboardingPull(context, repository);
@@ -778,6 +789,12 @@ function detectionLines(facts: ProjectFileFacts): string[] {
     `agent rules: ${facts.rules.agents ? AGENT_RULES : facts.rules.claude ? 'CLAUDE.md (no AGENTS.md)' : `none (a starter ${AGENT_RULES} is proposed)`}`,
     `area notes index: ${facts.areasIndex ? AREAS_INDEX : `none (a starter ${AREAS_INDEX} is proposed)`}`,
   ];
+  for (const job of facts.checks.names.filter((name) =>
+    /failure[ _-]+list/i.test(name),
+  ))
+    lines.push(
+      `If ${job} logs MAIN_SAFETY_SPECS on pushes and queue drafts, set mainHealth.sources.push.evidenceJob and mainHealth.sources.queue.evidenceJob to ${job}.`,
+    );
   if (facts.branch)
     lines.push(
       facts.branchOtherFiles.length
@@ -934,6 +951,7 @@ function verifyFor(context: SetupContext, facts: ProjectFileFacts): Check[] {
             ok: true,
             lines: [
               `project file: ${PROJECT_FILE_PATH} on ${branch} is valid${ignoredNote(facts.existing.ignored)}`,
+              ...facts.existing.warnings.map((line) => `warning: ${line}`),
             ],
           }
         : {

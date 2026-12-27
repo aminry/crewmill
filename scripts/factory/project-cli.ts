@@ -86,10 +86,19 @@ switch (process.argv[2]) {
         ? { branch: defaultBranch(checkout).branch, commit }
         : undefined;
       // A check of the file itself: a field this app does not know fails it.
-      const { product } = loadProjectFile(checkout, candidate, {
+      const { product, mainHealth } = loadProjectFile(checkout, candidate, {
         unknownFields: 'reject',
         warnDeprecations: true,
       });
+      if (mainHealth?.sources && process.env.FACTORY_HOME) {
+        const { signalWarnings } = await import('./main-health-state.ts');
+        for (const message of signalWarnings(
+          process.env.FACTORY_HOME,
+          new Date(),
+          mainHealth.sources,
+        ))
+          process.stderr.write(`warning: ${message}\n`);
+      }
       process.stdout.write(
         `${product.repo} (${product.base}): valid factory configuration\n`,
       );
