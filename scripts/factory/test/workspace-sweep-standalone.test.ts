@@ -625,6 +625,91 @@ function runnerFixture() {
   };
 }
 
+test('local archive and runner orphan inspection and removal leave configured monitors idle', () => {
+  const f = runnerFixture();
+  const marker = join(f.base, 'marker');
+  const hook = join(f.base, 'monitor');
+  writeFileSync(hook, '#!/bin/sh\ntouch "' + marker + '"\n', { mode: 0o755 });
+  const orphan = f.make('unowned');
+  const dirty = f.make('modified');
+  for (const ws of [orphan, dirty]) {
+    f.oldRuntime.archive(ws.session, { keepWorkspace: true });
+    rmSync(join(f.install, 'workspaces', ws.id + '.json'));
+  }
+  writeFileSync(join(dirty.cwd, 'new'), 'dirty');
+  const clean = f.worktree('clean-local');
+  const changed = f.worktree('changed-local');
+  writeFileSync(join(changed.cwd, 'new'), 'dirty');
+  git(f.repo, 'config', 'core.fsmonitor', hook);
+  git(orphan.cwd, 'config', 'core.fsmonitor', hook);
+  f.archived(changed);
+  f.archived(clean);
+  expect(existsSync(marker)).toBe(false);
+  expect(existsSync(clean.cwd)).toBe(false);
+  expect(existsSync(changed.cwd)).toBe(true);
+  expect(f.pass()).toBe('dry');
+  expect(existsSync(marker)).toBe(false);
+  expect(f.pass()).toBe('swept');
+  expect(existsSync(orphan.cwd)).toBe(false);
+  expect(existsSync(dirty.cwd)).toBe(true);
+  expect(existsSync(marker)).toBe(false);
+});
+
+test('a version 1 runner refuses checked removal and still handles ordinary calls', () => {
+  const f = runnerFixture();
+  const ws = f.retain('legacy');
+  const calls: string[] = [];
+  let refused = false;
+  const pass = () =>
+    f.pass({
+      remoteCall: () => (request) => {
+        if (request.version !== 1) {
+          expect(request.op).toBe('remove');
+          refused = true;
+          throw Error('runner requires version 1');
+        }
+        calls.push(request.op);
+        return f.call(request);
+      },
+    });
+  expect(pass()).toBe('dry');
+  pass();
+  expect(calls).toEqual(expect.arrayContaining(['hello', 'git', 'scratch']));
+  expect(refused).toBe(true);
+  expect(existsSync(ws.cwd)).toBe(true);
+  expect(f.record(ws.id).archivedAt).toBeUndefined();
+});
+
+test('the removal request carries the last inspected identity even when the runner path is reused', () => {
+  const f = runnerFixture();
+  const missing = f.retain('missing');
+  const switched = f.retain('switched');
+  const repository = join(f.runner, 'checkouts', 'factory');
+  git(repository, 'worktree', 'remove', '--', missing.cwd);
+  const seen: string[] = [];
+  const pass = () =>
+    f.pass({
+      remoteCall: () => (request) => {
+        if (request.op === 'remove' && 'repository' in request.item) {
+          expect(request.version).toBe(2);
+          const { path } = request.item;
+          seen.push(path);
+          if (path === missing.cwd)
+            git(repository, 'worktree', 'add', path, 'missing');
+          else git(path, 'switch', '-c', 'replacement');
+        }
+        return f.call(request);
+      },
+    });
+  expect(pass()).toBe('dry');
+  pass();
+  expect(seen.sort()).toEqual([missing.cwd, switched.cwd].sort());
+  for (const ws of [missing, switched]) {
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(f.record(ws.id).archivedAt).toBeUndefined();
+  }
+});
+
 test('archived path successors restart the runner window and change the listing even on the same commit', () => {
   const f = runnerFixture();
   const fresh = f.retain('fresh');
@@ -925,6 +1010,7 @@ test('the daily pass lists first, rechecks records and handovers, then removes o
         if (req.op === 'git')
           throw Error('an unsafe worktree path reached git');
         if (req.op === 'remove') {
+          expect(req.version).toBe(1);
           removed.push(req.item.path);
           return removeFolder(runner, req.item, [], evidence);
         }
@@ -1046,7 +1132,17 @@ describe('the workspace sweep on the standalone runtime', () => {
     expect(f.pass()).toBe('swept');
     expect(existsSync(ws.cwd)).toBe(false);
     expect(f.removes).toEqual([
-      ['-C', f.repo, 'worktree', 'remove', '--', ws.cwd],
+      [
+        '-C',
+        f.repo,
+        '--no-optional-locks',
+        '-c',
+        'core.fsmonitor=false',
+        'worktree',
+        'remove',
+        '--',
+        ws.cwd,
+      ],
     ]);
     expect(git(f.repo, 'log', '-1', '--format=%s', 'task/dirty')).toBe('work');
     expect(f.record(ws.id).archivedAt).toBeDefined();
@@ -1122,7 +1218,18 @@ describe('the workspace sweep on the standalone runtime', () => {
     expect(f.pass()).toBe('swept');
     expect(existsSync(ws.cwd)).toBe(false);
     expect(f.removes).toEqual([
-      ['-C', f.repo, 'worktree', 'remove', '--force', '--', ws.cwd],
+      [
+        '-C',
+        f.repo,
+        '--no-optional-locks',
+        '-c',
+        'core.fsmonitor=false',
+        'worktree',
+        'remove',
+        '--force',
+        '--',
+        ws.cwd,
+      ],
     ]);
     const [saved] = readdirSync(join(f.install, KEPT_CHANGES));
     const folder = join(f.install, KEPT_CHANGES, saved!);
