@@ -1,3 +1,9 @@
+import {
+  workspaceGit,
+  inspectFolders,
+  removeFolder,
+  type Removal,
+} from './runner-folders.ts';
 import { Worker } from 'node:worker_threads';
 import { takeLock } from './lock.ts';
 import { chmodSync } from 'node:fs';
@@ -59,7 +65,9 @@ export type Request = { version: number } & (
   | ({ op: 'poll' } & Cursor)
   | { op: 'signal'; turn: Key; signal: 'SIGTERM' | 'SIGKILL' }
   | { op: 'leaders' | 'work'; session: string }
-  | { op: 'git'; cwd: string; args: string[] }
+  | { op: 'git'; cwd: string; args: string[]; token?: string }
+  | { op: 'scratch'; active?: string[] }
+  | { op: 'remove'; item: Removal; active?: string[] }
   | { op: 'relay-reset' }
 );
 
@@ -135,7 +143,7 @@ export function diskUsage(home: string, budgetGb: number, active: string[]) {
 }
 
 export type Job =
-  | Extract<Request, { op: 'git' }>
+  | Extract<Request, { op: 'git' | 'scratch' | 'remove' }>
   | {
       op: 'work';
       session: string;
@@ -199,7 +207,7 @@ export function handler(
       })
     );
   }
-  function activePaths() {
+  function activePaths(worktrees = false) {
     const active: string[] = [];
     host.poll([]);
     const sessions = join(home, 'sessions');
@@ -215,8 +223,18 @@ export function handler(
               ? !onlyFences(session)
               : state({ session, n: Number(readFileSync(last, 'utf8')) })
                   .running)
-          )
-            active.push(home);
+          ) {
+            if (!worktrees) active.push(home);
+            else {
+              const launch = join(
+                turnPath(session, Number(readFileSync(last, 'utf8'))),
+                'launch',
+              );
+              check(launch);
+              const { cwd } = JSON.parse(readFileSync(launch, 'utf8'));
+              active.push(typeof cwd === 'string' ? cwd : home);
+            }
+          }
         } catch {
           // Unknown ownership must retain cache and logs without blocking other sessions.
           active.push(home);
@@ -422,10 +440,23 @@ export function handler(
         } as const;
         return runJob ? runJob(home, job) : workReport(home, job);
       }
+      case 'scratch':
+      case 'remove': {
+        const owners = () =>
+          activePaths(r.op === 'remove' && 'repository' in r.item);
+        const active = runJob ? owners() : (r.active ?? owners());
+        if (runJob) return runJob(home, { ...r, active });
+        return r.op === 'scratch'
+          ? inspectFolders(home, active)
+          : removeFolder(home, r.item, active);
+      }
       case 'git':
         check(r.cwd);
+        if (r.args[0] === 'worktree' && r.args[1] === 'add')
+          check(r.args.at(-2)!);
+
         if (runJob) return runJob(home, r);
-        return host.git(r.cwd, r.args);
+        return workspaceGit(home, r.cwd, r.args, r.token);
       case 'start': {
         const l = r.launch;
         const dir = turnPath(l.session, l.n);

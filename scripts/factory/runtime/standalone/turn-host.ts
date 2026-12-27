@@ -9,6 +9,7 @@
 // is a provider CLI in its own process group (spawned `detached`), with its
 // output going straight to files in the session's turn folder, found again by
 // its pid, checked against its command line.
+import type { FolderReading, Removal } from '../../runner-folders.ts';
 import { execFileSync, spawn } from 'node:child_process';
 import { closeSync, openSync } from 'node:fs';
 import { join } from 'node:path';
@@ -124,7 +125,11 @@ export interface TurnHost {
   /** The process group leaders whose command line names a session's folder (adoption); throws when it cannot tell. */
   leaders(session: string): number[];
   /** Git in a clone or worktree there. */
-  git(cwd: string, args: readonly string[]): RunResult;
+  git(cwd: string, args: readonly string[], token?: string): RunResult;
+  /** A remote runner reports evidence. The installation applies its retention policy. */
+  scratchEntries?(): { scratch: FolderReading[]; worktrees: string[] };
+  /** Revalidate the installation's choice on the runner before deleting. */
+  remove?(item: Removal): void;
 }
 
 /**

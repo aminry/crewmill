@@ -1,0 +1,77 @@
+import { readdirSync, type Stats } from 'node:fs';
+import { join } from 'node:path';
+export interface Size {
+  own: number;
+  linked: Map<string, { blocks: number; links: number; seen: number }>;
+}
+
+export const emptySize = (): Size => ({ own: 0, linked: new Map() });
+
+/** The bytes that deleting what was counted gives back. */
+export const freed = (size: Size) =>
+  [...size.linked.values()].reduce(
+    (sum, file) => sum + (file.seen >= file.links ? file.blocks * 512 : 0),
+    size.own,
+  );
+
+export function merge(into: Size, from: Size) {
+  into.own += from.own;
+  for (const [key, file] of from.linked) {
+    const had = into.linked.get(key);
+    if (had) had.seen += file.seen;
+    else into.linked.set(key, { ...file });
+  }
+}
+
+export type Tree = { keep: string } | { newest: number; size: Size };
+
+/** Walks a folder without following links; stops at the first reason to keep it. */
+export function walk(
+  deps: { lstat: (path: string) => Stats },
+  root: string,
+  top: string,
+  changedSince: number,
+): Tree {
+  const size = emptySize();
+  let newest = 0;
+  const stack = [top];
+  try {
+    // The root's, so a volume mounted on the folder itself is seen too.
+    const device = deps.lstat(root).dev;
+    while (stack.length) {
+      const path = stack.pop()!;
+      const found = deps.lstat(path);
+      if (found.dev !== device) return { keep: 'holds a mounted volume' };
+      const changed = Math.max(found.mtimeMs, found.ctimeMs);
+      if (changed >= changedSince) return { keep: 'changed in the last 24 h' };
+      newest = Math.max(newest, changed);
+      if (found.isDirectory()) {
+        size.own += found.blocks * 512;
+        for (const name of readdirSync(path)) {
+          if (name === '.git') return { keep: 'holds a git checkout' };
+          stack.push(join(path, name));
+        }
+      } else if (found.nlink < 2) size.own += found.blocks * 512;
+      else {
+        const key = `${found.dev}:${found.ino}`;
+        const file = size.linked.get(key);
+        if (file) file.seen += 1;
+        else
+          size.linked.set(key, {
+            blocks: found.blocks,
+            links: found.nlink,
+            seen: 1,
+          });
+      }
+    }
+  } catch {
+    return { keep: 'something in it could not be read' };
+  }
+  return { newest, size };
+}
+
+/** Whether `text` names the folder, not a longer name that starts like it. */
+export const names = (text: string, name: string) =>
+  new RegExp(
+    `(?<![A-Za-z0-9_.-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`,
+  ).test(text);

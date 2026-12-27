@@ -1,3 +1,5 @@
+import { remoteCandidates } from '../remote-workspace-sweep.ts';
+import { createWorkspaceStore } from '../runtime/standalone/workspaces.ts';
 import { handler } from '../runner-daemon.ts';
 import type { Call as RemoteCall } from '../runtime/standalone/ssh.ts';
 // The standalone runtime core (docs/plans/easy-setup-and-runtimes.md, "The
@@ -1942,7 +1944,149 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     providers: ['claude'],
   };
 
-  test('remote placement: unlisted as invalid, listed sessions retry SSH and workspace creation is refused', () => {
+  test('places a worktree on its runner and settles it after the last user, keeping dirty changes', () => {
+    const t = setup();
+    writeInstallationSettings(
+      t.home,
+      { runtime: 'standalone', hosts: [buildHost] },
+      t.env,
+    );
+    const home = join(t.root, 'runner');
+    const invoke = handler(home);
+    const repo = join(home, 'checkouts', 'factory');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args: string[]) => {
+      const result = spawnSync('git', ['-C', repo, ...args], {
+        encoding: 'utf8',
+      });
+      if (result.status !== 0) throw Error(result.stderr);
+    };
+    git('init', '-q', '-b', 'main');
+    git(
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.com',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'first',
+    );
+    git('remote', 'add', 'origin', 'crewmill::factory');
+    const runtime = createStandaloneRuntime({
+      home: t.home,
+      run: realRunner,
+      env: t.env,
+      remoteCall: () => (request) => {
+        if (request.op === 'git' && request.args[0] === 'fetch') {
+          expect(request.token).toBeTruthy();
+          expect(request.cwd).toBe(repo);
+          expect(request.args[2]).toBe('origin');
+          // The relay test exercises the real remote helper. Supply its upstream locally here.
+          return invoke({
+            ...request,
+            args: ['fetch', repo, request.args[3]!],
+          });
+        }
+        return invoke(request);
+      },
+    });
+    const spec = {
+      host: buildHost.name,
+      isolation: 'worktree' as const,
+      path: '/installation-only',
+      base: 'origin/main',
+      branch: 'topic',
+      slug: 'work',
+    };
+    const ws = runtime.workspace.create(spec);
+    const cwd = join(home, 'worktrees', 'work');
+    expect(runtime.workspace.list()).toEqual([
+      expect.objectContaining({ cwd, host: buildHost.name }),
+    ]);
+    const session = () =>
+      runtime.start({
+        host: buildHost.name,
+        role: 'reviewer',
+        entry,
+        workspace: ws.id!,
+        prompt: 'review',
+      }).id!;
+    const first = session();
+    const second = session();
+    expect(t.store.read(first)).toMatchObject({
+      cwd,
+      workspaceId: ws.id,
+      host: buildHost.name,
+    });
+    expect(() =>
+      runtime.start({
+        role: 'reviewer',
+        entry,
+        workspace: ws.id!,
+        prompt: 'review',
+      }),
+    ).toThrow('another host');
+    const local = runtime.start({
+      role: 'reviewer',
+      entry,
+      workspace: cwd,
+      prompt: 'local review',
+    }).id!;
+    expect(t.store.read(local)).not.toHaveProperty('host');
+    runtime.archive(first);
+    expect(existsSync(cwd)).toBe(true);
+    writeFileSync(join(cwd, 'dirty'), 'changed');
+    runtime.archive(second);
+    expect(t.store.read(second).workspaceKept?.reason).toContain('dirty');
+    expect(existsSync(join(cwd, 'dirty'))).toBe(true);
+    rmSync(join(cwd, 'dirty'));
+    runtime.archive(second);
+    expect(existsSync(cwd)).toBe(false);
+    expect(runtime.workspace.list()).toEqual([]);
+    // A lost reply after add can leave a clean worktree with no record.
+    const orphan = join(home, 'worktrees', 'orphan');
+    const dirty = join(home, 'worktrees', 'dirty');
+    for (const folder of [orphan, dirty])
+      git('worktree', 'add', '--detach', folder, 'main');
+    writeFileSync(join(dirty, 'change'), 'keep');
+    const scratch = join(home, 'scratch');
+    const old = join(scratch, 'old');
+    const recent = join(scratch, 'recent');
+    const checkout = join(scratch, 'checkout');
+    const lines: string[] = [];
+    const candidates = remoteCandidates(
+      t.home,
+      t.store,
+      createWorkspaceStore({ home: t.home, run: realRunner, env: t.env }),
+      new Date(),
+      (line) => lines.push(line),
+      () => (req) =>
+        req.op === 'scratch'
+          ? {
+              worktrees: [orphan, dirty],
+              scratch: [
+                { path: old, newest: 1 },
+                { path: recent, newest: Date.now() },
+                { path: checkout, newest: 0, keep: 'holds a git checkout' },
+              ],
+            }
+          : invoke(req),
+    );
+    expect(candidates.map((one) => JSON.parse(one.key)[1])).toEqual([
+      old,
+      orphan,
+    ]);
+    expect(lines.join(' ')).toMatch(
+      /changed in the last 24 h.*holds a git checkout.*uncommitted changes/,
+    );
+    candidates[1]!.remove();
+    expect(existsSync(orphan)).toBe(false);
+    expect(existsSync(dirty)).toBe(true);
+  });
+
+  test('remote placement: unlisted as invalid, listed sessions retry SSH and local isolation is refused', () => {
     const t = setup();
     const runtime = t.runtime();
     const spec = {

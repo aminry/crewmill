@@ -52,6 +52,8 @@ import { withLock } from './lock.ts';
 import type { Check } from './setup/step.ts';
 
 import { sharedRoot } from './log.ts';
+import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
+import { remoteCandidates } from './remote-workspace-sweep.ts';
 import { settleLeftWorkspace } from './runtime/standalone/archive.ts';
 import {
   createSessionStore,
@@ -181,6 +183,7 @@ interface State {
   lastPass?: string;
   /** Group key (its workspace ID) to fingerprint. */
   listed?: Record<string, string>;
+  remote?: Record<string, string>;
   listedAt?: string;
   held?: string[];
   armed?: boolean;
@@ -364,13 +367,16 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
   });
   let records: WorkspaceRecord[];
   try {
-    records = workspaceStore.list();
+    records = workspaceStore.list().filter((one) => hostOf(one) === LOCAL_HOST);
   } catch {
     return 'a workspace record could not be read';
   }
   const sessions: SessionRecord[] = [];
   try {
-    for (const id of sessionStore.ids()) sessions.push(sessionStore.read(id));
+    for (const id of sessionStore.ids()) {
+      const session = sessionStore.read(id);
+      if (hostOf(session) === LOCAL_HOST) sessions.push(session);
+    }
   } catch {
     return 'a session record could not be read';
   }
@@ -1193,6 +1199,14 @@ export function standaloneWorkspaceSweep(
     (state.armed === true ||
       (fresh && state.listed !== undefined && !held.length));
 
+  const remote = remoteCandidates(
+    homeOf(deps),
+    evidence.sessionStore,
+    evidence.workspaceStore,
+    now,
+    deps.out,
+  );
+  const prior = fresh ? strings(state.remote) : {};
   const would = (one: Candidate) =>
     deps.out(
       one.worktree
@@ -1239,6 +1253,7 @@ export function standaloneWorkspaceSweep(
       released,
       lastPass: now.toISOString(),
       ...listing(judged.candidates),
+      remote: Object.fromEntries(remote.map((one) => [one.key, one.print])),
       held,
       waiting: waiting(new Set()),
     });
@@ -1315,6 +1330,19 @@ export function standaloneWorkspaceSweep(
     );
   }
   if (refused) return 'refused';
+  const pending: Record<string, string> = {};
+  for (const one of remote) {
+    if (prior[one.key] === one.print) {
+      try {
+        one.remove();
+        deps.out('removed ' + one.key);
+        continue;
+      } catch {
+        deps.out('kept ' + one.key + ' after recheck');
+      }
+    }
+    pending[one.key] = one.print;
+  }
   deps.out(
     `swept: removed ${tally.removed} worktrees, archived ${tally.archived} workspace records`,
   );
@@ -1323,6 +1351,7 @@ export function standaloneWorkspaceSweep(
     released: stillReleased,
     lastPass: now.toISOString(),
     ...listing(next),
+    remote: pending,
     armed: true,
     waiting: waiting(tally.done),
   });

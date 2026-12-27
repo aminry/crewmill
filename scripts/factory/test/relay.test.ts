@@ -19,7 +19,11 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { exampleProjectCheckout } from '../../testing/example-project.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { standIn } from '../../testing/stand-in.ts';
-import { issueGitProbe, permitsHead } from '../relay/git-probe.ts';
+import {
+  issueFetchGrant,
+  issueGitProbe,
+  permitsHead,
+} from '../relay/git-probe.ts';
 import { relayClients } from '../runner-daemon.ts';
 import { runClient } from '../relay/client.ts';
 import { HostLinks, sshLink, type OpenLink } from '../relay/link.ts';
@@ -635,6 +639,28 @@ test('reports an upstream refresh error without disclosing the installation path
   ).rejects.toThrow('upstream refresh failed');
   expect(t.log().join('\n')).toContain('upstream refresh failed');
   expect(t.log().join('\n')).not.toContain('inaccessible.git');
+});
+
+test('a workspace grant can fetch only its own project before the first turn and ends after the fetch', async () => {
+  const { t, checkout, local, git, remote } = await gitFixture();
+  const grant = issueFetchGrant(t.home, 'b1', 'factory');
+  try {
+    await git(grant.token, 'clone', 'crewmill::factory', remote);
+    expect(local(remote, 'rev-parse', 'HEAD')).toBe(
+      local(checkout, 'rev-parse', 'HEAD'),
+    );
+    await expect(
+      git(grant.token, 'ls-remote', 'crewmill::another'),
+    ).rejects.toThrow('running turn');
+    await expect(
+      git(grant.token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/other'),
+    ).rejects.toThrow('running turn');
+  } finally {
+    grant.revoke();
+  }
+  await expect(
+    git(grant.token, '-C', remote, 'fetch', 'origin'),
+  ).rejects.toThrow('running turn');
 });
 
 test('a host probe reads only HEAD through the installed helper without a running turn', async () => {

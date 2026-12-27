@@ -7,6 +7,8 @@
 // worktree folder and the product checkout), so a session of another team, of
 // another installation of the same project, or one that runs elsewhere, still
 // never counts.
+import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
+
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -64,7 +66,9 @@ export function projectWorktrees(
   if (configured) return join(home, configured);
   let listed: unknown;
   try {
-    listed = runtimeFor(run, { runtime }).workspace.list();
+    listed = runtimeFor(run, { runtime })
+      .workspace.list()
+      .filter((one) => hostOf(one) === LOCAL_HOST);
   } catch {
     listed = undefined;
   }

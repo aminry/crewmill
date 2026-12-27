@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createConnection, createServer, type Socket } from 'node:net';
+import { inspectFolders, removeFolder } from '../runner-folders.ts';
 import { handler, diskUsage, relayClients } from '../runner-daemon.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
 import { REMOTE_TURN_LIMITS } from '../runtime/standalone/remote-limits.ts';
@@ -138,6 +139,94 @@ it('keeps active scratch and refuses writes beyond the home', () => {
   expect(existsSync(old)).toBe(false);
   const run = handler(home);
   expect(() => run({ version: 2, op: 'hello' })).toThrow();
+});
+
+it('reports nested checkouts and the newest change deep in scratch without following links', () => {
+  const home = realpathSync(testTempDir('inspect-'));
+  const scratch = join(home, 'scratch');
+  const checkout = join(scratch, 'checkout', 'a', 'b', '.git');
+  const deep = join(scratch, 'old', 'a', 'b', 'c');
+  for (const dir of [checkout, deep]) mkdirSync(dir, { recursive: true });
+  const file = join(deep, 'changed');
+  writeFileSync(file, 'active');
+  const future = new Date(Date.now() + 60000);
+  utimesSync(file, future, future);
+  const { scratch: readings } = inspectFolders(home, [], (cmd) => ({
+    code: 0,
+    stdout: cmd === 'lsof' ? 'n' + process.cwd() + '\n' : '',
+    stderr: '',
+  }));
+  const votes = inspectFolders(home, [], (cmd) => ({
+    code: 0,
+    stdout: cmd === 'lsof' ? 'n' + process.cwd() + '\nn' + file + '\n' : '',
+    stderr: '',
+  }));
+  expect(
+    votes.scratch.find((item) => item.path === join(scratch, 'old'))?.keep,
+  ).toBe('a process has it open');
+  expect(readings).toEqual([
+    expect.objectContaining({
+      path: join(scratch, 'checkout'),
+      keep: 'holds a git checkout',
+    }),
+    expect.objectContaining({
+      path: join(scratch, 'old'),
+      newest: statSync(file).mtimeMs,
+    }),
+  ]);
+});
+
+it('rechecks a scratch reading before removing just the chosen folder', () => {
+  const home = realpathSync(testTempDir('reread-'));
+  const path = join(home, 'scratch', 'stale');
+  mkdirSync(path, { recursive: true });
+  const evidence = () => ({
+    code: 0,
+    stdout: 'n' + process.cwd() + '\n',
+    stderr: '',
+  });
+  const read = () => inspectFolders(home, [], evidence).scratch[0]!;
+  const first = read();
+  expect(first.keep).toBeUndefined();
+  expect(() => removeFolder(home, first, [home], evidence)).toThrow(
+    'scratch changed',
+  );
+  const file = join(path, 'changed');
+  writeFileSync(file, 'new');
+  const after = new Date(Date.now() + 5000);
+  utimesSync(file, after, after);
+  expect(() => removeFolder(home, first, [], evidence)).toThrow(
+    'scratch changed',
+  );
+  expect(existsSync(file)).toBe(true);
+  removeFolder(home, read(), [], evidence);
+  expect(existsSync(path)).toBe(false);
+});
+
+it('refuses removal outside scratch and worktrees, each root and linked paths', () => {
+  const home = realpathSync(testTempDir('roots-'));
+  const run = handler(home);
+  const scratch = join(home, 'scratch');
+  const trees = join(home, 'worktrees');
+  const outside = join(home, 'checkouts', 'repo');
+  const dir = join(outside, 'nested');
+  for (const path of [dir, scratch, trees])
+    mkdirSync(path, { recursive: true });
+  const link = join(scratch, 'linked');
+  symlinkSync(outside, link);
+  for (const path of [
+    outside,
+    scratch,
+    trees,
+    link,
+    join(link, 'nested'),
+    scratch + '/../checkouts/repo',
+  ]) {
+    expect(() =>
+      run({ version: 1, op: 'remove', item: { path, newest: 0 } }),
+    ).toThrow('unsafe removal path');
+    expect(existsSync(dir)).toBe(true);
+  }
 });
 
 it('checks disk settings, linked parents and state writes', () => {

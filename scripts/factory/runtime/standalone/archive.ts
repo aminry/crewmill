@@ -8,6 +8,7 @@
 // worked in a local workspace on such a worktree's folder (a replacement's, or
 // a resumed task's) settles the worktree too, once no other live session runs
 // in it: the worktree is left to such sessions, not held by them.
+import { hostOf } from '../runtime.ts';
 import type { SessionRecord, SessionStore } from './store.ts';
 import type { WorkspaceRecord, WorkspaceStore } from './workspaces.ts';
 
@@ -40,6 +41,7 @@ export function sessionsIn(
     .filter(
       (other) =>
         other.status !== 'archived' &&
+        hostOf(other) === hostOf(workspace) &&
         (other.workspaceId === workspace.id ||
           // A local record's folder is not its own: only its sessions use it.
           (workspace.isolation === 'worktree' && inside(other.cwd, workspace))),
@@ -88,6 +90,15 @@ export function settleArchivedWorkspace(
   )
     return;
   const workspace = workspaces.read(record.workspaceId);
+  if (hostOf(record) !== hostOf(workspace)) {
+    const reason = `the workspace's folder is on host ${hostOf(workspace)}, where this runtime cannot archive it`;
+    sessions.update(id, (one) => ({
+      ...one,
+      workspaceKept: { path: workspace.cwd, reason },
+    }));
+    sessions.log(id, 'workspace kept: ' + reason);
+    return;
+  }
   if (!workspace.archivedAt && !settle(sessions, workspaces, id, workspace))
     return;
   // A local workspace on a worktree this runtime made (a replacement's, or a
@@ -97,7 +108,12 @@ export function settleArchivedWorkspace(
   if (workspace.isolation !== 'local') return;
   const worktree = workspaces
     .list()
-    .find((one) => one.isolation === 'worktree' && inside(workspace.cwd, one));
+    .find(
+      (one) =>
+        hostOf(one) === hostOf(workspace) &&
+        one.isolation === 'worktree' &&
+        inside(workspace.cwd, one),
+    );
   if (worktree) settle(sessions, workspaces, id, worktree);
 }
 
@@ -120,7 +136,9 @@ export function settleLeftWorkspace(
   const own = sessions
     .ids()
     .map((one) => sessions.read(one))
-    .filter((one) => one.workspaceId === id);
+    .filter(
+      (one) => one.workspaceId === id && hostOf(one) === hostOf(workspace),
+    );
   const busy = own.find((one) => one.status !== 'archived' || one.turn);
   if (busy)
     return {
@@ -265,6 +283,7 @@ function archiveUnused(
 ): void {
   for (const one of workspaces.list())
     if (
+      hostOf(one) === hostOf(worktree) &&
       one.isolation === 'local' &&
       inside(one.cwd, worktree) &&
       !sessionsIn(sessions, one).length
