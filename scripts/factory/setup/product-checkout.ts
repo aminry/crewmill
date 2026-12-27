@@ -16,7 +16,7 @@ const APP_ROOT = resolve(import.meta.dirname, '../../..');
  * is there.
  */
 export function resolveProductCheckout(
-  context: SetupContext,
+  context: Pick<SetupContext, 'home' | 'env'>,
   override?: string,
 ): string | null {
   if (override !== undefined) return existsSync(override) ? override : null;
@@ -57,6 +57,10 @@ export function targetRepo(
       source: null,
       error: 'no repository given and no product checkout',
     };
+  return checkoutRepo(checkout);
+}
+
+export function checkoutRepo(checkout: string): TargetRepo {
   try {
     const { repo } = loadProjectFile(
       checkout,

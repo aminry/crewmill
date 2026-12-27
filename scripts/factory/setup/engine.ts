@@ -4,8 +4,8 @@
 // read-only runner, and apply makes a change only through `perform`, which
 // takes nothing the step's plan did not return.
 
-import { mkdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { Runner } from '../runner.ts';
 import {
   approvalReason,
@@ -25,6 +25,7 @@ import {
   readOnlyRunner,
   type MakeDeps,
 } from './changes.ts';
+import { checkoutRepo, resolveProductCheckout } from './product-checkout.ts';
 import { realHomeGuard } from './home-guard.ts';
 import type { SetupPasskeyProof } from './passkey-approval.ts';
 import type { OwnerKey } from '../passkey.ts';
@@ -1291,7 +1292,8 @@ async function publish(
 }
 
 /** Read non-secret stored answers for `crewmill doctor` without importing log.ts. */
-function readDoctorAnswers(home: string): Answers | undefined {
+function readDoctorAnswers(deps: EngineDeps): Answers | undefined {
+  const { home } = deps;
   if (!home) return undefined;
   try {
     const raw = JSON.parse(
@@ -1306,8 +1308,30 @@ function readDoctorAnswers(home: string): Answers | undefined {
       !Array.isArray(raw.answers) &&
       isAnswerValue(raw.answers) &&
       Object.keys(raw.answers).every((id) => QUESTION_ID.test(id))
-    )
-      return raw.answers as Answers;
+    ) {
+      const answers = raw.answers as Record<string, AnswerValue>;
+      // Jobs are installation-wide. A shared queue or variable answer needs
+      // a repository match before it can describe a different project home.
+      const shared =
+        answers.jobs === undefined ? undefined : { jobs: answers.jobs };
+      const projectHome = deps.env.FACTORY_HOME;
+      const routed = projectHome && resolve(projectHome) !== resolve(home);
+      if (answers.repo === undefined) return routed ? shared : answers;
+
+      // Before the first clone the saved answer is the only repository.
+      const checkout = resolveProductCheckout(deps);
+      if (!checkout || !existsSync(checkout))
+        return routed && deps.env.FACTORY_INSTALLATION_HOME ? shared : answers;
+
+      const selected = checkoutRepo(checkout).repo;
+      if (
+        typeof answers.repo !== 'string' ||
+        selected?.toLowerCase() !== answers.repo.toLowerCase()
+      )
+        return shared;
+      delete answers.repo;
+      return answers;
+    }
   } catch {
     // Missing or unreadable setup state: doctor continues without stored answers.
   }
@@ -1405,7 +1429,7 @@ export async function runDoctorSteps(
   const repairs: OfferedRepair[] = [];
   const deps = printing(given);
   const { io } = deps;
-  const storedAnswers = readDoctorAnswers(deps.home);
+  const storedAnswers = readDoctorAnswers(deps);
   const failed: string[] = [];
   for (const step of deps.steps) {
     const gate = { active: false };
@@ -1581,7 +1605,7 @@ export async function runAutoRepairs(
     throw new Error(
       'doctor: the automatic repair pass is for the watch job or the lead',
     );
-  const storedAnswers = readDoctorAnswers(deps.home);
+  const storedAnswers = readDoctorAnswers(deps);
   const offered: OfferedRepair[] = [];
   const report: AutoRepairReport = {
     repairs: [],
