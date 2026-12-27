@@ -181,6 +181,7 @@ function github() {
       state_reason: issue.state_reason,
       repository_url: REPO_URL,
       updated_at: issue.updated,
+      created_at: '2020-01-01T00:00:00Z',
       user: { login: issue.author ?? LOGIN },
       ...(issue.parent
         ? { parent_issue_url: `${REPO_URL}/issues/${issue.parent}` }

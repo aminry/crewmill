@@ -156,6 +156,7 @@ function setup() {
           .filter((issue) => !url || Boolean(issue.closed) === closed)
           .map(({ closed: reason, ...issue }) => ({
             ...issue,
+            created_at: '2020-01-01T00:00:00Z',
             labels: issue.labels.map((name) => ({ name })),
             ...(reason ? { state_reason: reason } : {}),
           })),

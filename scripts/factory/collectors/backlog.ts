@@ -504,7 +504,7 @@ export function collectBacklog(
   now = new Date(),
   outsidePlans?: (sha: string) => boolean | typeof UNREAD,
   run?: Runner,
-  listed?: Task[],
+  onListed?: (task: Task) => void,
 ): Observation[] {
   let main: MainLog | null | undefined;
   const mainOnce = () => {
@@ -519,7 +519,8 @@ export function collectBacklog(
       }
     return main;
   };
-  const all = listed ?? store.list({ state: 'open' });
+  const all = store.list({ state: 'open' });
+  all.forEach((task) => onListed?.(task));
   const titleOf = epicTitles(all);
   // One read of a task's blockers per pass, however often it is observed.
   const blockers = new Map<string, Blockers>();
@@ -555,6 +556,7 @@ export function collectBacklog(
     })) {
       const key = `issue:${task.id}`;
       if (open.has(key)) continue;
+      onListed?.(task);
       const isCompleted = task.stateReason === 'completed';
       const notPlanned =
         task.stateReason === 'not_planned' || task.stateReason === 'duplicate';
@@ -782,21 +784,23 @@ export const backlog: Collector = {
       return changes.get(sha)!;
     };
     const store = taskStore(run);
-    const all = store.list({ state: 'open' });
+    // A closed wave member can first appear in the label listing.
+    const listed = new Map<string, Task>();
+    const observations = collectBacklog(
+      store,
+      state,
+      () => readMain(state, run, paths.root),
+      now,
+      outsidePlans,
+      run,
+      (task) => listed.set(task.id, task),
+    );
     return {
-      items: all.map((item) => ({
+      items: Array.from(listed.values(), (item) => ({
         subject: 'issue:' + item.id,
         createdAt: item.createdAt,
       })),
-      observations: collectBacklog(
-        store,
-        state,
-        () => readMain(state, run, paths.root),
-        now,
-        outsidePlans,
-        run,
-        all,
-      ),
+      observations,
     };
   },
 };

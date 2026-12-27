@@ -107,7 +107,7 @@ export default {
       await withAsyncLock(
         join(paths.root, 'collect.lock'),
         async () => {
-          if (chosen.includes('github') || chosen.includes('backlog')) {
+          if (chosen.includes('github')) {
             const { identifyRepository } = await import('../repository-id.ts');
             identifyRepository(paths, realRunner);
           }

@@ -36,6 +36,7 @@ function world() {
   const issue = (number: number, labels: string[], parent?: string) => ({
     number,
     id: 10_000 + number,
+    created_at: '2020-01-01T00:00:00Z',
     title: `Work ${number}`,
     labels: labels.map((name) => ({ name })),
     state: 'open',
