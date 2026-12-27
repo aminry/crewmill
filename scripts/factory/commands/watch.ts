@@ -18,6 +18,7 @@ export default {
       NOTICE_SETTINGS,
       OPS_HOOKS,
       PRODUCT,
+      PROJECT,
       installationJobPrefix,
     } = await import('../project.ts');
     const { readRoster, PRODUCT_DIR } = await import('../product.ts');
@@ -35,6 +36,8 @@ export default {
     const { jobLines, jobRestartHeld } = await import('../watch-jobs.ts');
     const { RUNTIME_DOWN_KIND, runtimeDownWatch } =
       await import('../watch-runtime.ts');
+    const { HOST_UNANSWERED_KIND, hostWatch } =
+      await import('../watch-hosts.ts');
     const { runtimeFor } = await import('../runtime/index.ts');
     const { localScheduler } = await import('../platform/index.ts');
     const { FLEET_READINESS_ALERT, fleetReadinessLines } =
@@ -279,6 +282,21 @@ export default {
       runtimeProbeIncomplete = probe.incomplete;
       return probe.lines;
     };
+    // The remote hosts the supervisor has stopped hearing from
+    // (watch-hosts.ts): only the routed job keeps what it finds.
+    let hostProbeIncomplete = false;
+    const hostsUnanswered = () => {
+      const probe = hostWatch({
+        home: sharedRoot(paths),
+        root: paths.root,
+        now,
+        persist: notify,
+        team: PROJECT.team,
+        env: process.env,
+      });
+      hostProbeIncomplete = probe.incomplete;
+      return probe.lines;
+    };
     // The probes --all and --push add after the product's, each run only
     // when the pass keeps its kind.
     const localProbes = (jobs: 'all' | 'other') => {
@@ -291,6 +309,7 @@ export default {
         ...(wanted(SLOW_KIND) ? contractTimeAlerts(paths.root) : []),
         ...(wanted('job-failing') ? launchJobs(jobs) : []),
         ...(wanted(RUNTIME_DOWN_KIND) ? runtimeDown() : []),
+        ...(wanted(HOST_UNANSWERED_KIND) ? hostsUnanswered() : []),
       ];
     };
     // --all is the manual diagnostic. The collector checks the watch job
@@ -386,6 +405,7 @@ export default {
     const preserveKinds = new Set<string>();
     // A listing that failed for another reason keeps the outage's send marks.
     if (runtimeProbeIncomplete) preserveKinds.add(RUNTIME_DOWN_KIND);
+    if (hostProbeIncomplete) preserveKinds.add(HOST_UNANSWERED_KIND);
     if (
       !watchJobOnly &&
       (all || rest.includes('--push')) &&

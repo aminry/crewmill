@@ -14,7 +14,10 @@ import {
   installationSettingsPath,
   parseInstallationSettings,
   readInstallationSettings,
+  writeInstallationSettings,
 } from '../runtime/settings.ts';
+import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
+import { createSessionStore } from '../runtime/standalone/store.ts';
 import { loadProjectSnapshot } from '../project-file.ts';
 import {
   effectiveProjectConfig,
@@ -1253,6 +1256,83 @@ describe('runtime step', () => {
     expect(readFileSync(installationSettingsPath(harness.home), 'utf8')).toBe(
       text,
     );
+  });
+
+  test('the doctor names a session on a host no longer listed and a turn held as lost', async () => {
+    const userHome = testTempDir('setup-remote-sessions-home-');
+    writeFileSync(join(userHome, '.claude.json'), '{}\n', { mode: 0o600 });
+    const step = createRuntimeStep({
+      userHome,
+      implementedRuntimes: ['paseo', 'standalone'],
+    });
+    const harness = makeHarness(
+      [step],
+      runtimeRunner({ paseoInstalled: false, claude: 'logged-in' }),
+      { userHome },
+    );
+    const host = {
+      name: 'build-1',
+      ssh: 'build-1',
+      maxTurns: 2,
+      roles: ['review' as const],
+      providers: ['claude'],
+    };
+    writeInstallationSettings(harness.home, {
+      runtime: 'standalone',
+      hosts: [host],
+    });
+    expect(await runDoctorSteps(harness.deps)).toBe(0);
+    expect(harness.out.join('\n')).toContain(
+      'remote sessions: none placed on an unlisted host, and no turn held as lost',
+    );
+    const runtime = createStandaloneRuntime({
+      home: harness.home,
+      run: realRunner,
+    });
+    const spec = {
+      role: 'reviewer',
+      entry: { provider: 'claude', model: 'claude-opus-5-5', mode: 'auto' },
+      workspace: userHome,
+      prompt: 'review',
+      host: 'build-1',
+    };
+    const placed = runtime.start(spec).id!;
+    const lost = runtime.start(spec).id!;
+    const store = createSessionStore({ home: harness.home });
+    store.update(lost, (record) => ({
+      ...record,
+      status: 'failed',
+      held: 'host-unreachable',
+      reason: 'host-unreachable',
+      turns: 1,
+      lastTurn: {
+        n: 1,
+        outcome: 'lost',
+        endedAt: '2026-12-26T04:10:00.000Z',
+        costUsd: 0,
+        error: 'host-unreachable',
+      },
+    }));
+    // The host leaves the list with both sessions still placed there.
+    writeInstallationSettings(harness.home, {
+      runtime: 'standalone',
+      hosts: [],
+    });
+    const after = makeHarness(
+      [step],
+      runtimeRunner({ paseoInstalled: false, claude: 'logged-in' }),
+      { home: harness.home, userHome },
+    );
+    expect(await runDoctorSteps(after.deps)).toBe(1);
+    const text = after.out.join('\n');
+    for (const id of [placed, lost])
+      expect(text).toContain(
+        `session ${id} (reviewer) is placed on build-1, which installation-settings.json no longer lists: no turn of it runs there`,
+      );
+    expect(text).toContain(
+      `session ${lost} (reviewer) on build-1 holds turn 1 as lost since 2026-12-26T04:10:00.000Z: host-unreachable`,
+    );
+    expect(text).toContain('runtime: FAILED (remote sessions)');
   });
 
   test('fails verify when no runtime is usable', async () => {
