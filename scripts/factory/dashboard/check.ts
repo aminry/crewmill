@@ -386,6 +386,23 @@ async function variantPages(name: string) {
           await page.waitForTimeout(150);
           for (const { kind, detail } of await layoutProblems(page, 'main'))
             report(`${kind} ${where()}: ${detail}`);
+          if (route === 'plan') {
+            const aligned = await page.evaluate(() =>
+              [...document.querySelectorAll('.epics ul')].every((list) => {
+                const rows = new Map<number, number>();
+                for (const epic of list.children) {
+                  const top = epic.getBoundingClientRect().top;
+                  const meter = epic
+                    .querySelector('.meter')!
+                    .getBoundingClientRect().top;
+                  if (rows.has(top) && rows.get(top) !== meter) return false;
+                  rows.set(top, meter);
+                }
+                return true;
+              }),
+            );
+            if (!aligned) report(`MISALIGNED meters ${where()}`);
+          }
           const covered = await tabsCover(page);
           if (covered) report(`COVERED ${where()}: ${covered}`);
           await fullShot(page, `${name}-${route}-${size}-${theme}.png`);
@@ -468,6 +485,34 @@ async function panelShot(
     return;
   }
   await page.waitForTimeout(150);
+  const problems = await page.evaluate(() => {
+    const panel = document.querySelector('dialog[open]')!;
+    const issues: string[] = [];
+    if (
+      panel.querySelector('.chat') &&
+      document.activeElement?.getAttribute('aria-label') === 'Close'
+    )
+      issues.push('Chat opened on Close');
+    for (const empty of panel.querySelectorAll('.tl-section + .empty')) {
+      if (getComputedStyle(empty).paddingLeft !== '0px')
+        issues.push('Indented timeline message');
+    }
+    const output = panel.querySelector('.live-output');
+    if (
+      output &&
+      getComputedStyle(output).overflowY === 'auto' &&
+      output.scrollHeight > output.clientHeight
+    )
+      issues.push('Nested output scroll');
+    for (const hint of panel.querySelectorAll('.palette small')) {
+      const range = document.createRange();
+      range.selectNodeContents(hint);
+      if (new Set([...range.getClientRects()].map((rect) => rect.top)).size > 1)
+        issues.push('Wrapped command hint');
+    }
+    return issues;
+  });
+  for (const problem of problems) report(`${problem} ${where()}`);
   for (const { kind, detail } of await layoutProblems(page, 'dialog[open]'))
     report(`${kind} ${where()}: ${detail}`);
   await page.screenshot({ path: join(out, file), animations: 'disabled' });
