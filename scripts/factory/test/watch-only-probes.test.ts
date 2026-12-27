@@ -147,7 +147,7 @@ process.exit(1);
             PATH: bin + delimiter + process.env.PATH,
             HOME: home,
             TMPDIR: process.env.TMPDIR,
-            ...(production ? { CREWMILL_TEST_WATCH: undefined } : {}),
+            ...(production ? { CREWMILL_TEST_WATCH: '0' } : {}),
             FACTORY_HOME: home,
             FACTORY_DATA: home,
             FACTORY_PRODUCT_DIR: product,
@@ -298,17 +298,20 @@ function spiedPass(
   return { called, result };
 }
 
-test.each([9.9, 4.9])('only the production watch reports %d%% free', (free) => {
-  const args = ['--all', '--only', 'disk-low'];
-  const fixture = factory(free * 10).watch(...args);
-  expect(fixture.status, fixture.stderr).toBe(0);
-  expect(fixture.stdout.trim()).toBe('OK');
+test.each([9.9, 4.9])(
+  'only the production watch reports %d percent free',
+  (free) => {
+    const args = ['--all', '--only', 'disk-low'];
+    const fixture = factory(free * 10).watch(...args);
+    expect(fixture.status, fixture.stderr).toBe(0);
+    expect(fixture.stdout.trim()).toBe('OK');
 
-  const production = factory(free * 10, true).watch(...args);
-  expect(production.status, production.stderr).toBe(0);
-  expect(production.stdout).toContain('ACTION disk-low factory:disk');
-  expect(production.stdout).toContain(`${free.toFixed(2)}% free`);
-});
+    const production = factory(free * 10, true).watch(...args);
+    expect(production.status, production.stderr).toBe(0);
+    expect(production.stdout).toContain('ACTION disk-low factory:disk');
+    expect(production.stdout).toContain(`${free.toFixed(2)}% free`);
+  },
+);
 
 test('--all --only reads the merge bypass and the budget only for their kinds', () => {
   const quiet = {
