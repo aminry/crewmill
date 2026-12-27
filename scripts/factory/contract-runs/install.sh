@@ -39,7 +39,7 @@ fi
 # The agent runtime's commands: `paseo`, or the standalone runtime's provider CLIs.
 runtime_text=$(runtime_tools "$factory_scripts" "$home")
 read -r -a runtime_commands <<<"$runtime_text"
-path=$(job_path contract-runs/install.sh node gh git pnpm "${runtime_commands[@]}")
+path=$(job_path contract-runs/install.sh node python3 gh git pnpm "${runtime_commands[@]}")
 factory_job "$factory_scripts" install "$label" --every 60 --log "$home/contract-runs.log" \
   --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \
   --env "FACTORY_PRODUCT_DIR=$home/product" \
