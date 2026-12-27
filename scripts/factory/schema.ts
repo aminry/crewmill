@@ -266,6 +266,7 @@ export const COLLECTOR_FIELDS = new Set([
   'closed_sessions',
   'listed_sessions',
   'session_details',
+  'host_slots',
   'status',
   'pid',
   'command',

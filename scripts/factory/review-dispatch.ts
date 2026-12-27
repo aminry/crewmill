@@ -39,6 +39,8 @@ export interface Dispatch {
   job?: string;
   recycle?: string;
   noRoom?: Reviewer[];
+  /** An account has capacity but no reachable host can take its provider. */
+  noHost?: Reviewer[];
   /** The roles whose queued reviews the pass left waiting because every slot was in use. */
   full?: Reviewer[];
   atInstallationCap?: Reviewer[];
@@ -86,6 +88,7 @@ export function readDispatch(paths: Pick<Paths, 'root'>): Dispatch {
       : undefined;
   const atInstallationCap = roles(body.atInstallationCap);
   const full = roles(body.full);
+  const noHost = roles(body.noHost);
   const compactTroubleLoggedAt = time(body.compactTroubleLoggedAt);
   const supervisorDown = time(body.supervisorDown);
   const supervisorTroubleLoggedAt = time(body.supervisorTroubleLoggedAt);
@@ -93,6 +96,7 @@ export function readDispatch(paths: Pick<Paths, 'root'>): Dispatch {
     job: time(body.job),
     recycle: time(body.recycle),
     noRoom: roles(body.noRoom),
+    ...(noHost.length ? { noHost } : {}),
     ...(full.length ? { full } : {}),
     ...(atInstallationCap.length && installationCap
       ? { atInstallationCap, installationCap }
@@ -141,13 +145,14 @@ export type QueueWait =
   | { reason: 'supervisor' }
   | { reason: 'slots'; limit: number }
   | { reason: 'cap'; running: number; limit: number }
+  | { reason: 'hosts' }
   | { reason: 'accounts' };
 
 /**
  * Why the queued reviews of one gate wait: the runtime's supervisor is not
  * running, which holds every start, else every slot is in use, else what the
  * last pass recorded for the gate, the installation's session cap and then no
- * account with room, in the order the pass checks them (review-runner.ts).
+ * account or host with room, in the order the pass checks them (review-runner.ts).
  * `crewmill status` passes `full` from the rows as they stand; by default it
  * is what the last pass found, so a slot a verdict frees between two passes
  * is not read as a new reason before a pass has acted on it.
@@ -165,6 +170,7 @@ export function queueWait(
     dispatch.installationCap
   )
     return { reason: 'cap', ...dispatch.installationCap };
+  if (dispatch.noHost?.includes(reviewer)) return { reason: 'hosts' };
   if (dispatch.noRoom?.includes(reviewer)) return { reason: 'accounts' };
   return undefined;
 }
@@ -302,7 +308,8 @@ export function reviewQueuedLines(
 const settledFile = (paths: Pick<Paths, 'root'>) =>
   join(paths.root, 'review-queued.json');
 
-const READING = /^(?:slots|cap|accounts|supervisor|retry|dispatch|unknown)$/;
+const READING =
+  /^(?:slots|cap|accounts|hosts|supervisor|retry|dispatch|unknown)$/;
 const DETAIL = /^\d{1,4}(?:\/\d{1,4})?$/;
 
 function readReading(value: unknown): QueuedReading | undefined {
@@ -430,11 +437,13 @@ export function reviewQueueLines(
         ? ` (waiting: all ${wait.limit} slots in use)`
         : wait?.reason === 'cap'
           ? ` (waiting: installation session cap ${wait.running}/${wait.limit} reached)`
-          : wait?.reason === 'accounts'
-            ? ' (waiting: no provider account has room)'
-            : wait?.reason === 'supervisor'
-              ? ` (waiting: the standalone supervisor is not running, first found down at ${clock(Date.parse(dispatch.supervisorDown!))})`
-              : '';
+          : wait?.reason === 'hosts'
+            ? ' (waiting: no reachable review host has a free slot for its provider)'
+            : wait?.reason === 'accounts'
+              ? ' (waiting: no provider account has room)'
+              : wait?.reason === 'supervisor'
+                ? ` (waiting: the standalone supervisor is not running, first found down at ${clock(Date.parse(dispatch.supervisorDown!))})`
+                : '';
     const places = queued.map((row, index) => {
       const age = Math.max(
         0,

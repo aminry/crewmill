@@ -69,6 +69,7 @@ export interface TruthNote {
 }
 
 export interface AgentRow {
+  host?: string;
   id: string;
   role: string;
   task: string | null;
@@ -81,6 +82,7 @@ export interface AgentRow {
 }
 
 export interface ViewData {
+  hostSlots?: string[];
   agents?: AgentRow[];
   /** Bumped whenever the data changes; a message with the same changes nothing. */
   version: number;
@@ -117,6 +119,7 @@ export interface ViewData {
   projects?: {
     id: string;
     needs: number;
+    hostSlots?: string[];
     agents?: AgentRow[];
     status?: ViewData['status'];
   }[];

@@ -1504,6 +1504,22 @@ The list is `hosts` in `installation-settings.json`, checked against `runtime/in
 - `crewmill hosts` (`hosts-command.ts`) lists `local` with its turn cap and each listed host with its cap, roles, providers and limits, or `--json` the same; with no hosts it says every session runs on `local`.
 - A setup write of the runtime keeps the listed hosts, and the `runtime` step does not offer Paseo while any are listed.
 
+#### Review placement
+
+When a standalone installation lists hosts, the review job picks a provider with room on at least one eligible host, then the eligible host with the most free turns.
+The local host uses its signed-in CLIs and the turn cap in `runtime-roles.json`.
+Remote hosts must list `review` and the provider, and answer the runner greeting.
+Ties follow listing order, local first.
+Running sessions, including those waiting for a turn, count across the whole installation.
+A host that fails its greeting drops out of the pass, and the router tries another provider for the same request.
+A request without a slot stays queued.
+The queue and watch distinguish a wait for a reachable host with a free slot from a wait for provider quota.
+The Agents page and `crewmill status` show the placement and each host's remaining slots at collection time.
+
+A runner creates a private `scratch/review-<id>` folder when the first turn starts.
+Use the relay's `gh api` for the pinned diff and `crewmill verdict` with a body file in the folder.
+The next review pass archives the workspace record, leaving the folder for the runner scratch sweep.
+
 #### Installing a remote runner
 
 1. As the operator, use a dedicated non-root account on a Linux or macOS host with Git, Node 24, pnpm and lsof on its non-interactive SSH PATH.
@@ -1578,7 +1594,8 @@ Those, and a session record that cannot be read, fail the check; with no host li
 
 `SessionSpec`, `WorkspaceSpec`, `RuntimeSession` and `RuntimeWorkspace` carry an optional `host`, which `hostOf` reads as `local` when it is omitted.
 The Paseo runtime refuses a start, a workspace or a dry run's description on any other host with reason `not-implemented`, before it runs `paseo`, so a placement never runs on the installation's host by mistake.
-The standalone runtime starts a session on a listed host and runs its turns there through the host's runner, refuses a workspace there with `not-implemented` until remote workspaces exist, and refuses a host the settings do not list as invalid, writing nothing; a session record that names a host this supervisor does not have lists it, and its supervisor holds its turns rather than run them here.
+The standalone runtime places worktrees and private review folders on listed hosts.
+A host removed from the list receives no new session, and the supervisor holds any sessions that still name it.
 
 #### Bounds on a remote turn
 

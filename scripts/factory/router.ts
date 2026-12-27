@@ -308,6 +308,7 @@ export class Router {
     margin = 0,
     avoid?: string,
     builderStart = false,
+    placement?: (entry: Entry) => boolean,
   ): Candidate[] {
     const { accounts, usage, now, inactiveRoles } = this.input;
     const target = this.policy.targetPct - margin;
@@ -318,7 +319,11 @@ export class Router {
       if (seen.has(account)) continue;
       seen.add(account);
       // An account's entries share its provider: one the runtime cannot start rules it out.
-      const blocked = this.cannotStart(entry);
+      const blocked = placement
+        ? placement(entry)
+          ? null
+          : 'no eligible host has a free slot'
+        : this.cannotStart(entry);
       let hard: string | null = null;
       let defers = false;
       let until: string | null = null;
@@ -449,8 +454,13 @@ export class Router {
    * every open account projects over target, the one with the most room is
    * picked and logged. `avoid` is the account a stuck session is on.
    */
-  route(role: string, margin = 0, avoid?: string): Route | null {
-    return this.pick(role, margin, avoid);
+  route(
+    role: string,
+    margin = 0,
+    avoid?: string,
+    placement?: (entry: Entry) => boolean,
+  ): Route | null {
+    return this.pick(role, margin, avoid, false, placement);
   }
 
   /**
@@ -469,8 +479,15 @@ export class Router {
     margin: number,
     avoid?: string,
     builderStart = false,
+    placement?: (entry: Entry) => boolean,
   ): Route | null {
-    const candidates = this.candidates(role, margin, avoid, builderStart);
+    const candidates = this.candidates(
+      role,
+      margin,
+      avoid,
+      builderStart,
+      placement,
+    );
     if (!candidates.length) return null;
     const open = openCandidates(candidates, builderStart);
     const { now } = this.input;

@@ -5,10 +5,11 @@
 // agent) runs the turns, with one adapter per provider CLI (adapters.ts).
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { lockHolder } from '../../lock.ts';
 import type { Runner } from '../../runner.ts';
 import {
+  REVIEW_FOLDER,
   hostOf,
   LOCAL_HOST,
   RuntimeError,
@@ -207,10 +208,10 @@ export function createStandaloneRuntime(
 
   /**
    * Check placement before touching a folder. A runner can add a linked
-   * worktree, while a new local workspace requires an installation folder.
+   * worktree or create a private review folder at first launch.
    */
   const checkHost = (
-    spec: { host?: string; isolation?: string },
+    spec: { host?: string; isolation?: string; path?: string },
     what: 'sessions' | 'workspaces',
   ) => {
     const host = hostOf(spec);
@@ -225,7 +226,13 @@ export function createStandaloneRuntime(
       refuse(
         `no host ${JSON.stringify(host)} is listed in ${INSTALLATION_SETTINGS_FILE}`,
       );
-    if (what === 'sessions' || spec.isolation === 'worktree') return;
+    if (
+      what === 'sessions' ||
+      spec.isolation === 'worktree' ||
+      (spec.isolation === 'local' &&
+        REVIEW_FOLDER.test(basename(spec.path ?? '')))
+    )
+      return;
     throw new RuntimeError(
       `the standalone runtime cannot run ${what} on host ${host} yet: it runs them only on this installation's host (${LOCAL_HOST})`,
       { reason: 'not-implemented' },
@@ -611,7 +618,7 @@ export function createStandaloneRuntime(
           const { spec } = operation;
           checkHost(spec, 'workspaces');
           return spec.isolation === 'local'
-            ? `standalone workspace: local on ${spec.path}`
+            ? `standalone workspace: ${hostOf(spec)} on ${spec.path}`
             : `git worktree add -b ${spec.branch} -- <home>/worktrees/${spec.slug} ${spec.base} (in the repository of ${spec.path})`;
         }
         case 'workspace.archive':
