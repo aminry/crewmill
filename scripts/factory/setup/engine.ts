@@ -60,6 +60,7 @@ export interface SetupIo {
 
 export interface EngineDeps {
   steps: readonly SetupStep[];
+  inbox?: boolean;
   /** The installation home: where setup-state.json is kept. */
   home: string;
   /** The user's home folder, for launchd agents. */
@@ -1023,6 +1024,23 @@ async function setupRun(
         : '';
     for (const line of indent(approvalLines(step.id, approval, page)))
       io.out(line);
+    const request =
+      deps.inbox && approval?.digest && !options.dryRun
+        ? {
+            kind: 'setup' as const,
+            key: step.id,
+            digest: approval.digest,
+            question: 'Apply ' + step.title + '?',
+            blocks: [step.id],
+            preview: [
+              approval.reason,
+              ...changes.map((change) => printable(change.summary)),
+            ],
+            command: 'crewmill setup --only ' + step.id,
+          }
+        : null;
+    if (request && deps.caller.kind === 'lead' && approval?.required)
+      await publish(deps, request, false);
     if (options.dryRun) continue;
     const signed = passkey ? holdsSignedPlan(step, changes, passkey) : false;
     if (signed) usedApprovals.add(step.id);
@@ -1100,6 +1118,7 @@ async function setupRun(
         `setup: stopped at ${step.id}: ${failed.map((check) => check.name).join(', ')} failed; fix it and run crewmill setup again`,
         1,
       );
+    if (request && changes.length) await publish(deps, request, true);
     io.out(`  ${step.id}: done`);
     if (!state.completed.includes(step.id)) state.completed.push(step.id);
     if (
@@ -1143,6 +1162,33 @@ function publicAnswers(answering: Answering) {
       ([id]) => !answering.secretIds.has(id),
     ),
   );
+}
+
+async function publish(
+  deps: EngineDeps,
+  request: Parameters<typeof import('../inbox.ts').publishOwnerItem>[1],
+  complete: boolean,
+) {
+  try {
+    const { MAX_TEXT, secretIn } = await import('../schema.ts');
+    const { factoryPaths } = await import('../log.ts');
+    const { publishOwnerItem } = await import('../inbox.ts');
+    publishOwnerItem(
+      factoryPaths({
+        ...deps.env,
+        FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
+      }),
+      {
+        ...request,
+        preview: request.preview.map((line) =>
+          secretIn(line) ? '[redacted]' : line.slice(0, MAX_TEXT),
+        ),
+      },
+      complete,
+    );
+  } catch {
+    deps.io.err('Warning: could not update the owner inbox for ' + request.key);
+  }
 }
 
 /** Read non-secret stored answers for `crewmill doctor` without importing log.ts. */
@@ -1189,15 +1235,49 @@ export async function runDoctorSteps(
     io.out(`${step.id}: ${step.title}`);
     // Detect and verify each run even when the other throws, so one broken
     // read hides no other finding.
+    let runtimeFacts: unknown;
     const checks: Check[] = [];
     try {
       const detected = await step.detect(
         readContext(deps, `${step.id} detect`, storedAnswers, true),
       );
+      if (step.id === 'runtime') runtimeFacts = detected.facts;
       io.out('  detected:');
       for (const line of indent(detectionLines(detected), '    ')) io.out(line);
     } catch (error) {
       checks.push(thrown(`${step.id} detect`, error));
+    }
+    if (
+      fix &&
+      !dryRun &&
+      deps.caller.kind !== 'session' &&
+      deps.inbox &&
+      deps.home &&
+      step.id === 'runtime'
+    ) {
+      const facts = runtimeFacts as import('./steps/runtime.ts').RuntimeFacts;
+      for (const cli of facts?.clis ?? []) {
+        if (
+          cli.installed &&
+          !cli.loggedIn &&
+          !cli.detail.startsWith('not logged in')
+        )
+          continue;
+        await publish(
+          deps,
+          {
+            kind: 'signin',
+            key: cli.cli,
+            question: 'Sign in to ' + cli.cli + '?',
+            preview: [cli.detail],
+            blocks: [cli.cli],
+            command:
+              (cli.detail.match(/`([^`]+)`/)?.[1] ?? cli.cli) +
+              ' && crewmill doctor --fix',
+          },
+          !cli.installed || cli.loggedIn,
+        );
+      }
     }
     try {
       checks.push(
