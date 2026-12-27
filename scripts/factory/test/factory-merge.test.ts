@@ -923,7 +923,11 @@ test('the writing merge pass isolates unverified names and never reassigns recei
   writeFileSync(
     file,
     JSON.stringify({
-      held: { [PRODUCT_REPO]: [42], 'example/temporary': [7] },
+      held: {
+        [PRODUCT_REPO]: [42],
+        'example/temporary': [7],
+        [FACTORY.repo]: [19],
+      },
     }),
   );
   expect(pass({ project, now: '2026-12-10T16:00:00Z' }).failed).toBe(false);
@@ -934,9 +938,10 @@ test('the writing merge pass isolates unverified names and never reassigns recei
   const scoped = join(paths.root, 'factory-merge.103.json');
   const third = JSON.parse(readFileSync(scoped, 'utf8'));
   expect(third.held['example/temporary']).toEqual([7]);
+  expect(third.held[FACTORY.repo]).toEqual([19]);
   expect(third.held[PRODUCT_REPO]).toBeUndefined();
   third.held[PRODUCT_REPO] = [77];
-  third.alerts[PRODUCT_REPO] = { admit: 'one' };
+  third.alerts[PRODUCT_REPO] = { admit: '2026-12-10T16:00:00.000Z' };
   writeFileSync(scoped, JSON.stringify(third));
   const paced = () => pass({ project, now: '2026-12-10T16:01:00Z' });
   const beforeCalls = world.calls.length;
@@ -944,6 +949,84 @@ test('the writing merge pass isolates unverified names and never reassigns recei
   expect(paced().failed).toBe(false);
   expect(world.calls).toHaveLength(beforeCalls);
   expect(JSON.parse(readFileSync(scoped, 'utf8'))).toEqual(third);
+
+  const again = '2026-12-10T16:06:00Z';
+  expect(pass({ project, now: again }).failed).toBe(false);
+  const after = JSON.parse(readFileSync(scoped, 'utf8'));
+  expect(after.last).toBe(new Date(again).toISOString());
+  expect(after.held[PRODUCT_REPO]).toEqual([77]);
+  expect(after.alerts[PRODUCT_REPO]).toEqual(third.alerts[PRODUCT_REPO]);
+});
+
+test('a recreated repository retains new receipts across writing passes with no temporary alias', () => {
+  const book = join(paths.root, 'factory-merge.102.json');
+  world.repo = PRODUCT_REPO;
+  const project = { ...FACTORY, repo: PRODUCT_REPO };
+  appendLines(
+    paths,
+    [101, 102].map((id) => {
+      const ts = `2026-12-09T12:00:0${id - 100}Z`;
+      return JSON.stringify({
+        v: 1,
+        ts,
+        op: 'repository',
+        by: 'collector:repository',
+        subject: 'collector:repository',
+        fields: { id, slug: PRODUCT_REPO, ...(id === 102 ? { cut: ts } : {}) },
+      });
+    }),
+  );
+  const old = join(paths.root, 'factory-merge.json');
+  writeFileSync(old, JSON.stringify({ held: { [PRODUCT_REPO]: [42] } }));
+  expect(pass({ project, now: '2026-12-10T17:00:00Z' }).failed).toBe(false);
+  const saved = JSON.parse(readFileSync(book, 'utf8'));
+  expect(saved.held[PRODUCT_REPO] ?? []).toEqual([]);
+  saved.held[PRODUCT_REPO] = [77];
+  saved.alerts[PRODUCT_REPO] = { admit: '2026-12-10T17:00:00.000Z' };
+  writeFileSync(book, JSON.stringify(saved));
+  for (const minute of ['06', '12']) {
+    const now = `2026-12-10T17:${minute}:00Z`;
+    expect(pass({ project, now }).failed).toBe(false);
+    const view = JSON.parse(readFileSync(book, 'utf8'));
+    expect(view.last).toBe(new Date(now).toISOString());
+    expect(view.held[PRODUCT_REPO]).toEqual([77]);
+    expect(view.alerts[PRODUCT_REPO]).toEqual(saved.alerts[PRODUCT_REPO]);
+  }
+});
+
+test('product repository reuse does not switch an independent factory merge job between files', () => {
+  expect(FACTORY.repo).not.toBe(PRODUCT_REPO);
+  const file = join(paths.root, 'factory-merge.json');
+  writeFileSync(
+    file,
+    JSON.stringify({ repo: FACTORY.repo, held: { [FACTORY.repo]: [77] } }),
+  );
+  for (const [index, slug] of [
+    PRODUCT_REPO,
+    PRODUCT_REPO,
+    'example/next',
+  ].entries()) {
+    const ts = `2026-12-09T12:00:0${index}Z`;
+    appendLines(paths, [
+      JSON.stringify({
+        v: 1,
+        ts,
+        op: 'repository',
+        by: 'collector:repository',
+        subject: 'collector:repository',
+        fields: { slug, id: 101 + index, ...(index ? { cut: ts } : {}) },
+      }),
+    ]);
+    const now = `2026-12-10T1${index}:00:00Z`;
+    expect(pass({ now }).failed).toBe(false);
+    expect(readFactoryMerge(paths.root)?.last).toBe(
+      new Date(now).toISOString(),
+    );
+    expect(existsSync(join(paths.root, 'factory-merge.102.json'))).toBe(false);
+    expect(JSON.parse(readFileSync(file, 'utf8')).held[FACTORY.repo]).toEqual([
+      77,
+    ]);
+  }
 });
 
 function branchHistory({

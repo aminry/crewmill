@@ -770,6 +770,30 @@ describe('actionable notices for an ownerless pull request', () => {
     expect(saved[`${PRODUCT.repo}#${PR}`]).toEqual([HEAD]);
   });
 
+  test('unverified product targets leave alert receipts and lead delivery alone', () => {
+    const t = setup({ issue: 'none' });
+    expect(
+      record(
+        t.paths,
+        () => ({
+          by: 'collector:repository',
+          op: 'repository',
+          subject: 'collector:repository',
+          fields: { slug: 'example/earlier', id: 999 },
+        }),
+        { now: () => new Date(NOW) },
+      ).written,
+    ).toBe(true);
+    const file = join(t.paths.root, 'unowned-pr-alerts.json');
+    const original = JSON.stringify({ [`${PRODUCT.repo}#${PR}`]: [HEAD] });
+    writeFileSync(file, original);
+    expect(t.notice({ kind: 'changes', reviewer: 'G6', comment: 1234 })).toBe(
+      false,
+    );
+    expect(t.lead).toHaveLength(0);
+    expect(readFileSync(file, 'utf8')).toBe(original);
+  });
+
   test('an unreadable alert receipt cache is retained and delivery retries', () => {
     const t = setup({ issue: 'none' });
     const file = join(t.paths.root, 'unowned-pr-alerts.json');

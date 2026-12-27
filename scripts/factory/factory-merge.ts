@@ -1179,7 +1179,7 @@ function readState(
   paths: Paths,
   repo = FACTORY.repo,
   writes: MergeNames['writes'] = new Map(),
-  book = receiptBook(paths.root, repositoryState(paths), 'factory-merge'),
+  book = receiptBook(paths.root, repositoryState(paths), 'factory-merge', repo),
 ): State {
   const { source: file, resolve } = book;
   const names: MergeNames = {
@@ -1199,7 +1199,7 @@ function readState(
         const entries = read[key];
         if (entries && typeof entries === 'object')
           for (const name of Object.keys(entries))
-            if (!names.matches(name)) delete entries[name];
+            if (!book.resolve(name)) delete entries[name];
       }
     }
     if (
@@ -1352,7 +1352,7 @@ export function factoryLandingFor(
     paths,
     FACTORY.repo,
     new Map(),
-    state && receiptBook(paths.root, state, 'factory-merge'),
+    state && receiptBook(paths.root, state, 'factory-merge', FACTORY.repo),
   ).followups;
   return Object.entries(followups[FACTORY.repo] ?? {})
     .flatMap(([number, job]) =>
@@ -1399,7 +1399,7 @@ export function factoryRefusalPrompts(
     paths,
     FACTORY.repo,
     new Map(),
-    state && receiptBook(paths.root, state, 'factory-merge'),
+    state && receiptBook(paths.root, state, 'factory-merge', FACTORY.repo),
   ).refusals;
   return Object.entries(refusals[FACTORY.repo] ?? {}).flatMap(
     ([number, refusal]) => {
@@ -1486,7 +1486,7 @@ export function factoryMerge(deps: MergeDeps): {
     say('waiting for collect to verify ' + repo);
     return { lines, failed: true, merged };
   }
-  const book = receiptBook(paths.root, observed, 'factory-merge');
+  const book = receiptBook(paths.root, observed, 'factory-merge', repo);
   const stateFile = book.file;
   const state = readState(paths, repo, writes, book);
   const switchedOn = existsSync(join(paths.root, 'factory-merge.on'));

@@ -55,9 +55,11 @@ export function receiptBook(
   root: string,
   state: Pick<FactoryState, 'boundary' | 'repositoryHistory'>,
   name: 'factory-merge' | 'unowned-pr-alerts',
+  target = PRODUCT_REPO,
 ) {
   const original = join(root, name + '.json');
-  const id = state.boundary?.id;
+  // Product moves do not change the installation's separate merge target.
+  const id = target === PRODUCT_REPO ? state.boundary?.id : undefined;
   if (id !== undefined && (!Number.isSafeInteger(id) || id < 1))
     throw new Error('Unreadable repository identity');
   const history = state.repositoryHistory ?? [];

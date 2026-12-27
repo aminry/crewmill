@@ -1346,7 +1346,12 @@ function stringRecord(value: unknown): Record<string, string> {
 /** The merge job's state file, or null when it has not run. */
 export function readFactoryMerge(root: string): StatusInput['factoryMerge'] {
   try {
-    const book = receiptBook(root, repositoryState({ root }), 'factory-merge');
+    const book = receiptBook(
+      root,
+      repositoryState({ root }),
+      'factory-merge',
+      FACTORY.repo,
+    );
     const read = JSON.parse(readFileSync(book.source, 'utf8')) as {
       last?: unknown;
       said?: unknown;

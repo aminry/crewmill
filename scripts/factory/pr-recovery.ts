@@ -574,6 +574,12 @@ export function recoverPull(
         // lead delivery cannot block claims or collectors.
         return withLock(join(paths.root, 'unowned-pr-alerts.lock'), () => {
           const state = current(paths);
+          if (
+            product &&
+            state.boundary &&
+            state.boundary.slug.toLowerCase() !== repo.toLowerCase()
+          )
+            return false;
           const book = alertsBook(paths, state);
           const alerts = readAlerts(book);
           if (!alerts) return false;

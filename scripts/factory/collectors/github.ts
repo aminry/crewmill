@@ -923,6 +923,7 @@ function collectGithub(
   // Pull requests that left the open list since the last run: trains first,
   // because a landed train's bot-closed members landed with it.
   const previouslyOpen = new Set(cache.open);
+  const unfinishedDrafts = new Set<number>();
   const missingDrafts = new Set<number>();
   // A move invalidates the cache. A draft first observed after the cut but
   // closed before verification still needs its final read, even on later passes.
@@ -932,7 +933,8 @@ function collectGithub(
       const draft = /^train:q([1-9]\d{0,6})$/.exec(key);
       if (!draft) continue;
       const number = Number(draft[1]);
-      missingDrafts.add(number);
+      unfinishedDrafts.add(number);
+      if (!previouslyOpen.has(number)) missingDrafts.add(number);
       previouslyOpen.add(number);
     }
   }
@@ -940,7 +942,7 @@ function collectGithub(
     observations.push({ subject: `train:q${number}`, state: 'closed' });
   for (const pull of pulls) {
     if (
-      missingDrafts.has(pull.number) &&
+      unfinishedDrafts.has(pull.number) &&
       trainOf(pull.headRefName, pull.number) !== `q${pull.number}`
     )
       closeDraft(pull.number);
@@ -960,36 +962,52 @@ function collectGithub(
     handoffs: string[];
     foreignHead: boolean;
   }[] = [];
+  // A state-only draft can belong to the previous repository. A cached
+  // draft has live members whose outcome depends on this response.
+  const lastRead = (number: number) => {
+    const args = ['api', `repos/${REPO}/pulls/${number}`];
+    if (!unfinishedDrafts.has(number)) {
+      const view = json<RestPullItem>(run, 'gh', args);
+      return { view, stateText: restPullState(view) };
+    }
+    const response = run('gh', args);
+    if (
+      response.code !== 0 &&
+      /\bHTTP 404\b|could not resolve to a pullrequest/i.test(response.stderr)
+    )
+      return 'gone';
+    try {
+      if (response.code !== 0) throw new Error('draft read failed');
+      const view = JSON.parse(response.stdout) as RestPullItem;
+      const stateText = restPullState(view);
+      if (
+        !['OPEN', 'CLOSED', 'MERGED'].includes(stateText) ||
+        typeof view.head?.ref !== 'string'
+      )
+        throw new Error('unreadable draft');
+      return { view, stateText };
+    } catch (error) {
+      if (missingDrafts.has(number)) return 'retry';
+      // Abort without publishing a disposition or retiring any cached member.
+      throw new Error(
+        `failed to read queue draft #${number}, retrying next pass`,
+        { cause: error },
+      );
+    }
+  };
   for (const number of gone) {
     assertPullNumber(number);
-    const args = ['api', `repos/${REPO}/pulls/${number}`];
-    let view: RestPullItem;
-    let stateText: string;
-    if (missingDrafts.has(number)) {
-      // The number may still be an issue or not exist at all in this repository.
-      const response = run('gh', args);
-      if (response.code !== 0) {
-        if (
-          /\bHTTP 404\b|could not resolve to a pullrequest/i.test(
-            response.stderr,
-          )
-        )
-          closeDraft(number);
-        continue;
-      }
-      try {
-        view = JSON.parse(response.stdout) as RestPullItem;
-        stateText = restPullState(view);
-        if (trainOf(view.head.ref, number) !== `q${number}`) {
-          closeDraft(number);
-          if (!cache.open.includes(number)) continue;
-        }
-      } catch {
-        continue;
-      }
-    } else {
-      view = json<RestPullItem>(run, 'gh', args);
-      stateText = restPullState(view);
+    const answer = lastRead(number);
+    if (answer === 'retry') continue;
+    if (answer === 'gone') {
+      closeDraft(number);
+      continue;
+    }
+    const { view, stateText } = answer;
+    const train = trainOf(view.head.ref, number);
+    if (unfinishedDrafts.has(number) && train !== `q${number}`) {
+      closeDraft(number);
+      if (missingDrafts.has(number)) continue;
     }
     if (stateText === 'OPEN' || isRefreshClosure(context.paths.root, view)) {
       // The list can race a reopen. Keep this PR in the cache so a later
@@ -997,7 +1015,6 @@ function collectGithub(
       openNow.add(number);
       continue;
     }
-    const train = trainOf(view.head.ref, number);
     const foreignHead = view.head.repo?.full_name !== REPO;
     vanished.push({
       number,

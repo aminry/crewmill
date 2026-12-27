@@ -10,7 +10,7 @@ import type { Runner } from '../runner.ts';
 import { COLLECTOR_FIELDS } from '../schema.ts';
 import { current } from '../state.ts';
 import { ownerRolesOf } from '../watch-notify.ts';
-import { PRODUCT_REPO } from '../project.ts';
+import { PRODUCT, PRODUCT_REPO } from '../project.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
 // Mergify M6: a queue draft is shown as a train, its members read from its
@@ -44,6 +44,9 @@ interface Fake {
   missingDraft?: boolean;
   ordinary?: boolean;
   temporaryFailure?: boolean;
+  truncated?: boolean;
+  landed?: boolean;
+  closeMember?: boolean;
   /** #2037 with another body and branch than the record's. */
   member?: { body: string; branch: string };
   /** The draft and its members are on `release/25`, not the main base. */
@@ -174,6 +177,17 @@ function fakeGitHub(fake: Fake = {}): Runner {
           stdout: '',
           stderr: fake.missingDraft ? 'gh: Not Found (HTTP 404)' : 'HTTP 502',
         };
+      if (/pulls\/2073$/.test(path) && fake.truncated)
+        return { code: 0, stdout: '{"head":', stderr: '' };
+      if (/pulls\/2072$/.test(path) && fake.closeMember)
+        return ok({
+          ...listed.find((pull) => pull.number === 2072),
+          state: 'closed',
+          merged: false,
+          merged_at: null,
+          body: 'Fixes #71',
+          base: { ref: PRODUCT.base },
+        });
       if (/pulls\/2073$/.test(path) && fake.release && !fake.closed)
         return ok(onRelease(record.draft));
       if (/pulls\/2073$/.test(path))
@@ -185,8 +199,8 @@ function fakeGitHub(fake: Fake = {}): Runner {
                   ? { head: { ...record.draft.head, ref: 'builder/work' } }
                   : {}),
                 state: 'closed',
-                merged: false,
-                merged_at: null,
+                merged: Boolean(fake.landed),
+                merged_at: fake.landed ? '2026-12-27T18:00:32Z' : null,
                 body: bodyOf(2073),
                 labels: [],
               }
@@ -198,7 +212,13 @@ function fakeGitHub(fake: Fake = {}): Runner {
       if (path.includes('state=open&base=main'))
         return ok(fake.release ? [[]] : [record.open]);
       if (path.includes('state=open'))
-        return ok(fake.closed ? listed.slice(1) : listed);
+        return ok(
+          fake.closed
+            ? listed
+                .slice(1)
+                .filter((row) => !fake.closeMember || row.number !== 2072)
+            : listed,
+        );
       if (path.includes('state=closed')) return ok([]);
     }
     return { code: 1, stdout: '', stderr: `unexpected: ${args.join(' ')}` };
@@ -432,6 +452,53 @@ describe('a Mergify queue draft in the live collector', () => {
       calls.length = 0;
       expect(pass({ closed: true, ...fake })[0]?.ok).toBe(true);
       expect(calls.some((line) => line.endsWith('/pulls/2073'))).toBe(false);
+    },
+  );
+
+  test.each([
+    ['draft gone', { missingDraft: true }, 'closed'],
+    ['draft closed', {}, 'closed'],
+    ['draft merged', { landed: true }, 'landed'],
+    ['ordinary pull', { ordinary: true }, 'closed'],
+  ] as const)(
+    'a cached draft after a cut gives a closed member the right result (%s)',
+    (_, reply, final) => {
+      appendLines(paths, [
+        JSON.stringify({
+          v: 1,
+          ts: '2026-12-02T01:00:00Z',
+          by: 'collector:repository',
+          op: 'repository',
+          subject: 'collector:repository',
+          fields: { id: 101, slug: PRODUCT_REPO, cut: '2026-12-01T00:00:00Z' },
+        }),
+      ]);
+      expect(pass()[0]?.ok).toBe(true);
+      const train = 'train:q2073';
+      const member = 'pr:2072';
+      expect(subject(member)?.state).toBe('in-train');
+      const pending = subject(train)!.state;
+      const snapshot = () =>
+        readFileSync(join(paths.root, 'github-cache.json'), 'utf8');
+      const before = snapshot();
+      for (const failed of [{ temporaryFailure: true }, { truncated: true }]) {
+        expect(
+          pass({ closed: true, closeMember: true, ...failed })[0]?.ok,
+        ).toBe(false);
+        expect(snapshot()).toBe(before);
+        expect(subject(train)?.state).toBe(pending);
+        expect(subject(member)?.state).toBe('in-train');
+      }
+      expect(pass({ closed: true, closeMember: true, ...reply })[0]?.ok).toBe(
+        true,
+      );
+      expect(subject(train)?.state).toBe(final);
+      if (reply && 'ordinary' in reply)
+        expect(subject('pr:2073')?.state).toBe('closed');
+      expect(subject(member)?.state).toBe(final);
+      expect(subject(member)?.fields.merged).toBe(final === 'landed');
+      if (final === 'landed')
+        expect(subject(member)?.fields.fixedIssues).toEqual([71]);
     },
   );
 
