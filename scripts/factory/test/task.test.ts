@@ -314,6 +314,82 @@ describe('crewmill-task', () => {
     ]);
   });
 
+  test('the relay refuses shell, builder, other audiences and goal approvals', () => {
+    const { task, paths, as } = setup('lead');
+    const goal = 'goal-41-aaaaaaaaaaaa';
+    for (const slug of [goal, 'routine', 'desk']) {
+      expect(
+        task(
+          'decision',
+          slug,
+          '--question',
+          'Proceed?',
+          '--summary',
+          'Check today.',
+          '--for',
+          slug === 'desk' ? 'lead' : 'owner',
+        ),
+      ).toBe(0);
+    }
+    const relay = (slug: string) => [
+      'resolve',
+      slug,
+      '--relayed',
+      '--answer',
+      'yes',
+    ];
+    expect(task(...relay(goal))).toBe(1);
+    expect(
+      run(['resolve', goal, '--answer', 'yes'], {
+        paths,
+        env: {},
+        ownerShell: true,
+        out: () => {},
+        err: () => {},
+      }),
+    ).toBe(1);
+    expect(task(...relay('desk'))).toBe(1);
+    expect(
+      as(
+        'platform',
+        'b1b75648-9528-445d-b6e5-d61790acb7e6',
+      )(...relay('routine')),
+    ).toBe(1);
+    expect(
+      run(relay('routine'), {
+        paths,
+        env: {},
+        ownerShell: true,
+        out: () => {},
+        err: () => {},
+      }),
+    ).toBe(1);
+    expect(task('withdraw', 'routine', '--reason', 'old', '--relayed')).toBe(2);
+    expect(current(paths).asks_open).toHaveLength(3);
+    const send = vi.fn(() => {
+      expect(existsSync(paths.lock)).toBe(true);
+      return true;
+    });
+    const stale = current(paths);
+    expect(
+      ownerInbox(stale).find((item) => item.id === goal)?.command,
+    ).toContain('send lead');
+    const now = new Date('2026-12-03T12:00:00Z');
+    expect(task('resolve', 'routine', '--answer', 'done', '--relayed')).toBe(0);
+    remindLead(paths, stale, now, send);
+    remindLead(paths, stale, now, send);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(existsSync(paths.lock)).toBe(false);
+    expect(send).toHaveBeenCalledWith(expect.stringContaining('ask:' + goal));
+    expect(send).not.toHaveBeenCalledWith(expect.stringContaining('resolve '));
+    expect(send).not.toHaveBeenCalledWith(expect.stringContaining('routine'));
+    expect(
+      Object.values(current(paths).subjects).find(
+        (s) => s.kind === 'ref' && s.id.startsWith('inbox-r-'),
+      )?.updated,
+    ).toBe('2026-12-03T12:00:00Z');
+  });
+
   test('one migration notice for previously displayed holds and one reminder per stale item', () => {
     const { paths, task } = setup('lead');
     for (const subject of ['issue:41', 'issue:42']) {
@@ -393,7 +469,17 @@ describe('crewmill-task', () => {
   });
 
   test('owner hold follows the desk field', () => {
-    const { paths } = setup();
+    const { paths, as, task } = setup();
+    expect(task('blocked', 'issue:42', 'Review', '--for', 'owner')).toBe(2);
+    expect(
+      as('lead', '12345678-1234-4234-8234-123456789abc')(
+        'blocked',
+        'pr:42',
+        'Review',
+        '--for',
+        'owner',
+      ),
+    ).toBe(2);
     record(paths, () => ({
       by: 'collector:backlog',
       subject: 'issue:42',

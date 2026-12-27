@@ -792,7 +792,8 @@ At upgrade, existing holds go to the lead and the routed watch lists the ones da
 After an owner reply in chat, the lead records it with `crewmill-task resolve <slug> --relayed --answer "<answer>"`.
 Use the option ID for a choice and add `--text "<details>"` for other.
 The log records the lead's identity and marks the answer as an unverified relay.
-Approvals requiring verification keep their existing authorization path.
+For a goal approval, the owner signs the design head on the dashboard.
+The lead cannot relay a goal approval or an approval-class answer.
 For an obsolete question use `crewmill-task withdraw <slug> --reason "<why>"`.
 The routed watch reminds the lead once per owner item open for 24 hours, with the applicable commands, and retries a failed delivery.
 

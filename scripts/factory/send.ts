@@ -125,17 +125,32 @@ export function recipientProblem(
   unloaded?: (id: string) => string | null,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
+  return checkRecipient(agents, id, role, unloaded, env)?.problem ?? null;
+}
+
+function checkRecipient(
+  agents: unknown,
+  id: string,
+  role: Role,
+  unloaded: ((id: string) => string | null) | undefined,
+  env: NodeJS.ProcessEnv,
+): { problem: string; unavailable?: boolean } | null {
   if (!Array.isArray(agents))
-    return "the agent runtime's session list could not be read";
+    return { problem: "the agent runtime's session list could not be read" };
   const agent = (agents as Listed[]).find((one) => one?.id === id);
   if (!agent)
-    return `${id.slice(0, 8)} is not listed by the agent runtime (archived, or the roster lags a recycle)`;
+    return {
+      problem: `${id.slice(0, 8)} is not listed by the agent runtime (archived, or the roster lags a recycle)`,
+      unavailable: true,
+    };
   const label = ROLE_LABEL[role];
   if (
     label !== undefined &&
     (agent.labels?.team !== PROJECT.team || agent.labels?.role !== label)
   )
-    return `${id.slice(0, 8)} does not carry the ${PROJECT.team} team and ${label} role label`;
+    return {
+      problem: `${id.slice(0, 8)} does not carry the ${PROJECT.team} team and ${label} role label`,
+    };
   if (role === 'lead') {
     const team = agent.labels?.team;
     const deskRole = agent.labels?.role;
@@ -144,11 +159,11 @@ export function recipientProblem(
         (team !== undefined || env.FACTORY_PROJECT_ID)) ||
       (deskRole !== undefined && deskRole !== 'lead')
     )
-      return `${id.slice(0, 8)} is not a lead session of the ${PROJECT.team} team`;
+      return {
+        problem: `${id.slice(0, 8)} is not a lead session of the ${PROJECT.team} team`,
+      };
   }
   if (agent.status !== 'closed') return null;
-  if (!unloaded)
-    return `${id.slice(0, 8)} is closed: a message would revive it`;
   const awake = (agents as Listed[]).find(
     (one) =>
       one?.status !== 'closed' &&
@@ -156,8 +171,16 @@ export function recipientProblem(
       one.labels.role === (label ?? 'lead'),
   );
   if (awake)
-    return `${id.slice(0, 8)} is closed and the roster lags a recycle: ${String(awake.id).slice(0, 8)} is awake`;
-  return unloaded(id);
+    return {
+      problem: `${id.slice(0, 8)} is closed and the roster lags a recycle: ${String(awake.id).slice(0, 8)} is awake`,
+    };
+  if (!unloaded)
+    return {
+      problem: `${id.slice(0, 8)} is closed: a message would revive it`,
+      unavailable: true,
+    };
+  const problem = unloaded(id);
+  return problem ? { problem } : null;
 }
 
 /**
@@ -340,7 +363,7 @@ export function sendToRole(
   }
   if (!id)
     return fail(1, `the factory roster has no ${name} in its roster`, true);
-  const problem = recipientProblem(
+  const refusal = checkRecipient(
     agents,
     id,
     role,
@@ -349,8 +372,12 @@ export function sendToRole(
       : (unloaded) => reloadProblem(deps.run, unloaded, runtime),
     deps.env,
   );
-  if (problem)
-    return fail(1, `not sent to ${name}: ${problem}`, Array.isArray(agents));
+  if (refusal)
+    return fail(
+      1,
+      `not sent to ${name}: ${refusal.problem}`,
+      refusal.unavailable,
+    );
   const context =
     role === 'lead' && id === named ? (deps.deskContext?.(id) ?? '') : '';
   // A verified current lead session's message to a builder (including a second

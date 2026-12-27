@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Paths } from './log.ts';
 import { record, recordBatch } from './state.ts';
 import { PRODUCT_REPO } from './project.ts';
-import type { AskOption } from './schema.ts';
+import { requiresVerifiedAnswer, type AskOption } from './schema.ts';
 
 export interface OwnerItem {
   id: string;
@@ -126,7 +126,7 @@ export function ownerInbox(
         approval: typeof f.approval === 'string' ? f.approval : undefined,
         answerKind: String(f.answer_kind),
         links: typeof f.context === 'string' ? [...links, f.context] : links,
-        command: f.approval
+        command: requiresVerifiedAnswer(s.id, f.approval)
           ? 'crewmill send lead "Please arrange verified approval for ask:' +
             s.id +
             '"'
@@ -190,6 +190,30 @@ export function remindLead(
   now: Date,
   deliver: (message: string) => boolean,
 ) {
+  if (!leadNotice(state, now)) return;
+  const failure = 'Lead reminder delivery failed';
+  const result = recordBatch(
+    paths,
+    (current) => {
+      const notice = leadNotice(current, now);
+      if (!notice) return { skip: 'nothing due' };
+      return {
+        drafts: notice.pending.map((subject) => ({
+          by: 'collector:inbox',
+          subject,
+          op: 'note' as const,
+          note: 'Lead notified.',
+        })),
+        beforeWrite: () => (deliver(notice.message) ? undefined : failure),
+      };
+    },
+    { now: () => now },
+  );
+  if (!result.written && result.refused && result.reason !== failure)
+    throw new Error(result.reason);
+}
+
+function leadNotice(state: import('./fold.ts').FactoryState, now: Date) {
   const pending: string[] = [];
   const migrated: string[] = [];
   const overdue: string[] = [];
@@ -230,7 +254,7 @@ export function remindLead(
           item.id +
           ' after the owner replies.',
       );
-    else if (!ask || item.approval)
+    else if (!ask || requiresVerifiedAnswer(s.id, s.fields.approval))
       overdue.push(id + ': arrange verified completion with the owner.');
     else
       overdue.push(
@@ -252,17 +276,5 @@ export function remindLead(
     );
   if (overdue.length)
     notice.push('Owner items open for at least 24 hours:', ...overdue);
-  if (!deliver(notice.join('\n'))) return;
-  const result = recordBatch(paths, (current) => {
-    const drafts = pending
-      .filter((subject) => !current.subjects[subject])
-      .map((subject) => ({
-        by: 'collector:inbox',
-        subject,
-        op: 'note' as const,
-        note: 'Lead notified.',
-      }));
-    return drafts.length ? { drafts } : { skip: 'already reminded' };
-  });
-  if (!result.written && result.refused) throw new Error(result.reason);
+  return { pending, message: notice.join('\n') };
 }

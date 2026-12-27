@@ -20,6 +20,7 @@ import {
   stateAllowed,
   type Kind,
   type Writer,
+  requiresVerifiedAnswer,
 } from './schema.ts';
 import { isBuilderRole, PRODUCT_REPO, TASK_PROJECT } from './project.ts';
 import { narrowsWait } from './dependency-ref.ts';
@@ -512,7 +513,7 @@ export function applyEvent(
         writer.type !== 'agent' ||
         writer.role !== 'lead' ||
         existing.fields.for !== 'owner' ||
-        existing.fields.approval !== undefined
+        requiresVerifiedAnswer(existing.id, existing.fields.approval)
       )
         return ['only the lead can relay routine owner answers'];
       existing.fields.answered_via = 'lead-relay';

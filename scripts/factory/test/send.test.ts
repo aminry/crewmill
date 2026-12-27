@@ -781,6 +781,28 @@ describe('crewmill send <role> <message>', () => {
     ).toBeUndefined();
   });
 
+  test('desk identity and inspection errors do not authorize fallback', () => {
+    const closed = session(ID.lead, 'lead', 'closed');
+    for (const agents of [
+      [session(ID.lead, 'lead', 'idle', 'different')],
+      [session(ID.lead, 'security')],
+      [closed, session(ID.retired, 'lead')],
+    ]) {
+      const result = setup({ agents, skipUnloaded: true }).send(
+        'lead',
+        'OWNER: Proceed?',
+      );
+      expect(result.code).toBe(1);
+      expect(result.unavailable).toBeUndefined();
+    }
+    const result = setup({
+      agents: [closed],
+      inspect: { code: 1, stdout: '' },
+    }).send('lead', 'OWNER: Proceed?');
+    expect(result.code).toBe(1);
+    expect(result.unavailable).toBeUndefined();
+  });
+
   test('skipUnloaded refuses a closed recipient without inspecting or reloading it', () => {
     const t = setup({ skipUnloaded: true });
     const result = t.send('g6', 'check-in');

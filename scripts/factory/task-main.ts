@@ -105,6 +105,7 @@ import {
   ROLES,
   stamp,
   type Writer,
+  requiresVerifiedAnswer,
 } from './schema.ts';
 import {
   current,
@@ -1222,7 +1223,10 @@ export function run(argv: string[], io: Io): number {
               found.fields.for !== 'owner')
           )
             return { refuse: 'Only the lead can relay an owner answer' };
-          if ((io.ownerShell || relayed) && found.fields.approval !== undefined)
+          if (
+            (io.ownerShell || relayed) &&
+            requiresVerifiedAnswer(found.id, found.fields.approval)
+          )
             return {
               refuse: 'This approval requires verified owner authorization',
             };

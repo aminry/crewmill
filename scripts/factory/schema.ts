@@ -700,6 +700,12 @@ export const APPROVALS = [
   'standing-exception',
 ] as const;
 
+// Goal approval asks bind an issue and design head (goal/approve.ts).
+// They need a dashboard signature and therefore omit the approval class.
+export function requiresVerifiedAnswer(id: string, approval: unknown) {
+  return approval !== undefined || /^goal-[0-9]+-[a-f0-9]{12}$/i.test(id);
+}
+
 export interface AskOption {
   id: string;
   label: string;
