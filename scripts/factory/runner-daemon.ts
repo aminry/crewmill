@@ -643,10 +643,14 @@ export function serve(home: string) {
     background,
   );
   // A launch must not acquire a cache path between the ownership check and eviction.
-  // Keep mutations ordered, but let turn control bypass the queue.
+  // Relay reset only touches relay.sock and must beat the SSH timeout.
   let tail = Promise.resolve();
   async function handle(request: Request) {
-    if (['poll', 'batch', 'signal', 'hello', 'leaders'].includes(request.op))
+    if (
+      ['poll', 'batch', 'signal', 'hello', 'leaders', 'relay-reset'].includes(
+        request.op,
+      )
+    )
       return dispatch(request);
     const result = tail.then(() => dispatch(request));
     tail = result.then(

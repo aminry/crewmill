@@ -3,8 +3,10 @@ import { serve, privateHome } from '../runner-daemon.ts';
 import {
   lstatSync,
   readFileSync,
+  renameSync,
   symlinkSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { it, expect, vi } from 'vitest';
@@ -489,7 +491,7 @@ it('a stop delivered before a delayed launch fences the key', () => {
 });
 
 it.each(['git', 'work'])(
-  'serves poll and signal during %s',
+  'serves poll, signal and relay reset during %s',
   async (op) => {
     const home = realpathSync(testTempDir('io-'));
     const turn = { session: 'busy', n: 1 };
@@ -505,10 +507,21 @@ it.each(['git', 'work'])(
       writeFileSync(join(home, 'sessions', turn.session, 'last'), '1');
       mkdirSync(tree, { recursive: true });
       writeFileSync(oldest, 'old');
+      utimesSync(oldest, 1, 1);
       for (let i = 0; i < 1500; i++)
         writeFileSync(join(tree, String(i)), 'data');
       vi.stubEnv('RUNNER_BUDGET_GB', '1e-9');
     }
+    // Move the socket before close so Node cannot unlink it on cleanup.
+    const path = join(home, 'relay.sock');
+    const stale = createServer().listen(join(home, 'old.sock'));
+    await once(stale, 'listening');
+    try {
+      renameSync(join(home, 'old.sock'), path);
+    } finally {
+      stale.close();
+    }
+    expect(lstatSync(path).isSocket()).toBe(true);
     const server = serve(home);
     vi.unstubAllEnvs();
     const connect = () => createConnection(join(home, 'runner.sock'));
@@ -574,12 +587,13 @@ it.each(['git', 'work'])(
         socket.end();
         expect(existsSync(tree)).toBe(true);
       }
-      const poll = await request({ op: 'poll', turn, output: 0, stderr: 0 });
-      const signal = await request({
-        op: 'signal',
-        turn: next,
-        signal: 'SIGKILL',
-      });
+      const [poll, signal, reset] = await Promise.all([
+        request({ op: 'poll', turn, output: 0, stderr: 0 }),
+        request({ op: 'signal', turn: next, signal: 'SIGKILL' }),
+        request({ op: 'relay-reset' }),
+      ]);
+      expect(reset).toEqual({ path });
+      expect(existsSync(path)).toBe(false);
       const pending = !done;
       writeFileSync(release, '');
       expect(await result).toMatchObject(
