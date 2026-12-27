@@ -2600,7 +2600,7 @@ function startSession(
   /** The session this launch replaces, if any. */
   replaces?: string,
 ):
-  | { created: string; workspace: string }
+  | { created: string; workspace: string; provider: string }
   | 'deferred'
   | 'refused'
   | 'uncertain'
@@ -2654,7 +2654,12 @@ function startSession(
       deps.out(
         `recycled ${role}: late start ${found.id.slice(0, 8)} of its launch at ${late.at}`,
       );
-      return { created: found.id, workspace: found.workspaceId! };
+      // The retried offer may now prefer a different provider.
+      return {
+        created: found.id,
+        workspace: found.workspaceId!,
+        provider: providerModel(found.provider).provider ?? entry.provider,
+      };
     }
     const until = Date.parse(late.at) + LATE_START_GRACE_MS;
     if (!listed || deps.now().getTime() < until) {
@@ -2835,7 +2840,7 @@ function startSession(
     noStart();
     return null;
   }
-  return { created, workspace };
+  return { created, workspace, provider: entry.provider };
 }
 
 const NO_REASON = 'no reason was logged';
@@ -5821,6 +5826,7 @@ function runTasks(
   closedHandoffs: ReadonlyMap<string, ClosedHandoff>,
   hardStops: ReadonlySet<string>,
   book: CostBook,
+  liveProviders: Map<string, string>,
   revivalOwed: ReadonlySet<string> = new Set(),
   leftPullOpen: LeftPullOpen = leftPullReader(readPulls),
   replacedBuilders: ReadonlyMap<string, string> = new Map(),
@@ -5919,6 +5925,7 @@ function runTasks(
         deps.out('pr-priority: the pass did not finish; the next one retries');
     }
   }
+  for (const id of archived) liveProviders.delete(id);
   if (results.includes('done')) regenerateRoster(deps);
   // The issue each listed session is on: the one it claimed, else the one it
   // was started for, so no other slot is started for it. A session this pass
@@ -6325,7 +6332,7 @@ function runTasks(
       continue;
     }
     const route = startEntry(deps, slot, router, deps.now(), inactiveRoles, {
-      builder: { issue, state, book },
+      builder: { issue, state, book, liveProviders },
       second: pick.second,
     });
     if (!route) continue;
@@ -6492,6 +6499,7 @@ function runTasks(
           : `DRY: would start a fresh ${slot} session for issue ${issue}, open a workspace (${runtimeOf(deps).describe({ kind: 'workspace.create', spec: taskWorkspaceSpec(slot, issue, deps.checkout, now, (workspaceProject(deps) ?? { id: projectIdOf(deps) }).id) })}) and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`,
       );
       started.set(slot, null);
+      liveProviders.set(slot, entry.provider);
       reserved.add(issue);
       results.push('dry');
       continue;
@@ -6623,6 +6631,7 @@ function runTasks(
     }
     const { created } = launch;
     started.set(slot, created);
+    liveProviders.set(created, launch.provider);
     noteRoute(deps, router, slot, route);
     reserved.add(issue);
     delete sightings[slot];
@@ -6700,7 +6709,12 @@ function startEntry(
     logRoute = true,
   }: {
     logRoute?: boolean;
-    builder?: { issue: string; state: FactoryState; book: CostBook };
+    builder?: {
+      issue: string;
+      state: FactoryState;
+      book: CostBook;
+      liveProviders: ReadonlyMap<string, string>;
+    };
     second?: boolean;
   } = {},
 ): (Route & { entry: Entry }) | null {
@@ -6742,6 +6756,7 @@ function startEntry(
       builder.issue,
       builder.state,
       builder.book,
+      builder.liveProviders,
       now,
     );
     if (!recommendation.entry) {
@@ -6762,6 +6777,7 @@ function builderOutcome(
   issue: string,
   state: FactoryState,
   book: CostBook,
+  liveProviders: ReadonlyMap<string, string>,
   now: Date,
   policy = router.policy.outcomes,
 ) {
@@ -6794,6 +6810,7 @@ function builderOutcome(
     now,
     policy,
     router.choice(role),
+    liveProviders.values(),
   );
 }
 
@@ -7857,6 +7874,20 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     leftPullOpen,
   );
   if (hardStops.result) return hardStops.result;
+  // Rebuild from this project's listing each tick. A finished session can
+  // still be visible while its archive propagates. Count its cost row only.
+  const liveProviders = new Map<string, string>();
+  const transfers = readReplaced(deps);
+  for (const agent of listed) {
+    if (
+      !builderSession(agent) ||
+      Object.hasOwn(book.finished, agent.id) ||
+      newestSuccessor(transfers, agent.id, listed)
+    )
+      continue;
+    const { provider } = providerModel(agent.provider);
+    if (provider) liveProviders.set(agent.id, provider);
+  }
   const replacedBuilders = new Map<string, string>();
   const replacedArchived = new Set<string>();
   const dryReplaced = new Set<string>();
@@ -8507,6 +8538,10 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     // A replacement already promised a particular account for a limit or
     // handover. Report the comparison without redirecting that transfer.
     if (slot && taskIssue) {
+      // Compare a transfer with its predecessor removed. A failed start
+      // must leave the original session in the next comparison.
+      const others = new Map(liveProviders);
+      others.delete(agent.id);
       const comparison = builderOutcome(
         route,
         router,
@@ -8514,6 +8549,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         taskIssue,
         state,
         book,
+        others,
         now,
         {
           ...router.policy.outcomes,
@@ -8562,7 +8598,10 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       deps.out(
         `DRY: would archive ${agent.id.slice(0, 8)}, open a workspace (${runtimeOf(deps).describe({ kind: 'workspace.create', spec: workspaceSpec(role, inspected.Cwd, (workspaceProject(deps) ?? { id: projectIdOf(deps) }).id) })}) and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`,
       );
-      if (slot) dryReplaced.add(agent.id);
+      if (slot) {
+        dryReplaced.add(agent.id);
+        liveProviders.set(agent.id, entry.provider);
+      }
       results.push('dry');
       continue;
     }
@@ -8652,6 +8691,9 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       `recycled ${role}: ${agent.id.slice(0, 8)} to ${created.slice(0, 8)}${archived.code === 0 ? '' : ' (archive of the old one pending: the next pass checks it again)'}`,
     );
     if (slot) {
+      // A transfer supersedes the old start even if its archive needs a retry.
+      liveProviders.delete(agent.id);
+      liveProviders.set(created, started.provider);
       replacedBuilders.set(role, created);
       if (archived.code === 0) replacedArchived.add(agent.id);
       replacements.push({
@@ -8701,6 +8743,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     closedHandoffs,
     hardStops.handled,
     book,
+    liveProviders,
     revivalOwed,
     leftPullOpen,
     replacedBuilders,

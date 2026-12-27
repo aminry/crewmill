@@ -1504,6 +1504,23 @@ describe('builder outcomes', () => {
       outcomeRoute(limited, history, '410', kind, NOW, on).entry,
     ).toBeNull();
   });
+  test('a live start fills the floor without supplying a model sample', () => {
+    const policy = { ...on, providers: { [first.provider]: { floorPct: 60 } } };
+    const result = outcomeRoute(
+      route,
+      history,
+      '410',
+      kind,
+      NOW,
+      policy,
+      null,
+      [first.provider],
+    );
+    // Three of five meets the floor, so the better measured rate wins.
+    expect(result.entry).toEqual(other);
+    expect(result.reason).toContain('0.250 landed/$ from 1');
+  });
+
   test('floor and ceiling precede both scoring and exploration', () => {
     for (const explorationPct of [1, 100]) {
       for (const providers of [

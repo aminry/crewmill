@@ -2435,7 +2435,9 @@ Exploration picks the least sampled eligible model, with a stable draw for each 
 The router considers the first reviewed model per eligible account, applying the builder's hard limits and last-resort rules first.
 It checks projected provider shares against ceilings before preferring accounts within quota target and then gives the largest floor shortfall priority.
 Shares count archived tasks with routing data and a known provider across this project's cost book, including tasks with missing prices.
-Concurrent starts can see the same history until they archive.
+Each pass also counts this project's live builder sessions by session ID and adds each confirmed start on its actual provider before routing the next offer.
+A transfer replaces its predecessor and an archived task counts through its cost record alone.
+Only archived tasks supply model scores.
 A zero ceiling excludes the provider.
 When no eligible provider has room even after rounding its allowance up to a whole session, dry mode logs the fallback and active mode waits.
 If whole tasks cannot meet positive ceilings, the smallest excess wins until the next archive permits a closer split.
