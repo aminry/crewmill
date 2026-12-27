@@ -1,4 +1,20 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { readTaskCosts, taskCostsPath } from '../task-runner.ts';
+import { PRODUCT_REPO } from '../project.ts';
+import { readFactoryMerge } from '../status.ts';
+import {
+  appendReviewArchive,
+  reviewArchiveMonthFile,
+} from '../review-archive.ts';
+import {
+  readAllReviews,
+  readReviews,
+  withReviews,
+  compactReviews,
+} from '../review-request.ts';
+import { readRoundGrants, writeRoundGrants } from '../review-grants.ts';
+import { pullRecords, savedRepository } from '../repository-name.ts';
 import { expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { factoryPaths, appendLines } from '../log.ts';
@@ -457,4 +473,205 @@ test('a retired decision cannot hold a reused issue', () => {
   appendLines(paths, [row(8, fresh)]);
   expect(decisionIssue(current(paths).subjects[ask])).toBeNull();
   expect(current(paths).subjects['issue:8'].fields.claimed_by).toBeUndefined();
+});
+
+test('a grant, running review and recorded task head follow the repository ID across renames only', () => {
+  const paths = pathsOf();
+  const head = 'b'.repeat(40);
+  const id = '10000000-0000-4000-8000-000000000000';
+  const target = { repo: slug, number: 42, head, reviewer: 'g5' as const, id };
+  const at = now.toISOString();
+  const costs = taskCostsPath(paths.root);
+  const heads = { [`${slug}#42`]: head };
+  const book = JSON.stringify({
+    finished: {},
+    told: {},
+    backstops: {
+      [id]: {
+        slot: 'backend-a',
+        issue: '42',
+        startedAt: at,
+        checkedAt: at,
+        heads,
+      },
+    },
+  });
+  writeFileSync(costs, book);
+  const sessions = join(paths.root, 'review-sessions.json');
+  writeFileSync(
+    sessions,
+    JSON.stringify([
+      {
+        ...target,
+        proofPlan: false,
+        requestedAt: at,
+        status: 'active',
+        attempts: 1,
+      },
+    ]),
+  );
+  writeRoundGrants(
+    paths,
+    [
+      {
+        ...target,
+        reason: 'Review the new head',
+        by: 'lead:eeeeeeee',
+        grantedAt: at,
+      },
+    ],
+    now,
+  );
+  const retired = {
+    ...target,
+    id: '20000000-0000-4000-8000-000000000000',
+    proofPlan: false,
+    requestedAt: at,
+    status: 'finished',
+    attempts: 1,
+    archivedAt: at,
+  };
+  appendReviewArchive(paths.root, [retired], now, () => {});
+  const history = () =>
+    readAllReviews(paths, { pulls: { repo: PRODUCT_REPO, from: 42 } });
+  const check = (matches: boolean) => {
+    const expected = matches
+      ? [expect.objectContaining({ repo: PRODUCT_REPO, id })]
+      : [];
+    expect(readRoundGrants(paths)).toEqual(expected);
+    expect(readReviews(paths)).toEqual(expected);
+    expect(history().map((row) => row.repo)).toEqual(
+      matches ? [PRODUCT_REPO, PRODUCT_REPO] : [],
+    );
+    const notice = readTaskCosts(paths.root).backstops?.[id];
+    expect(notice?.heads).toEqual(heads);
+    expect(pullRecords(current(paths), notice!.heads!)).toEqual(
+      matches ? { [`${PRODUCT_REPO}#42`]: head } : {},
+    );
+  };
+  expect(savedRepository(paths)(PRODUCT_REPO)).toBe(PRODUCT_REPO);
+  expect(savedRepository(paths)(slug)).toBeUndefined();
+  check(false);
+  ensureRepository(paths, api(101, [item(1)]), slug, now);
+  check(false);
+  ensureRepository(paths, api(101), 'example/two', now);
+  writeSnapshot(paths, now);
+  ensureRepository(paths, api(101), PRODUCT_REPO, now);
+  check(true);
+  withReviews(paths, (_, save) => save());
+  expect(JSON.parse(readFileSync(sessions, 'utf8'))[0].repo).toBe(slug);
+  ensureRepository(paths, api(102), 'example/next', now);
+  check(false);
+  expect(savedRepository(paths)(slug)).toBeUndefined();
+  expect(savedRepository(paths)(PRODUCT_REPO)).toBeUndefined();
+  expect(readFileSync(costs, 'utf8')).toBe(book);
+  withReviews(paths, (_, save) => save());
+  ensureRepository(paths, api(101), PRODUCT_REPO, now);
+  check(true);
+});
+
+test('merge receipts follow a verified rename and stay out of a different repository', () => {
+  const paths = pathsOf();
+  const file = join(paths.root, 'factory-merge.json');
+  const receipt = {
+    repo: slug,
+    said: { '42': 'a receipt' },
+    unowned: { '42': 'builder/head' },
+  };
+  writeFileSync(file, JSON.stringify(receipt));
+  ensureRepository(paths, api(101), slug, now);
+  expect(readFactoryMerge(paths.root)).toBeNull();
+  ensureRepository(paths, api(101), PRODUCT_REPO, now);
+  expect(readFactoryMerge(paths.root)).toEqual({
+    ...receipt,
+    repo: PRODUCT_REPO,
+  });
+  ensureRepository(paths, api(102), 'example/next', now);
+  expect(readFactoryMerge(paths.root)).toBeNull();
+  expect(readFileSync(file, 'utf8')).toBe(JSON.stringify(receipt));
+});
+
+test('a name that is reused does not transfer grants or sessions of the earlier ID', () => {
+  const paths = pathsOf();
+  const oldTime = new Date(now.getTime() + 300);
+  const newer = new Date('2025-03-02T12:00:00Z');
+  const first = '30000000-0000-4000-8000-000000000000';
+  const second = '40000000-0000-4000-8000-000000000000';
+  const target = {
+    repo: PRODUCT_REPO,
+    number: 42,
+    head: 'a'.repeat(40),
+    reviewer: 'g5' as const,
+  };
+  ensureRepository(paths, api(101), PRODUCT_REPO, oldTime);
+  const grants = [
+    {
+      ...target,
+      id: first,
+      reason: 'Another round',
+      by: 'lead:eeeeeeee',
+      grantedAt: oldTime.toISOString(),
+    },
+  ];
+  writeRoundGrants(paths, grants, oldTime);
+  const live = join(paths.root, 'review-sessions.json');
+  const active = { ...target, proofPlan: false, status: 'active', attempts: 1 };
+  writeFileSync(
+    live,
+    JSON.stringify([
+      { ...active, id: first, requestedAt: oldTime.toISOString() },
+    ]),
+  );
+  expect(readReviews(paths)).toHaveLength(1);
+  ensureRepository(paths, api(102), 'example/new', now);
+  expect(readReviews(paths)).toEqual([]);
+  ensureRepository(paths, api(102), PRODUCT_REPO, newer);
+  expect(readRoundGrants(paths)).toEqual([]);
+  expect(readReviews(paths)).toEqual([]);
+  const latest = new Date(newer.getTime() + 1000).toISOString();
+  withReviews(paths, (rows, save) => {
+    rows.push({ ...active, status: 'active', id: second, requestedAt: latest });
+    save();
+  });
+  expect(readReviews(paths).map((row) => row.id)).toEqual([second]);
+  expect(savedRepository(paths)(PRODUCT_REPO)).toBeUndefined();
+  expect(
+    savedRepository(paths)(PRODUCT_REPO, oldTime.toISOString()),
+  ).toBeUndefined();
+  expect(savedRepository(paths)(PRODUCT_REPO, latest)).toBe(PRODUCT_REPO);
+});
+
+test('compacting a renamed session retains the original archive key', () => {
+  const paths = pathsOf();
+  ensureRepository(paths, api(101), slug, now);
+  ensureRepository(paths, api(101), PRODUCT_REPO, now);
+  const at = now.toISOString();
+  const archived = {
+    repo: slug,
+    number: 42,
+    reviewer: 'g5',
+    head: 'a'.repeat(40),
+    proofPlan: false,
+    status: 'finished',
+    attempts: 1,
+    id: '50000000-0000-4000-8000-000000000000',
+    requestedAt: at,
+    archivedAt: at,
+  };
+  writeFileSync(
+    join(paths.root, 'review-sessions.json'),
+    JSON.stringify([archived]),
+  );
+  expect(
+    compactReviews(paths, new Date(now.getTime() + 1000), { olderThanMs: 0 }),
+  ).toBe(1);
+  expect(
+    readFileSync(
+      join(paths.root, reviewArchiveMonthFile(at.slice(0, 7))),
+      'utf8',
+    ),
+  ).toBe(JSON.stringify(archived) + '\n');
+  expect(
+    readAllReviews(paths, { pulls: { repo: PRODUCT_REPO, from: 42 } })[0]?.repo,
+  ).toBe(PRODUCT_REPO);
 });

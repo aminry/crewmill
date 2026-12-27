@@ -243,6 +243,15 @@ describe('attribution rules and metrics', () => {
     // - fff11111 (gpt-6.2-sol, platform): started issue 14 (flaky) at 01:00, orphaned with no end & not seen since 01:00 (>4h before 12:00 -> dead, 0 hours, issue left open -> handed: open).
     // - ggg11111 (reviewer, non-builder): must be ignored!
     writeJsonl(join(home, 'events.jsonl'), [
+      ...['acme/prior', config.product.repo].map((slug, i) => ({
+        ...ev(
+          `2026-11-10T01:00:0${i}Z`,
+          'collector:repository',
+          'collector:repository',
+        ),
+        op: 'repository',
+        fields: { id: 909, slug },
+      })),
       // Issues metadata
       ev('2026-12-18T00:00:00Z', 'collector:backlog', 'issue:10', {
         state: 'open',
@@ -431,7 +440,7 @@ describe('attribution rules and metrics', () => {
     writeJsonl(join(home, 'review-sessions-archive-2026-12.jsonl'), [
       {
         id: 'rev-2',
-        repo: 'acme/shop',
+        repo: 'acme/prior',
         number: 500,
         reviewer: 'g5',
         proofPlan: false,
