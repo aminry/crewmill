@@ -12,6 +12,7 @@ import {
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
+import { projectFixture } from './project-fixture.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
 const source = join(import.meta.dirname, '..');
@@ -201,7 +202,7 @@ test('a deleted high number leaves the whole tick running through landing and me
   const result = run(undefined, 0, {
     FACTORY_TEST_OVERHANG: new URL('../repository-boundary.ts', import.meta.url)
       .href,
-    FACTORY_TEST_CHECKOUT: join(source, '../..'),
+    FACTORY_TEST_CHECKOUT: projectFixture(join(home, 'tick-project')),
   });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toContain('unmoved');
