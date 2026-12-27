@@ -63,6 +63,7 @@ export interface SubjectState {
   links: string[];
   notes: number;
   /** The issue selected by the opening event, before any later note adds links. */
+  foreignDecision?: boolean;
   askIssue?: string | null;
   issueAnswer?: IssueAnswer;
 }
@@ -87,6 +88,18 @@ export interface DeploymentSettings {
 }
 
 export interface FactoryState {
+  boundary?: {
+    id: number;
+    slug: string;
+    cut?: string;
+    recorded?: string;
+    line?: number;
+  };
+  archives?: {
+    cut: string;
+    line: number;
+    subjects: Record<string, SubjectState>;
+  }[];
   deploymentSettings?: DeploymentSettings;
   /** Product repository slug (`owner/repo`) written into state.json by writeSnapshot. */
   repository?: string;
@@ -203,6 +216,7 @@ export interface CheckedRevocation extends Pick<
 }
 
 export interface FoldOptions {
+  retired?: boolean;
   /** 1-based line number of this event in events.jsonl. */
   line?: number;
   /**
@@ -224,7 +238,35 @@ export interface FoldOptions {
   ) => void;
 }
 
-/** Fold more lines into `state`, which it changes. */
+// A cut covers the old lines through the stated second. A new event
+// appended in the same second belongs to the next repository.
+export function cuts(lines: string[], offset = 0) {
+  const result: { cut: string; line: number }[] = [];
+  for (let i = 0; i < lines.length; ++i) {
+    const text = lines[i]!;
+    if (!text.includes('collector:repository')) continue;
+    try {
+      const event = JSON.parse(text);
+      if (
+        event?.op === 'repository' &&
+        event.fields?.cut &&
+        !eventProblem(event, true)
+      )
+        result.push({ cut: String(event.fields.cut), line: offset + i + 1 });
+    } catch {
+      // The ordinary replay reports malformed rows.
+    }
+  }
+  return result;
+}
+
+export function reportSubjects(state?: FactoryState) {
+  return [
+    state?.subjects ?? {},
+    ...(state?.archives ?? []).map((row) => row.subjects),
+  ];
+}
+
 export function foldLines(
   state: FactoryState,
   lines: string[],
@@ -239,6 +281,16 @@ export function foldLines(
     else cachedKeys = loadOwnerKeysFromGit().keys;
     return cachedKeys;
   };
+  const retiredLogs = cuts(lines, state.log_lines).map((row) => ({
+    ...row,
+    archive: emptyState(),
+  }));
+  if (retiredLogs.length)
+    state.archives = retiredLogs.map(({ cut, line, archive }) => ({
+      cut,
+      line,
+      subjects: archive.subjects,
+    }));
   for (const text of lines) {
     state.log_lines += 1;
     const line = state.log_lines;
@@ -257,7 +309,19 @@ export function foldLines(
       options.onProblem?.('malformed', { line, reason: invalid }, raw);
       continue;
     }
-    for (const reason of applyEvent(state, raw as FactoryEvent, {
+    const event = raw as FactoryEvent;
+    const retired = retiredLogs.find(
+      (row) => line < row.line && Date.parse(event.ts) <= Date.parse(row.cut),
+    );
+    const target =
+      retired &&
+      /^(?:(?:pr|issue|train):|incident:(?:main-safety-attribution|ci-selection-miss)-)/.test(
+        event.subject,
+      )
+        ? retired.archive
+        : state;
+    for (const reason of applyEvent(target, event, {
+      retired: !!retired,
       line,
       ownerKeys: getOwnerKeys,
       ownerRevocations: options.ownerRevocations,
@@ -367,7 +431,28 @@ export function applyEvent(
     return ignored;
   }
 
-  const existing = state.subjects[event.subject];
+  if (event.op === 'repository') {
+    const { id, slug, cut } = event.fields as {
+      id: number;
+      slug: string;
+      cut?: string;
+    };
+    state.boundary = {
+      ...state.boundary,
+      id,
+      slug,
+      ...(cut ? { cut, recorded: event.ts, line: options.line } : {}),
+    };
+    return [];
+  }
+  const previous = state.subjects[event.subject];
+  const existing =
+    previous?.state === 'landed' &&
+    kind === 'pr' &&
+    event.by === 'collector:github' &&
+    event.fields?.github_open === true
+      ? undefined
+      : previous;
   if (event.op === 'withdraw') {
     // An ask overtaken by events leaves Needs you without an answer that was
     // never given: only the lead withdraws, and it is recorded as withdrawn.
@@ -419,7 +504,11 @@ export function applyEvent(
       return [`${event.subject} takes only the answer "ack"`];
     if (kindOf === 'text' && !answer.trim())
       return [`${event.subject} needs non-empty answer text`];
-    const issue = decisionIssue(existing);
+    // A signed or relayed answer must name the original opening even when
+    // its issue has retired. Keep the scheduling filter on the ask itself.
+    const issue = existing.foreignDecision
+      ? existing.askIssue
+      : decisionIssue(existing);
     const destination =
       writer.type === 'owner'
         ? (event.fields?.passkey as PasskeyField | undefined)?.issue
@@ -583,6 +672,8 @@ export function applyEvent(
 
   if (event.op === 'ask') {
     subject.askIssue = linkedIssue(event.links);
+    if (subject.askIssue && options.retired) subject.foreignDecision = true;
+    else delete subject.foreignDecision;
     const instance =
       options.line !== undefined
         ? options.line

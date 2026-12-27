@@ -34,6 +34,9 @@ export default {
     const mode = (
       rest.includes('--dry') && env === 'on' ? 'dry' : env
     ) as RecycleDeps['mode'];
+    const { requireVerifiedRepository } =
+      await import('../repository-boundary.ts');
+    if (mode === 'on') requireVerifiedRepository(paths);
     const checkout = join(program, PRODUCT.checkoutFromProgram);
     const { configuredRuntimeKind } = await import('../runtime/settings.ts');
     const { sharedRoot } = await import('../log.ts');

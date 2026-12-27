@@ -33,7 +33,11 @@ export function routingFacts(
   start: number,
   end: number,
 ) {
-  const task = issue ? state.subjects['issue:' + issue]?.fields : undefined;
+  const archiveAt = (time: number) =>
+    state.archives?.find((row) => time <= Date.parse(row.cut));
+  const period = archiveAt(start);
+  const subjects = period?.subjects ?? state.subjects;
+  const task = issue ? subjects['issue:' + issue]?.fields : undefined;
   // Collector observations are deltas. Replay context even before the session.
   const pulls = new Map<
     string,
@@ -73,6 +77,7 @@ export function routingFacts(
     )
       continue;
     const time = Date.parse(event.ts);
+    if (archiveAt(time) !== period) continue;
     if (!(time <= end)) continue;
     const f = event.fields ?? {};
     const pull = pulls.get(event.subject) ?? { closes: false, fixed: false };
@@ -128,11 +133,7 @@ export function routingFacts(
           files.add(path);
     if (!landedAt && (event.state === 'landed' || f.merged === true))
       landedAt =
-        [
-          f.landed_at,
-          state.subjects[event.subject]?.fields.landed_at,
-          event.ts,
-        ].find(
+        [f.landed_at, subjects[event.subject]?.fields.landed_at, event.ts].find(
           (value) =>
             typeof value === 'string' &&
             Date.parse(value) >= start &&

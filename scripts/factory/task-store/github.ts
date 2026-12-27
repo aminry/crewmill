@@ -1188,3 +1188,58 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
 
   return store;
 }
+
+/** Doctor compares the numbers of both kinds, including pull requests which a
+ * task store deliberately drops. This is one page of its read-only listing. */
+export function openRepositoryPage(
+  run: Runner,
+  repo: string,
+  page: number,
+): { number: number; pull_request?: object }[] {
+  const response = run('gh', [
+    'api',
+    `repos/${repo}/issues?state=open&per_page=100&page=${page}`,
+  ]);
+  if (response.code !== 0) throw new Error('Could not check open GitHub items');
+  const items: unknown = JSON.parse(response.stdout);
+  if (!Array.isArray(items)) throw new Error('Unreadable open GitHub items');
+
+  if (
+    !items.every((row) => Number.isSafeInteger(row?.number) && row.number > 0)
+  )
+    throw new Error('Missing GitHub item number');
+  return items;
+}
+
+export interface Item {
+  number: number;
+  created_at: string;
+  pull_request?: unknown;
+  state: string;
+}
+export function allItems(run: Runner, slug: string) {
+  const items = new Map<number, Item>();
+  // Issues includes pull requests. A final short page and distinct
+  // numbers prove that the traversal finished without looping or overlapping.
+  for (let page = 1; ; page++) {
+    const rows = json<Item[]>(run, 'gh', [
+      'api',
+      `repos/${slug}/issues?state=all&sort=created&direction=asc&per_page=100&page=${page}`,
+    ]);
+    if (!Array.isArray(rows) || rows.length > 100)
+      throw new Error('Incomplete repository listing');
+    for (const row of rows) {
+      if (
+        !Number.isSafeInteger(row.number) ||
+        row.number < 1 ||
+        items.has(row.number) ||
+        !Number.isFinite(Date.parse(row.created_at)) ||
+        !['open', 'closed'].includes(row.state)
+      )
+        throw new Error('Incomplete repository listing');
+
+      items.set(row.number, row);
+    }
+    if (rows.length < 100) return items;
+  }
+}

@@ -1,3 +1,4 @@
+import { reportSubjects } from './fold.ts';
 // The daily cost report (phase2-plan.md section 8, step 6): dollars by role and
 // per merged pull request, from Paseo's own metrics, and tokens by billing class
 // from the session transcripts, Codex's and Antigravity's priced
@@ -518,7 +519,9 @@ export function dayReport(
   }
   const landedBy = new Map<string, number>();
   let landed = 0;
-  for (const subject of Object.values(state.subjects)) {
+  for (const subject of reportSubjects(state).flatMap((subjects) =>
+    Object.values(subjects),
+  )) {
     if (subject.kind !== 'pr' || subject.state !== 'landed') continue;
     const landedAt = subject.fields.landed_at;
     const when =

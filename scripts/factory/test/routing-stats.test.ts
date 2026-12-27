@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { emptyState } from '../fold.ts';
+import { foldLines, emptyState } from '../fold.ts';
 import {
   routingFacts,
   routingReport,
@@ -47,6 +47,37 @@ it('counts each observed head once and reports the archived outcome', () => {
       landedAt: at,
       paths: ['src'],
     });
+    const recorded = emptyState();
+    const move = {
+      v: 1,
+      by: 'collector:repository',
+      ts: at,
+      op: 'repository',
+      subject: 'collector:repository',
+      fields: { id: 42, slug: 'example/after', cut: at },
+    };
+    const after = {
+      ...event,
+      ts: '2026-01-02T00:00:00Z',
+      fields: { ...event.fields, routingPaths: ['later'] },
+    };
+    const rows = [{ ...event, v: 1, op: 'set' }, move, after].map((row) =>
+      JSON.stringify(row),
+    );
+    const separate = join(root, 'periods.jsonl');
+    writeFileSync(separate, rows.join('\n') + '\n');
+    foldLines(recorded, rows);
+    expect(
+      routingFacts(
+        { root, log: separate, state: '', lock: '' },
+        recorded,
+        '1',
+        session,
+        'platform',
+        0,
+        Date.parse(after.ts),
+      ).paths,
+    ).toEqual(['src']);
     const task = {
       slot: 'backend',
       issue: '1',

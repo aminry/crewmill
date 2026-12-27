@@ -48,6 +48,9 @@ export default {
       });
     const steps = passSteps();
     // The commands the pass runs report no steps of their own.
+    const { requireVerifiedRepository } =
+      await import('../repository-boundary.ts');
+    requireVerifiedRepository(paths);
     delete process.env[PASS_STEP_FD];
     const run = timedRunner(realRunner, steps, COMMAND_TIMEOUT);
     steps.during('reviews pass', STEP_LIMIT, () =>

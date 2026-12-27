@@ -1,4 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mergifyLanded } from '../mergify-landed.ts';
+import {
+  utimesSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -504,7 +511,102 @@ describe('verifyMergifySpine', () => {
   });
 });
 
+test('a landing receipt from between a move and its discovery cannot suppress the reused pull', () => {
+  const h = harness(stackedWorld());
+  const time = (minutes: number) => new Date(NOW.getTime() + minutes * 60000);
+  const cut = time(-10).toISOString().replace('.000Z', 'Z');
+  const result = record(
+    h.paths,
+    () => ({
+      by: 'collector:repository',
+      subject: 'collector:repository',
+      op: 'repository',
+      fields: { id: 64, slug: PRODUCT.repo, cut },
+    }),
+    { now: () => time(-2) },
+  );
+  expect(result.written, result.written ? '' : result.reason).toBe(true);
+  const file = join(h.paths.root, 'mergify-landed.json');
+  writeFileSync(
+    file,
+    JSON.stringify({
+      done: [DRAFT],
+      announced: [DRAFT],
+      watermark: time(-3).getTime(),
+    }),
+  );
+  utimesSync(file, time(-4), time(-4));
+  const run: Runner = (cmd, args) => {
+    if (args[1]?.includes('pulls?state=closed'))
+      return ok([
+        {
+          number: DRAFT,
+          merged_at: time(-1).toISOString(),
+          updated_at: time(-1).toISOString(),
+        },
+      ]);
+    if (args[1] === `repos/${REPO}/pulls/${DRAFT}`)
+      return ok({
+        number: DRAFT,
+        merged_at: time(-1).toISOString(),
+        merged_by: { login: 'example-user' },
+      });
+    return h.run(cmd, args);
+  };
+  const pass = () =>
+    mergifyLanded({
+      paths: h.paths,
+      run,
+      now: NOW,
+      write: true,
+      releaseLog: null,
+      trainLogIssue: null,
+      notify: () => true,
+      describe: () => null,
+    });
+  expect(pass().failed).toBe(false);
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  expect(saved.done).toEqual([DRAFT]);
+  expect(saved.announced).toEqual([]);
+});
 describe('requeueStackedDrafts end-to-end', () => {
+  test('a receipt rewritten since the move expires only when the upgrade records it', () => {
+    const previous = harness(stackedWorld());
+    const h = harness(stackedWorld());
+    const file = join(h.paths.root, 'queue-requeue.json');
+    const write = (seat = h) =>
+      requeueStackedDrafts({
+        stepConfig: TEST_STEP_CONFIG,
+        paths: seat.paths,
+        run: seat.run,
+        now: NOW,
+        write: true,
+        state: seat.state,
+        readAreas: () => TEST_AREAS,
+      });
+    expect(write(previous).failed).toBe(false);
+    expect(previous.posts).toHaveLength(2);
+    // Only the home moves. The API for the new repository has no earlier posts.
+    writeFileSync(
+      file,
+      readFileSync(join(previous.paths.root, 'queue-requeue.json')),
+    );
+    const at = (offset: number) => new Date(NOW.getTime() + offset * 60000);
+    utimesSync(file, at(-4), at(-4));
+    h.state.boundary = {
+      slug: 'example/current',
+      id: 15,
+      cut: at(-10).toISOString(),
+      recorded: at(-2).toISOString(),
+    };
+    h.posts.length = 0;
+    expect(write().failed).toBe(false);
+    expect(h.posts).toHaveLength(2);
+    utimesSync(file, at(-1), at(-1));
+    h.posts.length = 0;
+    expect(write().failed).toBe(false);
+    expect(h.posts).toHaveLength(0);
+  });
   test('requeues the innocent member once with one explanatory comment and bare requeue command', () => {
     const world = stackedWorld();
     const h = harness(world);

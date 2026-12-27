@@ -402,8 +402,11 @@ export function issueFacts(issue: TaskInput, blockers: string[] = []) {
       bundle_closed: bundle ? count(summary?.completed) : null,
       bundle_g6: labels.includes(LABELS.needsG6) || null,
       issue_closed_as:
-        taskItem.stateReason === 'completed' ? 'completed' : null,
+        taskItem.state === 'closed' && taskItem.stateReason === 'completed'
+          ? 'completed'
+          : null,
       issue_closed_at:
+        taskItem.state === 'closed' &&
         typeof taskItem.closedAt === 'string' &&
         Number.isFinite(Date.parse(taskItem.closedAt))
           ? new Date(taskItem.closedAt).toISOString()

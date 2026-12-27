@@ -1,3 +1,4 @@
+import { reportSubjects } from './fold.ts';
 // Escapes: merged pull requests that later turned out to carry a problem.
 // Judging whether lighter review lets more
 // bugs through needs them counted per pull request and per review tier, and
@@ -194,34 +195,48 @@ export function escapeReport(
   start: string,
   end: string,
 ): string {
-  const pulls = landedPulls(state).filter(
-    ({ day }) => day >= start && day <= end,
-  );
-  const escapes = escapesOf(state);
+  const sources = reportSubjects(state).map((subjects) => ({
+    ...state,
+    subjects,
+  }));
+  const pulls = sources
+    .flatMap((source) => {
+      const records = escapesOf(source);
+      return landedPulls(source).map((pull) => ({
+        ...pull,
+        records: records.get(pull.number),
+      }));
+    })
+    .filter(({ day }) => day >= start && day <= end);
+
   const tiers = new Map<string, Row>();
   const weeks = new Map<string, Row>();
   const both = new Map<string, Row>();
   const total = emptyRow();
-  const tally = (row: Row, number: number) => {
+  const tally = (row: Row, records: EscapeRecords | undefined) => {
     row.landed += 1;
-    const records = escapes.get(number);
+
     if (!records) return;
     row.escaped += 1;
     for (const source of ESCAPE_SOURCES)
       if (records[source].length) row.bySource[source] += 1;
   };
-  const bump = (map: Map<string, Row>, key: string, number: number) => {
+  const bump = (
+    map: Map<string, Row>,
+    key: string,
+    records: EscapeRecords | undefined,
+  ) => {
     const row = map.get(key) ?? emptyRow();
-    tally(row, number);
+    tally(row, records);
     map.set(key, row);
   };
   for (const pull of pulls) {
     const tier = String(pull.tier ?? 'none');
     const week = weekOf(pull.day);
-    bump(tiers, tier, pull.number);
-    bump(weeks, week, pull.number);
-    bump(both, `${week}\t${tier}`, pull.number);
-    tally(total, pull.number);
+    bump(tiers, tier, pull.records);
+    bump(weeks, week, pull.records);
+    bump(both, `${week}\t${tier}`, pull.records);
+    tally(total, pull.records);
   }
 
   const lines = [
@@ -258,11 +273,11 @@ export function escapeReport(
     );
   }
 
-  const escaped = pulls.filter(({ number }) => escapes.has(number));
+  const escaped = pulls.filter((pull) => pull.records);
   lines.push('', '## Escaped pull requests', '');
   if (!escaped.length) lines.push('None in this window.');
-  for (const { number, tier } of escaped) {
-    const records = escapes.get(number)!;
+  for (const { number, tier, records } of escaped) {
+    if (!records) continue;
     const named = ESCAPE_SOURCES.filter((source) => records[source].length)
       .map((source) => `${source} ${records[source].join(', ')}`)
       .join('; ');

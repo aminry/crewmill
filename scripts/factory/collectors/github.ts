@@ -1,3 +1,4 @@
+import { expired } from '../repository-boundary.ts';
 // The GitHub collector (step1-design.md section 4, G5 change 2):
 // pull requests and trains. Every agent, the train bot and the RM share one
 // `gh` login, so this collector must never drain it:
@@ -518,7 +519,10 @@ function readCache(
   const policyKey = policy.fingerprint;
   try {
     const cache = JSON.parse(readFileSync(cachePath(context), 'utf8')) as Cache;
-    if (cache.v === 1) {
+    if (
+      cache.v === 1 &&
+      !expired(cachePath(context), context.state.boundary?.recorded)
+    ) {
       // Refs from older rules can miss declarations or hold prose citations.
       // Read each open PR again; keep the agents map.
       if (cache.refsRule !== REFS_RULE) {
@@ -1412,7 +1416,8 @@ function collectGithub(
           ].includes(key),
       ),
     );
-    const subject = state.subjects[`pr:${pull.number}`];
+    const previous = state.subjects[`pr:${pull.number}`];
+    const subject = previous?.state === 'landed' ? undefined : previous;
     const train = inTrain.get(pull.number);
     const role = owner ? cache.agents[owner] : undefined;
     const labels = labelNames(pull.labels);
@@ -1571,6 +1576,10 @@ function collectGithub(
       fields: {
         labels,
         draft: pull.isDraft,
+        github_open: true,
+        merged: null,
+        landed_at: null,
+        not_a_pr: null,
         queueBlockers: queueBlockers(pull, blockers),
         // What Mergify waits on for good (approved-waiting.ts, issue 505).
         queueDeadChecks: watched
@@ -1649,6 +1658,13 @@ function collectGithub(
     observations.push(observation);
   }
 
+  for (const observation of observations) {
+    if (
+      observation.subject.startsWith('pr:') &&
+      (observation.state === 'closed' || observation.state === 'landed')
+    )
+      observation.fields = { ...observation.fields, github_open: null };
+  }
   cache.limits = Object.fromEntries(
     Object.entries(cache.limits ?? {}).slice(-LIMITS_KEPT),
   );

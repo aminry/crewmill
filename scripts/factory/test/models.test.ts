@@ -962,6 +962,54 @@ describe('crewmill models command (multi-project and single-project)', () => {
     expect(stderr.join('\n')).toContain('serves one project');
   });
 
+  test('reused issue and pull numbers have independent owners, landings and review outcomes', () => {
+    const home = testTempDir('model-moves-');
+    const config = exampleConfig();
+    const first = '2026-12-01T01:00:00Z';
+    const next = '2026-12-02T01:00:00Z';
+    const period = (ts: string, id: string, model: string, word: string) => [
+      ev(ts, 'collector:recycle', 'agent:platform', {
+        op: 'note',
+        note:
+          'started ' + id + ' for issue 12 (model ' + model + ', mode auto)',
+      }),
+      ev(ts, 'collector:backlog', 'issue:12', { state: 'open' }),
+      ev(ts, 'collector:github', 'pr:7', {
+        fields: { owner: id, closes: [12], g5Head: 'abc', g5Verdict: word },
+      }),
+      ev(ts, 'collector:history', 'pr:7', {
+        state: 'landed',
+        fields: { landed_at: ts },
+      }),
+      ev(ts, 'collector:recycle', 'agent:platform', {
+        op: 'note',
+        note: 'archived ' + id + ': its task is finished: landed',
+      }),
+    ];
+    writeJsonl(join(home, 'events.jsonl'), [
+      ...period(first, 'aaa11111', 'former', 'CHANGES'),
+      ev(first, 'collector:repository', 'collector:repository', {
+        op: 'repository',
+        fields: { id: 26, slug: 'example/new', cut: first },
+      }),
+      ...period(next, 'bbb22222', 'later', 'APPROVE'),
+    ]);
+    const data = collectProjectModelData({ home, id: 'example', config });
+    expect(data.totalIssues).toBe(2);
+    expect(
+      data.reviews.map((review) => [review.model, review.hasChanges]),
+    ).toEqual([
+      ['former', true],
+      ['later', false],
+    ]);
+    expect(data.landedIssues).toBe(2);
+    expect(
+      data.outcomes.map((row) => [row.issue, row.model, row.outcome]),
+    ).toEqual([
+      ['12', 'former', 'landed'],
+      ['12', 'later', 'landed'],
+    ]);
+  });
   test('renderModelsReport renders multi-project report cleanly', () => {
     const home = testTempDir('models-render-');
     const config = exampleConfig();
