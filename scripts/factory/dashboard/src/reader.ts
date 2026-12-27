@@ -13,7 +13,9 @@ const createStore = () =>
 
 let store = createStore();
 export type ReaderUpdate =
-  Pick<Store, 'snapshot' | 'model' | 'views'> | 'failed' | 'unchanged';
+  | Pick<Store, 'snapshot' | 'model' | 'views'>
+  | { failure: string }
+  | 'unchanged';
 
 function publish(tick: boolean) {
   const before = store.snapshot;
@@ -26,11 +28,18 @@ function publish(tick: boolean) {
     }
     const { snapshot, model, views } = store;
     port.postMessage({ snapshot, model, views });
-  } catch {
+  } catch (error) {
     // Rotation can race open(). Discard any partially advanced cursor and
     // retry from the snapshot on the next poll.
     store = createStore();
-    port.postMessage('failed');
+    // Filesystem errors carry the operation and errno. Omit paths and input
+    // fragments from parser exceptions.
+    const { code, syscall, name } =
+      error instanceof Error ? (error as NodeJS.ErrnoException) : {};
+    port.postMessage({
+      failure:
+        [syscall, code ?? name].filter(Boolean).join(' ') || 'read failed',
+    });
   }
 }
 

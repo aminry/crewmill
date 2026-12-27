@@ -460,6 +460,7 @@ test('read errors turn health red and retry from a clean cursor', async () => {
   const log = join(dir, 'events.jsonl');
   renameSync(log, log + '.saved');
   mkdirSync(log);
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
   await start({ background: true, fixture: false });
   const feed = stream();
   await feed.opened;
@@ -473,7 +474,37 @@ test('read errors turn health red and retry from a clean cursor', async () => {
     await until(() => feed.messages.some((m) => m.version > 2), 10000);
     expect((await call('/healthz')).status).toBe(204);
     expect(JSON.parse((await call('/api/views')).body).status).toBe('ok');
+
+    const recovered = JSON.parse((await call('/api/views')).body) as {
+      version: number;
+    };
+    renameSync(log, log + '.saved');
+    mkdirSync(log);
+    dashboard.refresh();
+    await until(
+      () => feed.messages.some((m) => m.version > recovered.version),
+      10000,
+    );
+    expect((await call('/healthz')).status).toBe(503);
+    expect(JSON.parse((await call('/api/views')).body)).toMatchObject({
+      status: 'error',
+      version: recovered.version + 1,
+    });
+    expect(errors).toHaveBeenCalledTimes(2);
+    expect(errors.mock.calls[0]![0]).toContain('default');
+    expect(errors.mock.calls[0]![0]).toContain('EISDIR');
+    rmSync(log, { recursive: true });
+    renameSync(log + '.saved', log);
+    dashboard.refresh();
+    await until(
+      () => feed.messages.some((m) => m.version > recovered.version + 1),
+      10000,
+    );
+    expect((await call('/healthz')).status).toBe(204);
+    expect(JSON.parse((await call('/api/views')).body).status).toBe('ok');
+    expect(errors).toHaveBeenCalledTimes(2);
   } finally {
+    errors.mockRestore();
     feed.close();
   }
 });
@@ -512,6 +543,7 @@ test('only a changed project is woken and a reader exit recovers on the next pol
   ports = await dashboard.listen({ local: 0, tailnet: 0 });
   await until(() => projects.every((p) => p.store.model), 10000);
   expect(announce).toHaveBeenCalledTimes(1);
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
   const posts = vi.spyOn(Worker.prototype, 'postMessage');
   try {
     writeFileSync(join(one, 'unrelated'), 'noise');
@@ -526,11 +558,29 @@ test('only a changed project is woken and a reader exit recovers on the next pol
     expect((await call('/healthz')).status).toBe(503);
     await reader.terminate();
     expect((await call('/healthz')).status).toBe(503);
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(errors.mock.calls[0]![0]).toContain('one');
+    expect(errors.mock.calls[0]![0]).toContain('test reader failed');
+
     const version = projects[0]!.store.version;
     dashboard.refresh();
     await until(() => projects[0]!.store.version > version, 10000);
     expect((await call('/healthz')).status).toBe(204);
     expect(projects[0]!.store.snapshot.status).toBe('ok');
+    const other = posts.mock.contexts.at(-1)! as Worker;
+    const code = await other.terminate();
+    expect(errors).toHaveBeenCalledTimes(2);
+    expect(errors.mock.calls[1]![0]).toContain(
+      `worker exited with code ${code}`,
+    );
+    dashboard.refresh();
+    await until(() => projects[1]!.store.snapshot.status === 'ok', 10000);
+    dashboard.refresh();
+    const first = posts.mock.contexts.at(-2)! as Worker;
+    first.emit('message', { failure: 'test read failed' });
+    first.emit('message', { failure: 'retry failed' });
+    expect(errors).toHaveBeenCalledTimes(3);
+    expect(errors.mock.calls[2]![0]).toContain('test read failed');
     const next = posts.mock.contexts.at(-1)! as Worker;
     const closing = dashboard.close();
     const count = announce.mock.calls.length;
@@ -539,6 +589,7 @@ test('only a changed project is woken and a reader exit recovers on the next pol
     expect(announce).toHaveBeenCalledTimes(count);
     expect(projects[1]!.store.snapshot.status).toBe('ok');
   } finally {
+    errors.mockRestore();
     posts.mockRestore();
   }
 });

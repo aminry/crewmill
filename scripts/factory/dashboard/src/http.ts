@@ -256,10 +256,13 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   const pending = new Map<DashboardProject, number>();
   let closing = false;
 
-  function readerFailed(project: DashboardProject) {
+  function readerFailed(project: DashboardProject, reason: string) {
     if (closing || failed.has(project)) return;
     loading.delete(project);
     failed.add(project);
+    console.error(
+      `Dashboard reader for ${project.id || 'default'} failed: ${reason}`,
+    );
     const { store } = project;
     store.snapshot = {
       status: 'error',
@@ -288,23 +291,22 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     reader.on('message', (update: ReaderUpdate) => {
       if (closing || readers.get(project) !== reader) return;
       pending.delete(project);
-      if (update === 'failed') return readerFailed(project);
       if (update === 'unchanged') return;
-      Object.assign(project.store, update);
-      project.store.version++;
+      if ('failure' in update) return readerFailed(project, update.failure);
+      project.store.accept(update);
       failed.delete(project);
       loading.delete(project);
       pushChanges([project]);
       announce();
     });
-    function retire() {
+    function retire(reason: string) {
       if (closing || readers.get(project) !== reader) return;
       readers.delete(project);
       pending.delete(project);
-      readerFailed(project);
+      readerFailed(project, reason);
     }
-    reader.once('error', retire);
-    reader.once('exit', retire);
+    reader.once('error', (error: Error) => retire(error.message));
+    reader.once('exit', (code) => retire(`worker exited with code ${code}`));
   }
 
   function healthy() {

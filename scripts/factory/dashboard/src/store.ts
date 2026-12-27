@@ -96,6 +96,16 @@ export class Store {
     this.options = options;
   }
 
+  /** A worker owns its render cache. Local errors must compare against
+   * the newly published views, never an error from before recovery. */
+  accept(update: Pick<Store, 'snapshot' | 'model' | 'views'>) {
+    this.snapshot = update.snapshot;
+    this.model = update.model;
+    this.views = update.views;
+    this.viewsJson = '';
+    this.version += 1;
+  }
+
   private now() {
     return (this.options.now ?? Date.now)();
   }
