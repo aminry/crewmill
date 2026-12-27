@@ -1368,7 +1368,9 @@ describe('the standalone runtime', () => {
     expect(t.store.read(id).status).toBe('archived');
     supervisor.tick();
     expect(t.store.read(id).turn?.stopping?.why).toBe('archived');
-    await until(supervisor, () => !t.store.read(id).turn);
+    // The command line disappears on exit, but kill(pid, 0) can still see
+    // the child until Node reaps it on a later event loop turn.
+    await until(supervisor, () => !t.store.read(id).turn && !alive(turn.pid));
     expect(alive(turn.pid)).toBe(false);
     expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
       /turn 1 started \(pid \d+\)\n.*turn 1: archived, SIGTERM/,
