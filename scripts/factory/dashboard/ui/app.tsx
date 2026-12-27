@@ -4,7 +4,7 @@
  * and the panels (chat, a pull request's timeline, passkeys). On a phone the
  * views move to a tab bar at the bottom.
  *
- * Views are addressed by the hash (`#inbox`, `#control`, `#plan`,
+ * Views are addressed by the hash (`#inbox`, `#control`, `#agents`, `#plan`,
  * `#activity`; the earlier `#brief`, `#landing`, `#log` and `#chat` still
  * work), the setup page by its path (`/setup`), a pull request's timeline by
  * `#pr-N`, and an ask's card by `#ask-<slug>`.
@@ -30,11 +30,13 @@ import {
   Search,
   Sun,
   X,
+  Users,
   type LucideIcon,
 } from './icons.ts';
 import { ActivityView } from './activity.tsx';
 import { AlertsButton } from './alerts.tsx';
 import { Chat } from './chat.tsx';
+import { AgentsView } from './agents.tsx';
 import { ControlView } from './control.tsx';
 import type { Boot, PageConfig, ViewData } from './data.ts';
 import { InboxView } from './inbox.tsx';
@@ -45,11 +47,13 @@ import { PlanView } from './plan.tsx';
 import { SetupView } from './setup.tsx';
 import { TimelineBody, useTimeline } from './timeline.tsx';
 
-export type Route = 'inbox' | 'control' | 'plan' | 'activity' | 'setup';
+export type Route =
+  'inbox' | 'control' | 'agents' | 'plan' | 'activity' | 'setup';
 
 const TABS: { id: Route; label: string; icon: LucideIcon }[] = [
   { id: 'inbox', label: 'Inbox', icon: Inbox },
   { id: 'control', label: 'Control room', icon: PanelsTopLeft },
+  { id: 'agents', label: 'Agents', icon: Users },
   { id: 'plan', label: 'Plan', icon: GitFork },
   { id: 'activity', label: 'Activity', icon: Activity },
   { id: 'setup', label: 'Setup', icon: ListChecks },
@@ -513,6 +517,11 @@ export function App({ boot }: { boot: Boot }) {
   let body;
   if (route === 'setup' && config.setup)
     body = <SetupView interactive={config.listener === 'tailnet'} />;
+  else if (
+    route === 'agents' &&
+    (views.projects?.length || views.status === 'ok')
+  )
+    body = <AgentsView views={views} />;
   else if (views.status !== 'ok' || !model)
     body = (
       <div class="empty-view">
@@ -543,7 +552,7 @@ export function App({ boot }: { boot: Boot }) {
     <ClockContext.Provider value={{ now: live.now, timeZone: views.timeZone }}>
       <header class={several ? 'bar several' : 'bar'}>
         <Brand config={config} />
-        {several ? (
+        {several && route !== 'agents' ? (
           <select
             class="project-pick"
             aria-label="Project"

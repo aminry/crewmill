@@ -425,6 +425,40 @@ test("an agent cannot forge or clear the collector's activity mark (issue 4254, 
   );
 });
 
+test('only a collector can write or clear the dashboard session listing', () => {
+  expect(COLLECTOR_FIELDS.has('session_details')).toBe(true);
+  const state = emptyState();
+  const event = {
+    v: 1 as const,
+    ts: '2026-12-01T10:00:00Z',
+    op: 'set' as const,
+    subject: 'agent:backend-a',
+  };
+  const details = [
+    { id: '12345678-1111-4222-8333-444444444444', status: 'idle' },
+  ];
+  expect(
+    applyEvent(state, {
+      ...event,
+      by: 'collector:paseo',
+      state: 'idle',
+      fields: { session_details: details },
+    }),
+  ).toEqual([]);
+  for (const value of [[{ ...details[0], status: 'error' }], null]) {
+    expect(
+      applyEvent(state, {
+        ...event,
+        by: 'platform:401efc3d',
+        fields: { session_details: value },
+      }),
+    ).toContain('only a collector writes fields.session_details');
+  }
+  expect(state.subjects['agent:backend-a']?.fields.session_details).toEqual(
+    details,
+  );
+});
+
 test('only a collector can write or clear exact-head review facts', () => {
   const state = emptyState();
   const head = 'a'.repeat(40);

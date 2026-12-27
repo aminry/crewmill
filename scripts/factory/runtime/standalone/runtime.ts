@@ -101,6 +101,7 @@ function sessionView(
     id: record.id,
     ...(record.title ? { name: record.title } : {}),
     provider: providerName(record),
+    cost: record.costUsd,
     status,
     cwd: record.cwd,
     workspaceId: record.workspaceId ?? null,

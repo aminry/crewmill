@@ -2,7 +2,7 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-import { call, serve, privateHome } from './runner-daemon.ts';
+import { call, serve, privateHome, relayClients } from './runner-daemon.ts';
 import { localScheduler } from './platform/index.ts';
 import { realRunner } from './runner.ts';
 
@@ -15,6 +15,7 @@ const home = resolve(
 );
 switch (op) {
   case 'serve':
+    relayClients(privateHome(home), id);
     serve(home);
     break;
   case 'call':

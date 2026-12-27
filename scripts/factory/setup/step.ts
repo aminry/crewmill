@@ -146,6 +146,13 @@ export type Change =
 
 /** One outcome check: what `verify` and `crewmill doctor` report. */
 export interface Check {
+  /** Verified values for the terminal's closing summary. */
+  result?: {
+    lead?: string;
+    dashboard?: boolean;
+    runner?: 'on' | 'dry';
+    needsWork?: boolean;
+  };
   name: string;
   ok: boolean;
   /** The lines that show the outcome, printed as they are. */

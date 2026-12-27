@@ -1,7 +1,8 @@
+import { CANCEL_SYMBOL, MultiSelectPrompt } from '@clack/core';
 import { parseTyped } from '../setup/engine.ts';
 import * as ui from '@clack/prompts';
 import { expect, test, vi } from 'vitest';
-import { realSetupIo } from '../setup/cli.ts';
+import { jobLines, realSetupIo } from '../setup/cli.ts';
 import { confirm } from '@clack/prompts';
 
 vi.mock('@clack/prompts', () => ({
@@ -56,7 +57,7 @@ const prompts = [
 ] as const;
 
 test.each(prompts)('cancellation of %s stops setup (%#)', async (name, run) => {
-  vi.mocked(ui[name]).mockResolvedValueOnce(Symbol() as never);
+  vi.mocked(ui[name]).mockResolvedValueOnce(CANCEL_SYMBOL);
   await expect(run()).rejects.toThrow('Setup cancelled');
 });
 
@@ -161,4 +162,42 @@ test('Enter preserves a comma inside a suggested queue check', async () => {
   expect(parseTyped(question, await styled.ask(question))).toEqual(
     question.suggestion,
   );
+});
+
+test('the submitted checklist gives each selected job its own line', () => {
+  const jobs = ['dashboard', 'cost', 'backup'].map((value) => ({
+    value,
+    label: value,
+  }));
+  expect(jobLines(jobs, ['dashboard', 'backup'])).toEqual([
+    '  [✓] dashboard',
+    '  [✓] backup',
+  ]);
+  expect(jobLines(jobs, [])).toEqual(['  No optional jobs']);
+  expect(jobLines(jobs, ['dashboard'], 1)).toContain('> [ ] cost');
+});
+
+test('the jobs prompt distinguishes a choice, opt-out and cancellation', async () => {
+  const question = {
+    id: 'jobs',
+    kind: 'list' as const,
+    prompt: 'Optional jobs',
+    options: ['dashboard', 'cost'].map((value) => ({ value, label: value })),
+    suggestion: ['dashboard', 'cost'],
+  };
+  const prompt = vi.spyOn(MultiSelectPrompt.prototype, 'prompt');
+  try {
+    prompt.mockResolvedValueOnce(['cost']);
+    expect(await styled.ask(question)).toBe('cost');
+    for (const empty of [[], undefined]) {
+      prompt.mockResolvedValueOnce(empty);
+      const answer = await styled.ask(question);
+      expect(answer).toBe('none');
+      expect(parseTyped(question, answer)).toEqual(['none']);
+    }
+    prompt.mockResolvedValueOnce(CANCEL_SYMBOL);
+    await expect(styled.ask(question)).rejects.toThrow('Setup cancelled');
+  } finally {
+    prompt.mockRestore();
+  }
 });

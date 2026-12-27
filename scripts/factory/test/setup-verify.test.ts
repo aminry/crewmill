@@ -227,6 +227,52 @@ describe('logSince', () => {
 });
 
 describe('verify setup step', () => {
+  test.each([false, true])(
+    'verify stops setup when another loaded job failed (switch on: %s)',
+    async (answer) => {
+      const w = world();
+      const run = w.deps.run;
+      w.deps.run = (command, args, options) => {
+        if (command === 'launchctl' && args[1]?.endsWith('.sweep'))
+          return { code: 0, stdout: '\tlast exit code = 1\n', stderr: '' };
+        return run(command, args, options);
+      };
+      expect(
+        await runSetup(
+          w.deps,
+          setupOptions({ answers: { [TASK_RUNNER_QUESTION]: answer } }),
+        ),
+      ).toBe(1);
+      expect(switchedOn(w)).toBe(false);
+      expect(w.out.join('\n')).toContain(
+        'io.github.crewmill.sweep: last exit 1',
+      );
+      expect(w.out).not.toContain('setup: every step is done');
+    },
+  );
+
+  test('a signal in a dry pass overrides a stale zero and cannot start paid sessions', async () => {
+    const w = world();
+    const run = w.deps.run;
+    w.deps.run = (command, args, options) => {
+      const result = run(command, args, options);
+      if (command === 'launchctl' && args[1]?.endsWith('.recycle'))
+        return {
+          ...result,
+          stdout: result.stdout + '\n\tlast terminating signal = TERM\n',
+        };
+      return result;
+    };
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({ answers: { [TASK_RUNNER_QUESTION]: true } }),
+      ),
+    ).toBe(1);
+    expect(switchedOn(w)).toBe(false);
+    expect(w.out.join('\n')).toContain('terminated by signal');
+  });
+
   test('a first dry pass that finished asks to switch the task runner on, suggests no, and Enter keeps it dry', async () => {
     const w = world({
       log: ['2026-12-25T06:00:02.000Z dry: nothing to start'],

@@ -9,9 +9,18 @@ import {
 // optional jobs with a preset-based suggestion, install missing jobs through
 // each job's installer (with the task runner starting `dry`), and verify the
 // loaded jobs.
-import { existsSync } from 'node:fs';
+import { secretIn } from '../../secrets.ts';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { installationName } from '../../installation.ts';
 import {
   loadLegacyInstallation,
@@ -307,6 +316,83 @@ function detectJobLine(
 /** Whether a job already has any definition on disk, so `jobs` leaves it alone. */
 function hasExistingDefinition(state: DetectedJob): boolean {
   return state.agents.some((agent) => agent.defined);
+}
+
+function canonicalDirectory(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+function lastJobLine(path: string): string | undefined {
+  try {
+    const fd = openSync(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return;
+      const tail = Buffer.alloc(Math.min(stat.size, 8192));
+      const offset = stat.size - tail.length;
+      const bytes = readSync(fd, tail, 0, tail.length, offset);
+      const text = tail.toString('utf8', 0, bytes).trimEnd();
+      if (offset > 0 && !text.includes('\n')) return '[line too long]';
+      const line = text.split('\n').at(-1);
+      return line && secretIn(line) ? '[redacted]' : line?.slice(0, 500);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+export function failedJobs(
+  facts: JobsFacts,
+  scheduler: Scheduler,
+  home: string,
+  verifiedLabel?: string,
+): Check[] {
+  const failures: Check[] = [];
+  for (const spec of specsFor(facts.runtime)) {
+    for (const agent of facts.jobs[spec.id].agents) {
+      if (!agent.loaded || agent.label === verifiedLabel) continue;
+      const read = scheduler.read(agent.label);
+      if (!read.ok) {
+        failures.push({
+          name: agent.label,
+          ok: false,
+          lines: [`${agent.label}: could not read job status: ${read.error}`],
+          fix: `check ${scheduler.inspectCommand(agent.label)}`,
+        });
+        continue;
+      }
+      const { lastExit, signal, log } = read.state;
+      if (!signal && (lastExit === null || lastExit === 0)) continue;
+      const lines = [
+        `${agent.label}: ${signal ? 'terminated by signal' : 'last exit'} ${lastExit ?? 'unknown'}`,
+      ];
+      if (
+        home &&
+        log &&
+        canonicalDirectory(dirname(log)) === canonicalDirectory(home) &&
+        log.endsWith('.log')
+      ) {
+        const line = lastJobLine(log);
+        if (line) lines.push(line);
+      }
+      failures.push({
+        name: agent.label,
+        ok: false,
+        lines,
+        fix: `check ${scheduler.inspectCommand(agent.label)}`,
+      });
+    }
+  }
+  return failures;
 }
 
 export function createJobsStep(
@@ -750,13 +836,16 @@ export function createJobsStep(
         }
         checks.push({
           name: spec.id,
+          ...(spec.id === 'dashboard'
+            ? { result: { dashboard: state.installed } }
+            : {}),
           ok,
           lines: [line],
           ...(fix ? { fix } : {}),
         });
       }
 
-      return checks;
+      return [...checks, ...failedJobs(facts, scheduler, context.home)];
     },
   };
 }
