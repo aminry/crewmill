@@ -25,7 +25,7 @@ import {
   readOnlyRunner,
   type MakeDeps,
 } from './changes.ts';
-import { resolveProductCheckout } from './product-checkout.ts';
+import { checkoutRepo, resolveProductCheckout } from './product-checkout.ts';
 import { realHomeGuard } from './home-guard.ts';
 import type { SetupPasskeyProof } from './passkey-approval.ts';
 import type { OwnerKey } from '../passkey.ts';
@@ -1309,11 +1309,22 @@ function readDoctorAnswers(deps: EngineDeps): Answers | undefined {
       isAnswerValue(raw.answers) &&
       Object.keys(raw.answers).every((id) => QUESTION_ID.test(id))
     ) {
-      // Setup state is shared across projects. Once the selected checkout
-      // exists, let every doctor step resolve its repository from there.
       const answers = raw.answers as Record<string, AnswerValue>;
       const checkout = resolveProductCheckout(deps);
-      if (checkout && existsSync(checkout)) delete answers.repo;
+      // Before the first clone the saved answer is the only repository.
+      if (!checkout || !existsSync(checkout)) return answers;
+
+      // Shared setup state can describe another project's queue and variables.
+      // A broken checkout must surface its own error in the doctor steps.
+      if (answers.repo !== undefined) {
+        const selected = checkoutRepo(checkout).repo;
+        if (
+          typeof answers.repo !== 'string' ||
+          selected?.toLowerCase() !== answers.repo.toLowerCase()
+        )
+          return undefined;
+        delete answers.repo;
+      }
       return answers;
     }
   } catch {

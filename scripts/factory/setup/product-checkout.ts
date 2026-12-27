@@ -57,6 +57,10 @@ export function targetRepo(
       source: null,
       error: 'no repository given and no product checkout',
     };
+  return checkoutRepo(checkout);
+}
+
+export function checkoutRepo(checkout: string): TargetRepo {
   try {
     const { repo } = loadProjectFile(
       checkout,

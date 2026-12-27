@@ -30,7 +30,7 @@ import {
   starterProjectFile,
 } from '../setup/steps/project-file.ts';
 import { createProjectStep } from '../setup/steps/project.ts';
-import { fixtureGit } from './project-fixture.ts';
+import { fixtureGit, projectFixture } from './project-fixture.ts';
 
 const REPO = 'acme/shop';
 const ACTIONS = 15368;
@@ -403,7 +403,7 @@ function harness(
     home,
     userHome: home,
     uid: 501,
-    env: { FACTORY_HOME: home },
+    env: { FACTORY_HOME: home, FACTORY_PRODUCT_DIR: checkout },
     run,
     io,
   };
@@ -419,18 +419,13 @@ const options = (overrides: Partial<SetupOptions> = {}): SetupOptions => ({
 });
 
 /** Load a project file text the way startup does: from a commit of a checkout. */
-function projectCheckout(text: string, base: string) {
+function loadAtStartup(text: string, base = 'main') {
   const dir = testTempDir('setup-project-file-checkout-');
   fixtureGit(dir, 'init', '--quiet', '-b', base);
   mkdirSync(join(dir, '.factory'), { recursive: true });
   writeFileSync(join(dir, '.factory/project.yml'), text);
   fixtureGit(dir, 'add', '.');
   fixtureGit(dir, 'commit', '--quiet', '-m', 'project file');
-  return dir;
-}
-
-function loadAtStartup(text: string, base = 'main') {
-  const dir = projectCheckout(text, base);
   const commit = fixtureGit(dir, 'rev-parse', 'HEAD');
   return loadProjectFile(
     dir,
@@ -792,9 +787,7 @@ describe('project and project-file setup steps', () => {
       const file =
         SOLO_FILE +
         '\nmainHealth:\n  evidenceJob: Coverage\n  checkSteps: []\n  sources:\n    push: {evidenceJob: Selected job}\n';
-      const checkout = projectCheckout(file, 'main');
-      fixtureGit(checkout, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
-      fixtureGit(checkout, 'remote', 'set-head', 'origin', 'main');
+      const checkout = projectFixture(testTempDir('doctor-checkout-'), file);
       const gh = mockGitHub({ files: { '.factory/project.yml': file } });
       const h = harness(gh.run);
       h.deps.steps = [
