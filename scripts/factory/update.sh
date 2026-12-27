@@ -121,7 +121,10 @@ if [[ $target == "$previous" ]]; then
   fi
   # A release is immutable. Restore any drift by publishing a clean copy.
   changes=$(git -C "$app" status --porcelain)
-  if [[ -z $changes ]]; then exit 0; fi
+  if [[ -z $changes ]]; then
+    python3 -I "$factory_scripts/app-release.py" prune "$installation"
+    exit 0
+  fi
 fi
 
 # Use the objects already fetched from origin. The release is an independent
