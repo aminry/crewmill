@@ -18,6 +18,8 @@ function fixture() {
     execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
   mkdirSync(repo);
   git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 'Branch test');
+  git('config', 'user.email', 'branch-test@example.invalid');
   git('commit', '--allow-empty', '-qm', 'one');
   const sha = git('rev-parse', 'HEAD');
   git('branch', 'topic');
