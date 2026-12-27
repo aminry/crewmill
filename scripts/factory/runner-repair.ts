@@ -1,9 +1,9 @@
 // Only an explicit installation can take this path. The scheduler API's
 // loaded() conflates absence with a failed query, so check the native answer
 // and require positive evidence from both the manager and the process table.
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, lstatSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 
 type Query = (command: string, args: string[]) => string | undefined;
 
@@ -25,76 +25,145 @@ function stopped(label: string, platform: string, run: Query) {
       '--property=LoadState,ActiveState,SubState,MainPID',
     ]);
     if (!report) return false;
-    return (
-      /^LoadState=(loaded|not-found)$/m.test(report) &&
+    return /^LoadState=(loaded|not-found)$/m.test(report) &&
       /^ActiveState=(inactive|failed)$/m.test(report) &&
       /^SubState=(dead|failed)$/m.test(report) &&
       /^MainPID=0$/m.test(report)
-    );
+      ? report
+      : false;
   }
   if (platform !== 'darwin') return false;
   const list = run('launchctl', ['list']);
   if (!list) return false;
   const [header, ...lines] = list.trim().split('\n');
   if (!/^PID\s+Status\s+Label$/.test(header ?? '')) return false;
+  let match = 'absent';
   for (const line of lines) {
     const row = /^(-|\d+)\s+-?\d+\s+(\S+)$/.exec(line);
-    if (!row || (row[2] === label && row[1] !== '-')) return false;
+    if (!row) return false;
+    if (row[2] === label) {
+      if (row[1] !== '-' || match !== 'absent') return false;
+      match = line;
+    }
   }
-  return true;
+  return match;
 }
 
-/** Never log ps or /proc output, even on a failed or inconclusive check. */
-export function repairAllowed(
+// Transmit only bounded, installation-owned reason codes. Neither file
+// contents nor command lines nor provider environments go back over SSH.
+type InspectPid = (pid: number) => boolean;
+const alive: InspectPid = (pid) => {
+  try {
+    // The launch pid is also the private process group's id. Descendants
+    // can outlive their leader, so prove the absence of both.
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    throw error;
+  }
+};
+
+function numberAt(file: string, pid = false) {
+  const stat = lstatSync(file);
+  if (!stat.isFile() || stat.size < 1 || stat.size > 20)
+    throw Error('invalid turn record');
+  const raw = readFileSync(file, 'utf8');
+  const value = Number(raw);
+  if (
+    String(value) !== raw ||
+    !Number.isSafeInteger(value) ||
+    value < (pid ? -1 : 0)
+  )
+    throw Error('invalid turn record');
+  return value;
+}
+
+function directory(path: string) {
+  if (!lstatSync(path).isDirectory()) throw Error('missing directory');
+  return readdirSync(path);
+}
+
+function recordedTurns(root: string, running: InspectPid) {
+  for (const name of directory(root)) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(name)) return 'records';
+    const folder = join(root, name);
+    const entries = directory(folder);
+    const turns = join(folder, 'turns');
+    const keys = directory(turns);
+    if (!keys.length) return 'records';
+    const owners = new Set<number>();
+    for (const index of ['last', 'pending']) {
+      if (!entries.includes(index)) continue;
+      const n = numberAt(join(folder, index));
+      if (!keys.includes(String(n))) return 'records';
+      owners.add(n);
+    }
+    for (const key of keys) {
+      const n = Number(key);
+      if (!Number.isSafeInteger(n) || n < 0 || String(n) !== key)
+        return 'records';
+      const dir = join(turns, key);
+      const files = directory(dir);
+      if (
+        !owners.has(n) &&
+        files.length === 1 &&
+        files[0] === 'cancelled' &&
+        lstatSync(join(dir, 'cancelled')).isFile()
+      )
+        continue;
+      const pid = numberAt(join(dir, 'pid'), true);
+      if (pid === 0) return 'records';
+      if (pid > 0) {
+        // There is no start stamp in protocol 1. A reused pid or ambiguous
+        // ownership must be checked by the operator, never signalled here.
+        try {
+          if (running(pid) || running(-pid)) return 'pid ' + pid;
+        } catch {
+          return 'pid ' + pid;
+        }
+      }
+      if (!owners.size) return 'records';
+    }
+  }
+}
+
+function liveLeader(root: string, run: Query) {
+  // Same marker and process group convention as groupLeadersNaming. Scan the
+  // entire installation even if a crash left no record for one of its CLIs.
+  const table = run('ps', ['-A', '-ww', '-o', 'pid=,pgid=,command=']);
+  if (!table?.trim()) return 'scan';
+  let self = false;
+  for (const line of table.trimEnd().split('\n')) {
+    const row = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!row) return 'scan';
+    const pid = Number(row[1]);
+    if (pid === process.pid) self = true;
+    if (row[1] === row[2] && row[3]!.includes(root + sep)) return 'pid ' + pid;
+  }
+  return self ? undefined : 'scan';
+}
+
+export function repairRefusal(
   home: string,
   id: string,
   platform = process.platform,
   run = query,
-  readEnv = (pid: number) => readFileSync('/proc/' + pid + '/environ', 'utf8'),
+  running = alive,
 ) {
-  const uid = process.getuid!();
   const label = 'crewmill.runner.' + id;
-  if (!stopped(label, platform, run)) return false;
-  const args = ['-U', String(uid), '-ww', '-o', 'pid=,state=,command='];
-  const table = run('ps', args);
-  if (!table?.trim()) return false;
-  const expanded =
-    platform === 'darwin' ? run('ps', ['-E', ...args]) : undefined;
-  const mac = new Map<number, string>();
-  for (const line of expanded?.split('\n') ?? []) {
-    const match = /^\s*(\d+)\s+\S+\s+(.+)$/.exec(line);
-    if (match) mac.set(Number(match[1]), match[2]!);
+  // Both readings must show the same stopped job. Ignore unrelated changes
+  // to other jobs of the runner account.
+  const first = stopped(label, platform, run);
+  if (!first) return 'scheduler';
+  const root = join(home, 'sessions');
+  try {
+    const reason = recordedTurns(root, running);
+    if (reason) return reason;
+  } catch {
+    return 'records';
   }
-  let sawSelf = false;
-  for (const line of table.trimEnd().split('\n')) {
-    const row = /^\s*(\d+)\s+(\S+)\s+(.+)$/.exec(line);
-    if (!row) return false;
-    const pid = Number(row[1]),
-      command = row[3]!;
-    if (row[2]!.startsWith('Z')) continue;
-    let vars: string;
-    if (platform === 'linux') {
-      try {
-        vars = readEnv(pid).replaceAll('\0', ' ');
-      } catch (error) {
-        // A process may have exited after the snapshot.
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-        return false;
-      }
-    } else {
-      const full = mac.get(pid);
-      if (!full?.startsWith(command + ' ')) return false;
-      vars = full.slice(command.length + 1);
-    }
-    if (pid === process.pid) sawSelf = /(^| )PATH=/.test(vars);
-    if (
-      !vars ||
-      command.includes(join(home, 'sessions') + '/') ||
-      vars.includes('CREWMILL_RELAY_SOCKET=' + join(home, 'relay.sock')) ||
-      vars.includes('CREWMILL_SESSION_ID=')
-    )
-      return false;
-  }
-  // A restart during the scan must leave the job untouched.
-  return sawSelf && stopped(label, platform, run);
+  const leader = liveLeader(root, run);
+  if (leader) return leader;
+  return stopped(label, platform, run) === first ? null : 'scheduler';
 }

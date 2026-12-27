@@ -319,10 +319,11 @@ export function checkHost(
   host: RemoteHost,
   env: NodeJS.ProcessEnv,
 ) {
+  let state;
   try {
-    return inspectHost(home, host, env);
+    state = inspectHost(home, host, env);
   } catch {
-    return {
+    state = {
       ok: false,
       install: false,
       lines: [
@@ -331,6 +332,43 @@ export function checkHost(
       ],
     };
   }
+  const failed = lastFailedUpdate(home, host);
+  if (failed) {
+    state.lines.push(
+      host.name +
+        ': update failed for build ' +
+        failed.build +
+        ': ' +
+        failed.reason +
+        '; check runner.log and retry manually with crewmill hosts install ' +
+        host.name,
+    );
+    state.ok = false;
+    // Retrying a rejected build cannot bypass the SSH preflight even if
+    // the installation has a receipt for this host from an earlier scan.
+    if ('relayMissing' in state) state.install = true;
+  }
+  return state;
+}
+
+const failedJobs: Record<number, string> = {
+  70: 'scheduler rejected job',
+  71: 'new daemon did not answer',
+  72: 'release link could not be published',
+  73: 'previous job could not be restored',
+};
+
+// The same atomic receipt encodes either success or a rejected build. Only
+// explicit errors returned by the scheduler handoff count as build failures.
+// Network loss, missing trust, a busy job and an unreadable idle state never do.
+export function lastFailedUpdate(home: string, host: RemoteHost) {
+  const file = receipt(home, host);
+  if (!existsSync(file)) return;
+  const failure = /^failed ([0-9a-f]{64}) (7[0-3])$/.exec(
+    readFileSync(file, 'utf8'),
+  );
+  if (failure)
+    return { build: failure[1]!, reason: failedJobs[Number(failure[2])]! };
 }
 
 export function receipt(home: string, host: RemoteHost) {
@@ -402,11 +440,44 @@ export function sendRelease(
     throw Error(
       'upgrade deferred: a turn or installer is busy; retry when idle',
     );
-  if (sent.status === 69)
+  if (sent.status !== null && failedJobs[sent.status]) {
+    if (!operator || existsSync(receipt(home, host)))
+      recordInstall(
+        home,
+        host,
+        'failed ' + buildId(host, sha) + ' ' + sent.status,
+      );
+    throw Error(
+      'runner update failed: ' +
+        failedJobs[sent.status] +
+        '; check runner.log and crewmill doctor',
+    );
+  }
+  if (sent.status === 69) {
+    const reason = sent.stdout?.toString().trim() ?? '';
+    if (/^pid [1-9]\d{0,14}$/.test(reason))
+      throw Error(
+        'runner unavailable: check ' +
+          reason +
+          ' and its process group; the recorded pid may have been reused',
+      );
+    if (reason === 'records')
+      throw Error(
+        'runner unavailable: check the sessions folder and the pending, last and pid turn records for missing or invalid values',
+      );
+    if (reason === 'scan')
+      throw Error(
+        'runner unavailable: check process group visibility for the runner account',
+      );
+    if (reason === 'scheduler')
+      throw Error(
+        'runner unavailable: check that the user scheduler reports the runner job stopped on both readings',
+      );
     throw Error(
       'runner unavailable: verify the user job and that all turns have ended, then run crewmill hosts install ' +
         host.name,
     );
+  }
   if (sent.status !== 0 || sent.stdout.toString().trim() !== 'installed')
     throw Error(
       'runner install failed; check user scheduler, pnpm, Node and runner.log',

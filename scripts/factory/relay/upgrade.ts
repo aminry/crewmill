@@ -10,6 +10,7 @@ import {
   sendRelease,
   recordInstall,
   receipt,
+  lastFailedUpdate,
 } from '../host-install.ts';
 import { isEntryPoint } from '../entry-point.ts';
 import { installationRoot } from '../projects.ts';
@@ -25,7 +26,12 @@ let releaseSha: string | undefined;
 
 export function updateDue(home: string, host: RemoteHost, sha: string) {
   const path = receipt(home, host);
-  return existsSync(path) && readFileSync(path, 'utf8') !== buildId(host, sha);
+  if (!existsSync(path)) return false;
+  const build = buildId(host, sha);
+  return (
+    readFileSync(path, 'utf8') !== build &&
+    lastFailedUpdate(home, host)?.build !== build
+  );
 }
 
 // Stop taking new updates before draining. Let SSH finish the remote

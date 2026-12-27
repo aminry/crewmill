@@ -160,12 +160,18 @@ try {
   if (previous) {
     const idle = request(current, 'idle-for-upgrade', 10000);
     if (idle === false) process.exitCode = 75;
-    else if (
-      idle !== true &&
-      (op !== 'repair' ||
-        node(release, 'repair-check', [], { timeout: 15000 }).status !== 0)
-    )
-      process.exitCode = 69;
+    else if (idle !== true) {
+      if (op !== 'repair') process.exitCode = 69;
+      else {
+        const evidence = node(release, 'repair-check', [], { timeout: 15000 });
+        if (evidence.status !== 0) {
+          const reason = evidence.stdout?.trim();
+          if (/^(?:pid [1-9]\d{0,14}|records|scheduler|scan)$/.test(reason))
+            console.log(reason);
+          process.exitCode = 69;
+        }
+      }
+    }
   }
   if (!process.exitCode) {
     // A job may already have been removed when installation reports failure.
@@ -176,6 +182,7 @@ try {
         timeout: 60000,
       });
       if (result.status !== 0) throw Error('job install failed');
+      failure = 71;
       const deadline = Date.now() + 45000;
       do {
         const hello = request(dir, 'hello', 2000);
@@ -185,14 +192,17 @@ try {
       } while (Date.now() < deadline);
       throw Error('runner did not answer');
     };
+    let failure = 70;
     handedToScheduler = true;
     try {
       await start(release, arg, config);
+      failure = 72;
       const link = join(home, 'release.next');
       rmSync(link, { force: true });
       symlinkSync(release, link);
       renameSync(link, current);
-    } catch (error) {
+    } catch {
+      process.exitCode = failure;
       if (previous) {
         try {
           await start(
@@ -204,10 +214,9 @@ try {
         } catch {
           // The symlink stays on the previous release. Only an operator
           // with both independent idle checks can repair the job now.
-          process.exitCode = 69;
+          process.exitCode = 73;
         }
       }
-      if (!process.exitCode) throw error;
     }
   }
   if (!process.exitCode) {

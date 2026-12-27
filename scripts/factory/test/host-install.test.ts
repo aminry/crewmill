@@ -214,11 +214,12 @@ test('the first deferred transfer uses a tracked archive only and leaves the des
   const simulate = ssh.getMockImplementation()!;
   let archive: Buffer | undefined;
   let status = 75;
+  let reason = 'deferred';
   ssh.mockImplementation(
     (command: string, args: string[], options: { input: Buffer }) => {
       if (args.at(-1)?.startsWith('crewmill-runner repair ')) {
         archive = options.input;
-        return { status, stdout: Buffer.from('deferred') };
+        return { status, stdout: Buffer.from(reason) };
       }
       return simulate(command, args, options);
     },
@@ -226,6 +227,10 @@ test('the first deferred transfer uses a tracked archive only and leaves the des
   expect(() => installHost(home, host, {})).toThrow(/deferred/);
   status = 69;
   expect(() => installHost(home, host, {})).toThrow(/runner unavailable/);
+  reason = 'pid 9812';
+  expect(() => installHost(home, host, {})).toThrow(/pid 9812.*reused/);
+  reason = 'records';
+  expect(() => installHost(home, host, {})).toThrow(/pending, last and pid/);
   expect(archive?.length).toBeGreaterThan(500);
   const packed = spawnSync('tar', ['-tzf', '-'], {
     input: archive!,
@@ -278,4 +283,99 @@ test('a replaced destination, incomplete symlink handoff or busy runner never ad
   call.mockReturnValueOnce({ build, published: true });
   expect(updateRunner(home, host, call)).toBe(true);
   expect(readFileSync(receipt(home, host), 'utf8')).toBe(build);
+});
+
+test('the relay sends a rejected release once per host and build, and doctor explains how to reset it', () => {
+  const { home, check } = machine();
+  trust(home, host, scan(host).fingerprint);
+  const sha = releaseId();
+  recordInstall(home, host, 'previous');
+  const simulate = ssh.getMockImplementation()!;
+  let sent = 0,
+    status = 71;
+  ssh.mockImplementation(
+    (command: string, args: string[], options: unknown) => {
+      const op = args.at(-1);
+      if (
+        op?.startsWith('crewmill-runner install ') ||
+        op?.startsWith('crewmill-runner repair ')
+      ) {
+        sent++;
+        return {
+          status,
+          stdout: Buffer.from(status === 0 ? 'installed' : 'untrusted message'),
+        };
+      }
+      return simulate(command, args, options);
+    },
+  );
+  const call = vi.fn((req: { op: string }) =>
+    req.op === 'hello' ? { build: 'previous', published: true } : true,
+  );
+  const upgrade = (one = host) => updateRunner(home, one, call);
+  expect(() => upgrade()).toThrow(/failed/);
+  expect(sent).toBe(1);
+  for (let tick = 0; tick < 4; tick++) {
+    expect(updateDue(home, host, sha)).toBe(false);
+    expect(upgrade()).toBe(false);
+  }
+  expect(sent).toBe(1);
+  const report = check();
+  expect(report.ok).toBe(false);
+  const text = report.lines.join(' ');
+  expect(text).toContain('update failed');
+  expect(text).toContain(buildId(host, sha));
+  expect(text).toContain('new daemon did not answer');
+  expect(text).not.toMatch(/deferred|untrusted message/);
+  // A different release and a change to the operator's limits each age out
+  // the rejected build without granting a different SSH destination.
+  expect(
+    updateDue(home, host, sha.replace(/^./, sha[0] === '0' ? '1' : '0')),
+  ).toBe(true);
+  expect(() => upgrade({ ...host, nice: 9 })).toThrow(/failed/);
+  expect(sent).toBe(2);
+  expect(updateDue(home, { ...host, nice: 9 }, sha)).toBe(false);
+  expect(() => upgrade()).toThrow(/failed/);
+  expect(sent).toBe(3);
+
+  // An explicit install retries the very same build and clears the failure.
+  status = 0;
+  expect(installHost(home, host, {}).ok).toBe(true);
+  expect(sent).toBe(4);
+  expect(readFileSync(receipt(home, host), 'utf8')).toBe(buildId(host, sha));
+  expect(check().lines.join(' ')).not.toContain('update failed');
+  expect(updateDue(home, host, sha)).toBe(false);
+});
+
+test('neither SSH loss nor a busy upgrade counts as a rejected build', () => {
+  const { home } = machine();
+  trust(home, host, scan(host).fingerprint);
+  const sha = releaseId();
+  recordInstall(home, host, 'previous');
+  const offline = () => {
+    throw Error('unreachable');
+  };
+  expect(() => updateRunner(home, host, offline)).toThrow('unreachable');
+  expect(updateDue(home, host, sha)).toBe(true);
+  const busy = vi.fn((request: { op: string }) =>
+    request.op === 'hello' ? { build: 'previous' } : false,
+  );
+  expect(updateRunner(home, host, busy)).toBe(false);
+  expect(updateDue(home, host, sha)).toBe(true);
+  expect(readFileSync(receipt(home, host), 'utf8')).toBe('previous');
+});
+
+test('a failed job receipt never bypasses the pin on a later operator repair', () => {
+  const { home } = machine();
+  mkdirSync(join(home, 'hosts'), { recursive: true });
+  recordInstall(home, host, 'failed ' + buildId(host) + ' 70');
+  expect(installHost(home, host, {})).toMatchObject({
+    ok: false,
+    install: false,
+  });
+  expect(
+    ssh.mock.calls
+      .flatMap(([, args]) => args)
+      .some((value: string) => value.startsWith('crewmill-runner ')),
+  ).toBe(false);
 });

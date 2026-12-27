@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -29,8 +30,12 @@ switch (op) {
     break;
   }
   case 'repair-check': {
-    const { repairAllowed } = await import('./runner-repair.ts');
-    if (!repairAllowed(home, id)) process.exitCode = 69;
+    const { repairRefusal } = await import('./runner-repair.ts');
+    const refused = repairRefusal(home, id);
+    if (refused) {
+      console.log(refused);
+      process.exitCode = 69;
+    }
     break;
   }
   case 'install': {
@@ -47,6 +52,7 @@ switch (op) {
     )
       throw Error('invalid disk limits');
     privateHome(home);
+    mkdirSync(join(home, 'sessions'), { recursive: true, mode: 0o700 });
     localScheduler(realRunner).install({
       limits: process.platform === 'darwin' ? { nice: limits.nice } : limits,
       label: 'crewmill.runner.' + id,

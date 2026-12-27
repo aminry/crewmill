@@ -1472,8 +1472,10 @@ The daemon serializes its idle check with turn launches and defers while any tur
 If loading a new job fails or its daemon never answers, the installer tries the previous release with its saved limits.
 A silent or unreadable job stops automatic updates.
 After an interrupted installation or failed rollback, an operator can run `crewmill hosts install <name>` to repair it.
-That path needs the user scheduler to confirm the stopped or absent job and the runner account's process table to show no live turn.
-A missing answer from either check refuses the repair.
+The user scheduler has to report the same stopped or absent job before and after reading the runner's session records and scanning its command lines for group leaders.
+An unreadable scheduler, a failed scan or a missing or corrupt turn record refuses the repair.
+The doctor reports a rejected runner build with its identifier and reason.
+The relay skips that build for that destination until the installation moves to another release, the limits change or the operator retries the install.
 
 A short pause on new starts covers the scheduler handoff, and the installer waits for the new daemon to answer with the requested build before switching the link.
 An unreachable or busy runner keeps its old receipt and the relay retries.

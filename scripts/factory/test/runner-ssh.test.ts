@@ -35,7 +35,12 @@ function gateway() {
  const path=require('node:path');
  const root=fs.realpathSync(path.resolve(process.argv[1],'../../..'));
  const saved=home+'/loaded';
- if(op==='repair-check')process.exit(process.env.EMERGENCY==='safe'?0:1);
+ if(op==='repair-check'){
+    if(process.env.EMERGENCY==='safe')process.exit(0);
+    if(process.env.EMERGENCY==='busy')console.log('pid 734');
+    else console.log('records');
+    process.exit(69);
+ }
  if(op==='install'){
    if(process.env.BREAK==='kill' && process.ppid>1){
       fs.rmSync(saved,{force:true});
@@ -182,7 +187,7 @@ test.each(['load', 'cold'])(
         BREAK: fault,
         NODE_OPTIONS: '--require=' + clock,
       }).status,
-    ).toBe(1);
+    ).toBe(fault === 'load' ? 70 : 71);
     expect(job()).toEqual(old);
     expect(realpathSync(live)).toBe(old.release);
     expect(run(other).status).toBe(0);
@@ -200,7 +205,9 @@ test('only explicit operator repair can recover an interrupted handoff, and only
   expect(existsSync(join(home, 'loaded'))).toBe(false);
   const repair = other.replace(' install ', ' repair ');
   expect(run(other, undefined, { EMERGENCY: 'safe' }).status).toBe(69);
-  expect(run(repair, undefined, { EMERGENCY: 'busy' }).status).toBe(69);
+  const busy = run(repair, undefined, { EMERGENCY: 'busy' });
+  expect(busy.status).toBe(69);
+  expect(busy.stdout.trim()).toBe('pid 734');
   expect(run(repair, undefined, { EMERGENCY: 'unknown' }).status).toBe(69);
   expect(readlinkSync(live)).toBe(before);
   expect(existsSync(join(home, 'loaded'))).toBe(false);
