@@ -182,6 +182,7 @@ test('an ended CLI drains by the sizes its runner reports, and a stream past its
   expect(kept('stderr.log')).toBe('');
   expect(reply(true, '', 17, 'error')).toBe(true);
   expect(kept('stderr.log')).toBe('error');
+  expect(reply(false, '', 18, '!', 8)).toEqual({ draining: 2 });
 });
 
 test("strict SSH uses only installation pins, only over the relay's master, and rotates the master after trust", async () => {

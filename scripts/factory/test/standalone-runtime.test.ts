@@ -2652,6 +2652,13 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
     tick();
     const exited = now.getTime();
     expect(t.store.read(large).turn?.exitedAt).toBe(now.toISOString());
+    // A second outage after the base grace still gets the saved allowance.
+    offline = true;
+    now = new Date(exited + 16 * 60_000);
+    tick();
+    expect(t.store.read(large).turn?.n).toBe(1);
+    expect(t.store.read(large).held).toBeUndefined();
+    offline = false;
     // Skip ahead to the last two polls at the six-turn rate.
     const path = join(t.store.turnPath(large, 1), 'output.jsonl');
     const share = Math.floor(2048 / 12);
