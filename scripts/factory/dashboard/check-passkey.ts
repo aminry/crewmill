@@ -118,6 +118,19 @@ try {
     },
     {
       v: 1,
+      ts: '2026-12-10T04:50:30Z',
+      by: 'lead:12345678',
+      op: 'ask',
+      subject: 'ask:owner-msg-received',
+      title: 'Read the update?',
+      fields: {
+        for: 'owner',
+        question: 'Read the update?',
+        answer_kind: 'ack',
+      },
+    },
+    {
+      v: 1,
       ts: '2026-12-10T04:51:00Z',
       by: 'lead:12345678',
       op: 'ask',
@@ -487,6 +500,20 @@ try {
     console.log(
       'PASS 2b: choice ask Other free-text answer verified & moved to Answered without reload',
     );
+
+    // A single tap on an acknowledgement opens the authenticator.
+    const message = page.locator('main article.ask#ask-owner-msg-received');
+    await message.getByRole('button', { name: 'Acknowledge' }).click();
+    await message.waitFor({ state: 'detached', timeout: 10000 });
+    const signedMessage = current(paths, {
+      ownerKeys: registeredKeys,
+      ownerOrigin: origin,
+    });
+    assert(
+      signedMessage.subjects['ask:owner-msg-received']!.fields.answer === 'ack',
+      'one tap must record the signed owner acknowledgement',
+    );
+    console.log('PASS 2c: one tap and passkey acknowledged the owner message');
 
     // 3. UV off: server MUST refuse assertion and leave ask:second-ask open.
     await cdp.send('WebAuthn.setUserVerified', {
