@@ -1,7 +1,7 @@
 import { takeLock } from './lock.ts';
 import { chmodSync } from 'node:fs';
 import { createServer, createConnection } from 'node:net';
-import { join, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import {
   readdirSync,
   lstatSync,
@@ -21,21 +21,35 @@ import {
   type TurnRef,
 } from './runtime/standalone/turn-host.ts';
 import { STANDALONE_ADAPTERS } from './runtime/standalone/adapters.ts';
+import {
+  decodeCopy,
+  hostSharedPath,
+  readCopy,
+  RELEASE_ROOT,
+  type SharedAnswer,
+  type SharedCopy,
+  type SharedCursor,
+} from './runtime/standalone/shared-files.ts';
 import { writeWhole } from './runtime/standalone/store.ts';
 import { sessionWork } from './session-work.ts';
 import { realRunner } from './runner.ts';
 
 type Key = Pick<TurnRef, 'session' | 'n'>;
-export type Cursor = { turn: Key; output: number; stderr: number };
+/** What a poll asks of one turn: the output it holds, and the hashes of its `both` files it last agreed on. */
+export type Cursor = {
+  turn: Key;
+  output: number;
+  stderr: number;
+  shared?: SharedCursor[];
+};
 export type Request = { version: number } & (
   | { op: 'hello' }
   | { op: 'batch'; turns: Cursor[] }
   | { op: 'start'; launch: TurnLaunch }
-  | { op: 'poll'; turn: Key; output: number; stderr: number }
+  | ({ op: 'poll' } & Cursor)
   | { op: 'signal'; turn: Key; signal: 'SIGTERM' | 'SIGKILL' }
   | { op: 'leaders' | 'work'; session: string }
   | { op: 'git'; cwd: string; args: string[] }
-  | { op: 'sync'; files: TurnLaunch['files'] }
 );
 
 function chunk(path: string, offset: number) {
@@ -179,6 +193,80 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         throw Error('linked path');
     }
   }
+  const sharedRoot = hostSharedPath(home, sep);
+  /** A shared file's path here, under `shared/`; one to write goes through no link. */
+  function sharedPath(path: unknown, write = true): string {
+    if (
+      typeof path !== 'string' ||
+      path !== resolve(path) ||
+      !path.startsWith(sharedRoot)
+    )
+      throw Error('outside shared');
+    if (write) check(path);
+    return path;
+  }
+  /** The installation's copies a start carries, checked before anything is written. */
+  function sharedCopies(
+    copies: readonly SharedCopy[] | undefined,
+  ): { path: string; data: Buffer | null }[] {
+    if (copies === undefined) return [];
+    if (!Array.isArray(copies)) throw Error('invalid shared files');
+    const paths = new Set<string>();
+    return copies.map((copy) => {
+      if (!copy || typeof copy !== 'object') throw Error('invalid shared file');
+      // A link the session left at the name itself is replaced, never followed.
+      const path = sharedPath(copy.path, false);
+      check(dirname(path));
+      if (paths.has(path)) throw Error('invalid shared file');
+      paths.add(path);
+      return {
+        path,
+        data: copy.data === null ? null : decodeCopy(copy.data, 'shared file'),
+      };
+    });
+  }
+  function sharedCursors(cursors: readonly SharedCursor[] | undefined) {
+    if (cursors === undefined) return [];
+    if (!Array.isArray(cursors)) throw Error('invalid shared files');
+    return cursors.map((cursor) => {
+      if (
+        !cursor ||
+        typeof cursor !== 'object' ||
+        (cursor.hash !== null && typeof cursor.hash !== 'string')
+      )
+        throw Error('invalid shared file');
+      // A link there is answered as one (changedShared), never read through.
+      return { path: sharedPath(cursor.path, false), hash: cursor.hash };
+    });
+  }
+  /**
+   * The session's copies that differ from what the installation last agreed
+   * on, and what is there instead of a file the installation can take.
+   */
+  function changedShared(asked: SharedCursor[]): SharedAnswer[] {
+    return asked.flatMap(({ path, hash }): SharedAnswer[] => {
+      let copy;
+      try {
+        check(path);
+        copy = readCopy(path);
+      } catch (error) {
+        if ((error as Error).message !== 'linked path') throw error;
+        copy = { kind: 'link' as const };
+      }
+      switch (copy.kind) {
+        case 'absent':
+          return [];
+        case 'file':
+          return copy.hash === hash
+            ? []
+            : [{ path, kind: 'file', data: copy.data.toString('base64') }];
+        case 'large':
+          return [{ path, kind: 'large', size: copy.size }];
+        default:
+          return [{ path, kind: copy.kind }];
+      }
+    });
+  }
   function state(key: Key) {
     const dir = turnPath(key.session, key.n);
     const path = join(dir, 'pid');
@@ -221,7 +309,7 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         return r.turns.map((cursor) => {
           if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor))
             return { data: { unavailable: true } };
-          const { turn, output, stderr } = cursor;
+          const { turn, output, stderr, shared } = cursor;
           try {
             const data = handle({
               version: 1,
@@ -229,6 +317,7 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
               turn,
               output,
               stderr,
+              ...(shared === undefined ? {} : { shared }),
             });
             return { turn, output, stderr, data };
           } catch (error) {
@@ -238,7 +327,12 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
           }
         });
       case 'hello':
-        return { home, platform: process.platform, version: 1 };
+        return {
+          home,
+          release: RELEASE_ROOT,
+          platform: process.platform,
+          version: 1,
+        };
       case 'leaders':
         return host.leaders(r.session);
       case 'work':
@@ -251,15 +345,6 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
       case 'git':
         check(r.cwd);
         return host.git(r.cwd, r.args);
-      case 'sync':
-        for (const file of r.files) {
-          check(file.path);
-          if (!file.path.startsWith(join(home, 'shared') + sep))
-            throw Error('outside shared');
-          mkdirSync(resolve(file.path, '..'), { recursive: true, mode: 0o700 });
-          writeWhole(file.path, file.text);
-        }
-        return true;
       case 'start': {
         const l = r.launch;
         const dir = turnPath(l.session, l.n);
@@ -319,6 +404,7 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         if (!l.stdin.startsWith(dir + sep)) throw Error('invalid stdin');
         check(l.stdin);
         check(dir);
+        const shared = sharedCopies(l.shared);
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         writeWhole(
           join(dir, 'launch'),
@@ -331,6 +417,16 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
             scratch: l.variables.FACTORY_SCRATCH,
           }),
         );
+        // The installation's copies, before the CLI can read them.
+        for (const file of shared) {
+          mkdirSync(dirname(file.path), { recursive: true, mode: 0o700 });
+          check(dirname(file.path));
+          if (file.data === null) {
+            if (lstatSync(file.path, { throwIfNoEntry: false })?.isDirectory())
+              throw Error('invalid shared file');
+            rmSync(file.path, { force: true });
+          } else writeWhole(file.path, file.data);
+        }
         writeWhole(join(dir, 'pid'), '0');
         writeWhole(join(folder(l.session), 'pending'), String(l.n));
         function failedStart() {
@@ -360,10 +456,12 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         const dir = turnPath(r.turn.session, r.turn.n);
         check(join(dir, 'output.jsonl'));
         check(join(dir, 'stderr.log'));
+        const asked = sharedCursors(r.shared);
         return {
           ...state(r.turn),
           output: chunk(join(dir, 'output.jsonl'), r.output),
           stderr: chunk(join(dir, 'stderr.log'), r.stderr),
+          ...(r.shared === undefined ? {} : { shared: changedShared(asked) }),
         };
       }
       case 'signal': {
