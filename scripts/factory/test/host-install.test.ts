@@ -6,7 +6,12 @@ import {
   recordInstall,
   releaseId,
 } from '../host-install.ts';
-import { updateDue, updateRunner } from '../relay/upgrade.ts';
+import {
+  updateDue,
+  updateRunner,
+  upgradeMessage,
+  updateExitCode,
+} from '../relay/upgrade.ts';
 import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi, afterEach } from 'vitest';
@@ -229,6 +234,10 @@ test('the first deferred transfer uses a tracked archive only and leaves the des
   expect(() => installHost(home, host, {})).toThrow(/runner unavailable/);
   reason = 'pid 9812';
   expect(() => installHost(home, host, {})).toThrow(/pid 9812.*reused/);
+  reason = 'scheduler';
+  expect(() => installHost(home, host, {})).toThrow(
+    /confirm all turns.*systemctl --user stop crewmill.runner.default.service.*hosts install build/,
+  );
   reason = 'records';
   expect(() => installHost(home, host, {})).toThrow(/pending, last and pid/);
   expect(archive?.length).toBeGreaterThan(500);
@@ -378,4 +387,29 @@ test('a failed job receipt never bypasses the pin on a later operator repair', (
       .flatMap(([, args]) => args)
       .some((value: string) => value.startsWith('crewmill-runner ')),
   ).toBe(false);
+});
+
+test('the update child maps a post-transfer idle race to busy status, even after a successful preflight', () => {
+  const { home } = machine();
+  trust(home, host, scan(host).fingerprint);
+  recordInstall(home, host, 'prior');
+  const simulate = ssh.getMockImplementation()!;
+  let transfers = 0;
+  ssh.mockImplementation((cmd: string, args: string[], options: unknown) => {
+    if (cmd === 'ssh' && args.at(-1)?.startsWith('crewmill-runner install ')) {
+      transfers++;
+      return { status: 75, stdout: Buffer.from('deferred') };
+    }
+    return simulate(cmd, args, options);
+  });
+  const call = vi
+    .fn()
+    .mockReturnValueOnce({ build: 'prior', published: true })
+    .mockReturnValueOnce(true);
+  const code = updateExitCode(home, host, call);
+  expect(transfers).toBe(1);
+  expect(code).toBe(75);
+  expect(upgradeMessage(host.name, code)).toContain('deferred');
+  expect(readFileSync(receipt(home, host), 'utf8')).toBe('prior');
+  expect(updateDue(home, host, releaseId())).toBe(true);
 });

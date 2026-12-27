@@ -1472,6 +1472,10 @@ The daemon serializes its idle check with turn launches and defers while any tur
 If loading a new job fails or its daemon never answers, the installer tries the previous release with its saved limits.
 A silent or unreadable job stops automatic updates.
 After an interrupted installation or failed rollback, an operator can run `crewmill hosts install <name>` to repair it.
+Linux uses `Restart=always`, so a daemon that exits at startup can stay in `activating/auto-restart` with no main PID.
+Check `systemctl --user status crewmill.runner.default.service` in the runner account and confirm independently that every turn has ended.
+Only then, for that restart loop, run `systemctl --user stop crewmill.runner.default.service` in that account and retry the operator install.
+For a named installation replace `default` in both commands with the installation name.
 The user scheduler has to report the same stopped or absent job before and after reading the runner's session records and scanning its command lines for group leaders.
 An unreadable scheduler, a failed scan or a missing or corrupt turn record refuses the repair.
 The doctor reports a rejected runner build with its identifier and reason.

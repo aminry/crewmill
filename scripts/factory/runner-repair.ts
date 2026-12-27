@@ -1,7 +1,7 @@
 // Only an explicit installation can take this path. The scheduler API's
 // loaded() conflates absence with a failed query, so check the native answer
 // and require positive evidence from both the manager and the process table.
-import { readFileSync, readdirSync, lstatSync } from 'node:fs';
+import { realpathSync, readFileSync, readdirSync, lstatSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, sep } from 'node:path';
 
@@ -156,8 +156,13 @@ export function repairRefusal(
   // to other jobs of the runner account.
   const first = stopped(label, platform, run);
   if (!first) return 'scheduler';
-  const root = join(home, 'sessions');
+  let root: string;
   try {
+    // The daemon normalizes the home before building a CLI command line.
+    // Verify the final component itself before resolving any home aliases.
+    const sessions = join(home, 'sessions');
+    if (!lstatSync(sessions).isDirectory()) return 'records';
+    root = realpathSync(sessions);
     const reason = recordedTurns(root, running);
     if (reason) return reason;
   } catch {

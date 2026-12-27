@@ -135,6 +135,22 @@ test('a leader missing from the otherwise readable record still protects its ins
   expect(proof(idle, other + orphan)).toBe('pid 789');
   expect(proof(userJobs, other + orphan, undefined, 'darwin')).toBe('pid 789');
 });
+test('a physical leader under a linked home stops the repair that used the alias', () => {
+  const { home } = scratch();
+  const parent = realpathSync(testTempDir('linked-home-'));
+  const alias = join(parent, 'runner');
+  symlinkSync(home, alias);
+  expect(
+    repairRefusal(alias, 'default', 'darwin', (cmd) =>
+      cmd === 'launchctl'
+        ? userJobs
+        : table +
+          '456 456 cli ' +
+          join(home, 'sessions', 'lost', 'turns', '1', 'log') +
+          '\n',
+    ),
+  ).toBe('pid 456');
+});
 test('pending counts even when last has exited, and missing, ambiguous, linked or corrupt records have their own refusal', () => {
   const { file, folder, proof } = scratch();
   const next = join(folder, 'turns', '6');

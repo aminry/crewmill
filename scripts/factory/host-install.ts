@@ -436,6 +436,9 @@ export function sendRelease(
     Buffer.from(limitsOf(host)).toString('base64url'),
   ].join(' ');
   const sent = remote(home, host, command, env, archive.stdout);
+  // A turn may have won the race since the read-only preflight. Keep
+  // the automatic path on the child's deferred exit and leave receipts alone.
+  if (sent.status === 75 && !operator) return false;
   if (sent.status === 75)
     throw Error(
       'upgrade deferred: a turn or installer is busy; retry when idle',
@@ -471,7 +474,12 @@ export function sendRelease(
       );
     if (reason === 'scheduler')
       throw Error(
-        'runner unavailable: check that the user scheduler reports the runner job stopped on both readings',
+        'runner unavailable: verify the user scheduler twice. If Linux shows activating/auto-restart, first confirm all turns have ended, then as the runner user run systemctl --user stop crewmill.runner.' +
+          (installationName(env) ?? 'default') +
+          '.service and repeat ' +
+          commandNames(installationName(env)).cli +
+          ' hosts install ' +
+          host.name,
       );
     throw Error(
       'runner unavailable: verify the user job and that all turns have ended, then run crewmill hosts install ' +
@@ -482,4 +490,5 @@ export function sendRelease(
     throw Error(
       'runner install failed; check user scheduler, pnpm, Node and runner.log',
     );
+  return true;
 }

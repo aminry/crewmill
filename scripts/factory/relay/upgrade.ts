@@ -92,10 +92,14 @@ export function updateRunner(home: string, host: RemoteHost, call: Call) {
     // A read-only preflight avoids repeatedly transferring an archive to a
     // busy host. The installer still fences launches just before restarting.
     if (call({ version: 1, op: 'upgrade-ready' }) !== true) return false;
-    sendRelease(home, host, process.env, sha);
+    if (!sendRelease(home, host, process.env, sha)) return false;
   }
   recordInstall(home, host, buildId(host, sha));
   return true;
+}
+
+export function updateExitCode(home: string, host: RemoteHost, call: Call) {
+  return updateRunner(home, host, call) ? 0 : 75;
 }
 
 if (isEntryPoint(import.meta.url)) {
@@ -104,7 +108,7 @@ if (isEntryPoint(import.meta.url)) {
     (one) => one.name === process.argv[2],
   );
   if (!host) throw Error('host removed');
-  if (!updateRunner(home, host, sshCall(home, host))) process.exitCode = 75;
+  process.exitCode = updateExitCode(home, host, sshCall(home, host));
 }
 
 export async function drainRunners(
