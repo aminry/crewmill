@@ -99,7 +99,13 @@ export interface ViewData {
   requests?: (Pick<
     import('../../inbox.ts').OwnerItem,
     'id' | 'question' | 'command' | 'preview' | 'blocks'
-  > & { kind: 'hold' | 'setup' | 'signin' })[];
+  > & {
+    kind: 'hold' | 'setup' | 'signin';
+    key: string;
+    title: string;
+    since?: string;
+    slug: string;
+  })[];
   /** The Activity log, newest first. */
   log: LogLine[];
   truth: TruthNote | null;
