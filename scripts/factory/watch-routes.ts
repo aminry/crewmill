@@ -111,6 +111,12 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // ticks without (watch-runtime.ts): once while it is down, and once in the
   // half hour after it is back, which a lead that runs on it can take.
   'runtime-down': { to: 'lead', everyMin: Infinity },
+  // A remote host with this project's turns that has not answered the
+  // supervisor for 5 minutes (watch-hosts.ts): again every hour while it
+  // lasts, and once when it answers again. The probe holds a new outage
+  // within the hour after the last one told, so a host that comes and goes
+  // is told at most once an hour.
+  'host-unanswered': { to: 'lead', everyMin: 60 },
   'review-waiting': { to: 'reviewer', everyMin: Infinity },
   // A final review request queued past `notices.reviewQueuedMin` (review-queued.ts):
   // to the lead, since a review backlog is the factory's to clear, once per

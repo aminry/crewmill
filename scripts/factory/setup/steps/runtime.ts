@@ -37,6 +37,10 @@ import {
   type SetupStep,
 } from '../step.ts';
 import { paseoUserServerWarnings } from '../user-mcp-servers.ts';
+import {
+  REMOTE_SESSIONS_CHECK,
+  remoteSessionsCheck,
+} from '../remote-sessions.ts';
 
 export interface RuntimeFacts {
   paseo: PaseoDetection;
@@ -238,6 +242,31 @@ export function paseoServersChecks(facts: RuntimeFacts): Check[] {
     : [];
 }
 
+/** The sessions on a host no longer listed and the turns held as lost (remote-sessions.ts). */
+function remoteSessionsChecks(
+  context: SetupContext,
+  facts: RuntimeFacts,
+): Check[] {
+  if (!context.home) return [];
+  try {
+    const check = remoteSessionsCheck(
+      context.home,
+      facts.hosts.map((host) => host.name),
+      context.env,
+    );
+    return check ? [check] : [];
+  } catch (error) {
+    return [
+      {
+        name: REMOTE_SESSIONS_CHECK,
+        ok: false,
+        lines: ['remote sessions: the session records could not be read'],
+        error: (error as Error).message,
+      },
+    ];
+  }
+}
+
 function runtimeOptionLabel(kind: RuntimeKind, facts: RuntimeFacts): string {
   if (kind === 'paseo')
     return `Paseo daemon (providers: ${facts.paseo.providers.join(', ')})`;
@@ -331,7 +360,12 @@ export function createRuntimeStep(
           ],
           ...(ok ? {} : { fix }),
         };
-        return [check, cliVersionsCheck(facts), ...paseoServersChecks(facts)];
+        return [
+          check,
+          cliVersionsCheck(facts),
+          ...paseoServersChecks(facts),
+          ...remoteSessionsChecks(context, facts),
+        ];
       }
       const ok = facts.usableRuntimes.length > 0;
       return [
@@ -347,6 +381,7 @@ export function createRuntimeStep(
         },
         cliVersionsCheck(facts),
         ...paseoServersChecks(facts),
+        ...remoteSessionsChecks(context, facts),
       ];
     },
   };
