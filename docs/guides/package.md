@@ -3,8 +3,14 @@
 The factory packs into an npm package whose `crewmill` command runs setup without a clone of this repository.
 This guide is for whoever builds, tries or publishes that package: what it holds, where an installation it makes keeps the factory, and what its command does once one exists.
 
-The package is not published yet: [`package.json`](../../package.json) stays `private`, so `npm publish` refuses it from the checkout.
-Until then, build it from a checkout and run it from the tarball.
+The package is published as [`crewmill`](https://www.npmjs.com/package/crewmill) on npm, with provenance, and as `aminry/crewmill/crewmill` on Homebrew:
+
+```sh
+npx crewmill setup OWNER/REPOSITORY
+```
+
+[`package.json`](../../package.json) in the checkout stays `private`, so `npm publish` refuses it there and only the [release workflow](#publish-it) publishes.
+To try a change before its release, build the tarball from a checkout and run it from there.
 
 ## Build and try the tarball
 
@@ -23,7 +29,7 @@ npm exec --package=/path/to/crewmill-<version>.tgz -- crewmill setup OWNER/REPOS
 
 `npx` installs the tarball into a folder of its own and runs its `crewmill` command, which runs `crewmill setup` exactly as [`scripts/setup.sh`](../../scripts/setup.sh) does from a checkout: the same steps, previews, questions and answers file.
 Drop `--dry-run` to set up for real, as [Getting started](../getting-started.md) describes, with `npm exec --package=/path/to/crewmill-<version>.tgz -- crewmill setup` wherever it says `scripts/setup.sh`.
-Until the owner publishes the package, no registry name is the factory's: run it only from a tarball you built, never from a name on the registry, since whatever that name serves would run with your login.
+Whatever a package serves runs with your login, so run only `crewmill` from the registry or a tarball you built, never a similar name.
 While setup runs from the package, its messages say to run the package's `crewmill setup` again the way you started it, and name no registry package.
 
 The package needs the Node version in [`.nvmrc`](../../.nvmrc) or newer, and refuses to start on an older one.
@@ -83,7 +89,7 @@ The protected publisher rebuilds from the same commit with lifecycle scripts dis
 Only the checksum and formula travel as job outputs, so the rehearsal needs no billed artifact storage.
 
 Only after owner approval, configure the following repository settings before publishing a stable GitHub release.
-For the first publication, follow the [owner checklist](#owner-checklist-for-the-first-publication) below.
+For the first publication under a name, follow the [owner checklist](#owner-checklist-for-the-first-publication) below.
 
 - Set `NPM_PACKAGE_NAME` (default `crewmill`) and configure npm trusted publishing for this repository and `release.yml` on GitHub-hosted runners.
   Use a public source repository for provenance.
@@ -96,6 +102,7 @@ For the first publication, follow the [owner checklist](#owner-checklist-for-the
 
 ### Owner checklist for the first publication
 
+These steps were completed for `crewmill` with 0.1.1, and only a first publication under another name needs them again.
 After the `v0.1.1` rehearsal passes, keep `PUBLISH_RELEASE` unset until the owner completes these steps.
 
 1. Turn on two-factor authentication for the npm account, since npm refuses to publish or to add a trusted publisher without it.
@@ -134,5 +141,7 @@ After the `v0.1.1` rehearsal passes, keep `PUBLISH_RELEASE` unset until the owne
    Tell the lead when both npm trust and the environment secret are ready.
 
 The lead then enables `PUBLISH_RELEASE` and publishes the stable GitHub release for the rehearsed tag.
-After owner approval, the workflow publishes `crewmill@0.1.1` as `latest` with provenance and updates the tap.
+The owner approves the `release` environment twice on the workflow run, first for npm and then for the tap.
+The workflow then publishes `crewmill@0.1.1` as `latest` with provenance and updates the tap.
+npm can take several minutes to serve a version after the publish job succeeds.
 Compare the SHA-256 of the registry tarball with the rehearsal formula before checking both installs.
