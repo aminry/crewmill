@@ -153,6 +153,34 @@ if [[ ! -d $product ]]; then
     git -C "$product_candidate" remote set-head origin "$project_product_base"
     git -C "$product_candidate" config --local crewmill.programRoot "$program_root"
     git -C "$product_candidate" checkout --quiet --detach "origin/$project_product_base"
+    # Initialize only on first install. Recreating lost handovers on update
+    # would let sweep delete a checkout that a missing handover protects.
+    FACTORY_PRODUCT_DIR="$product_candidate" load_factory_project "$factory_scripts"
+    python3 -I - "$program_root" "$project_program" <<'PYTHON'
+import pathlib, subprocess, sys
+
+root = pathlib.Path(sys.argv[1]).resolve(strict=True)
+program = pathlib.Path(sys.argv[2])
+folder = root / program / 'handover'
+if not program.parts or program.is_absolute() or '..' in program.parts or '.git' in program.parts:
+    sys.exit('install.sh: expected a relative program directory inside the checkout')
+if folder.resolve() != folder:
+    sys.exit('install.sh: refused a link in the program directory')
+
+# A local exclude keeps private notes out of Git even on a project without
+# a matching .gitignore. Check the source checkout, which owns the notes.
+ignored = subprocess.run(['git', 'check-ignore', '-q', '--', f'{program}/'], cwd=root)
+if ignored.returncode == 1:
+    exclude = root / '.git/info/exclude'
+    if exclude.resolve() != exclude:
+        sys.exit('install.sh: refused a link in the Git exclude path')
+    exclude.parent.mkdir(exist_ok=True)
+    with exclude.open('a') as file:
+        file.write(f'\n/{program}/\n')
+elif ignored.returncode:
+    sys.exit('install.sh: could not check whether Git ignores the program directory')
+folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+PYTHON
     # Rename to the exact path, even if another install created it meanwhile.
     python3 -I -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$product_candidate" "$product"
   )

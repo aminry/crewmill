@@ -227,6 +227,24 @@ describe('logSince', () => {
 });
 
 describe('verify setup step', () => {
+  test('verify stops setup when another loaded job failed', async () => {
+    const w = world();
+    const run = w.deps.run;
+    w.deps.run = (command, args, options) => {
+      if (command === 'launchctl' && args[1]?.endsWith('.sweep'))
+        return { code: 0, stdout: '\tlast exit code = 1\n', stderr: '' };
+      return run(command, args, options);
+    };
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({ answers: { [TASK_RUNNER_QUESTION]: false } }),
+      ),
+    ).toBe(1);
+    expect(w.out.join('\n')).toContain('io.github.crewmill.sweep: last exit 1');
+    expect(w.out).not.toContain('setup: every step is done');
+  });
+
   test('a first dry pass that finished asks to switch the task runner on, suggests no, and Enter keeps it dry', async () => {
     const w = world({
       log: ['2026-12-25T06:00:02.000Z dry: nothing to start'],

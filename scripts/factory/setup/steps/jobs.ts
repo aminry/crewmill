@@ -9,9 +9,17 @@ import {
 // optional jobs with a preset-based suggestion, install missing jobs through
 // each job's installer (with the task runner starting `dry`), and verify the
 // loaded jobs.
-import { existsSync } from 'node:fs';
+import { secretIn } from '../../schema.ts';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  openSync,
+  readSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { installationName } from '../../installation.ts';
 import {
   loadLegacyInstallation,
@@ -307,6 +315,58 @@ function detectJobLine(
 /** Whether a job already has any definition on disk, so `jobs` leaves it alone. */
 function hasExistingDefinition(state: DetectedJob): boolean {
   return state.agents.some((agent) => agent.defined);
+}
+
+function lastJobLine(path: string): string | undefined {
+  try {
+    const fd = openSync(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return;
+      const tail = Buffer.alloc(Math.min(stat.size, 8192));
+      const bytes = readSync(fd, tail, 0, tail.length, stat.size - tail.length);
+      const line = tail.toString('utf8', 0, bytes).trimEnd().split('\n').at(-1);
+      return line && secretIn(line) ? '[redacted]' : line;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+export function failedJobs(
+  facts: JobsFacts,
+  scheduler: Scheduler,
+  home: string,
+): Check[] {
+  const failures: Check[] = [];
+  for (const spec of specsFor(facts.runtime)) {
+    for (const agent of facts.jobs[spec.id].agents) {
+      if (!agent.loaded) continue;
+      const read = scheduler.read(agent.label);
+      if (!read.ok) continue;
+      const { lastExit, signal, log } = read.state;
+      if (!signal && (lastExit === null || lastExit === 0)) continue;
+      const lines = [
+        `${agent.label}: ${signal ? 'terminated by signal' : 'last exit'} ${lastExit ?? 'unknown'}`,
+      ];
+      if (home && log && dirname(log) === home && log.endsWith('.log')) {
+        const line = lastJobLine(log);
+        if (line) lines.push(line);
+      }
+      failures.push({
+        name: agent.label,
+        ok: false,
+        lines,
+        fix: `check ${scheduler.inspectCommand(agent.label)}`,
+      });
+    }
+  }
+  return failures;
 }
 
 export function createJobsStep(
@@ -756,7 +816,7 @@ export function createJobsStep(
         });
       }
 
-      return checks;
+      return [...checks, ...failedJobs(facts, scheduler, context.home)];
     },
   };
 }

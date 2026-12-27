@@ -1215,6 +1215,25 @@ describe('jobs validation and crewmill doctor', () => {
     w.out.length = 0;
     expect(await runDoctorSteps(w.deps)).toBe(0);
     expect(w.out).toContain('  jobs: ok');
+    const log = join(w.home, 'backup.log');
+    writeFileSync(log, 'earlier pass\nrefused: missing handovers\n');
+    const run = w.deps.run;
+    w.deps.run = (command, args, options) => {
+      if (command === 'launchctl' && args[1]?.endsWith('.backup'))
+        return {
+          ...ok,
+          stdout: `\tlast exit code = 1\n\tstdout path = ${log}\n`,
+        };
+      return run(command, args, options);
+    };
+    w.out.length = 0;
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join('\n')).toContain(
+      'io.github.crewmill.backup: last exit 1',
+    );
+    expect(w.out.join('\n')).toContain('refused: missing handovers');
+    expect(w.out.join('\n')).not.toContain('earlier pass');
+    w.deps.run = run;
     registerInstallation(
       'demo',
       join(w.userHome, '.local/share/crewmill-demo'),

@@ -26,6 +26,8 @@ import {
 } from '../step.ts';
 import {
   createJobsStep,
+  failedJobs,
+  type JobsFacts,
   jobsStep,
   setupScheduler,
   type JobsStepOptions,
@@ -139,7 +141,7 @@ async function inspect(
   context: SetupContext,
   options: VerifyStepOptions,
   wait: boolean,
-): Promise<VerifyFacts> {
+): Promise<{ runner: VerifyFacts; jobs: JobsFacts }> {
   const jobs = options.jobs ? createJobsStep(options.jobs) : jobsStep;
   const scheduler = setupScheduler(context);
   const sleep =
@@ -186,7 +188,7 @@ async function inspect(
       passState(found) === 'pending';
     if (!wait || !pending || Date.now() >= deadline) {
       found.waited = waited && pending;
-      return found;
+      return { runner: found, jobs: facts };
     }
     waited = true;
     await sleep(options.pollMs ?? POLL_MS);
@@ -341,7 +343,11 @@ export function createVerifyStep(
     async detect(context): Promise<Detected<VerifyFacts>> {
       // Only a run that makes changes waits: the doctor, --dry-run and
       // --plan --json report what is there now.
-      const facts = await inspect(context, options, !context.checking);
+      const { runner: facts } = await inspect(
+        context,
+        options,
+        !context.checking,
+      );
       return { lines: detectionLines(facts), facts };
     },
 
@@ -352,7 +358,11 @@ export function createVerifyStep(
     apply: performAll,
 
     async verify(context) {
-      return verifyFor(await inspect(context, options, false));
+      const { runner, jobs } = await inspect(context, options, false);
+      return [
+        ...verifyFor(runner),
+        ...failedJobs(jobs, setupScheduler(context), context.home),
+      ];
     },
   };
 }

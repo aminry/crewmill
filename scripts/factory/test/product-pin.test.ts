@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -263,6 +264,53 @@ test('a fresh install separates product refs and retains its source program root
   git(source, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   expect(git(checkout, 'rev-parse', 'origin/main')).toBe(before);
   expect(git(checkout, 'rev-parse', 'HEAD')).toBe(before);
+});
+
+test('only a fresh install initializes the private handovers', () => {
+  const { root, git, env, run, bin } = install();
+  const source = join(root, 'product-source');
+  const installer = 'scripts/factory/install.sh';
+  run(installer);
+  const program = programDirectory({}, join(env.FACTORY_HOME, 'product'))!;
+  const handover = join(program, 'handover');
+  expect(readdirSync(handover)).toEqual([]);
+  const scratch = join(root, 'scratch');
+  mkdirSync(scratch, { mode: 0o700 });
+  writeFileSync(join(scratch, MARKER), MARKER_TEXT);
+  const lead = 'aaaaaaaa-1111-2222-3333-444444444444';
+  writeFileSync(
+    join(env.FACTORY_HOME, 'roster.md'),
+    `## Roster\n\n| Role | Agent ID | Model |\n| --- | --- | --- |\n| Lead | ${lead} | Test |\n`,
+  );
+  stub(bin, 'paseo', `echo '[{"id":"${lead}","status":"idle"}]'`);
+  stub(bin, 'lsof', 'printf "n%s\\n" "$PWD"');
+  stub(bin, 'ps', 'exit 0');
+  const tick = (job: string) =>
+    spawnSync(
+      'bash',
+      [join(env.FACTORY_HOME, 'app/scripts/factory', job, 'tick.sh')],
+      {
+        encoding: 'utf8',
+        env: {
+          ...env,
+          FACTORY_SCRATCH: scratch,
+          FACTORY_SWEEP: 'dry',
+          VITEST: 'true',
+        },
+      },
+    );
+  for (const job of ['backup', 'sweep']) {
+    const result = tick(job);
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+  }
+  writeFileSync(join(handover, 'seat.md'), 'private');
+  expect(git(source, 'status', '--porcelain')).toBe('');
+  rmSync(program, { recursive: true });
+  run(installer);
+  expect(existsSync(program)).toBe(false);
+  rmSync(join(env.FACTORY_HOME, 'scratch-sweep.json'), { force: true });
+  expect(tick('backup').status).toBe(1);
+  expect(tick('sweep').status).toBe(1);
 });
 
 test('an interrupted product setup does not publish an incomplete clone', () => {
