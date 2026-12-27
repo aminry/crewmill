@@ -250,16 +250,18 @@ function Dialog({
   children: preact.ComponentChildren;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  // Whether the page still has it open: closing it from the page (`open`
-  // turning false) fires the dialog's own close event too, which must not
-  // close it a second time.
-  const shown = useRef(open);
-  shown.current = open;
+  // A close the page starts (`open` turning false) fires the dialog's own
+  // close event a moment later, after the address may already have opened it
+  // again; that event is the page's, not the owner's, and closes nothing.
+  const closing = useRef(false);
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
     if (open && !dialog.open) dialog.showModal();
-    if (!open && dialog.open) dialog.close();
+    if (!open && dialog.open) {
+      closing.current = true;
+      dialog.close();
+    }
   }, [open]);
   return (
     <dialog
@@ -267,11 +269,12 @@ function Dialog({
       class={className}
       aria-label={label}
       onClose={() => {
-        // Escape, or the page closing it; only the first counts.
-        if (shown.current) {
-          shown.current = false;
-          onClose();
+        if (closing.current) {
+          closing.current = false;
+          return;
         }
+        // Escape or the backdrop: the owner closed it.
+        onClose();
       }}
       onClick={(e) => {
         // A click on the backdrop lands on the dialog itself.
