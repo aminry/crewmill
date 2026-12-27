@@ -5,7 +5,9 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  statSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -19,6 +21,7 @@ import { fixtureGit, projectFixture } from './project-fixture.ts';
 import {
   folder,
   HOST_TOOLS,
+  PNPM_STAND_IN,
   install,
   installerTools,
   scripts,
@@ -239,7 +242,9 @@ test("a tool the project's fleet hook requires is a stand-in too", () => {
 });
 
 test('failed initial dependency provisioning leaves no published app or candidate', () => {
-  const { bin, env, execute } = install();
+  const { bin, env, execute, factory, run } = install();
+  // A fresh installer checkout has no packages until the app is provisioned.
+  rmSync(join(factory, 'node_modules'));
   stub(bin, 'pnpm', 'exit 17');
 
   const result = execute('scripts/factory/install.sh');
@@ -247,6 +252,10 @@ test('failed initial dependency provisioning leaves no published app or candidat
   expect(readdirSync(env.FACTORY_HOME).sort()).toEqual(['product']);
   const agents = join(env.HOME, 'Library/LaunchAgents');
   expect(existsSync(agents) ? readdirSync(agents) : []).toEqual([]);
+  stub(bin, 'pnpm', PNPM_STAND_IN);
+  run('scripts/factory/install.sh');
+  const program = programDirectory({}, join(env.FACTORY_HOME, 'product'))!;
+  expect(readdirSync(join(program, 'handover'))).toEqual([]);
 });
 
 test('a fresh install separates product refs and retains its source program root', () => {
@@ -263,6 +272,107 @@ test('a fresh install separates product refs and retains its source program root
   git(source, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   expect(git(checkout, 'rev-parse', 'origin/main')).toBe(before);
   expect(git(checkout, 'rev-parse', 'HEAD')).toBe(before);
+});
+
+test('first install refuses linked program and exclude paths, then retries with an existing ignore rule', () => {
+  const { root, env, execute, run } = install();
+  const source = join(root, 'product-source');
+  const program = join(source, PRODUCT.programDir);
+  const exclude = join(source, '.git/info/exclude');
+  const outside = join(root, 'outside');
+  mkdirSync(outside);
+  mkdirSync(join(program, '..'), { recursive: true });
+  symlinkSync(outside, program);
+  const installer = 'scripts/factory/install.sh';
+  expect(execute(installer).stderr).toContain(
+    'refused a link in the program directory',
+  );
+  expect(readdirSync(outside)).toEqual([]);
+  rmSync(program);
+  const target = join(outside, 'exclude');
+  writeFileSync(target, '# untouched\n');
+  rmSync(exclude, { force: true });
+  symlinkSync(target, exclude);
+  expect(execute(installer).stderr).toContain(
+    'refused a link in the Git exclude path',
+  );
+  expect(readFileSync(target, 'utf8')).toBe('# untouched\n');
+  rmSync(exclude);
+  writeFileSync(exclude, '# local\n');
+  writeFileSync(join(source, '.gitignore'), `/${PRODUCT.programDir}/\n`);
+  run(installer);
+  expect(readFileSync(exclude, 'utf8')).toBe('# local\n');
+  expect(existsSync(join(program, 'handover'))).toBe(true);
+  expect(existsSync(join(env.FACTORY_HOME, 'app'))).toBe(true);
+});
+
+test('a project cannot initialize its program inside Git metadata', () => {
+  const { root, execute } = install();
+  const source = join(root, 'product-source');
+  const config = join(source, '.factory/project.yml');
+  const yaml = readFileSync(config, 'utf8').replace(
+    /^ {2}programDir: .*$/m,
+    '',
+  );
+  writeFileSync(
+    config,
+    yaml.replace('\nproduct:\n', '\nproduct:\n  programDir: .git/private\n'),
+  );
+  fixtureGit(source, 'commit', '-qam', 'Invalid private path');
+  fixtureGit(source, 'push', '-q', 'origin', 'HEAD:main');
+  expect(execute('scripts/factory/install.sh').stderr).toContain(
+    'expected a relative program directory',
+  );
+  expect(existsSync(join(source, '.git/private'))).toBe(false);
+});
+
+test('only a fresh install initializes the private handovers', () => {
+  const { root, git, env, run, bin } = install();
+  const source = join(root, 'product-source');
+  const installer = 'scripts/factory/install.sh';
+  run(installer);
+  const program = programDirectory({}, join(env.FACTORY_HOME, 'product'))!;
+  const handover = join(program, 'handover');
+  expect(readdirSync(handover)).toEqual([]);
+  for (const path of [program, handover])
+    expect(statSync(path).mode & 0o777).toBe(0o700);
+  const scratch = join(root, 'scratch');
+  mkdirSync(scratch, { mode: 0o700 });
+  writeFileSync(join(scratch, MARKER), MARKER_TEXT);
+  const lead = 'aaaaaaaa-1111-2222-3333-444444444444';
+  writeFileSync(
+    join(env.FACTORY_HOME, 'roster.md'),
+    `## Roster\n\n| Role | Agent ID | Model |\n| --- | --- | --- |\n| Lead | ${lead} | Test |\n`,
+  );
+  stub(bin, 'paseo', `echo '[{"id":"${lead}","status":"idle"}]'`);
+  stub(bin, 'lsof', 'printf "n%s\\n" "$PWD"');
+  stub(bin, 'ps', 'exit 0');
+  const tick = (job: string) =>
+    spawnSync(
+      'bash',
+      [join(env.FACTORY_HOME, 'app/scripts/factory', job, 'tick.sh')],
+      {
+        encoding: 'utf8',
+        env: {
+          ...env,
+          FACTORY_SCRATCH: scratch,
+          FACTORY_SWEEP: 'dry',
+          VITEST: 'true',
+        },
+      },
+    );
+  for (const job of ['backup', 'sweep']) {
+    const result = tick(job);
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+  }
+  writeFileSync(join(handover, 'seat.md'), 'private');
+  expect(git(source, 'status', '--porcelain')).toBe('');
+  rmSync(program, { recursive: true });
+  run(installer);
+  expect(existsSync(program)).toBe(false);
+  rmSync(join(env.FACTORY_HOME, 'scratch-sweep.json'), { force: true });
+  expect(tick('backup').status).toBe(1);
+  expect(tick('sweep').status).toBe(1);
 });
 
 test('an interrupted product setup does not publish an incomplete clone', () => {
