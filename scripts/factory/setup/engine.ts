@@ -5,7 +5,7 @@
 // takes nothing the step's plan did not return.
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Runner } from '../runner.ts';
 import {
   approvalReason,
@@ -25,10 +25,10 @@ import {
   readOnlyRunner,
   type MakeDeps,
 } from './changes.ts';
+import { checkoutRepo, resolveProductCheckout } from './product-checkout.ts';
 import { realHomeGuard } from './home-guard.ts';
 import type { SetupPasskeyProof } from './passkey-approval.ts';
 import type { OwnerKey } from '../passkey.ts';
-import { resolveProductCheckout, targetRepo } from './product-checkout.ts';
 import { validRepo } from './github-read.ts';
 import type { SetupState } from './state-file.ts';
 import { printable } from '../printable.ts';
@@ -1016,13 +1016,13 @@ function resumeScope(
 ) {
   if (requested !== undefined && !validRepo(requested))
     throw new SetupStop('setup: repo must be a GitHub owner/repository', 2);
-  const context = readContext(deps, 'resume');
-  const checkout = resolveProductCheckout(context);
+  const checkout = resolveProductCheckout(deps);
   const installed = checkout && existsSync(checkout);
   // An unreadable checkout cannot vouch for a previously stored repository.
   // Before cloning, resume only at the same selected product path.
   const pending = installed ? undefined : (checkout ?? undefined);
-  const repo = requested ?? (installed ? targetRepo(context).repo : undefined);
+  const repo =
+    requested ?? (installed ? checkoutRepo(checkout).repo : undefined);
   const resume =
     repo === undefined
       ? pending === pendingCheckout
@@ -1331,7 +1331,10 @@ async function publish(
 }
 
 /** Read non-secret stored answers for `crewmill doctor` without importing log.ts. */
-function readDoctorAnswers(deps: EngineDeps): Answers | undefined {
+function readDoctorAnswers(
+  deps: EngineDeps,
+  checkingOnly = false,
+): Answers | undefined {
   const { home } = deps;
   if (!home) return undefined;
   try {
@@ -1351,16 +1354,52 @@ function readDoctorAnswers(deps: EngineDeps): Answers | undefined {
       !Array.isArray(raw.answers) &&
       isAnswerValue(raw.answers) &&
       Object.keys(raw.answers).every((id) => QUESTION_ID.test(id))
-    )
-      return resumeScope(
+    ) {
+      const answers = raw.answers as Record<string, AnswerValue>;
+      // Jobs are installation-wide. A shared queue or variable answer needs
+      // a repository match before it can describe a different project home.
+      const shared =
+        answers.jobs === undefined ? undefined : { jobs: answers.jobs };
+      const projectHome = deps.env.FACTORY_HOME;
+      const routed = projectHome && resolve(projectHome) !== resolve(home);
+      // A single project's read-only doctor can still diagnose the queue
+      // selected before setup recorded repository names.
+      if (
+        checkingOnly &&
+        !routed &&
+        answers.repo === undefined &&
+        raw.pendingCheckout === undefined
+      )
+        return answers;
+
+      const scope = resumeScope(
         deps,
-        raw.answers as Answers,
+        answers,
         typeof raw.pendingCheckout === 'string'
           ? raw.pendingCheckout
           : undefined,
-      ).resume
-        ? (raw.answers as Answers)
-        : undefined;
+      );
+      const beforeClone = scope.repo === undefined;
+      if (
+        routed &&
+        (answers.repo === undefined ||
+          (beforeClone && deps.env.FACTORY_INSTALLATION_HOME))
+      )
+        return shared;
+      // Old onboarding snapshots had no product path. Read-only doctor
+      // can still check their explicit repository until the clone exists.
+      if (
+        checkingOnly &&
+        beforeClone &&
+        raw.pendingCheckout === undefined &&
+        validRepo(answers.repo)
+      )
+        return answers;
+      if (!scope.resume) return shared;
+      // Let the selected checkout supply its own spelling and provenance.
+      if (scope.repo) delete answers.repo;
+      return answers;
+    }
   } catch {
     // Missing or unreadable setup state: doctor continues without stored answers.
   }
@@ -1458,7 +1497,7 @@ export async function runDoctorSteps(
   const repairs: OfferedRepair[] = [];
   const deps = printing(given);
   const { io } = deps;
-  const storedAnswers = readDoctorAnswers(deps);
+  const storedAnswers = readDoctorAnswers(deps, !fix);
   const failed: string[] = [];
   for (const step of deps.steps) {
     const gate = { active: false };

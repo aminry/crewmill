@@ -30,7 +30,7 @@ import {
   starterProjectFile,
 } from '../setup/steps/project-file.ts';
 import { createProjectStep } from '../setup/steps/project.ts';
-import { fixtureGit } from './project-fixture.ts';
+import { fixtureGit, projectFixture } from './project-fixture.ts';
 
 const REPO = 'acme/shop';
 const ACTIONS = 15368;
@@ -403,7 +403,7 @@ function harness(
     home,
     userHome: home,
     uid: 501,
-    env: { FACTORY_HOME: home },
+    env: { FACTORY_HOME: home, FACTORY_PRODUCT_DIR: checkout },
     run,
     io,
   };
@@ -779,6 +779,66 @@ describe('project and project-file setup steps', () => {
       ),
     ).toBe(0);
     expect(h.out).toContain("    checks: build (on main's head)");
+  });
+
+  test.each(['acme/first', REPO])(
+    'doctor uses the selected checkout when setup recorded %s',
+    async (repo) => {
+      const file =
+        SOLO_FILE +
+        '\nmainHealth:\n  evidenceJob: Coverage\n  checkSteps: []\n  sources:\n    push: {evidenceJob: Selected job}\n';
+      const checkout = projectFixture(testTempDir('doctor-checkout-'), file);
+      const gh = mockGitHub({ files: { '.factory/project.yml': file } });
+      const h = harness(gh.run);
+      h.deps.steps = [
+        createProjectStep(),
+        createProjectFileStep(),
+      ] as SetupStep[];
+      const project = testTempDir('doctor-selected-');
+      h.deps.env.FACTORY_HOME = project;
+      h.deps.env.FACTORY_PRODUCT_DIR = checkout;
+      writeFileSync(
+        setupStatePath(h.home),
+        JSON.stringify({ version: 1, answers: { repo }, completed: [] }),
+      );
+      writeFileSync(
+        join(project, 'main-health.json'),
+        JSON.stringify({
+          records: [],
+          reasons: [],
+          signals: [
+            {
+              source: 'push',
+              id: 303,
+              conclusion: 'failure',
+              created: new Date().toISOString(),
+              evidence: { job: 'Selected job', result: 'missing' },
+            },
+          ],
+        }),
+      );
+      expect(await runDoctorSteps(h.deps)).toBe(0);
+      const output = h.out.join('\n');
+      expect(gh.reads).toContain('repos/acme/shop');
+      expect(output).toContain(
+        'project file: .factory/project.yml on main is valid',
+      );
+      expect(output).toContain('Selected job" was missing in run 303');
+      expect(output).not.toContain('acme/first');
+    },
+  );
+
+  test('doctor refuses a shared repository when a routed checkout is missing', async () => {
+    const gh = mockGitHub();
+    const h = harness(gh.run);
+    h.deps.env.FACTORY_INSTALLATION_HOME = h.home;
+    h.deps.env.FACTORY_HOME = testTempDir('doctor-routed-');
+    writeFileSync(
+      setupStatePath(h.home),
+      JSON.stringify({ version: 1, answers: { repo: REPO }, completed: [] }),
+    );
+    expect(await runDoctorSteps(h.deps)).toBe(1);
+    expect(gh.reads).toEqual([]);
   });
 
   test('doctor reads failure lists in the selected project home when installation state is shared', async () => {

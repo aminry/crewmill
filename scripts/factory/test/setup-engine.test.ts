@@ -581,12 +581,20 @@ describe('repository selection before resuming stored answers', () => {
       resume: false,
     },
     {
-      name: 'legacy answers without a repository',
+      name: 'legacy answers in a shared installation',
+      routed: true,
       repo: undefined,
       installed: true,
       resume: false,
     },
-  ])('$name', async ({ repo, installed, resume }) => {
+    {
+      name: 'legacy answers for a single project check only',
+      routed: false,
+      repo: undefined,
+      installed: true,
+      resume: false,
+    },
+  ])('$name', async ({ repo, installed, resume, routed }) => {
     const seen: (Answers | undefined)[] = [];
     const step: SetupStep = {
       id: 'probe',
@@ -604,7 +612,12 @@ describe('repository selection before resuming stored answers', () => {
     const checkout = join(h.home, 'product');
     h.deps.env.FACTORY_PRODUCT_DIR = checkout;
     if (installed) projectFixture(checkout);
-    const answers = { jobs: ['cost'], ...(repo ? { repo } : {}) };
+    if (routed) h.deps.env.FACTORY_HOME = testTempDir('selected-home-');
+    const answers = {
+      jobs: ['cost'],
+      mergeQueue: 'github',
+      ...(repo ? { repo } : {}),
+    };
     writeFileSync(
       setupStatePath(h.home),
       JSON.stringify({
@@ -617,12 +630,16 @@ describe('repository selection before resuming stored answers', () => {
     );
 
     expect(await runDoctorSteps(h.deps)).toBe(0);
-    expect(seen[0]?.jobs).toEqual(resume ? ['cost'] : undefined);
+    expect(seen[0]?.jobs).toEqual(['cost']);
+    expect(seen[0]?.mergeQueue).toBe(
+      resume || routed === false ? 'github' : undefined,
+    );
     expect(await runAutoRepairs(h.deps, 'dry')).toMatchObject({
       unchecked: [],
     });
     expect(seen).toHaveLength(2);
-    expect(seen[1]?.jobs).toEqual(resume ? ['cost'] : undefined);
+    expect(seen[1]?.jobs).toEqual(['cost']);
+    expect(seen[1]?.mergeQueue).toBe(resume ? 'github' : undefined);
     expect(await runSetup(h.deps, options({ yes: true }))).toBe(0);
     const saved = loadSetupState(h.home);
     expect(saved.approvals).toEqual([approval]);
@@ -631,7 +648,9 @@ describe('repository selection before resuming stored answers', () => {
     if (!repo) {
       const warning =
         /saved setup answers.*no repository.*run crewmill setup again/i;
-      expect(h.err.filter((line) => warning.test(line))).toHaveLength(3);
+      expect(h.err.filter((line) => warning.test(line))).toHaveLength(
+        routed ? 3 : 2,
+      );
     }
   });
 
