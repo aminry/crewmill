@@ -155,12 +155,17 @@ test('Agents keeps concurrent sessions distinct with their own tasks and costs',
     task: '#42',
     cost: 0.25,
   };
+  state.subjects!['agent:lead'] = {
+    kind: 'agent',
+    id: 'lead',
+    fields: { host_slots: [{ name: 'runner-a', free: 2, maxTurns: 3 }] },
+  };
   state.subjects!['agent:platform'] = {
     kind: 'agent',
     id: 'platform',
     fields: {
       session_details: [
-        session,
+        { ...session, host: 'runner-a' },
         {
           ...session,
           id: 'aaaaaaaa-1111-4222-8333-444444444444',
@@ -179,6 +184,7 @@ test('Agents keeps concurrent sessions distinct with their own tasks and costs',
   expect(views.agents).toMatchObject([
     {
       id: session.id,
+      host: 'runner-a',
       role: 'platform',
       task: '#42',
       account: 'antigravity-gemini',
@@ -201,6 +207,8 @@ test('Agents keeps concurrent sessions distinct with their own tasks and costs',
   );
   for (const text of [
     '3 of 3 sessions',
+    'runner-a · 2/3 slots free',
+    'local',
     'offline has no readable snapshot.',
     'one',
     'two',

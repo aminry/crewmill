@@ -560,6 +560,10 @@ describe('live sessions', () => {
     expect(listing).toHaveLength(3);
     pass([paseo], none, env);
     const rows = agentRows(Object.values(current(paths).subjects));
+    expect(
+      current(paths).subjects['agent:lead'].fields.host_slots,
+    ).toMatchObject([{ name: 'local', used: 3 }]);
+    expect(rows.every((row) => row.host === 'local')).toBe(true);
     expect(rows).toHaveLength(listing.length);
     for (const session of listing) {
       expect(rows.find((row) => row.id === session.id)).toMatchObject({

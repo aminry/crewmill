@@ -9,7 +9,8 @@ export const REVIEW_QUEUED_KIND = 'review-queued';
 
 /**
  * Why a queued review has not started: every slot of its gate is in use, the
- * installation's session cap is reached, no provider account has room for its
+ * installation's session cap is reached, no suitable host has a free turn,
+ * no provider account has room for its
  * gate, the runtime's supervisor is not running, its session start failed and
  * waits to be retried, no dispatch pass ran recently, or the last pass
  * recorded no reason.
@@ -17,6 +18,7 @@ export const REVIEW_QUEUED_KIND = 'review-queued';
 export type ReviewQueuedReason =
   | 'slots'
   | 'cap'
+  | 'hosts'
   | 'accounts'
   | 'supervisor'
   | 'retry'
@@ -36,7 +38,7 @@ export interface ReviewQueuedLine {
 }
 
 const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
-const REASON = 'slots|cap|accounts|supervisor|retry|dispatch|unknown';
+const REASON = 'slots|cap|accounts|hosts|supervisor|retry|dispatch|unknown';
 const REPO = '[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}';
 const DETAIL = '\\d{1,4}(?:/\\d{1,4})?';
 const LINE = new RegExp(
@@ -77,6 +79,8 @@ function why(line: ReviewQueuedLine): string {
       return `all ${line.detail ?? 'its'} ${gate} review slots are in use (reviewSessions in crewmill config sets the limit)`;
     case 'cap':
       return `the installation session cap is reached${line.detail ? ` (${line.detail} sessions)` : ''}`;
+    case 'hosts':
+      return `no reachable review host has a free slot for a ${gate} provider (crewmill status shows the free slots)`;
     case 'accounts':
       return `no provider account has room for ${gate} (crewmill status shows the capacity)`;
     case 'supervisor':

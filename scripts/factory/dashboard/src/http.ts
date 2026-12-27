@@ -353,6 +353,9 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             projects: projects.map((one) => ({
               id: one.id,
               needs: one.store.views?.needs ?? 0,
+              ...(one.store.views?.hostSlots
+                ? { hostSlots: one.store.views.hostSlots }
+                : {}),
               ...(one.store.views?.agents
                 ? { agents: one.store.views.agents }
                 : {}),
@@ -487,6 +490,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       projects.map(({ store }) => [
         store.views?.needs,
         store.views?.agents,
+        store.views?.hostSlots,
         store.views?.status,
       ]),
     );

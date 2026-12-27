@@ -26,6 +26,7 @@ import { schedulerKind } from '../platform/index.ts';
 import type { Runner } from '../runner.ts';
 import { textProblem } from '../schema.ts';
 import { claimedIssue, labelledTask } from '../task-runner.ts';
+import { hostSlots } from '../review-hosts.ts';
 import { rosterRoles } from './roster.ts';
 
 /**
@@ -74,6 +75,7 @@ export const slots: Collector = {
 };
 
 interface PaseoAgent {
+  host?: string;
   provider?: string;
   model?: string;
   cost?: number;
@@ -269,6 +271,10 @@ export const paseo: Collector = {
     const agents = new Map(
       (runtime.list() as PaseoAgent[]).map((agent) => [agent.id, agent]),
     );
+    const capacity =
+      runtime.kind === 'standalone'
+        ? hostSlots(sharedRoot(paths, env), [...agents.values()])
+        : [];
     const reviewRollout = reviewsEnabled(paths);
     const recordedReviews = new Map<string, RecordedReview>();
     if (reviewRollout) {
@@ -367,6 +373,11 @@ export const paseo: Collector = {
         subject: `agent:${role}`,
         fields: { closed_sessions: list },
       });
+    if (capacity.length || state.subjects['agent:lead']?.fields.host_slots)
+      observations.push({
+        subject: 'agent:lead',
+        fields: { host_slots: capacity.length ? capacity : null },
+      });
     // Roster rows disappear on archive, while their last agent fields survive.
     const listed = new Map<string, string[]>();
     for (const [id, agent] of agents) {
@@ -397,6 +408,7 @@ export const paseo: Collector = {
           recordedReviews.get(id)?.task ?? (issue ? `#${issue}` : null);
         return {
           id,
+          ...(agent.host ? { host: sessionText(agent.host) } : {}),
           status: sessionText(agent.status) ?? 'unknown',
           provider: sessionText(provider),
           model: sessionText(model.join('/') || agent.model),

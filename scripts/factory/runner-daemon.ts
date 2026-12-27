@@ -39,6 +39,7 @@ import {
   type SharedCopy,
   type SharedCursor,
 } from './runtime/standalone/shared-files.ts';
+import { REVIEW_FOLDER } from './runtime/runtime.ts';
 import { writeWhole } from './runtime/standalone/store.ts';
 import { sessionWork } from './session-work.ts';
 import { realRunner } from './runner.ts';
@@ -535,6 +536,21 @@ export function handler(
           };
         if (l.folder !== dir) throw Error('invalid folder');
         if (l.cwd !== home) check(l.cwd);
+        const scratch = join(home, 'scratch');
+        if (
+          dirname(l.cwd) === scratch &&
+          REVIEW_FOLDER.test(l.cwd.slice(scratch.length + 1))
+        ) {
+          mkdirSync(l.cwd, { recursive: true, mode: 0o700 });
+          check(l.cwd);
+          const dirInfo = lstatSync(l.cwd);
+          if (
+            !dirInfo.isDirectory() ||
+            dirInfo.uid !== process.getuid!() ||
+            dirInfo.mode & 0o077
+          )
+            throw Error('unsafe review folder');
+        }
         for (const name of [
           'pid',
           'launch',

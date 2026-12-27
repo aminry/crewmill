@@ -17,8 +17,15 @@ export function AgentsView({ views }: { views: ViewData }) {
   const { now } = useClock();
   const [selected, select] = useState<Partial<Record<Filter, string>>>({});
   const projects = views.projects ?? [
-    { id: '', agents: views.agents, status: views.status },
+    {
+      id: '',
+      agents: views.agents,
+      status: views.status,
+      hostSlots: views.hostSlots,
+    },
   ];
+  const hostSlots =
+    views.hostSlots ?? projects.find((p) => p.hostSlots)?.hostSlots;
   const sessions: Session[] = projects.flatMap(({ id, agents }) =>
     (agents ?? []).map((agent) => ({ ...agent, project: id })),
   );
@@ -35,6 +42,7 @@ export function AgentsView({ views }: { views: ViewData }) {
           {visible.length} of {sessions.length} sessions
         </span>
       </PageHead>
+      {hostSlots && <p>{hostSlots.join(' · ')}</p>}
       <div class="agent-filters">
         {keys.map((key) => {
           const choices = new Set(
@@ -87,7 +95,7 @@ export function AgentsView({ views }: { views: ViewData }) {
               <strong>{row.role}</strong> · {row.status}
               <div class="muted">
                 {row.project && row.project + ' · '}
-                {row.id.slice(0, 8)}
+                {row.id.slice(0, 8)} · {row.host ?? 'local'}
               </div>
             </div>
             <div>{row.task ?? 'No assigned task'}</div>
