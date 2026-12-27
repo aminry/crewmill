@@ -231,6 +231,7 @@ export class Supervisor {
     this.host =
       options.host ??
       createLocalTurnHost({
+        waitForExit: true,
         store: this.store,
         env,
         adapters: this.adapters,
@@ -619,13 +620,12 @@ export class Supervisor {
       );
     const [pid] = leaders;
     if (pid === undefined) {
-      // An archived session's messages reach no turn: they stay where they are.
-      if (record.status === 'archived') return record;
       this.setTurnAside(
         record,
         n,
         'was never recorded, and no CLI runs for it',
       );
+      this.settleAfterFailedStart(record.id);
       return this.store.read(record.id);
     }
     const startedAt = this.now();
@@ -673,6 +673,11 @@ export class Supervisor {
       record.id,
       `turn ${n} took ${moved} message(s) and ${why}: back in the inbox${ran ? ', marked as redelivered, since its CLI wrote output' : ''}`,
     );
+  }
+
+  private settleAfterFailedStart(id: string): void {
+    if (this.store.read(id).status === 'archived')
+      settleArchivedWorkspace(this.store, this.workspaces, id);
   }
 
   /** The turn a record names, as its host knows it. */
@@ -1221,7 +1226,10 @@ export class Supervisor {
     } catch (error) {
       // Nothing started (the host could not write the turn's files): the
       // messages go back, and the next tick tries again.
-      if (!this.store.read(record.id).turn) this.store.unclaim(record.id, n);
+      if (!this.store.read(record.id).turn) {
+        this.store.unclaim(record.id, n);
+        this.settleAfterFailedStart(record.id);
+      }
       throw error;
     }
     const startedAt = this.now();
@@ -1229,6 +1237,7 @@ export class Supervisor {
       // The messages reached no CLI: they go back, and turns wait for resume
       // instead of failing again every tick.
       this.store.unclaim(record.id, n);
+      this.settleAfterFailedStart(record.id);
       return this.hold(
         record,
         `turn ${n} could not start ${command} in ${record.cwd}${started.error ? `: ${started.error}` : ''}`,

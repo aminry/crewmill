@@ -1344,6 +1344,72 @@ describe('the standalone runtime', () => {
     );
   });
 
+  test('an archived claim with no CLI settles on recovery and cannot start again', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: { folder: t.work },
+      prompt: 'hello',
+    }).id!;
+    t.store.claim(id, 1);
+    runtime.archive(id, { force: true });
+    expect(runtime.workspace.list()).toHaveLength(1);
+    let unknown = true;
+    const supervisor = new Supervisor({
+      home: t.home,
+      env: t.env,
+      say: (line) => t.lines.push(line),
+      groupLeaders: () => {
+        if (unknown) throw new Error('listing unavailable');
+        return [];
+      },
+    });
+    supervisor.tick();
+    expect(runtime.workspace.list()).toHaveLength(1);
+    expect(t.store.turnMessages(id, 1)).toHaveLength(1);
+    unknown = false;
+    supervisor.tick();
+    expect(t.store.turnMessages(id, 1)).toEqual([]);
+    expect(runtime.workspace.list()).toEqual([]);
+    expect(t.store.claim(id, 1)).toEqual([]);
+    expect(t.store.inbox(id)).toHaveLength(1);
+    expect(existsSync(t.work)).toBe(true);
+  });
+
+  test('a failed spawn releases an archived claim even when turns are held', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: { folder: t.work },
+      prompt: 'hello',
+    }).id!;
+    const supervisor = new Supervisor({
+      home: t.home,
+      env: t.env,
+      command: () => join(t.root, 'no-such-cli'),
+      say: (line) => t.lines.push(line),
+    });
+    const claim = supervisor.store.claim;
+    vi.spyOn(supervisor.store, 'claim').mockImplementationOnce((session, n) => {
+      const messages = claim(session, n);
+      runtime.archive(id, { force: true });
+      expect(runtime.workspace.list()).toHaveLength(1);
+      return messages;
+    });
+    supervisor.tick();
+    expect(t.store.read(id)).toMatchObject({
+      status: 'archived',
+      held: expect.stringMatching(/could not start/),
+    });
+    expect(t.store.inbox(id)).toHaveLength(1);
+    expect(runtime.workspace.list()).toEqual([]);
+    expect(existsSync(t.work)).toBe(true);
+  });
+
   test('an archive between spawn and recording the pid stops the CLI on the next tick', async () => {
     const t = setup();
     const runtime = t.runtime();
@@ -1361,7 +1427,7 @@ describe('the standalone runtime', () => {
         // Both reads let the old wait finish before this write published
         // the PID between the wait and the assertion (issue 523).
         expect(t.store.read(id).turn).toBeUndefined();
-        expect(runtime.workspace.list()).toEqual([]);
+        expect(runtime.workspace.list()).toHaveLength(1);
         expect(existsSync(t.work)).toBe(true);
         return update(session, change);
       },
@@ -1375,8 +1441,13 @@ describe('the standalone runtime', () => {
     expect(t.store.read(id).turn?.stopping?.why).toBe('archived');
     // The command line disappears on exit, but kill(pid, 0) can still see
     // the child until Node reaps it on a later event loop turn.
-    await until(supervisor, () => !t.store.read(id).turn && !alive(turn.pid));
+    await until(supervisor, () => {
+      if (alive(turn.pid)) expect(runtime.workspace.list()).toHaveLength(1);
+      return !t.store.read(id).turn && !alive(turn.pid);
+    });
     expect(alive(turn.pid)).toBe(false);
+    expect(runtime.workspace.list()).toEqual([]);
+    expect(existsSync(t.work)).toBe(true);
     expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
       /turn 1 started \(pid \d+\)\n.*turn 1: archived, SIGTERM/,
     );
@@ -1434,6 +1505,51 @@ describe('standalone workspaces', () => {
     );
     return { repo, git };
   }
+
+  test('a clean worktree survives a claimed start until the archived CLI exits', async () => {
+    const t = setup();
+    const { repo, git } = repository(t.root);
+    const runtime = t.runtime();
+    const tree = runtime.workspace.create({
+      isolation: 'worktree',
+      path: repo,
+      branch: 'task/start',
+      base: 'main',
+      slug: 'task-start',
+      title: 'Start',
+    });
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: tree.id!,
+      prompt: 'SLEEP',
+    }).id!;
+    const supervisor = t.supervisor();
+    const update = supervisor.store.update;
+    vi.spyOn(supervisor.store, 'update').mockImplementationOnce(
+      (session, change) => {
+        expect(() => runtime.archive(id)).toThrow(/archive it with force/);
+        expect(t.store.read(id).status).not.toBe('archived');
+        runtime.archive(id, { force: true });
+        runtime.archive(id);
+        expect(() => runtime.workspace.archive(tree.id!)).toThrow(
+          /used by session/,
+        );
+        expect(git('worktree', 'list')).toContain(tree.cwd);
+        return update(session, change);
+      },
+    );
+    supervisor.tick();
+    const pid = t.store.read(id).turn!.pid;
+    expect(alive(pid)).toBe(true);
+    expect(existsSync(tree.cwd!)).toBe(true);
+    await until(supervisor, () => {
+      if (alive(pid)) expect(existsSync(tree.cwd!)).toBe(true);
+      return !t.store.read(id).turn && !alive(pid);
+    });
+    expect(git('worktree', 'list')).not.toContain(tree.cwd);
+    expect(existsSync(tree.cwd!)).toBe(false);
+  });
 
   test('archive removes a clean worktree with git worktree remove and keeps a dirty one with a reason', async () => {
     const t = setup();
