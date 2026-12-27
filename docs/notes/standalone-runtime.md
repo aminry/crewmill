@@ -120,17 +120,18 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 
 ## A G5 review on a runner
 
-On 2026-12-27 a scratch standalone installation placed a queued G5 review on a runner advertising the review role and Claude.
-I ran the runner daemon in its own home on the same machine, with a separate home for its CLI and a clean environment.
-I used a scratch SSH server pinned to a throwaway key for runner calls and a reverse Unix socket forward for the relay.
-The pull request used the workspaces change at 468a7838 from the checkout, with that commit's diff and full head.
-The scripted reviewer checked the pinned prompt and wrote its verdict under the runner's `scratch/review-<id>`.
-Its installed `crewmill verdict` client sent the body and head through the forward.
-The installation relay authenticated the live turn and ran the verdict handler with that session's ID and G5 role.
-The scratch GitHub service accepted one approval, the command returned zero, the installation marked the review finished and the next pass archived the session and its workspace.
+On 2026-12-27 a scratch standalone installation sent a queued G5 review to a separate Ubuntu 24.04 arm64 Lima VM running the runner daemon with Node 24.
+The guest had its own private home, with no installation checkout or credentials from the Mac.
+SSH carried the runner calls and forwarded the runner's Unix socket back to the scratch relay.
+I used the full head of the workspaces change at 468a7838 and the diff of its workspace implementation from the checkout.
+The scripted reviewer checked the pinned prompt and wrote its body file under the runner's `scratch/review-<id>` with the directory mode checked as 0700.
+The installed `crewmill verdict` client sent the body, gate and head through the forward.
+The relay authenticated the live turn, and a test bridge passed the command to the verdict handler with its session ID and G5 role.
+The GitHub double received one approval, the command exited zero and the queue showed the finished review.
+After I removed the host from the scratch settings the next pass still archived the session and workspace record.
 The integration test in `test/review-sessions.test.ts` repeats the runner, client, relay and queue steps with a local socket link.
 
-When a review waits, compare the Agents page or `crewmill status` with `crewmill hosts`.
+When the queue reports a host wait, compare the Agents page or `crewmill status` with `crewmill hosts`.
 Queued turns already reserve slots, and a host needs both the review role and the routed entry's provider.
 Check the relay connection if a host with room takes no review.
 A remote folder is created by the daemon on the first turn, so a workspace record may precede its folder.

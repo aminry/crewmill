@@ -1446,7 +1446,9 @@ The local host uses its signed-in CLIs and the turn cap in `runtime-roles.json`.
 Remote hosts must list `review` and the provider, and answer the runner greeting.
 Ties follow listing order, local first.
 Running sessions, including those waiting for a turn, count across the whole installation.
+A host that fails its greeting drops out of the pass, and the router tries another provider for the same request.
 A request without a slot stays queued.
+The queue and watch distinguish a wait for a reachable host with a free slot from a wait for provider quota.
 The Agents page and `crewmill status` show the placement and each host's remaining slots at collection time.
 
 A runner creates a private `scratch/review-<id>` folder when the first turn starts.

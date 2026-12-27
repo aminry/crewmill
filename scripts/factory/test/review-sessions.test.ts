@@ -6832,51 +6832,177 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     ).toBe('0');
     expect(f.comments[0]!.body).toContain('Verified the exact head.');
     expect(readReviews(f.paths)).toMatchObject([{ status: 'finished' }]);
+    // A host may leave settings while the supervisor brings the final bytes home.
+    writeInstallationSettings(root, { runtime: 'standalone', hosts: [] });
     f.tick({}, 'on', { runtime });
+    expect(readReviews(f.paths)[0]!.archivedAt).toBeTruthy();
     expect(runtime.list().map((a) => a.id)).toEqual([builder]);
     expect(runtime.workspace.list().map((w) => w.id)).toEqual([
       s.sessions.read(builder).workspaceId,
     ]);
   });
 
-  test('an unreachable runner leaves its request queued when local has no slot', () => {
+  test.each([true, false])(
+    'a disconnected preferred runner with local full and fallback enabled=%s',
+    (fallback) => {
+      const f = fixture();
+      const s = standalone(f);
+      writeFileSync(
+        join(s.root, 'runtime-roles.json'),
+        JSON.stringify({ version: 1, maxTurns: 1, roles: {} }),
+      );
+      s.runtime.start({
+        role: 'platform',
+        entry: { provider: 'claude' },
+        workspace: { folder: s.root },
+        prompt: 'Use the local slot',
+      });
+      writeInstallationSettings(s.root, {
+        runtime: 'standalone',
+        hosts: [
+          {
+            name: 'offline',
+            ssh: 'offline',
+            maxTurns: 2,
+            providers: ['claude'],
+            roles: ['review'],
+          },
+          ...(fallback
+            ? [
+                {
+                  name: 'second',
+                  ssh: 'second',
+                  roles: ['review'] as ['review'],
+                  maxTurns: 5,
+                  providers: ['codex'],
+                },
+              ]
+            : []),
+        ],
+      });
+      const runtime = createStandaloneRuntime({
+        home: s.root,
+        run: f.run,
+        remoteCall: (host) => () => {
+          if (host.name === 'offline') throw Error('disconnected');
+          return {
+            version: 1,
+            home: join(s.root, 'runner'),
+            release: join(s.root, 'runner', 'release'),
+          };
+        },
+      });
+      expect(f.ask(PRODUCT_REPO, 4700, 'g5')).toBe(0);
+      f.tick({}, 'on', { runtime });
+      if (fallback) {
+        const [row] = readReviews(f.paths);
+        expect(row).toMatchObject({
+          status: 'active',
+          host: 'second',
+          attempts: 1,
+        });
+        expect(s.sessions.read(row!.agent!).entry.provider).toBe('codex');
+        return;
+      }
+      expect(f.status().join(' ')).toContain('no reachable review host');
+      expect(readReviews(f.paths)).toMatchObject([
+        { status: 'queued', attempts: 0 },
+      ]);
+      expect(runtime.list()).toHaveLength(1);
+    },
+  );
+
+  test('a request arriving between queue snapshots uses the runner slot', () => {
     const f = fixture();
     const s = standalone(f);
-    writeFileSync(
-      join(s.root, 'runtime-roles.json'),
-      JSON.stringify({ version: 1, maxTurns: 1, roles: {} }),
-    );
-    s.runtime.start({
-      role: 'platform',
-      entry: { provider: 'claude' },
-      workspace: { folder: s.root },
-      prompt: 'Use the local slot',
-    });
-    writeInstallationSettings(s.root, {
-      runtime: 'standalone',
-      hosts: [
-        {
-          name: 'review',
-          ssh: 'offline',
-          maxTurns: 2,
-          providers: ['claude'],
-          roles: ['review'],
-        },
-      ],
-    });
+    const host = {
+      name: 'review',
+      ssh: 'runner',
+      roles: ['review'] as ['review'],
+      providers: ['claude'],
+      maxTurns: 64,
+    };
+    writeInstallationSettings(s.root, { runtime: 'standalone', hosts: [host] });
+    const runner = join(s.root, 'runner');
     const runtime = createStandaloneRuntime({
       home: s.root,
       run: f.run,
-      remoteCall: () => () => {
-        throw Error('disconnected');
-      },
+      remoteCall: () => () => ({
+        version: 1,
+        home: runner,
+        release: join(runner, 'release'),
+      }),
     });
     expect(f.ask(PRODUCT_REPO, 4700, 'g5')).toBe(0);
     f.tick({}, 'on', { runtime });
-    expect(readReviews(f.paths)).toMatchObject([
-      { status: 'queued', attempts: 0 },
+    const list = runtime.list.bind(runtime);
+    vi.spyOn(runtime, 'list').mockImplementationOnce(() => {
+      expect(f.ask(PRODUCT_REPO, 4701, 'g5')).toBe(0);
+      return list();
+    });
+    f.tick({}, 'on', { runtime, reviewLimits: { g5: 2, g6: 1 } });
+    expect(
+      readReviews(f.paths).find((row) => row.number === 4701),
+    ).toMatchObject({ status: 'active', host: host.name });
+  });
+
+  test('a requeued request retires its first workspace before changing host', () => {
+    const f = fixture();
+    const s = standalone(f);
+    const host = {
+      name: 'review',
+      ssh: 'runner',
+      roles: ['review'] as ['review'],
+      providers: ['claude'],
+      maxTurns: 64,
+    };
+    writeInstallationSettings(s.root, { runtime: 'standalone', hosts: [host] });
+    const runner = join(s.root, 'runner');
+    const runtime = createStandaloneRuntime({
+      home: s.root,
+      run: f.run,
+      remoteCall: () => () => ({
+        version: 1,
+        home: runner,
+        release: join(runner, 'release'),
+      }),
+    });
+    const start = vi.spyOn(runtime, 'start').mockImplementationOnce(() => {
+      throw new RuntimeError('refused', { reason: 'invalid-shape' });
+    });
+    expect(f.ask(PRODUCT_REPO, 4700, 'g5')).toBe(0);
+    f.tick({}, 'on', { runtime });
+    const [prior] = readReviews(f.paths);
+    expect(prior).toMatchObject({
+      status: 'queued',
+      host: host.name,
+      attempts: 0,
+    });
+    expect(prior!.workspace).toBeTruthy();
+    start.mockRestore();
+    writeInstallationSettings(s.root, { runtime: 'standalone', hosts: [] });
+    f.advance(80);
+    f.tick({}, 'on', { runtime });
+    const [current] = readReviews(f.paths);
+    expect(current).toMatchObject({ status: 'active' });
+    expect(current?.host).toBeUndefined();
+    expect(runtime.workspace.list().map((w) => w.id)).toEqual([
+      current?.workspace,
     ]);
-    expect(runtime.list()).toHaveLength(1);
+    expect(current?.workspace).not.toBe(prior!.workspace);
+  });
+
+  test('a review host value cannot turn into a path in the queue', () => {
+    const f = fixture();
+    expect(f.ask(PRODUCT_REPO, 4700, 'g5')).toBe(0);
+    const [row] = readReviews(f.paths);
+    writeFileSync(
+      join(f.paths.root, 'review-sessions.json'),
+      JSON.stringify([{ ...row, host: '../elsewhere' }]),
+    );
+    expect(() => readReviews(f.paths)).toThrow(
+      'Unreadable review session state',
+    );
   });
 
   test('reviews reserve eligible runner slots before falling back to local', () => {

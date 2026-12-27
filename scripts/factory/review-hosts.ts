@@ -36,6 +36,11 @@ export function hostSlots(
   );
 }
 
+export interface ReviewDestination {
+  slot: { name: string; free: number };
+  scratch?: string;
+}
+
 /** One dispatch pass. Reserve a slot as soon as a launch may have reached the runtime. */
 export function reviewHosts(
   runtime: AgentRuntime,
@@ -66,8 +71,11 @@ export function reviewHosts(
       .sort((a, b) => b.free - a.free)[0];
   }
   return {
+    supports: ({ provider }: { provider: string }) =>
+      !cannotStart(providers, { provider }) ||
+      eligible.some((host) => host.providers.includes(provider)),
     accepts: (entry: { provider: string }) => !!choose(entry.provider),
-    place(provider: string) {
+    place(provider: string): ReviewDestination | undefined {
       for (let slot = choose(provider); slot; slot = choose(provider)) {
         if (slot.name === LOCAL_HOST) return { slot };
         try {

@@ -2313,6 +2313,29 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     expect(runtime.workspace.list()).toEqual([]);
     expect(existsSync(join(t.home, 'sessions'))).toBe(false);
 
+    const runner = join(t.home, 'runner');
+    const placed = createStandaloneRuntime({
+      home: t.home,
+      run: realRunner,
+      env: t.env,
+      remoteCall: () => () => ({
+        version: 1,
+        home: runner,
+        release: join(runner, 'release'),
+      }),
+    });
+    const folder = 'review-22222222-2222-4222-8222-222222222222';
+    for (const path of [
+      join(runner, folder),
+      join(runner, 'scratch', 'nested', folder),
+      join(runner, 'scratch', '..', folder),
+    ]) {
+      expect(() => placed.workspace.create({ ...workspace, path })).toThrow(
+        'a runner needs a review folder under scratch',
+      );
+    }
+    expect(placed.workspace.list()).toEqual([]);
+
     // `local`, named or not, is this host, as before: the listing names no host.
     const id = runtime.start({ ...spec, host: 'local' }).id!;
     const opened = runtime.workspace.create({

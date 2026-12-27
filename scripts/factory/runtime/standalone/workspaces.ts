@@ -17,7 +17,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { refuseRealSettings } from '../../installation-registry.ts';
 import type { RunResult, Runner } from '../../runner.ts';
 import {
@@ -321,9 +321,15 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       if (record.archivedAt)
         return { removed: record.isolation === 'worktree' };
       const target = hostOf(record);
+      // A private review directory is a record only. Its host may have
+      // left settings after the review posted. Never run git to retire it.
+      const review =
+        record.isolation === 'local' &&
+        REVIEW_FOLDER.test(basename(record.cwd)) &&
+        basename(dirname(record.cwd)) === 'scratch';
       const remote =
-        target !== LOCAL_HOST ? options.remote?.(target) : undefined;
-      if (!remote && target !== gitHost)
+        target !== LOCAL_HOST && !review ? options.remote?.(target) : undefined;
+      if (!review && !remote && target !== gitHost)
         // Its folder is on another host, which this store's git cannot reach.
         return {
           removed: false,

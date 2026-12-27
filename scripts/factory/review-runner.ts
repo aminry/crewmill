@@ -20,7 +20,7 @@ import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { STEP_LIMIT, untimedSteps, type PassSteps } from './pass-watchdog.ts';
 import { ensureRoot, sharedRoot, type Paths } from './log.ts';
 import { Router } from './router.ts';
-import { reviewHosts } from './review-hosts.ts';
+import { reviewHosts, type ReviewDestination } from './review-hosts.ts';
 import { currentProviders } from './runtime-providers.ts';
 import { current, record, type Draft } from './state.ts';
 import { readUsageHistory } from './usage.ts';
@@ -466,7 +466,7 @@ function startReview(
   entry: Entry,
   edit: EditReview,
   capGuard?: ReviewCapGuard,
-  placement?: { slot: { name: string }; scratch?: string },
+  placement?: ReviewDestination,
 ): StartOutcome {
   // A proof plan gets no review of its own in one-review mode (review-cap.ts):
   // a request left from before is retired without a session.
@@ -549,6 +549,20 @@ function startReview(
   const cwd = join(scratch, `review-${review.id}`);
   const title = `${TASK_PROJECT.prefix.toUpperCase()} ${review.reviewer.toUpperCase()} ${reviewTarget(review)}`;
 
+  // A cap check can put a review with a workspace back on the queue.
+  // Keep the old ID until its record has been retired. An active user
+  // makes archive refuse, so a retry cannot orphan a live workspace.
+  if (review.workspace && hostOf(review) !== host) {
+    const runtime = reviewRuntime(deps);
+    const prior = workspaces(runtime).find(
+      (one) => one.workspaceId === review.workspace,
+    );
+    if (prior) {
+      if (!reviewFolder(prior, review, deps.scratch))
+        throw Error('Unexpected prior review folder');
+      runtime.workspace.archive(prior.workspaceId);
+    }
+  }
   edit(review, (current, save) => {
     delete current.retryAt;
     current.round = round;
@@ -1320,9 +1334,8 @@ export function tickReviews(deps: Deps) {
           : undefined;
 
       const noRoom: Reviewer[] = [];
-      const placement = rows.some((row) => row.status === 'queued')
-        ? reviewHosts(runtime, liveListed, sharedRoot(deps.paths), deps.now())
-        : undefined;
+      const noHost: Reviewer[] = [];
+      let placement: ReturnType<typeof reviewHosts>;
       // The roles whose queued reviews wait on a full set of slots, so the
       // queued-review notice reads the wait as this pass saw it.
       const full: Reviewer[] = [];
@@ -1360,9 +1373,25 @@ export function tickReviews(deps: Deps) {
           continue;
         }
         const label = REVIEW_ROLES[reviewer].label;
-        const pick = router().route(label, 0, undefined, placement?.accepts);
+        placement ??= reviewHosts(
+          runtime,
+          liveListed,
+          sharedRoot(deps.paths),
+          deps.now(),
+        );
+        const pickRole = () =>
+          router().route(label, 0, undefined, placement?.accepts);
+        const waitForRoom = () => {
+          // Route once without host capacity to distinguish a quota wait.
+          const capacity =
+            placement &&
+            router().route(label, 0, undefined, placement.supports);
+          const blocked = capacity?.entry && capacity.room ? noHost : noRoom;
+          if (!blocked.includes(reviewer)) blocked.push(reviewer);
+        };
+        const pick = pickRole();
         if (!pick?.entry || !pick.room) {
-          noRoom.push(reviewer);
+          waitForRoom();
           continue;
         }
         const due = startOrder(
@@ -1394,20 +1423,17 @@ export function tickReviews(deps: Deps) {
             // The account's exclusion is the same for every row behind this one.
             // Each launch takes its own route: the one before it moved the
             // role's choice and its account's share of headroom.
-            const route = router().route(
-              label,
-              0,
-              undefined,
-              placement?.accepts,
-            );
-            if (!route?.entry || !route.room) {
-              if (placement && !noRoom.includes(reviewer))
-                noRoom.push(reviewer);
-              break;
+            let route = pickRole();
+            let destination: ReviewDestination | undefined;
+            // A failed greeting removes at least one host for this pass.
+            // Reroute this same head while another account can still run it.
+            while (placement && route?.entry && route.room) {
+              destination = placement.place(route.entry.provider);
+              if (destination) break;
+              route = pickRole();
             }
-            const destination = placement?.place(route.entry.provider);
-            if (placement && !destination) {
-              if (!noRoom.includes(reviewer)) noRoom.push(reviewer);
+            if (!route?.entry || !route.room) {
+              waitForRoom();
               break;
             }
             const started = step(`start review ${review.id}`, () =>
@@ -1494,6 +1520,7 @@ export function tickReviews(deps: Deps) {
         writeDispatch(deps.paths, {
           ...baseDispatch(),
           noRoom,
+          ...(noHost.length ? { noHost } : {}),
           ...(full.length ? { full } : {}),
           ...(atInstallationCap.length && installationCap
             ? { atInstallationCap, installationCap }
