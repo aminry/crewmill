@@ -9,6 +9,12 @@ import type { SessionStore } from './runtime/standalone/store.ts';
 import type { WorkspaceStore } from './runtime/standalone/workspaces.ts';
 import { UNCHANGED_MS } from './sweep.ts';
 
+export interface RemoteCandidate {
+  key: string;
+  print: string;
+  remove: () => void | string;
+}
+
 export function remoteCandidates(
   home: string,
   sessions: SessionStore,
@@ -19,10 +25,15 @@ export function remoteCandidates(
   handovers: () => string = () => {
     throw Error('handover source missing');
   },
+  retained?: (
+    host: ReturnType<typeof sshHost>,
+    paths: string[],
+  ) => RemoteCandidate[],
 ) {
-  const candidates: { key: string; print: string; remove: () => void }[] = [];
+  const all: RemoteCandidate[] = [];
   for (const config of readInstallationSettings(home).hosts) {
     const { name } = config;
+    const candidates: RemoteCandidate[] = [];
     try {
       const host = sshHost(
         name,
@@ -32,6 +43,7 @@ export function remoteCandidates(
       const folders = host.scratchEntries((reason) =>
         out('kept an entry on ' + name + ': ' + reason),
       );
+      if (retained) candidates.push(...retained(host, folders.worktrees));
       function owners() {
         // A renamed runner or a second SSH alias can still own this path.
         const records = workspaces
@@ -133,9 +145,10 @@ export function remoteCandidates(
         }
         out('listed ' + key + ' for removal');
       }
+      all.push(...candidates);
     } catch {
       out('kept folders on ' + name + ': runner or records unavailable');
     }
   }
-  return candidates;
+  return all;
 }

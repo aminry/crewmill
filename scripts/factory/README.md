@@ -2603,7 +2603,11 @@ A read of the changes uses a private `.workspace-sweep-read-*` folder in the ins
 Ignored files go with a removed worktree, as with every `git worktree remove`.
 
 On a standalone installation with runners, the daily workspace pass lists each host separately.
-An open workspace record keeps its runner worktree, including a dirty one left at archive.
+For a recorded runner worktree, the pass checks the roster, recycle holds and sessions, including successors working inside the folder.
+It waits until the records and archived sessions are at least 48 hours old and lists a clean worktree twice with the same branch and commit before retrying archive.
+The runner checks for active turns, open files and changes again at removal.
+Dirty work stays on the runner until committed or discarded.
+If removal succeeded but its reply was lost, two matching listings of the missing folder let the runtime settle the workspace and its archived sessions.
 The pass lists clean linked worktrees without an owner and unused scratch folders unchanged for at least 24 hours.
 It logs the reasons it kept other folders.
 Only an armed pass can remove a folder from the previous listing, after checking its owners, changes and runner path again.
