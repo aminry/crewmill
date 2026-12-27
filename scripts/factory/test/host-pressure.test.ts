@@ -15,6 +15,7 @@ test('warns before the builder hold and through a continuing shortage', () => {
 afterEach(() => {
   vi.mocked(hostReadings).mockReset();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 test.each([
@@ -37,6 +38,7 @@ test.each([
 });
 
 test('a failed filesystem probe or zero blocks makes disk space unavailable', async () => {
+  vi.stubEnv('CREWMILL_TEST_WATCH', '0');
   const probe = vi.spyOn(fs, 'statfsSync');
   probe.mockImplementationOnce(() => {
     throw new Error('missing checkout');
