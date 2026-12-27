@@ -1,3 +1,5 @@
+import { scratchRules } from '../commands/sweep.ts';
+import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 import { randomUUID } from 'node:crypto';
 import { processStart } from '../lock.ts';
 import { PRODUCT_REPO } from '../project.ts';
@@ -31,6 +33,63 @@ import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import { legacyList, legacyPass, sweep, type SweepDeps } from '../sweep.ts';
 import { saveSeatState } from '../seat-state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+
+test('loads the single project scratch rule from the example', async () => {
+  expect(await scratchRules('', null)).toEqual([
+    { repo: PRODUCT_REPO, patterns: ['shop-export-*'], minAgeHours: 72 },
+  ]);
+});
+
+test('loads enabled scratch rules and refuses unreadable or mismatched registered settings', async () => {
+  const root = testTempDir('scratch-config-');
+  const shop = { id: 'shop', home: '.', repo: 'acme/shop', enabled: true };
+  const blog = { id: 'blog', home: 'blog', repo: 'acme/blog', enabled: true };
+  const registry = { version: 1 as const, projects: [shop, blog] };
+  projectFixture(join(root, 'product'));
+  await expect(scratchRules(root, registry)).rejects.toThrow();
+  projectFixture(
+    join(root, 'blog', 'product'),
+    defaultProjectYaml()
+      .replace('repo: acme/shop', 'repo: acme/blog')
+      .replace('prefix: shop', 'prefix: blog')
+      .replace('shop-export-*', 'blog-export-*'),
+  );
+  expect((await scratchRules(root, registry)).map((rule) => rule.repo)).toEqual(
+    ['acme/shop', 'acme/blog'],
+  );
+  blog.enabled = false;
+  expect((await scratchRules(root, registry)).map((rule) => rule.repo)).toEqual(
+    ['acme/shop'],
+  );
+  blog.repo = 'acme/wrong';
+  await expect(scratchRules(root, registry)).rejects.toThrow(
+    /repository mismatch/,
+  );
+});
+
+test.each([true, false])(
+  'refuses collisions with another registered task prefix (enabled %s)',
+  async (enabled) => {
+    const root = testTempDir('scratch-collision-');
+    projectFixture(join(root, 'product'));
+    projectFixture(
+      join(root, 'blog', 'product'),
+      defaultProjectYaml()
+        .replace('repo: acme/shop', 'repo: acme/blog')
+        .replace('prefix: shop', 'prefix: shop-export')
+        .replace('shop-export-*', 'shop-export-build-*'),
+    );
+    await expect(
+      scratchRules(root, {
+        version: 1,
+        projects: [
+          { id: 'shop', home: '.', repo: 'acme/shop', enabled: true },
+          { id: 'blog', home: 'blog', repo: 'acme/blog', enabled },
+        ],
+      }),
+    ).rejects.toThrow(/overlapping project prefixes/);
+  },
+);
 
 const HOUR = 60 * 60_000;
 const LIVE = 'aaaaaaaa-1111-2222-3333-444444444444';
@@ -258,28 +317,42 @@ describe('checkout evidence in the marked root', () => {
     const local = make('shop-export-local');
     git(join(local, 'code'), 'commit', '--allow-empty', '-qm', 'local');
     const other = make('shop-other-old');
-    const young = t.folder('shop-export-young');
+    const young = make('shop-export-young');
+    const foreign = make('shop-export-foreign');
+    const unrelated = join(t.base, 'other-repo');
+    git(t.source, 'clone', '-q', '--no-local', t.source, unrelated);
+    git(join(foreign, 'code'), 'remote', 'set-url', 'origin', unrelated);
+    const inspected: string[] = [];
     const modified = t.world.now;
     t.world.open.push(join(busy, 'a'));
     const pass = () =>
       t.installed('on', {
-        run: t.run,
+        projects: [{ home: t.home, repo: unrelated }],
+        run: (cmd: string, args: string[], options: Parameters<Runner>[2]) => {
+          if (cmd === 'git' && args[0] === '-C') inspected.push(args[1]!);
+          return t.run(cmd, args, options);
+        },
         lstat: (path: string) => {
           const stat = lstatSync(path);
           if (path === young) stat.mtimeMs = modified + 12 * HOUR;
           return stat;
         },
-        scratchSweep: [{ patterns: ['shop-export-*'], minAgeHours: 72 }],
+        scratchSweep: [
+          { repo: t.source, patterns: ['shop-export-*'], minAgeHours: 24 },
+          { repo: t.source, patterns: ['shop-export-*'], minAgeHours: 72 },
+        ],
       });
     t.world.now += 48 * HOUR;
     expect(pass()).toBe('dry');
-    expect(t.out.join('\n')).toContain(JSON.stringify(old));
+    expect(t.out.join('\n')).toContain('would delete ' + JSON.stringify(old));
     expect(t.out.join('\n')).toContain('changed within project minimum age');
+    expect(inspected).not.toContain(join(young, 'code'));
+    expect(t.out.join('\n')).toContain('unknown checkout origin');
     expect(existsSync(old)).toBe(true);
     t.world.now += 24 * HOUR;
     expect(pass()).toBe('swept');
     expect(existsSync(old)).toBe(false);
-    for (const path of [busy, local, other, young])
+    for (const path of [busy, local, other, young, foreign])
       expect(existsSync(path)).toBe(true);
   });
 

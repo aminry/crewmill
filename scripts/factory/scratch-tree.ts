@@ -34,9 +34,12 @@ export function walk(
   inspect?: (directory: string) => string | undefined,
   disposableNotes = false,
   until = Infinity,
+  projectAge = false,
 ): Tree {
   const size = emptySize();
   let newest = 0;
+  // Check the entire declared tree's age before spending checkout or remote quota.
+  const deferred: string[] = [];
   let checkout = false;
   let loose = false;
   const stack = [{ path: top, inside: false }];
@@ -49,7 +52,12 @@ export function walk(
       const found = deps.lstat(path);
       if (found.dev !== device) return { keep: 'holds a mounted volume' };
       const changed = Math.max(found.mtimeMs, found.ctimeMs);
-      if (changed >= changedSince) return { keep: 'changed in the last 24 h' };
+      if (changed >= changedSince)
+        return {
+          keep: projectAge
+            ? 'changed within project minimum age'
+            : 'changed in the last 24 h',
+        };
       newest = Math.max(newest, changed);
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
@@ -60,8 +68,14 @@ export function walk(
           if (name.toLowerCase() === '.git') {
             checkout = true;
             if (!inspect) return { keep: 'holds a git checkout' };
-            const keep = inspect(path);
-            if (keep) return { keep };
+            if (projectAge) {
+              if (deferred.length >= 32)
+                return { keep: 'folder exceeds checkout budget' };
+              deferred.push(path);
+            } else {
+              const keep = inspect(path);
+              if (keep) return { keep };
+            }
           }
           // A bare store has no checkout whose files and refs we can prove.
           if (
@@ -90,6 +104,12 @@ export function walk(
         }
       }
     }
+    if (inspect)
+      for (const dir of deferred) {
+        if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
+        const keep = inspect(dir);
+        if (keep) return { keep };
+      }
   } catch {
     return { keep: 'something in it could not be read' };
   }

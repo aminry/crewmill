@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import process from 'node:process';
+import type { ProjectEntry, Registry } from '../projects.ts';
 import type { SweepDeps } from '../sweep.ts';
 import { homedir } from 'node:os';
 import { commandPaths, type Command } from '../command-registry.ts';
@@ -109,26 +110,55 @@ export default {
     // The owner's one-time OK (2026-12-06), only with the explicit flag.
     if (legacyDelete)
       return legacyPass(deps, '/private/tmp') === 'refused' ? 1 : 0;
-    if (mode !== 'off') {
-      const { PROJECT_DEFAULTS } = await import('../project.ts');
-      const { loadProjectFile } = await import('../project-file.ts');
-      const { projectCheckout, enabledProjects } =
-        await import('../projects.ts');
-      const configs = registry
-        ? enabledProjects(registry).map((entry) => {
-            const config = loadProjectFile(
-              projectCheckout(installation, entry),
-            );
-            if (config.product.repo.toLowerCase() !== entry.repo.toLowerCase())
-              throw new Error('scratch sweep: project repository mismatch');
-            return config;
-          })
-        : [PROJECT_DEFAULTS];
-      deps.scratchSweep = configs.flatMap(
-        (config) => config.scratchSweep ?? [],
-      );
-    }
+    if (mode !== 'off')
+      deps.scratchSweep = await scratchRules(installation, registry);
     const result = sweep(deps);
     return result === 'refused' ? 1 : 0;
   },
 } satisfies Command;
+
+/** Any registered project, even a disabled one, can own existing folders. */
+export async function scratchRules(
+  installation: string,
+  registry: Registry | null,
+) {
+  const { PROJECT_DEFAULTS } = await import('../project.ts');
+  if (!registry) {
+    const { scratchSweep, product } = PROJECT_DEFAULTS;
+    return scratchSweep
+      ? [{ ...scratchSweep, repo: product.repo.toLowerCase() }]
+      : [];
+  }
+  const { loadProjectFile } = await import('../project-file.ts');
+  const { ownProjectRevision } = await import('../project-bootstrap.ts');
+  const { projectCheckout } = await import('../projects.ts');
+  const read = (entry: ProjectEntry) => {
+    const checkout = projectCheckout(installation, entry);
+    const config = loadProjectFile(checkout, ownProjectRevision(checkout));
+    if (config.product.repo.toLowerCase() !== entry.repo.toLowerCase())
+      throw new Error('scratch sweep: project repository mismatch');
+    return { entry, config };
+  };
+  const enabled = registry.projects.filter((entry) => entry.enabled).map(read);
+  if (!enabled.some(({ config }) => config.scratchSweep)) return [];
+  const all = [
+    ...enabled,
+    ...registry.projects.filter((entry) => !entry.enabled).map(read),
+  ];
+  return enabled.flatMap(({ entry, config }) => {
+    const rule = config.scratchSweep;
+    if (!rule) return [];
+    for (const pattern of rule.patterns) {
+      const literal = pattern.slice(0, -1);
+      for (const other of all) {
+        const prefix = other.config.task.prefix + '-';
+        if (
+          other.entry !== entry &&
+          (literal.startsWith(prefix) || prefix.startsWith(literal))
+        )
+          throw new Error('scratch sweep: overlapping project prefixes');
+      }
+    }
+    return [{ ...rule, repo: entry.repo.toLowerCase() }];
+  });
+}

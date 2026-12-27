@@ -98,7 +98,9 @@ Each pattern starts with the task prefix and a hyphen, then one or more lowercas
 The star matches the rest of one direct child's name under `FACTORY_SCRATCH`.
 Factory names such as `review-*` and `contract-local-*` are reserved.
 Set `minAgeHours` to a whole number of at least 24.
-The newest change anywhere inside must be older than that limit, with the longest matching limit winning across enabled projects.
+The newest change anywhere inside must be older than that limit.
+A pattern that overlaps another registered project's task prefix stops the sweep, even when that project is disabled.
+Every checkout in a matching folder must belong to the declaring repository.
 The sweep still lists first, waits at least a day and checks for activity and unsaved Git work again before deletion.
 
 ### `product`

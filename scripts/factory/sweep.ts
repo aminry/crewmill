@@ -67,7 +67,9 @@ import { abandonedProject, LOCAL_RUN_PREFIX } from './contract-directory.ts';
 import type { ProjectFile } from './project-types.ts';
 
 export interface SweepDeps {
-  scratchSweep?: readonly NonNullable<ProjectFile['scratchSweep']>[];
+  scratchSweep?: readonly (NonNullable<ProjectFile['scratchSweep']> & {
+    repo: string;
+  })[];
   projects?: readonly { home: string; repo: string }[];
   paths: Paths;
   run: Runner;
@@ -315,26 +317,23 @@ function judge(
       true,
     );
   }
-  const tree = walk(
+  const age =
+    minAgeHours === undefined ? UNCHANGED_MS : minAgeHours * 3_600_000;
+  return walk(
     deps,
     root,
     path,
-    cutoff,
+    deps.now().getTime() - age,
     inspect,
     notes || minAgeHours !== undefined,
     until,
+    minAgeHours !== undefined,
   );
-  if (
-    minAgeHours !== undefined &&
-    !('keep' in tree) &&
-    tree.newest >= deps.now().getTime() - minAgeHours * 3_600_000
-  )
-    return { keep: 'changed within project minimum age' };
-  return tree;
 }
 
 interface Folder {
   minAgeHours?: number;
+  origins?: Set<string>;
   root: string;
   path: string;
   name: string;
@@ -446,14 +445,16 @@ export function sweep(deps: SweepDeps): SweepResult {
     (name) => !waiting || waiting.has(name),
   )) {
     if (!one.name.startsWith(LOCAL_RUN_PREFIX)) {
-      // On a shared root every matching project's minimum must be met.
+      // A folder can match several patterns from the same project.
       for (const rule of deps.scratchSweep ?? []) {
         if (
           rule.patterns.some((pattern) =>
             one.name.startsWith(pattern.slice(0, -1)),
           )
-        )
+        ) {
           one.minAgeHours = Math.max(one.minAgeHours ?? 0, rule.minAgeHours);
+          (one.origins ??= new Set()).add(rule.repo);
+        }
       }
       all.push(one);
       continue;
@@ -493,8 +494,15 @@ export function sweep(deps: SweepDeps): SweepResult {
   const reviews = all.some((one) => one.name.startsWith('review-'))
     ? readReviews()
     : () => undefined;
-  const inspect = (dir: string, limit = Date.now() + 60_000) =>
-    checkoutProblem(deps.run, dir, deps.root, projects, proof, limit);
+  const inspect = (folder: Folder, dir: string, limit = Date.now() + 60_000) =>
+    checkoutProblem(
+      deps.run,
+      dir,
+      deps.root,
+      folder.origins ?? projects,
+      proof,
+      limit,
+    );
   // Refusals only. Compare the complete tree, including ignored
   // files, index, refs, metadata, directory entries and affiliation. Never
   // reuse a success, a network failure, a process check or an API absence.
@@ -531,7 +539,7 @@ export function sweep(deps: SweepDeps): SweepResult {
     );
     if (!('keep' in tree)) return hash.digest('hex');
   };
-  const checkFirst = (dir: string, limit: number) => {
+  const checkFirst = (folder: Folder, dir: string, limit: number) => {
     const prior = state.refusal?.[dir];
     if (
       prior &&
@@ -543,7 +551,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       refusal.set(dir, prior);
       return prior.reason;
     }
-    const reason = inspect(dir, limit);
+    const reason = inspect(folder, dir, limit);
     if (reason === 'checkout has unsaved files, stash or uncertain state') {
       const current = signature(dir, limit);
       if (current) refusal.set(dir, { signature: current, reason });
@@ -619,7 +627,7 @@ export function sweep(deps: SweepDeps): SweepResult {
         remaining--;
         let reason;
         try {
-          reason = checkFirst(dir, Math.min(until, deadline));
+          reason = checkFirst(folder, dir, Math.min(until, deadline));
         } catch (error) {
           if (Date.now() >= Math.min(until, deadline))
             return 'folder exceeds time limit';
@@ -652,7 +660,13 @@ export function sweep(deps: SweepDeps): SweepResult {
       folder,
       review === 'pending'
         ? { keep: 'review unconfirmed' }
-        : judge(deps, evidence, folder, inspect, review === 'verified'),
+        : judge(
+            deps,
+            evidence,
+            folder,
+            (dir) => inspect(folder, dir),
+            review === 'verified',
+          ),
     );
   }
   for (const [path, reason] of kept)
@@ -838,7 +852,13 @@ export function sweep(deps: SweepDeps): SweepResult {
       kept.set(one.path, 'review unconfirmed');
       continue;
     }
-    const tree = judge(deps, again, one, inspect, review === 'verified');
+    const tree = judge(
+      deps,
+      again,
+      one,
+      (dir) => inspect(one, dir),
+      review === 'verified',
+    );
     if ('keep' in tree) {
       kept.set(one.path, tree.keep);
       deps.out(`kept after all ${JSON.stringify(one.path)}: ${tree.keep}`);

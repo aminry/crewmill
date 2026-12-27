@@ -52,6 +52,23 @@ test.each([
   );
 });
 
+test.each([23, 24.5])('rejects invalid scratch age %s', (minAgeHours) => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  config.scratchSweep = { patterns: ['shop-export-*'], minAgeHours };
+  expect(() => checkProjectData(config, 'main', 'reject')).toThrow(
+    /minAgeHours/,
+  );
+});
+
+test('rejects a wildcard over a whole multi-part task prefix', () => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  config.task.prefix = 'shop-build';
+  config.scratchSweep = { patterns: ['shop-build-*'], minAgeHours: 48 };
+  expect(() => checkProjectData(config, 'main', 'reject')).toThrow(
+    /scratchSweep.patterns/,
+  );
+});
+
 const cliPath = resolve(import.meta.dirname, '../project-cli.ts');
 
 function shellSettings(checkout: string) {
