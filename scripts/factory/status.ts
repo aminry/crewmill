@@ -121,6 +121,8 @@ export interface StatusInput {
   queueRuns?: QueueRuns | null;
   /** The project's queue gate state and what pending heads wait on. */
   queueGate?: string | null;
+  /** Landing wait, starvation retries and recent busy-host outcomes. */
+  contractWait?: string | null;
   /** Fork pull requests the contract runs hold (contractForksLine). */
   contractForks?: string | null;
   /** Contract tests near their time limit: a header, then one per test (contractTimesLines). */
@@ -965,6 +967,7 @@ export function statusLines(input: StatusInput): string[] {
 
   if (input.queueGate) lines.push(input.queueGate);
   if (input.mainSafety) lines.push(input.mainSafety);
+  if (input.contractWait) lines.push(input.contractWait);
   if (input.contractForks) lines.push(input.contractForks);
   if (input.contractTimes?.length) {
     const [head, ...tests] = input.contractTimes;

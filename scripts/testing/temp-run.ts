@@ -3,6 +3,7 @@
 // run ends: what a test, a tool or a killed worker left goes with it. It is set
 // inside the test process, so heavy.sh and pr-check keep their machine-wide
 // slot locks in the temp folder they started with.
+import { contractDue } from '../factory/contract-priority.ts';
 import { lstatSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -71,6 +72,13 @@ type VitestProject = { tmpDir?: string };
 export default function setup(
   project?: VitestProject & { vitest?: { projects: VitestProject[] } },
 ) {
+  // Wait before launching workers, outside every test's clock. Installation
+  // suites have a clean environment without the builder's scratch setting.
+  const scratch = process.env.FACTORY_SCRATCH;
+  if (scratch && process.env.FACTORY_CONTRACT !== '1') {
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
+    while (contractDue(scratch)) Atomics.wait(sleeper, 0, 0, 2000);
+  }
   const own = [project, ...(project?.vitest?.projects ?? [])].flatMap(
     (each) => each?.tmpDir ?? [],
   );

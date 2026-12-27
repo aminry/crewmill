@@ -297,6 +297,8 @@ The reason is the factory's own words for the kind of difference the gate names,
 A refusal whose reviewer has since approved the head itself is left out.
 The note is best effort: the carry check is read once, when the notice goes out, so a check the gate finishes after CI turns green is not in that notice and no second notice follows; `crewmill status` still shows it.
 Wait for this notice before requesting final review.
+The `Contract runs` line of `crewmill status` shows how many approved heads and queue drafts await suites, the longest wait from the first eligible listing, reruns caused by starvation and the measured failure rate under load ([Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)).
+A due or running suite takes priority over fresh builder sessions, local contract suites and builder Vitest starts through a lock per lane in the shared scratch root.
 While the installation runs the contract suites (`contract-runs.on` in the factory project's home, [Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)), the same pass reads their results for each open factory pull request's current head from that project's `contract-runs.json` (`contract-notices.ts`), with no GitHub read.
 When a suite failed on the head, the live builder that owns the pull request hears once per head which `Contract: project <n>` failed and why, the first test Vitest reported failing and the run's log in `contract-runs/` of that home, since the merge job refuses the head until every suite passes.
 A new head that fails again is told again, and a delivery that fails is tried on the next pass.
