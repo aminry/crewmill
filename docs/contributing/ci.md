@@ -156,10 +156,19 @@ So a suite that fails while the host ran work at a third of its speed or slower 
 A failure on a host that ran it at its own pace is judged at once, and a head the host starves on every run is judged failed on its third, with the starving in its reason, so a lasting shortage of capacity still shows as a failure.
 The suite also takes fewer Vitest workers the busier the host is when it starts (`testWorkers` in `scripts/testing/workers.ts`): it keeps back as many free cores as the load average for the host's other work, since a suite that took every free core ran its own chains of processes up to twice as slow, and the log's `contract tests:` line names the workers and load it started with.
 Each lane keeps its last 250 suite attempts in its contract state file under `runs`.
-Each row names the head, context, private log, start and end in UTC, one-minute load at test start (`load1`), slowest measured stretch as a slowdown factor (`slowest`, null without enough samples), outcome and whether the failure qualified for the starvation policy.
+Each row names the head, context, private log, start and end in UTC, one-minute load at test start (`load1`), slowest measured stretch as a slowdown factor (`slowest`, null without enough samples), outcome and whether the host starved the suite.
+The sampler matches stretches of at least ten seconds to individual test clocks from the reporter, including failed tests, and includes the part of each sampling interval inside a test.
+Suite pace supplies the reading when no test spans a full window, when an older reporter omits start times or when the process fails without a timed failure covering a full window.
+The host record gives the stretch endpoints in epoch milliseconds and sample count.
+It summarizes pressure and I/O across testing and separately for sampling intervals overlapping the slowest stretch.
+On macOS it records bytes swapped in and out and the highest interval mean disk service time in milliseconds from block storage counters.
+On Linux it records memory stall percentages over ten seconds, pages swapped in and out and the highest interval percentage of CPU time in I/O wait.
+A null counter means there was no usable pair of readings.
+The update field records publication of an app during the attempt or in the preceding ten minutes when the installation link is available.
 A retry names the earlier log in `rerunOf` and records the cause in `rerunKind` (starvation or a project branch move).
 `crewmill status` counts approved heads and queue drafts waiting for suites since first seen eligible, names the longest wait, and counts actual starvation retries in the retained history.
-It also reports starved failures among the latest 20 measured suites starting at a load of at least 25, combining the lanes by start time.
+It counts suites that reached a threefold slowdown among the last 20 measured runs at any load, including passing runs, combining lanes by start time.
+The target is at most two in twenty.
 
 A queue draft's reruns must also fit inside the merge queue's 60-minute check timeout (`checks_timeout` in `.mergify.yml`, `QUEUE_CHECKS_TIMEOUT_MS`), counted from when the draft opened: Mergify takes out a draft still pending then, with no reason anyone can act on (issue 172).
 So the queue lane runs the drafts in queue order, lowest number first, since the front draft's timeout comes first and the drafts behind it hold its pull requests and cannot land before it.
