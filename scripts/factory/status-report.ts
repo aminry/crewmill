@@ -1,4 +1,10 @@
-import { MAIN_HEALTH, OPS_HOOKS, REVIEW_SESSION_LIMITS } from './project.ts';
+import { signalWarnings } from './main-health-state.ts';
+import {
+  PROJECT_WARNINGS,
+  MAIN_HEALTH,
+  OPS_HOOKS,
+  REVIEW_SESSION_LIMITS,
+} from './project.ts';
 import process from 'node:process';
 import { readQueueRuns } from './queue-runs.ts';
 import { contractForksLine, contractWaitLine } from './contract-runs.ts';
@@ -97,7 +103,15 @@ export function reportStatus(
     contractWait: contractWaitLine(paths.root, now),
     contractForks: contractForksLine(paths.root),
     contractTimes: contractTimesLines(paths.root),
-    mainHealth: MAIN_HEALTH ? mainHealthLine(paths.root, now) : undefined,
+    mainHealth: MAIN_HEALTH
+      ? [
+          mainHealthLine(paths.root, now),
+          ...[
+            ...PROJECT_WARNINGS,
+            ...signalWarnings(paths.root, now, MAIN_HEALTH.sources),
+          ].map((line) => 'warning: ' + line),
+        ].join('\n')
+      : undefined,
     quarantine: MAIN_HEALTH?.quarantineFile
       ? quarantineLines(paths.root, now)
       : undefined,
