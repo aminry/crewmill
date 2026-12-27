@@ -393,6 +393,7 @@ function readSent(file: string): Sent {
 /** A routed line on its way: what follows it in the message. */
 interface Due {
   key: string;
+  receipt?: string;
   line: string;
   hint?: string;
   deferredKeys?: string[];
@@ -544,7 +545,10 @@ function addressees(
       kind === 'checks-not-requested'
         ? `#${number} is green at ${head!.slice(0, 9)} for ${minutes} min with no checks requested, so no review is asked. When this head is ready for review, run crewmill-task request-checks pr:${number} (once per review round).`
         : `required checks missing on head ${head!.slice(0, 9)} of #${number}, ${minutes} min after its checks were requested: a stall, not a wait. Rerun a cancelled cheap-stage job; for a requested check that was skipped or never created, run crewmill-task request-checks pr:${number} again.`;
-    return owners.filter(live).map((role) => ({ role, hint }));
+    const builders = owners.filter(live);
+    return builders.length
+      ? builders.map((role) => ({ role, hint }))
+      : [{ ...noOwner, hint }];
   }
   if (kind === 'runner-pool-wait') {
     const parsed = POOL_WAIT.exec(line);
@@ -708,10 +712,18 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
       match && Object.hasOwn(ROUTES, match[1]!) ? ROUTES[match[1]!] : undefined;
     if (!match || !route) continue;
     if (match[1] === 'pr-conflict' && !CONFLICT.test(line)) continue;
+    // Resolve checks before deduplication. An owner receipt must not hide
+    // the desk's first notice if that session has since closed.
+    const checks = CHECKS.test(line);
+    const recipients =
+      checks && !unreadable()
+        ? addressees(match[1]!, match[2]!, line, deps, live)
+        : undefined;
     const key = lineKey(line)!;
-    const last = route.once ? next[key] : before[key];
+    const receipt = recipients?.[0]?.role === 'lead' ? `${key} desk` : key;
+    const last = route.once ? next[receipt] : before[receipt];
     // A line still present keeps its last send, so it is not repeated early.
-    if (last) next[key] = last;
+    if (last) next[receipt] = last;
     const waited = last
       ? (deps.now.getTime() - Date.parse(last)) / 60_000
       : Infinity;
@@ -736,7 +748,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     const addresseesForLine =
       route.to === 'log'
         ? []
-        : addressees(match[1]!, match[2]!, line, deps, live);
+        : (recipients ?? addressees(match[1]!, match[2]!, line, deps, live));
     if (!addresseesForLine.length) {
       deps.out(`logged: ${line}`);
       // An owner that is not live now is told once it is: no receipt.
@@ -748,6 +760,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
         ...(due.get(to.role) ?? []),
         {
           key,
+          receipt,
           line: route.prefix
             ? line.replace(/^(ACTION|INCIDENT)/, route.prefix)
             : (to.line ?? line),
@@ -832,7 +845,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
           deferred.set(key, notice);
           deps.out(`deferred for ${role}: ${notice.kind} ${notice.subject}`);
         }
-        next[item.key] = deps.now.toISOString();
+        next[item.receipt ?? item.key] = deps.now.toISOString();
       }
       continue;
     }
@@ -860,7 +873,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     for (const item of batch) {
       for (const key of item.deferredKeys ?? []) deferred.delete(key);
       if (!item.deferredKeys || lineKey(item.line))
-        next[item.key] = deps.now.toISOString();
+        next[item.receipt ?? item.key] = deps.now.toISOString();
       sent.add(item.line);
       deps.out(`sent to ${role}: ${item.line}`);
     }

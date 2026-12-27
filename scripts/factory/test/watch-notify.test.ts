@@ -1986,7 +1986,7 @@ test('an approved-waiting stall goes once per head and condition to the live own
   expect(bad.sends).toEqual([]);
 });
 
-test('a check request nudge and stall go once per head to the live owner, never to the lead', () => {
+test('a check request nudge and stall go once per head to the live owner or the desk', () => {
   const head = '1'.repeat(40);
   const nudge = `ACTION checks-not-requested pr:1585 ${head} 30`;
   const stall = `ACTION checks-missing pr:1585 ${head} 20`;
@@ -2006,15 +2006,33 @@ test('a check request nudge and stall go once per head to the live owner, never 
   expect(owned.sends[1]![2]).toContain(
     'for a requested check that was skipped or never created, run crewmill-task request-checks pr:1585 again',
   );
-  // No live owner, or none named: nobody, not the lead, and no receipt, so
-  // the owner is told once live again.
   const orphan = setup(0, without(OWNER));
   orphan.send([nudge, stall], 0);
-  expect(orphan.sends).toEqual([]);
+  expect(orphan.sends.map((send) => send[1])).toEqual([LEAD]);
+  expect(existsSync(orphan.stateFile)).toBe(true);
   expect(
-    existsSync(orphan.stateFile) ? readFileSync(orphan.stateFile, 'utf8') : '',
-  ).not.toContain('checks-');
+    Object.keys(JSON.parse(readFileSync(orphan.stateFile, 'utf8'))),
+  ).toEqual([
+    `checks-not-requested pr:1585 ${head} desk`,
+    `checks-missing pr:1585 ${head} desk`,
+  ]);
+  for (const send of owned.sends)
+    expect(orphan.sends[0]![2]).toContain(send[2]!.split(' | ')[1]!);
   const unowned = setup();
   unowned.send([`ACTION checks-missing pr:9827 ${head} 20`], 0);
-  expect(unowned.sends).toEqual([]);
+  expect(unowned.sends.map((send) => send[1])).toEqual([LEAD]);
+});
+
+test('a closed owner leaves the desk its own once-per-head checks notice', () => {
+  const ls = without();
+  const t = setup(0, ls);
+  const stall = `ACTION checks-missing pr:1585 ${'1'.repeat(40)} 20`;
+  t.send([stall], 0);
+  t.send([stall], 2);
+  ls.stdout = without(OWNER, LEAD).stdout;
+  t.send([stall], 4);
+  ls.stdout = without(OWNER).stdout;
+  t.send([stall], 6);
+  t.send([stall], 8);
+  expect(t.sends.map((send) => send[1])).toEqual([OWNER, LEAD]);
 });

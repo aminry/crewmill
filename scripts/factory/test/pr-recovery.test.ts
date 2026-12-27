@@ -256,7 +256,18 @@ function setup(
       },
       recover,
     });
-  return { paths, run, lead, sent, notice, dequeue, sessions, pull, calls };
+  return {
+    paths,
+    run,
+    lead,
+    sent,
+    notice,
+    dequeue,
+    sessions,
+    pull,
+    calls,
+    recover,
+  };
 }
 
 describe('actionable notices for an ownerless pull request', () => {
@@ -744,6 +755,73 @@ describe('actionable notices for an ownerless pull request', () => {
         new Date(NOW),
       ),
     ).toBe('wait');
+  });
+
+  test('a queue request must match the head before a missing request can trigger recovery', () => {
+    const t = setup({ ownerStatus: 'closed' });
+    const state = current(t.paths);
+    const pr = state.subjects[`pr:${PR}`]!;
+    Object.assign(pr.fields, {
+      labels: [],
+      draft: false,
+      ci: 'success',
+      headAt: '2026-12-20T04:50:00Z',
+    });
+    const scan = (head: string) => {
+      writeFileSync(
+        join(t.paths.root, 'queue-requested.json'),
+        JSON.stringify({ [PR]: { head, at: Date.parse(NOW) } }),
+      );
+      return recoverObservedPulls(
+        t.paths,
+        state,
+        t.sessions,
+        t.recover,
+        new Date(NOW),
+        { kind: 'label', label: 'run-heavy', checks: ['Heavy suite'] },
+      );
+    };
+    expect(scan('b'.repeat(40))).toBe(false);
+    expect(scan(HEAD)).toBe(true);
+    expect(
+      current(t.paths).subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
+    ).toMatchObject({ head: HEAD, notice: { kind: 'checks-not-requested' } });
+  });
+
+  test('an approved head with missing checks and a closed owner goes to a successor', () => {
+    const t = setup({ ownerStatus: 'closed' });
+    const state = current(t.paths);
+    const pr = state.subjects[`pr:${PR}`]!;
+    Object.assign(pr.fields, {
+      labels: [],
+      draft: false,
+      g5Verdict: 'APPROVE',
+      g5Head: HEAD,
+      checks_requested_head: HEAD,
+      checks_requested_at: '2026-12-20T04:50:00Z',
+      requestedChecks: 'absent',
+    });
+    const settings = {
+      kind: 'label' as const,
+      label: 'run-heavy',
+      checks: ['Heavy suite'],
+    };
+    expect(
+      recoverObservedPulls(
+        t.paths,
+        state,
+        t.sessions,
+        t.recover,
+        new Date(NOW),
+        settings,
+      ),
+    ).toBe(true);
+    expect(
+      current(t.paths).subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
+    ).toMatchObject({
+      head: HEAD,
+      notice: { kind: 'checks-missing' },
+    });
   });
 
   test('an approved head that conflicts with the base, whose builder owner is gone, records a conflict recovery', () => {

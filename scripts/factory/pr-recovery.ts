@@ -38,7 +38,11 @@ import {
   pullHeldByDecision,
   pullLinkedIssues,
 } from './task-idle.ts';
-import { currentHeadReviews } from './review-facts.ts';
+import { checksWait } from './check-request.ts';
+import { checkNotice } from './resets/watch.ts';
+import { queueRequested } from './queue-command.ts';
+import { CHECK_REQUEST } from './project.ts';
+import { currentHeadReviews, gatesApproved } from './review-facts.ts';
 import { pendingFoldIns } from './fold-in-hold.ts';
 import { readTestedMembers } from './mergify-hook.ts';
 import { QueueRuleError } from './queue-members.ts';
@@ -233,6 +237,8 @@ export function recoverObservedPulls(
   state: FactoryState,
   sessions: readonly { id: string; status: string }[],
   recover: RecoverPull,
+  now = new Date(),
+  settings = CHECK_REQUEST,
 ): boolean {
   const alerts = readAlerts(paths);
   let wrote = false;
@@ -268,7 +274,7 @@ export function recoverObservedPulls(
       continue;
     const dequeued =
       Array.isArray(pr.fields.labels) && pr.fields.labels.includes('dequeued');
-    const notice: RecoveryNotice | undefined = changes
+    let notice: RecoveryNotice | undefined = changes
       ? {
           kind: 'changes',
           reviewer: changes.reviewer,
@@ -280,7 +286,24 @@ export function recoverObservedPulls(
         : approvedConflict(pr)
           ? { kind: 'conflict' }
           : undefined;
-    if (!notice) continue;
+    if (!notice) {
+      const at = now.getTime();
+      const checks = checkNotice(pr, at, checksWait(pr, at, settings));
+      if (
+        !checks ||
+        !(
+          gatesApproved(pr) ||
+          (Array.isArray(pr.fields.labels) &&
+            pr.fields.labels.includes('queued')) ||
+          queueRequested(paths.root, Number(pr.id), pr.sha, at)
+        )
+      )
+        continue;
+      notice = {
+        kind:
+          checks.kind === 'missing' ? 'checks-missing' : 'checks-not-requested',
+      };
+    }
     const linked = new Set(issuesNamedBy(pr));
     const names = namedBy(pr);
     for (const issue of Object.values(state.subjects))
