@@ -1,4 +1,4 @@
-import { hostHold } from './host-pressure.ts';
+import { hostStatus } from './host-pressure.ts';
 import { dependencyEnds, type DependencyEnd } from './collectors/backlog.ts';
 import { perClosedIssueLines } from './task-metrics.ts';
 import {
@@ -425,13 +425,13 @@ export function statusLines(input: StatusInput): string[] {
       'Probes: ' + undeclared.map((name) => name + ' not declared').join(', '),
     );
 
-  const pressure = hostHold();
+  const { hold: pressure, summary } = hostStatus();
   if (pressure)
     lines.push(
       `Additional builder starts wait: ${pressure}. Each project may still start its first builder within its caps.`,
     );
   lines.push(
-    `Builder sessions: at most ${TASK_PROJECT.maxBuilderSessions} across ${SEATS.length} seats (${SEATS.map(({ role }) => role).join(', ')}), ${TASK_PROJECT.startsPerTick} starts per tick; at most ${TASK_PROJECT.maxSecondSessions ?? SEATS.length} seats may run a second session while their first only waits`,
+    `Builder sessions: at most ${TASK_PROJECT.maxBuilderSessions} across ${SEATS.length} seats (${SEATS.map(({ role }) => role).join(', ')}), ${TASK_PROJECT.startsPerTick} starts per tick; at most ${TASK_PROJECT.maxSecondSessions ?? SEATS.length} seats may run a second session while their first only waits. ${summary}`,
   );
   for (const warning of capWarnings(
     input.projectId,
