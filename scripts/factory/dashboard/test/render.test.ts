@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
+import { planShape } from '../../goal/goal.ts';
+import type { GoalGraph } from '../../collectors/goal-plan.ts';
 import { buildModel } from '../src/model.ts';
 import {
   VIEWS,
@@ -1261,4 +1263,30 @@ describe('answer on the card: local link, 3-step tailnet confirm UI and Seattle 
     // 2026-12-01T11:30:00Z is Dec 1, 3:30 AM PST in Seattle even when clock is UTC.
     expect(answeredRow).toContain('Dec 1, 3:30 AM PST');
   });
+});
+
+test('Plan shows the critical path, widths, dependencies and PR history without waves', () => {
+  const { state } = tonight();
+  for (const [key, s] of Object.entries(state.subjects!))
+    if (s.kind === 'wave') delete state.subjects![key];
+  const graph = state.subjects!['issue:41']!.fields!.goal_plan as GoalGraph;
+  const report = planShape(
+    graph.steps.flat().map((task) => ({ ...task, acceptance: [], line: 1 })),
+  );
+  expect(report[0]).toContain(graph.critical.join(' -> '));
+  graph.steps.forEach((step, index) =>
+    expect(report[index + 1]).toContain('width ' + step.length + ','),
+  );
+  const html = views(state).plan;
+  expect(html).toContain('Critical path · read-model → page → docs');
+  expect(html).toContain('Step 2 · Width 2');
+  expect(html.match(/class="goal-task critical"/g)).toHaveLength(3);
+  expect(html).toContain('href="#plan/goal-41-read-model"');
+  expect(html).toContain('PR #1390');
+  expect(html).toContain('<summary>');
+  const goal = state.subjects!['issue:41']!;
+  goal.fields!.goal_plan = { error: 'cycle <bad>' };
+  expect(views(state).plan).toContain('cycle &lt;bad&gt;');
+  goal.fields!.goal_plan = null;
+  expect(views(state).plan).not.toContain('class="sheet goal"');
 });

@@ -27,6 +27,7 @@ function withProject(path) {
 
 function current() {
   const name = location.hash.slice(1);
+  if (name.startsWith('plan/goal-')) return 'plan';
   return VIEWS.includes(name) ? name : 'brief';
 }
 
@@ -127,7 +128,14 @@ function apply(payload) {
           });
       }
     }
+    const timelines = [
+      ...root.querySelectorAll('.goal-task:has(details[open])'),
+    ].map((el) => el.id);
     root.innerHTML = payload[view];
+    for (const id of timelines) {
+      const panel = document.getElementById(id)?.querySelector('details');
+      if (panel) panel.open = true;
+    }
     if (drafts.size) {
       for (const card of root.querySelectorAll('article.ask[data-ask-slug]')) {
         const saved = drafts.get(card.dataset.askSlug);

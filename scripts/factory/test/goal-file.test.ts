@@ -1202,6 +1202,85 @@ describe('the filed issues and the goal', () => {
     return { paths, now, sync };
   }
 
+  test('shows a draft validation error and clears a removed plan', () => {
+    const gh = github();
+    const { sync } = collected(gh);
+    const plan = () => sync().subjects['issue:41']?.fields.goal_plan;
+    expect(plan()).toMatchObject({
+      critical: ['read-model', 'settings-page', 'docs'],
+    });
+    const pull = gh.world.pulls.get(PULL)!;
+    pull.plans.set(
+      HEAD,
+      PLAN.replace('depends: [read-model]', 'depends: [docs]'),
+    );
+    const error = checkPlan(pull.plans.get(HEAD)!).errors[0]!;
+    expect(plan()).toMatchObject({
+      error: PLAN_PATH + ':' + error.line + ': ' + error.message,
+    });
+    pull.plans.set(HEAD, 'Only prose.');
+    expect(plan()).toBeUndefined();
+  });
+
+  test('matches the task PR by its issue and ignores a foreign head', () => {
+    const gh = github();
+    approve(gh);
+    expect(filing(gh).file()).toBe(0);
+    const { paths, sync } = collected(gh);
+    sync();
+    collect(
+      [
+        {
+          name: 'github',
+          collect: () => ({
+            observations: [42, 43].map((n) => ({
+              subject: 'pr:' + n,
+              state: 'review',
+              fields: { closes: [42], foreign_head: n === 43 },
+            })),
+          }),
+        },
+      ],
+      { paths, run: gh.run, now: () => new Date('2026-12-25T12:15:00Z') },
+    );
+    expect(sync().subjects['issue:41']?.fields.goal_plan).toMatchObject({
+      steps: [[{ pr: '42', state: 'running' }], [{ pr: null }], [{ pr: null }]],
+    });
+  });
+
+  test('folds the filed goal and dependencies with the CLI critical path', () => {
+    const gh = github();
+    approve(gh);
+    expect(filing(gh).file()).toBe(0);
+    const { sync } = collected(gh);
+    const graph = () => sync().subjects['issue:41']?.fields.goal_plan;
+    expect(graph()).toMatchObject({
+      critical: ['read-model', 'settings-page', 'docs'],
+      steps: [
+        [
+          {
+            key: 'read-model',
+            role: 'backend',
+            size: 'M',
+            state: 'next',
+            issue: '42',
+          },
+        ],
+        [{ key: 'settings-page', depends: ['read-model'], issue: '43' }],
+        [
+          {
+            key: 'docs',
+            depends: ['settings-page', 'read-model'],
+            issue: '44',
+          },
+        ],
+      ],
+    });
+    gh.world.issues.get(42)!.state = 'closed';
+    gh.world.issues.get(42)!.state_reason = 'completed';
+    expect(graph()).toMatchObject({ steps: [[{ state: 'done' }], [{}], [{}]] });
+  });
+
   test('are dispatched like any other task: the first by its role, the rest once their dependencies close', () => {
     const gh = github();
     approve(gh);

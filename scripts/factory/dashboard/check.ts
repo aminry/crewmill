@@ -64,7 +64,7 @@ const SIZES = [
 ] as const;
 // Boxes whose children must stay inside them, and that must not clip text.
 const BOXES =
-  '.setup-more, .setup-step-head, .setup-question, .setup-detail, .setup-approval, .setup-refresh, .sheet, .ask, .row, .ticket, .chip, .option, .incident, .ev, .wave, .epic, .prod, .lane .label, .station h3, .block > .head, .topbar, .fresh, .alerts, .tabs a, .top-tabs a, .projects .project, .lede, .gate-note, .stale, .chat-log, .chat-msg, .chat-actions';
+  '.setup-more, .setup-step-head, .setup-question, .setup-detail, .setup-approval, .setup-refresh, .sheet, .goal-task, .goal-layer, .depends, .goal-task summary, .ask, .row, .ticket, .chip, .option, .incident, .ev, .wave, .epic, .prod, .lane .label, .station h3, .block > .head, .topbar, .fresh, .alerts, .tabs a, .top-tabs a, .projects .project, .lede, .gate-note, .stale, .chat-log, .chat-msg, .chat-actions';
 
 /** The name of the check's installation with several projects, besides the fixture variants. */
 const SEVERAL = 'projects';
@@ -203,6 +203,27 @@ try {
               .catch(() =>
                 report(`NO CHAT ${where(id)}: the conversation did not load`),
               );
+          if (id === 'plan' && name === 'tonight') {
+            const graph = page.locator('#view-plan .goal');
+            if (
+              (await graph.locator('.critical').count()) !== 3 ||
+              (await graph.locator('.depends a').count()) !== 4
+            )
+              report('Missing goal path or edges ' + where(id));
+            const task = graph.locator('details');
+            await task.locator('summary').click();
+            if (!(await task.locator('.stream .ev').isVisible()))
+              report('Missing task timeline ' + where(id));
+            for (const problem of await layoutProblems(page, '#view-plan'))
+              report(problem.kind + ' ' + where(id) + ': ' + problem.detail);
+            await task.locator('summary').click();
+            await graph.locator('.depends a').first().click();
+            await page.waitForSelector('#view-plan .goal-task:target');
+            await page.evaluate(() => {
+              location.hash = 'plan';
+              window.scrollTo(0, 0);
+            });
+          }
           await page.waitForTimeout(150);
           for (const { kind, detail } of await layoutProblems(
             page,

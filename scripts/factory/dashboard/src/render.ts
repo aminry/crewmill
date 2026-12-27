@@ -5,6 +5,7 @@
  *
  * Every string that comes from the state is escaped with `esc`.
  */
+import type { GoalGraph, TaskNode } from '../../collectors/goal-plan.ts';
 import { safeGithubUrl } from '../../ask-links.ts';
 import { parseHttpsOrigin } from '../../passkey.ts';
 import { DASHBOARD_NAME, PRODUCT } from '../../project.ts';
@@ -937,9 +938,83 @@ export function gantt(waves: WaveView[], clock: Clock) {
   return `<div class="sheet gantt"><div class="chart-head"><span class="label"></span>${axis}</div><ol class="lanes">${rows}</ol><p class="legend">${spans.some(({ wave }) => Number.isFinite(dayOf(wave.target))) ? '<span class="key target"></span>Target' : ''}<span class="key now"></span>Now</p></div>`;
 }
 
-function renderPlan(model: Model, clock: Clock) {
+type GoalPlan = GoalGraph | { error: string };
+
+function goalTask(
+  task: TaskNode,
+  goalID: string,
+  index: number,
+  critical: string[],
+  events: LoggedEvent[],
+  state: FactoryState,
+  clock: Clock,
+) {
+  const path = critical[index] === task.key;
+  const id = 'plan/goal-' + goalID + '-' + task.key;
+  const links = task.depends
+    .map(
+      (key) =>
+        `<a href="#plan/goal-${esc(goalID)}-${esc(key)}" class="${path && critical[index - 1] === key ? 'critical-edge' : ''}">↑ ${esc(key)}</a>`,
+    )
+    .join(' ');
+  const kind = task.state === 'planned' ? 'waiting' : task.state;
+  const label = `${mark(kind)} <strong>${esc(task.title)}</strong><small>${esc(task.key)} · ${esc(task.role)} · ${esc(task.size)} · ${esc(task.state)}${task.pr ? ' · PR #' + esc(task.pr) : ''}</small>`;
+  const timeline = task.pr
+    ? events
+        .filter(({ event }) => event.subject === 'pr:' + task.pr)
+        .map((entry) => renderEvent(entry, state, clock))
+        .join('')
+    : '';
+  return `<div class="goal-task${path ? ' critical' : ''}" id="${esc(id)}">${links ? '<div class="depends" aria-label="Depends on">' + links + '</div>' : ''}${task.pr ? `<details><summary>${label}</summary><ol class="stream">${timeline || '<li>No recent events for this pull request.</li>'}</ol></details>` : `<div>${label}</div>`}</div>`;
+}
+
+function goalGraphs(state: FactoryState, events: LoggedEvent[], clock: Clock) {
+  return Object.values(state.subjects ?? {})
+    .map((goal) => {
+      const plan = goal.fields?.goal_plan as GoalPlan | undefined;
+      if (
+        goal.kind !== 'issue' ||
+        goal.state !== 'open' ||
+        !goal.fields?.goal ||
+        !plan
+      )
+        return '';
+      const title = esc(goal.title ?? 'Goal') + ' #' + esc(goal.id);
+      if ('error' in plan)
+        return `<article class="sheet goal"><h3>${title}</h3><p class="goal-error">${mark('wrong')} ${esc(plan.error)}</p></article>`;
+      if (!plan.steps?.length) return '';
+      const steps = plan.steps
+        .map((layer, index) => {
+          const tasks = layer
+            .map((task) => {
+              return goalTask(
+                task,
+                goal.id,
+                index,
+                plan.critical,
+                events,
+                state,
+                clock,
+              );
+            })
+            .join('');
+          return `<li><h4>Step ${index + 1} · Width ${layer.length}</h4><div class="goal-layer">${tasks}</div></li>`;
+        })
+        .join('');
+      return `<article class="sheet goal"><h3>${title}</h3><p>Critical path · ${plan.critical.map(esc).join(' → ')}</p><ol>${steps}</ol></article>`;
+    })
+    .join('');
+}
+
+function renderPlan(
+  model: Model,
+  clock: Clock,
+  state: FactoryState,
+  events: LoggedEvent[],
+) {
+  const graphs = goalGraphs(state, events, clock);
   if (!model.waves.length)
-    return `<div class="plan">${section('plan-title', 'The plan', '', staleNote(model, 'plan') + '<div class="sheet"><p class="empty">No plan data yet. The plan collector fills this in.</p></div>')}</div>`;
+    return `<div class="plan">${section('plan-title', 'The plan', '', staleNote(model, 'plan') + (graphs || '<div class="sheet"><p class="empty">No plan data yet. The plan collector fills this in.</p></div>'))}</div>`;
   const epics = model.waves
     .filter((wave) => wave.state !== 'done' && wave.epics.length)
     .map((wave) => {
@@ -969,6 +1044,7 @@ function renderPlan(model: Model, clock: Clock) {
       );
   return `<div class="plan">
 ${plan}
+${graphs}
 ${epics ? section('epics', 'By epic', '', `<div class="epic-grid">${epics}</div>`) : ''}
 </div>`;
 }
@@ -1262,7 +1338,7 @@ export function renderViews(
       },
     ),
     landing: renderLanding(model, clock),
-    plan: renderPlan(model, clock),
+    plan: renderPlan(model, clock, state, events),
     log: renderLog(model, clock, events, state),
   };
 }

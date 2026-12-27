@@ -338,6 +338,64 @@ const subjects: Subject[] = [
   ),
 
   // The plan: waves with their counts (the fold computes them), and tasks.
+  {
+    kind: 'issue',
+    id: '41',
+    state: 'open',
+    title: 'Settings on one page',
+    fields: {
+      goal: true,
+      goal_plan: {
+        pull: 7,
+        critical: ['read-model', 'page', 'docs'],
+        steps: [
+          [
+            {
+              key: 'read-model',
+              title: 'Read the settings through one module',
+              role: 'backend',
+              size: 'M',
+              depends: [],
+              state: 'done',
+              issue: '42',
+            },
+          ],
+          [
+            {
+              key: 'page',
+              title: 'Show the settings on one page',
+              role: 'frontend',
+              size: 'S',
+              depends: ['read-model'],
+              state: 'running',
+              issue: '43',
+              pr: '1390',
+            },
+            {
+              key: 'audit',
+              title: 'Check the settings history',
+              role: 'backend',
+              size: 'M',
+              depends: ['read-model'],
+              state: 'blocked',
+              issue: '45',
+            },
+          ],
+          [
+            {
+              key: 'docs',
+              title: 'Document the settings page',
+              role: 'backend',
+              size: 'S',
+              depends: ['page', 'read-model'],
+              state: 'next',
+              issue: '44',
+            },
+          ],
+        ],
+      },
+    },
+  },
   wave(
     '0',
     'Wave 0 · Program infrastructure',

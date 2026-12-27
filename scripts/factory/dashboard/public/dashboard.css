@@ -2374,3 +2374,74 @@ body[data-view='chat'] main {
     max-width: 94%;
   }
 }
+
+/* Goal dependencies run upwards, to the step where each task starts. */
+.goal {
+  margin-top: 20px;
+  padding: 20px;
+  overflow-wrap: anywhere;
+}
+.goal h3,
+.goal h4,
+.goal p {
+  margin: 0 0 8px;
+}
+.goal > p,
+.critical-edge {
+  color: var(--accent-ink);
+}
+.goal-error {
+  white-space: pre-line;
+}
+.goal ol {
+  padding: 0;
+  list-style: none;
+}
+.goal > ol > li {
+  margin-top: 20px;
+}
+.goal h4,
+.goal-task small,
+.depends {
+  font-size: 13px;
+  color: var(--muted);
+}
+.goal-layer {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 224px), 1fr));
+  gap: 12px;
+}
+.goal-task {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  scroll-margin: 100px;
+}
+.goal-task.critical {
+  border: 2px solid var(--accent);
+  padding: 11px;
+}
+.goal-task:target {
+  background: var(--highlight);
+  color: var(--highlight-ink);
+}
+.goal-task summary {
+  cursor: pointer;
+}
+.goal-task small {
+  display: block;
+  margin-top: 6px;
+}
+.depends {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.depends a {
+  min-width: 0;
+}
+.goal-task .stream {
+  margin-top: 10px;
+}
