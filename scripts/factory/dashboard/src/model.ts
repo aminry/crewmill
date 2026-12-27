@@ -632,11 +632,15 @@ function planWaves(state: FactoryState): WaveView[] {
           String(b.fields!.epic ?? ''),
         ),
       );
+    // A stale epic_title can repeat a child issue's title on its siblings.
+    // Keep looking for a heading, falling back to the epic key.
+    const issueTitles = new Set(mine.map((issue) => issue.title));
     const count = { open: 0, closed: 0 };
     for (const issue of mine) {
+      const title = str(issue.fields!.epic_title);
       const epic = epicOf(
         str(issue.fields!.epic) ?? 'Other',
-        str(issue.fields!.epic_title),
+        issueTitles.has(title) ? undefined : title,
       );
       const which = issue.state === 'closed' ? 'closed' : 'open';
       epic.followUps[which] += 1;
