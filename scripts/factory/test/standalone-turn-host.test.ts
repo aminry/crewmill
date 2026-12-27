@@ -373,7 +373,14 @@ describe('the turn-host seam', () => {
       base: 'main',
       slug: 'task-seam',
     });
-    // Placed on the recording host by its record, as the session is (`onHost`).
+    const id = runtime.start({
+      role: 'builder',
+      entry: { provider: 'claude' },
+      workspace: workspace.id!,
+      prompt: 'hello',
+    }).id!;
+    // Match onHost's simulated placement after start has checked the
+    // local spec. The second case deliberately leaves the hosts mismatched.
     if (placeWorkspace) {
       const record = join(t.home, 'workspaces', `${workspace.id}.json`);
       writeFileSync(
@@ -384,12 +391,6 @@ describe('the turn-host seam', () => {
         }),
       );
     }
-    const id = runtime.start({
-      role: 'builder',
-      entry: { provider: 'claude' },
-      workspace: workspace.id!,
-      prompt: 'hello',
-    }).id!;
     return { git, runtime, workspace, id };
   }
 

@@ -108,8 +108,18 @@ function gateway() {
         ...extra,
       },
     });
-  return { home, dir, live, run, clock };
+  return { home, dir, live, run, clock, bin };
 }
+
+test('setup checks lsof on the forced command PATH', () => {
+  const { bin, run } = gateway();
+  const probe = () => JSON.parse(run('false').stdout) as { lsof: boolean };
+  const tool = join(bin, 'lsof');
+  writeFileSync(tool, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  expect(probe().lsof).toBe(false);
+  writeFileSync(tool, '#!/bin/sh\ntest "$1" = "-v"\n');
+  expect(probe().lsof).toBe(true);
+});
 
 test('the forced gateway rejects unknown input before extraction or command execution', () => {
   const { run, live } = gateway();

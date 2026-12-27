@@ -27,6 +27,7 @@
 // (Paseo's timeline, or the standalone runtime's turns and log). The cost
 // snapshots keep the session's cost and tokens as read while it ran, the
 // review archive keeps its review rows, and the factory log keeps its events.
+import { hostOf } from './runtime/runtime.ts';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ownerLines } from './pr-owner-markers.ts';
@@ -217,7 +218,7 @@ export function sessionRetention(
   if (!roster?.lead) return refuse('the roster could not be read');
 
   let listed: RuntimeSession[];
-  let workspaces: { id?: string }[];
+  let workspaces: { id?: string; host?: string }[];
   try {
     listed = deps.runtime.list({ global: true, includeArchived: true });
     workspaces = deps.runtime.workspace.list();
@@ -236,7 +237,7 @@ export function sessionRetention(
   for (const one of workspaces) {
     if (typeof one.id !== 'string')
       return refuse('the workspace list has an unreadable entry');
-    openWorkspaces.add(one.id);
+    openWorkspaces.add(JSON.stringify([hostOf(one), one.id]));
   }
 
   const names = new Set<string>();
@@ -299,7 +300,7 @@ export function sessionRetention(
     }
     if (
       typeof one.workspaceId === 'string' &&
-      openWorkspaces.has(one.workspaceId)
+      openWorkspaces.has(JSON.stringify([hostOf(one), one.workspaceId]))
     ) {
       kept.workspace++;
       continue;

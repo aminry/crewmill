@@ -3,7 +3,7 @@
 // the installer and a separately scheduled relay can share it.
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { withLock } from '../lock.ts';
@@ -77,4 +77,42 @@ export async function advertiseHead(cwd: string, env: NodeJS.ProcessEnv) {
   if (!oid) throw Error('no upstream HEAD');
   const ref = oid + ' HEAD\0agent=crewmill\n';
   return (4 + ref.length).toString(16).padStart(4, '0') + ref + '0000';
+}
+
+// Workspace creation precedes the first turn. Each concurrent fetch has its
+// own short-lived, read-only grant, independent of the HEAD-only probe.
+function fetchGrant(
+  home: string,
+  host: string,
+  project: string,
+  token: string,
+) {
+  return join(
+    home,
+    'relay',
+    'fetches',
+    relayTokenHash(JSON.stringify([host, project, token])),
+  );
+}
+export function issueFetchGrant(home: string, host: string, project: string) {
+  const token = randomBytes(32).toString('base64url');
+  const file = fetchGrant(home, host, project, token);
+  mkdirSync(join(home, 'relay', 'fetches'), { recursive: true, mode: 0o700 });
+  writeWhole(file, String(Date.now() + 120000));
+  return { token, revoke: () => rmSync(file, { force: true }) };
+}
+export function permitsFetch(
+  home: string,
+  host: string,
+  project: string,
+  token: string,
+) {
+  try {
+    return (
+      Date.now() <
+      Number(readFileSync(fetchGrant(home, host, project, token), 'utf8'))
+    );
+  } catch {
+    return false;
+  }
 }

@@ -1,0 +1,141 @@
+// The installation owns the records and retention policy. A runner reports
+// observations only. Its paths are never opened on the installation.
+import { basename, dirname, join } from 'node:path';
+import { names } from './scratch-tree.ts';
+import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
+import { readInstallationSettings } from './runtime/settings.ts';
+import { sshHost, sshCall, type Call } from './runtime/standalone/ssh.ts';
+import type { SessionStore } from './runtime/standalone/store.ts';
+import type { WorkspaceStore } from './runtime/standalone/workspaces.ts';
+import { UNCHANGED_MS } from './sweep.ts';
+
+export function remoteCandidates(
+  home: string,
+  sessions: SessionStore,
+  workspaces: WorkspaceStore,
+  now: Date,
+  out: (line: string) => void,
+  connect?: (name: string) => Call,
+  handovers: () => string = () => {
+    throw Error('handover source missing');
+  },
+) {
+  const candidates: { key: string; print: string; remove: () => void }[] = [];
+  for (const config of readInstallationSettings(home).hosts) {
+    const { name } = config;
+    try {
+      const host = sshHost(
+        name,
+        sessions,
+        connect?.(name) ?? sshCall(home, config),
+      );
+      const folders = host.scratchEntries((reason) =>
+        out('kept an entry on ' + name + ': ' + reason),
+      );
+      function owners() {
+        // A renamed runner or a second SSH alias can still own this path.
+        const records = workspaces
+          .list()
+          .filter((one) => hostOf(one) !== LOCAL_HOST);
+        const live = sessions
+          .ids()
+          .map((id) => sessions.read(id))
+          .filter(
+            (one) =>
+              hostOf(one) !== LOCAL_HOST &&
+              (one.status !== 'archived' ||
+                sessions.activeTurn(one) !== undefined),
+          );
+        return (path: string) =>
+          records.some(
+            (one) => one.cwd === path || one.cwd.startsWith(path + '/'),
+          ) ||
+          live.some(
+            (one) =>
+              one.cwd === path ||
+              one.cwd.startsWith(path + '/') ||
+              basename(path)
+                .toLowerCase()
+                .includes(one.id.slice(0, 4).toLowerCase()),
+          );
+      }
+      const owned = owners();
+      const notes = folders.scratch.length ? handovers() : '';
+      const root = join(host.scratch!, '..', 'checkouts');
+      for (const item of [
+        ...folders.scratch,
+        ...folders.worktrees.map((path) => ({
+          path,
+          newest: undefined,
+          keep: undefined,
+        })),
+      ]) {
+        const { path } = item;
+        const key = JSON.stringify([name, path]);
+        const keep = (reason: string) => out('kept ' + key + ': ' + reason);
+        if (owned(path)) {
+          keep('named by a workspace or session');
+          continue;
+        }
+        if (item.newest !== undefined) {
+          if (names(notes, basename(path))) {
+            keep('a current handover names it');
+            continue;
+          }
+          if (item.keep !== undefined) {
+            keep(JSON.stringify(item.keep));
+            continue;
+          }
+          if (item.newest >= now.getTime() - UNCHANGED_MS) {
+            keep('changed in the last 24 h');
+            continue;
+          }
+          candidates.push({
+            key,
+            print: String(item.newest),
+            remove() {
+              if (owners()(path) || names(handovers(), basename(path)))
+                throw Error('now owned');
+              host.remove({ path, newest: item.newest });
+            },
+          });
+        } else {
+          const git = (...args: string[]) => {
+            const answer = host.git(path, args);
+            if (answer.code !== 0) throw Error('git unavailable');
+            return answer.stdout.trim();
+          };
+          try {
+            const repository = join(
+              git('rev-parse', '--path-format=absolute', '--git-common-dir'),
+              '..',
+            );
+            if (dirname(repository) !== root) throw Error('invalid repository');
+            if (git('status', '--porcelain=v1', '--untracked-files=all')) {
+              keep('uncommitted changes');
+              continue;
+            }
+            const head = git('rev-parse', 'HEAD');
+            if (!/^[0-9a-f]{40,64}$/.test(head)) throw Error('invalid head');
+            candidates.push({
+              key,
+              print: JSON.stringify([repository, head]),
+              remove() {
+                if (owners()(path) || git('rev-parse', 'HEAD') !== head)
+                  throw Error('now owned or changed');
+                if (host.remove({ path, repository }) === 'dirty')
+                  throw Error('worktree became dirty');
+              },
+            });
+          } catch {
+            keep('git could not inspect the worktree');
+          }
+        }
+        out('listed ' + key + ' for removal');
+      }
+    } catch {
+      out('kept folders on ' + name + ': runner or records unavailable');
+    }
+  }
+  return candidates;
+}
