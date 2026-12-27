@@ -223,6 +223,25 @@ test('later releases switch symlinks and keep just the previous release', async 
   expect(existsSync(legacy)).toBe(false);
 });
 
+test('an idle updater retries cleanup after the last job exits', async () => {
+  const t = fixture();
+  const result = await t.update('success');
+  expect(result.code, result.output).toBe(0);
+  // The miniature remote only carries runtime files. Ignore the install
+  // output just as the real checkout does, so this tick sees a clean tree.
+  writeFileSync(join(t.app, '.git/info/exclude'), 'node_modules/\n');
+  expect(git(t.app, 'status', '--porcelain')).toBe('');
+  const retired = join(t.home, 'app-release.idle0001');
+  mkdirSync(retired);
+  const marker = join(t.home, '.app-release.idle0001.retired');
+  writeFileSync(marker, '');
+  const idle = t.overlappingUpdate();
+  expect(idle.status, idle.stderr).toBe(0);
+  expect(existsSync(retired)).toBe(false);
+  expect(existsSync(marker)).toBe(false);
+  expect(t.head()).toBe(t.target);
+});
+
 const watchCommands = [
   'nightly',
   'watch --push --only routed --notify',
@@ -324,6 +343,13 @@ if (args[0] === process.env.TEST_PUBLISH) {
   execFileSync('python3', ['-I', process.env.TEST_PUBLISHER!, 'publish',
     process.env.FACTORY_HOME!, process.env.TEST_CANDIDATE!]);
 }
+if (process.env.TEST_SECOND) {
+  execFileSync('python3', ['-I', process.env.TEST_PUBLISHER!, 'publish',
+    process.env.FACTORY_HOME!, process.env.TEST_SECOND]);
+  execFileSync(process.execPath, [process.argv[1]!, 'retry'], {
+    env: { ...process.env, TEST_SECOND: '' },
+  });
+}
 if (process.cwd() !== process.env.FACTORY_PRODUCT_DIR) process.exit(3);
 `,
     );
@@ -332,6 +358,9 @@ if (process.cwd() !== process.env.FACTORY_PRODUCT_DIR) process.exit(3);
 
   return (publishDuring = '', extra: NodeJS.ProcessEnv = {}) => {
     writeFileSync(trace, '');
+    const second = join(home, 'app-release.another1');
+    const twice = publishDuring === 'twice';
+    if (twice) mkdirSync(second);
     const result = spawnSync('bash', [join(app, 'scripts/factory', script)], {
       cwd: '/',
       env: {
@@ -341,23 +370,169 @@ if (process.cwd() !== process.env.FACTORY_PRODUCT_DIR) process.exit(3);
         FACTORY_PRODUCT_DIR: product,
         TEST_CANDIDATE: candidate,
         TEST_PUBLISHER: publisher,
-        TEST_PUBLISH: publishDuring,
+        TEST_PUBLISH: twice ? 'contract-runs' : publishDuring,
         TEST_TRACE: trace,
         ...extra,
+        TEST_SECOND: twice ? second : '',
       },
       encoding: 'utf8',
       timeout: 10_000,
     });
     expect(result.status, result.error?.message ?? result.stderr).toBe(0);
-    expect(realpathSync(app)).toBe(candidate);
+    expect(realpathSync(app)).toBe(twice ? second : candidate);
     return readFileSync(trace, 'utf8').trim().split('\n');
   };
 }
 
+test('a contract tick can start a retry from its physical release after two publishes', () => {
+  const run = scheduledTick('contract-runs');
+  expect(run('twice')).toEqual([
+    ...tickTrace('contract-runs', 'previous', ['contract-runs --write']),
+    'previous retry',
+  ]);
+});
+
+test.each([false, true])(
+  'a scheduled job survives two updates and cleanup waits for the last reader (concurrent shell: %s)',
+  (concurrent) => {
+    const home = realpathSync(testTempDir('release-job-'));
+    const release = join(home, 'app-release.initial1');
+    const scripts = join(release, 'scripts/factory');
+    mkdirSync(scripts, { recursive: true });
+    for (const file of [
+      'project-env.sh',
+      'release-lock.ts',
+      'run-group.ts',
+      'entry-point.ts',
+    ])
+      cpSync(join(source, file), join(scripts, file));
+    symlinkSync(release, join(home, 'app'));
+    const publisher = join(source, 'app-release.py');
+    writeFileSync(
+      join(scripts, 'job.mjs'),
+      `
+    import { keepRelease } from './release-lock.ts';
+    import { execFileSync } from 'node:child_process';
+    import { mkdirSync } from 'node:fs';
+    import { resolve, join } from 'node:path';
+    const [publisher, home] = process.argv.slice(2);
+    keepRelease(resolve(import.meta.dirname, '../..'));
+    for (const id of ['second01', 'third001']) {
+      const candidate = join(home, 'app-release.' + id);
+      mkdirSync(candidate);
+      execFileSync('python3', ['-I', publisher, 'publish', home, candidate]);
+    }
+    execFileSync(process.execPath, [join(import.meta.dirname, 'run-group.ts'), '5000', 'true']);
+    process.kill(process.pid, 'SIGKILL');
+  `,
+    );
+    if (concurrent) {
+      const job = spawnSync(
+        'bash',
+        [
+          '-c',
+          `
+    set -eu
+    factory_scripts=$1
+    . "$factory_scripts/project-env.sh"
+    "$2" "$factory_scripts/job.mjs" "$3" "$4" 9<&- || status=$?
+    [ "$status" = 137 ]
+    python3 -I "$3" prune "$4"
+    test -d "$4/app-release.initial1"
+  `,
+          'tick',
+          scripts,
+          node,
+          publisher,
+          home,
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(job.status, job.stderr).toBe(0);
+    } else {
+      const job = spawnSync(
+        node,
+        [join(home, 'app/scripts/factory/job.mjs'), publisher, home],
+        { encoding: 'utf8' },
+      );
+      expect(job.signal, job.stderr).toBe('SIGKILL');
+    }
+    expect(existsSync(release)).toBe(true);
+    execFileSync('python3', ['-I', publisher, 'prune', home]);
+    expect(existsSync(release)).toBe(false);
+    expect(existsSync(join(home, 'app-previous'))).toBe(true);
+  },
+);
+
+test.each(['busy', 'unlinked'])(
+  'readers reject a %s helper during startup',
+  (mode) => {
+    const home = realpathSync(testTempDir('release-race-'));
+    const scripts = join(home, 'app-release.initial1/scripts/factory');
+    mkdirSync(scripts, { recursive: true });
+    symlinkSync(join(home, 'app-release.initial1'), join(home, 'app'));
+    cpSync(join(source, 'release-lock.ts'), join(scripts, 'release-lock.ts'));
+    const helper = join(scripts, 'project-env.sh');
+    // Pause at the open/lock boundary by interposing the lock command.
+    standIn(
+      join(home, 'python3'),
+      `#!/bin/sh
+set -eu
+if [ "$MODE" = unlinked ]; then
+  rm "$HELPER"
+else
+  exec "$PYTHON" -I -c 'import os, sys, fcntl
+lock = open(os.environ["HELPER"])
+fcntl.flock(lock, fcntl.LOCK_EX)
+os.set_inheritable(lock.fileno(), True)
+os.execv(sys.executable, [sys.executable, *sys.argv[1:]])' "$@"
+fi
+exec "$PYTHON" "$@"
+`,
+    );
+    const env = {
+      ...process.env,
+      PATH: home + ':' + process.env.PATH,
+      MODE: mode,
+      HELPER: helper,
+      PYTHON: execFileSync(
+        'python3',
+        ['-I', '-c', 'import sys; print(sys.executable)'],
+        { encoding: 'utf8' },
+      ).trim(),
+    };
+    cpSync(join(source, 'project-env.sh'), helper);
+    const shell = spawnSync(
+      'bash',
+      ['-c', 'factory_scripts=$1; . "$1/project-env.sh"', 'tick', scripts],
+      { env, encoding: 'utf8' },
+    );
+    expect(shell.status).toBe(1);
+    cpSync(join(source, 'project-env.sh'), helper);
+    const direct = spawnSync(
+      node,
+      [
+        '--input-type=module',
+        '-e',
+        `
+    import { keepRelease } from './app/scripts/factory/release-lock.ts';
+    keepRelease('./app');
+  `,
+      ],
+      { env, cwd: home, encoding: 'utf8' },
+    );
+    expect(direct.status).toBe(1);
+    for (const result of [shell, direct])
+      expect(result.stderr).toContain(
+        mode === 'busy' ? 'BlockingIOError' : 'lost its app release',
+      );
+  },
+);
+
 function tickTrace(job: string, release: string, commands: string[]) {
   return [
     `${release} helper`,
-    ...(['collect', 'recycle'].includes(job)
+    ...(['collect', 'recycle', 'contract-runs'].includes(job)
       ? [`${release} settings bootstrap`]
       : []),
     `${release} settings shell`,

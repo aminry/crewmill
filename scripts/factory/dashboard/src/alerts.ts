@@ -18,6 +18,8 @@ import {
   type VapidKeys,
 } from './push.ts';
 import { ASK_REMINDER_MS } from '../../issue-decisions.ts';
+import type { InboxAlerts } from '../../runtime/settings.ts';
+import { DEFAULT_TIME_ZONE } from './format.ts';
 import type { AskView } from './model.ts';
 import {
   deskLimitKey,
@@ -25,7 +27,31 @@ import {
   type DeskLimit,
 } from '../../desk-limit.ts';
 
-type AlertAsk = AskView & { project?: string };
+type AlertAsk = Pick<AskView, 'key' | 'slug' | 'title' | 'since'> & {
+  project?: string;
+  incident?: boolean;
+};
+
+function inQuietHours(time: string, hours: InboxAlerts['quietHours']) {
+  if (!hours) return false;
+  const { start, end } = hours;
+  return start <= end
+    ? time >= start && time < end
+    : time >= start || time < end;
+}
+
+function digestBody(items: readonly AlertAsk[]) {
+  // Bound even multibyte titles well below the single push record limit.
+  const lines: string[] = [];
+  for (const item of items) {
+    const line = item.title.replace(/\s+/g, ' ').slice(0, 100);
+    if (Buffer.byteLength(JSON.stringify([...lines, line])) > 2600) break;
+    lines.push(line);
+  }
+  if (lines.length < items.length)
+    lines.push(`+ ${items.length - lines.length} more`);
+  return lines.join('\n');
+}
 
 const briefUrl = (project?: string) =>
   project ? `/?project=${encodeURIComponent(project)}#brief` : '/#brief';
@@ -33,6 +59,8 @@ const briefUrl = (project?: string) =>
 export interface AlertsOptions {
   /** The VAPID key pair's file, outside git. */
   keysPath: string;
+  schedule?: InboxAlerts;
+  timeZone?: string;
   /** Subscriptions and announced asks. */
   statePath: string;
   /** Who sends, for the push service: the dashboard's https origin. */
@@ -48,7 +76,18 @@ export class Alerts {
   /** Resolves when the sends in flight are done (for tests). */
   pending: Promise<unknown> = Promise.resolve();
 
+  private readonly clock: Intl.DateTimeFormat;
+
   constructor(options: AlertsOptions) {
+    this.clock = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: options.timeZone ?? DEFAULT_TIME_ZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    });
     this.options = options;
     this.keys = loadOrCreateVapidKeys(options.keysPath);
     this.state = loadPushState(options.statePath);
@@ -92,51 +131,121 @@ export class Alerts {
   }
 
   /** Announces the asks not announced yet; forgets the ones now closed. */
-  announce(asks: readonly AlertAsk[], now = Date.now()) {
-    const open = asks.map((ask) => ask.key);
-    const primed = this.state?.primed === true;
-    if (!this.state?.primed) {
-      // The first start: what is open now is not news, even when a device
-      // subscribed before this first look at the asks.
+  announce(
+    inbox: readonly AlertAsk[],
+    now = Date.now(),
+    incidents: readonly AlertAsk[] = [],
+  ) {
+    const asks: AlertAsk[] = [
+      ...inbox,
+      ...incidents.map((item) => ({ ...item, incident: true })),
+    ];
+    const schedule = this.options.schedule;
+    const local = this.clock.format(now);
+    const day = local.slice(0, 10);
+    const time = local.slice(-5);
+    const quiet = inQuietHours(time, schedule?.quietHours);
+    const digestTime = schedule?.digestTime ?? '09:00';
+    // A late evening digest held past midnight belongs to the next morning.
+    const deliveryTime =
+      schedule?.quietHours && inQuietHours(digestTime, schedule.quietHours)
+        ? schedule.quietHours.end
+        : digestTime;
+    const due = time >= deliveryTime;
+    const open = new Set(asks.map((ask) => ask.key));
+    if (!this.state?.primed || !this.state.announcedAt) {
+      // On upgrade the old baseline only covers decisions. Start the clock
+      // for inherited items now, preserving any reminders already attempted.
       this.state = {
         ...this.state,
         subscriptions: this.state?.subscriptions ?? [],
-        announced: open,
+        announced: [...open],
+        announcedAt: Object.fromEntries([...open].map((key) => [key, now])),
         primed: true,
+        ...(due ? { digestDay: day } : {}),
       };
       this.save();
     }
-    const known = new Set(this.state.announced);
-    const fresh = asks.filter((ask) => !known.has(ask.key));
-    const kept = this.state.announced.filter((key) => open.includes(key));
-    const reminded = new Set(this.state.reminded);
-    const reminders = this.state.subscriptions.length
-      ? asks.filter(
-          (ask) =>
-            !reminded.has(ask.key) &&
-            now - Date.parse(ask.since ?? '') >= ASK_REMINDER_MS,
-        )
-      : [];
+    const state = this.state;
+    const known = new Set(state.announced);
+    const attempts = state.announcedAt!;
+    const fresh = asks.filter(
+      (ask) => !known.has(ask.key) && (!quiet || ask.incident),
+    );
+    const kept = state.announced.filter((key) => open.has(key));
+    const reminded = new Set(state.reminded?.filter((key) => open.has(key)));
+    const minutes = schedule?.reminderMinutes ?? ASK_REMINDER_MS / 60_000;
+    const delay = minutes * 60_000;
+    const reminders =
+      state.subscriptions.length && !quiet
+        ? asks.filter(
+            (ask) =>
+              known.has(ask.key) &&
+              !ask.incident &&
+              !reminded.has(ask.key) &&
+              now - (attempts[ask.key] ?? now) >= delay,
+          )
+        : [];
+    const digest = due && !quiet && state.digestDay !== day;
     if (
       !fresh.length &&
       !reminders.length &&
-      kept.length === this.state.announced.length
+      !digest &&
+      kept.length === state.announced.length
     )
       return;
-    this.state.announced = [...kept, ...fresh.map((ask) => ask.key)];
-    this.state.reminded = [...reminded, ...reminders.map((ask) => ask.key)];
-    // Record the send attempt before making requests. Restarts cannot repeat
-    // a reminder even if they happen while a push service is responding.
+    state.announced = [...kept, ...fresh.map((ask) => ask.key)];
+    state.announcedAt = Object.fromEntries(
+      state.announced.map((key) => [key, attempts[key] ?? now]),
+    );
+    state.reminded = [...reminded, ...reminders.map((ask) => ask.key)];
+    if (digest) state.digestDay = day;
+    // Persist attempts before delivery so a restart cannot repeat them.
     this.save();
-    const notify = ({ key, title, project }: AlertAsk, suffix = '') =>
-      this.send(this.state!.subscriptions, {
-        title: 'Needs you',
-        body: title + suffix,
+    const notify = (
+      { key, title, slug, project, incident }: AlertAsk,
+      suffix = '',
+    ) => {
+      const page = briefUrl(project);
+      const anchor = incident
+        ? 'activity'
+        : slug
+          ? 'ask-' + encodeURIComponent(slug)
+          : 'brief';
+      this.send(state.subscriptions, {
+        title: incident ? 'Incident' : 'Needs you',
+        body: title.slice(0, 400) + suffix,
         tag: key,
-        url: briefUrl(project),
+        url: page.replace('#brief', '#' + anchor),
       });
-    if (primed) for (const ask of fresh) notify(ask);
-    for (const ask of reminders) notify(ask, ' (waiting 4h)');
+    };
+    for (const ask of fresh) notify(ask);
+    for (const ask of reminders) {
+      const opened = Date.parse(ask.since ?? '');
+      const since = Number.isFinite(opened) ? opened : attempts[ask.key]!;
+      const age = Math.max(0, Math.floor((now - since) / 60_000));
+      const hours = Math.floor(age / 60);
+      const waiting = hours
+        ? `${hours}h` + (age % 60 ? ` ${age % 60}m` : '')
+        : `${age}m`;
+      notify(ask, ` (waiting ${waiting})`);
+    }
+    if (digest && state.subscriptions.length) {
+      const items = asks
+        .filter((item) => !item.incident)
+        .sort(
+          (a, b) =>
+            (Date.parse(a.since ?? '') || now) -
+            (Date.parse(b.since ?? '') || now),
+        );
+      if (items.length)
+        this.send(state.subscriptions, {
+          title: `Inbox: ${items.length} open`,
+          body: digestBody(items),
+          tag: 'inbox-digest',
+          url: briefUrl(items[0]!.project),
+        });
+    }
   }
 
   announceDeskLimit(incident: DeskLimit, now: Date, project?: string) {

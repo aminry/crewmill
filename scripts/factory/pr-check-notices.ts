@@ -120,9 +120,10 @@ const factoryRequiredJobs = ['Typecheck, lint and tests', factoryCiGate];
 const factoryListedChecks = FACTORY.requiredChecks
   .map((check) => check.name)
   .filter((name) => !factoryRequiredJobs.includes(name));
+const factoryLinuxSetup = 'Setup on Linux';
 const factoryJobs = [
   'Typecheck, lint and tests',
-  'Setup on Linux',
+  factoryLinuxSetup,
   'Contract projects',
   ...FACTORY.requiredChecks.map((check) => check.name),
 ];
@@ -240,12 +241,13 @@ interface Delivery {
 }
 
 interface Notice {
+  early?: boolean;
   runId: number;
   attempt: number;
   slotRefusal: boolean;
   result: Result;
   failedJobs: string[];
-  /** The attempt's complete job list, read once; never saved. */
+  /** The attempt's jobs at the time of the read, never saved. */
   jobs: Job[];
   /** A newer run of the head that has not finished, named in a red notice. */
   pendingRun?: number;
@@ -405,6 +407,7 @@ export function sameWorkflow(
  * its dispatch runs of the head count beside its pull request runs.
  */
 interface Requested {
+  alsoRequired?: readonly string[];
   checks: readonly string[];
   dispatched: boolean;
 }
@@ -419,6 +422,7 @@ function requestedOn(
   if (!settings?.checks.length) return undefined;
   return {
     checks: settings.checks,
+    alsoRequired: settings.alsoRequired,
     dispatched:
       settings.kind === 'dispatch' &&
       basename(settings.workflow ?? '') === config.workflow,
@@ -635,6 +639,53 @@ function cancelledByGitHub(
   return atLimit ? null : 'it was cancelled by a person or the API';
 }
 
+/** Only a finished failure can decide a run early. Ignore cancellations and
+ * judge slot refusals on the finished jobs, since pending jobs have no result.
+ */
+function runningFailure(
+  api: Api,
+  config: Repository,
+  run: WorkflowRun,
+  request?: Requested,
+): Notice | null {
+  const { jobs, total_count: count } = api<{
+    jobs: Job[];
+    total_count: number;
+  }>(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
+  if (jobs.length !== count) return null;
+  const finished = jobs.filter((job) => job.status === 'completed');
+  if (
+    config.repo === PRODUCT.repo &&
+    run.run_attempt === 1 &&
+    run.path === `.github/workflows/${draftWorkflow}` &&
+    isDraftSlotRefusal(finished)
+  )
+    return null;
+
+  const failed = finished.find(
+    ({ name, conclusion }) =>
+      failedOnItsOwn.has(conclusion ?? '') &&
+      (config.requiredJobs.includes(name) ||
+        request?.checks.includes(name) ||
+        request?.alsoRequired?.includes(name) ||
+        (config.repo === PRODUCT.repo && PRODUCT.queueChecks.includes(name)) ||
+        (config.repo === FACTORY.repo &&
+          (name === factoryLinuxSetup || factoryMatrixJobs.name.test(name)))),
+  );
+  if (!failed) return null;
+  const link = `https://github.com/${config.repo}/actions/runs/${run.id}`;
+  return {
+    early: true,
+    runId: run.id,
+    attempt: run.run_attempt,
+    result: 'red',
+    failedJobs: [failed.name],
+    jobs,
+    slotRefusal: false,
+    link: failed.id && validId(failed.id) ? `${link}/job/${failed.id}` : link,
+  };
+}
+
 /**
  * The newest decisive result of a head's runs, newest first. Under a check
  * request, a run green but for the requested checks it lists is passed over
@@ -661,10 +712,21 @@ function checkResult(
   pendingCancels?: ReadonlySet<number>,
   request?: Requested & { unrequested: Set<string> },
   toldPending?: number,
+  reportRunning = false,
 ): Notice | null {
   let pending: WorkflowRun | undefined;
   for (const run of runs) {
     if (run.status !== 'completed') {
+      if (
+        reportRunning &&
+        run.status === 'in_progress' &&
+        run.conclusion === null &&
+        previous !== 'red' &&
+        !pendingCancels?.has(run.id)
+      ) {
+        const early = runningFailure(api, config, run, request);
+        if (early) return { ...early, pendingRun: pending?.id };
+      }
       pending ??= run;
       continue;
     }
@@ -1313,6 +1375,7 @@ export function prCheckNotices(deps: Deps): boolean {
                 config.repo === FACTORY.repo ? pendingFleetCancels : undefined,
                 requested && { ...requested, unrequested },
                 check.toldPending,
+                true,
               );
           const label = byChecks ? requiredChecksLabel : config.label;
           // The run a red named as pending is looked at again only until it
@@ -1572,6 +1635,7 @@ export function prCheckNotices(deps: Deps): boolean {
             ? ` Failed in ${notice.failedJobs.join(' and ')}.`
             : '';
           // Under a check request a push run's cheap green is not the head's.
+          const running = notice.early ? ' Other jobs are still running.' : '';
           const pendingNote = notice.pendingChecks
             ? ` ${notice.pendingChecks.join(' and ')} ${notice.pendingChecks.length === 1 ? 'is' : 'are'} still running on this head, and a green from ${notice.pendingChecks.length === 1 ? 'it' : 'them'} is reported too.`
             : notice.pendingRun === undefined
@@ -1586,7 +1650,7 @@ export function prCheckNotices(deps: Deps): boolean {
           );
           const sent = deps.notify(
             owner,
-            `${label} ${notice.result} for ${subject} at ${head}.${jobs}${pendingNote}${carry} ${notice.link}`,
+            `${label} ${notice.result} for ${subject} at ${head}.${jobs}${running}${pendingNote}${carry} ${notice.link}`,
             notice.result === 'red' && asleep ? true : undefined,
           );
           if (sent === true) {

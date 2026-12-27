@@ -17,6 +17,7 @@ import {
   installationSettingsText,
   isRuntimeKind,
   readInstallationSettings,
+  type InboxAlerts,
   type RemoteHost,
 } from '../../runtime/settings.ts';
 import {
@@ -54,6 +55,7 @@ export interface RuntimeFacts {
    * which only the standalone runtime runs, so Paseo is not offered beside them.
    */
   hosts: RemoteHost[];
+  inboxAlerts?: InboxAlerts;
   settingsPath: string | null;
   /**
    * One warning per provider Paseo runs whose sessions would load the
@@ -131,6 +133,7 @@ function detectRuntime(
       usableRuntimes,
       recorded,
       hosts,
+      ...(settings?.inboxAlerts ? { inboxAlerts: settings.inboxAlerts } : {}),
       settingsPath,
       paseoServerWarnings: paseoUsable
         ? paseoUserServerWarnings(probe.paseo, context.env, userHome)
@@ -335,6 +338,7 @@ export function createRuntimeStep(
           content: installationSettingsText({
             runtime: chosen,
             hosts: facts.hosts,
+            inboxAlerts: facts.inboxAlerts,
           }),
           mode: 0o600,
         },

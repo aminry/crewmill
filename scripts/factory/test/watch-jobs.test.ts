@@ -41,7 +41,20 @@ function setup(periodic = cost) {
   let costPid: number | null = null;
   let elapsed = '';
   let interval = '3600';
-  const run: Runner = (command, args) => {
+  let responds = true;
+  let dashboardAge = '';
+  let probePort: string | undefined;
+  const env: NodeJS.ProcessEnv = {
+    FACTORY_DASHBOARD_CONFIG: join(root, 'dashboard.json'),
+  };
+  const run: Runner = (command, args, options) => {
+    if (command === process.execPath) {
+      probePort = args[2];
+      expect(options?.env).toEqual({ NODE_V8_COVERAGE: '' });
+      expect(args.join(' ')).toContain('/healthz');
+      expect(options?.timeoutMs).toBe(2000);
+      return { code: responds ? 0 : 1, stdout: '', stderr: '' };
+    }
     const label = args[1]?.split('/').at(-1);
     let stdout: string;
     if (command === 'launchctl') {
@@ -67,6 +80,8 @@ function setup(periodic = cost) {
             ? ''
             : `\tlast exit code = ${exitCode}\n`;
       stdout = `\tstate = ${running ? 'running' : 'not running'}\n${pid}\truns = ${runs}\n${lastExit}\tstdout path = ${log}\n${properties}`;
+    } else if (command === '/bin/ps' && args.at(-1) === String(dashboardPid)) {
+      stdout = dashboardAge;
     } else if (command === '/bin/ps') {
       expect(args).toEqual(['-o', 'etime=', '-p', String(costPid)]);
       stdout = elapsed;
@@ -88,9 +103,17 @@ function setup(periodic = cost) {
         run,
         root,
         scope,
+        env,
+        userHome: root,
         scheduler,
         now: new Date(start + minutes * 60_000),
       }),
+    probePort: () => probePort,
+    env,
+    hang: (age = '') => {
+      dashboardAge = age;
+      responds = false;
+    },
     setDashboardPid: (pid: number | null) => {
       dashboardPid = pid;
     },
@@ -530,4 +553,31 @@ test('first tick after a launchd restart holds collector-stale for 15 minutes an
     ...lines,
     'ACTION collector-stale collector:watch-job stale 140',
   ]);
+});
+
+test('watch reports a dashboard with a live PID that fails the HTTP deadline', () => {
+  const t = setup();
+  t.hang();
+  expect(t.read(0)).toContain(
+    `INCIDENT job-failing job:${dashboard} dashboard unresponsive`,
+  );
+});
+
+test('watch uses the installation dashboard settings and allows a new PID to bind', () => {
+  const t = setup();
+  writeFileSync(
+    t.env.FACTORY_DASHBOARD_CONFIG!,
+    JSON.stringify({ port: 12345 }),
+  );
+  t.hang('00:02');
+  expect(t.read(0)).not.toContainEqual(
+    expect.stringContaining('dashboard unresponsive'),
+  );
+  expect(t.probePort()).toBe('12345');
+  t.env.FACTORY_DASHBOARD_PORT = '45678';
+  t.hang('00:10');
+  expect(t.read(1)).toContainEqual(
+    expect.stringContaining('dashboard unresponsive'),
+  );
+  expect(t.probePort()).toBe('45678');
 });

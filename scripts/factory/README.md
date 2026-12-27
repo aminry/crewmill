@@ -272,6 +272,9 @@ Under `checks.request`, the requested checks are read beside them, and a skipped
 Nothing is rerun for such a head.
 It sends the PR reference, full head SHA, result and run link to the live builder session named by the PR's `factory-owner` marker.
 A failure names the workflow's failed jobs when GitHub reports them.
+While a run is in progress, the watcher reads one page of up to 100 jobs per attempt per pass until it reports red.
+When a required job fails or times out, the owner gets the job name and link while other jobs are still running.
+The same red receipt suppresses later failures and the closing red, and a draft-slot refusal waits for the retry decision.
 A run of the head that has not finished holds an older run's green, but not an older run that ended in `failure` or `timed_out`: that red is sent at once and names the newest unfinished run, whose later green is sent too (under `checks.request`, only a green that ran the requested checks).
 An older cancelled run or draft-slot refusal still waits for the newer run, since a concurrency group cancels the run a newer one replaces.
 When the run that red named is then refused a draft slot, it still gets the head's one retry, and no second red is sent.
@@ -1063,7 +1066,7 @@ Those causes are a landing that completes the issue or its plan task while it st
 An issue held on purpose (a hold, a block, a deferral, an owner ask, a lead handoff, a dependency wait), one that is claimed or under way, one waiting for an open dependency, one in a wave `task.startWaves` leaves out, a report-only role's issue, and a main-red or train-priority one (the urgent list below) are not listed, nor one the `No seat can start` line already names.
 The watch says each one to the lead once for each issue and cause, as `issue-never-starts issue:<N> <cause> 0` with the decision that cause asks for.
 When `task.startWaves` is configured, the `Task start wave hold` line counts open backlog issues in each held wave and shows the count without a wave label, when present.
-A main-red or train-priority issue is not counted there, since it starts whatever its wave.
+The count excludes pull request takeovers and, with a non-empty list, main-red and train-priority issues.
 The counts describe the open backlog in those waves, including issues that may already be claimed or blocked for another reason.
 It reads only local state (the folded log the collectors keep current, the merge job's `factory-merge.json`, the capacity and cost files): it makes no GitHub request and sends no message.
 Where the merge job lands the product's own pull requests (a project that is the factory repository), an approved pull request that is not queued shows the merge job's own reason from its last pass for that exact head (`mergeJobReason`): the first requirement it found unmet, such as a gate, `Factory CI result`, the contract runs and their place in the contract order, a conflict or the hold label.
@@ -1485,6 +1488,20 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
   It reopens a master that ends after a second, and one that failed to open after 1, 2, 4 seconds and so on up to a minute; it closes a master whose host key pin changed, reopens a host whose settings changed, and removes the control socket a killed master leaves.
 - The supervisor's calls to the runner share that master with `ControlMaster=no` and `ProxyCommand=false`, and fail with `the relay holds no connection` while there is none: `ControlMaster=no` alone, with no live master behind the control socket, opens a direct connection without the forward, which `ProxyCommand=false` makes fail.
 - The supervisor mints a random token for every turn it starts on a remote host (`CREWMILL_RELAY_TOKEN`) and records only its SHA-256 (`relayTokenHash` on the running turn); the relay serves a request only when its token is that of a turn running now on the host whose socket it came in on, and not once that turn's CLI has ended with output still to hand over or the turn was sent SIGKILL.
+- A runner clone uses `crewmill::<project-id>` as its origin (`crewmill::factory` for an installation without a project registry).
+  Git finds `git-remote-crewmill` on the turn's PATH and sends the project ID and service over the authenticated socket, then streams Git's pack protocol.
+  The installation serves a bare repository in `relay/<host>/<project-id>.git`, borrowing the product checkout's objects for the initial fetch and copying the reachable objects into its own packs before serving.
+  A lock serializes refreshes of branches and pull request heads from the upstream at most once every 30 seconds.
+  The relay releases the lock before advertising refs, then the pre-receive hook takes it again for the upstream push until receive-pack has updated the local branch.
+  A builder can push one branch at a time, either the workspace branch or the same-repository head of an open pull request naming an issue that session holds.
+  The pre-receive hook rejects reviews, the project base, other refs and deletions, and sends an allowed update upstream with a lease on its previous value before accepting it here.
+  A drain lets every admitted operation finish within its original deadline, including a quiet pre-push test or an upstream hook.
+  If that deadline interrupts a push, its outcome is unknown: read the remote ref before pushing again.
+  On opening the bare repository the relay clears leftover ref locks only when every earlier service process group has exited.
+- Setup and the doctor can run `git ls-remote crewmill::<project-id> HEAD` between turns with an installation-issued probe grant (`relay/git-probe.ts`).
+  Pass the grant through `CREWMILL_RELAY_TOKEN` in the helper's environment.
+  It expires after 60 seconds or on the next grant for that host and project, whichever comes first.
+  The relay advertises upstream HEAD alone and closes, so a probe can read no pack, push no ref and run no command.
 - The relay runs `crewmill` and `crewmill-task` without a shell, in the checkout of the session's project, with the installation's `FACTORY_HOME` and `FACTORY_PRODUCT_DIR` (as the installed command wrappers set them), and with `CREWMILL_SESSION_ID`, `CREWMILL_RUNTIME`, `FACTORY_AGENT_ROLE` and `FACTORY_PROJECT_ID` from the session's record; it drops every other session's, runtime's and project's variable of its own.
   `gh` gets only the variables its login and certificates need, with prompts, update notices, spinners and colour off.
   It takes no environment, working folder or path from the request.
@@ -1518,7 +1535,10 @@ The updater prepares a separate `app-release.*` checkout and uses the shared pnp
 A fresh install creates the live symlink before it schedules any jobs.
 For an older installation with an in-place app directory, the first update exchanges that directory with a release symlink.
 Subsequent updates atomically replace the symlink.
-`app-previous` points to the previous checkout for rollback, and a successful update removes the older checkout.
+`app-previous` points to the previous checkout for rollback, and a successful update removes the older checkout once its jobs have exited.
+Shell ticks, detached commands and services hold shared locks on their release’s `scripts/factory/project-env.sh`.
+If the updater cannot take the exclusive lock, it records the retired checkout and retries on later update ticks, even when the app is current.
+Process exit releases the lock even after a crash.
 If provisioning or the startup check fails, jobs keep using the previous live checkout.
 Each shell tick resolves a physical release directory for its helper, project settings and Node steps.
 After collect refreshes the app and sees a different release directory, it starts that release's tick before collecting.
@@ -1901,7 +1921,8 @@ Build step 3 routes a fix that waits on its owner to a seat, with a deadline (ru
 The fix is a `CHANGES` verdict on the head, or rule 1's stale head: a Self-check complete but for a `Head:` line that names another head whose change since is more than base merges, which the factory may not replace.
 A live builder owner has 30 minutes from the verdict (15 for a priority pull request), or 10 minutes from the `review-self-check` line for a stale head, then gets `pr-deadline` with a time another 30 (or 15) minutes on.
 When that time passes with no push and a builder seat with no session (first or second) can take the linked issue, the factory hands the fix over: it tells the owner session at once to stop pushing to the branch, then records a recovery marked `handoff` and `takeover` from that exact owner, which releases the owner's claim on the issue.
-Such a seat counts as free only when the task runner could start it now, by the one check both share (`start-room.ts`): no cap reached with the sessions Paseo lists now, the owner included (the builder cap, the project's, the installation's with the room it keeps for reviews; the second-session limit never applies, since the seat has no session), and no hold on a fresh start of the issue (`task.startWaves` empty or without the issue's wave; main health's pause lets a takeover through, as it does any recovery).
+Such a seat counts as free only when the task runner could start it now, by the one check both share (`start-room.ts`): no cap reached with the sessions Paseo lists now, the owner included (the builder cap, the project's, the installation's with the room it keeps for reviews; the second-session limit never applies, since the seat has no session), and a valid issue number.
+Both the wave list and main health's pause let a takeover through as work already under way.
 A seat the runner could not start leaves the fix with its owner for now, the pass logs why, and the lead gets `pr-unrouted` with `no-room`, once for the head and cause; what lasts only one runner tick (its starts per tick, a busy launch lock) does not hold a takeover.
 Such a refusal often lasts only minutes (a review that fills the installation's cap, a sibling project's builder, a queued review in the reserve), so `no-room` keeps the takeover open: each later pass tries it again and hands the fix over once a seat can start, with no second `no-room` line, even if the free seat is taken meanwhile; the lead can still fix the pull request, hold it or rule on it first, and a push by its owner starts a new head.
 The task runner then starts that seat for the issue as for any recovery, with the verdict or the Self-check work in its prompt, and `crewmill-task adopt` moves the owner markers to it; a still-listed owner does not hold the issue, and a takeover from any other owner, or of another head, is refused.
@@ -2159,6 +2180,7 @@ A factory landing keeps its session through the 15-minute revert window, since t
 A project can set `task.startWaves` in `.factory/project.yml` to allow fresh task starts only for the listed waves.
 Use wave names without the `wave:` prefix, for example `startWaves: [factory]`.
 Omit the setting to allow every wave, or set `startWaves: []` to pause all fresh starts.
+A builder can still take over an open pull request that no session owns or that the factory routes for recovery, even in a wave the list leaves out.
 With a list configured, an issue without a wave label waits too.
 A `main-red` or `train-priority` issue starts whatever its wave, even with none; every other start gate still applies, `startWaves: []` still pauses it, and a `release-critical` issue keeps to its wave (issue 505).
 A main-red or train-priority issue that nobody claims and no open pull request names, and that is not held, blocked or deferred, but that dispatch still cannot start (no builder role label, a report-only role, off the backlog, a landing that left it open, a bundle problem or a bundle member taken, unfinished dependencies or waits, an empty start wave list, or a main health pause it is outside of) reaches the lead as one `ESCALATE:` line once it has been skipped for 15 minutes, naming the reason (`priority-skips.ts`).

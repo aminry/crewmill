@@ -1,4 +1,19 @@
 #!/bin/sh
+# A tick can run several commands from the same physical release. Keep its
+# shared lock across them and across exec. The kernel drops it on process exit.
+case ${factory_scripts:-} in
+  */app-release.*/scripts/factory)
+    exec 9<"$factory_scripts/project-env.sh"
+    python3 -I -c '
+import fcntl, os
+fcntl.flock(9, fcntl.LOCK_SH | fcntl.LOCK_NB)
+if not os.fstat(9).st_nlink:
+    raise SystemExit("The running job lost its app release")
+' || exit 1
+    export FACTORY_RELEASE_FD=9
+    ;;
+esac
+
 # Read the reviewed config without evaluating the values as shell code.
 load_factory_project() {
   project_checkout=${FACTORY_PRODUCT_DIR:-}
