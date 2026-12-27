@@ -37,6 +37,7 @@ export default class TestTimesReporter implements Reporter {
       `${TEST_TIME_PREFIX}${JSON.stringify({
         file: test.module.relativeModuleId,
         name: test.fullName,
+        start: diagnostic.startTime,
         ms: Math.round(diagnostic.duration),
         timeoutMs: test.options.timeout,
         state,

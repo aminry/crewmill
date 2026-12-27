@@ -25,6 +25,7 @@ import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { realRunner, type Runner } from '../runner.ts';
 import { writeInstallationSettings } from '../runtime/settings.ts';
+import { settleLeftWorkspace } from '../runtime/standalone/archive.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import {
   createSessionStore,
@@ -740,6 +741,40 @@ describe('the workspace sweep on the standalone runtime', () => {
     expect(f.logs.join('\n')).toContain('held by recycle');
     expect(existsSync(ws.cwd)).toBe(true);
     expect(f.record(ws.id).archivedAt).toBeUndefined();
+  });
+
+  test('an archived claim blocks both the sweep and direct settlement before PID publication', () => {
+    const f = fixture();
+    const ws = f.worktree('starting');
+    const one = f.session({ cwd: ws.cwd, workspaceId: ws.id });
+    f.sessions.enqueue(one.id, 'start', 'queue');
+    f.sessions.claim(one.id, one.turns + 1);
+    f.runtime.archive(one.id, { force: true });
+    expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(1);
+    expect(f.logs.at(-1)).toContain(
+      `a turn of session ${one.id} is still stopping`,
+    );
+    const workspaces = createWorkspaceStore({
+      home: f.install,
+      run: realRunner,
+    });
+    expect(settleLeftWorkspace(f.sessions, workspaces, ws.id)).toEqual({
+      archived: false,
+      reason: `session ${one.id} still works in it`,
+    });
+    expect(existsSync(ws.cwd)).toBe(true);
+  });
+
+  test('a claimed CLI in the worktree folder guards it through an unrelated record', () => {
+    const f = fixture();
+    const ws = f.worktree('visiting');
+    const one = f.session({ cwd: ws.cwd, workspaceId: f.lead.workspaceId });
+    f.sessions.enqueue(one.id, 'start', 'queue');
+    f.sessions.claim(one.id, one.turns + 1);
+    f.runtime.archive(one.id, { force: true });
+    expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(1);
+    expect(f.logs.at(-1)).toContain(`used by live session ${one.id}`);
+    expect(existsSync(ws.cwd)).toBe(true);
   });
 
   test('release refuses a worktree a live session works in, and a clean one', () => {

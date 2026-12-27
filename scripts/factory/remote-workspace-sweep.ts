@@ -33,7 +33,9 @@ export function remoteCandidates(
           .map((id) => sessions.read(id))
           .filter(
             (one) =>
-              hostOf(one) === name && (one.status !== 'archived' || one.turn),
+              hostOf(one) === name &&
+              (one.status !== 'archived' ||
+                sessions.activeTurn(one) !== undefined),
           );
         return (path: string) =>
           records.some(

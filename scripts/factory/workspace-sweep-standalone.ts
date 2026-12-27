@@ -542,12 +542,18 @@ export function untrackedFiles(
 function liveUser(evidence: Evidence, group: Group): { keep: string } | null {
   const ids = new Set(group.members.map((record) => record.id));
   for (const one of evidence.sessions) {
-    if (one.status === 'archived') continue;
     const inRecord = one.workspaceId !== undefined && ids.has(one.workspaceId);
     const inFolder =
       group.anchor.isolation === 'worktree' &&
       inside(one.cwd, group.anchor.cwd);
     if (!inRecord && !inFolder) continue;
+    // A stopping member is checked below. Also guard a CLI working in
+    // this folder through a record outside the group.
+    if (
+      one.status === 'archived' &&
+      (inRecord || evidence.sessionStore.activeTurn(one) === undefined)
+    )
+      continue;
     // A session in a local workspace of its own inside the worktree took
     // the task over: the worktree is left to it (archive.ts).
     const tookOver =
@@ -575,7 +581,9 @@ function judgeSessions(
   const own = evidence.sessions.filter(
     (one) => one.workspaceId !== undefined && ids.has(one.workspaceId),
   );
-  const stopping = own.find((one) => one.turn);
+  const stopping = own.find(
+    (one) => evidence.sessionStore.activeTurn(one) !== undefined,
+  );
   if (stopping)
     return {
       keep: `a turn of session ${stopping.id} is still stopping`,

@@ -40,8 +40,9 @@ export function sessionsIn(
     })
     .filter(
       (other) =>
-        other.status !== 'archived' &&
         hostOf(other) === hostOf(workspace) &&
+        (other.status !== 'archived' ||
+          sessions.activeTurn(other) !== undefined) &&
         (other.workspaceId === workspace.id ||
           // A local record's folder is not its own: only its sessions use it.
           (workspace.isolation === 'worktree' && inside(other.cwd, workspace))),
@@ -84,7 +85,7 @@ export function settleArchivedWorkspace(
   const record = sessions.read(id);
   if (
     record.status !== 'archived' ||
-    record.turn ||
+    sessions.activeTurn(record) !== undefined ||
     !record.workspaceId ||
     record.keepWorkspace
   )
@@ -139,7 +140,10 @@ export function settleLeftWorkspace(
     .filter(
       (one) => one.workspaceId === id && hostOf(one) === hostOf(workspace),
     );
-  const busy = own.find((one) => one.status !== 'archived' || one.turn);
+  const busy = own.find(
+    (one) =>
+      one.status !== 'archived' || sessions.activeTurn(one) !== undefined,
+  );
   if (busy)
     return {
       archived: false,

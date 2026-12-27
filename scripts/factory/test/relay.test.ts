@@ -1,3 +1,5 @@
+import { drainRunners, upgradeMessage } from '../relay/upgrade.ts';
+import { readProbeHead } from '../runner-health.ts';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -661,6 +663,29 @@ test('a workspace grant can fetch only its own project before the first turn and
   await expect(
     git(grant.token, '-C', remote, 'fetch', 'origin'),
   ).rejects.toThrow('running turn');
+});
+
+test('hosts check through the installed helper returns only relay and HEAD status, and a real fetch cannot obtain objects', async () => {
+  const { t, runner, git } = await gitFixture();
+  const token = issueGitProbe(t.home, 'b1', 'factory');
+  expect(await readProbeHead(runner, { project: 'factory', token })).toEqual({
+    relay: true,
+    gitProbe: true,
+  });
+  expect(t.log().join('\n')).not.toContain(token);
+  const dest = join(runner, 'work');
+  execFileSync('git', ['init', '--quiet', dest]);
+  await expect(
+    git(token, '-C', dest, 'fetch', 'crewmill::factory', 'HEAD'),
+  ).rejects.toThrow();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60001);
+  try {
+    await expect(
+      git(token, 'ls-remote', 'crewmill::factory', 'HEAD'),
+    ).rejects.toThrow(/running turn/);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 test('a host probe reads only HEAD through the installed helper without a running turn', async () => {
@@ -1467,7 +1492,13 @@ describe('the command relay', () => {
     // Wait until the relay runs it.
     while (!existsSync(started)) await pause(20);
     const order: string[] = [];
-    const drained = relay.drain().then(() => order.push('drained'));
+    let finishJob!: () => void;
+    const pendingUpdate = new Promise<void>((resolve) => {
+      finishJob = resolve;
+    });
+    const drained = drainRunners(relay, () => pendingUpdate).then(() =>
+      order.push('drained'),
+    );
     await pause(100);
     // A new request is not taken: its client reads nothing as sent.
     const refused = await t.client(
@@ -1489,6 +1520,8 @@ describe('the command relay', () => {
     writeFileSync(release, '');
     const finished = await running;
     order.push('request');
+    expect(order).toEqual(['request']);
+    finishJob();
     await drained;
     expect(finished.code).toBe(0);
     expect(existsSync(done)).toBe(true);
@@ -1972,4 +2005,12 @@ if (args.includes('-N')) {
       t.restore();
     }
   });
+});
+
+test('only a busy upgrade gets the deferred notice', () => {
+  expect(upgradeMessage('build', 75)).toMatch(/deferred/);
+  expect(upgradeMessage('build', 0)).toMatch(/updated/);
+  for (const code of [1, 69, 255, null]) {
+    expect(upgradeMessage('build', code)).toMatch(/failed.*crewmill doctor/);
+  }
 });

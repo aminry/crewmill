@@ -316,6 +316,9 @@ function exists(pid: number): boolean {
 export const STOP_GRACE_MS = 10_000;
 
 export interface LocalTurnHostOptions {
+  /** A local supervisor settles the cwd itself, so wait for its child to
+   * be reaped. A remote runner reports CLI liveness to its caller. */
+  waitForExit?: boolean;
   /** The installation's session store: the local host's paths are its folders. */
   store: Pick<SessionStore, 'folder' | 'mcpConfigPath' | 'turnPath'>;
   /** The environment turns start from; the session's own variables go on top. */
@@ -345,6 +348,9 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
    * to another process by now.
    */
   const seen = new Set<number>();
+  // A child can lose its command line on exit before Node reaps it.
+  // Keep its workspace until the exit event confirms it is gone.
+  const children = new Map<number, string>();
   /**
    * Processes below a stopped turn's CLI that SIGTERM reached, each with its
    * start time: a tool may ignore SIGTERM after its CLI has exited and been
@@ -429,8 +435,13 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
         child.on('error', () => {});
         child.unref();
         if (!child.pid) return { error: '' };
-        seen.add(child.pid);
-        return { pid: child.pid };
+        const pid = child.pid;
+        if (options.waitForExit) {
+          children.set(pid, launch.session);
+          child.once('exit', () => children.delete(pid));
+        }
+        seen.add(pid);
+        return { pid };
       } catch (error) {
         return { error: (error as Error).message };
       } finally {
@@ -441,6 +452,7 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
     poll(turns) {
       killLeftovers();
       return turns.map((turn) => {
+        if (children.get(turn.pid) === turn.session) return true;
         // Alive and still that CLI, whose command line names a file in the
         // session's folder (every adapter's turn does: Claude Code's MCP
         // config, Codex's last message, Antigravity's log), since a
