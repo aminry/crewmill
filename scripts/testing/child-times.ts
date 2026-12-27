@@ -1,5 +1,4 @@
-// Loaded only in timed contract workers. Patch before the test imports Node's
-// named exports and restore them before another file can reuse this worker.
+// Patch before the test imports Node's named exports and restore them before another file can reuse this worker.
 import childProcess, { ChildProcess } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { TestRunner } from 'vitest';
@@ -28,10 +27,24 @@ function finish(time: ChildTime, start: number, stderr?: unknown) {
 
 // A skipped or uncollectable file can miss afterAll. The builtin survives
 // worker module resets, so recover its originals before wrapping it again.
-const key = Symbol.for('crewmill.childTimes.restore');
-const worker = childProcess as typeof childProcess & { [key]?: () => void };
+const timing = Symbol.for('crewmill.childTimes.restore');
+const fixture = Symbol.for('crewmill.watchFixture.restore');
+const worker = childProcess as typeof childProcess & {
+  [timing]?: () => void;
+  [fixture]?: () => void;
+};
 
 export function installChildTimes() {
+  return wrapChildren(timing);
+}
+
+export function installWatchFixture() {
+  // A timed file may have missed both cleanup hooks.
+  worker[timing]?.();
+  return wrapChildren(fixture);
+}
+
+function wrapChildren(key: typeof timing | typeof fixture) {
   worker[key]?.();
   const restore: (() => void)[] = [];
   const apis = [
@@ -49,6 +62,20 @@ export function installChildTimes() {
     const original = childProcess[api];
     const wrapped = new Proxy(original, {
       apply(target, receiver, args) {
+        if (key === fixture) {
+          // A contract helper can replace the entire environment. Keep the
+          // fixture local to factory children and respect an explicit opt-out.
+          const index = Array.isArray(args[1]) ? 2 : 1;
+          const options = args[index];
+          const env = options?.env;
+          if (env?.FACTORY_PRODUCT_DIR && !('CREWMILL_TEST_WATCH' in env)) {
+            args[index] = {
+              ...options,
+              env: { ...env, CREWMILL_TEST_WATCH: '1' },
+            };
+          }
+          return Reflect.apply(target, receiver, args);
+        }
         const test = TestRunner.getCurrentTest();
         if (launching || !test || test.concurrent)
           return Reflect.apply(target, receiver, args);

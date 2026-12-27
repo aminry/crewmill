@@ -73,13 +73,23 @@ export function memoryReading(
   }
 }
 
+// CLI children run outside the worker's module mocks. Both the watch warning
+// and the mover's check for room use the worker fixture (session-env-setup.ts).
+const testHost = { cpu: 0, memory: 50, free: 50 };
+function useTestHost() {
+  const fixture = process.env.CREWMILL_TEST_WATCH;
+  return fixture === undefined ? Boolean(process.env.VITEST) : fixture === '1';
+}
+
 export function hostReadings(dir: string) {
+  if (useTestHost()) return { ...testHost };
   const cpu = (100 * os.loadavg()[0]!) / Math.max(1, os.cpus().length);
   const reading = memoryReading(os.platform());
   return { cpu, ...reading, free: freeDiskPercent(dir) };
 }
 
 export function freeDiskPercent(dir: string) {
+  if (useTestHost()) return testHost.free;
   try {
     const { bavail, blocks } = fs.statfsSync(dir);
     if (blocks > 0) return (100 * bavail) / blocks;

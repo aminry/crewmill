@@ -31,6 +31,14 @@ export default {
       );
       return 2;
     }
+    const retryBuilders = process.env.FACTORY_RETRY_BUILDERS === '1';
+    const scratch = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+    const { sharedRoot } = await import('../log.ts');
+    if (retryBuilders) {
+      const { retryDue } = await import('../contract-priority.ts');
+      if (!retryDue(sharedRoot(paths), paths.root, scratch, Date.now()))
+        return 0;
+    }
     const mode = (
       rest.includes('--dry') && env === 'on' ? 'dry' : env
     ) as RecycleDeps['mode'];
@@ -39,7 +47,6 @@ export default {
     if (mode === 'on') requireVerifiedRepository(paths);
     const checkout = join(program, PRODUCT.checkoutFromProgram);
     const { configuredRuntimeKind } = await import('../runtime/settings.ts');
-    const { sharedRoot } = await import('../log.ts');
     // Where the runtime adds a builder's worktree: Paseo's folder for this
     // project, or the standalone runtime's in the installation home.
     const worktrees =
@@ -57,6 +64,7 @@ export default {
         // A failed archive is checked again over about 30 seconds.
         pause: (ms) =>
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
+        retryBuilders,
         mode,
         modeFromDefault: !envSet,
         program,
@@ -87,7 +95,7 @@ export default {
           checkout,
         ],
         checkout,
-        scratch: process.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
+        scratch,
         limit: (id) => limitOf(id, process.env),
         seenLimits: () => recordedLimits(process.env, new Date()),
         out: (line) =>

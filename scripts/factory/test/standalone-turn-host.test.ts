@@ -396,7 +396,7 @@ describe('the turn-host seam', () => {
 
   test('the supervisor watches, stops and ends a turn, and removes a worktree, only through its host', () => {
     const t = setup();
-    const { git, runtime, id } = inWorktree(t, true);
+    const { git, runtime, id, workspace } = inWorktree(t, true);
     const remote = recordingHost();
     let now = new Date('2026-12-26T12:00:00Z');
     const supervisor = new Supervisor({
@@ -433,9 +433,24 @@ describe('the turn-host seam', () => {
       status: 'archived',
       lastTurn: { n: 1, outcome: 'interrupted' },
     });
-    expect(remote.gits.map((one) => one.args[0])).toEqual([
-      'status',
-      'worktree',
+    expect(remote.gits.map((one) => one.args)).toEqual([
+      [
+        '--no-optional-locks',
+        '-c',
+        'core.fsmonitor=false',
+        'status',
+        '--porcelain=v1',
+        '--untracked-files=all',
+      ],
+      [
+        '--no-optional-locks',
+        '-c',
+        'core.fsmonitor=false',
+        'worktree',
+        'remove',
+        '--',
+        workspace.cwd,
+      ],
     ]);
     expect(git('worktree', 'list').stdout).not.toContain('task-seam');
   });
