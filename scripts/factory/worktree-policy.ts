@@ -1,3 +1,4 @@
+import { taskStore } from './task-store/index.ts';
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type { Runner } from './runner.ts';
@@ -75,17 +76,8 @@ export function lockEnd(
     return now.getTime() >= Date.parse(date) + DAY ? 'date passed' : null;
   const issue = /^issue #([1-9]\d*)$/.exec(reason)?.[1];
   if (!issue) return 'no end';
-  const result = run('gh', [
-    'api',
-    `repos/${repo}/issues/${issue}`,
-    '--jq',
-    'if has("pull_request") then "PR" else .state end',
-  ]);
-  return result.code === 0 &&
-    !result.signal &&
-    result.stdout.trim() === 'closed'
-    ? 'issue closed'
-    : null;
+  const state = taskStore(run, { repo }).inspect(issue);
+  return state.kind === 'closed' ? 'issue closed' : null;
 }
 
 export function changeWorktreeLock(

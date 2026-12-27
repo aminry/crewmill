@@ -2962,15 +2962,21 @@ test('a passed date reports once and only an explicit unlock starts normal listi
 
 test('an issue lock needs a confirmed closure and a date includes the last UTC day', () => {
   const now = new Date('2026-06-01T23:59:59Z');
-  const state = (stdout: string) =>
+  const state = (state: string, extra: Record<string, unknown> = {}) =>
     lockEnd('issue #42', now, PRODUCT_REPO, (cmd, args) => {
       expect(cmd).toBe('gh');
       expect(args[1]).toBe(`repos/${PRODUCT_REPO}/issues/42`);
-      return { code: 0, stdout, stderr: '' };
+      return {
+        code: 0,
+        stdout: JSON.stringify({ number: 42, state, ...extra }),
+        stderr: '',
+      };
     });
   expect(state('open')).toBeNull();
   expect(state('closed')).toBeTruthy();
   expect(state('unknown')).toBeNull();
+  expect(state('closed', { pull_request: {} })).toBeNull();
+  expect(state('closed', { number: 43 })).toBeNull();
   expect(
     lockEnd('until 2026-06-01', now, PRODUCT_REPO, () => {
       throw Error();
