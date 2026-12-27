@@ -1,5 +1,6 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { LockBusyError, withLock } from './lock.ts';
 import type { Runner } from './runner.ts';
 import type { AgentRuntime } from './runtime/runtime.ts';
 
@@ -76,7 +77,29 @@ function archived(pass: Pass, row: Sample) {
   );
 }
 
-// The recycle lock serializes observations and notices. A dry run never arms.
+function save(file: string, book: Book) {
+  const temp = file + '.tmp';
+  writeFileSync(temp, JSON.stringify(book), { mode: 0o600 });
+  renameSync(temp, file);
+}
+
+// Armed passes hold recycle.lock throughout. Dry observations are unlocked,
+// so merge only their cursor into the latest book under that same lock.
+function saveDryCursor(pass: Pass, file: string, cursor: number) {
+  try {
+    withLock(
+      join(pass.root, 'recycle.lock'),
+      () => {
+        save(file, { ...read(file), cursor });
+      },
+      { timeoutMs: 0 },
+    );
+  } catch (error) {
+    if (!(error instanceof LockBusyError)) throw error;
+    pass.out('kept cursor: recycle lock busy');
+  }
+}
+
 export function orphanProcesses(pass: Pass) {
   try {
     const file = join(pass.root, 'orphan-processes.json');
@@ -134,9 +157,8 @@ export function orphanProcesses(pass: Pass) {
         if (!previous.told) pass.out('kept: lead notice failed: ' + what);
       }
     }
-    const temp = file + '.tmp';
-    writeFileSync(temp, JSON.stringify(book), { mode: 0o600 });
-    renameSync(temp, file);
+    if (pass.armed) save(file, book);
+    else saveDryCursor(pass, file, batch.cursor);
   } catch {
     pass.out(
       'DOUBT: orphan process pass incomplete: cannot verify processes, session or state',

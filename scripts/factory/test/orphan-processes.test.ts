@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { withLock } from '../lock.ts';
 import { orphanProcesses } from '../orphan-processes.ts';
 import { realRunner } from '../runner.ts';
 
@@ -20,7 +21,7 @@ function fixture() {
   };
   const rows = [row];
   const cursors: number[] = [];
-  const term = vi.fn();
+  const term = vi.fn<(target: unknown) => boolean>().mockReturnValue(true);
   const tellLead = vi.fn(() => true);
   const out = vi.fn();
   const inspect = vi.fn(() => ({
@@ -39,12 +40,12 @@ function fixture() {
       runtime: { kind: 'paseo', inspect },
       run: (_cmd, _args, options) => {
         const { target, cursor } = JSON.parse(options!.input!);
-        if (target) term(target);
-        else cursors.push(cursor);
+        if (!target) cursors.push(cursor);
+        const result = target ? (term(target) ? [target] : []) : rows;
         return {
           code: 0,
           stdout: JSON.stringify({
-            rows: target ? [target] : rows,
+            rows: result,
             cursor: 99,
             unread: 0,
           }),
@@ -100,6 +101,51 @@ it('advances the dry cursor without arming or acting on either process', () => {
   pass();
   expect(term).not.toHaveBeenCalled();
   expect(tellLead).not.toHaveBeenCalled();
+});
+
+it('retries a refused signal only on another verified pass', () => {
+  const { pass, term, tellLead } = fixture();
+  term.mockReturnValueOnce(false);
+  pass();
+  pass();
+  pass();
+  expect(term).toHaveBeenCalledTimes(2);
+  expect(tellLead).not.toHaveBeenCalled();
+});
+
+it('retries a failed notice until delivery', () => {
+  const { pass, tellLead, row, term } = fixture();
+  row.tool = null;
+  tellLead.mockReturnValueOnce(false);
+  pass();
+  pass();
+  pass();
+  pass();
+  expect(tellLead).toHaveBeenCalledTimes(2);
+  expect(term).not.toHaveBeenCalled();
+});
+
+it('keeps a TERM recorded while a dry scan was reading the earlier observation', () => {
+  const { pass, inspect, term, tellLead } = fixture();
+  pass();
+  const session = inspect();
+  inspect.mockImplementationOnce(() => {
+    pass();
+    return session;
+  });
+  pass(false);
+  expect(term).toHaveBeenCalledTimes(1);
+  pass();
+  expect(term).toHaveBeenCalledTimes(1);
+  expect(tellLead).toHaveBeenCalledTimes(1);
+});
+
+it('skips the dry cursor write when an armed pass holds the lock', () => {
+  const { pass, root, cursors, out } = fixture();
+  withLock(join(root, 'recycle.lock'), () => pass(false));
+  expect(out).toHaveBeenCalledWith('kept cursor: recycle lock busy');
+  pass(false);
+  expect(cursors).toEqual([0, 0]);
 });
 
 it('continues just after the one action instead of skipping another match', () => {
@@ -202,6 +248,8 @@ for name in (b'find', b'grep', b'du', b'rg'):
 assert search(b'/custom/find', [b'find']) is None
 assert search(b'/usr/bin/rg', [b'rg', b'--pre=cmd']) is None
 assert search(b'/usr/bin/rg', [b'rg', b'--hostname-bin=cmd']) is None
+for option in (b'--search-zip', b'-z', b'-iz'):
+    assert search(b'/usr/bin/rg', [b'rg', option]) is None
 for arg in (b'-exec', b'-delete'):
     assert search(b'/usr/bin/find', [b'find', b'.', b'-mtime', arg]) is None
 assert search(b'/usr/bin/find', [b'find', b'.', b'-mtime', b'-5', b'-size', b'-5k',
@@ -216,20 +264,22 @@ signal.pidfd_send_signal = lambda *args: signals.append(args)
 g['subprocess'].check_output = lambda *a, **kw: f"{os.getuid()} 123 1 10:01 0.0".encode()
 # Exercise both kernel layouts without reading another user's processes.
 identity = g['identity']
-def kernel(tty=0, leader=False, group=22):
+def kernel(tty=0, leader=False, group=22, parent=1, uid=os.getuid()):
     if g['MAC']:
         def info(pid, flavor, arg, buf, size):
-            for offset, value in [(0, 32 if leader else 0), (12, pid), (16, 1),
-                                  (20, os.getuid()), (100, group), (108, tty or 0xffffffff),
+            for offset, value in [(0, 32 if leader else 0), (12, pid), (16, parent),
+                                  (20, uid), (100, group), (108, tty or 0xffffffff),
                                   (120, 1)]:
                 buf[offset:offset+4] = value.to_bytes(4, 'little')
             return size
         with patch.dict(g, libc=SimpleNamespace(proc_pidinfo=info)):
             return identity(123)
-    data = f'123 (find) S 1 {group} {123 if leader else 22} {tty} ' + '0 ' * 14 + '123'
-    with patch('builtins.open',mock_open(read_data=data)), patch('os.stat',return_value=SimpleNamespace(st_uid=os.getuid())):
+    data = f'123 (find) S {parent} {group} {123 if leader else 22} {tty} ' + '0 ' * 14 + '123'
+    with patch('builtins.open',mock_open(read_data=data)), patch('os.stat',return_value=SimpleNamespace(st_uid=uid)):
         return identity(123)
 assert kernel()
+assert not kernel(parent=99)
+assert not kernel(uid=os.getuid()+1)
 assert not kernel(tty=42)
 assert not kernel(leader=True)
 assert not kernel(group=123)
@@ -249,6 +299,10 @@ assert not read()
 env.append(b'PASEO_AGENT_ID=' + sys.argv[2].encode())
 row, = read()
 assert row['tool'] == 'find' and 'secret' not in str(row)
+role = env.pop(1)
+assert not read()
+env.insert(1,role)
+assert not scan(0, '/scratch', 'PASEO_AGENT_ID', 'another', None)['rows']
 for marker in (b'CREWMILL_SESSION_ID=another', b'INVOCATION_ID=unit', b'TERM_PROGRAM=editor'):
     env.append(marker)
     assert not read()
@@ -260,6 +314,10 @@ assert read()[0]['tool'] is None
 g['arguments'] = saved
 def table(lines):
     g['subprocess'].check_output = lambda *a, **kw: '\\n'.join(f"{os.getuid()} {line}" for line in lines).encode()
+table(['123 99 10:01 0.0'])
+assert not read()
+g['subprocess'].check_output = lambda *a, **kw: f"{os.getuid()+1} 123 1 10:01 0.0".encode()
+assert not read()
 table(['123 1 10:00 0.0'])
 assert not read()
 table(['123 1 10:01 0.0', '222 123 00:01 0.0'])
