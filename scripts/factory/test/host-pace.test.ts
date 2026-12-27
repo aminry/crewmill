@@ -227,6 +227,17 @@ test('the sampler refuses to start without a file, a time limit and its parent',
   });
 });
 
+test('a 14.9 second test covers ten seconds even when only three whole intervals fit', () => {
+  const samples = steady(12, 1);
+  const start = START + 10_000;
+  const end = start + 14_891;
+  const stretch = worstTestStretch(samples, [{ start, ms: end - start }]);
+  expect(stretch?.slowdown).toBe(1);
+  expect(stretch!.from).toBeGreaterThanOrEqual(start);
+  expect(stretch!.to).toBeLessThanOrEqual(end);
+  expect(stretch!.to - stretch!.from).toBeGreaterThanOrEqual(STARVED_WINDOW_MS);
+});
+
 test('a single long slice can starve a test even without a following sample', () => {
   const samples = [{ at: START, cpu: 300, wall: 25800 }];
   expect(

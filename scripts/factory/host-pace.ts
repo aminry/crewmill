@@ -258,6 +258,10 @@ export function worstStretch(
       ),
     });
   }
+  return slowestWindow(spans, windowMs);
+}
+
+function slowestWindow(spans: readonly PaceStretch[], windowMs: number) {
   let worst: PaceStretch | null = null;
   for (let first = 0; first < spans.length; first += 1) {
     const from = spans[first]!.from;
@@ -291,32 +295,23 @@ export function worstTestStretch(
   for (const test of tests) {
     if (test.ms < STARVED_WINDOW_MS) continue;
     const end = test.start + test.ms;
-    const inside = samples.filter(
-      (sample) => sample.at >= test.start && sample.at + sample.wall <= end,
-    );
-    const stretch = worstStretch(inside);
+    // Each observation represents its slice and the sleep up to the
+    // next slice. Clip at both test boundaries before weighting. Discarding
+    // partial intervals loses a 14 s test with just three whole 3.3 s spans.
+    const spans: PaceStretch[] = [];
+    for (const [index, sample] of samples.entries()) {
+      const next = samples[index + 1];
+      const sliceEnd = sample.at + sample.wall;
+      const from = Math.max(test.start, sample.at);
+      const to = Math.min(end, next?.at ?? sliceEnd);
+      if (to <= from) continue;
+      const work = sliceEnd > from ? sample.wall / sample.cpu : 1;
+      const delay = (to - Math.max(from, sliceEnd)) / PACE_INTERVAL_MS;
+      spans.push({ from, to, slowdown: Math.max(1, work, delay) });
+    }
+    const stretch = slowestWindow(spans, STARVED_WINDOW_MS);
     if (stretch && (!worst || stretch.slowdown > worst.slowdown))
       worst = stretch;
-    for (const [index, sample] of samples.entries()) {
-      const from = Math.max(test.start, sample.at);
-      const to = Math.min(end, sample.at + sample.wall);
-      const slowdown = sample.wall / sample.cpu;
-      if (
-        to - from >= STARVED_WINDOW_MS &&
-        (!worst || slowdown > worst.slowdown)
-      )
-        worst = { from, to, slowdown };
-      const next = samples[index + 1];
-      if (!next) continue;
-      const gapStart = Math.max(test.start, sample.at + sample.wall);
-      const gapEnd = Math.min(end, next.at);
-      const late = (gapEnd - gapStart) / PACE_INTERVAL_MS;
-      if (
-        gapEnd - gapStart >= STARVED_WINDOW_MS &&
-        (!worst || late > worst.slowdown)
-      )
-        worst = { from: gapStart, to: gapEnd, slowdown: late };
-    }
   }
   return worst;
 }
