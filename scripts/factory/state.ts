@@ -14,6 +14,7 @@ import {
   type FactoryState,
   type FoldOptions,
   foldLines,
+  isOwnerHandoff,
 } from './fold.ts';
 import {
   loadOwnerKeysFromGit,
@@ -77,6 +78,18 @@ function needsAskBackfill(state: FactoryState): boolean {
       return true;
   }
   return false;
+}
+
+// Older snapshots carry the handoff text alone. Only the original log
+// records when the owner was asked, before unrelated updates to the issue.
+function needsHoldBackfill(state: FactoryState): boolean {
+  return Object.values(state.subjects).some(
+    ({ kind, state, fields }) =>
+      kind === 'issue' &&
+      state === 'open' &&
+      isOwnerHandoff(fields.desk_handoff) &&
+      typeof fields.desk_handoff_since !== 'string',
+  );
 }
 
 function needsOutageBackfill(state: FactoryState): boolean {
@@ -156,7 +169,8 @@ export function current(
     state.owner_log_scope !== scope ||
     state.owner_key_revocations !== revision ||
     needsAskBackfill(state) ||
-    needsOutageBackfill(state)
+    needsOutageBackfill(state) ||
+    needsHoldBackfill(state)
   )
     state = emptyState();
 

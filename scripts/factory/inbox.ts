@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isOwnerHandoff } from './fold.ts';
 import type { Paths } from './log.ts';
 import { record } from './state.ts';
 import { PRODUCT_REPO } from './project.ts';
@@ -72,6 +73,14 @@ interface InboxSnapshot {
   >;
 }
 
+export function ownerHoldSince(subject: {
+  fields?: Record<string, unknown>;
+  updated?: string;
+}) {
+  const since = subject.fields?.desk_handoff_since;
+  return typeof since === 'string' ? since : subject.updated;
+}
+
 export function ownerInbox(
   state: InboxSnapshot,
   project = PRODUCT_REPO,
@@ -128,12 +137,15 @@ export function ownerInbox(
     if (
       s.kind === 'issue' &&
       s.state === 'open' &&
-      typeof f.desk_handoff === 'string' &&
-      /\bowner\b/i.test(f.desk_handoff)
+      isOwnerHandoff(f.desk_handoff)
     ) {
       items.push({
         ...base,
         kind: 'hold',
+        ageSeconds: Math.max(
+          0,
+          Math.floor((now - Date.parse(ownerHoldSince(s) ?? '')) / 1000),
+        ),
         question: f.desk_handoff,
         blocks: [id],
         command:

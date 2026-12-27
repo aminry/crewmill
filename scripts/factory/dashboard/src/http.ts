@@ -443,7 +443,12 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     )
       options.alerts.announce(
         projects.flatMap(({ id, store }) =>
-          (store.model?.asks ?? []).map((ask) =>
+          [
+            ...(store.model?.asks ?? []),
+            ...(store.views?.requests ?? []).map(
+              ({ key, title, since, slug }) => ({ key, title, since, slug }),
+            ),
+          ].map((ask) =>
             several
               ? {
                   ...ask,
@@ -455,6 +460,15 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           ),
         ),
         now,
+        projects.flatMap(({ id, store }) =>
+          (store.model?.incidents ?? [])
+            .filter((item) => item.state !== 'resolved')
+            .map((item) => ({
+              key: several ? `${id}:${item.key}` : item.key,
+              title: several ? `[${id}] ${item.title}` : item.title,
+              project: several ? id : undefined,
+            })),
+        ),
       );
     for (const { id, store } of projects) {
       if (store.snapshot.status !== 'ok') continue;

@@ -1492,6 +1492,10 @@ test('the dashboard counts the same open owner items as the shell and gives each
   }
   const local = views(state);
   expect(local.data.needs).toBe(ownerInbox(state).length);
+  for (const slug of ['issue-12', 'ref-inbox-setup', 'ref-inbox-signin']) {
+    expect(local.inbox.split(`id="ask-${slug}"`)).toHaveLength(2);
+  }
+  expect(local.data.asks).toHaveLength(4);
   expect(local.data.needs).toBe(7);
   expect(local.inbox).toContain('crewmill setup --only tools');
   const readOnly = render(<InboxView views={local.data} setup />);

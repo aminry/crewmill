@@ -272,6 +272,48 @@ describe('crewmill-task', () => {
     expect(list()).toEqual([]);
   });
 
+  test('a snapshot from before hold timestamps recovers the handoff even after a later update', () => {
+    const { paths } = setup();
+    const subject = 'issue:42';
+    const held = new Date('2026-12-01T09:00:00Z');
+    const now = new Date('2026-12-06T09:00:00Z');
+    const collect = (at: Date) =>
+      record(
+        paths,
+        () => ({
+          by: 'collector:backlog',
+          subject,
+          op: 'set',
+          state: 'open',
+        }),
+        { now: () => at },
+      );
+    expect(collect(new Date('2026-11-25T09:00:00Z')).written).toBe(true);
+    expect(
+      record(
+        paths,
+        () => ({
+          by: 'lead:12345678',
+          subject,
+          op: 'set',
+          fields: { desk_handoff: 'Waiting for owner' },
+        }),
+        { now: () => held },
+      ).written,
+    ).toBe(true);
+    const old = writeSnapshot(paths, held);
+    delete old.subjects[subject]!.fields.desk_handoff_since;
+    writeFileSync(paths.state, JSON.stringify(old));
+    expect(collect(new Date(now.getTime() - 60_000)).written).toBe(true);
+    const upgraded = writeSnapshot(paths, now);
+    expect(upgraded.subjects[subject]!.fields.desk_handoff_since).toBe(
+      held.toISOString().replace('.000', ''),
+    );
+    expect(ownerInbox(current(paths), 'example', now)).toMatchObject([
+      { kind: 'hold', ageSeconds: 432000 },
+    ]);
+  });
+
   test('owner hold follows the desk field', () => {
     const { paths } = setup();
     record(paths, () => ({
