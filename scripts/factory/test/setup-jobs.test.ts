@@ -1354,6 +1354,67 @@ describe('jobs validation and crewmill doctor', () => {
     );
   });
 
+  test('failed jobs verification keeps the installation choice from before the override', async () => {
+    const w = mockWorld();
+    writeFileSync(
+      setupStatePath(w.home),
+      JSON.stringify({
+        version: 1,
+        answers: {},
+        installationJobs: ['cost'],
+        completed: [],
+      }),
+    );
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({ yes: true, answers: { jobs: [] } }),
+      ),
+    ).toBe(1);
+    expect(w.out.join('\n')).toContain('FAILED collect:');
+    const saved = loadSetupState(w.home);
+    expect(saved.installationJobs).toEqual(['cost']);
+    expect(saved.answers.jobs).toBeUndefined();
+  });
+
+  test('doctor still requires cost after saving another checkout and returning', async () => {
+    const w = mockWorld({ interactive: true, typed: ['cost'] });
+    preinstallCollect(w);
+    const first = projectFixture(join(w.home, 'first'));
+    w.deps.env.FACTORY_PRODUCT_DIR = first;
+    expect(await runSetup(w.deps, setupOptions({ yes: true }))).toBe(0);
+    expect(loadSetupState(w.home).answers.jobs).toEqual(['cost']);
+
+    w.deps.env.FACTORY_PRODUCT_DIR = join(w.home, 'second');
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({
+          yes: true,
+          answers: { repo: 'acme/second' },
+        }),
+      ),
+    ).toBe(0);
+    expect(loadSetupState(w.home).answers.repo).toBe('acme/second');
+
+    w.deps.env.FACTORY_PRODUCT_DIR = first;
+    w.loaded.delete('io.github.crewmill.cost');
+    rmSync(launchdPlistPath(w.userHome, 'io.github.crewmill.cost'));
+    w.out.length = 0;
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join('\n')).toContain('FAILED cost:');
+
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({ yes: true, answers: { jobs: [] } }),
+      ),
+    ).toBe(0);
+    w.out.length = 0;
+    expect(await runDoctorSteps(w.deps)).toBe(0);
+    expect(w.out.join('\n')).not.toContain('FAILED cost:');
+  });
+
   test('doctor reads stored jobs answers from setup-state.json and ignores malformed state', async () => {
     const w = mockWorld();
     for (const [name, env] of [
