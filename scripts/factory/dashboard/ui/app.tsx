@@ -69,6 +69,7 @@ export function parseLocation(path: string, hash: string) {
   if (pr) return { route: 'control' as Route, task: `pr:${pr[1]}` };
   if (name === 'chat') return { route: 'inbox' as Route, chat: true };
   if (name.startsWith('ask-')) return { route: 'inbox' as Route, ask: name };
+  if (name.startsWith('plan/goal-')) return { route: 'plan' as const };
   const route = (ALIASES[name] ?? name) as Route;
   return {
     route: TABS.some((tab) => tab.id === route && route !== 'setup')
