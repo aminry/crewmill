@@ -139,6 +139,7 @@ describe('announcing asks', () => {
           updated: new Date(now).toISOString(),
           fields: {
             desk_handoff: 'Owner must choose',
+            desk_handoff_for: 'owner',
             desk_handoff_since: new Date(now).toISOString(),
           },
         },

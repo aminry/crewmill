@@ -39,7 +39,12 @@ import {
   setupCommand,
 } from '../setup/cli.ts';
 import { projectFixture } from './project-fixture.ts';
-import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
+import { realHomeGuard } from '../setup/home-guard.ts';
+import {
+  loadSetupState,
+  saveSetupState,
+  setupStatePath,
+} from '../setup/state-file.ts';
 import {
   performAll,
   type Answers,
@@ -640,11 +645,33 @@ describe('repository selection before resuming stored answers', () => {
     expect(seen).toHaveLength(2);
     expect(seen[1]?.jobs).toEqual(['cost']);
     expect(seen[1]?.mergeQueue).toBe(resume ? 'github' : undefined);
+    const before = readFileSync(setupStatePath(h.home), 'utf8');
+    if (repo) {
+      h.out.length = 0;
+      expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+      const plan = JSON.parse(h.out.join('\n'));
+      expect(plan.answers.jobs).toEqual(['cost']);
+      expect(plan.answers.mergeQueue).toBe(resume ? 'github' : undefined);
+    }
+    expect(readFileSync(setupStatePath(h.home), 'utf8')).toBe(before);
     expect(await runSetup(h.deps, options({ yes: true }))).toBe(0);
+    expect(seen).toHaveLength(3);
+    for (const answers of seen.slice(2)) {
+      expect(answers?.jobs).toEqual(['cost']);
+      expect(answers?.mergeQueue).toBe(resume ? 'github' : undefined);
+    }
+
     const saved = loadSetupState(h.home);
     expect(saved.approvals).toEqual([approval]);
     expect(saved.completed).toEqual(resume ? ['jobs', 'probe'] : ['probe']);
     expect(saved.answers.jobs).toEqual(resume ? ['cost'] : undefined);
+    if (!resume && repo) {
+      expect(await runAutoRepairs(h.deps, 'dry')).toMatchObject({
+        unchecked: [],
+      });
+      expect(seen.at(-1)?.jobs).toEqual(['cost']);
+      expect(seen.at(-1)?.mergeQueue).toBeUndefined();
+    }
     if (!repo) {
       const warning =
         /saved setup answers.*no repository.*run crewmill setup again/i;
@@ -652,6 +679,43 @@ describe('repository selection before resuming stored answers', () => {
         routed ? 3 : 2,
       );
     }
+  });
+
+  test('installation jobs alone never trigger an unscoped repository warning', async () => {
+    const h = harness([]);
+    h.deps.env.FACTORY_PRODUCT_DIR = join(h.home, 'next');
+    writeFileSync(
+      setupStatePath(h.home),
+      JSON.stringify({
+        version: 1,
+        answers: {},
+        installationJobs: ['cost'],
+        pendingCheckout: join(h.home, 'previous'),
+        completed: [],
+      }),
+    );
+    await runDoctorSteps(h.deps);
+    expect(h.err.join('\n')).not.toMatch(/saved setup answers/i);
+    await runAutoRepairs(h.deps, 'dry');
+    expect(h.err.join('\n')).not.toMatch(/saved setup answers/i);
+  });
+
+  test('shared jobs must be valid answer data and cannot be saved as a secret', async () => {
+    const h = harness([]);
+    const path = setupStatePath(h.home);
+    const state = loadSetupState(h.home);
+    let tooDeep: unknown = 'cost';
+    for (let depth = 0; depth < 17; depth++) tooDeep = [tooDeep];
+    writeFileSync(
+      path,
+      JSON.stringify({ ...state, installationJobs: tooDeep }),
+    );
+    expect(() => loadSetupState(h.home)).toThrow(/version 1 setup state/);
+    state.installationJobs = ['cost'];
+    const guard = await realHomeGuard(h.deps.env);
+    expect(() =>
+      saveSetupState(h.home, state, new Set(['jobs']), new Date(), guard),
+    ).toThrow(/secret answer to jobs/);
   });
 
   test('an invalid requested repository stops before replacing the saved snapshot', async () => {

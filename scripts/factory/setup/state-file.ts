@@ -20,6 +20,8 @@ export interface SetupState {
   version: 1;
   /** Answers keyed by question ID, none of them a secret's. */
   answers: Record<string, AnswerValue>;
+  /** Optional jobs retained after replacing the repository snapshot. */
+  installationJobs?: AnswerValue;
   /** Step IDs whose verify passed, in the order they completed. */
   completed: string[];
   /**
@@ -68,6 +70,8 @@ export function loadSetupState(home: string): SetupState {
     Array.isArray(state.answers) ||
     !isAnswerValue(state.answers) ||
     !Object.keys(state.answers).every((id) => QUESTION_ID.test(id)) ||
+    (state.installationJobs !== undefined &&
+      !isAnswerValue(state.installationJobs)) ||
     !Array.isArray(state.completed) ||
     !state.completed.every((id) => typeof id === 'string') ||
     (state.approvals !== undefined &&
@@ -83,6 +87,9 @@ export function loadSetupState(home: string): SetupState {
       ? { pendingCheckout: state.pendingCheckout }
       : {}),
     answers: { ...state.answers },
+    ...(state.installationJobs !== undefined
+      ? { installationJobs: state.installationJobs }
+      : {}),
     completed: [...state.completed],
     // A state written before approvals were recorded has none.
     approvals: (state.approvals ?? []).map((approval) => ({ ...approval })),
@@ -105,6 +112,8 @@ export function saveSetupState(
   guard: HomeGuard,
 ) {
   const leaked = Object.keys(state.answers).filter((id) => secretIds.has(id));
+  if (state.installationJobs !== undefined && secretIds.has('jobs'))
+    leaked.push('jobs');
   if (leaked.length)
     throw new Error(
       `setup: refusing to write the secret answer to ${leaked.join(', ')} to the setup state`,
