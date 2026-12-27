@@ -49,16 +49,17 @@ import {
 } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { printable } from '../printable.ts';
-import { projectCheckout, readRegistry } from '../projects.ts';
+import { ID, projectCheckout, readRegistry } from '../projects.ts';
 import { hostOf, SESSION_ID_VARIABLES } from '../runtime/runtime.ts';
 import type { RemoteHost } from '../runtime/settings.ts';
 import {
   createSessionStore,
   type SessionRecord,
 } from '../runtime/standalone/store.ts';
+import { advertiseHead, permitsHead } from './git-probe.ts';
 import { HostLinks, sshLink, type OpenLink } from './link.ts';
 import {
   EXIT_TIMED_OUT,
@@ -429,6 +430,16 @@ export class Relay {
       } catch {
         raw = undefined;
       }
+      if (raw && typeof raw === 'object' && 'service' in raw) {
+        // The helper waits for connected before sending a single pack
+        // byte. Keep reading through EOF for refusals and HEAD probes too.
+        const task = this.git(host, raw, socket);
+        this.inFlight.add(task);
+        void task
+          .catch(() => socket.destroy())
+          .finally(() => this.inFlight.delete(task));
+        return;
+      }
       const task = this.handle(host, raw);
       this.inFlight.add(task);
       void task
@@ -437,6 +448,141 @@ export class Relay {
         )
         .finally(() => this.inFlight.delete(task));
     });
+  }
+
+  /** Authenticate the JSON header before switching this socket to git's wire protocol. */
+  private async git(host: string, raw: object, socket: Socket) {
+    const started = Date.now();
+    const { version, token, service, project } = raw as Record<string, unknown>;
+    const valid =
+      version === RELAY_PROTOCOL &&
+      typeof token === 'string' &&
+      /^[A-Za-z0-9_-]{16,128}$/.test(token) &&
+      typeof project === 'string' &&
+      ID.test(project);
+    const record = valid ? this.sessionOf(host, token) : null;
+    const refuse = (refused: string) => {
+      this.log({
+        host,
+        session: record?.id,
+        command: 'git',
+        outcome: 'refused=' + JSON.stringify(refused),
+        started,
+      });
+      socket.end(JSON.stringify({ refused }) + '\n');
+    };
+    if (!valid)
+      return refuse('expected a git request naming a project and token');
+    if (service !== 'git-upload-pack' && service !== 'git-receive-pack')
+      return refuse('unknown git service');
+    const session = record?.id ?? 'probe:' + host;
+    const running = this.running.get(session) ?? 0;
+    const all = [...this.running.values()].reduce((a, b) => a + b, 0);
+    if (running >= this.perSession || all >= this.total)
+      return refuse('too many concurrent relay requests');
+    if (!record) {
+      if (!permitsHead(this.home, host, project, token))
+        return refuse('git needs a running turn on this host');
+      if (service !== 'git-upload-pack')
+        return refuse('git probe can only read HEAD');
+      const checkout = this.projectCheckout(
+        project === 'factory' && !readRegistry(this.home) ? undefined : project,
+      );
+      if (typeof checkout !== 'string') return refuse(checkout.refused);
+      try {
+        this.running.set(session, running + 1);
+        const head = await advertiseHead(checkout, this.env);
+        socket.end('{"connected":true}\n' + head);
+        this.log({
+          host,
+          command: 'git',
+          args: ['probe', project],
+          outcome: 'exit=0',
+          started,
+        });
+      } catch {
+        refuse('git probe could not read upstream HEAD');
+      } finally {
+        this.finished(session);
+      }
+      return;
+    }
+    const id = record.env.FACTORY_PROJECT_ID ?? 'factory';
+    if (project !== id)
+      return refuse('git remote must name the session project');
+    const checkout = this.checkoutOf(record);
+    if (typeof checkout !== 'string') return refuse(checkout.refused);
+    const role = record.env.FACTORY_AGENT_ROLE ?? record.role;
+    const env = this.environment('crewmill', record, role);
+    env.FACTORY_HOME = dirname(checkout);
+    env.FACTORY_PRODUCT_DIR = checkout;
+    env.CREWMILL_BRANCH = this.branchOf(record) ?? '';
+    env.CREWMILL_REVIEW = record.labels.review ? '1' : '0';
+    const dir = join(this.home, 'relay', host, id + '.git');
+    socket.pause();
+    this.running.set(record.id, running + 1);
+    try {
+      const child = spawn(
+        process.execPath,
+        [
+          '--experimental-strip-types',
+          fileURLToPath(new URL('./git-service.ts', import.meta.url)),
+          service,
+          dir,
+        ],
+        {
+          cwd: checkout,
+          env,
+          detached: true,
+          stdio: ['pipe', 'pipe', 'ignore'],
+        },
+      );
+      child.stdin.on('error', () => {});
+      child.stdout.on('error', () => socket.destroy());
+      const stop = () => {
+        if (child.pid)
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+          } catch {
+            /* already gone */
+          }
+      };
+      const timer = setTimeout(stop, this.timeoutMs);
+      const exit = await new Promise<number>((done) => {
+        child.once('error', () => done(127));
+        child.once('close', (code) => done(code ?? 1));
+        child.once('spawn', () => {
+          socket.write('{"connected":true}\n');
+          socket.pipe(child.stdin);
+          socket.once('close', () => {
+            child.stdin.end();
+            // Drain the pack even when the host leaves before the service ends.
+            child.stdout.unpipe(socket);
+            child.stdout.resume();
+          });
+          child.stdout.pipe(socket, { end: false });
+        });
+      });
+      clearTimeout(timer);
+      this.log({
+        host,
+        session: record.id,
+        command: 'git',
+        args: [service, id],
+        outcome: 'exit=' + exit,
+        started,
+      });
+      socket.resume();
+      socket.end();
+    } finally {
+      this.finished(record.id);
+    }
+  }
+
+  private finished(id: string) {
+    const left = (this.running.get(id) ?? 1) - 1;
+    if (left > 0) this.running.set(id, left);
+    else this.running.delete(id);
   }
 
   /** The record of the turn on `host` whose token this is, or null. */
@@ -486,7 +632,12 @@ export class Relay {
 
   /** The checkout a session's commands run in: its project's, by the spec's project ID. */
   private checkoutOf(record: SessionRecord): string | { refused: string } {
-    const project = record.env.FACTORY_PROJECT_ID;
+    return this.projectCheckout(record.env.FACTORY_PROJECT_ID);
+  }
+
+  private projectCheckout(
+    project: string | undefined,
+  ): string | { refused: string } {
     let checkout = join(this.home, 'product');
     const registry = readRegistry(this.home);
     if (project) {
@@ -685,9 +836,7 @@ export class Relay {
       throw error;
     } finally {
       rmSync(dir, { recursive: true, force: true });
-      const left = (this.running.get(record.id) ?? 1) - 1;
-      if (left > 0) this.running.set(record.id, left);
-      else this.running.delete(record.id);
+      this.finished(record.id);
     }
   }
 
