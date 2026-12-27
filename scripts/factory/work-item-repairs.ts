@@ -16,7 +16,7 @@ import { isBuilderRole } from './builders.ts';
 import { issueDecisions } from './issue-decisions.ts';
 import { withLock } from './lock.ts';
 import type { Paths } from './log.ts';
-import { current, record } from './state.ts';
+import { current } from './state.ts';
 import { parseCostBook, taskCostsPath } from './task-runner.ts';
 import {
   issueBodyDependencyLines,
@@ -106,39 +106,6 @@ export function workItemChecks(
     try {
       const { fields, id } = item;
       if (item.kind === 'issue' && item.state === 'open') {
-        const reason = fields.desk_handoff;
-        const refs =
-          typeof reason === 'string'
-            ? [...reason.matchAll(/(?:#|issue[: ]+)([1-9]\d*)/gi)].map(
-                (m) => m[1],
-              )
-            : [];
-        if (
-          typeof reason === 'string' &&
-          refs.length &&
-          !refs.includes(id) &&
-          !/\bowner\b/i.test(reason)
-        ) {
-          propose(
-            key + ' mismatched handoff',
-            key + ' desk_handoff ' + JSON.stringify(reason) + ' -> null',
-            () => {
-              const result = record(paths, (s) =>
-                s.subjects[key]?.state === 'open' &&
-                s.subjects[key]?.fields.desk_handoff === reason
-                  ? {
-                      by: 'collector:doctor',
-                      op: 'set',
-                      subject: key,
-                      fields: { desk_handoff: null },
-                      note: reason,
-                    }
-                  : { refuse: 'handoff changed' },
-              );
-              if (!result.written) throw new Error(result.reason);
-            },
-          );
-        }
         if (!fields.depends_on_unread && !fields.blocked_label) continue;
         const eligible = (now: typeof state) => {
           const target = now.subjects[key];
@@ -192,7 +159,7 @@ export function workItemChecks(
         if (
           !fields.blocked_label ||
           fields.desk_label_owned ||
-          reason ||
+          fields.desk_handoff ||
           decisions.has(id) ||
           deps.unread.length ||
           !deps.ids.length ||
