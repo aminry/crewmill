@@ -635,15 +635,16 @@ esac`,
   const lines = dry.stdout.split('\n');
   expect(lines[0]).toBe('setup --dry-run: previews only, nothing is changed');
   expect(lines).toContainEqual(
-    expect.stringMatching(/^\[1\/13\] prerequisites:/),
+    expect.stringMatching(/^\[1\/14\] prerequisites:/),
   );
-  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/13\] runtime:/));
-  expect(lines).toContain(`[3/13] project: ${createProjectStep().title}`);
+  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/14\] runtime:/));
+  expect(lines).toContain('    no remote hosts configured');
+  expect(lines).toContain(`[4/14] project: ${createProjectStep().title}`);
   expect(lines).toContain(
     '    repository acme/shop (as given): organization-owned, private',
   );
   expect(lines).toContain(
-    `[4/13] project-file: ${createProjectFileStep().title}`,
+    `[5/14] project-file: ${createProjectFileStep().title}`,
   );
   // A repository that has its project file is left alone.
   expect(lines).toContain(
@@ -652,7 +653,7 @@ esac`,
   // The installation step reads the product checkout this run names; the
   // example project's origin is no GitHub repository, so it plans nothing.
   const installation = lines.indexOf(
-    `[5/13] installation: ${createInstallationStep().title}`,
+    `[6/14] installation: ${createInstallationStep().title}`,
   );
   expect(installation).toBeGreaterThan(0);
   expect(lines.slice(installation + 1, installation + 8)).toEqual([
@@ -666,9 +667,9 @@ esac`,
     '    collect job io.github.crewmill.collect: not loaded',
     '  changes: none',
   ]);
-  expect(lines).toContainEqual(expect.stringMatching(/^\[6\/13\] accounts:/));
+  expect(lines).toContainEqual(expect.stringMatching(/^\[7\/14\] accounts:/));
   expect(lines).toContain(
-    `[7/13] github-settings: ${createGithubSettingsStep().title}`,
+    `[8/14] github-settings: ${createGithubSettingsStep().title}`,
   );
   expect(lines).toContain(
     '    repository: acme/shop (default branch: main, admin: yes)',
@@ -680,14 +681,14 @@ esac`,
     expect.stringContaining('GitHub POST repos/acme/shop/rulesets:'),
   );
   expect(lines).toContain(
-    `[8/13] merge-queue: ${createMergeQueueStep().title}`,
+    `[9/14] merge-queue: ${createMergeQueueStep().title}`,
   );
   expect(lines).toContain('    engine in use: none, queue off');
   // The lead step previews its seat commands; the dry run starts nothing
   // (the stubbed paseo refuses `run` and `workspace create`).
-  const lead = lines.indexOf(`[9/13] lead: ${createLeadStep().title}`);
+  const lead = lines.indexOf(`[10/14] lead: ${createLeadStep().title}`);
   const firstWork = lines.indexOf(
-    `[10/13] first-work: ${createFirstWorkStep().title}`,
+    `[11/14] first-work: ${createFirstWorkStep().title}`,
   );
   expect(lead).toBeGreaterThan(0);
   expect(firstWork).toBeGreaterThan(lead);
@@ -717,8 +718,8 @@ esac`,
     'role:backend, role:frontend, role:platform, role:realtime, role:design';
   // The jobs step follows the lead: the task runner's first pass runs as it
   // is loaded.
-  const jobs = lines.indexOf(`[11/13] jobs: ${createJobsStep().title}`);
-  const state = lines.indexOf(`[12/13] state: ${createStateStep().title}`);
+  const jobs = lines.indexOf(`[12/14] jobs: ${createJobsStep().title}`);
+  const state = lines.indexOf(`[13/14] state: ${createStateStep().title}`);
   expect(jobs).toBeGreaterThan(firstWork);
   expect(state).toBeGreaterThan(jobs);
   expect(lines.slice(jobs, state)).toContainEqual(
@@ -748,13 +749,13 @@ esac`,
     '  changes: none',
   ]);
   expect(lines.slice(state)).toEqual([
-    `[12/13] state: ${createStateStep().title}`,
+    `[13/14] state: ${createStateStep().title}`,
     '  detected:',
     `    project home ${home}: present`,
     `    event log ${join(home, 'events.jsonl')}: missing`,
     expect.stringMatching(/^ {4}product checkout \S+: present$/),
     '  changes: none',
-    `[13/13] verify: ${createVerifyStep().title}`,
+    `[14/14] verify: ${createVerifyStep().title}`,
     '  detected:',
     '    task runner (io.github.crewmill.recycle): not installed',
     '  changes: none',
@@ -772,6 +773,7 @@ esac`,
   expect(parsedPlan.steps.map((step) => step.id)).toEqual([
     'prerequisites',
     'runtime',
+    'hosts',
     'project',
     'project-file',
     'installation',
@@ -825,6 +827,11 @@ esac`,
   expect(planned('first-work')).toMatchObject({ questions: [], changes: [] });
   expect(planned('state')).toMatchObject({ questions: [], changes: [] });
   // No task runner is installed in this world, so verify asks nothing.
+  expect(planned('hosts')).toMatchObject({
+    questions: [],
+    changes: [],
+    approval: null,
+  });
   expect(planned('verify')).toMatchObject({ questions: [], changes: [] });
   expect(parsedPlan.answers).toEqual({});
   expect(run('--plan').status).toBe(2);

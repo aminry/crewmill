@@ -150,6 +150,7 @@ export function approvalReason(
   step: SetupStep,
   changes: readonly Change[] | null,
 ): string | undefined {
+  if (step.id === 'hosts' && changes?.length === 0) return undefined;
   if (step.approval) return step.approval;
   if (changes?.some((change) => change.kind === 'launchd'))
     return 'installs or switches launchd jobs';

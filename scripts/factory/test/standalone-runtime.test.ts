@@ -1,3 +1,5 @@
+import { remoteCandidates } from '../remote-workspace-sweep.ts';
+import { createWorkspaceStore } from '../runtime/standalone/workspaces.ts';
 import { handler } from '../runner-daemon.ts';
 import type { Call as RemoteCall } from '../runtime/standalone/ssh.ts';
 // The standalone runtime core (docs/plans/easy-setup-and-runtimes.md, "The
@@ -18,6 +20,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  truncateSync,
   watch,
   writeFileSync,
 } from 'node:fs';
@@ -1344,6 +1347,72 @@ describe('the standalone runtime', () => {
     );
   });
 
+  test('an archived claim with no CLI settles on recovery and cannot start again', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: { folder: t.work },
+      prompt: 'hello',
+    }).id!;
+    t.store.claim(id, 1);
+    runtime.archive(id, { force: true });
+    expect(runtime.workspace.list()).toHaveLength(1);
+    let unknown = true;
+    const supervisor = new Supervisor({
+      home: t.home,
+      env: t.env,
+      say: (line) => t.lines.push(line),
+      groupLeaders: () => {
+        if (unknown) throw new Error('listing unavailable');
+        return [];
+      },
+    });
+    supervisor.tick();
+    expect(runtime.workspace.list()).toHaveLength(1);
+    expect(t.store.turnMessages(id, 1)).toHaveLength(1);
+    unknown = false;
+    supervisor.tick();
+    expect(t.store.turnMessages(id, 1)).toEqual([]);
+    expect(runtime.workspace.list()).toEqual([]);
+    expect(t.store.claim(id, 1)).toEqual([]);
+    expect(t.store.inbox(id)).toHaveLength(1);
+    expect(existsSync(t.work)).toBe(true);
+  });
+
+  test('a failed spawn releases an archived claim even when turns are held', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: { folder: t.work },
+      prompt: 'hello',
+    }).id!;
+    const supervisor = new Supervisor({
+      home: t.home,
+      env: t.env,
+      command: () => join(t.root, 'no-such-cli'),
+      say: (line) => t.lines.push(line),
+    });
+    const claim = supervisor.store.claim;
+    vi.spyOn(supervisor.store, 'claim').mockImplementationOnce((session, n) => {
+      const messages = claim(session, n);
+      runtime.archive(id, { force: true });
+      expect(runtime.workspace.list()).toHaveLength(1);
+      return messages;
+    });
+    supervisor.tick();
+    expect(t.store.read(id)).toMatchObject({
+      status: 'archived',
+      held: expect.stringMatching(/could not start/),
+    });
+    expect(t.store.inbox(id)).toHaveLength(1);
+    expect(runtime.workspace.list()).toEqual([]);
+    expect(existsSync(t.work)).toBe(true);
+  });
+
   test('an archive between spawn and recording the pid stops the CLI on the next tick', async () => {
     const t = setup();
     const runtime = t.runtime();
@@ -1361,7 +1430,7 @@ describe('the standalone runtime', () => {
         // Both reads let the old wait finish before this write published
         // the PID between the wait and the assertion (issue 523).
         expect(t.store.read(id).turn).toBeUndefined();
-        expect(runtime.workspace.list()).toEqual([]);
+        expect(runtime.workspace.list()).toHaveLength(1);
         expect(existsSync(t.work)).toBe(true);
         return update(session, change);
       },
@@ -1375,8 +1444,13 @@ describe('the standalone runtime', () => {
     expect(t.store.read(id).turn?.stopping?.why).toBe('archived');
     // The command line disappears on exit, but kill(pid, 0) can still see
     // the child until Node reaps it on a later event loop turn.
-    await until(supervisor, () => !t.store.read(id).turn && !alive(turn.pid));
+    await until(supervisor, () => {
+      if (alive(turn.pid)) expect(runtime.workspace.list()).toHaveLength(1);
+      return !t.store.read(id).turn && !alive(turn.pid);
+    });
     expect(alive(turn.pid)).toBe(false);
+    expect(runtime.workspace.list()).toEqual([]);
+    expect(existsSync(t.work)).toBe(true);
     expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
       /turn 1 started \(pid \d+\)\n.*turn 1: archived, SIGTERM/,
     );
@@ -1434,6 +1508,52 @@ describe('standalone workspaces', () => {
     );
     return { repo, git };
   }
+
+  test('a clean worktree survives a claimed start until the archived CLI exits', async () => {
+    const t = setup();
+    const { repo, git } = repository(t.root);
+    const runtime = t.runtime();
+    const tree = runtime.workspace.create({
+      isolation: 'worktree',
+      path: repo,
+      branch: 'task/start',
+      base: 'main',
+      slug: 'task-start',
+      title: 'Start',
+    });
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: tree.id!,
+      prompt: 'SLEEP',
+    }).id!;
+    const supervisor = t.supervisor();
+    const update = supervisor.store.update;
+    vi.spyOn(supervisor.store, 'update').mockImplementationOnce(
+      (session, change) => {
+        expect(() => runtime.archive(id)).toThrow(/archive it with force/);
+        expect(t.store.read(id).status).not.toBe('archived');
+        runtime.archive(id, { force: true });
+        runtime.archive(id);
+        expect(() => runtime.delete(id)).toThrow(/running turn 1/);
+        expect(() => runtime.workspace.archive(tree.id!)).toThrow(
+          /used by session/,
+        );
+        expect(git('worktree', 'list')).toContain(tree.cwd);
+        return update(session, change);
+      },
+    );
+    supervisor.tick();
+    const pid = t.store.read(id).turn!.pid;
+    expect(alive(pid)).toBe(true);
+    expect(existsSync(tree.cwd!)).toBe(true);
+    await until(supervisor, () => {
+      if (alive(pid)) expect(existsSync(tree.cwd!)).toBe(true);
+      return !t.store.read(id).turn && !alive(pid);
+    });
+    expect(git('worktree', 'list')).not.toContain(tree.cwd);
+    expect(existsSync(tree.cwd!)).toBe(false);
+  });
 
   test('archive removes a clean worktree with git worktree remove and keeps a dirty one with a reason', async () => {
     const t = setup();
@@ -1942,7 +2062,205 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     providers: ['claude'],
   };
 
-  test('remote placement: unlisted as invalid, listed sessions retry SSH and workspace creation is refused', () => {
+  test('places a worktree on its runner and settles it after the last user, keeping dirty changes', () => {
+    const t = setup();
+    writeInstallationSettings(
+      t.home,
+      { runtime: 'standalone', hosts: [buildHost] },
+      t.env,
+    );
+    const home = join(t.root, 'runner');
+    const invoke = handler(home);
+    let offline = false;
+    let drop = false;
+    const repo = join(home, 'checkouts', 'factory');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args: string[]) => {
+      const result = spawnSync('git', ['-C', repo, ...args], {
+        encoding: 'utf8',
+      });
+      if (result.status !== 0) throw Error(result.stderr);
+    };
+    git('init', '-q', '-b', 'main');
+    git(
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.com',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'first',
+    );
+    git('remote', 'add', 'origin', 'crewmill::factory');
+    const runtime = createStandaloneRuntime({
+      home: t.home,
+      run: realRunner,
+      env: t.env,
+      remoteCall: () => (request) => {
+        if (offline) throw Error('offline');
+        if (request.op === 'remove' && drop) {
+          invoke(request);
+          throw Error('lost response');
+        }
+        if (request.op === 'git' && request.args[0] === 'fetch') {
+          expect(request.token).toBeTruthy();
+          expect(request.cwd).toBe(repo);
+          expect(request.args[2]).toBe('origin');
+          // The relay test exercises the real remote helper. Supply its upstream locally here.
+          return invoke({
+            ...request,
+            args: ['fetch', repo, request.args[3]!],
+          });
+        }
+        return invoke(request);
+      },
+    });
+    const spec = {
+      host: buildHost.name,
+      isolation: 'worktree' as const,
+      path: '/installation-only',
+      base: 'origin/main',
+      branch: 'topic',
+      slug: 'work',
+    };
+    const ws = runtime.workspace.create(spec);
+    const cwd = join(home, 'worktrees', 'work');
+    expect(runtime.workspace.list()).toEqual([
+      expect.objectContaining({ cwd, host: buildHost.name }),
+    ]);
+    const session = () =>
+      runtime.start({
+        host: buildHost.name,
+        role: 'reviewer',
+        entry,
+        workspace: ws.id!,
+        prompt: 'review',
+      }).id!;
+    const first = session();
+    const second = session();
+    expect(t.store.read(first)).toMatchObject({
+      cwd,
+      workspaceId: ws.id,
+      host: buildHost.name,
+    });
+    expect(() =>
+      runtime.start({
+        role: 'reviewer',
+        entry,
+        workspace: ws.id!,
+        prompt: 'review',
+      }),
+    ).toThrow('another host');
+    const local = runtime.start({
+      role: 'reviewer',
+      entry,
+      workspace: cwd,
+      prompt: 'local review',
+    }).id!;
+    expect(t.store.read(local)).not.toHaveProperty('host');
+    runtime.archive(first);
+    expect(existsSync(cwd)).toBe(true);
+    writeFileSync(join(cwd, 'dirty'), 'changed');
+    runtime.archive(second);
+    expect(t.store.read(second).workspaceKept?.reason).toContain('dirty');
+    expect(existsSync(join(cwd, 'dirty'))).toBe(true);
+    rmSync(join(cwd, 'dirty'));
+    offline = true;
+    runtime.archive(second);
+    expect(existsSync(cwd)).toBe(true);
+    expect(runtime.workspace.list()).toHaveLength(1);
+    offline = false;
+    drop = true;
+    runtime.archive(second);
+    expect(existsSync(cwd)).toBe(false);
+    expect(runtime.workspace.list()).toHaveLength(1);
+    drop = false;
+    runtime.archive(second);
+    expect(existsSync(cwd)).toBe(false);
+    expect(runtime.workspace.list()).toEqual([]);
+    // A lost reply after add can leave a clean worktree with no record.
+    const orphan = join(home, 'worktrees', 'orphan');
+    const dirty = join(home, 'worktrees', 'dirty');
+    for (const folder of [orphan, dirty])
+      git('worktree', 'add', '--detach', folder, 'main');
+    writeFileSync(join(dirty, 'change'), 'keep');
+    const scratch = join(home, 'scratch');
+    const old = join(scratch, 'old');
+    const recent = join(scratch, 'recent');
+    const checkout = join(scratch, 'checkout');
+    const lines: string[] = [];
+    let dirtyAtRemoval = false;
+    const candidates = remoteCandidates(
+      t.home,
+      t.store,
+      createWorkspaceStore({ home: t.home, run: realRunner, env: t.env }),
+      new Date(),
+      (line) => lines.push(line),
+      () => (req) =>
+        req.op === 'scratch'
+          ? {
+              worktrees: [orphan, dirty],
+              scratch: [
+                { path: old, newest: 1 },
+                { path: recent, newest: Date.now() },
+                { path: checkout, newest: 0, keep: 'holds a git checkout' },
+              ],
+            }
+          : req.op === 'remove' && dirtyAtRemoval
+            ? { removed: false, dirty: true }
+            : invoke(req),
+      () => '',
+    );
+    expect(candidates.map((one) => JSON.parse(one.key)[1])).toEqual([
+      old,
+      orphan,
+    ]);
+    expect(lines.join(' ')).toMatch(
+      /changed in the last 24 h.*holds a git checkout.*uncommitted changes/,
+    );
+    const remove = candidates[1]!.remove;
+    const owner = runtime.start({
+      host: buildHost.name,
+      role: 'reviewer',
+      entry,
+      workspace: orphan,
+      prompt: 'review',
+    }).id!;
+    expect(remove).toThrow('now owned');
+    runtime.archive(owner);
+    const oldHead = spawnSync('git', ['-C', orphan, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).stdout.trim();
+    const commit = spawnSync('git', [
+      '-C',
+      orphan,
+      '-c',
+      'user.name=test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '--allow-empty',
+      '-qm',
+      'moved',
+    ]);
+    expect(commit.status).toBe(0);
+    expect(remove).toThrow('changed');
+    expect(existsSync(orphan)).toBe(true);
+    expect(
+      spawnSync('git', ['-C', orphan, 'switch', '--detach', oldHead]).status,
+    ).toBe(0);
+    dirtyAtRemoval = true;
+    expect(remove).toThrow('worktree became dirty');
+    expect(existsSync(orphan)).toBe(true);
+    dirtyAtRemoval = false;
+    remove();
+    expect(existsSync(orphan)).toBe(false);
+    expect(existsSync(dirty)).toBe(true);
+  });
+
+  test('remote placement: unlisted as invalid, listed sessions retry SSH and local isolation is refused', () => {
     const t = setup();
     const runtime = t.runtime();
     const spec = {
@@ -2612,6 +2930,126 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
       await sleep(25);
     }
     expect(t.store.read(other).lastTurn?.outcome).toBe('completed');
+  });
+
+  test('six turns share a host after an outage and a large backlog survives the base grace across a restart', () => {
+    const t = setup();
+    writeInstallationSettings(
+      t.home,
+      { runtime: 'standalone', hosts: [{ ...buildHost, maxTurns: 6 }] },
+      t.env,
+    );
+    const ids = Array.from(
+      { length: 6 },
+      (_, i) =>
+        t.runtime().start({
+          role: 'reviewer',
+          entry,
+          workspace: t.work,
+          prompt: `turn ${i}`,
+          host: buildHost.name,
+        }).id!,
+    );
+    const large = ids[0]!;
+    const slow = ids[1]!;
+    let now = new Date();
+    let offline = true;
+    // Scale all byte counts by 1024 to exercise a 200 MiB backlog cheaply.
+    const size = 200 * 1024;
+    const output = Buffer.alloc(size, 32);
+    output.write(
+      '{"type":"result","subtype":"success","is_error":false,"result":"done"}',
+      size - 90,
+    );
+    output[size - 91] = 10;
+    const call: RemoteCall = (request) => {
+      switch (request.op) {
+        case 'hello':
+          return { version: 1, home: t.work };
+        case 'start':
+          return { pid: 100 };
+        case 'batch':
+          if (offline) throw Error('offline');
+          return request.turns.map((cursor) => {
+            if (cursor.turn.session === slow) {
+              return {
+                ...cursor,
+                data: {
+                  running: false,
+                  output: 'IA==',
+                  outputSize: cursor.output === 0 ? size : 2 * size,
+                  stderr: '',
+                  stderrSize: 0,
+                },
+              };
+            }
+            const busy = cursor.turn.session === large;
+            return {
+              ...cursor,
+              data: {
+                running: !busy,
+                output: busy
+                  ? output
+                      .subarray(cursor.output, cursor.output + cursor.limit!)
+                      .toString('base64')
+                  : '',
+                outputSize: busy ? size : 0,
+                stderr: '',
+                stderrSize: 0,
+              },
+            };
+          });
+      }
+      throw Error('unexpected request');
+    };
+    const tick = () =>
+      new Supervisor({
+        remoteLimits: {
+          pollBytes: 2048,
+          chunkMinBytes: 64,
+          chunkMaxBytes: 1024,
+        },
+        home: t.home,
+        now: () => now,
+        say: () => {},
+        remoteCall: () => call,
+      }).tick();
+    tick();
+    now = new Date(now.getTime() + 60_000);
+    offline = false;
+    tick();
+    const exited = now.getTime();
+    expect(t.store.read(large).turn?.exitedAt).toBe(now.toISOString());
+    // A second outage after the base grace still gets the saved allowance.
+    offline = true;
+    now = new Date(exited + 16 * 60_000);
+    tick();
+    expect(t.store.read(large).turn?.n).toBe(1);
+    expect(t.store.read(large).held).toBeUndefined();
+    offline = false;
+    // Skip ahead to the last two polls at the six-turn rate.
+    const path = join(t.store.turnPath(large, 1), 'output.jsonl');
+    const share = Math.floor(2048 / 12);
+    expect(statSync(path).size).toBe(share);
+    truncateSync(path, size - 2 * share);
+    now = new Date(exited + Math.floor(size / share) * 1000);
+    tick();
+    expect(t.store.read(large).turn?.n).toBe(1);
+    now = new Date(now.getTime() + 1000);
+    tick();
+    expect(statSync(path).size).toBe(size);
+    expect(t.store.read(large).held).toBeUndefined();
+    expect(t.store.read(large).lastTurn?.outcome).toBe('completed');
+
+    // The slow runner doubles its claim after exit and sends a byte a poll.
+    const end = exited + Math.ceil((size - 1) / 64) * 2000;
+    now = new Date(end - 1);
+    tick();
+    expect(t.store.read(slow).turn?.n).toBe(1);
+    now = new Date(end);
+    tick();
+    expect(t.store.read(slow).lastTurn?.outcome).toBe('lost');
+    expect(t.store.read(slow).held).toContain('stopped waiting');
   });
 
   test('a host that never finishes handing over an ended turn holds it after the drain grace, which a restart does not renew', () => {

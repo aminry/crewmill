@@ -9,6 +9,7 @@
 // is a provider CLI in its own process group (spawned `detached`), with its
 // output going straight to files in the session's turn folder, found again by
 // its pid, checked against its command line.
+import type { FolderReading, Removal } from '../../runner-folders.ts';
 import { execFileSync, spawn } from 'node:child_process';
 import { closeSync, openSync } from 'node:fs';
 import { join } from 'node:path';
@@ -100,7 +101,7 @@ export interface TurnHost {
    * a stopped CLI once the grace period has passed, whatever its CLI did.
    * A remote host also answers `missing` for a turn its runner does not know,
    * `unavailable` for one it could not read, `draining` for a CLI that has
-   * ended with output still to hand over, and `output-cap` or `stderr-cap`
+   * ended with the byte count of its larger remaining stream, and `output-cap` or `stderr-cap`
    * for a turn whose stream passed its cap (remote-limits.ts).
    */
   poll(
@@ -108,7 +109,7 @@ export interface TurnHost {
   ): (
     | boolean
     | 'missing'
-    | 'draining'
+    | { draining: number }
     | 'unavailable'
     | 'output-cap'
     | 'stderr-cap'
@@ -124,7 +125,14 @@ export interface TurnHost {
   /** The process group leaders whose command line names a session's folder (adoption); throws when it cannot tell. */
   leaders(session: string): number[];
   /** Git in a clone or worktree there. */
-  git(cwd: string, args: readonly string[]): RunResult;
+  git(cwd: string, args: readonly string[], token?: string): RunResult;
+  /** A remote runner reports evidence. The installation applies its retention policy. */
+  scratchEntries?(skip?: (reason: string) => void): {
+    scratch: FolderReading[];
+    worktrees: string[];
+  };
+  /** Revalidate the installation's choice on the runner before deleting. */
+  remove?(item: Removal): void | 'dirty';
 }
 
 /**
@@ -311,6 +319,9 @@ function exists(pid: number): boolean {
 export const STOP_GRACE_MS = 10_000;
 
 export interface LocalTurnHostOptions {
+  /** A local supervisor settles the cwd itself, so wait for its child to
+   * be reaped. A remote runner reports CLI liveness to its caller. */
+  waitForExit?: boolean;
   /** The installation's session store: the local host's paths are its folders. */
   store: Pick<SessionStore, 'folder' | 'mcpConfigPath' | 'turnPath'>;
   /** The environment turns start from; the session's own variables go on top. */
@@ -340,6 +351,9 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
    * to another process by now.
    */
   const seen = new Set<number>();
+  // A child can lose its command line on exit before Node reaps it.
+  // Keep its workspace until the exit event confirms it is gone.
+  const children = new Map<number, string>();
   /**
    * Processes below a stopped turn's CLI that SIGTERM reached, each with its
    * start time: a tool may ignore SIGTERM after its CLI has exited and been
@@ -424,8 +438,13 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
         child.on('error', () => {});
         child.unref();
         if (!child.pid) return { error: '' };
-        seen.add(child.pid);
-        return { pid: child.pid };
+        const pid = child.pid;
+        if (options.waitForExit) {
+          children.set(pid, launch.session);
+          child.once('exit', () => children.delete(pid));
+        }
+        seen.add(pid);
+        return { pid };
       } catch (error) {
         return { error: (error as Error).message };
       } finally {
@@ -436,6 +455,7 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
     poll(turns) {
       killLeftovers();
       return turns.map((turn) => {
+        if (children.get(turn.pid) === turn.session) return true;
         // Alive and still that CLI, whose command line names a file in the
         // session's folder (every adapter's turn does: Claude Code's MCP
         // config, Codex's last message, Antigravity's log), since a

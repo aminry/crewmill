@@ -75,6 +75,8 @@ export interface ActiveTurn {
    * the drain grace to hand the rest over (remote-limits.ts).
    */
   exitedAt?: string;
+  /** Fixed at first exit, before later polls can change the reported sizes. */
+  drainGraceMs?: number;
 }
 
 export interface EndedTurn {
@@ -437,9 +439,10 @@ export function createSessionStore(options: SessionStoreOptions) {
         lockPath(id),
         () => {
           const record = store.read(id);
-          if (record.status !== 'archived' || record.turn)
+          const active = store.activeTurn(record);
+          if (record.status !== 'archived' || active !== undefined)
             throw new RuntimeError(
-              `session ${id} is ${record.turn ? `running turn ${record.turn.n}` : record.status}; only an archived session whose turn has ended is deleted`,
+              `session ${id} is ${active !== undefined ? `running turn ${active}` : record.status}; only an archived session whose turn has ended is deleted`,
               { reason: 'invalid-shape' },
             );
           rmSync(folder(id), { recursive: true, force: true });
@@ -505,19 +508,34 @@ export function createSessionStore(options: SessionStoreOptions) {
      * exactly one turn.
      */
     claim(id: string, n: number): InboxMessage[] {
-      const target = join(turnPath(id, n), 'messages');
-      mkdirSync(target, { recursive: true, mode: 0o700 });
-      const taken: InboxMessage[] = [];
-      for (const { file, message } of store.inbox(id)) {
-        try {
-          renameSync(join(inboxPath(id), file), join(target, file));
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-          throw error;
-        }
-        taken.push(message);
-      }
-      return deliveryOrder(taken);
+      // Archive checks the claim under this same lock. If it won, even a
+      // supervisor with an older snapshot must leave the inbox alone.
+      return withLock(
+        lockPath(id),
+        () => {
+          const current = store.read(id);
+          if (
+            current.status === 'archived' ||
+            current.turn ||
+            current.turns + 1 !== n
+          )
+            return [];
+          const target = join(turnPath(id, n), 'messages');
+          mkdirSync(target, { recursive: true, mode: 0o700 });
+          const taken: InboxMessage[] = [];
+          for (const { file, message } of store.inbox(id)) {
+            try {
+              renameSync(join(inboxPath(id), file), join(target, file));
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+              throw error;
+            }
+            taken.push(message);
+          }
+          return deliveryOrder(taken);
+        },
+        { timeoutMs: 10_000 },
+      );
     },
 
     /**
@@ -559,6 +577,14 @@ export function createSessionStore(options: SessionStoreOptions) {
           ({ message }) => message,
         ),
       );
+    },
+
+    /** Claimed messages protect the cwd until the supervisor publishes the
+     * turn or confirms no CLI runs. Waiting inbox messages alone do not. */
+    activeTurn(record: SessionRecord): number | undefined {
+      if (record.turn) return record.turn.n;
+      const n = record.turns + 1;
+      return store.turnMessages(record.id, n).length ? n : undefined;
     },
 
     /**

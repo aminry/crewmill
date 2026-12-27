@@ -131,6 +131,15 @@ export function createStandaloneRuntime(
   const workspaces = createWorkspaceStore({
     home: options.home,
     run: options.run,
+    remote(name) {
+      const config = listedHost(readInstallationSettings(options.home), name);
+      if (!config) return undefined;
+      return sshHost(
+        name,
+        sessions,
+        options.remoteCall?.(config) ?? sshCall(options.home, config, env),
+      );
+    },
     env,
     now,
   });
@@ -170,6 +179,7 @@ export function createStandaloneRuntime(
 
   const placeWorkspace = (
     workspace: string | NewLocalWorkspace,
+    target: string,
   ): { cwd: string; workspaceId?: string } => {
     if (typeof workspace !== 'string') {
       // A new local workspace on the folder, opened with the session.
@@ -181,11 +191,14 @@ export function createStandaloneRuntime(
     }
     if (/^ws-[0-9a-f]{12}$/.test(workspace)) {
       const record = workspaces.read(workspace);
+      if (hostOf(record) !== target)
+        refuse('workspace belongs to another host');
       if (record.archivedAt) refuse(`workspace ${workspace} is archived`);
       return { cwd: record.cwd, workspaceId: record.id };
     }
     if (!isAbsolute(workspace))
       refuse('a session needs a standalone workspace ID or an absolute folder');
+    if (target !== LOCAL_HOST) return { cwd: workspace };
     if (!existsSync(workspace) || !statSync(workspace).isDirectory())
       refuse(`${workspace} is not a folder`);
     // The real path, as workspace folders are kept, so a session in one is found by its folder.
@@ -193,13 +206,11 @@ export function createStandaloneRuntime(
   };
 
   /**
-   * A spec's host: `local`, or one installation-settings.json lists, where
-   * this runtime cannot run turns or open workspaces until it has a turn host
-   * for it (docs/plans/remote-runtime.md, "The turn-host seam"), so it is
-   * refused rather than run on this host.
+   * Check placement before touching a folder. A runner can add a linked
+   * worktree, while a new local workspace requires an installation folder.
    */
   const checkHost = (
-    spec: { host?: string },
+    spec: { host?: string; isolation?: string },
     what: 'sessions' | 'workspaces',
   ) => {
     const host = hostOf(spec);
@@ -214,7 +225,7 @@ export function createStandaloneRuntime(
       refuse(
         `no host ${JSON.stringify(host)} is listed in ${INSTALLATION_SETTINGS_FILE}`,
       );
-    if (what === 'sessions') return;
+    if (what === 'sessions' || spec.isolation === 'worktree') return;
     throw new RuntimeError(
       `the standalone runtime cannot run ${what} on host ${host} yet: it runs them only on this installation's host (${LOCAL_HOST})`,
       { reason: 'not-implemented' },
@@ -272,7 +283,17 @@ export function createStandaloneRuntime(
     const filesRefusal = sharedFilesRefusal(spec.files);
     if (filesRefusal) refuse(filesRefusal);
     if (hostOf(spec) !== LOCAL_HOST) {
-      if (typeof spec.workspace !== 'string' || !isAbsolute(spec.workspace))
+      if (
+        typeof spec.workspace === 'string' &&
+        /^ws-[0-9a-f]{12}$/.test(spec.workspace)
+      ) {
+        const workspace = workspaces.read(spec.workspace);
+        if (workspace.archivedAt || hostOf(workspace) !== hostOf(spec))
+          refuse('workspace unavailable on this host');
+      } else if (
+        typeof spec.workspace !== 'string' ||
+        !isAbsolute(spec.workspace)
+      )
         refuse('remote session requires an absolute runner folder');
     } else if (typeof spec.workspace !== 'string') {
       const { folder } = spec.workspace;
@@ -283,7 +304,10 @@ export function createStandaloneRuntime(
       )
         refuse(`a new local workspace needs an absolute folder: ${folder}`);
     } else if (/^ws-[0-9a-f]{12}$/.test(spec.workspace)) {
-      if (workspaces.read(spec.workspace).archivedAt)
+      const workspace = workspaces.read(spec.workspace);
+      if (hostOf(workspace) !== LOCAL_HOST)
+        refuse('workspace belongs to another host');
+      if (workspace.archivedAt)
         refuse(`workspace ${spec.workspace} is archived`);
     } else if (!isAbsolute(spec.workspace))
       refuse('a session needs a standalone workspace ID or an absolute folder');
@@ -351,10 +375,7 @@ export function createStandaloneRuntime(
 
     start(spec: SessionSpec): StartedSession {
       const { labels, sessionEnv } = checkStart(spec);
-      const place =
-        hostOf(spec) === LOCAL_HOST
-          ? placeWorkspace(spec.workspace)
-          : { cwd: spec.workspace as string, workspaceId: undefined };
+      const place = placeWorkspace(spec.workspace, hostOf(spec));
       const at = now().toISOString();
       const record: SessionRecord = {
         version: 1,
@@ -503,20 +524,21 @@ export function createStandaloneRuntime(
       id: string,
       archiveOptions: { force?: boolean; keepWorkspace?: boolean } = {},
     ): void {
-      const record = session(id);
-      if (record.status !== 'archived') {
-        if (record.turn) {
-          if (!archiveOptions.force)
-            refuse(
-              `session ${id} is running turn ${record.turn.n}; archive it with force to stop the turn`,
-            );
-        }
-      }
+      session(id);
+      let firstArchive = false;
+      let stopping = false;
       // The supervisor stops a running turn of an archived session, so the
       // turn's CLI is checked and its tools tracked in one place. Archiving
       // again without keepWorkspace settles a workspace an earlier archive kept.
       const at = now().toISOString();
       sessions.update(id, (current) => {
+        firstArchive = current.status !== 'archived';
+        const n = sessions.activeTurn(current);
+        stopping = n !== undefined;
+        if (firstArchive && stopping && !archiveOptions.force)
+          refuse(
+            `session ${id} is running turn ${n}; archive it with force to stop the turn`,
+          );
         const next: SessionRecord = {
           ...current,
           status: 'archived',
@@ -526,10 +548,10 @@ export function createStandaloneRuntime(
         else delete next.keepWorkspace;
         return next;
       });
-      if (record.status !== 'archived')
+      if (firstArchive)
         sessions.log(
           id,
-          `${record.turn ? 'archived; its turn is stopping' : 'archived'}${archiveOptions.keepWorkspace ? '; its workspace stays' : ''}`,
+          `${stopping ? 'archived; its turn is stopping' : 'archived'}${archiveOptions.keepWorkspace ? '; its workspace stays' : ''}`,
         );
       // With a turn still stopping, the supervisor settles the workspace when it ends.
       settleArchivedWorkspace(sessions, workspaces, id);

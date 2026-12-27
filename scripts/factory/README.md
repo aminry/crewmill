@@ -99,6 +99,8 @@ crewmill goal check <owner/repo>#<pr> [--dry-run] | <plan.md>  check a design pu
 crewmill goal approve <goal> [--design <pr>] [--dry-run]  approve the goal's design pull request at its current head, recorded on the goal issue: from the owner's shell it approves; from the lead's session it asks the owner on the dashboard, and records the approval once the owner answers with their passkey
 crewmill goal file <goal> [--yes]  show the issues the approved design head files, and with --yes file one issue per task under the goal (labels, Depends on lines, a marker per task), so a second run files only what is missing
 crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
+crewmill hosts install <name>   install or upgrade a remote runner and report the manual steps
+crewmill hosts trust <name> <SHA256:fingerprint>   pin a verified SSH host key
 crewmill hosts [list] [--json]  the hosts sessions may run on: this installation's own (local) and each remote host installation-settings.json lists, with its turn cap, roles, providers and limits (changes nothing)
 crewmill inbox [answer <slug> <answer> [<other text>]]  list open owner questions or record a shell answer
 crewmill init <owner/repo>
@@ -338,7 +340,7 @@ The reason is the factory's own words for the kind of difference the gate names,
 A refusal whose reviewer has since approved the head itself is left out.
 The note is best effort: the carry check is read once, when the notice goes out, so a check the gate finishes after CI turns green is not in that notice and no second notice follows; `crewmill status` still shows it.
 Wait for this notice before requesting final review.
-The `Contract runs` line of `crewmill status` shows how many approved heads and queue drafts await suites, the longest wait from the first eligible listing, reruns caused by starvation and the measured failure rate under load ([Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)).
+The `Contract runs` line of `crewmill status` shows how many approved heads and queue drafts await suites, the longest wait from the first eligible listing, reruns caused by starvation and the number of starved suites among the last 20 measured runs at any load ([Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)).
 A due or running suite takes priority over fresh builder sessions, local contract suites and builder Vitest starts through a lock per lane in the shared scratch root.
 While the installation runs the contract suites (`contract-runs.on` in the factory project's home, [Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)), the same pass reads their results for each open factory pull request's current head from that project's `contract-runs.json` (`contract-notices.ts`), with no GitHub read.
 When a suite failed on the head, the live builder that owns the pull request hears once per head which `Contract: project <n>` failed and why, the first test Vitest reported failing and the run's log in `contract-runs/` of that home, since the merge job refuses the head until every suite passes.
@@ -1141,6 +1143,8 @@ A step that waits during `apply` (for a queue to empty, or a pull request's chec
 
 The registered steps run in this order:
 `prerequisites` checks the system (macOS, or Linux whose systemd user manager answers, found at `/run/user/<uid>` when XDG_RUNTIME_DIR is unset), Git, the Node version in `.nvmrc`, pnpm (asked from the factory checkout, whose `package.json` pins the version Corepack runs), Python 3 and `gh` (with its login and scopes), reporting each missing tool's install command and running install commands only with `--yes`;
+`hosts` checks the remote runner accounts, previews each needed installation and the relay job for approval and verifies the result (see "Remote hosts" below).
+With no hosts it reports that in a single line and moves on without a change, question or approval.
 `runtime` detects Paseo and its daemon alongside the `claude`, `codex`, `agy` and `gemini` CLIs, their login status, whether the standalone adapter knows their version and whether it refuses to run one on this Mac, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), records `runtime` in `installation-settings.json` in the installation home, and, when Paseo runs the sessions, warns which of the operator's own MCP servers they would load ("Paseo and the operator's MCP servers" below);
 `project` names the repository and reports what GitHub says about it;
 `project-file` leaves an existing project file alone, or writes a starter one and opens the onboarding pull request;
@@ -1462,6 +1466,62 @@ The list is `hosts` in `installation-settings.json`, checked against `runtime/in
 - `crewmill hosts` (`hosts-command.ts`) lists `local` with its turn cap and each listed host with its cap, roles, providers and limits, or `--json` the same; with no hosts it says every session runs on `local`.
 - A setup write of the runtime keeps the listed hosts, and the `runtime` step does not offer Paseo while any are listed.
 
+#### Installing a remote runner
+
+1. As the operator, use a dedicated non-root account on a Linux or macOS host with Git, Node 24, pnpm and lsof on its non-interactive SSH PATH.
+   On Linux check `systemctl --user show --property=Version` as that account, and on macOS sign in to the account's desktop for its launchd domain.
+   The installer uses the user scheduler without sudo.
+   Check the host's SSH policy with its operator first.
+   It needs Unix socket forwarding back to the installation, with TCP forwarding and local forwarding disabled for this account.
+2. Make an installation-only identity with `ssh-keygen -t ed25519 -f ~/.ssh/runner-build` and set `User`, `IdentityFile ~/.ssh/runner-build` and `IdentitiesOnly yes` for the configured SSH destination.
+   From the host console copy the installation release's `scripts/factory/runner-ssh.mjs` into the dedicated account's `~/.ssh/runner-ssh.mjs`.
+   Give that account this line in `~/.ssh/authorized_keys`, replacing the public key placeholder with the contents of `runner-build.pub` and `default` with the installation name if named.
+   Use an absolute Node path when SSH's PATH needs it.
+
+   ```text
+   restrict,port-forwarding,command="node .ssh/runner-ssh.mjs default" <installation public key>
+   ```
+
+   This fixed entry point accepts the runner call, release installation and checks only.
+   The key needs permission to forward the relay's Unix socket, hence `port-forwarding` after `restrict`.
+   Keep the bootstrap and the account off the turn's ordinary PATH.
+
+3. Run `crewmill setup --only hosts --dry-run` and compare the proposed SHA256 fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the host console.
+   Only after they match, run the printed `crewmill hosts trust <name> <fingerprint>` and repeat setup.
+   The command scans again and records only that fingerprint's matching public key under the installation's `hosts/known_hosts`.
+   A changed key fails the doctor even when the relay has an open connection.
+   Check the change independently and repeat the trust command to replace that destination's pin.
+4. Apply the hosts step or run `crewmill hosts install <name>` with the installation's relay job on (`bash scripts/factory/relay/install.sh on` in the installation's app).
+   It sends a Git archive of the installation release and only that host's scheduler and disk limits to the forced command.
+   The runner installs production dependencies with the release's frozen lockfile and no lifecycle scripts.
+   Linux uses systemd user service CPUQuota, Nice and MemoryMax, macOS the launch agent's Nice.
+   Sign in to each listed provider separately on the dedicated account as the report directs.
+   Keep the GitHub login and installation credentials on the installation.
+5. Run `crewmill doctor` to see the SSH user, forced command, tools, scheduler, release, protocol, relay clients, provider logins and disk limits.
+   The round trip and Git check use the forwarded socket.
+   The installation issues a 60-second grant for this host and the first enabled project, or `factory` on an installation with no registry.
+   The check receives the grant on SSH standard input and gives it to the installed helper in the Git subprocess environment alone.
+   It runs `git ls-remote crewmill::<project-id> HEAD` and reports the result without printing the grant or a ref.
+
+After a successful install, the relay compares the release and scheduler limits with its installation receipt every 30 seconds.
+A new release goes beside the last one.
+The daemon serializes its idle check with turn launches and defers while any turn runs or its state is uncertain.
+If loading a new job fails or its daemon never answers, the installer tries the previous release with its saved limits.
+A silent or unreadable job stops automatic updates.
+After an interrupted installation or failed rollback, an operator can run `crewmill hosts install <name>` to repair it.
+Linux uses `Restart=always`, so a daemon that exits at startup can stay in `activating/auto-restart` with no main PID.
+Check `systemctl --user status crewmill.runner.default.service` in the runner account and confirm independently that every turn has ended.
+Only then, for that restart loop, run `systemctl --user stop crewmill.runner.default.service` in that account and retry the operator install.
+For a named installation replace `default` in both commands with the installation name.
+The user scheduler has to report the same stopped or absent job before and after reading the runner's session records and scanning its command lines for group leaders.
+An unreadable scheduler, a failed scan or a missing or corrupt turn record refuses the repair.
+The doctor reports a rejected runner build with its identifier and reason.
+The relay skips that build for that destination until the installation moves to another release, the limits change or the operator retries the install.
+
+A short pause on new starts covers the scheduler handoff, and the installer waits for the new daemon to answer with the requested build before switching the link.
+An unreachable or busy runner keeps its old receipt and the relay retries.
+A missing receipt means the operator has yet to install that destination.
+
 The supervisor keeps when each listed host last answered in `hosts/answers.json` in the installation home (`runtime/standalone/host-answers.ts`): a host is called only while it has a turn running or starting there, or a lost turn's stop waiting, so a host with none keeps its last reading.
 A tick in which any call to the host was answered (a runner's refusal included) sets `answeredAt` and clears `unansweredSince`; a tick in which every call failed keeps `answeredAt` and sets `unansweredSince` to its own time unless it is already set.
 The file is written when a host's answering changes or a host comes or goes, and at least once a minute while a host is called, so a reading not refreshed for 5 minutes means the supervisor itself has stopped (which `runtime-down` tells).
@@ -1492,12 +1552,12 @@ The numbers are `REMOTE_TURN_LIMITS` in `runtime/standalone/remote-limits.ts`:
 | A turn's `output.jsonl` on the installation                            | 512 MiB                                      |
 | A turn's `stderr.log` on the installation                              | 16 MiB                                       |
 | One poll of a host, both streams of all its turns                      | 2 MiB, each stream asked for 64 KiB to 1 MiB |
-| Drain grace, from the first answer that the CLI ended with output left | 15 minutes                                   |
+| Drain grace, from the first answer that the CLI ended with output left | At least 15 minutes, at most 16,384 seconds  |
 | Kill grace, after the SIGKILL that follows SIGTERM's grace             | 60 seconds                                   |
 
 - Each poll answer gives each stream's new bytes and its size on the runner, so a CLI that has ended with output still to hand over (`draining`) is told from one whose output has all arrived, however full the last chunk.
 - A draining turn takes no slot of its host's `maxTurns` and has no deadline, since its CLI has ended.
-  Its drain grace is kept in the record (`turn.exitedAt`), so a restart does not renew it, and a host that answers that the turn runs again gets only the rest of it.
+  Its drain grace is kept in the record (`turn.exitedAt` and `turn.drainGraceMs`), so a restart does not renew it, and a host that answers that the turn runs again gets only the rest of it.
 - An answer whose stream size on the runner passes that stream's cap keeps none of its bytes.
 - On a cap, the drain grace, or a turn that still runs a kill grace after its SIGKILL (`turn.stopping.killedAt`), the supervisor stops waiting: the turn ends as `lost`, its messages go back to the inbox marked as possibly repeated, and the session is held with the reason, such as `turn 3 on host build-1 wrote more than the 512 MiB cap on its output.jsonl: stopped it and kept what arrived`.
   Its slot is free in the same tick, and the bytes that arrived stay in the turn's folder.
@@ -1509,7 +1569,9 @@ Why these numbers:
 
 - The largest whole Claude Code session transcript on the factory's Mac, many turns of a long builder session, was 278 MB on 2026-12-26, and one turn writes less than its session's transcript; the CLIs write next to nothing on standard error.
 - A 2 MiB poll answer is about 2.7 MiB of base64, well inside the SSH call's 10-second limit on a slow link and its 32 MiB output buffer.
-- A turn alone on its host drains 1 MiB a tick, so its whole output cap in under ten minutes, inside the drain grace; sixteen turns or more on one host get 64 KiB a stream each.
+- Each stream gets at least 64 KiB per poll even when sixteen or more turns share the host.
+  The first answer that the CLI ended sets the grace to the longer of 15 minutes and two seconds per remaining 64 KiB chunk of the larger backlog, since both streams drain together.
+  At the 512 MiB cap this allows 8,192 polls with room for a slow tick, even if the host gains turns, and a runner sending one byte a tick still times out.
 - A runner answers a SIGKILL'd turn ended at its next poll, a second later; a minute leaves room for a slow link without holding the session for long.
 
 ### The relay (`relay/`)
@@ -1533,7 +1595,7 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
   On opening the bare repository the relay clears leftover ref locks only when every earlier service process group has exited.
 - Setup and the doctor can run `git ls-remote crewmill::<project-id> HEAD` between turns with an installation-issued probe grant (`relay/git-probe.ts`).
   Pass the grant through `CREWMILL_RELAY_TOKEN` in the helper's environment.
-  It expires after 60 seconds or on the next grant for that host and project, whichever comes first.
+  Each check has its own grant that expires after 60 seconds.
   The relay advertises upstream HEAD alone and closes, so a probe can read no pack, push no ref and run no command.
 - The relay runs `crewmill` and `crewmill-task` without a shell, in the checkout of the session's project, with the installation's `FACTORY_HOME` and `FACTORY_PRODUCT_DIR` (as the installed command wrappers set them), and with `CREWMILL_SESSION_ID`, `CREWMILL_RUNTIME`, `FACTORY_AGENT_ROLE` and `FACTORY_PROJECT_ID` from the session's record; it drops every other session's, runtime's and project's variable of its own.
   `gh` gets only the variables its login and certificates need, with prompts, update notices, spinners and colour off.
@@ -2510,6 +2572,13 @@ Any change to the changes after the release makes it lapse, and the worktree sta
 Nothing removes `kept-changes/`: what is in it is the owner's to keep or delete.
 A read of the changes uses a private `.workspace-sweep-read-*` folder in the installation home, removed after the read; a later pass removes one a stopped pass left behind once it is an hour old.
 Ignored files go with a removed worktree, as with every `git worktree remove`.
+
+On a standalone installation with runners, the daily workspace pass lists each host separately.
+An open workspace record keeps its runner worktree, including a dirty one left at archive.
+The pass lists clean linked worktrees without an owner and unused scratch folders unchanged for at least 24 hours.
+It logs the reasons it kept other folders.
+Only an armed pass can remove a folder from the previous listing, after checking its owners, changes and runner path again.
+A runner that cannot be reached keeps its folders.
 
 ### Session retention
 

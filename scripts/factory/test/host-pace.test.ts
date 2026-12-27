@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from 'vitest';
 import {
+  hostCounters,
+  hostEvidence,
   measureSlice,
   PACE_INTERVAL_MS,
   PACE_SLICE_MS,
@@ -14,6 +16,7 @@ import {
   STARVED_SLOWDOWN,
   STARVED_WINDOW_MS,
   worstStretch,
+  worstTestStretch,
   type PaceSample,
 } from '../host-pace.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -222,4 +225,167 @@ test('the sampler refuses to start without a file, a time limit and its parent',
       done();
     });
   });
+});
+
+test('a 14.9 second test covers ten seconds even when only three whole intervals fit', () => {
+  const samples = steady(12, 1);
+  const start = START + 10_000;
+  const end = start + 14_891;
+  const stretch = worstTestStretch(samples, [{ start, ms: end - start }]);
+  expect(stretch?.slowdown).toBe(1);
+  expect(stretch!.from).toBeGreaterThanOrEqual(start);
+  expect(stretch!.to).toBeLessThanOrEqual(end);
+  expect(stretch!.to - stretch!.from).toBeGreaterThanOrEqual(STARVED_WINDOW_MS);
+});
+
+test('steady starvation still counts when a short test starts between slices', () => {
+  const test = { start: START + 1100, ms: 12500 };
+  expect(starved(worstTestStretch(steady(8, 3.5), [test]))).toBe(true);
+});
+
+test('a single long slice can starve a test even without a following sample', () => {
+  const samples = [{ at: START, cpu: 300, wall: 25800 }];
+  expect(
+    worstTestStretch(samples, [{ start: START, ms: 27000 }])?.slowdown,
+  ).toBe(86);
+  expect(
+    worstTestStretch(samples, [{ start: START + 24000, ms: 27000 }]),
+  ).toBeNull();
+});
+
+test('macOS pressure, swapped bytes and the busiest disk interval survive the sampler file', () => {
+  const read = (n: number) =>
+    hostCounters('darwin', (path) => {
+      if (path.endsWith('sysctl')) return '2';
+      if (path.endsWith('vm_stat'))
+        return (
+          'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nSwapins: ' +
+          n +
+          '.\nSwapouts: ' +
+          n * 2 +
+          '.'
+        );
+      return '"Operations (Read)"=' + n + ',"Total Time (Read)"=' + n * 2000000;
+    });
+  const samples = parsePace(
+    [1, 3]
+      .map(
+        (n) => START + n * 3000 + ' 300 300 ' + JSON.stringify(read(n)) + '\n',
+      )
+      .join(''),
+  );
+  expect(hostEvidence(samples, null)).toMatchObject({
+    pressure: ['warning'],
+    swapIn: 32768,
+    swapOut: 65536,
+    diskWaitMs: 2,
+    ioWaitPct: null,
+  });
+});
+
+test('the record distinguishes pressure during the slowest stretch from pressure later', () => {
+  const samples = steady(8, 1);
+  samples[0]!.counters = { pressure: 'normal', swapOut: 10 };
+  samples[1]!.counters = { pressure: 'warning', swapOut: 30 };
+  samples[3]!.counters = { pressure: 'normal', swapOut: 30 };
+  samples[7]!.counters = { pressure: 'critical', swapOut: 100 };
+  expect(
+    hostEvidence(samples, { from: START, to: START + 10000, slowdown: 3 }),
+  ).toMatchObject({
+    swapOut: 90,
+    duringSlowest: { pressure: ['normal', 'warning'], swapOut: 20 },
+  });
+});
+
+test('Linux counter resets and missing probes leave gaps in the evidence', () => {
+  const counters = hostCounters('linux', (path) => {
+    if (path.endsWith('stat') && !path.endsWith('vmstat'))
+      return 'cpu  40 0 10 40 10 0 0 0';
+    if (path.endsWith('vmstat')) return 'pswpin 10\npswpout 20';
+    return 'some avg10=1.20 avg60=0.00 avg300=0.00 total=10';
+  });
+  const samples = steady(3, 1);
+  samples[0]!.counters = counters;
+  samples[1]!.counters = {
+    ...counters,
+    ticks: 200,
+    waitTicks: 30,
+    swapOut: 1,
+    swapIn: 15,
+  };
+  samples[2]!.counters = hostCounters('linux', () => {
+    throw new Error('unavailable');
+  });
+  expect(hostEvidence(samples, null)).toMatchObject({
+    pressure: ['1.20'],
+    swapIn: 5,
+    swapOut: null,
+    ioWaitPct: 20,
+    diskWaitMs: null,
+  });
+});
+
+test('a gap overlapping a test counts even if the test starts in the gap', () => {
+  const samples = steady(2, 1);
+  samples[1]!.at += 40000;
+  expect(
+    starved(worstTestStretch(samples, [{ start: START + 100, ms: 30100 }])),
+  ).toBe(true);
+  expect(
+    starved(worstTestStretch(samples, [{ start: START + 1000, ms: 19000 }])),
+  ).toBe(true);
+});
+
+test('a partial report keeps coverage for a killed test and short suites', () => {
+  const samples = steady(20, 1);
+  for (const sample of samples.slice(10)) sample.at += 60000;
+  const passed = { start: START, ms: 16000 };
+  expect(starved(worstTestStretch(samples, [passed], true))).toBe(true);
+  expect(
+    starved(worstTestStretch(samples, [{ ...passed, failed: true }], true)),
+  ).toBe(false);
+  expect(
+    starved(
+      worstTestStretch(
+        samples,
+        [{ start: START, ms: 5000, failed: true }],
+        true,
+      ),
+    ),
+  ).toBe(true);
+  expect(
+    worstTestStretch(steady(12, 1), [{ start: START, ms: 200 }])?.slowdown,
+  ).toBe(1);
+  expect(
+    starved(
+      worstTestStretch(steady(8, 30), [{ start: START + 100, ms: 30000 }]),
+    ),
+  ).toBe(true);
+  expect(
+    starved(
+      worstTestStretch(steady(8, 5), [{ start: START + 100, ms: 15500 }]),
+    ),
+  ).toBe(true);
+});
+
+test('a final long slice survives a probe cut short on shutdown', () => {
+  const text = START + ' 25300 300\ncounters ' + START + ' {"swapIn":';
+  expect(parsePace(text)).toEqual([{ at: START, wall: 25300, cpu: 300 }]);
+  expect(parsePace(text + '10}\n')[0]?.counters).toEqual({ swapIn: 10 });
+});
+
+test('the slow slice uses its preceding counter reading and excludes later activity', () => {
+  const samples = steady(3, 1);
+  samples[0]!.counters = { swapOut: 10, operations: 10, diskNs: 0 };
+  samples[1]!.wall = 20000;
+  samples[1]!.counters = { swapOut: 30, operations: 11, diskNs: 5000000 };
+  samples[2]!.at += 20000;
+  samples[2]!.counters = { swapOut: 1030, operations: 12, diskNs: 905000000 };
+  const from = samples[1]!.at;
+  const to = from + 20000;
+  for (const readings of [samples, samples.slice(0, 2)]) {
+    expect(
+      hostEvidence(readings, { from, to, slowdown: 60 }).duringSlowest,
+    ).toMatchObject({ swapOut: 20, diskWaitMs: 5 });
+  }
 });

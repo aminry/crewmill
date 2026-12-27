@@ -1,3 +1,5 @@
+import { drainRunners, upgradeMessage } from '../relay/upgrade.ts';
+import { readProbeHead } from '../runner-health.ts';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -6,6 +8,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import {
   existsSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   mkdirSync,
   readFileSync,
@@ -19,7 +22,12 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { exampleProjectCheckout } from '../../testing/example-project.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { standIn } from '../../testing/stand-in.ts';
-import { issueGitProbe, permitsHead } from '../relay/git-probe.ts';
+import {
+  issueFetchGrant,
+  permitsFetch,
+  issueGitProbe,
+  permitsHead,
+} from '../relay/git-probe.ts';
 import { relayClients } from '../runner-daemon.ts';
 import { runClient } from '../relay/client.ts';
 import { HostLinks, sshLink, type OpenLink } from '../relay/link.ts';
@@ -635,6 +643,109 @@ test('reports an upstream refresh error without disclosing the installation path
   ).rejects.toThrow('upstream refresh failed');
   expect(t.log().join('\n')).toContain('upstream refresh failed');
   expect(t.log().join('\n')).not.toContain('inaccessible.git');
+});
+
+test('a workspace grant can fetch only its own project before the first turn and ends after the fetch', async () => {
+  const { t, checkout, local, git, remote } = await gitFixture();
+  const grant = issueFetchGrant(t.home, 'b1', 'factory');
+  expect(permitsFetch(t.home, 'b2', 'factory', grant.token)).toBe(false);
+  expect(permitsFetch(t.home, 'b1', 'factory', grant.token)).toBe(true);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120001);
+  try {
+    expect(permitsFetch(t.home, 'b1', 'factory', grant.token)).toBe(false);
+  } finally {
+    clock.mockRestore();
+  }
+  try {
+    await git(grant.token, 'clone', 'crewmill::factory', remote);
+    expect(local(remote, 'rev-parse', 'HEAD')).toBe(
+      local(checkout, 'rev-parse', 'HEAD'),
+    );
+    await expect(
+      git(grant.token, 'ls-remote', 'crewmill::another'),
+    ).rejects.toThrow('running turn');
+    await expect(
+      git(grant.token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/other'),
+    ).rejects.toThrow('running turn');
+  } finally {
+    grant.revoke();
+  }
+  await expect(
+    git(grant.token, '-C', remote, 'fetch', 'origin'),
+  ).rejects.toThrow('running turn');
+});
+
+test('a missing checkout proves the relay answered through the installed Git helper', async () => {
+  const { t, runner } = await gitFixture();
+  const project = 'missing';
+  const token = issueGitProbe(t.home, 'b1', project);
+  expect(await readProbeHead(runner, { project, token })).toEqual({
+    relay: true,
+    gitProbe: false,
+  });
+  expect(t.log().join('\n')).toContain('not registered');
+});
+
+test('a timed out check stops the waiting Git helper', async () => {
+  const { t, runner } = await gitFixture();
+  unlinkSync(join(runner, 'relay.sock'));
+  const pid = join(runner, 'helper.pid');
+  const helper = join(runner, 'bin', 'git-remote-crewmill');
+  const script = readFileSync(helper, 'utf8');
+  writeFileSync(
+    helper,
+    script.replace('#!/bin/sh', () => `#!/bin/sh\necho $$ > "${pid}"`),
+  );
+  const token = issueGitProbe(t.home, 'b1', 'factory');
+  expect(
+    await readProbeHead(runner, { project: 'factory', token }, 1500),
+  ).toEqual({
+    relay: false,
+    gitProbe: false,
+  });
+  expect(() => process.kill(Number(readFileSync(pid, 'utf8')), 0)).toThrow(
+    /ESRCH/,
+  );
+});
+
+test('overlapping checks retain both grants for the same destination', () => {
+  const t = setup();
+  const first = issueGitProbe(t.home, 'b1', 'factory');
+  const start = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start + 30000);
+  try {
+    const second = issueGitProbe(t.home, 'b1', 'factory');
+    for (const token of [first, second])
+      expect(permitsHead(t.home, 'b1', 'factory', token)).toBe(true);
+    clock.mockReturnValue(start + 60001);
+    expect(permitsHead(t.home, 'b1', 'factory', first)).toBe(false);
+    expect(permitsHead(t.home, 'b1', 'factory', second)).toBe(true);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('hosts check through the installed helper returns only relay and HEAD status, and a real fetch cannot obtain objects', async () => {
+  const { t, runner, git } = await gitFixture();
+  const token = issueGitProbe(t.home, 'b1', 'factory');
+  expect(await readProbeHead(runner, { project: 'factory', token })).toEqual({
+    relay: true,
+    gitProbe: true,
+  });
+  expect(t.log().join('\n')).not.toContain(token);
+  const dest = join(runner, 'work');
+  execFileSync('git', ['init', '--quiet', dest]);
+  await expect(
+    git(token, '-C', dest, 'fetch', 'crewmill::factory', 'HEAD'),
+  ).rejects.toThrow();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60001);
+  try {
+    await expect(
+      git(token, 'ls-remote', 'crewmill::factory', 'HEAD'),
+    ).rejects.toThrow(/running turn/);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 test('a host probe reads only HEAD through the installed helper without a running turn', async () => {
@@ -1441,7 +1552,13 @@ describe('the command relay', () => {
     // Wait until the relay runs it.
     while (!existsSync(started)) await pause(20);
     const order: string[] = [];
-    const drained = relay.drain().then(() => order.push('drained'));
+    let finishJob!: () => void;
+    const pendingUpdate = new Promise<void>((resolve) => {
+      finishJob = resolve;
+    });
+    const drained = drainRunners(relay, () => pendingUpdate).then(() =>
+      order.push('drained'),
+    );
     await pause(100);
     // A new request is not taken: its client reads nothing as sent.
     const refused = await t.client(
@@ -1463,6 +1580,8 @@ describe('the command relay', () => {
     writeFileSync(release, '');
     const finished = await running;
     order.push('request');
+    expect(order).toEqual(['request']);
+    finishJob();
     await drained;
     expect(finished.code).toBe(0);
     expect(existsSync(done)).toBe(true);
@@ -1946,4 +2065,12 @@ if (args.includes('-N')) {
       t.restore();
     }
   });
+});
+
+test('only a busy upgrade gets the deferred notice', () => {
+  expect(upgradeMessage('build', 75)).toMatch(/deferred/);
+  expect(upgradeMessage('build', 0)).toMatch(/updated/);
+  for (const code of [1, 69, 255, null]) {
+    expect(upgradeMessage('build', code)).toMatch(/failed.*crewmill doctor/);
+  }
 });
