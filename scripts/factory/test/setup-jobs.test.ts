@@ -1354,6 +1354,29 @@ describe('jobs validation and crewmill doctor', () => {
     );
   });
 
+  test('failed jobs verification keeps the installation choice from before the override', async () => {
+    const w = mockWorld();
+    writeFileSync(
+      setupStatePath(w.home),
+      JSON.stringify({
+        version: 1,
+        answers: {},
+        installationJobs: ['cost'],
+        completed: [],
+      }),
+    );
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({ yes: true, answers: { jobs: [] } }),
+      ),
+    ).toBe(1);
+    expect(w.out.join('\n')).toContain('FAILED collect:');
+    const saved = loadSetupState(w.home);
+    expect(saved.installationJobs).toEqual(['cost']);
+    expect(saved.answers.jobs).toBeUndefined();
+  });
+
   test('doctor still requires cost after saving another checkout and returning', async () => {
     const w = mockWorld({ interactive: true, typed: ['cost'] });
     preinstallCollect(w);

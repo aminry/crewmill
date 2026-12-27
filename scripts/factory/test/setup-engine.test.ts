@@ -39,7 +39,12 @@ import {
   setupCommand,
 } from '../setup/cli.ts';
 import { projectFixture } from './project-fixture.ts';
-import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
+import { realHomeGuard } from '../setup/home-guard.ts';
+import {
+  loadSetupState,
+  saveSetupState,
+  setupStatePath,
+} from '../setup/state-file.ts';
 import {
   performAll,
   type Answers,
@@ -674,6 +679,43 @@ describe('repository selection before resuming stored answers', () => {
         routed ? 3 : 2,
       );
     }
+  });
+
+  test('installation jobs alone never trigger an unscoped repository warning', async () => {
+    const h = harness([]);
+    h.deps.env.FACTORY_PRODUCT_DIR = join(h.home, 'next');
+    writeFileSync(
+      setupStatePath(h.home),
+      JSON.stringify({
+        version: 1,
+        answers: {},
+        installationJobs: ['cost'],
+        pendingCheckout: join(h.home, 'previous'),
+        completed: [],
+      }),
+    );
+    await runDoctorSteps(h.deps);
+    expect(h.err.join('\n')).not.toMatch(/saved setup answers/i);
+    await runAutoRepairs(h.deps, 'dry');
+    expect(h.err.join('\n')).not.toMatch(/saved setup answers/i);
+  });
+
+  test('shared jobs must be valid answer data and cannot be saved as a secret', async () => {
+    const h = harness([]);
+    const path = setupStatePath(h.home);
+    const state = loadSetupState(h.home);
+    let tooDeep: unknown = 'cost';
+    for (let depth = 0; depth < 17; depth++) tooDeep = [tooDeep];
+    writeFileSync(
+      path,
+      JSON.stringify({ ...state, installationJobs: tooDeep }),
+    );
+    expect(() => loadSetupState(h.home)).toThrow(/version 1 setup state/);
+    state.installationJobs = ['cost'];
+    const guard = await realHomeGuard(h.deps.env);
+    expect(() =>
+      saveSetupState(h.home, state, new Set(['jobs']), new Date(), guard),
+    ).toThrow(/secret answer to jobs/);
   });
 
   test('an invalid requested repository stops before replacing the saved snapshot', async () => {

@@ -1376,7 +1376,10 @@ function readDoctorAnswers(
       isAnswerValue(raw.answers) &&
       Object.keys(raw.answers).every((id) => QUESTION_ID.test(id))
     ) {
-      const answers = raw.answers as Record<string, AnswerValue>;
+      // Scope only the stored snapshot. Adding installation jobs to it would
+      // make an empty snapshot look like unscoped repository answers.
+      const stored = raw.answers as Record<string, AnswerValue>;
+      const answers = { ...stored };
       if (answers.jobs === undefined && isAnswerValue(raw.installationJobs))
         answers.jobs = raw.installationJobs;
       // Jobs are installation-wide. A shared queue or variable answer needs
@@ -1397,7 +1400,7 @@ function readDoctorAnswers(
 
       const scope = resumeScope(
         deps,
-        answers,
+        stored,
         typeof raw.pendingCheckout === 'string'
           ? raw.pendingCheckout
           : undefined,
