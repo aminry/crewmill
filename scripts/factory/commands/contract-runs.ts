@@ -89,10 +89,12 @@ export default {
         }
       return collected !== null && approvedAt(collected, number, head);
     };
+    const { installationRoot } = await import('../projects.ts');
     const invoke = (pass: 'queue' | 'pulls') =>
       contractRuns({
         run: realRunner,
         root: paths.root,
+        installation: installationRoot(),
         scratch,
         repo: FACTORY.repo,
         base: FACTORY.base,

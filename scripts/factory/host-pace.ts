@@ -126,24 +126,20 @@ export function hostEvidence(
   samples: readonly PaceSample[],
   stretch: PaceStretch | null,
 ) {
-  const overlap = stretch
-    ? samples.filter(
-        (sample, index) =>
-          sample.at + sample.wall >= stretch.from &&
-          (samples[index - 1]?.at ?? sample.at) <= stretch.to,
-      )
-    : [];
   return {
     platform: process.platform,
     samples: samples.length,
     from: stretch?.from,
     to: stretch?.to,
     ...summarizeCounters(samples),
-    duringSlowest: stretch ? summarizeCounters(overlap) : undefined,
+    duringSlowest: stretch ? summarizeCounters(samples, stretch) : undefined,
   };
 }
 
-function summarizeCounters(samples: readonly PaceSample[]) {
+function summarizeCounters(
+  samples: readonly PaceSample[],
+  stretch?: PaceStretch,
+) {
   const readings = samples.filter((s) => s.counters);
   const pressure = new Set<string>();
   let swapIn: number | null = null;
@@ -152,8 +148,20 @@ function summarizeCounters(samples: readonly PaceSample[]) {
   let ioWaitPct: number | null = null;
   for (const [index, sample] of readings.entries()) {
     const current = sample.counters!;
+    // The counters are read at the end of the slice. A delta belongs
+    // to the interval ending at this reading, including any missed ticks.
+    const previous = readings[index - 1];
+    const at = sample.at + sample.wall;
+    if (
+      stretch &&
+      (at <= stretch.from ||
+        (previous
+          ? previous.at + previous.wall >= stretch.to
+          : at > stretch.to))
+    )
+      continue;
     if (current.pressure) pressure.add(current.pressure);
-    const before = readings[index - 1]?.counters;
+    const before = previous?.counters;
     if (!before) continue;
     const delta = (key: Exclude<keyof HostCounters, 'pressure'>) =>
       Number.isFinite(current[key]) && Number.isFinite(before[key])
@@ -207,6 +215,19 @@ export function measureSlice(now: () => number = Date.now): string {
 export function parsePace(text: string): PaceSample[] {
   const samples: PaceSample[] = [];
   for (const line of text.split('\n')) {
+    // The CPU line is already durable if a probe hangs or the suite ends.
+    const probe = /^counters (\d+) (\{.*\})$/.exec(line);
+    if (probe) {
+      const last = samples.at(-1);
+      if (last && last.at === Number(probe[1])) {
+        try {
+          last.counters = JSON.parse(probe[2]);
+        } catch {
+          // A truncated probe cannot invalidate a finished CPU measurement.
+        }
+      }
+      continue;
+    }
     const match = /^(\d+) (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)(?: (\{.*\}))?$/.exec(
       line,
     );
@@ -288,10 +309,16 @@ function slowestWindow(spans: readonly PaceStretch[], windowMs: number) {
  */
 export function worstTestStretch(
   samples: readonly PaceSample[],
-  tests: readonly { start: number; ms: number }[],
+  tests: readonly { start: number; ms: number; failed?: boolean }[],
+  failed = false,
 ): PaceStretch | null {
-  if (!tests.length) return worstStretch(samples);
-  let worst: PaceStretch | null = null;
+  // The process may have died before the failing test could report.
+  // Keep suite coverage when all tests finished below the minimum window.
+  const suite = worstStretch(samples);
+  let worst =
+    failed && !tests.some((test) => test.failed && test.ms >= STARVED_WINDOW_MS)
+      ? suite
+      : null;
   for (const test of tests) {
     if (test.ms < STARVED_WINDOW_MS) continue;
     const end = test.start + test.ms;
@@ -313,7 +340,7 @@ export function worstTestStretch(
     if (stretch && (!worst || stretch.slowdown > worst.slowdown))
       worst = stretch;
   }
-  return worst;
+  return worst ?? suite;
 }
 
 /** Whether the stretch shows a host that starved the run. */
@@ -378,11 +405,12 @@ if (isEntryPoint(import.meta.url)) {
     // Orphaned or past its time: nothing reads it any more.
     if (process.ppid !== parent || Date.now() > end) process.exit(0);
     const slice = measureSlice();
+    appendFileSync(file, slice);
     const began = performance.now();
     const counters = hostCounters(process.platform, readCounter);
     appendFileSync(
       file,
-      slice.trimEnd() + ' ' + JSON.stringify(counters) + '\n',
+      'counters ' + slice.split(' ')[0] + ' ' + JSON.stringify(counters) + '\n',
     );
     const overhead = performance.now() - began;
     setTimeout(tick, Math.max(0, PACE_INTERVAL_MS - overhead));

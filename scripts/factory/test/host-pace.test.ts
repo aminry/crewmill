@@ -282,6 +282,7 @@ test('the record distinguishes pressure during the slowest stretch from pressure
   const samples = steady(8, 1);
   samples[0]!.counters = { pressure: 'normal', swapOut: 10 };
   samples[1]!.counters = { pressure: 'warning', swapOut: 30 };
+  samples[3]!.counters = { pressure: 'normal', swapOut: 30 };
   samples[7]!.counters = { pressure: 'critical', swapOut: 100 };
   expect(
     hostEvidence(samples, { from: START, to: START + 10000, slowdown: 3 }),
@@ -317,4 +318,69 @@ test('Linux counter resets and missing probes leave gaps in the evidence', () =>
     ioWaitPct: 20,
     diskWaitMs: null,
   });
+});
+
+test('a gap overlapping a test counts even if the test starts in the gap', () => {
+  const samples = steady(2, 1);
+  samples[1]!.at += 40000;
+  expect(
+    starved(worstTestStretch(samples, [{ start: START + 100, ms: 30100 }])),
+  ).toBe(true);
+  expect(
+    starved(worstTestStretch(samples, [{ start: START + 1000, ms: 19000 }])),
+  ).toBe(true);
+});
+
+test('a partial report keeps coverage for a killed test and short suites', () => {
+  const samples = steady(20, 1);
+  for (const sample of samples.slice(10)) sample.at += 60000;
+  const passed = { start: START, ms: 16000 };
+  expect(starved(worstTestStretch(samples, [passed], true))).toBe(true);
+  expect(
+    starved(worstTestStretch(samples, [{ ...passed, failed: true }], true)),
+  ).toBe(false);
+  expect(
+    starved(
+      worstTestStretch(
+        samples,
+        [{ start: START, ms: 5000, failed: true }],
+        true,
+      ),
+    ),
+  ).toBe(true);
+  expect(
+    worstTestStretch(steady(12, 1), [{ start: START, ms: 200 }])?.slowdown,
+  ).toBe(1);
+  expect(
+    starved(
+      worstTestStretch(steady(8, 30), [{ start: START + 100, ms: 30000 }]),
+    ),
+  ).toBe(true);
+  expect(
+    starved(
+      worstTestStretch(steady(8, 5), [{ start: START + 100, ms: 15500 }]),
+    ),
+  ).toBe(true);
+});
+
+test('a final long slice survives a probe cut short on shutdown', () => {
+  const text = START + ' 25300 300\ncounters ' + START + ' {"swapIn":';
+  expect(parsePace(text)).toEqual([{ at: START, wall: 25300, cpu: 300 }]);
+  expect(parsePace(text + '10}\n')[0]?.counters).toEqual({ swapIn: 10 });
+});
+
+test('the slow slice uses its preceding counter reading and excludes later activity', () => {
+  const samples = steady(3, 1);
+  samples[0]!.counters = { swapOut: 10, operations: 10, diskNs: 0 };
+  samples[1]!.wall = 20000;
+  samples[1]!.counters = { swapOut: 30, operations: 11, diskNs: 5000000 };
+  samples[2]!.at += 20000;
+  samples[2]!.counters = { swapOut: 1030, operations: 12, diskNs: 905000000 };
+  const from = samples[1]!.at;
+  const to = from + 20000;
+  for (const readings of [samples, samples.slice(0, 2)]) {
+    expect(
+      hostEvidence(readings, { from, to, slowdown: 60 }).duringSlowest,
+    ).toMatchObject({ swapOut: 20, diskWaitMs: 5 });
+  }
 });

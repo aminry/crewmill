@@ -157,7 +157,8 @@ A failure on a host that ran it at its own pace is judged at once, and a head th
 The suite also takes fewer Vitest workers the busier the host is when it starts (`testWorkers` in `scripts/testing/workers.ts`): it keeps back as many free cores as the load average for the host's other work, since a suite that took every free core ran its own chains of processes up to twice as slow, and the log's `contract tests:` line names the workers and load it started with.
 Each lane keeps its last 250 suite attempts in its contract state file under `runs`.
 Each row names the head, context, private log, start and end in UTC, one-minute load at test start (`load1`), slowest measured stretch as a slowdown factor (`slowest`, null without enough samples), outcome and whether the host starved the suite.
-The sampler matches stretches of at least ten seconds to individual test clocks from the reporter, including failed tests, and uses the suite clock when no test clocks are available.
+The sampler matches stretches of at least ten seconds to individual test clocks from the reporter, including failed tests, and includes the part of each sampling interval inside a test.
+Suite pace supplies the reading when no test spans a full window, when an older reporter omits start times or when the process fails without a timed failure covering a full window.
 The host record gives the stretch endpoints in epoch milliseconds and sample count.
 It summarizes pressure and I/O across testing and separately for sampling intervals overlapping the slowest stretch.
 On macOS it records bytes swapped in and out and the highest interval mean disk service time in milliseconds from block storage counters.

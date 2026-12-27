@@ -5,6 +5,8 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
+  lstatSync,
   writeFileSync,
 } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
@@ -141,6 +143,7 @@ function restPages(pulls: readonly OpenPull[]) {
 }
 
 interface World {
+  installation?: string;
   /** GitHub cannot list the open pull requests. */
   listDown?: boolean;
   /** `git ls-remote` finds no merge-queue branch. */
@@ -361,6 +364,7 @@ const pass = (
 ) => {
   const lines: string[] = [];
   const ok = contractRuns({
+    installation: world.installation,
     run,
     root,
     scratch,
@@ -1034,6 +1038,42 @@ describe('a pass', () => {
       ),
     ).toBe(false);
   });
+
+  test.each(['during', 'recent', 'none', 'absent'] as const)(
+    'app publication in a separate installation home: %s',
+    (update) => {
+      switchOn();
+      world.installation = join(root, 'installation');
+      mkdirSync(world.installation);
+      const app = join(world.installation, 'app');
+      symlinkSync('old', join(root, 'app'));
+      if (update !== 'absent') {
+        symlinkSync('release', app);
+        const published = lstatSync(app).ctimeMs;
+        const minutes = { during: -1, recent: 5, none: 11 }[update];
+        world.now = new Date(published + minutes * 60000).toISOString();
+      }
+      pass();
+      expect(readContractState(root).runs![0]!.update).toBe(
+        update === 'absent' ? undefined : update,
+      );
+    },
+  );
+
+  test.each(['{"ms":10000}', '{"start":', 'null'])(
+    'legacy or broken clocks preserve suite readings and the private log: %s',
+    (record) => {
+      switchOn();
+      world.testOutput = TEST_TIME_PREFIX + record + '\n';
+      world.pace = paced(5);
+      pass();
+      expect(readContractState(root).runs![0]).toMatchObject({
+        slowest: 5,
+        starved: true,
+      });
+      expect(runLogs().join('')).toContain('host readings: ');
+    },
+  );
 
   test('a stall between timed tests is recorded separately from starvation during a passing test', () => {
     switchOn();

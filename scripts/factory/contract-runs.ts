@@ -981,6 +981,8 @@ export interface ContractRunDeps {
   run: Runner;
   /** The factory home: state, switch and logs. */
   root: string;
+  /** Where the installation publishes its app when project homes differ. */
+  installation?: string;
   /** The scratch root the clones go in. */
   scratch: string;
   /** The factory's `owner/name`, its base branch and where to fetch it. */
@@ -1894,13 +1896,15 @@ function installationUpdate(root: string, start: number) {
 }
 
 function testWindows(output: string) {
-  const windows: { start: number; ms: number }[] = [];
+  const windows: { start: number; ms: number; failed: boolean }[] = [];
   for (const line of output.split('\n')) {
     if (!line.startsWith(TEST_TIME_PREFIX)) continue;
     try {
-      const { start, ms } = JSON.parse(line.slice(TEST_TIME_PREFIX.length));
+      const { start, ms, state } = JSON.parse(
+        line.slice(TEST_TIME_PREFIX.length),
+      );
       if (Number.isFinite(start) && Number.isFinite(ms) && ms >= 0)
-        windows.push({ start, ms });
+        windows.push({ start, ms, failed: state === 'failed' });
     } catch {
       // The test process may have stopped mid-line.
     }
@@ -2153,7 +2157,10 @@ function runOne(
       load1,
       slowest,
       host,
-      update: installationUpdate(deps.root, Date.parse(start)),
+      update: installationUpdate(
+        deps.installation ?? deps.root,
+        Date.parse(start),
+      ),
       starved: hostStarved,
       state: suite.state,
     });
@@ -2315,7 +2322,11 @@ export function runSuite(
     cwd: factory,
   });
   const samples = stopPace();
-  const stretch = worstTestStretch(samples, testWindows(tests.stdout));
+  const stretch = worstTestStretch(
+    samples,
+    testWindows(tests.stdout),
+    !!tests.code,
+  );
   const evidence = hostEvidence(samples, stretch);
   run.observed?.(load, stretch, evidence);
   run.note('host readings: ' + JSON.stringify(evidence));
