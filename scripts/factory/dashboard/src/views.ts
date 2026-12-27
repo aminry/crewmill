@@ -1,4 +1,4 @@
-import { ownerInbox } from '../../inbox.ts';
+import { ownerHoldSince, ownerInbox } from '../../inbox.ts';
 /**
  * What the page's views show, as data: the server builds it from the latest
  * snapshot and the browser's components (`ui/`) render it. Everything the
@@ -392,6 +392,35 @@ export function agentRows(
   );
 }
 
+// Use the same cards for alert targets and the inbox. Only the fixed title
+// can appear on the lock screen, never the question, preview or command.
+export function ownerRequests(state: FactoryState, items = ownerInbox(state)) {
+  const requests: NonNullable<ViewData['requests']> = [];
+  for (const { kind, id, question, command, preview, blocks } of items) {
+    if (kind === 'decision' || kind === 'message') continue;
+    const subject = state.subjects?.[id];
+    if (!subject) continue;
+    requests.push({
+      kind,
+      id,
+      question,
+      command,
+      preview,
+      blocks,
+      key: id,
+      slug: id.replace(':', '-'),
+      since: kind === 'hold' ? ownerHoldSince(subject) : subject.updated,
+      title:
+        kind === 'hold'
+          ? 'Owner hold ' + id
+          : kind === 'setup'
+            ? 'Setup approval'
+            : 'Provider sign-in',
+    });
+  }
+  return requests;
+}
+
 /** Every view's data for one snapshot, for both listeners. */
 export function buildViews(
   snapshot: Snapshot,
@@ -417,11 +446,7 @@ export function buildViews(
     };
   const { state } = snapshot;
   const items = ownerInbox(state, undefined, new Date(clock.now));
-  const requests: NonNullable<ViewData['requests']> = [];
-  for (const { kind, id, question, command, preview, blocks } of items) {
-    if (kind === 'decision' || kind === 'message') continue;
-    requests.push({ kind, id, question, command, preview, blocks });
-  }
+  const requests = ownerRequests(state, items);
   const agents = agentRows(Object.values(state.subjects ?? {}));
   return {
     ...(agents.length ? { agents } : {}),

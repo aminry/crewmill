@@ -37,6 +37,7 @@ import {
   DEFAULT_RUNTIME,
   INSTALLATION_SETTINGS_FILE,
   InstallationSettingsError,
+  dashboardInboxAlerts,
   installationSettingsPath,
   parseInstallationSettings,
   paseoInspectArgs,
@@ -767,6 +768,57 @@ describe('Paseo argument lists match today’s CLI calls', () => {
 });
 
 describe('installation settings name the runtime and default to paseo', () => {
+  test('keeps the dashboard available while the doctor reader and writer reject a bad schedule', () => {
+    const root = testTempDir('invalid-schedule-');
+    const warnings: string[] = [];
+    for (const inboxAlerts of [{ digestTime: '30:00' }, { typo: true }]) {
+      writeFileSync(
+        installationSettingsPath(root),
+        JSON.stringify({ version: 1, inboxAlerts }),
+      );
+      expect(
+        dashboardInboxAlerts(root, (line) => warnings.push(line)),
+      ).toBeUndefined();
+      expect(() => readInstallationSettings(root)).toThrow(/inboxAlerts/);
+      expect(() =>
+        writeInstallationSettings(root, { runtime: 'paseo' }),
+      ).toThrow(/inboxAlerts/);
+    }
+    expect(warnings).toEqual([
+      expect.stringContaining('doctor'),
+      expect.stringContaining('doctor'),
+    ]);
+  });
+
+  test('checks inbox alert times and preserves the schedule on runtime changes', () => {
+    const installRoot = testTempDir('runtime-install-');
+    const inboxAlerts = {
+      reminderMinutes: 45,
+      digestTime: '08:30',
+      quietHours: { start: '21:00', end: '07:00' },
+    };
+    writeInstallationSettings(installRoot, {
+      runtime: 'standalone',
+      inboxAlerts,
+    });
+    expect(
+      writeInstallationSettings(installRoot, { runtime: 'paseo' }).inboxAlerts,
+    ).toEqual(inboxAlerts);
+    for (const bad of [
+      { digestTime: '24:00' },
+      { reminderMinutes: 0 },
+      { quietHours: { start: '01:00' } },
+      { quietHours: { start: '23:00', end: '10:60' } },
+      { unknown: true },
+    ]) {
+      expect(() =>
+        parseInstallationSettings(
+          JSON.stringify({ version: 1, inboxAlerts: bad }),
+        ),
+      ).toThrow(/inboxAlerts/);
+    }
+  });
+
   test('defaults to paseo when installation-settings.json is absent or omits runtime', () => {
     const root = testTempDir('runtime-settings-');
     expect(DEFAULT_RUNTIME).toBe('paseo');

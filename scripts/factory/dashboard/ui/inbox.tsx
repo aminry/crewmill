@@ -569,7 +569,7 @@ export function InboxView({
         {views.needs ? (
           <div class="asks">
             {views.requests?.map((item) => (
-              <article class="card ask" key={item.id}>
+              <article class="card ask" id={`ask-${item.slug}`} key={item.id}>
                 <header class="card-meta">
                   <span>
                     {

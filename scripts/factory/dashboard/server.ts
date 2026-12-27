@@ -20,6 +20,7 @@ import { realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { loadConfig } from './src/config.ts';
 import { projectDisplayFont } from './src/display-font.ts';
+import { dashboardInboxAlerts } from '../runtime/settings.ts';
 import { Alerts } from './src/alerts.ts';
 import { bundleUi } from './src/bundle.ts';
 import { ProjectAnswers } from './src/project-answers.ts';
@@ -106,6 +107,8 @@ if (config.tailnetOrigin) logs();
 // service is told who sends, and the page subscribes from that origin.
 const alerts = config.tailnetHost
   ? new Alerts({
+      schedule: dashboardInboxAlerts(installation),
+      timeZone: config.timeZone,
       keysPath: config.pushKeysPath,
       statePath: config.pushStatePath,
       subject: `https://${config.tailnetHost}`,
