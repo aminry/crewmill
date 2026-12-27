@@ -274,7 +274,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             projects: projects.map((one) => ({
               id: one.id,
               needs: one.store.views?.needs ?? 0,
-              ...(one.store.views?.agents?.length
+              ...(one.store.views?.agents
                 ? { agents: one.store.views.agents }
                 : {}),
               ...(one.store.views?.status !== 'ok'

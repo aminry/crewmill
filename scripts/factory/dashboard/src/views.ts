@@ -409,8 +409,9 @@ export function buildViews(
       stale: {},
     };
   const { state } = snapshot;
+  const agents = agentRows(Object.values(state.subjects ?? {}));
   return {
-    agents: agentRows(Object.values(state.subjects ?? {})),
+    ...(agents.length ? { agents } : {}),
     now: clock.now,
     timeZone: clock.timeZone,
     status: 'ok',
