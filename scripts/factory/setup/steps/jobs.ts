@@ -9,7 +9,7 @@ import {
 // optional jobs with a preset-based suggestion, install missing jobs through
 // each job's installer (with the task runner starting `dry`), and verify the
 // loaded jobs.
-import { secretIn } from '../../schema.ts';
+import { secretIn } from '../../secrets.ts';
 import {
   closeSync,
   constants,
@@ -17,6 +17,7 @@ import {
   fstatSync,
   openSync,
   readSync,
+  realpathSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -317,6 +318,14 @@ function hasExistingDefinition(state: DetectedJob): boolean {
   return state.agents.some((agent) => agent.defined);
 }
 
+function canonicalDirectory(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 function lastJobLine(path: string): string | undefined {
   try {
     const fd = openSync(
@@ -329,7 +338,8 @@ function lastJobLine(path: string): string | undefined {
       const tail = Buffer.alloc(Math.min(stat.size, 8192));
       const bytes = readSync(fd, tail, 0, tail.length, stat.size - tail.length);
       const line = tail.toString('utf8', 0, bytes).trimEnd().split('\n').at(-1);
-      return line && secretIn(line) ? '[redacted]' : line;
+      if (stat.size > bytes && !tail.includes(10)) return '[line too long]';
+      return line && secretIn(line) ? '[redacted]' : line?.slice(0, 500);
     } finally {
       closeSync(fd);
     }
@@ -342,19 +352,33 @@ export function failedJobs(
   facts: JobsFacts,
   scheduler: Scheduler,
   home: string,
+  verifiedLabel?: string,
 ): Check[] {
   const failures: Check[] = [];
   for (const spec of specsFor(facts.runtime)) {
     for (const agent of facts.jobs[spec.id].agents) {
-      if (!agent.loaded) continue;
+      if (!agent.loaded || agent.label === verifiedLabel) continue;
       const read = scheduler.read(agent.label);
-      if (!read.ok) continue;
+      if (!read.ok) {
+        failures.push({
+          name: agent.label,
+          ok: false,
+          lines: [`${agent.label}: could not read job status: ${read.error}`],
+          fix: `check ${scheduler.inspectCommand(agent.label)}`,
+        });
+        continue;
+      }
       const { lastExit, signal, log } = read.state;
       if (!signal && (lastExit === null || lastExit === 0)) continue;
       const lines = [
         `${agent.label}: ${signal ? 'terminated by signal' : 'last exit'} ${lastExit ?? 'unknown'}`,
       ];
-      if (home && log && dirname(log) === home && log.endsWith('.log')) {
+      if (
+        home &&
+        log &&
+        canonicalDirectory(dirname(log)) === canonicalDirectory(home) &&
+        log.endsWith('.log')
+      ) {
         const line = lastJobLine(log);
         if (line) lines.push(line);
       }

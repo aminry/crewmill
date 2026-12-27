@@ -27,7 +27,6 @@ import {
 import {
   createJobsStep,
   failedJobs,
-  type JobsFacts,
   jobsStep,
   setupScheduler,
   type JobsStepOptions,
@@ -52,6 +51,8 @@ export interface RunnerPass {
 }
 
 export interface VerifyFacts {
+  failures: Check[];
+  signalled: boolean;
   label: string;
   scheduler: SchedulerKind;
   /** The job's definition: its property list or its systemd unit. */
@@ -132,6 +133,7 @@ function readSince(path: string, since: number | null): string[] {
 /** Whether the first dry pass finished, and how. */
 function passState(facts: VerifyFacts): 'passed' | 'failed' | 'pending' {
   const pass = facts.pass;
+  if (facts.signalled) return 'failed';
   if (!pass || !pass.runs || pass.lastExit === null) return 'pending';
   if (pass.lastExit !== 0) return 'failed';
   return GAVE_UP.test(facts.logTail.at(-1) ?? '') ? 'failed' : 'passed';
@@ -141,7 +143,7 @@ async function inspect(
   context: SetupContext,
   options: VerifyStepOptions,
   wait: boolean,
-): Promise<{ runner: VerifyFacts; jobs: JobsFacts }> {
+): Promise<VerifyFacts> {
   const jobs = options.jobs ? createJobsStep(options.jobs) : jobsStep;
   const scheduler = setupScheduler(context);
   const sleep =
@@ -154,16 +156,20 @@ async function inspect(
     const agent = facts.jobs.recycle.agents[0]!;
     let pass: RunnerPass | null = null;
     let readError: string | null = null;
+    let signalled = false;
     if (agent.loaded) {
       const read = scheduler.read(agent.label);
       if (read.ok) {
         const { runs, lastExit, running } = read.state;
+        signalled = read.state.signal;
         pass = { runs, lastExit, running };
       } else readError = read.error;
     }
     const log = join(context.home, 'recycle.log');
     const since = agent.defined ? modifiedAt(agent.definition) : null;
     const found: VerifyFacts = {
+      failures: [],
+      signalled,
       label: agent.label,
       scheduler: scheduler.kind,
       definition: agent.definition,
@@ -188,7 +194,14 @@ async function inspect(
       passState(found) === 'pending';
     if (!wait || !pending || Date.now() >= deadline) {
       found.waited = waited && pending;
-      return { runner: found, jobs: facts };
+      // The dry pass has its own check, including the exit-0 refusal.
+      found.failures = failedJobs(
+        facts,
+        scheduler,
+        context.home,
+        found.mode === 'dry' ? agent.label : undefined,
+      );
+      return found;
     }
     waited = true;
     await sleep(options.pollMs ?? POLL_MS);
@@ -200,8 +213,11 @@ function passLine(facts: VerifyFacts): string {
   if (!pass)
     return `passes: unknown (${facts.scheduler} did not answer${facts.readError ? `: ${facts.readError}` : ''})`;
   const runs = pass.runs ?? 0;
-  const exit =
-    pass.lastExit === null ? 'none finished yet' : `last exit ${pass.lastExit}`;
+  const exit = facts.signalled
+    ? 'terminated by signal'
+    : pass.lastExit === null
+      ? 'none finished yet'
+      : `last exit ${pass.lastExit}`;
   return `passes: ${runs} started, ${exit}${pass.running ? ', one running now' : ''}`;
 }
 
@@ -226,7 +242,12 @@ const recycleInstaller = (facts: VerifyFacts) =>
   join(facts.scriptsDir, 'recycle', 'install.sh');
 
 function questionsFor(facts: VerifyFacts): Question[] {
-  if (!facts.loaded || facts.mode !== 'dry' || passState(facts) !== 'passed')
+  if (
+    facts.failures.length ||
+    !facts.loaded ||
+    facts.mode !== 'dry' ||
+    passState(facts) !== 'passed'
+  )
     return [];
   return [
     {
@@ -343,11 +364,7 @@ export function createVerifyStep(
     async detect(context): Promise<Detected<VerifyFacts>> {
       // Only a run that makes changes waits: the doctor, --dry-run and
       // --plan --json report what is there now.
-      const { runner: facts } = await inspect(
-        context,
-        options,
-        !context.checking,
-      );
+      const facts = await inspect(context, options, !context.checking);
       return { lines: detectionLines(facts), facts };
     },
 
@@ -358,11 +375,8 @@ export function createVerifyStep(
     apply: performAll,
 
     async verify(context) {
-      const { runner, jobs } = await inspect(context, options, false);
-      return [
-        ...verifyFor(runner),
-        ...failedJobs(jobs, setupScheduler(context), context.home),
-      ];
+      const facts = await inspect(context, options, false);
+      return [...verifyFor(facts), ...facts.failures];
     },
   };
 }
