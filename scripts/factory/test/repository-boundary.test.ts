@@ -585,7 +585,7 @@ test('merge receipts follow a verified rename and stay out of a different reposi
 
 test('a name that is reused does not transfer grants or sessions of the earlier ID', () => {
   const paths = pathsOf();
-  const oldTime = new Date('2025-02-28T12:00:00Z');
+  const oldTime = new Date(now.getTime() + 300);
   const newer = new Date('2025-03-02T12:00:00Z');
   const first = '30000000-0000-4000-8000-000000000000';
   const second = '40000000-0000-4000-8000-000000000000';
@@ -627,6 +627,10 @@ test('a name that is reused does not transfer grants or sessions of the earlier 
   });
   expect(readReviews(paths).map((row) => row.id)).toEqual([second]);
   expect(savedRepository(paths)(PRODUCT_REPO)).toBeUndefined();
+  expect(
+    savedRepository(paths)(PRODUCT_REPO, oldTime.toISOString()),
+  ).toBeUndefined();
+  expect(savedRepository(paths)(PRODUCT_REPO, latest)).toBe(PRODUCT_REPO);
 });
 
 test('compacting a renamed session retains the original archive key', () => {

@@ -7,7 +7,7 @@ import { BUILDER_SEATS } from './builders.ts';
 import { taskStore } from './task-store/index.ts';
 import { readTail, type Paths } from './log.ts';
 import { LockBusyError, withLock } from './lock.ts';
-import { repositoryName } from './repository-name.ts';
+import { receiptBook } from './repository-name.ts';
 import type { FactoryState } from './fold.ts';
 import { readOwnerMarkers, readOwnerPull } from './pr-owner-markers.ts';
 import {
@@ -119,32 +119,33 @@ function readTarget(
   return { pull: { ...pull, body, labels: pull.labels }, markers };
 }
 
-function alertsPath(paths: Paths) {
-  return join(paths.root, 'unowned-pr-alerts.json');
+function alertsBook(paths: Paths, state: FactoryState) {
+  return receiptBook(paths.root, state, 'unowned-pr-alerts');
 }
 
 function alerted(
   alerts: Record<string, string[]>,
-  state: FactoryState,
+  book: ReturnType<typeof alertsBook>,
   repo: string,
   number: number,
   head: string,
 ) {
-  const resolve = repositoryName(state);
   return Object.entries(alerts).some(([key, heads]) => {
     const [saved, id] = key.split('#');
     return (
       saved &&
-      resolve(saved) === repo &&
+      book.resolve(saved) === repo &&
       id === String(number) &&
       heads.includes(head)
     );
   });
 }
 
-function readAlerts(paths: Paths): Record<string, string[]> | undefined {
+function readAlerts(
+  book: ReturnType<typeof alertsBook>,
+): Record<string, string[]> | undefined {
   try {
-    const saved = JSON.parse(readFileSync(alertsPath(paths), 'utf8')) as Record<
+    const saved = JSON.parse(readFileSync(book.source, 'utf8')) as Record<
       string,
       unknown
     >;
@@ -160,6 +161,11 @@ function readAlerts(paths: Paths): Record<string, string[]> | undefined {
       )
     )
       return;
+    if (book.seed)
+      for (const [key] of entries) {
+        const [repo] = key.split('#');
+        if (!repo || !book.resolve(repo)) delete saved[key];
+      }
     return saved as Record<string, string[]>;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? {} : undefined;
@@ -260,7 +266,8 @@ export function recoverObservedPulls(
   now = new Date(),
   settings = CHECK_REQUEST,
 ): boolean {
-  const alerts = readAlerts(paths);
+  const book = alertsBook(paths, state);
+  const alerts = readAlerts(book);
   let wrote = false;
   let attempts = 0;
   const pulls = Object.values(state.subjects)
@@ -289,7 +296,7 @@ export function recoverObservedPulls(
         ({ id, status }) => id === pr.fields.owner && !sessionGone(status),
       ) ||
       pullRecovery(pr) ||
-      (alerts && alerted(alerts, state, PRODUCT.repo, Number(pr.id), pr.sha))
+      (alerts && alerted(alerts, book, PRODUCT.repo, Number(pr.id), pr.sha))
     )
       continue;
     const dequeued =
@@ -566,11 +573,12 @@ export function recoverPull(
         // Receipt serialization is independent of the event-log lock. A slow
         // lead delivery cannot block claims or collectors.
         return withLock(join(paths.root, 'unowned-pr-alerts.lock'), () => {
-          const alerts = readAlerts(paths);
+          const state = current(paths);
+          const book = alertsBook(paths, state);
+          const alerts = readAlerts(book);
           if (!alerts) return false;
           const told = alerts[alertKey] ?? [];
-          const state = current(paths);
-          if (alerted(alerts, state, repo, number, head)) return true;
+          if (alerted(alerts, book, repo, number, head)) return true;
           if (
             !sameIssues(state) ||
             pullHeldByDecision(repo, number, issues, state) ||
@@ -584,7 +592,7 @@ export function recoverPull(
           )
             return false;
           alerts[alertKey] = [...told, head];
-          writePrivate(alertsPath(paths), JSON.stringify(alerts));
+          writePrivate(book.file, JSON.stringify(alerts));
           return true;
         });
       }

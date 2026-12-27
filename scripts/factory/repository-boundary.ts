@@ -121,10 +121,13 @@ export function collectRepository(
   }
 }
 
+export class UnverifiedRepository extends Error {}
 export function requireVerifiedRepository(paths: Paths, slug = PRODUCT_REPO) {
   const state = current(paths);
   if (state.boundary && state.boundary.slug !== slug)
-    throw new Error('Dispatch paused until crewmill collect verifies ' + slug);
+    throw new UnverifiedRepository(
+      'Dispatch paused until crewmill collect verifies ' + slug,
+    );
 }
 
 export function ensureRepository(

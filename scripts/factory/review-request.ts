@@ -1,3 +1,7 @@
+import {
+  requireVerifiedRepository,
+  UnverifiedRepository,
+} from './repository-boundary.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -1129,6 +1133,7 @@ export function enqueueReview(
   return withReviews(
     paths,
     (rows, save) => {
+      if (target.repo === PRODUCT_REPO) requireVerifiedRepository(paths);
       // A compaction since may have appended to a file or begun a new one.
       const archived = [
         ...readArchived(paths, scope, match, before).values(),
@@ -1291,6 +1296,8 @@ export function requestReview(args: string[], deps: RequestDeps): number {
   }
 
   try {
+    if (repo === PRODUCT_REPO && !checklist)
+      requireVerifiedRepository(deps.paths);
     const enabled = reviewsEnabled(deps.paths);
     if (reason !== undefined && !enabled) {
       deps.err('crewmill review: --again requires the review session queue');
@@ -1675,6 +1682,10 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     if (!asks) deps.out(`No gate owes a verdict on ${head}`);
     return 0;
   } catch (error) {
+    if (error instanceof UnverifiedRepository) {
+      deps.err(error.message);
+      return 1;
+    }
     if (error instanceof LockBusyError) {
       deps.err(REVIEW_QUEUE_BUSY);
       return 1;

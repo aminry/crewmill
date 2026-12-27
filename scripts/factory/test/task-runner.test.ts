@@ -11869,6 +11869,38 @@ describe('the soft cost limit', () => {
       expect(desk()).toHaveLength(1);
     });
 
+    test('two check-ins under a reused name keep the first observed head', () => {
+      const { t, at, desk } = moving();
+      const transitions = [
+        PRODUCT_REPO,
+        'example/intermediate',
+        PRODUCT_REPO,
+      ].map((slug, i) => {
+        const ts = `2026-12-09T08:00:0${i}Z`;
+        return JSON.stringify({
+          v: 1,
+          ts,
+          op: 'repository',
+          by: 'collector:repository',
+          subject: 'collector:repository',
+          fields: { slug, id: i ? 102 : 101, ...(i === 1 ? { cut: ts } : {}) },
+        });
+      });
+      appendLines(t.deps.paths, transitions);
+      foldLines(t.state, transitions);
+      at(NOW);
+      expect(kept(t.home).backstops?.[OLD]?.heads).toEqual({
+        [`${PRODUCT_REPO}#4007`]: head,
+      });
+      at('2026-12-10T10:10:00Z');
+      at('2026-12-10T10:20:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(kept(t.home).backstops?.[OLD]?.heads).toEqual({
+        [`${PRODUCT_REPO}#4007`]: head,
+      });
+      expect(kept(t.home).backstops?.[OLD]?.movedAt).toBeUndefined();
+    });
+
     test('a repository rename alone does not reset the session movement clock', () => {
       const { t, at, desk } = moving();
       at(NOW);

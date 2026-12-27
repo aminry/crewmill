@@ -8,6 +8,7 @@ import type { RepositoryIdentity } from './fold.ts';
 export function productNames(
   configured: string,
   history: readonly RepositoryIdentity[],
+  fileId?: number,
 ) {
   const current = history.at(-1);
   const name = configured.toLowerCase();
@@ -22,12 +23,14 @@ export function productNames(
     if (!current) return key === name;
     if (!verified || !own.has(key)) return false;
     if (!other.has(key) && !moved) return true;
-    if (!at) return !other.has(key);
+    if (!at) return !other.has(key) || fileId === current.id;
     const time = Date.parse(at);
     if (!Number.isFinite(time)) return false;
+    // Collector cuts include the entire stated second, as in the event fold.
+    const second = Math.floor(time / 1000);
     let id: number | undefined;
     for (const row of history) {
-      if (row.cut && time <= Date.parse(row.cut)) break;
+      if (row.cut && second <= Math.floor(Date.parse(row.cut) / 1000)) break;
       id = row.id;
     }
     return id === current.id;

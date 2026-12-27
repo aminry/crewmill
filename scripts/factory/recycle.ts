@@ -3849,7 +3849,12 @@ function backstopDiagnosis(
  * notice recorded (the collected state's head, with no read).
  */
 function silenceEnded(
-  notice: { slot: string; heads?: Record<string, string> },
+  notice: {
+    slot: string;
+    heads?: Record<string, string>;
+    movedAt?: string;
+    checkedAt: string;
+  },
   id: string,
   listed: readonly PaseoAgent[],
   state: FactoryState,
@@ -3859,14 +3864,14 @@ function silenceEnded(
     return true;
   if (taskBackstopAnswer(join(program, HANDOVER_DIR, `${notice.slot}.md`), id))
     return true;
-  return Object.entries(pullRecords(state, notice.heads ?? {})).some(
-    ([key, head]) => {
-      const [repo, number] = key.split('#');
-      if (repo !== PRODUCT.repo) return false;
-      const sha = number ? state.subjects[`pr:${number}`]?.sha : undefined;
-      return typeof sha === 'string' && sha !== head;
-    },
-  );
+  return Object.entries(
+    pullRecords(state, notice.heads ?? {}, notice.movedAt ?? notice.checkedAt),
+  ).some(([key, head]) => {
+    const [repo, number] = key.split('#');
+    if (repo !== PRODUCT.repo) return false;
+    const sha = number ? state.subjects[`pr:${number}`]?.sha : undefined;
+    return typeof sha === 'string' && sha !== head;
+  });
 }
 
 /** Retry pending desk deliveries even when the builder has since finished or been replaced. */
@@ -3932,7 +3937,9 @@ function tellDeskOfBackstops(
     // A head that changed since the notice last looked is the builder at work.
     // A pull request missing from the recorded heads was opened since: a move.
     const heads = pullHeads(pulls);
-    const previous = notice.heads && pullRecords(state, notice.heads);
+    const previous =
+      notice.heads &&
+      pullRecords(state, notice.heads, notice.movedAt ?? notice.checkedAt);
     const pushed =
       heads !== null &&
       previous !== undefined &&
@@ -4010,7 +4017,15 @@ function tellDeskOfBackstops(
             byLabel: notices.runnerPoolWaitMinByLabel,
           },
           readRuns,
-          ...(notice.pools ? { known: pullRecords(state, notice.pools) } : {}),
+          ...(notice.pools
+            ? {
+                known: pullRecords(
+                  state,
+                  notice.pools,
+                  notice.runsReadAt ?? notice.checkedAt,
+                ),
+              }
+            : {}),
         },
         pulls ?? [],
         now,

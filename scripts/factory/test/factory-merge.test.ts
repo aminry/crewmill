@@ -929,8 +929,21 @@ test('the writing merge pass isolates unverified names and never reassigns recei
   expect(pass({ project, now: '2026-12-10T16:00:00Z' }).failed).toBe(false);
   expect(saved().held['example/temporary']).toEqual([7]);
   expect(saved().held[PRODUCT_REPO]).toEqual([42]);
-  // The foreign slot must never be allowed to replace the live view.
-  expect(saved().held['example/temporary']).not.toContain(42);
+  // A new file is scoped to the verified numeric identity. The old file
+  // keeps the old hold even while the live view records another hold.
+  const scoped = join(paths.root, 'factory-merge.103.json');
+  const third = JSON.parse(readFileSync(scoped, 'utf8'));
+  expect(third.held['example/temporary']).toEqual([7]);
+  expect(third.held[PRODUCT_REPO]).toBeUndefined();
+  third.held[PRODUCT_REPO] = [77];
+  third.alerts[PRODUCT_REPO] = { admit: 'one' };
+  writeFileSync(scoped, JSON.stringify(third));
+  const paced = () => pass({ project, now: '2026-12-10T16:01:00Z' });
+  const beforeCalls = world.calls.length;
+  expect(paced().failed).toBe(false);
+  expect(paced().failed).toBe(false);
+  expect(world.calls).toHaveLength(beforeCalls);
+  expect(JSON.parse(readFileSync(scoped, 'utf8'))).toEqual(third);
 });
 
 function branchHistory({

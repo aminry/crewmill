@@ -923,14 +923,27 @@ function collectGithub(
   // Pull requests that left the open list since the last run: trains first,
   // because a landed train's bot-closed members landed with it.
   const previouslyOpen = new Set(cache.open);
+  const missingDrafts = new Set<number>();
   // A move invalidates the cache. A draft first observed after the cut but
   // closed before verification still needs its final read, even on later passes.
   if (state.boundary?.cut) {
     for (const [key, subject] of Object.entries(state.subjects)) {
       if (subject.state === 'closed' || subject.state === 'landed') continue;
       const draft = /^train:q([1-9]\d{0,6})$/.exec(key);
-      if (draft) previouslyOpen.add(Number(draft[1]));
+      if (!draft) continue;
+      const number = Number(draft[1]);
+      missingDrafts.add(number);
+      previouslyOpen.add(number);
     }
+  }
+  const closeDraft = (number: number) =>
+    observations.push({ subject: `train:q${number}`, state: 'closed' });
+  for (const pull of pulls) {
+    if (
+      missingDrafts.has(pull.number) &&
+      trainOf(pull.headRefName, pull.number) !== `q${pull.number}`
+    )
+      closeDraft(pull.number);
   }
   const gone = [...previouslyOpen].filter((number) => !openNow.has(number));
   const landedTrains = new Set<string>();
@@ -949,11 +962,35 @@ function collectGithub(
   }[] = [];
   for (const number of gone) {
     assertPullNumber(number);
-    const view = json<RestPullItem>(run, 'gh', [
-      'api',
-      `repos/${REPO}/pulls/${number}`,
-    ]);
-    const stateText = restPullState(view);
+    const args = ['api', `repos/${REPO}/pulls/${number}`];
+    let view: RestPullItem;
+    let stateText: string;
+    if (missingDrafts.has(number)) {
+      // The number may still be an issue or not exist at all in this repository.
+      const response = run('gh', args);
+      if (response.code !== 0) {
+        if (
+          /\bHTTP 404\b|could not resolve to a pullrequest/i.test(
+            response.stderr,
+          )
+        )
+          closeDraft(number);
+        continue;
+      }
+      try {
+        view = JSON.parse(response.stdout) as RestPullItem;
+        stateText = restPullState(view);
+        if (trainOf(view.head.ref, number) !== `q${number}`) {
+          closeDraft(number);
+          if (!cache.open.includes(number)) continue;
+        }
+      } catch {
+        continue;
+      }
+    } else {
+      view = json<RestPullItem>(run, 'gh', args);
+      stateText = restPullState(view);
+    }
     if (stateText === 'OPEN' || isRefreshClosure(context.paths.root, view)) {
       // The list can race a reopen. Keep this PR in the cache so a later
       // genuine close is still detected.

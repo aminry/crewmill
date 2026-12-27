@@ -41,6 +41,9 @@ interface Fake {
   /** The members' commit lists GitHub fails to give. */
   broken?: boolean;
   closed?: boolean;
+  missingDraft?: boolean;
+  ordinary?: boolean;
+  temporaryFailure?: boolean;
   /** #2037 with another body and branch than the record's. */
   member?: { body: string; branch: string };
   /** The draft and its members are on `release/25`, not the main base. */
@@ -162,6 +165,15 @@ function fakeGitHub(fake: Fake = {}): Runner {
         fake.release
           ? { ...pull, base: { ...pull.base, ref: 'release/25' } }
           : pull;
+      if (
+        /pulls\/2073$/.test(path) &&
+        (fake.missingDraft || fake.temporaryFailure)
+      )
+        return {
+          code: 1,
+          stdout: '',
+          stderr: fake.missingDraft ? 'gh: Not Found (HTTP 404)' : 'HTTP 502',
+        };
       if (/pulls\/2073$/.test(path) && fake.release && !fake.closed)
         return ok(onRelease(record.draft));
       if (/pulls\/2073$/.test(path))
@@ -169,6 +181,9 @@ function fakeGitHub(fake: Fake = {}): Runner {
           fake.closed
             ? {
                 ...record.draft,
+                ...(fake.ordinary
+                  ? { head: { ...record.draft.head, ref: 'builder/work' } }
+                  : {}),
                 state: 'closed',
                 merged: false,
                 merged_at: null,
@@ -376,38 +391,49 @@ describe('a Mergify queue draft in the live collector', () => {
     expect(subject('train:q2073')!.fields).not.toHaveProperty('members_error');
   });
 
-  test('a reused draft closed before the boundary was recorded is reconciled without a cache', () => {
-    const train = 'train:q2073';
-    const set = (ts: string, state: string) =>
-      JSON.stringify({
-        v: 1,
-        ts,
-        by: 'collector:github',
-        op: 'set',
-        subject: train,
-        state,
-      });
-    appendLines(paths, [
-      set('2026-12-23T13:43:04Z', 'ci'),
-      set('2026-12-23T13:58:30Z', 'closed'),
-      set('2026-12-27T17:53:31Z', 'ci'),
-      JSON.stringify({
-        v: 1,
-        ts: '2026-12-27T18:03:31Z',
-        by: 'collector:repository',
-        op: 'repository',
-        subject: 'collector:repository',
-        fields: { id: 101, slug: PRODUCT_REPO, cut: '2026-12-23T23:34:58Z' },
-      }),
-    ]);
-    expect(subject(train)?.state).toBe('ci');
-    clock = Date.parse('2026-12-27T18:03:31Z');
-    pass({ closed: true });
-    expect(subject(train)?.state).toBe('closed');
-    calls.length = 0;
-    pass({ closed: true });
-    expect(calls.some((line) => line.endsWith('/pulls/2073'))).toBe(false);
-  });
+  test.each([
+    ['queue draft', {}],
+    ['missing pull', { missingDraft: true }],
+    ['ordinary pull', { ordinary: true }],
+  ] as const)(
+    'a reused draft closed before verification is reconciled once (%s)',
+    (_, fake) => {
+      const train = 'train:q2073';
+      const set = (ts: string, state: string) =>
+        JSON.stringify({
+          v: 1,
+          ts,
+          by: 'collector:github',
+          op: 'set',
+          subject: train,
+          state,
+        });
+      appendLines(paths, [
+        set('2026-12-23T13:43:04Z', 'ci'),
+        set('2026-12-23T13:58:30Z', 'closed'),
+        set('2026-12-27T17:53:31Z', 'ci'),
+        JSON.stringify({
+          v: 1,
+          ts: '2026-12-27T18:03:31Z',
+          by: 'collector:repository',
+          op: 'repository',
+          subject: 'collector:repository',
+          fields: { id: 101, slug: PRODUCT_REPO, cut: '2026-12-23T23:34:58Z' },
+        }),
+      ]);
+      expect(subject(train)?.state).toBe('ci');
+      clock = Date.parse('2026-12-27T18:03:31Z');
+      expect(pass({ closed: true, temporaryFailure: true })[0]?.ok).toBe(true);
+      expect(subject(train)?.state).toBe('ci');
+      expect(subject('pr:2072')?.state).toBeDefined();
+      expect(pass({ closed: true, ...fake })[0]?.ok).toBe(true);
+      expect(subject(train)?.state).toBe('closed');
+      expect(subject('pr:2073')).toBeUndefined();
+      calls.length = 0;
+      expect(pass({ closed: true, ...fake })[0]?.ok).toBe(true);
+      expect(calls.some((line) => line.endsWith('/pulls/2073'))).toBe(false);
+    },
+  );
 
   test('a draft that closes hands its members back', () => {
     pass();
