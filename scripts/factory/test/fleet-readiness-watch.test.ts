@@ -127,6 +127,12 @@ test('a slow tick names its live wait without arguments and disappears on death'
       fleetReadinessLines({ ...deps, now: new Date(), home, run });
     expect(read()).toEqual([incident + ' ' + detail]);
     expect(lineKey(read()[0]!)).toBe(lineKey(incident));
+    processes[0] = '123 1 S 03:10 MainThread';
+    processes[1] = '124 123 S 03:00 node-MainThread';
+    processes[2] = '125 124 S 02:11 Python';
+    expect(fleetProgress(home, run)).toBe(
+      'fleet tick 180s, step runner-fleet/python3 waiting 131s',
+    );
     processes[2] = '125 124 S 00:02 private-name';
     processes.pop();
     expect(fleetProgress(home, run)).toBe(

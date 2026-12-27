@@ -43,6 +43,14 @@ interface Step {
   command: string;
 }
 
+// Linux comm reports Node's thread name. Darwin can report the framework
+// executable for Python instead of the launcher used by the hook.
+function commandName(name: string) {
+  if (name === 'MainThread' || name === 'node-MainThread') return 'node';
+  if (name === 'Python') return 'python3';
+  return commands.has(name) ? name : 'other';
+}
+
 function snapshot(run: Runner) {
   const args = ['-axo', 'pid=,ppid=,stat=,etime=,comm='];
   if (process.platform === 'darwin') args.unshift('-c');
@@ -66,7 +74,7 @@ function snapshot(run: Runner) {
       seconds:
         ((Number(days) * 24 + Number(hours)) * 60 + Number(minutes)) * 60 +
         Number(seconds),
-      command: commands.has(name) ? name : 'other',
+      command: commandName(name),
     });
   }
   return steps;
@@ -120,6 +128,21 @@ export function fleetProgress(
   }
 }
 
+// A hard kill bypasses finally. Only reap a marker on a definite missing
+// process. A permissions failure or an unavailable ps proves nothing.
+function reapDeadTicks(home: string) {
+  for (const name of readdirSync(home)) {
+    const match = /^\.fleet-tick-([1-9]\d*)-\d+$/.exec(name);
+    if (!match) continue;
+    try {
+      process.kill(Number(match[1]), 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH')
+        unlinkSync(join(home, name));
+    }
+  }
+}
+
 // The hook and its checkout checks block the main thread in spawnSync.
 export function monitorFleetTick(home: string, tick: () => number) {
   const file = join(
@@ -138,6 +161,7 @@ export function monitorFleetTick(home: string, tick: () => number) {
       },
     );
     worker.on('error', () => {});
+    reapDeadTicks(home);
   } catch {
     // A diagnostic failure must never prevent a pass.
   }
