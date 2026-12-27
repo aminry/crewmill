@@ -48,6 +48,7 @@ export interface Question {
    * `list`: strings (comma separated at a prompt).
    */
   kind: 'choice' | 'text' | 'boolean' | 'list';
+  listChoices?: readonly string[];
   options?: readonly { value: string; label: string }[];
   /** The suggested answer, which a person accepts by pressing Enter. */
   suggestion?: AnswerValue;
@@ -183,6 +184,8 @@ export interface SetupContext {
    * there for something to finish.
    */
   checking?: boolean;
+  /** Supplied only by doctor for the confirmed repair closure. */
+  repairRunner?: Runner;
   /** Read-only during detect, plan and verify: a `gh` write is refused. */
   run: Runner;
   /**

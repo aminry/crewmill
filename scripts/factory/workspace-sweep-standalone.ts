@@ -46,6 +46,9 @@ import {
   type Stats,
 } from 'node:fs';
 import { dirname, isAbsolute, join, normalize } from 'node:path';
+import { withLock } from './lock.ts';
+import type { Check } from './setup/step.ts';
+
 import { sharedRoot } from './log.ts';
 import { settleLeftWorkspace } from './runtime/standalone/archive.ts';
 import {
@@ -258,7 +261,7 @@ const hash = (...parts: (string | Buffer)[]) => {
 };
 
 /** The hash of a file's own bytes, or of a link's target; it throws on anything else. */
-function contentHash(path: string): string {
+export function contentHash(path: string): string {
   const stat = lstatSync(path);
   if (stat.isSymbolicLink())
     return hash('link', readlinkSync(path, { encoding: 'buffer' }));
@@ -267,7 +270,29 @@ function contentHash(path: string): string {
 }
 
 /** The installation home: the runtime's records and worktrees live there. */
-const homeOf = (deps: WorkspaceSweepDeps) => sharedRoot(deps.paths);
+const homeOf = (deps: WorkspaceSweepDeps) =>
+  deps.installationHome ?? sharedRoot(deps.paths);
+
+// The owner may trust this path across workspaces. A sibling process
+// must not be able to redirect a verified backup into a shared or linked root.
+export function privateBackupRoot(deps: WorkspaceSweepDeps): string {
+  const root = join(homeOf(deps), KEPT_CHANGES);
+  try {
+    mkdirSync(root, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  const stat = deps.lstat(root);
+  if (
+    !stat.isDirectory() ||
+    stat.uid !== deps.uid ||
+    (stat.mode & 0o022) !== 0 ||
+    realpathSync(root) !== join(realpathSync(dirname(root)), KEPT_CHANGES)
+  )
+    throw new Error('unsafe backup directory');
+  chmodSync(root, 0o700);
+  return root;
+}
 
 const statePath = (deps: WorkspaceSweepDeps) =>
   join(deps.paths.root, STANDALONE_SWEEP_STATE);
@@ -411,22 +436,37 @@ function dirtyState(
 ): Dirty | null | string {
   const status = deps.run(
     'git',
-    gitIn(path, 'status', '--porcelain=v1', '--untracked-files=all'),
+    gitIn(
+      path,
+      'status',
+      '--porcelain=v1',
+      '--untracked-files=all',
+      ...(deps.leftoversOnly ? ['--ignored'] : []),
+    ),
   );
   if (status.code !== 0 || status.signal) return 'git status could not be read';
   const lines = status.stdout.split('\n').filter((line) => line.trim());
   if (!lines.length) return null;
+  if (deps.leftoversOnly && !lines.every((line) => line.startsWith('?? ')))
+    return 'has tracked or ignored changes';
   let folder: string | undefined;
   try {
-    folder = mkdtempSync(join(homeOf(deps), READ_FOLDER));
-    chmodSync(folder, 0o700);
-    const file = join(folder, 'changes.patch');
-    const diff = deps.run('git', patchTo(path, file));
-    if (diff.code !== 0 || diff.signal || !existsSync(file))
-      return 'git diff could not be read';
-    const patch = hash(readFileSync(file));
+    // An untracked-only status proves the tracked patch is empty. Preview
+    // hashes that empty patch without asking git to create a temporary file.
+    let patch = hash('');
+    if (!deps.leftoversOnly) {
+      folder = mkdtempSync(join(homeOf(deps), READ_FOLDER));
+      chmodSync(folder, 0o700);
+      const file = join(folder, 'changes.patch');
+      const diff = deps.run('git', patchTo(path, file));
+      if (diff.code !== 0 || diff.signal || !existsSync(file))
+        return 'git diff could not be read';
+      patch = hash(readFileSync(file));
+    }
     const names = untrackedFiles(deps, path);
     if (typeof names === 'string') return names;
+    if (deps.leftoversOnly && names.length !== lines.length)
+      return 'untracked listing changed';
     const untracked: Record<string, string> = {};
     for (const rel of names)
       untracked[rel] = contentHash(join(path, ...rel.split('/')));
@@ -451,7 +491,7 @@ function dirtyState(
 }
 
 /** The worktree's untracked files (not ignored ones), as relative paths inside it. */
-function untrackedFiles(
+export function untrackedFiles(
   deps: WorkspaceSweepDeps,
   path: string,
 ): string[] | string {
@@ -798,8 +838,7 @@ function copyChanges(
   // Only a folder this call made is ever removed.
   let made = false;
   try {
-    mkdirSync(parent, { recursive: true, mode: 0o700 });
-    chmodSync(parent, 0o700);
+    privateBackupRoot(deps);
     mkdirSync(folder, { mode: 0o700 });
     made = true;
     const diff = deps.run('git', patchTo(path, patch));
@@ -950,6 +989,25 @@ function settleGroup(
     );
     // The changes are saved, and the owner released them: only this removal
     // takes `--force` (once, so a locked worktree still stays).
+    // A forced removal would also drop ignored files. Check the complete
+    // snapshot after the byte-for-byte backup, immediately before git removal.
+    if (deps.leftoversOnly) {
+      // Before removal the original is intact. A refusal must not strand an
+      // unusable backup or reserve its timestamp for a same-tick retry.
+      let valid = false;
+      try {
+        if (beforeRemove(deps, verdict)) return 'kept';
+        const tree = verdict.worktree!;
+        const final = dirtyState(deps, tree.path, tree.head);
+        valid =
+          !!final &&
+          typeof final !== 'string' &&
+          final.fingerprint === tree.dirty?.fingerprint;
+        if (!valid) return 'kept';
+      } finally {
+        if (!valid) rmSync(saved.folder, { recursive: true, force: true });
+      }
+    }
     const res = deps.run('git', [
       '-C',
       anchor.repository!,
@@ -1292,4 +1350,90 @@ export function releaseStandaloneWorktree(
     `released ${id}: the worktree ${JSON.stringify(group.anchor.cwd)} with ${dirty.count} uncommitted ${dirty.count === 1 ? 'change' : 'changes'}; once every other guard lets it go, a pass saves them under ${JSON.stringify(join(homeOf(deps), KEPT_CHANGES))} and removes it, and any change to them first makes this release lapse`,
   );
   return 0;
+}
+
+/** Use the sweep's evidence, byte-for-byte backup and final removal guards.
+ * Approval authorizes exactly one snapshot, never a durable sweep release. */
+export function worktreeChecks(
+  base: WorkspaceSweepDeps,
+  landed: (head: string) => boolean,
+): Check[] {
+  const deps = { ...base, leftoversOnly: true };
+  const inspect = (deps: WorkspaceSweepDeps) => {
+    const problem = checkRoot(deps);
+    if (problem) throw new Error(problem);
+    const evidence = gather(deps);
+    if (typeof evidence === 'string') throw new Error(evidence);
+    return { evidence, groups: groupRecords(evidence) };
+  };
+  const { evidence, groups } = inspect(deps);
+  const checks: Check[] = [];
+  for (const group of groups) {
+    if (group.anchor.isolation !== 'worktree') continue;
+    const result = judgeGroup(deps, evidence, group, {});
+    if (!('keep' in result) || !result.finished) continue;
+    const name = `workspace ${group.anchor.id}`;
+    const check: Check = { name, ok: false, lines: [result.keep] };
+    checks.push(check);
+    const dirty = result.dirty;
+    if (
+      !dirty ||
+      !Object.keys(dirty.untracked).length ||
+      Object.keys(dirty.untracked).length !== dirty.count
+    )
+      continue;
+    const released = {
+      [group.anchor.id]: {
+        at: deps.now().toISOString(),
+        fingerprint: dirty.fingerprint,
+      },
+    };
+    const candidate = judgeGroup(deps, evidence, group, released);
+    if (
+      'keep' in candidate ||
+      candidate.kind !== 'release' ||
+      !candidate.worktree
+    )
+      continue;
+    const head = candidate.worktree.head;
+    if (!landed(head)) {
+      check.lines.push('No exact merged pull request head confirmed.');
+      continue;
+    }
+    check.repair = {
+      access: 'owner-only',
+      preview: `Save ${dirty.count} untracked files under ${KEPT_CHANGES}/ and archive ${group.anchor.id} at ${head}`,
+      async apply() {
+        withLock(join(deps.paths.root, 'workspace-sweep.lock'), () => {
+          const confirmed = {
+            ...(deps.approved?.() ?? deps),
+            leftoversOnly: true,
+          };
+          const fresh = inspect(confirmed);
+          if (!landed(head))
+            throw new Error('merged head could not be confirmed');
+          const tally: Tally = {
+            removed: 0,
+            archived: 0,
+            done: new Set(),
+            failed: [],
+          };
+          if (
+            settleGroup(
+              confirmed,
+              fresh.evidence,
+              fresh.groups,
+              candidate,
+              released,
+              tally,
+            ) !== 'done'
+          )
+            throw new Error(
+              'workspace changed or could not be saved and archived',
+            );
+        });
+      },
+    };
+  }
+  return checks;
 }

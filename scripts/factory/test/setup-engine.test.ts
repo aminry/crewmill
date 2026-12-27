@@ -1151,6 +1151,47 @@ describe('the read-only phases and the change guards', () => {
     ['git', ['ls-remote', '--upload-pack=touch /tmp/x', '.'], false],
     ['git', ['ls-remote', '-u', 'touch /tmp/x', '.'], false],
     ['git', ['ls-remote', 'origin', 'refs/heads/main'], true],
+    [
+      'git',
+      [
+        '--no-optional-locks',
+        '-c',
+        'core.fsmonitor=false',
+        '-C',
+        '/tree',
+        'status',
+        '--porcelain=v1',
+        '--untracked-files=all',
+        '--ignored',
+      ],
+      true,
+    ],
+    [
+      'git',
+      [
+        '--no-optional-locks',
+        '-c',
+        'core.fsmonitor=false',
+        '-C',
+        '/tree',
+        'diff',
+        '--output=/path',
+      ],
+      false,
+    ],
+    ['git', ['-C', '/repo', 'worktree', 'list', '--porcelain'], true],
+    ['git', ['-C', '/repo', 'worktree', 'remove', '--force', '/tree'], false],
+    ['lsof', ['-n', '-P', '-FpRucfn'], true],
+    ['lsof', ['-n', '-P', '-FpRucfn', '-v'], false],
+    ['paseo', ['workspace', 'ls', '--json', '--background'], true],
+    ['paseo', ['workspace', 'archive', 'id'], false],
+    ['paseo', ['inspect', '--version', '--json'], false],
+    ['paseo', ['send', 'id', 'hello'], false],
+    [
+      'paseo',
+      ['logs', 'id', '--tail', '1', '--filter', 'text', '--json'],
+      true,
+    ],
     ['git', ['cat-file', '--filters', 'HEAD:a'], false],
     ['git', ['cat-file', '--textc', 'HEAD:a'], false],
     ['git', ['cat-file', '-p', 'HEAD:a'], true],
@@ -1163,6 +1204,13 @@ describe('the read-only phases and the change guards', () => {
     ['yarn', ['version'], false],
     ['node', ['--version'], true],
     ['node', ['-e', 'require("fs").rmSync("/x")'], false],
+    ['ps', ['-o', 'pid=,lstart=', '-p', '7001'], true],
+    ['ps', ['-o', 'pid=,lstart=', '-p', '7001,7002'], true],
+    ['ps', ['-o', 'pid=,lstart=', '-p', '7001,0'], false],
+    ['ps', ['-o', 'pid=,lstart=', '-p', '1,,3'], false],
+    ['ps', ['-o', 'pid=,lstart=', '-p', '123,-a'], false],
+    ['ps', ['-o', 'pid=,args=', '-p', '123'], false],
+    ['ps', ['-o', 'lstart=', '-p', '3,4'], false],
     ['curl', ['-X', 'POST', 'https://example.test'], false],
     ['rm', ['-rf', '/tmp/x'], false],
     ['sw_vers', ['-productVersion'], true],
@@ -1365,4 +1413,98 @@ test('only lead requests approval and inbox faults preserve verified setup', asy
   expect(await runSetup(h.deps, options({ yes: true }))).toBe(0);
   expect(h.err.join()).toContain('owner inbox');
   expect(loadSetupState(home).completed).toContain('files');
+});
+
+test.each([true, false])(
+  'terminal summaries and account choices are printable, details=%s',
+  async (details) => {
+    const home = testTempDir('setup-details-');
+    const step = fileStep(join(home, 'sample.txt'), 'full body\n');
+    const h = harness(
+      [
+        {
+          ...step,
+          questions: () => [
+            {
+              id: 'accounts',
+              kind: 'list',
+              prompt: 'Accounts',
+              listChoices: ['a\rb'],
+            },
+          ],
+          plan: () => [
+            {
+              kind: 'file',
+              path: join(home, 'sample.txt'),
+              content: 'full body\n',
+              summary: 'write\nfile',
+            },
+          ],
+        },
+      ],
+      { home, interactive: true, confirm: false },
+    );
+    h.deps.io.ask = async (question) => {
+      h.asked.push(...(question.listChoices ?? []));
+      return 'a';
+    };
+    h.deps.io.showDetails = async () => details;
+    expect(await runSetup(h.deps, options())).toBe(1);
+    expect(h.asked).toEqual(['a\\u000db']);
+    expect(h.out).toContain('  - write\\u000afile');
+    expect(h.out.join('\n').includes('+full body')).toBe(details);
+  },
+);
+
+test('command enables styled prompts only on two terminals without scripting flags', async () => {
+  const root = testTempDir('setup-gating-');
+  const file = join(root, 'answers.yml');
+  writeFileSync(file, '{}');
+  const place = {
+    env: { FACTORY_PRODUCT_DIR: root },
+    userHome: root,
+    productDir: root,
+  };
+  const original = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+  const input = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  try {
+    Object.defineProperty(process.stdin, 'isTTY', {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(process.stdout, 'isTTY', {
+      configurable: true,
+      value: true,
+    });
+    const check = async (args: string[], styled: boolean) => {
+      let observed: boolean | undefined;
+      const h = harness([]);
+      await setupCommand(
+        ['acme/shop', ...args],
+        async (io) => {
+          observed = !!io.showDetails;
+          return h.deps;
+        },
+        true,
+        undefined,
+        place,
+      );
+      expect(observed, args.join(' ')).toBe(styled);
+    };
+    await check([], true);
+    await check(['--answers', file], false);
+    await check(['--yes'], false);
+    await check(['--dry-run'], false);
+    await check(['--plan', '--json'], false);
+    Object.defineProperty(process.stdout, 'isTTY', {
+      configurable: true,
+      value: false,
+    });
+    await check([], false);
+  } finally {
+    if (original) Object.defineProperty(process.stdout, 'isTTY', original);
+    else Reflect.deleteProperty(process.stdout, 'isTTY');
+    if (input) Object.defineProperty(process.stdin, 'isTTY', input);
+    else Reflect.deleteProperty(process.stdin, 'isTTY');
+  }
 });

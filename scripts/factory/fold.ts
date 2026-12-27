@@ -630,7 +630,7 @@ export function applyEvent(
                 key === 'desk_handoff' &&
                 value === null &&
                 writer.type === 'collector' &&
-                writer.name === 'recycle'
+                (writer.name === 'recycle' || writer.name === 'doctor')
               )))
         ) {
           ignored.push(`only the desk writes fields.${key} on an issue`);

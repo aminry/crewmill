@@ -1337,6 +1337,12 @@ describe('routing a command to its project', () => {
   test('leaves the project commands to the installation', async () => {
     const r = setup();
     await register(r);
+    expect(
+      await routeToProject(['stats', 'routing', '--project', 'a'], r.deps),
+    ).toEqual({ argv: ['stats', 'routing', '--project', 'a'] });
+    expect(await routeToProject(['stats', 'routing'], r.deps)).toEqual({
+      argv: ['stats', 'routing'],
+    });
     expect(await routeToProject(['project', 'list'], r.deps)).toEqual({
       argv: ['project', 'list'],
     });

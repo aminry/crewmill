@@ -230,6 +230,11 @@ const extraSeats = [
 ];
 
 const customRoutingPolicy = {
+  outcomes: {
+    mode: 'dry',
+    explorationPct: 15,
+    providers: { codex: { floorPct: 15, ceilingPct: 75 } },
+  },
   targetPct: 80,
   secondSessionMarginPct: 5,
   preferred: ['codex'],
@@ -257,8 +262,16 @@ test('one CLI call applies two seats and a builder cap to the next process and a
   const before = JSON.parse(
     JSON.stringify(operatingSettings(loadProjectFile(f.checkout))),
   );
+  expect(before).toMatchObject({
+    maxCpuLoadPct: 150,
+    maxMemoryUsedPct: 99,
+    minFreeDiskPct: 5,
+  });
   const patch = {
     addBuilderSeats: extraSeats,
+    maxCpuLoadPct: 100000,
+    maxMemoryUsedPct: 100,
+    minFreeDiskPct: 100,
     maxBuilderSessions: before.maxBuilderSessions + 2,
     startsPerTick: 2,
     waveOrder: ['maintenance', 'launch'],
@@ -274,6 +287,9 @@ test('one CLI call applies two seats and a builder cap to the next process and a
   const after = JSON.parse(f.run(['config', 'show']).stdout);
   expect(after.builderSeats).toEqual([...before.builderSeats, ...extraSeats]);
   expect(after).toMatchObject({
+    maxCpuLoadPct: 100000,
+    maxMemoryUsedPct: 100,
+    minFreeDiskPct: 100,
     maxBuilderSessions: patch.maxBuilderSessions,
     startsPerTick: patch.startsPerTick,
     waveOrder: patch.waveOrder,
@@ -286,6 +302,7 @@ test('one CLI call applies two seats and a builder cap to the next process and a
   expect(status.stdout).toContain(
     `Builder sessions: at most ${patch.maxBuilderSessions}`,
   );
+  expect(status.stdout).toContain('Additional builder starts wait: free disk');
   expect(status.stdout).toContain('builder-c, builder-d');
   expect(status.stdout).toContain('Rehearse builder capacity');
 
@@ -399,6 +416,14 @@ test.each([
     'Only installation operating settings',
   ],
   [{ modelRoutes: { security: ['astra'] } }, 'outside the role'],
+  ...['maxCpuLoadPct', 'maxMemoryUsedPct', 'minFreeDiskPct'].flatMap((key) =>
+    [
+      0,
+      -1,
+      1.5,
+      key === 'maxCpuLoadPct' ? Number.MAX_SAFE_INTEGER + 1 : 101,
+    ].map((value): [Record<string, number>, string] => [{ [key]: value }, key]),
+  ),
   [{ maxBuilderSessions: 0 }, 'maxBuilderSessions'],
   [{ maxSecondSessions: -1 }, 'maxSecondSessions'],
 ])(
@@ -819,7 +844,48 @@ test('resetting routingPolicy fields to null restores project.yml routingPolicy 
   });
 });
 
+test('promotion retains file and operating bounds, with individual resets', () => {
+  const yaml = customRoutingPolicyYaml().replace(
+    '  routingPolicy:\n',
+    '  routingPolicy:\n    outcomes:\n      mode: dry\n      explorationPct: 12\n      providers:\n        claude:\n          floorPct: 15\n',
+  );
+  const f = fixture(process.env, yaml);
+  const apply = (outcomes: Record<string, unknown>) => {
+    const result = f.apply({ routingPolicy: { outcomes } });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    return JSON.parse(f.run(['config', 'show']).stdout).routingPolicy.outcomes;
+  };
+  apply({ explorationPct: 20 });
+  expect(apply({ mode: 'on' })).toEqual({
+    mode: 'on',
+    explorationPct: 20,
+    providers: { claude: { floorPct: 15 } },
+  });
+  expect(apply({ explorationPct: null })).toEqual({
+    mode: 'on',
+    explorationPct: 12,
+    providers: { claude: { floorPct: 15 } },
+  });
+});
+
 test.each([
+  [{ outcomes: { providers: { typo: {} } } }, 'unknown provider'],
+  [
+    { outcomes: { providers: { 'antigravity-claude': {} } } },
+    'unknown provider',
+  ],
+  [
+    { outcomes: { providers: { codex: { floorPct: 60, ceilingPct: 40 } } } },
+    'floorPct exceeds ceilingPct',
+  ],
+  [
+    {
+      outcomes: {
+        providers: { claude: { floorPct: 60 }, codex: { floorPct: 50 } },
+      },
+    },
+    'floors exceed 100',
+  ],
   [{ preferred: ['unknown-account'] }, 'unknown account'],
   [{ reserved: { 'unknown-account': ['reviewer'] } }, 'unknown account'],
   [{ builderLastResort: ['unknown-account'] }, 'unknown account'],

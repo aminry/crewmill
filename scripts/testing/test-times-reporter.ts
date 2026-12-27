@@ -18,6 +18,21 @@ export default class TestTimesReporter implements Reporter {
     const diagnostic = test.diagnostic();
     const { state } = test.result();
     if (!diagnostic || (state !== 'passed' && state !== 'failed')) return;
+    const children = test.meta().contractChildren;
+    if (
+      children?.length &&
+      (state === 'failed' ||
+        (!!test.options.timeout &&
+          diagnostic.duration > test.options.timeout / 2))
+    ) {
+      process.stdout.write(
+        `contract child times: ${JSON.stringify({
+          file: test.module.relativeModuleId,
+          name: test.fullName,
+          children,
+        })}\n`,
+      );
+    }
     process.stdout.write(
       `${TEST_TIME_PREFIX}${JSON.stringify({
         file: test.module.relativeModuleId,

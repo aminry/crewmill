@@ -25,7 +25,16 @@ import type {
   WatchRouteOverride,
 } from './project-types.ts';
 
+export const hostDefaults = {
+  maxCpuLoadPct: 150,
+  maxMemoryUsedPct: 99,
+  minFreeDiskPct: 5,
+};
+
 const taskKeys = [
+  'maxCpuLoadPct',
+  'maxMemoryUsedPct',
+  'minFreeDiskPct',
   'maxBuilderSessions',
   'maxSecondSessions',
   'startsPerTick',
@@ -374,10 +383,10 @@ export function effectiveProjectConfig(
     ...defaults.usage,
     ...(Object.hasOwn(overrides, 'routingPolicy')
       ? {
-          routingPolicy: {
-            ...defaults.usage.routingPolicy,
-            ...policyPatch(overrides.routingPolicy),
-          },
+          routingPolicy: mergeRoutingPolicy(
+            defaults.usage.routingPolicy ?? {},
+            overrides.routingPolicy,
+          ),
         }
       : {}),
   };
@@ -529,6 +538,25 @@ function sessionsPatch(value: unknown): Record<string, unknown> {
   return Object.fromEntries(entries);
 }
 
+// The mode can be promoted independently of the operator's share bounds.
+// Null clears just that override, restoring the project-file value.
+function mergeRoutingPolicy(base: unknown, patch: unknown) {
+  const merged = { ...policyPatch(base), ...policyPatch(patch) };
+  if (merged.outcomes != null) {
+    const outcomes = Object.fromEntries(
+      Object.entries({
+        ...policyPatch(policyPatch(base).outcomes ?? {}),
+        ...policyPatch(merged.outcomes),
+      }).filter(([, value]) => value !== null),
+    );
+    if (Object.keys(outcomes).length) merged.outcomes = outcomes;
+    else delete merged.outcomes;
+  }
+  return Object.fromEntries(
+    Object.entries(merged).filter(([, value]) => value !== null),
+  );
+}
+
 function policyPatch(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new Error('Expected a routingPolicy object');
@@ -629,12 +657,7 @@ export function mergeOperations(
     } else if (value === null) delete next[key];
     else if (key === legacyCap) throw new Error(LEGACY_CAP_MESSAGE);
     else if (key === 'routingPolicy') {
-      const policy = Object.fromEntries(
-        Object.entries({
-          ...policyPatch(previous[key] ?? {}),
-          ...policyPatch(value),
-        }).filter(([, override]) => override !== null),
-      );
+      const policy = mergeRoutingPolicy(previous[key] ?? {}, value);
       if (Object.keys(policy).length) next[key] = policy;
       else delete next[key];
     } else if (key === 'local') {
@@ -716,6 +739,7 @@ export function operatingSettings(
   config: ProjectFile,
   overrides: Record<string, unknown> = {},
 ) {
+  const task = { ...hostDefaults, ...config.task };
   return {
     builderSeats: config.builderSeats,
     queueGate: {
@@ -730,7 +754,7 @@ export function operatingSettings(
         key,
         key === 'urgentFastStart'
           ? (config.task.urgentFastStart ?? true)
-          : (config.task[key] ?? null),
+          : (task[key] ?? null),
       ]),
     ),
     modelRoutes: modelRouteOrder(config),

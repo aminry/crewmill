@@ -202,21 +202,21 @@ function effectivePreset(facts: JobsFacts, answers: Answers): Preset {
   return 'custom';
 }
 
-/** Suggested optional jobs for a preset. */
+const presetJobs: Record<Preset, readonly OptionalJobId[]> = {
+  solo: OPTIONAL_JOBS,
+  team: OPTIONAL_JOBS,
+  custom: OPTIONAL_JOBS,
+};
+
 export function presetOptionalJobs(preset: Preset): OptionalJobId[] {
-  return preset === 'team' ? [...OPTIONAL_JOBS] : [];
+  return [...presetJobs[preset]];
 }
 
-function presetReason(preset: Preset): string {
-  switch (preset) {
-    case 'solo':
-      return 'solo preset installs core jobs only';
-    case 'team':
-      return 'team preset installs core jobs plus dashboard, cost and backup';
-    case 'custom':
-      return 'custom preset: list any optional jobs to install (dashboard, cost, backup)';
-  }
-}
+const jobDescriptions: Record<OptionalJobId, string> = {
+  dashboard: 'Run a web server and query GitHub every 15 minutes',
+  cost: 'Log usage hourly and write daily reports to local disk',
+  backup: 'Keep 14 days of daily program and state snapshots on disk',
+};
 
 /** Validate the `jobs` optional-job list answer. */
 export function validateOptionalJobs(value: AnswerValue): string | undefined {
@@ -425,10 +425,14 @@ export function createJobsStep(
       return [
         {
           id: 'jobs',
-          prompt: `Optional jobs besides core (watch, recycle [dry], sweeps): ${OPTIONAL_JOBS.join(', ')} (or none)`,
+          prompt: 'Optional jobs (Space toggles, Enter accepts)',
+          options: OPTIONAL_JOBS.map((value) => ({
+            value,
+            label: jobDescriptions[value],
+          })),
           kind: 'list',
           suggestion: presetOptionalJobs(preset),
-          reason: presetReason(preset),
+          reason: `${preset} preset includes all optional jobs by default`,
           validate: validateOptionalJobs,
         },
       ];

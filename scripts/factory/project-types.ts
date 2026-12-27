@@ -352,6 +352,11 @@ export interface NoticeSettings {
 
 /** Weekly routing preferences and gate reservations, editable by the lead. */
 export interface RoutingSettings {
+  outcomes?: {
+    mode?: 'dry' | 'on';
+    explorationPct?: number;
+    providers?: Record<string, { floorPct?: number; ceilingPct?: number }>;
+  };
   targetPct: number;
   secondSessionMarginPct: number;
   preferred: readonly string[];
@@ -620,6 +625,9 @@ export interface ProjectFile {
     areas: string;
     notebookDir?: string;
     startsPerTick: number;
+    maxCpuLoadPct?: number;
+    maxMemoryUsedPct?: number;
+    minFreeDiskPct?: number;
     maxBuilderSessions: number;
     /** @deprecated Use the headroom-based admission policy. */
     maxBuilderSessionsWithoutAccount?: { account: string; limit: number };

@@ -60,6 +60,7 @@ import {
 } from './usage.ts';
 import {
   projectionLines,
+  resetErrors,
   projectUsage,
   type AccountProjection,
 } from './usage-projection.ts';
@@ -123,6 +124,21 @@ export interface Candidate {
   tier: number;
   /** The ranking key: headroom shared among this tick's starts. */
   share: number;
+}
+
+export function openCandidates(candidates: Candidate[], builderStart: boolean) {
+  const unruled = candidates.filter((one) => !one.hard);
+  // A builder's last resort opens only when a hard rule rules out every
+  // other account (owner, 2026-12-22: Claude last for builders).
+  const allOpen = unruled.some((one) => !one.lastResort)
+    ? unruled.filter((one) => !one.lastResort)
+    : unruled;
+  // For builders, prefer accounts within target so an over-target held choice
+  // switches immediately when another account has room, but never hold a
+  // builder back when every open account projects over target.
+  return builderStart && allOpen.some((one) => !one.over)
+    ? allOpen.filter((one) => !one.over)
+    : allOpen;
 }
 
 export type Route =
@@ -456,19 +472,7 @@ export class Router {
   ): Route | null {
     const candidates = this.candidates(role, margin, avoid, builderStart);
     if (!candidates.length) return null;
-    const unruled = candidates.filter((one) => !one.hard);
-    // A builder's last resort opens only when a hard rule rules out every
-    // other account (owner, 2026-12-22: Claude last for builders).
-    const allOpen = unruled.some((one) => !one.lastResort)
-      ? unruled.filter((one) => !one.lastResort)
-      : unruled;
-    // For builders, prefer accounts within target so an over-target held choice
-    // switches immediately when another account has room, but never hold a
-    // builder back when every open account projects over target.
-    const open =
-      builderStart && allOpen.some((one) => !one.over)
-        ? allOpen.filter((one) => !one.over)
-        : allOpen;
+    const open = openCandidates(candidates, builderStart);
     const { now } = this.input;
     const held = this.choice(role);
     if (!open.length) {
@@ -739,6 +743,7 @@ export function capacityLines(
           : 'free';
     lines.push(`  ${name}: ${capacity}${readings ? ` | ${readings}` : ''}`);
     lines.push(...projectionLines(projections[index]!));
+    lines.push(...resetErrors(history, usage, name, now));
   }
   lines.push('roles:');
   lines.push(

@@ -291,6 +291,53 @@ describe('what the lead is shown', () => {
 });
 
 describe('the reporter', () => {
+  test('prints children for failures and passes over half the limit only', () => {
+    const reporter = new TestTimesReporter();
+    const written: string[] = [];
+    const write = process.stdout.write;
+    process.stdout.write = ((chunk: string) => {
+      written.push(chunk);
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      for (const [name, state, duration, timeout] of [
+        ['half', 'passed', 500, 1000],
+        ['over', 'passed', 501, 1000],
+        ['failure', 'failed', 1, 1000],
+        ['unlimited', 'passed', 501, 0],
+        ['unlimited failure', 'failed', 1, 0],
+      ] as const) {
+        reporter.onTestCaseResult({
+          module: { relativeModuleId: FILE },
+          fullName: name,
+          options: { timeout },
+          result: () => ({ state }),
+          diagnostic: () => ({ duration }),
+          meta: () => ({
+            contractChildren: [{ api: 'spawnSync', ms: 1, importMs: 1 }],
+          }),
+        } as unknown as Parameters<TestTimesReporter['onTestCaseResult']>[0]);
+      }
+    } finally {
+      process.stdout.write = write;
+    }
+    expect(parseTestTimes(written.join(''))).toEqual(
+      new Map([
+        [`${FILE} > half`, { ms: 500, timeoutMs: 1000 }],
+        [`${FILE} > over`, { ms: 501, timeoutMs: 1000 }],
+      ]),
+    );
+    const children = written.filter((line) =>
+      line.startsWith('contract child times: '),
+    );
+    expect(children).toEqual(
+      ['over', 'failure', 'unlimited failure'].map(
+        (name) =>
+          `contract child times: ${JSON.stringify({ file: FILE, name, children: [{ api: 'spawnSync', ms: 1, importMs: 1 }] })}\n`,
+      ),
+    );
+  });
+
   test('writes one line per finished test, which the record reads back', () => {
     const written: string[] = [];
     const write = process.stdout.write;
@@ -309,6 +356,7 @@ describe('the reporter', () => {
         module: { relativeModuleId: FILE },
         fullName: name,
         options: { timeout },
+        meta: () => ({}),
         result: () => ({ state }),
         diagnostic: () => (duration === undefined ? undefined : { duration }),
       }) as unknown as Parameters<TestTimesReporter['onTestCaseResult']>[0];

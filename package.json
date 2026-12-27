@@ -1,6 +1,6 @@
 {
   "name": "crewmill",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "A software factory that runs agent sessions to build, review and land a GitHub repository's issues",
   "license": "Apache-2.0",
   "repository": {
@@ -43,14 +43,18 @@
     "@eslint/js": "10.0.1",
     "@playwright/test": "1.65.1",
     "@types/node": "22.20.5",
+    "esbuild": "0.28.1",
     "eslint": "10.15.0",
     "eslint-config-prettier": "10.1.8",
+    "lucide-preact": "0.548.0",
+    "preact": "10.27.2",
     "prettier": "3.10.1",
     "typescript": "5.9.3",
     "typescript-eslint": "8.74.0",
     "vitest": "4.1.9"
   },
   "dependencies": {
+    "@clack/prompts": "1.9.0",
     "ajv": "8.20.0",
     "smol-toml": "1.9.1",
     "yaml": "2.9.1"
