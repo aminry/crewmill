@@ -282,7 +282,14 @@ describe('reading a pull request’s events from the log', () => {
     ];
     writeFileSync(
       log,
-      lines.map((event) => JSON.stringify(event)).join('\n') + '\nnot json\n',
+      lines
+        // Every other line spaced, as JSON written by hand or another tool may be.
+        .map((event, i) =>
+          i % 2
+            ? JSON.stringify(event, null, 1).replace(/\n/g, '')
+            : JSON.stringify(event),
+        )
+        .join('\n') + '\nnot json\n',
     );
     const read = await readTaskEvents(log, 42);
     expect(read.pr).toEqual(LIFE);

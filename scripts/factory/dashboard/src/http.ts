@@ -303,6 +303,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         : {}),
       passkeys:
         interactiveFor(listener, project) && Boolean(options.ownerDevices),
+      ...(options.alerts ? { alerts: true } : {}),
       listener,
       ...(origin ? { tailnetOrigin: origin } : {}),
     };

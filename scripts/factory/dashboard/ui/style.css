@@ -1408,6 +1408,8 @@ dialog::backdrop {
     border-radius: 999px;
     box-sizing: content-box;
     padding: 2px 14px;
+    /* The pill's padding takes no room, so this label lines up with the rest. */
+    margin: -2px 0;
   }
   .tabs .count {
     position: absolute;
@@ -1545,4 +1547,246 @@ dialog::backdrop {
       transform: translateY(6px);
     }
   }
+}
+
+/* ------------------------------------------------------------ the chat */
+
+/* A session's conversation, newest last: the owner's messages on the right
+   in the highlighter, other messages to the session on the left on paper,
+   and the session's own words as plain text. */
+.chat {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 100%;
+}
+.chat-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font: 600 13px/1.2 var(--ui);
+}
+.chat-pick select {
+  width: auto;
+  min-width: 0;
+}
+.chat-log {
+  flex: 1;
+  min-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--sunk);
+}
+.chat-list {
+  display: grid;
+  gap: 10px;
+}
+.chat-msg {
+  min-width: 0;
+  max-width: min(88%, 720px);
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper);
+}
+.chat-msg.own {
+  justify-self: end;
+  border-color: color-mix(in srgb, var(--hl) 60%, var(--line));
+  background: color-mix(in srgb, var(--hl) 55%, var(--paper));
+}
+:root[data-theme='dark'] .chat-msg.own {
+  background: color-mix(in srgb, var(--hl) 14%, var(--paper));
+}
+.chat-msg.in {
+  justify-self: start;
+}
+.chat-msg.reply {
+  justify-self: stretch;
+  max-width: none;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+}
+.chat-who {
+  margin-bottom: 3px;
+  color: var(--muted);
+  font: 600 12px/1.3 var(--ui);
+}
+.chat-text {
+  font-size: 14.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.chat-turn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+  color: var(--muted);
+  font: 600 11.5px/1 var(--ui);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.chat-turn::before,
+.chat-turn::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.chat-tool {
+  min-width: 0;
+  color: var(--muted);
+  font: 400 12.5px/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}
+.chat-tool::before {
+  content: '· ';
+}
+.chat-tool + .chat-tool {
+  margin-top: -6px;
+}
+.chat-ended,
+.chat-state,
+.chat-working {
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.chat-ended.wrong,
+.chat-state.wrong,
+.chat-empty.wrong {
+  color: var(--red);
+}
+.chat-empty {
+  padding: 24px 0;
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+}
+.chat-form {
+  display: grid;
+  gap: 8px;
+}
+.chat-form textarea {
+  min-height: 76px;
+  resize: vertical;
+}
+.chat-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.chat-actions .ask-status {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chat-actions button {
+  flex: none;
+}
+.chat-note {
+  color: var(--muted);
+  font-size: 13.5px;
+}
+
+/* ------------------------------------------------- a pull request's timeline */
+
+.tl-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 13.5px;
+}
+.tl-summary a,
+.tl-body a {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-weight: 600;
+}
+.tl-summary svg,
+.tl-body a svg {
+  width: 14px;
+  height: 14px;
+}
+.tl-section {
+  margin: 24px 0 10px;
+  color: var(--muted);
+  font: 700 11.5px/1.2 var(--ui);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+/* A rail of marks down the left, one entry beside each. */
+.timeline {
+  position: relative;
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.timeline::before {
+  content: '';
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 5px;
+  width: 2px;
+  background: var(--line);
+}
+.tl {
+  position: relative;
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr);
+  gap: 12px;
+}
+.tl > .mark {
+  justify-self: center;
+  outline: 3px solid var(--paper);
+}
+.tl-body {
+  min-width: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+.tl-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+.tl-head b {
+  overflow-wrap: anywhere;
+}
+.tl-head .muted {
+  font-size: 12.5px;
+}
+.tl-body p {
+  margin-top: 2px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.tl-body .findings {
+  color: var(--ink);
+}
+.tl-text {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--sunk);
+  font: 400 12.5px/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.live-output {
+  max-height: 48dvh;
 }

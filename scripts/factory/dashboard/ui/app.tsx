@@ -596,7 +596,7 @@ export function App({ boot }: { boot: Boot }) {
               <Moon aria-hidden="true" />
             )}
           </button>
-          <AlertsButton />
+          {config.alerts ? <AlertsButton /> : null}
           {config.passkeys ? (
             <button
               type="button"

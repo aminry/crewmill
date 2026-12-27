@@ -108,6 +108,8 @@ export interface PageConfig {
   chat?: { send: boolean };
   /** Passkey device management (the tailnet listener with answers). */
   passkeys: boolean;
+  /** Phone alerts: the server has a push key a device can subscribe with. */
+  alerts?: boolean;
   /** The listener: `local` on this Mac, `tailnet` behind tailscale serve. */
   listener: 'local' | 'tailnet';
   /** The configured tailnet HTTPS origin, for links from this Mac's page. */

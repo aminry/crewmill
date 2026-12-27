@@ -69,7 +69,9 @@ export async function readTaskEvents(
   const pr: FactoryEvent[] = [];
   const trains: FactoryEvent[] = [];
   const carried = new Set<string>();
-  const own = `"subject":"pr:${n}"`;
+  // A quick look at the raw line first; JSON may space its colons.
+  const own = new RegExp(`"subject"\\s*:\\s*"pr:${n}"`);
+  const anyTrain = /"subject"\s*:\s*"train:/;
   let lines;
   try {
     lines = createInterface({
@@ -77,8 +79,8 @@ export async function readTaskEvents(
       crlfDelay: Infinity,
     });
     for await (const line of lines) {
-      const mine = line.includes(own);
-      const train = !mine && line.includes('"subject":"train:');
+      const mine = own.test(line);
+      const train = !mine && anyTrain.test(line);
       if (!mine && !train) continue;
       let event: FactoryEvent;
       try {
