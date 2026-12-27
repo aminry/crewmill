@@ -96,12 +96,19 @@ export function adoptScratch(
   home: string,
   workspace: string | undefined,
   id?: string,
-  name?: string,
+  match?: Pick<Owner, 'name'> | Pick<Owner, 'role' | 'issue'>,
 ) {
   if (!workspace) return;
   withLock(join(home, 'session-scratch.lock'), () => {
     const pending = owners(home).filter(
-      (row) => (!name || row.name === name) && row.pending === workspace,
+      // Providers can give distinct seats the same workspace. A slot's
+      // reconciliation can only settle its own launch on this task.
+      (row) =>
+        row.pending === workspace &&
+        (!match ||
+          ('name' in match
+            ? row.name === match.name
+            : row.role === match.role && row.issue === match.issue)),
     );
     if (pending.length !== 1) return;
     const row = pending[0]!;
@@ -209,9 +216,10 @@ export function startWithScratch(
     });
   } catch (error) {
     if (error instanceof RuntimeError && error.reason !== 'command-failed')
-      adoptScratch(home, owner.pending, undefined, owner.name);
+      adoptScratch(home, owner.pending, undefined, { name: owner.name });
     throw error;
   }
-  if (started.id) adoptScratch(home, owner.pending, started.id, owner.name);
+  if (started.id)
+    adoptScratch(home, owner.pending, started.id, { name: owner.name });
   return started;
 }

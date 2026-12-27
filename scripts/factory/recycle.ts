@@ -2716,7 +2716,6 @@ function launchSession(
         forgetLateStart(deps, role, found.workspaceId, listed);
         return 'deferred';
       }
-      adoptScratch(deps.paths.root, late.workspace, found.id);
       forgetLateStart(deps, role, found.workspaceId, listed);
       deps.out(
         `recycled ${role}: late start ${found.id.slice(0, 8)} of its launch at ${late.at}`,
@@ -2737,7 +2736,6 @@ function launchSession(
       deps.pending?.push(`${role}: ${reason}`);
       return 'deferred';
     }
-    adoptScratch(deps.paths.root, late.workspace);
     forgetLateStart(deps, role, undefined, listed);
     deps.out(
       `${role}: its launch at ${late.at} did not start late in ${LATE_START_GRACE_MS / 60_000} minutes: launching again`,
@@ -3011,6 +3009,17 @@ function forgetLateStart(
   const list = readLateStarts(deps);
   const ended = list.filter((one) => one.role === role);
   if (!ended.length) return;
+  // Expiry at the end of a pass can bypass the next launch's own
+  // reconciliation. Settle the same workspace on either route, before
+  // dropping the late-start record, so an interrupted write can retry.
+  if (listed)
+    for (const one of ended)
+      adoptScratch(
+        deps.paths.root,
+        one.workspace,
+        lateSession(one, listed)?.id,
+        { role: one.role, issue: one.task },
+      );
   writeLateStarts(
     deps,
     list.filter((one) => one.role !== role),

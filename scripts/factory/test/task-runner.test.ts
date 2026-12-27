@@ -69,6 +69,7 @@ import { current, record } from '../state.ts';
 import * as stateModule from '../state.ts';
 import { statusLines } from '../status.ts';
 import { run as drTask } from '../task-main.ts';
+import { owners } from '../session-scratch.ts';
 import {
   clearArchivedOwnerPulls,
   currentHandover,
@@ -994,12 +995,22 @@ describe('starts follow project account capacity', () => {
             : run(command, args, opts);
         recycle(t.deps, t.state);
         expect(text(t.out)).toContain('issue 4100: claude/');
+        const refused = owners(t.home).find((row) => row.issue === '4100');
+        expect(refused?.pending).toBeDefined();
+        expect(
+          owners(t.home).filter((row) => row.pending === refused!.pending)
+            .length,
+        ).toBeGreaterThan(1);
         t.deps.run = run;
         t.deps.now = () => new Date(Date.parse(NOW) + 15 * 60000);
         t.out.length = 0;
         recycle(t.deps, current(t.deps.paths));
         expect(text(t.out)).toContain('issue 4100: claude/');
         expect(runs(t.calls)).toHaveLength(1);
+        const retry = owners(t.home).find((row) => row.issue === '4100');
+        expect(retry?.name).toBe(refused!.name);
+        expect(retry?.pending).toBeUndefined();
+        expect(retry?.sessions).toContain(NEW);
         t.listed.push({
           id: NEW,
           name: 'builder',
