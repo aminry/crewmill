@@ -5,6 +5,31 @@ For what the factory is and how a project connects to it, read the [repository R
 
 Agents record workflow state in an append-only event log instead of sending status messages, and the collectors, watchers and task runner below read and write that log.
 
+## Moving the product repository
+
+The first full collection records the GitHub repository ID and the configured owner/repository in one log entry.
+On upgrade the collector reads every page of GitHub's all-state issues listing, including pull requests.
+It looks for the last numbered event more than three minutes older than the item with that number.
+If every listed item was created after that event, the event and earlier numbered records become history.
+If there is overlap, or only the log has a number above the listing's maximum, collection stops and doctor gives the lead a preview command.
+A missing number below the maximum is inconclusive because issues can be deleted or transferred.
+GitHub can retain the original creation date of a transferred issue.
+
+A move into an older repository can leave no signal when its numbers cover all the earlier ones.
+The lead can also use the following command in that case.
+Replace the timestamp with the last UTC second belonging to the previous repository.
+
+```sh
+crewmill doctor --repository-boundary 2025-01-01T00:00:00Z
+```
+
+Review the count, claims and holds before repeating the command with `--confirm`.
+The command appends one entry and leaves the original log available for reports.
+After initialization only a change of the configured name needs a new identity lookup.
+A rename with the same ID keeps active records and any earlier cutoff.
+A changed ID starts a fresh set of issue and pull request records.
+If the lookup fails, verify GitHub access and retry `crewmill collect` before dispatching work.
+
 ## Where things live
 
 - The log is `~/.local/share/crewmill/events.jsonl`, one JSON event per line, never inside a worktree.

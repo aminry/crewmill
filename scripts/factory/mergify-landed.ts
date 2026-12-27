@@ -1,3 +1,5 @@
+import { current } from './state.ts';
+import { expired } from './repository-boundary.ts';
 // `crewmill landed [--write]` processes pull requests landed by Mergify's merge queue.
 // A pass reads the pull requests merged by `mergify[bot]` since the repository
 // variable MERGE_QUEUE became `mergify`, and for each one that has no
@@ -285,8 +287,9 @@ export function tellLiveBuilder(
 const marker = (number: number) => `<!-- mergify-landed #${number} -->`;
 const fixedMarker = (number: number) =>
   `<!-- factory-merge:fixed #${number} -->`;
-function readState(file: string): State {
+function readState(file: string, cut?: string): State {
   try {
+    if (expired(file, cut)) throw new Error('Previous repository');
     const read = JSON.parse(readFileSync(file, 'utf8')) as Partial<State>;
     const numbers = (value: unknown) =>
       Array.isArray(value)
@@ -483,7 +486,7 @@ export function mergifyLanded(deps: LandedDeps): {
       ? rawLogIssue
       : null;
   const stateFile = join(paths.root, 'mergify-landed.json');
-  const state = readState(stateFile);
+  const state = readState(stateFile, current(paths).boundary?.cut);
   const save = () => {
     if (!write) return;
     const temp = `${stateFile}.${process.pid}.tmp`;

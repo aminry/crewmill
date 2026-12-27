@@ -14,6 +14,7 @@ import {
   type FactoryState,
   type FoldOptions,
   foldLines,
+  cuts,
 } from './fold.ts';
 import {
   loadOwnerKeysFromGit,
@@ -162,6 +163,8 @@ export function current(
 
   let history = loadRevocationTail(paths, state.log_offset, revoked);
   if (
+    (state.log_offset > 0 &&
+      cuts(history.tail.lines.map((line) => line.text)).length) ||
     history.tail.size < state.log_offset ||
     (state.log_offset > 0 && history.tail.id !== state.log_id)
   ) {

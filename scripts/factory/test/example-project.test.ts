@@ -379,6 +379,19 @@ describe('the example project', () => {
     `,
     );
     const home = join(root, 'state');
+    // Exercise a normal pass with the initial repository read already recorded.
+    mkdirSync(home, { recursive: true });
+    writeFileSync(
+      join(home, 'events.jsonl'),
+      JSON.stringify({
+        v: 1,
+        ts: '2025-01-01T00:00:00Z',
+        by: 'collector:repository',
+        op: 'repository',
+        subject: 'collector:repository',
+        fields: { id: 105, slug: PRODUCT.repo },
+      }) + '\n',
+    );
     const accounting = join(root, 'accounting');
     const fd = openSync(accounting, 'wx', 0o600);
     const collected = spawnSync(

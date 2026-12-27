@@ -2,6 +2,10 @@
 // committed owner-keys.json (G6 High 2 & Condition C).
 // Lists every registered owner passkey fingerprint so changes are visible, and
 // surfaces any malformed line or unverified owner resolve in events.jsonl.
+import { openRepositoryPage, allItems } from './task-store/github.ts';
+import { PRODUCT_REPO } from './project.ts';
+import type { Runner } from './runner.ts';
+import { infer } from './repository-boundary.ts';
 import { emptyState, foldLines, type Problem } from './fold.ts';
 import type { Paths } from './log.ts';
 import { allowsLegacyOwnerProof, loadRevocationTail } from './state.ts';
@@ -12,7 +16,35 @@ import {
   type OwnerKey,
 } from './passkey.ts';
 
+/** The issues endpoint includes pull requests, distinguished by pull_request. */
+export function openItemConflicts(
+  state: ReturnType<typeof emptyState>,
+  run: Runner,
+) {
+  const conflicts: string[] = [];
+  for (let page = 1; ; page++) {
+    const items = openRepositoryPage(run, PRODUCT_REPO, page);
+    for (const item of items) {
+      const key = `${item.pull_request ? 'pr' : 'issue'}:${item.number}`;
+      const subject = state.subjects[key];
+      if (
+        subject &&
+        (subject.state === 'closed' ||
+          subject.state === 'landed' ||
+          subject.fields.merged === true ||
+          subject.fields.landed_at ||
+          subject.fields.issue_closed_at)
+      )
+        conflicts.push(
+          `${key} is open on GitHub but the ledger ${subject.state === 'closed' || subject.state === 'landed' ? 'says ' + subject.state : 'still has a merge or closing record'}. Run crewmill collect.`,
+        );
+    }
+    if (items.length < 100) return conflicts;
+  }
+}
+
 export interface DoctorOptions {
+  checkOpen?: Runner;
   paths: Paths;
   /** Override key loading for tests; defaults to loadOwnerKeysFromGit(). */
   loadKeys?: () => LoadedOwnerKeys;
@@ -101,7 +133,26 @@ export function runDoctor(options: DoctorOptions): DoctorReport {
     out.push('Decisions reopened after owner passkey compromise:');
     for (const subject of reopenedOwnerDecisions) out.push(`  - ${subject}`);
   }
-  const ok = Boolean(history) && !loaded.error && unverified.length === 0;
+  const conflicts =
+    options.checkOpen &&
+    Object.values(state.subjects).some(
+      (item) => item.kind === 'pr' || item.kind === 'issue',
+    )
+      ? openItemConflicts(state, options.checkOpen)
+      : [];
+  if (options.checkOpen && !state.boundary && state.log_lines) {
+    try {
+      infer(options.paths, allItems(options.checkOpen, PRODUCT_REPO));
+    } catch (error) {
+      conflicts.push((error as Error).message);
+    }
+  }
+  out.push(...conflicts);
+  const ok =
+    conflicts.length === 0 &&
+    Boolean(history) &&
+    !loaded.error &&
+    unverified.length === 0;
   return {
     ok,
     keys: loaded.keys,

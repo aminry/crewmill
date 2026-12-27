@@ -1,3 +1,4 @@
+import { expired } from '../repository-boundary.ts';
 // The history collector: what landed and what is done, from the records that
 // keep it, so the owner's view never reads "nothing landed" or "0 done" just
 // because the other collectors started after the fact (G5 and Design).
@@ -90,6 +91,11 @@ export const history: Collector = {
     if (log.code !== 0)
       throw new Error(`git log of origin/${PRODUCT.base} failed`);
     for (const train of landingsOf(log.stdout)) {
+      if (
+        context.state.boundary?.cut &&
+        Date.parse(train.at) <= Date.parse(context.state.boundary.cut)
+      )
+        continue;
       observations.push({
         subject: `train:${train.train}`,
         title: train.title,
@@ -98,6 +104,8 @@ export const history: Collector = {
         fields: { members: train.members, landed_at: train.at },
         links: [`commit:${train.sha}`],
       });
+      // An inherited commit title is not proof that its number exists here.
+
       for (const member of train.members)
         observations.push({
           subject: `pr:${member}`,
@@ -159,9 +167,10 @@ export const history: Collector = {
       done?: Record<string, { issue: number; at: string }>;
     } = {};
     try {
-      cache = JSON.parse(
-        readFileSync(cachePath(context), 'utf8'),
-      ) as typeof cache;
+      if (!expired(cachePath(context), context.state.boundary?.cut))
+        cache = JSON.parse(
+          readFileSync(cachePath(context), 'utf8'),
+        ) as typeof cache;
     } catch {
       // First pass.
     }

@@ -107,6 +107,24 @@ export default {
       await withAsyncLock(
         join(paths.root, 'collect.lock'),
         async () => {
+          const { ensureRepository } =
+            await import('../repository-boundary.ts');
+          const { current } = await import('../state.ts');
+          const state = current(paths);
+          if (
+            !rest.length ||
+            state.boundary ||
+            chosen.some((name) =>
+              [
+                'backlog',
+                'github',
+                'history',
+                'escapes',
+                'desk-issues',
+              ].includes(name),
+            )
+          )
+            ensureRepository(paths, realRunner);
           const started = Date.now();
           const options = {
             paths,
