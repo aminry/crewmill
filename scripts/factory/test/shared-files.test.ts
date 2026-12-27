@@ -79,6 +79,27 @@ describe('the files a builder shares with the factory', () => {
     );
   });
 
+  test("a seat's second session also gets the other session's handover, to read only", () => {
+    const spec = sessionSpec(
+      'backend-a-2',
+      PROGRAM,
+      'SHOP backend-a-2 #7',
+      undefined,
+      '/worktree',
+      '/scratch/root',
+      MODEL_ENTRIES.opus,
+      false,
+      false,
+      { issue: '7', placement: { host: 'build-1', paths: remote } },
+    );
+    expect(spec.files).toEqual([
+      { path: `${PROGRAM}/handover/backend-a-2.md`, direction: 'both' },
+      { path: `${PROGRAM}/handover/backend-a.md`, direction: 'in' },
+    ]);
+    for (const { path } of spec.files!)
+      expect(spec.prompt).toContain(hostSharedPath(HOST.home, path));
+  });
+
   test('on the installation the prompt names every file where it is', () => {
     const spec = builderSpec({
       issue: '7',

@@ -823,8 +823,9 @@ const slotHandover = (program: string, slot: string) =>
 /**
  * The files outside its worktree that a slot session's prompt names and the
  * factory shares with it (SessionSpec.files): the slot's handover, which it
- * writes, and what it only reads: a stopped session's saved handover and a
- * bundle's member issues.
+ * writes, and what it only reads: a stopped session's saved handover, a
+ * bundle's member issues and, for a seat's second session, the handover of
+ * the seat's other session.
  */
 export function slotFiles(
   options: Pick<
@@ -832,9 +833,15 @@ export function slotFiles(
     'slot' | 'program' | 'savedHandover' | 'bundleFile'
   >,
 ): SharedFile[] {
+  // A seat's second session is told of the other session's handover, to leave it alone.
+  const seat = seatOf(options.slot);
   return [
     { path: slotHandover(options.program, options.slot), direction: 'both' },
-    ...[options.savedHandover, options.bundleFile]
+    ...[
+      options.savedHandover,
+      options.bundleFile,
+      seat === options.slot ? undefined : slotHandover(options.program, seat),
+    ]
       .filter((path): path is string => !!path)
       .map((path) => ({ path, direction: 'in' as const })),
   ];

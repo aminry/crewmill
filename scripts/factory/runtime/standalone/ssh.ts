@@ -194,14 +194,17 @@ export function sshHost(
         if (copy.kind === 'file') {
           shared.push({ path, data: copy.data.toString('base64') });
           synced.hashes[file.path] = copy.hash;
-        } else if (copy.kind === 'absent') {
+        } else {
+          // None goes out, and the host's copy goes too: an earlier turn's
+          // (another task's handover) must not pass for the current one.
           shared.push({ path, data: null });
           synced.hashes[file.path] = null;
-        } else
-          store.log(
-            launch.session,
-            `turn ${launch.n}: shared file ${file.path} not sent: ${copyRefusal(copy)}`,
-          );
+          if (copy.kind !== 'absent')
+            store.log(
+              launch.session,
+              `turn ${launch.n}: shared file ${file.path} not sent: ${copyRefusal(copy)}`,
+            );
+        }
       }
       if (files.length)
         writeSynced(store.turnPath(launch.session, launch.n), synced);
@@ -357,6 +360,8 @@ export function sshHost(
       const current = readCopy(local);
       if (current.kind !== 'file' && current.kind !== 'absent') {
         tell(local, `the installation's copy: ${copyRefusal(current)}`);
+        // Refused for good this turn: the host need not send it again.
+        synced.hashes[local] = hash;
         continue;
       }
       const held = current.kind === 'file' ? current.hash : null;

@@ -406,6 +406,25 @@ describe('shared files on a remote host', () => {
     expect(t.log()).toContain(
       `shared file ${t.handover} not taken: the installation's copy: it is a link`,
     );
+    // The host need not send the refused copy again this turn.
+    t.host.poll([t.turn]);
+    const asked = t.requests.filter((one) => one.op === 'batch').at(-1)!;
+    expect('turns' in asked && asked.turns[0]!.shared).toEqual([
+      { path: t.remoteHandover, hash: contentHash(Buffer.from('after\n')) },
+    ]);
+    // A start sends no copy of a link, and removes the host's stale one.
+    t.host.start(
+      { session: t.turn.session, n: 1 } as Parameters<typeof t.host.start>[0],
+      t.files,
+    );
+    const sent = t.requests.filter((one) => one.op === 'start').at(-1)!;
+    expect('launch' in sent && sent.launch.shared?.[0]).toEqual({
+      path: t.remoteHandover,
+      data: null,
+    });
+    expect(t.log()).toContain(
+      `turn 1: shared file ${t.handover} not sent: it is a link`,
+    );
 
     rmSync(t.handover);
     writeFileSync(t.handover, 'before\n');
