@@ -105,6 +105,7 @@ import {
   ROLES,
   stamp,
   type Writer,
+  requiresVerifiedAnswer,
 } from './schema.ts';
 import {
   current,
@@ -209,7 +210,7 @@ const VALUED = new Set([
   'worktree-head',
 ]);
 
-const FLAGS = new Set(['force']);
+const FLAGS = new Set(['force', 'relayed']);
 
 function parse(args: string[]): Parsed {
   const positional: string[] = [];
@@ -822,6 +823,8 @@ export function run(argv: string[], io: Io): number {
   try {
     const parsed = parse(rest);
     const [first, second] = parsed.positional;
+    if (verb !== 'resolve' && parsed.options.has('relayed'))
+      throw new Usage('--relayed is for resolve');
     if (verb !== 'wait' && parsed.options.has('resume-pr'))
       throw new Usage('--resume-pr is for wait');
     if (verb !== 'adopt' && parsed.options.has('to'))
@@ -1071,14 +1074,24 @@ export function run(argv: string[], io: Io): number {
             'blocked needs a reason: crewmill-task blocked <subject> "<reason>"',
           );
         const subject = target(first);
+        if (parsed.options.has('for') && !subject.startsWith('issue:'))
+          throw new Usage('--for on blocked needs an issue');
         if (subject.startsWith('issue:')) {
           if (by.split(':')[0] !== TASK_PROJECT.desk)
             throw new Usage(
               'only the desk may hold an issue for a lead handoff',
             );
+          const recipient = one(parsed, 'for') ?? 'lead';
+          if (!['lead', 'owner'].includes(recipient))
+            throw new Usage('--for must be lead or owner');
           decide = (state) =>
             state.subjects[subject]?.state === 'open'
-              ? { by, op: 'set', subject, fields: { desk_handoff: second } }
+              ? {
+                  by,
+                  op: 'set',
+                  subject,
+                  fields: { desk_handoff: second, handoff_for: recipient },
+                }
               : { refuse: `${subject} is not open` };
           break;
         }
@@ -1202,7 +1215,18 @@ export function run(argv: string[], io: Io): number {
             return {
               refuse: `${subject} is already resolved (${String(found.fields.answer)})`,
             };
-          if (io.ownerShell && found.fields.approval !== undefined)
+          const relayed = parsed.options.has('relayed');
+          if (
+            relayed &&
+            (io.ownerShell ||
+              by.split(':')[0] !== 'lead' ||
+              found.fields.for !== 'owner')
+          )
+            return { refuse: 'Only the lead can relay an owner answer' };
+          if (
+            (io.ownerShell || relayed) &&
+            requiresVerifiedAnswer(found.id, found.fields.approval)
+          )
             return {
               refuse: 'This approval requires verified owner authorization',
             };
@@ -1241,6 +1265,7 @@ export function run(argv: string[], io: Io): number {
             ...base,
             fields: {
               answer: normalized,
+              ...(relayed ? { relayed: true } : {}),
               ...(answerText ? { answer_text: answerText } : {}),
               ...(issue ? { issue } : {}),
             },

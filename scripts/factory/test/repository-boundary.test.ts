@@ -233,20 +233,28 @@ test('only the owner shell and roster lead may confirm and the boundary names th
 
 test('the preview preserves the original owner hold time through later label refreshes', () => {
   const paths = pathsOf();
-  const hold = JSON.stringify({
-    v: 1,
-    by: 'collector:desk-issues',
-    ts: old,
-    op: 'set',
-    subject: 'issue:6',
-    fields: { desk_handoff: 'Waiting for owner' },
-  });
-  appendLines(paths, [row(6), hold, row(6, fresh)]);
+  const hold = (issue: number, fields: Record<string, unknown>) =>
+    JSON.stringify({
+      v: 1,
+      by: 'lead:12345678',
+      ts: old,
+      op: 'set',
+      subject: `issue:${issue}`,
+      fields,
+    });
+  appendLines(paths, [
+    row(6),
+    hold(6, { desk_handoff: 'Waiting for owner', handoff_for: 'owner' }),
+    row(6, fresh),
+    row(7),
+    hold(7, { desk_handoff: 'after owner approval' }),
+  ]);
   writeSnapshot(paths);
   const snapshot = JSON.parse(readFileSync(paths.state, 'utf8'));
   delete snapshot.subjects['issue:6'].fields.desk_handoff_since;
   writeFileSync(paths.state, JSON.stringify(snapshot));
   expect(preview(paths, old)).toContain('issue:6 held for owner');
+  expect(preview(paths, old)).not.toContain('issue:7 held for owner');
   ensureRepository(paths, api(101, [item(6)]), slug, now);
   expect(
     current(paths).subjects['issue:6'].fields.desk_handoff,

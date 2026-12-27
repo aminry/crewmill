@@ -74,7 +74,11 @@ node scripts/ci/check-private-details.ts HEAD
 - The owner talks only to the Crewmill lead, who rules on decisions and owns the roster, the backlog and the operations the owner approves.
   The leads of an installation's projects settle shared matters between them (provider accounts, the factory Mac, CI hosts, factory releases).
 - Reach a role with `crewmill send <role> "<message>"` (`crewmill roster` shows the live sessions), and send review requests and results directly between builders and G5 or G6.
-- Write to the lead only when you cannot decide within these rules: `DECISION:` for scope, a conflict between agents or reviewers or an assertion change, `BLOCKED:` for a blocker you could not resolve, and `OWNER:` for the owner.
+- Write to the lead only when you cannot decide within these rules: `DECISION:` for scope, a conflict between agents or reviewers or an assertion change, `BLOCKED:` for a blocker you could not resolve, and `OWNER:` for a question the lead should answer or forward.
+  A live lead answers with `crewmill send <role> "<answer>"` or forwards with `crewmill-task decision <slug> --for owner --question "<question>" --summary "<why it matters>"`.
+  If the lead is absent, the factory sends the question to the owner.
+  The desk adds `--for owner` to `crewmill-task blocked issue:<N> "<reason>"` only when the owner needs to act.
+  The lead records a routine chat answer with `crewmill-task resolve <slug> --relayed --answer "<answer>"` and uses the verified flow for approvals.
   Send `INCIDENT:` for `main` red, a failing installation job, a security finding, an exposed secret or lost state.
 - Put the options and your recommendation in one message and keep working; send no acknowledgements, status or CI results, since every message wakes a paid session.
 - Start every task from an issue in this repository with one `wave:*`, one `epic:*` and `role:platform` or `role:backend`, and claim it with `crewmill-task claim <issue>`.

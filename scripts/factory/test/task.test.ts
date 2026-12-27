@@ -1,4 +1,4 @@
-import { publishOwnerItem, ownerInbox } from '../inbox.ts';
+import { publishOwnerItem, ownerInbox, remindLead } from '../inbox.ts';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runner } from '../runner.ts';
@@ -296,7 +296,7 @@ describe('crewmill-task', () => {
           by: 'lead:12345678',
           subject,
           op: 'set',
-          fields: { desk_handoff: 'Waiting for owner' },
+          fields: { handoff_for: 'owner', desk_handoff: 'Waiting for owner' },
         }),
         { now: () => held },
       ).written,
@@ -314,20 +314,202 @@ describe('crewmill-task', () => {
     ]);
   });
 
+  test('the relay refuses shell, builder, other audiences and goal approvals', () => {
+    const { task, paths, as } = setup('lead');
+    const goal = 'goal-41-aaaaaaaaaaaa';
+    for (const slug of [goal, 'routine', 'desk']) {
+      expect(
+        task(
+          'decision',
+          slug,
+          '--question',
+          'Proceed?',
+          '--summary',
+          'Check today.',
+          '--for',
+          slug === 'desk' ? 'lead' : 'owner',
+        ),
+      ).toBe(0);
+    }
+    const relay = (slug: string) => [
+      'resolve',
+      slug,
+      '--relayed',
+      '--answer',
+      'yes',
+    ];
+    expect(task(...relay(goal))).toBe(1);
+    expect(
+      run(['resolve', goal, '--answer', 'yes'], {
+        paths,
+        env: {},
+        ownerShell: true,
+        out: () => {},
+        err: () => {},
+      }),
+    ).toBe(1);
+    expect(task(...relay('desk'))).toBe(1);
+    expect(
+      as(
+        'platform',
+        'b1b75648-9528-445d-b6e5-d61790acb7e6',
+      )(...relay('routine')),
+    ).toBe(1);
+    expect(
+      run(relay('routine'), {
+        paths,
+        env: {},
+        ownerShell: true,
+        out: () => {},
+        err: () => {},
+      }),
+    ).toBe(1);
+    expect(task('withdraw', 'routine', '--reason', 'old', '--relayed')).toBe(2);
+    expect(current(paths).asks_open).toHaveLength(3);
+    const send = vi.fn(() => {
+      expect(existsSync(paths.lock)).toBe(true);
+      return true;
+    });
+    const stale = current(paths);
+    expect(
+      ownerInbox(stale).find((item) => item.id === goal)?.command,
+    ).toContain('send lead');
+    const now = new Date('2026-12-03T12:00:00Z');
+    expect(task('resolve', 'routine', '--answer', 'done', '--relayed')).toBe(0);
+    remindLead(paths, stale, now, send);
+    remindLead(paths, stale, now, send);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(existsSync(paths.lock)).toBe(false);
+    expect(send).toHaveBeenCalledWith(expect.stringContaining('ask:' + goal));
+    expect(send).not.toHaveBeenCalledWith(expect.stringContaining('resolve '));
+    expect(send).not.toHaveBeenCalledWith(expect.stringContaining('routine'));
+    expect(
+      Object.values(current(paths).subjects).find(
+        (s) => s.kind === 'ref' && s.id.startsWith('inbox-r-'),
+      )?.updated,
+    ).toBe('2026-12-03T12:00:00Z');
+  });
+
+  test('one migration notice for previously displayed holds and one reminder per stale item', () => {
+    const { paths, task } = setup('lead');
+    for (const subject of ['issue:41', 'issue:42']) {
+      record(paths, () => ({
+        by: 'collector:backlog',
+        subject,
+        op: 'set',
+        state: 'open',
+      }));
+      expect(task('blocked', subject, 'after owner approval')).toBe(0);
+    }
+    const old = writeSnapshot(paths);
+    for (const id of ['issue:41', 'issue:42'])
+      delete old.subjects[id]!.fields.desk_handoff_for;
+    delete old.subjects['issue:42']!.fields.desk_handoff_since;
+    writeFileSync(paths.state, JSON.stringify(old));
+    expect(ownerInbox(current(paths))).toEqual([]);
+    const deliver = vi.fn(() => true);
+    const tick = (time: string) =>
+      remindLead(paths, current(paths), new Date(time), deliver);
+    tick('2026-12-01T15:00:00Z');
+    writeSnapshot(paths);
+    tick('2026-12-01T16:00:00Z');
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver).toHaveBeenCalledWith(expect.stringContaining('issue:41'));
+    expect(deliver).toHaveBeenCalledWith(
+      expect.stringContaining('--for owner'),
+    );
+    expect(deliver).not.toHaveBeenCalledWith(
+      expect.stringContaining('issue:42'),
+    );
+    for (const slug of ['routine', 'protected']) {
+      expect(
+        task(
+          'decision',
+          slug,
+          '--for',
+          'owner',
+          '--question',
+          'Proceed?',
+          '--summary',
+          'Choose today.',
+          ...(slug === 'protected' ? ['--approval', 'production'] : []),
+        ),
+      ).toBe(0);
+    }
+    expect(task('blocked', 'issue:42', 'Please review', '--for', 'owner')).toBe(
+      0,
+    );
+    tick('2026-12-02T13:00:00Z');
+    expect(deliver).toHaveBeenCalledTimes(1);
+    deliver.mockReturnValueOnce(false);
+    tick('2026-12-02T15:00:00Z');
+    tick('2026-12-02T16:00:00Z');
+    writeSnapshot(paths);
+    tick('2026-12-03T16:00:00Z');
+    expect(deliver).toHaveBeenCalledTimes(3);
+    expect(deliver).toHaveBeenLastCalledWith(
+      expect.stringContaining('unblock issue:42'),
+    );
+    expect(task('unblock', 'issue:42')).toBe(0);
+    expect(deliver).toHaveBeenLastCalledWith(
+      expect.stringContaining('resolve routine --relayed'),
+    );
+    expect(deliver).not.toHaveBeenCalledWith(
+      expect.stringContaining('resolve protected'),
+    );
+    expect(task('resolve', 'protected', '--answer', 'yes', '--relayed')).toBe(
+      1,
+    );
+    expect(task('resolve', 'routine', '--answer', 'yes', '--relayed')).toBe(0);
+    expect(current(paths).subjects['ask:routine']!.fields).toMatchObject({
+      answered_via: 'lead-relay',
+      answer: 'yes',
+    });
+    expect(ownerInbox(current(paths)).map((i) => i.id)).toEqual(['protected']);
+  });
+
   test('owner hold follows the desk field', () => {
-    const { paths } = setup();
+    const { paths, as, task } = setup();
+    expect(task('blocked', 'issue:42', 'Review', '--for', 'owner')).toBe(2);
+    expect(
+      as('lead', '12345678-1234-4234-8234-123456789abc')(
+        'blocked',
+        'pr:42',
+        'Review',
+        '--for',
+        'owner',
+      ),
+    ).toBe(2);
     record(paths, () => ({
       by: 'collector:backlog',
       subject: 'issue:42',
       op: 'set',
       state: 'open',
     }));
+    const lead = (reason: string, ...args: string[]) =>
+      run(['blocked', 'issue:42', reason, ...args], {
+        paths,
+        env: {
+          FACTORY_AGENT_ROLE: 'lead',
+          PASEO_AGENT_ID: '12345678-1234-4234-8234-123456789abc',
+        },
+        out: () => {},
+        err: () => {},
+      });
+    expect(lead('after owner approval')).toBe(0);
+    expect(ownerInbox(current(paths))).toEqual([]);
+    expect(lead('Review this', '--for', 'owner')).toBe(0);
+    expect(ownerInbox(current(paths))).toMatchObject([
+      { kind: 'hold', question: 'Review this' },
+    ]);
+    expect(lead('owner deferred')).toBe(0);
+    expect(ownerInbox(current(paths))).toEqual([]);
     for (const reason of ['Waiting for owner', null]) {
       const result = record(paths, () => ({
         by: 'lead:12345678',
         subject: 'issue:42',
         op: 'set',
-        fields: { desk_handoff: reason },
+        fields: { handoff_for: 'owner', desk_handoff: reason },
       }));
       expect(result.written, JSON.stringify(result)).toBe(true);
       expect(ownerInbox(current(paths)).map((item) => item.kind)).toEqual(
@@ -978,6 +1160,35 @@ describe('owner inbox boundaries', () => {
       }
     },
   );
+  test('the live lead gets both choices and only an absent lead falls back', async () => {
+    const { routeMessage } = await import('../commands/send.ts');
+    const { paths } = setup();
+    const env = {
+      FACTORY_AGENT_ROLE: 'platform',
+      PASEO_AGENT_ID: 'b1b75648-9528-445d-b6e5-d61790acb7e6',
+    };
+    const send = (result: { code: number; unavailable?: boolean }) =>
+      routeMessage(
+        paths,
+        'lead',
+        'OWNER: Proceed?',
+        env,
+        console.error,
+        (notice, skip) => {
+          expect(skip).toBe(true);
+          expect(notice).toContain('crewmill send platform');
+          expect(notice).toContain('crewmill-task decision owner-msg-');
+          return result;
+        },
+      );
+    expect(await send({ code: 0 })).toBe(0);
+    expect(await send({ code: 1 })).toBe(1);
+    expect(ownerInbox(current(paths))).toEqual([]);
+    expect(await send({ code: 1, unavailable: true })).toBe(0);
+    expect(ownerInbox(current(paths))).toMatchObject([
+      { question: 'OWNER: Proceed?' },
+    ]);
+  });
   test('delivered owner messages tolerate missing identity and recording failure', async () => {
     const { recordOwnerMessage } = await import('../commands/send.ts');
     const { paths } = setup();
@@ -1038,7 +1249,7 @@ test('inbox command refuses operational requests and forwards choice details', a
       by: 'lead:12345678',
       op: 'set',
       subject: 'issue:71',
-      fields: { desk_handoff: 'waiting for owner' },
+      fields: { handoff_for: 'owner', desk_handoff: 'waiting for owner' },
     }));
     const items = ownerInbox(current(paths));
     expect(items.map((item) => item.kind).sort()).toEqual([

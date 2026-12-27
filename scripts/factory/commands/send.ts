@@ -44,39 +44,83 @@ export default {
       );
       return 2;
     }
-    const sent = sendToRole(
-      {
-        run: realRunner,
-        roster: readRoster(),
-        env: process.env,
-        out: (line) => process.stdout.write(`${line}\n`),
-        deskContext: (id) =>
-          decisionsSinceTurn(realRunner, id, () => current(paths)),
-        interrupt,
-      },
+    const message = words.join(' ');
+    return routeMessage(
+      paths,
       role,
-      words.join(' '),
+      message,
+      process.env,
+      console.error,
+      (body, skipUnloaded) =>
+        sendToRole(
+          {
+            run: realRunner,
+            roster: readRoster(),
+            env: process.env,
+            out: (line) => process.stdout.write(`${line}\n`),
+            deskContext: (id) =>
+              decisionsSinceTurn(realRunner, id, () => current(paths)),
+            interrupt,
+            skipUnloaded,
+          },
+          role,
+          body,
+        ),
     );
-    const message = words.join(' ').trim();
-    if (
-      sent.code === 0 &&
-      commandRole(role) === 'lead' &&
-      /^OWNER:\s*\S/.test(message)
-    ) {
-      await recordOwnerMessage(paths, message, process.env, console.error);
-    }
-    return sent.code;
   },
 } satisfies Command;
+
+export async function routeMessage(
+  paths: import('../log.ts').Paths,
+  role: string,
+  message: string,
+  env: NodeJS.ProcessEnv,
+  warn: (line: string) => void,
+  deliver: (
+    body: string,
+    skipUnloaded?: boolean,
+  ) => { code: number; unavailable?: boolean },
+) {
+  const { commandRole } = await import('../send.ts');
+  const { callerSessionId } = await import('../runtime/index.ts');
+  if (
+    commandRole(role) !== 'lead' ||
+    !/^OWNER:\s*\S/.test(message.trim()) ||
+    !env.FACTORY_AGENT_ROLE ||
+    !callerSessionId(env)
+  )
+    return deliver(message).code;
+  const { ROLES } = await import('../schema.ts');
+  if (!ROLES.some((role) => role === env.FACTORY_AGENT_ROLE))
+    return deliver(message).code;
+  const { randomUUID } = await import('node:crypto');
+  const slug = 'owner-msg-' + randomUUID();
+  const sent = deliver(
+    [
+      message,
+      'Answer the sender with crewmill send ' +
+        env.FACTORY_AGENT_ROLE +
+        ' "<answer>" or forward with crewmill-task decision ' +
+        slug +
+        ' --for owner --question "<question>" --summary "<why it matters>".',
+    ].join('\n'),
+    true,
+  );
+  if (!sent.unavailable) return sent.code;
+  return (await recordOwnerMessage(paths, message.trim(), env, warn, slug))
+    ? 0
+    : 1;
+}
 
 export async function recordOwnerMessage(
   paths: import('../log.ts').Paths,
   message: string,
   env: NodeJS.ProcessEnv,
   warn: (line: string) => void,
+  slug?: string,
 ) {
   const { callerSessionId } = await import('../runtime/index.ts');
-  if (!env.FACTORY_AGENT_ROLE || !callerSessionId(env)) return;
+  if (!env.FACTORY_AGENT_ROLE || !callerSessionId(env)) return false;
   try {
     const { MAX_TEXT } = await import('../schema.ts');
     const { randomUUID } = await import('node:crypto');
@@ -84,21 +128,22 @@ export async function recordOwnerMessage(
     const code = run(
       [
         'decision',
-        'owner-msg-' + randomUUID(),
+        slug ?? 'owner-msg-' + randomUUID(),
         '--for',
         'owner',
         '--question',
         message.slice(0, MAX_TEXT),
         '--summary',
-        'Reply to the message sent to the lead.',
+        'The lead is unavailable. Reply directly to the asking session.',
       ],
       { paths, env, out: console.log, err: () => {} },
     );
-    if (code === 0) return;
+    if (code === 0) return true;
   } catch {
-    // Delivery already succeeded. A retry would send a second copy.
+    // Report a failed fallback through the same exit path as a refusal.
   }
   warn(
-    'Message delivered to the lead, but recording the owner question failed.',
+    'Lead unavailable and recording the owner question failed. Retry the message.',
   );
+  return false;
 }

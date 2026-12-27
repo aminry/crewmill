@@ -940,6 +940,7 @@ test('owner requests have stable alert targets and only a label for the lock scr
         since: new Date(NOW - 10 * 86400000).toISOString(),
         updated: new Date(NOW + 60000).toISOString(),
         fields: {
+          desk_handoff_for: 'owner',
           desk_handoff_since: updated,
           desk_handoff: 'Owner must review',
         },
