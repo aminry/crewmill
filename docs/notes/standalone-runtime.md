@@ -120,6 +120,10 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 
 ## A G5 review on a runner
 
+Keep rehearsals on a scratch installation with a private VM or container.
+Before enabling a remote host on any live installation or using the shared Linux host, wait for issue 586 to land and the lead to confirm.
+Landing the review code alone enables no host.
+
 On 2026-12-27 a scratch standalone installation sent a queued G5 review to a separate Ubuntu 24.04 arm64 Lima VM running the runner daemon with Node 24.
 The guest had its own private home, with no installation checkout or credentials from the Mac.
 SSH carried the runner calls and forwarded the runner's Unix socket back to the scratch relay.
