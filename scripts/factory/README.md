@@ -1558,7 +1558,7 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
   On opening the bare repository the relay clears leftover ref locks only when every earlier service process group has exited.
 - Setup and the doctor can run `git ls-remote crewmill::<project-id> HEAD` between turns with an installation-issued probe grant (`relay/git-probe.ts`).
   Pass the grant through `CREWMILL_RELAY_TOKEN` in the helper's environment.
-  It expires after 60 seconds or on the next grant for that host and project, whichever comes first.
+  Each check has its own grant that expires after 60 seconds.
   The relay advertises upstream HEAD alone and closes, so a probe can read no pack, push no ref and run no command.
 - The relay runs `crewmill` and `crewmill-task` without a shell, in the checkout of the session's project, with the installation's `FACTORY_HOME` and `FACTORY_PRODUCT_DIR` (as the installed command wrappers set them), and with `CREWMILL_SESSION_ID`, `CREWMILL_RUNTIME`, `FACTORY_AGENT_ROLE` and `FACTORY_PROJECT_ID` from the session's record; it drops every other session's, runtime's and project's variable of its own.
   `gh` gets only the variables its login and certificates need, with prompts, update notices, spinners and colour off.

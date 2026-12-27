@@ -8,6 +8,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import {
   existsSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   mkdirSync,
   readFileSync,
@@ -637,6 +638,56 @@ test('reports an upstream refresh error without disclosing the installation path
   ).rejects.toThrow('upstream refresh failed');
   expect(t.log().join('\n')).toContain('upstream refresh failed');
   expect(t.log().join('\n')).not.toContain('inaccessible.git');
+});
+
+test('a missing checkout proves the relay answered through the installed Git helper', async () => {
+  const { t, runner } = await gitFixture();
+  const project = 'missing';
+  const token = issueGitProbe(t.home, 'b1', project);
+  expect(await readProbeHead(runner, { project, token })).toEqual({
+    relay: true,
+    gitProbe: false,
+  });
+  expect(t.log().join('\n')).toContain('not registered');
+});
+
+test('a timed out check stops the waiting Git helper', async () => {
+  const { t, runner } = await gitFixture();
+  unlinkSync(join(runner, 'relay.sock'));
+  const pid = join(runner, 'helper.pid');
+  const helper = join(runner, 'bin', 'git-remote-crewmill');
+  const script = readFileSync(helper, 'utf8');
+  writeFileSync(
+    helper,
+    script.replace('#!/bin/sh', () => `#!/bin/sh\necho $$ > "${pid}"`),
+  );
+  const token = issueGitProbe(t.home, 'b1', 'factory');
+  expect(
+    await readProbeHead(runner, { project: 'factory', token }, 1500),
+  ).toEqual({
+    relay: false,
+    gitProbe: false,
+  });
+  expect(() => process.kill(Number(readFileSync(pid, 'utf8')), 0)).toThrow(
+    /ESRCH/,
+  );
+});
+
+test('overlapping checks retain both grants for the same destination', () => {
+  const t = setup();
+  const first = issueGitProbe(t.home, 'b1', 'factory');
+  const start = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start + 30000);
+  try {
+    const second = issueGitProbe(t.home, 'b1', 'factory');
+    for (const token of [first, second])
+      expect(permitsHead(t.home, 'b1', 'factory', token)).toBe(true);
+    clock.mockReturnValue(start + 60001);
+    expect(permitsHead(t.home, 'b1', 'factory', first)).toBe(false);
+    expect(permitsHead(t.home, 'b1', 'factory', second)).toBe(true);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 test('hosts check through the installed helper returns only relay and HEAD status, and a real fetch cannot obtain objects', async () => {
