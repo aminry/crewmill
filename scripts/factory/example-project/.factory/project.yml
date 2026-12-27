@@ -324,7 +324,7 @@ review:
       flags: ''
     - source: ^scripts\/factory\/dashboard\/src\/(?:format|model|types)\.ts$
       flags: ''
-    - source: ^scripts\/factory\/dashboard\/public\/(?:dashboard\.css|icon[\w-]*\.png)$
+    - source: ^scripts\/factory\/dashboard\/public\/icon[\w-]*\.png$
       flags: ''
   scriptReadMarkdown:
     - docs/program/team.md

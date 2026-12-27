@@ -1,7 +1,5 @@
 import { expect, test } from 'vitest';
 import { ago, clockTime, otherDay, shortDate, until } from '../src/format.ts';
-// @ts-expect-error: the page's plain module has no types.
-import * as page from '../public/time.js';
 
 const clock = {
   now: Date.parse('2026-12-01T10:55:00Z'),
@@ -35,13 +33,4 @@ test('relative times', () => {
   expect(until(at(120), now)).toBe('in 2 h');
   expect(until(at(-1), now)).toBe('due');
   expect(ago(undefined, now)).toBe('');
-});
-
-test('the page’s clock says exactly what the server rendered', () => {
-  const now = clock.now;
-  for (let minutes = -5000; minutes <= 5000; minutes += 7) {
-    const iso = new Date(now + minutes * 60_000 + 13_000).toISOString();
-    expect(page.ago(iso, now)).toBe(ago(iso, now));
-    expect(page.until(iso, now)).toBe(until(iso, now));
-  }
 });

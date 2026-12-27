@@ -20,6 +20,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { loadConfig } from './src/config.ts';
 import { projectDisplayFont } from './src/display-font.ts';
 import { Alerts } from './src/alerts.ts';
+import { bundleUi } from './src/bundle.ts';
 import { ProjectAnswers } from './src/project-answers.ts';
 import { ProjectChat } from './src/project-chat.ts';
 import { createDashboard, type DashboardProject } from './src/http.ts';
@@ -161,7 +162,10 @@ try {
   );
 }
 
+// The app is bundled from its sources before the first request.
+const bundle = await bundleUi();
 const dashboard = createDashboard({
+  bundle,
   alerts,
   projects,
   tailnetOrigin: config.tailnetOrigin,

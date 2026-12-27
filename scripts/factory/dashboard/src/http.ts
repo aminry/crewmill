@@ -4,13 +4,16 @@
  * off, and on the tailnet listener the owner's passkey-confirmed answers,
  * device changes and chat messages.
  *
- *   GET /                 the page, rendered from the latest snapshot
- *                         (with several projects, `?project=<id>` picks one)
- *   GET /api/views        every view's HTML as JSON (the 30-second poll)
+ *   GET /                 the page: the app's shell with the latest views'
+ *                         data (with several projects, `?project=<id>`
+ *                         picks one)
+ *   GET /assets/app.js, /assets/app.css   the app, bundled from `ui/` at start
+ *   GET /api/views        every view's data as JSON (the 30-second poll)
  *   GET /api/stream       the same, pushed as server-sent events on change
  *   GET /api/state        the raw state.json, as the dashboard read it
- *   GET /setup            the setup page: the project's setup plan, read-only
- *   GET /api/setup        that page's view as JSON, while a read is going
+ *   GET /api/task?subject=pr:N   a pull request's timeline from the event log
+ *   GET /setup            the page with the setup view open
+ *   GET /api/setup        the setup view's data: the project's setup plan
  *   POST /api/setup/refresh   read the setup plan again (same-origin only)
  *   POST /api/setup/apply/challenge, /api/setup/apply   apply one step's
  *                         shown plan with the owner's passkey (tailnet only)
@@ -34,27 +37,22 @@ import {
 } from 'node:http';
 import { join } from 'node:path';
 import { deskLimit } from '../../desk-limit.ts';
-import { DASHBOARD_NAME } from '../../project.ts';
+import { parseHttpsOrigin } from '../../passkey.ts';
+import { DASHBOARD_NAME, PRODUCT } from '../../project.ts';
 import { canRead, type AccessConfig, type Listener } from './access.ts';
 import type { Alerts } from './alerts.ts';
 import { refusalLogger, type AnswerRoutes, type ApiResult } from './answers.ts';
-import {
-  CHAT_BODY_LIMIT,
-  renderChatLog,
-  renderChatShell,
-  type ChatRoutes,
-} from './chat-view.ts';
+import type { Bundle } from './bundle.ts';
+import { CHAT_BODY_LIMIT, type ChatRoutes } from './chat-view.ts';
 import type { OwnerDevices } from './owner-devices.ts';
 import { readSubscription } from './push.ts';
-import { renderPage, renderSwitcher } from './render.ts';
+import { renderShell } from './shell.ts';
 import type { SetupApply } from './setup-apply.ts';
 import type { SetupPlans } from './setup-plan.ts';
-import {
-  renderSetupPage,
-  renderSetupView,
-  setupState,
-} from './setup-render.ts';
+import { setupPayloadData } from './setup-render.ts';
 import { Store } from './store.ts';
+import { buildTimeline, prNumber, readTaskEvents } from './timeline.ts';
+import type { PageConfig, ViewData } from '../ui/data.ts';
 
 /** One project of an installation, as the dashboard serves it. */
 export interface DashboardProject {
@@ -79,6 +77,8 @@ export interface DashboardOptions {
   access: AccessConfig;
   /** `scripts/factory/dashboard/public`. */
   publicDir: string;
+  /** The app's script and style sheet (`bundleUi`). */
+  bundle: Bundle;
   /** The project's heading font (WOFF2); without one the UI font draws headings. */
   displayFont?: Buffer;
   /** How often files are re-checked when no change was noticed (ms). */
@@ -104,38 +104,6 @@ export interface DashboardOptions {
 export const BODY_LIMIT = 4096;
 
 const STATIC: Record<string, { file: string; type: string }> = {
-  '/assets/dashboard.css': {
-    file: 'dashboard.css',
-    type: 'text/css; charset=utf-8',
-  },
-  '/assets/client.js': {
-    file: 'client.js',
-    type: 'text/javascript; charset=utf-8',
-  },
-  '/assets/alerts.js': {
-    file: 'alerts.js',
-    type: 'text/javascript; charset=utf-8',
-  },
-  '/assets/passkey.js': {
-    file: 'passkey.js',
-    type: 'text/javascript; charset=utf-8',
-  },
-  '/assets/chat.js': {
-    file: 'chat.js',
-    type: 'text/javascript; charset=utf-8',
-  },
-  '/assets/time.js': {
-    file: 'time.js',
-    type: 'text/javascript; charset=utf-8',
-  },
-  '/assets/webauthn.js': {
-    file: 'webauthn.js',
-    type: 'text/javascript; charset=utf-8',
-  },
-  '/assets/setup.js': {
-    file: 'setup.js',
-    type: 'text/javascript; charset=utf-8',
-  },
   '/assets/icon.svg': {
     file: 'icon.svg',
     type: 'image/svg+xml',
@@ -175,8 +143,9 @@ const STATIC: Record<string, { file: string; type: string }> = {
 export const CSP = [
   "default-src 'none'",
   "script-src 'self'",
-  // Bar widths and Gantt positions are inline style attributes.
-  "style-src 'self' 'unsafe-inline'",
+  // The app sets bar widths and chart positions through the CSSOM, which
+  // style-src does not govern; no style attribute or element is inline.
+  "style-src 'self'",
   "font-src 'self'",
   "img-src 'self' data:",
   "connect-src 'self'",
@@ -252,17 +221,22 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   }
   // The page asks for its assets with this version, so a new build is never
   // served from a stale cache.
-  const assetVersion = createHash('sha256')
-    .update(files.get('/assets/dashboard.css')!.body)
-    .update(files.get('/assets/client.js')!.body)
-    .update(files.get('/assets/time.js')!.body)
-    .update(files.get('/assets/alerts.js')!.body)
-    .update(files.get('/assets/passkey.js')!.body)
-    .update(files.get('/assets/chat.js')!.body)
-    .update(files.get('/assets/setup.js')!.body)
-    .update(files.get('/assets/webauthn.js')!.body)
-    .digest('hex')
-    .slice(0, 12);
+  const assetVersion = options.bundle.version;
+  const tag = (body: Buffer) =>
+    `"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`;
+  const appFiles: Record<string, { body: Buffer; etag: string; type: string }> =
+    {
+      '/assets/app.js': {
+        body: options.bundle.js,
+        etag: tag(options.bundle.js),
+        type: 'text/javascript; charset=utf-8',
+      },
+      '/assets/app.css': {
+        body: options.bundle.css,
+        etag: tag(options.bundle.css),
+        type: 'text/css; charset=utf-8',
+      },
+    };
 
   const streams = new Map<
     ServerResponse,
@@ -288,29 +262,56 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   const interactiveFor = (listener: Listener, project: DashboardProject) =>
     listener === 'tailnet' && Boolean(project.answers);
 
-  function viewsFor(listener: Listener, project: DashboardProject) {
-    return interactiveFor(listener, project)
-      ? project.store.tailnetViews!
-      : project.store.views!;
-  }
-
-  /** The project switcher: every project with what waits for the owner in it. */
-  function switcher(listener: Listener, current: DashboardProject) {
-    return renderSwitcher(
-      projects.map((one) => ({
-        id: one.id,
-        needs: viewsFor(listener, one)?.needs ?? 0,
-      })),
-      current.id,
-    );
+  /** The views' data as this listener's page gets it. */
+  function viewsFor(listener: Listener, project: DashboardProject): ViewData {
+    return {
+      ...project.store.views!,
+      version: project.store.version,
+      interactive: interactiveFor(listener, project),
+      // The project switcher: every project with what waits for the owner in it.
+      ...(several
+        ? {
+            projects: projects.map((one) => ({
+              id: one.id,
+              needs: one.store.views?.needs ?? 0,
+            })),
+          }
+        : {}),
+    };
   }
 
   function payload(listener: Listener, project: DashboardProject) {
-    return JSON.stringify({
-      version: project.store.version,
-      ...viewsFor(listener, project),
-      ...(several ? { projects: switcher(listener, project) } : {}),
-    });
+    return JSON.stringify(viewsFor(listener, project));
+  }
+
+  /** The page's settings on this listener. */
+  function pageConfig(
+    listener: Listener,
+    project: DashboardProject,
+  ): PageConfig {
+    // The chat's tailnet page, for its link from this Mac's page: an https
+    // origin only, so the page never links anywhere else.
+    const origin = project.chat?.origin
+      ? parseHttpsOrigin(project.chat.origin)?.origin
+      : undefined;
+    return {
+      name: DASHBOARD_NAME,
+      product: PRODUCT.name,
+      ...(several ? { project: project.id } : {}),
+      setup: Boolean(project.setup),
+      ...(project.chat
+        ? {
+            chat: {
+              send: listener === 'tailnet' && Boolean(project.chat.origin),
+            },
+          }
+        : {}),
+      passkeys:
+        interactiveFor(listener, project) && Boolean(options.ownerDevices),
+      ...(options.alerts ? { alerts: true } : {}),
+      listener,
+      ...(origin ? { tailnetOrigin: origin } : {}),
+    };
   }
 
   const clockOf = (project: DashboardProject) => ({
@@ -327,14 +328,11 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         }
       : undefined;
 
-  /** The setup page's view, for its script. */
+  /** The setup view's data. */
   function setupPayload(listener: Listener, project: DashboardProject) {
     const status = project.setup!.status();
     const apply = applyFor(listener, project);
-    return JSON.stringify({
-      state: setupState(status, apply?.status),
-      html: renderSetupView(status, clockOf(project), apply),
-    });
+    return JSON.stringify(setupPayloadData(status, clockOf(project), apply));
   }
 
   function push(only?: readonly DashboardProject[]) {
@@ -597,6 +595,23 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       );
       return;
     }
+    const app = appFiles[path];
+    if (app) {
+      if (req.headers['if-none-match'] === app.etag) {
+        res.writeHead(304, { ...BASE_HEADERS, ETag: app.etag });
+        res.end();
+        return;
+      }
+      send(
+        res,
+        200,
+        app.type,
+        app.body,
+        { ETag: app.etag, 'Cache-Control': 'no-cache' },
+        head,
+      );
+      return;
+    }
     const fixed = STATIC[path];
     if (fixed) {
       const file = files.get(path)!;
@@ -625,6 +640,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       '/api/state',
       '/api/stream',
       '/api/chat',
+      '/api/task',
       '/setup',
       '/api/setup',
     ];
@@ -647,30 +663,12 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           res,
           200,
           'text/html; charset=utf-8',
-          renderPage(
-            viewsFor(listener, project!),
-            assetVersion,
-            store.version,
+          renderShell(
             {
-              passkey: interactiveFor(listener, project!),
-              ...(project!.chat
-                ? {
-                    chat: renderChatShell({
-                      passkey:
-                        listener === 'tailnet' && Boolean(project!.chat.origin),
-                      tailnetOrigin: project!.chat.origin,
-                      ...(several ? { project: project!.id } : {}),
-                    }),
-                  }
-                : {}),
-              setup: Boolean(project!.setup),
-              ...(several
-                ? {
-                    project: project!.id,
-                    switcher: switcher(listener, project!),
-                  }
-                : {}),
+              config: pageConfig(listener, project!),
+              views: viewsFor(listener, project!),
             },
+            assetVersion,
           ),
           noStore,
           head,
@@ -700,26 +698,17 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           );
           return;
         }
+        store.render();
         send(
           res,
           200,
           'text/html; charset=utf-8',
-          renderSetupPage(
-            project!.setup.status(),
-            clockOf(project!),
-            assetVersion,
+          renderShell(
             {
-              ...(several
-                ? {
-                    project: project!.id,
-                    projects: projects.map((one) => ({
-                      id: one.id,
-                      needs: viewsFor(listener, one)?.needs ?? 0,
-                    })),
-                  }
-                : {}),
-              apply: applyFor(listener, project!),
+              config: pageConfig(listener, project!),
+              views: viewsFor(listener, project!),
             },
+            assetVersion,
           ),
           noStore,
           head,
@@ -776,6 +765,26 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         const drop = () => streams.delete(res);
         req.on('close', drop);
         res.on('error', drop);
+        return;
+      }
+      case '/api/task': {
+        const n = prNumber(
+          new URL(req.url ?? '/', 'http://dashboard.example').searchParams.get(
+            'subject',
+          ) ?? '',
+        );
+        if (n === null) {
+          send(
+            res,
+            400,
+            'application/json; charset=utf-8',
+            JSON.stringify({ error: 'Name a pull request as pr:N.' }),
+            noStore,
+            head,
+          );
+          return;
+        }
+        void serveTask(project!, n, res, head);
         return;
       }
       case '/api/chat':
@@ -1015,7 +1024,56 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     }
   }
 
-  /** The conversation with a role, as the chat page's log shows it. */
+  /** A pull request's timeline, read from the project's whole event log. */
+  async function serveTask(
+    project: DashboardProject,
+    n: number,
+    res: ServerResponse,
+    head: boolean,
+  ) {
+    const noStore = { 'Cache-Control': 'no-store' };
+    const store = project.store;
+    try {
+      const timeline = buildTimeline(
+        n,
+        await readTaskEvents(store.options.logPath, n),
+        store.state,
+        store.options.repository ?? store.state?.repository,
+      );
+      if (!timeline) {
+        send(
+          res,
+          404,
+          'application/json; charset=utf-8',
+          JSON.stringify({ error: `Nothing is recorded on #${n}.` }),
+          noStore,
+          head,
+        );
+        return;
+      }
+      send(
+        res,
+        200,
+        'application/json; charset=utf-8',
+        JSON.stringify(timeline),
+        noStore,
+        head,
+      );
+    } catch {
+      send(
+        res,
+        503,
+        'application/json; charset=utf-8',
+        JSON.stringify({
+          error: 'The event log could not be read. Try again.',
+        }),
+        noStore,
+        head,
+      );
+    }
+  }
+
+  /** The conversation with a role, as the chat log shows it. */
   async function serveChat(
     listener: Listener,
     project: DashboardProject,
@@ -1029,15 +1087,8 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     let status = 200;
     try {
       const view = await chat.view(role.slice(0, 64));
-      const store = project.store;
-      const clock = {
-        now: (store.options.now ?? Date.now)(),
-        timeZone: store.options.timeZone,
-      };
       body = JSON.stringify({
-        version: view.version,
-        role: view.role,
-        roles: view.roles,
+        ...view,
         // A message goes only where the tailnet page can confirm it.
         sendable:
           listener === 'tailnet' &&
@@ -1045,7 +1096,6 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           view.runtime === 'standalone' &&
           Boolean(view.session) &&
           view.session?.status !== 'archived',
-        html: renderChatLog(view, clock),
       });
     } catch {
       status = 503;
