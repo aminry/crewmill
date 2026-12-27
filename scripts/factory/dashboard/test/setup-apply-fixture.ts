@@ -67,11 +67,11 @@ export const PASEO_LEAD_STUB = `state="$PASEO_STUB_STATE"
 printf '%s\\0' "$@" >> "$state/calls"; printf '\\036' >> "$state/calls"
 case "$1 $2" in
   "--version ") echo '0.19.2' ;;
-  "provider models") echo '[{"id":"claude-opus-5-5"}]' ;;
+  "provider models") echo '[{"id":"claude-opus-5-6"}]' ;;
   "status --json") echo '{"pid":4242,"daemonVersion":"0.19.2","localDaemon":"running","providers":[{"provider":"claude","available":true,"error":null}]}' ;;
   "ls --json") if [ -f "$state/listing" ]; then cat "$state/listing"; else echo '[]'; fi ;;
   "workspace create") echo '{"workspaceId":"wks_0a1b","cwd":"'"$6"'"}' ;;
-  "run --no-wait") echo '[{"id":"${STARTED_LEAD}","name":"lead","provider":"claude/claude-opus-5-5","status":"running","labels":{"team":"${PROJECT.team}","role":"lead","phase":"2"},"workspaceId":"wks_0a1b"}]' > "$state/listing"
+  "run --no-wait") echo '[{"id":"${STARTED_LEAD}","name":"lead","provider":"claude/claude-opus-5-6","status":"running","labels":{"team":"${PROJECT.team}","role":"lead","phase":"2"},"workspaceId":"wks_0a1b"}]' > "$state/listing"
     echo '{"agentId":"${STARTED_LEAD}"}' ;;
   *) echo "unexpected paseo call: $*" >&2; exit 1 ;;
 esac`;

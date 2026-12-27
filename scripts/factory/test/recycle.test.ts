@@ -95,14 +95,14 @@ const LEAD = '9cf01db2-b5de-49f5-8044-3d6fb5e0b665';
 const OLD_WORKSPACE = 'wks_00000000000000aa';
 const NEW_WORKSPACE = 'wks_00000000000000bb';
 
-/** Claude Sonnet 5.5 at high thinking in auto mode: a session as most of these tests list it. */
+/** Claude Sonnet 5.6 at high thinking in auto mode: a session as most of these tests list it. */
 const SONNET: Entry = {
   provider: 'claude',
-  model: 'claude-sonnet-5-5',
+  model: 'claude-sonnet-5-6',
   thinking: 'high',
   mode: 'auto',
 };
-const OPUS: Entry = { ...SONNET, model: 'claude-opus-5-5' };
+const OPUS: Entry = { ...SONNET, model: 'claude-opus-5-6' };
 /**
  * The plumbing's table: one Claude entry for every role, as the router started
  * (issue 3403). The tests of how the job judges, starts and archives use it, so
@@ -121,7 +121,7 @@ interface Options {
   status?: string;
   task?: string;
   mode?: string;
-  /** `vendor/model` Paseo lists for the old session (default Claude Sonnet 5.5); null leaves it out. */
+  /** `vendor/model` Paseo lists for the old session (default Claude Sonnet 5.6); null leaves it out. */
   provider?: string | null;
   cwd?: string;
   tokens?: number | null;
@@ -148,7 +148,7 @@ interface Options {
     /** The session that started this one (`paseo.parent-agent-id`): a child, not a seat. */
     parent?: string;
     task?: string;
-    /** `vendor/model` Paseo lists for it (default: its role's entry in ONE_ENTRY, else Claude Sonnet 5.5). */
+    /** `vendor/model` Paseo lists for it (default: its role's entry in ONE_ENTRY, else Claude Sonnet 5.6). */
     provider?: string;
   }[];
   /** Sessions the second `paseo ls` shows and the first did not (started by hand meanwhile). */
@@ -256,7 +256,7 @@ function setup(options: Options = {}) {
     },
     ...(options.provider === null
       ? {}
-      : { provider: options.provider ?? 'claude/claude-sonnet-5-5' }),
+      : { provider: options.provider ?? 'claude/claude-sonnet-5-6' }),
     ...(options.oldWorkspace === null
       ? {}
       : { workspaceId: options.oldWorkspace ?? OLD_WORKSPACE }),
@@ -270,7 +270,7 @@ function setup(options: Options = {}) {
           name: 'reviewer',
           status: 'idle',
           labels: { team: PROJECT_CONFIG.team, role: 'reviewer' },
-          provider: 'claude/claude-opus-5-5',
+          provider: 'claude/claude-opus-5-6',
         }
       : {
           id: LEAD,
@@ -304,7 +304,7 @@ function setup(options: Options = {}) {
     Id: OLD,
     Name: agent.name,
     Mode: options.mode ?? 'auto',
-    Model: 'claude-sonnet-5-5',
+    Model: 'claude-sonnet-5-6',
     Cwd: options.cwd ?? `${program}/shop-backend`,
     Archived: options.archived ?? false,
     CreatedAt:
@@ -1987,7 +1987,7 @@ describe('a standing role that has handed over', () => {
         '| Role | Agent ID | Model |',
         '| --- | --- | --- |',
         `| Lead | ${LEAD} | Claude |`,
-        `| ${name} | ${id} | Claude Opus 5.5 |`,
+        `| ${name} | ${id} | Claude Opus 5.6 |`,
         '',
       ].join('\n'),
     );
@@ -2014,21 +2014,21 @@ describe('a standing role that has handed over', () => {
     [
       'reviewer',
       'g5.md',
-      'claude/claude-opus-5-5',
+      'claude/claude-opus-5-6',
       'g5',
       'G5 quality reviewer',
     ],
     [
       'reviewer',
       'g5-reviewer-2.md',
-      'claude/claude-opus-5-5',
+      'claude/claude-opus-5-6',
       'g5',
       'G5 quality reviewer',
     ],
     [
       'security',
       'g6.md',
-      'claude/claude-opus-5-5',
+      'claude/claude-opus-5-6',
       'g6',
       'G6 security reviewer',
     ],
@@ -2386,7 +2386,7 @@ describe('a standing role that has handed over', () => {
   // The old row is quoted to the lead only when it has the table's fixed shape.
   test.each([
     ['holds a quote', `| G5 reviewer | ${G} | Claude "Opus" |`],
-    ['has another column', `| G5 reviewer | ${G} | Claude Opus 5.5 | note |`],
+    ['has another column', `| G5 reviewer | ${G} | Claude Opus 5.6 | note |`],
     ['is prose naming the title', `The G5 reviewer is ${G}.`],
   ])('a row that %s sends the lead nothing', (_, odd) => {
     const t = standing('reviewer', 'g5.md');
@@ -2406,7 +2406,7 @@ describe('a standing role that has handed over', () => {
   });
 
   const wanted = (old: string, next: string) =>
-    `ROSTER: Review the g5 successor (Claude Opus 5.5), then run crewmill seat assign g5 ${next}. The roster still names ${old}.`;
+    `ROSTER: Review the g5 successor (Claude Opus 5.6), then run crewmill seat assign g5 ${next}. The roster still names ${old}.`;
 
   test('after a gate is replaced the lead gets the one roster row to change', () => {
     const t = standing('reviewer', 'g5.md');
@@ -2953,7 +2953,7 @@ describe('a launch Paseo refused that may still start late', () => {
     cwd: join(t.program, 'shop-backend'),
     workspaceId: LATE_WORKSPACE,
     labels: { team: PROJECT_CONFIG.team, role: 'reviewer' },
-    provider: 'claude/claude-sonnet-5-5',
+    provider: 'claude/claude-sonnet-5-6',
     ...change,
   });
 
@@ -4674,7 +4674,7 @@ describe('the capacity router (issue 3403)', () => {
     // The note names the provider that is not Claude.
     expect(
       readFileSync(t.paths.log, 'utf8').includes(
-        'model claude-sonnet-5-5 to codex/gpt-6.2-sol',
+        'model claude-sonnet-5-6 to codex/gpt-6.2-sol',
       ),
     ).toBe(true);
   });
@@ -4688,7 +4688,7 @@ describe('the capacity router (issue 3403)', () => {
     test.each([
       ['codex/gpt-6.2-sol', 'auto-review'],
       ['antigravity/gemini-4-neon', 'full-access'],
-      ['claude/claude-sonnet-5-5', 'auto'],
+      ['claude/claude-sonnet-5-6', 'auto'],
       // The model is not checked: a session moved by hand to another model of a
       // reviewed provider and mode is replaced with the table's entry.
       ['antigravity/gemini-4-hydrogen', 'full-access'],
@@ -4720,12 +4720,12 @@ describe('the capacity router (issue 3403)', () => {
         'its mode auto is not in the reviewed list for antigravity',
       ],
       [
-        'claude/claude-sonnet-5-5',
+        'claude/claude-sonnet-5-6',
         'auto-review',
         'its mode auto-review is not in the reviewed list for claude',
       ],
       [
-        'claude/claude-sonnet-5-5',
+        'claude/claude-sonnet-5-6',
         'bypassPermissions',
         'its mode bypassPermissions is not in the reviewed list for claude',
       ],
@@ -5170,7 +5170,7 @@ describe('the capacity router (issue 3403)', () => {
           '| Role | Agent ID | Model |',
           '| --- | --- | --- |',
           `| Lead | ${LEAD} | Claude |`,
-          `| G6 security reviewer | ${G} | Claude Opus 5.5 |`,
+          `| G6 security reviewer | ${G} | Claude Opus 5.6 |`,
           '',
         ].join('\n'),
       );
@@ -5249,7 +5249,7 @@ describe('the capacity router (issue 3403)', () => {
       expect(
         ROUTES.security!.map((entry) => `${entry.provider}/${entry.model}`),
       ).toEqual([
-        'claude/claude-opus-5-5',
+        'claude/claude-opus-5-6',
         'antigravity/claude-opus-5-5',
         'antigravity/gemini-4-neon',
       ]);
@@ -5323,7 +5323,7 @@ describe('the capacity router (issue 3403)', () => {
       title: 'G6 security reviewer',
       file: 'g6.md',
     };
-    const onOpus = { entry: OPUS, model: 'Claude Opus 5.5' };
+    const onOpus = { entry: OPUS, model: 'Claude Opus 5.6' };
     const onAntigravityOpus = {
       entry: ANTIGRAVITY_OPUS,
       model: 'Antigravity Opus 5.5',
@@ -5386,7 +5386,7 @@ describe('the capacity router (issue 3403)', () => {
             '| Role | Agent ID | Model |',
             '| --- | --- | --- |',
             `| Lead | ${LEAD} | Claude |`,
-            `| ${title} | ${G} | Claude Opus 5.5 |`,
+            `| ${title} | ${G} | Claude Opus 5.6 |`,
             '',
           ].join('\n'),
         );
@@ -5417,7 +5417,7 @@ describe('the capacity router (issue 3403)', () => {
         role: 'backend-a',
         status: 'error',
         task: '790',
-        provider: 'claude/claude-opus-5-5',
+        provider: 'claude/claude-opus-5-6',
         mode: 'auto',
         handover: 'Working on issue:790: the tests are half done.\n',
         others: [
@@ -5461,7 +5461,7 @@ describe('the capacity router (issue 3403)', () => {
         role: 'backend-a',
         status: 'error',
         task: '790',
-        provider: 'claude/claude-opus-5-5',
+        provider: 'claude/claude-opus-5-6',
         mode: 'auto',
         handover: 'Working on issue:790: the tests are half done.\n',
       });
@@ -5486,7 +5486,7 @@ describe('the capacity router (issue 3403)', () => {
         role: 'backend-a',
         status: 'error',
         task: '790',
-        provider: 'claude/claude-opus-5-5',
+        provider: 'claude/claude-opus-5-6',
         mode: 'auto',
         handover: 'Working on issue:790: the tests are half done.\n',
       });
@@ -5536,7 +5536,11 @@ describe('the capacity router (issue 3403)', () => {
 
     test('a working session is never moved by the order, its account limited or not', () => {
       for (const seenLimits of [undefined, limits('claude')]) {
-        const t = setup({ role: 'backend-a', status: 'running' });
+        const t = setup({
+          role: 'backend-a',
+          status: 'running',
+          provider: 'claude/claude-opus-5-5',
+        });
         delete t.deps.routes;
         t.deps.seenLimits = seenLimits;
         t.deps.limit = (id) => (id === OLD ? hours(3) : null);
@@ -7658,7 +7662,7 @@ describe('the capacity router (issue 3403)', () => {
         cwd: late!.cwd,
         workspaceId: LATE_WS,
         labels: { team: PROJECT_CONFIG.team, role: 'backend-a', task: '2656' },
-        provider: 'claude/claude-sonnet-5-5',
+        provider: 'claude/claude-sonnet-5-6',
       };
       t.deps.now = () => new Date('2026-12-01T20:35:00Z');
       t.out.length = 0;
@@ -7804,7 +7808,7 @@ describe('the capacity router (issue 3403)', () => {
         cwd: late!.cwd,
         workspaceId: LATE_WS,
         labels: { team: PROJECT_CONFIG.team, role: 'backend-a', task: '2655' },
-        provider: 'claude/claude-sonnet-5-5',
+        provider: 'claude/claude-sonnet-5-6',
       };
       t.deps.now = () => new Date('2026-12-01T20:35:00Z');
       t.out.length = 0;
@@ -8129,7 +8133,7 @@ describe('the capacity router (issue 3403)', () => {
           '| Role | Agent ID | Model |',
           '| --- | --- | --- |',
           `| Lead | ${LEAD} | Claude |`,
-          `| G6 security reviewer | ${G} | Claude Opus 5.5 |`,
+          `| G6 security reviewer | ${G} | Claude Opus 5.6 |`,
           '',
         ].join('\n'),
       );
@@ -8638,13 +8642,13 @@ describe('daily desk replacement', () => {
       });
       expect(recycle(t.deps, t.state)).toBe('done');
       const [run, archive] = mutating(t.calls);
-      expect(run).toContain('claude/claude-opus-5-5');
+      expect(run).toContain('claude/claude-opus-5-6');
       expect(run?.at(-1)).toContain('after it stopped at its usage limit');
       expect(run?.at(-1)).toContain('handover/lead.md up to ## History');
       expect(run?.at(-1)).toContain('"ask":"ask:desk-decision"');
       expect(archive).toEqual(['paseo', 'archive', OLD]);
       expect(readFileSync(join(t.paths.root, 'roster.md'), 'utf8')).toContain(
-        `| Lead | ${NEW} | Claude Opus 5.5 |`,
+        `| Lead | ${NEW} | Claude Opus 5.6 |`,
       );
       expect(
         current(t.paths).subjects['agent:lead']?.fields.desk_limit,

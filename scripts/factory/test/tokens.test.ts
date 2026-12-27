@@ -314,6 +314,35 @@ function home() {
 }
 
 describe('readSessionTokens', () => {
+  test.each([
+    ['claude-opus-5-6', 4, 5, 8, 0.2, 20],
+    ['claude-sonnet-5-6', 2, 2.5, 4, 0.1, 10],
+  ] as const)(
+    'prices a %s session including both cache lifetimes',
+    (model, input, short, long, read, output) => {
+      const h = home();
+      h.agent(1, { role: 'platform' });
+      h.write(join(h.dirs.projectsDir, MANGLED, `${SESSION}.jsonl`), [
+        line({
+          id: 'a',
+          model,
+          input: 1000,
+          write5m: 2000,
+          write1h: 3000,
+          read: 4000,
+          output: 5000,
+        }),
+      ]);
+      const sessions = readSessionTokens(h.dirs, ['2026-12-08'], TEAM);
+      const day = sessions[AGENT(1)]?.days?.['2026-12-08'];
+      expect(day?.unpriced).toBe(0);
+      expect(day?.dollars).toBeCloseTo(
+        (input + 2 * short + 3 * long + 4 * read + 5 * output) / 1000,
+        12,
+      );
+    },
+  );
+
   test('reads a shop Claude session’s transcript, its subagents’ and workflow agents’, and its compaction calls, by day', () => {
     const h = home();
     h.agent(1, { role: 'platform' });
