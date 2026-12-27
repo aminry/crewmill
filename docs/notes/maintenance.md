@@ -31,9 +31,18 @@ Tests with time limits failed on that wait while other sessions loaded the Mac.
 
 ## Pass HOME to a child whose environment a test builds
 
-A test run has a fresh, empty `HOME` in its temp folder, with none of this machine's session records.
+A test run has a fresh `HOME` in its temp folder, with none of this machine's session records and only the run's Git settings.
 A child process given an environment without `HOME` finds the real home from the user database, so build it with `HOME: process.env.HOME`.
 `crewmill status` read about 11,000 files and folders of the factory Mac's own session records from there, which CI never showed, and tests with time limits failed on the Mac.
+
+## Keep Git's background maintenance out of test repositories
+
+The run's `HOME` holds a `.gitconfig` with `maintenance.auto = false` and `gc.auto = 0` (`scripts/testing/temp-run.ts`).
+Otherwise every commit and push starts `git maintenance run --auto`, which detaches and keeps working after the command returns.
+With Git 2.54's default geometric strategy it repacks a repository past about 256 loose objects and deletes the loose object folders.
+A contract fixture that commits a template and then copies it with `cpSync` raced that repack, and Node's native recursive copy aborted the whole worker with a `filesystem_error` from `directory_iterator` (issue 461).
+The abort loses every result of the file, so it shows as `code=null signal=SIGABRT` rather than a failing test.
+A child given a `HOME` of its own, or `GIT_CONFIG_GLOBAL=/dev/null`, does not read these settings, so pass `-c maintenance.auto=false` to a Git there that writes a repository a test later copies.
 
 ## Keep a subprocess test to one behaviour
 
