@@ -26,6 +26,26 @@ import {
   SHARED_FILE_LIMIT,
 } from '../runtime/standalone/shared-files.ts';
 
+it('an unpublished replacement cannot accept a turn while rollback is possible', () => {
+  const home = realpathSync(testTempDir('pending-'));
+  const handle = handler(home, 100);
+  vi.stubEnv('RUNNER_BUILD', 'candidate');
+  try {
+    expect(handle({ version: 1, op: 'hello' })).toMatchObject({
+      published: false,
+    });
+    expect(
+      handle({ version: 1, op: 'start', launch: {} as never }),
+    ).toMatchObject({ retryLater: true });
+    symlinkSync(RELEASE_ROOT, join(home, 'release'));
+    expect(handle({ version: 1, op: 'hello' })).toMatchObject({
+      published: true,
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 it('reserves an idle scheduler handoff against a racing launch', () => {
   const home = realpathSync(testTempDir('handoff-'));
   const handle = handler(home, 100);

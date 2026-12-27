@@ -1469,6 +1469,12 @@ The list is `hosts` in `installation-settings.json`, checked against `runtime/in
 After a successful install, the relay compares the release and scheduler limits with its installation receipt every 30 seconds.
 A new release goes beside the last one.
 The daemon serializes its idle check with turn launches and defers while any turn runs or its state is uncertain.
+If loading a new job fails or its daemon never answers, the installer tries the previous release with its saved limits.
+A silent or unreadable job stops automatic updates.
+After an interrupted installation or failed rollback, an operator can run `crewmill hosts install <name>` to repair it.
+That path needs the user scheduler to confirm the stopped or absent job and the runner account's process table to show no live turn.
+A missing answer from either check refuses the repair.
+
 A short pause on new starts covers the scheduler handoff, and the installer waits for the new daemon to answer with the requested build before switching the link.
 An unreachable or busy runner keeps its old receipt and the relay retries.
 A missing receipt means the operator has yet to install that destination.

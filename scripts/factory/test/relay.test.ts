@@ -1,3 +1,4 @@
+import { drainRunners, upgradeMessage } from '../relay/upgrade.ts';
 import { chmodSync } from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
@@ -874,7 +875,13 @@ describe('the command relay', () => {
     // Wait until the relay runs it.
     while (!existsSync(started)) await pause(20);
     const order: string[] = [];
-    const drained = relay.drain().then(() => order.push('drained'));
+    let finishJob!: () => void;
+    const pendingUpdate = new Promise<void>((resolve) => {
+      finishJob = resolve;
+    });
+    const drained = drainRunners(relay, () => pendingUpdate).then(() =>
+      order.push('drained'),
+    );
     await pause(100);
     // A new request is not taken: its client reads nothing as sent.
     const refused = await t.client(
@@ -896,6 +903,8 @@ describe('the command relay', () => {
     writeFileSync(release, '');
     const finished = await running;
     order.push('request');
+    expect(order).toEqual(['request']);
+    finishJob();
     await drained;
     expect(finished.code).toBe(0);
     expect(existsSync(done)).toBe(true);
@@ -1379,4 +1388,12 @@ if (args.includes('-N')) {
       t.restore();
     }
   });
+});
+
+test('only a busy upgrade gets the deferred notice', () => {
+  expect(upgradeMessage('build', 75)).toMatch(/deferred/);
+  expect(upgradeMessage('build', 0)).toMatch(/updated/);
+  for (const code of [1, 69, 255, null]) {
+    expect(upgradeMessage('build', code)).toMatch(/failed.*crewmill doctor/);
+  }
 });

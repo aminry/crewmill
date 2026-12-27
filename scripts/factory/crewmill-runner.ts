@@ -28,6 +28,11 @@ switch (op) {
     );
     break;
   }
+  case 'repair-check': {
+    const { repairAllowed } = await import('./runner-repair.ts');
+    if (!repairAllowed(home, id)) process.exitCode = 69;
+    break;
+  }
   case 'install': {
     const config = JSON.parse(process.argv[4] ?? '{}');
     if (!config || typeof config !== 'object' || Array.isArray(config))

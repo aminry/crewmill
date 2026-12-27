@@ -107,7 +107,9 @@ test('a scan proposes a fingerprint, only a confirmed fingerprint pins, changed 
   expect(installHost(home, host, {}).ok).toBe(false);
   expect(
     ssh.mock.calls.some(
-      ([cmd, args]) => cmd === 'ssh' && args.includes('crewmill-runner'),
+      ([cmd, args]) =>
+        cmd === 'ssh' &&
+        args.some((word: string) => word.startsWith('crewmill-runner ')),
     ),
   ).toBe(false);
   const initial = scan(host);
@@ -116,11 +118,14 @@ test('a scan proposes a fingerprint, only a confirmed fingerprint pins, changed 
   trust(home, host, initial.fingerprint);
   expect(check().ok).toBe(true);
   rotate();
+  // The successful health check above used the runner. Count only
+  // connections made after the rotation for the changed-key refusal.
+  ssh.mockClear();
   expect(installHost(home, host, {}).ok).toBe(false);
   expect(
     ssh.mock.calls
       .flatMap(([, args]) => args)
-      .some((arg: string) => arg.startsWith('crewmill-runner install ')),
+      .some((arg: string) => arg.startsWith('crewmill-runner ')),
   ).toBe(false);
   expect(check()).toMatchObject({
     ok: false,
@@ -208,16 +213,19 @@ test('the first deferred transfer uses a tracked archive only and leaves the des
   trust(home, host, scan(host).fingerprint);
   const simulate = ssh.getMockImplementation()!;
   let archive: Buffer | undefined;
+  let status = 75;
   ssh.mockImplementation(
     (command: string, args: string[], options: { input: Buffer }) => {
-      if (args.at(-1)?.startsWith('crewmill-runner install ')) {
+      if (args.at(-1)?.startsWith('crewmill-runner repair ')) {
         archive = options.input;
-        return { status: 75, stdout: Buffer.from('deferred') };
+        return { status, stdout: Buffer.from('deferred') };
       }
       return simulate(command, args, options);
     },
   );
   expect(() => installHost(home, host, {})).toThrow(/deferred/);
+  status = 69;
+  expect(() => installHost(home, host, {})).toThrow(/runner unavailable/);
   expect(archive?.length).toBeGreaterThan(500);
   const packed = spawnSync('tar', ['-tzf', '-'], {
     input: archive!,

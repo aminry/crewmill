@@ -12,6 +12,7 @@ import {
   existsSync,
   readdirSync,
   realpathSync,
+  readFileSync,
   writeFileSync,
   mkdirSync,
   mkdtempSync,
@@ -88,7 +89,7 @@ if (op === 'check' && arg && encoded === undefined && /^[a-z,]+$/.test(arg)) {
   process.exit(result.status ?? 1);
 }
 if (
-  op !== 'install' ||
+  (op !== 'install' && op !== 'repair') ||
   !/^[a-f0-9]{64}$/.test(arg ?? '') ||
   !encoded ||
   !/^[a-zA-Z0-9_-]+$/.test(encoded)
@@ -152,37 +153,64 @@ try {
     ).status !== 0
   )
     throw Error('install dependencies with pnpm');
-  const install = () =>
-    node(release, 'install', [config], {
-      env: { ...env, RUNNER_BUILD: arg },
-      timeout: 60000,
-    });
-  // Refuse an unresponsive existing daemon. Its state is unknown.
-  if (existsSync(current)) {
-    if (request(current, 'idle-for-upgrade', 10000) !== true) {
-      console.log('deferred');
-      process.exitCode = 75;
+  writeFileSync(join(release, '.runner-settings'), config, { mode: 0o600 });
+
+  // Do this only after staging the approved release. Even if an older
+  // version is broken, the staged release can check for an abandoned job.
+  if (previous) {
+    const idle = request(current, 'idle-for-upgrade', 10000);
+    if (idle === false) process.exitCode = 75;
+    else if (
+      idle !== true &&
+      (op !== 'repair' ||
+        node(release, 'repair-check', [], { timeout: 15000 }).status !== 0)
+    )
+      process.exitCode = 69;
+  }
+  if (!process.exitCode) {
+    // A job may already have been removed when installation reports failure.
+    // Reload the previous release with its own scheduler and disk settings.
+    const start = async (dir, build, limits) => {
+      const result = node(dir, 'install', [limits], {
+        env: { ...env, RUNNER_BUILD: build },
+        timeout: 60000,
+      });
+      if (result.status !== 0) throw Error('job install failed');
+      const deadline = Date.now() + 45000;
+      do {
+        const hello = request(dir, 'hello', 2000);
+        if (hello?.build === build && hello.release === realpathSync(dir))
+          return;
+        await new Promise((done) => setTimeout(done, 250));
+      } while (Date.now() < deadline);
+      throw Error('runner did not answer');
+    };
+    handedToScheduler = true;
+    try {
+      await start(release, arg, config);
+      const link = join(home, 'release.next');
+      rmSync(link, { force: true });
+      symlinkSync(release, link);
+      renameSync(link, current);
+    } catch (error) {
+      if (previous) {
+        try {
+          await start(
+            previous,
+            readFileSync(join(previous, '.managed-release'), 'utf8'),
+            readFileSync(join(previous, '.runner-settings'), 'utf8'),
+          );
+          handedToScheduler = false;
+        } catch {
+          // The symlink stays on the previous release. Only an operator
+          // with both independent idle checks can repair the job now.
+          process.exitCode = 69;
+        }
+      }
+      if (!process.exitCode) throw error;
     }
   }
   if (!process.exitCode) {
-    handedToScheduler = true;
-    if (install().status !== 0) throw Error('job install failed');
-    // Confirm the job actually started the requested build before switching
-    // the forced command's clients. Keep the old release for outstanding calls.
-    const deadline = Date.now() + 45000;
-    let ready = false;
-    do {
-      if (request(release, 'hello', 2000)?.build === arg) {
-        ready = true;
-        break;
-      }
-      await new Promise((done) => setTimeout(done, 250));
-    } while (Date.now() < deadline);
-    if (!ready) throw Error('new runner did not answer');
-    const link = join(home, 'release.next');
-    rmSync(link, { force: true });
-    symlinkSync(release, link);
-    renameSync(link, current);
     // The new job and symlink are both live. Preserve one rollback copy.
     for (const dir of readdirSync(home, { withFileTypes: true })) {
       if (!dir.isDirectory() || !/^release-[a-zA-Z0-9]{6}$/.test(dir.name))

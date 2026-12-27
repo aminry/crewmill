@@ -42,6 +42,12 @@ export async function drainUpgrades() {
   );
 }
 
+export function upgradeMessage(name: string, code: number | null) {
+  if (code === 0) return 'host ' + name + ': runner updated';
+  if (code === 75) return 'host ' + name + ': upgrade deferred until idle';
+  return 'host ' + name + ': runner update failed; run crewmill doctor';
+}
+
 export function refreshRunners(
   home: string,
   hosts: RemoteHost[],
@@ -60,13 +66,7 @@ export function refreshRunners(
     const complete = (code: number | null) => {
       if (pending.get(host.name) !== child) return;
       pending.delete(host.name);
-      say(
-        'host ' +
-          host.name +
-          (code === 0
-            ? ': runner updated'
-            : ': runner update deferred until idle and reachable'),
-      );
+      say(upgradeMessage(host.name, code));
     };
     child.once('error', () => complete(null));
     child.once('close', complete);
@@ -99,4 +99,12 @@ if (isEntryPoint(import.meta.url)) {
   );
   if (!host) throw Error('host removed');
   if (!updateRunner(home, host, sshCall(home, host))) process.exitCode = 75;
+}
+
+export async function drainRunners(
+  relay: { drain: () => Promise<void> },
+  finish = drainUpgrades,
+) {
+  // Refuse new session commands immediately, including during an SSH transfer.
+  await Promise.all([relay.drain(), finish()]);
 }

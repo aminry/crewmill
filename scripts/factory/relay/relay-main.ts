@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { takeLock } from '../lock.ts';
 import { installationRoot } from '../projects.ts';
 import { readInstallationSettings } from '../runtime/settings.ts';
-import { refreshRunners, drainUpgrades } from './upgrade.ts';
+import { refreshRunners, drainRunners } from './upgrade.ts';
 import { Relay } from './server.ts';
 
 const home = installationRoot(process.env);
@@ -58,8 +58,7 @@ function stop(why: string) {
   stopping ??= (async () => {
     clearInterval(timer);
     say(`${why}: draining`);
-    await drainUpgrades();
-    await relay.drain();
+    await drainRunners(relay);
     say('relay stopped');
     unlock();
     process.exit(0);

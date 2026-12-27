@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import {
   mkdirSync,
+  readFileSync,
+  realpathSync,
   readlinkSync,
   existsSync,
   writeFileSync,
@@ -30,16 +32,35 @@ function gateway() {
  const fs=require('node:fs');
  const home=process.env.HOME;
  const op=process.argv[2];
+ const path=require('node:path');
+ const root=fs.realpathSync(path.resolve(process.argv[1],'../../..'));
+ const saved=home+'/loaded';
+ if(op==='repair-check')process.exit(process.env.EMERGENCY==='safe'?0:1);
+ if(op==='install'){
+   if(process.env.BREAK==='kill' && process.ppid>1){
+      fs.rmSync(saved,{force:true});
+      process.kill(process.ppid,'SIGKILL');
+      process.exit(1);
+   }
+   if(process.env.BREAK==='load' && process.argv[4]==='{"nice":6}') {
+      fs.rmSync(saved,{force:true});
+      process.exit(1);
+   }
+   fs.writeFileSync(saved,JSON.stringify({release:root,build:process.env.RUNNER_BUILD,limits:process.argv[4]}));
+ }
+
  if(op==='install')fs.writeFileSync(home+'/installed','yes');
  if(op==='call'){
    const request=JSON.parse(fs.readFileSync(0,'utf8'));
    if(request.op==='hello'){
      const ready=home+'/ready';
      if(!fs.existsSync(ready)){fs.writeFileSync(ready,'1');process.exit(0);}
-     console.log(JSON.stringify({result:{build:'${sha}'}}));
+     const job=JSON.parse(fs.readFileSync(saved,'utf8'));
+     if(process.env.BREAK==='cold' && job.limits==='{"nice":6}')process.exit(0);
+     console.log(JSON.stringify({result:job}));
    } else {
      const idle=process.env.IDLE;
-     if(idle==='down')process.exit(1);
+     if(idle==='down'||!fs.existsSync(saved))process.exit(1);
      if(idle!=='empty')console.log(idle);
    }
  }
@@ -55,25 +76,37 @@ function gateway() {
     { mode: 0o700 },
   );
   writeFileSync(join(bin, 'pnpm'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
-  const run = (command?: string, idle = '{"result":true}') =>
+  const clock = join(bin, 'clock.cjs');
+  writeFileSync(
+    clock,
+    "if(process.argv[1]?.endsWith('runner-ssh.mjs')){let t=0;Date.now=()=>t+=50000;}",
+  );
+  const run = (
+    command?: string,
+    idle = '{"result":true}',
+    extra: NodeJS.ProcessEnv = {},
+  ) =>
     spawnSync(process.execPath, ['scripts/factory/runner-ssh.mjs', 'default'], {
       encoding: 'utf8',
-      timeout: 8000,
+      timeout: 12000,
       input: '',
       env: {
         HOME: home,
         PATH: bin + ':/usr/bin:/bin',
         SSH_ORIGINAL_COMMAND: command,
         IDLE: idle,
+        ...extra,
       },
     });
-  return { home, dir, live, run };
+  return { home, dir, live, run, clock };
 }
 
 test('the forced gateway rejects unknown input before extraction or command execution', () => {
   const { run, live } = gateway();
   for (const command of [
     undefined,
+    'crewmill-runner repair default abc e30',
+    'crewmill-runner repair other ' + sha + ' e30',
     'id',
     'crewmill-runner call other',
     'crewmill-runner call default ',
@@ -107,7 +140,7 @@ test('a live installer defers contenders, a kernel-released lock permits retry a
   const first = readlinkSync(live);
   expect(existsSync(join(home, 'ready'))).toBe(true);
   for (const state of ['{"result":false}', 'down', 'empty', '{']) {
-    expect(run(install, state).status).toBe(75);
+    expect(run(install, state).status).toBe(state.includes('false') ? 75 : 69);
     expect(readlinkSync(live)).toBe(first);
   }
   expect(run(install).status).toBe(0);
@@ -128,7 +161,49 @@ test('refuses to replace a job when its previous runner gives no state', () => {
   const missing = join(dir, 'missing-runner');
   mkdirSync(missing);
   symlinkSync(missing, live);
-  expect(run(install).status).toBe(75);
+  expect(run(install).status).toBe(69);
   expect(existsSync(join(home, 'installed'))).toBe(false);
   expect(readlinkSync(live)).toBe(missing);
+});
+
+const other =
+  prefix + sha + ' ' + Buffer.from('{"nice":6}').toString('base64url');
+
+test.each(['load', 'cold'])(
+  'job failure %s restores the previous release and limits and a subsequent install succeeds',
+  (fault) => {
+    const { run, home, live, clock } = gateway();
+    const job = () => JSON.parse(readFileSync(join(home, 'loaded'), 'utf8'));
+    expect(run(install).status).toBe(0);
+    const old = job();
+    expect(old.limits).toBe('{}');
+    expect(
+      run(other, undefined, {
+        BREAK: fault,
+        NODE_OPTIONS: '--require=' + clock,
+      }).status,
+    ).toBe(1);
+    expect(job()).toEqual(old);
+    expect(realpathSync(live)).toBe(old.release);
+    expect(run(other).status).toBe(0);
+    expect(job().limits).toBe('{"nice":6}');
+    expect(job().release).not.toBe(old.release);
+  },
+);
+
+test('only explicit operator repair can recover an interrupted handoff, and only after positive proof of inactivity', () => {
+  const { run, home, live } = gateway();
+  expect(run(install).status).toBe(0);
+  const before = readlinkSync(live);
+  // An installer lost after bootout and before bootstrap leaves no job.
+  expect(run(other, undefined, { BREAK: 'kill' }).signal).toBe('SIGKILL');
+  expect(existsSync(join(home, 'loaded'))).toBe(false);
+  const repair = other.replace(' install ', ' repair ');
+  expect(run(other, undefined, { EMERGENCY: 'safe' }).status).toBe(69);
+  expect(run(repair, undefined, { EMERGENCY: 'busy' }).status).toBe(69);
+  expect(run(repair, undefined, { EMERGENCY: 'unknown' }).status).toBe(69);
+  expect(readlinkSync(live)).toBe(before);
+  expect(existsSync(join(home, 'loaded'))).toBe(false);
+  expect(run(repair, undefined, { EMERGENCY: 'safe' }).status).toBe(0);
+  expect(readlinkSync(live)).not.toBe(before);
 });

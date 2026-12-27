@@ -142,7 +142,7 @@ function remote(
     {
       cwd: dir,
       input,
-      timeout: input ? 180000 : 60000,
+      timeout: input ? 360000 : 60000,
       maxBuffer: 32768,
       killSignal: 'SIGKILL',
     },
@@ -358,7 +358,7 @@ export function installHost(
     return state;
   }
   const sha = releaseId();
-  sendRelease(home, host, env, sha);
+  sendRelease(home, host, env, sha, true);
 
   recordInstall(home, host, buildId(host, sha));
   return checkHost(home, host, env);
@@ -368,6 +368,7 @@ export function sendRelease(
   host: RemoteHost,
   env: NodeJS.ProcessEnv,
   sha: string,
+  operator = false,
 ) {
   // A tracked release only. Never copy the checkout's .git, local settings,
   // dependency tree or any untracked file.
@@ -391,14 +392,21 @@ export function sendRelease(
   if (archive.status !== 0) throw Error('cannot pack factory release');
   const command = [
     'crewmill-runner',
-    'install',
+    operator ? 'repair' : 'install',
     installationName(env) ?? 'default',
     buildId(host, sha),
     Buffer.from(limitsOf(host)).toString('base64url'),
   ].join(' ');
   const sent = remote(home, host, command, env, archive.stdout);
   if (sent.status === 75)
-    throw Error('upgrade deferred until the runner is idle; the relay retries');
+    throw Error(
+      'upgrade deferred: a turn or installer is busy; retry when idle',
+    );
+  if (sent.status === 69)
+    throw Error(
+      'runner unavailable: verify the user job and that all turns have ended, then run crewmill hosts install ' +
+        host.name,
+    );
   if (sent.status !== 0 || sent.stdout.toString().trim() !== 'installed')
     throw Error(
       'runner install failed; check user scheduler, pnpm, Node and runner.log',

@@ -368,6 +368,12 @@ export function handler(
     }
     return { pid, running };
   }
+  // A new job may be reachable before the operator publishes its clients.
+  // Until that handoff commits it may still be rolled back: keep it idle.
+  function published() {
+    const link = join(home, 'release');
+    return existsSync(link) && realpathSync(link) === RELEASE_ROOT;
+  }
   let pauseStartsUntil = 0;
   function handle(r: Request): unknown {
     if (r.version !== 1) throw Error('runner requires version 1');
@@ -404,9 +410,7 @@ export function handler(
           ...(process.env.RUNNER_BUILD
             ? {
                 build: process.env.RUNNER_BUILD,
-                published:
-                  existsSync(join(home, 'release')) &&
-                  realpathSync(join(home, 'release')) === RELEASE_ROOT,
+                published: published(),
               }
             : {}),
           platform: process.platform,
@@ -446,7 +450,10 @@ export function handler(
         return true;
       }
       case 'start': {
-        if (Date.now() < pauseStartsUntil)
+        if (
+          Date.now() < pauseStartsUntil ||
+          (process.env.RUNNER_BUILD && !published())
+        )
           return { error: 'runner upgrading', retryLater: true };
         const l = r.launch;
         const dir = turnPath(l.session, l.n);
