@@ -13,7 +13,6 @@ import {
 // Paseo's limit records, and the cost snapshots. It reads no network and sends nothing, so asking costs no
 // shared quota and wakes nobody.
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { bundleProblems, holdingBundle } from './bundles.ts';
 import { capWarnings, type RegistryCaps } from './cap-warnings.ts';
 import { SEATS } from './builders.ts';
@@ -39,6 +38,7 @@ import { overdueOwnerSummary } from './decision-context.ts';
 import { deskHoldReasons, issueDecisions } from './issue-decisions.ts';
 import { deskLimit, deskLimitStatus } from './desk-limit.ts';
 import type { Report } from './cost.ts';
+import { receiptBook, repositoryState } from './repository-name.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { trainOrder } from './landings.ts';
 import { OPERATIONS_SUBJECT } from './project-operations.ts';
@@ -1346,13 +1346,25 @@ function stringRecord(value: unknown): Record<string, string> {
 /** The merge job's state file, or null when it has not run. */
 export function readFactoryMerge(root: string): StatusInput['factoryMerge'] {
   try {
-    const read = JSON.parse(
-      readFileSync(join(root, 'factory-merge.json'), 'utf8'),
-    ) as { last?: unknown; said?: unknown; repo?: unknown; unowned?: unknown };
+    const book = receiptBook(
+      root,
+      repositoryState({ root }),
+      'factory-merge',
+      FACTORY.repo,
+    );
+    const read = JSON.parse(readFileSync(book.source, 'utf8')) as {
+      last?: unknown;
+      said?: unknown;
+      repo?: unknown;
+      unowned?: unknown;
+    };
+    const repo =
+      typeof read.repo === 'string' ? book.resolve(read.repo) : undefined;
+    if ((book.seed || typeof read.repo === 'string') && !repo) return null;
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
       said: stringRecord(read.said),
-      ...(typeof read.repo === 'string' ? { repo: read.repo } : {}),
+      ...(repo ? { repo } : {}),
       unowned: stringRecord(read.unowned),
     };
   } catch {
