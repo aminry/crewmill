@@ -1636,10 +1636,92 @@ describe('the task runner starts a session', () => {
     );
   });
 
+  const openWork: Event = {
+    subject: 'pr:4010',
+    state: 'draft',
+    by: 'collector:github',
+    fields: {
+      refs: ['issue:4099'],
+      branch: 'backend-b/issue-4099-20261214-0916',
+      owner: null,
+      owner_role: 'backend-b',
+    },
+  };
+
+  test.each([{ waves: [] }, { waves: ['factory'] }])(
+    'an unowned pull request starts in a held wave (startWaves %j)',
+    ({ waves }) => {
+      vi.spyOn(TASK_PROJECT, 'startWaves', 'get').mockReturnValue(waves);
+      const t = setup({
+        events: [ready(4099, { wave: 'alpha' }), openWork],
+        sessions: [
+          { id: OLD, role: 'backend-b', status: 'running', task: '4098' },
+        ],
+      });
+      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(runs(t.calls)).toHaveLength(1);
+      expect(runs(t.calls)[0]).toContain(`${PRODUCT.labels.taskSession}=4099`);
+      const prompt = runs(t.calls)[0]!.find((arg) => arg.startsWith('You are'));
+      expect(prompt).toContain('crewmill-task adopt pr:4010');
+    },
+  );
+
+  test.each([
+    [
+      'a desk hold',
+      [
+        ready(4099),
+        {
+          by: 'collector:desk-issues',
+          subject: 'issue:4099',
+          fields: { desk_label_owned: true },
+        },
+      ],
+      {},
+    ],
+    ['a blocked issue', [ready(4099, { blocked_label: true })], {}],
+    ['a held pull request', [ready(4099)], { labels: ['hold'] }],
+    ['a fork', [ready(4099)], { foreign_head: true }],
+    ['a live owner', [ready(4099)], { owner: OLD }],
+  ] as const)('paused starts still respect %s', (_, issues, pull) => {
+    vi.spyOn(TASK_PROJECT, 'startWaves', 'get').mockReturnValue([]);
+    const t = setup({
+      events: [
+        ...issues,
+        { ...openWork, fields: { ...openWork.fields, ...pull } },
+      ],
+      sessions: [
+        { id: OLD, role: 'backend-b', status: 'running', task: '4098' },
+      ],
+    });
+    recycle(t.deps, t.state);
+    expect(runs(t.calls)).toEqual([]);
+    expect(issueReads(t.calls)).toEqual([]);
+  });
+
+  test('an empty wave list reports only fresh work as held and explains takeovers', () => {
+    vi.spyOn(TASK_PROJECT, 'startWaves', 'get').mockReturnValue([]);
+    const t = setup({
+      events: [ready(4100, { wave: 'factory' }), ready(4099), openWork],
+    });
+    expect(
+      statusLines({
+        state: t.state,
+        now: t.deps.now(),
+        watch: [],
+        capacity: [],
+        cost: null,
+        costAt: null,
+        factoryMerge: null,
+      }),
+    ).toContain(
+      'Task start wave hold: wave:factory (1). Takeovers of open pull requests still start.',
+    );
+  });
+
   test('an empty start wave list holds every fresh task', () => {
     vi.spyOn(TASK_PROJECT, 'startWaves', 'get').mockReturnValue([]);
     const t = setup({ events: [ready(4100, { wave: 'factory' })] });
-
     expect(recycle(t.deps, t.state)).toBe('idle');
     expect(issueReads(t.calls)).toEqual([]);
     expect(runs(t.calls)).toEqual([]);
@@ -2095,22 +2177,7 @@ describe('the task runner starts a session', () => {
   });
 
   test('starts a free seat on an issue whose pull request no session owns, though its branch names another busy seat (issue 4400)', () => {
-    const t = setup({
-      events: [
-        ready(4099),
-        {
-          subject: 'pr:4010',
-          state: 'draft',
-          by: 'collector:github',
-          fields: {
-            refs: ['issue:4099'],
-            branch: 'backend-b/issue-4099-20261214-0916',
-            owner: null,
-            owner_role: 'backend-b',
-          },
-        },
-      ],
-    });
+    const t = setup({ events: [ready(4099), openWork] });
     appendLines(t.deps.paths, t.lines);
     expect(recycle(t.deps, t.state)).toBe('done');
     expect(runs(t.calls)).toHaveLength(1);
@@ -2690,6 +2757,7 @@ describe('the task runner starts a session', () => {
       runs(t.calls)[0]!.find((arg) => arg.startsWith('You are'))!;
 
     test('starts recovery of a shared factory PR at its recorded head on the first tick', () => {
+      vi.spyOn(TASK_PROJECT, 'startWaves', 'get').mockReturnValue([]);
       const recovery = {
         repo: FACTORY.repo,
         number: 251,
