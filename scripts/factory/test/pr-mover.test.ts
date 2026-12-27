@@ -2738,11 +2738,12 @@ if (args[0] === 'ls') {
 `,
     );
     /** One watch tick, with more of its environment (a cap that changed since, say). */
-    const tick = (env: Record<string, string> = {}) =>
+    const tick = (env: Record<string, string> = {}, preload?: string) =>
       spawnSync(
         process.execPath,
         [
           '--experimental-strip-types',
+          ...(preload ? ['--import', preload] : []),
           join(import.meta.dirname, '..', 'factory.ts'),
           'watch',
           '--push',
@@ -2918,9 +2919,7 @@ os.platform = () => 'test';
 os.freemem = () => os.totalmem() / 100;
 `,
       );
-      const first = t.tick({
-        NODE_OPTIONS: `--import=${pathToFileURL(pressure).href}`,
-      });
+      const first = t.tick({}, pathToFileURL(pressure).href);
       expect(first.stdout).toContain(
         `pr-mover: handed the g5 fix of ${PRODUCT_REPO}#5 at ${HEAD} to a builder seat from its live owner: done`,
       );
