@@ -27,6 +27,7 @@
 //     (`crewmill workspace-sweep release <workspace>`), and then its changes
 //     are saved under `kept-changes/` in the installation home first;
 //   - one summary line to the lead only when something was removed or archived.
+import { keepReason, keepProblem } from './worktree-policy.ts';
 import {
   projectCheckout,
   projectHome,
@@ -331,6 +332,8 @@ function protectedFolders(deps: WorkspaceSweepDeps): string[] {
 
 /** The runtime's worktree folder must be this user's own real folder; a refusal or null. */
 function checkRoot(deps: WorkspaceSweepDeps): string | null {
+  const bad = keepProblem(deps.keepFolders);
+  if (bad) return bad;
   const root = worktreeRoot(homeOf(deps));
   if (!isAbsolute(root) || normalize(root) !== root)
     return `the worktree folder is not a normal absolute path (${root})`;
@@ -654,6 +657,8 @@ function worktreeGuards(
   anchor: WorkspaceRecord,
   stat: Stats,
 ): { keep: string } | { realPath: string; entry: WorktreeEntry } {
+  const protectedBy = keepReason(anchor.cwd, deps.keepFolders);
+  if (protectedBy) return { keep: protectedBy };
   if (stat.isSymbolicLink() || !stat.isDirectory())
     return { keep: 'its folder is not a real folder' };
   if (stat.uid !== deps.uid) return { keep: "its folder is not this user's" };
@@ -705,6 +710,9 @@ function judgeOwners(
     return { keep: 'held by recycle', finished: false };
   const sessions = judgeSessions(deps, evidence, group);
   if ('keep' in sessions) return sessions;
+  // Both this host and a runner recheck the owner's keep before settling a record.
+  const guarded = keepReason(group.anchor.cwd, deps.keepFolders);
+  if (guarded) return { keep: guarded, finished: true };
   const print = (worktree: unknown) =>
     JSON.stringify({
       key: group.key,
@@ -1007,6 +1015,8 @@ function beforeRemove(
   const rootProblem = checkRoot(deps);
   if (rootProblem) return rootProblem;
   const path = candidate.worktree!.path;
+  const keep = keepReason(path, deps.keepFolders);
+  if (keep) return keep;
   try {
     const stat = deps.lstat(path);
     if (!stat.isDirectory() || stat.isSymbolicLink())
@@ -1390,7 +1400,11 @@ export function standaloneWorkspaceSweep(
   const prints = new Map(
     judged.candidates.map((one) => [one.group.key, one.fingerprint]),
   );
-  const present = new Set(groups.map((group) => group.key));
+  const present = new Set(
+    groups
+      .filter((group) => !keepReason(group.anchor.cwd, deps.keepFolders))
+      .map((group) => group.key),
+  );
   const age = state.listedAt
     ? now.getTime() - Date.parse(state.listedAt)
     : Number.NaN;
@@ -1599,6 +1613,8 @@ export function releaseStandaloneWorktree(
   const group = groupRecords(evidence).find((one) => one.key === id);
   if (!group || group.anchor.isolation !== 'worktree')
     return refuse(`${id} is not a worktree workspace of this runtime`);
+  const guarded = keepReason(group.anchor.cwd, deps.keepFolders);
+  if (guarded) return refuse(guarded);
   const sessions = judgeSessions(deps, evidence, group);
   // Waiting out the resume window is the pass's to do; a live session or a
   // seat is not the owner's to release.

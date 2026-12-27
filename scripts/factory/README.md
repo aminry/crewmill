@@ -157,6 +157,8 @@ crewmill --version | version     the factory's version from its package.json, an
 crewmill watch --watch-job --notify  (the separate tick that checks the watcher itself)
 crewmill watch [--all]            (ACTION lines for the Haiku watcher; --all adds the probes and prints OK when clear)
 crewmill watch [--push] --only <kind,...|routed> [--notify]   (a job's: those kinds, `routed` = every kind in ROUTES, --push adds the staging and main push-run probes; --notify sends the routed ones to their agent, each kind at most once per its interval)
+crewmill workspace-sweep lock <absolute-path> issue <number> | until <YYYY-MM-DD>   give a registered worktree a lock with an end
+crewmill workspace-sweep unlock <absolute-path>   release a registered worktree lock (lead or owner)
 crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)
 crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)
 ```
@@ -2613,12 +2615,25 @@ APFS clones cannot be told apart, so the `df` figures before and after a pass ar
 
 ## Workspace sweep
 
-`crewmill workspace-sweep` (`workspace-sweep.ts`) runs once a day, with an hourly quick lane, to archive finished Paseo workspaces of the project's Paseo project (`product.paseoProject`, under `product.checkout` or the project's Paseo worktree folder: `product.paseoWorktrees`, the installation's `local.paseoWorktrees`, or the folder Paseo lists the project's worktrees in) and remove unused project git worktrees under the scratch root and the project's Paseo worktree folder.
+`crewmill workspace-sweep` (`workspace-sweep.ts`) runs once a day, with an hourly quick lane, to archive finished Paseo workspaces of the project's Paseo project (`product.paseoProject`, under `product.checkout` or the project's Paseo worktree folder: `product.paseoWorktrees`, the installation's `local.paseoWorktrees`, or the folder Paseo lists the project's worktrees in) and judge each linked worktree registered in the product repository, wherever it lives.
+The main checkout, enabled project checkouts, installation homes and their app and product folders stay protected, as do worktrees containing these paths.
+To protect a worktree or a whole folder, use `crewmill config apply` with `{"local":{"worktreeKeep":["/absolute/path"]}}`.
+The daily pass reads the global session list, so a live session in another project keeps its worktree too.
+Outside the scratch and project Paseo folders the daily pass considers up to 32 new paths at a time, then continues in path order on later days and revisits its previous listing.
+These worktrees need seven days without changes, a successful notice to the lead naming the path and branch, and at least 24 hours after that notice before removal.
+The hourly lane stays within the usual roots.
+Use Git 2.36 or later for the NUL-separated registration list (`git worktree list --porcelain -z`).
+The sweep checks sessions and open files again for each outside tree due for removal.
+The scheduled tick uses background CPU and disk priority and processes one removal at a time.
+The standalone sweep still judges only its own records.
+The keep list protects both sweeps, doctor and explicit standalone release.
+A release refusal names the matching entry, so the lead can check the setting before considering release again.
+An invalid or unreadable setting stops the sweep.
 A project workspace is archived with `paseo workspace archive <id>` (never `--force`) only when it has no non-archived agent, or every non-archived agent in it has been `closed` for 24 hours or more and carries neither a roster role label (`roster.ts`) nor the `lead` role.
 Every non-local workspace whose folder is one registered worktree, or inside it, is judged with the others on that worktree as one group: the group is archived only when every member qualifies, and then every member is archived in the same pass, because Paseo removes a worktree only with the last active workspace on it.
 Because `paseo workspace archive` also removes a clean worktree on disk, any non-local group whose worktree exists on disk or in git must also pass every worktree safety guard (excluding only its own workspaces and their verified agents) and stay unchanged in its fingerprint across the two passes.
 It never archives the lead's workspace, any workspace holding a current roster agent or a running/idle agent, or any workspace with an agent labelled `purpose=owner-brainstorm`.
-A project git worktree under the scratch root or the project's Paseo worktree folder is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours, and its `HEAD` is on an `origin/*` branch, is the head commit of a merged or closed pull request, or is inside one.
+A registered worktree is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours (seven days outside those roots), and its `HEAD` is on an `origin/*` branch, is the head commit of a merged or closed pull request, or is inside one.
 `HEAD` is inside a merged or closed pull request when GitHub lists that pull request for the commit and `git merge-base --is-ancestor` finds `HEAD` an ancestor of its final head, fetched as `refs/pull/<n>/head` (which GitHub keeps after the branch is deleted, writing no ref, not even one a configured fetch refspec would update, and no `FETCH_HEAD`) when it is not already in the checkout.
 A worktree often stops a few commits short of its pull request's final head, when a later session or a merge of the base branch pushed the last commit.
 A fetch that fails, or a final head that cannot be read, keeps the worktree.
@@ -2629,7 +2644,14 @@ A process left running in a finished group's worktree is a stray when it is this
 A process started from a terminal, an editor or a live session has an ancestor working elsewhere, and a shared daemon born in the worktree (a tmux server, a helper for several worktrees) has a descendant or a file elsewhere, so neither is ever a stray.
 When strays are all that keep a finished group, a pass lists them with their identity (pid, parent, command, folder and `ps` start time), and a later armed pass of the same lane gathers again, re-judges the group with every guard and sends `kill -TERM` (never `KILL`) to each one still the same process, logging every stop.
 A dry, held or not yet armed pass only logs `would stop process`.
-A locked worktree whose workspaces are all finished, and which every other guard would let go, is told to the lead once per lock reason, in dry and armed passes alike; what was told is saved at once, and removing `workspace-sweep.json` forgets it.
+The lead or owner can run `crewmill workspace-sweep lock /absolute/path issue 123` or `crewmill workspace-sweep lock /absolute/path until 2027-01-31`.
+These write the Git lock reason `issue #123` or `until 2027-01-31`.
+An otherwise eligible locked worktree, including one without a workspace, gets one notice to the lead after the project's issue closes or after the final UTC day passes.
+An unreadable issue stays pending.
+A lock with no recognized end gets one notice so the lead can give it one.
+The sweep records delivered notices per path and reason in `workspace-sweep.json` and never unlocks anything.
+After checking the work, the lead or owner can run `crewmill workspace-sweep unlock /absolute/path` under the same pass lock.
+The unlocked worktree then needs the normal listing and recheck.
 
 There are two lanes, each with its own part of `workspace-sweep.json`.
 The daily lane runs once a day over everything else and keeps `lastPass`, its listing, `held` and `armed`.
