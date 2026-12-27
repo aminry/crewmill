@@ -310,27 +310,40 @@ export default {
       } catch {
         sweepsUnread = true;
         process.stderr.write('watch: could not read sweep reports\n');
-        return [];
+        return [
+          'ACTION watch-history-unreadable factory:sweeps unreadable 0 could not read sweep history',
+        ];
       }
     };
     let scheduleUnread = false;
+    let runtimeFailed = false;
     const schedules = () => {
       try {
         return scheduleLines(
           paths.root,
           now,
           OPS_HOOKS.runtimeSchedules ?? {},
-          () =>
-            runtimeFor(realRunner, {
-              root: sharedRoot(paths),
-              env: process.env,
-            }).schedules(),
+          () => {
+            try {
+              return runtimeFor(realRunner, {
+                root: sharedRoot(paths),
+                env: process.env,
+              }).schedules();
+            } catch (error) {
+              runtimeFailed = true;
+              throw error;
+            }
+          },
           notify,
         );
       } catch {
         scheduleUnread = true;
         process.stderr.write('watch: could not check runtime schedules\n');
-        return [];
+        return runtimeFailed
+          ? []
+          : [
+              'ACTION watch-history-unreadable factory:schedules unreadable 0 could not read schedule history',
+            ];
       }
     };
     const { diskWarning } = await import('../host-pressure.ts');
@@ -344,8 +357,12 @@ export default {
       return [
         ...(wanted('queue-draft-no-ci') ? queueAlerts() : []),
         ...diskWarning(free),
-        ...(wanted('schedule-missing') ? schedules() : []),
-        ...(wanted('disk-falling') || wanted('sweep-week')
+        ...(wanted('schedule-missing') || wanted('watch-history-unreadable')
+          ? schedules()
+          : []),
+        ...(wanted('disk-falling') ||
+        wanted('sweep-week') ||
+        wanted('watch-history-unreadable')
           ? sweepAlerts()
           : []),
         ...(wanted('scratch-root-refused') ? scratch() : []),

@@ -862,6 +862,7 @@ function judgeAll(
     for (const record of group.members)
       deps.out(
         `kept workspace ${record.id} (${label(record)})${record === group.anchor ? '' : ` in the worktree of ${group.anchor.id}`}: ${verdict.keep}`,
+        verdict.keep,
       );
   }
   return judged;

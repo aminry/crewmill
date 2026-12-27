@@ -192,6 +192,7 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   'scratch-root-refused': { to: 'lead', everyMin: 60 },
   'disk-low': { to: 'lead', everyMin: Infinity },
   'schedule-missing': { to: 'lead', everyMin: Infinity },
+  'watch-history-unreadable': { to: 'lead', everyMin: Infinity },
   'disk-falling': { to: 'lead', everyMin: Infinity },
   'sweep-week': { to: 'lead', everyMin: Infinity, once: true },
   // The latest program-folder backup left one or more git checkouts out (issue

@@ -2049,11 +2049,15 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `duplicate-seat` goes to the lead once for each older session, when a configured report-only role has a session older than another one with the same role label.
   The recycle job only reports these and never archives one: it writes the older sessions' first 8 characters in `duplicate_seats` on the role's `agent:` subject, and clears them when the duplicate is gone (a role whose ages it could not read keeps what it has).
   The state word is `id:<8 characters>` of the older session, so a second duplicate is a new line.
+- `watch-history-unreadable` tells the lead once until the watch can read its schedule or sweep history again.
 - `schedule-missing` goes to the lead once per lapse for each runtime schedule in `ops.runtimeSchedules`.
   The watch keeps the last run across a completed or missing schedule and starts a two-interval grace period when it has never seen a run.
   A successful run clears the alert.
 - `disk-falling` reports two successive drops in free space across three consecutive UTC days with successful sweep passes.
-  Each day's last measured pass counts, including a dry pass.
+  Each completed UTC day's last measured pass counts, including a dry pass.
+  The total drop must reach the larger of 1 GiB and 1% of the filesystem's capacity.
+  A partial workspace pass contributes completed removals to the weekly tally and leaves out the disk sample.
+  The weekly reasons come from the most recent daily inventory with kept items, since a quick pass logs only changes.
   The lead gets one line per decline with the latest scratch ranking, which can be partial when a pass runs out of time.
 - `sweep-week` sends the lead one line for the previous Monday through Sunday UTC when there were completed passes, including weeks with zero deletions.
   It gives the totals, the latest keep reasons and measured space at the first pass and the latest one.

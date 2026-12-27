@@ -212,8 +212,15 @@ test('a failed schedule list and a corrupt sweep leave other probes and prior se
   expect(result.status, result.stderr).toBe(0);
   expect(result.stderr).toContain('could not check runtime schedules');
   expect(result.stderr).toContain('could not read sweep reports');
+  const history = f.watch('--push', '--only', 'watch-history-unreadable');
+  expect(history.stdout).toContain('watch-history-unreadable factory:sweeps');
+  expect(history.stdout).not.toContain('factory:schedules');
+  writeFileSync(state, '{');
+  expect(
+    f.watch('--push', '--only', 'watch-history-unreadable').stdout,
+  ).toContain('watch-history-unreadable factory:schedules');
   expect(result.calls.launchctl.length).toBeGreaterThan(0);
-  expect(readFileSync(state, 'utf8')).toEqual('[]');
+  expect(readFileSync(state, 'utf8')).toEqual('{');
   expect(JSON.parse(readFileSync(receipts, 'utf8'))).toMatchObject(sent);
 });
 

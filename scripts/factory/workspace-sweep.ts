@@ -207,7 +207,8 @@ export interface WorkspaceSweepDeps {
   cwd: string;
   uid: number;
   lstat: (path: string) => Stats;
-  out: (line: string) => void;
+  out: (line: string, keepReason?: string) => void;
+  quickOnly?: () => void;
   /** Sends one summary line to the lead when at least one item was removed. */
   tell: (message: string) => boolean;
 }
@@ -1804,7 +1805,7 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
   );
   const dailyGroups = groups.filter((group) => !quickGroups.has(group));
   const judged = judgeGroups(deps, evidence, dailyGroups, DAILY, (ws, why) =>
-    deps.out(`kept workspace ${ws.workspaceId} (${wsLabel(ws)}): ${why}`),
+    deps.out(`kept workspace ${ws.workspaceId} (${wsLabel(ws)}): ${why}`, why),
   );
   for (const group of quickGroups)
     for (const ws of group.members)
@@ -1881,6 +1882,7 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
       wtKept.set(scoped.realPath, verdict.keep);
       deps.out(
         `kept worktree ${JSON.stringify(entry.path)} (${(entry.head ?? 'unknown').slice(0, 9)}): ${verdict.keep}`,
+        verdict.keep,
       );
     } else if (eligibleOutside(verdict)) wtFound.push(verdict);
   }
@@ -2167,6 +2169,7 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     if ('keep' in verdict) {
       deps.out(
         `kept worktree after all ${JSON.stringify(one.entry.path)}: ${verdict.keep}`,
+        verdict.keep,
       );
       continue;
     }
@@ -2465,6 +2468,7 @@ export function workspaceSweep(deps: WorkspaceSweepDeps): WorkspaceSweepResult {
     return 'refused';
   }
   let result: WorkspaceSweepResult = 'waiting';
+  if (!dailyDue) deps.quickOnly?.();
   if (dailyDue) {
     result = dailyPass(deps, ctx);
     if (result === 'refused') return result;

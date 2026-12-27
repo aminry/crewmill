@@ -1319,7 +1319,7 @@ describe('the scratch sweep', () => {
     expect(old.filter((path) => existsSync(path))).toEqual([]);
     expect(t.out.at(-1)).toMatch(/^swept: 4 folders; free .* freed$/);
     const report = sweepReport('scratch', () => {});
-    t.out.forEach(report.out);
+    t.out.forEach((line) => report.out(line));
     const at = new Date(t.world.now);
     report.finish(t.home, t.base, at);
     const week = new Date(at.getTime() + 7 * 86400000);

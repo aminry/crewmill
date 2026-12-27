@@ -78,7 +78,7 @@ test('falling free space despite completed passes names the largest folders, and
     );
     log.out('swept: 0 folders; free unread before, unread after');
     log.finish(root, root, day(n), gb * 2 ** 30);
-    return sweepLines(root, day(n));
+    return sweepLines(root, day(n + 1));
   };
   expect(free(0, 42)).toEqual([]);
   expect(free(1, 40)).toEqual([]);
@@ -186,7 +186,7 @@ test('keep paths cannot supply a reason or a second agent instruction', () => {
   ws.out('kept protected or unreadable worktree "/path: constructor"');
   ws.out('kept lock: end pending or unreadable "/path: hidden"');
   ws.out('kept: could not notify lead "/path: toString"');
-  ws.finish(root, root, day(0), 800);
+  ws.finish(root, root, day(0), 800 * 2 ** 30);
   for (let n = 0; n < 3; n++) {
     const report = sweepReport('scratch', () => {});
     report.out('largest kept "bad\\q" private 99 bytes: invalid');
@@ -194,7 +194,7 @@ test('keep paths cannot supply a reason or a second agent instruction', () => {
       'largest kept "/a folder/a|b" private 99 bytes: busy|\nnext' +
         'a'.repeat(150),
     );
-    report.finish(root, root, day(n), 700 - 100 * n);
+    report.finish(root, root, day(n), (700 - 100 * n) * 2 ** 30);
   }
   const text = sweepLines(root, day(7)).join(' ');
   expect(text).toContain('a_b private 99 bytes');
@@ -226,4 +226,91 @@ test('a gap or an unreadable day breaks the series and the week uses readable en
   const result = sweepLines(root, day(7));
   expect(result).toHaveLength(1);
   expect(result[0]).toContain('free 500.00 GiB to 200.00 GiB');
+});
+
+const GiB = 2 ** 30;
+function spaceTick(root: string, minute: number, free: number, capacity = 100) {
+  const pass = sweepReport('workspace', () => {});
+  pass.finish(root, root, at(minute), Math.round(free * GiB), capacity * GiB);
+  return sweepLines(root, at(minute)).filter((line) =>
+    line.includes('disk-falling'),
+  );
+}
+
+test('a single dip spanning midnight never reaches the lead', () => {
+  const root = testTempDir('dip-');
+  for (const [minute, gb] of [
+    [0, 100],
+    [1440 + 23 * 60, 90],
+    [2880 + 30, 89],
+    [2880 + 240, 100],
+  ] as const)
+    expect(spaceTick(root, minute, gb)).toEqual([]);
+  expect(sweepLines(root, day(3))).toEqual([]);
+});
+
+test('hourly changes during one decline produce exactly one lead notice', () => {
+  const root = testTempDir('hourly-');
+  expect(spaceTick(root, 0, 100)).toEqual([]);
+  expect(spaceTick(root, 1440, 98)).toEqual([]);
+  for (const [i, gb] of [97.9, 98.1, 97.8, 98.2, 96].entries())
+    expect(spaceTick(root, 2880 + 60 * i, gb)).toEqual([]);
+  const lines = sweepLines(root, day(3));
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain('100.00 GiB to 96.00 GiB');
+  expect(spaceTick(root, 4320 + 30, 99)).toEqual(lines);
+  expect(spaceTick(root, 4320 + 60, 94)).toEqual(lines);
+  expect(sweepLines(root, day(4))[0]).toContain('100.00 GiB to 94.00 GiB');
+});
+
+test.each([
+  [50, 1],
+  [1000, 10],
+])(
+  'on a %i GiB disk a decline must reach %i GiB over the series',
+  (capacity, limit) => {
+    const cases = [limit - 1 / GiB, limit, limit + 1 / GiB];
+    for (const drop of cases) {
+      const root = testTempDir('floor-');
+      for (const n of [0, 1, 2])
+        spaceTick(root, n * 1440, 40 - (drop * n) / 2, capacity);
+      expect(sweepLines(root, day(3))).toHaveLength(drop < limit ? 0 : 1);
+    }
+  },
+);
+
+test('weekly counts survive a late refusal, while held reasons and the daily inventory survive hourly updates', () => {
+  const root = testTempDir('held-');
+  const ws = () => sweepReport('workspace', () => {});
+  const daily = ws();
+  daily.out(
+    'kept workspace id (path: hidden): HEAD belongs to open PR #12',
+    'HEAD belongs to open PR #12',
+  );
+  daily.out('kept worktree "/safe" (ab122ee): dirty', 'dirty');
+  daily.out('kept worktree "/another": used by a live session');
+  daily.out('removed worktree "/old" (aabccdd): completed');
+  daily.out('archived workspace one (old): finished');
+  daily.workspaceResult('refused', root, root, day(0));
+  const quick = ws();
+  quick.quickOnly();
+  quick.out('kept workspace id (folder) in the quick lane: changed');
+  quick.out('quick: archived 1 workspaces, stopped 0 processes');
+  quick.workspaceResult('swept', root, root, day(1));
+  const rows = JSON.parse(
+    readFileSync(join(root, 'workspace-passes.json'), 'utf8'),
+  );
+  expect(rows[0].free).toBeNull();
+  const weekly = sweepLines(root, day(7))[0]!;
+  expect(weekly).toContain(
+    'removed 0 folders and 1 worktrees, archived 2 workspaces',
+  );
+  expect(weekly).toContain('1 HEAD belongs to open PR #12');
+  expect(weekly).toContain('1 dirty');
+  expect(weekly).toContain('1 used by a live session');
+  expect(weekly).not.toMatch(/hidden|changed/);
+  const held = ws();
+  held.out('held: 5 listed items were used again');
+  held.workspaceResult('held', root, root, day(2));
+  expect(sweepLines(root, day(7))[0]).toMatch(/5 used again/);
 });

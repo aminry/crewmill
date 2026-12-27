@@ -1,3 +1,4 @@
+import { sweepLines, sweepReport } from '../sweep-report.ts';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
@@ -403,6 +404,7 @@ test('only the kinds in the table are ever sent', () => {
     'gate-recycle-ready': 'lead',
     'disk-low': 'lead',
     'schedule-missing': 'lead',
+    'watch-history-unreadable': 'lead',
     'disk-falling': 'lead',
     'sweep-week': 'lead',
     'scratch-root-refused': 'lead',
@@ -1491,6 +1493,41 @@ test('the lead hears once per falling trend, schedule lapse and reporting week',
   expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD, LEAD]);
   expect(t.sends[2]![2]).toContain(pass(4, 2)[2]);
   expect(t.sends[2]![2]).not.toMatch(/disk-falling|schedule-missing/);
+});
+
+test('hourly measurements in an uneven decline reach the lead once after midnight', () => {
+  const root = testTempDir('notification-trend-');
+  const t = setup();
+  const values = [
+    [0, 100],
+    [24, 98],
+    [48, 97.9],
+    [49, 98.1],
+    [50, 97.8],
+    [51, 98.2],
+    [52, 96],
+    [72, 96],
+    [73, 98],
+    [74, 95],
+    [96, 94],
+  ] as const;
+  for (const [hour, gib] of values) {
+    const now = at(hour * 60);
+    sweepReport('workspace', () => {}).finish(
+      root,
+      root,
+      now,
+      Math.round(gib * 2 ** 30),
+      100 * 2 ** 30,
+    );
+    t.send(
+      sweepLines(root, now).filter((line) => line.includes('disk-falling')),
+      hour * 60,
+    );
+    expect(t.sends).toHaveLength(hour < 72 ? 0 : 1);
+  }
+  expect(t.sends[0]![1]).toBe(LEAD);
+  expect(t.sends[0]![2]).toContain('100.00 GiB to 96.00 GiB');
 });
 
 test('elapsed time changes leave a single lead notice until a run recovers', () => {

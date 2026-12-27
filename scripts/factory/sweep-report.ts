@@ -1,6 +1,7 @@
 // A bounded, structured copy of the sweeps' output survives text log rotation.
 // Never walk a tree again or infer free space from the kept folders' sizes.
 import { statfsSync } from 'node:fs';
+import type { WorkspaceSweepResult } from './workspace-sweep.ts';
 import { withLock } from './lock.ts';
 import { readHistory, publishHistory } from './watch-history.ts';
 import { basename, join } from 'node:path';
@@ -10,6 +11,8 @@ type Source = 'scratch' | 'workspace';
 interface Pass {
   at: number;
   free: number | null;
+  capacity?: number;
+  quickOnly?: boolean;
   folders: number;
   worktrees: number;
   archived: number;
@@ -25,6 +28,8 @@ function validPass(row: Pass) {
   return (
     row &&
     count(row.at) &&
+    (row.capacity === undefined || count(row.capacity)) &&
+    (row.quickOnly === undefined || typeof row.quickOnly === 'boolean') &&
     (row.free === null || count(row.free)) &&
     count(row.folders) &&
     count(row.worktrees) &&
@@ -72,7 +77,7 @@ function workspaceReason(line: string) {
 function available(path: string) {
   try {
     const fs = statfsSync(path);
-    return fs.bavail * fs.bsize;
+    return { free: fs.bavail * fs.bsize, capacity: fs.blocks * fs.bsize };
   } catch {
     return null;
   }
@@ -91,16 +96,21 @@ export function sweepReport(source: Source, out: (line: string) => void) {
     kept: Object.create(null),
     largest: [],
   };
+  let archivedLines = 0;
   return {
-    out(line: string) {
+    quickOnly() {
+      pass.quickOnly = true;
+    },
+    out(line: string, keepReason?: string) {
       out(line);
       if (/^deleted "/.test(line)) pass.folders++;
       const waiting = /^(?:held:|dry:) (\d+) /.exec(line);
-      if (source === 'scratch' && waiting) {
+      if (waiting) {
         pass.kept[line.startsWith('held:') ? 'used again' : 'dry listing'] =
           Number(waiting[1]);
       }
       if (/^removed (?:worktree |standalone )/.test(line)) pass.worktrees++;
+      if (/^archived workspace /.test(line)) archivedLines++;
       const summary =
         /^(?:quick|swept): (?:removed (\d+) worktrees, )?archived (\d+)/.exec(
           line,
@@ -113,7 +123,8 @@ export function sweepReport(source: Source, out: (line: string) => void) {
       if (source === 'scratch' && reason)
         pass.kept[clean(reason[2]!)] = Number(reason[1]);
       else if (source === 'workspace' && line.startsWith('kept ')) {
-        const why = workspaceReason(line);
+        if (line.includes(' in the quick lane: ')) return;
+        const why = keepReason ? clean(keepReason) : workspaceReason(line);
         pass.kept[why] = (pass.kept[why] ?? 0) + 1;
       }
       const largest = /^largest kept ("(?:[^"\\]|\\.)*") ([\s\S]+)$/.exec(line);
@@ -128,9 +139,31 @@ export function sweepReport(source: Source, out: (line: string) => void) {
         }
       }
     },
-    finish(root: string, disk: string, now: Date, free = available(disk)) {
+    workspaceResult(
+      result: WorkspaceSweepResult,
+      root: string,
+      disk: string,
+      now: Date,
+    ) {
+      if (result === 'refused') {
+        if (pass.worktrees || pass.archived || archivedLines)
+          this.finish(root, disk, now, null);
+      } else if (result === 'swept' || result === 'dry' || result === 'held')
+        this.finish(root, disk, now);
+    },
+    finish(
+      root: string,
+      disk: string,
+      now: Date,
+      free?: number | null,
+      capacity?: number,
+    ) {
+      pass.archived = Math.max(pass.archived, archivedLines);
+      const measured = free === undefined ? available(disk) : null;
+      pass.capacity = capacity ?? measured?.capacity ?? 0;
+
       pass.at = now.getTime();
-      pass.free = free;
+      pass.free = free ?? measured?.free ?? null;
       const file = join(root, source + '-passes.json');
       try {
         withLock(
@@ -172,6 +205,8 @@ export function sweepLines(root: string, now: Date): string[] {
   const daily = new Map<number, Pass>();
   for (const pass of passes)
     if (pass.free !== null) daily.set(Math.floor(pass.at / DAY), pass);
+  // A quick lane runs hourly. Only closed UTC days may change a trend.
+  daily.delete(Math.floor(time / DAY));
   const samples = [...daily.values()];
   const largest =
     scratch
@@ -189,9 +224,11 @@ export function sweepLines(root: string, now: Date): string[] {
   const end = samples.at(-1);
   if (end && falling >= 2) {
     const first = samples[samples.length - 1 - falling]!;
-    lines.push(
-      `ACTION disk-falling factory:disk falling ${falling} days of successful sweeps, free ${size(first.free)} to ${size(end.free)}, largest kept: ${largest}`,
-    );
+    const minimum = Math.max(2 ** 30, (end.capacity ?? 0) / 100);
+    if (first.free! - end.free! >= minimum)
+      lines.push(
+        `ACTION disk-falling factory:disk falling ${falling} days of successful sweeps, free ${size(first.free)} to ${size(end.free)}, largest kept: ${largest}`,
+      );
   }
   // UTC weeks begin on Monday, three days before the Unix epoch.
   const week = Math.floor((time + 3 * DAY) / (7 * DAY));
@@ -209,6 +246,7 @@ export function sweepLines(root: string, now: Date): string[] {
             (row) =>
               row.at >= boundary - 7 * DAY &&
               row.at < boundary &&
+              !row.quickOnly &&
               Object.keys(row.kept).length,
           )
           .at(-1),
@@ -217,7 +255,7 @@ export function sweepLines(root: string, now: Date): string[] {
       .map(reasons)
       .join(', ');
     lines.push(
-      `ACTION sweep-week factory:sweeps week ${week} removed ${sum('folders')} folders and ${sum('worktrees')} worktrees, archived ${sum('archived')} workspaces, kept (last reasons): ${kept || 'none recorded'}, free ${size(lastWeek.find((row) => row.free !== null)?.free ?? null)} to ${size(samples.at(-1)?.free ?? null)}`,
+      `ACTION sweep-week factory:sweeps week ${week} removed ${sum('folders')} folders and ${sum('worktrees')} worktrees, archived ${sum('archived')} workspaces, kept (last reasons): ${kept || 'none recorded'}, free ${size(lastWeek.find((row) => row.free !== null)?.free ?? null)} to ${size(passes.filter((row) => row.free !== null).at(-1)?.free ?? null)}`,
     );
   }
   return lines;

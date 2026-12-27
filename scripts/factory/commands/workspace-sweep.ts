@@ -151,6 +151,7 @@ export default {
       uid: process.getuid!(),
       lstat: (path) => lstatSync(path),
       out: report.out,
+      quickOnly: report.quickOnly,
       tell: (message) =>
         sendToRole(
           {
@@ -229,8 +230,7 @@ export default {
         join(paths.root, 'workspace-sweep.lock'),
         () => {
           const pass = workspaceSweep(deps);
-          if (pass === 'swept' || pass === 'dry')
-            report.finish(paths.root, scratch, new Date());
+          report.workspaceResult(pass, paths.root, scratch, new Date());
           return pass;
         },
         { timeoutMs: 1_000 },
