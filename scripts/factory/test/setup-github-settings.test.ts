@@ -1,4 +1,6 @@
-import { existsSync } from 'node:fs';
+import { projectFixture } from './project-fixture.ts';
+import { starterProjectFile } from '../setup/steps/project-file.ts';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -452,7 +454,10 @@ function stepHarness(
     home,
     userHome: home,
     uid: 501,
-    env: { FACTORY_HOME: home },
+    env: {
+      FACTORY_HOME: home,
+      FACTORY_PRODUCT_DIR: isolated.checkout ?? join(home, 'no-checkout'),
+    },
     run,
     io,
   };
@@ -1740,6 +1745,44 @@ describe('github-settings setup step', () => {
       },
     );
     expect(slashBase.action).toBe('create');
+  });
+
+  test('doctor checks saved variables only for the matching checkout', async () => {
+    const project = soloProject();
+    const checkout = projectFixture(
+      testTempDir('settings-checkout-'),
+      starterProjectFile({
+        preset: 'solo',
+        repo: project.product.repo,
+        base: 'main',
+        checks: ['CI result'],
+        roles: ['platform'],
+      }),
+    );
+    const gh = createMockGitHub({ repo: project.product.repo });
+    const h = stepHarness(gh.run, { checkout });
+    expect(await runSetup(h.deps, setupOptions({ yes: true }))).toBe(0);
+    gh.writes.length = 0;
+    const save = (repo: string) =>
+      writeFileSync(
+        setupStatePath(h.home),
+        JSON.stringify({
+          version: 1,
+          answers: {
+            repo,
+            mergeQueue: 'mergify',
+            variables: { FIRST_FLAG: 'on' },
+          },
+          completed: [],
+        }),
+      );
+    save('acme/first');
+    expect(await runDoctorSteps(h.deps)).toBe(0);
+    h.out.length = 0;
+    save(project.product.repo.toUpperCase());
+    expect(await runDoctorSteps(h.deps)).toBe(1);
+    expect(h.out.join('\n')).toContain('FIRST_FLAG (missing)');
+    expect(gh.writes).toEqual([]);
   });
 
   test('setup and doctor agree on repository variables after setup with answers', async () => {

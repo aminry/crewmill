@@ -1,3 +1,6 @@
+import { writeFileSync } from 'node:fs';
+import { projectFixture } from './project-fixture.ts';
+import { setupStatePath } from '../setup/state-file.ts';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { parse } from 'yaml';
@@ -774,6 +777,7 @@ function mockGitHub(options: MockOptions = {}) {
 function harness(
   gh: ReturnType<typeof mockGitHub>,
   options: {
+    checkout?: string;
     interactive?: boolean;
     typed?: string[];
     caller?: SetupCaller;
@@ -786,8 +790,9 @@ function harness(
   const typed = [...(options.typed ?? [])];
   const people: Change[] = [];
   let slept = 0;
+  const checkout = options.checkout ?? join(home, 'no-checkout');
   const step = createMergeQueueStep({
-    checkout: join(home, 'no-checkout'),
+    checkout,
     now: () => NOW,
     sleep: async () => {
       slept++;
@@ -815,7 +820,7 @@ function harness(
     home,
     userHome: home,
     uid: 501,
-    env: { FACTORY_HOME: home },
+    env: { FACTORY_HOME: home, FACTORY_PRODUCT_DIR: checkout },
     caller: options.caller ?? { kind: 'owner' },
     run: gh.run,
     io,
@@ -1498,6 +1503,46 @@ describe('the merge-queue step', () => {
     );
     expect(third.out).toContain('doctor: ok (1 step)');
   });
+
+  test('doctor checks the saved queue without a repository in a single project', async () => {
+    const checkout = projectFixture(testTempDir('queue-single-'), STARTER);
+    const gh = mockGitHub();
+    const h = harness(gh, { checkout });
+    writeFileSync(
+      setupStatePath(h.home),
+      JSON.stringify({
+        version: 1,
+        answers: { mergeQueue: 'mergify' },
+        completed: [],
+      }),
+    );
+    expect(await runDoctorSteps(h.deps)).toBe(1);
+    expect(h.out.join('\n')).toContain(
+      'main does not name mergify in landing.queue',
+    );
+    expect(writesOf(gh)).toEqual([]);
+  });
+
+  test.each(['acme/first', undefined])(
+    'doctor ignores shared queue answers for a different project (saved repo %s)',
+    async (repo) => {
+      const checkout = projectFixture(testTempDir('queue-checkout-'), STARTER);
+      const gh = mockGitHub();
+      const h = harness(gh, { checkout });
+      h.deps.env.FACTORY_HOME = testTempDir('queue-selected-');
+      writeFileSync(
+        setupStatePath(h.home),
+        JSON.stringify({
+          version: 1,
+          answers: { repo, mergeQueue: 'mergify' },
+          completed: [],
+        }),
+      );
+      expect(await runDoctorSteps(h.deps)).toBe(0);
+      expect(h.out.join('\n')).toContain('main names none in landing.queue');
+      expect(writesOf(gh)).toEqual([]);
+    },
+  );
 
   test('github: a test that leaves the queue stops the run, with admission as it was', async () => {
     const gh = mockGitHub({
