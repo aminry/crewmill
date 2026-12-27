@@ -836,6 +836,9 @@ export function createJobsStep(
         }
         checks.push({
           name: spec.id,
+          ...(spec.id === 'dashboard'
+            ? { result: { dashboard: state.installed } }
+            : {}),
           ok,
           lines: [line],
           ...(fix ? { fix } : {}),
