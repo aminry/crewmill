@@ -207,7 +207,7 @@ function inspectHost(home: string, host: RemoteHost, env: NodeJS.ProcessEnv) {
     return fail(
       'SSH or forced command unavailable. Create a dedicated non-root account for ' +
         user +
-        ' with Node 24, pnpm and Git. Copy ' +
+        ' with Node 24, pnpm, Git and lsof. Copy ' +
         join(RELEASE_ROOT, 'scripts/factory/runner-ssh.mjs') +
         ' to ~/.ssh/runner-ssh.mjs. Add restrict,port-forwarding,command="node .ssh/runner-ssh.mjs ' +
         id +
@@ -223,13 +223,19 @@ function inspectHost(home: string, host: RemoteHost, env: NodeJS.ProcessEnv) {
     !['linux', 'darwin'].includes(facts.platform) ||
     !facts.scheduler ||
     !facts.git ||
+    facts.lsof !== true ||
     !facts.pnpm ||
     !/^2[4-9]\./.test(facts.node)
   )
     return fail(
-      'check Linux systemd --user or macOS launchd, Node 24, Git and pnpm on the SSH PATH',
+      'check Linux systemd --user or macOS launchd, Node 24, Git, pnpm and lsof on the SSH PATH',
     );
-  lines.push(host.name + ': ' + facts.platform + ' scheduler, Node and Git OK');
+  lines.push(
+    host.name +
+      ': ' +
+      facts.platform +
+      ' scheduler, Node, Git, pnpm and lsof OK',
+  );
   if (!facts.installed) return fail('runner missing; run ' + command, true);
   const registry = readRegistry(home);
   const project = registry

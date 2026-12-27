@@ -4,6 +4,9 @@
 // a worktree with `git worktree remove` only when it is clean, never with
 // `--force`, and keeps a dirty one with the reason, so no uncommitted work is
 // lost. A workspace record is `<home>/workspaces/<id>.json`.
+import { ID } from '../../projects.ts';
+import { issueFetchGrant } from '../../relay/git-probe.ts';
+import type { TurnHost } from './turn-host.ts';
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -67,6 +70,7 @@ export const worktreeRoot = (home: string): string => join(home, 'worktrees');
 
 export type WorkspaceStoreOptions = {
   home: string;
+  remote?: (host: string) => TurnHost | undefined;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
 } &
@@ -158,13 +162,17 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       if (!spec.path || !isAbsolute(spec.path))
         fail('a workspace needs an absolute path');
       const path = spec.path!;
-      if (!existsSync(path) || !statSync(path).isDirectory())
+      const target = hostOf(spec);
+      const remote = target !== LOCAL_HOST;
+      if (!remote && (!existsSync(path) || !statSync(path).isDirectory()))
         fail(`${path} is not a folder`);
       const id = `ws-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
       const title =
         spec.title && !/[\n\r]/.test(spec.title) ? spec.title : undefined;
       // A local workspace on a worktree this runtime made is a record of its
       // own: the worktree goes with the last session working in it (archive.ts).
+      if (spec.isolation === 'local' && remote)
+        fail('a runner needs worktree isolation');
       if (spec.isolation === 'local')
         return save({
           version: 1,
@@ -180,11 +188,75 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       const { branch, base, slug } = spec;
       if (!branch || branch.startsWith('-'))
         fail('a worktree workspace needs a new branch name');
-      git(path, ['check-ref-format', '--branch', branch]);
+      if (!remote) git(path, ['check-ref-format', '--branch', branch]);
+      else if (
+        !/^[a-zA-Z0-9][\w./-]{0,199}$/.test(branch) ||
+        branch.includes('..')
+      )
+        fail('invalid relay branch');
       if (!base || base.startsWith('-'))
         fail(`invalid base ${JSON.stringify(base)}`);
       if (!SLUG.test(slug ?? ''))
         fail(`invalid worktree folder name ${JSON.stringify(slug)}`);
+      if (remote) {
+        const host = options.remote?.(target);
+        if (!host?.scratch) return fail('no workspace host');
+        const project =
+          spec.project ??
+          (options.env ?? process.env).FACTORY_PROJECT_ID ??
+          'factory';
+        if (!ID.test(project)) return fail('invalid relay project');
+        const repository = join(host.scratch, '..', 'checkouts', project);
+        const cwd = join(host.scratch, '..', 'worktrees', slug);
+        const ref = base.replace(
+          /^(refs\/remotes\/origin\/|origin\/|refs\/heads\/)/,
+          '',
+        );
+        const run = (args: string[], token?: string) => {
+          const result = host.git(repository, args, token);
+          if (result.code !== 0)
+            throw new RuntimeError(
+              'runner git ' + args[0] + ' failed on ' + target,
+            );
+        };
+        const grant = issueFetchGrant(home, target, project);
+        try {
+          run(
+            [
+              'fetch',
+              '--prune',
+              'origin',
+              '+refs/heads/*:refs/remotes/origin/*',
+            ],
+            grant.token,
+          );
+        } finally {
+          grant.revoke();
+        }
+        run(['check-ref-format', '--branch', branch]);
+        run(['check-ref-format', 'refs/heads/' + ref]);
+        run([
+          'worktree',
+          'add',
+          '-b',
+          branch,
+          '--',
+          cwd,
+          'refs/remotes/origin/' + ref,
+        ]);
+        return save({
+          version: 1,
+          id,
+          isolation: 'worktree',
+          host: target,
+          cwd,
+          repository,
+          branch,
+          base,
+          ...(title ? { title } : {}),
+          createdAt: now().toISOString(),
+        });
+      }
       const repository = git(path, ['rev-parse', '--show-toplevel']).trim();
       mkdirSync(worktrees, { recursive: true, mode: 0o700 });
       // The slug keeps the folder inside worktrees/; git refuses a non-empty one there, as it does a branch name taken.
@@ -230,7 +302,10 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       const record = store.read(id);
       if (record.archivedAt)
         return { removed: record.isolation === 'worktree' };
-      if (hostOf(record) !== gitHost)
+      const target = hostOf(record);
+      const remote =
+        target !== LOCAL_HOST ? options.remote?.(target) : undefined;
+      if (!remote && target !== gitHost)
         // Its folder is on another host, which this store's git cannot reach.
         return {
           removed: false,
@@ -239,6 +314,26 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       if (record.isolation === 'local') {
         save({ ...record, archivedAt: now().toISOString() });
         return { removed: false };
+      }
+      if (remote) {
+        if (!remote.remove) throw Error('runner cannot remove worktrees');
+        let why: string;
+        try {
+          const outcome = remote.remove({
+            path: record.cwd,
+            repository: record.repository!,
+          });
+          if (outcome !== 'dirty') {
+            save({ ...record, archivedAt: now().toISOString() });
+            return { removed: true };
+          }
+          why = 'is dirty; commit or discard the changes and archive again';
+        } catch {
+          why = 'is in use or could not be removed';
+        }
+        const reason = `the worktree ${record.cwd} on ${target} ${why}`;
+        save({ ...record, kept: { at: now().toISOString(), reason } });
+        return { removed: false, reason };
       }
       if (!existsSync(record.cwd)) {
         // Already gone (removed by hand): let git forget it, then record the archive.

@@ -127,6 +127,7 @@ export default {
       return 2;
     }
     const deps: WorkspaceSweepDeps = {
+      program,
       paths,
       run: realRunner,
       now: () => new Date(),

@@ -1433,7 +1433,7 @@ The list is `hosts` in `installation-settings.json`, checked against `runtime/in
 
 #### Installing a remote runner
 
-1. As the operator, use a dedicated non-root account on a Linux or macOS host with Git, Node 24 and pnpm on its non-interactive SSH PATH.
+1. As the operator, use a dedicated non-root account on a Linux or macOS host with Git, Node 24, pnpm and lsof on its non-interactive SSH PATH.
    On Linux check `systemctl --user show --property=Version` as that account, and on macOS sign in to the account's desktop for its launchd domain.
    The installer uses the user scheduler without sudo.
    Check the host's SSH policy with its operator first.
@@ -2537,6 +2537,13 @@ Any change to the changes after the release makes it lapse, and the worktree sta
 Nothing removes `kept-changes/`: what is in it is the owner's to keep or delete.
 A read of the changes uses a private `.workspace-sweep-read-*` folder in the installation home, removed after the read; a later pass removes one a stopped pass left behind once it is an hour old.
 Ignored files go with a removed worktree, as with every `git worktree remove`.
+
+On a standalone installation with runners, the daily workspace pass lists each host separately.
+An open workspace record keeps its runner worktree, including a dirty one left at archive.
+The pass lists clean linked worktrees without an owner and unused scratch folders unchanged for at least 24 hours.
+It logs the reasons it kept other folders.
+Only an armed pass can remove a folder from the previous listing, after checking its owners, changes and runner path again.
+A runner that cannot be reached keeps its folders.
 
 ### Session retention
 

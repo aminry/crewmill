@@ -1,3 +1,9 @@
+import {
+  workspaceGit,
+  inspectFolders,
+  removeFolder,
+  type Removal,
+} from './runner-folders.ts';
 import { Worker } from 'node:worker_threads';
 import { takeLock } from './lock.ts';
 import { chmodSync } from 'node:fs';
@@ -60,7 +66,9 @@ export type Request = { version: number } & (
   | ({ op: 'poll' } & Cursor)
   | { op: 'signal'; turn: Key; signal: 'SIGTERM' | 'SIGKILL' }
   | { op: 'leaders' | 'work'; session: string }
-  | { op: 'git'; cwd: string; args: string[] }
+  | { op: 'git'; cwd: string; args: string[]; token?: string }
+  | { op: 'scratch'; active?: string[] }
+  | { op: 'remove'; item: Removal; active?: string[] }
   | { op: 'relay-reset' }
 );
 
@@ -136,7 +144,7 @@ export function diskUsage(home: string, budgetGb: number, active: string[]) {
 }
 
 export type Job =
-  | Extract<Request, { op: 'git' }>
+  | Extract<Request, { op: 'git' | 'scratch' | 'remove' }>
   | {
       op: 'work';
       session: string;
@@ -185,7 +193,7 @@ export function handler(
     throw Error('invalid disk limits');
   // A stop can arrive before the first launch, creating only fences.
   // Keep protecting cache and logs for any incomplete or unrecognised launch.
-  function onlyFences(session: string) {
+  function noLaunch(session: string) {
     const turns = join(folder(session), 'turns');
     check(turns);
     const keys = readdirSync(turns);
@@ -196,11 +204,16 @@ export function handler(
         if (String(Number(key)) !== key) return false;
         check(join(dir, 'cancelled'));
         const files = readdirSync(dir);
-        return files.length === 1 && files[0] === 'cancelled';
+        if (files.length === 1 && files[0] === 'cancelled') return true;
+        // failedStart leaves the launch input for a retry, but clears the
+        // pid and pending key. An incomplete or unknown turn still holds.
+        check(join(dir, 'launch'));
+        check(join(dir, 'pid'));
+        return files.includes('launch') && !files.includes('pid');
       })
     );
   }
-  function activePaths() {
+  function activePaths(foldersOnly = false) {
     const active: string[] = [];
     host.poll([]);
     const sessions = join(home, 'sessions');
@@ -210,14 +223,33 @@ export function handler(
         try {
           const last = join(folder(session), 'last');
           check(last);
+          const pending = join(folder(session), 'pending');
+          check(pending);
           if (
-            existsSync(join(folder(session), 'pending')) ||
+            existsSync(pending) ||
             (!existsSync(last)
-              ? !onlyFences(session)
+              ? !noLaunch(session)
               : state({ session, n: Number(readFileSync(last, 'utf8')) })
                   .running)
-          )
-            active.push(home);
+          ) {
+            if (!foldersOnly) active.push(home);
+            else {
+              const launch = join(
+                turnPath(
+                  session,
+                  Number(
+                    readFileSync(existsSync(pending) ? pending : last, 'utf8'),
+                  ),
+                ),
+                'launch',
+              );
+              check(launch);
+              const { cwd } = JSON.parse(readFileSync(launch, 'utf8'));
+              active.push(
+                typeof cwd === 'string' && resolve(cwd) === cwd ? cwd : home,
+              );
+            }
+          }
         } catch {
           // Unknown ownership must retain cache and logs without blocking other sessions.
           active.push(home);
@@ -436,10 +468,22 @@ export function handler(
         } as const;
         return runJob ? runJob(home, job) : workReport(home, job);
       }
+      case 'scratch':
+      case 'remove': {
+        const owners = () => activePaths(true);
+        const active = runJob ? owners() : (r.active ?? owners());
+        if (runJob) return runJob(home, { ...r, active });
+        return r.op === 'scratch'
+          ? inspectFolders(home, active)
+          : removeFolder(home, r.item, active);
+      }
       case 'git':
         check(r.cwd);
+        if (r.args[0] === 'worktree' && r.args[1] === 'add')
+          check(r.args.at(-2)!);
+
         if (runJob) return runJob(home, r);
-        return host.git(r.cwd, r.args);
+        return workspaceGit(home, r.cwd, r.args, r.token);
       case 'upgrade-ready':
         return activePaths().length === 0;
       case 'idle-for-upgrade': {
