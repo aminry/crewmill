@@ -231,6 +231,7 @@ export default {
     ) {
       lines.push(
         ...fleetReadinessLines({
+          home: paths.root,
           hook: fleetReadinessHook,
           repo: PRODUCT.repo,
           now,
