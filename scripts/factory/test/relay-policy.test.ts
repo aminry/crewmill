@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest';
+import { takeProjectFlag } from '../project-select.ts';
 import {
   CREDENTIAL,
   decide,
@@ -243,10 +244,8 @@ describe('gh', () => {
         review,
       ),
     ).toMatch(/not for a review session/);
-    // A query in an --input body is read as well.
-    const body = Buffer.from(
-      JSON.stringify({ query: 'mutation { addDeployKey(input: {}) { id } }' }),
-    );
+    // A JSON body could name its query twice, so the query comes as a field.
+    const body = Buffer.from(JSON.stringify({ query: '{ viewer { login } }' }));
     expect(
       refusal(
         'gh',
@@ -254,7 +253,32 @@ describe('gh', () => {
         builder,
         () => body,
       ),
-    ).toMatch(/addDeployKey is not on/);
+    ).toMatch(/not --input/);
+    // gh sends -f before -F, so GitHub runs the last query: only one is taken.
+    const mutation =
+      'query=mutation { mergePullRequest(input: {pullRequestId: "x"}) { clientMutationId } }';
+    for (const args of [
+      ['api', 'graphql', '-F', mutation, '-f', 'query={ viewer { login } }'],
+      ['api', 'graphql', '-f', 'query={ viewer { login } }', '-f', mutation],
+      ['api', 'graphql', '-f', 'query[]=x', '-f', 'query={ a }'],
+    ])
+      expect(refusal('gh', args, review), args.join(' ')).toBe(
+        'gh api graphql takes one query field',
+      );
+    expect(refusal('gh', ['api', 'graphql', '-f', 'query[x]=y'])).toMatch(
+      /takes the query whole/,
+    );
+    // An escaped triple quote and a fourth quote inside a block string: the
+    // block string goes on, so the mutation after it is read.
+    expect(
+      refusal(
+        'gh',
+        query(
+          'query { a(x: """\\"""" """ ) } mutation { deleteRepository(input: {}) { clientMutationId } } # """ ) }',
+        ),
+        review,
+      ),
+    ).toBe('gh api graphql mutations are not for a review session');
   });
 
   test('graphqlOperations reads every operation and refuses what it cannot read', () => {
@@ -269,6 +293,13 @@ describe('gh', () => {
     ]);
     expect(graphqlOperations('mutation { a(x: """ } """) { b } }')).toEqual([
       { type: 'mutation', fields: ['a'] },
+    ]);
+    // \""" is four characters of a block string, and the quote after it too.
+    expect(
+      graphqlOperations('query { a(x: """\\"""" """) } mutation { d }'),
+    ).toEqual([
+      { type: 'query', fields: [] },
+      { type: 'mutation', fields: ['d'] },
     ]);
     expect(typeof graphqlOperations('mutation { a(')).toBe('string');
     expect(typeof graphqlOperations('"unterminated')).toBe('string');
@@ -315,6 +346,37 @@ describe('gh', () => {
 });
 
 describe('crewmill and crewmill-task', () => {
+  test('refuses --project and --installation anywhere, as the project router takes them from anywhere', () => {
+    const smuggled: [RelayCommand, string[], RelaySession][] = [
+      [
+        'crewmill-task',
+        ['note', 'pr:4', 'text', '--title', '--project=other', '--note', 'x'],
+        builder,
+      ],
+      [
+        'crewmill-task',
+        ['list', '--kind', '--project=other', '--state', 'open'],
+        review,
+      ],
+      ['crewmill-task', ['claim', '7', '--project', 'other'], builder],
+      ['crewmill', ['status', '--project', 'other'], builder],
+      ['crewmill', ['send', 'lead', 'hi', '--project=other'], builder],
+    ];
+    for (const [command, args, session] of smuggled) {
+      // What crewmill and crewmill-task do with it before their own parser runs.
+      expect(takeProjectFlag(args).flag, args.join(' ')).toBe('other');
+      expect(refusal(command, args, session), args.join(' ')).toMatch(
+        /session's own project/,
+      );
+    }
+    for (const command of ['crewmill', 'crewmill-task'] as const)
+      expect(
+        refusal(command, ['status', '--installation=other'], builder),
+      ).toMatch(/own installation/);
+    // A message that only mentions the option is a message.
+    expect(refusal('crewmill', ['send', 'lead', 'use --project x'])).toBeNull();
+  });
+
   test('refuses the landing commands, fork-release and another project', () => {
     for (const verb of [
       'factory-merge',

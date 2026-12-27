@@ -174,6 +174,8 @@ export interface RelayOptions {
   programs?: Partial<Record<RelayCommand, readonly string[]>>;
   /** How long one request may run. */
   timeoutMs?: number;
+  /** How long after SIGTERM a command's process group gets SIGKILL. */
+  graceMs?: number;
   /** How many requests one session may run at once. */
   perSession?: number;
   /** How many requests the relay runs at once. */
@@ -272,6 +274,7 @@ export class Relay {
   private readonly env: NodeJS.ProcessEnv;
   private readonly programs: Record<RelayCommand, readonly string[]>;
   private readonly timeoutMs: number;
+  private readonly graceMs: number;
   private readonly perSession: number;
   private readonly total: number;
   private readonly now: () => Date;
@@ -281,6 +284,7 @@ export class Relay {
   private readonly running = new Map<string, number>();
   private readonly inFlight = new Set<Promise<unknown>>();
   private draining = false;
+  private serving: Promise<void> = Promise.resolve();
 
   constructor(options: RelayOptions) {
     this.home = options.home;
@@ -297,6 +301,7 @@ export class Relay {
       ...options.programs,
     };
     this.timeoutMs = options.timeoutMs ?? 15 * 60_000;
+    this.graceMs = options.graceMs ?? 10_000;
     this.perSession = options.perSession ?? 4;
     this.total = options.total ?? 32;
     this.now = options.now ?? (() => new Date());
@@ -317,12 +322,24 @@ export class Relay {
    * with the forward, kept open. A host no longer listed is closed.
    */
   async serve(hosts: readonly RemoteHost[]): Promise<void> {
+    // One at a time, and none once the relay drains, so a refresh that
+    // races a drain opens no socket or connection after it.
+    const next = this.serving.then(() => this.serveNow(hosts));
+    this.serving = next.catch(() => {});
+    return next;
+  }
+
+  private async serveNow(hosts: readonly RemoteHost[]): Promise<void> {
     if (this.draining) return;
     const names = new Set(hosts.map((host) => host.name));
     for (const name of [...this.servers.keys()])
-      if (!names.has(name)) await this.unserve(name);
+      if (!names.has(name)) {
+        await this.unserve(name);
+        if (this.draining) return;
+      }
     for (const host of hosts) {
       if (!this.servers.has(host.name)) await this.listen(host.name);
+      if (this.draining) return;
       this.links.keep(host, relaySocket(this.home, host.name));
     }
   }
@@ -367,6 +384,7 @@ export class Relay {
    */
   async drain(): Promise<void> {
     this.draining = true;
+    await this.serving;
     while (this.inFlight.size) await Promise.allSettled([...this.inFlight]);
     await this.links.stop();
     for (const name of [...this.servers.keys()]) await this.unserve(name);
@@ -685,23 +703,36 @@ export class Relay {
     const output = join(dir, 'stdout');
     const errors = join(dir, 'stderr');
     writeFileSync(input, stdin, { mode: 0o600 });
-    const fds = [
-      openSync(input, 'r'),
-      openSync(output, 'w', 0o600),
-      openSync(errors, 'w', 0o600),
-    ];
-    return new Promise((done) => {
+    const fds: number[] = [];
+    const closeAll = () => {
+      for (const fd of fds.splice(0))
+        try {
+          closeSync(fd);
+        } catch {
+          // Closed already.
+        }
+    };
+    try {
+      fds.push(openSync(input, 'r'));
+      fds.push(openSync(output, 'w', 0o600));
+      fds.push(openSync(errors, 'w', 0o600));
+    } catch (error) {
+      closeAll();
+      throw error;
+    }
+    return new Promise((done, fail) => {
       let timedOut = false;
+      let settled = false;
       let killer: NodeJS.Timeout | undefined;
       const finish = (exit: number, note = '') => {
+        // 'error' and 'exit' can both come: the first one answers.
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        clearTimeout(killer);
-        for (const fd of fds)
-          try {
-            closeSync(fd);
-          } catch {
-            // Closed already.
-          }
+        // Past the time limit the group's other processes still get SIGKILL
+        // after the grace, though its leader ended at SIGTERM.
+        if (!timedOut) clearTimeout(killer);
+        closeAll();
         const stdout = head(output, MAX_OUTPUT_BYTES);
         const stderr = Buffer.concat([
           head(errors, MAX_OUTPUT_BYTES),
@@ -714,13 +745,21 @@ export class Relay {
           ...(timedOut ? { timedOut: true as const } : {}),
         });
       };
-      const child = spawn(argv[0]!, argv.slice(1), {
-        cwd,
-        env,
-        shell: false,
-        detached: true,
-        stdio: [fds[0]!, fds[1]!, fds[2]!],
-      });
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(argv[0]!, argv.slice(1), {
+          cwd,
+          env,
+          shell: false,
+          detached: true,
+          stdio: [fds[0]!, fds[1]!, fds[2]!],
+        });
+      } catch (error) {
+        settled = true;
+        closeAll();
+        fail(error);
+        return;
+      }
       const group = (signal: NodeJS.Signals) => {
         try {
           if (child.pid) process.kill(-child.pid, signal);
@@ -728,10 +767,11 @@ export class Relay {
           // The group has ended.
         }
       };
+      // finish runs only on the child's events, which come after this.
       const timer = setTimeout(() => {
         timedOut = true;
         group('SIGTERM');
-        killer = setTimeout(() => group('SIGKILL'), 10_000);
+        killer = setTimeout(() => group('SIGKILL'), this.graceMs);
       }, this.timeoutMs);
       child.once('error', (error) =>
         finish(127, `relay: could not run ${argv[0]}: ${error.message}\n`),

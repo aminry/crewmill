@@ -95,8 +95,10 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 
 ## Remote hosts and the relay
 
-- Only the relay opens a host's SSH master; every other call passes `ControlMaster=no` and first checks that the control socket is there (`masterUp`).
-  With no control socket, `ControlMaster=no` quietly opens a direct connection, which works but carries no relay forward, so a turn started over it could not reach the relay.
+- Only the relay opens a host's SSH master; every other call passes `ControlMaster=no` and `ProxyCommand=false`, and first checks that the control socket is there (`masterUp`).
+  With no live master behind the control socket (none, or one a SIGKILL left), `ControlMaster=no` quietly opens a direct connection, which works but carries no relay forward, so a turn started over it could not reach the relay; ssh tries the master before the proxy command, so `ProxyCommand=false` fails only that fallback, and it outranks an operator's `ProxyJump`.
+- `ClearAllForwardings=yes` on the master drops the forwards an ssh configuration names, and `ssh -O forward -R` through it still works (checked against a scratch sshd).
+- The relay's policy must read a command line as the command does: `crewmill` and `crewmill-task` take `--project` from anywhere before their parser runs, `gh api` sends `-f` fields before `-F` ones (a later `query` wins), and GraphQL's block strings take `\"""` as four characters; each mismatch let a request run something the policy never saw.
 - A Unix socket's path is at most 103 bytes on macOS (107 on Linux), and `listen` fails with `EINVAL`: the relay refuses a longer path with its own message, ssh is run from the hosts folder with a relative `ControlPath`, and tests use a short home (`testTempDir('r-')`) and short host names.
 - Node runs the factory's `.ts` files with `--experimental-strip-types`, which refuses syntax that needs code generated (a constructor's parameter properties, `enum`, `namespace`) with `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`, only once the module loads.
   vitest transpiles them and passes, so `tsconfig.json` sets `erasableSyntaxOnly`, and `pnpm typecheck` reports them (TS1294).

@@ -14,7 +14,8 @@ import {
   sshHost,
   sshTarget,
 } from '../runtime/standalone/ssh.ts';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { createServer, type AddressInfo } from 'node:net';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
@@ -145,6 +146,7 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
         'UpdateHostKeys=no',
         'ServerAliveInterval=2',
         'ServerAliveCountMax=2',
+        'ProxyCommand=false',
       ]),
     );
     // A call never opens or keeps a master of its own.
@@ -182,6 +184,52 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
   } finally {
     process.env.PATH = before;
     for (const master of masters) master.kill();
+  }
+});
+
+test('with a dead control socket, the real ssh opens no connection of its own', async () => {
+  // A master killed with SIGKILL leaves its socket: ssh's mux connect is
+  // refused, and with ControlMaster=no it would connect directly, without
+  // the relay's forward. The host here is a listener that counts connections.
+  const home = testTempDir('ssh-dead-');
+  const dir = join(home, 'hosts');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'known_hosts'), '');
+  let connections = 0;
+  const host = createServer((socket) => {
+    connections++;
+    socket.destroy();
+  });
+  await new Promise<void>((done) => host.listen(0, '127.0.0.1', done));
+  const port = (host.address() as AddressInfo).port;
+  const config = {
+    name: 'build',
+    ssh: `ssh://127.0.0.1:${port}`,
+    maxTurns: 1,
+    roles: ['review' as const],
+    providers: ['claude'],
+  };
+  const { control } = sshTarget(home, config);
+  const dead = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      "require('net').createServer().listen(process.argv[1], () => process.kill(process.pid, 'SIGKILL'))",
+      control,
+    ],
+    { cwd: dir },
+  );
+  expect(dead.signal).toBe('SIGKILL');
+  try {
+    expect(masterUp(dir, control)).toBe(true);
+    expect(() => sshCall(home, config)({ version: 1, op: 'hello' })).toThrow(
+      /runner connection failed/,
+    );
+    // sshCall blocks the event loop: let a connection the kernel took be seen.
+    await new Promise((done) => setTimeout(done, 200));
+    expect(connections).toBe(0);
+  } finally {
+    await new Promise((done) => host.close(done));
   }
 });
 

@@ -119,6 +119,10 @@ export function sshLink(options: SshLinkOptions): OpenLink {
         'ControlPersist=no',
         '-o',
         'ExitOnForwardFailure=yes',
+        // The only forward is the relay's own (-O forward below): none the
+        // operator's ssh configuration names for the host goes to it.
+        '-o',
+        'ClearAllForwardings=yes',
         '-o',
         'ServerAliveInterval=15',
         '-o',
@@ -138,6 +142,9 @@ export function sshLink(options: SshLinkOptions): OpenLink {
       const done = () => {
         ended = true;
         clearInterval(pinCheck);
+        // A master stopped by SIGKILL leaves its control socket, which
+        // masterUp would read as a connection.
+        rmSync(socket, { force: true });
         resolve();
       };
       master.once('exit', done);
@@ -208,7 +215,7 @@ export function sshLink(options: SshLinkOptions): OpenLink {
 export class HostLinks {
   private readonly loops = new Map<
     string,
-    { stop: () => void; done: Promise<void> }
+    { host: string; stop: () => void; done: Promise<void> }
   >();
 
   private readonly open: OpenLink;
@@ -221,7 +228,13 @@ export class HostLinks {
 
   /** Keep a host's link open, to `local`. */
   keep(host: RemoteHost, local: string): void {
-    if (this.loops.has(host.name)) return;
+    // A host whose settings changed (its ssh destination) is reopened with
+    // them, once its old link has closed.
+    const kept = JSON.stringify([host, local]);
+    const before = this.loops.get(host.name);
+    if (before?.host === kept) return;
+    before?.stop();
+    const previous = before?.done ?? Promise.resolve();
     let stopped = false;
     let wake = () => {};
     let link: HostLink | undefined;
@@ -237,6 +250,7 @@ export class HostLinks {
       // A link that was up reopens after a second; one that fails waits
       // twice as long each time, up to a minute.
       let backoff = 1000;
+      await previous;
       while (!stopped) {
         let wait = 1000;
         try {
@@ -265,6 +279,7 @@ export class HostLinks {
       }
     })();
     this.loops.set(host.name, {
+      host: kept,
       done,
       stop: () => {
         stopped = true;

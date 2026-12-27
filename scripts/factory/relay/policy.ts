@@ -489,7 +489,7 @@ const GH_FORMS: readonly Form[] = [
       i: 'include',
       p: 'preview',
     },
-    check: (parsed, session, files) => apiRefusal(parsed, session, files),
+    check: (parsed, session) => apiRefusal(parsed, session),
   },
 ];
 
@@ -586,13 +586,18 @@ function table(command: RelayCommand) {
 }
 
 function named(command: RelayCommand, args: readonly string[]): string | null {
-  if (command === 'crewmill') {
-    if (args[0] === '--project' || args[0]?.startsWith('--project='))
+  if (command !== 'gh') {
+    // project-select.ts takes `--project` out of the whole command line
+    // before the command's own parser sees it, whatever option it follows,
+    // so a word anywhere would choose another project.
+    const flag = (name: string) =>
+      args.some((arg) => arg === name || arg.startsWith(`${name}=`));
+    if (flag('--project'))
       return "the relay runs every command for the session's own project, so it takes no --project";
-    if (args[0] === '--installation' || args[0]?.startsWith('--installation='))
+    if (flag('--installation'))
       return "the relay runs every command for the session's own installation, so it takes no --installation";
-    return CREWMILL_REFUSED[args[0] ?? ''] ?? null;
   }
+  if (command === 'crewmill') return CREWMILL_REFUSED[args[0] ?? ''] ?? null;
   if (command === 'crewmill-task') return TASK_REFUSED[args[0] ?? ''] ?? null;
   let found: string | null = null;
   let length = 0;
@@ -776,11 +781,7 @@ export function decide(
 }
 
 /** Why a gh api call is refused, or null. */
-function apiRefusal(
-  parsed: Parsed,
-  session: RelaySession,
-  files: FileContents,
-): string | null {
+function apiRefusal(parsed: Parsed, session: RelaySession): string | null {
   const endpoint = parsed.positionals[0]!.replace(/^\//, '');
   const path = endpoint.split('?')[0]!;
   // No escape in the path: GitHub decodes one, so `key%73` would be `keys`
@@ -814,21 +815,19 @@ function apiRefusal(
     return `gh api ${path}: ${CREDENTIAL}`;
   if (path === 'graphql') {
     if (method !== 'POST') return 'gh api graphql is a POST';
+    // A JSON body could name its query twice, and which one GitHub's parser
+    // keeps is not the relay's to guess: the query comes as a field.
+    if (input)
+      return 'gh api graphql takes its query as -f query=..., not --input';
     let query: string | undefined;
-    if (input) {
-      if (fields.length)
-        return 'gh api graphql takes its query from fields or --input, not both';
-      const body = files(input);
-      if (!body) return 'the --input file was not sent';
-      try {
-        const json = JSON.parse(body.toString('utf8')) as { query?: unknown };
-        query = typeof json?.query === 'string' ? json.query : undefined;
-      } catch {
-        return 'gh api graphql --input must hold a JSON body';
-      }
-    } else
-      for (const value of fields)
-        if (value.startsWith('query=')) query = value.slice('query='.length);
+    {
+      // gh sends -f fields before -F ones, so a later key wins on GitHub but
+      // not here: take one query, and no query[...] parts.
+      const queries = fields.filter((value) => /^query(=|\[)/.test(value));
+      if (queries.length > 1) return 'gh api graphql takes one query field';
+      if (queries[0]?.startsWith('query=')) query = queries[0].slice(6);
+      else if (queries.length) return 'gh api graphql takes the query whole';
+    }
     if (query === undefined) return 'gh api graphql needs a query';
     const operations = graphqlOperations(query);
     if (typeof operations === 'string') return `gh api graphql: ${operations}`;
@@ -880,13 +879,15 @@ function tokens(document: string): Token[] | string {
       continue;
     }
     if (document.startsWith('"""', i)) {
-      // An escaped triple quote (\""") does not end a block string.
-      let close = document.indexOf('"""', i + 3);
-      while (close >= 0 && document[close - 1] === '\\')
-        close = document.indexOf('"""', close + 1);
-      if (close < 0) return 'an unterminated block string';
+      // As the GraphQL grammar reads it: an escaped triple quote (\""") is
+      // four characters of the string, and the first """ after the opening
+      // one that is not part of one ends it.
+      let at = i + 3;
+      while (at < document.length && !document.startsWith('"""', at))
+        at += document.startsWith('\\"""', at) ? 4 : 1;
+      if (at >= document.length) return 'an unterminated block string';
       found.push({ kind: 'value', text: '' });
-      i = close + 3;
+      i = at + 3;
       continue;
     }
     if (char === '"') {

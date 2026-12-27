@@ -133,6 +133,11 @@ export function runnerCallCommand(
       'ServerAliveCountMax=2',
       '-o',
       'ControlMaster=no',
+      // With no live master (a socket a killed master left, or one that
+      // ended since masterUp looked), ssh would open a connection of its
+      // own, which has no relay forward: this makes that connection fail.
+      '-o',
+      'ProxyCommand=false',
       '--',
       host.ssh,
       'crewmill-runner call ' + (installationName(env) ?? 'default'),

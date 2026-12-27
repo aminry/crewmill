@@ -15,6 +15,7 @@ import { runClient } from '../relay/client.ts';
 import { HostLinks, sshLink, type OpenLink } from '../relay/link.ts';
 import {
   EXIT_REFUSED,
+  EXIT_TIMED_OUT,
   EXIT_UNAVAILABLE,
   EXIT_UNKNOWN,
   RELAY_PROTOCOL,
@@ -90,7 +91,7 @@ function setup(
   options: Partial<
     Pick<
       ConstructorParameters<typeof Relay>[0],
-      'timeoutMs' | 'perSession' | 'programs'
+      'timeoutMs' | 'graceMs' | 'perSession' | 'total' | 'programs'
     >
   > = {},
 ) {
@@ -736,6 +737,100 @@ describe('the command relay', () => {
     expect(again.code).toBe(0);
   });
 
+  test('a serve that races a drain opens nothing after it', async () => {
+    const t = setup();
+    const relay = t.make();
+    const serving = relay.serve([hostConfig('b1'), hostConfig('b2')]);
+    await relay.drain();
+    await serving;
+    await relay.serve([hostConfig('b1')]);
+    for (const host of ['b1', 'b2'])
+      expect(existsSync(relaySocket(t.home, host)), host).toBe(false);
+    expect([...t.closes].sort()).toEqual([...t.opens].sort());
+  });
+
+  test('caps the requests one session and the whole relay run at once', async () => {
+    const release = join(testTempDir('r-'), 'go');
+    // Each request waits until the test lets it end.
+    const waits = [
+      '/bin/sh',
+      '-c',
+      `while [ ! -e '${release}' ]; do sleep 0.05; done`,
+      'sh',
+    ];
+    const t = setup({
+      perSession: 1,
+      total: 2,
+      programs: { crewmill: waits, 'crewmill-task': waits, gh: waits },
+    });
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const socket = relaySocket(t.home, 'b1');
+    const [a, b, c] = [t.session('b1'), t.session('b1'), t.session('b1')];
+    const ask = (token: string) =>
+      rawRequest(socket, {
+        version: RELAY_PROTOCOL,
+        token,
+        command: 'gh',
+        args: ['issue', 'view', '4'],
+      });
+    const first = ask(a.token);
+    await pause(300);
+    expect((await ask(a.token)).refused).toBe(
+      'the session already runs 1 relayed commands at once',
+    );
+    const second = ask(b.token);
+    await pause(300);
+    expect((await ask(c.token)).refused).toBe(
+      'the relay already runs 2 commands at once',
+    );
+    writeFileSync(release, '');
+    expect((await first).exit).toBe(0);
+    expect((await second).exit).toBe(0);
+    // Once they end, the session may run another.
+    expect((await ask(a.token)).exit).toBe(0);
+  }, 20_000);
+
+  test('stops a request past its time limit: 124, SIGTERM to its group, then SIGKILL to what is left', async () => {
+    const dir = testTempDir('r-');
+    const pidFile = join(dir, 'pid');
+    // The leader ends at SIGTERM; a process below it ignores SIGTERM.
+    const stubborn = [
+      '/bin/sh',
+      '-c',
+      `${JSON.stringify(process.execPath)} -e "process.on('SIGTERM',()=>{});require('fs').writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000)" '${pidFile}' & wait`,
+      'sh',
+    ];
+    const t = setup({
+      timeoutMs: 500,
+      graceMs: 300,
+      programs: { crewmill: stubborn, 'crewmill-task': stubborn, gh: stubborn },
+    });
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { token } = t.session('b1');
+    const answer = await rawRequest(relaySocket(t.home, 'b1'), {
+      version: RELAY_PROTOCOL,
+      token,
+      command: 'gh',
+      args: ['issue', 'view', '4'],
+    });
+    expect(answer.exit).toBe(EXIT_TIMED_OUT);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const deadline = Date.now() + 5000;
+    while (alive() && Date.now() < deadline) await pause(50);
+    expect(alive()).toBe(false);
+    expect(t.log()[0]).toContain('exit=124 timed-out');
+  }, 20_000);
+
   test('a request whose client went away runs to its end', async () => {
     const t = setup();
     const relay = t.make();
@@ -876,6 +971,34 @@ describe('host links', () => {
     await links.stop();
     expect(links.names()).toEqual([]);
   }, 15_000);
+
+  test("reopen a host's link when its settings change, and keep it when they do not", async () => {
+    const opened: string[] = [];
+    const closed: string[] = [];
+    const open: OpenLink = async (host) => {
+      opened.push(host.ssh);
+      let end = () => {};
+      const ended = new Promise<void>((done) => (end = done));
+      return {
+        closed: ended,
+        close: () => {
+          closed.push(host.ssh);
+          end();
+        },
+      };
+    };
+    const links = new HostLinks(open, () => {});
+    links.keep({ ...hostConfig('b1'), ssh: 'runner@old' }, '/x.sock');
+    while (opened.length < 1) await pause(10);
+    links.keep({ ...hostConfig('b1'), ssh: 'runner@old' }, '/x.sock');
+    links.keep({ ...hostConfig('b1'), ssh: 'runner@new' }, '/x.sock');
+    while (opened.length < 2) await pause(10);
+    await pause(50);
+    expect(opened).toEqual(['runner@old', 'runner@new']);
+    expect(closed).toEqual(['runner@old']);
+    await links.stop();
+    expect(closed).toEqual(['runner@old', 'runner@new']);
+  });
 });
 
 /** Send one request on a relay socket as a client would, with whatever fields; the answer. */
@@ -928,6 +1051,7 @@ fs.appendFileSync(process.env.FAKE_SSH_LOG, JSON.stringify(args) + '\\n');
 const option = (name) =>
   args.find((arg, i) => args[i - 1] === '-o' && arg.startsWith(name + '='))?.slice(name.length + 1);
 if (args.includes('-N')) {
+  fs.writeFileSync(process.env.FAKE_SSH_LOG + '.master', String(process.pid));
   const server = net.createServer().listen(option('ControlPath'));
   process.on('SIGTERM', () => server.close(() => process.exit(0)));
 } else if (args.includes('-O')) {
@@ -997,11 +1121,13 @@ if (args.includes('-N')) {
           'b1',
         ]),
       );
-      expect(master).not.toContain('ClearAllForwardings=yes');
+      // No forward the operator's ssh configuration names goes to the host.
+      expect(master).toContain('ClearAllForwardings=yes');
       for (const call of [hello, reset])
         expect(call).toEqual(
           expect.arrayContaining([
             'ControlMaster=no',
+            'ProxyCommand=false',
             'crewmill-runner call default',
           ]),
         );
@@ -1026,6 +1152,30 @@ if (args.includes('-N')) {
       await link.closed;
       const { dir, control } = sshTarget(t.root, host);
       expect(masterUp(dir, control)).toBe(false);
+    } finally {
+      t.restore();
+    }
+  });
+
+  test('a master killed with SIGKILL leaves no control socket for the supervisor to take as a connection', async () => {
+    const t = sshSetup();
+    try {
+      const host = hostConfig('b1');
+      const link = await sshLink({ home: t.root, env: process.env })(
+        host,
+        '/srv/inst/relay/b1.sock',
+      );
+      const { dir, control } = sshTarget(t.root, host);
+      expect(masterUp(dir, control)).toBe(true);
+      process.kill(
+        Number(readFileSync(process.env.FAKE_SSH_LOG + '.master', 'utf8')),
+        'SIGKILL',
+      );
+      await link.closed;
+      expect(masterUp(dir, control)).toBe(false);
+      expect(() => sshCall(t.root, host)({ version: 1, op: 'hello' })).toThrow(
+        /the relay holds no connection/,
+      );
     } finally {
       t.restore();
     }
