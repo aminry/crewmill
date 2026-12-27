@@ -1,3 +1,9 @@
+import { storeGeminiKey } from '../runtime/standalone/gemini-key.ts';
+// Exercise the private-file store even on a Mac with a real login keychain.
+vi.mock('node:os', async (original) => ({
+  ...(await original<typeof import('node:os')>()),
+  platform: () => 'linux',
+}));
 import {
   existsSync,
   mkdirSync,
@@ -6,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { accountExclusion, accountOf, entriesOf } from '../capacity.ts';
 import { modelRoutes } from '../model-routes.ts';
@@ -287,6 +293,9 @@ describe('read-only allowlist and installation settings', () => {
     ]);
     // Google's Gemini CLI, logged in, gives its own account, not Antigravity's.
     const noSystem = join(userHome, 'no-system-settings.json');
+    writeFileSync(join(userHome, '.crewmill-gemini-key'), 'fixture-key', {
+      mode: 0o600,
+    });
     const gemini = probeRuntimes(
       loggedIn('gemini'),
       { GEMINI_API_KEY: 'set', GEMINI_CLI_SYSTEM_SETTINGS_PATH: noSystem },
@@ -295,10 +304,10 @@ describe('read-only allowlist and installation settings', () => {
     expect(gemini.clis.find((one) => one.cli === 'gemini')).toMatchObject({
       installed: true,
       loggedIn: true,
-      detail: 'logged in (API key)',
+      detail: 'API key present, store with ' + storeGeminiKey,
       provider: 'gemini',
       knownVersion: false,
-      knownVersions: [],
+      knownVersions: ['0.74'],
       standaloneRefusal: null,
     });
     expect(gemini.standaloneUsable).toBe(true);
@@ -844,7 +853,7 @@ describe('runtime step', () => {
     );
     expect(text).toContain('agy: 1.6.4, logged in');
     expect(text).toContain(
-      'gemini: 0.8.0, not logged in (run `gemini` to sign in or set GEMINI_API_KEY); the standalone gemini adapter does not know this version (it knows none yet: no version has passed its CLI contract test)',
+      `gemini: 0.8.0, API key missing, store with ${storeGeminiKey}; the standalone gemini adapter does not know this version (it knows 0.74)`,
     );
     // What verify makes of it.
     expect(text).toContain(
@@ -857,7 +866,7 @@ describe('runtime step', () => {
       'agy: 1.6.4, known to the standalone antigravity adapter',
     );
     expect(text).toContain(
-      'gemini: 0.8.0, not a version the standalone gemini adapter knows (it knows none yet: no version has passed its CLI contract test)',
+      'gemini: 0.8.0, not a version the standalone gemini adapter knows (it knows 0.74)',
     );
     expect(text).toContain(
       'CREWMILL_CLI_CONTRACT=codex pnpm exec vitest run scripts/factory/test/standalone-cli-contract.test.ts',

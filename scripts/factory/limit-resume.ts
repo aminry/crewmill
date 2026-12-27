@@ -1,3 +1,4 @@
+import { GEMINI_CLI } from './model-routes.ts';
 // A session that hits its usage limit stays in `error` after the limit resets,
 // until something sends it a message: on 2026-12-08 the whole team sat from
 // 10:48Z until the lead woke 21 sessions by hand, well after the reset. The
@@ -362,7 +363,11 @@ function standaloneLimits(
   const store = standaloneStore(env);
   if (!store) return [];
   return recentRecords(store, now).flatMap((record) => {
-    const account = sessionAccount(record);
+    // Gemini reports a refusal without a quota window in the usage dashboard.
+    const account =
+      record.entry.provider === GEMINI_CLI
+        ? GEMINI_CLI
+        : sessionAccount(record);
     const limit = standaloneLimit(record, zone);
     if (!account || !limit || limit.at > now || limit.until <= now) return [];
     return [
