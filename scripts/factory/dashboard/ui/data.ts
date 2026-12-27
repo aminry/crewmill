@@ -91,11 +91,15 @@ export interface ViewData {
   message?: string;
   generatedAt?: string;
   fresh: Fresh;
-  /** How many asks wait for the owner. */
+  /** All open owner items, including operational requests. */
   needs: number;
   /** The view model, without its asks (see `asks`). */
   model: Model | null;
   asks: AskCard[];
+  requests?: (Pick<
+    import('../../inbox.ts').OwnerItem,
+    'id' | 'question' | 'command' | 'preview' | 'blocks'
+  > & { kind: 'hold' | 'setup' | 'signin' })[];
   /** The Activity log, newest first. */
   log: LogLine[];
   truth: TruthNote | null;

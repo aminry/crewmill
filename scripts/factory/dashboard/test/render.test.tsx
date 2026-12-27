@@ -9,6 +9,7 @@ import { renderToString } from 'preact-render-to-string';
 import { describe, expect, test } from 'vitest';
 import { planShape } from '../../goal/goal.ts';
 import type { GoalGraph } from '../../goal/graph.ts';
+import { ownerInbox } from '../../inbox.ts';
 import { buildModel } from '../src/model.ts';
 import type { Clock } from '../src/format.ts';
 import { renderShell } from '../src/shell.ts';
@@ -1451,4 +1452,79 @@ test('Plan ignores malformed folded graphs without losing the other views', () =
     expect(views(state).plan).not.toContain('class="sheet goal"');
     expect(views(state).plan).toContain('gantt');
   }
+});
+
+test('the dashboard counts the same open owner items as the shell and gives each a route', () => {
+  const { state } = tonight();
+  const ask = state.subjects!['ask:dashboard-push']!;
+  ask.fields!.recommend = 'no';
+  const message = 'owner-msg-review';
+  state.subjects!['ask:' + message] = {
+    ...ask,
+    id: message,
+    title: 'Owner message',
+  };
+  state.asks_open!.push('ask:' + message);
+  state.subjects!['issue:12'] = {
+    kind: 'issue',
+    id: '12',
+    state: 'open',
+    fields: { desk_handoff: 'Waiting for owner review' },
+  };
+  for (const kind of ['setup', 'signin']) {
+    const id = 'inbox-' + kind;
+    state.subjects!['ref:' + id] = {
+      kind: 'ref',
+      id,
+      fields: {
+        inbox: {
+          kind,
+          question: 'Review ' + kind,
+          preview: ['Check ' + kind],
+          blocks: ['tools'],
+          command:
+            kind === 'setup'
+              ? 'crewmill setup --only tools'
+              : 'provider login && crewmill doctor --fix',
+        },
+      },
+    };
+  }
+  const local = views(state);
+  expect(local.data.needs).toBe(ownerInbox(state).length);
+  expect(local.data.needs).toBe(7);
+  expect(local.inbox).toContain('crewmill setup --only tools');
+  const { inbox, data } = views(state, { interactive: true });
+  expect(render(<InboxView views={data} setup />)).toContain('href="/setup"');
+  expect(inbox).toContain('crewmill setup --only tools');
+  expect(inbox).toContain('Check setup');
+  expect(inbox).toContain('provider login &amp;&amp; crewmill doctor --fix');
+  expect(inbox).toContain('Please review and lift the hold on issue:12');
+  expect(inbox).toContain('Owner message');
+  expect(
+    data.asks.find((a) => a.slug === message)?.options.map((o) => o.id),
+  ).toEqual(['no', 'yes']);
+  expect(ask.fields!.options).toEqual([
+    { id: 'yes', label: 'Turn them on' },
+    { id: 'no', label: 'Not now' },
+  ]);
+});
+
+test.each([
+  'production',
+  'secret',
+  'billing',
+  'data',
+  'standing-exception',
+  'unknown',
+  '',
+])('%s directs the owner to the lead without a passkey control', (approval) => {
+  const { state } = tonight();
+  state.subjects!['ask:dashboard-push']!.fields!.approval = approval;
+  const card = askCard(
+    views(state, { interactive: true }).inbox,
+    'ask:dashboard-push',
+  );
+  expect(card).toContain('Give your approval in the desk session.');
+  expect(card).not.toContain('<button');
 });

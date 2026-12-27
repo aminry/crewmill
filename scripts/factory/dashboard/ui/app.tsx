@@ -544,7 +544,7 @@ export function App({ boot }: { boot: Boot }) {
   else if (route === 'plan') body = <PlanView views={views} />;
   else if (route === 'activity')
     body = <ActivityView views={views} open={openTask} />;
-  else body = <InboxView views={views} />;
+  else body = <InboxView views={views} setup={config.setup} />;
   // An installation with several projects has a project select in the bar.
   const several = (views.projects?.length ?? 0) > 1;
 
@@ -587,7 +587,7 @@ export function App({ boot }: { boot: Boot }) {
                 {tab.id === 'inbox' && views.needs ? (
                   <span
                     class="count"
-                    aria-label={`${views.needs} ${views.needs === 1 ? 'ask' : 'asks'}`}
+                    aria-label={`${views.needs} ${views.needs === 1 ? 'item' : 'items'}`}
                   >
                     {views.needs}
                   </span>
