@@ -505,8 +505,12 @@ describe('/api/task', () => {
       ).status,
     ).toBe(403);
     expect(
-      (await get(ports.tailnet, path, { ...owner, Host: 'other.ts.net' }))
-        .status,
+      (
+        await get(ports.tailnet, path, {
+          ...owner,
+          Host: 'other.example.ts.net',
+        })
+      ).status,
     ).toBe(421);
     expect((await get(ports.local, path, owner)).status).toBe(421);
   });
