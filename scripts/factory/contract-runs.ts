@@ -1903,10 +1903,13 @@ function runOne(
     note(
       `runs again: it failed on the project's default branch at ${rerun.from}, which moved to ${rerun.to}`,
     );
+  let lostRelease = false;
   const step: SuiteStep = (name, command, args, options) => {
     note(`$ ${name}`);
     // Each step in a process group of its own, killed whole when it ends.
     const result = run(command, args, { ...options, group: true });
+    if (result.code && !existsSync(join(import.meta.dirname, 'run-group.ts')))
+      lostRelease = true;
     if (result.stdout) note(result.stdout.trimEnd());
     if (result.stderr) note(result.stderr.trimEnd());
     note(`(exit ${result.code}${result.signal ? `, ${result.signal}` : ''})`);
@@ -1923,13 +1926,6 @@ function runOne(
   try {
     const factory = join(dir, 'factory');
     const product = join(dir, 'product');
-    const helper = join(import.meta.dirname, 'run-group.ts');
-    const missing = 'the running job is missing its app release (run-group.ts)';
-    if (!existsSync(helper))
-      return finishLog({
-        state: 'waiting',
-        reason: missing,
-      });
     // The factory merge tree: the pull request's head merged into the base.
     if (
       git(['init', '--quiet', '--initial-branch=unborn', factory]).code ||
@@ -1948,9 +1944,7 @@ function runOne(
     )
       return finishLog({
         state: 'waiting',
-        reason: existsSync(helper)
-          ? 'the factory tree cannot be fetched'
-          : missing,
+        reason: 'the factory tree cannot be fetched',
       });
     const merge = git(['-C', factory, 'rev-parse', 'FETCH_HEAD']).stdout.trim();
     const tested =
@@ -2166,7 +2160,15 @@ function runOne(
     }
   }
 
-  function finishLog<T extends Outcome>(outcome: T): T {
+  function finishLog(outcome: Outcome): Outcome {
+    // Any grouped command can lose its launcher, including a later checkout
+    // or test step. Leave the head eligible for another pass in that case.
+    if (lostRelease) {
+      outcome = {
+        state: 'waiting',
+        reason: 'the running job is missing its app release (run-group.ts)',
+      };
+    }
     const file = join(logs, logName);
     note(
       `result: ${outcome.state}${outcome.reason ? `, ${outcome.reason}` : ''}`,

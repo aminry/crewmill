@@ -34,7 +34,7 @@ fi
   echo "backup/install.sh: run install.sh first ($app is missing)" >&2
   exit 1
 }
-path=$(job_path backup/install.sh node git)
+path=$(job_path backup/install.sh node python3 git)
 factory_job "$factory_scripts" install "$label" --every 3600 --log "$home/backup.log" \
   --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \
   --env "FACTORY_PRODUCT_DIR=$home/product" \

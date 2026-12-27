@@ -4,7 +4,13 @@
 case ${factory_scripts:-} in
   */app-release.*/scripts/factory)
     exec 9<"$factory_scripts/project-env.sh"
-    python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_SH | fcntl.LOCK_NB)' || exit 1
+    python3 -I -c '
+import fcntl, os
+fcntl.flock(9, fcntl.LOCK_SH | fcntl.LOCK_NB)
+if not os.fstat(9).st_nlink:
+    raise SystemExit("The running job lost its app release")
+' || exit 1
+    export FACTORY_RELEASE_FD=9
     ;;
 esac
 

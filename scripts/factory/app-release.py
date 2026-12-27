@@ -144,16 +144,23 @@ def prune(home, older=None):
 
 if __name__ == "__main__":
     expected = 6 if sys.argv[1:2] == ["hold"] else 4
-    if sys.argv[1:2] == ["prune"] and len(sys.argv) == 3:
-        prune(Path(sys.argv[2]).resolve(strict=True))
-        sys.exit(0)
-    if len(sys.argv) < 4 or (sys.argv[1] != "lock-command" and len(sys.argv) != expected):
+    if sys.argv[1:2] == ["prune"]:
+        expected = 3
+    if sys.argv[1:2] == ["lock-command"]:
+        valid = len(sys.argv) >= 4
+    else:
+        valid = len(sys.argv) == expected
+    if not valid:
         raise SystemExit("Expected a command, factory home and path")
-    command, home_arg, path_arg = sys.argv[1:4]
+    command, home_arg = sys.argv[1:3]
     try:
         home_path = Path(home_arg).resolve(strict=True)
     except OSError as error:
         raise SystemExit(f"Factory home is unavailable: {error.strerror}")
+    if command == "prune":
+        prune(home_path)
+        sys.exit(0)
+    path_arg = sys.argv[3]
     if command == "lock":
         run_locked(home_path, ["bash", path_arg, "--locked"])
     elif command == "lock-command":
@@ -166,4 +173,4 @@ if __name__ == "__main__":
         # Create the live link without replacing a concurrent installer.
         (home_path / "app").symlink_to(Path(path_arg).resolve(strict=True))
     else:
-        raise SystemExit("Expected lock, lock-command, hold, publish or publish-initial")
+        raise SystemExit("Expected lock, lock-command, hold, prune, publish or publish-initial")
