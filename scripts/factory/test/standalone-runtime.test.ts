@@ -1,3 +1,9 @@
+import { storeGeminiKey } from '../runtime/standalone/gemini-key.ts';
+// Exercise the private-file store even on a Mac with a real login keychain.
+vi.mock('node:os', async (original) => ({
+  ...(await original<typeof import('node:os')>()),
+  platform: () => 'linux',
+}));
 import { remoteCandidates } from '../remote-workspace-sweep.ts';
 import { createWorkspaceStore } from '../runtime/standalone/workspaces.ts';
 import { handler } from '../runner-daemon.ts';
@@ -1960,8 +1966,7 @@ describe('the Claude Code adapter and the store', () => {
       {
         provider: 'gemini',
         available: false,
-        reason:
-          'the gemini CLI is not signed in (run gemini to sign in, or set GEMINI_API_KEY)',
+        reason: `Gemini API key missing. Run ${storeGeminiKey}`,
       },
     ]);
     expect(

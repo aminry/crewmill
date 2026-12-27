@@ -177,6 +177,53 @@ export function roleConfig(file: RolesFile, role: string): RoleConfig {
   };
 }
 
-/** The `--mcp-config` file's text for a role: only its servers. */
-export const mcpConfigText = (config: RoleConfig) =>
-  `${JSON.stringify({ mcpServers: config.mcpServers }, null, 2)}\n`;
+// Shell and git tools need these to reach the relay and authenticate.
+// Stdio servers get only their own credentials, even for a relayed turn.
+const geminiShellAccess = [
+  'CREWMILL_RELAY_TOKEN',
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'SSH_AUTH_SOCK',
+];
+
+function geminiServer(server: Record<string, unknown>) {
+  if (typeof server.command !== 'string') return server;
+  return {
+    ...server,
+    command: '/usr/bin/env',
+    args: [
+      ...[...geminiShellAccess, 'CREWMILL_SESSION_ID', 'GEMINI_API_KEY']
+        .filter(
+          (name) =>
+            name === 'GEMINI_API_KEY' ||
+            !isObject(server.env) ||
+            !Object.hasOwn(server.env, name),
+        )
+        .flatMap((name) => ['-u', name]),
+      '--',
+      server.command,
+      ...(Array.isArray(server.args) ? server.args : []),
+    ],
+  };
+}
+
+/** The role's servers and Gemini's private user settings. */
+export function mcpConfigText(config: RoleConfig, provider?: string) {
+  const servers = Object.entries(config.mcpServers);
+  const settings =
+    provider === 'gemini'
+      ? {
+          mcpServers: Object.fromEntries(
+            servers.map(([name, server]) => [name, geminiServer(server)]),
+          ),
+          hooksConfig: { enabled: false },
+          security: {
+            environmentVariableRedaction: {
+              enabled: true,
+              allowed: geminiShellAccess,
+            },
+          },
+        }
+      : { mcpServers: config.mcpServers };
+  return JSON.stringify(settings, null, 2) + '\n';
+}

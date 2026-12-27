@@ -12,7 +12,11 @@ import { probePaseo, type PaseoDetection } from '../runtime/paseo.ts';
 import { knownVersion } from '../runtime/standalone/adapter.ts';
 import { hasAntigravityLogin } from '../runtime/standalone/antigravity.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
-import { hasGeminiLogin } from '../runtime/standalone/gemini.ts';
+import {
+  geminiHome,
+  geminiKeyPresent,
+  storeGeminiKey,
+} from '../runtime/standalone/gemini-key.ts';
 
 export { probePaseo, type PaseoDetection };
 
@@ -133,14 +137,30 @@ function detectProviderCli(
   ProviderCliDetection,
   'provider' | 'knownVersion' | 'knownVersions' | 'standaloneRefusal'
 > {
-  const versionResult = run(cli, ['--version'], { timeoutMs: 10_000 });
+  const keyPresent = cli === 'gemini' && geminiKeyPresent(userHome);
+  const keyDetail =
+    (keyPresent ? 'API key present' : 'API key missing') +
+    ', store with ' +
+    storeGeminiKey;
+  const versionResult = run(cli, ['--version'], {
+    timeoutMs: 10_000,
+    ...(cli === 'gemini'
+      ? {
+          env: {
+            ...process.env,
+            GEMINI_CLI_HOME: geminiHome(userHome),
+            GEMINI_API_KEY: undefined,
+          },
+        }
+      : {}),
+  });
   if (versionResult.code !== 0)
     return {
       cli,
       installed: false,
       version: null,
       loggedIn: false,
-      detail: 'not installed',
+      detail: cli === 'gemini' ? keyDetail : 'not installed',
     };
   const version =
     firstLine(versionResult.stdout) ?? firstLine(versionResult.stderr);
@@ -216,21 +236,14 @@ function detectProviderCli(
         detail: loggedIn ? 'logged in' : 'not logged in (run `agy` to sign in)',
       };
     }
-    case 'gemini': {
-      const login = hasGeminiLogin(env, userHome);
+    case 'gemini':
       return {
         cli,
         installed: true,
         version,
-        loggedIn: login !== null,
-        detail:
-          login === 'api-key'
-            ? 'logged in (API key)'
-            : login
-              ? 'logged in'
-              : 'not logged in (run `gemini` to sign in or set GEMINI_API_KEY)',
+        loggedIn: keyPresent,
+        detail: keyDetail,
       };
-    }
   }
 }
 

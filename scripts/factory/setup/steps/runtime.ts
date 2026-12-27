@@ -108,7 +108,7 @@ function detectRuntime(
     ...probe.clis.map((one) =>
       one.installed
         ? `${one.cli}: ${one.version ?? 'installed'}, ${one.detail}${adapterNote(one)}`
-        : `${one.cli}: not installed`,
+        : `${one.cli}: not installed${one.cli === 'gemini' ? ', ' + one.detail : ''}`,
     ),
     ...(probe.standaloneUsable && !implemented.includes('standalone')
       ? [

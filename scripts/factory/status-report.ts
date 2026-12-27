@@ -6,6 +6,9 @@ import {
   OPS_HOOKS,
   REVIEW_SESSION_LIMITS,
 } from './project.ts';
+import { retiredReviewLines } from './retired-reviews.ts';
+import { runtimeFor } from './runtime/index.ts';
+import { realRunner } from './runner.ts';
 import process from 'node:process';
 import { readQueueRuns } from './queue-runs.ts';
 import { contractForksLine, contractWaitLine } from './contract-runs.ts';
@@ -69,7 +72,7 @@ export function reportStatus(
           '; ',
         )}${installationCap ? ` (installation cap ${installationCap})` : ''}`
     : undefined;
-  return statusLines({
+  const lines = statusLines({
     state,
     now,
     sessionCaps: projectCapsOf(process.env),
@@ -143,4 +146,11 @@ export function reportStatus(
       : undefined,
     roundGrants: reviews ? roundGrantLines(paths, now) : undefined,
   });
+  return lines.concat(
+    retiredReviewLines(
+      paths,
+      () => runtimeFor(realRunner, { root: sharedRoot(paths) }).list(),
+      state,
+    ),
+  );
 }
