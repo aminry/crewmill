@@ -210,6 +210,7 @@ CI runs the comparison and the parsing on fixtures (`test/truth.test.ts`).
   It loads the project's settings like every command, so outside an installation's commands set `FACTORY_PRODUCT_DIR` to a product checkout.
   The variants are the fixture's, `projects`, `setup`, `apply`, `live` and `controls`.
   Its scratch files go under `FACTORY_SCRATCH`, the scratch root by default.
+
 - The passkey check registers, answers and refuses with a virtual authenticator in Chromium, through the Inbox and the Passkeys panel:
 
   ```sh
