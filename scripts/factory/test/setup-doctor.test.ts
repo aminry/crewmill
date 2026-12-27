@@ -22,6 +22,7 @@ import { rosterPath } from '../seat-state.ts';
 import { doctorCommand, realEngineDeps } from '../setup/cli.ts';
 import {
   SETUP_LOCK,
+  runAutoRepairs,
   runDoctorSteps,
   type EngineDeps,
 } from '../setup/engine.ts';
@@ -1043,4 +1044,157 @@ test('doctor refuses writes during discovery and after a failed confirmed repair
   }
   expect(refused).toHaveBeenCalledTimes(3);
   expect(run).toHaveBeenCalledOnce();
+});
+
+test('the watch pass reports lead-safe repairs dry and changes nothing', async () => {
+  const { deps, home, done } = repairWorld();
+  const before = snapshot(home);
+  const report = await runAutoRepairs(deps, 'dry');
+  expect(report).toEqual({
+    repairs: [
+      {
+        step: 'state',
+        check: 'lead-safe',
+        preview: 'restore lead-safe',
+        outcome: 'would',
+      },
+    ],
+    unchecked: [],
+    ownerOnly: [
+      {
+        step: 'state',
+        check: 'owner-only',
+        preview: 'restore owner-only',
+        outcome: 'would',
+      },
+    ],
+  });
+  expect(done.size).toBe(0);
+  expect(snapshot(home)).toEqual(before);
+});
+
+test('the watch pass applies only lead-safe repairs and logs each as the watch', async () => {
+  const { deps, done } = repairWorld();
+  const report = await runAutoRepairs(deps, 'on');
+  expect([...done]).toEqual(['lead-safe']);
+  expect(report.repairs).toEqual([
+    expect.objectContaining({ check: 'lead-safe', outcome: 'applied' }),
+  ]);
+  expect(report.ownerOnly).toHaveLength(1);
+  const events = readFileSync(factoryPaths(deps.env).log, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  expect(events).toHaveLength(1);
+  expect(eventProblem(events[0])).toBeUndefined();
+  expect(events[0]).toMatchObject({
+    by: 'collector:doctor',
+    subject: 'ref:doctor',
+    fields: {
+      step: 'state',
+      check: 'lead-safe',
+      access: 'lead-safe',
+      caller: 'watch',
+    },
+  });
+});
+
+test('the watch pass records no failed repair, refuses sessions and waits for a held lock', async () => {
+  const { deps, home, done } = repairWorld();
+  const step = deps.steps[0]!;
+  deps.steps = [
+    {
+      ...step,
+      verify: async (context) =>
+        (await step.verify(context)).map((check) => ({
+          ...check,
+          repair: {
+            ...check.repair!,
+            apply: async () => {
+              throw new Error('target moved');
+            },
+          },
+        })),
+    },
+  ];
+  const before = snapshot(home);
+  const report = await runAutoRepairs(deps, 'on');
+  expect(report.repairs).toEqual([
+    expect.objectContaining({
+      check: 'lead-safe',
+      outcome: 'failed',
+      error: 'Error: target moved',
+    }),
+  ]);
+  expect(snapshot(home)).toEqual(before);
+  deps.steps = [step];
+  await withAsyncLock(join(home, SETUP_LOCK), async () => {
+    const held = await runAutoRepairs(deps, 'on');
+    expect(held.busy).toBe(true);
+    expect(held.repairs).toEqual([]);
+  });
+  expect(done.size).toBe(0);
+  deps.caller = { kind: 'session', role: 'builder-a' };
+  await expect(runAutoRepairs(deps, 'dry')).rejects.toThrow('watch job');
+  expect(done.size).toBe(0);
+  expect(snapshot(home)).toEqual(before);
+});
+
+test('the watch pass repairs a dependency line from the state step without its other checks', async () => {
+  const { checkout, home } = world();
+  const paths = factoryPaths({ FACTORY_HOME: home });
+  const { record } = await import('../state.ts');
+  record(paths, () => ({
+    by: 'collector:backlog',
+    op: 'set',
+    subject: 'issue:9',
+    state: 'open',
+    fields: { backlog: true, depends_on_unread: ['Depends on: 8'] },
+  }));
+  const calls: string[][] = [];
+  const run: Runner = (command, args) => {
+    calls.push([command, ...args]);
+    if (command === 'gh' && args[1]?.endsWith('/issues/9'))
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          number: 9,
+          title: 'Work',
+          body: 'Depends on: 8',
+          state: 'open',
+          labels: [{ name: PRODUCT.labels.task }],
+        }),
+      };
+    if (command === 'gh' && args.includes('PATCH'))
+      return { code: 0, stdout: '', stderr: '' };
+    throw new Error(`unexpected ${command} ${args.join(' ')}`);
+  };
+  const { deps } = doctorDeps(
+    [createStateStep({ checkout, loadKeys: keys, repairsOnly: true })],
+    home,
+    run,
+  );
+  const before = snapshot(home);
+  const dry = await runAutoRepairs(deps, 'dry');
+  expect(dry.repairs).toEqual([
+    expect.objectContaining({
+      step: 'state',
+      check: 'issue:9 dependency syntax',
+      outcome: 'would',
+    }),
+  ]);
+  expect(calls.filter((call) => call.includes('PATCH'))).toEqual([]);
+  expect(snapshot(home)).toEqual(before);
+  const on = await runAutoRepairs(deps, 'on');
+  expect(on.repairs).toEqual([expect.objectContaining({ outcome: 'applied' })]);
+  const writes = calls.filter((call) => call.includes('PATCH'));
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toContain('body=Depends on: #8');
+  // No runner exposure or checkout reads: only the issue and its edit.
+  expect(
+    calls.every(
+      (call) => call[0] === 'gh' && call.join(' ').includes('/issues/9'),
+    ),
+  ).toBe(true);
 });

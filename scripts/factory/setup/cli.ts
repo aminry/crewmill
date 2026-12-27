@@ -488,7 +488,9 @@ async function installationHome(env: NodeJS.ProcessEnv) {
 }
 
 /** The caller, the lead read from the project's roster. */
-async function setupCaller(env: NodeJS.ProcessEnv): Promise<SetupCaller> {
+export async function setupCaller(
+  env: NodeJS.ProcessEnv,
+): Promise<SetupCaller> {
   let lead: string | undefined;
   if (callerSessionId(env) && env.FACTORY_AGENT_ROLE === 'lead')
     try {

@@ -8,6 +8,16 @@ import { performAll, type SetupStep, type Check } from '../step.ts';
 export function recoveryStep(
   writer: Runner,
   now: () => Date = () => new Date(),
+  {
+    worktrees = true,
+  }: {
+    /**
+     * Check finished worktrees too. Their repairs are all owner-only, which
+     * the watch job's repair pass never runs, and the workspace sweep job
+     * reports them itself, so that pass leaves them out.
+     */
+    worktrees?: boolean;
+  } = {},
 ): SetupStep {
   return {
     id: 'recovery',
@@ -61,6 +71,7 @@ export function recoveryStep(
           error: String(error),
         });
       }
+      if (!worktrees) return checks;
       try {
         const { defaultScratchRoot } = await import('../../scratch.ts');
         const {
