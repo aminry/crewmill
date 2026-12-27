@@ -170,6 +170,7 @@ Set `FACTORY_AGENT_ROLE` to your roster role (`platform`, `rm`, `g5`, ...); `PAS
 ```
 node scripts/factory/task.ts ready 1378 --sha <full sha>
 node scripts/factory/task.ts blocked 1357 "breakpoint short at 1181px"
+node scripts/factory/task.ts blocked issue:1357 "Choose the rollout window" --for owner
 node scripts/factory/task.ts unblock 1357
 node scripts/factory/task.ts decision r2-allocation --question "..." --option "1: ..." --option "2: ..." --recommend 1 --for lead
 node scripts/factory/task.ts resolve r2-allocation --answer 1
@@ -810,6 +811,26 @@ BLOCKED or DECISION messages to the lead keep the queued delivery.
 After an interrupt, check that the message reached the session's log (`paseo logs <id> --tail 5`).
 
 A bare number is a pull request and a plan task ID is a task; anything else is `<kind>:<id>`.
+
+## Routing questions to the owner
+
+Send `crewmill send lead "OWNER: <question>"` from a builder session.
+The live lead receives the question with commands to answer the builder directly or forward it with `crewmill-task decision <slug> --for owner --question "<question>" --summary "<why it matters>"`.
+When the roster has no live lead, the factory opens the owner message directly.
+If session lookup or delivery fails without establishing that the lead is absent, check the error and retry.
+
+Issue holds belong to the lead by default, including holds that mention earlier owner approval.
+Only the desk can send a hold to the owner with `crewmill-task blocked issue:<N> "<reason>" --for owner`.
+Repeating the command without the flag returns a hold to the lead, and `crewmill-task unblock issue:<N>` releases it.
+At upgrade, existing holds go to the lead and the routed watch lists the ones dated as owner holds in the previous snapshot in one notice.
+
+After an owner reply in chat, the lead records it with `crewmill-task resolve <slug> --relayed --answer "<answer>"`.
+Use the option ID for a choice and add `--text "<details>"` for other.
+The log records the lead's identity and marks the answer as an unverified relay.
+For a goal approval, the owner signs the design head on the dashboard.
+The lead cannot relay a goal approval or an approval-class answer.
+For an obsolete question use `crewmill-task withdraw <slug> --reason "<why>"`.
+The routed watch reminds the lead once per owner item open for 24 hours, with the applicable commands, and retries a failed delivery.
 
 ## Rules the code enforces
 
