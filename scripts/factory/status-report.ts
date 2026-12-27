@@ -1,3 +1,4 @@
+import { builderWaitLine } from './contract-priority.ts';
 import { signalWarnings } from './main-health-state.ts';
 import {
   PROJECT_WARNINGS,
@@ -100,7 +101,13 @@ export function reportStatus(
       ? queueGateStatusLine(paths.root, now)
       : undefined,
     mainSafety: mainSafetyLine(paths.root),
-    contractWait: contractWaitLine(paths.root, now),
+    contractWait:
+      [
+        contractWaitLine(paths.root, now),
+        builderWaitLine(sharedRoot(paths), paths.root, now),
+      ]
+        .filter(Boolean)
+        .join('\n') || null,
     contractForks: contractForksLine(paths.root),
     contractTimes: contractTimesLines(paths.root),
     mainHealth: MAIN_HEALTH

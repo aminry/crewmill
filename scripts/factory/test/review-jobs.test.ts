@@ -340,6 +340,23 @@ test('the review tick runs a dispatch pass only once reviews get their own sessi
   );
 });
 
+test('the short tick reaches a held builder even with review sessions off', () => {
+  const { home, bash } = installation();
+  writeFileSync(
+    join(home, 'contract-builders.json'),
+    JSON.stringify({
+      [home]: [
+        { role: 'backend-a', issue: '42', since: Date.now(), urgent: true },
+      ],
+    }),
+  );
+  const retry = bash('recycle/reviews-tick.sh');
+  expect([retry.status, retry.stderr]).toEqual([0, '']);
+  expect(retry.stdout).toContain(
+    'private factory seat state must be initialized',
+  );
+});
+
 test('an idle review tick refreshes its log heartbeat', () => {
   const { home, bash } = installation();
   const log = join(home, 'reviews.log');
