@@ -25,7 +25,7 @@ import {
 const cli = join(import.meta.dirname, '..', 'factory.ts');
 
 /** A project whose push, hardware and own probes, `gh` and `launchctl` note each call. */
-function factory(freeTenths?: number, vitest = true) {
+function factory(freeTenths?: number, production = false) {
   const home = testTempDir('watch-only-probes-');
   const preload: string[] = [];
   if (freeTenths !== undefined) {
@@ -147,7 +147,7 @@ process.exit(1);
             PATH: bin + delimiter + process.env.PATH,
             HOME: home,
             TMPDIR: process.env.TMPDIR,
-            VITEST: vitest ? '1' : undefined,
+            ...(production ? { CREWMILL_TEST_WATCH: undefined } : {}),
             FACTORY_HOME: home,
             FACTORY_DATA: home,
             FACTORY_PRODUCT_DIR: product,
@@ -304,7 +304,7 @@ test.each([9.9, 4.9])('only the production watch reports %d%% free', (free) => {
   expect(fixture.status, fixture.stderr).toBe(0);
   expect(fixture.stdout.trim()).toBe('OK');
 
-  const production = factory(free * 10, false).watch(...args);
+  const production = factory(free * 10, true).watch(...args);
   expect(production.status, production.stderr).toBe(0);
   expect(production.stdout).toContain('ACTION disk-low factory:disk');
   expect(production.stdout).toContain(`${free.toFixed(2)}% free`);
