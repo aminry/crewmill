@@ -1482,10 +1482,15 @@ test('the lead hears once per falling trend, schedule lapse and reporting week',
   t.send(pass(3, 1), 1440);
   expect(t.sends.map((send) => send[1])).toEqual([LEAD]);
   for (const line of pass(2, 1)) expect(t.sends[0]![2]).toContain(line);
+  t.send([], 1441);
+  t.send([pass(3, 1)[2]!], 1442);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD]);
+  t.send(pass(3, 1), 1443);
+  expect(t.sends[1]![2]).not.toContain('sweep-week');
   t.send(pass(4, 2), 10080);
-  expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
-  expect(t.sends[1]![2]).toContain(pass(4, 2)[2]);
-  expect(t.sends[1]![2]).not.toMatch(/disk-falling|schedule-missing/);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD, LEAD]);
+  expect(t.sends[2]![2]).toContain(pass(4, 2)[2]);
+  expect(t.sends[2]![2]).not.toMatch(/disk-falling|schedule-missing/);
 });
 
 test('elapsed time changes leave a single lead notice until a run recovers', () => {

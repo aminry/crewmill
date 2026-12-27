@@ -1,6 +1,8 @@
 // A bounded, structured copy of the sweeps' output survives text log rotation.
 // Never walk a tree again or infer free space from the kept folders' sizes.
-import { readFileSync, renameSync, statfsSync, writeFileSync } from 'node:fs';
+import { statfsSync } from 'node:fs';
+import { withLock } from './lock.ts';
+import { readHistory, publishHistory } from './watch-history.ts';
 import { basename, join } from 'node:path';
 
 const DAY = 86_400_000;
@@ -15,15 +17,56 @@ interface Pass {
   largest: string[];
 }
 
+const unsafeText = /[^\x20-\x7b\x7d-\x7e]/g;
+const clean = (text: string) => text.replace(unsafeText, '_').slice(0, 100);
+const count = (n: unknown) =>
+  typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+function validPass(row: Pass) {
+  return (
+    row &&
+    count(row.at) &&
+    (row.free === null || count(row.free)) &&
+    count(row.folders) &&
+    count(row.worktrees) &&
+    count(row.archived) &&
+    row.kept &&
+    typeof row.kept === 'object' &&
+    !Array.isArray(row.kept) &&
+    Object.entries(row.kept).every(
+      ([key, value]) => key === clean(key) && count(value),
+    ) &&
+    Array.isArray(row.largest) &&
+    row.largest.length <= 3 &&
+    row.largest.every(
+      (text: unknown) =>
+        typeof text === 'string' &&
+        text.length <= 165 &&
+        text.replace(unsafeText, '') === text,
+    )
+  );
+}
+
 function history(root: string, source: Source): Pass[] {
-  try {
-    const rows = JSON.parse(
-      readFileSync(join(root, source + '-passes.json'), 'utf8'),
-    );
-    return Array.isArray(rows) ? rows : [];
-  } catch {
-    return [];
-  }
+  const rows = readHistory(join(root, source + '-passes.json'));
+  if (!Array.isArray(rows) || !rows.every(validPass))
+    throw new Error('invalid sweep history');
+  return rows;
+}
+
+// Match the entire quoted worktree path before accepting a reason.
+function workspaceReason(line: string) {
+  if (line.startsWith('kept protected or unreadable worktree '))
+    return 'protected or unreadable';
+  if (line.startsWith('kept lock: ')) return 'pending or unreadable lock';
+  if (line.startsWith('kept: could not notify lead '))
+    return 'notification failed';
+  const why =
+    /^kept worktree (?:after all )?"(?:[^"\\]|\\.)*"(?: \([0-9a-f]+\))?: ([a-zA-Z -]+)$/.exec(
+      line,
+    )?.[1];
+  if (why) return why.slice(0, 50);
+  if (line.startsWith('kept workspace ')) return 'workspace still protected';
+  return 'protected';
 }
 
 function available(path: string) {
@@ -45,7 +88,7 @@ export function sweepReport(source: Source, out: (line: string) => void) {
     folders: 0,
     worktrees: 0,
     archived: 0,
-    kept: {},
+    kept: Object.create(null),
     largest: [],
   };
   return {
@@ -67,35 +110,39 @@ export function sweepReport(source: Source, out: (line: string) => void) {
         pass.archived += Number(summary[2]);
       }
       const reason = /^kept (\d+): (.+)$/.exec(line);
-      if (reason) pass.kept[reason[2]!] = Number(reason[1]);
+      if (source === 'scratch' && reason)
+        pass.kept[clean(reason[2]!)] = Number(reason[1]);
       else if (source === 'workspace' && line.startsWith('kept ')) {
-        const why =
-          line
-            .split(': ')
-            .at(-1)!
-            .replace(/[^a-zA-Z -].*$/, '')
-            .slice(0, 50) || 'protected';
+        const why = workspaceReason(line);
         pass.kept[why] = (pass.kept[why] ?? 0) + 1;
       }
-      const largest = /^largest kept ("(?:[^"\\]|\\.)*") (.+)$/.exec(line);
-      if (largest && pass.largest.length < 3) {
-        const name = basename(JSON.parse(largest[1]!))
-          .replace(/[^a-zA-Z0-9_.-]/g, '_')
-          .slice(0, 64);
-        pass.largest.push(name + ' ' + largest[2]);
+      const largest = /^largest kept ("(?:[^"\\]|\\.)*") ([\s\S]+)$/.exec(line);
+      if (source === 'scratch' && largest && pass.largest.length < 3) {
+        try {
+          const name = basename(JSON.parse(largest[1]!))
+            .replace(/[^a-zA-Z0-9_.-]/g, '_')
+            .slice(0, 64);
+          pass.largest.push(name + ' ' + clean(largest[2]!));
+        } catch {
+          // A malformed quoted name must never abort the sweep.
+        }
       }
     },
     finish(root: string, disk: string, now: Date, free = available(disk)) {
       pass.at = now.getTime();
       pass.free = free;
       const file = join(root, source + '-passes.json');
-      const recent = history(root, source)
-        .filter((row) => row.at > pass.at - 15 * DAY)
-        .slice(-359);
-      const temp = file + '.' + process.pid + '.tmp';
       try {
-        writeFileSync(temp, JSON.stringify([...recent, pass]), { mode: 0o600 });
-        renameSync(temp, file);
+        withLock(
+          file + '.lock',
+          () => {
+            const recent = history(root, source)
+              .filter((row) => row.at > pass.at - 15 * DAY)
+              .slice(-359);
+            publishHistory(file, [...recent, pass]);
+          },
+          { timeoutMs: 1000 },
+        );
       } catch {
         out('sweep report unavailable: could not save the pass');
       }
@@ -170,7 +217,7 @@ export function sweepLines(root: string, now: Date): string[] {
       .map(reasons)
       .join(', ');
     lines.push(
-      `ACTION sweep-week factory:sweeps week ${week} removed ${sum('folders')} folders and ${sum('worktrees')} worktrees, archived ${sum('archived')} workspaces, kept (last reasons): ${kept || 'none recorded'}, free ${size(lastWeek[0]!.free)} to ${size(passes.at(-1)!.free)}`,
+      `ACTION sweep-week factory:sweeps week ${week} removed ${sum('folders')} folders and ${sum('worktrees')} worktrees, archived ${sum('archived')} workspaces, kept (last reasons): ${kept || 'none recorded'}, free ${size(lastWeek.find((row) => row.free !== null)?.free ?? null)} to ${size(samples.at(-1)?.free ?? null)}`,
     );
   }
   return lines;

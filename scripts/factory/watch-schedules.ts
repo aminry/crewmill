@@ -1,4 +1,4 @@
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { publishHistory, readHistory } from './watch-history.ts';
 import { join } from 'node:path';
 import type { RuntimeSchedule } from './runtime/runtime.ts';
 
@@ -13,11 +13,16 @@ export function scheduleLines(
   persist: boolean,
 ): string[] {
   const file = join(root, 'watch-schedules.json');
-  let previous = new Map<string, Observation>();
-  try {
-    previous = new Map(JSON.parse(readFileSync(file, 'utf8')));
-  } catch {
-    // Begin the grace period at the first observation without history.
+  const previous = new Map<string, Observation>();
+  const saved = readHistory(file);
+  if (!Array.isArray(saved)) throw new Error('invalid schedule history');
+  for (const entry of saved) {
+    if (
+      Array.isArray(entry) &&
+      typeof entry[0] === 'string' &&
+      Number.isFinite(entry[1]?.since)
+    )
+      previous.set(entry[0], entry[1]);
   }
   if (!Object.keys(expected).length && !previous.size) return [];
   const rows = Object.keys(expected).length ? list() : [];
@@ -25,25 +30,32 @@ export function scheduleLines(
   const lines: string[] = [];
   const time = now.getTime();
   for (const [name, minutes] of Object.entries(expected)) {
-    const row =
-      rows.find((item) => item.id === name) ??
-      rows.find((item) => item.name === name);
+    const exact = rows.find((item) => item.id === name);
+    const matches = exact ? [exact] : rows.filter((item) => item.name === name);
     const prior = previous.get(name);
-    const since = prior && Number.isFinite(prior.since) ? prior.since : time;
-    const run = Date.parse(row?.lastRunAt ?? '');
-    const last = Math.max(prior?.last ?? 0, run <= time ? run : 0);
+    const since = prior && prior.since <= time ? prior.since : time;
+    let last =
+      prior?.last && Number.isFinite(prior.last) && prior.last <= time
+        ? prior.last
+        : 0;
+    for (const record of matches) {
+      const run = Date.parse(record.lastRunAt ?? '');
+      if (run > last && run <= time) last = run;
+    }
     next.set(name, { since, last });
     const elapsed = time - (last || since);
     if (elapsed > 2 * minutes * 60_000) {
       lines.push(
-        `INCIDENT schedule-missing schedule:${name} stale ${Math.floor(elapsed / 60_000)} last run: ${last ? new Date(last).toISOString() : 'never observed'} (${row ? 'overdue' : 'missing'})`,
+        `INCIDENT schedule-missing schedule:${name} stale ${Math.floor(elapsed / 60_000)} last run: ${last ? new Date(last).toISOString() : 'never observed'} (${matches.length ? 'overdue' : 'missing'})`,
       );
     }
   }
   if (persist) {
-    const temp = file + '.' + process.pid + '.tmp';
-    writeFileSync(temp, JSON.stringify([...next]), { mode: 0o600 });
-    renameSync(temp, file);
+    try {
+      publishHistory(file, [...next]);
+    } catch {
+      process.stderr.write('watch: could not save runtime schedule history\n');
+    }
   }
   return lines;
 }

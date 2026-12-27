@@ -111,6 +111,7 @@ console.log(JSON.stringify({ reachability: [], externalAnswered: true, staging: 
     join(bin, 'paseo'),
     `#!${process.execPath}
 if (process.argv.slice(2).join(' ') !== 'schedule ls --all --json') process.exit(1);
+if (require('node:fs').existsSync(${JSON.stringify(join(home, 'missing-runtime'))})) process.exit(2);
 console.log(JSON.stringify([{name:'checks', status:'completed',lastRunAt:'2025-01-01T00:00:00Z'}]));
 `,
   );
@@ -147,6 +148,7 @@ process.exit(1);
       Object.entries(logs).map(([name, file]) => [name, read(file)]),
     ) as Record<keyof typeof logs, string[]>;
   return {
+    home,
     healthUrls: Object.values(config.product.health ?? {}).map(
       (url) => `https://${new URL(url).hostname}/api/health`,
     ),
@@ -186,6 +188,33 @@ test('a reviewed schedule reaches the runtime through the watch command', () => 
   expect(result.stdout).toContain('schedule:checks stale');
   expect(result.stdout).toContain('2025-01-01T00:00:00.000Z');
   expect(result.calls.launchctl).toEqual([]);
+});
+
+test('a failed schedule list and a corrupt sweep leave other probes and prior send marks intact', () => {
+  const f = factory(undefined, false, { checks: 120 });
+  const receipts = join(f.home, 'watch-notified.json');
+  const state = join(f.home, 'watch-schedules.json');
+  const sent = {
+    'schedule-missing schedule:checks stale': new Date().toISOString(),
+    'disk-falling factory:disk falling': new Date().toISOString(),
+    'sweep-week factory:sweeps 1': new Date().toISOString(),
+  };
+  writeFileSync(receipts, JSON.stringify(sent));
+  writeFileSync(state, '[]');
+  writeFileSync(join(f.home, 'missing-runtime'), '');
+  writeFileSync(join(f.home, 'scratch-passes.json'), '[null]');
+  const result = f.watch(
+    '--push',
+    '--only',
+    'schedule-missing,disk-falling,sweep-week,job-failing',
+    '--notify',
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stderr).toContain('could not check runtime schedules');
+  expect(result.stderr).toContain('could not read sweep reports');
+  expect(result.calls.launchctl.length).toBeGreaterThan(0);
+  expect(readFileSync(state, 'utf8')).toEqual('[]');
+  expect(JSON.parse(readFileSync(receipts, 'utf8'))).toMatchObject(sent);
 });
 
 const QUOTA_LINE = 'ACTION quota-low quota:github-rest resets-1405Z 10';

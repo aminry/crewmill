@@ -113,7 +113,7 @@ export default {
     if (legacyDelete)
       return legacyPass(deps, '/private/tmp') === 'refused' ? 1 : 0;
     const result = sweep(deps);
-    if (result === 'swept' || result === 'dry')
+    if (result === 'swept' || result === 'dry' || result === 'held')
       report.finish(paths.root, scratch, new Date());
     return result === 'refused' ? 1 : 0;
   },

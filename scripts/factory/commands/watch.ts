@@ -303,6 +303,16 @@ export default {
     // when the pass keeps its kind.
     const { scheduleLines } = await import('../watch-schedules.ts');
     const { sweepLines } = await import('../sweep-report.ts');
+    let sweepsUnread = false;
+    const sweepAlerts = () => {
+      try {
+        return sweepLines(paths.root, now);
+      } catch {
+        sweepsUnread = true;
+        process.stderr.write('watch: could not read sweep reports\n');
+        return [];
+      }
+    };
     let scheduleUnread = false;
     const schedules = () => {
       try {
@@ -336,7 +346,7 @@ export default {
         ...diskWarning(free),
         ...(wanted('schedule-missing') ? schedules() : []),
         ...(wanted('disk-falling') || wanted('sweep-week')
-          ? sweepLines(paths.root, now)
+          ? sweepAlerts()
           : []),
         ...(wanted('scratch-root-refused') ? scratch() : []),
         ...(wanted('backup-checkout-skipped') ? backupCheckouts() : []),
@@ -440,6 +450,10 @@ export default {
     const preserveKinds = new Set<string>();
     // A listing that failed for another reason keeps the outage's send marks.
     if (runtimeProbeIncomplete) preserveKinds.add(RUNTIME_DOWN_KIND);
+    if (sweepsUnread) {
+      preserveKinds.add('disk-falling');
+      preserveKinds.add('sweep-week');
+    }
     if (scheduleUnread) preserveKinds.add('schedule-missing');
     if (diskUnread) preserveKinds.add('disk-low');
     if (hostProbeIncomplete) preserveKinds.add(HOST_UNANSWERED_KIND);
