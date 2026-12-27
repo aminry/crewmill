@@ -102,14 +102,47 @@ export function createTempDirs() {
   };
 }
 
+type Phase = { wallMs: number; cpuMs: number };
+
+function measure(phase: Phase, work: () => void) {
+  const start = performance.now();
+  const cpu = process.cpuUsage();
+  try {
+    work();
+  } finally {
+    const { user, system } = process.cpuUsage(cpu);
+    phase.wallMs += performance.now() - start;
+    phase.cpuMs += (user + system) / 1000;
+  }
+}
+
+function cleanupTimes() {
+  return {
+    walk: { entries: 0, wallMs: 0, cpuMs: 0 },
+    removal: { inputEntries: 0, wallMs: 0, cpuMs: 0 },
+  };
+}
+
 function removeAll(dirs: string[]) {
+  if (!dirs.length) return;
+  const times = cleanupTimes();
+  const { walk, removal } = times;
   const failures: unknown[] = [];
   for (const dir of dirs)
     try {
-      removeTree(dir);
+      removeTree(dir, times);
     } catch (error) {
       failures.push(error);
     }
+  if (walk.wallMs + removal.wallMs >= 2000) {
+    for (const part of [walk, removal]) {
+      part.wallMs = Math.round(part.wallMs);
+      part.cpuMs = Math.round(part.cpuMs);
+    }
+    process.stderr.write(
+      `Slow temp cleanup: ${JSON.stringify({ roots: dirs.length, walk, removal })}\n`,
+    );
+  }
   if (failures.length)
     throw new AggregateError(failures, 'Temp folders could not be removed');
 }
@@ -118,21 +151,36 @@ function removeAll(dirs: string[]) {
 export const { testTempDir, fileTempDir, removeTempDirs } = createTempDirs();
 
 /** A folder a test made unreadable or read-only can't be emptied as it is. */
-function restoreOwnerAccess(path: string) {
+function restoreOwnerAccess(path: string, walk: { entries: number }) {
   // lstat: a link is removed as a link, and its target is left alone.
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat?.isDirectory()) return;
+  if (!stat) return;
+  walk.entries++;
+  if (!stat.isDirectory()) return;
   try {
     if ((stat.mode & 0o700) !== 0o700)
       chmodSync(path, (stat.mode & 0o7777) | 0o700);
-    for (const name of readdirSync(path)) restoreOwnerAccess(join(path, name));
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      if (entry.isDirectory()) restoreOwnerAccess(join(path, entry.name), walk);
+      else walk.entries++;
+    }
   } catch {
     // Not ours to change: the removal below reports what it could not remove.
   }
 }
 
-export function removeTree(path: string): void {
-  restoreOwnerAccess(path);
+export function removeTree(
+  path: string,
+  { walk, removal } = cleanupTimes(),
+): void {
+  measure(walk, () => restoreOwnerAccess(path, walk));
+  // Native rmSync does not report an unlink count. Report the entries handed
+  // to it, since a child can still change the tree as it exits.
+  removal.inputEntries = walk.entries;
+  measure(removal, () => remove(path));
+}
+
+function remove(path: string) {
   // Retries cover a child process that is still writing as it exits.
   rmSync(path, {
     recursive: true,
