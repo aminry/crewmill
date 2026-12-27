@@ -299,10 +299,17 @@ export default {
     };
     // The probes --all and --push add after the product's, each run only
     // when the pass keeps its kind.
+    const { diskWarning } = await import('../host-pressure.ts');
+    const { hostReadings } = await import('../host-readings.ts');
+    let diskUnread = false;
     const localProbes = (jobs: 'all' | 'other') => {
       const wanted = (kind: string) => !onlySet || onlySet.has(kind);
+      const free = wanted('disk-low') ? hostReadings(PRODUCT_DIR).free : null;
+      diskUnread =
+        wanted('disk-low') && (free === null || !Number.isFinite(free));
       return [
         ...(wanted('queue-draft-no-ci') ? queueAlerts() : []),
+        ...diskWarning(free),
         ...(wanted('scratch-root-refused') ? scratch() : []),
         ...(wanted('backup-checkout-skipped') ? backupCheckouts() : []),
         // Only the factory's own project home keeps contract test times.
@@ -405,6 +412,7 @@ export default {
     const preserveKinds = new Set<string>();
     // A listing that failed for another reason keeps the outage's send marks.
     if (runtimeProbeIncomplete) preserveKinds.add(RUNTIME_DOWN_KIND);
+    if (diskUnread) preserveKinds.add('disk-low');
     if (hostProbeIncomplete) preserveKinds.add(HOST_UNANSWERED_KIND);
     if (
       !watchJobOnly &&

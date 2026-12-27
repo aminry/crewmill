@@ -19,6 +19,7 @@
 // `legacyList` is the read-only look at the old agent folders in /private/tmp
 // (the sweep never touches them): count, size and name groups, for a person's
 // one-time decision.
+import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
@@ -455,7 +456,36 @@ export function sweep(deps: SweepDeps): SweepResult {
     listedAt: now.toISOString(),
   });
 
+  const report = () => {
+    if (!kept.size) return;
+    const paths = [...kept.keys()];
+    const sizes = spawnSync(
+      'python3',
+      ['-I', join(import.meta.dirname, 'sweep-size.py'), deps.root],
+      {
+        input: JSON.stringify(paths),
+        encoding: 'utf8',
+      },
+    );
+    const rows = sizes.status === 0 ? sizes.stdout.trim().split('\n') : [];
+    const basis = process.platform === 'darwin' ? 'private' : 'apparent only';
+    const ranked = paths.map((path, index) => ({
+      path,
+      bytes: Number(rows[index]),
+    }));
+    for (const { path, bytes } of ranked
+      .sort((a, b) => (b.bytes || 0) - (a.bytes || 0))
+      .slice(0, 10)) {
+      deps.out(
+        `largest kept ${JSON.stringify(path)} ${Number.isFinite(bytes) ? basis + ' ' + bytes + ' bytes' : 'size unavailable'}: ${kept.get(path)}`,
+      );
+    }
+  };
+
   if (!armed) {
+    for (const one of found)
+      kept.set(one.path, held.length ? 'sweep held' : 'dry pass');
+    report();
     const total = emptySize();
     for (const one of found) merge(total, one.size);
     for (const one of found) list(one);
@@ -491,11 +521,15 @@ export function sweep(deps: SweepDeps): SweepResult {
   // Only what the pass before listed, unchanged; the rest waits a pass.
   const due = found.filter((one) => listed?.[one.path] === one.newest);
   const next = found.filter((one) => !due.includes(one));
-  for (const one of next) list(one);
+  for (const one of next) {
+    list(one);
+    kept.set(one.path, 'awaiting another listing');
+  }
   let deleted = 0;
   for (const one of due) {
     const tree = judge(deps, again, one);
     if ('keep' in tree) {
+      kept.set(one.path, tree.keep);
       deps.out(`kept after all ${JSON.stringify(one.path)}: ${tree.keep}`);
       continue;
     }
@@ -513,12 +547,14 @@ export function sweep(deps: SweepDeps): SweepResult {
         `deleted ${JSON.stringify(one.path)} own ${mib(freed(one.size))}`,
       );
     } catch (error) {
+      kept.set(one.path, 'deletion failed');
       deps.out(
         `could not delete ${JSON.stringify(one.path)}: ${(error as NodeJS.ErrnoException).code ?? 'error'}`,
       );
     }
   }
   const after = free(deps, root);
+  report();
   deps.out(
     `swept: ${deleted} folders; free ${before === null ? 'unread' : gib(before)} before, ${after === null ? 'unread' : gib(after)} after${
       before === null || after === null ? '' : `, ${gib(after - before)} freed`

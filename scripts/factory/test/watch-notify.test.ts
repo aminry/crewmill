@@ -303,6 +303,15 @@ test('a persistent roster refusal goes to the lead once until it clears', () => 
   expect(t.send([line], 8)).toEqual([line]);
 });
 
+test('disk warnings reach the lead once until measured space recovers', () => {
+  const t = setup();
+  const line = 'ACTION disk-low factory:disk floor-5% 9.50% free';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.send([line.replace('9.50', '4.00')], 1500)).toEqual([]);
+  t.send([], 1502);
+  expect(t.send([line], 1504)).toEqual([line]);
+});
+
 test('only the kinds in the table are ever sent', () => {
   expect(
     Object.fromEntries(
@@ -372,6 +381,7 @@ test('only the kinds in the table are ever sent', () => {
     'roster-refused': 'lead',
     'agent-closed': 'lead',
     'gate-recycle-ready': 'lead',
+    'disk-low': 'lead',
     'scratch-root-refused': 'lead',
     'backup-checkout-skipped': 'lead',
     'failure-class-new': 'lead',

@@ -169,6 +169,40 @@ const snapshot = (dir: string): string[] => {
 };
 
 describe('the scratch sweep', () => {
+  test.runIf(process.platform === 'darwin')(
+    'APFS clones contribute shared blocks to neither folder',
+    () => {
+      const t = setup();
+      const original = t.folder('original', { data: 'x'.repeat(1024 * 1024) });
+      const copy = t.folder('copy', {});
+      expect(
+        spawnSync('cp', ['-c', join(original, 'data'), join(copy, 'data')])
+          .status,
+      ).toBe(0);
+      t.world.now = Date.now();
+      t.pass();
+      const rows = t.out.filter((line) => line.startsWith('largest kept'));
+      expect(rows).toHaveLength(2);
+      for (const row of rows) expect(row).toContain('private 0 bytes');
+    },
+  );
+
+  test('ranks ten kept folders by their own space without following links', () => {
+    const t = setup();
+    for (let i = 0; i < 10; i++) t.folder('small-' + i);
+    const large = t.folder('large', { file: 'x'.repeat(1024 * 1024) });
+    symlinkSync(large, join(t.root, 'small-0', 'outside'));
+    t.world.now = Date.now();
+    t.pass();
+    const rows = t.out.filter((line) => line.startsWith('largest kept'));
+    expect(rows).toHaveLength(10);
+    expect(rows[0]).toContain(JSON.stringify(large));
+    expect(rows[0]).toContain(
+      process.platform === 'darwin' ? 'private ' : 'apparent only ',
+    );
+    expect(rows[0]).toContain('changed in the last 24 h');
+  });
+
   test('the first pass only lists; a day later it deletes and logs what the disk gave back', () => {
     const t = setup();
     const old = [

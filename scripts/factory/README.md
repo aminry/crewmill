@@ -1810,6 +1810,8 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `duplicate-seat` goes to the lead once for each older session, when a configured report-only role has a session older than another one with the same role label.
   The recycle job only reports these and never archives one: it writes the older sessions' first 8 characters in `duplicate_seats` on the role's `agent:` subject, and clears them when the duplicate is gone (a role whose ages it could not read keeps what it has).
   The state word is `id:<8 characters>` of the older session, so a second duplicate is a new line.
+- `disk-low` goes to the lead once when measured available space on the checkout filesystem reaches five percentage points above the builder floor or lower.
+  A reading above that band resets the notice.
 - `scratch-root-refused` goes to the lead, at once and then hourly, while the scratch root is one `recycle` would refuse, so that its new sessions would start without `FACTORY_SCRATCH` (a stray repository at the root did that for seven hours on 2026-12-07).
   The state word is the reason (`holds-a-git-checkout`, for one); fix the folder and the line stops, and `recycle.log` names the sessions that started without it.
 - `main-push-red`, `staging-push-red`, `queue-draft-no-ci`, `duplicate-session` and `agent-closed` go to the lead.
@@ -2375,6 +2377,11 @@ A partial pricing estimate uses the available subtotal.
 Shared review and queue overhead is outside these task-session readings.
 
 ## Scratch sweep
+
+Each daily pass logs up to ten largest retained scratch folders and why they stayed.
+On macOS it reads private bytes with getattrlist (ATTR_CMNEXT_PRIVATESIZE), excluding blocks shared between folders even when deleting both could release them.
+Elsewhere it labels apparent bytes, and an unavailable measurement is marked explicitly.
+The measurements are for diagnosis only.
 
 `crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root.
 A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a git checkout, a registered worktree or a mounted volume, or anything in it cannot be read.
