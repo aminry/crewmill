@@ -111,11 +111,11 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       ? options.git
       : (cwd: string, args: readonly string[]) =>
           options.run('git', ['-C', cwd, ...args], { timeoutMs: 120_000 });
-  const git = (cwd: string, args: string[]) => {
+  const git = (cwd: string, args: string[], command = args[0]) => {
     const result = runGit(cwd, args);
     if (result.code !== 0)
       throw new RuntimeError(
-        `git ${args[0]} failed: ${(result.stderr || result.stdout).trim()}`,
+        `git ${command} failed: ${(result.stderr || result.stdout).trim()}`,
         {
           code: result.code,
           stdout: result.stdout,
@@ -363,20 +363,18 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
         save({ ...record, archivedAt: now().toISOString() });
         return { removed: true };
       }
-      const status = git(record.cwd, cleanupStatus());
+      const status = git(record.cwd, cleanupStatus(), 'status');
       const changed = status.split('\n').filter((line) => line.trim()).length;
       if (changed) {
         const reason = `the worktree ${record.cwd} has ${changed} uncommitted ${changed === 1 ? 'change' : 'changes'}; commit or discard them, then archive again`;
         save({ ...record, kept: { at: now().toISOString(), reason } });
         return { removed: false, reason };
       }
-      git(record.repository!, [
-        ...cleanupGit,
+      git(
+        record.repository!,
+        [...cleanupGit, 'worktree', 'remove', '--', record.cwd],
         'worktree',
-        'remove',
-        '--',
-        record.cwd,
-      ]);
+      );
       save({ ...record, archivedAt: now().toISOString() });
       return { removed: true };
     },
