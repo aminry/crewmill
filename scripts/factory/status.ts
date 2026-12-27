@@ -138,6 +138,7 @@ export interface StatusInput {
   fleetSpend?: string | null;
   /** Kinds of the lead's alerts acknowledged until a time (watch-acks.ts). */
   acks?: string[];
+  cpuPressure?: string[];
   reviewSessions?: string;
   /** The waiting reviews and the next dispatch (review-dispatch.ts). */
   reviewQueue?: readonly string[];
@@ -989,6 +990,7 @@ export function statusLines(input: StatusInput): string[] {
   }
   if (input.actionsBudget) lines.push(input.actionsBudget);
   if (input.fleetSpend) lines.push(input.fleetSpend);
+  lines.push(...(input.cpuPressure ?? []));
   if (input.acks?.length)
     lines.push(`Acknowledged alerts: ${input.acks.join('; ')}`);
 
