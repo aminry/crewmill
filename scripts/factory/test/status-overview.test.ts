@@ -8,6 +8,9 @@ describe('crewmill status', () => {
   test('answers each question in one short report', () => {
     const lines = statusLines(input());
     const text = lines.join('\n');
+    expect(
+      lines.find((line) => line.startsWith('Builder sessions:')),
+    ).toContain('Host memory: 50.0% available');
     expect(lines.length).toBeLessThanOrEqual(MAX_LINES);
     expect(lines[0]).toBe(
       'Factory status at 2026-12-10T08:30Z: main 839c18e2, log folded 1 min ago; stale: paseo 30 min ago',

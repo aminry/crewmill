@@ -424,13 +424,12 @@ export function statusLines(input: StatusInput): string[] {
     );
 
   const { hold: pressure, summary } = hostStatus();
-  lines.push(summary);
   if (pressure)
     lines.push(
       `Additional builder starts wait: ${pressure}. Each project may still start its first builder within its caps.`,
     );
   lines.push(
-    `Builder sessions: at most ${TASK_PROJECT.maxBuilderSessions} across ${SEATS.length} seats (${SEATS.map(({ role }) => role).join(', ')}), ${TASK_PROJECT.startsPerTick} starts per tick; at most ${TASK_PROJECT.maxSecondSessions ?? SEATS.length} seats may run a second session while their first only waits`,
+    `Builder sessions: at most ${TASK_PROJECT.maxBuilderSessions} across ${SEATS.length} seats (${SEATS.map(({ role }) => role).join(', ')}), ${TASK_PROJECT.startsPerTick} starts per tick; at most ${TASK_PROJECT.maxSecondSessions ?? SEATS.length} seats may run a second session while their first only waits. ${summary}`,
   );
   for (const warning of capWarnings(
     input.projectId,
