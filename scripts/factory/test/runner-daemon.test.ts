@@ -539,7 +539,7 @@ it.each(['git', 'work'])(
                 cwd: repo,
                 args: [
                   '-c',
-                  'alias.slow=!touch started && for i in $(seq 1 200); do if test -f release; then test -f ../sessions/new/turns/2/cancelled; exit $?; fi; sleep 0.05; done; exit 1',
+                  'alias.slow=!printf 1 >> started && for i in $(seq 1 200); do if test -f release; then test -f ../sessions/new/turns/2/cancelled; exit $?; fi; sleep 0.05; done; exit 1',
                   'slow',
                 ],
               }
@@ -593,6 +593,7 @@ it.each(['git', 'work'])(
           await request({ op: 'git', cwd: repo, args: ['init', '-q'] }),
         ).toMatchObject({ code: 0 });
         expect(existsSync(join(repo, '.git'))).toBe(true);
+        expect(readFileSync(marker, 'utf8')).toBe('1');
       } else {
         expect(existsSync(tree)).toBe(false);
       }
