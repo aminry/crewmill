@@ -57,6 +57,7 @@ import {
   openBundleMembers,
   type BundleBrief,
 } from './bundles.ts';
+import { readyToArchive } from './finished-workspace.ts';
 import { taskStore } from './task-store/index.ts';
 import {
   accountExclusion,
@@ -3228,8 +3229,18 @@ export function ownWorkspace(
     return { stays: 'it is the main checkout' };
   if (folders.some((one) => !underRoots(one, place.roots)))
     return { stays: 'its folder is outside the reviewed roots' };
+  const folder = place.folders.at(-1);
+  if (!folder) return { stays: 'the workspace list gives no folder' };
+  const root = fullPath(folder);
+  if (folders.some((one) => !samePath(one, root)))
+    return { stays: 'the workspace folders disagree' };
   const other = listed.find(
-    (one) => one.id !== old.id && one.workspaceId === old.workspaceId,
+    (one) =>
+      one.id !== old.id &&
+      (one.workspaceId === old.workspaceId ||
+        (one.cwd &&
+          (underRoots(fullPath(one.cwd), [root]) ||
+            underRoots(root, [fullPath(one.cwd)])))),
   );
   return other
     ? { stays: `session ${other.id.slice(0, 8)} also runs in it` }
@@ -4408,9 +4419,20 @@ function reconcileTaskSession(
   if (!stillArchiveable) return stays(`status is ${again.status} again`);
   // A wake can precede the collector's next active_at sample. Expiry
   // alone cannot establish that the builder saved its work.
+  // A closed builder on a task with no recorded owner cannot be woken.
+  // Let the guarded workspace save below preserve its local work.
+  // Claims may have changed while we were checking open pulls.
+  const liveOwner =
+    mayHoldFactoryDraft && issue !== null
+      ? (current(deps.paths).subjects[`issue:${issue}`]?.fields.claimed_by ??
+        task?.fields.claimed_by)
+      : task?.fields.claimed_by;
+  const closedWithoutOwner =
+    again.status === 'closed' && task && liveOwner === undefined;
   let tree = '';
   if (
     mayHoldFactoryDraft &&
+    !closedWithoutOwner &&
     !draft &&
     !open?.length &&
     !verdict.leftPull &&
@@ -4421,7 +4443,7 @@ function reconcileTaskSession(
       underRoots(cwd, deps.roots) &&
       !samePath(cwd, deps.checkout) &&
       (!again.cwd || samePath(fullPath(again.cwd), cwd));
-    let protect = task?.fields.claimed_by === writer(slot, agent.id);
+    let protect = liveOwner === writer(slot, agent.id);
     tree = 'unknown';
     try {
       if (!trusted) throw new Error('unverified task checkout');
@@ -4472,8 +4494,7 @@ function reconcileTaskSession(
       // An unreadable checkout needs the same protection as local work.
     }
     if (
-      (protect ||
-        (tree === 'unknown' && typeof task?.fields.claimed_by === 'string')) &&
+      (protect || (tree === 'unknown' && typeof liveOwner === 'string')) &&
       tree !== 'clean and pushed'
     ) {
       const note = `${slot} (${short}) on issue ${issue}: no live claim, worktree ${tree}. Save and push your work, then hand back the issue. If another session claimed it, coordinate with the lead.`;
@@ -4664,6 +4685,9 @@ function reconcileTaskSession(
     (leftLive
       ? `it ${agent.status === 'stopped' ? 'stopped' : 'closed'} holding no claim on ${issue === null ? 'its task' : `issue ${issue}`} and left its pull request ${leftRef} open`
       : verdict.why);
+  const folder = again.workspaceId
+    ? workspaceFolders(deps)?.get(again.workspaceId)
+    : undefined;
   const workspace: ReturnType<typeof ownWorkspace> = leftOpen
     ? {
         stays: `it left pull request ${leftRef} open, and its worktree may hold work for whoever takes it over`,
@@ -4671,13 +4695,7 @@ function reconcileTaskSession(
     : ownWorkspace(again, fresh, {
         checkout: deps.checkout,
         roots: deps.roots,
-        folders: [
-          again.cwd,
-          inspected.Cwd,
-          again.workspaceId
-            ? workspaceFolders(deps)?.get(again.workspaceId)
-            : undefined,
-        ],
+        folders: [again.cwd, inspected.Cwd, folder],
       });
   const skipIssues =
     left &&
@@ -4704,7 +4722,7 @@ function reconcileTaskSession(
     );
     return 'dry';
   }
-  if (action || left) {
+  if (action || left || closedWithoutOwner) {
     const beforeArchive = inspect(deps, agent.id);
     if (
       !beforeArchive ||
@@ -4713,6 +4731,11 @@ function reconcileTaskSession(
       beforeArchive.UpdatedAt !== inspected.UpdatedAt
     )
       return stays('the session changed before archiving');
+    if (
+      closedWithoutOwner &&
+      current(deps.paths).subjects[`issue:${issue}`]?.fields.claimed_by != null
+    )
+      return stays('the issue was claimed before archiving');
   }
   // Tell the lead what the builder left (a handoff or, with a verification
   // tracker, a measurement) before the slot is freed. A failure is retried by
@@ -4741,7 +4764,7 @@ function reconcileTaskSession(
   if (
     archiveSession(deps, agent.id, `${slot}: ${short}`, {
       defer: false,
-      keepWorkspace: 'stays' in workspace,
+      keepWorkspace: true,
     }).code !== 0
   )
     return fail(
@@ -4870,7 +4893,31 @@ function reconcileTaskSession(
   );
   if ('stays' in workspace)
     deps.out(`the workspace of ${short} stays: ${workspace.stays}`);
-  else archiveWorkspace(deps, workspace.id, `the workspace ${workspace.id}`);
+  else if (
+    readyToArchive({
+      run: deps.run,
+      home: deps.paths.root,
+      checkout: deps.checkout,
+      folder: fullPath(folder!),
+      id: workspace.id,
+      issue: issue && isIssueNumber(issue) ? issue : null,
+      slot,
+      out: deps.out,
+      report: (message) =>
+        sendToRole(
+          {
+            run: deps.run,
+            runtime: runtimeOf(deps),
+            roster,
+            env: process.env,
+            out: deps.out,
+          },
+          TASK_PROJECT.desk,
+          message,
+        ).code === 0,
+    })
+  )
+    archiveWorkspace(deps, workspace.id, `the workspace ${workspace.id}`);
   record(
     deps.paths,
     () => ({

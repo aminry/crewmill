@@ -690,6 +690,58 @@ describe('the workspace sweep on the standalone runtime', () => {
     }
   });
 
+  test('even a clean worktree with a local WIP stays while recycle holds it', () => {
+    const f = fixture();
+    const ws = f.worktree('unpublished');
+    git(ws.cwd, 'commit', '--allow-empty', '-qm', 'WIP');
+    f.archived(ws, { keepWorkspace: true });
+    f.backdate(ws.cwd);
+    const dir = join(f.install, 'recycle-held-workspaces');
+    mkdirSync(dir);
+    writeFileSync(join(dir, ws.id), ws.cwd + '\npush failed');
+    f.pass();
+    f.pass();
+    expect(f.logs.join('\n')).toContain('held by recycle');
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(f.record(ws.id).archivedAt).toBeUndefined();
+  });
+
+  test('a failed hold lookup keeps a clean worktree', () => {
+    const f = fixture();
+    const ws = f.worktree('unreadable');
+    f.archived(ws, { keepWorkspace: true });
+    f.backdate(ws.cwd);
+    writeFileSync(join(f.install, 'recycle-held-workspaces'), 'invalid');
+    f.pass();
+    expect(f.logs.join('\n')).toContain('held by recycle');
+    expect(existsSync(ws.cwd)).toBe(true);
+  });
+
+  test('a sibling project hold protects a shared worktree even after the project is disabled', () => {
+    const f = fixture();
+    const ws = f.worktree('sibling');
+    f.archived(ws, { keepWorkspace: true });
+    f.backdate(ws.cwd);
+    const registry = join(f.install, 'projects.json');
+    writeFileSync(registry, '{');
+    f.pass();
+    expect(f.logs.join('\n')).toContain('project registry could not be read');
+    expect(existsSync(ws.cwd)).toBe(true);
+
+    const projects = [
+      { id: 'first', repo: 'example/first', home: '.', enabled: true },
+      { id: 'other', repo: 'example/other', home: 'other', enabled: false },
+    ];
+    writeFileSync(registry, JSON.stringify({ version: 1, projects }));
+    const dir = join(f.install, 'other', 'recycle-held-workspaces');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, ws.id), ws.cwd + '\npush failed');
+    f.pass();
+    expect(f.logs.join('\n')).toContain('held by recycle');
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(f.record(ws.id).archivedAt).toBeUndefined();
+  });
+
   test('release refuses a worktree a live session works in, and a clean one', () => {
     const f = fixture();
     const ws = f.worktree('busy');
