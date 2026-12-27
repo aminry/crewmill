@@ -35,7 +35,7 @@ if [[ ! -f $app/scripts/factory/relay/relay-main.ts ]]; then
 fi
 # The scheduler starts jobs with a bare PATH: the relay runs ssh to the hosts,
 # gh with the installation's login, and node for the factory's own commands.
-path=$(job_path relay/install.sh ssh git node gh)
+path=$(job_path relay/install.sh ssh git node python3 gh)
 node=$(command -v node)
 factory_job "$factory_scripts" install "$label" --keep-alive 10 --log "$home/relay.out" --cwd "$home" \
   --env "PATH=$path" --env "FACTORY_HOME=$home" --env "FACTORY_PRODUCT_DIR=$home/product" \

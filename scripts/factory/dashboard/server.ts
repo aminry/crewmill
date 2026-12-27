@@ -14,11 +14,13 @@
  * release changes, the server exits cleanly and launchd (KeepAlive) starts it
  * again on the new code.
  */
+import { keepRelease } from '../release-lock.ts';
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { loadConfig } from './src/config.ts';
 import { projectDisplayFont } from './src/display-font.ts';
+import { dashboardInboxAlerts } from '../runtime/settings.ts';
 import { Alerts } from './src/alerts.ts';
 import { bundleUi } from './src/bundle.ts';
 import { ProjectAnswers } from './src/project-answers.ts';
@@ -39,6 +41,7 @@ import {
 
 const here = import.meta.dirname;
 const root = resolve(here, '../../..');
+keepRelease(root);
 
 const config = loadConfig();
 const fixed = process.env.FACTORY_DASHBOARD_NOW
@@ -104,6 +107,8 @@ if (config.tailnetOrigin) logs();
 // service is told who sends, and the page subscribes from that origin.
 const alerts = config.tailnetHost
   ? new Alerts({
+      schedule: dashboardInboxAlerts(installation),
+      timeZone: config.timeZone,
       keysPath: config.pushKeysPath,
       statePath: config.pushStatePath,
       subject: `https://${config.tailnetHost}`,

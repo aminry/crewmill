@@ -3,6 +3,7 @@ import { writePrivate } from './seat-state.ts';
 import { leadOrOwner } from './lead-check.ts';
 import { allItems, type Item } from './task-store/github.ts';
 import { existsSync, statSync } from 'node:fs';
+import { isOwnerHandoff } from './fold.ts';
 import { current, record } from './state.ts';
 import { readTail, type Paths } from './log.ts';
 import { PRODUCT_REPO } from './project.ts';
@@ -208,6 +209,12 @@ export function preview(paths: Paths, cut: string) {
   const lines = [count + ' numbered events would move to history.'];
   for (const [key, row] of Object.entries(state.subjects)) {
     if (row.state !== 'open') continue;
+    if (
+      row.kind === 'issue' &&
+      isOwnerHandoff(row.fields.desk_handoff) &&
+      String(row.fields.desk_handoff_since ?? row.updated) <= cut
+    )
+      lines.push(key + ' held for owner');
     if (row.kind === 'issue' && row.fields.blocked_label && row.updated <= cut)
       held.add(key);
     if (

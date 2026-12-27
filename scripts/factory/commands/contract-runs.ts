@@ -1,3 +1,4 @@
+import { releaseDescriptor } from '../release-lock.ts';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import process from 'node:process';
@@ -146,7 +147,14 @@ export default {
             'pulls',
           ],
           // Its own process group: launchd's end of this tick leaves it running.
-          { detached: true, stdio: ['ignore', log, log], env: process.env },
+          {
+            detached: true,
+            stdio: ['ignore', log, log, releaseDescriptor ?? 'ignore'],
+            env:
+              releaseDescriptor === undefined
+                ? process.env
+                : { ...process.env, FACTORY_RELEASE_FD: '3' },
+          },
         );
         child.unref();
         return true;

@@ -39,6 +39,10 @@ import {
   type RevokedOwnerKey,
 } from './passkey.ts';
 
+export function isOwnerHandoff(value: unknown): value is string {
+  return typeof value === 'string' && /\bowner\b/i.test(value);
+}
+
 export interface SubjectState {
   kind: Kind;
   id: string;
@@ -689,6 +693,10 @@ export function applyEvent(
         handsOver(writer, subject, event.fields) ||
         releasesClaim(writer, subject, event.fields);
       for (const [key, value] of Object.entries(event.fields)) {
+        if (key === 'desk_handoff_since') {
+          ignored.push('fields.desk_handoff_since is managed by the fold');
+          continue;
+        }
         if (key === 'outage_by') {
           ignored.push('fields.outage_by is managed by the fold');
           continue;
@@ -816,6 +824,13 @@ export function applyEvent(
           delete subject.fields.waiting_on;
           delete subject.fields.waiting_role;
           delete subject.fields.waiting_resume_pr;
+        }
+        // An owner hold starts when the desk names the owner, even on an
+        // issue opened days ago. Repeated observations keep the original time.
+        if (key === 'desk_handoff') {
+          if (isOwnerHandoff(value))
+            subject.fields.desk_handoff_since ??= event.ts;
+          else delete subject.fields.desk_handoff_since;
         }
         if (key === 'desk_handoff' && value === null)
           subject.fields.desk_handoff_cleared = event.ts;

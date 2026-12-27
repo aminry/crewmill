@@ -405,9 +405,10 @@ export function ownerAsks(
         links: askCardLinks(subject, repo, bodyEntry),
         // Any approval class marks the ask as gated, an unknown one too: the
         // safe reading of a tag the dashboard doesn't know is "ask the lead".
-        gated: approval
-          ? (GATED_APPROVALS[approval] ?? 'Needs the lead')
-          : undefined,
+        gated:
+          fields.approval !== undefined
+            ? (GATED_APPROVALS[approval ?? ''] ?? 'Needs the lead')
+            : undefined,
       };
     })
     .sort(

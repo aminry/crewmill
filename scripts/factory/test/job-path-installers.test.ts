@@ -60,6 +60,7 @@ test('no installer prepends the folder of each tool it finds to its job PATH', (
         installer,
         expect.stringMatching(/^\s*path=\$\(job_path /m),
       ]);
+      expect(installerTools(text, [])).toContain('python3');
       if (installer !== 'resets/install.sh')
         expect(INSTALLERS.map(([name]) => name)).toContain(installer);
     }

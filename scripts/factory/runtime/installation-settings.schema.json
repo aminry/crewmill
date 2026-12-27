@@ -21,6 +21,33 @@
       "items": {
         "$ref": "#/$defs/host"
       }
+    },
+    "inboxAlerts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reminderMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 525600
+        },
+        "digestTime": {
+          "$ref": "#/$defs/localTime"
+        },
+        "quietHours": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["start", "end"],
+          "properties": {
+            "start": {
+              "$ref": "#/$defs/localTime"
+            },
+            "end": {
+              "$ref": "#/$defs/localTime"
+            }
+          }
+        }
+      }
     }
   },
   "$defs": {
@@ -33,7 +60,9 @@
           "description": "The host's ID in session records, listings and notices; local is reserved for the installation's own host.",
           "type": "string",
           "pattern": "^[a-z][a-z0-9-]{0,39}$",
-          "not": { "const": "local" }
+          "not": {
+            "const": "local"
+          }
         },
         "ssh": {
           "description": "The destination the installation's own SSH configuration resolves: a host name, an address or a Host alias, with an optional user@ in front. A port or an identity goes in the SSH configuration.",
@@ -52,14 +81,18 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "enum": ["builder", "review"] }
+          "items": {
+            "enum": ["builder", "review"]
+          }
         },
         "providers": {
           "description": "The provider CLIs signed in on this host, by the standalone adapter names.",
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "enum": ["claude", "codex", "antigravity", "gemini"] }
+          "items": {
+            "enum": ["claude", "codex", "antigravity", "gemini"]
+          }
         },
         "diskBudgetGb": {
           "description": "The most disk, in GB, the runner's home on this host may take as a whole: its releases, clones, worktrees, caches and logs. When absent, no budget.",
@@ -92,6 +125,10 @@
           "maximum": 100000
         }
       }
+    },
+    "localTime": {
+      "type": "string",
+      "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
     }
   }
 }

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { factoryPaths, appendLines } from '../log.ts';
@@ -153,6 +153,28 @@ test('only the owner shell and roster lead may confirm and the boundary names th
     expect(event.fields.cut).toBeUndefined();
     expect(current(paths).subjects['issue:99'].fields.labels).toContain('hold');
   }
+});
+
+test('the preview preserves the original owner hold time through later label refreshes', () => {
+  const paths = pathsOf();
+  const hold = JSON.stringify({
+    v: 1,
+    by: 'collector:desk-issues',
+    ts: old,
+    op: 'set',
+    subject: 'issue:6',
+    fields: { desk_handoff: 'Waiting for owner' },
+  });
+  appendLines(paths, [row(6), hold, row(6, fresh)]);
+  writeSnapshot(paths);
+  const snapshot = JSON.parse(readFileSync(paths.state, 'utf8'));
+  delete snapshot.subjects['issue:6'].fields.desk_handoff_since;
+  writeFileSync(paths.state, JSON.stringify(snapshot));
+  expect(preview(paths, old)).toContain('issue:6 held for owner');
+  ensureRepository(paths, api(101, [item(6)]), slug, now);
+  expect(
+    current(paths).subjects['issue:6'].fields.desk_handoff,
+  ).toBeUndefined();
 });
 
 test('a quiet upgrade keeps the entire working projection and retries are local', () => {
