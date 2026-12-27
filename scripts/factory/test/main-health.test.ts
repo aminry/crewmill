@@ -4931,6 +4931,8 @@ describe('GitHub evidence of main push runs and queue drafts (issue 19)', () => 
           run_attempt: 1,
         },
         { id: 90, name: 'Web tests', conclusion: 'cancelled', run_attempt: 1 },
+        { id: 92, name: 'CI result', conclusion: 'failure', run_attempt: 1 },
+        { id: 93, name: 'train-watch', conclusion: 'failure', run_attempt: 1 },
       ],
     ]) {
       expect(

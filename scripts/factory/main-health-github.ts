@@ -930,11 +930,25 @@ export function healthGitHub(
     const listed = failureList(item, source.evidenceJob, listedJobs);
     if (listed === 'unread') return { ...empty, ...passed, unread: true };
     if (listed === 'none') return { ...empty, ...passed };
+    // The jobs the tests failed in, without the ones that only report others.
+    const failedJobs = [
+      ...new Set(
+        listedJobs
+          .filter(
+            (job) =>
+              RED.has(job.conclusion ?? '') &&
+              job.name !== source.evidenceJob &&
+              !isRollUp(job.name) &&
+              !isNoVerdict(job.name),
+          )
+          .map(({ name }) => name),
+      ),
+    ].sort();
     // A newer draft can supersede this one before it runs any tests.
     if (
       item.conclusion === 'cancelled' &&
       (listed === 'missing' || listed === 'skipped') &&
-      !listedJobs.some((job) => RED.has(job.conclusion ?? ''))
+      !failedJobs.length
     )
       return empty;
     empty.evidence = {
@@ -954,20 +968,6 @@ export function healthGitHub(
       budget?.(item.id)?.verdict === 'budget'
     )
       return { ...empty, ...passed };
-    // The jobs the tests failed in, without the ones that only report others.
-    const failedJobs = [
-      ...new Set(
-        listedJobs
-          .filter(
-            (job) =>
-              RED.has(job.conclusion ?? '') &&
-              job.name !== source.evidenceJob &&
-              !isRollUp(job.name) &&
-              !isNoVerdict(job.name),
-          )
-          .map(({ name }) => name),
-      ),
-    ].sort();
     if (item.source === 'push')
       return {
         ...empty,
