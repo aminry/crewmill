@@ -506,7 +506,11 @@ export function sshHost(
           : !child(item.path, 'scratch')
       )
         throw Error('unsafe removal path');
-      const reply = call({ version: 1, op: 'remove', item });
+      const reply = call({
+        version: 'repository' in item ? 2 : 1,
+        op: 'remove',
+        item,
+      });
       if (
         object(reply) &&
         reply.removed === false &&

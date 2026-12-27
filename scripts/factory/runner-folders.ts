@@ -10,6 +10,12 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { realRunner, type Runner } from './runner.ts';
 import { checkoutHold } from './scratch-checkout.ts';
 import { names, walk } from './scratch-tree.ts';
+import {
+  cleanupGit,
+  cleanupStatus,
+  worktreeIdentity,
+  type ExpectedWorktree,
+} from './worktree-evidence.ts';
 
 export interface FolderReading {
   path: string;
@@ -18,7 +24,7 @@ export interface FolderReading {
 }
 export type Removal =
   | { path: string; newest: number; session?: string }
-  | { path: string; repository: string };
+  | { path: string; repository: string; expected: ExpectedWorktree };
 
 function root(home: string, name: string) {
   const path = join(home, name);
@@ -183,21 +189,27 @@ export function removeFolder(
     )
       throw Error('invalid repository');
     if (inUse(home, active, path)) throw Error('worktree in use');
-    if (!found) {
-      // A previous remove may have committed but its reply was lost.
-      // Verify the clone and forget only this registration, if still there.
-      const list = workspaceGit(home, item.repository, [
+    const registration = () => {
+      const listing = workspaceGit(home, item.repository, [
         'worktree',
         'list',
         '--porcelain',
       ]);
-      if (
-        list.code ||
-        !list.stdout.startsWith('worktree ' + item.repository + '\n')
-      )
-        throw Error('unknown repository');
-      if (list.stdout.split('\n').includes('worktree ' + path)) {
+      if (listing.code) throw Error('unknown repository');
+      return {
+        current: worktreeIdentity(listing.stdout, item.repository, path),
+        listing,
+      };
+    };
+    if (!found) {
+      const { current, listing } = registration();
+      if (item.expected !== 'missing' || current !== 'missing')
+        throw Error('worktree changed');
+      // A previous remove may have committed but its reply was lost.
+      // Verify the clone and forget only this registration, if still there.
+      if (listing.stdout.split('\n').includes('worktree ' + path)) {
         const forgotten = workspaceGit(home, item.repository, [
+          ...cleanupGit,
           'worktree',
           'remove',
           '--',
@@ -225,16 +237,22 @@ export function removeFolder(
       !lstatSync(join(item.repository, '.git')).isDirectory()
     )
       throw Error('foreign worktree');
-    const status = workspaceGit(home, path, [
-      'status',
-      '--porcelain=v1',
-      '--untracked-files=all',
-    ]);
+    const { current } = registration();
+    if (
+      current === 'missing' ||
+      !item.expected ||
+      item.expected === 'missing' ||
+      current.branch !== item.expected.branch ||
+      current.head !== item.expected.head
+    )
+      throw Error('worktree changed');
+    const status = workspaceGit(home, path, cleanupStatus());
     if (status.code) throw Error('worktree unreadable');
     if (status.stdout) return { removed: false, dirty: true };
     const open = openPaths(run);
     if (!open || open(path)) throw Error('worktree open or unreadable');
     const removed = workspaceGit(home, item.repository, [
+      ...cleanupGit,
       'worktree',
       'remove',
       '--',

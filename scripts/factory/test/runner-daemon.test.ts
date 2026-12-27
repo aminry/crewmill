@@ -233,17 +233,18 @@ it('a refused first start does not hold unrelated scratch or block worktree remo
     scratch: [expect.not.objectContaining({ keep: 'a turn is running' })],
   });
   const item = {
+    expected: 'missing' as const,
     path: join(home, 'worktrees', 'unused'),
     repository: join(home, 'checkouts', 'repo'),
   };
   mkdirSync(item.repository, { recursive: true });
   const git = (...args: string[]) => workspaceGit(home, item.repository, args);
   expect(git('init', '-q').code).toBe(0);
-  expect(run({ version: 1, op: 'remove', item })).toEqual({ removed: true });
+  expect(run({ version: 2, op: 'remove', item })).toEqual({ removed: true });
   const unknown = join(home, 'checkouts', 'uninitialized');
   mkdirSync(unknown);
   expect(() =>
-    run({ version: 1, op: 'remove', item: { ...item, repository: unknown } }),
+    run({ version: 2, op: 'remove', item: { ...item, repository: unknown } }),
   ).toThrow('unknown repository');
 });
 
@@ -268,7 +269,8 @@ it('refuses an active, foreign, open or newly dirty linked worktree', () => {
     '--allow-empty',
   );
   git('worktree', 'add', '-q', '--detach', path, 'HEAD');
-  const item = { path, repository };
+  const head = workspaceGit(home, path, ['rev-parse', 'HEAD']).stdout.trim();
+  const item = { path, repository, expected: { head, branch: null } };
   const open = (file: string) => () => ({
     code: 0,
     stdout: 'n' + process.cwd() + '\nn' + file + '\n',
@@ -278,17 +280,59 @@ it('refuses an active, foreign, open or newly dirty linked worktree', () => {
     removeFolder(home, item, [join(path, 'child')], open(home)),
   ).toThrow('worktree in use');
   expect(() =>
-    removeFolder(home, { path, repository: other }, [], open(home)),
+    removeFolder(home, { ...item, repository: other }, [], open(home)),
   ).toThrow('foreign worktree');
   expect(() =>
     removeFolder(home, item, [], open(join(path, 'tracked'))),
   ).toThrow('worktree open');
+  const run = handler(home);
+  expect(() => run({ version: 1, op: 'remove', item })).toThrow(
+    'worktree removal requires version 2',
+  );
+  expect(existsSync(path)).toBe(true);
+  expect(() =>
+    removeFolder(home, { ...item, expected: 'missing' }, [], open(home)),
+  ).toThrow('worktree changed');
+  expect(workspaceGit(home, path, ['switch', '-c', 'new-branch']).code).toBe(0);
+  expect(() => removeFolder(home, item, [], open(home))).toThrow(
+    'worktree changed',
+  );
+  expect(workspaceGit(home, path, ['switch', '--detach']).code).toBe(0);
+  git(
+    '-c',
+    'user.name=t',
+    '-c',
+    'user.email=t@example.com',
+    'commit',
+    '-qm',
+    'second',
+    '--allow-empty',
+  );
+  expect(
+    workspaceGit(home, path, [
+      'checkout',
+      '--detach',
+      workspaceGit(home, repository, ['rev-parse', 'HEAD']).stdout.trim(),
+    ]).code,
+  ).toBe(0);
+  expect(() => removeFolder(home, item, [], open(home))).toThrow(
+    'worktree changed',
+  );
+  expect(workspaceGit(home, path, ['checkout', '--detach', head]).code).toBe(0);
+  const marker = join(home, 'monitor-ran');
+  const hook = join(home, 'monitor');
+  writeFileSync(hook, '#!/bin/sh\ntouch "' + marker + '"\n', { mode: 0o755 });
+  git('config', 'core.fsmonitor', hook);
   writeFileSync(join(path, 'late'), 'new');
   expect(removeFolder(home, item, [], open(home))).toEqual({
     removed: false,
     dirty: true,
   });
   expect(existsSync(join(path, 'late'))).toBe(true);
+  expect(existsSync(marker)).toBe(false);
+  rmSync(join(path, 'late'));
+  expect(removeFolder(home, item, [], open(home))).toEqual({ removed: true });
+  expect(existsSync(marker)).toBe(false);
 });
 
 it('a retry finishes an interrupted clone but refuses a different remote', () => {
@@ -755,6 +799,83 @@ it('a stop delivered before a delayed launch fences the key', () => {
   expect(existsSync(cache)).toBe(false);
   expect(existsSync(join(scratch, 'message'))).toBe(true);
 });
+
+it('queues a checked removal behind a worktree add at the same path', async () => {
+  const home = realpathSync(testTempDir('queue-'));
+  const repository = join(home, 'checkouts', 'repo');
+  const path = join(home, 'worktrees', 'same');
+  const bin = join(home, 'bin');
+  for (const dir of [repository, dirname(path), bin])
+    mkdirSync(dir, { recursive: true });
+  expect(workspaceGit(home, repository, ['init', '-q']).code).toBe(0);
+  expect(
+    workspaceGit(home, repository, [
+      '-c',
+      'user.name=test',
+      '-c',
+      'user.email=t@example.com',
+      'commit',
+      '-qm',
+      'base',
+      '--allow-empty',
+    ]).code,
+  ).toBe(0);
+  const release = join(home, 'release-add');
+  const marker = join(home, 'adding');
+  // Pause before git creates the path. An overlapping remove would report success.
+  writeFileSync(
+    join(bin, 'git'),
+    `#!/bin/sh
+if [ "$4" = add ]; then
+  touch "$2/../../adding"
+  for i in $(seq 1 300); do
+    if [ -f "$2/../../release-add" ]; then break; fi
+    sleep .02
+  done
+fi
+PATH=\${PATH#*:} exec git "$@"
+`,
+    { mode: 0o755 },
+  );
+  const server = serve(home);
+  await once(server, 'listening');
+  async function request(fields: object) {
+    const socket = createConnection(join(home, 'runner.sock'));
+    socket.end(JSON.stringify({ version: 1, ...fields }) + '\n');
+    let reply = '';
+    for await (const data of socket) reply += data;
+    return JSON.parse(reply);
+  }
+  try {
+    const add = request({
+      op: 'git',
+      cwd: repository,
+      args: ['worktree', 'add', '--detach', path, 'HEAD'],
+    });
+    await vi.waitFor(() => expect(existsSync(marker)).toBe(true), {
+      timeout: 5000,
+    });
+    const remove = request({
+      version: 2,
+      op: 'remove',
+      item: { path, repository, expected: 'missing' },
+    });
+    expect(
+      await Promise.race([
+        remove.then(() => 'removed'),
+        request({ op: 'hello' }).then(() => 'hello'),
+      ]),
+    ).toBe('hello');
+    writeFileSync(release, '');
+    expect(await add).toMatchObject({ result: { code: 0 } });
+    expect(await remove).toHaveProperty('error');
+    expect(existsSync(path)).toBe(true);
+  } finally {
+    writeFileSync(release, '');
+    server.close();
+    await once(server, 'close');
+  }
+}, 20000);
 
 it.each(['git', 'work'])(
   'serves poll, signal and relay reset during %s',

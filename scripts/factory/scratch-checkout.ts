@@ -1,5 +1,6 @@
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
+import { cleanupGit } from './worktree-evidence.ts';
 import type { Runner } from './runner.ts';
 
 // Cached tracking refs alone cannot prove a push. Check each local tip against
@@ -10,8 +11,7 @@ export function checkoutHold(folder: string, run: Runner): string | null {
       'git',
       [
         '--no-replace-objects',
-        '-c',
-        'core.fsmonitor=false',
+        ...cleanupGit,
         '-c',
         'core.hooksPath=/dev/null',
         '-C',

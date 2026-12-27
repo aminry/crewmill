@@ -9,12 +9,22 @@ import {
   lstatSync,
   writeFileSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { parse } from 'yaml';
-import { contractDue, reserveContract } from '../contract-priority.ts';
+import {
+  contractDue,
+  reserveContract,
+  startGate,
+  suiteGate,
+  saveWaits,
+  builderWaits,
+  retryDue,
+  builderWaitLine,
+} from '../contract-priority.ts';
 import { MARKER, MARKER_TEXT, ensureScratchRoot } from '../scratch.ts';
 import { homedir } from 'node:os';
 import {
@@ -1006,6 +1016,179 @@ describe('a pass', () => {
       .map((name) =>
         readFileSync(join(root, CONTRACT_RUNS_LOGS, name), 'utf8'),
       );
+
+  const heldOffer = { role: 'backend-a', issue: '42', since: 0, urgent: false };
+  test.each(['{', 'null', '[]', 'false', '{"bad":null}', '{"bad":[false]}'])(
+    'invalid wait data %s cannot stop either lane or the next builder pass',
+    (raw) => {
+      const file = join(root, 'contract-builders.json');
+      writeFileSync(file, raw);
+      expect(builderWaitLine(root, root, new Date(0))).toBeNull();
+      expect(builderWaits(root, root)).toEqual([]);
+      suiteGate(root, () => new Date(0))!();
+      saveWaits(root, root, [heldOffer], 0);
+      expect(builderWaits(root, root)).toEqual([heldOffer]);
+    },
+  );
+
+  test('malformed offers are dropped without losing a sibling or dispatching its work', () => {
+    const sibling = join(root, 'other');
+    writeFileSync(
+      join(root, 'contract-builders.json'),
+      JSON.stringify({
+        [root]: [
+          null,
+          { ...heldOffer, issue: 'bad' },
+          { ...heldOffer, role: 42 },
+          { ...heldOffer, since: 'today' },
+          { ...heldOffer, until: 'later' },
+          { ...heldOffer, urgent: 'true' },
+        ],
+        [sibling]: [heldOffer],
+      }),
+    );
+    expect(builderWaits(root, root)).toEqual([]);
+    expect(retryDue(root, root, scratch, 0)).toBe(false);
+    expect(retryDue(root, sibling, scratch, 0)).toBe(true);
+    saveWaits(root, root, [{ ...heldOffer, issue: '43' }], 0);
+    saveWaits(root, root, [], 0);
+    expect(builderWaits(root, sibling)).toEqual([heldOffer]);
+    expect(builderWaits(root, root)).toEqual([]);
+  });
+
+  test('handoff write failure after the suite preserves its result, success status and turn cleanup', () => {
+    switchOn();
+    markScratch();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.onTest = () => {
+      saveWaits(root, root, [heldOffer], 0);
+      mkdirSync(join(root, 'contract-builders.json.new'));
+      return 0;
+    };
+    const attempt = pass();
+    expect(attempt.lines.join(' ')).toContain(
+      'could not record the builder handoff',
+    );
+    expect(testRuns()).toHaveLength(1);
+    expect(contractProblem(readContractState(root), HEAD)).toBeNull();
+    expect(
+      statuses().some(
+        (call) =>
+          call.args.includes('state=success') &&
+          call.args.includes('context=Contract runs'),
+      ),
+    ).toBe(true);
+    expect(contractDue(scratch)).toBe(false);
+    expect(existsSync(join(root, TURN_LOCK))).toBe(false);
+    expect(existsSync(join(root, 'contract-start.lock'))).toBe(false);
+  });
+
+  test.each([true, false])(
+    'a live refusal renews an expired launch window and retains age across slots (urgent %s)',
+    (urgent) => {
+      let now = 12 * 60_000 + 10_000;
+      const clock = () => new Date(now);
+      const offer = { ...heldOffer, urgent };
+      const end = suiteGate(root, clock)!;
+      saveWaits(root, root, [offer], now);
+      end();
+      expect(suiteGate(root, clock)).toBeNull();
+      now += 90_000;
+      const next = suiteGate(root, clock)!;
+      try {
+        saveWaits(
+          root,
+          root,
+          [{ ...offer, role: 'backend-b', since: now }],
+          now,
+        );
+        expect(builderWaits(root, root)).toEqual([
+          { ...offer, role: 'backend-b' },
+        ]);
+        now = 17 * 60_000;
+      } finally {
+        next();
+      }
+      expect(builderWaits(root, root)[0]?.until).toBe(now + 90_000);
+      expect(suiteGate(root, clock)).toBeNull();
+      now += 90_000;
+      suiteGate(root, clock)!();
+    },
+  );
+
+  test('an abandoned priority request releases the queue after 16 minutes 30 seconds', () => {
+    saveWaits(root, root, [{ ...heldOffer, urgent: true }], 0);
+    expect(suiteGate(root, () => new Date(15 * 60_000))).toBeNull();
+    suiteGate(root, () => new Date(16 * 60_000 + 30_000))!();
+  });
+
+  test('unreadable start markers fail closed and dead owners are reclaimable in both directions', () => {
+    const suite = join(root, 'contract-start.lock');
+    const marker = join(
+      root,
+      'contract-builder-' +
+        createHash('sha256').update(root).digest('hex') +
+        '.lock',
+    );
+    const stale = JSON.stringify({ pid: 2147483647, start: 'dead' });
+    saveWaits(root, root, [heldOffer], 0);
+    mkdirSync(suite);
+    writeFileSync(join(suite, 'owner'), 'broken');
+    expect(startGate(root)).toBeNull();
+    expect(retryDue(root, root, scratch, 0)).toBe(false);
+    writeFileSync(join(suite, 'owner'), stale);
+    expect(retryDue(root, root, scratch, 0)).toBe(true);
+    startGate(root)!();
+    mkdirSync(marker);
+    writeFileSync(join(marker, 'owner'), 'broken');
+    expect(suiteGate(root, () => new Date(0))).toBeNull();
+    writeFileSync(join(marker, 'owner'), stale);
+    suiteGate(root, () => new Date(0))!();
+    startGate(root)!();
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(suite)).toBe(false);
+  });
+
+  test('a held advisory reservation still makes the lane check the installation handoff', () => {
+    switchOn();
+    markScratch();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    const signal = reserveContract(scratch, 'pulls');
+    const launch = startGate(root)!;
+    try {
+      const messages = pass().lines.join(' ');
+      expect(messages).toContain('priority lock is busy or unreadable');
+      expect(messages).toContain('yielding this turn');
+      expect(testRuns()).toHaveLength(0);
+      expect(contractDue(scratch)).toBe(true);
+    } finally {
+      launch();
+      signal();
+    }
+    expect(pass().ok).toBe(true);
+    expect(testRuns()).toHaveLength(1);
+  });
+
+  test('a suite yields to a launch already inside the shared start gate and retries on the next pass', () => {
+    switchOn();
+    markScratch();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    const first = startGate(root, join(root, 'first'))!;
+    const release = startGate(root, join(root, 'second'))!;
+    first();
+    try {
+      expect(pass().lines.join(' ')).toContain('yielding this turn');
+      expect(testRuns()).toHaveLength(0);
+      expect(contractDue(scratch)).toBe(false);
+    } finally {
+      release();
+    }
+    expect(pass().ok).toBe(true);
+    expect(testRuns()).toHaveLength(1);
+  });
 
   test.each(['held', 'unreadable'])(
     'a %s priority signal cannot end a lane pass or bypass its suite',

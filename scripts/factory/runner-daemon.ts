@@ -410,7 +410,11 @@ export function handler(
   }
   let pauseStartsUntil = 0;
   function handle(r: Request): unknown {
-    if (r.version !== 1) throw Error('runner requires version 1');
+    // Older runners ignore extra item fields. Require a distinct wire
+    // version so they cannot execute an unchecked worktree removal.
+    if (r.op === 'remove' && 'repository' in r.item) {
+      if (r.version !== 2) throw Error('worktree removal requires version 2');
+    } else if (r.version !== 1) throw Error('runner requires version 1');
     const { blocks, bavail } = statfsSync(home);
     const usedPct = 100 * (1 - bavail / blocks);
     switch (r.op) {
@@ -746,6 +750,7 @@ export function serve(home: string) {
     Number(process.env.RUNNER_BUDGET_GB ?? 50),
     background,
   );
+  // Worktree add and removal share this queue until the worker replies.
   // A launch must not acquire a cache path between the ownership check and eviction.
   // Relay reset only touches relay.sock and must beat the SSH timeout.
   let tail = Promise.resolve();

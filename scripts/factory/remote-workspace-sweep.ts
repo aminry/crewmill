@@ -1,6 +1,7 @@
 // The installation owns the records and retention policy. A runner reports
 // observations only. Its paths are never opened on the installation.
 import { basename, dirname, join } from 'node:path';
+import { cleanupStatus, worktreeIdentity } from './worktree-evidence.ts';
 import { names } from './scratch-tree.ts';
 import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
 import { readInstallationSettings } from './runtime/settings.ts';
@@ -123,19 +124,30 @@ export function remoteCandidates(
               '..',
             );
             if (dirname(repository) !== root) throw Error('invalid repository');
-            if (git('status', '--porcelain=v1', '--untracked-files=all')) {
+            if (git(...cleanupStatus())) {
               keep('uncommitted changes');
               continue;
             }
-            const head = git('rev-parse', 'HEAD');
-            if (!/^[0-9a-f]{40,64}$/.test(head)) throw Error('invalid head');
+            const expected = worktreeIdentity(
+              git('worktree', 'list', '--porcelain'),
+              repository,
+              path,
+            );
+            if (
+              expected === 'missing' ||
+              git('rev-parse', 'HEAD') !== expected.head
+            )
+              throw Error('invalid head');
             candidates.push({
               key,
-              print: JSON.stringify([repository, head]),
+              print: JSON.stringify([repository, expected]),
               remove() {
-                if (owners()(path) || git('rev-parse', 'HEAD') !== head)
+                if (
+                  owners()(path) ||
+                  git('rev-parse', 'HEAD') !== expected.head
+                )
                   throw Error('now owned or changed');
-                if (host.remove({ path, repository }) === 'dirty')
+                if (host.remove({ path, repository, expected }) === 'dirty')
                   throw Error('worktree became dirty');
               },
             });
