@@ -82,6 +82,31 @@ On the factory Mac, bursts of other sessions' work ran a contract test's childre
 To judge another clock-bounded job, use the same sampler rather than the load average: it costs a tenth of one core, and a gap in its samples counts as a stall.
 Keep its slices as long as a test child's own bursts of work: macOS runs a thread that mostly sleeps ahead of busy ones, and 20 ms slices read 1.0x while a busy loop ran 2.9x slower and the tests' own children 1.7x, where 300 ms slices read 2.2x.
 
+## Separate a contract child's startup from the work it waits for
+
+When a watch and a dry hook slow down together, measure each from the parent's call to the child's first instruction, through imports, then through dispatch and exit (issue 581).
+The watch starts more commands of its own, so its elapsed time includes their waits.
+The contract reporter sees only direct children, and the host pace sampler measures CPU work.
+
+On one Mac with Node 24.22.3, the same queue tree and project revision gave these wall times in milliseconds for one worker alone and the mean of six simultaneous one-worker runs.
+Each run selected just these three cases and used the original deadlines and assertions.
+
+| Case | Alone | Concurrent | Where the extra time went |
+| --- | ---: | ---: | --- |
+| Plain push watch | 1887 | 2958 | Synchronous commands inside the watch added 422 ms, including 281 ms in Git. |
+| Routed check selection | 2907 | 4283 | Across three watches the commands added 995 ms, including 699 ms in Git. |
+| First dry hook refusal | 559 | 830 | The direct child added 95 ms, including 73 ms importing the hook module graph. |
+
+The direct children reached a CommonJS preload in 19 to 21 ms alone and 21 to 29 ms under contention.
+The dry hook's remaining test time includes fixture setup outside the child.
+All cases passed, so these measurements locate the slowdown under contention but leave the original timeout unresolved.
+
+To repeat this in a scratch checkout, add a local `--require` probe to the tested Node argument lists, since a fixture can replace the environment.
+Record the parent launch and preload entry with the same wall clock, then use elapsed time inside the child for the end of dynamic import and process exit.
+Time synchronous child_process calls in the preload and call `syncBuiltinESMExports()` before the CLI imports them.
+Count only the outer call when one API delegates to another, and log only durations and command categories.
+Compare the same cases with the same compile cache state, keeping fixture setup outside the direct child measurement.
+
 ## Keep the reason a child command failed
 
 Put the child's own last line of error output in the error a command reports, and remove scratch folders so that a failed removal cannot replace the body's error.
