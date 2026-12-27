@@ -23,6 +23,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { handler } from '../runner-daemon.ts';
 import { inspectFolders, removeFolder } from '../runner-folders.ts';
+import { exampleProjectCheckout } from '../../testing/example-project.ts';
 import { HANDOVER_DIR } from '../seat-state.ts';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -446,6 +447,83 @@ test('doctor saves only untracked leftovers at an exact merged head and rechecks
       'utf8',
     ),
   ).toBe('keep these bytes');
+});
+
+test('shared runner scratch keeps disabled project handovers and fails closed on unreadable notes', () => {
+  const f = fixture();
+  const program = join(f.base, 'current');
+  const checkout = join(f.install, 'other', 'product');
+  const runner = join(f.base, 'runner');
+  const programDir = 'private/notes';
+  exampleProjectCheckout(checkout, (settings) => {
+    (settings.product as Record<string, unknown>).programDir = programDir;
+  });
+  const notes = join(checkout, programDir, HANDOVER_DIR);
+  const handover = join(notes, 'seat.md');
+  for (const dir of [join(program, HANDOVER_DIR), notes])
+    mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(f.install, 'projects.json'),
+    JSON.stringify({
+      version: 1,
+      projects: [
+        { id: 'other', repo: 'example/other', home: 'other', enabled: false },
+        { id: 'first', repo: 'example/first', home: '.', enabled: true },
+      ],
+    }),
+  );
+  writeInstallationSettings(f.install, {
+    runtime: 'standalone',
+    hosts: [
+      {
+        name: 'build-1',
+        ssh: 'runner@build-1.example',
+        maxTurns: 2,
+        roles: ['review'],
+        providers: ['claude'],
+      },
+    ],
+  });
+  const paused = join(runner, 'scratch', 'paused');
+  const unused = join(runner, 'scratch', 'unused');
+  for (const path of [paused, unused]) mkdirSync(path, { recursive: true });
+  const dispatch = handler(runner);
+  const evidence = () => ({
+    code: 0,
+    stdout: 'n' + process.cwd() + '\n',
+    stderr: '',
+  });
+  const pass = () =>
+    f.pass({
+      program,
+      runtime: f.runtime,
+      remoteCall: () => (req) => {
+        if (req.op === 'scratch') return inspectFolders(runner, [], evidence);
+        if (req.op === 'remove')
+          return removeFolder(runner, req.item, [], evidence);
+        return dispatch(req);
+      },
+    });
+  writeFileSync(handover, 'Resume from ' + paused);
+  expect(pass()).toBe('dry');
+  expect(
+    f.logs.some(
+      (line) => line.includes(paused) && line.includes('current handover'),
+    ),
+  ).toBe(true);
+  expect(
+    f.logs.some((line) => line.includes(unused) && line.includes('listed')),
+  ).toBe(true);
+  expect(pass()).toBe('swept');
+  expect(existsSync(paused)).toBe(true);
+  expect(existsSync(unused)).toBe(false);
+  writeFileSync(handover, 'done');
+  expect(pass()).toBe('swept');
+  rmSync(handover);
+  mkdirSync(handover);
+  expect(pass()).toBe('swept');
+  expect(existsSync(paused)).toBe(true);
+  expect(f.logs.join('\n')).toContain('unavailable');
 });
 
 test('the daily pass lists first, rechecks records and handovers, then removes only unchanged runner folders', () => {

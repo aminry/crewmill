@@ -157,14 +157,13 @@ export function removeFolder(
         'worktree',
         'list',
         '--porcelain',
-        '-z',
       ]);
       if (
         list.code ||
-        !list.stdout.startsWith('worktree ' + item.repository + '\0')
+        !list.stdout.startsWith('worktree ' + item.repository + '\n')
       )
         throw Error('unknown repository');
-      if (list.stdout.split('\0').includes('worktree ' + path)) {
+      if (list.stdout.split('\n').includes('worktree ' + path)) {
         const forgotten = workspaceGit(home, item.repository, [
           'worktree',
           'remove',

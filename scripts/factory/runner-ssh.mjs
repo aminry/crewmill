@@ -67,6 +67,7 @@ if (process.env.SSH_ORIGINAL_COMMAND === 'false') {
           { stdio: 'ignore', timeout: 5000 },
         ).status === 0,
       git: run('git', ['--version']).status === 0,
+      lsof: run('lsof', ['-v'], { stdio: 'ignore' }).status === 0,
       pnpm: run('pnpm', ['--version']).status === 0,
       installed: existsSync(current),
     }),

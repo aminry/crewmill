@@ -27,7 +27,12 @@
 //     (`crewmill workspace-sweep release <workspace>`), and then its changes
 //     are saved under `kept-changes/` in the installation home first;
 //   - one summary line to the lead only when something was removed or archived.
-import { projectHome, readRegistry, registryPath } from './projects.ts';
+import {
+  projectCheckout,
+  projectHome,
+  readRegistry,
+  registryPath,
+} from './projects.ts';
 import { holds } from './workspace-holds.ts';
 import { createHash } from 'node:crypto';
 import {
@@ -53,6 +58,8 @@ import type { Check } from './setup/step.ts';
 
 import { sharedRoot } from './log.ts';
 import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
+import { loadProjectSnapshot } from './project-file.ts';
+import { programDirectory } from './product.ts';
 import { currentHandovers } from './sweep.ts';
 import { remoteCandidates } from './remote-workspace-sweep.ts';
 import { settleLeftWorkspace } from './runtime/standalone/archive.ts';
@@ -1153,6 +1160,27 @@ const strings = (value: unknown): Record<string, string> =>
       )
     : {};
 
+// Every listed project can leave an idle session's work in the same runner
+// scratch root, even when a project is now disabled. Read fresh at removal.
+function installationHandovers(deps: WorkspaceSweepDeps) {
+  if (!deps.program) throw Error('missing handover directory');
+  const root = homeOf(deps);
+  const registry = readRegistry(root);
+  if (!registry && existsSync(registryPath(root)))
+    throw Error('unreadable registry');
+  const texts = [currentHandovers(deps.program, deps.paths.root)];
+  for (const entry of registry?.projects ?? []) {
+    const home = projectHome(root, entry);
+    if (home === deps.paths.root) continue;
+    const checkout = projectCheckout(root, entry);
+    const { config } = loadProjectSnapshot(checkout);
+    const program = programDirectory({}, checkout, config.product.programDir);
+    if (!program) throw Error('missing project program');
+    texts.push(currentHandovers(program, home));
+  }
+  return texts.join('\n');
+}
+
 /** The sweep's pass on an installation set to `standalone` (workspaceSweep dispatches here). */
 export function standaloneWorkspaceSweep(
   deps: WorkspaceSweepDeps,
@@ -1215,10 +1243,7 @@ export function standaloneWorkspaceSweep(
     now,
     deps.out,
     deps.remoteCall,
-    () => {
-      if (!deps.program) throw Error('no handover directory');
-      return currentHandovers(deps.program, deps.paths.root);
-    },
+    () => installationHandovers(deps),
   );
   const prior = fresh ? strings(state.remote) : {};
   const would = (one: Candidate) =>

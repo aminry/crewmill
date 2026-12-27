@@ -60,6 +60,7 @@ function machine() {
     node: '24.0.0',
     scheduler: true,
     git: true,
+    lsof: true,
     pnpm: true,
     installed: true,
   };
@@ -153,6 +154,11 @@ test('doctor names each missing manual step, reports the disk thresholds and nev
   facts.forced = 'wrong';
   expect(check().install).toBe(false);
   facts.forced = 'default';
+  facts.lsof = false;
+  const missing = check();
+  expect(missing).toMatchObject({ ok: false, install: false });
+  expect(missing.lines.join(' ')).toContain('lsof');
+  facts.lsof = true;
   facts.installed = false;
   expect(check()).toMatchObject({ install: true, ok: false });
   facts.installed = true;

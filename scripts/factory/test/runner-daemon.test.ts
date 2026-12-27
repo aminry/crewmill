@@ -65,6 +65,10 @@ it('adopts a live turn and refuses stale starts', async () => {
   const home = realpathSync(testTempDir('run-'));
   const folder = join(home, 'sessions', 'abc', 'turns', '2');
   const stdin = join(folder, 'input');
+  const busy = join(home, 'scratch', 'busy');
+  const other = join(home, 'scratch', 'idle');
+  const cwd = join(busy, 'nested');
+  for (const dir of [cwd, other]) mkdirSync(dir, { recursive: true });
   const launch = {
     session: 'abc',
     n: 2,
@@ -73,7 +77,7 @@ it('adopts a live turn and refuses stale starts', async () => {
     files: [{ path: stdin, text: '' }],
     command: process.execPath,
     args: ['-e', 'setInterval(()=>{},1000)', stdin],
-    cwd: home,
+    cwd,
     variables: {},
     turnVariables: {},
     provider: Object.keys(STANDALONE_ADAPTERS)[0]!,
@@ -128,6 +132,16 @@ it('adopts a live turn and refuses stale starts', async () => {
     daemon = boot();
     expect(await start()).toEqual({ pid: first.pid, running: true });
     const again = handler(home, 100);
+    const { scratch } = again({ version: 1, op: 'scratch' }) as ReturnType<
+      typeof inspectFolders
+    >;
+    expect(scratch.find((entry) => entry.path === busy)?.keep).toBe(
+      'a turn is running',
+    );
+    expect(scratch.some((entry) => entry.path === other)).toBe(true);
+    expect(scratch.find((entry) => entry.path === other)?.keep).not.toBe(
+      'a turn is running',
+    );
     appendFileSync(join(folder, 'output.jsonl'), 'abc');
     const turn = { session: 'abc', n: 2 };
     expect(again({ version: 1, op: 'leaders', session: 'abc' })).toContain(
@@ -217,6 +231,11 @@ it('a refused first start does not hold unrelated scratch or block worktree remo
   const git = (...args: string[]) => workspaceGit(home, item.repository, args);
   expect(git('init', '-q').code).toBe(0);
   expect(run({ version: 1, op: 'remove', item })).toEqual({ removed: true });
+  const unknown = join(home, 'checkouts', 'uninitialized');
+  mkdirSync(unknown);
+  expect(() =>
+    run({ version: 1, op: 'remove', item: { ...item, repository: unknown } }),
+  ).toThrow('unknown repository');
 });
 
 it('refuses an active, foreign, open or newly dirty linked worktree', () => {

@@ -1433,7 +1433,7 @@ The list is `hosts` in `installation-settings.json`, checked against `runtime/in
 
 #### Installing a remote runner
 
-1. As the operator, use a dedicated non-root account on a Linux or macOS host with Git, Node 24 and pnpm on its non-interactive SSH PATH.
+1. As the operator, use a dedicated non-root account on a Linux or macOS host with Git, Node 24, pnpm and lsof on its non-interactive SSH PATH.
    On Linux check `systemctl --user show --property=Version` as that account, and on macOS sign in to the account's desktop for its launchd domain.
    The installer uses the user scheduler without sudo.
    Check the host's SSH policy with its operator first.

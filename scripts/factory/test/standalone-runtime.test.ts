@@ -2191,6 +2191,7 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     const recent = join(scratch, 'recent');
     const checkout = join(scratch, 'checkout');
     const lines: string[] = [];
+    let dirtyAtRemoval = false;
     const candidates = remoteCandidates(
       t.home,
       t.store,
@@ -2207,7 +2208,9 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
                 { path: checkout, newest: 0, keep: 'holds a git checkout' },
               ],
             }
-          : invoke(req),
+          : req.op === 'remove' && dirtyAtRemoval
+            ? { removed: false, dirty: true }
+            : invoke(req),
       () => '',
     );
     expect(candidates.map((one) => JSON.parse(one.key)[1])).toEqual([
@@ -2248,6 +2251,10 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     expect(
       spawnSync('git', ['-C', orphan, 'switch', '--detach', oldHead]).status,
     ).toBe(0);
+    dirtyAtRemoval = true;
+    expect(remove).toThrow('worktree became dirty');
+    expect(existsSync(orphan)).toBe(true);
+    dirtyAtRemoval = false;
     remove();
     expect(existsSync(orphan)).toBe(false);
     expect(existsSync(dirty)).toBe(true);
