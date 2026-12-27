@@ -270,6 +270,7 @@ export function createFirstWorkStep(
         {
           name: 'first work',
           ok: true,
+          result: { needsWork: facts.openTasks.length === 0 },
           lines: [
             facts.openTasks.length
               ? `open task issues: ${facts.openTasks.length}`
