@@ -92,6 +92,7 @@ import { testTempDir } from '../../testing/temp-dir.ts';
 
 import { saveSeatState } from '../seat-state.ts';
 import { REVIEW_LABEL, REVIEW_ROLLOUT } from '../review-request.ts';
+import { Router } from '../router.ts';
 import { collectUsage } from '../usage.ts';
 
 vi.mock('../project.ts', async (importOriginal) => {
@@ -124,6 +125,18 @@ vi.mock('../project.ts', async (importOriginal) => {
     },
   };
 });
+
+function activeOutcomes(providers: Record<string, { ceilingPct: number }>) {
+  const previous = USAGE_POLICY.routingPolicy;
+  USAGE_POLICY.routingPolicy = {
+    ...previous,
+    outcomes: { mode: 'on', providers },
+  };
+  return () => {
+    if (previous === undefined) delete USAGE_POLICY.routingPolicy;
+    else USAGE_POLICY.routingPolicy = previous;
+  };
+}
 
 afterEach(() => {
   vi.mocked(hostReadings).mockReset();
@@ -836,6 +849,103 @@ describe('starts follow project account capacity', () => {
         expect(text(t.out)).toContain(
           'every account with room projects over target',
         );
+    },
+  );
+
+  test('active routing launches and charges the selected account, and can defer a start', () => {
+    const restore = activeOutcomes({
+      claude: { ceilingPct: 0 },
+      antigravity: { ceilingPct: 0 },
+    });
+    try {
+      const debit = vi.spyOn(Router.prototype, 'started');
+      const t = setup({ events: [ready(4100)] });
+      t.deps.routes = ROUTES;
+      weeklyBudget(t.home, 40, 40);
+      recycle(t.deps, t.state);
+      const selected = ROUTES['backend-a']!.find(
+        (entry) => entry.provider === 'codex',
+      )!;
+      expect(runs(t.calls).map((call) => flag(call, '--provider'))).toEqual([
+        'codex/' + selected.model,
+      ]);
+      expect(debit).toHaveBeenCalledWith(
+        'backend-a',
+        expect.objectContaining({ entry: selected, account: 'codex' }),
+        'collector:recycle',
+      );
+      expect(
+        current(t.deps.paths).subjects['route:backend-a']?.fields.account,
+      ).toBe('codex');
+      debit.mockClear();
+      const blocked = setup({ events: [ready(4100)] });
+      recycle(blocked.deps, blocked.state);
+      expect(debit).not.toHaveBeenCalled();
+      expect(runs(blocked.calls)).toHaveLength(0);
+      expect(text(blocked.out)).toContain('within ceilings');
+      expect(
+        current(blocked.deps.paths).subjects['route:backend-a'],
+      ).toBeUndefined();
+    } finally {
+      restore();
+    }
+  });
+
+  test('active routing launches the role default and defers a limited first choice', () => {
+    const restore = activeOutcomes({});
+    try {
+      const t = setup({ events: [ready(4100)] });
+      // No backend-a route, but the reviewed default mode is still listed.
+      t.deps.routes = { 'backend-b': [SONNET] };
+      recycle(t.deps, t.state);
+      expect(runs(t.calls)).toHaveLength(1);
+      expect(text(t.out)).not.toContain('within ceilings');
+      const unreviewed = setup({ events: [ready(4100)] });
+      unreviewed.deps.routes = {};
+      recycle(unreviewed.deps, unreviewed.state);
+      expect(runs(unreviewed.calls)).toHaveLength(0);
+      expect(text(unreviewed.out)).toContain(
+        'provider is not in the reviewed list',
+      );
+      const limited = setup({ events: [ready(4100)] });
+      const pick = Router.prototype.builderRoute;
+      vi.spyOn(Router.prototype, 'builderRoute').mockImplementation(function (
+        this: Router,
+        role,
+        margin,
+      ) {
+        const route = pick.call(this, role, margin);
+        return route?.entry ? { ...route, room: false } : route;
+      });
+      recycle(limited.deps, limited.state);
+      expect(runs(limited.calls)).toHaveLength(0);
+      expect(text(limited.out)).toContain('limited route');
+    } finally {
+      restore();
+    }
+  });
+
+  test.each([true, false])(
+    'only local linked pull paths narrow evidence (foreign %s)',
+    (foreign) => {
+      const t = setup({
+        events: [
+          ready(4100),
+          {
+            subject: 'pr:900',
+            state: 'closed',
+            fields: {
+              fixedIssues: [4100],
+              foreign_head: foreign,
+              routingPaths: ['api'],
+            },
+          },
+        ],
+      });
+      recycle(t.deps, t.state);
+      expect(text(t.out)).toContain(
+        foreign ? 'paths unknown' : 'matching paths',
+      );
     },
   );
 
@@ -4051,6 +4161,7 @@ describe('the task runner starts nothing', () => {
       });
       recycle(t.deps, t.state);
       expect(runs(t.calls)).toEqual([]);
+      expect(text(t.out).includes('outcomes dry issue 4100:')).toBe(attempted);
       expect(text(t.out).includes('route: backend-a:')).toBe(attempted);
     },
   );
@@ -4380,6 +4491,24 @@ describe('the task runner starts nothing', () => {
     expect(text(t.out)).toContain(
       'not started: backend-b: 1 builder sessions run, the builder limit is 1 (maxBuilderSessions)',
     );
+  });
+
+  test('an active policy compares a handover once in dry mode and keeps its destination', () => {
+    const restore = activeOutcomes({ claude: { ceilingPct: 0 } });
+    try {
+      const t = revivalTick([], { events: [] });
+      recycle(t.deps, t.state);
+      expect(runs(t.calls).map((call) => flag(call, '--provider'))).toEqual([
+        SONNET.provider + '/' + SONNET.model,
+      ]);
+      const lines = t.out.filter((line) =>
+        line.startsWith('route: backend-a:'),
+      );
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('outcomes dry issue 4099:');
+    } finally {
+      restore();
+    }
   });
 
   test.each([false, true])(
