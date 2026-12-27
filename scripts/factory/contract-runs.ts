@@ -44,7 +44,9 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { loadavg } from 'node:os';
 import { join } from 'node:path';
+import { reserveContract } from './contract-priority.ts';
 import { createHash } from 'node:crypto';
 import {
   paceSummary,
@@ -54,7 +56,7 @@ import {
   type StartPace,
 } from './host-pace.ts';
 import type { Runner, RunResult } from './runner.ts';
-import { LockBusyError, takeLock, withLock, type LockOptions } from './lock.ts';
+import { LockBusyError, takeLock, type LockOptions } from './lock.ts';
 import { forkHold, readComments } from './fork-release.ts';
 import type { Project } from './project-types.ts';
 import { FACTORY, G6_NAME } from './project.ts';
@@ -180,7 +182,7 @@ export interface HeadRecord {
    */
   projectReruns?: Record<
     string,
-    { from: string; to: string; at: string; count?: number }
+    { from: string; to: string; at: string; count?: number; log?: string }
   >;
   at: string;
 }
@@ -193,7 +195,28 @@ export interface ForkHoldRecord {
   hold: string | null;
 }
 
+interface ContractAttempt {
+  head: string;
+  context: string;
+  log: string;
+  start: string;
+  end: string;
+  /** One-minute load at test start, or at staging if setup failed. */
+  load1: number;
+  /** Wall time divided by CPU time over the slowest measured stretch. */
+  slowest: number | null;
+  /** Failed tests eligible for the existing starvation policy. */
+  starved: boolean;
+  state: 'failed' | 'passed';
+  rerunOf?: string;
+  rerunKind?: 'starved' | 'project';
+}
+
 export interface ContractState {
+  /** Last 250 suites on this lane, including attempts before a final result. */
+  runs?: ContractAttempt[];
+  /** Approved heads and queue drafts seen on the last successful list. */
+  landings?: Record<string, { subject: string; since: string }>;
   version: 1;
   heads: Record<string, HeadRecord>;
   /**
@@ -645,6 +668,53 @@ export function contractForksLine(root: string): string | null {
   return `Contract runs: ${held} fork pull request${held === 1 ? '' : 's'} held for G6 and the lead's release${untracked ? `; ${untracked} more past the ${FORK_TRACK_LIMIT} newest wait untracked` : ''}`;
 }
 
+/** The last listing of heads close to landing and the two lanes' recent suites. */
+export function contractWaitLine(root: string, now: Date): string | null {
+  if (!existsSync(join(root, CONTRACT_RUNS_SWITCH))) return null;
+  const lanes = [readContractState(root), readContractState(root, 'queue')];
+  const waits = lanes
+    .flatMap((state) =>
+      Object.entries(state.landings ?? {}).flatMap(([head, landing]) => {
+        const record = state.heads[head];
+        if (record?.held) return [];
+        if (record && Array.isArray(record.contexts) && record.results) {
+          const failed = record.contexts.some(
+            (context) => record.results[context]?.state === 'failed',
+          );
+          if (failed || recordComplete(record)) return [];
+        }
+        if (!landing || !/^(pr|queue):[1-9]\d*$/.test(landing.subject))
+          return [];
+        const since = Date.parse(landing.since);
+        return Number.isFinite(since)
+          ? [{ subject: landing.subject, since }]
+          : [];
+      }),
+    )
+    .sort((a, b) => a.since - b.since);
+  const runs = lanes.flatMap((state) =>
+    Array.isArray(state.runs)
+      ? state.runs.filter((run) => run && typeof run.start === 'string')
+      : [],
+  );
+  if (!waits.length && !runs.length) return null;
+  const first = waits[0];
+  const wait = first
+    ? `${waits.length} waiting, longest ${first.subject} for ${Math.max(0, Math.floor((now.getTime() - first.since) / 60000))} min`
+    : 'none waiting';
+  const loaded = runs
+    .sort((a, b) => Date.parse(b.start) - Date.parse(a.start))
+    .filter(
+      (run) =>
+        Number.isFinite(run.load1) &&
+        run.load1 >= 25 &&
+        Number.isFinite(run.slowest),
+    )
+    .slice(0, 20);
+  const retries = runs.filter((run) => run.rerunKind === 'starved').length;
+  return `Contract runs: ${wait}; ${retries} starvation rerun${retries === 1 ? '' : 's'} in ${runs.length} retained runs; ${loaded.filter((run) => run.starved).length} of ${loaded.length} starved at load >= 25`;
+}
+
 /** The fork pull requests a pass tracks: the FORK_TRACK_LIMIT newest by creation. */
 export function trackedForks(pulls: readonly OpenPull[]): Set<number> {
   return new Set(
@@ -959,7 +1029,16 @@ export function contractRuns(deps: ContractRunDeps): boolean {
       ],
       { timeoutMs: FETCH_TIMEOUT_MS },
     );
-    if (branches.code === 0 && !branches.stdout.trim()) return true;
+    if (branches.code === 0 && !branches.stdout.trim()) {
+      if (writes) {
+        const queue = readContractState(root, lane);
+        if (queue.landings && Object.keys(queue.landings).length) {
+          delete queue.landings;
+          writeContractState(root, queue, lane);
+        }
+      }
+      return true;
+    }
   }
   let listedPulls: OpenPull[];
   try {
@@ -1000,6 +1079,7 @@ export function contractRuns(deps: ContractRunDeps): boolean {
       remote.code === 0 ? (remote.stdout.split(/\s/)[0] ?? null) : null;
   }
   const state = readContractState(root, lane);
+  if (!Array.isArray(state.runs)) delete state.runs;
   // A fork's head runs only once G6 approved it and the lead released it.
   // The queue lane needs only the forks a listed draft holds.
   const wanted = new Set(
@@ -1083,9 +1163,14 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     );
   }
   const waiting = state.waiting ?? {};
+  const approvedHeads = new Set<string>();
   const items = workItems(pulls, deps.base, baseHead, forkHolds, {
     // The queue lane runs only queue drafts, which need no approval read.
-    ...(deps.approved && lane === 'pulls' ? { approved: deps.approved } : {}),
+    approved: (number, head) => {
+      if (lane !== 'pulls' || !deps.approved?.(number, head)) return false;
+      approvedHeads.add(head);
+      return true;
+    },
     waitingSince: (head) => {
       const at = Date.parse(waiting[head] ?? '');
       return Number.isFinite(at) ? at : undefined;
@@ -1142,9 +1227,21 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     state.order = items
       .filter((item) => !item.held && !unread.has(item.head))
       .map((item) => item.head);
+  const landings: ContractState['landings'] = {};
+  for (const item of items) {
+    if (item.held || unread.has(item.head)) continue;
+    if (item.kind !== 'queue' && !approvedHeads.has(item.head)) continue;
+    landings[item.head] = {
+      subject: item.subject,
+      since: state.landings?.[item.head]?.since ?? deps.now().toISOString(),
+    };
+  }
+  state.landings = landings;
   const save = () => {
     if (writes) writeContractState(root, state, lane);
   };
+  // Publish the wait before a queue lane can block on a local suite.
+  if (Object.keys(landings).length) save();
   // The heads this pass started runs for.
   const startedHeads = new Set<string>();
   /** Each project's default branch, read at most once a pass (projectRerun). */
@@ -1322,6 +1419,7 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           to,
           at: at(),
           count,
+          ...(result.log ? { log: result.log } : {}),
         };
         delete record.results[context];
         // A new judgement: the starved reruns count again from none.
@@ -1514,9 +1612,13 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           break;
         }
         const turnWait = deps.turnWaitMs ?? QUEUE_TURN_WAIT_MS;
-        const release = takeTurn(root, lane, {
-          waitMs: Math.min(turnWait, slack),
-        });
+        const release = installationTurn(
+          root,
+          deps.scratch,
+          lane,
+          Math.min(turnWait, slack),
+          out,
+        );
         if (!release && lane === 'pulls') {
           out(
             'contract-runs: a queue draft has the next turn; the next pass goes on',
@@ -1547,12 +1649,22 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           startedHeads.add(item.head);
           post(target.context, 'running');
           save();
+          const starvedLog = record.lastStarved?.[target.context]?.result.log;
+          const previous =
+            starvedLog ?? record.projectReruns?.[target.context]?.log;
           outcome = runOne(
             deps,
             item,
             target,
             pairs[target.context] ?? '',
             record.projectReruns?.[target.context],
+            (attempt) => {
+              if (previous) {
+                attempt.rerunOf = previous;
+                attempt.rerunKind = starvedLog ? 'starved' : 'project';
+              }
+              state.runs = [...(state.runs ?? []).slice(-249), attempt];
+            },
           );
           // Asked while the turn is held, so no pulls run gets in before an
           // at-once rerun while GitHub answers.
@@ -1772,7 +1884,8 @@ function runOne(
   target: ContractTarget,
   pair: string,
   /** The project move this suite runs again for (projectRerun), if any. */
-  rerun?: { from: string; to: string },
+  rerun: { from: string; to: string } | undefined,
+  measured: (attempt: ContractAttempt) => void,
 ): Outcome {
   const { run } = deps;
   mkdirSync(deps.scratch, { recursive: true });
@@ -1980,6 +2093,9 @@ function runOne(
     const ran = { factory: merge, project: projectSha };
 
     // Build and test with nothing of the job's own environment.
+    const start = deps.now().toISOString();
+    let load1 = loadavg()[0]!;
+    let slowest: number | null = null;
     const suite = runSuite(step, {
       dir,
       factory,
@@ -1988,6 +2104,21 @@ function runOne(
       note,
       keepTestTimes,
       pace: deps.pace,
+      observed: (load, stretch) => {
+        load1 = load;
+        slowest = stretch?.slowdown ?? null;
+      },
+    });
+    measured({
+      head: item.head,
+      context: target.context,
+      log: logName,
+      start,
+      end: deps.now().toISOString(),
+      load1,
+      slowest,
+      starved: suite.state === 'failed' && !!suite.starved,
+      state: suite.state,
     });
     return finishLog({ ...suite, ...ran });
   } finally {
@@ -2093,6 +2224,7 @@ export function runSuite(
      */
     keepTestTimes?: (output: string) => void;
     pace?: StartPace;
+    observed?: (load: number, stretch: ReturnType<typeof worstStretch>) => void;
   },
 ): SuiteOutcome {
   const { dir, factory, product, env } = run;
@@ -2131,6 +2263,7 @@ export function runSuite(
       return failed('the dependencies cannot be installed');
   // The tests bound chains of real processes by the clock: what the host
   // gave them decides whether a failure is the change's.
+  const load = loadavg()[0]!;
   const stopPace = (run.pace ?? startPace)(
     join(dir, 'host-pace'),
     TEST_TIMEOUT_MS + 60_000,
@@ -2141,6 +2274,7 @@ export function runSuite(
     cwd: factory,
   });
   const stretch = worstStretch(stopPace());
+  run.observed?.(load, stretch);
   const pace = paceSummary(stretch);
   run.note(pace);
   if (run.keepTestTimes) {
@@ -2273,12 +2407,18 @@ export function lockedPass(
   options: LockOptions = {},
   lane: Lane = 'pulls',
 ): boolean {
+  let release: () => void;
   try {
-    return withLock(join(root, laneLock(lane)), pass, options);
+    release = takeLock(join(root, laneLock(lane)), options);
   } catch (error) {
     if (!(error instanceof LockBusyError)) throw error;
     out(`contract-runs: an earlier ${lane} pass is still running`);
     return true;
+  }
+  try {
+    return pass();
+  } finally {
+    release();
   }
 }
 
@@ -2303,6 +2443,41 @@ export const QUEUE_NEXT_LOCK = 'contract-runs-queue-next.lock';
 export const QUEUE_TURN_WAIT_MS = 30 * 60_000;
 /** A queue run's wait for the claim, which a pulls run holds only for an instant. */
 const NEXT_WAIT_MS = 10_000;
+
+function installationTurn(
+  root: string,
+  scratch: string,
+  lane: Lane,
+  waitMs: number,
+  out: (line: string) => void,
+) {
+  // Another installation can share this scratch root. This signal is
+  // advisory. Only the turn below decides whether a suite may start.
+  let unreserve: () => void;
+  try {
+    unreserve = reserveContract(scratch, lane);
+  } catch (error) {
+    if (!(error instanceof LockBusyError)) throw error;
+    out(
+      `contract-runs: ${lane} priority lock is busy or unreadable, using the installation turn alone`,
+    );
+    return takeTurn(root, lane, { waitMs });
+  }
+  let release: (() => void) | null = null;
+  try {
+    release = takeTurn(root, lane, { waitMs });
+  } finally {
+    if (!release) unreserve();
+  }
+  if (!release) return null;
+  return () => {
+    try {
+      release();
+    } finally {
+      unreserve();
+    }
+  };
+}
 
 /** The release of a turn for one run, or null when the lane does not get one now. */
 export function takeTurn(

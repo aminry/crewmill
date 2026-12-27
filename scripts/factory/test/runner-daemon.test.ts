@@ -1,15 +1,28 @@
 import { chmodSync, rmSync, appendFileSync } from 'node:fs';
 import { serve, privateHome } from '../runner-daemon.ts';
-import { symlinkSync, statSync, writeFileSync } from 'node:fs';
+import {
+  lstatSync,
+  readFileSync,
+  symlinkSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { it, expect, vi } from 'vitest';
 import { mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createConnection, type Socket } from 'node:net';
 import { handler, diskUsage } from '../runner-daemon.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
+import { REMOTE_TURN_LIMITS } from '../runtime/standalone/remote-limits.ts';
+import {
+  contentHash,
+  hostSharedPath,
+  RELEASE_ROOT,
+  SHARED_FILE_LIMIT,
+} from '../runtime/standalone/shared-files.ts';
 
 it('adopts a live turn and refuses stale starts', async () => {
   const home = realpathSync(testTempDir('run-'));
@@ -122,13 +135,6 @@ it('keeps active scratch and refuses writes beyond the home', () => {
   expect(existsSync(keep)).toBe(true);
   expect(existsSync(old)).toBe(false);
   const run = handler(home);
-  expect(() =>
-    run({
-      version: 1,
-      op: 'sync',
-      files: [{ path: join(home, '..', 'escape'), text: '' }],
-    }),
-  ).toThrow();
   expect(() => run({ version: 2, op: 'hello' })).toThrow();
 });
 
@@ -137,17 +143,159 @@ it('checks disk settings, linked parents and state writes', () => {
   expect(() => handler(home, NaN)).toThrow();
   expect(() => handler(home, 95, NaN)).toThrow();
   const run = handler(home);
-  expect(run({ version: 1, op: 'hello' })).toMatchObject({ home, version: 1 });
+  expect(run({ version: 1, op: 'hello' })).toMatchObject({
+    home,
+    release: RELEASE_ROOT,
+    version: 1,
+  });
   expect(() =>
     run({ version: 1, op: 'git', cwd: '/', args: ['status'] }),
   ).toThrow();
-  const sync = (path: string) =>
-    run({ version: 1, op: 'sync', files: [{ path, text: 'data' }] });
-  expect(() => sync(join(home, 'sessions', 'abc', 'last'))).toThrow();
-  mkdirSync(join(home, 'shared'));
-  symlinkSync(join(home, 'missing'), join(home, 'shared', 'link'));
-  expect(() => sync(join(home, 'shared', 'link', 'file'))).toThrow();
-  expect(sync(join(home, 'shared', 'nested', 'file'))).toBe(true);
+});
+
+it('a start writes the shared copies it carries, and a poll answers each changed both file or what stands in its place', () => {
+  const home = realpathSync(testTempDir('shared-'));
+  const run = handler(home, 100);
+  const folder = join(home, 'sessions', 'abc', 'turns', '1');
+  const stdin = join(folder, 'input');
+  const handover = hostSharedPath(home, '/program/handover/slot.md');
+  const stale = hostSharedPath(home, '/program/task-handovers/old.md');
+  mkdirSync(dirname(stale), { recursive: true });
+  writeFileSync(stale, 'an earlier session left this');
+  const base64 = (text: string) => Buffer.from(text).toString('base64');
+  const launch = {
+    session: 'abc',
+    n: 1,
+    folder,
+    stdin,
+    files: [{ path: stdin, text: '' }],
+    command: process.execPath,
+    args: ['-e', 'process.exit()', stdin],
+    cwd: home,
+    variables: {},
+    turnVariables: {},
+    provider: Object.keys(STANDALONE_ADAPTERS)[0]!,
+  };
+  const start = (shared: unknown, n = 1) =>
+    run({
+      version: 1,
+      op: 'start',
+      launch: {
+        ...launch,
+        n,
+        folder: join(home, 'sessions', 'abc', 'turns', String(n)),
+        stdin: join(home, 'sessions', 'abc', 'turns', String(n), 'input'),
+        files: [
+          {
+            path: join(home, 'sessions', 'abc', 'turns', String(n), 'input'),
+            text: '',
+          },
+        ],
+        shared: shared as never,
+      },
+    });
+
+  // Nothing is written, and no turn starts, for a copy outside shared/,
+  // through a link, given twice or not in base64.
+  mkdirSync(join(home, 'shared'), { recursive: true });
+  symlinkSync(join(home, 'elsewhere'), join(home, 'shared', 'link'));
+  for (const shared of [
+    [{ path: join(home, 'sessions', 'abc', 'last'), data: base64('x') }],
+    [{ path: join(home, 'shared-other', 'file'), data: base64('x') }],
+    [{ path: join(home, 'shared', 'link', 'file'), data: base64('x') }],
+    [
+      { path: handover, data: base64('x') },
+      { path: handover, data: base64('y') },
+    ],
+    [{ path: handover, data: 'not base64!' }],
+    [{ path: handover, data: 'A'.repeat(4 * (SHARED_FILE_LIMIT / 3 + 2)) }],
+    'not a list',
+  ]) {
+    expect(() => start(shared)).toThrow();
+    expect(existsSync(handover)).toBe(false);
+    expect(existsSync(join(home, 'sessions', 'abc', 'last'))).toBe(false);
+  }
+
+  expect(
+    start([
+      { path: handover, data: base64('first') },
+      { path: stale, data: null },
+    ]),
+  ).toHaveProperty('pid');
+  expect(readFileSync(handover, 'utf8')).toBe('first');
+  expect(existsSync(stale)).toBe(false);
+
+  const turn = { session: 'abc', n: 1 };
+  const poll = (hash: string | null) =>
+    run({
+      version: 1,
+      op: 'poll',
+      turn,
+      output: 0,
+      stderr: 0,
+      shared: [{ path: handover, hash }],
+    }) as { shared: unknown[] };
+  // The copy the installation last agreed on stays here.
+  expect(poll(contentHash(Buffer.from('first'))).shared).toEqual([]);
+  writeFileSync(handover, 'second');
+  expect(poll(contentHash(Buffer.from('first'))).shared).toEqual([
+    { path: handover, kind: 'file', data: base64('second') },
+  ]);
+  // A batch carries the same, and a poll without shared files answers none.
+  expect(
+    run({
+      version: 1,
+      op: 'batch',
+      turns: [
+        {
+          turn,
+          output: 0,
+          stderr: 0,
+          shared: [{ path: handover, hash: null }],
+        },
+        { turn, output: 0, stderr: 0 },
+      ],
+    }),
+  ).toMatchObject([
+    { data: { shared: [{ path: handover, kind: 'file' }] } },
+    { data: expect.not.objectContaining({ shared: expect.anything() }) },
+  ]);
+  writeFileSync(handover, 'x'.repeat(SHARED_FILE_LIMIT + 1));
+  expect(poll(null).shared).toEqual([
+    { path: handover, kind: 'large', size: SHARED_FILE_LIMIT + 1 },
+  ]);
+  rmSync(handover);
+  expect(poll(null).shared).toEqual([]);
+  symlinkSync(stale, handover);
+  expect(poll(null).shared).toEqual([{ path: handover, kind: 'link' }]);
+  rmSync(handover);
+  mkdirSync(handover);
+  expect(poll(null).shared).toEqual([{ path: handover, kind: 'other' }]);
+  // The next start's copy replaces a link the session left, not its target.
+  for (let i = 0; (poll(null) as { running?: boolean }).running; i++) {
+    if (i > 200) throw Error('turn 1 still runs');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+  rmSync(handover, { recursive: true });
+  symlinkSync(stale, handover);
+  writeFileSync(stale, 'target');
+  expect(start([{ path: handover, data: base64('third') }], 2)).toHaveProperty(
+    'pid',
+  );
+  expect(lstatSync(handover).isFile()).toBe(true);
+  expect(readFileSync(handover, 'utf8')).toBe('third');
+  expect(readFileSync(stale, 'utf8')).toBe('target');
+  // A cursor for a path outside shared/ is refused.
+  expect(() =>
+    run({
+      version: 1,
+      op: 'poll',
+      turn,
+      output: 0,
+      stderr: 0,
+      shared: [{ path: join(home, 'sessions', 'abc', 'last'), hash: null }],
+    }),
+  ).toThrow('outside shared');
 });
 
 function killFixture(pid: number) {
@@ -256,11 +404,68 @@ it('a batch isolates missing keys and accepts only poll fields from a cursor', (
   ).toEqual([
     { data: { unavailable: true } },
     { turn: { ...turn, n: 2 }, output: 0, stderr: 0, data: { missing: true } },
-    { ...cursor, data: { pid: 0, running: false, output: '', stderr: '' } },
+    {
+      ...cursor,
+      data: {
+        pid: 0,
+        running: false,
+        output: '',
+        stderr: '',
+        outputSize: 0,
+        stderrSize: 0,
+      },
+    },
   ]);
   expect(() =>
     handle({ version: 1, op: 'batch', turns: null as never }),
   ).toThrow('invalid batch');
+});
+
+it('a poll serves at most the bytes asked for and the stream sizes, and refuses a limit past the most', () => {
+  const home = realpathSync(testTempDir('chunk-'));
+  const handle = handler(home, 100);
+  const turn = { session: 'session', n: 1 };
+  const dir = join(home, 'sessions', 'session', 'turns', '1');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'pid'), '-1');
+  writeFileSync(join(dir, 'output.jsonl'), 'x'.repeat(100));
+  writeFileSync(join(dir, 'stderr.log'), 'e'.repeat(5));
+  const poll = (output: number, limit?: number) =>
+    handle({
+      version: 1,
+      op: 'poll',
+      turn,
+      output,
+      stderr: 0,
+      ...(limit === undefined ? {} : { limit }),
+    }) as Record<string, unknown>;
+  expect(poll(10, 30)).toEqual({
+    pid: 0,
+    running: false,
+    output: Buffer.from('x'.repeat(30)).toString('base64'),
+    stderr: Buffer.from('eeeee').toString('base64'),
+    outputSize: 100,
+    stderrSize: 5,
+  });
+  // Without a limit, the least a poll asks for; past the end, nothing.
+  expect(poll(0).output).toBe(Buffer.from('x'.repeat(100)).toString('base64'));
+  expect(poll(100, 30)).toMatchObject({ output: '', outputSize: 100 });
+  for (const limit of [0, 1.5, REMOTE_TURN_LIMITS.chunkMaxBytes + 1])
+    expect(() => poll(0, limit)).toThrow('invalid limit');
+  expect(
+    handle({
+      version: 1,
+      op: 'batch',
+      turns: [{ turn, output: 0, stderr: 0, limit: 2 }],
+    }),
+  ).toEqual([
+    {
+      turn,
+      output: 0,
+      stderr: 0,
+      data: expect.objectContaining({ output: 'eHg=', outputSize: 100 }),
+    },
+  ]);
 });
 
 it('a stop delivered before a delayed launch fences the key', () => {

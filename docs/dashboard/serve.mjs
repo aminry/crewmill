@@ -1,4 +1,4 @@
-import { build } from 'esbuild';
+import { build } from 'esbuild-wasm';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 globalThis.process.chdir(import.meta.dirname);

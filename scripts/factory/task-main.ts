@@ -18,8 +18,8 @@
 //   crewmill-task note <subject> "..."
 //   crewmill-task show <subject>
 //   crewmill-task list [--kind pr] [--state ready] [--role platform]
-//   crewmill-task pr-open <branch> --title <title> --body-file <file> [--repo factory] [--base <branch>]
-//   crewmill-task pr-edit <pr:N|factory-pr:N> --body-file <file>
+//   crewmill-task pr-open <branch> --title <title> [--body-file <file>] [--repo factory] [--base <branch>]
+//   crewmill-task pr-edit <pr:N|factory-pr:N> [--body-file <file>]
 //   crewmill-task adopt <pr:N|factory-pr:N> [--to <role> | --for <session>]  take over an orphaned PR
 //   crewmill-task request-checks <pr:N>  ask once per review round for the heavy checks on the pushed head (checks.request)
 //   crewmill-task grant-round <owner/repo>#<pr> --head <sha> --gate g5|g6 --reason "..."
@@ -131,6 +131,7 @@ import {
 import { taskStore } from './task-store/index.ts';
 import { withLock } from './lock.ts';
 import { join } from 'node:path';
+import { defaultScratchRoot } from './scratch.ts';
 import {
   adoptPull,
   anotherProjects,
@@ -150,6 +151,7 @@ import { grantRound, GRANT_ROUND_USAGE } from './grant-round.ts';
 import { leadOrOwner } from './lead-check.ts';
 
 export interface Io {
+  ownerShell?: boolean;
   env: NodeJS.ProcessEnv;
   out: (line: string) => void;
   err: (line: string) => void;
@@ -866,7 +868,15 @@ export function run(argv: string[], io: Io): number {
       return 0;
     }
 
-    const by = writerOf(io.env);
+    if (
+      io.ownerShell &&
+      (verb !== 'resolve' ||
+        callerSessionId(io.env) ||
+        io.env.FACTORY_AGENT_ROLE)
+    )
+      throw new Usage('inbox answers require the owner shell');
+    // A terminal answer has the same standing as a lead relay, never a passkey.
+    const by = io.ownerShell ? 'lead:00000000' : writerOf(io.env);
     const base = common(parsed);
     const now = io.now ?? (() => new Date());
     if (verb === 'pr-open' || verb === 'pr-edit') {
@@ -874,7 +884,13 @@ export function run(argv: string[], io: Io): number {
       const allowed = open
         ? ['body-file', 'repo', 'base', 'title']
         : ['body-file'];
-      const bodyFile = one(parsed, 'body-file');
+      const session = callerSessionId(io.env)!;
+      const bodyFile =
+        one(parsed, 'body-file') ??
+        join(
+          io.env.FACTORY_SCRATCH || defaultScratchRoot(),
+          `pr-body-${session}.md`,
+        );
       if (
         !first ||
         second ||
@@ -883,14 +899,14 @@ export function run(argv: string[], io: Io): number {
       )
         throw new Usage(
           open
-            ? 'pr-open takes <branch> --title <title> --body-file <file> [--repo factory] [--base <branch>]'
-            : 'pr-edit takes <pr:N|factory-pr:N> --body-file <file>',
+            ? 'pr-open takes <branch> --title <title> [--body-file <file>] [--repo factory] [--base <branch>]'
+            : 'pr-edit takes <pr:N|factory-pr:N> [--body-file <file>]',
         );
       const options = {
         run: io.runner ?? realRunner,
         paths,
         role: io.env.FACTORY_AGENT_ROLE!,
-        session: callerSessionId(io.env)!,
+        session,
         bodyFile,
         out: io.out,
         err: io.err,
@@ -1177,6 +1193,12 @@ export function run(argv: string[], io: Io): number {
             return {
               refuse: `${subject} is already resolved (${String(found.fields.answer)})`,
             };
+          if (io.ownerShell && found.fields.approval !== undefined)
+            return {
+              refuse: 'This approval requires verified owner authorization',
+            };
+          if (io.ownerShell && found.fields.for !== 'owner')
+            return { refuse: 'Only owner questions appear in the inbox' };
           if (!mayResolve(parseWriter(by) as Writer, found.fields.for))
             return {
               refuse: `${by.split(':')[0]} may not answer an ask for ${String(found.fields.for)}`,

@@ -22,6 +22,7 @@ import type {
   ProjectFile,
   ReviewSessionSettings,
   RoutingSettings,
+  WatchRepairMode,
   WatchRouteOverride,
 } from './project-types.ts';
 
@@ -221,6 +222,7 @@ export function operationsPatch(value: unknown): Record<string, unknown> {
       key !== 'reviewSessions' &&
       key !== 'reviewPolicy' &&
       key !== 'watchRoutes' &&
+      key !== 'watchRepairs' &&
       key !== legacyCap &&
       key !== 'queueGate' &&
       key !== 'mainSafety' &&
@@ -413,7 +415,7 @@ export function effectiveProjectConfig(
         }
       : {}),
   };
-  const watch = Object.hasOwn(overrides, 'watchRoutes')
+  const routed = Object.hasOwn(overrides, 'watchRoutes')
     ? {
         ...defaults.watch,
         routes: mergeWatchRouteOverrides(
@@ -422,6 +424,9 @@ export function effectiveProjectConfig(
         ),
       }
     : defaults.watch;
+  const watch = Object.hasOwn(overrides, 'watchRepairs')
+    ? { ...routed, repairs: watchRepairsPatch(overrides.watchRepairs) }
+    : routed;
   return validateProjectConfig(
     {
       ...defaults,
@@ -627,6 +632,21 @@ function watchRoutesPatch(
   return result;
 }
 
+const WATCH_REPAIR_MODES: readonly WatchRepairMode[] = ['off', 'dry', 'on'];
+
+/** The watch job's repair switch when neither the project nor the installation sets it. */
+export const DEFAULT_WATCH_REPAIRS: WatchRepairMode = 'dry';
+
+function watchRepairsPatch(value: unknown): WatchRepairMode {
+  if (!WATCH_REPAIR_MODES.includes(value as WatchRepairMode))
+    throw new Error('Expected watchRepairs to be off, dry or on');
+  return value as WatchRepairMode;
+}
+
+/** Whether the watch job runs lead-safe doctor repairs (auto-repairs.ts). */
+export const watchRepairMode = (config: ProjectFile): WatchRepairMode =>
+  config.watch?.repairs ?? DEFAULT_WATCH_REPAIRS;
+
 function mergeWatchRouteOverrides(
   base: Readonly<Record<string, WatchRouteOverride>>,
   patch: Readonly<Record<string, WatchRouteOverride | null>>,
@@ -716,6 +736,8 @@ export function mergeOperations(
       else delete next[key];
     } else if (key === 'reviewPolicy') {
       next[key] = reviewPolicyPatch(value);
+    } else if (key === 'watchRepairs') {
+      next[key] = watchRepairsPatch(value);
     } else if (key === 'watchRoutes') {
       const previousRoutes =
         previous[key] !== undefined
@@ -763,6 +785,7 @@ export function operatingSettings(
     routingPolicy: routingSettings(config.usage),
     routingTarget: routingTarget(config.usage, overrides),
     watchRoutes: watchRoutesDisplay(config.watch?.routes),
+    watchRepairs: watchRepairMode(config),
     local: Object.fromEntries(
       LOCAL_PRODUCT_KEYS.map((key) => [key, config.product[key] ?? null]),
     ),

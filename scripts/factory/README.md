@@ -50,6 +50,7 @@ crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
 crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
 crewmill dependency-notices
+crewmill doctor --auto             the watch job's repair pass: every 10 minutes, with watch.repairs (watchRepairs in config apply) dry it logs the lead-safe repairs it would make to repairs.log in the project home, and on it applies them, logs each one and tells the lead; off does nothing
 crewmill doctor [--fix] [--dry-run]  preview repairs with --dry-run, confirm each with --fix (owner-only repairs require an owner shell), or run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
 crewmill fleet-install [off|dry|on]
@@ -64,6 +65,7 @@ crewmill goal approve <goal> [--design <pr>] [--dry-run]  approve the goal's des
 crewmill goal file <goal> [--yes]  show the issues the approved design head files, and with --yes file one issue per task under the goal (labels, Depends on lines, a marker per task), so a second run files only what is missing
 crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
 crewmill hosts [list] [--json]  the hosts sessions may run on: this installation's own (local) and each remote host installation-settings.json lists, with its turn cap, roles, providers and limits (changes nothing)
+crewmill inbox [answer <slug> <answer> [<other text>]]  list open owner questions or record a shell answer
 crewmill init <owner/repo>
 crewmill installations [list] [--json]
 crewmill installations register <name> <home> [--dashboard-config <path>]
@@ -214,10 +216,12 @@ A review session that ends after such a refusal is asked once to reword and post
 
 ### Open or edit a builder pull request
 
-Push your branch, then run `crewmill-task pr-open <branch> --title <title> --body-file <file>`.
+Write your description to `$FACTORY_SCRATCH/pr-body-$PASEO_AGENT_ID.md` (use `$CREWMILL_SESSION_ID` on standalone).
+Push your branch, then run `crewmill-task pr-open <branch> --title <title>`.
 It opens a draft against the product's default branch.
 Use `--repo factory` for the factory repository or `--base <branch>` for a different base in the selected repository.
-Edit the description with `crewmill-task pr-edit pr:<number> --body-file <file>` or use `factory-pr:<number>` for a factory PR.
+Edit the description with `crewmill-task pr-edit pr:<number>` or use `factory-pr:<number>` for a factory PR.
+Both read the session file by default and accept `--body-file <file>` for an explicit path.
 These commands stamp the description with the live builder's Paseo session, its roster role and its project (the session team in `project.team`).
 Leave the owner markers out of the description file when preparing a new PR.
 An open accepts the current markers or those of an archived predecessor in the same seat, and stamps the active session.
@@ -296,6 +300,8 @@ The reason is the factory's own words for the kind of difference the gate names,
 A refusal whose reviewer has since approved the head itself is left out.
 The note is best effort: the carry check is read once, when the notice goes out, so a check the gate finishes after CI turns green is not in that notice and no second notice follows; `crewmill status` still shows it.
 Wait for this notice before requesting final review.
+The `Contract runs` line of `crewmill status` shows how many approved heads and queue drafts await suites, the longest wait from the first eligible listing, reruns caused by starvation and the measured failure rate under load ([Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)).
+A due or running suite takes priority over fresh builder sessions, local contract suites and builder Vitest starts through a lock per lane in the shared scratch root.
 While the installation runs the contract suites (`contract-runs.on` in the factory project's home, [Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)), the same pass reads their results for each open factory pull request's current head from that project's `contract-runs.json` (`contract-notices.ts`), with no GitHub read.
 When a suite failed on the head, the live builder that owns the pull request hears once per head which `Contract: project <n>` failed and why, the first test Vitest reported failing and the run's log in `contract-runs/` of that home, since the merge job refuses the head until every suite passes.
 A new head that fails again is told again, and a delivery that fails is tried on the next pass.
@@ -1151,6 +1157,24 @@ For an unused worktree with only untracked files and an exact merged pull reques
 The sweep's session, age, path and open-file guards still apply.
 A tracked, staged or ignored change, an unconfirmed merge or changed contents keep the worktree for inspection.
 
+#### The watch job's repairs (`crewmill doctor --auto`)
+
+The watch job (`watch/tick.sh`) runs the doctor's lead-safe repairs by itself, after its sends, at most once every 10 minutes (`auto-repairs.ts`).
+The switch is `watch.repairs` in `.factory/project.yml` or `watchRepairs` in `crewmill config apply`: `off`, `dry` or `on`, and `dry` when neither sets it.
+A pass verifies only the checks that declare lead-safe repairs: the `state` step's work items, behind its event log replay against origin/main's owner passkeys (read from the installed app's `origin/main`, which `update.sh` fetches, with no fetch of its own), and the `recovery` step's sessions.
+It leaves out the checkout, runner exposure and worktree checks, which have no lead-safe repair.
+`dry` appends each repair it would make to `repairs.log` in the project home, once while the same repair stays found, and changes nothing else.
+`on` applies each one as an approved `crewmill doctor --fix` would, through the same writer gate, under `setup.lock`, and records it in the event log as `Applied doctor repair` with caller `watch` (`lead` when the seated lead runs the pass); it logs each one and sends the lead one `WATCH:` message a pass that lists them.
+A pass that finds `setup.lock` held applies nothing and says so in the log, and a repair whose own lock another job holds (the recycle job's `recycle.lock`, which the session repairs take without waiting) is logged as deferred and counts as no failure; either way the pass runs again on the next tick, not after its interval.
+An owner-only repair never runs from the pass: it is logged as left for the owner.
+A check whose own code could not run is logged once while it lasts (an event log replay that failed, so that no work item was checked, among them), and a failure with no repair is left to the watch routes and `crewmill doctor`, as before.
+A repair that fails on two passes in a row is escalated to the lead (`escalate.ts`, key `doctor-repair:<hash>`), and again every four hours while it keeps failing.
+A repair that made its change but whose event record failed counts as a failed repair, not a deferred one.
+One pass of a project runs at a time, under `auto-repairs.lock` in the project home: a pass that finds it held does nothing and runs on the next tick.
+A lead notice or escalation that fails is logged, and the pass still writes its log and record.
+`repairs.log` keeps its last 2,000 lines once it passes 1 MB, rewritten whole, withholds text that looks like a secret, and the pass's lines also go to `watch.log`.
+The pass refuses to run inside a session other than the seated lead.
+
 The `project` step names the repository the installation sets up (the `repo` answer, else the product checkout's project file, else it asks) and reports what GitHub says about it: its default branch and head, the account's permission, the owner's kind and the visibility; it fails when the repository is archived, the account cannot push to it or the default branch has no commits, and it changes nothing (cloning and registering stay with `crewmill onboard`).
 The `project-file` step leaves a repository that has `.factory/project.yml` on its default branch alone and loads that file as startup does (`setup/github-read.ts` `checkProjectText` with unknown fields ignored, and named; a link or anything but a regular file is refused, as startup refuses one).
 The starter file it writes, and the file of an open onboarding pull request, are checked strictly, as `crewmill init` checks one: a field this factory does not know fails.
@@ -1400,9 +1424,55 @@ The list is `hosts` in `installation-settings.json`, checked against `runtime/in
 - `crewmill hosts` (`hosts-command.ts`) lists `local` with its turn cap and each listed host with its cap, roles, providers and limits, or `--json` the same; with no hosts it says every session runs on `local`.
 - A setup write of the runtime keeps the listed hosts, and the `runtime` step does not offer Paseo while any are listed.
 
+The supervisor keeps when each listed host last answered in `hosts/answers.json` in the installation home (`runtime/standalone/host-answers.ts`): a host is called only while it has a turn running or starting there, or a lost turn's stop waiting, so a host with none keeps its last reading.
+A tick in which any call to the host was answered (a runner's refusal included) sets `answeredAt` and clears `unansweredSince`; a tick in which every call failed keeps `answeredAt` and sets `unansweredSince` to its own time unless it is already set.
+The file is written when a host's answering changes or a host comes or goes, and at least once a minute while a host is called, so a reading not refreshed for 5 minutes means the supervisor itself has stopped (which `runtime-down` tells).
+
+The watch tells the lead about a remote host that stops answering (`host-unanswered`, `watch-hosts.ts`).
+A host whose reading is current, has been unanswered for 5 minutes, and has a turn of the project there (a session with the project's `team` label, or with none) raises `ACTION host-unanswered host:<name> down <minutes> since <time> turns <n>`, which goes to the lead with `HOST ACTION: <name> has not answered since <time>, ...` and again every hour while it lasts.
+The routed job keeps the outage and when it last told the lead of one (its first send, then each hourly resend) in `watch-hosts.json` in the project's home, so a new outage within the hour after the last tell is held until that hour is over, and a host that comes and goes is told at most once an hour.
+Once a told host answers again, `ACTION host-unanswered host:<name> back <minutes> since <time>` stays raised for 30 minutes and goes to the lead once.
+A host that answered stays answered whether or not the supervisor still calls it, since an idle host's reading goes stale by design, so its `back` line stays its 30 minutes and then goes.
+An unanswered reading the supervisor has not refreshed for 5 minutes raises nothing and changes nothing.
+While a told outage that is not over raises no line (its reading is stale, or its turns are gone for a pass), or the answers file cannot be read, the probe keeps the kind's send marks, so its lines are not sent again early.
+A host taken off the list drops its outage, and the lead's `crewmill watch --all` reads the record without writing it.
+
+`crewmill doctor` names, in the `runtime` step's `remote sessions` check (`setup/remote-sessions.ts`), each session that is not archived and is placed on a host the settings no longer list, each one whose turns are held because its last turn was lost (`host-unreachable` after the turn's deadline and grace), and each lost turn whose stop still waits for its host.
+Those, and a session record that cannot be read, fail the check; with no host listed and nothing to name the check is not shown.
+
 `SessionSpec`, `WorkspaceSpec`, `RuntimeSession` and `RuntimeWorkspace` carry an optional `host`, which `hostOf` reads as `local` when it is omitted.
 The Paseo runtime refuses a start, a workspace or a dry run's description on any other host with reason `not-implemented`, before it runs `paseo`, so a placement never runs on the installation's host by mistake.
-Until the standalone runtime has a turn host for a remote host, it refuses the same with `not-implemented` for a listed host and as invalid for one the settings do not list, writing nothing; a session record that names another host lists it, and its supervisor holds its turns rather than run them here.
+The standalone runtime starts a session on a listed host and runs its turns there through the host's runner, refuses a workspace there with `not-implemented` until remote workspaces exist, and refuses a host the settings do not list as invalid, writing nothing; a session record that names a host this supervisor does not have lists it, and its supervisor holds its turns rather than run them here.
+
+#### Bounds on a remote turn
+
+A host's answers are untrusted, so the supervisor bounds what one remote turn can cost the installation ([the plan](../../docs/plans/remote-runtime.md#bounds-on-a-remote-turn)).
+The numbers are `REMOTE_TURN_LIMITS` in `runtime/standalone/remote-limits.ts`:
+
+| Bound                                                                  | Value                                        |
+| ---------------------------------------------------------------------- | -------------------------------------------- |
+| A turn's `output.jsonl` on the installation                            | 512 MiB                                      |
+| A turn's `stderr.log` on the installation                              | 16 MiB                                       |
+| One poll of a host, both streams of all its turns                      | 2 MiB, each stream asked for 64 KiB to 1 MiB |
+| Drain grace, from the first answer that the CLI ended with output left | 15 minutes                                   |
+| Kill grace, after the SIGKILL that follows SIGTERM's grace             | 60 seconds                                   |
+
+- Each poll answer gives each stream's new bytes and its size on the runner, so a CLI that has ended with output still to hand over (`draining`) is told from one whose output has all arrived, however full the last chunk.
+- A draining turn takes no slot of its host's `maxTurns` and has no deadline, since its CLI has ended.
+  Its drain grace is kept in the record (`turn.exitedAt`), so a restart does not renew it, and a host that answers that the turn runs again gets only the rest of it.
+- An answer whose stream size on the runner passes that stream's cap keeps none of its bytes.
+- On a cap, the drain grace, or a turn that still runs a kill grace after its SIGKILL (`turn.stopping.killedAt`), the supervisor stops waiting: the turn ends as `lost`, its messages go back to the inbox marked as possibly repeated, and the session is held with the reason, such as `turn 3 on host build-1 wrote more than the 512 MiB cap on its output.jsonl: stopped it and kept what arrived`.
+  Its slot is free in the same tick, and the bytes that arrived stay in the turn's folder.
+- The turn's key stays as `pendingStop`: SIGKILL goes to it at the next tick and, while the host answers that the turn still runs, again once a kill grace, through an outage too, until the host answers that it no longer runs.
+  No turn of the session starts until then, `resume` or not, and the session's log says when the host confirms.
+- A local turn needs none of these: its CLI writes its own output files, and no process can ignore SIGKILL on the installation's own host.
+
+Why these numbers:
+
+- The largest whole Claude Code session transcript on the factory's Mac, many turns of a long builder session, was 278 MB on 2026-12-26, and one turn writes less than its session's transcript; the CLIs write next to nothing on standard error.
+- A 2 MiB poll answer is about 2.7 MiB of base64, well inside the SSH call's 10-second limit on a slow link and its 32 MiB output buffer.
+- A turn alone on its host drains 1 MiB a tick, so its whole output cap in under ten minutes, inside the drain grace; sixteen turns or more on one host get 64 KiB a stream each.
+- A runner answers a SIGKILL'd turn ended at its next poll, a second later; a minute leaves room for a slow link without holding the session for long.
 
 ## Installing
 
@@ -1602,6 +1672,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `factory-release-ci` goes to the lead once per blocked head and conclusion, using the updater’s existing factory main push-CI check.
   `crewmill status` shows the installed and blocked commits from the updater’s last verdict.
 - `runtime-down` goes to the lead once while the runtime's daemon stays down past 15 minutes, and once in the half hour after it is back (see "Agent runtimes").
+- `host-unanswered` goes to the lead when a remote host with the project's turns has not answered the supervisor for 5 minutes, again every hour while it lasts, and once when it answers again; a host is told at most once an hour (see "Remote hosts").
 - `job-failing` goes to the desk once per failing launchd job until recovery.
   It covers installed `io.github.crewmill.*` jobs that have a failed exit or stale output and no recent successful run.
   The staleness window is three scheduled intervals, with a 10-minute minimum.
@@ -1617,7 +1688,9 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `pr-waiting` goes to the pull request's owning builder, or to the log when no owner can take it.
 - `approved-waiting` goes to the live owning builder, or to the lead when no live builder owns it, once per head and set of conditions, when a pull request the factory asked Mergify to queue (or labelled `queued`) has waited 20 minutes, counted from the later of the request and the check's end (`queueDeadSince`), with a required queue check that ended without success, or that never ran while no check run on the head still runs (the collector's `queueDeadChecks`; a commit status is no running check); the line names each condition, such as `check-success=Pre-queue checks (cancelled)`, and a pull request labelled `dequeued` and not `queued` is not waiting.
 - `runner-pool-wait` goes to the live owning builder only, never to the lead, once per head and pool, when one of the pull request's CI jobs has waited past its pool's limit for a self-hosted runner while every online runner of that pool is busy ([runner pool waits](#runner-pool-waits)); with no live owner it is logged.
-- `checks-not-requested` and `checks-missing` go to the live owning builder only, never to the lead, once per head, in a project with `checks.request`, and wait for an owner that is not live: the first when a ready head whose cheap checks passed has had no request for the hand-off wait of a CHANGES verdict (30 minutes, 15 for a priority pull request), the second when a requested head's grace passed with an `alsoRequired` or requested check that never ran on it.
+- With `checks.request`, the watch tells the live builder once per head and kind, and tells the desk once if no builder is live, even if the builder received an earlier notice.
+  It raises `checks-not-requested` when a ready head with passing cheap checks waits for a request for 30 minutes (15 for priority), and `checks-missing` when a requested or required check never ran after the grace period.
+  The recovery scan independently hands an approved or queue-requested head with a gone owner to a builder seat.
 - `pr-deadline` goes to the live owning builder only, once per deadline, when the pull request mover gives it until a time to push the fix of a `CHANGES` verdict or to complete a Self-check that names another head ([below](#the-pull-request-mover-pr-moverts)); `pr-unrouted` goes to the lead once per head, cause and reason when such a fix could not go to a seat (no seat free, a free seat the task runner cannot start yet, none took it, the take-over seat missed its own deadline, the hand-off was refused, the round limit is spent, or no open issue of a builder area is linked).
 - `pr-conflict` goes to the owning builder once per head when a ready, approved or queued PR conflicts with the base and its other queue checks pass or cannot start until the conflict is resolved; with no builder role owning it (the lead's own pull request, or one with no owner markers) it goes to the lead, marked `priority:` when the PR has the train-priority label.
   Once the base is merged, a clean merge keeps the approvals, the factory asks any re-review the new patch owes (`review-ready`), and auto-queue queues it on approval.
@@ -1669,9 +1742,9 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   The lead and the retired release manager are never replaced.
   Each role starts on an entry of `ROUTES` in `recycle.ts` (the capacity router): an ordered list of provider, model, thinking and mode.
   The order is the owner's (2026-12-16): Claude models wherever possible, with other providers only as failover.
-  Every builder: Claude `claude-opus-5-5` in `auto`, then Claude `claude-sonnet-5-5` in `auto`, then Codex `gpt-6.2-sol` in `auto-review`, then Antigravity `gemini-4-neon` in `full-access`.
-  G5: Claude `claude-opus-5-5`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`, then Codex `gpt-6.2-astra`.
-  G6: Claude `claude-opus-5-5`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`.
+  Every builder: Claude `claude-opus-5-6` in `auto`, then Claude `claude-sonnet-5-6` in `auto`, then Codex `gpt-6.2-sol` in `auto-review`, then Antigravity `gemini-4-neon` in `full-access`.
+  G5: Claude `claude-opus-5-6`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`, then Codex `gpt-6.2-astra`.
+  G6: Claude `claude-opus-5-6`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`.
   The order applies to new and replaced sessions only.
   The headroom router (`router.ts`) picks the account a new or replaced session of a builder, G5, G6 or the desk starts on, and the role's first entry on that account.
   Hard rules rule an account out first, as before the router: G6 never on Codex, an ended subscription, an account reserved for other roles, a limit seen in an error, and a reading at 85% or more of its 5-hour window or 90% or more of its week.
@@ -1696,7 +1769,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   A closed unarchived roster session (enabled in factory seat state) that still holds a live claim on an open issue, an open pull request, or a pending active Paseo heartbeat is revived in one tick under the same guards, transferring any open-issue claim to the new session: a valid `RECYCLE-OK` handover gets the usual replacement, and any other handover gets a fresh session that reads it with mid-task guidance.
   A closed session with no held work and no `RECYCLE-OK` line is left alone.
   A working session is never moved to another provider.
-  `crewmill capacity` prints each account (limited until when, at a usage limit, or free) and, in plain words, where each role would start now and why (for example "backend-a would start on claude/claude-sonnet-5-5: claude projects 41% at reset vs codex 165% (over target) (preferred and within target)"), and changes nothing.
+  `crewmill capacity` prints each account (limited until when, at a usage limit, or free) and, in plain words, where each role would start now and why (for example "backend-a would start on claude/claude-sonnet-5-6: claude projects 41% at reset vs codex 165% (over target) (preferred and within target)"), and changes nothing.
   Under each account it prints the weekly use, the routing pace line and the even pace, the burn over the last 6 and 24 hours, the use projected at the weekly reset, the working sessions open at the latest poll, the learned cost per working session-hour, and the projected use at reset with one more session of each role that can start there (`usage-projection.ts`).
   These come from `usage-history.jsonl` in the factory home: each usage poll of the collect tick appends the readings it got and the open working sessions (each session of a team the project registry lists, by account and role, named by its first 8 characters), and polls older than 8 days are dropped.
   The working sessions leave out each team's standing seats (its report-only roles, such as the desk and the standing G5 and G6 seats, unless the session carries the `review` label of a per-review session) and every session of a team outside the registry, so their open hours do not dilute the cost of one more builder session.
@@ -2036,7 +2109,11 @@ A slot gets a fresh session when all of these hold:
 - no session of the slot is listed, closed ones included (an unarchived closed one resumes on a message), and the roster's session of the slot is archived;
 - `crewmill-task next` would hand the slot an issue (`candidates`), less the issues a listed session was started for and has not claimed yet, and those given to an earlier slot this tick: the session is started for the head of the rest;
 - no session of the slot started in the last 30 minutes (`recycle-last.json`), unless this pass emptied the slot by archiving a finished task (the gap guards against a slot that cannot settle, not one whose work is done), and the tick before saw the slot startable too (`recycle-seen.json`, 5 to 25 minutes back), unless this pass emptied the slot or a free seat is taking a ready `train-priority` or `release-critical` issue (urgency skips only the second tick, keeps the 30-minute gap, and confirms the urgency on the live issue read; a second session beside a waiting one is not a free seat and keeps the two-tick agreement, and a tick that revives or replaces sessions still decides and logs starts for the free seats);
-- for every builder after the project's first unarchived session, the local one-minute load as a percentage of logical CPUs is below `task.maxCpuLoadPct` (150), used physical memory is below `task.maxMemoryUsedPct` (99) and available space on the project checkout filesystem exceeds `task.minFreeDiskPct` (5). Set these integer percentages with `crewmill config apply`. A missing or non-finite reading holds additional starts. Status reports the current hold and recycle retries on its next pass;
+- for every builder after the project's first unarchived session, the local one-minute load as a percentage of logical CPUs is below `task.maxCpuLoadPct` (150), physical memory in use after accounting for available memory is below `task.maxMemoryUsedPct` (99) and available space on the project checkout filesystem exceeds `task.minFreeDiskPct` (5). Set these integer percentages with `crewmill config apply`. A missing or non-finite reading holds additional starts. Status reports available memory and the current hold and recycle retries on its next pass.
+  Linux uses `MemAvailable` from `/proc/meminfo`.
+  macOS adds free pages to the smaller of file-backed pages and inactive plus speculative pages from `vm_stat`, an estimate because the counters overlap.
+  A macOS warning or critical pressure level holds additional starts even when the estimate suggests room.
+  Other platforms use free memory;
 - fewer than `startsPerTick` sessions (one per slot, counting builders replaced in this tick) were started this tick and fewer than `maxBuilderSessions` builders are unarchived, including closed sessions and legacy seats (an unconfirmed builder launch or a refused replacement after a revival holds further builder launches while still logging free-seat decisions);
 - the entry the capacity router picks from `ROUTES` runs in a reviewed mode, and a fresh listing shows no other session of the slot (when it still shows the session this pass archived, the slot waits for the next tick).
 
@@ -2140,6 +2217,16 @@ It is revived once per session and start, recorded in `recycle-restart-revivals.
 A start the runtime cannot read, or a record that cannot be read, revives none for it.
 
 Its workspace goes with it only when every folder Paseo gives for it (the session list's, inspect's, the workspace list's) is known, under the reviewed roots and not the main checkout; otherwise it stays, and `recycle.log` says why.
+For a finished builder with an exclusive worktree, recycle keeps the folder while it verifies the branch head on origin or a merged pull request.
+It commits tracked edits as WIP and pushes unsaved work to the task branch without force, then posts the branch and commit on the issue.
+It moves untracked files into a private `recycle-files-*` directory in the project home and logs their names and destination.
+If inspection, publication or preservation fails, the slot is freed and the workspace stays for inspection.
+Recycle records the hold under `recycle-held-workspaces/` in the project home and sends one notice to the owning lead.
+The standalone workspace sweep keeps every member of a held worktree even after the normal retention window.
+After verifying the saved work, the lead can clear the corresponding hold file to allow normal sweeping.
+
+`crewmill doctor` shows the reason and path while the folder exists.
+
 Except when left behind, it is never archived while a pull request of its slot or naming its issue is open, in review or in the merge queue, with two exceptions that free the slot at once.
 A pull request whose every named issue carries an accepted lead handoff (`desk_handoff`) is the desk's, so it neither holds the session nor, once the session is archived, counts toward the builder cap.
 A pull request of an earlier task, one that names issues but none of the session's own task (or its bundle's members) and is not owned by the session, does not hold the session, whether its own task is closed or still open.
@@ -2384,7 +2471,9 @@ Exploration picks the least sampled eligible model, with a stable draw for each 
 The router considers the first reviewed model per eligible account, applying the builder's hard limits and last-resort rules first.
 It checks projected provider shares against ceilings before preferring accounts within quota target and then gives the largest floor shortfall priority.
 Shares count archived tasks with routing data and a known provider across this project's cost book, including tasks with missing prices.
-Concurrent starts can see the same history until they archive.
+Each pass also counts this project's live builder sessions by session ID and adds each confirmed start on its actual provider before routing the next offer.
+A transfer replaces its predecessor and an archived task counts through its cost record alone.
+Only archived tasks supply model scores.
 A zero ceiling excludes the provider.
 When no eligible provider has room even after rounding its allowance up to a whole session, dry mode logs the fallback and active mode waits.
 If whole tasks cannot meet positive ceilings, the smallest excess wins until the next archive permits a closer split.

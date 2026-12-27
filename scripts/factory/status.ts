@@ -1,4 +1,4 @@
-import { hostHold } from './host-pressure.ts';
+import { hostStatus } from './host-pressure.ts';
 import { dependencyEnds, type DependencyEnd } from './collectors/backlog.ts';
 import { perClosedIssueLines } from './task-metrics.ts';
 import {
@@ -121,6 +121,8 @@ export interface StatusInput {
   queueRuns?: QueueRuns | null;
   /** The project's queue gate state and what pending heads wait on. */
   queueGate?: string | null;
+  /** Landing wait, starvation retries and recent busy-host outcomes. */
+  contractWait?: string | null;
   /** Fork pull requests the contract runs hold (contractForksLine). */
   contractForks?: string | null;
   /** Contract tests near their time limit: a header, then one per test (contractTimesLines). */
@@ -423,13 +425,13 @@ export function statusLines(input: StatusInput): string[] {
       'Probes: ' + undeclared.map((name) => name + ' not declared').join(', '),
     );
 
-  const pressure = hostHold();
+  const { hold: pressure, summary } = hostStatus();
   if (pressure)
     lines.push(
       `Additional builder starts wait: ${pressure}. Each project may still start its first builder within its caps.`,
     );
   lines.push(
-    `Builder sessions: at most ${TASK_PROJECT.maxBuilderSessions} across ${SEATS.length} seats (${SEATS.map(({ role }) => role).join(', ')}), ${TASK_PROJECT.startsPerTick} starts per tick; at most ${TASK_PROJECT.maxSecondSessions ?? SEATS.length} seats may run a second session while their first only waits`,
+    `Builder sessions: at most ${TASK_PROJECT.maxBuilderSessions} across ${SEATS.length} seats (${SEATS.map(({ role }) => role).join(', ')}), ${TASK_PROJECT.startsPerTick} starts per tick; at most ${TASK_PROJECT.maxSecondSessions ?? SEATS.length} seats may run a second session while their first only waits. ${summary}`,
   );
   for (const warning of capWarnings(
     input.projectId,
@@ -965,6 +967,7 @@ export function statusLines(input: StatusInput): string[] {
 
   if (input.queueGate) lines.push(input.queueGate);
   if (input.mainSafety) lines.push(input.mainSafety);
+  if (input.contractWait) lines.push(input.contractWait);
   if (input.contractForks) lines.push(input.contractForks);
   if (input.contractTimes?.length) {
     const [head, ...tests] = input.contractTimes;

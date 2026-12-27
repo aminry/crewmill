@@ -245,6 +245,18 @@ sequenceDiagram
 - One `poll` per host per tick covers all of that host's running turns, so the SSH cost does not grow with the number of sessions.
 - A turn past its role's limit, or with an `interrupt` waiting, is stopped with `signal`, SIGTERM then SIGKILL after the grace, as today.
 
+### Bounds on a remote turn
+
+A runner could answer that a turn still runs, or hand over full chunks of output, for ever, so the installation bounds what one remote turn can cost it: a slot, the wait, and its disk.
+The numbers are `REMOTE_TURN_LIMITS` (`runtime/standalone/remote-limits.ts`), and the [factory reference](../../scripts/factory/README.md#bounds-on-a-remote-turn) gives them and why.
+
+- Each `poll` answer carries, per stream, the new bytes and the stream's size on the host, so a CLI that has ended with output still to hand over (draining) is told from one whose output has all arrived.
+- The installation keeps at most a cap of bytes per turn for `output.jsonl` and for `stderr.log`; an answer whose stream size passes its cap keeps none of its bytes.
+- A draining turn holds no slot of its host's `maxTurns` and has no deadline, since its CLI has ended; it gets a drain grace from the first answer that said so, kept in the record so a restart does not renew it.
+- A turn that still runs a kill grace after its SIGKILL is one the runner cannot stop or will not admit stopped.
+- On a cap, the drain grace or the kill grace, the supervisor stops waiting: the turn ends as lost, its messages go back to the inbox as for a host that stays unreachable, the session is held with the reason, its slot is free at once, and the bytes that arrived stay.
+- The turn's key stays as a pending stop, which gets SIGKILL at the next tick and again while the host answers that the turn still runs, through an outage too, until the host answers that it no longer runs; no turn of the session starts until then.
+
 ## Commands, `gh` and git: the relay
 
 A turn on a remote host has no GitHub login and no installation home.
@@ -325,6 +337,7 @@ The installation's records stay the truth for everything the factory reads; a re
 | The installation or its supervisor restarts | The records name each running turn and its host; the next tick polls them and carries on. |
 | The runner daemon restarts | Its turns run on; the new daemon adopts them by their folders and answers the next poll. |
 | The remote host restarts | The turn's CLI is gone with no result: its messages go back to the inbox once, marked as possibly repeated, as for a local turn the Mac's restart ended. The worktree and the provider's history are still there, so the next turn resumes on the same host. |
+| The host answers that a turn runs or hands over output for ever | The turn's caps, drain grace and kill grace bound it ([Bounds on a remote turn](#bounds-on-a-remote-turn)): the session is held with the reason, its slot is free, and its key keeps getting SIGKILL until the host says the turn ended. |
 | The host stays unreachable | Polls fail and the turn stays running for the factory until its deadline and a grace (10 minutes); then the supervisor records it lost (`host-unreachable`), hands its messages back, holds the session with that reason, and the watch tells the lead. |
 | A start's answer is lost | The record says starting on the host, so the next tick starts the same key again, which the daemon answers once. |
 | The host comes back after its sessions were moved | The installation tells the daemon to stop any turn of a session it no longer places there, and refuses their output; their worktrees stay until the workspace sweep finds them clean and no record names them. |
@@ -340,6 +353,7 @@ A session reads and writes some files outside its worktree, and the factory read
 - The prompt builders declare them in `SessionSpec.files`: the slot's handover (`both`), a resumed task's saved handover (`in`), and anything else a prompt names on the installation.
   The app release's documents need no copy: the runner's `release/` is the same version, and `paths(host)` maps the folder.
 - Before each turn the supervisor sends an `in` file, or a `both` file that changed on the installation since the last copy, with the start; each `poll` returns a `both` file the session changed, which the supervisor writes on the installation atomically.
+  As built (issue 354), every start carries each declared file's installation copy, so the runner needs no `sync` request of its own, and each poll asks with the hash of the copy last agreed on, kept in the installation's turn folder.
 - While a turn runs, the session's copy wins; between turns, the installation's copy wins and goes out with the next start.
   The relay step checks that the factory writes a slot's handover only between its session's turns, and makes any writer that does not hold off until the turn ends.
 

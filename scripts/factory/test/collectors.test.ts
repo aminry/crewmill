@@ -300,7 +300,10 @@ describe('collect runs', () => {
     expect(dashboard.model?.freshness.snapshotStale).toBe(false);
     expect(dashboard.model?.freshness.generatedAt).toBe(state.generated_at);
     expect(dashboard.model?.freshness.pacedAt).toBe(actual);
-    expect(dashboard.views?.fresh).toContain('collection 12 min old');
+    expect(dashboard.views?.fresh).toEqual({
+      late: false,
+      text: 'collection 12 min old',
+    });
 
     // A new reservation with no observation cannot postpone this deadline.
     expect(claimCollectStart(home, {}, () => at)).toBe(at);

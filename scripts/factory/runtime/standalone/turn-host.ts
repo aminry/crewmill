@@ -14,7 +14,12 @@ import { closeSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { processStart } from '../../lock.ts';
 import { realRunner, type RunResult, type Runner } from '../../runner.ts';
-import { LOCAL_HOST, SESSION_ID_VARIABLES } from '../runtime.ts';
+import {
+  LOCAL_HOST,
+  SESSION_ID_VARIABLES,
+  type SharedFile,
+} from '../runtime.ts';
+import type { SharedCopy } from './shared-files.ts';
 import type { ProviderAdapter } from './adapter.ts';
 import { writeWhole, type SessionStore } from './store.ts';
 
@@ -25,6 +30,8 @@ export interface TurnRef {
   session: string;
   n: number;
   pid: number;
+  /** The session's shared files (SessionSpec.files), which a remote host's poll mirrors back. */
+  files?: readonly SharedFile[];
 }
 
 /** What starting one turn hands its host, as data. */
@@ -49,6 +56,12 @@ export interface TurnLaunch {
   stdin: string;
   /** The turn's folder on the host, where the CLI's output and standard error go. */
   folder: string;
+  /**
+   * The installation's copies of the session's shared files, by their paths
+   * there, which a remote host writes before the CLI starts (shared-files.ts);
+   * the remote host's start adds them, so a record never holds them.
+   */
+  shared?: readonly SharedCopy[];
 }
 
 export type TurnStart =
@@ -77,22 +90,35 @@ export interface TurnHost {
   /**
    * Start a turn's CLI; the error when none started. It throws only when
    * nothing started (the turn's files could not be written), and the turn's
-   * messages then go back to the inbox.
+   * messages then go back to the inbox. A remote host sends the session's
+   * shared files with it; on the local host they are where the session opens them.
    */
-  start(launch: TurnLaunch): TurnStart;
+  start(launch: TurnLaunch, files?: readonly SharedFile[]): TurnStart;
   /**
    * Whether each turn's CLI still runs, in order. Called once a tick, with no
    * turns too: a host also sends SIGKILL then to what a SIGTERM reached below
    * a stopped CLI once the grace period has passed, whatever its CLI did.
+   * A remote host also answers `missing` for a turn its runner does not know,
+   * `unavailable` for one it could not read, `draining` for a CLI that has
+   * ended with output still to hand over, and `output-cap` or `stderr-cap`
+   * for a turn whose stream passed its cap (remote-limits.ts).
    */
   poll(
     turns: readonly TurnRef[],
-  ): (boolean | 'missing' | 'draining' | 'unavailable')[];
+  ): (
+    | boolean
+    | 'missing'
+    | 'draining'
+    | 'unavailable'
+    | 'output-cap'
+    | 'stderr-cap'
+  )[];
   /**
    * Signal a running turn's process group and every process below its CLI. A
-   * SIGTERM's reach gets SIGKILL after the grace period (`poll`).
+   * SIGTERM's reach gets SIGKILL after the grace period (`poll`). A remote
+   * host answers whether its runner still sees the turn running.
    */
-  signal(turn: TurnRef, signal: 'SIGTERM' | 'SIGKILL'): void;
+  signal(turn: TurnRef, signal: 'SIGTERM' | 'SIGKILL'): boolean | void;
   /** A turn's CLI has ended: whatever it left in its group goes, when the host saw that CLI itself. */
   finish(turn: TurnRef): void;
   /** The process group leaders whose command line names a session's folder (adoption); throws when it cannot tell. */

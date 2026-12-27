@@ -13,6 +13,8 @@ import { Store } from '../src/store.ts';
 import type { FactoryState } from '../src/types.ts';
 import { NOW } from './fixtures/tonight.ts';
 import { testTempDir } from '../../../testing/temp-dir.ts';
+import { bundle } from './bundle.ts';
+import { appOf, bootOf } from './page.tsx';
 
 const here = import.meta.dirname;
 // A P-256 public key and auth secret a browser would send (RFC 8291's).
@@ -262,6 +264,7 @@ describe('the routes', () => {
       access: { localPort: 0 },
       pollMs: 20,
       publicDir: join(here, '../public'),
+      bundle,
       alerts,
     });
     ({ local: port } = await dashboard.listen({ local: 0, tailnet: 0 }));
@@ -308,6 +311,7 @@ describe('the routes', () => {
       }),
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
       alerts: again,
     });
     await again.pending;
@@ -348,6 +352,27 @@ describe('the routes', () => {
   test('gives the public key to subscribe with', async () => {
     const res = await call('/api/push/key', 'GET');
     expect(JSON.parse(res.body)).toEqual({ publicKey: alerts.keys.publicKey });
+  });
+
+  test('tells the page alerts are on, so only then it asks for the key', async () => {
+    expect(bootOf((await call('/', 'GET')).body).config.alerts).toBe(true);
+    await dashboard.close();
+    dashboard = createDashboard({
+      store: new Store({
+        statePath: join(dir, 'data', 'state.json'),
+        logPath: join(dir, 'data', 'events.jsonl'),
+        timeZone: 'America/Los_Angeles',
+        now: () => NOW,
+      }),
+      access: { localPort: 0 },
+      publicDir: join(here, '../public'),
+      bundle,
+    });
+    port = (await dashboard.listen({ local: 0, tailnet: 0 })).local;
+    const off = (await call('/', 'GET')).body;
+    expect(bootOf(off).config).not.toHaveProperty('alerts');
+    expect(appOf(off)).not.toContain('Alerts');
+    expect((await call('/api/push/key', 'GET')).status).toBe(404);
   });
 
   test('turns alerts on for the page’s own request, and sends a first alert', async () => {

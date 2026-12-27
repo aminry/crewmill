@@ -60,6 +60,7 @@ export interface SetupIo {
 
 export interface EngineDeps {
   steps: readonly SetupStep[];
+  inbox?: boolean;
   /** The installation home: where setup-state.json is kept. */
   home: string;
   /** The user's home folder, for launchd agents. */
@@ -1023,6 +1024,23 @@ async function setupRun(
         : '';
     for (const line of indent(approvalLines(step.id, approval, page)))
       io.out(line);
+    const request =
+      deps.inbox && approval?.digest && !options.dryRun
+        ? {
+            kind: 'setup' as const,
+            key: step.id,
+            digest: approval.digest,
+            question: 'Apply ' + step.title + '?',
+            blocks: [step.id],
+            preview: [
+              approval.reason,
+              ...changes.map((change) => printable(change.summary)),
+            ],
+            command: 'crewmill setup --only ' + step.id,
+          }
+        : null;
+    if (request && deps.caller.kind === 'lead' && approval?.required)
+      await publish(deps, request, false);
     if (options.dryRun) continue;
     const signed = passkey ? holdsSignedPlan(step, changes, passkey) : false;
     if (signed) usedApprovals.add(step.id);
@@ -1100,6 +1118,7 @@ async function setupRun(
         `setup: stopped at ${step.id}: ${failed.map((check) => check.name).join(', ')} failed; fix it and run crewmill setup again`,
         1,
       );
+    if (request && changes.length) await publish(deps, request, true);
     io.out(`  ${step.id}: done`);
     if (!state.completed.includes(step.id)) state.completed.push(step.id);
     if (
@@ -1145,6 +1164,33 @@ function publicAnswers(answering: Answering) {
   );
 }
 
+async function publish(
+  deps: EngineDeps,
+  request: Parameters<typeof import('../inbox.ts').publishOwnerItem>[1],
+  complete: boolean,
+) {
+  try {
+    const { MAX_TEXT, secretIn } = await import('../schema.ts');
+    const { factoryPaths } = await import('../log.ts');
+    const { publishOwnerItem } = await import('../inbox.ts');
+    publishOwnerItem(
+      factoryPaths({
+        ...deps.env,
+        FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
+      }),
+      {
+        ...request,
+        preview: request.preview.map((line) =>
+          secretIn(line) ? '[redacted]' : line.slice(0, MAX_TEXT),
+        ),
+      },
+      complete,
+    );
+  } catch {
+    deps.io.err('Warning: could not update the owner inbox for ' + request.key);
+  }
+}
+
 /** Read non-secret stored answers for `crewmill doctor` without importing log.ts. */
 function readDoctorAnswers(home: string): Answers | undefined {
   if (!home) return undefined;
@@ -1169,17 +1215,95 @@ function readDoctorAnswers(home: string): Answers | undefined {
   return undefined;
 }
 
+/** A repair a doctor run found, with the gate that opens its writes. */
+interface OfferedRepair {
+  step: string;
+  check: string;
+  repair: NonNullable<Check['repair']>;
+  gate: { active: boolean };
+}
+
+/**
+ * A step's verify as doctor runs it: read-only, with a writer that works only
+ * while `gate` is open for one approved repair.
+ */
+async function verifyForRepair(
+  deps: EngineDeps,
+  step: SetupStep,
+  storedAnswers: Answers | undefined,
+  gate: { active: boolean },
+): Promise<Check[]> {
+  try {
+    return await step.verify({
+      ...readContext(deps, `${step.id} verify`, storedAnswers, true),
+      repairRunner: (command, args, options) => {
+        if (!gate.active)
+          throw new Error('doctor writes require a confirmed repair');
+        return deps.run(command, args, {
+          ...options,
+          env: {
+            ...deps.env,
+            ...options?.env,
+            FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
+          },
+        });
+      },
+    });
+  } catch (error) {
+    return [thrown(`${step.id} verify`, error)];
+  }
+}
+
+/**
+ * Apply one repair with its writes open, then record it in the event log
+ * under `caller`. Throws why the repair or its record failed; a repair that
+ * throws is not recorded.
+ */
+async function applyRepair(
+  deps: EngineDeps,
+  { step, check, repair, gate }: OfferedRepair,
+  caller: string,
+) {
+  const { eventProblem, stamp } = await import('../schema.ts');
+  const { appendLines, factoryPaths } = await import('../log.ts');
+  const paths = factoryPaths({
+    ...deps.env,
+    FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
+  });
+  const event = {
+    v: 1,
+    ts: stamp(deps.io.now()),
+    by: 'collector:doctor',
+    op: 'note',
+    subject: 'ref:doctor',
+    note: 'Applied doctor repair',
+    fields: { step, check, access: repair.access, caller },
+  };
+  const problem = eventProblem(event);
+  if (problem) throw new Error(problem);
+  gate.active = true;
+  try {
+    await repair.apply();
+  } finally {
+    gate.active = false;
+  }
+  try {
+    appendLines(paths, [JSON.stringify(event)]);
+  } catch (error) {
+    // Not the repair's own lock: the change is made, so this is a failure.
+    throw new Error(
+      `the repair was applied, but its event log record failed: ${String(error)}`,
+      { cause: error },
+    );
+  }
+}
+
 /** `crewmill doctor`: collect findings before offering any repairs. */
 export async function runDoctorSteps(
   given: EngineDeps,
   { fix = false, dryRun = false } = {},
 ): Promise<number> {
-  const repairs: {
-    step: string;
-    check: string;
-    repair: NonNullable<Check['repair']>;
-    gate: { active: boolean };
-  }[] = [];
+  const repairs: OfferedRepair[] = [];
   const deps = printing(given);
   const { io } = deps;
   const storedAnswers = readDoctorAnswers(deps.home);
@@ -1189,37 +1313,51 @@ export async function runDoctorSteps(
     io.out(`${step.id}: ${step.title}`);
     // Detect and verify each run even when the other throws, so one broken
     // read hides no other finding.
+    let runtimeFacts: unknown;
     const checks: Check[] = [];
     try {
       const detected = await step.detect(
         readContext(deps, `${step.id} detect`, storedAnswers, true),
       );
+      if (step.id === 'runtime') runtimeFacts = detected.facts;
       io.out('  detected:');
       for (const line of indent(detectionLines(detected), '    ')) io.out(line);
     } catch (error) {
       checks.push(thrown(`${step.id} detect`, error));
     }
-    try {
-      checks.push(
-        ...(await step.verify({
-          ...readContext(deps, `${step.id} verify`, storedAnswers, true),
-          repairRunner: (command, args, options) => {
-            if (!gate.active)
-              throw new Error('doctor writes require a confirmed repair');
-            return deps.run(command, args, {
-              ...options,
-              env: {
-                ...deps.env,
-                ...options?.env,
-                FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
-              },
-            });
+    if (
+      fix &&
+      !dryRun &&
+      deps.caller.kind !== 'session' &&
+      deps.inbox &&
+      deps.home &&
+      step.id === 'runtime'
+    ) {
+      const facts = runtimeFacts as import('./steps/runtime.ts').RuntimeFacts;
+      for (const cli of facts?.clis ?? []) {
+        if (
+          cli.installed &&
+          !cli.loggedIn &&
+          !cli.detail.startsWith('not logged in')
+        )
+          continue;
+        await publish(
+          deps,
+          {
+            kind: 'signin',
+            key: cli.cli,
+            question: 'Sign in to ' + cli.cli + '?',
+            preview: [cli.detail],
+            blocks: [cli.cli],
+            command:
+              (cli.detail.match(/`([^`]+)`/)?.[1] ?? cli.cli) +
+              ' && crewmill doctor --fix',
           },
-        })),
-      );
-    } catch (error) {
-      checks.push(thrown(`${step.id} verify`, error));
+          !cli.installed || cli.loggedIn,
+        );
+      }
     }
+    checks.push(...(await verifyForRepair(deps, step, storedAnswers, gate)));
     io.out('  verify:');
     reportChecks(io, checks, '    ');
     if (fix || dryRun) {
@@ -1262,8 +1400,6 @@ export async function runDoctorSteps(
   }
 
   async function applyRepairs() {
-    const { eventProblem, stamp } = await import('../schema.ts');
-    const { appendLines, factoryPaths } = await import('../log.ts');
     let applied = false;
     let errorSeen = false;
     for (const { step, check, repair, gate } of repairs) {
@@ -1287,34 +1423,12 @@ export async function runDoctorSteps(
         break;
       }
       try {
-        const paths = factoryPaths({
-          ...deps.env,
-          FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
-        });
-        const event = {
-          v: 1,
-          ts: stamp(io.now()),
-          by: 'collector:doctor',
-          op: 'note',
-          subject: 'ref:doctor',
-          note: 'Applied doctor repair',
-          fields: {
-            step,
-            check,
-            access: repair.access,
-            caller: deps.caller.kind,
-          },
-        };
-        const problem = eventProblem(event);
-        if (problem) throw new Error(problem);
-        gate.active = true;
-        try {
-          await repair.apply();
-        } finally {
-          gate.active = false;
-        }
+        await applyRepair(
+          deps,
+          { step, check, repair, gate },
+          deps.caller.kind,
+        );
         applied = true;
-        appendLines(paths, [JSON.stringify(event)]);
         io.out(`${check}: repaired`);
       } catch (error) {
         io.err(`${check}: repair or event logging failed: ${String(error)}`);
@@ -1324,4 +1438,125 @@ export async function runDoctorSteps(
     const result = applied ? await runDoctorSteps(given) : 1;
     return errorSeen ? 1 : result;
   }
+}
+
+/** What the watch job's pass did with one lead-safe repair. */
+export interface AutoRepair {
+  step: string;
+  check: string;
+  preview: string;
+  /**
+   * `would`: a dry pass found it; `applied` and `failed`: a pass that was on;
+   * `deferred`: a lock the repair takes (another job's) was held, so it did
+   * not run and is not a failure.
+   */
+  outcome: 'would' | 'applied' | 'failed' | 'deferred';
+  error?: string;
+}
+
+export interface AutoRepairReport {
+  repairs: AutoRepair[];
+  /** Checks whose own code could not run, as `step/check: error`. */
+  unchecked: string[];
+  /** Owner-only repairs found: never run by the pass, left for the owner. */
+  ownerOnly: AutoRepair[];
+  /** Another setup or repair held the setup lock, so nothing was applied. */
+  busy?: true;
+}
+
+/**
+ * The watch job's repair pass (`crewmill doctor --auto`, auto-repairs.ts):
+ * verify each step as `crewmill doctor` does, then, with `on`, apply every
+ * lead-safe repair through the same writer gate and event record as an
+ * approved `crewmill doctor --fix`, recorded with caller `watch` (or `lead`
+ * when the seated lead runs it). A dry pass
+ * only reports what it would repair. No person confirms, so an owner-only
+ * repair is never applied, and a session other than the seated lead is
+ * refused before any check runs.
+ */
+export async function runAutoRepairs(
+  deps: EngineDeps,
+  mode: 'dry' | 'on',
+): Promise<AutoRepairReport> {
+  if (deps.caller.kind === 'session')
+    throw new Error(
+      'doctor: the automatic repair pass is for the watch job or the lead',
+    );
+  const storedAnswers = readDoctorAnswers(deps.home);
+  const offered: OfferedRepair[] = [];
+  const report: AutoRepairReport = {
+    repairs: [],
+    unchecked: [],
+    ownerOnly: [],
+  };
+  const entry = (
+    item: OfferedRepair,
+    outcome: AutoRepair['outcome'],
+    error?: unknown,
+  ): AutoRepair => ({
+    step: item.step,
+    check: item.check,
+    preview: item.repair.preview,
+    outcome,
+    ...(error === undefined ? {} : { error: String(error) }),
+  });
+  for (const step of deps.steps) {
+    const gate = { active: false };
+    for (const check of await verifyForRepair(
+      deps,
+      step,
+      storedAnswers,
+      gate,
+    )) {
+      if (check.error)
+        report.unchecked.push(`${step.id}/${check.name}: ${check.error}`);
+      if (check.ok || !check.repair) continue;
+      const item = {
+        step: step.id,
+        check: check.name,
+        repair: check.repair,
+        gate,
+      };
+      if (check.repair.access === 'lead-safe') offered.push(item);
+      else report.ownerOnly.push(entry(item, 'would'));
+    }
+  }
+  if (mode === 'dry' || !offered.length) {
+    report.repairs = offered.map((item) => entry(item, 'would'));
+    return report;
+  }
+  if (!deps.home)
+    throw new Error('doctor: repair requires an installation home');
+  const { LockBusyError, withAsyncLock } = await import('../lock.ts');
+  (await realHomeGuard(deps.env))(deps.home);
+  try {
+    await withAsyncLock(
+      join(deps.home, SETUP_LOCK),
+      async () => {
+        for (const item of offered) {
+          try {
+            await applyRepair(
+              deps,
+              item,
+              deps.caller.kind === 'lead' ? 'lead' : 'watch',
+            );
+            report.repairs.push(entry(item, 'applied'));
+          } catch (error) {
+            report.repairs.push(
+              entry(
+                item,
+                error instanceof LockBusyError ? 'deferred' : 'failed',
+                error,
+              ),
+            );
+          }
+        }
+      },
+      { timeoutMs: 1_000 },
+    );
+  } catch (error) {
+    if (!(error instanceof LockBusyError)) throw error;
+    report.busy = true;
+  }
+  return report;
 }

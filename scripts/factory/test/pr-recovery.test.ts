@@ -17,6 +17,7 @@ import type { Runner } from '../runner.ts';
 import { mergifyLeft } from '../mergify-left.ts';
 import type { IssueComment } from '../mergify-landed.ts';
 import {
+  pullRecovery,
   readRecovery,
   recoveryMessage,
   type PullRecovery,
@@ -256,7 +257,18 @@ function setup(
       },
       recover,
     });
-  return { paths, run, lead, sent, notice, dequeue, sessions, pull, calls };
+  return {
+    paths,
+    run,
+    lead,
+    sent,
+    notice,
+    dequeue,
+    sessions,
+    pull,
+    calls,
+    recover,
+  };
 }
 
 describe('actionable notices for an ownerless pull request', () => {
@@ -744,6 +756,106 @@ describe('actionable notices for an ownerless pull request', () => {
         new Date(NOW),
       ),
     ).toBe('wait');
+  });
+
+  test('a queue request must match the head before a missing request can trigger recovery', () => {
+    const t = setup({ ownerStatus: 'closed' });
+    const state = current(t.paths);
+    const pr = state.subjects[`pr:${PR}`]!;
+    Object.assign(pr.fields, {
+      labels: [],
+      draft: false,
+      ci: 'success',
+      headAt: '2026-12-20T04:50:00Z',
+    });
+    const scan = (head: string) => {
+      writeFileSync(
+        join(t.paths.root, 'queue-requested.json'),
+        JSON.stringify({ [PR]: { head, at: Date.parse(NOW) } }),
+      );
+      return recoverObservedPulls(
+        t.paths,
+        state,
+        t.sessions,
+        t.recover,
+        new Date(NOW),
+        { kind: 'label', label: 'run-heavy', checks: ['Heavy suite'] },
+      );
+    };
+    const commands = join(t.paths.root, 'queue-commands.json');
+    writeFileSync(commands, '{broken');
+    expect(scan(HEAD)).toBe(false);
+    expect(
+      current(t.paths).subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
+    ).toBeUndefined();
+    writeFileSync(commands, '[]');
+    expect(scan('b'.repeat(40))).toBe(false);
+    expect(scan(HEAD)).toBe(true);
+    expect(
+      current(t.paths).subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
+    ).toMatchObject({ head: HEAD, notice: { kind: 'checks-not-requested' } });
+  });
+
+  test.each(['checks-missing', 'checks-not-requested'] as const)(
+    '%s ends when the same head passes every required check',
+    (kind) => {
+      const t = setup({ ownerStatus: 'closed' });
+      expect(t.notice({ kind })).toBe(true);
+      const pr = current(t.paths).subjects[`pr:${PR}`]!;
+      const recovery = pullRecovery(pr)!;
+      expect(recoveryMessage(recovery)).toContain(
+        `https://github.com/${PRODUCT.repo}/pull/${PR} at ${HEAD}`,
+      );
+      expect(recoveryMessage(recovery)).toContain(
+        `crewmill-task request-checks pr:${PR}`,
+      );
+      expect(
+        readRecovery({ ...recovery, notice: { kind, extra: true } }),
+      ).toBeUndefined();
+      pr.fields.requestedChecks = 'success';
+      pr.fields.requiredChecksMissing = ['Cheap checks'];
+      expect(pullRecovery(pr)).toEqual(recovery);
+      pr.fields.requiredChecksMissing = [];
+      expect(pullRecovery(pr)).toBeUndefined();
+      delete pr.fields.requiredChecksMissing;
+      expect(pullRecovery(pr)).toBeUndefined();
+    },
+  );
+
+  test('an approved head with missing checks and a closed owner goes to a successor', () => {
+    const t = setup({ ownerStatus: 'closed' });
+    const state = current(t.paths);
+    const pr = state.subjects[`pr:${PR}`]!;
+    Object.assign(pr.fields, {
+      labels: [],
+      draft: false,
+      g5Verdict: 'APPROVE',
+      g5Head: HEAD,
+      checks_requested_head: HEAD,
+      checks_requested_at: '2026-12-20T04:50:00Z',
+      requestedChecks: 'absent',
+    });
+    const settings = {
+      kind: 'label' as const,
+      label: 'run-heavy',
+      checks: ['Heavy suite'],
+    };
+    expect(
+      recoverObservedPulls(
+        t.paths,
+        state,
+        t.sessions,
+        t.recover,
+        new Date(NOW),
+        settings,
+      ),
+    ).toBe(true);
+    expect(
+      current(t.paths).subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
+    ).toMatchObject({
+      head: HEAD,
+      notice: { kind: 'checks-missing' },
+    });
   });
 
   test('an approved head that conflicts with the base, whose builder owner is gone, records a conflict recovery', () => {

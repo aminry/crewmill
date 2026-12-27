@@ -452,7 +452,7 @@ function fixture() {
         return okay({
           Id: controls.inspectedAs ?? args[1],
           Archived: archived.includes(args[1]!),
-          Model: 'claude-opus-5-5',
+          Model: 'claude-opus-5-6',
           CreatedAt: '2026-12-19T00:05:00Z',
           LastUsage: { CostUsd: 1.25 },
         });
@@ -1038,7 +1038,7 @@ test('G6 sessions run concurrently, are separate from the roster and respect pro
       by: 'collector:reviews',
       op: 'note',
       subject: 'route:security',
-      note: 'security starts on claude/claude-opus-5-5',
+      note: 'security starts on claude/claude-opus-5-6',
       fields: { account: 'claude', since: '2026-12-18T00:00:00.000Z' },
     }),
     { now: () => new Date('2026-12-18T00:00:00Z') },
@@ -4083,7 +4083,7 @@ const listLead = (f: ReturnType<typeof fixture>) =>
     status: 'idle',
     workspaceId: 'wks_900',
     labels: { team: TASK_PROJECT.team, role: 'lead' },
-    provider: 'claude/claude-opus-5-5',
+    provider: 'claude/claude-opus-5-6',
     name: 'lead',
   });
 
@@ -6713,7 +6713,7 @@ describe('reviews on the standalone runtime', () => {
         id: agent,
         status: 'running',
         workspaceId: row!.workspace,
-        provider: 'claude/claude-opus-5-5',
+        provider: 'claude/claude-opus-5-6',
         labels: {
           team: TASK_PROJECT.team,
           role: REVIEW_ROLES.g5.label,
@@ -6733,7 +6733,7 @@ describe('reviews on the standalone runtime', () => {
     expect(call!.args).toEqual(
       expect.arrayContaining([
         '--model',
-        'claude-opus-5-5',
+        'claude-opus-5-6',
         '--permission-mode',
         'auto',
         '--strict-mcp-config',
@@ -6770,7 +6770,7 @@ describe('reviews on the standalone runtime', () => {
     expect(readReviews(f.paths)).toMatchObject([
       {
         archivedAt: expect.any(String),
-        cost: { amount: 0.42, model: 'claude-opus-5-5' },
+        cost: { amount: 0.42, model: 'claude-opus-5-6' },
       },
     ]);
     expect(s.sessions.read(agent).status).toBe('archived');
@@ -6956,7 +6956,7 @@ describe('reviews on the standalone runtime', () => {
     // holds the next review back, though a G5 slot is free.
     s.runtime.start({
       role: 'reviewer',
-      entry: { provider: 'claude', model: 'claude-opus-5-5' },
+      entry: { provider: 'claude', model: 'claude-opus-5-6' },
       workspace: s.root,
       labels: {
         team: 'sibling',

@@ -8,6 +8,9 @@ describe('crewmill status', () => {
   test('answers each question in one short report', () => {
     const lines = statusLines(input());
     const text = lines.join('\n');
+    expect(
+      lines.find((line) => line.startsWith('Builder sessions:')),
+    ).toContain('Host memory: 50.0% available');
     expect(lines.length).toBeLessThanOrEqual(MAX_LINES);
     expect(lines[0]).toBe(
       'Factory status at 2026-12-10T08:30Z: main 839c18e2, log folded 1 min ago; stale: paseo 30 min ago',
@@ -87,6 +90,12 @@ describe('crewmill status', () => {
         one.startsWith('Contract runs:'),
       ),
     ).toBe(false);
+  });
+
+  test('shows the wait for contract runs and the rerun count', () => {
+    const line =
+      'Contract runs: 2 waiting, longest queue:7 for 4 min; 1 starvation rerun';
+    expect(statusLines({ ...input(), contractWait: line })).toContain(line);
   });
 
   test('lists the contract tests near their time limit under their header, at most eight, and nothing when none is', () => {

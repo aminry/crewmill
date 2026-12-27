@@ -5,12 +5,14 @@
 // role or past a `blocked` label. An issue it has seen and that is no longer in
 // that set is closed. For a wave that exists only as a label it also reads the wave's closed issues, so the dashboard counts
 // work done before the collector saw it, or labelled after it closed.
-import { PLAN_ID, PRODUCT, TASK_PROJECT } from '../project.ts';
+import { filedGraph } from '../goal/graph.ts';
+import { goalPlan } from './goal-plan.ts';
+import { PLAN_ID, PRODUCT, TASK_PROJECT, PROJECT_CONFIG } from '../project.ts';
 import { isBuilderLabel, liveClaim, namesIssue } from '../claims.ts';
 import { BUNDLE_LABEL, issueParent, MAX_BUNDLE_MEMBERS } from '../bundles.ts';
 import { type Collector, type Observation } from '../collect.ts';
 import type { FactoryState } from '../fold.ts';
-import { GOAL_LABEL } from '../goal/records.ts';
+import { factoryLogin, GOAL_LABEL } from '../goal/records.ts';
 import { MAIN_RED_LABEL } from '../main-health.ts';
 import { refsOf } from '../pr-description.ts';
 import { type MainLog, readMain } from '../proof.ts';
@@ -497,6 +499,7 @@ export function collectBacklog(
   mainLog?: () => MainLog,
   now = new Date(),
   outsidePlans?: (sha: string) => boolean | typeof UNREAD,
+  run?: Runner,
 ): Observation[] {
   let main: MainLog | null | undefined;
   const mainOnce = () => {
@@ -692,6 +695,38 @@ export function collectBacklog(
         fields: { ...seen.fields, backlog: false },
       });
     }
+  // Resolve the graph after reading closures, so every task reflects this pass.
+  if (run) {
+    const issues = new Map(observations.map((item) => [item.subject, item]));
+    const roles = [
+      ...new Set(PROJECT_CONFIG.builderSeats.map((seat) => seat.label)),
+    ];
+    let login: string | undefined;
+    for (const task of all) {
+      const fields = issues.get('issue:' + task.id)?.fields;
+      if (!fields) continue;
+      if (!task.labels.includes(GOAL_LABEL)) {
+        if (state.subjects['issue:' + task.id]?.fields.goal_plan)
+          fields.goal_plan = null;
+        continue;
+      }
+      try {
+        login ??= factoryLogin(run);
+        fields.goal_plan = goalPlan({ run, store, roles }, task.id, {
+          repo: store.target,
+          state,
+          open: all,
+          login,
+          issues,
+          now,
+        });
+      } catch {
+        // A failed design read must not prevent the backlog from updating.
+        if (!filedGraph(state.subjects['issue:' + task.id]?.fields.goal_plan))
+          fields.goal_plan = { error: 'Could not refresh the goal plan.' };
+      }
+    }
+  }
   return observations;
 }
 
@@ -748,6 +783,7 @@ export const backlog: Collector = {
         () => readMain(state, run, paths.root),
         now,
         outsidePlans,
+        run,
       ),
     };
   },

@@ -26,7 +26,7 @@ export function accountOf(provider: string, model: string | null): string {
 
 export const DEFAULTS = {
   provider: 'claude',
-  model: 'claude-sonnet-5-5',
+  model: 'claude-sonnet-5-6',
   thinking: 'high',
   mode: 'auto',
 };
@@ -42,15 +42,14 @@ const neon = {
   thinking: 'high',
   mode: 'full-access',
 };
-const opus = 'claude-opus-5-5';
 
 export const MODEL_ENTRIES = {
   sol: { ...codex, model: 'gpt-6.2-sol' },
   astra: { ...codex, model: 'gpt-6.2-astra' },
   neon,
   sonnet: DEFAULTS,
-  opus: { ...DEFAULTS, model: opus },
-  'antigravity-opus': { ...neon, model: opus },
+  opus: { ...DEFAULTS, model: 'claude-opus-5-6' },
+  'antigravity-opus': { ...neon, model: 'claude-opus-5-5' },
 } satisfies Record<string, Entry>;
 
 export type ModelRoute = keyof typeof MODEL_ENTRIES;

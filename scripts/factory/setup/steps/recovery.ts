@@ -6,8 +6,18 @@ import { performAll, type SetupStep, type Check } from '../step.ts';
 
 // Loaded only by doctor, after the checkout and home have been resolved.
 export function recoveryStep(
-  writer: Runner,
+  directWriter: Runner,
   now: () => Date = () => new Date(),
+  {
+    worktrees = true,
+  }: {
+    /**
+     * Check finished worktrees too. Their repairs are all owner-only, which
+     * the watch job's repair pass never runs, and the workspace sweep job
+     * reports them itself, so that pass leaves them out.
+     */
+    worktrees?: boolean;
+  } = {},
 ): SetupStep {
   return {
     id: 'recovery',
@@ -27,12 +37,15 @@ export function recoveryStep(
       } = await import('../../product.ts');
       const { sessionChecks } = await import('../../doctor-sessions.ts');
       const run = context.run;
+      // Doctor's writer, open only while one approved repair applies; the
+      // direct one only for a caller that passes none.
+      const writer = () => context.repairRunner ?? directWriter;
       const paths = factoryPaths(context.env);
       const home = context.userHome ?? homedir();
       const installationHome = sharedRoot(paths, context.env);
       const { rosterPath } = await import('../../seat-state.ts');
       const approvedRuntime = () =>
-        runtimeFor(writer, { root: installationHome, env: context.env });
+        runtimeFor(writer(), { root: installationHome, env: context.env });
       const runtime = runtimeFor(run, {
         root: installationHome,
         env: context.env,
@@ -61,6 +74,7 @@ export function recoveryStep(
           error: String(error),
         });
       }
+      if (!worktrees) return checks;
       try {
         const { defaultScratchRoot } = await import('../../scratch.ts');
         const {
@@ -105,7 +119,7 @@ export function recoveryStep(
             ...workspace,
             approved: () => ({
               ...workspace,
-              run: writer,
+              run: writer(),
               runtime: approvedRuntime(),
             }),
           }),

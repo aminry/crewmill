@@ -172,6 +172,7 @@ export const AGENT_STATES: Record<Kind, readonly string[]> = {
  * dropped by the fold, and the CLI refuses it.
  */
 export const COLLECTOR_FIELDS = new Set([
+  'inbox',
   'desk_limit',
   'labels',
   'draft',
@@ -297,6 +298,7 @@ export const COLLECTOR_FIELDS = new Set([
   'bundle_g6',
   'bundle_pr_problem',
   'goal',
+  'goal_plan',
   'task_role',
   // Only main health's collector may publish the task-start pause.
   'paused',
@@ -556,6 +558,17 @@ const TOP_LEVEL = new Set([
 
 const TS = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
 
+export function inboxWriteProblem(
+  event: Pick<FactoryEvent, 'subject' | 'by' | 'fields'>,
+) {
+  if (
+    (event.subject.startsWith('ref:inbox-') ||
+      Object.hasOwn(event.fields ?? {}, 'inbox')) &&
+    event.by !== 'collector:inbox'
+  )
+    return 'only collector:inbox writes owner requests';
+}
+
 /**
  * Why an event is not valid, or undefined when it is. This judges the event on
  * its own; who may set which state is the fold's business (`stateAllowed`).
@@ -580,6 +593,8 @@ export function eventProblem(raw: unknown, replay = false): string | undefined {
     return `op "${String(event.op)}" is not one of ${OPS.join(', ')}`;
   const subject = parseSubject(event.subject);
   if (typeof subject === 'string') return subject;
+  const denied = inboxWriteProblem(event as unknown as FactoryEvent);
+  if (denied) return denied;
   const op = event.op as Op;
   if (
     event.subject === OPERATIONS_SUBJECT &&

@@ -2,19 +2,19 @@
  * The server's one reader of the factory's files. It loads `state.json`, takes
  * the last events up to the snapshot's `log_offset`, and reads on from there,
  * so the views never miss or repeat an event (step1-design.md section 9,
- * items 6 and 7). Browsers only receive rendered views.
+ * items 6 and 7). Browsers receive the views' data (`views.ts`), never the
+ * log itself.
  */
 import { readFileSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { readCollectSchedule } from '../../collect-schedule.ts';
 import { buildModel, showsInLog, type Model } from './model.ts';
 import { readLog, sameLog, tailLog } from './log.ts';
-import {
-  renderViews,
-  type Snapshot,
-  type TruthReport,
-  type Views,
-} from './render.ts';
+import { buildViews, type Snapshot, type TruthReport } from './views.ts';
+import type { ViewData } from '../ui/data.ts';
+
+/** The views' data for both listeners; `http.ts` adds what differs. */
+export type Views = Omit<ViewData, 'version' | 'interactive' | 'projects'>;
 import type { Clock } from './format.ts';
 import type { FactoryState, LoggedEvent } from './types.ts';
 
@@ -32,7 +32,7 @@ export interface StoreOptions {
   /** Project id in multi-project mode, for tailnet deep-links. */
   project?: string;
   now?: () => number;
-  /** The nightly truth check's report, shown on the Brief when it found anything. */
+  /** The truth check's report, shown on the Inbox. */
   truthPath?: string;
 }
 
@@ -81,9 +81,7 @@ export class Store {
   events: LoggedEvent[] = [];
   model: Model | null = null;
   views: Views | null = null;
-  /** Views rendered with tailnet-only passkey controls (G6 B, V5). */
-  tailnetViews: Views | null = null;
-  /** Bumped whenever the rendered views change. */
+  /** Bumped whenever the views' data changes. */
   version = 0;
   private stateStamp = '';
   private logStamp = '';
@@ -206,7 +204,7 @@ export class Store {
             this.options.repository,
           )
         : null;
-    const views = renderViews(
+    const views = buildViews(
       this.snapshot,
       this.model,
       this.events,
@@ -217,18 +215,11 @@ export class Store {
         project: this.options.project,
       },
     );
-    const json = JSON.stringify(views);
+    // The clock alone is no change: the page moves its own on.
+    const json = JSON.stringify({ ...views, now: 0 });
     if (json === this.viewsJson) return false;
     this.viewsJson = json;
     this.views = views;
-    this.tailnetViews = renderViews(
-      this.snapshot,
-      this.model,
-      this.events,
-      clock,
-      this.truth,
-      { passkey: true, project: this.options.project },
-    );
     this.version += 1;
     return true;
   }
