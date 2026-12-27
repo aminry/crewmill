@@ -64,6 +64,8 @@ import {
   pullHeads,
 } from '../recycle.ts';
 import { KEY, ROW } from '../roster.ts';
+import { createPaseoRuntime } from '../runtime/paseo.ts';
+import { writeInstallationSettings } from '../runtime/settings.ts';
 import type { RunResult, Runner } from '../runner.ts';
 import { current, record } from '../state.ts';
 import * as stateModule from '../state.ts';
@@ -1017,6 +1019,56 @@ describe('starts follow project account capacity', () => {
       }
     },
   );
+
+  test('dispatches a new task into a builder runner worktree with its handover mirrored there', () => {
+    const t = setup({ events: [ready(4100)] });
+    const inner = createPaseoRuntime(t.deps.run);
+    writeInstallationSettings(t.home, {
+      runtime: 'standalone',
+      hosts: [
+        {
+          name: 'build',
+          ssh: 'build',
+          roles: ['builder'],
+          providers: ['claude', 'codex'],
+          maxTurns: 12,
+        },
+      ],
+    });
+    writeFileSync(
+      join(t.home, 'runtime-roles.json'),
+      JSON.stringify({ version: 1, maxTurns: 1, roles: {} }),
+    );
+    const create = vi.fn<typeof inner.workspace.create>(() => ({
+      id: NEW_WORKSPACE,
+      cwd: '/runner/worktrees/assigned',
+      host: 'build',
+    }));
+    const start = vi.fn<typeof inner.start>(() => ({ id: NEW }));
+    t.deps.runtime = {
+      ...inner,
+      kind: 'standalone',
+      start,
+      paths: () => ({
+        file: (path) => '/runner/shared' + path,
+        scratch: '/runner/scratch',
+      }),
+      workspace: { ...inner.workspace, create },
+    };
+    recycle(t.deps, t.state);
+    expect(create.mock.calls[0]?.[0], t.out.join('\n')).toMatchObject({
+      host: 'build',
+      isolation: 'worktree',
+      base: 'origin/main',
+    });
+    expect(start.mock.calls[0]?.[0]).toMatchObject({
+      host: 'build',
+      role: 'backend-a',
+      workspace: NEW_WORKSPACE,
+      labels: { task: '4100' },
+      prompt: expect.stringContaining('/runner/shared'),
+    });
+  });
 
   test('active routing launches and charges the selected account, and can defer a start', () => {
     const restore = activeOutcomes({

@@ -44,6 +44,8 @@ import {
   roleConfig,
   ROLES_FILE,
 } from '../runtime/standalone/roles.ts';
+import { sessionHosts } from '../review-hosts.ts';
+import { relayBusy, trackRequest } from '../relay/in-flight.ts';
 import { writeInstallationSettings } from '../runtime/settings.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import {
@@ -2062,6 +2064,57 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     providers: ['claude'],
   };
 
+  test('builders share turn slots with reviews and stay on their previous runner when another has more room', () => {
+    const t = setup();
+    const builder = { ...buildHost, roles: ['builder' as const] };
+    writeInstallationSettings(
+      t.home,
+      {
+        runtime: 'standalone',
+        hosts: [
+          buildHost,
+          { ...builder, name: 'a', maxTurns: 4 },
+          { ...builder, name: 'b' },
+        ],
+      },
+      t.env,
+    );
+    writeFileSync(
+      join(t.home, 'runtime-roles.json'),
+      JSON.stringify({ version: 1, maxTurns: 1, roles: {} }),
+    );
+    const runtime = createStandaloneRuntime({
+      home: t.home,
+      run: realRunner,
+      env: t.env,
+      remoteCall: () => () => ({
+        version: 1,
+        home: '/srv/build',
+        release: '/srv/build/release',
+      }),
+    });
+    const running = (host: string) => ({ status: 'running', host });
+    const choose = (
+      preferred?: string,
+      others: ReturnType<typeof running>[] = [],
+    ) =>
+      sessionHosts(
+        runtime,
+        [running('local'), running('b'), ...others],
+        t.home,
+        new Date(),
+        'builder',
+        preferred,
+      )?.place('claude')?.slot.name;
+    expect(choose()).toBe('a');
+    expect(choose('b')).toBe('b');
+    expect(choose('b', [running('b')])).toBeUndefined();
+    expect(choose(buildHost.name)).toBeUndefined();
+    expect(
+      choose(undefined, [running('b'), ...Array(4).fill(running('a'))]),
+    ).toBeUndefined();
+  });
+
   test('places a worktree on its runner and settles it after the last user, keeping dirty changes', () => {
     const t = setup();
     writeInstallationSettings(
@@ -2094,12 +2147,14 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       'first',
     );
     git('remote', 'add', 'origin', 'crewmill::factory');
+    let work: unknown = null;
     const runtime = createStandaloneRuntime({
       home: t.home,
       run: realRunner,
       env: t.env,
       remoteCall: () => (request) => {
         if (offline) throw Error('offline');
+        if (request.op === 'work') return { work };
         if (request.op === 'remove' && drop) {
           invoke(request);
           throw Error('lost response');
@@ -2153,6 +2208,16 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
         prompt: 'review',
       }),
     ).toThrow('another host');
+    const successor = runtime.workspace.create({
+      isolation: 'local',
+      path: cwd,
+      host: buildHost.name,
+    });
+    expect(successor).toMatchObject({
+      cwd,
+      host: buildHost.name,
+      branch: 'topic',
+    });
     const local = runtime.start({
       role: 'reviewer',
       entry,
@@ -2160,6 +2225,45 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       prompt: 'local review',
     }).id!;
     expect(t.store.read(local)).not.toHaveProperty('host');
+    const builder = runtime.start({
+      role: 'backend-a',
+      labels: { task: '1' },
+      entry,
+      host: buildHost.name,
+      workspace: successor.id!,
+      prompt: 'work',
+    }).id!;
+    work = { pid: 42, what: 'a test' };
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    work = 'unread';
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    work = null;
+    offline = true;
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    offline = false;
+    const finished = trackRequest(t.home, builder, process.pid);
+    expect(relayBusy(t.home, builder)).toBe(true);
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    finished();
+    expect(runtime.remoteWork?.(builder)).toBe('free');
+    const lostAt = new Date(Date.now() - 3 * 3600000).toISOString();
+    t.store.update(builder, (current) => ({
+      ...current,
+      held: 'host-unreachable',
+      status: 'failed',
+      lastTurn: { n: 1, outcome: 'lost', endedAt: lostAt, costUsd: 0 },
+    }));
+    offline = true;
+    expect(runtime.list().find((one) => one.id === builder)).toMatchObject({
+      held: 'host-unreachable',
+      heldAt: lostAt,
+      host: buildHost.name,
+    });
+    const end = trackRequest(t.home, builder, process.pid);
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    end();
+    runtime.archive(builder);
+    offline = false;
     runtime.archive(first);
     expect(existsSync(cwd)).toBe(true);
     writeFileSync(join(cwd, 'dirty'), 'changed');

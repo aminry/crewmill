@@ -136,6 +136,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
   const view = (record: WorkspaceRecord): RuntimeWorkspace => ({
     id: record.id,
     cwd: record.cwd,
+    ...(record.branch ? { branch: record.branch } : {}),
     isolation: record.isolation,
     ...(record.title ? { name: record.title } : {}),
     ...(record.host ? { host: record.host } : {}),
@@ -179,6 +180,26 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       // A local workspace on a worktree this runtime made is a record of its
       // own: the worktree goes with the last session working in it (archive.ts).
       if (spec.isolation === 'local' && remote) {
+        const previous = store
+          .list()
+          .find(
+            (one) =>
+              hostOf(one) === target &&
+              one.isolation === 'worktree' &&
+              one.cwd === path &&
+              !one.archivedAt,
+          );
+        if (previous)
+          return save({
+            version: 1,
+            id,
+            isolation: 'local',
+            host: target,
+            cwd: path,
+            ...(previous.branch ? { branch: previous.branch } : {}),
+            ...(title ? { title } : {}),
+            createdAt: now().toISOString(),
+          });
         const scratch = options.remote?.(target)?.scratch;
         if (
           !scratch ||
@@ -286,6 +307,14 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       // The slug keeps the folder inside worktrees/; git refuses a non-empty one there, as it does a branch name taken.
       const cwd = join(worktrees, slug);
       // A new branch from the base; git refuses a branch name already taken.
+      // A moved task must start at the upstream head, even when this
+      // checkout has an older tracking ref. Fail if the branch was never pushed.
+      if (base === 'origin/' + branch)
+        git(repository, [
+          'fetch',
+          'origin',
+          '+refs/heads/' + branch + ':refs/remotes/origin/' + branch,
+        ]);
       git(repository, ['worktree', 'add', '-b', branch, '--', cwd, base]);
       return save({
         version: 1,

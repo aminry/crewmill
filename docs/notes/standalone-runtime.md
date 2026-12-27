@@ -156,3 +156,31 @@ A remote folder is created by the daemon on the first turn, so a workspace recor
 
 - Read the caller's session through `callerSessionId` and decide a lead-only command with `leadOrOwner` (`scripts/factory/lead-check.ts`), never from `PASEO_AGENT_ID` alone.
   A check of `PASEO_AGENT_ID` alone refuses a standalone lead and takes a standalone session with no role for the owner's shell: before issue 311 the check had seven copies, and four of them did that.
+
+## Running builders on a runner
+
+Give the host the `builder` role and list each provider signed in there.
+The task tick counts running and queued turns across projects and roles on each host before it opens a worktree.
+An idle predecessor keeps its host for a replacement or a resumed task.
+The installation cap counts sessions on every host together.
+The status report prints the source host next to the observation time of each quota window.
+
+A lost turn marked `host-unreachable` gets the builder's two-hour resume wait from the end of the turn.
+When the host answers, the replacement takes the existing worktree there.
+After the wait, when the runner still cannot be reached, a replacement can fetch the workspace branch on another host and read the slot handover.
+Push before handing over because only pushed work follows the builder.
+A runner reporting work or an unreadable process list still holds the archive.
+An active relay command or Git transfer also holds the archive, including across a relay restart.
+The installation checks each child PID and start time in `relay/in-flight.json`.
+
+### Scratch builder run on 2026-12-27
+
+A scratch standalone installation chose an Ubuntu 24.04 arm64 Lima runner with the builder role, four turn slots and Node 24.
+The runner had its own checkout and no host mounts.
+SSH carried runner calls and forwarded its relay socket to the scratch installation.
+The standalone runtime opened a worktree from the example checkout's main branch through the Git relay and started a builder session on it.
+A scripted turn used the runner's installed task client to claim the fixture issue, committed a result file, pushed its branch through the Git relay, opened a draft with a body file and marked it ready.
+The scratch task command double received claim, draft and ready in that order under the turn's session identity.
+The factory merge job ran with its GitHub double, approval and green check fixtures at the exact head read back from the scratch Git upstream.
+The job recorded the pull request as merged at that head.
+The rehearsal used a scripted turn and command doubles for the task service and GitHub.

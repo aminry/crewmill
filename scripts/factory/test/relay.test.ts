@@ -1,3 +1,4 @@
+import { relayBusy, trackRequest } from '../relay/in-flight.ts';
 import { drainRunners, upgradeMessage } from '../relay/upgrade.ts';
 import { readProbeHead } from '../runner-health.ts';
 import { execFile, execFileSync, spawn } from 'node:child_process';
@@ -1536,11 +1537,38 @@ describe('the command relay', () => {
     expect(forged.code).toBe(EXIT_REFUSED);
   });
 
+  test('a restarted relay reaps a dead request and observes a surviving request until exit', async () => {
+    const t = setup();
+    const { id } = t.session('b1');
+    mkdirSync(join(t.home, 'relay'), { recursive: true });
+    // This relay died before removing either entry. Neither the restart nor
+    // the recycle pass can rely on the original exit callbacks.
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume()']);
+    const exited = new Promise<void>((resolve) =>
+      child.once('exit', () => resolve()),
+    );
+    try {
+      trackRequest(t.home, id, child.pid!);
+      trackRequest(t.home, 'dead', 2147483647);
+      const next = t.make();
+      await next.serve([hostConfig('b1')]);
+      expect(relayBusy(t.home, 'dead')).toBe(false);
+      expect(relayBusy(t.home, id)).toBe(true);
+      child.stdin.end();
+      await exited;
+      expect(relayBusy(t.home, id)).toBe(false);
+    } finally {
+      child.stdin.end();
+      await exited;
+    }
+  });
+
   test('drains before it restarts: running requests finish, new ones are refused, then the next relay reopens every host', async () => {
     const t = setup();
     const relay = t.make();
     await relay.serve([hostConfig('b1'), hostConfig('b2')]);
-    const { token } = t.session('b1');
+    const { id, token } = t.session('b1');
+
     const release = join(t.root, 'release');
     const done = join(t.root, 'done');
     const started = join(t.root, 'started');
@@ -1551,6 +1579,8 @@ describe('the command relay', () => {
     ]);
     // Wait until the relay runs it.
     while (!existsSync(started)) await pause(20);
+    expect(relayBusy(t.home, id)).toBe(true);
+    expect(relayBusy(t.home, 'another')).toBe(false);
     const order: string[] = [];
     let finishJob!: () => void;
     const pendingUpdate = new Promise<void>((resolve) => {
@@ -1583,6 +1613,7 @@ describe('the command relay', () => {
     expect(order).toEqual(['request']);
     finishJob();
     await drained;
+    expect(relayBusy(t.home, id)).toBe(false);
     expect(finished.code).toBe(0);
     expect(existsSync(done)).toBe(true);
     expect(order).toEqual(['request', 'drained']);

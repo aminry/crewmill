@@ -31,6 +31,7 @@
 //   connections.
 // - Every request writes one line to `relay.log` in the home, without its output.
 import { timingSafeEqual } from 'node:crypto';
+import { relayBusy, trackRequest } from './in-flight.ts';
 import { spawn } from 'node:child_process';
 import {
   appendFileSync,
@@ -357,6 +358,7 @@ export class Relay {
     const dir = join(this.home, 'relay');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
+    relayBusy(this.home);
     const path = relaySocket(this.home, name);
     if (Buffer.byteLength(path) > 103)
       throw Error(
@@ -562,6 +564,7 @@ export class Relay {
           stdio: 'pipe',
         },
       );
+      if (record && child.pid) this.track(child, record.id);
       child.stdin.on('error', () => {});
       child.stdout.on('error', () => socket.destroy());
       // Git advertises before the client's pre-push tests and can go quiet
@@ -656,6 +659,23 @@ export class Relay {
       socket.end(() => socket.destroy());
     } finally {
       this.finished(session);
+    }
+  }
+
+  private track(child: ReturnType<typeof spawn>, session: string) {
+    try {
+      const end = trackRequest(this.home, session, child.pid!);
+      child.once('exit', () => {
+        try {
+          end();
+        } catch {
+          // The next reader reaps the exited child.
+        }
+      });
+    } catch {
+      child.once('error', () => {});
+      child.kill('SIGKILL');
+      throw new Error('cannot record relay request');
     }
   }
 
@@ -889,6 +909,7 @@ export class Relay {
       }
       const program = this.programs[command];
       const result = await this.execute(
+        record.id,
         [...program, ...argv],
         this.environment(command, record, role),
         checkout,
@@ -926,6 +947,7 @@ export class Relay {
    * end whether or not the relay or its client is still there.
    */
   private execute(
+    session: string,
     argv: readonly string[],
     env: NodeJS.ProcessEnv,
     cwd: string,
@@ -987,6 +1009,7 @@ export class Relay {
           detached: true,
           stdio: [fds[0]!, fds[1]!, fds[2]!],
         });
+        if (child.pid) this.track(child, session);
       } catch (error) {
         settled = true;
         closeAll();

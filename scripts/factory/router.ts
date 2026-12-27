@@ -470,8 +470,12 @@ export class Router {
    * room. An account is refused only for exclusions, real limit errors, or
    * current usage at 100% (less `margin` for second sessions).
    */
-  builderRoute(role: string, margin = 0): Route | null {
-    return this.pick(role, margin, undefined, true);
+  builderRoute(
+    role: string,
+    margin = 0,
+    placement?: (entry: Entry) => boolean,
+  ): Route | null {
+    return this.pick(role, margin, undefined, true, placement);
   }
 
   private pick(
