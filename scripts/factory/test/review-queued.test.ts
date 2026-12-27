@@ -18,6 +18,20 @@ const ID = '5e0e0e0e-1111-4222-8333-000000000056';
 const HEAD = 'a'.repeat(40);
 const REPO = 'example-org/widgets';
 
+test('host placement waits tell the lead which slots to check', () => {
+  const line = reviewQueuedLine({
+    id: ID,
+    reason: 'hosts',
+    minutes: 31,
+    reviewer: 'g5',
+    repo: REPO,
+    number: 12,
+    head: HEAD,
+  });
+  expect(parseReviewQueuedLine(line)?.reason).toBe('hosts');
+  expect(reviewQueuedHint(line)).toContain('no reachable review host');
+});
+
 test('a review-queued line reads back, and its key is the request and the reason, not the minutes', () => {
   const line = reviewQueuedLine({
     id: ID,
