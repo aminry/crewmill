@@ -1504,22 +1504,26 @@ describe('the merge-queue step', () => {
     expect(third.out).toContain('doctor: ok (1 step)');
   });
 
-  test('doctor ignores the saved queue engine of a different repository', async () => {
-    const checkout = projectFixture(testTempDir('queue-checkout-'), STARTER);
-    const gh = mockGitHub();
-    const h = harness(gh, { checkout });
-    writeFileSync(
-      setupStatePath(h.home),
-      JSON.stringify({
-        version: 1,
-        answers: { repo: 'acme/first', mergeQueue: 'mergify' },
-        completed: [],
-      }),
-    );
-    expect(await runDoctorSteps(h.deps)).toBe(0);
-    expect(h.out.join('\n')).toContain('main names none in landing.queue');
-    expect(writesOf(gh)).toEqual([]);
-  });
+  test.each(['acme/first', undefined])(
+    'doctor ignores shared queue answers for a different project (saved repo %s)',
+    async (repo) => {
+      const checkout = projectFixture(testTempDir('queue-checkout-'), STARTER);
+      const gh = mockGitHub();
+      const h = harness(gh, { checkout });
+      h.deps.env.FACTORY_HOME = testTempDir('queue-selected-');
+      writeFileSync(
+        setupStatePath(h.home),
+        JSON.stringify({
+          version: 1,
+          answers: { repo, mergeQueue: 'mergify' },
+          completed: [],
+        }),
+      );
+      expect(await runDoctorSteps(h.deps)).toBe(0);
+      expect(h.out.join('\n')).toContain('main names none in landing.queue');
+      expect(writesOf(gh)).toEqual([]);
+    },
+  );
 
   test('github: a test that leaves the queue stops the run, with admission as it was', async () => {
     const gh = mockGitHub({

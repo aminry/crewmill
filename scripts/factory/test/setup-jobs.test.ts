@@ -1380,6 +1380,23 @@ describe('jobs validation and crewmill doctor', () => {
     expect(await runDoctorSteps(w.deps)).toBe(1);
     expect(w.out.join('\n')).toContain('FAILED cost:');
 
+    // Optional jobs belong to the installation even when another project is selected.
+    w.out.length = 0;
+    w.deps.env.FACTORY_HOME = testTempDir('jobs-selected-');
+    w.deps.env.FACTORY_PRODUCT_DIR = projectFixture(
+      join(w.deps.env.FACTORY_HOME, 'product'),
+    );
+    writeFileSync(
+      setupStatePath(w.home),
+      JSON.stringify({
+        version: 1,
+        answers: { repo: 'acme/first', jobs: ['cost'] },
+        completed: ['jobs'],
+      }),
+    );
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join('\n')).toContain('FAILED cost:');
+
     // Malformed setup states (bad JSON, wrong version, invalid question ID key) are ignored.
     for (const bad of [
       '{not json',

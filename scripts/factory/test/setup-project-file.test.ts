@@ -828,6 +828,19 @@ describe('project and project-file setup steps', () => {
     },
   );
 
+  test('doctor refuses a shared repository when a routed checkout is missing', async () => {
+    const gh = mockGitHub();
+    const h = harness(gh.run);
+    h.deps.env.FACTORY_INSTALLATION_HOME = h.home;
+    h.deps.env.FACTORY_HOME = testTempDir('doctor-routed-');
+    writeFileSync(
+      setupStatePath(h.home),
+      JSON.stringify({ version: 1, answers: { repo: REPO }, completed: [] }),
+    );
+    expect(await runDoctorSteps(h.deps)).toBe(1);
+    expect(gh.reads).toEqual([]);
+  });
+
   test('doctor reads failure lists in the selected project home when installation state is shared', async () => {
     const file =
       SOLO_FILE +

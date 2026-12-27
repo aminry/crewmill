@@ -5,7 +5,7 @@
 // takes nothing the step's plan did not return.
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Runner } from '../runner.ts';
 import {
   approvalReason,
@@ -1310,21 +1310,26 @@ function readDoctorAnswers(deps: EngineDeps): Answers | undefined {
       Object.keys(raw.answers).every((id) => QUESTION_ID.test(id))
     ) {
       const answers = raw.answers as Record<string, AnswerValue>;
-      const checkout = resolveProductCheckout(deps);
-      // Before the first clone the saved answer is the only repository.
-      if (!checkout || !existsSync(checkout)) return answers;
+      // Jobs are installation-wide. A shared queue or variable answer needs
+      // a repository match before it can describe a different project home.
+      const shared =
+        answers.jobs === undefined ? undefined : { jobs: answers.jobs };
+      const projectHome = deps.env.FACTORY_HOME;
+      const routed = projectHome && resolve(projectHome) !== resolve(home);
+      if (answers.repo === undefined) return routed ? shared : answers;
 
-      // Shared setup state can describe another project's queue and variables.
-      // A broken checkout must surface its own error in the doctor steps.
-      if (answers.repo !== undefined) {
-        const selected = checkoutRepo(checkout).repo;
-        if (
-          typeof answers.repo !== 'string' ||
-          selected?.toLowerCase() !== answers.repo.toLowerCase()
-        )
-          return undefined;
-        delete answers.repo;
-      }
+      // Before the first clone the saved answer is the only repository.
+      const checkout = resolveProductCheckout(deps);
+      if (!checkout || !existsSync(checkout))
+        return routed && deps.env.FACTORY_INSTALLATION_HOME ? shared : answers;
+
+      const selected = checkoutRepo(checkout).repo;
+      if (
+        typeof answers.repo !== 'string' ||
+        selected?.toLowerCase() !== answers.repo.toLowerCase()
+      )
+        return shared;
+      delete answers.repo;
       return answers;
     }
   } catch {
