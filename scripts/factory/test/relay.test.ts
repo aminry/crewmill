@@ -186,7 +186,12 @@ function setup(
     token: string,
     command: string,
     args: string[],
-    extra: { stdin?: string; waitMs?: number; cwd?: string } = {},
+    extra: {
+      stdin?: string;
+      waitMs?: number;
+      cwd?: string;
+      env?: NodeJS.ProcessEnv;
+    } = {},
   ) => {
     let out = '';
     let err = '';
@@ -194,6 +199,7 @@ function setup(
       command,
       args,
       env: {
+        ...extra.env,
         CREWMILL_RELAY_TOKEN: token,
         CREWMILL_RELAY_SOCKET: relaySocket(home, host),
       },
@@ -541,6 +547,72 @@ describe('the command relay', () => {
       args: ['pr-edit', 'pr:4', '--body-file', '/etc/hosts'],
     });
     expect(forged.refused).toMatch(/exactly the content of its file arguments/);
+
+    // pr-open and pr-edit with no --body-file read the session's own file in
+    // its scratch root on the host, which the client sends as any file.
+    const scratch = join(t.root, 'host-scratch');
+    mkdirSync(scratch);
+    const session = randomUUID();
+    writeFileSync(join(scratch, `pr-body-${session}.md`), 'From scratch.\n');
+    const hostEnv = { FACTORY_SCRATCH: scratch, CREWMILL_SESSION_ID: session };
+    const edit = await t.client(
+      'b1',
+      token,
+      'crewmill-task',
+      ['pr-edit', 'pr:4'],
+      {
+        env: hostEnv,
+      },
+    );
+    expect(edit.code, edit.err).toBe(0);
+    expect(edit.ran!.args.slice(0, 3)).toEqual([
+      'pr-edit',
+      'pr:4',
+      '--body-file',
+    ]);
+    expect(edit.ran!.files[edit.ran!.args[3]!]?.text).toBe('From scratch.\n');
+    // A word after --title is the title, so the default is still added.
+    const open = await t.client(
+      'b1',
+      token,
+      'crewmill-task',
+      ['pr-open', 'backend-a/issue-7', '--title', '--body-file'],
+      { env: hostEnv },
+    );
+    expect(open.code, open.err).toBe(0);
+    expect(open.ran!.args.slice(0, 5)).toEqual([
+      'pr-open',
+      'backend-a/issue-7',
+      '--title',
+      '--body-file',
+      '--body-file',
+    ]);
+    expect(open.ran!.files[open.ran!.args[5]!]?.text).toBe('From scratch.\n');
+    // With no scratch root to find it in, nothing is sent.
+    const lost = await t.client('b1', token, 'crewmill-task', [
+      'pr-edit',
+      'pr:4',
+    ]);
+    expect(lost.code).toBe(EXIT_REFUSED);
+    expect(lost.err).toMatch(/needs --body-file, or FACTORY_SCRATCH/);
+    // A raw request without one never reads the installation's scratch root.
+    const bare = await rawRequest(socket, {
+      version: RELAY_PROTOCOL,
+      token,
+      command: 'crewmill-task',
+      args: ['pr-edit', 'pr:4'],
+    });
+    expect(bare.refused).toMatch(/pr-edit needs --body-file/);
+    // Only gh reads - as standard input.
+    const dash = await t.client(
+      'b1',
+      token,
+      'crewmill-task',
+      ['pr-edit', 'pr:4', '--body-file', '-'],
+      { stdin: 'piped' },
+    );
+    expect(dash.code).toBe(EXIT_REFUSED);
+    expect(dash.err).toMatch(/not standard input/);
     // An option off the list and a field read from a path.
     expect(
       (

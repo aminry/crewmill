@@ -27,6 +27,7 @@ import {
   readSync,
 } from 'node:fs';
 import { createConnection } from 'node:net';
+import { join } from 'node:path';
 import { isEntryPoint } from '../entry-point.ts';
 import { fileArguments, isRelayCommand, type RelayCommand } from './policy.ts';
 import {
@@ -204,6 +205,29 @@ export async function runClient(options: ClientOptions): Promise<number> {
         `refused: git could not read the worktree: ${(error as Error).message}\n`,
       );
       return 1;
+    }
+  }
+  if (
+    command === 'crewmill-task' &&
+    (args[0] === 'pr-open' || args[0] === 'pr-edit')
+  ) {
+    // With no --body-file the command reads the session's description from
+    // its scratch root, which is here on the host: name that file, so it
+    // goes with the request as any file argument does.
+    const named = fileArguments('crewmill-task', args);
+    if (
+      typeof named !== 'string' &&
+      !named.some((file) => file.option === 'body-file')
+    ) {
+      const scratch = env.FACTORY_SCRATCH;
+      const session = env.CREWMILL_SESSION_ID;
+      if (!scratch || !session) {
+        options.err(
+          `relay refused: crewmill-task ${args[0]} needs --body-file, or FACTORY_SCRATCH and CREWMILL_SESSION_ID for its default file\n`,
+        );
+        return EXIT_REFUSED;
+      }
+      args = [...args, '--body-file', join(scratch, `pr-body-${session}.md`)];
     }
   }
   const files = fileArguments(command as RelayCommand, args);

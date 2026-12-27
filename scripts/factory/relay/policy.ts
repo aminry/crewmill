@@ -154,6 +154,17 @@ const CREWMILL_REFUSED: Readonly<Record<string, string>> = {
     "contract runs read a checkout's committed head on the installation, which a remote session's worktree is not",
 };
 
+/**
+ * Without --body-file, pr-open and pr-edit read a file in the scratch root of
+ * the shell they run in, which for a relayed one is the installation's: the
+ * relay client names the session's own file on its host instead.
+ */
+function bodyFileNamed(parsed: Parsed, verb: string): string | null {
+  return parsed.options.get('body-file')?.length === 1
+    ? null
+    : `crewmill-task ${verb} needs --body-file, which the relay client adds from $FACTORY_SCRATCH/pr-body-$CREWMILL_SESSION_ID.md`;
+}
+
 const TASK_FORMS: readonly Form[] = [
   { words: ['claim'], kinds: BUILDER, positionals: [1, 1] },
   { words: ['next'], kinds: BUILDER, positionals: [0, 0] },
@@ -174,12 +185,14 @@ const TASK_FORMS: readonly Form[] = [
       repo: 'value',
       base: 'value',
     },
+    check: (parsed) => bodyFileNamed(parsed, 'pr-open'),
   },
   {
     words: ['pr-edit'],
     kinds: BUILDER,
     positionals: [1, 1],
     options: { 'body-file': 'file' },
+    check: (parsed) => bodyFileNamed(parsed, 'pr-edit'),
   },
   { words: ['adopt'], kinds: BUILDER, positionals: [1, 1] },
   {
@@ -694,6 +707,10 @@ function parse(
       )
         return `--${long}'s value must not start with -`;
     }
+    // gh reads `-` as standard input; crewmill and crewmill-task would read
+    // a file named `-` in the installation's checkout.
+    if (kind === 'file' && value === '-' && style !== 'gh')
+      return `${name} reads --${long} from a file, not standard input: name the file`;
     const values = parsed.options.get(long) ?? [];
     if (values.length && kind !== 'list') return `--${long} is given twice`;
     parsed.options.set(long, [...values, value]);

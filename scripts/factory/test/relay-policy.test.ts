@@ -458,6 +458,31 @@ describe('crewmill and crewmill-task', () => {
     expect(refusal('crewmill-task', ['request-checks', 'pr:4'])).toMatch(
       /needs the worktree head/,
     );
+    // Without --body-file they would read the installation's scratch root.
+    expect(refusal('crewmill-task', ['pr-open', 'b', '--title', 't'])).toMatch(
+      /pr-open needs --body-file/,
+    );
+    expect(refusal('crewmill-task', ['pr-edit', 'pr:4'])).toMatch(
+      /pr-edit needs --body-file/,
+    );
+    // crewmill and crewmill-task read - as a file named -, not standard input.
+    expect(
+      refusal('crewmill-task', ['pr-edit', 'pr:4', '--body-file', '-']),
+    ).toMatch(/not standard input/);
+    expect(
+      refusal(
+        'crewmill',
+        ['verdict', 'o/r#1', '--as', 'g5', 'APPROVE', '--body-file', '-'],
+        review,
+      ),
+    ).toMatch(/not standard input/);
+    expect(allowed('gh', ['pr', 'comment', '3', '--body-file', '-'])).toEqual([
+      'pr',
+      'comment',
+      '3',
+      '--body-file',
+      '-',
+    ]);
   });
 
   test('names the file arguments, for the client to send', () => {
