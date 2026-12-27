@@ -2623,7 +2623,7 @@ function startSession(
     launchSession(deps, role, entry, open, specFor, capGuard, replaces);
   if (!isBuilderRole(role)) return launch();
   const home = sharedRoot(deps.paths);
-  const release = startGate(home);
+  const release = startGate(home, deps.paths.root);
   try {
     const previous = deps.held?.find(
       (one) => one.role === role && one.issue === task?.issue,

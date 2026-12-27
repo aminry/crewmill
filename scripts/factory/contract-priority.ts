@@ -1,7 +1,9 @@
 // The scratch root is shared by the installation's projects, builders and
 // checkouts. Each serialized lane signals before waiting for the suite turn,
 // so a queue draft waiting behind local work already holds fresh starts.
+import { createHash } from 'node:crypto';
 import {
+  readdirSync,
   existsSync,
   readFileSync,
   renameSync,
@@ -125,22 +127,50 @@ export function builderWaitLine(home: string, project: string, now: Date) {
   );
 }
 
-// The lane already owns the suite turn. Never wait under a builder's
-// launch locks. The next lane must check the handoff after taking its turn.
-export function startGate(home: string) {
+// Builders share the installation with each other. The existing capacity
+// lock arbitrates their final slot. Only a suite needs exclusive access.
+function tryGate(path: string) {
   try {
-    return takeLock(gate(home), { timeoutMs: 0 });
+    return takeLock(path, { timeoutMs: 0 });
   } catch (error) {
     if (error instanceof LockBusyError) return null;
     throw error;
   }
 }
 
+// Publish the project launch before looking for the suite. Conversely,
+// the suite must publish its lock before listing launches. If both race,
+// at least one sees the other and backs off. A dead launcher leaves a
+// stale lock that the project's next pass can reclaim.
+export function startGate(home: string, project = home) {
+  const key = createHash('sha256').update(project).digest('hex');
+  const release = tryGate(join(home, 'contract-builder-' + key + '.lock'));
+  if (!release) return null;
+  try {
+    if (['free', 'stale'].includes(lockHolder(gate(home)).state))
+      return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
+  release();
+  return null;
+}
+
+function launching(home: string) {
+  return readdirSync(home).some((name) => {
+    if (!/^contract-builder-[a-f0-9]{64}[.]lock$/.test(name)) return false;
+    const { state } = lockHolder(join(home, name));
+    return state === 'held' || state === 'unreadable';
+  });
+}
+
 export function suiteGate(home: string, clock: () => Date) {
-  const release = startGate(home);
+  const release = tryGate(gate(home));
   if (!release) return null;
   let running = false;
   try {
+    if (launching(home)) return null;
     const now = clock().getTime();
     if (
       Object.values(readWaits(home))

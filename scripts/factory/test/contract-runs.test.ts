@@ -1016,7 +1016,9 @@ describe('a pass', () => {
     markScratch();
     world.baseUnlisted = true;
     world.pulls = [pull()];
-    const release = startGate(root)!;
+    const first = startGate(root, join(root, 'first'))!;
+    const release = startGate(root, join(root, 'second'))!;
+    first();
     try {
       expect(pass().lines.join(' ')).toContain('yielding this turn');
       expect(testRuns()).toHaveLength(0);

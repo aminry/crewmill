@@ -343,7 +343,7 @@ The note is best effort: the carry check is read once, when the notice goes out,
 Wait for this notice before requesting final review.
 The `Contract runs` line of `crewmill status` shows how many approved heads and queue drafts await suites, the longest wait from the first eligible listing, reruns caused by starvation and the number of starved suites among the last 20 measured runs at any load ([Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)).
 A due or running suite takes priority over fresh builder sessions, local contract suites and builder Vitest starts through a lock per lane in the shared scratch root.
-The installation serializes builder launches and suites with `contract-start.lock`.
+Each project signals a builder launch before checking `contract-start.lock`, which a suite holds before checking for launches in any project.
 When a suite ends, it gives held tasks a 90-second window to start before another suite can take the turn.
 The 20-second review job checks `contract-builders.json` even with review sessions off and retries the held offers under each project's recycle lock, up to one tick's limit, checking current capacity and eligibility again.
 A priority issue waiting 13 minutes 30 seconds also gets this window before the next suite, even if the previous lane signalled without running.
