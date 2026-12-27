@@ -15,7 +15,6 @@ import {
   type FoldOptions,
   foldLines,
   cuts,
-  isOwnerHandoff,
 } from './fold.ts';
 import {
   loadOwnerKeysFromGit,
@@ -81,16 +80,20 @@ function needsAskBackfill(state: FactoryState): boolean {
   return false;
 }
 
-// Older snapshots carry the handoff text alone. Only the original log
-// records when the owner was asked, before unrelated updates to the issue.
-function needsHoldBackfill(state: FactoryState): boolean {
-  return Object.values(state.subjects).some(
-    ({ kind, state, fields }) =>
-      kind === 'issue' &&
-      state === 'open' &&
-      isOwnerHandoff(fields.desk_handoff) &&
-      typeof fields.desk_handoff_since !== 'string',
-  );
+// The previous snapshot dated only holds shown to the owner. Preserve that
+// evidence for the lead's migration notice without interpreting the reason.
+function holdsNeedBackfill(state: FactoryState) {
+  let missing = false;
+  for (const subject of Object.values(state.subjects)) {
+    const f = subject.fields;
+    if (subject.kind !== 'issue' || !f.desk_handoff) continue;
+    if (f.desk_handoff_for === 'owner' && !f.desk_handoff_since) missing = true;
+    if (f.desk_handoff_for) continue;
+    f.desk_handoff_for = 'lead';
+    if (typeof f.desk_handoff_since === 'string') f.legacy_owner_hold = true;
+    else f.desk_handoff_since = subject.updated;
+  }
+  return missing;
 }
 
 function needsOutageBackfill(state: FactoryState): boolean {
@@ -171,7 +174,7 @@ export function current(
     state.owner_key_revocations !== revision ||
     needsAskBackfill(state) ||
     needsOutageBackfill(state) ||
-    needsHoldBackfill(state)
+    holdsNeedBackfill(state)
   )
     state = emptyState();
 

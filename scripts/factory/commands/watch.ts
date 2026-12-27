@@ -640,6 +640,30 @@ export default {
           silent: () => silentSince(paths.root),
         };
       };
+      if (!watchJobOnly && only === 'routed')
+        try {
+          const { remindLead } = await import('../inbox.ts');
+          remindLead(
+            paths,
+            state,
+            now,
+            (message) =>
+              sendToRole(
+                {
+                  run: realRunner,
+                  roster: readRoster(),
+                  env: process.env,
+                  out: (line) => process.stdout.write(line + '\n'),
+                },
+                'lead',
+                message,
+              ).code === 0,
+          );
+        } catch (error) {
+          process.stderr.write(
+            `Owner reminders failed: ${String(error).split('\n')[0]}\n`,
+          );
+        }
       // The pull request mover (pr-mover.ts): the routed job's, once a tick.
       if (queuesReviews && !watchJobOnly && only === 'routed')
         try {
