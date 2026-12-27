@@ -33,4 +33,9 @@ node --disable-warning=ExperimentalWarning --experimental-strip-types \
 node --disable-warning=ExperimentalWarning --experimental-strip-types \
   "$factory_scripts/factory.ts" dependency-notices ||
   echo "$(date -u +%FT%TZ) the dependency notice pass failed"
+# The doctor's lead-safe repairs, every 10 minutes behind watch.repairs (off,
+# dry or on; auto-repairs.ts), after the sends so a slow pass holds up none.
+node --disable-warning=ExperimentalWarning --experimental-strip-types \
+  "$factory_scripts/factory.ts" doctor --auto ||
+  echo "$(date -u +%FT%TZ) the doctor repair pass failed"
 exit "$watch_status"

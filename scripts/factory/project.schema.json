@@ -1530,6 +1530,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "repairs": { "enum": ["off", "dry", "on"] },
         "routes": {
           "type": "object",
           "propertyNames": {

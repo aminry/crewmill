@@ -5946,6 +5946,45 @@ describe('the capacity router (issue 3403)', () => {
             },
           },
         };
+        // The watch job's pass: the sessions only, and dry sends nothing.
+        const { runAutoRepairs } = await import('../setup/engine.ts');
+        const sessionsOnly = recoveryStep(run, f.deps.now, {
+          worktrees: false,
+        });
+        const context = {
+          home: f.paths.root,
+          userHome,
+          env: doctor.env,
+          run,
+          checking: true,
+          perform: async () => {
+            throw new Error('doctor changes nothing');
+          },
+        };
+        const auto = await runAutoRepairs(
+          { ...doctor, steps: [sessionsOnly] },
+          'dry',
+        );
+        expect(auto).toEqual({
+          repairs: [
+            expect.objectContaining({ step: 'recovery', outcome: 'would' }),
+            expect.objectContaining({ step: 'recovery', outcome: 'would' }),
+          ],
+          unchecked: [],
+          ownerOnly: [],
+        });
+        // A session repair writes only through doctor's writer, which is
+        // closed outside an approved repair.
+        const [closed] = await sessionsOnly.verify({
+          ...context,
+          repairRunner: () => {
+            throw new Error('doctor writes require a confirmed repair');
+          },
+        });
+        await expect(closed!.repair!.apply()).rejects.toThrow(
+          'confirmed repair',
+        );
+        expect(f.calls.filter((call) => call.includes('send'))).toHaveLength(0);
         expect(
           await runDoctorSteps(doctor, { fix: true, dryRun: true }),
           lines.join('\n'),
