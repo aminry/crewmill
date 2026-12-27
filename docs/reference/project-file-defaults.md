@@ -95,6 +95,7 @@ It has seats `platform-a` and `platform-b` (rows `Platform A` and `Platform B`, 
 | `product.paseoProjectId` | Derived on the installation from Paseo's own listing. |
 | `product.paseoWorktreeRoot` | `.paseo/worktrees` |
 | `product.paseoWorktrees` | Derived on the installation from Paseo's own listing. |
+| `product.worktreeKeep` | Empty list. An installation can protect individual worktrees and folders under `local.worktreeKeep` with absolute paths. |
 | `product.checkout` | `repo/<name>`, with the name part of `product.repo`. |
 | `product.programDir` | `.superpowers/program` |
 | `product.checkoutFromProgram` | One `..` per part of `product.programDir` (`../..` for the default). |
