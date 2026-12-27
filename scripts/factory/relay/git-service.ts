@@ -54,7 +54,10 @@ function registerService() {
       process.kill(-pid, 0);
       busy = true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      // A service always runs as the relay user. A group we cannot signal
+      // belongs to a different user who has since been assigned the PID.
+      const { code } = error as NodeJS.ErrnoException;
+      if (code !== 'ESRCH' && code !== 'EPERM') throw error;
       rmSync(join(users, name), { force: true });
     }
   }

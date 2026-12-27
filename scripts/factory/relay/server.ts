@@ -519,6 +519,7 @@ export class Relay {
     if (typeof checkout !== 'string') return refuse(checkout.refused);
     const role = record.env.FACTORY_AGENT_ROLE ?? record.role;
     const env = this.environment('crewmill', record, role);
+    env.FACTORY_INSTALLATION_HOME = this.home;
     env.FACTORY_HOME = dirname(checkout);
     env.FACTORY_PRODUCT_DIR = checkout;
     env.CREWMILL_GIT_HOME = this.home;
@@ -611,7 +612,8 @@ export class Relay {
         });
       });
       clearTimeout(timer);
-      clearTimeout(killer);
+      // Once the deadline has fired, let the grace timer reach the whole
+      // group even if the receiver exits before the upstream hook.
       if (killer && sent && updating && !socket.destroyed) {
         // Fatal side-band packet to send-pack. The hook may have delivered
         // the update before its process group reached the time limit.

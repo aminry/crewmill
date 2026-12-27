@@ -1,5 +1,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import { commitOperations, operationsPath } from '../project-operations.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -479,12 +481,16 @@ test('overall timeout during the upstream push reports the uncertainty and the s
   const { push, upstream } = await pushingFixture(6500);
   standIn(
     join(upstream, 'hooks/pre-receive'),
-    '#!/bin/sh\ntouch receiving\nsleep 15\n',
+    "#!/bin/sh\ntrap '' TERM\necho $$ > receiving\nsleep 12\n",
   );
   await expect(push()).rejects.toThrow(
     'read the remote ref before pushing again',
   );
-  expect(existsSync(join(upstream, 'receiving'))).toBe(true);
+  const hook = Number(readFileSync(join(upstream, 'receiving'), 'utf8'));
+  expect(hook).toBeGreaterThan(1);
+  await vi.waitFor(() => expect(() => process.kill(hook, 0)).toThrow(/ESRCH/), {
+    timeout: 3000,
+  });
 });
 
 test('an unreadable session at the hook refuses the push without installation paths or a stack', async () => {
@@ -508,6 +514,66 @@ test('an unreadable session at the hook refuses the push without installation pa
   expect(error).not.toContain(t.home);
   expect(error).not.toMatch(/at .*\.ts:|Error:|node:internal/);
   expect(local(upstream, 'branch', '--list', 'topic')).toBe('');
+});
+
+test('a service PID reused by another user cannot block the next fetch', async () => {
+  const { t, git } = await gitFixture();
+  const { token } = t.session('b1');
+  const users = join(t.home, 'relay/b1/factory.git/services');
+  mkdirSync(users, { recursive: true });
+  const stale = join(users, '2000000000');
+  writeFileSync(stale, '');
+  // Simulate the kernel response without probing another user's processes.
+  const preload = join(t.home, 'group.mjs');
+  writeFileSync(
+    preload,
+    `const signal=process.kill;
+ process.kill=(pid,sig)=>{
+   if(pid===-2000000000 && sig===0) throw Object.assign(Error('permission denied'),{code:'EPERM'});
+   return signal(pid,sig);
+ };`,
+  );
+  t.env.NODE_OPTIONS = '--import=' + pathToFileURL(preload).href;
+  expect(await git(token, 'ls-remote', 'crewmill::factory', 'HEAD')).toContain(
+    'HEAD',
+  );
+  expect(existsSync(stale)).toBe(false);
+});
+
+test('a registered project applies seats added at the installation root to Git pushes', async () => {
+  const { t, local, git, remote, upstream } = await gitFixture();
+  const project = 'projects/alpha';
+  local(t.home, 'clone', '--quiet', upstream, join(t.home, project, 'product'));
+  writeFileSync(
+    join(t.home, 'projects.json'),
+    JSON.stringify({
+      version: 1,
+      projects: [
+        { id: 'alpha', home: project, repo: 'acme/shop', enabled: true },
+      ],
+    }),
+  );
+  commitOperations(operationsPath(t.home, 'acme/shop'), {
+    addBuilderSeats: [
+      { role: 'builder-c', key: 'builderC', row: 'Builder C', label: 'web' },
+    ],
+  });
+  const workspaceId = 'ws-123456789abc';
+  mkdirSync(join(t.home, 'workspaces'));
+  writeFileSync(
+    join(t.home, 'workspaces', workspaceId + '.json'),
+    JSON.stringify({ branch: 'topic', host: 'b1' }),
+  );
+  const { token } = t.session('b1', {
+    workspaceId,
+    role: 'builder-c',
+    env: { FACTORY_PROJECT_ID: 'alpha', FACTORY_AGENT_ROLE: 'builder-c' },
+  });
+  await git(token, 'clone', 'crewmill::alpha', remote);
+  await git(token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic');
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
 });
 
 test('the product can prune a parent after a relay refresh without breaking pack traversal', async () => {
