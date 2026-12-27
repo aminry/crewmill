@@ -76,11 +76,15 @@ export function memoryReading(
 export function hostReadings(dir: string) {
   const cpu = (100 * os.loadavg()[0]!) / Math.max(1, os.cpus().length);
   const reading = memoryReading(os.platform());
+  return { cpu, ...reading, free: freeDiskPercent(dir) };
+}
+
+export function freeDiskPercent(dir: string) {
   try {
     const { bavail, blocks } = fs.statfsSync(dir);
-    if (blocks > 0) return { cpu, ...reading, free: (100 * bavail) / blocks };
+    if (blocks > 0) return (100 * bavail) / blocks;
   } catch {
     // A missing reading holds additional starts until the next pass.
   }
-  return { cpu, ...reading, free: null };
+  return null;
 }
