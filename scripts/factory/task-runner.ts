@@ -38,8 +38,8 @@ import {
   fixesIssue,
   namedBy,
   priorityIssue,
+  hasUnownedPull,
   seatProblems,
-  unownedPullsOf,
   type ClaimReads,
   type StartProblem,
 } from './claims.ts';
@@ -518,17 +518,19 @@ export function waveAllowsTaskStart(
 }
 
 /**
- * Whether an issue's wave lets a fresh task session start on it. A main-red
+ * Whether the wave gate lets a builder start or resume work. A main-red
  * or train-priority issue starts whatever its wave, even with none (issue
  * 505); an empty `startWaves` still pauses every fresh start.
  */
 export function issueAllowsTaskStart(
-  fields: SubjectState['fields'],
-  waves: readonly string[] | undefined = TASK_PROJECT.startWaves,
+  state: FactoryState,
+  issue: SubjectState,
 ): boolean {
+  const waves = TASK_PROJECT.startWaves;
   return (
-    waveAllowsTaskStart(fields.wave, waves) ||
-    (waves !== undefined && waves.length > 0 && priorityIssue(fields))
+    waveAllowsTaskStart(issue.fields.wave, waves) ||
+    (waves !== undefined && waves.length > 0 && priorityIssue(issue.fields)) ||
+    hasOpenPullWork(state, issue)
   );
 }
 
@@ -543,6 +545,10 @@ export function startsPaused(state: FactoryState, now = new Date()): boolean {
   return !Number.isFinite(deadline) || now.getTime() < deadline;
 }
 
+function hasOpenPullWork(state: FactoryState, issue: SubjectState) {
+  return hasUnownedPull(state, issue) || !!issueRecovery(state, issue);
+}
+
 /**
  * What still starts while main is red: fixes, flakes, the issues behind the
  * red, the waves the project exempts (its test and CI work), and an open pull
@@ -553,14 +559,13 @@ export function startsWhileRed(
   issue: SubjectState,
   exemptWaves: readonly string[] = MAIN_HEALTH?.exemptWaves ?? [],
 ) {
-  const { id, fields } = issue;
+  const { fields } = issue;
   return (
     fields.bug === true ||
     fields.flaky === true ||
     fields.main_red === true ||
     (typeof fields.wave === 'string' && exemptWaves.includes(fields.wave)) ||
-    unownedPullsOf(state, id).length > 0 ||
-    !!issueRecovery(state, issue)
+    hasOpenPullWork(state, issue)
   );
 }
 
@@ -569,7 +574,7 @@ export function startsWhileRed(
  * asked of: why the task runner starts no session on it (not an issue id,
  * its waves, or main health's pause), or null. `recovery` asks of the issue
  * as a pull request's recovery would have it (a takeover the mover is about
- * to record), which main health's pause lets through as work under way.
+ * to record), which both pauses let through as work under way.
  */
 export function freshStartHolds(state: FactoryState, now: Date) {
   const paused = startsPaused(state, now);
@@ -578,13 +583,13 @@ export function freshStartHolds(state: FactoryState, now: Date) {
     : null;
   return (subject: SubjectState, recovery = false): string | null => {
     if (!ISSUE.test(subject.id)) return 'its id is not an issue number';
-    if (!issueAllowsTaskStart(subject.fields))
+    if (recovery) return null;
+    if (!issueAllowsTaskStart(state, subject))
       return TASK_PROJECT.startWaves?.length
         ? 'its wave is not in task.startWaves'
         : 'task.startWaves is empty, so no fresh task session starts';
     if (
       paused &&
-      !recovery &&
       !startsWhileRed(state, subject) &&
       !(
         disjointFromPause(scope, subject.fields.labels) &&
@@ -654,7 +659,7 @@ export function startProblem(
   const claim = claimProblem(state, issue, now, context.reads);
   if (claim === 'known' || context.noSeat.has(issue.id)) return null;
   if (claim) return claim;
-  if (!issueAllowsTaskStart(issue.fields)) {
+  if (!issueAllowsTaskStart(state, issue)) {
     const waves = TASK_PROJECT.startWaves;
     if (!waves?.length)
       return {
