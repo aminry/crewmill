@@ -175,14 +175,46 @@ describe('the page of an installation with several projects', () => {
       project('shop', 'tonight').entry,
       project('blog', 'alpha').entry,
     ]);
-    for (const path of ['/', '/api/views', '/api/state', '/api/stream']) {
+    for (const path of [
+      '/',
+      '/api/views',
+      '/api/state',
+      '/api/stream',
+      '/api/task?subject=pr:1&',
+    ]) {
       for (const name of ['nope', '', 'SHOP', 'shop%00']) {
-        const answer = await call(local, `${path}?project=${name}`);
+        const answer = await call(
+          local,
+          `${path}${path.includes('?') ? '' : '?'}project=${name}`,
+        );
         expect([path, name, answer.status]).toEqual([path, name, 404]);
       }
     }
     expect((await call(local, '/assets/app.css')).status).toBe(200);
     expect((await call(local, '/sw.js?project=nope')).status).toBe(200);
+  });
+
+  test("reads a pull request's timeline from the chosen project's own log", async () => {
+    const shop = project('shop', 'tonight');
+    const blog = project('blog', 'alpha');
+    appendFileSync(
+      join(shop.dir, 'events.jsonl'),
+      JSON.stringify({
+        v: 1,
+        ts: new Date(NOW).toISOString(),
+        op: 'set',
+        subject: 'pr:9001',
+        state: 'ci',
+        title: 'Only in the shop',
+      }) + '\n',
+    );
+    const { local } = await serve([shop.entry, blog.entry]);
+    const inShop = await call(local, '/api/task?project=shop&subject=pr:9001');
+    expect(inShop.status).toBe(200);
+    expect(JSON.parse(inShop.body).title).toBe('Only in the shop');
+    expect(
+      (await call(local, '/api/task?project=blog&subject=pr:9001')).status,
+    ).toBe(404);
   });
 
   test('tells a stream of one project about its own changes and every stream about the counts', async () => {

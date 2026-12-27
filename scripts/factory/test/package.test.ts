@@ -206,6 +206,32 @@ describe('the installed command', () => {
     ]);
   });
 
+  test("the staged copy's check-runtime bundles the dashboard from the packed files and production dependencies", () => {
+    const { home, work } = user();
+    expect(crewmill(['--version'], { home, cwd: work }).status).toBe(0);
+    const cache = join(home, '.cache', 'crewmill-package');
+    const [stage] = readdirSync(cache);
+    // As update.sh checks a release: a UI file the tarball leaves out, or an
+    // import of a development-only package, fails the bundle here.
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        join(cache, stage!, 'scripts', 'factory', 'project-cli.ts'),
+        'check-runtime',
+      ],
+      {
+        cwd: work,
+        encoding: 'utf8',
+        timeout: 60_000,
+        env: { PATH: NODE_PATH, HOME: home },
+      },
+    );
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+  });
+
   test('crewmill setup --plan --json plans setup for the example project from the package', () => {
     const { home, work, bin } = user();
     const yaml = defaultProjectYaml();

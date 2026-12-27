@@ -11,13 +11,14 @@
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { trainName } from '../../train-name.ts';
+import { isEvent } from './log.ts';
 import type { FactoryEvent, FactoryState } from './types.ts';
 import type { TaskTimeline, TimelineEntry } from '../ui/data.ts';
 import { stateWord } from '../ui/words.ts';
 
 /** The pull request a subject names, or null for anything else. */
 export function prNumber(subject: string): number | null {
-  const match = /^pr:(\d{1,9})$/.exec(subject);
+  const match = /^pr:([1-9]\d{0,8})$/.exec(subject);
   return match ? Number(match[1]) : null;
 }
 
@@ -29,12 +30,42 @@ const nums = (value: unknown): number[] =>
     : [];
 
 interface Review {
-  id?: number;
+  id?: number | string;
   head?: string;
   reviewer?: string;
   word?: string;
   at?: string;
   findings?: { round?: number; new?: number; repeat?: number; miss?: number };
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const count = (value: unknown) =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+
+/** A recorded review as the timeline reads it: only values of their type. */
+function reviewOf(raw: Record<string, unknown>): Review {
+  const findings = isRecord(raw.findings) ? raw.findings : undefined;
+  const id = count(raw.id) ?? str(raw.id);
+  return {
+    ...(id !== undefined ? { id } : {}),
+    ...(str(raw.head) ? { head: str(raw.head) } : {}),
+    ...(str(raw.reviewer) ? { reviewer: str(raw.reviewer) } : {}),
+    ...(str(raw.word) ? { word: str(raw.word) } : {}),
+    ...(str(raw.at) ? { at: str(raw.at) } : {}),
+    ...(findings
+      ? {
+          findings: {
+            round: count(findings.round),
+            new: count(findings.new),
+            repeat: count(findings.repeat),
+            miss: count(findings.miss),
+          },
+        }
+      : {}),
+  };
 }
 
 const DONE = new Set(['landed', 'merged', 'green', 'passed', 'success']);
@@ -48,13 +79,57 @@ function markOf(word: string): TimelineEntry['mark'] {
   return 'next';
 }
 
-/** A run's page on GitHub, when the repository is known. */
-const runUrl = (repository: string | undefined, run: unknown) =>
-  repository && (typeof run === 'number' || /^\d+$/.test(String(run ?? '')))
-    ? `https://github.com/${repository}/actions/runs/${run}`
-    : undefined;
+/** A workflow run's id: a positive whole number, as a number or digits. */
+function runId(run: unknown): number | undefined {
+  const id =
+    typeof run === 'number'
+      ? run
+      : typeof run === 'string' && /^[1-9]\d{0,15}$/.test(run)
+        ? Number(run)
+        : NaN;
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+}
 
-const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+/** A run's page on GitHub, when the repository is known. */
+function runUrl(repository: string | undefined, run: unknown) {
+  const id = runId(run);
+  return repository && id
+    ? { url: `https://github.com/${repository}/actions/runs/${id}`, id }
+    : undefined;
+}
+
+/** An owner/name repository, with no `.` or `..` segment. */
+export function validRepository(repository: string | undefined) {
+  return repository &&
+    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) &&
+    !repository.split('/').some((part) => part === '.' || part === '..')
+    ? repository
+    : undefined;
+}
+
+const OPTIONAL_TEXT = ['by', 'state', 'role', 'sha', 'title', 'note'] as const;
+
+/**
+ * A log line's event as the timeline reads it: an event (`isEvent`) whose
+ * optional text is text and whose fields are an object, or null. The log is
+ * written by many jobs, so a line of another shape is skipped, not trusted.
+ */
+function taskEvent(value: unknown): FactoryEvent | null {
+  if (!isEvent(value)) return null;
+  const event: FactoryEvent = {
+    ts: value.ts,
+    op: value.op,
+    subject: value.subject,
+  };
+  for (const key of OPTIONAL_TEXT) {
+    const text = str(value[key]);
+    if (text) event[key] = text;
+  }
+  const fields = value.fields;
+  if (typeof fields === 'object' && fields !== null && !Array.isArray(fields))
+    event.fields = fields;
+  return event;
+}
 
 /**
  * Every event of the pull request and of the trains that carried it, in log
@@ -72,28 +147,24 @@ export async function readTaskEvents(
   // A quick look at the raw line first; JSON may space its colons.
   const own = new RegExp(`"subject"\\s*:\\s*"pr:${n}"`);
   const anyTrain = /"subject"\s*:\s*"train:/;
-  let lines;
+  const stream = createReadStream(logPath, { encoding: 'utf8' });
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
-    lines = createInterface({
-      input: createReadStream(logPath, { encoding: 'utf8' }),
-      crlfDelay: Infinity,
-    });
     for await (const line of lines) {
-      const mine = own.test(line);
-      const train = !mine && anyTrain.test(line);
-      if (!mine && !train) continue;
-      let event: FactoryEvent;
+      if (!own.test(line) && !anyTrain.test(line)) continue;
+      let event: FactoryEvent | null;
       try {
-        event = JSON.parse(line) as FactoryEvent;
+        event = taskEvent(JSON.parse(line));
       } catch {
         continue;
       }
-      if (mine && event.subject === `pr:${n}`) {
+      if (!event) continue;
+      if (event.subject === `pr:${n}`) {
         pr.push(event);
         const rode = event.fields?.train;
         if (typeof rode === 'string' || typeof rode === 'number')
           carried.add(String(rode));
-      } else if (train && event.subject.startsWith('train:')) {
+      } else if (event.subject.startsWith('train:')) {
         const id = event.subject.slice('train:'.length);
         if (nums(event.fields?.members).includes(n)) carried.add(id);
         if (carried.has(id)) trains.push(event);
@@ -102,7 +173,8 @@ export async function readTaskEvents(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   } finally {
-    lines?.close();
+    lines.close();
+    stream.destroy();
   }
   return { pr, trains };
 }
@@ -116,8 +188,7 @@ export function buildTimeline(
 ): TaskTimeline | null {
   const subject = state?.subjects?.[`pr:${n}`];
   if (!events.pr.length && !subject) return null;
-  const repo =
-    repository && REPOSITORY.test(repository) ? repository : undefined;
+  const repo = validRepository(repository);
   const entries: TimelineEntry[] = [];
   const reviews = new Map<string, TimelineEntry>();
   let fields: Record<string, unknown> = {};
@@ -147,7 +218,7 @@ export function buildTimeline(
         at: event.ts,
         kind: 'note',
         mark: 'next',
-        title: `Note from ${(event.by ?? '').split(':')[0] || 'a session'}`,
+        title: `Note from ${str(event.by)?.split(':')[0] || 'a session'}`,
         detail: event.note,
       });
       continue;
@@ -181,8 +252,8 @@ export function buildTimeline(
           ...(event.note ? { detail: event.note } : {}),
         });
     }
-    const list = Array.isArray(f.headReviews)
-      ? (f.headReviews as Review[])
+    const list: Review[] = Array.isArray(f.headReviews)
+      ? f.headReviews.filter(isRecord).map(reviewOf)
       : [];
     for (const review of list) {
       const key = String(
@@ -226,18 +297,18 @@ export function buildTimeline(
     const ciNow = str(f.ci);
     if (ciNow && ciNow !== ci) {
       ci = ciNow;
-      const failed = f.failed as { jobs?: unknown; run?: unknown } | undefined;
-      const jobs = Array.isArray(failed?.jobs)
+      const failed = isRecord(f.failed) ? f.failed : {};
+      const jobs = Array.isArray(failed.jobs)
         ? failed.jobs.map((job) => String(job).replace(/_/g, ' '))
         : [];
-      const url = runUrl(repo, failed?.run);
+      const run = runUrl(repo, failed.run);
       entries.push({
         at: event.ts,
         kind: 'ci',
         mark: markOf(ciNow),
         title: `CI ${ciNow}`,
         ...(jobs.length ? { detail: `Failed: ${jobs.join(', ')}` } : {}),
-        ...(url ? { url, urlLabel: `Run ${failed!.run}` } : {}),
+        ...(run ? { url: run.url, urlLabel: `Run ${run.id}` } : {}),
       });
     }
     if (Array.isArray(f.queueBlockers)) {
@@ -274,7 +345,7 @@ export function buildTimeline(
     if (!event.state || trainState.get(id) === event.state) continue;
     trainState = new Map(trainState).set(id, event.state);
     const f = event.fields ?? {};
-    const url = runUrl(repo, f.run);
+    const run = runUrl(repo, f.run);
     entries.push({
       at: event.ts,
       kind: 'train',
@@ -283,7 +354,7 @@ export function buildTimeline(
       ...(str(f.failed_jobs)
         ? { detail: `Failed: ${String(f.failed_jobs).replace(/_/g, ' ')}` }
         : {}),
-      ...(url ? { url, urlLabel: `Run ${f.run}` } : {}),
+      ...(run ? { url: run.url, urlLabel: `Run ${run.id}` } : {}),
     });
   }
 

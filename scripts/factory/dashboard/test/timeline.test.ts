@@ -1,4 +1,4 @@
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
@@ -6,7 +6,12 @@ import { testTempDir } from '../../../testing/temp-dir.ts';
 import { writeFixture } from '../fixture.ts';
 import { createDashboard, type Dashboard } from '../src/http.ts';
 import { Store } from '../src/store.ts';
-import { buildTimeline, prNumber, readTaskEvents } from '../src/timeline.ts';
+import {
+  buildTimeline,
+  prNumber,
+  readTaskEvents,
+  validRepository,
+} from '../src/timeline.ts';
 import type { FactoryEvent } from '../src/types.ts';
 import { bundle } from './bundle.ts';
 import { NOW } from './fixtures/tonight.ts';
@@ -222,6 +227,9 @@ describe('a pull request’s timeline', () => {
       'not a repo',
       'a/b/c',
       'https://evil.example/x',
+      '../shop',
+      'acme/..',
+      './shop',
     ]) {
       const timeline = buildTimeline(
         42,
@@ -251,12 +259,100 @@ describe('a pull request’s timeline', () => {
       'issue:42',
       'pr:42 ',
       'pr:1234567890',
+      'pr:0',
+      'pr:042',
     ])
       expect(prNumber(subject)).toBeNull();
+  });
+
+  test('takes a repository only as owner/name with no dot segment', () => {
+    expect(validRepository('acme/shop')).toBe('acme/shop');
+    expect(validRepository('acme/shop.site')).toBe('acme/shop.site');
+    for (const repository of ['../shop', 'acme/..', './shop', 'acme/.', '..'])
+      expect(validRepository(repository)).toBeUndefined();
+  });
+
+  test('links a run only by a positive whole id, and reads fields of the wrong type as absent', () => {
+    const events: FactoryEvent[] = [
+      { ts: at(0), op: 'set', subject: 'pr:5', state: 'ci', fields: {} },
+      ...[-1, 1.5, 'NaN', '1e3', Infinity, '0', 2 ** 60].map(
+        (run, i): FactoryEvent => ({
+          ts: at(i + 1),
+          op: 'set',
+          subject: 'pr:5',
+          fields: { ci: i % 2 ? 'failure' : 'success', failed: { run } },
+        }),
+      ),
+      {
+        ts: at(20),
+        op: 'set',
+        subject: 'pr:5',
+        fields: {
+          ci: 'pending',
+          failed: null,
+          headReviews: [null, 'G5', [1], { head: 7, reviewer: 3, at: false }],
+        },
+      },
+    ];
+    const timeline = buildTimeline(
+      5,
+      { pr: events, trains: [] },
+      null,
+      'acme/shop',
+    )!;
+    expect(timeline.entries.filter((entry) => entry.url)).toEqual([]);
+    const review = timeline.entries.find((entry) => entry.kind === 'review')!;
+    expect(review).toMatchObject({ title: 'Review verdict', at: at(20) });
+    expect(review.detail).toBeUndefined();
   });
 });
 
 describe('reading a pull request’s events from the log', () => {
+  test('skips lines that are not events, and reads a train line that also names the pull request', async () => {
+    const dir = testTempDir('timeline-log-');
+    const log = join(dir, 'events.jsonl');
+    writeFileSync(
+      log,
+      [
+        // JSON that matches the quick look but is not an event.
+        'null',
+        '[{"subject":"pr:5"}]',
+        '{"fields":{"subject":"train:1"},"ts":"x","op":"set"}',
+        '{"subject":5,"ts":"x","op":"set","note":"\\"subject\\":\\"pr:5\\""}',
+        '{"ts":1,"op":"set","subject":"pr:5"}',
+        // An event whose optional text is not text: kept, without it.
+        JSON.stringify({
+          ts: at(0),
+          op: 'note',
+          subject: 'pr:5',
+          by: 7,
+          note: 'Hi',
+          fields: [1],
+        }),
+        // A train event whose fields name the pull request's subject too.
+        JSON.stringify({
+          ts: at(1),
+          op: 'set',
+          subject: 'train:9',
+          state: 'ci',
+          fields: { members: [5], why: { subject: 'pr:5' } },
+        }),
+      ].join('\n') + '\n',
+    );
+    const read = await readTaskEvents(log, 5);
+    expect(read.pr).toEqual([
+      { ts: at(0), op: 'note', subject: 'pr:5', note: 'Hi' },
+    ]);
+    expect(read.trains.map((event) => event.subject)).toEqual(['train:9']);
+    const timeline = buildTimeline(5, read, null)!;
+    expect(timeline.entries.map((entry) => entry.title)).toEqual([
+      'Note from a session',
+      'Train 9 in CI',
+    ]);
+  });
+});
+
+describe('reading a pull request’s events from the log, in order', () => {
   test('takes its own events and those of the trains that carried it, however they end', async () => {
     const dir = testTempDir('timeline-log-');
     const log = join(dir, 'events.jsonl');
@@ -312,8 +408,10 @@ describe('/api/task', () => {
     dashboard = undefined;
   });
 
+  let log = '';
   async function serve() {
     const dir = testTempDir('timeline-http-');
+    log = join(dir, 'events.jsonl');
     writeFixture(dir, false, 'tonight');
     appendFileSync(
       join(dir, 'events.jsonl'),
@@ -323,25 +421,29 @@ describe('/api/task', () => {
     );
     const store = new Store({
       statePath: join(dir, 'state.json'),
-      logPath: join(dir, 'events.jsonl'),
+      logPath: log,
       timeZone: 'America/Los_Angeles',
       now: () => NOW,
       repository: 'acme/shop',
     });
     dashboard = createDashboard({
       store,
-      access: { tailnetHost: 'mac.example.ts.net', localPort: 0 },
+      access: {
+        ownerLogin: 'owner@example.com',
+        tailnetHost: 'mac.example.ts.net',
+        localPort: 0,
+      },
       publicDir: join(import.meta.dirname, '../public'),
       bundle,
       pollMs: 50,
       heartbeatMs: 60_000,
     });
-    return (await dashboard.listen({ local: 0, tailnet: 0 })).local;
+    return dashboard.listen({ local: 0, tailnet: 0 });
   }
-  const get = (port: number, path: string) =>
+  const get = (port: number, path: string, headers?: Record<string, string>) =>
     new Promise<{ status: number; type?: string; body: string }>(
       (done, fail) => {
-        request({ host: '127.0.0.1', port, path }, (res) => {
+        request({ host: '127.0.0.1', port, path, headers }, (res) => {
           let body = '';
           res.setEncoding('utf8');
           res.on('data', (chunk) => (body += chunk));
@@ -359,7 +461,7 @@ describe('/api/task', () => {
     );
 
   test('answers a pull request’s timeline, read from the log', async () => {
-    const port = await serve();
+    const port = (await serve()).local;
     const answer = await get(port, '/api/task?subject=pr:42');
     expect(answer.status).toBe(200);
     expect(answer.type).toBe('application/json; charset=utf-8');
@@ -376,7 +478,7 @@ describe('/api/task', () => {
   });
 
   test('refuses anything but a pull request, and says when nothing is recorded', async () => {
-    const port = await serve();
+    const port = (await serve()).local;
     for (const subject of ['', 'issue:7', 'pr:abc', 'pr:42%0A'])
       expect((await get(port, `/api/task?subject=${subject}`)).status).toBe(
         400,
@@ -384,5 +486,39 @@ describe('/api/task', () => {
     const none = await get(port, '/api/task?subject=pr:99999');
     expect(none.status).toBe(404);
     expect(JSON.parse(none.body).error).toBe('Nothing is recorded on #99999.');
+  });
+
+  test('reads for the owner only on the tailnet, and for this Mac only on the local port', async () => {
+    const ports = await serve();
+    const path = '/api/task?subject=pr:42';
+    const owner = {
+      Host: 'mac.example.ts.net',
+      'Tailscale-User-Login': 'owner@example.com',
+    };
+    expect((await get(ports.tailnet, path, owner)).status).toBe(200);
+    expect(
+      (
+        await get(ports.tailnet, path, {
+          ...owner,
+          'Tailscale-User-Login': 'guest@example.com',
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (await get(ports.tailnet, path, { ...owner, Host: 'other.ts.net' }))
+        .status,
+    ).toBe(421);
+    expect((await get(ports.local, path, owner)).status).toBe(421);
+  });
+
+  test('says so with a fixed message when the log cannot be read', async () => {
+    const port = (await serve()).local;
+    // Read at start; unreadable when the owner opens a timeline.
+    chmodSync(log, 0);
+    const answer = await get(port, '/api/task?subject=pr:42');
+    expect(answer.status).toBe(503);
+    expect(JSON.parse(answer.body)).toEqual({
+      error: 'The event log could not be read. Try again.',
+    });
   });
 });

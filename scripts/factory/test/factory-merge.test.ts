@@ -158,8 +158,9 @@ describe('which paths need G6 (README.md, Landing)', () => {
     ['scripts/factory/collectors/plan.ts', true],
     ['scripts/factory/dashboard/src/model.ts', false],
     ['scripts/factory/dashboard/src/format.ts', false],
-    ['scripts/factory/dashboard/ui/style.css', false],
-    ['scripts/factory/dashboard/ui/setup.css', false],
+    // The app's style sheets are build input (esbuild inlines an @import).
+    ['scripts/factory/dashboard/ui/style.css', true],
+    ['scripts/factory/dashboard/ui/setup.css', true],
     ['scripts/factory/dashboard/public/icon-192.png', false],
     ['scripts/factory/dashboard/public/icon.svg', true],
     ['scripts/factory/dashboard/public/icon-180.svg', true],

@@ -112,7 +112,7 @@ export interface PageConfig {
   alerts?: boolean;
   /** The listener: `local` on this Mac, `tailnet` behind tailscale serve. */
   listener: 'local' | 'tailnet';
-  /** The configured tailnet HTTPS origin, for links from this Mac's page. */
+  /** The chat's tailnet HTTPS origin, for its link from this Mac's page. */
   tailnetOrigin?: string;
 }
 

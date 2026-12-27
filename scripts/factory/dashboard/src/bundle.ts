@@ -9,7 +9,7 @@
  * `pnpm install --ignore-scripts`, or a package manager that refuses
  * dependencies' build scripts) has a working bundler on any platform.
  */
-import { build } from 'esbuild-wasm';
+import { build, stop } from 'esbuild-wasm';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
@@ -22,8 +22,25 @@ export interface Bundle {
 
 const UI = join(import.meta.dirname, '..', 'ui');
 
-/** Bundles `ui/main.tsx` and the CSS it imports. */
+/** Builds under way, so the last to finish stops esbuild's service. */
+let building = 0;
+
+/**
+ * Bundles `ui/main.tsx` and the CSS it imports. esbuild keeps a service
+ * process while it is in use, so the last build to finish stops it: the
+ * dashboard bundles once at start and then runs for days without it.
+ */
 export async function bundleUi(): Promise<Bundle> {
+  building += 1;
+  try {
+    return await bundleOnce();
+  } finally {
+    building -= 1;
+    if (building === 0) await stop();
+  }
+}
+
+async function bundleOnce(): Promise<Bundle> {
   const result = await build({
     absWorkingDir: UI,
     entryPoints: ['main.tsx'],

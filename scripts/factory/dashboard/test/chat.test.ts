@@ -152,7 +152,11 @@ afterEach(async () => {
   dashboard = undefined;
 });
 
-async function serve(t: Installation, chat: Chat) {
+async function serve(
+  t: Installation,
+  chat: Chat,
+  override: Partial<ChatRoutes> = {},
+) {
   const data = join(t.root, 'data');
   writeFixture(data, false, 'tonight');
   const store = new Store({
@@ -162,7 +166,7 @@ async function serve(t: Installation, chat: Chat) {
     now: () => NOW,
   });
   dashboard = createDashboard({
-    projects: [{ id: '', store, chat: routes(chat) }],
+    projects: [{ id: '', store, chat: { ...routes(chat), ...override } }],
     access: {
       ownerLogin: 'owner@example.com',
       tailnetHost: RP_ID,
@@ -690,8 +694,25 @@ describe('the chat view on the page', () => {
     expect(local).toContain('aria-label="Lead chat"');
     expect(local).not.toContain('class="chat-form"');
     expect(local).toContain(
-      `Sending a message needs your passkey, on <a href="${ORIGIN}/#chat">the tailnet page</a>.`,
+      `Sending a message needs your passkey, on <a href="${ORIGIN}/#chat" rel="noopener noreferrer">the tailnet page</a>.`,
     );
+  });
+
+  test('links the tailnet page only at an https origin', async () => {
+    const t = installation();
+    const { chat } = chatFor(t);
+    for (const origin of ['javascript:alert(1)', 'http://mac.example.ts.net']) {
+      const ports = await serve(t, chat, { origin });
+      const page = (await call(ports.local, '/')).text;
+      expect(bootOf(page).config.tailnetOrigin).toBeUndefined();
+      const local = appOf(page, '/#chat');
+      expect(local).toContain(
+        'Sending a message needs your passkey, on the tailnet page.',
+      );
+      expect(local).not.toContain(origin);
+      await dashboard!.close();
+      dashboard = undefined;
+    }
   });
 });
 

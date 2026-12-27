@@ -37,6 +37,7 @@ import {
 } from 'node:http';
 import { join } from 'node:path';
 import { deskLimit } from '../../desk-limit.ts';
+import { parseHttpsOrigin } from '../../passkey.ts';
 import { DASHBOARD_NAME, PRODUCT } from '../../project.ts';
 import { canRead, type AccessConfig, type Listener } from './access.ts';
 import type { Alerts } from './alerts.ts';
@@ -288,7 +289,11 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     listener: Listener,
     project: DashboardProject,
   ): PageConfig {
-    const origin = project.chat?.origin ?? project.store.options.tailnetOrigin;
+    // The chat's tailnet page, for its link from this Mac's page: an https
+    // origin only, so the page never links anywhere else.
+    const origin = project.chat?.origin
+      ? parseHttpsOrigin(project.chat.origin)?.origin
+      : undefined;
     return {
       name: DASHBOARD_NAME,
       product: PRODUCT.name,

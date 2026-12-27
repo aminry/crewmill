@@ -183,9 +183,15 @@ export function ChatLog({ view }: { view: ChatView }) {
   );
 }
 
-/** Reads a role's conversation every few seconds while `active`. */
+/**
+ * Reads a role's conversation every few seconds while `active`. The data is
+ * kept with the role it was read for, so a newly picked role shows nothing of
+ * the one before while it loads, and a send cannot go to the old role.
+ */
 export function useChat(role: string, active: boolean) {
-  const [data, setData] = useState<ChatData | null>(null);
+  const [read, setRead] = useState<{ role: string; data: ChatData } | null>(
+    null,
+  );
   const [error, setError] = useState('');
   const [tick, setTick] = useState(0);
   useEffect(() => {
@@ -205,8 +211,10 @@ export function useChat(role: string, active: boolean) {
             setError(body.error ?? 'The conversation could not be read.');
           else {
             setError('');
-            setData((before) =>
-              before?.version === body.version ? before : body,
+            setRead((before) =>
+              before?.role === role && before.data.version === body.version
+                ? before
+                : { role, data: body },
             );
           }
         } catch {
@@ -222,7 +230,11 @@ export function useChat(role: string, active: boolean) {
       clearTimeout(timer);
     };
   }, [role, active, tick]);
-  return { data, error, reload: () => setTick((n) => n + 1) };
+  return {
+    data: read?.role === role ? read.data : null,
+    error,
+    reload: () => setTick((n) => n + 1),
+  };
 }
 
 /**
@@ -377,7 +389,9 @@ export function Chat({
         <p class="chat-note">
           Sending a message needs your passkey, on{' '}
           {tailnetUrl ? (
-            <a href={tailnetUrl}>the tailnet page</a>
+            <a href={tailnetUrl} rel="noopener noreferrer">
+              the tailnet page
+            </a>
           ) : (
             'the tailnet page'
           )}
