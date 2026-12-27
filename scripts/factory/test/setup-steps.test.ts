@@ -1283,7 +1283,7 @@ describe('runtime step', () => {
     });
     expect(await runDoctorSteps(harness.deps)).toBe(0);
     expect(harness.out.join('\n')).toContain(
-      'remote sessions: none placed on an unlisted host, and no turn held as lost',
+      'remote sessions: none placed on an unlisted host, no turn held as lost, and every session record read',
     );
     const runtime = createStandaloneRuntime({
       home: harness.home,

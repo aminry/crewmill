@@ -58,6 +58,12 @@ const buildHost = {
   providers: ['claude'],
 };
 
+const otherHost = {
+  ...buildHost,
+  name: 'build-2',
+  ssh: 'runner@build-2.example',
+};
+
 function setup() {
   const root = realpathSync(testTempDir('host-watch-'));
   const home = join(root, 'home');
@@ -72,7 +78,7 @@ function setup() {
   };
   writeInstallationSettings(
     home,
-    { runtime: 'standalone', hosts: [buildHost] },
+    { runtime: 'standalone', hosts: [buildHost, otherHost] },
     env,
   );
   const runtime = createStandaloneRuntime({ home, env, run: realRunner });
@@ -97,7 +103,13 @@ function setup() {
 echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"result":"done"}'
 `,
   );
-  const host = { down: false, refuse: false, failStart: false };
+  const host = {
+    down: false,
+    refuse: false,
+    failStart: false,
+    /** When set, only these hosts are down. */
+    only: undefined as Set<string> | undefined,
+  };
   let now = at(0);
   const said: string[] = [];
   const supervisor = new Supervisor({
@@ -106,8 +118,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
     now: () => now,
     say: (line) => said.push(line),
     command: () => cli,
-    remoteCall: () => (request) => {
-      if (host.down || (host.failStart && request.op === 'start'))
+    remoteCall: (config) => (request) => {
+      if (
+        (host.down && (!host.only || host.only.has(config.name))) ||
+        (host.failStart && request.op === 'start')
+      )
         throw Error('runner connection failed');
       if (host.refuse) throw new RunnerRefusal('runner refused request');
       return runner(request);
@@ -163,7 +178,12 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
       incomplete: probe.incomplete,
     };
   };
-  return { home, env, store, start, host, tick, said, watchRoot };
+  /** The supervisor's tick alone at `minute`. */
+  const supervise = (minute: number) => {
+    now = at(minute);
+    supervisor.tick();
+  };
+  return { home, env, store, start, host, tick, supervise, said, watchRoot };
 }
 
 const down = (minute: number, since: number, turns = 1) =>
@@ -319,7 +339,73 @@ describe('the watch tells the lead about a host that stops answering', () => {
       'build-1 answers again after 69 min without an answer.',
     );
     expect(t.tick(72).sent).toEqual([]);
-    expect(t.tick(70 + HOST_BACK_KEPT_MIN).lines).toEqual([]);
+    // Its turns over, the supervisor no longer calls it: it still answered,
+    // so the line stays raised for its whole time and then goes.
+    const idle = t.tick(80);
+    expect(readHostAnswers(t.home)['build-1']?.checkedAt).not.toBe(iso(80));
+    expect(idle).toEqual({
+      lines: [`ACTION host-unanswered host:build-1 back 69 since ${iso(1)}`],
+      sent: [],
+      incomplete: false,
+    });
+    expect(t.tick(70 + HOST_BACK_KEPT_MIN)).toEqual({
+      lines: [],
+      sent: [],
+      incomplete: false,
+    });
+    expect(
+      JSON.parse(readFileSync(join(t.watchRoot, 'watch-hosts.json'), 'utf8')),
+    ).toEqual({ 'build-1': { lastTold: iso(66) } });
+  });
+
+  test('an idle host that answered keeps no send marks, so another host is told when it answers again', () => {
+    const t = setup();
+    t.start(PROJECT.team, 'build-1');
+    t.start(PROJECT.team, 'build-2');
+    t.tick(0);
+    t.host.down = true;
+    t.tick(1);
+    expect(t.tick(6).lines).toEqual([
+      down(6, 1),
+      down(6, 1).replace('build-1', 'build-2'),
+    ]);
+    t.host.down = false;
+    expect(t.tick(10).lines).toHaveLength(2);
+    // Both idle from here; build-2 runs another turn and goes down again.
+    t.start(PROJECT.team, 'build-2');
+    t.tick(20);
+    t.host.down = true;
+    t.host.only = new Set(['build-2']);
+    t.tick(21);
+    for (let minute = 26; minute < 66; minute += 4)
+      expect(t.tick(minute).incomplete).toBe(false);
+    expect(t.tick(66).lines).toEqual([
+      `ACTION host-unanswered host:build-2 down 45 since ${iso(21)} turns 1`,
+    ]);
+    t.host.down = false;
+    const back = t.tick(68);
+    expect(back.lines).toEqual([
+      `ACTION host-unanswered host:build-2 back 47 since ${iso(21)}`,
+    ]);
+    expect(back.sent).toHaveLength(1);
+  });
+
+  test('an idle host that answered while the watch was away is still told as back', () => {
+    const t = setup();
+    t.start();
+    t.tick(0);
+    t.host.down = true;
+    t.tick(1);
+    expect(t.tick(6).sent).toHaveLength(1);
+    t.host.down = false;
+    // The supervisor's ticks go on; the watch's next pass is 9 minutes on.
+    t.supervise(7);
+    t.supervise(8);
+    const back = t.tick(15, { supervisor: false });
+    expect(back.lines).toEqual([
+      `ACTION host-unanswered host:build-1 back 14 since ${iso(1)}`,
+    ]);
+    expect(back.sent).toHaveLength(1);
   });
 
   test('a stale gap after a tell keeps the send mark, so the line is not sent again within the hour', () => {
@@ -402,6 +488,27 @@ describe('the watch tells the lead about a host that stops answering', () => {
     ).toEqual({ 'build-1': { lastTold: iso(6) } });
   });
 
+  test('a told outage whose turns are gone for a pass keeps its send mark', () => {
+    const t = setup();
+    const id = t.start();
+    t.tick(0);
+    t.host.down = true;
+    t.tick(1);
+    expect(t.tick(6).sent).toHaveLength(1);
+    const record = join(t.home, 'sessions', `${id}.json`);
+    const good = readFileSync(record, 'utf8');
+    writeFileSync(record, '{');
+    expect(t.tick(8, { supervisor: false })).toEqual({
+      lines: [],
+      sent: [],
+      incomplete: true,
+    });
+    writeFileSync(record, good);
+    const again = t.tick(10);
+    expect(again.lines).toEqual([down(10, 1)]);
+    expect(again.sent).toEqual([]);
+  });
+
   test('a host that comes and goes is told at most once an hour', () => {
     const t = setup();
     t.start();
@@ -482,7 +589,7 @@ describe('the doctor names sessions on hosts no longer listed and turns held as 
       name: 'remote sessions',
       ok: true,
       lines: [
-        'remote sessions: none placed on an unlisted host, and no turn held as lost',
+        'remote sessions: none placed on an unlisted host, no turn held as lost, and every session record read',
       ],
     });
     t.host.down = true;
@@ -507,6 +614,19 @@ describe('the doctor names sessions on hosts no longer listed and turns held as 
       `session ${id} (reviewer) is placed on build-1, which installation-settings.json no longer lists: no turn of it runs there`,
     );
     expect(removed.fix).toContain('list each host again');
+  });
+
+  test('a session record that cannot be read fails the check', () => {
+    const t = setup();
+    t.start();
+    const bad = '00000000-0000-4000-8000-000000000000';
+    writeFileSync(join(t.home, 'sessions', `${bad}.json`), '{');
+    const check = remoteSessionsCheck(t.home, ['build-1'], t.env)!;
+    expect(check.ok).toBe(false);
+    expect(check.lines).toEqual([
+      `session ${bad}: session ${bad} is not valid JSON`,
+    ]);
+    expect(check.fix).toContain('repair or remove each session record');
   });
 
   test('an installation that never placed a session remotely sees nothing new', () => {

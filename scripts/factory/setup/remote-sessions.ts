@@ -62,9 +62,8 @@ export function remoteSessionsCheck(
         `${named(record)}${remote ? ` on ${host}` : ''} holds turn ${record.lastTurn.n} as lost since ${record.lastTurn.endedAt}: ${printable(record.held.slice(0, 200))}`,
       );
   }
-  const failing = unlisted.length + lost.length;
-  if (!listed.length && !failing && !stops.length && !unreadable.length)
-    return undefined;
+  const failing = unlisted.length + lost.length + unreadable.length;
+  if (!listed.length && !failing && !stops.length) return undefined;
   const fixes = [
     ...(unlisted.length
       ? ['list each host again until its sessions end, or archive them']
@@ -72,6 +71,11 @@ export function remoteSessionsCheck(
     ...(lost.length
       ? [
           'resume each session held as lost that should go on (its messages are back in its inbox) once its host answers, or archive it',
+        ]
+      : []),
+    ...(unreadable.length
+      ? [
+          'repair or remove each session record that cannot be read, since the supervisor runs no turn for it',
         ]
       : []),
   ];
@@ -82,7 +86,7 @@ export function remoteSessionsCheck(
       ...(failing
         ? []
         : [
-            'remote sessions: none placed on an unlisted host, and no turn held as lost',
+            'remote sessions: none placed on an unlisted host, no turn held as lost, and every session record read',
           ]),
       ...unlisted,
       ...lost,

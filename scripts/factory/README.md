@@ -1408,11 +1408,13 @@ The watch tells the lead about a remote host that stops answering (`host-unanswe
 A host whose reading is current, has been unanswered for 5 minutes, and has a turn of the project there (a session with the project's `team` label, or with none) raises `ACTION host-unanswered host:<name> down <minutes> since <time> turns <n>`, which goes to the lead with `HOST ACTION: <name> has not answered since <time>, ...` and again every hour while it lasts.
 The routed job keeps the outage and when it last told the lead of one (its first send, then each hourly resend) in `watch-hosts.json` in the project's home, so a new outage within the hour after the last tell is held until that hour is over, and a host that comes and goes is told at most once an hour.
 Once a told host answers again, `ACTION host-unanswered host:<name> back <minutes> since <time>` stays raised for 30 minutes and goes to the lead once.
-A stale reading raises nothing and changes nothing; while a told host's reading is stale, or the answers file cannot be read, the probe keeps the kind's send marks, so its lines are not sent again when the reading is current.
+A host that answered stays answered whether or not the supervisor still calls it, since an idle host's reading goes stale by design, so its `back` line stays its 30 minutes and then goes.
+An unanswered reading the supervisor has not refreshed for 5 minutes raises nothing and changes nothing.
+While a told outage that is not over raises no line (its reading is stale, or its turns are gone for a pass), or the answers file cannot be read, the probe keeps the kind's send marks, so its lines are not sent again early.
 A host taken off the list drops its outage, and the lead's `crewmill watch --all` reads the record without writing it.
 
 `crewmill doctor` names, in the `runtime` step's `remote sessions` check (`setup/remote-sessions.ts`), each session that is not archived and is placed on a host the settings no longer list, each one whose turns are held because its last turn was lost (`host-unreachable` after the turn's deadline and grace), and each lost turn whose stop still waits for its host.
-Either of the first two fails the check, and with no host listed and nothing to name the check is not shown.
+Those, and a session record that cannot be read, fail the check; with no host listed and nothing to name the check is not shown.
 
 `SessionSpec`, `WorkspaceSpec`, `RuntimeSession` and `RuntimeWorkspace` carry an optional `host`, which `hostOf` reads as `local` when it is omitted.
 The Paseo runtime refuses a start, a workspace or a dry run's description on any other host with reason `not-implemented`, before it runs `paseo`, so a placement never runs on the installation's host by mistake.

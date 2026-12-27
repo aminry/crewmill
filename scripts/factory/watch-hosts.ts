@@ -6,17 +6,20 @@
 // The supervisor keeps when it last called each listed host and since when
 // every call failed (runtime/standalone/host-answers.ts); a turn counts while
 // it runs or starts there, or while a lost one's stop still waits for the
-// host. A reading the supervisor has not refreshed for 5 minutes is not
-// current (the supervisor itself is down, which `runtime-down` tells), so it
-// raises nothing and ends nothing.
+// host. An unanswered reading the supervisor has not refreshed for 5 minutes
+// is not current (the supervisor itself is down, which `runtime-down` tells),
+// so it raises nothing and ends nothing.
 //
 // The probe keeps, per host, the outage it saw and when it last told one
 // (its first send, then each hourly resend) in `watch-hosts.json`, so an
 // outage that starts within the hour after the last tell waits out that hour
 // before it is told, and the line of a host that answers again goes only for
 // an outage that was told. A file that cannot be parsed reads as none, which
-// errs toward telling. While a told host's reading is stale the probe reports
-// itself incomplete, so the route keeps the lines' send marks across the gap.
+// errs toward telling. A host that answered stays answered whether or not the
+// supervisor still calls it (an idle host's reading goes stale by design); an
+// unanswered reading that the supervisor has stopped refreshing is held, and
+// while a told outage that is not over raises no line the probe reports itself
+// incomplete, so the route keeps the lines' send marks across the gap.
 import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -38,7 +41,7 @@ export const HOST_UNANSWERED_LIMIT_MIN = 5;
 export const HOST_TOLD_EVERY_MIN = 60;
 /** How long the line of a host that answers again stays raised. */
 export const HOST_BACK_KEPT_MIN = 30;
-/** A reading older than this is not current: the supervisor has stopped calling. */
+/** An unanswered reading older than this is not current: the supervisor has stopped calling. */
 export const HOST_READING_CURRENT_MIN = 5;
 /** What the turns wait before they are held (supervisor.ts `offline`). */
 const GRACE_MIN = 10;
@@ -153,7 +156,8 @@ const minutes = (from: string, to: number) =>
  * while a host with turns stays unanswered past the limit, and
  * `ACTION host-unanswered host:<name> back <minutes it was down> since <time>`
  * for a while after it answers again. `incomplete` when the readings or the
- * records could not be read, or a told host's reading is stale, so the
+ * records could not be read, or a told outage that is not over raises no line
+ * this pass (its reading is stale, or its turns are gone for a pass), so the
  * notice keeps its send marks.
  */
 export function hostWatch(deps: HostWatchDeps): {
@@ -193,7 +197,33 @@ export function hostWatch(deps: HostWatchDeps): {
       recent(reading.checkedAt, HOST_READING_CURRENT_MIN);
     const count = turns.get(name) ?? 0;
     let mark: HostMark = was;
-    if (current && reading.unansweredSince) {
+    // A told outage that is not over, whose line is not raised this pass.
+    const holdSent = () => {
+      if (was.outage?.told && !was.outage.back) keepSent = true;
+    };
+    if (reading === undefined) {
+      // A host no longer listed: the doctor names its sessions.
+      mark = was.lastTold ? { lastTold: was.lastTold } : {};
+    } else if (!reading.unansweredSince) {
+      // It answered, current or not: a host the supervisor stopped calling
+      // because its turns ended is still a host that answered.
+      const outage = was.outage;
+      if (outage?.told) {
+        const back = outage.back ?? at;
+        if (recent(back, HOST_BACK_KEPT_MIN)) {
+          mark = { ...was, outage: { ...outage, back } };
+          lines.push(
+            `ACTION ${HOST_UNANSWERED_KIND} host:${name} back ${minutes(outage.since, Date.parse(back))} since ${outage.since}`,
+          );
+        } else mark = was.lastTold ? { lastTold: was.lastTold } : {};
+      } else mark = was.lastTold ? { lastTold: was.lastTold } : {};
+    } else if (!current) {
+      // Unanswered when the supervisor last called, and it has not called
+      // since (it stopped): the mark stays, to go on once it is current, and
+      // the told line's send mark with it, or the route would send the line
+      // again as soon as it is back.
+      holdSent();
+    } else {
       const since = reading.unansweredSince;
       // The same outage while it is not over; another one starts afresh.
       const outage: Outage =
@@ -217,26 +247,12 @@ export function hostWatch(deps: HostWatchDeps): {
             `ACTION ${HOST_UNANSWERED_KIND} host:${name} down ${down} since ${since} turns ${count}`,
           );
         } else mark = { ...was, outage };
-      } else mark = { ...was, outage };
-    } else if (current) {
-      const outage = was.outage;
-      if (outage?.told) {
-        const back = outage.back ?? at;
-        if (recent(back, HOST_BACK_KEPT_MIN)) {
-          mark = { ...was, outage: { ...outage, back } };
-          lines.push(
-            `ACTION ${HOST_UNANSWERED_KIND} host:${name} back ${minutes(outage.since, Date.parse(back))} since ${outage.since}`,
-          );
-        } else mark = { lastTold: was.lastTold };
-      } else mark = was.lastTold ? { lastTold: was.lastTold } : {};
-    } else if (reading === undefined) {
-      // A host no longer listed: the doctor names its sessions.
-      mark = was.lastTold ? { lastTold: was.lastTold } : {};
-    } else if (was.outage?.told) {
-      // A stale reading keeps the mark as it was, to go on once it is
-      // current, and the told lines' send marks with it: without them the
-      // route would send the line again as soon as it is back.
-      keepSent = true;
+      } else {
+        // A told outage whose turns are gone for a pass (a record being
+        // rewritten) keeps its send mark, so it is not sent again early.
+        if (outage === was.outage) holdSent();
+        mark = { ...was, outage };
+      }
     }
     if (!mark.outage && !recent(mark.lastTold, HOST_TOLD_EVERY_MIN)) continue;
     next[name] = {
