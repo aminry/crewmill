@@ -2524,3 +2524,53 @@ test('an installation sets, shows and resets its own installation-local product 
     memoryDir: '.memory/shop',
   });
 });
+
+test('the watch repair switch defaults to dry, follows project.yml and config apply, and resets', () => {
+  const project = parse(defaultProjectYaml()) as {
+    watch?: Record<string, unknown>;
+  };
+  project.watch = { ...project.watch, repairs: 'off' };
+  const f = fixture(process.env, stringify(project));
+  const show = () =>
+    JSON.parse(f.run(['config', 'show']).stdout).watchRepairs as string;
+  expect(show()).toBe('off');
+  expect(f.apply({ watchRepairs: 'on' }).status).toBe(0);
+  expect(show()).toBe('on');
+  const projectUrl = pathToFileURL(
+    resolve(import.meta.dirname, '../project.ts'),
+  );
+  const child = f.runNode([
+    '--input-type=module',
+    '--eval',
+    `import { WATCH_REPAIRS } from ${JSON.stringify(projectUrl.href)};
+console.log(WATCH_REPAIRS);`,
+  ]);
+  expect(child.status, child.stderr).toBe(0);
+  expect(child.stdout.trim()).toBe('on');
+  expect(f.apply({ watchRepairs: null }).status).toBe(0);
+  expect(show()).toBe('off');
+  expect(
+    JSON.parse(fixture().run(['config', 'show']).stdout).watchRepairs,
+  ).toBe('dry');
+});
+
+test.each([['enabled'], [true], [{ mode: 'on' }]])(
+  'rejects watchRepairs %j without writing an audit event',
+  (bad) => {
+    const f = fixture();
+    expect(f.apply({ watchRepairs: bad }).status).toBe(2);
+    expect(existsSync(f.log)).toBe(false);
+  },
+);
+
+test('doctor --auto with the switch off runs no pass and writes nothing', () => {
+  const f = fixture();
+  expect(f.apply({ watchRepairs: 'off' }).status).toBe(0);
+  const before = readFileSync(f.log, 'utf8');
+  const result = f.run(['doctor', '--auto']);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe('');
+  expect(readFileSync(f.log, 'utf8')).toBe(before);
+  expect(existsSync(join(f.home, 'auto-repairs.json'))).toBe(false);
+  expect(existsSync(join(f.home, 'repairs.log'))).toBe(false);
+});

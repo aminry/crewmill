@@ -228,6 +228,7 @@ const watchCommands = [
   'watch --push --only routed --notify',
   'pr-check-notices',
   'dependency-notices',
+  'doctor --auto',
 ];
 
 const tickCommands = [

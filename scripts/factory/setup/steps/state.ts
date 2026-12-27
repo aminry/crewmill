@@ -37,6 +37,12 @@ export interface StateStepOptions {
   loadKeys?: () => LoadedOwnerKeys;
   /** Defaults to the product checkout this process serves. */
   checkout?: string;
+  /**
+   * Only what the work item repairs need (the watch job's repair pass): the
+   * event log replay they wait on, without the checkout and runner exposure
+   * checks, which have no repair and cost GitHub reads on every pass.
+   */
+  repairsOnly?: boolean;
 }
 
 export function createStateStep(
@@ -89,13 +95,23 @@ export function createStateStep(
 
     async verify(context) {
       // Before project.ts is imported, which may fail on a damaged ref.
-      const checkout = await guarded('product checkout', async () => {
-        const { checkProductCheckout } =
-          await import('../../checkout-doctor.ts');
-        const { PRODUCT_DIR } = await import('../../project-bootstrap.ts');
-        const report = checkProductCheckout(options.checkout ?? PRODUCT_DIR);
-        return { name: 'product checkout', ok: report.ok, lines: report.lines };
-      });
+      const checks: Check[] = [];
+      if (!options.repairsOnly)
+        checks.push(
+          await guarded('product checkout', async () => {
+            const { checkProductCheckout } =
+              await import('../../checkout-doctor.ts');
+            const { PRODUCT_DIR } = await import('../../project-bootstrap.ts');
+            const report = checkProductCheckout(
+              options.checkout ?? PRODUCT_DIR,
+            );
+            return {
+              name: 'product checkout',
+              ok: report.ok,
+              lines: report.lines,
+            };
+          }),
+        );
       const log = await guarded('event log', async () => {
         const { runDoctor } = await import('../../doctor.ts');
         const { factoryPaths } = await import('../../log.ts');
@@ -108,17 +124,30 @@ export function createStateStep(
         });
         return { name: 'event log', ok: report.ok, lines: report.lines };
       });
-      const exposure = await guarded('runner exposure', async () => {
-        const { checkRunnerExposure } =
-          await import('../../runner-exposure.ts');
-        const { FACTORY, PRODUCT } = await import('../../project.ts');
-        const report = checkRunnerExposure(context.run, [
-          FACTORY.repo,
-          PRODUCT.repo,
-        ]);
-        return { name: 'runner exposure', ok: report.ok, lines: report.lines };
-      });
-      const checks = [checkout, log, exposure];
+      // The repair pass logs a check's error, so a replay that keeps the
+      // work items from being checked is said, not passed over.
+      if (options.repairsOnly && !log.ok && !log.error)
+        log.error = `the event log replay failed, so no work item was checked: ${log.lines
+          .filter((line) => /ERROR|unverified owner resolves: [1-9]/.test(line))
+          .join('; ')}`;
+      checks.push(log);
+      if (!options.repairsOnly)
+        checks.push(
+          await guarded('runner exposure', async () => {
+            const { checkRunnerExposure } =
+              await import('../../runner-exposure.ts');
+            const { FACTORY, PRODUCT } = await import('../../project.ts');
+            const report = checkRunnerExposure(context.run, [
+              FACTORY.repo,
+              PRODUCT.repo,
+            ]);
+            return {
+              name: 'runner exposure',
+              ok: report.ok,
+              lines: report.lines,
+            };
+          }),
+        );
       if (context.checking && log.ok) {
         try {
           const { workItemChecks } = await import('../../work-item-repairs.ts');

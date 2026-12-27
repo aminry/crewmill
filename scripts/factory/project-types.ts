@@ -263,6 +263,9 @@ export type ScheduledHook = OpsHook &
 export type WatchRouteTarget =
   'owner' | 'agent' | 'platform' | 'lead' | 'reviewer' | 'log';
 
+/** Whether the watch job runs lead-safe doctor repairs: never, as a dry run, or for real. */
+export type WatchRepairMode = 'off' | 'dry' | 'on';
+
 /** Project/operating override for one of the factory's own watch kinds. */
 export interface WatchRouteOverride {
   to?: WatchRouteTarget;
@@ -689,6 +692,11 @@ export interface ProjectFile {
   /** Optional overrides for the factory's own watch alert routes and repeat intervals. */
   watch?: {
     routes?: Record<string, WatchRouteOverride>;
+    /**
+     * The watch job's lead-safe doctor repairs (auto-repairs.ts): `off`,
+     * `dry` (log what it would repair) or `on`. Absent is `dry`.
+     */
+    repairs?: WatchRepairMode;
   };
   ops: {
     scheduled: ScheduledHook[];
