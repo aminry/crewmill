@@ -588,11 +588,11 @@ it.each(['git', 'work'])(
       if (op === 'git') {
         await start;
         expect(existsSync(join(home, 'sessions', 'ignored'))).toBe(false);
-        const path = join(home, 'shared', 'after-error');
+        // A rejected launch must leave the mutation queue usable.
         expect(
-          await request({ op: 'sync', files: [{ path, text: 'ok' }] }),
-        ).toBe(true);
-        expect(existsSync(path)).toBe(true);
+          await request({ op: 'git', cwd: repo, args: ['init', '-q'] }),
+        ).toMatchObject({ code: 0 });
+        expect(existsSync(join(repo, '.git'))).toBe(true);
       } else {
         expect(existsSync(tree)).toBe(false);
       }
