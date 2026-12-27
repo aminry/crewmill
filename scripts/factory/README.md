@@ -1483,6 +1483,20 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
   It reopens a master that ends after a second, and one that failed to open after 1, 2, 4 seconds and so on up to a minute; it closes a master whose host key pin changed, reopens a host whose settings changed, and removes the control socket a killed master leaves.
 - The supervisor's calls to the runner share that master with `ControlMaster=no` and `ProxyCommand=false`, and fail with `the relay holds no connection` while there is none: `ControlMaster=no` alone, with no live master behind the control socket, opens a direct connection without the forward, which `ProxyCommand=false` makes fail.
 - The supervisor mints a random token for every turn it starts on a remote host (`CREWMILL_RELAY_TOKEN`) and records only its SHA-256 (`relayTokenHash` on the running turn); the relay serves a request only when its token is that of a turn running now on the host whose socket it came in on, and not once that turn's CLI has ended with output still to hand over or the turn was sent SIGKILL.
+- A runner clone uses `crewmill::<project-id>` as its origin (`crewmill::factory` for an installation without a project registry).
+  Git finds `git-remote-crewmill` on the turn's PATH and sends the project ID and service over the authenticated socket, then streams Git's pack protocol.
+  The installation serves a bare repository in `relay/<host>/<project-id>.git`, borrowing the product checkout's objects for the initial fetch and copying the reachable objects into its own packs before serving.
+  A lock serializes refreshes of branches and pull request heads from the upstream at most once every 30 seconds.
+  The relay releases the lock before advertising refs, then the pre-receive hook takes it again for the upstream push until receive-pack has updated the local branch.
+  A builder can push one branch at a time, either the workspace branch or the same-repository head of an open pull request naming an issue that session holds.
+  The pre-receive hook rejects reviews, the project base, other refs and deletions, and sends an allowed update upstream with a lease on its previous value before accepting it here.
+  A drain lets every admitted operation finish within its original deadline, including a quiet pre-push test or an upstream hook.
+  If that deadline interrupts a push, its outcome is unknown: read the remote ref before pushing again.
+  On opening the bare repository the relay clears leftover ref locks only when every earlier service process group has exited.
+- Setup and the doctor can run `git ls-remote crewmill::<project-id> HEAD` between turns with an installation-issued probe grant (`relay/git-probe.ts`).
+  Pass the grant through `CREWMILL_RELAY_TOKEN` in the helper's environment.
+  It expires after 60 seconds or on the next grant for that host and project, whichever comes first.
+  The relay advertises upstream HEAD alone and closes, so a probe can read no pack, push no ref and run no command.
 - The relay runs `crewmill` and `crewmill-task` without a shell, in the checkout of the session's project, with the installation's `FACTORY_HOME` and `FACTORY_PRODUCT_DIR` (as the installed command wrappers set them), and with `CREWMILL_SESSION_ID`, `CREWMILL_RUNTIME`, `FACTORY_AGENT_ROLE` and `FACTORY_PROJECT_ID` from the session's record; it drops every other session's, runtime's and project's variable of its own.
   `gh` gets only the variables its login and certificates need, with prompts, update notices, spinners and colour off.
   It takes no environment, working folder or path from the request.
