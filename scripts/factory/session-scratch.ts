@@ -1,4 +1,4 @@
-import { withLock } from './lock.ts';
+import { lockHolder, withLock } from './lock.ts';
 import { randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -96,10 +96,13 @@ export function adoptScratch(
   home: string,
   workspace: string | undefined,
   id?: string,
+  name?: string,
 ) {
   if (!workspace) return;
   withLock(join(home, 'session-scratch.lock'), () => {
-    const pending = owners(home).filter((row) => row.pending === workspace);
+    const pending = owners(home).filter(
+      (row) => (!name || row.name === name) && row.pending === workspace,
+    );
     if (pending.length !== 1) return;
     const row = pending[0]!;
     delete row.pending;
@@ -137,6 +140,12 @@ export function startWithScratch(
       sessions: [],
       ...task,
     };
+    const recovering = !!owner.deleting;
+    if (owner.deleting) {
+      const holder = lockHolder(join(home, owner.name + '.retire.lock'));
+      if (holder.state === 'free' || holder.state === 'stale')
+        delete owner.deleting;
+    }
     if (owner.pending || owner.deleting)
       throw new RuntimeError('Session scratch is busy', {
         reason: 'invalid-shape',
@@ -144,7 +153,11 @@ export function startWithScratch(
     if (!sessionName(owner.name)) throw Error('Invalid scratch name');
     const folder = join(root, owner.name);
     if (previous && previous.root !== root) throw Error('Scratch root changed');
-    if (!task.review && !previous) mkdirSync(folder, { mode: 0o700 });
+    const create =
+      !task.review &&
+      (!previous ||
+        (recovering && !lstatSync(folder, { throwIfNoEntry: false })));
+    if (create) mkdirSync(folder, { mode: 0o700 });
     const stat = lstatSync(folder);
     if (
       !stat.isDirectory() ||
@@ -152,10 +165,10 @@ export function startWithScratch(
       stat.mode & 0o077
     )
       throw Error('Unsafe session scratch folder');
-    if (previous && previous.inode !== stat.dev + ':' + stat.ino)
+    if (previous && !create && previous.inode !== stat.dev + ':' + stat.ino)
       throw Error('Session scratch changed');
     owner.inode = stat.dev + ':' + stat.ino;
-    if (!previous) {
+    if (!previous || create) {
       if (task.review && readdirSync(folder).length)
         throw Error('Unowned review scratch is not empty');
       writeFileSync(join(folder, '.factory-session'), owner.name, {
@@ -192,9 +205,9 @@ export function startWithScratch(
     });
   } catch (error) {
     if (error instanceof RuntimeError && error.reason !== 'command-failed')
-      adoptScratch(home, owner.pending);
+      adoptScratch(home, owner.pending, undefined, owner.name);
     throw error;
   }
-  if (started.id) adoptScratch(home, owner.pending, started.id);
+  if (started.id) adoptScratch(home, owner.pending, started.id, owner.name);
   return started;
 }

@@ -7,8 +7,8 @@ import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
 import type { Runner } from './runner.ts';
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, rmSync, realpathSync } from 'node:fs';
-import { join, dirname, sep, resolve } from 'node:path';
-import { withLock } from './lock.ts';
+import { join, dirname, sep, resolve, relative } from 'node:path';
+import { LockBusyError, withLock } from './lock.ts';
 import { sharedRoot, type Paths } from './log.ts';
 import {
   owners,
@@ -18,7 +18,7 @@ import {
 } from './session-scratch.ts';
 import { defaultScratchRoot, rootFault } from './scratch.ts';
 import { runtimeFor, type RuntimeSession } from './runtime/index.ts';
-import { retirementGuard, type SweepDeps } from './sweep.ts';
+import { currentHandovers, retirementGuard, type SweepDeps } from './sweep.ts';
 
 import { pullsOf } from './task-runner.ts';
 import type { FactoryState } from './fold.ts';
@@ -26,6 +26,7 @@ import { readInstallationSettings } from './runtime/settings.ts';
 import { sshHost, sshCall } from './runtime/standalone/ssh.ts';
 import { createSessionStore } from './runtime/standalone/store.ts';
 
+import { names } from './scratch-tree.ts';
 import { checkoutHold } from './scratch-checkout.ts';
 
 function inside(cwd: string | undefined, path: string) {
@@ -33,13 +34,19 @@ function inside(cwd: string | undefined, path: string) {
   const below = (actual: string, folder: string) =>
     actual === folder || actual.startsWith(folder + sep);
   if (below(resolve(cwd), resolve(path))) return true;
-  const folder = realpathSync(path);
+  // Either directory can be gone on a retry after the removal committed.
+  const folder = resolveExisting(path);
+  return below(resolveExisting(cwd), folder);
+}
+
+function resolveExisting(path: string) {
+  const original = resolve(path);
   // A stale cwd may already be gone. Resolve its nearest existing ancestor
   // so an alias into a session child cannot conceal the missing suffix.
-  let ancestor = resolve(cwd);
+  let ancestor = original;
   for (;;) {
     try {
-      return below(realpathSync(ancestor), folder);
+      return join(realpathSync(ancestor), relative(ancestor, original));
     } catch (error) {
       if (
         (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
@@ -211,10 +218,11 @@ function evidenceFor(deps: SweepDeps, row: Owner) {
   return null;
 }
 
-function verifyAndRemove(
+export function verifyAndRemove(
   deps: SweepDeps,
   row: Owner,
   done: (row: Owner) => boolean,
+  hostCheck = hostEvidence,
 ) {
   if (row.root !== deps.root) return 'scratch root changed';
   if (
@@ -231,12 +239,17 @@ function verifyAndRemove(
   if (live) return live;
   const hold = retirementGuard(deps, (path) => checkoutHold(path, deps.run));
   const localPath = join(row.root, row.name);
-  if (!lstatSync(localPath, { throwIfNoEntry: false }))
-    return row.hosts?.length ? 'local runner evidence unavailable' : null;
-  const reason = removeScratchEvidence(row, hold);
-  if (reason) return reason;
+  const local = lstatSync(localPath, { throwIfNoEntry: false });
+  if (local) {
+    const reason = removeScratchEvidence(row, hold);
+    if (reason) return reason;
+  }
+  // A prior pass may already have removed the local half. Its ledger
+  // still owns the remote half and all non-path holds still apply.
+  if (names(currentHandovers(deps.program, deps.paths.root), row.name))
+    return 'a current handover names it';
   const actions = row.hosts?.length
-    ? inspectHosts(row, hostEvidence(sharedRoot(deps.paths), deps.run))
+    ? inspectHosts(row, hostCheck(sharedRoot(deps.paths), deps.run))
     : [];
   if (typeof actions === 'string') return actions;
   // Git and SSH can take seconds. Gather fresh liveness, file, worktree,
@@ -244,12 +257,17 @@ function verifyAndRemove(
   const active = evidenceFor(deps, row);
   if (active) return active;
   const guard = retirementGuard(deps, () => null);
-  if (actions.length) {
+  if (actions.length && local) {
     const reasonNow = guard(row.name);
     if (reasonNow) return reasonNow;
   }
   if (!done(row)) return 'work reopened';
+  if (names(currentHandovers(deps.program, deps.paths.root), row.name))
+    return 'a current handover names it';
+  if (!local && lstatSync(localPath, { throwIfNoEntry: false }))
+    return 'folder changed';
   for (const remove of actions) remove();
+  if (!local) return null;
   if (actions.length) {
     const changed = evidenceFor(deps, row);
     if (changed) return changed;
@@ -293,37 +311,47 @@ export function collectFinished(
       continue;
     // Fence replacements durably. Only the short record transitions share
     // the launch lock. A crashed cleaner can retry under its own folder lock.
-    withLock(join(home, candidate.name + '.retire.lock'), () => {
-      const row = withLock(lock, () => {
-        const current = owners(home).find((one) => one.name === candidate.name);
-        if (
-          !current ||
-          current.pending ||
-          JSON.stringify(current) !== JSON.stringify(candidate)
-        )
-          return;
-        current.deleting = randomUUID();
-        saveOwner(home, current);
-        return current;
-      });
-      if (!row) return;
-      let keep: string | null;
-      try {
-        keep = verifyAndRemove(deps, row, done);
-      } catch {
-        keep = 'could not verify or remove folder';
-      }
-      withLock(lock, () => {
-        const current = owners(home).find((one) => one.name === row.name);
-        if (!current || current.deleting !== row.deleting) return;
-        if (!keep) forgetOwner(home, current);
-        else {
-          delete current.deleting;
-          current.waiting = keep;
-          saveOwner(home, current);
-        }
-      });
-    });
+    try {
+      withLock(
+        join(home, candidate.name + '.retire.lock'),
+        () => {
+          const row = withLock(lock, () => {
+            const current = owners(home).find(
+              (one) => one.name === candidate.name,
+            );
+            if (
+              !current ||
+              current.pending ||
+              JSON.stringify(current) !== JSON.stringify(candidate)
+            )
+              return;
+            current.deleting = randomUUID();
+            saveOwner(home, current);
+            return current;
+          });
+          if (!row) return;
+          let keep: string | null;
+          try {
+            keep = verifyAndRemove(deps, row, done);
+          } catch {
+            keep = 'could not verify or remove folder';
+          }
+          withLock(lock, () => {
+            const current = owners(home).find((one) => one.name === row.name);
+            if (!current || current.deleting !== row.deleting) return;
+            if (!keep) forgetOwner(home, current);
+            else {
+              delete current.deleting;
+              current.waiting = keep;
+              saveOwner(home, current);
+            }
+          });
+        },
+        { timeoutMs: 0 },
+      );
+    } catch (error) {
+      if (!(error instanceof LockBusyError)) throw error;
+    }
   }
 }
 export function builderComplete(row: Owner, state: FactoryState) {

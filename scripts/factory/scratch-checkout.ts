@@ -103,13 +103,25 @@ export function checkoutHold(folder: string, run: Runner): string | null {
       '--work-tree=' + folder,
       ...args,
     );
+  // An index gitlink can launch a child Git in an unchecked repository
+  // without any .gitmodules file. A deleted gitlink still occurs in HEAD.
+  const indexed = localGit('ls-files', '--stage', '-z');
+  const committed = localGit('ls-tree', '-r', '-z', 'HEAD');
+  if (indexed === null || committed === null)
+    return 'unreadable gitlink evidence';
+  if (
+    [indexed, committed].some((entries) =>
+      entries.split('\0').some((entry) => entry.startsWith('160000 ')),
+    )
+  )
+    return 'contains a gitlink';
   if (
     localGit(
       'status',
       '--porcelain',
       '--untracked-files=all',
       '--ignored=matching',
-      '--ignore-submodules=none',
+      '--ignore-submodules=all',
     ) !== ''
   )
     return 'dirty or untracked files, or unreadable checkout';

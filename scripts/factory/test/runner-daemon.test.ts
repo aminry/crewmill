@@ -12,7 +12,7 @@ import {
 import { it, expect, vi } from 'vitest';
 import { mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createConnection, createServer, type Socket } from 'node:net';
@@ -154,6 +154,29 @@ it('adopts a live turn and refuses stale starts', async () => {
     const { scratch } = again({ version: 1, op: 'scratch' }) as ReturnType<
       typeof inspectFolders
     >;
+    // The worker saw a quiet path before the turn started. Give the real
+    // handler that old snapshot. The final locked read must override it.
+    const observed = inspectFolders(
+      home,
+      [],
+      undefined,
+      scratchPath,
+      basename(scratchPath),
+    ).scratch[0]!;
+    expect(observed.keep).toBeUndefined();
+    expect(() =>
+      again({
+        version: 1,
+        op: 'remove',
+        item: {
+          path: scratchPath,
+          newest: observed.newest,
+          session: basename(scratchPath),
+        },
+        active: [],
+      }),
+    ).toThrow('scratch in use');
+    expect(existsSync(scratchPath)).toBe(true);
     expect(scratch.find((entry) => entry.path === scratchPath)?.keep).toBe(
       'a turn is running',
     );
