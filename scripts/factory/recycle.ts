@@ -4396,8 +4396,14 @@ function reconcileTaskSession(
   // alone cannot establish that the builder saved its work.
   // A closed builder on a task with no recorded owner cannot be woken.
   // Let the guarded workspace save below preserve its local work.
+  // Claims may have changed while we were checking open pulls.
+  const liveOwner =
+    mayHoldFactoryDraft && issue !== null
+      ? (current(deps.paths).subjects[`issue:${issue}`]?.fields.claimed_by ??
+        task?.fields.claimed_by)
+      : task?.fields.claimed_by;
   const closedWithoutOwner =
-    again.status === 'closed' && task && task.fields.claimed_by === undefined;
+    again.status === 'closed' && task && liveOwner === undefined;
   let tree = '';
   if (
     mayHoldFactoryDraft &&
@@ -4412,7 +4418,7 @@ function reconcileTaskSession(
       underRoots(cwd, deps.roots) &&
       !samePath(cwd, deps.checkout) &&
       (!again.cwd || samePath(fullPath(again.cwd), cwd));
-    let protect = task?.fields.claimed_by === writer(slot, agent.id);
+    let protect = liveOwner === writer(slot, agent.id);
     tree = 'unknown';
     try {
       if (!trusted) throw new Error('unverified task checkout');
@@ -4463,8 +4469,7 @@ function reconcileTaskSession(
       // An unreadable checkout needs the same protection as local work.
     }
     if (
-      (protect ||
-        (tree === 'unknown' && typeof task?.fields.claimed_by === 'string')) &&
+      (protect || (tree === 'unknown' && typeof liveOwner === 'string')) &&
       tree !== 'clean and pushed'
     ) {
       const note = `${slot} (${short}) on issue ${issue}: no live claim, worktree ${tree}. Save and push your work, then hand back the issue. If another session claimed it, coordinate with the lead.`;
@@ -4692,7 +4697,7 @@ function reconcileTaskSession(
     );
     return 'dry';
   }
-  if (action || left) {
+  if (action || left || closedWithoutOwner) {
     const beforeArchive = inspect(deps, agent.id);
     if (
       !beforeArchive ||
@@ -4701,6 +4706,11 @@ function reconcileTaskSession(
       beforeArchive.UpdatedAt !== inspected.UpdatedAt
     )
       return stays('the session changed before archiving');
+    if (
+      closedWithoutOwner &&
+      current(deps.paths).subjects[`issue:${issue}`]?.fields.claimed_by != null
+    )
+      return stays('the issue was claimed before archiving');
   }
   // Tell the lead what the builder left (a handoff or, with a verification
   // tracker, a measurement) before the slot is freed. A failure is retried by

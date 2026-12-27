@@ -660,6 +660,9 @@ describe('the task runner on the standalone runtime', () => {
     'committed',
     'rejected',
     'reassigned',
+    'claimed during relist',
+    'claimed during final inspection',
+    'updated during relist',
   ] as const)(
     'finished worktree with %s work on a scratch installation',
     (kind) => {
@@ -681,8 +684,19 @@ describe('the task runner on the standalone runtime', () => {
       const ref = 'refs/heads/' + branch;
       const run = t.deps.run;
       const comments: string[] = [];
+      let inspected = false;
+      let relisted = false;
+      const claim = () =>
+        appendLines(t.paths, [
+          line(
+            'issue:4100',
+            'open',
+            { claimed_by: 'backend-b:1234abcd' },
+            'backend-b:1234abcd',
+          ),
+        ]);
       t.deps.run = (cmd, args, options) => {
-        if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list')
+        if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list') {
           return {
             code: 0,
             stderr: '',
@@ -697,6 +711,7 @@ describe('the task runner on the standalone runtime', () => {
                   ],
             ),
           };
+        }
         if (
           cmd === 'gh' &&
           args.includes('POST') &&
@@ -724,14 +739,49 @@ describe('the task runner on the standalone runtime', () => {
         : t.state;
       t.deps.runtime = {
         ...t.runtime,
-        list: (scope) =>
-          t.runtime
+        inspect: (session) => {
+          const detail = t.runtime.inspect(session);
+          if (
+            session === id &&
+            relisted &&
+            kind === 'claimed during final inspection'
+          )
+            claim();
+          if (session === id) inspected = true;
+          return session === id && relisted && kind === 'updated during relist'
+            ? { ...detail, updatedAt: '2026-12-10T09:59:59.000Z' }
+            : detail;
+        },
+        list: (scope) => {
+          if (inspected && !relisted && kind === 'claimed during relist')
+            claim();
+          if (inspected) relisted = true;
+          return t.runtime
             .list(scope)
-            .map((one) => (one.id === id ? { ...one, status: 'closed' } : one)),
+            .map((one) => (one.id === id ? { ...one, status: 'closed' } : one));
+        },
       };
-      if (kind === 'reassigned') {
+      if (kind === 'reassigned')
         state.subjects['issue:4100']!.fields.claimed_by = 'backend-b:1234abcd';
+      if (
+        kind === 'reassigned' ||
+        kind === 'claimed during relist' ||
+        kind === 'claimed during final inspection' ||
+        kind === 'updated during relist'
+      ) {
         expect(recycle(t.deps, state), text(t.out)).toBe('idle');
+        if (kind === 'updated during relist')
+          expect(text(t.out)).toContain('the session changed before archiving');
+        else if (kind === 'claimed during final inspection')
+          expect(text(t.out)).toContain(
+            'the issue was claimed before archiving',
+          );
+        else
+          expect(
+            t.sessions
+              .inbox(lead)
+              .some((one) => one.message.text.includes('no live claim')),
+          ).toBe(true);
         expect(t.runtime.inspect(id).archived).toBe(false);
         expect(readFileSync(join(folder, 'README.md'), 'utf8')).toBe(
           'unfinished',
