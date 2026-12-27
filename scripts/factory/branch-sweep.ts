@@ -16,6 +16,7 @@ type Sweep = {
   repo: string;
   slug: string;
   home: string;
+  installationHome?: string;
   run: Runner;
   now: number;
   armed: boolean;
@@ -380,10 +381,6 @@ export function sweepBranches(d: Sweep) {
         }
         // Stop on a remote refusal so the local copy survives a lost lease.
         for (const side of ['remote', 'local'] as const) {
-          if (stopped(home)) {
-            keep('stop file');
-            return;
-          }
           if (side === 'remote' ? !remote || !d.remote : !local) continue;
           if (busy(git).has(name)) {
             keep('worktree in use');
@@ -403,6 +400,10 @@ export function sweepBranches(d: Sweep) {
               keep('local head changed');
               break;
             }
+          }
+          if (stopped(home, d.installationHome)) {
+            keep('stop file');
+            return;
           }
           log('deleting ' + side + ' ' + what + ' #' + pull.number);
           if (

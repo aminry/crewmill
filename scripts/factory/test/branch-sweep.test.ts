@@ -1,5 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { renameSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import {
+  symlinkSync,
+  renameSync,
+  existsSync,
+  mkdirSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -89,6 +95,7 @@ function fixture() {
     repo,
     slug,
     home,
+    installationHome: home,
     run,
     now: Date.parse('2026-01-01T00:00:00Z'),
     armed: true,
@@ -372,7 +379,7 @@ test('an unreadable registration names the worktree and Git failure and keeps al
   expect(pushes).toEqual([]);
 });
 
-function job(home: string, checkout: string) {
+function job(home: string, checkout: string, installationHome = home) {
   return realRunner(
     process.execPath,
     [join(import.meta.dirname, '../branch-sweep-job.ts')],
@@ -383,6 +390,7 @@ function job(home: string, checkout: string) {
         FACTORY_BRANCH_SWEEP: 'on',
         FACTORY_BRANCH_REMOTE: 'owner-approved',
         FACTORY_HOME: home,
+        FACTORY_INSTALLATION_HOME: installationHome,
         FACTORY_PRODUCT_DIR: checkout,
       },
     },
@@ -404,3 +412,39 @@ test('the armed entry point refuses a session', () => {
   expect(result.stderr).toContain('requires the job or owner shell');
   expect(result.code).not.toBe(0);
 });
+
+test('the installation stop link blocks a future project before loading settings', () => {
+  const root = testTempDir('installation-');
+  const home = join(root, 'project');
+  mkdirSync(home);
+  symlinkSync('absent', join(root, 'workspace-sweep.off'));
+  const result = job(home, join(home, 'absent'), root);
+  expect(result.stderr).toBe('');
+  expect(result.code).toBe(0);
+});
+
+test.each(['before remote', 'between pushes'])(
+  'an installation stop %s guards the next deletion in this project',
+  (when) => {
+    const { deps, pass, heads, upstream, pushes } = fixture();
+    deps.installationHome = testTempDir('installation-');
+    deps.remote = true;
+    pass();
+    const run = deps.run;
+    deps.run = (cmd, args, opts) => {
+      const result = run(cmd, args, opts);
+      if (
+        when === 'before remote'
+          ? args.includes('refs/pull/7/head')
+          : args.includes('push')
+      ) {
+        writeFileSync(join(deps.installationHome, 'workspace-sweep.off'), '');
+      }
+      return result;
+    };
+    pass();
+    expect(pushes).toEqual(when === 'before remote' ? [] : [url]);
+    expect(heads()).toContain('topic');
+    expect(heads(upstream).includes('topic')).toBe(when === 'before remote');
+  },
+);

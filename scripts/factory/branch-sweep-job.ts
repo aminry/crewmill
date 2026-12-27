@@ -10,9 +10,10 @@ if (
 )
   throw new Error('invalid branch sweep settings');
 const home = process.env.FACTORY_HOME;
+const installationHome = process.env.FACTORY_INSTALLATION_HOME;
 if (mode !== 'off' && !home)
   throw new Error('branch sweep requires a project home');
-if (mode !== 'off' && home && !stopped(home)) {
+if (mode !== 'off' && home && !stopped(home, installationHome)) {
   const { sweepBranches } = await import('./branch-sweep.ts');
   const { realRunner } = await import('./runner.ts');
   const { factoryPaths } = await import('./log.ts');
@@ -27,9 +28,10 @@ if (mode !== 'off' && home && !stopped(home)) {
   )
     throw new Error('branch sweep requires the job or owner shell');
   withLock(join(home, 'branch-sweep.lock'), () => {
-    if (stopped(home)) return;
+    if (stopped(home, installationHome)) return;
     sweepBranches({
       home,
+      installationHome,
       repo: productWorktreeRepository(),
       slug: PRODUCT_REPO,
       now: Date.now(),
