@@ -1,3 +1,4 @@
+import { seedRepository } from './project-fixture.ts';
 // A job's tick with the runtime's daemon down, as the scheduler runs it: the
 // job's own command against a `paseo` that answers as Paseo 0.22.4 does with
 // no daemon. It ends with one line and exit 0 and writes nothing, where any
@@ -51,6 +52,7 @@ function installation(answer: 'no-daemon' | 'other') {
     '{"version":1,"decisions":[]}\n',
   );
   writeFileSync(join(factory, 'review-sessions.on'), '');
+  seedRepository(factory, 'acme/shop');
   writeFileSync(
     join(factory, 'roster.md'),
     [

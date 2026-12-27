@@ -1,3 +1,4 @@
+import { seedRepository } from './project-fixture.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -40,6 +41,7 @@ function installation() {
   const product = join(root, 'product-source');
   mkdirSync(join(home, 'app/.git'), { recursive: true });
   symlinkSync(product, join(home, 'product'));
+  seedRepository(home, 'acme/shop');
   const shell = (
     script: string,
     args: string[],

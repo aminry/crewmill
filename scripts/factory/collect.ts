@@ -94,13 +94,34 @@ export function difference(
     state !== undefined &&
     state !== now &&
     !(observation.initialOnly && now !== null) &&
-    (stateAllowed(writer, parsed.kind, state, now, parsed.id) ||
+    (stateAllowed(
+      writer,
+      parsed.kind,
+      state,
+      name === 'github' &&
+        now === 'landed' &&
+        observation.fields?.github_open === true
+        ? null
+        : now,
+      parsed.id,
+    ) ||
       // A train that closed unmerged hands its members back.
       (now === 'in-train' && state === subject?.fields.in_train_from))
   ) {
+    if (
+      (now === 'closed' || now === 'landed') &&
+      (state === 'open' || observation.fields?.github_open === true)
+    )
+      draft.note = 'GitHub reports open: corrected ' + now + ' to ' + state;
     draft.state = state;
     changed = true;
   }
+  if (
+    name === 'github' &&
+    now === 'landed' &&
+    observation.fields?.github_open === true
+  )
+    subject = undefined;
   for (const key of ['title', 'sha', 'role'] as const) {
     const value = observation[key];
     if (value !== undefined && value !== (subject?.[key] ?? undefined)) {
@@ -245,9 +266,21 @@ export function appendCollected(
     const lines: string[] = [];
     const appended = clock();
     const ts = stamp(appended);
+    const open = new Set(
+      seen
+        .find((row) => row.name === 'github')
+        ?.result?.observations.filter((row) => row.fields?.github_open === true)
+        .map((row) => row.subject),
+    );
     for (const [index, { name, result }] of seen.entries()) {
       const report = reports[index];
       for (const observation of result?.observations ?? []) {
+        if (
+          name === 'history' &&
+          (open.has(observation.subject) ||
+            state.subjects[observation.subject]?.fields.github_open === true)
+        )
+          continue;
         const draft = difference(
           observation,
           state.subjects[observation.subject],

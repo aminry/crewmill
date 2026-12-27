@@ -1,3 +1,4 @@
+import { expired } from '../repository-boundary.ts';
 // The issues that name the pull request that caused them: a `Caused by: #N` line in a bug, red-run or flake issue body.
 // The collector puts each cause on the pull request as `escape_issues`, the
 // issues that name it, so the escape report (escapes.ts) reads one folded
@@ -41,12 +42,13 @@ interface Cache {
 
 const cachePath = (root: string) => join(root, 'escapes-cache.json');
 
-function readCache(root: string): Cache {
+function readCache(root: string, cut?: string): Cache {
   try {
     const cache = JSON.parse(
       readFileSync(cachePath(root), 'utf8'),
     ) as Partial<Cache>;
     if (
+      !expired(cachePath(root), cut) &&
       cache.v === 1 &&
       typeof cache.since === 'string' &&
       Number.isFinite(Date.parse(cache.since)) &&
@@ -81,7 +83,10 @@ export const escapes: Collector = {
     const skipped = rateProblem(context.run);
     if (skipped) return { observations: [], skipped };
     const store = taskStore(context.run);
-    const cache = readCache(context.paths.root);
+    const cache = readCache(
+      context.paths.root,
+      context.state.boundary?.recorded,
+    );
     const { tasks, nextSince, complete } = store.listChanges(
       cache.since,
       ESCAPE_PAGES_PER_PASS,
@@ -109,6 +114,12 @@ export const escapes: Collector = {
         (a, b) => a - b,
       );
       const had = subject.fields.escape_issues;
+      if (
+        !complete &&
+        Array.isArray(had) &&
+        had.some((n) => !issues.includes(n))
+      )
+        continue;
       if (issues.length === 0 && (!Array.isArray(had) || had.length === 0))
         continue;
       if (JSON.stringify(had ?? []) === JSON.stringify(issues)) continue;

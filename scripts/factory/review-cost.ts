@@ -1,3 +1,4 @@
+import { reportSubjects } from './fold.ts';
 import type { FactoryState } from './fold.ts';
 import { readTail, type Paths } from './log.ts';
 import { PRODUCT_REPO, REVIEW_ROLES } from './project.ts';
@@ -141,7 +142,9 @@ export function reviewTierTable(
       row.dollars += request.cost.amount;
     }
   }
-  for (const subject of Object.values(state?.subjects ?? {})) {
+  for (const subject of reportSubjects(state).flatMap((subjects) =>
+    Object.values(subjects),
+  )) {
     if (subject.kind !== 'pr' || subject.state !== 'landed') continue;
     const landedAt = subject.fields.landed_at;
     if (!inside(typeof landedAt === 'string' ? landedAt : subject.since))

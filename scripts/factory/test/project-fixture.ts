@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import {
+  appendFileSync,
   copyFileSync,
   cpSync,
   existsSync,
@@ -122,4 +123,19 @@ export function exposeGit(bin: string) {
   gitExecutable ??= execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
   symlinkSync(gitExecutable, join(bin, 'git'));
   return bin;
+}
+
+/** A scratch home after its first successful collection. */
+export function seedRepository(home: string, slug: string) {
+  appendFileSync(
+    join(home, 'events.jsonl'),
+    JSON.stringify({
+      v: 1,
+      ts: '2025-01-01T00:00:00Z',
+      by: 'collector:repository',
+      op: 'repository',
+      subject: 'collector:repository',
+      fields: { id: 105, slug },
+    }) + '\n',
+  );
 }
