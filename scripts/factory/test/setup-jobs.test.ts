@@ -12,7 +12,6 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { terminalAnswer } from '../setup/cli.ts';
-import { multiselect } from '@clack/prompts';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
@@ -76,7 +75,11 @@ interface MockWorld {
   deps: EngineDeps;
 }
 
-vi.mock('@clack/prompts', () => ({ multiselect: vi.fn() }));
+const jobsPrompt = vi.hoisted(() => vi.fn());
+vi.mock('@clack/core', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@clack/core')>()),
+  MultiSelectPrompt: jobsPrompt,
+}));
 
 /**
  * A stateful mock launchd + installer runner: `launchctl print` reads `loaded`,
@@ -875,12 +878,19 @@ describe('jobs already installed are left alone and task runner stays dry', () =
       const w = mockWorld({ interactive: true });
       preinstallCollect(w);
       w.deps.io.ask = terminalAnswer;
-      const prompt = vi.mocked(multiselect);
-      prompt.mockImplementationOnce(async ({ initialValues }) =>
-        initialValues!.filter((value) => !clear.includes(String(value))),
-      );
-      expect(await runSetup(w.deps, setupOptions())).toBe(0);
-      expect(prompt).toHaveBeenLastCalledWith(
+      jobsPrompt.mockImplementationOnce(function ({
+        initialValues,
+      }: {
+        initialValues: string[];
+      }) {
+        return {
+          prompt: async () =>
+            initialValues.filter((value) => !clear.includes(value)),
+        };
+      });
+      const code = await runSetup(w.deps, setupOptions());
+      expect(code, w.err.join('\n')).toBe(0);
+      expect(jobsPrompt).toHaveBeenLastCalledWith(
         expect.objectContaining({
           required: false,
           initialValues: ['dashboard', 'cost', 'backup'],

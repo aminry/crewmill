@@ -45,7 +45,7 @@ import {
 
 export interface SetupIo {
   detecting?: <T>(detect: () => Promise<T>) => Promise<T>;
-  showDetails?: () => Promise<boolean>;
+  showDetails?: (message?: string) => Promise<boolean>;
   out: (line: string) => void;
   err: (line: string) => void;
   /** Whether a person is there to answer questions and confirm changes. */
@@ -366,6 +366,63 @@ class Answering {
 
 function detectionLines(detected: Detected) {
   return detected.lines.length ? detected.lines : ['(nothing to report)'];
+}
+
+async function showDetection(io: SetupIo, step: string, detected: Detected) {
+  const detectedLines = detectionLines(detected);
+  if (!io.showDetails) {
+    io.out('  detected:');
+    for (const line of indent(detectedLines, '    ')) io.out(line);
+    return;
+  }
+  const lines: string[] = [];
+  for (const line of detectedLines) {
+    if (/^\s*warning:/i.test(line)) io.out('  ' + line);
+    else lines.push(line);
+  }
+  const command =
+    step === 'first-work'
+      ? lines.find((line) => line.trimStart().startsWith('gh issue create '))
+      : undefined;
+  const visible = command ? [...lines.slice(0, 2), command] : lines.slice(0, 2);
+  const rest = lines.filter((line) => !visible.includes(line));
+
+  for (const line of visible) io.out('  ✓ ' + line.trimStart());
+
+  if (
+    rest.length &&
+    (await io.showDetails(
+      command ? 'Show the issue template?' : 'Show all detection details?',
+    ))
+  )
+    for (const line of indent(rest, '    ')) io.out(line);
+}
+
+async function finishSetup(
+  deps: EngineDeps,
+  result: NonNullable<Check['result']>,
+) {
+  const { commandNames, installationName } = await import('../installation.ts');
+  const { cli, task } = commandNames(installationName(deps.env));
+  const { out } = deps.io;
+  out('Setup complete');
+  out('  Lead: ' + (result.lead ?? 'none seated'));
+  if (result.dashboard) {
+    try {
+      const { loadConfig } = await import('../dashboard/src/config.ts');
+      const { port } = loadConfig(deps.env, deps.userHome);
+      out(`  Dashboard: http://127.0.0.1:${port}/`);
+    } catch {
+      out(`  Dashboard: check the address with ${cli} installations`);
+    }
+  } else out('  Dashboard: not installed');
+  out(`  Commands: ${cli}, ${task}`);
+  out('  Task runner: ' + result.runner);
+  if (result.runner === 'dry')
+    out(`  Next: run ${cli} setup --only verify to enable paid sessions.`);
+  else if (result.needsWork)
+    out('  Next: file the first task with the gh issue create command above.');
+  else out(`  Next: run ${cli} status to follow the work.`);
 }
 
 function previewLines(changes: readonly Change[], userHome: string) {
@@ -915,6 +972,7 @@ function shownQuestion(question: Question): Question {
 
 function printing(deps: EngineDeps): EngineDeps {
   const { io } = deps;
+  const { showDetails } = io;
   return {
     ...deps,
     io: {
@@ -924,6 +982,14 @@ function printing(deps: EngineDeps): EngineDeps {
       // The person sees a printable copy; the engine parses what they type
       // against its own question, so the value taken is unchanged.
       ask: (question) => io.ask(shownQuestion(question)),
+      ...(showDetails
+        ? {
+            showDetails: (message?: string) =>
+              showDetails(
+                message === undefined ? undefined : printable(message),
+              ),
+          }
+        : {}),
       confirm: (text) => io.confirm(printable(text)),
       waitForPerson: (change) =>
         io.waitForPerson({
@@ -970,9 +1036,13 @@ async function setupRun(
   const plans: ReturnType<typeof planJson>[] = [];
   /** The steps whose `--approve` this run used. */
   const usedApprovals = new Set<string>();
+  const result: NonNullable<Check['result']> = {};
   for (const [index, step] of steps.entries()) {
     if (!options.planJson)
-      io.out(`[${index + 1}/${steps.length}] ${step.id}: ${step.title}`);
+      io.out(
+        `[${index + 1}/${steps.length}] ${step.id}` +
+          (io.showDetails ? '' : ': ' + step.title),
+      );
     const detect = () =>
       step.detect(
         readContext(
@@ -1003,8 +1073,7 @@ async function setupRun(
       );
       continue;
     }
-    io.out('  detected:');
-    for (const line of indent(detectionLines(detected), '    ')) io.out(line);
+    await showDetection(io, step.id, detected);
     if (!changes) {
       for (const line of indent(questionLines(settled.open))) io.out(line);
       io.out('  changes: waiting on the answers above');
@@ -1015,15 +1084,28 @@ async function setupRun(
       if (await io.showDetails())
         for (const line of indent(previewLines(changes, deps.userHome)))
           io.out(line);
-    } else
+    } else if (!io.showDetails)
       for (const line of indent(previewLines(changes, deps.userHome)))
         io.out(line);
     const page =
       approval?.passkey && approval.required
         ? await setupPage(deps, publicAnswers(answering))
         : '';
-    for (const line of indent(approvalLines(step.id, approval, page)))
-      io.out(line);
+    if (io.showDetails && approval?.digest) {
+      io.out('  This step ' + approval.reason);
+      if (approval.required) {
+        if (approval.passkey)
+          io.out(
+            `  Only the owner can approve this with a passkey on ${page}.`,
+          );
+        else
+          io.out(
+            '  From a session, use --plan --json for the digest to approve.',
+          );
+      }
+    } else
+      for (const line of indent(approvalLines(step.id, approval, page)))
+        io.out(line);
     const request =
       deps.inbox && approval?.digest && !options.dryRun
         ? {
@@ -1111,15 +1193,29 @@ async function setupRun(
     const checks = await step.verify(
       readContext(deps, `${step.id} verify`, publicAnswers(answering)),
     );
-    reportChecks(io, checks, '  ');
     const failed = checks.filter((check) => !check.ok);
+    // A successful event replay can reopen decisions after passkey compromise.
+    // A remote session can still be running while its stop is pending.
+    // Keep the whole notice, including subjects and other continuation lines.
+    const reported =
+      !io.showDetails || failed.length
+        ? checks
+        : checks.filter(
+            (check) =>
+              check.name === 'event log' ||
+              check.name === 'remote sessions' ||
+              check.error ||
+              check.lines.some((line) => /warning:/i.test(line)),
+          );
+    reportChecks(io, reported, '  ');
+    for (const check of checks) Object.assign(result, check.result);
     if (failed.length)
       throw new SetupStop(
         `setup: stopped at ${step.id}: ${failed.map((check) => check.name).join(', ')} failed; fix it and run crewmill setup again`,
         1,
       );
     if (request && changes.length) await publish(deps, request, true);
-    io.out(`  ${step.id}: done`);
+    io.out(io.showDetails ? '  ✓ Verified' : `  ${step.id}: done`);
     if (!state.completed.includes(step.id)) state.completed.push(step.id);
     if (
       typeof options.answers.repo === 'string' &&
@@ -1151,7 +1247,10 @@ async function setupRun(
       io.err(
         `setup: the approval of ${given.step} plan ${given.digest} was not used: no change of this run needed it`,
       );
-  io.out('setup: every step is done');
+  if (io.showDetails && !options.only && result.runner) {
+    if (publicAnswers(answering).firstWork === 'goal') result.needsWork = false;
+    await finishSetup(deps, result);
+  } else io.out('setup: every step is done');
   return 0;
 }
 
