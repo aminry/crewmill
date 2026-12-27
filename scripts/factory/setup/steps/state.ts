@@ -121,6 +121,12 @@ export function createStateStep(
         });
         return { name: 'event log', ok: report.ok, lines: report.lines };
       });
+      // The repair pass logs a check's error, so a replay that keeps the
+      // work items from being checked is said, not passed over.
+      if (options.repairsOnly && !log.ok && !log.error)
+        log.error = `the event log replay failed, so no work item was checked: ${log.lines
+          .filter((line) => /ERROR|unverified owner resolves: [1-9]/.test(line))
+          .join('; ')}`;
       checks.push(log);
       if (!options.repairsOnly)
         checks.push(

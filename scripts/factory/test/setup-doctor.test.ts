@@ -1159,6 +1159,34 @@ test('the watch pass records no failed repair, refuses sessions and waits for a 
   expect(snapshot(home)).toEqual(before);
 });
 
+test('the watch pass says when the event log replay kept the work items from being checked', async () => {
+  const { checkout, home } = world();
+  const { deps } = doctorDeps(
+    [
+      createStateStep({
+        checkout,
+        repairsOnly: true,
+        loadKeys: () => ({
+          keys: [],
+          fetched: false,
+          error: 'could not read origin/main:scripts/factory/owner-keys.json',
+        }),
+      }),
+    ],
+    home,
+    () => {
+      throw new Error('no reads expected');
+    },
+  );
+  expect(await runAutoRepairs(deps, 'dry')).toEqual({
+    repairs: [],
+    unchecked: [
+      'state/event log: the event log replay failed, so no work item was checked: owner-keys: ERROR (could not read origin/main:scripts/factory/owner-keys.json)',
+    ],
+    ownerOnly: [],
+  });
+});
+
 test('the watch pass repairs a dependency line from the state step without its other checks', async () => {
   const { checkout, home } = world();
   const paths = factoryPaths({ FACTORY_HOME: home });

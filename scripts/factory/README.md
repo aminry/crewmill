@@ -1162,7 +1162,7 @@ It leaves out the checkout, runner exposure and worktree checks, which have no l
 `on` applies each one as an approved `crewmill doctor --fix` would, through the same writer gate, under `setup.lock`, and records it in the event log as `Applied doctor repair` with caller `watch`; it logs each one and sends the lead one `WATCH:` message a pass that lists them.
 A pass that finds `setup.lock` held applies nothing and says so in the log, and a repair whose own lock another job holds (the recycle job's `recycle.lock`, which the session repairs take without waiting) is logged as deferred and counts as no failure; either way the pass runs again on the next tick, not after its interval.
 An owner-only repair never runs from the pass: it is logged as left for the owner.
-A check whose own code could not run is logged once while it lasts, and a failure with no repair is left to the watch routes and `crewmill doctor`, as before.
+A check whose own code could not run is logged once while it lasts (an event log replay that failed, so that no work item was checked, among them), and a failure with no repair is left to the watch routes and `crewmill doctor`, as before.
 A repair that fails on two passes in a row is escalated to the lead (`escalate.ts`, key `doctor-repair:<hash>`), and again every four hours while it keeps failing.
 `repairs.log` keeps its last 2,000 lines once it passes 1 MB, and the pass's lines also go to `watch.log`.
 The pass refuses to run inside a session other than the seated lead.

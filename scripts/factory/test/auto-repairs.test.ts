@@ -1,6 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import {
+  cpSync,
   existsSync,
+  symlinkSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -21,7 +23,7 @@ import type { Escalation } from '../escalate.ts';
 import { factoryPaths } from '../log.ts';
 import { PRODUCT } from '../project.ts';
 import { record } from '../state.ts';
-import { projectFixture } from './project-fixture.ts';
+import { fixtureGit, projectFixture } from './project-fixture.ts';
 import type { AutoRepair, AutoRepairReport } from '../setup/engine.ts';
 
 const start = Date.parse('2026-12-27T01:00:00Z');
@@ -262,6 +264,27 @@ test('the watch tick runs the pass after its sends', () => {
   );
 });
 
+let copied: string | undefined;
+
+/**
+ * The factory's scripts in a Git repository of their own, whose origin/main
+ * holds the owner keys: the event log replay reads them from the factory's
+ * own checkout, and a CI checkout has no origin/main.
+ */
+function factoryCopy() {
+  if (copied) return copied;
+  const root = fileTempDir('auto-repairs-factory-');
+  const source = resolve(import.meta.dirname, '../../..');
+  cpSync(join(source, 'scripts'), join(root, 'scripts'), { recursive: true });
+  cpSync(join(source, 'package.json'), join(root, 'package.json'));
+  symlinkSync(join(source, 'node_modules'), join(root, 'node_modules'));
+  fixtureGit(root, 'init', '--quiet', '--initial-branch=main');
+  fixtureGit(root, 'add', 'scripts/factory/owner-keys.json');
+  fixtureGit(root, 'commit', '--quiet', '-m', 'Owner keys');
+  fixtureGit(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  return (copied = root);
+}
+
 test('crewmill doctor --auto rewrites a dependency line dry, then on, from the watch job', () => {
   const home = testTempDir('auto-repairs-cli-');
   const checkout = projectFixture(fileTempDir('auto-repairs-product-'));
@@ -314,7 +337,7 @@ esac
       process.execPath,
       [
         '--experimental-strip-types',
-        resolve(import.meta.dirname, '../factory.ts'),
+        join(factoryCopy(), 'scripts/factory/factory.ts'),
         ...args,
       ],
       { encoding: 'utf8', env: { ...env, ...extra }, timeout: 30_000 },
