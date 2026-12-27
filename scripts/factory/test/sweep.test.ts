@@ -169,6 +169,66 @@ const snapshot = (dir: string): string[] => {
 };
 
 describe('the scratch sweep', () => {
+  test.runIf(process.platform === 'darwin')(
+    'APFS clones contribute shared blocks to neither folder',
+    () => {
+      const t = setup();
+      const original = t.folder('original', { data: 'x'.repeat(1024 * 1024) });
+      t.world.now = Date.now();
+      t.pass('dry');
+      expect(t.out.join('\n')).toContain(
+        `largest kept "${original}" private 1048576 bytes`,
+      );
+      const copy = t.folder('copy', {});
+      expect(
+        spawnSync('cp', ['-c', join(original, 'data'), join(copy, 'data')])
+          .status,
+      ).toBe(0);
+      t.world.now += 24 * HOUR;
+      t.pass('dry');
+      const rows = t.out.filter((line) => line.startsWith('largest kept'));
+      expect(rows).toHaveLength(2);
+      for (const row of rows) expect(row).toContain('private 0 bytes');
+    },
+  );
+
+  test('ranks ten kept folders by their own space without following links', () => {
+    const t = setup();
+    for (let i = 0; i < 10; i++) t.folder('small-' + i);
+    const large = t.folder('z-large', { file: 'x'.repeat(1024 * 1024) });
+    symlinkSync(large, join(t.root, 'small-0', 'outside'));
+    t.world.now = Date.now();
+    t.pass();
+    const rows = t.out.filter((line) => line.startsWith('largest kept'));
+    expect(rows).toHaveLength(10);
+    expect(rows[0]).toContain(JSON.stringify(large));
+    expect(rows[0]).toContain(
+      process.platform === 'darwin' ? 'private ' : 'apparent only ',
+    );
+    const bytes = (line: string) => Number(/(\d+) bytes/.exec(line)?.[1]);
+    expect(bytes(rows[0]!)).toBeGreaterThanOrEqual(1048576);
+    expect(
+      bytes(rows.find((line) => line.includes('/small-0"'))!),
+    ).toBeLessThan(1048576);
+    expect(rows[0]).toContain('changed in the last 24 h');
+  });
+
+  test('an unreadable directory leaves the size unavailable', () => {
+    const t = setup();
+    const folder = t.folder('busy');
+    const child = join(folder, 'unreadable');
+    mkdirSync(child, { mode: 0 });
+    try {
+      t.world.now = Date.now();
+      t.pass();
+      expect(t.out.join('\n')).toContain(
+        `largest kept "${folder}" size unavailable`,
+      );
+    } finally {
+      chmodSync(child, 0o700);
+    }
+  });
+
   test('the first pass only lists; a day later it deletes and logs what the disk gave back', () => {
     const t = setup();
     const old = [
@@ -582,6 +642,10 @@ describe('the scratch sweep', () => {
     expect(t.pass()).toBe('swept');
     expect(existsSync(late)).toBe(true);
     expect(t.out.join('\n')).toContain(`would delete "${late}"`);
+    const retained = t.out.filter((line) => line.startsWith('largest kept'));
+    expect(retained).toHaveLength(1);
+    expect(retained[0]).toContain(JSON.stringify(late));
+    expect(retained[0]).toContain('awaiting another listing');
     // Listed, then changed, then idle again for a day: listed once more first.
     const changed = new Date(t.world.now - HOUR);
     utimesSync(join(late, 'a'), changed, changed);
