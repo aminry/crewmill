@@ -16,7 +16,7 @@ interface Sample {
 
 interface Book {
   cursor: number;
-  seen: Record<string, { at: number; told: boolean }>;
+  seen: Record<string, { at: number; told: boolean; sent?: boolean }>;
 }
 
 interface Pass {
@@ -99,11 +99,11 @@ export function orphanProcesses(pass: Pass) {
       try {
         confirmed = archived(pass, row);
       } catch {
-        pass.out('kept: session unreadable');
+        pass.out('kept: session unreadable: ' + what);
         continue;
       }
       if (!confirmed) {
-        pass.out('kept: session live or unproven');
+        pass.out('kept: session live or unproven: ' + what);
         continue;
       }
       if (!pass.armed || !previous) {
@@ -112,9 +112,12 @@ export function orphanProcesses(pass: Pass) {
         continue;
       }
       previous.at = pass.now;
-      if (acted || previous.told) continue;
+      if (previous.told) continue;
+      if (acted) break;
       acted = true;
-      if (row.tool) {
+      // Resume immediately after the action even if the reader returned more.
+      book.cursor = row.pid;
+      if (row.tool && !previous.sent) {
         // The helper samples the exact pid again immediately before TERM.
         const stopped = scan(pass, 0, row).rows.length === 1;
         pass.out(
@@ -122,17 +125,18 @@ export function orphanProcesses(pass: Pass) {
             ? 'sent SIGTERM: '
             : 'kept: identity changed or unreadable: ') + what,
         );
-        previous.told = stopped;
+        previous.sent = stopped;
       } else {
-        previous.told = pass.tellLead('Orphaned command: ' + what);
-        if (!previous.told) pass.out('kept: lead notice failed');
+        const reason = previous.sent
+          ? 'Still running after SIGTERM: '
+          : 'Orphaned command: ';
+        previous.told = pass.tellLead(reason + what);
+        if (!previous.told) pass.out('kept: lead notice failed: ' + what);
       }
     }
-    if (pass.armed) {
-      const temp = file + '.tmp';
-      writeFileSync(temp, JSON.stringify(book), { mode: 0o600 });
-      renameSync(temp, file);
-    }
+    const temp = file + '.tmp';
+    writeFileSync(temp, JSON.stringify(book), { mode: 0o600 });
+    renameSync(temp, file);
   } catch {
     pass.out(
       'DOUBT: orphan process pass incomplete: cannot verify processes, session or state',

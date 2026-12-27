@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -17,6 +18,8 @@ function fixture() {
     cpu: 30,
     disk: 456,
   };
+  const rows = [row];
+  const cursors: number[] = [];
   const term = vi.fn();
   const tellLead = vi.fn(() => true);
   const out = vi.fn();
@@ -35,16 +38,21 @@ function fixture() {
       out,
       runtime: { kind: 'paseo', inspect },
       run: (_cmd, _args, options) => {
-        const { target } = JSON.parse(options!.input!);
+        const { target, cursor } = JSON.parse(options!.input!);
         if (target) term(target);
+        else cursors.push(cursor);
         return {
           code: 0,
-          stdout: JSON.stringify({ rows: [row], cursor: 23, unread: 0 }),
+          stdout: JSON.stringify({
+            rows: target ? [target] : rows,
+            cursor: 99,
+            unread: 0,
+          }),
           stderr: '',
         };
       },
     });
-  return { pass, row, term, tellLead, out, inspect };
+  return { pass, row, rows, root, cursors, term, tellLead, out, inspect };
 }
 
 it('lists first, then requests one guarded TERM only once', () => {
@@ -52,10 +60,84 @@ it('lists first, then requests one guarded TERM only once', () => {
   pass(false);
   pass();
   expect(term).not.toHaveBeenCalled();
-  pass();
+  expect(tellLead).not.toHaveBeenCalled();
   pass();
   expect(term).toHaveBeenCalledExactlyOnceWith(row);
   expect(tellLead).not.toHaveBeenCalled();
+  pass();
+  expect(tellLead).toHaveBeenCalledTimes(1);
+  pass();
+  expect(term).toHaveBeenCalledExactlyOnceWith(row);
+  expect(tellLead).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining(
+      'Still running after SIGTERM: session 12345678 pid 23',
+    ),
+  );
+});
+
+it.each(['start', 'command'] as const)(
+  'sends no survivor notice for a changed %s after TERM',
+  (field) => {
+    const { pass, term, row, tellLead } = fixture();
+    pass();
+    pass();
+    expect(term).toHaveBeenCalledExactlyOnceWith(row);
+    row[field] += '1';
+    pass();
+    expect(term).toHaveBeenCalledTimes(1);
+    expect(tellLead).not.toHaveBeenCalled();
+  },
+);
+
+it('advances the dry cursor without arming or acting on either process', () => {
+  const { pass, root, cursors, term, tellLead } = fixture();
+  pass(false);
+  pass(false);
+  expect(cursors).toEqual([0, 99]);
+  expect(
+    JSON.parse(readFileSync(join(root, 'orphan-processes.json'), 'utf8')),
+  ).toEqual({ cursor: 99, seen: {} });
+  pass();
+  expect(term).not.toHaveBeenCalled();
+  expect(tellLead).not.toHaveBeenCalled();
+});
+
+it('continues just after the one action instead of skipping another match', () => {
+  const { pass, rows, row, cursors, term } = fixture();
+  const second = { ...row, pid: 42 };
+  rows.push(second);
+  pass();
+  pass();
+  expect(term).toHaveBeenCalledExactlyOnceWith(row);
+  rows.shift();
+  pass();
+  expect(cursors).toEqual([0, 99, 23]);
+  expect(term).toHaveBeenNthCalledWith(2, second);
+});
+
+it('keeps commands older than the claimed session and identifies them safely', () => {
+  const { pass, inspect, term, out, row } = fixture();
+  pass();
+  inspect.mockReturnValue({
+    ...inspect(),
+    createdAt: new Date().toISOString(),
+  });
+  pass();
+  expect(term).not.toHaveBeenCalled();
+  expect(out).toHaveBeenCalledWith(
+    expect.stringContaining(
+      'session live or unproven: session 12345678 pid 23',
+    ),
+  );
+  row.command = 'secret';
+  inspect.mockImplementation(() => {
+    throw new Error('secret');
+  });
+  pass();
+  expect(out).toHaveBeenCalledWith(
+    expect.stringContaining('session unreadable: session 12345678 pid 23'),
+  );
+  expect(JSON.stringify(out.mock.calls)).not.toContain('secret');
 });
 
 it.each(['start', 'command', 'owner'] as const)(
@@ -106,7 +188,9 @@ it('reads exact argument boundaries and rejects human searches, actions and reus
     '-I',
     '-c',
     `
-import os, runpy, sys
+import os, runpy, sys, signal
+from unittest.mock import patch, mock_open
+from types import SimpleNamespace
 m = runpy.run_path(sys.argv[1])
 pid = os.getpid()
 assert m['arguments'](pid)[1][-1] == b"a b"
@@ -117,9 +201,38 @@ for name in (b'find', b'grep', b'du', b'rg'):
     assert search(b'/usr/bin/' + name, [name, b'.']) == name.decode()
 assert search(b'/custom/find', [b'find']) is None
 assert search(b'/usr/bin/rg', [b'rg', b'--pre=cmd']) is None
+assert search(b'/usr/bin/rg', [b'rg', b'--hostname-bin=cmd']) is None
+for arg in (b'-exec', b'-delete'):
+    assert search(b'/usr/bin/find', [b'find', b'.', b'-mtime', arg]) is None
+assert search(b'/usr/bin/find', [b'find', b'.', b'-mtime', b'-5', b'-size', b'-5k',
+    b'-not', b'-newer', b'file', b'-mmin', b'10', b'-iregex', b'.*']) == 'find'
 scan = m['scan']
 g = scan.__globals__
+signals = []
+g['os'].kill = lambda *args: signals.append(args)
+g['os'].pidfd_open = lambda pid: pid if pid == 123 else sys.exit(3)
+g['os'].close = lambda fd: None
+signal.pidfd_send_signal = lambda *args: signals.append(args)
 g['subprocess'].check_output = lambda *a, **kw: f"{os.getuid()} 123 1 10:01 0.0".encode()
+# Exercise both kernel layouts without reading another user's processes.
+identity = g['identity']
+def kernel(tty=0, leader=False, group=22):
+    if g['MAC']:
+        def info(pid, flavor, arg, buf, size):
+            for offset, value in [(0, 32 if leader else 0), (12, pid), (16, 1),
+                                  (20, os.getuid()), (100, group), (108, tty or 0xffffffff),
+                                  (120, 1)]:
+                buf[offset:offset+4] = value.to_bytes(4, 'little')
+            return size
+        with patch.dict(g, libc=SimpleNamespace(proc_pidinfo=info)):
+            return identity(123)
+    data = f'123 (find) S 1 {group} {123 if leader else 22} {tty} ' + '0 ' * 14 + '123'
+    with patch('builtins.open',mock_open(read_data=data)), patch('os.stat',return_value=SimpleNamespace(st_uid=os.getuid())):
+        return identity(123)
+assert kernel()
+assert not kernel(tty=42)
+assert not kernel(leader=True)
+assert not kernel(group=123)
 g['identity'] = lambda pid: 123
 env = [b'FACTORY_SCRATCH=/scratch', b'FACTORY_AGENT_ROLE=builder']
 g['arguments'] = lambda pid: (b'/usr/bin/find', [b'find', b'.', b'-name', b'secret'], env)
@@ -136,6 +249,33 @@ assert not read()
 env.append(b'PASEO_AGENT_ID=' + sys.argv[2].encode())
 row, = read()
 assert row['tool'] == 'find' and 'secret' not in str(row)
+for marker in (b'CREWMILL_SESSION_ID=another', b'INVOCATION_ID=unit', b'TERM_PROGRAM=editor'):
+    env.append(marker)
+    assert not read()
+    env.pop()
+assert not scan(0, '/different', 'PASEO_AGENT_ID', '', None)['rows']
+assert not scan(0, '/different', 'PASEO_AGENT_ID', '', row)['rows']
+g['arguments'] = lambda pid: (b'/usr/bin/rg', [b'rg', b'x'], env + [b'RIPGREP_CONFIG_PATH=/file'])
+assert read()[0]['tool'] is None
+g['arguments'] = saved
+def table(lines):
+    g['subprocess'].check_output = lambda *a, **kw: '\\n'.join(f"{os.getuid()} {line}" for line in lines).encode()
+table(['123 1 10:00 0.0'])
+assert not read()
+table(['123 1 10:01 0.0', '222 123 00:01 0.0'])
+assert not read()
+table([f'{i} 1 10:01 0.0' for i in range(2,124)])
+g['identity'] = lambda pid: 123 if pid == 123 else None
+assert read() == [row]
+table(['123 1 10:01 0.0'])
+assert not signals
+assert read(row) == [row]
+assert signals == [(123,signal.SIGTERM)]
+# Change only the last start read, after the observation has matched.
+sequence = iter([123,123,123,124])
+g['identity'] = lambda pid: next(sequence)
+assert not read(row)
+assert signals == [(123,signal.SIGTERM)]
 g['identity'] = lambda pid: 124
 g['os'].kill = lambda *args: sys.exit(2)
 assert not read(row)

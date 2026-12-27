@@ -752,13 +752,15 @@ When all linked issues are closed or the pull request names no issue, the lead g
 In the collected state such a pull request holds its issue until the factory records an actionable recovery or clears its owner marker: the task runner resumes the task of a session it archived as left behind (below), and the lead hands any other to a seat with `crewmill-task adopt --to`.
 `crewmill status` lists these issues under "Unowned PR, claimable".
 
-The recycle tick checks up to 32 old processes at low priority, continuing from its saved pid on the next tick.
+The recycle tick checks cheap kernel identity fields before reading up to 32 old processes at low priority, continuing from its saved pid on the next tick.
 It considers only a process over ten minutes old reparented to pid 1 without a controlling terminal, group leadership or children, carrying the session, role, scratch and project environment of an archived agent.
 A live or unverifiable session keeps its work, including when the operating system hides a protected executable's environment.
-Dry mode lists only.
+macOS can hide the environment of system find, grep and du, and a detached shell that execs a search can leave it leading its own group.
+On Linux the reader cannot cover systemd-managed turns with an inherited service invocation marker or a user manager as the adopting parent.
+Dry mode advances the cursor and lists without arming.
 In on mode the first observation records a pid, kernel start time, session and digest of the executable and arguments in `orphan-processes.json`.
 On a later match the tick checks the identity again before sending SIGTERM to one read-only search (a recognized find with safe predicates, grep, rg without a preprocessor or external decompressor, or du).
-Other matching commands get one lead notice with session, age, CPU and available disk byte counts.
+Other matching commands and searches still running on a later tick after SIGTERM get one lead notice with session, age, CPU and available disk byte counts.
 Only a known tool name or a fixed description leaves the reader.
 
 Recycle also looks for open product pull requests nobody will move (`orphaned-pulls.json`); a pull request whose owner session is live is left to it:

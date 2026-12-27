@@ -81,14 +81,18 @@ def search(path, args):
     if name == "find":
         # Include BSD's short -exec alias, GNU output actions and early
         # abbreviations conservatively by accepting only known predicates.
-        for arg in args[1:]:
+        for index, arg in enumerate(args[1:], 1):
+            if ((args[index-1] in (b"-mtime", b"-mmin") and re.fullmatch(rb"-[0-9]+", arg))
+                    or (args[index-1] == b"-size" and re.fullmatch(rb"-[0-9]+[bcwkMG]?", arg))):
+                continue
             if arg.startswith(b"-") and arg not in (
                 b"-name", b"-iname", b"-path", b"-ipath", b"-type", b"-size",
                 b"-print", b"-print0", b"-maxdepth", b"-mindepth", b"-mtime",
+                b"-not", b"-newer", b"-mmin", b"-iregex", b"-regex",
                 b"-o", b"-a", b"-prune", b"-xdev", b"-empty", b"-L", b"-P",
             ):
                 return None
-    if name == "rg" and any(a.startswith((b"--pre", b"--search-zip")) or
+    if name == "rg" and any(a.startswith((b"--pre", b"--search-zip", b"--hostname-bin")) or
                             re.fullmatch(rb"-[^-]*z.*", a) for a in args):
         return None
     return name
@@ -130,7 +134,6 @@ def sample(pid, age, cpu, scratch, variable, project):
     if (not scratch or value(b"FACTORY_SCRATCH") != os.fsencode(scratch)
             or value(b"FACTORY_PROJECT_ID") != os.fsencode(project)
             or not value(b"FACTORY_AGENT_ROLE") or not args
-
             or any(v.startswith((b"TERM_PROGRAM=", b"SSH_TTY=", b"INVOCATION_ID=",
                                  b"LISTEN_FDS=", b"XPC_SERVICE_NAME=com.", b"VSCODE_", b"TMUX=",
                                  b"STY=", b"JOURNAL_STREAM=", b"LAUNCH_JOBKEY_LABEL="))
@@ -170,13 +173,18 @@ def scan(cursor, scratch, variable, project, target):
     candidates.sort(key=lambda row: (row[0] <= cursor, row[0]))
     result = []
     unread = 0
-    for pid, age, cpu in candidates[:LIMIT]:
-        if len(result) == 4:
+    inspected = 0
+    for pid, age, cpu in candidates:
+        if len(result) == 4 or inspected == LIMIT:
             break
         cursor = pid
         if pid in parents:
             continue
         try:
+            # Cheap metadata rules out most desktop jobs without reading argv.
+            if not identity(pid):
+                continue
+            inspected += 1
             row = sample(pid, age, cpu, scratch, variable, project)
             if not row:
                 continue
