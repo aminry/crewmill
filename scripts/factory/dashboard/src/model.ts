@@ -1,3 +1,4 @@
+import { isGoalGraph, type GoalGraph } from '../../goal/graph.ts';
 import { askCardLinks, type AskLink } from '../../ask-links.ts';
 import { OPERATIONS_SUBJECT } from '../../project-operations.ts';
 import { PRODUCT_REPO } from '../../project.ts';
@@ -254,6 +255,7 @@ export interface Model {
   smoke?: { state: string; at?: string; event?: string };
   /** The Mac's heavy slots: how many are held. */
   slots?: { held: number; total: number };
+  goals: { id: string; title: string; plan: GoalGraph | { error: string } }[];
   waves: WaveView[];
   incidents: IncidentView[];
   /** Section name to the collector whose data it shows, when that is stale. */
@@ -990,6 +992,26 @@ export function buildModel(
     main,
     smoke,
     slots,
+    goals: Object.values(state.subjects ?? {}).flatMap(
+      (goal): Model['goals'] => {
+        const raw = goal.fields?.goal_plan;
+        if (
+          goal.kind !== 'issue' ||
+          goal.state !== 'open' ||
+          !goal.fields?.goal ||
+          !raw ||
+          typeof raw !== 'object'
+        )
+          return [];
+        const plan =
+          'error' in raw && typeof raw.error === 'string'
+            ? { error: raw.error }
+            : isGoalGraph(raw)
+              ? raw
+              : null;
+        return plan ? [{ id: goal.id, title: goal.title ?? 'Goal', plan }] : [];
+      },
+    ),
     waves,
     incidents,
     staleSections,

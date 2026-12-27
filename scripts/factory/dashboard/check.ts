@@ -92,6 +92,8 @@ const LABEL = Object.fromEntries(ROUTES) as Record<Route, string>;
 
 // Boxes whose children must stay inside them, and that must not clip text.
 const BOXES = [
+  '.goal-task, .goal-layer, .depends, .goal-task summary',
+
   // The bar and its tabs.
   '.bar, .brand, .tools, .tools > button, .tools > a.button, .fresh, .alerts, .project-pick, .tabs a',
   // Shared parts.
@@ -381,6 +383,26 @@ async function variantPages(name: string) {
             await page.evaluate(() => {
               for (const details of document.querySelectorAll('main details'))
                 (details as HTMLDetailsElement).open = true;
+            });
+          }
+          if (route === 'plan' && name === 'tonight') {
+            const graph = page.locator('main .goal');
+            if (
+              (await graph.locator('.critical').count()) !== 3 ||
+              (await graph.locator('.depends a').count()) !== 4
+            )
+              report('Missing critical path or links ' + where());
+            const summary = graph.locator('summary');
+            await summary.click();
+            await graph.locator('.tl-summary').waitFor({ timeout: 5000 });
+            for (const { kind, detail } of await layoutProblems(page, 'main'))
+              report(kind + ' ' + where() + ': ' + detail);
+            await summary.click();
+            await graph.locator('.depends a').first().click();
+            await page.waitForSelector('main .goal-task:target');
+            await page.evaluate(() => {
+              location.hash = 'plan';
+              window.scrollTo(0, 0);
             });
           }
           await page.waitForTimeout(150);

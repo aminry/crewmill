@@ -31,6 +31,10 @@ const MARK_LABEL: Record<MarkKind, string> = {
   wrong: 'Went wrong',
 };
 
+export function taskMark(state: string): MarkKind {
+  return Object.hasOwn(MARK_LABEL, state) ? (state as MarkKind) : 'waiting';
+}
+
 export function Mark({ kind }: { kind: MarkKind }) {
   return (
     <span class={`mark ${kind}`} role="img" aria-label={MARK_LABEL[kind]} />

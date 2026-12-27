@@ -1202,6 +1202,227 @@ describe('the filed issues and the goal', () => {
     return { paths, now, sync };
   }
 
+  test('ignores an outsider marker and keeps the first issue from the factory login', () => {
+    const gh = github();
+    const { sync } = collected(gh);
+    const marker = taskMarker('41', 'read-model');
+    for (const number of [44, 43, 42]) {
+      gh.world.issues.set(number, {
+        ...gh.world.issues.get(41)!,
+        number,
+        id: 9000 + number,
+        labels: [],
+        body: marker,
+        author: number === 42 ? 'outsider' : LOGIN.toUpperCase(),
+      });
+    }
+    expect(sync().subjects['issue:41']?.fields.goal_plan).toMatchObject({
+      steps: [[{ issue: '43' }], [{}], [{}]],
+    });
+    gh.world.issues.delete(43);
+    gh.world.issues.delete(44);
+    expect(sync().subjects['issue:41']?.fields.goal_plan).toMatchObject({
+      steps: [[{ issue: null, state: 'planned' }], [{}], [{}]],
+    });
+  });
+
+  test.each([{ from: 'other/shop' }, { author: 'outsider' }])(
+    'ignores an untrusted design %o',
+    (override) => {
+      const gh = github();
+      Object.assign(gh.world.pulls.get(PULL)!, override);
+      expect(
+        collected(gh).sync().subjects['issue:41']?.fields.goal_plan,
+      ).toBeUndefined();
+    },
+  );
+
+  test('rejects a design that moved after filing before the collector read it', () => {
+    const gh = github();
+    approve(gh);
+    expect(filing(gh).file()).toBe(0);
+    gh.world.pulls.get(PULL)!.head = NEXT_HEAD;
+    gh.world.pulls.get(PULL)!.plans.set(NEXT_HEAD, PLAN_MORE);
+    expect(collected(gh).sync().subjects['issue:41']?.fields.goal_plan).toEqual(
+      { error: 'The design head has changed since the tasks were filed.' },
+    );
+  });
+
+  test('isolates an unreadable design from other backlog observations', () => {
+    const gh = github();
+    approve(gh);
+    expect(filing(gh).file()).toBe(0);
+    gh.world.pulls.delete(PULL);
+    const state = collected(gh).sync();
+    expect(state.subjects['issue:41']?.fields.goal_plan).toEqual({
+      error: 'Could not refresh the goal plan.',
+    });
+    expect(state.subjects['issue:42']?.fields.backlog).toBe(true);
+  });
+
+  test('retains an immutable filed graph during a transient record failure and recovers its status', () => {
+    const gh = github();
+    approve(gh);
+    expect(filing(gh).file()).toBe(0);
+    const { sync } = collected(gh);
+    const plan = () => sync().subjects['issue:41']?.fields.goal_plan;
+    const original = plan();
+    expect(original).toMatchObject({ filed: true, head: HEAD });
+    gh.world.pulls.delete(PULL);
+    const run = gh.run;
+    gh.run = (command, args) =>
+      args[1] === 'user' ? failed('unavailable') : run(command, args);
+    expect(plan()).toEqual(original);
+    gh.run = run;
+    gh.world.issues.get(42)!.state = 'closed';
+    gh.world.issues.get(42)!.state_reason = 'completed';
+    expect(plan()).toMatchObject({ steps: [[{ state: 'done' }], [{}], [{}]] });
+  });
+
+  test('removes the graph when an open goal loses its label', () => {
+    const gh = github();
+    const { sync } = collected(gh);
+    expect(sync().subjects['issue:41']?.fields.goal_plan).toMatchObject({
+      pull: PULL,
+    });
+    gh.world.issues.get(41)!.labels = [{ name: 'role:backend' }];
+    const issue = sync().subjects['issue:41']!;
+    expect(issue.state).toBe('open');
+    expect(issue.fields.goal_plan).toBeUndefined();
+  });
+
+  test('checks the final diagnostic after truncation creates a credential-shaped suffix', () => {
+    const gh = github();
+    const plans = gh.world.pulls.get(PULL)!.plans;
+    // The last missing key is 38 hex digits. Cropping it to 37 makes the
+    // final text fail the event guard even though every line passed alone.
+    const last = 'a'.repeat(38);
+    const invalid = (width: number) =>
+      PLAN.replace(
+        'depends: [read-model]',
+        'depends: [' +
+          ['m', 'n', 'o', 'p']
+            .map((key) => key.repeat(width))
+            .concat(last)
+            .join(', ') +
+          ']',
+      );
+    const report = (width: number) =>
+      checkPlan(invalid(width))
+        .errors.map((e) => PLAN_PATH + ':' + e.line + ': ' + e.message)
+        .join('\n');
+    const gap = 500 - 37 - report(1).indexOf(last);
+    const names = ['m', 'n', 'o', 'p'].map((key, i) =>
+      key.repeat(1 + Math.floor(gap / 4) + (i < gap % 4 ? 1 : 0)),
+    );
+    const source = PLAN.replace(
+      'depends: [read-model]',
+      'depends: [' + [...names, last].join(', ') + ']',
+    );
+    const lines = checkPlan(source).errors.map(
+      (e) => PLAN_PATH + ':' + e.line + ': ' + e.message,
+    );
+    expect(lines.join('\n').indexOf(last)).toBe(463);
+    plans.set(HEAD, source);
+    expect(collected(gh).sync().subjects['issue:41']?.fields.goal_plan).toEqual(
+      { error: 'Invalid plan' },
+    );
+  });
+
+  test('keeps credential-like titles and diagnostics out of the fold', () => {
+    const gh = github();
+    const { sync } = collected(gh);
+    const graph = () => sync().subjects['issue:41']?.fields.goal_plan;
+    const plans = gh.world.pulls.get(PULL)!.plans;
+    const sample = 'a'.repeat(37);
+    plans.set(HEAD, PLAN.replace('Show the settings on one page', sample));
+    expect(graph()).toEqual({ error: 'A task title contains sensitive text.' });
+    plans.set(
+      HEAD,
+      PLAN.replace('depends: [read-model]', 'depends: [' + sample + ']'),
+    );
+    expect(graph()).toEqual({ error: 'Invalid plan' });
+  });
+
+  test('shows a draft validation error and clears a removed plan', () => {
+    const gh = github();
+    const { sync } = collected(gh);
+    const plan = () => sync().subjects['issue:41']?.fields.goal_plan;
+    expect(plan()).toMatchObject({
+      critical: ['read-model', 'settings-page', 'docs'],
+    });
+    const pull = gh.world.pulls.get(PULL)!;
+    pull.plans.set(
+      HEAD,
+      PLAN.replace('depends: [read-model]', 'depends: [docs]'),
+    );
+    const error = checkPlan(pull.plans.get(HEAD)!).errors[0]!;
+    expect(plan()).toMatchObject({
+      error: PLAN_PATH + ':' + error.line + ': ' + error.message,
+    });
+    pull.plans.set(HEAD, 'Only prose.');
+    expect(plan()).toBeUndefined();
+  });
+
+  test('matches the task PR by its issue and ignores a foreign head', () => {
+    const gh = github();
+    approve(gh);
+    expect(filing(gh).file()).toBe(0);
+    const { paths, sync } = collected(gh);
+    sync();
+    collect(
+      [
+        {
+          name: 'github',
+          collect: () => ({
+            observations: [42, 43].map((n) => ({
+              subject: 'pr:' + n,
+              state: 'review',
+              fields: { closes: [42], foreign_head: n === 43 },
+            })),
+          }),
+        },
+      ],
+      { paths, run: gh.run, now: () => new Date('2026-12-25T12:15:00Z') },
+    );
+    expect(sync().subjects['issue:41']?.fields.goal_plan).toMatchObject({
+      steps: [[{ pr: '42', state: 'running' }], [{ pr: null }], [{ pr: null }]],
+    });
+  });
+
+  test('folds the filed goal and dependencies with the CLI critical path', () => {
+    const gh = github();
+    approve(gh);
+    expect(filing(gh).file()).toBe(0);
+    const { sync } = collected(gh);
+    const graph = () => sync().subjects['issue:41']?.fields.goal_plan;
+    expect(graph()).toMatchObject({
+      critical: ['read-model', 'settings-page', 'docs'],
+      steps: [
+        [
+          {
+            key: 'read-model',
+            role: 'backend',
+            size: 'M',
+            state: 'next',
+            issue: '42',
+          },
+        ],
+        [{ key: 'settings-page', depends: ['read-model'], issue: '43' }],
+        [
+          {
+            key: 'docs',
+            depends: ['settings-page', 'read-model'],
+            issue: '44',
+          },
+        ],
+      ],
+    });
+    gh.world.issues.get(42)!.state = 'closed';
+    gh.world.issues.get(42)!.state_reason = 'completed';
+    expect(graph()).toMatchObject({ steps: [[{ state: 'done' }], [{}], [{}]] });
+  });
+
   test('are dispatched like any other task: the first by its role, the rest once their dependencies close', () => {
     const gh = github();
     approve(gh);

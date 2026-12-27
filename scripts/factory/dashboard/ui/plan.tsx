@@ -8,7 +8,12 @@ import type { ComponentChildren } from 'preact';
 import { shortDate, type Clock } from '../src/format.ts';
 import type { Counts, Model, WaveView } from '../src/model.ts';
 import type { ViewData } from './data.ts';
+import type { TaskNode } from '../../goal/graph.ts';
+import { useState } from 'preact/hooks';
+import { TimelineBody, useTimeline } from './timeline.tsx';
 import {
+  taskMark,
+  Mark,
   Empty,
   Meter,
   PageHead,
@@ -335,20 +340,130 @@ function Epics({ model }: { model: Model }) {
   );
 }
 
+function GoalTask({
+  task,
+  goal,
+  index,
+  critical,
+}: {
+  task: TaskNode;
+  goal: string;
+  index: number;
+  critical: string[];
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const { timeline, error } = useTimeline(
+    expanded && task.pr ? 'pr:' + task.pr : null,
+  );
+  const path = critical[index] === task.key;
+  const label = (
+    <>
+      <Mark kind={taskMark(task.state)} /> <strong>{task.title}</strong>
+      <small>
+        {task.key} · {task.role} · {task.size} · {task.state}
+        {task.pr ? ' · PR #' + task.pr : ''}
+      </small>
+    </>
+  );
+  return (
+    <div
+      class={path ? 'goal-task critical' : 'goal-task'}
+      id={'plan/goal-' + goal + '-' + task.key}
+    >
+      {task.depends.length > 0 && (
+        <div class="depends" aria-label="Depends on">
+          {task.depends.map((key) => (
+            <a
+              key={key}
+              href={'#plan/goal-' + goal + '-' + key}
+              class={path && critical[index - 1] === key ? 'critical-edge' : ''}
+            >
+              ↑ {key}
+            </a>
+          ))}
+        </div>
+      )}
+      {task.pr ? (
+        <details
+          open={expanded}
+          onToggle={(e) => setExpanded(e.currentTarget.open)}
+        >
+          <summary>{label}</summary>
+          {expanded &&
+            (timeline ? (
+              <TimelineBody timeline={timeline} chat={false} />
+            ) : (
+              <p>{error || 'Loading the timeline…'}</p>
+            ))}
+        </details>
+      ) : (
+        <div>{label}</div>
+      )}
+    </div>
+  );
+}
+
+function Goals({ model }: { model: Model }) {
+  return (
+    <>
+      {model.goals.map(({ id, title, plan }) => (
+        <article key={id} class="sheet goal">
+          <h3>
+            {title} #{id}
+          </h3>
+          {'error' in plan ? (
+            <p class="goal-error">
+              <Mark kind="wrong" /> {plan.error}
+            </p>
+          ) : (
+            <>
+              <p>{'Critical path · ' + plan.critical.join(' → ')}</p>
+              <ol>
+                {plan.steps.map((layer, index) => (
+                  <li key={index}>
+                    <h4>
+                      {'Step ' + (index + 1) + ' · Width ' + layer.length}
+                    </h4>
+                    <div class="goal-layer">
+                      {layer.map((task) => (
+                        <GoalTask
+                          key={task.key}
+                          task={task}
+                          goal={id}
+                          index={index}
+                          critical={plan.critical}
+                        />
+                      ))}
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </>
+          )}
+        </article>
+      ))}
+    </>
+  );
+}
+
 export function PlanView({ views }: { views: ViewData }) {
   const model = views.model!;
   const open = model.waves.filter((wave) => wave.state !== 'done');
+  const clock = useClock();
   if (!model.waves.length)
     return (
       <div class="view-plan">
         <PageHead title="Plan" />
         <StaleNote text={views.stale.plan} />
-        <div class="sheet">
-          <Empty>No plan data yet. The plan collector fills this in.</Empty>
-        </div>
+        {model.goals.length ? (
+          <Goals model={model} />
+        ) : (
+          <div class="sheet">
+            <Empty>No plan data yet. The plan collector fills this in.</Empty>
+          </div>
+        )}
       </div>
     );
-  const clock = useClock();
   const dated = spans(model.waves, clock).some((span) =>
     Number.isFinite(span.start),
   );
@@ -380,6 +495,7 @@ export function PlanView({ views }: { views: ViewData }) {
           </div>
         )}
       </Section>
+      <Goals model={model} />
       <Epics model={model} />
     </div>
   );
