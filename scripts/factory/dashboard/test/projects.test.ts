@@ -286,6 +286,36 @@ describe('the page of an installation with several projects', () => {
     }
   });
 
+  test('Agents streams another project becoming unreadable and recovering without a count change', async () => {
+    const shop = project('shop', 'tonight');
+    const blog = project('blog', 'alpha');
+    const { local } = await serve([shop.entry, blog.entry]);
+    const events = stream(local, '/api/stream?project=shop');
+    try {
+      await events.opened;
+      const path = join(blog.dir, 'state.json');
+      const snapshot = readFileSync(path, 'utf8');
+      const other = () =>
+        events.messages
+          .at(-1)
+          ?.projects?.find((project) => project.id === 'blog');
+      await expect
+        .poll(other, { timeout: 5000 })
+        .toEqual({ id: 'blog', needs: 0 });
+      writeFileSync(path, '{');
+      await expect
+        .poll(other, { timeout: 5000 })
+        .toEqual({ id: 'blog', needs: 0, status: 'error' });
+      writeFileSync(path, snapshot);
+      await expect
+        .poll(other, { timeout: 5000 })
+        .toEqual({ id: 'blog', needs: 0 });
+      expect(events.messages.at(-1)!.version).toBe(shop.store.version);
+    } finally {
+      events.close();
+    }
+  });
+
   test('tells only the streams of a project about a change that stays inside it', async () => {
     const shop = project('shop', 'tonight');
     const blog = project('blog', 'alpha');

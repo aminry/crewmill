@@ -193,6 +193,7 @@ test('Agents keeps concurrent sessions distinct with their own tasks and costs',
           projects: [
             { id: 'one', needs: 0, agents: views.agents },
             { id: 'two', needs: 0, agents: views.agents?.slice(0, 1) },
+            { id: 'offline', needs: 0, status: 'error' },
           ],
         }}
       />
@@ -200,6 +201,7 @@ test('Agents keeps concurrent sessions distinct with their own tasks and costs',
   );
   for (const text of [
     '3 of 3 sessions',
+    'offline has no readable snapshot.',
     'one',
     'two',
     'Project',

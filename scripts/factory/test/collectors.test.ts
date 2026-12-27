@@ -38,6 +38,7 @@ import type { Runner } from '../runner.ts';
 import { noteCommand, tickMetrics } from '../tick-metrics.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import { writeInstallationSettings } from '../runtime/settings.ts';
+import { MAX_TEXT } from '../schema.ts';
 import { TASK_LABEL } from '../task-runner.ts';
 import { agentRows } from '../dashboard/src/views.ts';
 import { current } from '../state.ts';
@@ -583,6 +584,52 @@ describe('live sessions', () => {
   ) => ({ id, name: role, status, cwd, labels: { team, role } });
   const HOME = '/fixture/alex';
 
+  test('invalid listing metadata cannot drop the session IDs or expose rejected values', () => {
+    const id = '12345678-1111-4222-8333-444444444444';
+    const second = '23456789-1111-4222-8333-444444444444';
+    const huge = 'x'.repeat(MAX_TEXT + 1);
+    const listed = [
+      {
+        ...session(id, 'platform', huge, HOME),
+        provider: {},
+        model: huge,
+        createdAt: [],
+        cost: '0',
+      },
+      {
+        ...session(second, 'platform', 'idle', HOME),
+        provider: '-----BEGIN OPENSSH PRIVATE KEY-----',
+        model: 'safe',
+        createdAt: huge,
+      },
+    ];
+    const run: Runner = (_cmd, args) => ({
+      code: 0,
+      stdout: args[0] === 'schedule' ? '[]' : JSON.stringify(listed),
+      stderr: '',
+    });
+    pass([paseo], run);
+    const fields = current(paths).subjects['agent:platform'].fields;
+    expect(fields.listed_sessions).toEqual([id, second]);
+    expect(fields.session_details).toMatchObject([
+      {
+        id,
+        status: 'unknown',
+        provider: null,
+        model: null,
+        createdAt: null,
+        cost: null,
+      },
+      {
+        id: second,
+        status: 'idle',
+        provider: null,
+        model: 'safe',
+        createdAt: null,
+      },
+    ]);
+  });
+
   test('counts per factory role, never a closed session, another team, or an unknown role', () => {
     const counts = sessionCounts(
       [
@@ -1024,10 +1071,16 @@ describe('live sessions', () => {
     expect(
       current(paths).subjects['agent:backend-a-2'].fields.closed_sessions,
     ).toEqual([{ id: SECOND, since: first }]);
+    expect(
+      current(paths).subjects['agent:backend-a-2'].fields.session_details,
+    ).toMatchObject([{ id: SECOND }]);
     // Once archived (no longer listed), the role's record clears.
     listed = [session(ROSTERED, 'platform', 'idle', '~/wt/platform')];
     pass([paseo], run);
     state = current(paths);
+    expect(
+      state.subjects['agent:backend-a-2'].fields.session_details,
+    ).toBeUndefined();
     expect(
       state.subjects['agent:backend-a-2'].fields.listed_sessions,
     ).toBeUndefined();

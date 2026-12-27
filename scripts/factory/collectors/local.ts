@@ -87,6 +87,13 @@ interface PaseoAgent {
   updatedAt?: string;
 }
 
+// An invalid listing field must neither reach the log nor discard its siblings.
+function sessionText(value: unknown): string | null {
+  return typeof value === 'string' && value && !textProblem('session', value)
+    ? value
+    : null;
+}
+
 interface RecordedReview {
   task?: string;
   reviewer: Reviewer;
@@ -293,6 +300,7 @@ export const paseo: Collector = {
     const observations: Observation[] = [];
     for (const [id, role] of roster) {
       const agent = agents.get(id);
+      const status = sessionText(agent?.status) ?? 'unknown';
       const previous = state.subjects[`agent:${role}`]?.fields;
       const where =
         agent?.cwd && (BUILDERS as readonly string[]).includes(role)
@@ -301,10 +309,10 @@ export const paseo: Collector = {
       observations.push({
         subject: `agent:${role}`,
         title: `${role} (${id.slice(0, 8)})`,
-        state: agent ? (AGENT_STATE[agent.status] ?? 'waiting') : 'gone',
+        state: agent ? (AGENT_STATE[status] ?? 'waiting') : 'gone',
         fields: {
           agent: id,
-          status: agent?.status ?? 'missing',
+          status: agent ? status : 'missing',
           closed_since:
             agent?.status === 'closed'
               ? previous?.agent === id &&
@@ -382,27 +390,32 @@ export const paseo: Collector = {
       const details = ids?.map((id) => {
         const agent = agents.get(id)!;
         const issue = claimedIssue(state, role, id)?.id ?? labelledTask(agent);
-        const [provider, ...model] = (agent.provider ?? '').split('/');
+        const [provider, ...model] = (sessionText(agent.provider) ?? '').split(
+          '/',
+        );
+        const task =
+          recordedReviews.get(id)?.task ?? (issue ? `#${issue}` : null);
         return {
           id,
-          status: agent.status,
-          provider: provider || null,
-          model: model.join('/') || agent.model || null,
-          createdAt: agent.createdAt ?? null,
-          cost: typeof agent.cost === 'number' ? agent.cost : null,
-          task: recordedReviews.get(id)?.task ?? (issue ? `#${issue}` : null),
+          status: sessionText(agent.status) ?? 'unknown',
+          provider: sessionText(provider),
+          model: sessionText(model.join('/') || agent.model),
+          createdAt: sessionText(agent.createdAt),
+          cost: Number.isFinite(agent.cost) ? agent.cost : null,
+          task: sessionText(task),
         };
       });
-      if (
-        listed.has(role) ||
-        state.subjects[`agent:${role}`]?.fields.listed_sessions
-      )
+      const subject = `agent:${role}`;
+      const prior = state.subjects[subject]?.fields;
+      if (ids || prior?.listed_sessions)
         observations.push({
-          subject: `agent:${role}`,
-          fields: {
-            listed_sessions: ids ?? null,
-            session_details: details ?? null,
-          },
+          subject,
+          fields: { listed_sessions: ids ?? null },
+        });
+      if (details || prior?.session_details)
+        observations.push({
+          subject,
+          fields: { session_details: details ?? null },
         });
     }
     // Reviewers can have live sessions after their standing roster row is gone.
