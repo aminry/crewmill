@@ -25,7 +25,11 @@ import {
 const cli = join(import.meta.dirname, '..', 'factory.ts');
 
 /** A project whose push, hardware and own probes, `gh` and `launchctl` note each call. */
-function factory(freeTenths?: number, production = false) {
+function factory(
+  freeTenths?: number,
+  production = false,
+  runtimeSchedules?: Record<string, number>,
+) {
   const home = testTempDir('watch-only-probes-');
   const preload: string[] = [];
   if (freeTenths !== undefined) {
@@ -42,7 +46,11 @@ fs.statfsSync = () => ({ bavail: ${freeTenths}, blocks: 1000 });
   const config = parse(defaultProjectYaml()) as {
     factoryJobPrefix: string;
     product: { health?: Record<string, string> };
-    ops: { scheduled: unknown[]; watchProbes: unknown[] };
+    ops: {
+      runtimeSchedules?: Record<string, number>;
+      scheduled: unknown[];
+      watchProbes: unknown[];
+    };
   };
   const logs = {
     push: join(home, 'push-calls'),
@@ -53,6 +61,7 @@ fs.statfsSync = () => ({ bavail: ${freeTenths}, blocks: 1000 });
   };
   const ghMode = join(home, 'gh-mode');
   config.ops = {
+    ...(runtimeSchedules ? { runtimeSchedules } : {}),
     scheduled: [],
     watchProbes: [
       {
@@ -98,6 +107,13 @@ console.log(JSON.stringify({ reachability: [], externalAnswered: true, staging: 
   writeFileSync(join(agents, `${config.factoryJobPrefix}collect.plist`), '');
   const bin = join(home, 'bin');
   mkdirSync(bin);
+  standIn(
+    join(bin, 'paseo'),
+    `#!${process.execPath}
+if (process.argv.slice(2).join(' ') !== 'schedule ls --all --json') process.exit(1);
+console.log(JSON.stringify([{name:'checks', status:'completed',lastRunAt:'2025-01-01T00:00:00Z'}]));
+`,
+  );
   // The REST limit is under the alert share; any other read is refused.
   const reset = Math.floor(Date.parse('2026-12-25T14:05:00Z') / 1000);
   standIn(
@@ -162,6 +178,15 @@ process.exit(1);
     },
   };
 }
+
+test('a reviewed schedule reaches the runtime through the watch command', () => {
+  const f = factory(undefined, false, { checks: 120 });
+  const result = f.watch('--push', '--only', 'schedule-missing');
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain('schedule:checks stale');
+  expect(result.stdout).toContain('2025-01-01T00:00:00.000Z');
+  expect(result.calls.launchctl).toEqual([]);
+});
 
 const QUOTA_LINE = 'ACTION quota-low quota:github-rest resets-1405Z 10';
 

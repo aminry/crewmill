@@ -35,6 +35,16 @@ import {
   writeProjectYaml,
 } from './project-fixture.ts';
 
+test('a runtime schedule expectation must have a positive interval in minutes', () => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  config.ops.runtimeSchedules = { check: 120 };
+  expect(() => checkProjectData(config, 'main', 'reject')).not.toThrow();
+  config.ops.runtimeSchedules.check = 0;
+  expect(() => checkProjectData(config, 'main', 'reject')).toThrow(
+    /runtimeSchedules/,
+  );
+});
+
 const cliPath = resolve(import.meta.dirname, '../project-cli.ts');
 
 function shellSettings(checkout: string) {

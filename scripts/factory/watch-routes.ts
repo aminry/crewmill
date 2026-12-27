@@ -191,6 +191,9 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // at once and hourly while the root stays refused (the lead, 2026-12-07).
   'scratch-root-refused': { to: 'lead', everyMin: 60 },
   'disk-low': { to: 'lead', everyMin: Infinity },
+  'schedule-missing': { to: 'lead', everyMin: Infinity },
+  'disk-falling': { to: 'lead', everyMin: Infinity },
+  'sweep-week': { to: 'lead', everyMin: Infinity },
   // The latest program-folder backup left one or more git checkouts out (issue
   // 2455): once per snapshot day, repeating daily while still the latest backup.
   'backup-checkout-skipped': { to: 'lead', everyMin: 24 * 60 },

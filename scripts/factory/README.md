@@ -1941,7 +1941,8 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `host-unanswered` goes to the lead when a remote host with the project's turns has not answered the supervisor for 5 minutes, again every hour while it lasts, and once when it answers again; a host is told at most once an hour (see "Remote hosts").
 - `job-failing` goes to the desk once per failing launchd job until recovery.
   It covers installed `io.github.crewmill.*` jobs that have a failed exit or stale output and no recent successful run.
-  The staleness window is three scheduled intervals, with a 10-minute minimum.
+  An idle job alerts when more than two scheduled intervals have passed since the last observed run or log output, with a 10-minute minimum.
+  The line includes the observation time, or says the counter still reads zero.
   For a periodic job with a live launchd PID, the current run's age takes precedence over output and run-counter progress.
   Its ceiling is the greater of 30 minutes and three scheduled intervals, with a 33-minute minimum for recycle's multi-project pass (the first whole-minute boundary past the reported 32-minute healthy progress gap).
   The watch compares the measured age to the ceiling in milliseconds and prints the elapsed whole minutes in an alert.
@@ -2048,6 +2049,15 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `duplicate-seat` goes to the lead once for each older session, when a configured report-only role has a session older than another one with the same role label.
   The recycle job only reports these and never archives one: it writes the older sessions' first 8 characters in `duplicate_seats` on the role's `agent:` subject, and clears them when the duplicate is gone (a role whose ages it could not read keeps what it has).
   The state word is `id:<8 characters>` of the older session, so a second duplicate is a new line.
+- `schedule-missing` goes to the lead once per lapse for each runtime schedule in `ops.runtimeSchedules`.
+  The watch keeps the last run across a completed or missing schedule and starts a two-interval grace period when it has never seen a run.
+  A successful run clears the alert.
+- `disk-falling` reports two successive drops in free space across three consecutive UTC days with successful sweep passes.
+  Each day's last measured pass counts, including a dry pass.
+  The lead gets one line per decline with the latest scratch ranking, which can be partial when a pass runs out of time.
+- `sweep-week` sends the lead one line for the previous Monday through Sunday UTC when there were completed passes, including weeks with zero deletions.
+  It gives the totals, the latest keep reasons and measured space at the first pass and the latest one.
+  Scratch and workspace commands copy their own output into bounded logs in the factory home (`scratch-passes.json` and `workspace-passes.json`, at most 360 passes each over 15 days).
 - `disk-low` goes to the lead once when measured available space on the checkout filesystem reaches five percentage points above the builder floor or lower.
   A reading above that band resets the notice.
 - `scratch-root-refused` goes to the lead, at once and then hourly, while the scratch root is one `recycle` would refuse, so that its new sessions would start without `FACTORY_SCRATCH` (a stray repository at the root did that for seven hours on 2026-12-07).

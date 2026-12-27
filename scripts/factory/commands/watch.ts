@@ -301,6 +301,28 @@ export default {
     };
     // The probes --all and --push add after the product's, each run only
     // when the pass keeps its kind.
+    const { scheduleLines } = await import('../watch-schedules.ts');
+    const { sweepLines } = await import('../sweep-report.ts');
+    let scheduleUnread = false;
+    const schedules = () => {
+      try {
+        return scheduleLines(
+          paths.root,
+          now,
+          OPS_HOOKS.runtimeSchedules ?? {},
+          () =>
+            runtimeFor(realRunner, {
+              root: sharedRoot(paths),
+              env: process.env,
+            }).schedules(),
+          notify,
+        );
+      } catch {
+        scheduleUnread = true;
+        process.stderr.write('watch: could not check runtime schedules\n');
+        return [];
+      }
+    };
     const { diskWarning } = await import('../host-pressure.ts');
     const { freeDiskPercent } = await import('../host-readings.ts');
     let diskUnread = false;
@@ -312,6 +334,10 @@ export default {
       return [
         ...(wanted('queue-draft-no-ci') ? queueAlerts() : []),
         ...diskWarning(free),
+        ...(wanted('schedule-missing') ? schedules() : []),
+        ...(wanted('disk-falling') || wanted('sweep-week')
+          ? sweepLines(paths.root, now)
+          : []),
         ...(wanted('scratch-root-refused') ? scratch() : []),
         ...(wanted('backup-checkout-skipped') ? backupCheckouts() : []),
         // Only the factory's own project home keeps contract test times.
@@ -414,6 +440,7 @@ export default {
     const preserveKinds = new Set<string>();
     // A listing that failed for another reason keeps the outage's send marks.
     if (runtimeProbeIncomplete) preserveKinds.add(RUNTIME_DOWN_KIND);
+    if (scheduleUnread) preserveKinds.add('schedule-missing');
     if (diskUnread) preserveKinds.add('disk-low');
     if (hostProbeIncomplete) preserveKinds.add(HOST_UNANSWERED_KIND);
     if (

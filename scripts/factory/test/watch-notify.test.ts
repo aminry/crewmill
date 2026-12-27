@@ -402,6 +402,9 @@ test('only the kinds in the table are ever sent', () => {
     'agent-closed': 'lead',
     'gate-recycle-ready': 'lead',
     'disk-low': 'lead',
+    'schedule-missing': 'lead',
+    'disk-falling': 'lead',
+    'sweep-week': 'lead',
     'scratch-root-refused': 'lead',
     'backup-checkout-skipped': 'lead',
     'failure-class-new': 'lead',
@@ -1466,6 +1469,35 @@ test('backup-checkout-skipped routes to lead daily and re-alerts on a new backup
   expect(t.send([day1], 60)).toEqual([]);
   expect(t.send([day1], 24 * 60)).toEqual([day1]);
   expect(t.send([day2], 24 * 60 + 5)).toEqual([day2]);
+});
+
+test('the lead hears once per falling trend, schedule lapse and reporting week', () => {
+  const t = setup();
+  const pass = (age: number, week: number) => [
+    `ACTION disk-falling factory:disk falling ${age} days`,
+    `INCIDENT schedule-missing schedule:hourly stale ${age} last run: never observed`,
+    `ACTION sweep-week factory:sweeps week ${week} removed 0 folders`,
+  ];
+  t.send(pass(2, 1), 0);
+  t.send(pass(3, 1), 1440);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD]);
+  for (const line of pass(2, 1)) expect(t.sends[0]![2]).toContain(line);
+  t.send(pass(4, 2), 10080);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
+  expect(t.sends[1]![2]).toContain(pass(4, 2)[2]);
+  expect(t.sends[1]![2]).not.toMatch(/disk-falling|schedule-missing/);
+});
+
+test('elapsed time changes leave a single lead notice until a run recovers', () => {
+  const t = setup();
+  const incident = (minutes: number) =>
+    `INCIDENT job-failing job:hourly stale ${minutes} last run observed: 2026-12-10T12:00:00.000Z`;
+  t.send([incident(121)], 0);
+  t.send([incident(123)], 2);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD]);
+  t.send([], 3);
+  t.send([incident(121)], 125);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
 });
 
 test.each([
