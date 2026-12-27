@@ -1494,6 +1494,10 @@ test('the dashboard counts the same open owner items as the shell and gives each
   expect(local.data.needs).toBe(ownerInbox(state).length);
   expect(local.data.needs).toBe(7);
   expect(local.inbox).toContain('crewmill setup --only tools');
+  const readOnly = render(<InboxView views={local.data} setup />);
+  expect(readOnly).toContain('crewmill setup --only tools');
+  expect(readOnly).not.toContain('href="/setup"');
+  expect(readOnly).not.toContain('apply with your passkey');
   const { inbox, data } = views(state, { interactive: true });
   expect(render(<InboxView views={data} setup />)).toContain('href="/setup"');
   expect(inbox).toContain('crewmill setup --only tools');

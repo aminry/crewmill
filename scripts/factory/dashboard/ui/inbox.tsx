@@ -169,7 +169,7 @@ export function AskCardView({
         setStatus(ch.data.error || `Refused (${ch.status}).`);
         return;
       }
-      setStatus('Confirm with your passkey...');
+      setStatus(`Confirm with your passkey: ${pending.label}`);
       const assertion = await requestAssertion(ch.data);
       setStatus('Verifying...');
       const res = await postJson(withProject('/api/ask/answer'), {
@@ -247,8 +247,8 @@ export function AskCardView({
       <>
         <IssueNote issue={ask.issue} />
         <p class="gate-note">
-          <b>{ask.gated}.</b> Give your approval in the desk session. Tell the
-          lead which option you approve for <code>ask:{ask.slug}</code>.
+          <b>{ask.gated}.</b> Give your approval in the desk session. Refer to{' '}
+          <code>ask:{ask.slug}</code> when you reply to the lead.
         </p>
       </>
     );
