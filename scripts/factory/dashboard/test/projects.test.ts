@@ -11,10 +11,12 @@ import {
   type Dashboard,
   type DashboardProject,
 } from '../src/http.ts';
-import { renderSwitcher } from '../src/render.ts';
+import { appOf, bootOf } from './page.tsx';
+import type { ViewData } from '../ui/data.ts';
 import { Store } from '../src/store.ts';
 import { NOW } from './fixtures/tonight.ts';
 import type { Variant } from './fixtures/variants.ts';
+import { bundle } from './bundle.ts';
 
 const here = import.meta.dirname;
 let dashboard: Dashboard | undefined;
@@ -49,6 +51,7 @@ async function serve(
       localPort: 0,
     },
     publicDir: join(here, '../public'),
+    bundle,
     pollMs: 30,
     heartbeatMs: 60_000,
     ...extra,
@@ -88,7 +91,7 @@ function call(
 
 /** The `views` messages of a stream. */
 function stream(port: number, path: string) {
-  const messages: { version: number; projects?: string; brief: string }[] = [];
+  const messages: ViewData[] = [];
   let close = () => {};
   const opened = new Promise<void>((ready, fail) => {
     const req = get({ host: '127.0.0.1', port, path }, (res) => {
@@ -122,17 +125,22 @@ describe('the page of an installation with several projects', () => {
     const { local } = await serve([shop.entry, blog.entry]);
     const page = await call(local, '/');
     expect(page.status).toBe(200);
-    expect(page.body).toContain('data-project="shop"');
-    expect(page.body).toContain('<nav class="projects" id="projects"');
-    expect(page.body).toContain(
-      '<a class="project current" href="/?project=shop" aria-current="page">shop',
-    );
-    expect(page.body).toContain(
-      '<a class="project" href="/?project=blog">blog',
-    );
+    const boot = bootOf(page.body);
+    expect(boot.config.project).toBe('shop');
     expect(shop.store.views!.needs).toBeGreaterThan(0);
-    expect(page.body).toContain(
-      `<span class="count" aria-label="${shop.store.views!.needs} waiting for you">`,
+    expect(boot.views.projects).toEqual([
+      { id: 'shop', needs: shop.store.views!.needs },
+      { id: 'blog', needs: blog.store.views!.needs },
+    ]);
+    const app = appOf(page.body);
+    // The bar makes room for the select on the phone (style.css `.bar.several`).
+    expect(app).toContain('<header class="bar several">');
+    expect(app).toContain('<select class="project-pick" aria-label="Project">');
+    expect(app).toContain(
+      `<option selected value="shop">shop (${shop.store.views!.needs} waiting)</option>`,
+    );
+    expect(app).toMatch(
+      /<option value="blog">blog( \(\d+ waiting\))?<\/option>/,
     );
   });
 
@@ -141,17 +149,21 @@ describe('the page of an installation with several projects', () => {
     const blog = project('blog', 'alpha');
     const { local } = await serve([shop.entry, blog.entry]);
     const page = await call(local, '/?project=blog');
-    expect(page.body).toContain('data-project="blog"');
-    expect(page.body).toContain(
-      '<a class="project current" href="/?project=blog" aria-current="page">blog',
+    const boot = bootOf(page.body);
+    expect(boot.config.project).toBe('blog');
+    expect(boot.views.model).toEqual(blog.store.views!.model);
+    expect(appOf(page.body, '/?project=blog')).toContain(
+      '<option selected value="blog">',
     );
-    expect(page.body).toContain(blog.store.views!.brief);
     const views = JSON.parse(
       (await call(local, '/api/views?project=blog')).body,
     );
-    expect(views.brief).toBe(blog.store.views!.brief);
-    expect(views.brief).not.toBe(shop.store.views!.brief);
-    expect(views.projects).toContain('aria-current="page">blog');
+    expect(views.model).toEqual(blog.store.views!.model);
+    expect(views.model).not.toEqual(shop.store.views!.model);
+    expect(views.projects.map((one: { id: string }) => one.id)).toEqual([
+      'shop',
+      'blog',
+    ]);
     const state = JSON.parse(
       (await call(local, '/api/state?project=blog')).body,
     );
@@ -163,14 +175,46 @@ describe('the page of an installation with several projects', () => {
       project('shop', 'tonight').entry,
       project('blog', 'alpha').entry,
     ]);
-    for (const path of ['/', '/api/views', '/api/state', '/api/stream']) {
+    for (const path of [
+      '/',
+      '/api/views',
+      '/api/state',
+      '/api/stream',
+      '/api/task?subject=pr:1&',
+    ]) {
       for (const name of ['nope', '', 'SHOP', 'shop%00']) {
-        const answer = await call(local, `${path}?project=${name}`);
+        const answer = await call(
+          local,
+          `${path}${path.includes('?') ? '' : '?'}project=${name}`,
+        );
         expect([path, name, answer.status]).toEqual([path, name, 404]);
       }
     }
-    expect((await call(local, '/assets/dashboard.css')).status).toBe(200);
+    expect((await call(local, '/assets/app.css')).status).toBe(200);
     expect((await call(local, '/sw.js?project=nope')).status).toBe(200);
+  });
+
+  test("reads a pull request's timeline from the chosen project's own log", async () => {
+    const shop = project('shop', 'tonight');
+    const blog = project('blog', 'alpha');
+    appendFileSync(
+      join(shop.dir, 'events.jsonl'),
+      JSON.stringify({
+        v: 1,
+        ts: new Date(NOW).toISOString(),
+        op: 'set',
+        subject: 'pr:9001',
+        state: 'ci',
+        title: 'Only in the shop',
+      }) + '\n',
+    );
+    const { local } = await serve([shop.entry, blog.entry]);
+    const inShop = await call(local, '/api/task?project=shop&subject=pr:9001');
+    expect(inShop.status).toBe(200);
+    expect(JSON.parse(inShop.body).title).toBe('Only in the shop');
+    expect(
+      (await call(local, '/api/task?project=blog&subject=pr:9001')).status,
+    ).toBe(404);
   });
 
   test('tells a stream of one project about its own changes and every stream about the counts', async () => {
@@ -186,14 +230,18 @@ describe('the page of an installation with several projects', () => {
       .poll(() => shopStream.messages.length, { timeout: 5000 })
       .toBeGreaterThan(before);
     const last = shopStream.messages.at(-1)!;
-    // The shop page's brief did not change; its switcher now counts the blog's asks.
-    expect(last.brief).toBe(shop.store.views!.brief);
-    expect(last.projects).toContain(
-      `<span class="count" aria-label="${blog.store.views!.needs} waiting for you">`,
-    );
+    // The shop page's views did not change; its switcher now counts the blog's asks.
+    expect(last.model).toEqual(shop.store.views!.model);
+    expect(blog.store.views!.needs).toBeGreaterThan(0);
+    expect(last.projects).toContainEqual({
+      id: 'blog',
+      needs: blog.store.views!.needs,
+    });
     await expect
-      .poll(() => blogStream.messages.at(-1)?.brief, { timeout: 5000 })
-      .toBe(blog.store.views!.brief);
+      .poll(() => JSON.stringify(blogStream.messages.at(-1)?.model), {
+        timeout: 5000,
+      })
+      .toBe(JSON.stringify(blog.store.views!.model));
     // The switcher changed while the shop's own version did not.
     expect(last.version).toBe(shop.store.version);
     shopStream.close();
@@ -238,8 +286,9 @@ describe('a single project', () => {
     const { local } = await serve([one.entry]);
     const page = await call(local, '/?project=other');
     expect(page.status).toBe(200);
-    expect(page.body).not.toContain('data-project');
-    expect(page.body).not.toContain('id="projects"');
+    expect(bootOf(page.body).config).not.toHaveProperty('project');
+    expect(bootOf(page.body).views).not.toHaveProperty('projects');
+    expect(appOf(page.body)).not.toContain('project-pick');
     expect(
       JSON.parse((await call(local, '/api/views')).body),
     ).not.toHaveProperty('projects');
@@ -251,15 +300,19 @@ describe('a single project', () => {
       store: one.store,
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
     });
     const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
-    expect((await call(local, '/')).body).toContain(one.store.views!.brief);
+    expect(bootOf((await call(local, '/')).body).views.model).toEqual(
+      one.store.views!.model,
+    );
   });
 
   test('needs a store, and projects with different ids', () => {
     const options = {
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
     };
     expect(() => createDashboard(options)).toThrow(/needs a store/);
     const a = project('a', 'alpha').entry;
@@ -270,19 +323,27 @@ describe('a single project', () => {
 });
 
 describe('the switcher', () => {
-  test('escapes ids and shows a count only when something waits', () => {
-    const html = renderSwitcher(
-      [
-        { id: 'a<b', needs: 0 },
-        { id: 'c', needs: 3 },
-      ],
-      'c',
-    );
-    expect(html).toContain('href="/?project=a%3Cb"');
-    expect(html).toContain('a&lt;b</a>');
+  test('escapes ids and shows a count only when something waits', async () => {
+    const { local } = await serve([
+      project('shop', 'tonight').entry,
+      project('blog', 'alpha').entry,
+    ]);
+    const boot = bootOf((await call(local, '/')).body);
+    const html = appOf({
+      ...boot,
+      config: { ...boot.config, project: 'c' },
+      views: {
+        ...boot.views,
+        projects: [
+          { id: 'a<b', needs: 0 },
+          { id: 'c', needs: 3 },
+        ],
+      },
+    });
+    expect(html).toContain('<option value="a&lt;b">a&lt;b</option>');
     expect(html).not.toContain('a<b');
-    expect(html).toContain('aria-current="page">c<span class="count"');
-    expect(html.match(/class="count"/g)).toHaveLength(1);
+    expect(html).toContain('<option selected value="c">c (3 waiting)</option>');
+    expect(html.match(/waiting\)/g)).toHaveLength(1);
   });
 });
 
@@ -295,6 +356,7 @@ describe('phone alerts across projects', () => {
       projects: [shop.entry, blog.entry],
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
       alerts: { announce, announceDeskLimit: vi.fn() } as unknown as Alerts,
     });
     const asks = shop.store.model!.asks;
@@ -342,6 +404,7 @@ describe('phone alerts across projects', () => {
       projects: [shop.entry, blog.entry],
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
       alerts: { announce: vi.fn(), announceDeskLimit } as unknown as Alerts,
     });
     expect(announceDeskLimit.mock.calls).toEqual([
@@ -357,6 +420,7 @@ describe('phone alerts across projects', () => {
       store: one.store,
       access: { localPort: 0 },
       publicDir: join(here, '../public'),
+      bundle,
       alerts: { announce, announceDeskLimit: vi.fn() } as unknown as Alerts,
     });
     expect(announce.mock.calls.at(-1)![0]).toEqual(one.store.model!.asks);
@@ -428,7 +492,7 @@ describe('owner answers', () => {
     for (const name of ['shop', 'blog']) {
       const page = await call(port, `/?project=${name}`, { headers: tailnet });
       expect(page.status).toBe(200);
-      expect(page.body).not.toContain('passkey.js');
+      expect(bootOf(page.body).views.interactive).toBe(false);
       for (const route of ['challenge', 'answer'])
         expect(
           (await post(port, `/api/ask/${route}?project=${name}`)).status,
@@ -451,7 +515,7 @@ describe('owner answers', () => {
     ).toBe(405);
     expect(one.calls).toEqual(['challenge', 'answer']);
     const page = await call(port, '/', { headers: tailnet });
-    expect(page.body).toContain('passkey.js');
+    expect(bootOf(page.body).views.interactive).toBe(true);
   });
 
   test('of a project without them are refused, not sent to anyone', async () => {

@@ -4,7 +4,7 @@ import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { LockBusyError, withAsyncLock, withLock } from '../../lock.ts';
 import { testTempDir } from '../../../testing/temp-dir.ts';
 import { buildModel } from '../src/model.ts';
-import { renderViews } from '../src/render.ts';
+import { renderViewsHtml, viewDataOf } from './page.tsx';
 import {
   listFailureExit,
   retryLists,
@@ -722,13 +722,16 @@ describe('the Brief’s line about the truth check', () => {
     shown: 'missing #1433',
   };
   const brief = (findings: (typeof finding)[], ageMs: number, now = NOW) =>
-    renderViews(
-      { status: 'ok', state },
-      buildModel(state, now),
-      [],
+    renderViewsHtml(
+      viewDataOf(
+        { status: 'ok', state },
+        buildModel(state, now),
+        [],
+        { ...clock, now },
+        { at: new Date(now - ageMs).toISOString(), findings },
+      ),
       { ...clock, now },
-      { at: new Date(now - ageMs).toISOString(), findings },
-    ).brief;
+    ).inbox;
 
   test('says what it found, in the red pen, while the report is fresh', () => {
     const html = brief([finding], 3_600_000);
@@ -744,24 +747,21 @@ describe('the Brief’s line about the truth check', () => {
     const html = brief([], 12 * 60_000);
     expect(html).toContain('Checked against GitHub, production and Actions');
     expect(html).toContain('no differences.');
-    expect(html).toContain('data-rel="ago">12 min ago</time>');
+    expect(html).toContain('>12 min ago</time>');
     expect(html).not.toContain('class="truth"');
   });
 
   test('shows pending and deferred reports without claiming the page agrees', () => {
     for (const deferred of [undefined, true] as const) {
-      const html = renderViews(
-        { status: 'ok', state },
-        buildModel(state, NOW),
-        [],
-        clock,
-        {
+      const html = renderViewsHtml(
+        viewDataOf({ status: 'ok', state }, buildModel(state, NOW), [], clock, {
           at: new Date(NOW).toISOString(),
           findings: [],
           pendingFindings: [finding],
           deferred,
-        },
-      ).brief;
+        }),
+        clock,
+      ).inbox;
       expect(html).toContain(
         deferred ? 'was deferred' : 'awaiting confirmation',
       );
@@ -772,18 +772,15 @@ describe('the Brief’s line about the truth check', () => {
 
   test('shows an expired deferral and preserves previously confirmed findings in red', () => {
     for (const findings of [[], [finding]]) {
-      const html = renderViews(
-        { status: 'ok', state },
-        buildModel(state, NOW),
-        [],
-        clock,
-        {
+      const html = renderViewsHtml(
+        viewDataOf({ status: 'ok', state }, buildModel(state, NOW), [], clock, {
           at: new Date(NOW).toISOString(),
           findings,
           deferred: true,
           deferredSince: new Date(NOW - 3_600_000).toISOString(),
-        },
-      ).brief;
+        }),
+        clock,
+      ).inbox;
       expect(html).toContain('class="truth"');
       expect(html).toContain('Deferred since');
       expect(html).toContain('No successful refresh for at least one hour');
@@ -796,17 +793,14 @@ describe('the Brief’s line about the truth check', () => {
   });
 
   test('names pending checks alongside confirmed findings', () => {
-    const html = renderViews(
-      { status: 'ok', state },
-      buildModel(state, NOW),
-      [],
-      clock,
-      {
+    const html = renderViewsHtml(
+      viewDataOf({ status: 'ok', state }, buildModel(state, NOW), [], clock, {
         at: new Date(NOW).toISOString(),
         findings: [finding],
         pendingFindings: [{ ...finding, check: 'draft badges' }],
-      },
-    ).brief;
+      }),
+      clock,
+    ).inbox;
     expect(html).toContain('shows missing #1433');
     expect(html).toContain(
       'awaiting confirmation on the next pass (draft badges)',

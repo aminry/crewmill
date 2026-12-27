@@ -41,6 +41,11 @@ import {
 import { writeFixture } from '../fixture.ts';
 import { OwnerDevices } from '../src/owner-devices.ts';
 import { makeAssertion, makeKey, ORIGIN, RP_ID } from './passkey-fixture.ts';
+import { bootOf, chatHtml } from './page.tsx';
+import type { ChatData } from '../ui/chat.tsx';
+
+/** The clock the chat panel renders times with; any is fine here. */
+const CHAT_CLOCK = { now: Date.now(), timeZone: 'America/Los_Angeles' };
 import type {
   ProjectLogOperation,
   ProjectLogResult,
@@ -186,16 +191,19 @@ test('serves each enabled project of a registry from its own home, the first by 
   };
   const first = await page('');
   expect(first.status).toBe(200);
-  expect(first.body).toContain('data-project="shop"');
-  expect(first.body).toContain('href="/?project=blog"');
+  expect(bootOf(first.body).config.project).toBe('shop');
+  expect(bootOf(first.body).views.projects?.map((one) => one.id)).toEqual([
+    'shop',
+    'blog',
+  ]);
   expect(first.body).not.toContain('quiet');
   const second = await page('?project=blog');
-  expect(second.body).toContain('data-project="blog"');
+  expect(bootOf(second.body).config.project).toBe('blog');
   const views = async (name: string) =>
     JSON.parse((await page(`api/views?project=${name}`)).body) as {
-      brief: string;
+      model: unknown;
     };
-  expect((await views('blog')).brief).not.toBe((await views('shop')).brief);
+  expect((await views('blog')).model).not.toEqual((await views('shop')).model);
   expect(second.status).toBe(200);
   expect((await page('?project=quiet')).status).toBe(404);
   expect(server.output()).toContain(join(home, 'projects/blog'));
@@ -795,8 +803,10 @@ test('the chat page reads a standalone lead and sends it the owner’s passkey-c
   };
   const view = await fetch(new URL('api/chat?role=lead', server.url));
   expect(view.status, server.output()).toBe(200);
-  const read = (await view.json()) as Record<string, unknown>;
-  expect(read.html).toContain('You are the lead &lt;b&gt;here&lt;/b&gt;.');
+  const read = (await view.json()) as ChatData;
+  expect(chatHtml(read, CHAT_CLOCK)).toContain(
+    'You are the lead &lt;b>here&lt;/b>.',
+  );
   expect(read.sendable).toBe(false);
 
   const text = 'Hello from the dashboard.';
@@ -841,10 +851,10 @@ test('the chat page reads a standalone lead and sends it the owner’s passkey-c
       .on('error', fail)
       .end(),
   );
-  const shown = JSON.parse(after) as Record<string, unknown>;
+  const shown = JSON.parse(after) as ChatData;
   expect(shown.sendable).toBe(true);
-  expect(shown.html).toContain(`<p class="chat-who">You · `);
-  expect(shown.html).toContain(text);
+  expect(chatHtml(shown, CHAT_CLOCK)).toContain(`<p class="chat-who">You · `);
+  expect(chatHtml(shown, CHAT_CLOCK)).toContain(text);
 });
 
 const bundledFont = readFileSync(

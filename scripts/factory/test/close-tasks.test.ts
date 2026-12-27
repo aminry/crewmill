@@ -8,7 +8,7 @@ import { CLOSES_PER_PASS, closeTasks, greenNightly } from '../close-tasks.ts';
 import { collect } from '../collect.ts';
 import { plan } from '../collectors/plan.ts';
 import { buildModel } from '../dashboard/src/model.ts';
-import { renderViews } from '../dashboard/src/render.ts';
+import { renderViewsHtml, viewDataOf } from '../dashboard/test/page.tsx';
 import type { FactoryState } from '../dashboard/src/types.ts';
 import { factoryPaths, type Paths } from '../log.ts';
 import type { Runner } from '../runner.ts';
@@ -377,21 +377,24 @@ describe('close-tasks', () => {
       const state = JSON.parse(
         readFileSync(join(paths.root, 'state.json'), 'utf8'),
       ) as FactoryState;
-      return renderViews(
-        { status: 'ok', state },
-        buildModel(state, now.getTime()),
-        [],
-        { now: now.getTime(), timeZone: 'America/Los_Angeles' },
+      const clock = { now: now.getTime(), timeZone: 'America/Los_Angeles' };
+      return renderViewsHtml(
+        viewDataOf(
+          { status: 'ok', state },
+          buildModel(state, now.getTime()),
+          [],
+          clock,
+        ),
+        clock,
       );
     };
     const named = `(revert ${sha('d')} (dddddddd) matches no landing`;
+    // The wave cards are on the Plan view; the Inbox no longer repeats them.
     const held = views(at);
     expect(held.plan).toContain(named);
-    expect(held.brief).toContain(named);
     answer();
     const cleared = views(later(2));
     expect(cleared.plan).not.toContain('dddddddd');
-    expect(cleared.brief).not.toContain('dddddddd');
   });
 
   test('a task that is not done, or has two open issues, is not closed, and no candidate costs no GitHub call', () => {

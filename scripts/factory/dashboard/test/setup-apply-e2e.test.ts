@@ -31,6 +31,8 @@ import {
   TAILNET_OWNER as OWNER,
   tailnetCall,
 } from './setup-apply-fixture.ts';
+import { bundle } from './bundle.ts';
+import { setupHtml } from './page.tsx';
 
 const key = makeKey('iphone', 'cred-apply-e2e');
 
@@ -103,6 +105,7 @@ describe('Apply from the setup page to a real setup run', () => {
         access: { localPort: 0, ownerLogin: OWNER, tailnetHost: HOST },
         tailnetOrigin: ORIGIN,
         publicDir: join(import.meta.dirname, '../public'),
+        bundle,
         pollMs: 60_000,
         heartbeatMs: 60_000,
       });
@@ -119,7 +122,7 @@ describe('Apply from the setup page to a real setup run', () => {
       expect(lead?.approval?.digest).toBe(lead?.digest);
       const digest = lead!.digest!;
       const shown = await tailnetCall(tailnet, '/api/setup');
-      expect(JSON.parse(shown.body).html).toContain(
+      expect(setupHtml(JSON.parse(shown.body), true)).toContain(
         `data-step="lead" data-digest="${digest}"`,
       );
 
@@ -181,7 +184,7 @@ describe('Apply from the setup page to a real setup run', () => {
       // The outcome is on the page once the plan is read again.
       await setup.refresh();
       const after = JSON.parse((await tailnetCall(tailnet, '/api/setup')).body);
-      expect(after.html).toContain(
+      expect(setupHtml(after, true)).toContain(
         'class="setup-result" data-outcome="applied"',
       );
 
