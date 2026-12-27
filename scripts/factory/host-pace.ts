@@ -332,7 +332,11 @@ export function worstTestStretch(
       const from = Math.max(test.start, sample.at);
       const to = Math.min(end, next?.at ?? sliceEnd);
       if (to <= from) continue;
-      const work = sliceEnd > from ? sample.wall / sample.cpu : 1;
+      // A test starting in the sleep sees only the slice closing it.
+      // A gap clipped before that slice contributes only its own delay.
+      const reading =
+        sliceEnd > from ? sample : next && to >= next.at ? next : null;
+      const work = reading ? reading.wall / reading.cpu : 1;
       const delay = (to - Math.max(from, sliceEnd)) / PACE_INTERVAL_MS;
       spans.push({ from, to, slowdown: Math.max(1, work, delay) });
     }

@@ -238,6 +238,11 @@ test('a 14.9 second test covers ten seconds even when only three whole intervals
   expect(stretch!.to - stretch!.from).toBeGreaterThanOrEqual(STARVED_WINDOW_MS);
 });
 
+test('steady starvation still counts when a short test starts between slices', () => {
+  const test = { start: START + 1100, ms: 12500 };
+  expect(starved(worstTestStretch(steady(8, 3.5), [test]))).toBe(true);
+});
+
 test('a single long slice can starve a test even without a following sample', () => {
   const samples = [{ at: START, cpu: 300, wall: 25800 }];
   expect(
