@@ -1,7 +1,6 @@
 // crewmill workspace-sweep (owner, 2026-12-09):
 // once a day, archive finished Paseo workspaces of the configured project and
-// remove unused product git worktrees under the scratch root and Paseo's
-// configured project worktree directory.
+// judge registered product worktrees, including ones outside the usual roots.
 //
 // Same safety shape as sweep.ts:
 //   - the first pass is dry and logs what it would archive or remove;
@@ -37,6 +36,14 @@
 //   - the finished workspaces still waiting, with why, for `crewmill status`.
 //   - on an installation set to `standalone`, a pass of its own over that
 //     runtime's records instead (workspace-sweep-standalone.ts).
+import {
+  DAY,
+  lockEnd,
+  protectedWorktree,
+  noticeTime,
+  outsideBatch,
+  type WorktreeNotice,
+} from './worktree-policy.ts';
 import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
 
 import type { Check } from './setup/step.ts';
@@ -185,6 +192,7 @@ export interface WorkspaceSweepDeps {
   /** A checkout or worktree of the product repo for `git worktree` commands. */
   repo: string;
   /** Additional checkouts that must stay protected alongside repo. */
+  keepFolders?: readonly string[];
   protectedRepos?: readonly string[];
   /** GitHub owner/repo slug for merged/closed PR head checks. */
   repoSlug: string;
@@ -248,6 +256,9 @@ interface State {
   armed?: boolean;
   quick?: QuickListing;
   /** Locked worktrees already told to the lead: path to lock reason. */
+  outsideNotices?: Record<string, WorktreeNotice>;
+  outsideListed?: string[];
+  scanAfter?: string;
   reportedLocks?: Record<string, string>;
   waiting?: WaitingSummary;
 }
@@ -487,7 +498,7 @@ function checkRoots(deps: WorkspaceSweepDeps): string | null {
 }
 
 /** Gather all live Paseo, roster, lsof and git worktree evidence; fail-closed on any error. */
-function gather(deps: WorkspaceSweepDeps): Evidence | string {
+function gather(deps: WorkspaceSweepDeps, doctor = false): Evidence | string {
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: deps.installationHome ?? sharedRoot(deps.paths),
@@ -574,10 +585,17 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
     'worktree',
     'list',
     '--porcelain',
+    ...(doctor ? [] : ['-z']),
   ]);
-  if (git.code !== 0) return 'the git worktrees could not be read';
+  if (git.code !== 0 || git.signal)
+    return 'the git worktrees could not be read';
   const worktrees = parseWorktrees(git.stdout);
-  if (!worktrees.length) return 'the git worktrees could not be read';
+  if (
+    !worktrees.length ||
+    worktrees.some((one) => !isAbsolute(one.path)) ||
+    new Set(worktrees.map((one) => one.path)).size !== worktrees.length
+  )
+    return 'the git worktrees could not be read';
 
   return {
     workspaces,
@@ -603,8 +621,11 @@ function readOpen(deps: WorkspaceSweepDeps, evidence: Evidence): string | null {
 }
 
 /** Sessions, roster and worktrees, then every open file. */
-function gatherAll(deps: WorkspaceSweepDeps): Evidence | string {
-  const evidence = gather(deps);
+function gatherAll(
+  deps: WorkspaceSweepDeps,
+  doctor = false,
+): Evidence | string {
+  const evidence = gather(deps, doctor);
   if (typeof evidence === 'string') return evidence;
   return readOpen(deps, evidence) ?? evidence;
 }
@@ -663,15 +684,23 @@ function isInScopeWorktree(
   entry: WorktreeEntry,
 ): { realPath: string } | null {
   if (entry.main || entry.bare) return null;
+  if (deps.keepFolders?.some((folder) => overlapsLocation(folder, entry.path)))
+    return null;
   if (!isAbsolute(entry.path)) return null;
   try {
     const stat = deps.lstat(entry.path);
     if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
     if (stat.uid !== deps.uid) return null;
     const resolved = realpathSync(entry.path);
-    return inAllowedWorktreeRoot(deps, resolved)
-      ? { realPath: resolved }
-      : null;
+    if (inAllowedWorktreeRoot(deps, resolved)) return { realPath: resolved };
+    if (
+      forbiddenRootPath(resolved, deps, 'worktree', true) ||
+      [deps.scratchRoot, deps.paseoWorktrees].some((root) =>
+        overlapsLocation(root, resolved),
+      )
+    )
+      return null;
+    return { realPath: resolved };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       const resolved = real(entry.path);
@@ -934,6 +963,33 @@ function judgeWorktree(
   lane: Lane,
   exclude?: WorktreeExclude,
 ): WorktreeVerdict {
+  if (protectedWorktree(entry.path, evidence.worktrees))
+    return { keep: 'overlaps a protected checkout or another worktree' };
+  const outside = !inAllowedWorktreeRoot(deps, realPath);
+  if (outside) {
+    if (lane.quick || lane.doctor) return { keep: 'outside daily sweep roots' };
+    if (
+      evidence.nonArchivedAgents.some(
+        (agent) =>
+          !agent.cwd &&
+          !evidence.workspaces.some(
+            (ws) => ws.workspaceId === agent.workspaceId,
+          ),
+      )
+    )
+      return { keep: 'a live session could not be placed' };
+    if (
+      exclude &&
+      evidence.nonArchivedAgents.some((agent) =>
+        exclude?.agentIds.has(agent.id),
+      )
+    )
+      return { keep: 'used by a live session' };
+    if (entry.path !== realPath)
+      return { keep: 'worktree path has a linked ancestor' };
+
+    lane = { ...lane, unchangedMs: 7 * DAY, window: '7 days' };
+  }
   if (entry.locked) {
     // Worth telling the lead only when the lock is the one thing left: every
     // other guard, strays included, would let it go.
@@ -1008,6 +1064,7 @@ function judgeWorktree(
     'status',
     '--porcelain=v1',
     '--untracked-files=normal',
+    ...(outside ? ['--ignored=matching'] : []),
   ]);
   if (status.code !== 0 || status.signal)
     return { keep: 'git status could not be read' };
@@ -1021,11 +1078,26 @@ function judgeWorktree(
     '--git-dir',
   ]);
   const rawGitDir = gitDirRun.stdout.trim();
-  if (gitDirRun.code !== 0 || !rawGitDir)
+  if (gitDirRun.code !== 0 || gitDirRun.signal || !rawGitDir)
     return { keep: 'git dir could not be read' };
   const gitDir = isAbsolute(rawGitDir)
     ? rawGitDir
     : join(entry.path, rawGitDir);
+
+  if (outside) {
+    // A manually moved directory may now be another repository. Confirm the
+    // registration points back here before even considering Git's removal.
+    const backlink = join(gitDir, 'gitdir');
+    try {
+      if (
+        realpathSync(readFileSync(backlink, 'utf8').replace(/\n$/, '')) !==
+        join(realPath, '.git')
+      )
+        return { keep: 'worktree registration changed' };
+    } catch {
+      return { keep: 'worktree registration could not be proven' };
+    }
+  }
 
   const cutoff = deps.now().getTime() - lane.unchangedMs;
   const walked = walkWorktree(
@@ -1080,7 +1152,9 @@ function judgeWorktree(
     head: entry.head,
     newest: walked.newest,
     reason,
-    fingerprint: `${entry.head}:${String(walked.newest)}`,
+    fingerprint: outside
+      ? JSON.stringify([entry.head, entry.branch, walked.newest])
+      : `${entry.head}:${String(walked.newest)}`,
   };
 }
 
@@ -1158,10 +1232,25 @@ function judgeMember(
 function groupWorkspaces(
   deps: WorkspaceSweepDeps,
   evidence: Evidence,
+  daily = false,
 ): Group[] {
   const groups: Group[] = [];
   for (const ws of evidence.workspaces) {
-    if (!isProductWorkspace(ws, deps)) continue;
+    if (
+      !isProductWorkspace(ws, deps) &&
+      !(
+        daily &&
+        ws.project === DEFAULT_PROJECT &&
+        ws.isolation !== 'local' &&
+        evidence.worktrees.some(
+          (entry) =>
+            !entry.main &&
+            !entry.bare &&
+            under(real(expandHome(ws.cwd, deps.home)), real(entry.path)),
+        )
+      )
+    )
+      continue;
     const cwd = expandHome(ws.cwd, deps.home);
     if (ws.isolation === 'local') {
       groups.push({ members: [ws], cwd, local: true });
@@ -1225,7 +1314,8 @@ function quickEligible(
   const entry = groupEntry(evidence, group);
   if (!entry || entry.locked || !entry.head || !COMMIT_SHA.test(entry.head))
     return false;
-  if (!isInScopeWorktree(deps, entry)) return false;
+  const scoped = isInScopeWorktree(deps, entry);
+  if (!scoped || !inAllowedWorktreeRoot(deps, scoped.realPath)) return false;
   const pr = checkHeadPr(deps, evidence, entry.head);
   return pr.kind === 'merged' || pr.kind === 'closed';
 }
@@ -1284,7 +1374,7 @@ function judgeGroup(
               verdict.mine.map((agent) => agent.id),
             ),
           ),
-          allowStrays: true,
+          allowStrays: inAllowedWorktreeRoot(deps, scoped.realPath),
         },
       );
       if ('keep' in wtVerdict)
@@ -1354,7 +1444,10 @@ function beforeRemoveWorktree(
     if (stat.uid !== deps.uid)
       return `${JSON.stringify(candidate.entry.path)} is no longer this user's`;
     const resolved = realpathSync(candidate.entry.path);
-    if (!inAllowedWorktreeRoot(deps, resolved))
+    if (
+      resolved !== candidate.realPath ||
+      !isInScopeWorktree(deps, candidate.entry)
+    )
       return `${JSON.stringify(candidate.entry.path)} is outside the allowed worktree roots`;
   } catch {
     return `${JSON.stringify(candidate.entry.path)} could not be read`;
@@ -1484,14 +1577,26 @@ function reportLocks(
   const told = strings(ctx.state.reportedLocks);
   for (const path of Object.keys(told)) {
     const entry = evidence.worktrees.find((one) => one.path === path);
-    if (!entry?.locked) delete told[path];
+    if (!entry?.locked || told[path] !== (entry.lockReason ?? ''))
+      delete told[path];
   }
-  const fresh = locks.filter((lock) => told[lock.path] !== lock.reason);
+  const fresh = [
+    ...new Map(locks.map((lock) => [lock.path, lock])).values(),
+  ].filter((lock) => {
+    if (told[lock.path] === lock.reason) return false;
+    delete told[lock.path];
+    const end = lockEnd(lock.reason, ctx.now, deps.repoSlug, deps.run);
+    if (!end)
+      deps.out(
+        'kept lock: end pending or unreadable ' + JSON.stringify(lock.path),
+      );
+    return end !== null;
+  });
   if (!fresh.length) return told;
   const text = fresh
     .map(
       (lock) =>
-        `${JSON.stringify(lock.path)} is locked (${lock.reason ? JSON.stringify(lock.reason) : 'no reason given'}) and every agent of ${lock.names.join(', ')} is finished`,
+        `${JSON.stringify(lock.path)} is locked (${lock.reason ? JSON.stringify(lock.reason) : 'no reason given'}) ${lock.names.length ? `and every agent of ${lock.names.join(', ')} is finished` : 'and otherwise eligible'}`,
     )
     .join('; ');
   const sent = deps.tell(
@@ -1672,7 +1777,23 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     return 'refused';
   }
 
-  const groups = groupWorkspaces(deps, evidence);
+  // Visit a bounded slice of new paths. Always revisit the previous listing
+  // so the next day can act on exactly the same outside candidates.
+  const outside = evidence.worktrees.filter(
+    (entry) =>
+      !entry.main &&
+      !entry.bare &&
+      isAbsolute(entry.path) &&
+      !inAllowedWorktreeRoot(deps, real(entry.path)),
+  );
+  const { scanAfter, deferred } = outsideBatch(
+    outside.map((entry) => entry.path),
+    state.scanAfter,
+    state.outsideListed,
+  );
+  const groups = groupWorkspaces(deps, evidence, true).filter(
+    (group) => !deferred.has(group.cwd),
+  );
   const quickGroups = new Set(
     groups.filter((group) => quickEligible(deps, evidence, group)),
   );
@@ -1685,13 +1806,54 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
       deps.out(
         `left to the quick lane: workspace ${ws.workspaceId} (${wsLabel(ws)}): every agent archived, HEAD in a merged or closed PR`,
       );
-  const wsFound = judged.candidates;
 
+  const previous = state.outsideNotices ?? {};
+  const notices: Record<string, WorktreeNotice> = {};
+  for (const path of deferred)
+    if (previous[path]) notices[path] = previous[path];
+  const eligibleOutside = (one: WorktreeCandidate) => {
+    if (inAllowedWorktreeRoot(deps, one.realPath)) return true;
+    const path = one.entry.path;
+    const saved = previous[path];
+    if (saved && noticeTime(saved, one.entry, now.getTime()) !== null) {
+      notices[path] = saved;
+      return true;
+    }
+    const label = JSON.stringify(one.entry.branch ?? one.head);
+    if (
+      !deps.tell(
+        `workspace-sweep: listed ${JSON.stringify(path)} (${label}) outside the usual roots. Kept for at least 24 h. Set local.worktreeKeep to keep it.`,
+      )
+    ) {
+      deps.out('kept: could not notify lead ' + JSON.stringify(path));
+      return false;
+    }
+    notices[path] = {
+      at: deps.now().getTime(),
+      head: one.head,
+      branch: one.entry.branch ?? null,
+    };
+    ctx.save({ ...ctx.state, outsideNotices: { ...previous, ...notices } });
+    return true;
+  };
   const wtFound: WorktreeCandidate[] = [];
+  const wsFound = judged.candidates.filter(
+    (one) => !one.worktree || eligibleOutside(one.worktree),
+  );
   const wtKept = new Map<string, string>();
   for (const entry of evidence.worktrees) {
+    if (deferred.has(entry.path)) {
+      deps.out('deferred to a later daily batch ' + JSON.stringify(entry.path));
+      continue;
+    }
     const scoped = isInScopeWorktree(deps, entry);
-    if (!scoped) continue;
+    if (!scoped) {
+      if (!entry.main && !entry.bare)
+        deps.out(
+          'kept protected or unreadable worktree ' + JSON.stringify(entry.path),
+        );
+      continue;
+    }
     const verdict = judgeWorktree(
       deps,
       evidence,
@@ -1700,11 +1862,17 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
       DAILY,
     );
     if ('keep' in verdict) {
+      if (verdict.lockReason !== undefined)
+        judged.locks.push({
+          path: entry.path,
+          reason: verdict.lockReason,
+          names: [],
+        });
       wtKept.set(scoped.realPath, verdict.keep);
       deps.out(
         `kept worktree ${JSON.stringify(entry.path)} (${(entry.head ?? 'unknown').slice(0, 9)}): ${verdict.keep}`,
       );
-    } else wtFound.push(verdict);
+    } else if (eligibleOutside(verdict)) wtFound.push(verdict);
   }
 
   const reportedLocks = reportLocks(deps, evidence, ctx, judged.locks);
@@ -1781,6 +1949,12 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     worktrees: WorktreeCandidate[],
     stops: Judged['stops'],
   ) => ({
+    outsideListed: [
+      ...worktrees,
+      ...workspaces.flatMap((one) => (one.worktree ? [one.worktree] : [])),
+    ]
+      .filter((one) => notices[one.entry.path])
+      .map((one) => one.entry.path),
     listedWorkspaces: Object.fromEntries(
       workspaces.flatMap((one) =>
         one.group.members.map((ws) => [ws.workspaceId, one.fingerprint]),
@@ -1806,6 +1980,8 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
   // What the daily lane does not own stays as the quick lane left it.
   const keepQuick = {
     ...(readQuick(state) ? { quick: readQuick(state)! } : {}),
+    scanAfter,
+    outsideNotices: notices,
     reportedLocks,
   };
 
@@ -1849,16 +2025,23 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     deps.out(`REFUSED: ${rootAgain}; nothing was removed`);
     return 'refused';
   }
-  const againGroups = groupWorkspaces(deps, again);
+  const againGroups = groupWorkspaces(deps, again, true);
 
-  const dueWs = wsFound.filter((one) =>
-    one.group.members.every(
-      (ws) => listedWorkspaces?.[ws.workspaceId] === one.fingerprint,
-    ),
+  const ready = (one: WorktreeCandidate) => {
+    if (inAllowedWorktreeRoot(deps, one.realPath)) return true;
+    const at = noticeTime(notices[one.entry.path], one.entry, now.getTime());
+    return at !== null && now.getTime() - at >= DAY;
+  };
+  const dueWs = wsFound.filter(
+    (one) =>
+      (!one.worktree || ready(one.worktree)) &&
+      one.group.members.every(
+        (ws) => listedWorkspaces?.[ws.workspaceId] === one.fingerprint,
+      ),
   );
   const nextWs = wsFound.filter((one) => !dueWs.includes(one));
   const dueWt = wtFound.filter(
-    (one) => listedWorktrees?.[one.realPath] === one.fingerprint,
+    (one) => ready(one) && listedWorktrees?.[one.realPath] === one.fingerprint,
   );
   const nextWt = wtFound.filter((one) => !dueWt.includes(one));
   const nextStops = judged.stops
@@ -1953,6 +2136,8 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
   const left = waiting('listed for the next daily pass');
   for (const id of tally.archivedIds) delete left.workspaces[id];
   ctx.save({
+    scanAfter,
+    outsideNotices: notices,
     reportedLocks,
     ...(quick
       ? { quick: { ...quick, tally: { archived: 0, stopped: 0 } } }
@@ -2272,7 +2457,7 @@ export function workspaceChecks(deps: WorkspaceSweepDeps): Check[] {
   const inspect = (deps: WorkspaceSweepDeps) => {
     const unsafe = checkRoots(deps);
     if (unsafe) throw new Error(unsafe);
-    const evidence = gatherAll(deps);
+    const evidence = gatherAll(deps, true);
     if (typeof evidence === 'string') throw new Error(evidence);
     return { evidence, groups: groupWorkspaces(deps, evidence) };
   };

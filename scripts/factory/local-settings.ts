@@ -12,6 +12,7 @@ import { isAbsolute, join, normalize, relative, sep } from 'node:path';
 export const LOCAL_PRODUCT_KEYS = [
   'paseoProjectId',
   'paseoWorktrees',
+  'worktreeKeep',
   'memoryDir',
 ] as const;
 

@@ -2493,6 +2493,7 @@ test('an installation sets, shows and resets its own installation-local product 
     paseoProjectId: null,
     paseoWorktrees: null,
     memoryDir: null,
+    worktreeKeep: null,
   });
   expect(
     f.apply({
@@ -2502,11 +2503,15 @@ test('an installation sets, shows and resets its own installation-local product 
       },
     }).status,
   ).toBe(0);
-  expect(f.apply({ local: { memoryDir: '.memory/shop' } }).status).toBe(0);
+  expect(
+    f.apply({ local: { memoryDir: '.memory/shop', worktreeKeep: ['/kept'] } })
+      .status,
+  ).toBe(0);
   expect(JSON.parse(f.run(['config', 'show']).stdout).local).toEqual({
     paseoProjectId: 'prj_0123456789abcdef',
     paseoWorktrees: '.paseo/worktrees/abcd1234',
     memoryDir: '.memory/shop',
+    worktreeKeep: ['/kept'],
   });
   expect(f.apply({ local: { paseoWorktrees: null } }).status).toBe(0);
   expect(
@@ -2522,6 +2527,7 @@ test('an installation sets, shows and resets its own installation-local product 
     paseoProjectId: 'prj_0123456789abcdef',
     paseoWorktrees: null,
     memoryDir: '.memory/shop',
+    worktreeKeep: ['/kept'],
   });
 });
 

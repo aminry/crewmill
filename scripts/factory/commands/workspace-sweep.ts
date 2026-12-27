@@ -9,6 +9,8 @@ export default {
   names: ['workspace-sweep'],
   job: true,
   usage: [
+    'crewmill workspace-sweep lock <absolute-path> issue <number> | until <YYYY-MM-DD>   give a registered worktree a lock with an end',
+    'crewmill workspace-sweep unlock <absolute-path>   release a registered worktree lock (lead or owner)',
     'crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)',
     "crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)",
   ],
@@ -46,7 +48,8 @@ export default {
     const paths = await commandPaths();
     const release =
       rest[0] === 'release' && rest.length === 2 ? rest[1]! : null;
-    if (rest.length && !release) {
+    const editLock = rest[0] === 'lock' || rest[0] === 'unlock';
+    if (rest.length && !release && !editLock) {
       process.stderr.write(
         'usage: crewmill workspace-sweep [release <workspace>]\n',
       );
@@ -159,6 +162,29 @@ export default {
     };
     // One pass at a time: a manual run and the hourly tick never overlap.
     ensureRoot(paths);
+    if (editLock) {
+      const { leadOrOwner } = await import('../lead-check.ts');
+      if (!leadOrOwner(process.env, () => readRoster()?.lead)) {
+        process.stderr.write(
+          'Only the lead or owner can change worktree locks.\n',
+        );
+        return 1;
+      }
+      const { changeWorktreeLock } = await import('../worktree-policy.ts');
+      try {
+        return withLock(
+          join(paths.root, 'workspace-sweep.lock'),
+          () => changeWorktreeLock(realRunner, repo, rest, deps.out),
+          { timeoutMs: 10000 },
+        );
+      } catch (error) {
+        if (!(error instanceof LockBusyError)) throw error;
+        deps.out(
+          'busy: another workspace sweep pass is running; retry once it ends',
+        );
+        return 1;
+      }
+    }
     if (release) {
       if (
         runtimeFor(realRunner, { root: sharedRoot(paths) }).kind !==
@@ -178,10 +204,26 @@ export default {
       } catch (error) {
         if (!(error instanceof LockBusyError)) throw error;
         process.stderr.write(
-          'factory: a workspace sweep pass is running; release again once it ends\n',
+          'factory: a workspace sweep pass is running; retry once it ends\n',
         );
         return 1;
       }
+    }
+    if (
+      mode !== 'off' &&
+      runtimeFor(realRunner, { root: sharedRoot(paths) }).kind === 'paseo'
+    ) {
+      const { installationCheckouts } = await import('../worktree-policy.ts');
+      const { installationRoot } = await import('../projects.ts');
+      const { PRODUCT } = await import('../project.ts');
+      deps.keepFolders = [
+        ...installationCheckouts(
+          home,
+          installationRoot(),
+          productWorktreeRepository,
+        ),
+        ...(PRODUCT.worktreeKeep ?? []),
+      ];
     }
     try {
       const result = withLock(

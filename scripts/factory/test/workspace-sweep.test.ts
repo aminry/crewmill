@@ -1,3 +1,10 @@
+import {
+  changeWorktreeLock,
+  DAY,
+  lockEnd,
+  installationCheckouts,
+  outsideBatch,
+} from '../worktree-policy.ts';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -1252,7 +1259,7 @@ describe('git worktree sweep rules (real git worktrees)', () => {
       },
     ]);
 
-    // 13. Out of scope: outside scratchRoot and paseoWorktrees (e.g. ~/.cache/shop-load).
+    // 13. Registered outside the usual roots, aged only 49 hours.
     const outOfScope = f.addWorktree(
       join(f.home, '.cache', 'shop-load'),
       'load-ab',
@@ -1262,7 +1269,9 @@ describe('git worktree sweep rules (real git worktrees)', () => {
     // Pass 1: dry.
     expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
     expect(f.removeCalls).toEqual([]);
-    expect(f.told).toEqual([]);
+    expect(f.told).toHaveLength(1);
+    expect(f.told[0]).toContain(locked.path);
+    expect(f.told[0]).toContain('no reason');
     const dryLog = f.logs.join('\n');
     expect(dryLog).toContain(
       `would remove worktree ${JSON.stringify(onOrigin.path)}`,
@@ -1278,12 +1287,19 @@ describe('git worktree sweep rules (real git worktrees)', () => {
     expect(dryLog).toContain('used by a live session');
     expect(dryLog).toContain('HEAD is not on origin or a merged/closed PR');
     expect(dryLog).toContain('HEAD belongs to open PR #3099');
-    expect(dryLog).not.toContain(outOfScope.path);
+    expect(dryLog).toContain(outOfScope.path);
+    expect(dryLog).toContain('changed in the last 7 days');
 
     // Pass 2 after 24 h: removes ONLY the 3 listed unchanged worktrees (no --force).
     f.advance(PASS_EVERY_MS + 1000);
     expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('swept');
     expect(f.removeCalls).toHaveLength(3);
+    expect(f.told.filter((line) => line.includes(locked.path))).toHaveLength(1);
+    expect(
+      gitRun(f.productCheckout, ['worktree', 'list', '--porcelain'])
+        .split('\n\n')
+        .find((block) => block.startsWith(`worktree ${locked.path}\n`)),
+    ).toMatch(/\nlocked$/);
     for (const call of f.removeCalls) {
       expect(call).not.toContain('--force');
       expect(call).not.toContain('-f');
@@ -1309,8 +1325,9 @@ describe('git worktree sweep rules (real git worktrees)', () => {
       expect(existsSync(kept.path)).toBe(true);
     }
 
+    expect(f.told).toHaveLength(2);
     // One summary line to the lead.
-    expect(f.told).toEqual([
+    expect(f.told.slice(1)).toEqual([
       'workspace-sweep: archived 0 workspaces, removed 3 worktrees (see workspace-sweep.log)',
     ]);
   }, 20_000);
@@ -2837,4 +2854,171 @@ describe('a HEAD inside a merged or closed pull request (issue 226)', () => {
       ['no pull request', ['wks_no_pr']],
     ]);
   }, 20_000);
+});
+
+test('outside both roots only an old, unchanged, saved worktree can go after a delivered notice', () => {
+  const f = makeFixture();
+  const outside = join(f.home, 'manual');
+  const tree = (
+    name: string,
+    options: Parameters<typeof f.addWorktree>[2] = {},
+  ) =>
+    f.addWorktree(join(outside, name), name, {
+      push: true,
+      extraCommit: true,
+      ...options,
+    });
+  const done = tree('finished');
+  const dirty = tree('dirty', { dirtyTracked: true });
+  const unpublished = tree('unpublished', { push: false });
+  const busy = tree('busy');
+  const kept = tree('keep/one');
+  const checkout = tree('installation/product');
+  const parent = tree('parent');
+  const recent = tree('recent');
+  const open = tree('open');
+  f.setOpenPaths([f.cwd, join(open.path, 'README.md')]);
+  f.advance(6 * DAY);
+  setTreeTimes(recent.path, BASE_TIME + 6 * DAY);
+  const deps = f.deps({
+    keepFolders: [
+      join(outside, 'keep'),
+      checkout.path,
+      join(parent.path, 'installation'),
+    ],
+  });
+  f.agents.push({
+    ...f.agents[0]!,
+    id: PLATFORM_ID,
+    cwd: join(busy.path, 'src'),
+    workspaceId: 'another-project',
+    labels: { team: 'another' },
+  });
+  expect(workspaceSweep({ ...deps, tell: () => false })).toBe('dry');
+  expect(f.removeCalls).toHaveLength(0);
+  f.advance(PASS_EVERY_MS + 1000);
+  expect(workspaceSweep(deps)).toBe('swept');
+  expect(f.told).toHaveLength(1);
+  expect(f.told[0]).toContain(done.path);
+  expect(f.told[0]).toContain('finished');
+  expect(f.removeCalls).toHaveLength(0);
+  f.advance(QUICK_EVERY_MS + 1000);
+  workspaceSweep(deps);
+  expect(f.removeCalls).toHaveLength(0);
+  f.advance(PASS_EVERY_MS + 1000);
+  expect(workspaceSweep(deps)).toBe('swept');
+  expect(f.removeCalls).toHaveLength(1);
+  expect(f.removeCalls[0]).toEqual([
+    '-C',
+    f.productCheckout,
+    'worktree',
+    'remove',
+    '--',
+    done.path,
+  ]);
+  expect(existsSync(done.path)).toBe(false);
+  for (const item of [
+    dirty,
+    unpublished,
+    busy,
+    kept,
+    checkout,
+    parent,
+    recent,
+    open,
+  ])
+    expect(existsSync(item.path)).toBe(true);
+  expect(f.told.filter((line) => line.includes(done.path))).toHaveLength(1);
+});
+
+test('a passed date reports once and only an explicit unlock starts normal listing', () => {
+  const f = makeFixture();
+  const tree = f.addWorktree(join(f.scratchRoot, 'dated'), 'dated', {
+    push: true,
+    extraCommit: true,
+  });
+  const deps = f.deps();
+  const change = (...args: string[]) =>
+    changeWorktreeLock(deps.run, deps.repo, args, deps.out);
+  expect(change('lock', tree.path, 'until', '2025-02-29')).toBe(2);
+  expect(change('lock', tree.path, 'until', '2025-02-01')).toBe(0);
+  f.advance(3 * DAY);
+  workspaceSweep(deps);
+  f.advance(PASS_EVERY_MS + 1000);
+  workspaceSweep(deps);
+  expect(f.told).toHaveLength(1);
+  expect(f.told[0]).toContain(tree.path);
+  expect(gitRun(deps.repo, ['worktree', 'list', '--porcelain'])).toContain(
+    'locked until 2025-02-01',
+  );
+  expect(change('unlock', tree.path)).toBe(0);
+  f.advance(3 * DAY);
+  workspaceSweep(deps);
+  expect(existsSync(tree.path)).toBe(true);
+  f.advance(PASS_EVERY_MS + 1000);
+  workspaceSweep(deps);
+  expect(existsSync(tree.path)).toBe(false);
+});
+
+test('an issue lock needs a confirmed closure and a date includes the last UTC day', () => {
+  const now = new Date('2026-06-01T23:59:59Z');
+  const state = (stdout: string) =>
+    lockEnd('issue #42', now, PRODUCT_REPO, (cmd, args) => {
+      expect(cmd).toBe('gh');
+      expect(args[1]).toBe(`repos/${PRODUCT_REPO}/issues/42`);
+      return { code: 0, stdout, stderr: '' };
+    });
+  expect(state('open')).toBeNull();
+  expect(state('closed')).toBeTruthy();
+  expect(state('unknown')).toBeNull();
+  expect(
+    lockEnd('until 2026-06-01', now, PRODUCT_REPO, () => {
+      throw Error();
+    }),
+  ).toBeNull();
+});
+
+test('installation homes and enabled project checkouts are protected', () => {
+  const f = makeFixture();
+  writeFileSync(
+    join(f.factoryHome, 'projects.json'),
+    JSON.stringify({
+      version: 1,
+      projects: [
+        { id: 'other', repo: 'other/repo', home: 'other', enabled: true },
+      ],
+    }),
+  );
+  const checkout = join(f.factoryHome, 'other', 'product');
+  mkdirSync(checkout, { recursive: true });
+  const program = join(f.home, 'linked-program');
+  expect(
+    installationCheckouts(f.home, f.factoryHome, (path) =>
+      path === checkout ? program : path,
+    ),
+  ).toEqual(
+    expect.arrayContaining([
+      f.factoryHome,
+      join(f.factoryHome, 'app'),
+      join(f.factoryHome, 'product'),
+      join(f.factoryHome, 'other', 'product'),
+      program,
+    ]),
+  );
+});
+
+test('the next bounded daily batch continues after the last name and rechecks listed paths', () => {
+  const paths = Array.from(
+    { length: 67 },
+    (_, index) => '/work/' + String(index).padStart(2, '0'),
+  );
+  const first = outsideBatch(paths);
+  expect(first.deferred.size).toBe(35);
+  const second = outsideBatch(paths, first.scanAfter, [paths[0]!]);
+  expect(second.deferred.size).toBe(34);
+  expect(second.deferred.has(paths[0]!)).toBe(false);
+  expect(second.deferred.has(paths[32]!)).toBe(false);
+  const third = outsideBatch(paths, second.scanAfter);
+  expect(third.deferred.has(paths[66]!)).toBe(false);
+  expect(third.scanAfter).toBe('');
 });

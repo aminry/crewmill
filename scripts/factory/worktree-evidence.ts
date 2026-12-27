@@ -88,8 +88,11 @@ export function parseWorktrees(stdout: string): WorktreeEntry[] {
     if (current) entries.push(current);
     current = null;
   };
-  for (const raw of stdout.split('\n')) {
-    const line = raw.trimEnd();
+  // -z preserves the exact registered path (including trailing whitespace)
+  // and lock reason, without git's quoting or newline escapes.
+  const nul = stdout.includes('\0');
+  for (const raw of stdout.split(nul ? '\0' : '\n')) {
+    const line = nul ? raw : raw.trimEnd();
     if (!line) {
       finish();
       continue;
