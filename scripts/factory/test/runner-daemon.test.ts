@@ -16,6 +16,7 @@ import { once } from 'node:events';
 import { createConnection } from 'node:net';
 import { handler, diskUsage } from '../runner-daemon.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
+import { REMOTE_TURN_LIMITS } from '../runtime/standalone/remote-limits.ts';
 import {
   contentHash,
   hostSharedPath,
@@ -403,11 +404,68 @@ it('a batch isolates missing keys and accepts only poll fields from a cursor', (
   ).toEqual([
     { data: { unavailable: true } },
     { turn: { ...turn, n: 2 }, output: 0, stderr: 0, data: { missing: true } },
-    { ...cursor, data: { pid: 0, running: false, output: '', stderr: '' } },
+    {
+      ...cursor,
+      data: {
+        pid: 0,
+        running: false,
+        output: '',
+        stderr: '',
+        outputSize: 0,
+        stderrSize: 0,
+      },
+    },
   ]);
   expect(() =>
     handle({ version: 1, op: 'batch', turns: null as never }),
   ).toThrow('invalid batch');
+});
+
+it('a poll serves at most the bytes asked for and the stream sizes, and refuses a limit past the most', () => {
+  const home = realpathSync(testTempDir('chunk-'));
+  const handle = handler(home, 100);
+  const turn = { session: 'session', n: 1 };
+  const dir = join(home, 'sessions', 'session', 'turns', '1');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'pid'), '-1');
+  writeFileSync(join(dir, 'output.jsonl'), 'x'.repeat(100));
+  writeFileSync(join(dir, 'stderr.log'), 'e'.repeat(5));
+  const poll = (output: number, limit?: number) =>
+    handle({
+      version: 1,
+      op: 'poll',
+      turn,
+      output,
+      stderr: 0,
+      ...(limit === undefined ? {} : { limit }),
+    }) as Record<string, unknown>;
+  expect(poll(10, 30)).toEqual({
+    pid: 0,
+    running: false,
+    output: Buffer.from('x'.repeat(30)).toString('base64'),
+    stderr: Buffer.from('eeeee').toString('base64'),
+    outputSize: 100,
+    stderrSize: 5,
+  });
+  // Without a limit, the least a poll asks for; past the end, nothing.
+  expect(poll(0).output).toBe(Buffer.from('x'.repeat(100)).toString('base64'));
+  expect(poll(100, 30)).toMatchObject({ output: '', outputSize: 100 });
+  for (const limit of [0, 1.5, REMOTE_TURN_LIMITS.chunkMaxBytes + 1])
+    expect(() => poll(0, limit)).toThrow('invalid limit');
+  expect(
+    handle({
+      version: 1,
+      op: 'batch',
+      turns: [{ turn, output: 0, stderr: 0, limit: 2 }],
+    }),
+  ).toEqual([
+    {
+      turn,
+      output: 0,
+      stderr: 0,
+      data: expect.objectContaining({ output: 'eHg=', outputSize: 100 }),
+    },
+  ]);
 });
 
 it('a stop delivered before a delayed launch fences the key', () => {
