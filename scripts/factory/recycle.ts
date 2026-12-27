@@ -178,6 +178,7 @@ import {
 } from './decision-context.ts';
 import type { RunResult, Runner } from './runner.ts';
 import { ROLE_NAMES, sendToRole } from './send.ts';
+import { orphanProcesses } from './orphan-processes.ts';
 import { sessionWork } from './session-work.ts';
 import { eventProblem, isRetiredRole, stamp } from './schema.ts';
 import { contractDue } from './contract-priority.ts';
@@ -448,6 +449,8 @@ export interface Inspected {
 export interface Deps {
   paths: Paths;
   run: Runner;
+  /** Only the scheduled command supplies the native process reader. */
+  processRunner?: Runner;
   runtime?: AgentRuntime;
   now: () => Date;
   mode: 'off' | 'dry' | 'on';
@@ -7610,6 +7613,17 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       'lead',
       message,
     ).code === 0;
+  if (deps.processRunner)
+    orphanProcesses({
+      run: deps.processRunner,
+      runtime: runtimeOf(deps),
+      root: deps.paths.root,
+      scratch: deps.scratch,
+      now: now.getTime(),
+      armed: deps.mode === 'on',
+      out: deps.out,
+      tellLead,
+    });
   if (deps.mode === 'on') {
     const recover = recoverPull(deps.paths, deps.run, deps.now, tellLead);
     if (recoverObservedPulls(deps.paths, state, found.listed, recover, now))
