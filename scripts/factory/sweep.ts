@@ -5,8 +5,8 @@
 // folder goes only when it is a real folder of this user directly in the
 // root, nothing in it changed for 24 hours, the first four hex of no live
 // session's ID are in its name, no process has it open or names it, no live
-// session works in it, no current handover names it and it holds no git
-// checkout or mounted volume. No name pattern decides anything: being in the
+// session works in it, no current handover names it and it holds no unproven
+// checkout or mounted volume. Being in the
 // root is what makes a folder ours. Anything that cannot be read keeps the
 // folder, and evidence that cannot be read stops the whole pass.
 //
@@ -55,7 +55,13 @@ const legacyName = (name: string) =>
   name.startsWith(TASK_PROJECT.prefix + '-') ||
   LEGACY_ROLES.some((pattern) => pattern.test(name));
 
+import { readAllReviews } from './review-request.ts';
+import { factoryPaths } from './log.ts';
+import { FACTORY, PRODUCT_REPO } from './project.ts';
+import { CommitProof, checkoutProblem } from './sweep-checkout.ts';
+
 export interface SweepDeps {
+  projects?: readonly { home: string; repo: string }[];
   paths: Paths;
   run: Runner;
   runtime?: AgentRuntime;
@@ -93,6 +99,7 @@ interface State {
   /** Listed folders that were used again: the sweep stays dry. */
   held?: string[];
   armed?: boolean;
+  cursor?: string;
 }
 
 interface Evidence {
@@ -250,6 +257,7 @@ function judge(
   deps: SweepDeps,
   evidence: Evidence,
   { root, path, name }: Folder,
+  inspect?: (directory: string) => string | undefined,
 ): Tree {
   if (evidence.ids.some((id) => name.toLowerCase().includes(id)))
     return { keep: 'a live session’s ID is in its name' };
@@ -263,7 +271,7 @@ function judge(
     return { keep: 'holds a registered git worktree' };
   if (names(evidence.handovers, name))
     return { keep: 'a current handover names it' };
-  return walk(deps, root, path, deps.now().getTime() - UNCHANGED_MS);
+  return walk(deps, root, path, deps.now().getTime() - UNCHANGED_MS, inspect);
 }
 
 interface Folder {
@@ -360,13 +368,92 @@ export function sweep(deps: SweepDeps): SweepResult {
   const found: (Folder & { newest: number; size: Size })[] = [];
   const kept = new Map<string, string>();
   const reasons = new Map<string, number>();
-  for (const folder of folders(deps, deps.root)) {
-    const tree = judge(deps, evidence, folder);
+  const all = folders(deps, deps.root);
+  const proof = new CommitProof(deps.run);
+  const projects = new Set(
+    [
+      FACTORY.repo,
+      PRODUCT_REPO,
+      ...(deps.projects ?? []).map((one) => one.repo),
+    ].map((repo) => repo.toLowerCase()),
+  );
+  for (const repo of [deps.repo, ...(deps.protectedRepos ?? [])])
+    projects.add(repo);
+
+  // A name alone cannot turn somebody's notes into a retired review.
+  const reviews = new Map<string, boolean>();
+  if (all.some((one) => one.name.startsWith('review-'))) {
+    for (const home of new Set([
+      deps.paths.root,
+      ...(deps.projects ?? []).map((one) => one.home),
+    ])) {
+      try {
+        for (const row of readAllReviews(
+          factoryPaths({ FACTORY_HOME: home }),
+        )) {
+          const name = 'review-' + row.id;
+          reviews.set(
+            name,
+            !reviews.has(name) &&
+              row.status === 'finished' &&
+              !!row.verdict &&
+              typeof row.archivedAt === 'string' &&
+              ['APPROVE', 'CHANGES'].includes(row.verdict.word) &&
+              Number.isFinite(Date.parse(row.archivedAt ?? '')),
+          );
+        }
+      } catch {
+        reviews.clear();
+        break;
+      }
+    }
+  }
+  const inspect = (dir: string) =>
+    checkoutProblem(deps.run, dir, projects, proof);
+  const pending: Folder[] = [];
+  const record = (folder: Folder, tree: Tree) => {
     if ('keep' in tree) {
       kept.set(folder.path, tree.keep);
       reasons.set(tree.keep, (reasons.get(tree.keep) ?? 0) + 1);
     } else found.push({ ...folder, ...tree });
+  };
+  // Reserve the previous listing first. Rotate the remaining checkout work
+  // past dirty or unreadable folders so they cannot starve later names.
+  let cursor = state.cursor ?? '';
+  let remaining = 32;
+  const deadline = Date.now() + 60_000;
+  const previous = new Set(Object.keys(state.listed ?? {}));
+  const rank = (one: Folder) =>
+    previous.has(one.path) ? 0 : one.name > (state.cursor ?? '') ? 1 : 2;
+  for (const folder of all.sort((a, b) => rank(a) - rank(b))) {
+    const review = reviews.get(folder.name);
+    if (review === false) {
+      record(folder, { keep: 'review has not finished and archived' });
+      continue;
+    }
+    const tree = judge(deps, evidence, folder, (dir) => {
+      if (folder.name.startsWith('review-') && !review)
+        return 'review verdict or archive unavailable';
+      if (!previous.has(folder.path)) {
+        if (remaining <= 0 || Date.now() >= deadline)
+          return 'checkout deferred to next pass';
+        remaining--;
+        cursor = folder.name;
+      }
+      return inspect(dir);
+    });
+    if ('keep' in tree && tree.keep === 'commit unconfirmed')
+      pending.push(folder);
+    else record(folder, tree);
   }
+  proof.resolve();
+  for (const folder of pending)
+    record(
+      folder,
+      proof.saved.size
+        ? judge(deps, evidence, folder, inspect)
+        : { keep: 'commit unconfirmed' },
+    );
   for (const [reason, count] of reasons) deps.out(`kept ${count}: ${reason}`);
 
   const newest = new Map(found.map((one) => [one.path, one.newest]));
@@ -388,6 +475,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       `would delete ${JSON.stringify(one.path)} own ${mib(freed(one.size))}, last change ${new Date(one.newest).toISOString()}`,
     );
   const listing = (folders: typeof found) => ({
+    cursor,
     listed: Object.fromEntries(folders.map((one) => [one.path, one.newest])),
     listedAt: now.toISOString(),
   });
@@ -470,7 +558,7 @@ export function sweep(deps: SweepDeps): SweepResult {
   }
   let deleted = 0;
   for (const one of due) {
-    const tree = judge(deps, again, one);
+    const tree = judge(deps, again, one, inspect);
     if ('keep' in tree) {
       kept.set(one.path, tree.keep);
       deps.out(`kept after all ${JSON.stringify(one.path)}: ${tree.keep}`);
@@ -482,6 +570,10 @@ export function sweep(deps: SweepDeps): SweepResult {
     if (unsafe) {
       deps.out(`REFUSED: ${unsafe}; nothing more was deleted`);
       return 'refused';
+    }
+    if (tree.newest !== one.newest) {
+      kept.set(one.path, 'changed since listing');
+      continue;
     }
     try {
       rmSync(one.path, { recursive: true, force: true });

@@ -1,5 +1,5 @@
-import { readdirSync, type Stats } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, readdirSync, type Stats } from 'node:fs';
+import { basename, join } from 'node:path';
 export interface Size {
   own: number;
   linked: Map<string, { blocks: number; links: number; seen: number }>;
@@ -31,6 +31,7 @@ export function walk(
   root: string,
   top: string,
   changedSince: number,
+  inspect?: (directory: string) => string | undefined,
 ): Tree {
   const size = emptySize();
   let newest = 0;
@@ -48,7 +49,20 @@ export function walk(
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
         for (const name of readdirSync(path)) {
-          if (name === '.git') return { keep: 'holds a git checkout' };
+          if (name.toLowerCase() === '.git') {
+            if (!inspect) return { keep: 'holds a git checkout' };
+            const keep = inspect(path);
+            if (keep) return { keep };
+          }
+          // A bare store has no checkout whose files and refs we can prove.
+          if (
+            name === 'HEAD' &&
+            basename(path) !== '.git' &&
+            lstatSync(join(path, 'objects'), {
+              throwIfNoEntry: false,
+            })?.isDirectory()
+          )
+            return { keep: 'possible bare repository' };
           stack.push(join(path, name));
         }
       } else if (found.nlink < 2) size.own += found.blocks * 512;

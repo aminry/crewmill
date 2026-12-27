@@ -78,7 +78,7 @@ crewmill close-tasks [--write]    close the issues of proven tasks (dry by defau
 crewmill collect [--only github,review-tier,actions,queue-runs,deploys,paseo,slots,plan,history,backlog,desk-issues,escapes]
 crewmill config show|apply       read or update project operating settings
 crewmill contract-runs [--write] [--lane queue|pulls]  run each other project's contract suite on the factory's merge-queue drafts, pull requests and base branch, and post a pass or fail status per project (runs only with --write and contract-runs.on in the factory home; contract-runs/tick.sh passes --write, which starts a pulls pass apart when one is due and runs the queue lane)
-crewmill contract local [--project <id>] [--ref <factory ref>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps a failed suite's clones
+crewmill contract local [--project <id>] [--ref <factory ref>] [--project-ref <project SHA>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps only the logs
 crewmill cost rounds <first> <last>        CHANGES rate, verdicts per pull request and new/repeat/miss findings, beside the days before one-round reviews
 crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)
 crewmill cost reviews <first UTC day> <last UTC day>
@@ -2511,7 +2511,13 @@ Elsewhere it labels apparent bytes, and an unavailable measurement is marked exp
 The measurements are for diagnosis only.
 
 `crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root.
-A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a git checkout, a registered worktree or a mounted volume, or anything in it cannot be read.
+A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.
+Each pass takes up to 32 new checkouts in rotation, in addition to rechecking the previous listing.
+The sweep first checks the files, stash, linked worktrees and commits against origin tracking branches without fetching.
+It asks GitHub about remaining commits in one batch of at most 40 when both quotas have room above the shared floor.
+A clean two-parent merge also qualifies when Git reproduces its exact tree and both parents are saved.
+It keeps the folder on uncertain evidence.
+Only an archived review with a posted verdict can leave disposable files alongside its checkouts in a review folder.
 A live session is one on the roster, or one Paseo lists as anything but closed.
 When Paseo, the roster, `lsof`, `ps`, git or the handovers cannot be read, or Paseo lists no session at all, the pass deletes nothing and runs again an hour later.
 

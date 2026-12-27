@@ -6,11 +6,8 @@
 // clones in a folder of its own in the scratch root: the factory at the
 // commit, fetched from the checkout the command runs in, and each enabled
 // project at its default branch, fetched from its installation checkout's
-// origin (installationTargets). It posts no status and sends nothing. A suite
-// that passes leaves only its log; one that fails keeps its clones, whose path
-// it prints, to look into and rerun, until a later run finds them unchanged
-// for a day and removes them (the scratch sweep keeps a folder that holds a
-// checkout).
+// origin (installationTargets). It posts no status and sends nothing.
+// Each run leaves its logs and removes only its own clones.
 //
 // Each suite runs in the installation's contract turn (takeTurn), on the
 // pulls lane's terms: never ahead of a queue draft's claim, so a builder's run
@@ -18,14 +15,7 @@
 // the pulls lane it waits for the turn. The turn's lock, made and removed in
 // the factory project's home, is the only thing it writes outside the scratch
 // root.
-import {
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   runSuite,
@@ -41,9 +31,6 @@ const FETCH_TIMEOUT_MS = 5 * 60_000;
 const SHA = /^[0-9a-f]{40}$/;
 /** The prefix of each run's folder in the scratch root. */
 export const LOCAL_RUN_PREFIX = 'contract-local-';
-/** An earlier run's folder unchanged for this long is removed by the next run. */
-export const LOCAL_RUN_KEPT_MS = 24 * 60 * 60_000;
-
 /** The installation's contract turn, for one suite at a time on the host. */
 export interface LocalTurn {
   /** The turn's release, or null while another run has it or claimed it. */
@@ -75,13 +62,38 @@ export interface LocalRunDeps {
   /** The installation's contract turn; none where no contract runs are. */
   turn?: LocalTurn;
   now: () => number;
-  /** This user, whose earlier run folders alone are removed. */
-  uid: number;
+  projectRef?: string;
   pace?: StartPace;
 }
 
+// Give libuv a poll between synchronous work and the next project so a
+// signal delivered during a child process can reach the JS listener.
+const drainSignals = () =>
+  new Promise<void>((done) => setImmediate(() => setImmediate(done)));
+
 /** Runs every target's suite; 0 when all passed, 1 when one failed, 2 for a bad ref. */
-export function contractLocal(deps: LocalRunDeps): number {
+export async function contractLocal(deps: LocalRunDeps): Promise<number> {
+  // Synchronous children defer signal callbacks until Node regains control.
+  // Let the current step return before removing its working directory.
+  let interrupted = 0;
+  const interrupt = () => {
+    interrupted = 130;
+  };
+  const terminate = () => {
+    interrupted = 143;
+  };
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', terminate);
+  try {
+    const code = await runLocal(deps, () => interrupted);
+    return interrupted || code;
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', terminate);
+  }
+}
+
+async function runLocal(deps: LocalRunDeps, interrupted: () => number) {
   const { run, out, checkout } = deps;
   const resolved = run(
     'git',
@@ -124,11 +136,6 @@ export function contractLocal(deps: LocalRunDeps): number {
       );
   }
   mkdirSync(deps.scratch, { recursive: true });
-  const removed = removeEarlierRuns(deps);
-  if (removed)
-    out(
-      `contract local: removed ${removed} earlier run folder${removed === 1 ? '' : 's'} unchanged for a day`,
-    );
   const folder = mkdtempSync(join(deps.scratch, LOCAL_RUN_PREFIX));
   out(`contract local: factory ${sha} in ${folder}`);
   let failures = 0;
@@ -137,37 +144,40 @@ export function contractLocal(deps: LocalRunDeps): number {
     const dir = join(folder, `p${number}`);
     const log = join(folder, `p${number}.log`);
     const name = `${target.context} (${id})`;
-    const release = waitForTurn(deps);
+    const release = await waitForTurn(deps, interrupted);
     if (!release) {
+      if (interrupted()) return interrupted();
       failures += 1;
       out(
         `${name}: not run, the installation's contract runs kept the turn for ${Math.round(deps.turn!.maxWaitMs / 60_000)} minutes; run it again later`,
       );
       continue;
     }
-    const lines = [
-      `${target.context} (${id}) at factory ${sha} from ${checkout}`,
-    ];
+    const note = (line: string) =>
+      appendFileSync(log, line + '\n', { mode: 0o600 });
     let outcome: SuiteOutcome;
     try {
-      outcome = runProject(deps, sha, target.url, dir, (line) =>
-        lines.push(line),
+      note(`${target.context} (${id}) at factory ${sha} from ${checkout}`);
+      outcome = runProject(deps, sha, target.url, dir, id, note);
+      note(
+        `result: ${outcome.state}${outcome.state === 'failed' ? ', ' + outcome.reason : ''}`,
       );
     } finally {
-      release();
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      } finally {
+        release();
+      }
     }
-    lines.push(
-      `result: ${outcome.state}${outcome.state === 'failed' ? `, ${outcome.reason}` : ''}`,
-    );
-    writeFileSync(log, lines.join('\n') + '\n', { mode: 0o600 });
+    await drainSignals();
+    if (interrupted()) return interrupted();
     if (outcome.state === 'passed') {
-      rmSync(dir, { recursive: true, force: true });
       out(`${name}: passed, log ${log}`);
       continue;
     }
     failures += 1;
     out(
-      `${name}: failed, ${outcome.reason}${outcome.test ? `: ${outcome.test}` : ''}${outcome.starved ? ` (${outcome.starved}: run it again on a quieter host)` : ''}; clones kept in ${dir}, log ${log}`,
+      `${name}: failed, ${outcome.reason}${outcome.test ? `: ${outcome.test}` : ''}${outcome.starved ? ` (${outcome.starved}: run it again on a quieter host)` : ''}; log ${log}`,
     );
   }
   return failures ? 1 : 0;
@@ -177,7 +187,10 @@ export function contractLocal(deps: LocalRunDeps): number {
  * The turn's release once the installation's contract runs leave it free, a
  * no-op where there is no turn, or null when it stayed taken past maxWaitMs.
  */
-function waitForTurn(deps: LocalRunDeps): (() => void) | null {
+async function waitForTurn(
+  deps: LocalRunDeps,
+  interrupted: () => number,
+): Promise<(() => void) | null> {
   const { turn } = deps;
   if (!turn) return () => undefined;
   const start = deps.now();
@@ -190,46 +203,9 @@ function waitForTurn(deps: LocalRunDeps): (() => void) | null {
       );
     if (deps.now() - start >= turn.maxWaitMs) return null;
     turn.sleep(turn.retryMs);
+    await drainSignals();
+    if (interrupted()) return null;
   }
-}
-
-/** The newest change in a folder and the two levels below it, not following links. */
-function newestChange(path: string, depth: number): number {
-  const found = lstatSync(path);
-  let newest = found.mtimeMs;
-  if (depth && found.isDirectory() && !found.isSymbolicLink())
-    for (const name of readdirSync(path))
-      newest = Math.max(newest, newestChange(join(path, name), depth - 1));
-  return newest;
-}
-
-/**
- * Removes this user's earlier run folders that nothing changed for
- * LOCAL_RUN_KEPT_MS: a failed suite's clones, with their installed packages,
- * which the scratch sweep never removes since they hold a checkout. A folder
- * that cannot be read stays. Returns how many went.
- */
-function removeEarlierRuns(deps: LocalRunDeps): number {
-  let removed = 0;
-  for (const name of readdirSync(deps.scratch)) {
-    if (!name.startsWith(LOCAL_RUN_PREFIX)) continue;
-    const path = join(deps.scratch, name);
-    try {
-      const found = lstatSync(path);
-      if (
-        !found.isDirectory() ||
-        found.isSymbolicLink() ||
-        found.uid !== deps.uid ||
-        deps.now() - newestChange(path, 3) < LOCAL_RUN_KEPT_MS
-      )
-        continue;
-      rmSync(path, { recursive: true, force: true });
-      removed += 1;
-    } catch {
-      // Unreadable or gone meanwhile: left as it is.
-    }
-  }
-  return removed;
 }
 
 /** Clones the factory commit and the project into `dir` and runs the suite. */
@@ -238,6 +214,7 @@ function runProject(
   sha: string,
   url: string,
   dir: string,
+  id: string,
   note: (line: string) => void,
 ): SuiteOutcome {
   mkdirSync(dir, { recursive: true });
@@ -251,10 +228,15 @@ function runProject(
     return result;
   };
   const git = (args: string[]) =>
-    step(`git ${args.join(' ')}`, 'git', args, {
-      timeoutMs: FETCH_TIMEOUT_MS,
-      env: deps.gitEnv,
-    });
+    step(
+      `git ${args.map((arg) => (arg === url ? '<project origin>' : arg)).join(' ')}`,
+      'git',
+      args,
+      {
+        timeoutMs: FETCH_TIMEOUT_MS,
+        env: deps.gitEnv,
+      },
+    );
   const factory = join(dir, 'factory');
   const product = join(dir, 'product');
   if (
@@ -278,8 +260,23 @@ function runProject(
     git(['clone', '--quiet', '--depth=1', '--no-tags', '--', url, product]).code
   )
     return { state: 'failed', reason: 'the project cannot be cloned' };
+  if (
+    deps.projectRef &&
+    (git(['-C', product, 'fetch', '--depth=1', 'origin', deps.projectRef])
+      .code ||
+      git(['-C', product, 'checkout', '--detach', deps.projectRef]).code)
+  )
+    return {
+      state: 'failed',
+      reason: 'the project commit cannot be checked out',
+    };
   const head = git(['-C', product, 'rev-parse', 'HEAD']).stdout.trim();
+  if (!SHA.test(head))
+    return { state: 'failed', reason: 'the project commit cannot be read' };
   note(`project at ${head}`);
+  note(
+    `rerun: crewmill contract local --project ${id} --ref ${sha} --project-ref ${head}`,
+  );
   return runSuite(step, {
     dir,
     factory,
