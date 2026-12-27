@@ -4,7 +4,7 @@
 // request handler), the "SSH connection" to it fails while `down` is set, and
 // each watch tick runs the probe and the routed notices as the watch job does,
 // against a Paseo stand-in that lists the lead and takes its messages.
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
@@ -20,6 +20,7 @@ import {
 } from '../runtime/standalone/host-answers.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
+import { RunnerRefusal } from '../runtime/standalone/ssh.ts';
 import { Supervisor } from '../runtime/standalone/supervisor.ts';
 import { remoteSessionsCheck } from '../setup/remote-sessions.ts';
 import {
@@ -89,7 +90,7 @@ function setup() {
 echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"result":"done"}'
 `,
   );
-  const host = { down: false };
+  const host = { down: false, refuse: false };
   let now = at(0);
   const said: string[] = [];
   const supervisor = new Supervisor({
@@ -100,6 +101,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
     command: () => cli,
     remoteCall: () => (request) => {
       if (host.down) throw Error('runner connection failed');
+      if (host.refuse) throw new RunnerRefusal('runner refused request');
       return runner(request);
     },
   });
@@ -179,6 +181,43 @@ describe('the supervisor keeps when each listed host answered', () => {
       'host build-1: runner connection failed',
       'host build-1 answers again',
     ]);
+  });
+
+  test('a runner that refuses still answers', () => {
+    const t = setup();
+    t.start();
+    t.tick(0);
+    t.host.refuse = true;
+    t.tick(2);
+    expect(readHostAnswers(t.home)).toEqual({
+      'build-1': { checkedAt: iso(2), answeredAt: iso(2) },
+    });
+  });
+
+  test('an answers file that cannot be read is written afresh, and the watch keeps its marks meanwhile', () => {
+    const t = setup();
+    t.start();
+    t.tick(0);
+    writeFileSync(hostAnswersPath(t.home), '{');
+    const read = hostWatch({
+      home: t.home,
+      root: t.watchRoot,
+      now: at(1),
+      persist: true,
+      env: t.env,
+    });
+    expect(read).toEqual({ lines: [], incomplete: true });
+    const fresh = setup();
+    mkdirSync(join(fresh.home, 'hosts'));
+    writeFileSync(hostAnswersPath(fresh.home), '{');
+    fresh.start();
+    fresh.tick(1);
+    expect(
+      fresh.said.filter((line) => line.startsWith('host answers unreadable: ')),
+    ).toHaveLength(1);
+    expect(readHostAnswers(fresh.home)).toEqual({
+      'build-1': { checkedAt: iso(1), answeredAt: iso(1) },
+    });
   });
 
   test('a host with no turn is not called and keeps its reading; a host no longer listed is dropped', async () => {
@@ -281,6 +320,20 @@ describe('the watch tells the lead about a host that stops answering', () => {
     expect(
       t.tick(30, { supervisor: false, team: 'another-team' }).lines,
     ).toEqual([]);
+  });
+
+  test('a session with no team label counts for every project, and a record that cannot be read for none', () => {
+    const t = setup();
+    const unlabelled = t.start();
+    t.store.update(unlabelled, (record) => ({ ...record, labels: {} }));
+    t.tick(0);
+    t.host.down = true;
+    t.tick(1);
+    writeFileSync(
+      join(t.home, 'sessions', '00000000-0000-4000-8000-000000000000.json'),
+      '{',
+    );
+    expect(t.tick(6).lines).toEqual([down(6, 1)]);
   });
 
   test("the lead's manual read writes nothing", () => {

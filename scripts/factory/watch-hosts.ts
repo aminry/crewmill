@@ -113,7 +113,8 @@ const waitsOnHost = (record: SessionRecord) =>
 
 /**
  * This project's turns on each remote host. A session without a `team`
- * label is counted for every project, since no one else would be told.
+ * label is counted for every project, since no one else would be told; a
+ * record that cannot be read counts for none.
  */
 export function remoteTurns(
   home: string,
@@ -123,7 +124,13 @@ export function remoteTurns(
   const store = createSessionStore({ home, env });
   const counts = new Map<string, number>();
   for (const id of store.ids()) {
-    const record = store.read(id);
+    let record: SessionRecord;
+    try {
+      record = store.read(id);
+    } catch {
+      // One record that cannot be read leaves the others' count; the doctor names it.
+      continue;
+    }
     const host = hostOf(record);
     if (host === LOCAL_HOST || !waitsOnHost(record)) continue;
     if (team && record.labels?.team && record.labels.team !== team) continue;
