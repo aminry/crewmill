@@ -1211,7 +1211,7 @@ export class Supervisor {
         variables,
         turnVariables,
         files: [
-          { path: mcpConfigPath, text: mcpConfigText(role) },
+          { path: mcpConfigPath, text: mcpConfigText(role, adapter.provider) },
           { path: stdin, text },
         ],
         stdin,

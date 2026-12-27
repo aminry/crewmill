@@ -177,6 +177,6 @@ export function roleConfig(file: RolesFile, role: string): RoleConfig {
   };
 }
 
-/** The `--mcp-config` file's text for a role: only its servers. */
-export const mcpConfigText = (config: RoleConfig) =>
-  `${JSON.stringify({ mcpServers: config.mcpServers }, null, 2)}\n`;
+/** The role's servers and, for Gemini's system settings, its tool credential block. */
+export const mcpConfigText = (config: RoleConfig, provider?: string) =>
+  `${JSON.stringify({ mcpServers: config.mcpServers, ...(provider === 'gemini' ? { security: { environmentVariableRedaction: { enabled: true, blocked: ['GEMINI_API_KEY'] } } } : {}) }, null, 2)}\n`;

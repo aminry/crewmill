@@ -20,9 +20,14 @@ export function geminiHome(home = homedir()) {
 }
 
 // Only the turn host asks for the password. Probes check item metadata.
-function lookup(home: string, reveal: boolean): string | null {
-  if (platform() === 'darwin') {
-    const result = spawnSync(
+function lookup(
+  home: string,
+  reveal: boolean,
+  os: NodeJS.Platform,
+  run: typeof spawnSync,
+): string | null {
+  if (os === 'darwin') {
+    const result = run(
       '/usr/bin/security',
       [
         'find-generic-password',
@@ -59,22 +64,30 @@ function lookup(home: string, reveal: boolean): string | null {
   }
 }
 
-export function geminiKeyPresent(home = homedir()): boolean {
+export function geminiKeyPresent(
+  home = homedir(),
+  os = platform(),
+  run = spawnSync,
+): boolean {
   try {
-    return lookup(home, false) !== null;
+    return lookup(home, false, os, run) !== null;
   } catch {
     return false;
   }
 }
 
-export function geminiCredentials(home = homedir()) {
+export function geminiCredentials(
+  home = homedir(),
+  os = platform(),
+  run = spawnSync,
+) {
   let key;
   try {
-    key = lookup(home, true);
+    key = lookup(home, true, os, run);
   } catch {
     // A file or Keychain error can include sensitive details.
   }
   if (!key || /[\s\0]/.test(key))
-    throw new Error('Gemini API key unavailable. Run ' + storeGeminiKey);
+    return { error: 'Gemini API key unavailable. Run ' + storeGeminiKey };
   return { GEMINI_CLI_HOME: geminiHome(home), GEMINI_API_KEY: key };
 }

@@ -1376,6 +1376,10 @@ Everything it knows is in the installation home:
   On macOS run `security add-generic-password -U -s crewmill-gemini -a gemini -w` and enter the key at the password prompt.
   On Linux run `systemd-ask-password "Gemini API key" | (umask 077 && cat > ~/.crewmill-gemini-key)` and enter the key at the prompt.
   The host reads the key for each Gemini turn and sets `GEMINI_API_KEY` and a dedicated `GEMINI_CLI_HOME` (`~/.crewmill-gemini`) for that CLI.
+  A Keychain presence check sees the item metadata only.
+  If the turn host cannot read the password, it holds the session until resume.
+  The detached Gemini turn filters both streams across supervisor restarts and allows 250 ms for remaining output after CLI exit if a tool keeps its pipes open.
+  Its system settings block the key from shell tools.
   A quota refusal marks the Gemini account limited for the normal fallback interval.
 - A Gemini CLI turn loads no extension and starts only the servers its role names, as the role's file defines them (system settings outrank the operator's user settings and the workspace's), and the adapter refuses a role server key the CLI's own server settings do not take, and a server named `mcp` (the name the CLI gives the operator's `mcp.serverCommand`).
   The role's file replaces the operator's own system settings and the system defaults beside them, so while either file is there (`/Library/Application Support/GeminiCli/` on macOS, or `GEMINI_CLI_SYSTEM_SETTINGS_PATH`) the adapter runs no Gemini CLI turn, as Antigravity's MCP check does; system defaults the operator names with `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` stay with every turn.

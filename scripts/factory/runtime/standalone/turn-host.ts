@@ -11,8 +11,8 @@
 // its pid, checked against its command line.
 import type { FolderReading, Removal } from '../../runner-folders.ts';
 import { execFileSync, spawn } from 'node:child_process';
-import { createInterface } from 'node:readline';
-import { closeSync, openSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { closeSync, openSync } from 'node:fs';
 import { geminiCredentials } from './gemini-key.ts';
 import { join } from 'node:path';
 import { processStart } from '../../lock.ts';
@@ -406,11 +406,19 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
         ...hostEnvironment(adapter(launch.provider), base, launch.variables),
         ...launch.turnVariables,
       };
-      const key =
-        launch.provider === 'gemini' ? geminiCredentials(base.HOME) : undefined;
-      if (key) {
+      let command = launch.command;
+      let args = [...launch.args];
+      if (launch.provider === 'gemini') {
+        const credentials = geminiCredentials(base.HOME);
+        if (credentials.error) return { error: credentials.error };
         delete env.GOOGLE_API_KEY;
-        Object.assign(env, key);
+        Object.assign(env, credentials);
+        args = [
+          fileURLToPath(new URL('./gemini-turn.ts', import.meta.url)),
+          command,
+          ...args,
+        ];
+        command = process.execPath;
       }
       for (const file of launch.files) writeWhole(file.path, file.text);
       // Every descriptor opened is closed, and nothing after the spawn
@@ -438,43 +446,19 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
         throw error;
       }
       try {
-        const child = spawn(launch.command, [...launch.args], {
+        const child = spawn(command, args, {
           cwd: launch.cwd,
           env,
           detached: true,
-          stdio: key ? [input, 'pipe', 'pipe'] : [input, output, errors],
+          stdio: [input, output, errors],
         });
         child.on('error', () => {});
         child.unref();
         if (!child.pid) return { error: '' };
         const pid = child.pid;
-        if (key) {
-          // Buffer a line across pipe chunks before persisting either stream.
-          for (const [stream, fd] of [
-            [child.stdout!, output],
-            [child.stderr!, errors],
-          ] as const) {
-            open.splice(open.indexOf(fd), 1);
-            const lines = createInterface({
-              input: stream,
-              crlfDelay: Infinity,
-            });
-            lines.on('line', (line) => {
-              try {
-                writeFileSync(
-                  fd,
-                  line.replaceAll(key.GEMINI_API_KEY, '[redacted]') + '\n',
-                );
-              } catch {
-                child.kill();
-              }
-            });
-            lines.once('close', () => closeSync(fd));
-          }
-        }
-        if (options.waitForExit || key) {
+        if (options.waitForExit) {
           children.set(pid, launch.session);
-          child.once(key ? 'close' : 'exit', () => children.delete(pid));
+          child.once('exit', () => children.delete(pid));
         }
         seen.add(pid);
         return { pid };
