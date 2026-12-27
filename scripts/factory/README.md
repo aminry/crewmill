@@ -2612,7 +2612,10 @@ Ignored files go with a removed worktree, as with every `git worktree remove`.
 On a standalone installation with runners, the daily workspace pass lists each host separately.
 For a recorded runner worktree, the pass checks the roster, recycle holds and sessions, including successors working inside the folder.
 It waits until the records and archived sessions are at least 48 hours old and lists a clean worktree twice with the same branch and commit before retrying archive.
-The runner checks for active turns, open files and changes again at removal.
+The runner checks the expected branch and commit or the expected absence again at removal, along with active turns, open files and changes.
+It queues removal with worktree creation and disables the repository's filesystem monitor for cleanup.
+Worktree removal alone requires request version 2.
+During a rolling upgrade, a version mismatch keeps the worktree for a later pass.
 Dirty work stays on the runner until committed or discarded.
 If removal succeeded but its reply was lost, two matching listings of the missing folder let the runtime settle the workspace and its archived sessions.
 The pass lists clean linked worktrees without an owner and unused scratch folders unchanged for at least 24 hours.

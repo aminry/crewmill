@@ -4,6 +4,12 @@
 // a worktree with `git worktree remove` only when it is clean, never with
 // `--force`, and keeps a dirty one with the reason, so no uncommitted work is
 // lost. A workspace record is `<home>/workspaces/<id>.json`.
+import {
+  cleanupStatus,
+  cleanupGit,
+  worktreeIdentity,
+  type ExpectedWorktree,
+} from '../../worktree-evidence.ts';
 import { ID } from '../../projects.ts';
 import { issueFetchGrant } from '../../relay/git-probe.ts';
 import type { TurnHost } from './turn-host.ts';
@@ -298,7 +304,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
      * `git status` shows nothing to commit; a dirty one stays, and the reason
      * is recorded and returned. A local folder is never removed.
      */
-    archive(id: string): ArchiveOutcome {
+    archive(id: string, expected?: ExpectedWorktree): ArchiveOutcome {
       const record = store.read(id);
       if (record.archivedAt)
         return { removed: record.isolation === 'worktree' };
@@ -319,9 +325,25 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
         if (!remote.remove) throw Error('runner cannot remove worktrees');
         let why: string;
         try {
+          const repository = record.repository!;
+          if (!expected) {
+            const listing = remote.git(repository, [
+              'worktree',
+              'list',
+              '--porcelain',
+            ]);
+            if (listing.code) throw Error('runner listing failed');
+            expected = worktreeIdentity(listing.stdout, repository, record.cwd);
+          }
+          if (
+            expected !== 'missing' &&
+            expected.branch !== 'refs/heads/' + record.branch
+          )
+            throw Error('runner branch changed');
           const outcome = remote.remove({
+            expected,
             path: record.cwd,
-            repository: record.repository!,
+            repository,
           });
           if (outcome !== 'dirty') {
             save({ ...record, archivedAt: now().toISOString() });
@@ -341,18 +363,20 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
         save({ ...record, archivedAt: now().toISOString() });
         return { removed: true };
       }
-      const status = git(record.cwd, [
-        'status',
-        '--porcelain=v1',
-        '--untracked-files=all',
-      ]);
+      const status = git(record.cwd, cleanupStatus());
       const changed = status.split('\n').filter((line) => line.trim()).length;
       if (changed) {
         const reason = `the worktree ${record.cwd} has ${changed} uncommitted ${changed === 1 ? 'change' : 'changes'}; commit or discard them, then archive again`;
         save({ ...record, kept: { at: now().toISOString(), reason } });
         return { removed: false, reason };
       }
-      git(record.repository!, ['worktree', 'remove', '--', record.cwd]);
+      git(record.repository!, [
+        ...cleanupGit,
+        'worktree',
+        'remove',
+        '--',
+        record.cwd,
+      ]);
       save({ ...record, archivedAt: now().toISOString() });
       return { removed: true };
     },
