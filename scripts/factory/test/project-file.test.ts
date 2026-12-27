@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { rmSync, symlinkSync } from 'node:fs';
+import { rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, test, vi } from 'vitest';
@@ -1869,6 +1869,44 @@ test('mainSafety.suiteRoots accepts folder roots and refuses bad suite names and
     expect(withRoots(bad), JSON.stringify(bad)).toThrow();
 });
 
+test('validate reports evidence only for the checkout selected by the project home', () => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  config.mainHealth = {
+    evidenceJob: 'Coverage',
+    checkSteps: [],
+    sources: { push: { evidenceJob: 'Push evidence' } },
+  };
+  const checkout = projectFixture(
+    testTempDir('health-cli-'),
+    stringify(config),
+  );
+  const home = testTempDir('health-state-');
+  const run = {
+    source: 'push',
+    id: 123,
+    created: new Date().toISOString(),
+    conclusion: 'failure',
+    evidence: { job: 'Push evidence', result: 'skipped' },
+  };
+  writeFileSync(
+    join(home, 'main-health.json'),
+    JSON.stringify({ records: [], reasons: [], signals: [run] }),
+  );
+  const validate = (product: string) =>
+    spawnSync(process.execPath, [cliPath, 'validate', checkout], {
+      encoding: 'utf8',
+      env: { ...process.env, FACTORY_HOME: home, FACTORY_PRODUCT_DIR: product },
+    });
+  const result = validate(checkout);
+  expect(result.status).toBe(0);
+  expect(result.stderr).toContain(
+    'mainHealth.sources.push.evidenceJob "Push evidence" was skipped in run 123',
+  );
+  const other = validate(testTempDir('another-checkout-'));
+  expect(other.status).toBe(0);
+  expect(other.stderr).not.toContain('run 123');
+});
+
 test('main health warns about missing push and configured queue sources without rejecting the file', () => {
   const config = parse(defaultProjectYaml()) as ProjectFile;
   config.landing = {
@@ -1887,6 +1925,10 @@ test('main health warns about missing push and configured queue sources without 
   config.landing = { queue: { engine: 'none' } };
   delete config.mainHealth.sources.queue;
   expect(warnings()).toEqual([]);
+  delete config.landing;
+  expect(warnings().join(' ')).toContain(
+    'mainHealth.sources.queue.evidenceJob',
+  );
 });
 
 test('mainHealth.sources names a failure list job for main push runs and queue drafts only', async () => {

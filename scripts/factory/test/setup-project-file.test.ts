@@ -781,6 +781,39 @@ describe('project and project-file setup steps', () => {
     expect(h.out).toContain("    checks: build (on main's head)");
   });
 
+  test('doctor reads failure lists in the selected project home when installation state is shared', async () => {
+    const file =
+      SOLO_FILE +
+      '\nmainHealth:\n  evidenceJob: Coverage\n  checkSteps: []\n  sources:\n    push: {evidenceJob: Evidence}\n';
+    const gh = mockGitHub({ files: { '.factory/project.yml': file } });
+    const h = harness(gh.run);
+    const project = testTempDir('doctor-health-');
+    h.deps.env.FACTORY_HOME = project;
+    writeFileSync(
+      setupStatePath(h.home),
+      JSON.stringify({ version: 1, answers: { repo: REPO }, completed: [] }),
+    );
+    for (const [home, id] of [
+      [project, 101],
+      [h.home, 202],
+    ] as const) {
+      const run = {
+        source: 'push',
+        id,
+        conclusion: 'failure',
+        created: new Date().toISOString(),
+        evidence: { job: 'Evidence', result: 'missing' },
+      };
+      writeFileSync(
+        join(home, 'main-health.json'),
+        JSON.stringify({ records: [], reasons: [], signals: [run] }),
+      );
+    }
+    expect(await runDoctorSteps(h.deps)).toBe(0);
+    expect(h.out.join('\n')).toContain('Evidence" was missing in run 101');
+    expect(h.out.join('\n')).not.toContain('run 202');
+  });
+
   test('doctor reports absent main health sources while passing the project file check', async () => {
     const file =
       SOLO_FILE.replace('engine: none', 'engine: github') +

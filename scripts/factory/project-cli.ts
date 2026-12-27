@@ -90,7 +90,11 @@ switch (process.argv[2]) {
         unknownFields: 'reject',
         warnDeprecations: true,
       });
-      if (mainHealth?.sources && process.env.FACTORY_HOME) {
+      if (
+        mainHealth?.sources &&
+        process.env.FACTORY_HOME &&
+        resolve(checkout) === PRODUCT_DIR
+      ) {
         const { signalWarnings } = await import('./main-health-state.ts');
         for (const message of signalWarnings(
           process.env.FACTORY_HOME,

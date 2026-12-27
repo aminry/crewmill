@@ -170,7 +170,7 @@ export interface SignalRecord extends SignalRun {
   /** A completed evidence check can name no tests even when correctly wired. */
   evidence?: {
     job: string;
-    result: 'missing' | 'skipped' | 'no marker' | 'logged';
+    result: 'missing' | 'skipped' | 'no marker' | 'invalid list' | 'logged';
   };
   /** A queue draft's member pull requests. */
   pulls?: DraftPull[];

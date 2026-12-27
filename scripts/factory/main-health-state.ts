@@ -58,17 +58,20 @@ export function signalWarnings(
       .find(
         (run) =>
           run.source === source &&
-          run.conclusion === 'failure' &&
+          (run.conclusion === 'failure' ||
+            (source === 'queue' && run.conclusion === 'cancelled')) &&
           run.evidence?.job === job &&
           Date.parse(run.created) > floor,
       );
     if (!latest?.evidence || latest.evidence.result === 'logged') continue;
     const problem =
-      latest.evidence.result === 'no marker'
-        ? 'logged no valid MAIN_SAFETY_SPECS line'
-        : 'was ' + latest.evidence.result;
+      latest.evidence.result === 'invalid list'
+        ? 'logged a MAIN_SAFETY_SPECS list with no recognized tests'
+        : latest.evidence.result === 'no marker'
+          ? 'logged no valid MAIN_SAFETY_SPECS line'
+          : 'was ' + latest.evidence.result;
     warnings.push(
-      `mainHealth.sources.${source}.evidenceJob "${job}" ${problem} in failed run ${latest.id}`,
+      `mainHealth.sources.${source}.evidenceJob "${job}" ${problem} in run ${latest.id} (${latest.conclusion})`,
     );
   }
   return warnings;

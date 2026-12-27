@@ -742,7 +742,7 @@ export function healthGitHub(
     evidenceJob: string,
     listed: readonly Job[],
   ):
-    | { tests: FailedTest[] }
+    | { tests: FailedTest[]; invalidList: boolean }
     | 'unread'
     | 'none'
     | 'missing'
@@ -791,6 +791,7 @@ export function healthGitHub(
             ? latest <= 1
             : browser.attempt === latest));
     return {
+      invalidList: !marker.whole && !marker.tests.length,
       tests: current
         ? [...marker.tests.filter((test) => !test.project), ...browser.tests!]
         : marker.tests,
@@ -931,7 +932,12 @@ export function healthGitHub(
     if (listed === 'none') return { ...empty, ...passed };
     empty.evidence = {
       job: source.evidenceJob,
-      result: typeof listed === 'string' ? listed : 'logged',
+      result:
+        typeof listed === 'string'
+          ? listed
+          : listed.invalidList
+            ? 'invalid list'
+            : 'logged',
     };
     // A run the Actions budget or artifact quota stopped names nothing. It is
     // judged only once it names a test: most cancelled drafts name none.

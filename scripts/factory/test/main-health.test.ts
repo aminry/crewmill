@@ -4874,8 +4874,11 @@ describe('GitHub evidence of main push runs and queue drafts (issue 19)', () => 
 
   test('a failed draft warns about missing evidence until a valid empty list is logged', () => {
     const root = testTempDir('source-warnings-');
-    const run = runOf(6, { source: 'queue' });
-    const check = (answer: (args: string[]) => RunResult | undefined) => {
+    const check = (
+      answer: (args: string[]) => RunResult | undefined,
+      conclusion = 'failure',
+    ) => {
+      const run = runOf(6, { source: 'queue', conclusion });
       const record = github(answer).signal!(run);
       writeFileSync(
         join(root, 'main-health.json'),
@@ -4907,6 +4910,17 @@ describe('GitHub evidence of main push runs and queue drafts (issue 19)', () => 
           : list(args),
       ).join(),
     ).toContain('skipped');
+    expect(
+      check(
+        failedRun(6, {
+          logged: [{ ...unit, project: 'invalid' }],
+          job: 'Queue failure list',
+        }),
+      ).join(),
+    ).toContain('no recognized tests');
+    expect(check(failedRun(6, { logged: [] }), 'cancelled').join()).toContain(
+      'missing',
+    );
     expect(check(list)).toEqual([]);
   });
 
@@ -5133,6 +5147,29 @@ else process.exit(1);
         ),
     };
   }
+
+  test('status reports the failed evidence job and source from the watch snapshot', () => {
+    const f = factory(fakeGh, {
+      sources: { queue: { evidenceJob: 'Draft evidence' } },
+    });
+    const signal = {
+      source: 'queue',
+      id: 123,
+      created: new Date().toISOString(),
+      conclusion: 'failure',
+      evidence: { job: 'Draft evidence', result: 'no marker' },
+    };
+    writeFileSync(
+      join(f.home, 'main-health.json'),
+      JSON.stringify({ records: [], reasons: [], signals: [signal] }),
+    );
+    const status = f.run('status');
+    expect(status.status).toBe(0);
+    expect(status.stdout).toContain(
+      'mainHealth.sources.queue.evidenceJob "Draft evidence" logged no valid MAIN_SAFETY_SPECS line in run 123',
+    );
+    expect(status.stdout).toContain('mainHealth.sources.push.evidenceJob');
+  });
 
   test('the watch tick records the red, and status and the watch report it', () => {
     const f = factory();

@@ -17,6 +17,7 @@ import { FACTORY_WATCH_KINDS } from './watch-routes.ts';
 import {
   GITHUB_ACTIONS_APP_ID,
   factoryLandingQueue,
+  productLandingQueue,
   withProjectDefaults,
   type ProjectFileInput,
 } from './project-defaults.ts';
@@ -321,11 +322,7 @@ function checkProjectConfig(
       warnings.push(
         'Main health reads no base branch pushes. Add mainHealth.sources.push.evidenceJob.',
       );
-    if (
-      !sources?.queue &&
-      (config.product.mergeQueue ||
-        (config.landing && config.landing.queue.engine !== 'none'))
-    )
+    if (!sources?.queue && productLandingQueue(config).engine !== 'none')
       warnings.push(
         'Main health reads no merge queue drafts. Add mainHealth.sources.queue.evidenceJob.',
       );

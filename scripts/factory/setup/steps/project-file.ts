@@ -670,7 +670,11 @@ export function inspectProjectFile(
     return facts;
   }
   if (base.state === 'file') {
-    facts.existing = existingFile(base, repository, context.home);
+    facts.existing = existingFile(
+      base,
+      repository,
+      context.env.FACTORY_HOME || context.home,
+    );
     return facts;
   }
   const pull = readOnboardingPull(context, repository);
