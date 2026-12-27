@@ -2397,3 +2397,28 @@ A folder without a builder `handover/` directory is refused, so a wrong path nev
 `backup/install.sh on|off` installs the launchd job (hourly check, acts once a day, log `backup.log` in the factory home); `backup.off` there stops it.
 To restore, copy out of a snapshot (`cp -a backup/program/<date>/. <folder>/`) and never edit a snapshot in place, because unchanged files are shared between days.
 The copy is done in Node, not with rsync, which the CI image lacks.
+
+### Builder outcome routing
+
+Each task start logs an `outcomes dry` recommendation in the route reason by default.
+Read the proposed provider/model after the issue number and the actual one in the route event's entry.
+The default preserves headroom routing, including its reservations, usage accounting and dwell time.
+Replacements continuing a handover or escaping a limit always log a dry comparison because the transfer already has a destination.
+
+Set `usage.routingPolicy.outcomes` in the project file or apply the same object as `routingPolicy.outcomes` through operating settings.
+For example, `{"mode":"dry","explorationPct":10,"providers":{"codex":{"floorPct":20,"ceilingPct":70}}}` reserves ten percent of issue numbers for exploration and targets a 20 to 70 percent share for that provider.
+Use `mode: on` (the JSON string `"on"`) to apply recommendations to new tasks.
+The default exploration share is 10 percent and the allowed range is 1 to 100.
+Exploration picks the least sampled eligible model, with a stable draw for each issue so retries agree.
+
+The router considers the first reviewed model per eligible account, applying the builder's hard limits and last-resort rules first.
+It checks projected provider shares against ceilings before preferring accounts within quota target and then gives the largest floor shortfall priority.
+Shares count archived tasks with routing data and a known provider across this project's cost book, including tasks with missing prices.
+Concurrent starts can see the same history until they archive.
+A zero ceiling excludes the provider.
+When no eligible provider has room even after rounding its allowance up to a whole session, dry mode logs the fallback and active mode waits.
+If whole tasks cannot meet positive ceilings, the smallest excess wins until the next archive permits a closer split.
+Among eligible models the score is landed sessions divided by total measured dollars including abandoned attempts, skipping zero, missing or partial prices.
+It matches role and size and, when a linked pull request or earlier attempt supplies paths, requires a shared top-level path.
+New issues without paths use role and size alone.
+Ties prefer the headroom choice when eligible.
