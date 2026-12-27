@@ -8,6 +8,29 @@ Phase 1 is read-only on `127.0.0.1:8796`.
 Phase 2 enables passkey-authenticated owner answers on the tailnet HTTPS origin only (`127.0.0.1:8791` behind `tailscale serve`), and only for routine asks; production, secret, billing and data changes and standing-approval exceptions (`fields.approval`) are always refused on the server and in the fold and must be answered through the lead.
 Registered passkey public keys live in `scripts/factory/owner-keys.json` and are always read from factory `origin/main`'s committed blob after a fresh fetch (never from a working tree). A repository ruleset on factory `main` (pull request required, no force push or deletion, no bypass actor) is required before the first key is added, and key-chaining (each subsequent key signed by an already registered key) is required before lifting G6 condition 6 at C2. Run `crewmill doctor` to list the registered key fingerprints and check `events.jsonl` for unverified owner resolves.
 
+## The views
+
+The page is one app with four views and a setup page, the same on a phone and a desktop, in light and dark (the system's, or the one the theme button picks):
+
+- **Inbox** (`#inbox`): a briefing of what needs the owner and what lands next, the truth check's note, every open ask with its options and the way to answer it, the asks answered in the last day, and the operating settings.
+- **Control room** (`#control`): the pull requests on the line by stage, the trains and what lands next, what landed in the last day, production with its smoke run, and the heavy slots.
+- **Plan** (`#plan`): each wave's progress, the waves as a Gantt chart whose axis has dates and whose bars give their exact numbers on hover or focus, and each epic split into plan and follow-ups.
+- **Activity** (`#activity`): the event log, newest first, and the incidents of the last day.
+- **Setup** (`/setup`, below).
+
+The earlier addresses `#brief`, `#landing` and `#log` open the Inbox, the Control room and Activity.
+A desktop has the views in its top bar; a phone has them in a bar fixed at the bottom, which never covers the end of a view.
+
+Over any view, panels open and close without leaving it:
+
+- A pull request's **timeline** (`#pr-<n>`, from a card, a train's member or an Activity line): its issues and links, each change of state, every review round with its findings and the G5 text, each CI result with its failed jobs and run, the queue's blockers, the trains that carried it and how they ended, its landing, the notes sessions left on it, and the live output of its role's session where the chat can read it.
+  It is read from the event log when it opens (`/api/task?subject=pr:<n>`).
+- The **chat** (`#chat`, below).
+- **Passkeys**, on the tailnet page with owner answers (below).
+- The **command palette** (Cmd-K or Ctrl-K): the views, the panels, the theme, each open ask and each pull request on the line.
+
+The bar also shows how fresh the data is and whether the page is live, and the **Alerts** button when the dashboard has phone alerts.
+
 ## Run it
 
 ```sh
@@ -43,10 +66,10 @@ tailscale serve --bg --https=8445 http://127.0.0.1:8791
 ## Several projects
 
 In an installation with a project registry (`projects.json`, see [Several projects in one installation](../../../docs/guides/installations.md#several-projects-in-one-installation)) the dashboard reads each enabled project from its own home and serves them from the one process.
-The page is the first project's, in the registry's order, and a row of project pills at the top of every page switches between them.
-Each pill shows how many items wait for the owner in that project, and the open one is inked.
+The page is the first project's, in the registry's order, and a project picker in the bar switches between them.
+Each project in it says how many items wait for the owner there.
 The address of a project's page is `/?project=<id>`; its live updates use the same query, and an id that is not an enabled project is a 404.
-With one project, or with no registry, nothing changes: no pills and no query.
+With one project, or with no registry, nothing changes: no picker and no query.
 A registry with no enabled project is an error at startup, not a reason to serve the data folder.
 
 Phone alerts cover all projects through the same devices.
@@ -55,14 +78,14 @@ With several projects, an ask or desk usage-limit alert names its project (`[sho
 On the tailnet page the owner can answer routine asks in the selected project with an installation passkey.
 Each challenge signs the project's repository, and the dashboard folds the answer and sends its notice in a process that loads that project's settings.
 The decision appears in that project's event log and snapshot.
-The Passkeys control manages the installation's shared keys.
+The Passkeys panel manages the installation's shared keys.
 
 ## Chat
 
-On an installation set to the standalone runtime, the Chat view shows the conversation with a role's roster session, as `crewmill chat` shows it in a terminal: the messages each turn took, the session's replies and tool calls, how the last turn ended, and the messages still waiting in its inbox, newest last.
+On an installation set to the standalone runtime, the chat panel (**Lead chat** in the bar) shows the conversation with a role's roster session, as `crewmill chat` shows it in a terminal: the messages each turn took, the session's replies and tool calls, how the last turn ended, and the messages still waiting in its inbox, newest last.
 A picker chooses the role (the lead by default) among the roster's seats that have a standalone session.
 Every text is shown as plain text, never as HTML or Markdown.
-The view reads the session again every 3 seconds while it is open, and keeps the latest 300 entries of it.
+The panel reads the session again every 3 seconds while it is open, and keeps the latest 300 entries of it.
 Only the record's last turn says how it ended, so a turn that ended before the page first looked shows no outcome line.
 
 Both listeners show the conversation; only the tailnet page sends.
@@ -72,12 +95,12 @@ A roster that names another session by the time the passkey answers gets nothing
 The session's log records each message with the device whose passkey confirmed it.
 
 Each project's reads and sends run in a process of its own with that project's settings loaded (`chat-process.ts`), as its answers do.
-On a Paseo installation the view says the chat lives in the Paseo app, and nothing is sent.
+On a Paseo installation the panel says the chat lives in the Paseo app, and nothing is sent.
 
 ## The setup page
 
 `/setup` (with `?project=<id>` in an installation with several projects) shows the project's setup plan: what `crewmill setup <owner/repo> --plan --json` finds, what it still asks and the exact changes it would make.
-The bar links to it on wider screens, and a link under every view does on a phone.
+It is the last of the views in the bar, on a phone too, when the project has a setup plan.
 Each step shows its detection lines, every question with its suggestion and reason (a secret's only says where it is answered), the preview of each change and why the step needs the owner's yes.
 On this Mac's port the page only reads the plan; on the tailnet the owner can apply a step with a passkey (below).
 
@@ -130,15 +153,20 @@ FACTORY_DATA=/tmp/dash-data node --disable-warning=ExperimentalWarning --experim
 
 ## How it works
 
-- `src/model.ts` turns `state.json` into what each view shows; `src/render.ts` renders it as HTML on the server.
+- `src/model.ts` turns `state.json` into what each view shows, and `src/views.ts` turns that into the views' data (`ui/data.ts`): every fact and word the page shows, as JSON.
+  The server writes no view markup.
 - The plan counts each wave and epic as its plan tasks plus its backlog issues (a plan task's own issue counted once), shown as `plan x/y · follow-ups n open` (adding `, m done` when closed follow-ups exist).
   A closed issue counts as done; for a plan wave the backlog keeps only issues it saw open, so one closed before that is not counted.
   A wave that exists only as a `wave:*` label has a lane with no dates, and its epic takes the title of the epic issue.
   For such a wave the backlog collector also reads the wave's closed issues with their labels as they are now, so work done before the collector saw it, or labelled after it closed, counts; an issue closed as not planned leaves the counts.
-- `src/store.ts` is the one reader of the files. It loads the snapshot, takes the last events up to its `log_offset`, and reads on from there, so the Log never misses or repeats an event; a new `log_id` (rotation) starts the Log again.
-- `src/http.ts` serves the page, the views as JSON for the 30-second poll (`/api/views`), the same views pushed as server-sent events when anything changes (`/api/stream`), and the raw state (`/api/state`).
-- `public/client.js` swaps the views in, lets new items rise in, keeps relative times current, and falls back to polling while the stream is down.
-- `src/chat.ts` reads a project's standalone sessions and sends the owner's confirmed messages, in the project's chat process; `src/chat-view.ts` renders the conversation and `public/chat.js` swaps it in.
+- `src/store.ts` is the one reader of the files. It loads the snapshot, takes the last events up to its `log_offset`, and reads on from there, so Activity never misses or repeats an event; a new `log_id` (rotation) starts it again.
+- `src/http.ts` serves the page, the views as JSON for the 30-second poll (`/api/views`), the same views pushed as server-sent events when anything changes (`/api/stream`), a pull request's timeline (`/api/task`), and the raw state (`/api/state`).
+  The page (`src/shell.ts`) is a shell: the app's script and style sheet, and a JSON block with the page's settings and the first views, so the first paint needs no second request.
+- `ui/` is the app, in Preact with TypeScript and Lucide icons (`ui/icons.ts`).
+  `src/bundle.ts` bundles it in memory with esbuild's WebAssembly build when the server starts (under a second), and the server serves it at `/assets/app.js` and `/assets/app.css` under a digest of both, so a new release is never served from a stale cache.
+  A release ships the sources only, and `project-cli.ts check-runtime` builds the bundle on an installation's production dependencies before `update.sh` publishes the release.
+- `ui/live.ts` keeps the views current from the stream, falls back to polling while it is down, and keeps relative times current; new items rise in.
+- `src/chat.ts` reads a project's standalone sessions and sends the owner's confirmed messages, in the project's chat process; `ui/chat.tsx` shows the conversation.
 - `src/access.ts` decides who may read; G6 reviews every change under `scripts/factory/` (`G6_PATHS`).
 
 ## The truth test
@@ -162,21 +190,31 @@ node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/fa
 ```
 
 `install.sh` runs it at install and every 15 minutes, so a collector or dashboard deploy is checked within 15 minutes.
-The Brief shows the latest report under the briefing: confirmed mismatches in the red pen, pending or deferred checks, or "checked ... no differences" with the check's age.
+The Inbox shows the latest report under the briefing: confirmed mismatches in the red pen, pending or deferred checks, or "checked ... no differences" with the check's age.
 A report older than 2 hours is shown as "has not run since".
 CI runs the comparison and the parsing on fixtures (`test/truth.test.ts`).
 
 ## Checks
 
 - `pnpm exec vitest run scripts/factory`: the view model, renderer, log reader, access rules, config and server, on temporary directories.
-- The browser check renders every view of every fixture variant at 390, 1024 and 1440 px wide, light and dark, and fails on a console error, horizontal overflow, a child spilling out of its box, or clipped text, and the setup page with a plan, a failed read and a read going. It then checks live updates, reconnection and the setup page's Refresh. It writes a screenshot of each screen for a pixel pass:
+- The browser check renders every view (Inbox, Control room, Plan, Activity and Setup) of every fixture variant at 390, 1024 and 1440 px wide, light and dark, with the chat, a timeline and the command palette open over it.
+  It fails on a console error, horizontal overflow, a child spilling out of its box, clipped text, or content the fixed bottom tab bar covers.
+  It renders the setup page with a plan, a failed read and a read going, and the tailnet setup page with Apply and its outcomes.
+  It then checks live updates, reconnection, the setup page's Refresh, Apply with a stand-in passkey, the theme toggle, the Cmd-K palette, the timeline panel, the Plan chart's tooltips and the project select.
+  It writes a screenshot of each screen for a pixel pass:
 
   ```sh
   node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/factory/dashboard/check.ts <out dir> [variant ...]
   ```
 
   It loads the project's settings like every command, so outside an installation's commands set `FACTORY_PRODUCT_DIR` to a product checkout.
-  The variants are the fixture's, `projects`, `setup` and `live`.
+  The variants are the fixture's, `projects`, `setup`, `apply`, `live` and `controls`.
+  Its scratch files go under `FACTORY_SCRATCH`, the scratch root by default.
+- The passkey check registers, answers and refuses with a virtual authenticator in Chromium, through the Inbox and the Passkeys panel:
+
+  ```sh
+  node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/factory/dashboard/check-passkey.ts
+  ```
 
 ## Add or remove an owner passkey
 
