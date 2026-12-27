@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { processStart } from '../lock.ts';
 import { PRODUCT_REPO } from '../project.ts';
+import { CommitProof } from '../sweep-checkout.ts';
 // Real folders in a temporary root; only paseo, lsof, ps, git and df answer
 // from the test. A file's ctime cannot be set, so the clock runs ahead.
 import {
@@ -16,6 +17,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -134,6 +136,7 @@ function setup() {
       run,
       now: () => new Date(world.now),
       mode,
+      checkoutLimit: 32,
       root,
       home: join(base, 'user-home'),
       repo: join(base, 'repo'),
@@ -207,7 +210,7 @@ describe('checkout evidence in the marked root', () => {
       override: Runner = run,
       projects: SweepDeps['projects'] = [],
     ) => t.pass('on', { run: override, projects });
-    return { ...t, source, clone, pass, run };
+    return { ...t, source, clone, pass, run, installed: t.pass };
   }
   test('deletes only a clean clone and rechecks the proof on the armed pass', () => {
     const t = clones();
@@ -282,6 +285,65 @@ describe('checkout evidence in the marked root', () => {
     }
     return { ...t, dirs, run };
   }
+
+  test('the installed slice prioritizes listed work and finishes a thousand checkouts in eleven ticks', () => {
+    const t = rotation();
+    const before = t.world.now;
+    for (let i = 70; i < 1000; i++) {
+      const folder = t.folder('copy-' + i, {});
+      mkdirSync(join(folder, '.git'));
+      t.dirs.push(folder);
+    }
+    const run = (tick: number) => {
+      t.world.now = before + tick * HOUR;
+      t.installed('on', { checkoutLimit: undefined, run: t.run });
+    };
+    // Use the installed default via the unmodified sweep entry point.
+    for (let i = 0; i < 11; i++) {
+      run(i);
+      expect(t.out.join('\n')).toContain(
+        'dry: ' + Math.min(96, 1000 - i * 96) + ' folders',
+      );
+    }
+    for (let h = 24; h < 34; h++) {
+      run(h);
+      expect(t.dirs.every((path) => existsSync(path))).toBe(true);
+    }
+    run(34);
+    expect(t.dirs.filter(existsSync)).toHaveLength(960);
+    const first = t.folder('000-first-seen', {});
+    mkdirSync(join(first, '.git'));
+    run(48);
+    expect(t.dirs.filter(existsSync)).toHaveLength(864);
+    expect(existsSync(first)).toBe(true);
+    expect(t.out.join('\n')).toContain('checkout deferred');
+  });
+
+  test('unchanged unsaved clones skip Git, but a file edit invalidates that hold', () => {
+    const t = clones();
+    const dir = t.clone('work');
+    writeFileSync(join(dir, 'file'), 'only copy');
+    let calls = 0;
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd === 'git' && args[1] === dir) calls++;
+      return t.run(cmd, args, opts);
+    };
+    t.pass(run);
+    expect(calls).toBeGreaterThan(0);
+    calls = 0;
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(calls).toBe(0);
+    expect(readFileSync(join(dir, 'file'), 'utf8')).toBe('only copy');
+    writeFileSync(join(dir, 'file'), 'saved');
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(calls).toBeGreaterThan(0);
+    expect(existsSync(dir)).toBe(true);
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(existsSync(dir)).toBe(false);
+  });
 
   test('70 clean folders and one oversized folder drain in exactly eleven uneven invocations with no early deletion', () => {
     const t = rotation();
@@ -385,6 +447,124 @@ describe('checkout evidence in the marked root', () => {
     expect(t.dirs.every((path) => existsSync(path))).toBe(true);
   });
 
+  test('a warm commit receipt never replaces the final local or process checks', () => {
+    const t = clones();
+    const dirs = ['clean', 'edited', 'stashed', 'branch', 'busy'].map((name) =>
+      t.clone(name),
+    );
+    const [clean, edited, stashed, branch, busy] = dirs as [
+      string,
+      string,
+      string,
+      string,
+      string,
+    ];
+    for (const dir of dirs) {
+      git(
+        dir,
+        'remote',
+        'set-url',
+        'origin',
+        'https://github.com/' + PRODUCT_REPO + '.git',
+      );
+      git(dir, 'checkout', '--detach', '-q');
+    }
+    git(clean, 'commit', '--allow-empty', '-qm', 'confirmed');
+    for (const dir of dirs.slice(1)) {
+      git(dir, 'fetch', '-q', clean, 'HEAD');
+      git(dir, 'checkout', '--detach', '-q', 'FETCH_HEAD');
+    }
+    const oid = git(clean, 'rev-parse', 'HEAD');
+    let requests = 0;
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd !== 'gh') return t.run(cmd, args, opts);
+      requests++;
+      const meter = { limit: 5000, remaining: 4500 };
+      const reply =
+        args[1] === 'graphql'
+          ? {
+              data: {
+                r0: {
+                  id: 'R_local',
+                  nameWithOwner: PRODUCT_REPO,
+                  object: { oid },
+                },
+              },
+            }
+          : { resources: { core: meter, graphql: meter } };
+      return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+    };
+    t.pass(run);
+    expect(requests).toBeGreaterThan(0);
+    requests = 0;
+    t.world.now += 24 * HOUR;
+    t.world.onDf = () => {
+      t.world.onDf = () => {};
+      writeFileSync(join(edited, 'file'), 'changed');
+      writeFileSync(join(stashed, 'file'), 'mine');
+      git(stashed, 'stash', 'push', '-q');
+      git(branch, 'checkout', '-qb', 'new-local');
+      git(branch, 'commit', '--allow-empty', '-qm', 'private');
+      git(branch, 'checkout', '--detach', '-q', oid);
+      t.world.open.push(join(busy, 'file'));
+    };
+    t.pass(run);
+    expect(requests).toBe(0);
+    expect(dirs.map((path) => existsSync(path))).toEqual([
+      false,
+      true,
+      true,
+      true,
+      true,
+    ]);
+  });
+
+  test('positive receipts last a week, are scoped to the remote ID, and go cold on corruption', () => {
+    const t = clones();
+    const repo = PRODUCT_REPO.toLowerCase();
+    const first = t.clone('cached');
+    git(first, 'checkout', '--detach', '-q');
+    git(first, 'commit', '--allow-empty', '-qm', 'cached');
+    const oid = git(first, 'rev-parse', 'HEAD');
+    const file = join(t.home, 'scratch-sweep-commits.json');
+    let asks = 0;
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd !== 'gh') return t.run(cmd, args, opts);
+      const meter = { limit: 5000, remaining: 4500 };
+      const response =
+        args[1] === 'graphql'
+          ? {
+              data: {
+                r0: { id: 'R_known', nameWithOwner: repo, object: { oid } },
+              },
+            }
+          : { resources: { core: meter, graphql: meter } };
+      if (args[1] === 'graphql') asks++;
+      return { code: 0, stdout: JSON.stringify(response), stderr: '' };
+    };
+    const now = t.world.now;
+    const proof = new CommitProof(run, file, now);
+    expect(proof.check(repo, oid)).toBe(false);
+    proof.resolve();
+    proof.persist();
+    const warm = new CommitProof(run, file, now + 6 * 24 * HOUR);
+    expect(warm.check(repo, oid)).toBe(true);
+    warm.resolve();
+    expect(asks).toBe(1);
+    expect(warm.check('example/another', oid)).toBe(false);
+    expect(warm.check(repo, '0'.repeat(40))).toBe(false);
+    expect(
+      new CommitProof(run, file, now + 7 * 24 * HOUR).check(repo, oid),
+    ).toBe(false);
+    writeFileSync(
+      file,
+      readFileSync(file, 'utf8').replace('R_known', 'R_forged'),
+    );
+    expect(new CommitProof(run, file, now).check(repo, oid)).toBe(false);
+    writeFileSync(file, '{');
+    expect(new CommitProof(run, file, now).check(repo, oid)).toBe(false);
+  });
+
   test('batches detached heads, saves API quota, and keeps uncertain answers and stashes', () => {
     const t = clones();
     const detached = (name: string) => {
@@ -453,7 +633,11 @@ describe('checkout evidence in the marked root', () => {
         )) {
           const oid = match[2]!;
           if (ids.slice(0, 2).includes(oid) || oid === mergeTip)
-            data[match[1]!] = { object: { oid } };
+            data[match[1]!] = {
+              id: 'R_local',
+              nameWithOwner: PRODUCT_REPO,
+              object: { oid },
+            };
         }
         reply = { data };
       }
@@ -465,6 +649,8 @@ describe('checkout evidence in the marked root', () => {
     remaining = 4500;
     t.world.now += 24 * HOUR;
     expect(t.pass(run)).toBe('swept');
+    // Cold-cache outage: no receipt can stand in for a missing reply.
+    unlinkSync(join(t.home, 'scratch-sweep-commits.json'));
     remaining = 0;
     t.world.now += 24 * HOUR;
     expect(t.pass(run)).toBe('swept');

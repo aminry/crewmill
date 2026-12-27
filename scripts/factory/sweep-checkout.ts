@@ -1,4 +1,7 @@
+import { createHash } from 'node:crypto';
+import { writePrivate } from './seat-state.ts';
 import {
+  readFileSync,
   existsSync,
   lstatSync,
   cpSync,
@@ -13,7 +16,22 @@ import { gitEnvironment } from './project-bootstrap.ts';
 import type { Runner } from './runner.ts';
 
 const sha = /^[a-f0-9]{40}$/;
-const BATCH = 40;
+export const CHECKOUTS_PER_TICK = 96;
+const BATCH = CHECKOUTS_PER_TICK;
+const WEEK = 7 * 24 * 60 * 60_000;
+
+interface Confirmation {
+  repository: string;
+  id: string;
+  oid: string;
+  at: number;
+}
+
+// The private cache is separate from the arming file. A damaged answer
+// ledger should cost a remote lookup, never delete or invalidate a listing.
+function checksum(entries: Confirmation[]) {
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
 
 function githubRepo(url: string) {
   const match =
@@ -31,13 +49,83 @@ export class CommitProof {
   pending = new Set<string>();
   saved = new Set<string>();
   private readonly run: Runner;
-  constructor(run: Runner) {
+  private readonly runAt: number;
+  private readonly file?: string;
+  private readonly receipts = new Map<string, Confirmation>();
+  private readonly ids = new Map<string, string>();
+  constructor(run: Runner, file?: string, time = Date.now()) {
     this.run = run;
+    this.runAt = time;
+    this.file = file;
+    if (!file) return;
+    try {
+      const stat = lstatSync(file);
+      if (
+        !stat.isFile() ||
+        stat.uid !== process.getuid!() ||
+        stat.mode & 0o077 ||
+        stat.size > 8 * 1024 * 1024
+      )
+        return;
+      const { entries, digest } = JSON.parse(readFileSync(file, 'utf8'));
+      if (
+        !Array.isArray(entries) ||
+        entries.length > 20_000 ||
+        checksum(entries) !== digest
+      )
+        return;
+      for (const item of entries as Confirmation[]) {
+        if (
+          !item ||
+          typeof item.repository !== 'string' ||
+          !validRepository(item.repository) ||
+          typeof item.id !== 'string' ||
+          !/^[a-z0-9_=-]{1,120}$/i.test(item.id) ||
+          typeof item.oid !== 'string' ||
+          !sha.test(item.oid) ||
+          !Number.isSafeInteger(item.at) ||
+          item.at > time
+        )
+          throw new Error('invalid receipt');
+        if (time - item.at >= WEEK) continue;
+        const known = this.ids.get(item.repository);
+        if (known && known !== item.id)
+          throw new Error('repository identity changed');
+        this.ids.set(item.repository, item.id);
+        this.receipts.set(item.id + ':' + item.oid, item);
+      }
+    } catch {
+      this.ids.clear();
+      this.receipts.clear();
+    }
+  }
+
+  // Storing an answer is optional. Only a positive response with the
+  // repository's immutable node ID and the complete commit hash goes here.
+  persist() {
+    if (!this.file || !this.saved.size) return;
+    try {
+      const entries = [...this.receipts.values()]
+        .filter((row) => this.ids.get(row.repository) === row.id)
+        .slice(-20_000);
+      writePrivate(
+        this.file,
+        JSON.stringify({ entries, digest: checksum(entries) }),
+      );
+    } catch {
+      // A read-only cache cannot turn an unknown commit into a saved one.
+    }
   }
 
   check(repo: string, oid: string) {
+    repo = repo.toLowerCase();
     const key = repo + ':' + oid;
+    const id = this.ids.get(repo);
     if (this.saved.has(key)) return true;
+    if (id && this.receipts.get(id + ':' + oid)?.repository === repo) {
+      this.saved.add(key);
+      return true;
+    }
     this.pending.add(key);
     return false;
   }
@@ -85,7 +173,7 @@ export class CommitProof {
       const fields = entries.map((key, i) => {
         const [repo, oid] = key.split(':');
         const [owner, name] = repo!.split('/');
-        return `r${i}:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){object(oid:"${oid}"){... on Commit{oid}}}`;
+        return `r${i}:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){id nameWithOwner object(oid:"${oid}"){... on Commit{oid}}}`;
       });
       const pulls = [...this.pulls.keys()].slice(0, BATCH - fields.length);
       pulls.forEach((key, i) => {
@@ -115,8 +203,28 @@ export class CommitProof {
             this.retired.add(key + ':' + head);
       });
       entries.forEach((key, i) => {
-        if (reply.data?.['r' + i]?.object?.oid === key.split(':')[1])
-          this.saved.add(key);
+        const [repository, oid] = key.split(':');
+        const answer = reply.data?.['r' + i];
+        if (!repository || !oid || answer?.object?.oid !== oid) return;
+        if (
+          answer.nameWithOwner !== undefined &&
+          answer.nameWithOwner.toLowerCase() !== repository.toLowerCase()
+        )
+          return;
+        this.saved.add(key);
+        if (
+          typeof answer.id === 'string' &&
+          /^[a-z0-9_=-]{1,120}$/i.test(answer.id) &&
+          answer.nameWithOwner
+        ) {
+          this.ids.set(repository, answer.id);
+          this.receipts.set(answer.id + ':' + oid, {
+            repository,
+            id: answer.id,
+            oid,
+            at: this.runAt,
+          });
+        }
       });
     } catch {
       // An unreadable answer saves nothing.
@@ -191,8 +299,8 @@ export function checkoutProblem(
     return result.stdout;
   };
   if (
-    git('rev-parse', '--show-toplevel').trimEnd() !== directory ||
-    git('rev-parse', '--git-common-dir').trim() !== '.git' ||
+    git('rev-parse', '--show-toplevel', '--git-common-dir') !==
+      directory + '\n.git\n' ||
     git('for-each-ref', 'refs/stash', 'refs/replace') ||
     git('worktree', 'list', '--porcelain', '-z').split('worktree ').length !==
       2 ||

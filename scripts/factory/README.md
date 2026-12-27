@@ -2536,20 +2536,29 @@ Shared review and queue overhead is outside these task-session readings.
 
 ## Scratch sweep
 
-Each daily pass logs up to ten largest retained scratch folders and why they stayed.
+Each slice logs up to ten largest measured retained scratch folders and why they stayed.
+Size measurement has a 30-second budget after the retention decisions. If that runs out the report marks incomplete coverage and keeps the completed sizes.
 On macOS it reads private bytes with getattrlist (ATTR_CMNEXT_PRIVATESIZE), excluding blocks shared between folders even when deleting both could release them.
 Elsewhere it labels apparent bytes, and an unavailable measurement is marked explicitly.
 The measurements are for diagnosis only.
 
 `crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root.
 A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.
-Each hourly tick takes the next slice of the daily listing, admitting up to 32 checkouts across new folders and rechecks.
+Each hourly tick takes the next slice of the daily listing, admitting at most 96 checkout candidates, one at a time, with due listings first.
+The installed command runs at lower CPU priority.
+It reads session, handover and host activity together and refreshes that evidence when a deletion is due.
+Each deletion repeats the local guards including worktree, untracked and ignored files, stash and unpushed refs.
+An unchanged dirty checkout can reuse its previous refusal while a digest over all paths and metadata, including the Git directory, still matches.
+That evidence can only prevent deletion.
 A continuation accepts up to five minutes of scheduler jitter.
 A prior listing that is a few seconds short of a full day waits in the tail for another tick.
 Each folder waits a full day from its own listing.
 A tick that reaches the end of the rotation waits for the next daily pass.
 The sweep first checks the files, stash, linked worktrees and commits against origin tracking branches without fetching.
-It asks GitHub about remaining commits in one batch of at most 40 when both quotas have room above the shared floor.
+It asks GitHub about remaining commits in one batch of at most 96 when both quotas have room above the shared floor.
+A successful answer records the repository node ID and full commit SHA for up to seven days.
+The private commit cache has an integrity digest and a damaged or unreadable file starts cold.
+The cache cannot prove that a folder is inactive or unchanged.
 A clean two-parent merge also qualifies when Git reproduces its exact tree and both parents are saved.
 It keeps the folder on uncertain evidence.
 The sweep reads each registered project's current review table, legacy history and monthly archives.

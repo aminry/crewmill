@@ -18,6 +18,7 @@
 // `legacyList` is the read-only look at the old agent folders in /private/tmp
 // (the sweep never touches them): count, size and name groups, for a person's
 // one-time decision.
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -57,13 +58,19 @@ const legacyName = (name: string) =>
 import { sweepReviews } from './sweep-reviews.ts';
 import { UUID } from './review-request.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';
-import { CommitProof, checkoutProblem } from './sweep-checkout.ts';
+import {
+  CHECKOUTS_PER_TICK,
+  CommitProof,
+  checkoutProblem,
+} from './sweep-checkout.ts';
 
 import { abandonedProject, LOCAL_RUN_PREFIX } from './contract-directory.ts';
 export interface SweepDeps {
   projects?: readonly { home: string; repo: string }[];
   paths: Paths;
   run: Runner;
+  /** A smaller admission cap for constrained hosts and rotation tests. */
+  checkoutLimit?: number;
   runtime?: AgentRuntime;
   now: () => Date;
   mode: 'off' | 'dry' | 'on';
@@ -99,6 +106,8 @@ interface State {
   /** Listed folders that were used again: the sweep stays dry. */
   held?: string[];
   armed?: boolean;
+  /** Local negative evidence can only hold a checkout, never clear it. */
+  refusal?: Record<string, { signature: string; reason: string }>;
   /** A complete first rotation is required before the verifying one. */
   baseline?: boolean;
   verifying?: boolean;
@@ -365,6 +374,7 @@ export function sweep(deps: SweepDeps): SweepResult {
     }
   }
   const now = deps.now();
+  const started = Date.now();
   // A listing survives its wait in the rotation. A two-day outage clears
   // all listings, including the old single-timestamp format.
   const elapsed =
@@ -430,7 +440,11 @@ export function sweep(deps: SweepDeps): SweepResult {
       kept.set(one.path, 'unreadable local contract run');
     }
   }
-  const proof = new CommitProof(deps.run);
+  const proof = new CommitProof(
+    deps.run,
+    join(deps.paths.root, 'scratch-sweep-commits.json'),
+    now.getTime(),
+  );
   const projects = new Set(
     [
       FACTORY.repo,
@@ -450,6 +464,60 @@ export function sweep(deps: SweepDeps): SweepResult {
     : () => undefined;
   const inspect = (dir: string, limit = Date.now() + 60_000) =>
     checkoutProblem(deps.run, dir, deps.root, projects, proof, limit);
+  // Refusals only. Compare the complete tree, including ignored
+  // files, index, refs, metadata, directory entries and affiliation. Never
+  // reuse a success, a network failure, a process check or an API absence.
+  const refusal = new Map<string, { signature: string; reason: string }>();
+  const signature = (dir: string, limit: number) => {
+    const hash = createHash('sha256');
+    const tree = walk(
+      {
+        lstat: (path) => {
+          const stat = deps.lstat(path);
+          hash.update(
+            JSON.stringify([
+              path,
+              stat.mode,
+              stat.size,
+              stat.dev,
+              stat.ino,
+              stat.nlink,
+              stat.mtimeMs,
+              stat.ctimeMs,
+              stat.uid,
+            ]),
+          );
+          return stat;
+        },
+      },
+      deps.root,
+      dir,
+      now.getTime() - UNCHANGED_MS,
+      () => undefined,
+      true,
+      limit,
+    );
+    if (!('keep' in tree)) return hash.digest('hex');
+  };
+  const checkFirst = (dir: string, limit: number) => {
+    const prior = state.refusal?.[dir];
+    if (
+      prior &&
+      typeof prior.signature === 'string' &&
+      prior.signature.length === 64 &&
+      prior.reason === 'checkout has unsaved files, stash or uncertain state' &&
+      signature(dir, limit) === prior.signature
+    ) {
+      refusal.set(dir, prior);
+      return prior.reason;
+    }
+    const reason = inspect(dir, limit);
+    if (reason === 'checkout has unsaved files, stash or uncertain state') {
+      const current = signature(dir, limit);
+      if (current) refusal.set(dir, { signature: current, reason });
+    }
+    return reason;
+  };
   const pending: Folder[] = [];
   const record = (folder: Folder, tree: Tree) => {
     if ('keep' in tree) {
@@ -460,7 +528,19 @@ export function sweep(deps: SweepDeps): SweepResult {
   // Leave the untouched tail for the next hourly invocation. Each
   // continuation charges the same budget for old listings as for new ones.
   const queue: string[] = [];
-  let remaining = 32;
+  const cap = Math.min(
+    CHECKOUTS_PER_TICK,
+    Math.max(1, Math.floor(deps.checkoutLimit ?? CHECKOUTS_PER_TICK)),
+  );
+  let remaining = cap;
+  // Give previous listings their second proof before spending any part of
+  // this hour on first looks. The carried queue still drains in one rotation.
+  all.sort(
+    (a, b) =>
+      Number(Object.hasOwn(state.listed ?? {}, b.path)) -
+      Number(Object.hasOwn(state.listed ?? {}, a.path)),
+  );
+
   let deadline = Infinity;
   const since = (path: string) => state.listedSince?.[path] ?? state.listedAt;
   const day = state.lastPass && continuing ? state.lastPass : now.toISOString();
@@ -490,7 +570,8 @@ export function sweep(deps: SweepDeps): SweepResult {
     }
     // A single candidate may consume a slice, but it cannot reserve the
     // head of the queue forever. Give a partially visited one one fresh try.
-    const fresh = remaining === 32;
+    const fresh = remaining === cap;
+    let inFolder = 0;
     const until = Date.now() + 60_000;
     let needsRemote = false;
     const tree = judge(
@@ -500,16 +581,18 @@ export function sweep(deps: SweepDeps): SweepResult {
       (dir) => {
         if (review === 'unavailable')
           return 'review verdict or archive unavailable';
+        if (inFolder >= 32) return 'folder exceeds checkout budget';
         if (remaining <= 0 || Date.now() >= deadline) {
           if (fresh) return 'folder exceeds checkout budget';
           queue.push(folder.name);
           return 'checkout deferred to next pass';
         }
-        if (remaining === 32) deadline = until;
+        if (remaining === cap) deadline = until;
+        inFolder++;
         remaining--;
         let reason;
         try {
-          reason = inspect(dir, Math.min(until, deadline));
+          reason = checkFirst(dir, Math.min(until, deadline));
         } catch (error) {
           if (Date.now() >= Math.min(until, deadline))
             return 'folder exceeds time limit';
@@ -533,6 +616,7 @@ export function sweep(deps: SweepDeps): SweepResult {
     else record(folder, tree);
   }
   proof.resolve();
+  proof.persist();
   for (const folder of pending)
     record(
       folder,
@@ -591,6 +675,12 @@ export function sweep(deps: SweepDeps): SweepResult {
     return {
       queue,
       tick: now.toISOString(),
+      refusal: Object.fromEntries([
+        ...Object.entries(state.refusal ?? {}).filter(([dir]) =>
+          carried.has(relative(deps.root, dir).split('/')[0]!),
+        ),
+        ...refusal,
+      ]),
       baseline: state.baseline === true || !queue.length,
       verifying,
       listed: Object.fromEntries([
@@ -607,12 +697,29 @@ export function sweep(deps: SweepDeps): SweepResult {
 
   const report = () => {
     if (!kept.size) return;
-    const paths = [...kept.keys()];
+    // Size the folders judged on this tick before work still in the queue.
+    // A bounded partial answer is preferable to losing every size at timeout.
+    const paths = [...kept.keys()].sort(
+      (a, b) => Number(carried.has(keyOf(a))) - Number(carried.has(keyOf(b))),
+    );
+    const left = Math.min(
+      30_000,
+      Math.max(0, 170_000 - (Date.now() - started)),
+    );
+    if (left === 0) {
+      deps.out('kept sizes unavailable: tick time budget spent');
+      return;
+    }
     const sizes = spawnSync(
       'python3',
-      ['-I', join(import.meta.dirname, 'sweep-size.py'), deps.root],
+      [
+        '-I',
+        join(import.meta.dirname, 'sweep-size.py'),
+        deps.root,
+        String(left),
+      ],
       {
-        timeout: 120_000,
+        timeout: left + 1000,
         input: JSON.stringify(paths),
         encoding: 'utf8',
       },
@@ -621,6 +728,10 @@ export function sweep(deps: SweepDeps): SweepResult {
       sizes.status === 0 && !sizes.signal
         ? sizes.stdout.trimEnd().split('\n')
         : [];
+    if (rows.length !== paths.length || rows.includes('deferred'))
+      deps.out(
+        'kept sizes incomplete: largest known only, other sizes unavailable',
+      );
     const basis = process.platform === 'darwin' ? 'private' : 'apparent only';
     const ranked = paths.map((path, index) => ({
       path,
@@ -661,10 +772,19 @@ export function sweep(deps: SweepDeps): SweepResult {
     return held.length ? 'held' : 'dry';
   }
 
+  // Only what the pass before listed, unchanged; the rest waits a pass.
+  const due = found.filter((one) => listed?.[one.path] === one.newest);
+  const next = found.filter((one) => listed?.[one.path] !== one.newest);
+  for (const one of next) {
+    list(one);
+    kept.set(one.path, 'awaiting another listing');
+  }
   const root = deps.root;
   const before = free(deps, root);
   // Looked at again right before deleting: sizing takes a while.
-  const again = gather(deps);
+  // All candidates share one installation snapshot. Only a pass that
+  // might remove a listed folder must refresh it after the initial checks.
+  const again = due.length ? gather(deps) : evidence;
   if (typeof again === 'string') {
     deps.out(`REFUSED: ${again}; nothing was deleted`);
     return 'refused';
@@ -673,13 +793,6 @@ export function sweep(deps: SweepDeps): SweepResult {
   if (faulted) {
     deps.out(`REFUSED: ${faulted} (${deps.root}); nothing was deleted`);
     return 'refused';
-  }
-  // Only what the pass before listed, unchanged; the rest waits a pass.
-  const due = found.filter((one) => listed?.[one.path] === one.newest);
-  const next = found.filter((one) => listed?.[one.path] !== one.newest);
-  for (const one of next) {
-    list(one);
-    kept.set(one.path, 'awaiting another listing');
   }
   let deleted = 0;
   for (const one of due) {

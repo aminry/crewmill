@@ -14,5 +14,5 @@ if [[ -f $log ]] && (($(wc -c <"$log") > 2000000)); then
   tail -n 5000 "$log" >"$log.tmp" && mv "$log.tmp" "$log"
 fi
 cd "$product"
-exec node --disable-warning=ExperimentalWarning --experimental-strip-types \
+exec nice -n 12 node --disable-warning=ExperimentalWarning --experimental-strip-types \
   "$factory_scripts/factory.ts" sweep
