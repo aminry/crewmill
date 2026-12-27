@@ -79,7 +79,7 @@ describe('the files a builder shares with the factory', () => {
     );
   });
 
-  test("a seat's second session also gets the other session's handover, to read only", () => {
+  test("a seat's second session declares only its own handover, and its prompt names no path of the other's", () => {
     const spec = sessionSpec(
       'backend-a-2',
       PROGRAM,
@@ -94,10 +94,12 @@ describe('the files a builder shares with the factory', () => {
     );
     expect(spec.files).toEqual([
       { path: `${PROGRAM}/handover/backend-a-2.md`, direction: 'both' },
-      { path: `${PROGRAM}/handover/backend-a.md`, direction: 'in' },
     ]);
-    for (const { path } of spec.files!)
-      expect(spec.prompt).toContain(hostSharedPath(HOST.home, path));
+    expect(spec.prompt).toContain(
+      hostSharedPath(HOST.home, `${PROGRAM}/handover/backend-a-2.md`),
+    );
+    expect(spec.prompt).not.toContain('handover/backend-a.md');
+    expect(spec.prompt).toContain("handover (the backend-a slot's)");
   });
 
   test('on the installation the prompt names every file where it is', () => {

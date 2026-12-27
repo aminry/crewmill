@@ -823,9 +823,10 @@ const slotHandover = (program: string, slot: string) =>
 /**
  * The files outside its worktree that a slot session's prompt names and the
  * factory shares with it (SessionSpec.files): the slot's handover, which it
- * writes, and what it only reads: a stopped session's saved handover, a
- * bundle's member issues and, for a seat's second session, the handover of
- * the seat's other session.
+ * writes, and what it only reads: a stopped session's saved handover and a
+ * bundle's member issues. A seat's second session is not given the other
+ * session's handover: a host keeps one copy per installation path, so its
+ * starts would overwrite the copy that session is editing there.
  */
 export function slotFiles(
   options: Pick<
@@ -833,15 +834,9 @@ export function slotFiles(
     'slot' | 'program' | 'savedHandover' | 'bundleFile'
   >,
 ): SharedFile[] {
-  // A seat's second session is told of the other session's handover, to leave it alone.
-  const seat = seatOf(options.slot);
   return [
     { path: slotHandover(options.program, options.slot), direction: 'both' },
-    ...[
-      options.savedHandover,
-      options.bundleFile,
-      seat === options.slot ? undefined : slotHandover(options.program, seat),
-    ]
+    ...[options.savedHandover, options.bundleFile]
       .filter((path): path is string => !!path)
       .map((path) => ({ path, direction: 'in' as const })),
   ];
@@ -904,7 +899,7 @@ export function slotPrompt(options: SlotPrompt): string {
     seat === slot
       ? []
       : [
-          `${slot} is the second session of the ${seat} seat, which runs while that seat's other session waits. The other session has its own issue, pull request and handover (${at(slotHandover(program, seat))}): leave those to it.`,
+          `${slot} is the second session of the ${seat} seat, which runs while that seat's other session waits. The other session has its own issue, pull request and handover (the ${seat} slot's): leave those to it.`,
         ];
   const tracker =
     options.verificationIssue === undefined
