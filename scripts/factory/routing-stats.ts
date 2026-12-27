@@ -1,4 +1,4 @@
-import type { FactoryState } from './fold.ts';
+import { belongsToProduct, type FactoryState } from './fold.ts';
 import { readTail, type Paths } from './log.ts';
 import { readTaskCosts } from './task-runner.ts';
 
@@ -72,6 +72,7 @@ export function routingFacts(
         (typeof event.fields !== 'object' || Array.isArray(event.fields)))
     )
       continue;
+    if (!belongsToProduct(event, state.inventory, state.issueArrival)) continue;
     const time = Date.parse(event.ts);
     if (!(time <= end)) continue;
     const f = event.fields ?? {};

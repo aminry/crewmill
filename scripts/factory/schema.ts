@@ -194,6 +194,8 @@ export const COLLECTOR_FIELDS = new Set([
   'queueEntry',
   // The review tier of the head and why: the highest one the pull request has had (review-tier.ts).
   'reviewTier',
+  'github_created_at',
+  'github_open',
   'merged',
   'ci',
   'g6Head',
@@ -490,7 +492,13 @@ function* strings(value: unknown, path: string): Generator<[string, string]> {
 export const LINK =
   /^(?:pr:[\w.-]+\/[\w.-]+#\d+|pr:\d+#issuecomment-[1-9]\d{0,14}|pr:\d+|issue:\d+#issuecomment-[1-9]\d{0,14}|issue:\d+|comment:[1-9]\d{0,14}|commit:[0-9a-f]{7,40}|run:\d+|file:[^\s]+|url:https:\/\/[^\s]+)$/;
 
+/** Only these ledger keys use numbers local to the product repository. */
+export const numberedSubject = (key: string) => /^(pr|issue|train):/.test(key);
+
 export interface FactoryEvent {
+  repository?: string;
+  /** Creation times first seen on a complete GitHub listing, keyed by subject. */
+  inventory?: Record<string, string>;
   v: number;
   ts: string;
   by: string;
@@ -508,6 +516,8 @@ export interface FactoryEvent {
 
 const TOP_LEVEL = new Set([
   'v',
+  'repository',
+  'inventory',
   'ts',
   'by',
   'op',
@@ -559,6 +569,39 @@ export function eventProblem(raw: unknown, replay = false): string | undefined {
     return `op "${String(event.op)}" is not one of ${OPS.join(', ')}`;
   const subject = parseSubject(event.subject);
   if (typeof subject === 'string') return subject;
+  if (
+    event.repository !== undefined &&
+    (typeof event.repository !== 'string' ||
+      !/^[\w.-]+\/[\w.-]+$/.test(event.repository) ||
+      (!numberedSubject(String(event.subject)) &&
+        event.inventory === undefined))
+  )
+    return 'invalid repository for numbered subject';
+  if (event.inventory !== undefined) {
+    const prefix =
+      event.by === 'collector:github'
+        ? 'pr:'
+        : event.by === 'collector:backlog'
+          ? 'issue:'
+          : null;
+    if (
+      !event.repository ||
+      !prefix ||
+      event.op !== 'collect' ||
+      (event.fields as Record<string, unknown> | undefined)?.ok !== true ||
+      !event.inventory ||
+      typeof event.inventory !== 'object' ||
+      Array.isArray(event.inventory) ||
+      Object.entries(event.inventory).some(
+        ([key, date]) =>
+          !key.startsWith(prefix) ||
+          typeof parseSubject(key) === 'string' ||
+          typeof date !== 'string' ||
+          !Number.isFinite(Date.parse(date)),
+      )
+    )
+      return 'invalid repository inventory';
+  }
   const denied = inboxWriteProblem(event as unknown as FactoryEvent);
   if (denied) return denied;
   const op = event.op as Op;
@@ -844,7 +887,9 @@ export function stateAllowed(
       COLLECTOR_STATES[kind].includes(state) ||
       (SCHEDULER_STATES[writer.name]?.[kind] ?? []).includes(state) ||
       ((current === null ||
-        (writer.name === 'github' && kind === 'pr' && current === 'closed')) &&
+        (writer.name === 'github' &&
+          kind === 'pr' &&
+          (current === 'closed' || current === 'landed'))) &&
         (COLLECTOR_INITIAL_STATES[kind] ?? []).includes(state))
     );
   return AGENT_STATES[kind].includes(state);

@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { repositoryAfterRename } from './legacy-installation.ts';
 import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
 import {
@@ -109,9 +108,7 @@ export function postVerdict(args: string[], deps: Deps): number {
   const [target, word] = parsed.positionals;
   const [repoName, pr] = target?.split('#') ?? [];
   const repo = REPOS.find(
-    (one) =>
-      one.toLowerCase() ===
-      repositoryAfterRename(FACTORY.repo, repoName?.toLowerCase() ?? ''),
+    (one) => one.toLowerCase() === repoName?.toLowerCase(),
   );
   const reviewer = parsed.values.as;
   const file = parsed.values['body-file'];

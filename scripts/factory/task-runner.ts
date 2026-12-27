@@ -995,6 +995,7 @@ export function slotPrompt(options: SlotPrompt): string {
 
 /** What a finished task session cost, kept for the median. */
 export interface TaskCost {
+  repository?: string;
   routing?: {
     account: string | null;
     effort: string | null;
@@ -1025,6 +1026,7 @@ export interface TaskCost {
 }
 
 export interface TaskBackstop {
+  repository?: string;
   slot: BuilderRole;
   issue: string;
   startedAt: string;
@@ -1177,6 +1179,7 @@ export function parseCostBook(body: unknown): CostBook | null {
     if (
       !isRecord(one) ||
       typeof one.slot !== 'string' ||
+      (one.repository !== undefined && typeof one.repository !== 'string') ||
       !stringOrNull(one.issue) ||
       !stringOrNull(one.provider) ||
       !stringOrNull(one.model) ||

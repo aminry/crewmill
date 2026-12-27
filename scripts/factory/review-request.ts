@@ -10,7 +10,6 @@ import {
   reviewArchiveFiles,
   type ReviewHistoryScope,
 } from './review-archive.ts';
-import { repositoryAfterRename } from './legacy-installation.ts';
 import {
   CHECK_REQUEST,
   FACTORY,
@@ -346,11 +345,11 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const row = raw as ReviewRequest;
   if (typeof row.repo !== 'string') return undefined;
-  const repo = repositoryAfterRename(FACTORY.repo, row.repo);
+  const repo = row.repo;
   if (
     typeof row.id !== 'string' ||
     !UUID.test(row.id) ||
-    ![FACTORY.repo, PRODUCT_REPO].includes(repo) ||
+    !/^[\w.-]+\/[\w.-]+$/.test(repo) ||
     !Number.isSafeInteger(row.number) ||
     row.number < 1 ||
     !['g5', 'g6'].includes(row.reviewer) ||
@@ -402,7 +401,15 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
   };
 }
 
+const servedHere = (row: ReviewRequest) =>
+  row.repo === PRODUCT_REPO || row.repo === FACTORY.repo;
+
 export function readReviews(paths: Paths): ReviewRequest[] {
+  return storedReviews(paths).filter(servedHere);
+}
+
+// Retain another repository's rows on every locked save without scheduling them.
+function storedReviews(paths: Paths): ReviewRequest[] {
   let contents: string;
   try {
     contents = readFileSync(reviewsFile(paths), 'utf8');
@@ -422,9 +429,7 @@ export function readReviews(paths: Paths): ReviewRequest[] {
 }
 
 /** Whether two repository names are one, as `parseReviewRow` reads a row's. */
-const sameRepo = (a: string, b: string) =>
-  repositoryAfterRename(FACTORY.repo, a).toLowerCase() ===
-  repositoryAfterRename(FACTORY.repo, b).toLowerCase();
+const sameRepo = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 /** The rows read of one archive file, and how far it was read. */
 interface ArchivedRead {
@@ -524,7 +529,7 @@ export function readAllReviews(
   paths: Paths,
   scope: ReviewHistoryScope = {},
 ): ReviewRequest[] {
-  const live = readReviews(paths).filter(inScope(scope, false));
+  const live = storedReviews(paths).filter(inScope(scope, false));
   const liveIds = new Set(live.map((row) => row.id));
   const archived = readReviewArchive(paths, scope).filter(
     (row) => !liveIds.has(row.id),
@@ -650,9 +655,14 @@ export function withReviews<T>(
   return withLock(
     join(paths.root, 'review-sessions.lock'),
     () => {
-      const rows = readReviews(paths);
+      const stored = storedReviews(paths);
+      const rows = stored.filter(servedHere);
+      const other = stored.filter((row) => !servedHere(row));
       return action(rows, () =>
-        writePrivate(reviewsFile(paths), JSON.stringify(rows) + '\n'),
+        writePrivate(
+          reviewsFile(paths),
+          JSON.stringify([...other, ...rows]) + '\n',
+        ),
       );
     },
     { timeoutMs: REVIEW_LOCK_WAIT, ...options },
@@ -1219,9 +1229,7 @@ export function requestReview(args: string[], deps: RequestDeps): number {
   const [target] = parsed.positionals;
   const [name, pr] = target?.split('#') ?? [];
   const repo = [PRODUCT_REPO, FACTORY.repo].find(
-    (one) =>
-      one.toLowerCase() ===
-      repositoryAfterRename(FACTORY.repo, name?.toLowerCase() ?? ''),
+    (one) => one.toLowerCase() === name?.toLowerCase(),
   );
   const number = Number(pr);
   const asked = parsed.values.as;

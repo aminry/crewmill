@@ -19,6 +19,8 @@
 // review session with no cost, no claim in the log) leaves the task shown
 // with what is known and marked incomplete, never counted as zero.
 import type { FactoryState, SubjectState } from './fold.ts';
+import { belongsToProduct } from './fold.ts';
+import type { FactoryEvent } from './schema.ts';
 import { claimUntil, namesIssue } from './claims.ts';
 import { readTail, type Paths } from './log.ts';
 import { PRODUCT_REPO } from './project.ts';
@@ -40,6 +42,7 @@ export const MAX_DAYS = 90;
 
 /** A builder session's claim of an issue, as the event log has it. */
 export interface Claim {
+  repository?: string;
   issue: string;
   /** `role:id8`, the claimant's role and the first 8 hex digits of its session. */
   by: string;
@@ -124,7 +127,11 @@ function isTime(value: unknown): value is string {
 }
 
 /** The claims in the event log's lines: every `claimed_at` set on an issue. */
-export function claimsFromLog(lines: readonly { text: string }[]): Claim[] {
+export function claimsFromLog(
+  lines: readonly { text: string }[],
+  inventory?: FactoryState['inventory'],
+  arrival?: FactoryState['issueArrival'],
+): Claim[] {
   const claims: Claim[] = [];
   for (const { text } of lines) {
     // Most lines are no claim: skip them before parsing.
@@ -135,6 +142,11 @@ export function claimsFromLog(lines: readonly { text: string }[]): Claim[] {
     } catch {
       continue;
     }
+    if (
+      typeof event?.subject === 'string' &&
+      !belongsToProduct(event as FactoryEvent, inventory, arrival)
+    )
+      continue;
     const issue =
       typeof event.subject === 'string'
         ? /^issue:([1-9]\d*)$/.exec(event.subject)?.[1]
@@ -142,7 +154,14 @@ export function claimsFromLog(lines: readonly { text: string }[]): Claim[] {
     const at = event.fields?.claimed_at;
     const by = event.fields?.claimed_by;
     if (issue && isTime(at) && typeof by === 'string' && by.includes(':'))
-      claims.push({ issue, by, at });
+      claims.push({
+        issue,
+        by,
+        at,
+        ...(typeof (event as FactoryEvent).repository === 'string'
+          ? { repository: (event as FactoryEvent).repository }
+          : {}),
+      });
   }
   return claims;
 }
@@ -415,7 +434,18 @@ export function taskCosts(inputs: {
   now: Date;
   days: number;
 }): TaskCosts {
-  const { book, reviews, state, claims, now, days } = inputs;
+  const { book, reviews, state, now, days } = inputs;
+  const claims = inputs.claims.filter((claim) =>
+    belongsToProduct(
+      {
+        subject: 'issue:' + claim.issue,
+        ts: claim.at,
+        repository: claim.repository,
+      },
+      state.inventory,
+      state.issueArrival,
+    ),
+  );
   const until = now.getTime();
   const from = until - days * DAY_MS;
   const groups = new Map<
@@ -429,6 +459,19 @@ export function taskCosts(inputs: {
     }
   >();
   for (const [id, one] of Object.entries(book.finished)) {
+    if (
+      one.issue &&
+      !belongsToProduct(
+        {
+          subject: 'issue:' + one.issue,
+          ts: one.routing?.startedAt ?? one.at,
+          repository: one.repository,
+        },
+        state.inventory,
+        state.issueArrival,
+      )
+    )
+      continue;
     const key = one.issue ? `issue:${one.issue}` : `session:${id}`;
     const group = groups.get(key) ?? {
       issue: one.issue,
@@ -667,7 +710,11 @@ export function taskCostReport(
       `${line}, so no builder session is known and the tasks below (if any) are not all there is`,
     ),
   );
-  const claims = claimsFromLog(readTail(paths, 0).lines);
+  const claims = claimsFromLog(
+    readTail(paths, 0).lines,
+    state.inventory,
+    state.issueArrival,
+  );
   // A review is asked after its task's claim and retired after that, so the
   // archive is read from the earliest claim or session start of the window's tasks.
   const from = now.getTime() - days * DAY_MS;

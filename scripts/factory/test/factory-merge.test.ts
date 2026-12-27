@@ -876,6 +876,27 @@ beforeEach(() => {
   };
 });
 
+test('a change of repository keeps old merge receipts under the repository that wrote them', () => {
+  const previous = 'example/earlier';
+  const file = join(paths.root, 'factory-merge.json');
+  writeFileSync(
+    file,
+    JSON.stringify({
+      repo: previous,
+      reviewHeads: { [previous]: { '14': { head: sha('e') } } },
+      reviews: { '14': 'stale' },
+      said: { '14': 'old' },
+    }),
+  );
+  switchOn();
+  pass();
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  expect(state.repo).toBe(FACTORY_REPO);
+  expect(state.said['14']).toBeUndefined();
+  expect(state.reviews['14']).toBeUndefined();
+  expect(state.reviewHeads[FACTORY_REPO]?.['14']).toBeUndefined();
+});
+
 function branchHistory({
   conflict = false,
   changedContext = false,

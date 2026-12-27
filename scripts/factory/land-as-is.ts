@@ -5,7 +5,6 @@
 import { parseArgs } from 'node:util';
 import { issueCommentsRest } from './github-reads.ts';
 import { pendingFoldIns, releaseComment } from './fold-in-hold.ts';
-import { repositoryAfterRename } from './legacy-installation.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';
 import { reviewsOnHead } from './review-facts.ts';
 import { reviewerLogin } from './review-gates-owed.ts';
@@ -40,9 +39,7 @@ export function landAsIs(args: string[], deps: LandAsIsDeps): number {
   const [target] = parsed.positionals;
   const [name, pr] = target?.split('#') ?? [];
   const repo = [PRODUCT_REPO, FACTORY.repo].find(
-    (one) =>
-      one.toLowerCase() ===
-      repositoryAfterRename(FACTORY.repo, name?.toLowerCase() ?? ''),
+    (one) => one.toLowerCase() === name?.toLowerCase(),
   );
   const number = Number(pr);
   const head = parsed.values.head;

@@ -391,6 +391,7 @@ export function issueFacts(issue: TaskInput, blockers: string[] = []) {
     state: 'open',
     title: taskItem.title.slice(0, 200),
     fields: {
+      ...(taskItem.createdAt ? { github_created_at: taskItem.createdAt } : {}),
       backlog: tracked(taskItem),
       labels: [...labels].sort(),
       issue_parent: taskItem.parentId,
@@ -402,8 +403,11 @@ export function issueFacts(issue: TaskInput, blockers: string[] = []) {
       bundle_closed: bundle ? count(summary?.completed) : null,
       bundle_g6: labels.includes(LABELS.needsG6) || null,
       issue_closed_as:
-        taskItem.stateReason === 'completed' ? 'completed' : null,
+        taskItem.state === 'closed' && taskItem.stateReason === 'completed'
+          ? 'completed'
+          : null,
       issue_closed_at:
+        taskItem.state === 'closed' &&
         typeof taskItem.closedAt === 'string' &&
         Number.isFinite(Date.parse(taskItem.closedAt))
           ? new Date(taskItem.closedAt).toISOString()
@@ -500,6 +504,7 @@ export function collectBacklog(
   now = new Date(),
   outsidePlans?: (sha: string) => boolean | typeof UNREAD,
   run?: Runner,
+  listed?: Task[],
 ): Observation[] {
   let main: MainLog | null | undefined;
   const mainOnce = () => {
@@ -514,7 +519,7 @@ export function collectBacklog(
       }
     return main;
   };
-  const all = store.list({ state: 'open' });
+  const all = listed ?? store.list({ state: 'open' });
   const titleOf = epicTitles(all);
   // One read of a task's blockers per pass, however often it is observed.
   const blockers = new Map<string, Blockers>();
@@ -776,14 +781,21 @@ export const backlog: Collector = {
       }
       return changes.get(sha)!;
     };
+    const store = taskStore(run);
+    const all = store.list({ state: 'open' });
     return {
+      items: all.map((item) => ({
+        subject: 'issue:' + item.id,
+        createdAt: item.createdAt,
+      })),
       observations: collectBacklog(
-        taskStore(run),
+        store,
         state,
         () => readMain(state, run, paths.root),
         now,
         outsidePlans,
         run,
+        all,
       ),
     };
   },

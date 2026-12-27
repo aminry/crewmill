@@ -1,4 +1,3 @@
-import { repositoryAfterRename } from './legacy-installation.ts';
 // `crewmill factory-merge [--write]`: a repository merges its own pull
 // requests, so nobody has to ask the lead to. Today that is
 // this repository; what it knows of a repository (its name and base branch,
@@ -955,7 +954,6 @@ function isBranchPending(value: unknown): value is BranchPending {
 
 function readPending(
   raw: unknown,
-  repo: string,
 ): Record<string, Record<string, BranchPending>> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const normalized: Record<string, Record<string, BranchPending>> = {};
@@ -970,7 +968,7 @@ function readPending(
       if (Object.keys(entries).length) normalized[key] = entries;
     }
   }
-  return transferredWork(normalized, repo);
+  return normalized;
 }
 
 function readTold(raw: unknown): State['told'] {
@@ -1089,33 +1087,18 @@ function onlineCiSlots(run: Runner, repo: string): CiSlotReading {
   return { kind: 'slots', count: online.size };
 }
 
-function transferredRecords<T>(
-  from: Record<string, T>,
-  repo: string,
-): Record<string, T> {
-  return Object.fromEntries(
-    Object.entries(from)
-      .filter(([key]) => key !== repo)
-      .map(([key, value]) => [repositoryAfterRename(repo, key), value])
-      .concat(Object.hasOwn(from, repo) ? [[repo, from[repo]!]] : []),
-  );
-}
-
-function transferredWork<T>(
-  from: Record<string, Record<string, T>>,
-  repo: string,
-) {
-  const result = transferredRecords(from, repo);
-  for (const [key, records] of Object.entries(from)) {
-    if (key !== repo && repositoryAfterRename(repo, key) === repo)
-      result[repo] = { ...records, ...from[repo] };
-  }
-  return result;
-}
-
 function readState(file: string, repo = FACTORY.repo): State {
   try {
     const read = JSON.parse(readFileSync(file, 'utf8')) as Partial<State>;
+    // The oldest receipts are keyed only by number. All later maps
+    // already have a repository level and stay under the name recorded.
+    if (read.repo && read.repo.toLowerCase() !== repo.toLowerCase()) {
+      delete read.last;
+      delete read.said;
+      delete read.reviews;
+      delete read.told;
+      delete read.unowned;
+    }
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
       said: read.said && typeof read.said === 'object' ? read.said : {},
@@ -1124,38 +1107,36 @@ function readState(file: string, repo = FACTORY.repo): State {
         read.reviews && typeof read.reviews === 'object' ? read.reviews : {},
       followups:
         read.followups && typeof read.followups === 'object'
-          ? transferredWork(read.followups, repo)
+          ? read.followups
           : {},
       told: readTold(read.told),
       refusals:
-        read.refusals && typeof read.refusals === 'object'
-          ? transferredWork(read.refusals, repo)
-          : {},
-      pending: readPending(read.pending, repo),
+        read.refusals && typeof read.refusals === 'object' ? read.refusals : {},
+      pending: readPending(read.pending),
       reviewHeads:
         read.reviewHeads && typeof read.reviewHeads === 'object'
-          ? transferredWork(read.reviewHeads, repo)
+          ? read.reviewHeads
           : {},
       unowned:
         read.unowned && typeof read.unowned === 'object' ? read.unowned : {},
-      queue: records(read.queue, repo),
-      dequeues: records(read.dequeues, repo),
-      landedQueue: records(read.landedQueue, repo),
-      held: readHeld(read.held, repo),
-      alerts: records(read.alerts, repo),
-      pendingNotices: records(read.pendingNotices, repo),
+      queue: records(read.queue),
+      dequeues: records(read.dequeues),
+      landedQueue: records(read.landedQueue),
+      held: readHeld(read.held),
+      alerts: records(read.alerts),
+      pendingNotices: records(read.pendingNotices),
       auditSince:
         read.auditSince && typeof read.auditSince === 'object'
-          ? transferredRecords(read.auditSince, repo)
+          ? read.auditSince
           : typeof read.last === 'string' &&
               read.alerts === undefined &&
               read.landedQueue === undefined
             ? { [repo]: read.last }
             : {},
-      gateDispatches: records(read.gateDispatches, repo),
+      gateDispatches: records(read.gateDispatches),
       gateRefresh:
         read.gateRefresh && typeof read.gateRefresh === 'object'
-          ? transferredRecords(read.gateRefresh, repo)
+          ? read.gateRefresh
           : {},
     };
   } catch {
@@ -1183,16 +1164,12 @@ function readState(file: string, repo = FACTORY.repo): State {
 
 function records<T>(
   raw: Record<string, Record<string, T>> | undefined,
-  repo: string,
 ): Record<string, Record<string, T>> {
-  return raw && typeof raw === 'object' && !Array.isArray(raw)
-    ? transferredWork(raw, repo)
-    : {};
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
 }
 
 function readHeld(
   raw: Record<string, number[]> | undefined,
-  repo: string,
 ): Record<string, number[]> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const normalized: Record<string, number[]> = {};
@@ -1207,7 +1184,7 @@ function readHeld(
       ),
     ];
   }
-  return transferredRecords(normalized, repo);
+  return normalized;
 }
 
 /**

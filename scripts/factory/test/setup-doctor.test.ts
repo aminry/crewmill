@@ -990,6 +990,8 @@ test('doctor uses its scratch home and injected runner only after confirmation',
   const reads = exposureRunner([]);
   const writes: string[][] = [];
   const run: Runner = (command, args, options) => {
+    if (command === 'gh' && args[1]?.includes('/issues?state=open&'))
+      return { code: 0, stdout: '[{"number":9}]', stderr: '' };
     if (command === 'gh' && args[1]?.endsWith('/issues/9')) {
       return {
         code: 0,

@@ -121,6 +121,7 @@ import { ensureScratchRoot } from '../scratch.ts';
 import { saveSeatState } from '../seat-state.ts';
 import { lostReviewNotice, postVerdict } from '../verdict.ts';
 import {
+  openGrant,
   readRoundGrants,
   ROUND_GRANT_TTL_MS,
   roundGrantLines,
@@ -3444,6 +3445,18 @@ describe("the lead's grant of an extra round (issue 264)", () => {
       },
     ]);
     const [{ id }] = readRoundGrants(f.paths);
+    const target = {
+      repo: FACTORY.repo,
+      number: 42,
+      reviewer: 'g5' as const,
+      head: THIRD,
+    };
+    const previous = readRoundGrants(f.paths).map((row) => ({
+      ...row,
+      repo: 'example/previous',
+    }));
+    expect(openGrant(previous, target, f.now())).toBeUndefined();
+    expect(openGrant(readRoundGrants(f.paths), target, f.now())?.id).toBe(id);
     // A request refused for its self-check spends nothing.
     f.controls.selfCheck = () => '';
     expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);

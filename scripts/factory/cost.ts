@@ -518,7 +518,11 @@ export function dayReport(
   }
   const landedBy = new Map<string, number>();
   let landed = 0;
-  for (const subject of Object.values(state.subjects)) {
+  const subjects = [
+    ...Object.values(state.subjects),
+    ...Object.values(state.historicalPulls ?? {}),
+  ];
+  for (const subject of subjects) {
     if (subject.kind !== 'pr' || subject.state !== 'landed') continue;
     const landedAt = subject.fields.landed_at;
     const when =

@@ -45,7 +45,11 @@ import { defaultContextDirs, type ContextDirs } from './context.ts';
 import { factoryLandingFor, factoryRefusalPrompts } from './factory-merge.ts';
 import { outcomeRoute } from './outcome-routing.ts';
 import { routingFacts, routingSession, routingLabel } from './routing-stats.ts';
-import type { FactoryState, SubjectState } from './fold.ts';
+import {
+  belongsToProduct,
+  type FactoryState,
+  type SubjectState,
+} from './fold.ts';
 import {
   endedWhileOpen,
   issueFactsWithBlockers,
@@ -3570,6 +3574,7 @@ function checkInWithTask(
   // move, while a check-in whose read failed records nothing to compare.
   const heads = pullHeads(pulls);
   (book.backstops ??= {})[agent.id] = {
+    repository: PRODUCT.repo,
     slot,
     issue,
     startedAt,
@@ -4711,7 +4716,7 @@ function reconcileTaskSession(
     left &&
     issue !== null &&
     isIssueNumber(issue) &&
-    stoppedBefore(book, agent.id, issue)
+    stoppedBefore(book, agent.id, issue, state)
       ? new Set([issue])
       : undefined;
   if (deps.mode === 'dry') {
@@ -4872,6 +4877,7 @@ function reconcileTaskSession(
     const leftPull = pullRef(leftOwn);
     const at = now.toISOString();
     (book.hardStops ??= {})[agent.id] = {
+      repository: PRODUCT.repo,
       slot,
       issue,
       kind: 'left',
@@ -4974,6 +4980,7 @@ function saveFinishedTask(
   const bundled =
     issue !== null && state.subjects[`issue:${issue}`]?.fields.bundle === true;
   book.finished[id] = {
+    repository: PRODUCT.repo,
     routing: {
       ...routingSession(
         provider ? accountOf(provider, model) : null,
@@ -5058,9 +5065,30 @@ function saveStoppedHandover(
 }
 
 /** Whether another session of the same issue was already resumed after a hard stop: this stop is its second. */
-function stoppedBefore(book: CostBook, id: string, issue: string) {
+function currentStop(state: FactoryState, stop: TaskHardStop) {
+  return belongsToProduct(
+    {
+      subject: 'issue:' + stop.issue,
+      ts: stop.startedAt,
+      repository: stop.repository,
+    },
+    state.inventory,
+    state.issueArrival,
+  );
+}
+
+function stoppedBefore(
+  book: CostBook,
+  id: string,
+  issue: string,
+  state: FactoryState,
+) {
   return Object.entries(book.hardStops ?? {}).some(
-    ([other, stop]) => other !== id && stop.issue === issue && stop.resumedAt,
+    ([other, stop]) =>
+      other !== id &&
+      stop.issue === issue &&
+      currentStop(state, stop) &&
+      stop.resumedAt,
   );
 }
 
@@ -5132,12 +5160,13 @@ function resumable(
 ) {
   const age = now.getTime() - Date.parse(stop.archivedAt ?? '');
   return (
+    currentStop(state, stop) &&
     stop.archivedAt !== undefined &&
     !stop.resumedAt &&
     !stop.resumeSkipped &&
     age >= 0 &&
     age <= TASK_RESUME_WINDOW_MS &&
-    !stoppedBefore(book, id, stop.issue) &&
+    !stoppedBefore(book, id, stop.issue, state) &&
     resumableIssue(state, stop.issue, now) &&
     (stop.kind === 'left'
       ? (() => {
@@ -5238,6 +5267,7 @@ function stopOverdueTasks(
         continue;
       }
       stops[agent.id] = {
+        repository: PRODUCT.repo,
         slot,
         issue,
         startedAt: inspected.CreatedAt,
@@ -5263,7 +5293,8 @@ function stopOverdueTasks(
   }
 
   for (const [id, stop] of Object.entries(stops)) {
-    if (stop.resumedAt || unread.has(stop.slot)) continue;
+    if (stop.resumedAt || unread.has(stop.slot) || !currentStop(state, stop))
+      continue;
     // A left-behind session's stop holds its issue from every
     // slot until it is resumed, the desk's word included: it ends when its
     // pull request closes, another session adopts it, or the lead clears its
@@ -5412,7 +5443,7 @@ function stopOverdueTasks(
     }
     // A task with an open pull request goes on in a fresh session of its slot
     // (runTasks): the desk hears of it only if that does not start in time.
-    const second = stoppedBefore(book, id, issue);
+    const second = stoppedBefore(book, id, issue, state);
     // Said generally when either stop was a left-behind one.
     const afterLeft =
       leftStop ||
@@ -5420,6 +5451,7 @@ function stopOverdueTasks(
         ([other, earlier]) =>
           other !== id &&
           earlier.issue === issue &&
+          currentStop(state, earlier) &&
           earlier.resumedAt &&
           earlier.kind === 'left',
       );
@@ -6804,7 +6836,19 @@ function builderOutcome(
   policy = router.policy.outcomes,
 ) {
   const fields = state.subjects[`issue:${issue}`]?.fields;
-  const history = Object.values(book.finished);
+  const history = Object.values(book.finished).filter(
+    (row) =>
+      !row.issue ||
+      belongsToProduct(
+        {
+          subject: 'issue:' + row.issue,
+          ts: row.routing?.startedAt ?? row.at,
+          repository: row.repository,
+        },
+        state.inventory,
+        state.issueArrival,
+      ),
+  );
   const paths = new Set<string>();
   for (const pull of Object.values(state.subjects)) {
     if (

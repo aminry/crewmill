@@ -5,7 +5,6 @@
 // `--extra-round`; every session posts as the same GitHub account, so this
 // keeps the round the lead's decision and is no security boundary.
 import { randomUUID } from 'node:crypto';
-import { repositoryAfterRename } from './legacy-installation.ts';
 import type { LockOptions } from './lock.ts';
 import { LockBusyError } from './lock.ts';
 import type { Paths } from './log.ts';
@@ -65,9 +64,7 @@ export function grantRound(
 ): number {
   const [name, pr] = input.target?.split('#') ?? [];
   const repo = [PRODUCT_REPO, FACTORY.repo].find(
-    (one) =>
-      one.toLowerCase() ===
-      repositoryAfterRename(FACTORY.repo, name?.toLowerCase() ?? ''),
+    (one) => one.toLowerCase() === name?.toLowerCase(),
   );
   const number = Number(pr);
   const { head, gate } = input;

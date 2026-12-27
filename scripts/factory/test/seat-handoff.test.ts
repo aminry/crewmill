@@ -1,4 +1,4 @@
-import { chmodSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { appendLines, factoryPaths } from '../log.ts';
@@ -133,10 +133,10 @@ function setup(
   const targets: RecoveryTarget[] = [];
   const lead: string[] = [];
   const lines: string[] = [];
-  const pass = (minutes: number) =>
+  const pass = (minutes: number, state = current(paths)) =>
     handOffPulls({
       paths,
-      state: current(paths),
+      state,
       lead: LEAD,
       sessions: [LEAD, ...(options.live ?? [])].map((id) => ({
         id,
@@ -275,6 +275,46 @@ test('a pull request on a branch no builder slot names, with no live owner, is h
   t.pass(0);
   t.pass(HANDOFF_WAIT_MS.conflict.normal / 60_000);
   expect(t.targets).toHaveLength(1);
+});
+
+test('an earlier repository cannot hand off the same number and head', () => {
+  const t = setup();
+  writeFileSync(
+    join(t.paths.root, 'seat-handoff.json'),
+    JSON.stringify({
+      repository: 'example/former',
+      seen: { [`${PR}@${HEAD}@conflict`]: '2026-12-01T01:00:00.000Z' },
+    }),
+  );
+  t.pass(0);
+  expect(t.targets).toEqual([]);
+  t.pass(WAIT);
+  expect(t.targets).toHaveLength(1);
+});
+
+test('a legacy handoff before GitHub creation cannot delay a fresh head', () => {
+  const t = setup();
+  writeFileSync(
+    join(t.paths.root, 'seat-handoff.json'),
+    JSON.stringify({
+      handed: {
+        [PR]: {
+          kind: 'conflict',
+          from: null,
+          head: HEAD,
+          at: '2026-11-05T13:00:00.000Z',
+        },
+      },
+    }),
+  );
+  const state = current(t.paths);
+  state.inventory = { pr: { ['pr:' + PR]: '2026-12-10T13:00:00Z' } };
+  t.pass(0, state);
+  expect(t.targets).toEqual([]);
+  expect(
+    JSON.parse(readFileSync(join(t.paths.root, 'seat-handoff.json'), 'utf8'))
+      .handed,
+  ).toEqual({});
 });
 
 test('a push resets the clock', () => {

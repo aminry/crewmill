@@ -79,6 +79,7 @@ interface RestIssue {
   pull_request?: unknown;
   comments?: number;
   state?: string;
+  created_at?: string;
   closed_at?: string | null;
   updated_at?: string | null;
   state_reason?: string | null;
@@ -183,6 +184,7 @@ function toTask(
       ? { blockedByCount: item.issue_dependencies_summary.total_blocked_by }
       : {}),
     ...(item.comments !== undefined ? { commentCount: item.comments } : {}),
+    ...(item.created_at ? { createdAt: item.created_at } : {}),
     ...(item.closed_at !== undefined ? { closedAt: item.closed_at } : {}),
     ...(item.updated_at !== undefined ? { updatedAt: item.updated_at } : {}),
     ...(typeof item.user?.login === 'string'

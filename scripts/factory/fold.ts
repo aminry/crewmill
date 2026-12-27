@@ -14,6 +14,7 @@ import {
   isQueueOutageIncident,
   isResetJob,
   mayWriteQueueOutageIncident,
+  numberedSubject,
   parseSubject,
   parseWriter,
   SCHEMA_VERSION,
@@ -83,6 +84,13 @@ export interface DeploymentSettings {
 }
 
 export interface FactoryState {
+  /** Absent until the first successful listing. Missing numbers then wait for evidence. */
+  inventory?: Inventory;
+  legacyItems?: Record<string, true>;
+  /** Kept out of live lookups. Cost reports count earlier landings by date. */
+  historicalPulls?: Record<string, SubjectState>;
+  /** Older issue creation dates can survive a transfer into a higher number. */
+  issueArrival?: Record<string, string>;
   deploymentSettings?: DeploymentSettings;
   /** Product repository slug (`owner/repo`) written into state.json by writeSnapshot. */
   repository?: string;
@@ -220,12 +228,106 @@ export interface FoldOptions {
   ) => void;
 }
 
+export type Inventory = Partial<Record<'pr' | 'issue', Record<string, string>>>;
+
+export function inventoryKind(by: string) {
+  if (by === 'collector:github') return 'pr';
+  if (by === 'collector:backlog') return 'issue';
+  return undefined;
+}
+
+// Issue and PR numbers share one increasing sequence. A transferred issue
+// retains its earlier created_at, but could not have this number before a
+// lower number was allocated here. Keep GitHub's original date separately.
+function issueArrivals(inventory: Inventory) {
+  const entries = [
+    ...Object.entries(inventory.issue ?? {}),
+    ...Object.entries(inventory.pr ?? {}),
+  ];
+  const number = (key: string) => Number(key.split(':')[1]);
+  const arrival: Record<string, string> = {};
+  let latest = -Infinity;
+  for (const [key, date] of entries.sort(([a], [b]) => number(a) - number(b))) {
+    latest = Math.max(latest, Date.parse(date));
+    if (key.startsWith('issue:') && latest > Date.parse(date))
+      arrival[key] = new Date(latest).toISOString();
+  }
+  return arrival;
+}
+
+export function belongsToProduct(
+  event: Pick<FactoryEvent, 'subject' | 'ts' | 'repository'>,
+  inventory?: Inventory,
+  arrival?: FactoryState['issueArrival'],
+) {
+  if (event.repository !== undefined)
+    return (
+      typeof event.repository === 'string' &&
+      event.repository.toLowerCase() === PRODUCT_REPO.toLowerCase()
+    );
+  if (typeof event.subject !== 'string') return false;
+  const items = event.subject.startsWith('issue:')
+    ? inventory?.issue
+    : event.subject.startsWith('pr:') || event.subject.startsWith('train:pr-')
+      ? inventory?.pr
+      : undefined;
+  if (!items) return true;
+  const created =
+    arrival?.[event.subject] ??
+    items[event.subject.replace(/^train:pr-/, 'pr:')];
+  return !!created && Date.parse(event.ts) >= Date.parse(created) - 3 * 60_000;
+}
+
+/** Creation times in a later listing also decide the earlier, untagged lines. */
+export function readInventory(state: FactoryState, lines: readonly string[]) {
+  let replay = false;
+  let changed = false;
+  for (const text of lines) {
+    if (!text.includes('"inventory"')) continue;
+    let event: FactoryEvent;
+    try {
+      event = JSON.parse(text) as FactoryEvent;
+    } catch {
+      continue;
+    }
+    if (
+      !event?.inventory ||
+      eventProblem(event, true) ||
+      !belongsToProduct(event)
+    )
+      continue;
+    const kind = inventoryKind(event.by);
+    if (!kind) continue;
+    changed = true;
+    const known = (state.inventory ??= {});
+    const before = known[kind];
+    if (!before && state.log_lines) replay = true;
+    const items = (known[kind] ??= {});
+    for (const [key, at] of Object.entries(event.inventory)) {
+      if (state.legacyItems?.[key] && items[key] !== at) replay = true;
+      items[key] = at;
+    }
+  }
+  if (changed && state.inventory) {
+    const arrival = issueArrivals(state.inventory);
+    for (const key of Object.keys(arrival))
+      if (
+        state.legacyItems?.[key] &&
+        state.issueArrival?.[key] !== arrival[key]
+      )
+        replay = true;
+    state.issueArrival = arrival;
+  }
+  return replay;
+}
+
 /** Fold more lines into `state`, which it changes. */
 export function foldLines(
   state: FactoryState,
   lines: string[],
   options: FoldOptions = {},
 ) {
+  readInventory(state, lines);
   let cachedKeys: readonly OwnerKey[] | undefined;
   const getOwnerKeys = (): readonly OwnerKey[] => {
     if (cachedKeys !== undefined) return cachedKeys;
@@ -253,7 +355,24 @@ export function foldLines(
       options.onProblem?.('malformed', { line, reason: invalid }, raw);
       continue;
     }
-    for (const reason of applyEvent(state, raw as FactoryEvent, {
+    const event = raw as FactoryEvent;
+    if (!event.repository && numberedSubject(event.subject))
+      (state.legacyItems ??= {})[event.subject.replace(/^train:pr-/, 'pr:')] =
+        true;
+    if (!belongsToProduct(event, state.inventory, state.issueArrival)) {
+      if (event.subject.startsWith('pr:')) {
+        const key =
+          (event.repository?.toLowerCase() ?? 'legacy') + '#' + event.subject;
+        const archive = (state.historicalPulls ??= {});
+        const history = emptyState();
+        if (archive[key]) history.subjects[event.subject] = archive[key];
+        applyEvent(history, event, { line });
+        if (history.subjects[event.subject])
+          archive[key] = history.subjects[event.subject];
+      }
+      continue;
+    }
+    for (const reason of applyEvent(state, event, {
       line,
       ownerKeys: getOwnerKeys,
       ownerRevocations: options.ownerRevocations,
@@ -363,7 +482,14 @@ export function applyEvent(
     return ignored;
   }
 
-  const existing = state.subjects[event.subject];
+  const previous = state.subjects[event.subject];
+  const existing =
+    previous?.state === 'landed' &&
+    kind === 'pr' &&
+    event.by === 'collector:github' &&
+    event.fields?.github_open === true
+      ? undefined
+      : previous;
   if (event.op === 'withdraw') {
     // An ask overtaken by events leaves Needs you without an answer that was
     // never given: only the lead withdraws, and it is recorded as withdrawn.

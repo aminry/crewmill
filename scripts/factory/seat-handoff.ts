@@ -12,7 +12,11 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { adoptableState, builderBranch } from './claims.ts';
-import type { FactoryState, SubjectState } from './fold.ts';
+import {
+  belongsToProduct,
+  type FactoryState,
+  type SubjectState,
+} from './fold.ts';
 import type { Paths } from './log.ts';
 import type { RecoverPull } from './pr-recovery.ts';
 import {
@@ -59,6 +63,7 @@ interface Handed {
 }
 
 interface HandoffRecord {
+  repository?: string;
   /** When each `<number>@<head>@<kind>` case was first seen. */
   seen: Record<string, string>;
   /** The recorded hand-offs, by pull request number. */
@@ -112,6 +117,8 @@ function readRecord(paths: Paths): HandoffRecord | null {
       : null;
   }
   if (!isMap(raw)) return null;
+  if (raw.repository && raw.repository !== PRODUCT.repo)
+    return { seen: {}, handed: {}, escalated: {} };
   return {
     seen: times(raw.seen, /^[1-9]\d{0,6}@[0-9a-f]{40}@(?:conflict|changes)$/),
     escalated: times(raw.escalated, /^[1-9]\d{0,6}@[0-9a-f]{40}$/),
@@ -332,6 +339,28 @@ export function handOffPulls(deps: HandoffDeps): boolean {
     return false;
   }
   const before = JSON.stringify(record);
+  // The pre-upgrade clocks have no slug. Keep a clock only if it can
+  // belong to the current pull request, even when the head SHA was reused.
+  if (!record.repository && state.inventory?.pr) {
+    const local = (key: string, at: string) =>
+      belongsToProduct(
+        { subject: 'pr:' + key.split('@')[0], ts: at },
+        state.inventory,
+      );
+    for (const [key, at] of Object.entries(record.seen))
+      if (!local(key, at)) delete record.seen[key];
+    for (const [key, at] of Object.entries(record.escalated))
+      if (!local(key, at)) delete record.escalated[key];
+    for (const [key, row] of Object.entries(record.handed))
+      if (!local(key, row.at)) delete record.handed[key];
+  }
+  if (
+    state.inventory?.pr ||
+    (!Object.keys(record.handed).length &&
+      !Object.keys(record.seen).length &&
+      !Object.keys(record.escalated).length)
+  )
+    record.repository = PRODUCT.repo;
   const at = now.toISOString();
   const nowMs = now.getTime();
   let wrote = false;

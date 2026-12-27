@@ -14,6 +14,7 @@ import {
   type FactoryState,
   type FoldOptions,
   foldLines,
+  readInventory,
 } from './fold.ts';
 import {
   loadOwnerKeysFromGit,
@@ -37,6 +38,7 @@ import {
   eventProblem,
   isQueueOutageIncident,
   mayWriteQueueOutageIncident,
+  numberedSubject,
   parseWriter,
   SCHEMA_VERSION,
   stamp,
@@ -94,6 +96,8 @@ function needsOutageBackfill(state: FactoryState): boolean {
 
 type OwnerOptions = Pick<FoldOptions, 'ownerKeys' | 'ownerOrigin'> & {
   ownerRegistry?: LoadedOwnerKeys;
+  /** Listings about to be committed under the event lock. */
+  listings?: string[];
 };
 
 export function allowsLegacyOwnerProof(paths: Paths): boolean {
@@ -151,7 +155,8 @@ export function current(
   const revoked = loaded?.revoked ?? [];
   const revision = revoked.length ? ownerRegistryDigest(revoked) : undefined;
   const allowLegacyOwnerProof = allowsLegacyOwnerProof(paths);
-  const scope = `${PRODUCT_REPO.toLowerCase()}:${allowLegacyOwnerProof}`;
+  // Rebuild pre-upgrade snapshots once. A tail alone cannot retract an old landing.
+  const scope = `numbered-v1:${PRODUCT_REPO.toLowerCase()}:${allowLegacyOwnerProof}`;
   if (
     state.owner_log_scope !== scope ||
     state.owner_key_revocations !== revision ||
@@ -162,12 +167,19 @@ export function current(
 
   let history = loadRevocationTail(paths, state.log_offset, revoked);
   if (
+    readInventory(
+      state,
+      history.tail.lines
+        .map((line) => line.text)
+        .concat(options.listings ?? []),
+    ) ||
     history.tail.size < state.log_offset ||
     (state.log_offset > 0 && history.tail.id !== state.log_id)
   ) {
     state = emptyState();
     history = loadRevocationTail(paths, 0, revoked);
   }
+  readInventory(state, options.listings ?? []);
   state.owner_log_scope = scope;
   if (revision) state.owner_key_revocations = revision;
   return foldTail(state, history.tail, {
@@ -258,6 +270,7 @@ export function recordBatch(
       const events = batch.drafts.map((draft): FactoryEvent => ({
         v: SCHEMA_VERSION,
         ...draft,
+        ...(numberedSubject(draft.subject) ? { repository: PRODUCT_REPO } : {}),
         ts,
       }));
       const trial: FactoryState = {

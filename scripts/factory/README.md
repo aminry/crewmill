@@ -797,6 +797,27 @@ Every collector is read-only and writes only what differs from the folded state,
 
 The GitHub collector skips its run when either `gh` limit is under 40%, so it can never starve the trains or the agents of the shared login.
 
+### After a change of repository
+
+A pull request or issue number is local to its repository.
+New numbered events record the product repository, compared without regard to case.
+The normal GitHub and backlog passes record creation times from their complete open lists and reuse the identities on later passes.
+A skipped, failed or incomplete read leaves that evidence alone.
+No extra call per number is needed.
+
+Replay admits an untagged line for a listed item from three minutes before GitHub's creation time onward, allowing for clock skew.
+For a transferred issue, GitHub keeps its original creation time.
+A later creation time on a lower local number is a lower bound on when this repository could have assigned the transferred number.
+A listing alone cannot establish the exact transfer time.
+Until a number appears, its old lines stay in history only after the first complete listing of that kind.
+Replay uses the evidence saved with the collector heartbeats, so rebuilding a snapshot needs no network access and preserves the line numbers of signed decisions.
+Historical landings stay available to daily cost reports and the original event log remains append-only.
+
+A live GitHub observation corrects a finished record for an open item and logs the correction.
+An open pull request takes precedence over a matching number in commit history.
+Run `crewmill doctor` to compare finished records with GitHub's paginated open issues and pull requests.
+Run `crewmill collect` to reconcile them.
+
 ### Workflow refresh (`crewmill refresh-workflows --write`)
 
 When a landing on the product base changes a `pull_request` workflow, the collect tick closes and reopens each open product pull request whose test merge still carries the old workflow, so GitHub starts its Draft checks from the new one.

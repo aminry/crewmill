@@ -473,6 +473,7 @@ function watchQueue(
 }
 
 interface Cache {
+  repository: string;
   v: 1;
   open: number[];
   prs: Record<
@@ -518,7 +519,7 @@ function readCache(
   const policyKey = policy.fingerprint;
   try {
     const cache = JSON.parse(readFileSync(cachePath(context), 'utf8')) as Cache;
-    if (cache.v === 1) {
+    if (cache.v === 1 && cache.repository === REPO.toLowerCase()) {
       // Refs from older rules can miss declarations or hold prose citations.
       // Read each open PR again; keep the agents map.
       if (cache.refsRule !== REFS_RULE) {
@@ -547,6 +548,7 @@ function readCache(
   }
   return {
     v: 1,
+    repository: REPO.toLowerCase(),
     open: [],
     prs: {},
     agents: {},
@@ -589,6 +591,7 @@ const namedCriteria = (body: string, labels?: { name?: unknown }[]) =>
   labelNames(labels).includes(PRODUCT.labels.noTask) ? [] : criterionIds(body);
 
 interface Body {
+  created_at?: string;
   body?: string;
   labels?: { name: string }[];
   head?: { ref?: string; repo?: { full_name?: string } | null };
@@ -914,6 +917,14 @@ function collectGithub(
       `github collector: ${queueRead.error}; queue entries keep their last reading`,
     );
   const observations: Observation[] = [];
+  const items = pulls.map((pull) => ({
+    subject: 'pr:' + pull.number,
+    createdAt: pull.createdAt,
+  }));
+  const remember = (number: number, view: Pick<Body, 'created_at'>) => {
+    if (view.created_at)
+      items.push({ subject: 'pr:' + number, createdAt: view.created_at });
+  };
   const openNow = new Set(pulls.map((pull) => pull.number));
 
   // Pull requests that left the open list since the last run: trains first,
@@ -940,6 +951,7 @@ function collectGithub(
       `repos/${REPO}/pulls/${number}`,
     ]);
     const stateText = restPullState(view);
+    remember(number, view);
     if (stateText === 'OPEN' || isRefreshClosure(context.paths.root, view)) {
       // The list can race a reopen. Keep this PR in the cache so a later
       // genuine close is still detected.
@@ -1042,6 +1054,7 @@ function collectGithub(
     try {
       parsed = JSON.parse(view.stdout) as RestPullItem;
       viewed = restPullState(parsed);
+      remember(number, parsed);
     } catch {
       continue;
     }
@@ -1155,6 +1168,7 @@ function collectGithub(
     } catch {
       continue;
     }
+    remember(number, parsed);
     const { body, labels } = parsed;
     const reverts = revertsOf(body ?? '');
     const branch = typeof parsed.head?.ref === 'string' ? parsed.head.ref : '';
@@ -1412,7 +1426,8 @@ function collectGithub(
           ].includes(key),
       ),
     );
-    const subject = state.subjects[`pr:${pull.number}`];
+    const previous = state.subjects[`pr:${pull.number}`];
+    const subject = previous?.state === 'landed' ? undefined : previous;
     const train = inTrain.get(pull.number);
     const role = owner ? cache.agents[owner] : undefined;
     const labels = labelNames(pull.labels);
@@ -1571,6 +1586,11 @@ function collectGithub(
       fields: {
         labels,
         draft: pull.isDraft,
+        ...(pull.createdAt ? { github_created_at: pull.createdAt } : {}),
+        github_open: true,
+        merged: null,
+        landed_at: null,
+        not_a_pr: null,
         queueBlockers: queueBlockers(pull, blockers),
         // What Mergify waits on for good (approved-waiting.ts, issue 505).
         queueDeadChecks: watched
@@ -1649,6 +1669,13 @@ function collectGithub(
     observations.push(observation);
   }
 
+  for (const observation of observations) {
+    if (
+      observation.subject.startsWith('pr:') &&
+      (observation.state === 'closed' || observation.state === 'landed')
+    )
+      observation.fields = { ...observation.fields, github_open: null };
+  }
   cache.limits = Object.fromEntries(
     Object.entries(cache.limits ?? {}).slice(-LIMITS_KEPT),
   );
@@ -1665,7 +1692,10 @@ function collectGithub(
     ))
       console.error(`private fork security: ${error}`);
   }
-  return { observations };
+  return {
+    observations,
+    items,
+  };
 }
 
 export function githubCollector(

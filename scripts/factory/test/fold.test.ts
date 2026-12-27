@@ -1,6 +1,48 @@
 import { describe, expect, test } from 'vitest';
 import { emptyState, foldLines } from '../fold.ts';
 import { eventProblem } from '../schema.ts';
+import { PRODUCT_REPO } from '../project.ts';
+
+test('replay keeps review, landing and claim facts in the repository that wrote them', () => {
+  const repository = 'example/previous';
+  const old = [
+    ev({
+      repository,
+      by: GITHUB,
+      subject: 'pr:42',
+      state: 'landed',
+      fields: { merged: true, g5Verdict: 'approved' },
+    }),
+    ev({
+      repository,
+      by: AGENT,
+      subject: 'issue:42',
+      fields: { claimed_by: AGENT },
+    }),
+  ];
+  const moved = fold(
+    ...old,
+    ev({
+      repository: PRODUCT_REPO.toUpperCase(),
+      by: GITHUB,
+      subject: 'pr:42',
+      state: 'review',
+    }),
+    ev({
+      repository: PRODUCT_REPO,
+      by: 'collector:backlog',
+      subject: 'issue:42',
+      state: 'open',
+    }),
+  );
+  expect(moved.problems).toMatchObject({ malformed: 0, ignored: 0 });
+  expect(moved.subjects['pr:42']).toMatchObject({
+    state: 'review',
+    fields: {},
+  });
+  expect(moved.subjects['pr:42'].fields).toEqual({});
+  expect(moved.subjects['issue:42'].fields).toEqual({});
+});
 
 const AGENT = 'platform:b1b75648';
 const RM = 'rm:ce9fc68e';
@@ -21,6 +63,86 @@ function fold(...lines: string[]) {
   foldLines(state, lines);
   return state;
 }
+
+test('an unmoved repository keeps the original claim, including clock skew, after a full replay', () => {
+  const claim = ev({
+    by: AGENT,
+    subject: 'issue:11',
+    fields: { claimed_by: AGENT, claimed_at: '2026-12-01T10:00:00Z' },
+  });
+  const listing = ev({
+    by: 'collector:backlog',
+    op: 'collect',
+    subject: 'collector:backlog',
+    repository: PRODUCT_REPO,
+    inventory: { 'issue:11': '2026-12-01T10:01:00Z' },
+    fields: { ok: true, calls: 1 },
+  });
+  const before = fold(claim);
+  expect(before.subjects['issue:11'].fields.claimed_by).toBe(AGENT);
+  expect(fold(claim, listing).subjects['issue:11']).toEqual(
+    before.subjects['issue:11'],
+  );
+});
+
+test('a transferred issue cannot inherit an earlier claim through its original creation date', () => {
+  const before = ev({
+    by: AGENT,
+    subject: 'issue:19',
+    fields: { claimed_by: AGENT },
+  });
+  const listing = ev({
+    by: 'collector:backlog',
+    op: 'collect',
+    subject: 'collector:backlog',
+    repository: PRODUCT_REPO,
+    inventory: {
+      'issue:18': '2026-12-02T11:00:00Z',
+      'issue:19': '2026-11-01T10:01:00Z',
+    },
+    fields: { ok: true, calls: 1 },
+  });
+  const current = ev({
+    repository: PRODUCT_REPO,
+    by: 'collector:backlog',
+    subject: 'issue:19',
+    state: 'open',
+  });
+  const moved = fold(before, listing, current);
+  expect(moved.subjects['issue:19'].fields.claimed_by).toBeUndefined();
+  expect(moved.inventory?.issue?.['issue:19']).toBe('2026-11-01T10:01:00Z');
+});
+
+test('a failed read leaves a verified claim alone and a tagged claim needs no date inference', () => {
+  const claim = ev({
+    by: AGENT,
+    subject: 'issue:23',
+    fields: { claimed_by: AGENT },
+  });
+  const listing = ev({
+    by: 'collector:backlog',
+    op: 'collect',
+    subject: 'collector:backlog',
+    repository: PRODUCT_REPO,
+    inventory: { 'issue:23': '2026-11-04T10:01:00Z' },
+    fields: { ok: true, calls: 1 },
+  });
+  const outage = ev({
+    by: 'collector:backlog',
+    op: 'collect',
+    subject: 'collector:backlog',
+    fields: { ok: false, error: 'no listing' },
+  });
+  const tagged = ev({
+    by: AGENT,
+    repository: PRODUCT_REPO,
+    subject: 'issue:24',
+    fields: { claimed_by: AGENT },
+  });
+  const state = fold(claim, listing, outage, tagged);
+  expect(state.subjects['issue:23'].fields.claimed_by).toBe(AGENT);
+  expect(state.subjects['issue:24'].fields.claimed_by).toBe(AGENT);
+});
 
 test.each(['ci-tests', 'dispatcher'])(
   'replays %s and the retired merge command history without accepting new events for the retired role',

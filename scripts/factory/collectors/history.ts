@@ -155,6 +155,7 @@ export const history: Collector = {
 
     // Done tasks: at most every 30 minutes, from the issues' closing.
     let cache: {
+      repository?: string;
       at?: string;
       done?: Record<string, { issue: number; at: string }>;
     } = {};
@@ -165,9 +166,14 @@ export const history: Collector = {
     } catch {
       // First pass.
     }
-    if (!cache.at || now.getTime() - Date.parse(cache.at) >= ISSUES_EVERY_MS) {
+    if (
+      cache.repository !== REPO.toLowerCase() ||
+      !cache.at ||
+      now.getTime() - Date.parse(cache.at) >= ISSUES_EVERY_MS
+    ) {
       const issues = closedTaskIssues(run);
       cache = {
+        repository: REPO.toLowerCase(),
         at: now.toISOString(),
         done: Object.fromEntries(doneTasks(issues)),
       };

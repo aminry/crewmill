@@ -79,6 +79,33 @@ const pulls = (from: number, repo = PRODUCT_REPO) => ({
   pulls: { repo, from },
 });
 
+test('a previous repository stays in reports while the live queue and round counts stay local', () => {
+  const { paths } = home();
+  const other = retired(23, '2027-01-18T12:00:00Z', 'example/previous');
+  const active = retired(23, '2027-01-19T12:00:00Z');
+  withReviews(paths, (rows, save) => {
+    rows.push(other);
+    save();
+  });
+  expect(readReviews(paths)).toEqual([]);
+  withReviews(paths, (rows, save) => {
+    rows.push(active);
+    save();
+  });
+  expect(readAllReviews(paths).map((row) => row.id)).toEqual([
+    other.id,
+    active.id,
+  ]);
+  expect(readAllReviews(paths, pulls(23)).map((row) => row.id)).toEqual([
+    active.id,
+  ]);
+  expect(compactReviews(paths, NOW)).toBe(1);
+  expect(readAllReviews(paths).map((row) => row.id)).toEqual([
+    other.id,
+    active.id,
+  ]);
+});
+
 test('one compaction writes each row to the file of its retirement month, and the index covers each file', () => {
   const { root, paths } = home();
   const january = retired(10, '2027-01-15T00:00:00.000Z');

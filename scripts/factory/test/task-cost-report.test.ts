@@ -186,6 +186,18 @@ function fixture() {
 }
 
 describe('crewmill cost tasks', () => {
+  test('the builder total cannot include a previous repository session or its earlier claim', () => {
+    const input = fixture();
+    const result = taskCosts({ ...input, now: NOW, days: 7 });
+    const task = result.tasks.find((one) => one.issue === '101')!;
+    input.book.finished[SESSION.a1]!.repository = 'example/previous';
+    const moved = taskCosts({ ...input, now: NOW, days: 7 });
+    const active = moved.tasks.find((one) => one.issue === '101')!;
+    expect(active.sessions).toEqual([SESSION.a2]);
+    expect(active.builder).toBeLessThan(task.builder);
+    expect(active.claimedAt).toBe(at(7));
+  });
+
   test('the split adds up to the task total, and rounds beyond the first are counted apart', () => {
     const result = taskCosts({ ...fixture(), now: NOW, days: 7 });
     const task = result.tasks.find((one) => one.issue === '101')!;

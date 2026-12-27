@@ -30,6 +30,7 @@ export interface Task {
   blockedByCount?: number;
   /** Comment count reported by the store. */
   commentCount?: number;
+  createdAt?: string;
   closedAt?: string | null;
   updatedAt?: string | null;
   /** The login that opened the task, when the store reports it. */

@@ -92,6 +92,7 @@ interface Pull {
 }
 
 interface State {
+  repository?: string;
   /** Pull requests finished: every step done and the marker comment there. */
   done: number[];
   /** Pull requests whose notices all went out (or were too old to send). */
@@ -288,6 +289,15 @@ const fixedMarker = (number: number) =>
 function readState(file: string): State {
   try {
     const read = JSON.parse(readFileSync(file, 'utf8')) as Partial<State>;
+    if (read.repository !== REPO)
+      return {
+        done: [],
+        announced: [],
+        logged: [],
+        trainLogged: [],
+        told: {},
+        watermark: 0,
+      };
     const numbers = (value: unknown) =>
       Array.isArray(value)
         ? value.filter((one): one is number => Number.isSafeInteger(one))
@@ -490,6 +500,7 @@ export function mergifyLanded(deps: LandedDeps): {
     writeFileSync(
       temp,
       JSON.stringify({
+        repository: REPO,
         done: keep(state.done),
         announced: keep(state.announced),
         logged: keep(state.logged),

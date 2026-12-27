@@ -37,6 +37,7 @@ export interface ListedPull {
   foreignHead: boolean;
   privateFork: boolean;
   isDraft: boolean;
+  createdAt?: string;
   updatedAt: string;
   labels: { name: string }[];
   body: string;
@@ -71,6 +72,7 @@ export interface RestPullItem {
   merged_at?: string | null;
   closed_at?: string | null;
   draft?: boolean;
+  created_at?: string;
   updated_at: string;
   head: { sha: string; ref: string; repo?: { full_name?: string } | null };
   base?: { ref?: string; repo?: { full_name?: string; private?: boolean } };
@@ -242,6 +244,7 @@ export function openPullsRest(run: Runner, repo = REPO): ListedPull[] {
             (typeof item.head.repo?.full_name === 'string' &&
               item.head.repo.full_name.toLowerCase() !== baseRepository)),
         isDraft: Boolean(item.draft),
+        ...(item.created_at ? { createdAt: item.created_at } : {}),
         updatedAt: item.updated_at,
         labels: item.labels ?? [],
         // A fork names no owner: anyone can write its body (ownerReadable).

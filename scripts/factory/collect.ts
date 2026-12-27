@@ -4,17 +4,19 @@
 // collector's health is a `collect` heartbeat, written when it changes and at
 // least every 5 minutes (HEARTBEAT_MS), so a view can say "GitHub: 9 min old".
 import { withLock } from './lock.ts';
-import { type FactoryState, type SubjectState } from './fold.ts';
+import { inventoryKind, type FactoryState, type SubjectState } from './fold.ts';
 import { type Paths, writeLocked } from './log.ts';
 import { type Runner } from './runner.ts';
 import {
   eventProblem,
   type FactoryEvent,
+  numberedSubject,
   parseSubject,
   SCHEMA_VERSION,
   stamp,
   stateAllowed,
 } from './schema.ts';
+import { PRODUCT_REPO } from './project.ts';
 import { current, writeSnapshot } from './state.ts';
 
 /** What a collector saw of one subject. Fields set to null are removed. */
@@ -36,6 +38,7 @@ export interface Observation {
 
 export interface CollectorResult {
   observations: Observation[];
+  items?: { subject: string; createdAt?: string }[];
   /** Commands counted in the delegated collector process. */
   calls?: number;
   /** Why the collector skipped this run, if it did (the rate limit, say). */
@@ -98,8 +101,24 @@ export function difference(
       // A train that closed unmerged hands its members back.
       (now === 'in-train' && state === subject?.fields.in_train_from))
   ) {
+    if (
+      (now === 'landed' || now === 'closed') &&
+      ((name === 'github' && parsed.kind === 'pr') ||
+        (name === 'backlog' && parsed.kind === 'issue' && state === 'open'))
+    )
+      draft.note = `GitHub reports open: corrected ${now} to ${state}`;
     draft.state = state;
     changed = true;
+  }
+  // An open pull could never have merged. Rebuild it from the complete
+  // observation, including values equal to the bad record, on this same pass.
+  if (
+    now === 'landed' &&
+    name === 'github' &&
+    observation.fields?.github_open === true
+  ) {
+    subject = undefined;
+    draft.note = `GitHub reports open: corrected landed to ${state}`;
   }
   for (const key of ['title', 'sha', 'role'] as const) {
     const value = observation[key];
@@ -241,13 +260,76 @@ export function appendCollected(
 ): RunReport[] {
   const reports = seen.map(({ report }) => report);
   withLock(paths.lock, () => {
-    const state = current(paths);
+    let state = current(paths);
     const lines: string[] = [];
+    const listed = new Set<string>();
     const appended = clock();
     const ts = stamp(appended);
+    // Fold the verified legacy records before comparing observations. Record only
+    // new identities, so a quiet pass stays quiet and a rebuild needs no network.
+    for (const { name, result, report } of seen) {
+      const kind = inventoryKind('collector:' + name);
+      if (!kind || !report.ok || !result?.items) continue;
+      const before = state.inventory?.[kind];
+      const inventory: Record<string, string> = {};
+      const complete = result.items.every(({ subject, createdAt }) => {
+        if (!createdAt || !Number.isFinite(Date.parse(createdAt))) return false;
+        if (before?.[subject] !== createdAt) inventory[subject] = createdAt;
+        return true;
+      });
+      if (!complete || (before && !Object.keys(inventory).length)) continue;
+      const repaired = result.observations.flatMap(
+        ({ subject, state: next, fields }) => {
+          const previous = state.subjects[subject];
+          if (
+            !previous ||
+            !(fields?.github_open || next === 'open') ||
+            (previous.state !== 'closed' && previous.state !== 'landed')
+          )
+            return [];
+          return [subject + ' was ' + previous.state];
+        },
+      );
+      const listing: FactoryEvent = {
+        v: SCHEMA_VERSION,
+        ts,
+        by: 'collector:' + name,
+        op: 'collect',
+        subject: 'collector:' + name,
+        repository: PRODUCT_REPO,
+        inventory,
+        ...(repaired.length
+          ? {
+              note: (
+                'GitHub reports open: rebuilding ' + repaired.join(', ')
+              ).slice(0, 200),
+            }
+          : {}),
+        fields: { ok: true, calls: report.calls },
+      };
+      const problem = eventProblem(listing);
+      if (problem) throw new Error(problem);
+      lines.push(JSON.stringify(listing));
+      listed.add(name);
+    }
+    if (lines.length) state = current(paths, { listings: lines });
+    // A commit title on main may name a number from an inherited history.
+    // Use the fresh open list even when history ran first or in another lane.
+    const open = new Set(
+      seen
+        .find(({ name }) => name === 'github')
+        ?.result?.observations.filter((row) => row.fields?.github_open === true)
+        .map((row) => row.subject),
+    );
     for (const [index, { name, result }] of seen.entries()) {
       const report = reports[index];
       for (const observation of result?.observations ?? []) {
+        if (
+          name === 'history' &&
+          (open.has(observation.subject) ||
+            state.subjects[observation.subject]?.fields.github_open === true)
+        )
+          continue;
         const draft = difference(
           observation,
           state.subjects[observation.subject],
@@ -255,6 +337,7 @@ export function appendCollected(
         );
         if (!draft) continue;
         const event: FactoryEvent = { v: SCHEMA_VERSION, ts, ...draft };
+        if (numberedSubject(event.subject)) event.repository = PRODUCT_REPO;
         const problem = eventProblem(event);
         if (problem) {
           // One bad observation must not stop the rest; it shows in the
@@ -268,6 +351,7 @@ export function appendCollected(
       }
       const last = state.collectors[name];
       const error = report.error ?? null;
+      if (listed.has(name) && report.ok) continue;
       if (
         forceHeartbeat ||
         !last ||

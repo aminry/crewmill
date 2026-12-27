@@ -1,4 +1,4 @@
-import type { FactoryState } from './fold.ts';
+import { belongsToProduct, type FactoryState } from './fold.ts';
 import { readTail, type Paths } from './log.ts';
 import { PRODUCT_REPO, REVIEW_ROLES } from './project.ts';
 import {
@@ -30,6 +30,7 @@ interface TimedReview {
 /** The same collector-observed ready-to-approval interval before and after rollout. */
 export function observedReviewWait(
   lines: readonly { text: string }[],
+  inventory?: FactoryState['inventory'],
 ): TimedReview[] {
   const pulls = new Map<
     string,
@@ -55,6 +56,7 @@ export function observedReviewWait(
       !/^pr:[1-9]\d*$/.test(event.subject)
     )
       continue;
+    if (!belongsToProduct(event, inventory)) continue;
     const pull = pulls.get(event.subject) ?? {};
     if (event.sha && event.sha !== pull.head) {
       pull.head = event.sha;
@@ -184,7 +186,7 @@ export function reviewCostSummary(
   end: string,
   state?: FactoryState,
 ) {
-  const waits = observedReviewWait(readTail(paths, 0).lines);
+  const waits = observedReviewWait(readTail(paths, 0).lines, state?.inventory);
   // Only sessions started from `start` on are counted, and a row retires
   // after it starts, so the archive is read from then.
   const since = new Date(`${start}T00:00:00.000Z`);

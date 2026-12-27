@@ -2,7 +2,13 @@ import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { checksWait } from '../check-request.ts';
-import { candidates, claimAlive, landedBy } from '../claims.ts';
+import {
+  candidates,
+  claimAlive,
+  landedBy,
+  unownedPull,
+  dispatchState,
+} from '../claims.ts';
 import { collect } from '../collect.ts';
 import { writeRefreshState } from '../workflow-refresh-state.ts';
 import { FORK_SECURITY_STATUS } from '../collectors/fork-security.ts';
@@ -19,6 +25,7 @@ import {
   openPullsRest,
 } from '../github-reads.ts';
 import { blockFacts } from '../pr-description.ts';
+import { runDoctor } from '../doctor.ts';
 import { Store } from '../dashboard/src/store.ts';
 import { compare, openPulls } from '../dashboard/src/truth.ts';
 import { factoryPaths, type Paths } from '../log.ts';
@@ -124,6 +131,7 @@ interface FakePull {
     /** The status of the check run's suite (its workflow run). */
     runStatus?: string;
   }[];
+  createdAt?: string;
   state?: 'OPEN' | 'MERGED' | 'CLOSED';
   closedAt?: string;
   /** Open, but the open list does not show it yet (listed before it was opened). */
@@ -162,6 +170,7 @@ function fakeGitHub(
       merged: state === 'MERGED',
       merged_at: state === 'MERGED' ? '2026-12-01T12:00:00Z' : null,
       draft: pull.draft ?? false,
+      created_at: pull.createdAt,
       updated_at: pull.updatedAt ?? '2026-12-01T10:00:00Z',
       head: {
         sha: pull.head,
@@ -561,6 +570,165 @@ test("keeps a shared head's fork status out of same-repository CI", () => {
   );
 });
 
+test('a repository move reuses a landing number and replays the untouched log when missing items appear', () => {
+  const legacy = (data: object) =>
+    JSON.stringify({
+      v: 1,
+      ts: '2026-11-30T11:00:00Z',
+      by: 'collector:history',
+      op: 'set',
+      ...data,
+    }) + '\n';
+  const prefix =
+    legacy({
+      subject: 'pr:32',
+      state: 'landed',
+      fields: { merged: true, landed_at: '2026-11-30T11:00:00Z' },
+    }) +
+    legacy({ subject: 'issue:33', state: 'closed', by: 'collector:backlog' }) +
+    legacy({ subject: 'pr:52', state: 'landed' }) +
+    legacy({ subject: 'pr:71', state: 'landed', repository: 'example/old' });
+  writeFileSync(paths.log, prefix);
+  const createdAt = '2026-12-01T13:30:00Z';
+  const pulls: FakePull[] = [
+    {
+      number: 32,
+      head: sha('a'),
+      branch: 'platform/issue-33',
+      body: '<!-- factory-owner: 173b7489-4626-4197-ad7e-1445ec6f63d3 -->\n<!-- factory-owner-role: platform -->\nRefs: issue 33',
+      createdAt,
+    },
+  ];
+  const fake = fakeGitHub(pulls);
+  expect(
+    pass(() => {
+      throw new Error('offline');
+    })[0]?.ok,
+  ).toBe(false);
+  expect(current(paths).subjects['pr:32'].state).toBe('landed');
+  expect(pass(fake.run)[0]?.ok).toBe(true);
+  const snapshot = current(paths);
+  expect(snapshot.inventory?.pr?.['pr:32']).toBe(createdAt);
+  expect(snapshot.subjects['pr:32'].state).toBe('review');
+  expect(snapshot.subjects['pr:32'].fields.landed_at).toBeUndefined();
+  expect(snapshot.subjects['pr:32'].fields.github_created_at).toBe(createdAt);
+  expect(snapshot.subjects['pr:32'].since).toBe(
+    stamp(new Date(clock - 30_000)),
+  );
+  expect(snapshot.subjects['pr:32'].fields.owner).toBe(
+    '173b7489-4626-4197-ad7e-1445ec6f63d3',
+  );
+  expect(snapshot.subjects['pr:52']).toBeUndefined();
+  expect(snapshot.subjects['pr:71']).toBeUndefined();
+  expect(snapshot.subjects['issue:33'].state).toBe('closed');
+  expect(readFileSync(paths.log, 'utf8')).toContain('pr:32 was landed');
+  pulls.push({ number: 52, head: sha('b'), createdAt });
+  pass(fake.run);
+  const backlog = {
+    name: 'backlog',
+    collect: () => ({
+      observations: [
+        {
+          subject: 'issue:33',
+          state: 'open',
+          fields: { train_priority: true },
+        },
+      ],
+      items: [{ subject: 'issue:33', createdAt }],
+    }),
+  };
+  collect([backlog], { paths, run: fake.run });
+  expect(current(paths).subjects['issue:33'].state).toBe('open');
+  const available = dispatchState(current(paths), new Set());
+  expect(unownedPull(available.subjects['pr:32'])).toBe(true);
+  expect(current(paths).subjects['pr:52'].state).toBe('review');
+  expect(readFileSync(paths.log, 'utf8').startsWith(prefix)).toBe(true);
+  const log = readFileSync(paths.log, 'utf8');
+  writeFileSync(paths.state, '{}');
+  expect(current(paths).subjects).toEqual(
+    expect.objectContaining({
+      'pr:32': expect.objectContaining({ state: 'review' }),
+      'issue:33': expect.objectContaining({ state: 'open' }),
+    }),
+  );
+  expect(readFileSync(paths.log, 'utf8')).toBe(log);
+});
+
+test('GitHub restores an open pull over an inherited landing and offers it for takeover', () => {
+  const pull = { number: 3722, head: sha('a'), branch: 'platform/issue-24' };
+  const fake = fakeGitHub([pull]);
+  const landing = {
+    subject: 'pr:3722',
+    state: 'landed',
+    fields: { merged: true, landed_at: '2026-11-01T00:00:00Z' },
+  };
+  const history = {
+    name: 'history',
+    collect: () => ({ observations: [landing] }),
+  };
+  collect([history], { paths, run: fake.run });
+  expect(current(paths).subjects['pr:3722'].state).toBe('landed');
+  const issue = {
+    name: 'backlog',
+    collect: () => ({
+      observations: [
+        {
+          subject: 'issue:25',
+          state: 'closed',
+          fields: { issue_closed_at: '2026-11-20T00:00:00Z' },
+        },
+      ],
+    }),
+  };
+  collect([issue], { paths, run: fake.run });
+  const diagnose = () =>
+    runDoctor({
+      paths,
+      loadKeys: () => ({ keys: [], fetched: false }),
+      checkOpen: () => ({
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify([
+          { number: 3722, pull_request: {} },
+          { number: 25 },
+        ]),
+      }),
+    });
+  expect(diagnose().lines.join(' ')).toContain('pr:3722 is open');
+  expect(pass(fake.run)[0]?.ok).toBe(true);
+  expect(diagnose().lines.join(' ')).toContain('issue:25 is open');
+  collect(
+    [
+      {
+        name: 'backlog',
+        collect: () => ({
+          observations: [
+            {
+              subject: 'issue:25',
+              state: 'open',
+              fields: { issue_closed_at: null },
+            },
+          ],
+        }),
+      },
+    ],
+    { paths, run: fake.run },
+  );
+  expect(
+    current(paths).subjects['issue:25'].fields.issue_closed_at,
+  ).toBeUndefined();
+  expect(readFileSync(paths.log, 'utf8')).toContain('closed to open');
+  expect(diagnose().ok).toBe(true);
+  const open = current(paths).subjects['pr:3722'];
+  expect(open.state).toBe('review');
+  expect(open.fields.merged).toBeUndefined();
+  expect(open.fields.landed_at).toBeUndefined();
+  expect(unownedPull(open)).toBe(true);
+  expect(readFileSync(paths.log, 'utf8')).toContain('landed to review');
+  collect([github, history], { paths, run: fake.run });
+  expect(current(paths).subjects['pr:3722'].state).toBe('review');
+});
+
 test.each([
   { draft: false, state: 'review' },
   { draft: true, state: 'draft' },
@@ -653,6 +821,7 @@ describe('landed PRs and task offers', () => {
       pulls[0]!.body = body;
       if (landing === 'already recorded') {
         append({
+          repository: PRODUCT_REPO,
           v: 1,
           ts: stamp(new Date(clock)),
           by: 'collector:github',
@@ -1813,7 +1982,7 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
     pulls[0]!.state = 'MERGED';
     writeFileSync(
       paths.log,
-      `${JSON.stringify({ v: 1, ts: '2026-12-01T14:00:20Z', by: 'collector:history', op: 'set', subject: 'pr:12', state: 'landed', fields: { merged: true } })}\n`,
+      `${JSON.stringify({ repository: PRODUCT_REPO, v: 1, ts: '2026-12-01T14:00:20Z', by: 'collector:history', op: 'set', subject: 'pr:12', state: 'landed', fields: { merged: true } })}\n`,
       { flag: 'a' },
     );
     pass(fake.run);
@@ -2060,7 +2229,7 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
       numbers
         .map(
           (number) =>
-            `${JSON.stringify({ v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:history', op: 'set', subject: `pr:${number}`, state: 'landed', fields: { merged: true } })}\n`,
+            `${JSON.stringify({ repository: PRODUCT_REPO, v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:history', op: 'set', subject: `pr:${number}`, state: 'landed', fields: { merged: true } })}\n`,
         )
         .join(''),
       { flag: 'a' },
@@ -2163,6 +2332,7 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
     // and #3374; #100 landed long before the cost report's two weeks.
     const history = (number: number, landedAt: string) =>
       JSON.stringify({
+        repository: PRODUCT_REPO,
         v: 1,
         ts: '2026-12-01T13:00:00Z',
         by: 'collector:history',
@@ -2173,6 +2343,7 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
       });
     const criteria = (number: number) =>
       JSON.stringify({
+        repository: PRODUCT_REPO,
         v: 1,
         ts: '2026-12-01T13:00:01Z',
         by: 'collector:github',
@@ -2284,7 +2455,7 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
   test("a landed read clears a role recorded for another project's pull request (issue 342)", () => {
     writeFileSync(
       paths.log,
-      `${JSON.stringify({ v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:github', op: 'set', subject: 'pr:31', state: 'landed', fields: { merged: true, owner_role: 'realtime' } })}\n`,
+      `${JSON.stringify({ repository: PRODUCT_REPO, v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:github', op: 'set', subject: 'pr:31', state: 'landed', fields: { merged: true, owner_role: 'realtime' } })}\n`,
       { flag: 'a' },
     );
     pass(
@@ -2379,7 +2550,7 @@ describe('the pull requests a body says it reverts', () => {
   test('a landed pull request never read is read for them', () => {
     writeFileSync(
       paths.log,
-      `${JSON.stringify({ v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:history', op: 'set', subject: 'pr:13', state: 'landed', fields: { merged: true } })}\n`,
+      `${JSON.stringify({ repository: PRODUCT_REPO, v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:history', op: 'set', subject: 'pr:13', state: 'landed', fields: { merged: true } })}\n`,
       { flag: 'a' },
     );
     pass(
