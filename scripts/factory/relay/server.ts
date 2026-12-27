@@ -284,7 +284,6 @@ export class Relay {
   private readonly servers = new Map<string, Server>();
   private readonly running = new Map<string, number>();
   private readonly inFlight = new Set<Promise<unknown>>();
-  private readonly gitSockets = new Set<Socket>();
   private draining = false;
   private serving: Promise<void> = Promise.resolve();
 
@@ -388,7 +387,6 @@ export class Relay {
    */
   async drain(): Promise<void> {
     this.draining = true;
-    for (const socket of this.gitSockets) socket.setTimeout(3000);
     await this.serving;
     while (this.inFlight.size) await Promise.allSettled([...this.inFlight]);
     await this.links.stop();
@@ -550,23 +548,21 @@ export class Relay {
       );
       child.stdin.on('error', () => {});
       child.stdout.on('error', () => socket.destroy());
-      const stop = () => {
+      // Git advertises before the client's pre-push tests and can go quiet
+      // again during an upstream push. Both use the original request deadline,
+      // including when draining. No shorter socket timeout is safe here.
+      const stop = (signal: NodeJS.Signals) => {
         if (child.pid)
           try {
-            process.kill(-child.pid, 'SIGKILL');
+            process.kill(-child.pid, signal);
           } catch {
-            /* already gone */
+            // The process group has already exited.
           }
       };
       let sent = false;
+      let updating = false;
       let reason = '';
-      this.gitSockets.add(socket);
-      // Before the first packet the service can still be refreshing from the upstream.
-      socket.once('timeout', () => {
-        reason = 'idle git connection';
-        socket.destroy();
-        stop();
-      });
+      let killer: NodeJS.Timeout | undefined;
       child.stderr.on('data', (chunk: Buffer) => {
         // Only our fixed categories may cross to the host or relay log.
         // Git and Node diagnostics can contain origin credentials and paths.
@@ -589,13 +585,17 @@ export class Relay {
       });
       const timer = setTimeout(() => {
         reason = 'git timed out';
-        stop();
+        stop('SIGTERM');
+        killer = setTimeout(() => stop('SIGKILL'), this.graceMs);
       }, this.timeoutMs);
       const exit = await new Promise<number>((done) => {
         child.once('error', () => done(127));
         child.once('close', (code) => done(code ?? 1));
         child.once('spawn', () => {
           // The service answers connected only after a successful refresh.
+          socket.once('data', () => {
+            updating = service === 'git-receive-pack';
+          });
           socket.pipe(child.stdin);
           if (socket.readableEnded || socket.destroyed) child.stdin.end();
           socket.once('close', () => {
@@ -605,14 +605,23 @@ export class Relay {
             child.stdout.resume();
           });
           child.stdout.once('data', () => {
-            socket.setTimeout(this.draining ? 3000 : 30000);
             sent = true;
           });
           child.stdout.pipe(socket, { end: false });
         });
       });
       clearTimeout(timer);
-      socket.setTimeout(0);
+      clearTimeout(killer);
+      if (killer && sent && updating && !socket.destroyed) {
+        // Fatal side-band packet to send-pack. The hook may have delivered
+        // the update before its process group reached the time limit.
+        reason = 'push outcome unknown';
+        const message =
+          '\x03Push outcome unknown: read the remote ref before pushing again.\n';
+        socket.write(
+          (message.length + 4).toString(16).padStart(4, '0') + message + '0000',
+        );
+      }
       if (!sent && !socket.destroyed)
         socket.write(
           JSON.stringify({ refused: reason || 'git service failed' }) + '\n',
@@ -629,7 +638,6 @@ export class Relay {
       socket.resume();
       socket.end(() => socket.destroy());
     } finally {
-      this.gitSockets.delete(socket);
       this.finished(record.id);
     }
   }

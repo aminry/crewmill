@@ -251,8 +251,8 @@ function setup(
   };
 }
 
-async function gitFixture() {
-  const t = setup();
+async function gitFixture(timeoutMs = 20_000) {
+  const t = setup({ timeoutMs, graceMs: 300 });
   const trace = join(t.home, 'git-events');
   t.env.GIT_TRACE2_EVENT = trace;
   const relay = t.make();
@@ -353,7 +353,7 @@ test('a turn ending between receive-pack advertisement and the update revokes th
 });
 
 test('a stalled receiver leaves other readers free and EOF and draining end the service', async () => {
-  const { t, runner, relay, git } = await gitFixture();
+  const { t, runner, relay, git } = await gitFixture(6500);
   const { token } = t.session('b1');
   const open = async () => {
     const client = spawn(
@@ -382,22 +382,132 @@ test('a stalled receiver leaves other readers free and EOF and draining end the 
   };
   const one = await open();
   try {
+    // The relay cannot clear a ref lock while this reader is still live.
+    const stale = join(t.home, 'relay/b1/factory.git/refs/heads/main.lock');
+    writeFileSync(stale, '');
     const other = t.session('b1');
     expect(
       await git(other.token, 'ls-remote', 'crewmill::factory', 'HEAD'),
     ).toContain('HEAD');
+    expect(existsSync(stale)).toBe(true);
     one.client.stdin.end();
     await one.exit;
   } finally {
     one.client.kill();
   }
   const idle = await open();
+  expect(
+    existsSync(join(t.home, 'relay/b1/factory.git/refs/heads/main.lock')),
+  ).toBe(false);
   try {
     await relay.drain();
     await idle.exit;
   } finally {
     idle.client.kill();
   }
+});
+
+test('a refresh prunes an old name before creating a nested branch in either direction', async () => {
+  const { t, git, local, checkout } = await gitFixture();
+  const { token } = t.session('b1');
+  const create = (branch: string) =>
+    local(checkout, 'push', '--quiet', 'origin', 'HEAD:refs/heads/' + branch);
+  const refs = () =>
+    git(token, 'ls-remote', 'crewmill::factory', 'refs/heads/feature*');
+  create('feature');
+  expect(await refs()).toContain('refs/heads/feature');
+  let old = 'feature';
+  for (const branch of ['feature/child', 'feature']) {
+    local(checkout, 'push', '--quiet', 'origin', ':refs/heads/' + old);
+    create(branch);
+    utimesSync(
+      join(t.home, 'relay/b1/factory.git/last-fetch'),
+      new Date(0),
+      new Date(0),
+    );
+    expect(await refs()).toBe(
+      local(checkout, 'rev-parse', 'HEAD') + '\trefs/heads/' + branch,
+    );
+    old = branch;
+  }
+});
+
+async function pushingFixture(deadline: number) {
+  const setup = await gitFixture(deadline);
+  const { t, git, remote } = setup;
+  const workspaceId = 'ws-123456789abc';
+  mkdirSync(join(t.home, 'workspaces'));
+  writeFileSync(
+    join(t.home, 'workspaces', workspaceId + '.json'),
+    JSON.stringify({ branch: 'topic', host: 'b1' }),
+  );
+  const { id, token } = t.session('b1', { workspaceId });
+  await git(token, 'clone', 'crewmill::factory', remote);
+  const push = () =>
+    git(token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic');
+  return { ...setup, id, push };
+}
+
+test('drain lets a quiet upstream receive finish after slow client tests', async () => {
+  const { push, local, remote, upstream, relay } = await pushingFixture(12000);
+  standIn(join(remote, '.git/hooks/pre-push'), '#!/bin/sh\nsleep 1\n');
+  standIn(
+    join(upstream, 'hooks/pre-receive'),
+    '#!/bin/sh\ntouch receiving\nsleep 4\n',
+  );
+  const pending = push();
+  await vi.waitFor(
+    () => expect(existsSync(join(upstream, 'receiving'))).toBe(true),
+    { timeout: 10000 },
+  );
+  await Promise.all([relay.drain(), pending]);
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
+});
+
+test('a slow pre-push hook can run until the same overall deadline as a pack', async () => {
+  const { push, local, remote, upstream } = await pushingFixture(9000);
+  standIn(join(remote, '.git/hooks/pre-push'), '#!/bin/sh\nsleep 3.5\n');
+  await push();
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
+});
+
+test('overall timeout during the upstream push reports the uncertainty and the safe next read', async () => {
+  const { push, upstream } = await pushingFixture(6500);
+  standIn(
+    join(upstream, 'hooks/pre-receive'),
+    '#!/bin/sh\ntouch receiving\nsleep 15\n',
+  );
+  await expect(push()).rejects.toThrow(
+    'read the remote ref before pushing again',
+  );
+  expect(existsSync(join(upstream, 'receiving'))).toBe(true);
+});
+
+test('an unreadable session at the hook refuses the push without installation paths or a stack', async () => {
+  const { push, local, t, id, remote, upstream } = await pushingFixture(12000);
+  standIn(
+    join(remote, '.git/hooks/pre-push'),
+    '#!/bin/sh\ntouch advertised\nwhile test ! -f proceed; do sleep 0.05; done\n',
+  );
+  const pushing = push().catch((error: { stderr: string }) => error.stderr);
+  try {
+    await vi.waitFor(
+      () => expect(existsSync(join(remote, 'advertised'))).toBe(true),
+      { timeout: 10000 },
+    );
+    writeFileSync(join(t.home, 'sessions', id + '.json'), '{');
+  } finally {
+    writeFileSync(join(remote, 'proceed'), '');
+  }
+  const error = await pushing;
+  expect(error).toContain('policy failed');
+  expect(error).not.toContain(t.home);
+  expect(error).not.toMatch(/at .*\.ts:|Error:|node:internal/);
+  expect(local(upstream, 'branch', '--list', 'topic')).toBe('');
 });
 
 test('the product can prune a parent after a relay refresh without breaking pack traversal', async () => {
@@ -603,11 +713,17 @@ test('real git clients clone, fetch pull heads and push through the host socket 
     fields: Record<string, unknown>,
     state?: string,
   ) => JSON.stringify({ v: 1, ts: now, by, subject, op: 'set', fields, state });
-  const pull = (n: number, branch: string, fork: boolean, owner?: string) =>
+  const pull = (
+    n: number,
+    branch: string,
+    fork: boolean,
+    owner?: string,
+    owner_role?: string,
+  ) =>
     event(
       'collector:github',
       'pr:' + n,
-      { branch, foreign_head: fork, refs: ['issue:7'], owner },
+      { branch, foreign_head: fork, refs: ['issue:7'], owner, owner_role },
       'draft',
     );
   writeFileSync(
@@ -620,7 +736,8 @@ test('real git clients clone, fetch pull heads and push through the host socket 
         claim_until: utc(Date.now() + 3600000),
       }),
       pull(1, 'backend-b/fork', true),
-      pull(2, 'backend-b/adopted', false),
+      pull(2, 'backend-b/adopted', false, undefined, 'backend-a'),
+      pull(4, 'backend-b/other-role', false, undefined, 'backend-b'),
       pull(3, 'backend-b/owned', false, review.id),
       '',
     ].join('\n'),
@@ -641,6 +758,19 @@ test('real git clients clone, fetch pull heads and push through the host socket 
   await expect(
     run('push', 'origin', 'HEAD:refs/heads/backend-b/owned'),
   ).rejects.toThrow('claimed same-repository');
+  await expect(
+    run('push', 'origin', 'HEAD:refs/heads/backend-b/other-role'),
+  ).rejects.toThrow('claimed same-repository');
+  await expect(
+    git(
+      review.token,
+      '-C',
+      remote,
+      'push',
+      'origin',
+      'HEAD:refs/heads/backend-b/adopted',
+    ),
+  ).rejects.toThrow('only builders');
   await run('push', 'origin', 'HEAD:refs/heads/backend-b/adopted');
   expect(local(upstream, 'rev-parse', 'backend-b/adopted')).toBe(
     local(remote, 'rev-parse', 'HEAD'),

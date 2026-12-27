@@ -4,6 +4,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   writeSync,
+  readdirSync,
   rmSync,
   renameSync,
   mkdirSync,
@@ -37,11 +38,55 @@ const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'";
 mkdirSync(dir, { recursive: true, mode: 0o700 });
 const lock = join(dir, 'relay.lock');
 const hooks = join(dir, 'hooks');
+// A killed receiver may leave a .lock file behind. Every service registers
+// its detached process group while holding relay.lock. A child in a group
+// may outlive its leader, so even a dead leader's group prevents recovery.
+const users = join(dir, 'services');
+const user = join(users, String(process.pid));
+function registerService() {
+  mkdirSync(users, { recursive: true, mode: 0o700 });
+  let busy = false;
+  for (const name of readdirSync(users)) {
+    if (!/^[1-9][0-9]*$/.test(name)) throw Error('invalid git service owner');
+    const pid = Number(name);
+    if (pid === process.pid) continue;
+    try {
+      process.kill(-pid, 0);
+      busy = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      rmSync(join(users, name), { force: true });
+    }
+  }
+  if (!busy) {
+    // Never walk the product checkout. Only this private bare repository
+    // can carry locks left by an interrupted relay transaction.
+    for (const name of [
+      'HEAD.lock',
+      'config.lock',
+      'packed-refs.lock',
+      'shallow.lock',
+      'FETCH_HEAD.lock',
+    ])
+      rmSync(join(dir, name), { force: true });
+    const refs = join(dir, 'refs');
+    if (statSync(refs, { throwIfNoEntry: false }))
+      for (const entry of readdirSync(refs, {
+        recursive: true,
+        withFileTypes: true,
+      })) {
+        if (entry.isFile() && entry.name.endsWith('.lock'))
+          rmSync(join(entry.parentPath, entry.name), { force: true });
+      }
+  }
+  writeFileSync(user, '', { mode: 0o600 });
+}
 let failure = 'preparation failed';
 try {
   withLock(
     lock,
     () => {
+      registerService();
       const origin = git('remote', 'get-url', 'origin');
       const push = git('remote', 'get-url', '--push', 'origin');
       const objects = git(
@@ -70,7 +115,9 @@ try {
         bare(
           'fetch',
           '--quiet',
-          '--atomic',
+          '--no-auto-maintenance',
+          // Prune in advance of creation: one atomic transaction cannot
+          // replace a branch with a nested name or the other way around.
           '--prune',
           '--no-tags',
           '--',
@@ -97,7 +144,7 @@ try {
           quote(process.execPath) +
           ' --experimental-strip-types ' +
           quote(policy) +
-          '\n',
+          ' 2>/dev/null\n',
         { mode: 0o700 },
       );
       renameSync(hook + '.next', hook);
@@ -105,6 +152,7 @@ try {
     { timeoutMs: 60_000 },
   );
 } catch (error) {
+  rmSync(user, { force: true });
   console.error(error instanceof LockBusyError ? 'repository busy' : failure);
   process.exit(1);
 }
@@ -122,6 +170,8 @@ try {
       'core.hooksPath=' + hooks,
       '-c',
       'receive.fsckObjects=true',
+      '-c',
+      'gc.auto=0',
       service.slice(4),
       dir,
     ],
@@ -140,6 +190,7 @@ try {
   else if (statSync(outcome, { throwIfNoEntry: false }))
     console.error(readFileSync(outcome, 'utf8'));
 } finally {
+  rmSync(user, { force: true });
   releaseHeldBy(lock, owner);
   rmSync(outcome, { force: true });
 }

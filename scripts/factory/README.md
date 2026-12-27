@@ -1490,7 +1490,9 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
   The relay releases the lock before advertising refs, then the pre-receive hook takes it again for the upstream push until receive-pack has updated the local branch.
   A builder can push one branch at a time, either the workspace branch or the same-repository head of an open pull request naming an issue that session holds.
   The pre-receive hook rejects reviews, the project base, other refs and deletions, and sends an allowed update upstream with a lease on its previous value before accepting it here.
-  After an interrupted push, check both ends before trying again.
+  A drain lets every admitted operation finish within its original deadline, including a quiet pre-push test or an upstream hook.
+  If that deadline interrupts a push, its outcome is unknown: read the remote ref before pushing again.
+  On opening the bare repository the relay clears leftover ref locks only when every earlier service process group has exited.
 - Setup and the doctor can run `git ls-remote crewmill::<project-id> HEAD` between turns with an installation-issued probe grant (`relay/git-probe.ts`).
   Pass the grant through `CREWMILL_RELAY_TOKEN` in the helper's environment.
   It expires after 60 seconds or on the next grant for that host and project, whichever comes first.
