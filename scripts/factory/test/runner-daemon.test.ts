@@ -82,6 +82,11 @@ it('adopts a live turn and refuses stale starts', async () => {
     turnVariables: {},
     provider: Object.keys(STANDALONE_ADAPTERS)[0]!,
   };
+  const scratchPath = join(home, 'scratch', 'session-current');
+  Object.assign(launch.variables, {
+    FACTORY_SCRATCH: scratchPath,
+    TMPDIR: scratchPath,
+  });
   const request = { version: 1, op: 'start', launch } as const;
   const boot = () =>
     spawn(
@@ -120,6 +125,7 @@ it('adopts a live turn and refuses stale starts', async () => {
     expect(statSync(home).mode & 0o777).toBe(0o700);
     expect(statSync(join(home, 'runner.sock')).mode & 0o777).toBe(0o600);
     expect(first.pid).toBeGreaterThan(0);
+    expect(statSync(scratchPath).mode & 0o777).toBe(0o700);
     expect(handler(home, 100)({ version: 1, op: 'idle-for-upgrade' })).toBe(
       false,
     );
@@ -135,6 +141,9 @@ it('adopts a live turn and refuses stale starts', async () => {
     const { scratch } = again({ version: 1, op: 'scratch' }) as ReturnType<
       typeof inspectFolders
     >;
+    expect(scratch.find((entry) => entry.path === scratchPath)?.keep).toBe(
+      'a turn is running',
+    );
     expect(scratch.find((entry) => entry.path === busy)?.keep).toBe(
       'a turn is running',
     );

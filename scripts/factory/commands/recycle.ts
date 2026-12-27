@@ -94,6 +94,10 @@ export default {
       },
       current(paths),
     );
+    if (mode === 'on') {
+      const { retireScratch } = await import('../retire-scratch.ts');
+      await retireScratch(paths, program);
+    }
     return result === 'failed' ? 1 : 0;
   },
 } satisfies Command;

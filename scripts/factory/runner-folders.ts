@@ -1,6 +1,14 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import {
+  readFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+} from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { realRunner, type Runner } from './runner.ts';
+import { checkoutHold } from './scratch-checkout.ts';
 import { names, walk } from './scratch-tree.ts';
 
 export interface FolderReading {
@@ -9,7 +17,8 @@ export interface FolderReading {
   keep?: string;
 }
 export type Removal =
-  { path: string; newest: number } | { path: string; repository: string };
+  | { path: string; newest: number; session?: string }
+  | { path: string; repository: string };
 
 function root(home: string, name: string) {
   const path = join(home, name);
@@ -88,6 +97,7 @@ export function inspectFolders(
   active: string[],
   run: Runner = realRunner,
   only?: string,
+  session?: string,
 ) {
   const scratch = root(home, 'scratch');
   const trees = root(home, 'worktrees');
@@ -104,7 +114,27 @@ export function inspectFolders(
     if (open(path)) return hold('a process has it open');
     if (names(ps.stdout, basename(path)))
       return hold('a running command names it');
-    const tree = walk({ lstat: lstatSync }, scratch, path, Infinity);
+    if (session && session !== basename(path)) return hold('another session');
+    const marker = join(path, '.factory-session');
+    if (existsSync(marker)) {
+      if (
+        !session ||
+        session !== basename(path) ||
+        !lstatSync(marker).isFile() ||
+        readFileSync(marker, 'utf8') !== session
+      )
+        return hold('reserved for a session');
+    } else if (session === basename(path))
+      return hold('missing session marker');
+    const tree = walk(
+      { lstat: lstatSync },
+      scratch,
+      path,
+      Infinity,
+      session === basename(path)
+        ? (folder) => checkoutHold(folder, run)
+        : undefined,
+    );
     return 'keep' in tree ? hold(tree.keep) : { path, newest: tree.newest };
   }
   function folders(dir: string) {
@@ -137,7 +167,10 @@ export function removeFolder(
   if (dirname(path) === join(home, 'scratch')) {
     if (!found) throw Error('missing scratch path');
     if (!('newest' in item)) throw Error('missing scratch reading');
-    const entry = inspectFolders(home, active, run, path).scratch[0];
+    if (item.session && !/^(session|review)-[a-zA-Z0-9_-]+$/.test(item.session))
+      throw Error('invalid scratch name');
+    const entry = inspectFolders(home, active, run, path, item.session)
+      .scratch[0];
     if (!entry || entry.keep || entry.newest !== item.newest)
       throw Error('scratch changed or in use');
     rmSync(path, { recursive: true });

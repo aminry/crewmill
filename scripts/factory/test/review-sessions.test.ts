@@ -10,6 +10,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { collectReviews } from '../retire-scratch.ts';
+import { sweepInputs } from '../commands/sweep.ts';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -6722,11 +6724,18 @@ describe('reviews on the standalone runtime', () => {
       }),
     ]);
 
+    expect(s.sessions.read(agent).env?.TMPDIR).toBe(
+      join(f.scratch, `review-${row!.id}`),
+    );
+
     // The supervisor runs the turn: the review prompt, in the review's
     // folder, as this session and no other runtime's.
     await s.turn(agent);
     const [call] = s.readCalls();
     expect(call!.cwd).toBe(folder);
+    expect(call!.prompt).toContain(
+      'git clone --filter=blob:none --sparse --depth=1 --single-branch --no-tags',
+    );
     expect(call!.prompt).toContain(
       `crewmill verdict '${PRODUCT_REPO}#4700' --as g5`,
     );
@@ -6741,7 +6750,7 @@ describe('reviews on the standalone runtime', () => {
     );
     expect(call!.env).toEqual({
       FACTORY_AGENT_ROLE: 'g5',
-      FACTORY_SCRATCH: f.scratch,
+      FACTORY_SCRATCH: join(f.scratch, `review-${row!.id}`),
       FACTORY_HOME: f.paths.root,
       CREWMILL_RUNTIME: 'standalone',
       CREWMILL_SESSION_ID: agent,
@@ -6765,7 +6774,7 @@ describe('reviews on the standalone runtime', () => {
     expect(readReviews(f.paths)).toMatchObject([{ status: 'finished' }]);
 
     // The next pass retires it: the session and its workspace are archived
-    // (the folder stays), and the turn's own cost is recorded.
+    // and cost is recorded. Simulate a crash before the folder is retired.
     f.tick();
     expect(readReviews(f.paths)).toMatchObject([
       {
@@ -6778,6 +6787,19 @@ describe('reviews on the standalone runtime', () => {
     expect(s.runtime.workspace.list()).toEqual([]);
     expect(existsSync(folder)).toBe(true);
     expect(f.launches).toEqual([]);
+    mkdirSync(join(f.paths.root, 'handover'), { recursive: true });
+    const cleanup = await sweepInputs(f.paths, f.scratch, 'on', f.paths.root);
+    await collectReviews({
+      ...cleanup,
+      runtime: s.runtime,
+      roster: () => ({}) as ReturnType<typeof cleanup.roster>,
+      run: (command) => ({
+        code: 0,
+        stdout: command === 'lsof' ? 'p1\nn' + cleanup.cwd + '\n' : '',
+        stderr: '',
+      }),
+    });
+    expect(existsSync(folder)).toBe(false);
   });
 
   test('with the supervisor not running, the review job says so and starts no review, until one runs again', async () => {

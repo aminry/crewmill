@@ -693,6 +693,8 @@ describe('crewmill seat launch', () => {
       [session(STARTED, { team: PROJECT.team, role: 'lead', phase: '2' })],
     ]);
     const t = launch(runtime);
+    const own = calls.starts[0]!.env!.FACTORY_SCRATCH!;
+    expect(own.startsWith(join(t.home, 'scratch', 'session-'))).toBe(true);
     expect(t.out).toEqual([
       `started lead ${STARTED} on claude/claude-opus-5-6 in wks_0a1b`,
       'assigned lead in the private factory roster',
@@ -726,9 +728,12 @@ describe('crewmill seat launch', () => {
         },
         env: {
           FACTORY_AGENT_ROLE: 'lead',
-          FACTORY_SCRATCH: join(t.home, 'scratch'),
+          FACTORY_SCRATCH: own,
+          TMPDIR: own,
         },
-        prompt: firstLeadPrompt(t.home),
+        prompt:
+          firstLeadPrompt(t.home) +
+          '\nKeep every scratch file in your own $FACTORY_SCRATCH folder.',
         interactive: true,
       },
     ]);
@@ -779,7 +784,10 @@ describe('crewmill seat launch', () => {
     const store = createSessionStore({ home, env: { VITEST: '1' } });
     // The owner talks to it: its turns never wait behind the builders'.
     expect(store.read(lead!.id).interactive).toBe(true);
-    expect(store.inbox(lead!.id)[0]!.message.text).toBe(firstLeadPrompt(home));
+    expect(store.inbox(lead!.id)[0]!.message.text).toBe(
+      firstLeadPrompt(home) +
+        '\nKeep every scratch file in your own $FACTORY_SCRATCH folder.',
+    );
     // A seated launch leaves no record; one that may still start late keeps
     // the standalone workspace's ID.
     expect(readLeadLaunch(home)).toBeNull();
@@ -1259,6 +1267,10 @@ describe('crewmill setup --only lead, end to end', () => {
     expect(readSeatState(home)).toEqual({ version: 1, decisions: [] });
     expect(readRoster(rosterPath(home))?.lead).toBe(STARTED);
     const [workspace, run] = writes();
+    const own = run!
+      .find((arg) => arg.startsWith('FACTORY_SCRATCH='))!
+      .slice('FACTORY_SCRATCH='.length);
+    expect(own.startsWith(join(home, 'scratch', 'session-'))).toBe(true);
     expect(workspace).toEqual(
       paseoWorkspaceCreateArgs(
         workspaceSpec('lead', workspace![5]!, PRODUCT.paseoProjectId),
@@ -1288,9 +1300,12 @@ describe('crewmill setup --only lead, end to end', () => {
       '--env',
       'FACTORY_AGENT_ROLE=lead',
       '--env',
-      `FACTORY_SCRATCH=${join(home, 'scratch')}`,
+      `FACTORY_SCRATCH=${own}`,
+      '--env',
+      `TMPDIR=${own}`,
       '--json',
-      firstLeadPrompt(home),
+      firstLeadPrompt(home) +
+        '\nKeep every scratch file in your own $FACTORY_SCRATCH folder.',
     ]);
 
     const again = setup('--only', 'lead', '--answers', answers, '--yes');

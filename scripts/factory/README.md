@@ -1420,7 +1420,7 @@ On an installation set to `standalone`, the review job (`crewmill reviews`, `rec
 - The supervisor runs its turn; its `crewmill verdict` names the session by `CREWMILL_SESSION_ID`, so the verdict is checked against the review row as a Paseo agent's is.
 - The verdict notice goes to the builder through the runtime's inbox, as any `crewmill send` does there.
 - Review slots count the review rows as on Paseo, and the installation cap counts the runtime's listing, which holds every session of the installation's projects in its home, by their labels; the supervisor's `maxTurns` also caps the turns running at once, and a review waiting for a turn lists as `running`.
-- Once the verdict is in and the session is idle, the job archives the session and then its workspace record (the folder stays for the scratch sweep), and records the cost the CLI reported for its turns.
+- Once the verdict is in and the session is idle, the job archives the session and then its workspace record (the archive job checks the folder for removal), and records the cost the CLI reported for its turns.
 - The supervisor must run (`agents/install.sh on`), with the installation's `crewmill` command on its `PATH`, since a review session runs `crewmill verdict`.
 - The runtime reads whether it runs from its lock (`sessions/.supervisor.lock`, held for as long as it runs) through `AgentRuntime.supervisor()`: alive while the lock's holder runs with the start time it wrote, and not when no lock is there, its holder is gone or its pid now runs another process, or it names no holder.
 - With the supervisor not running and any review queued or in a session, a pass starts no review session (a new one would only wait for a turn too), records since when in `review-dispatch.json` (`supervisorDown`, which `crewmill status` and the `review-queued` notice read as the wait), and once it has stayed down two minutes (launchd restarts it in seconds for a new app release) prints `REVIEW ACTION: the standalone supervisor is not running (...)` with the lock's reading, when a pass first found it down, and how many reviews wait, at most once an hour; the first pass that finds it running starts the held reviews and drops the record.
@@ -2541,7 +2541,25 @@ On macOS it reads private bytes with getattrlist (ATTR_CMNEXT_PRIVATESIZE), excl
 Elsewhere it labels apparent bytes, and an unavailable measurement is marked explicitly.
 The measurements are for diagnosis only.
 
-`crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root.
+### Session scratch
+
+For builders, leads and reviewers, `FACTORY_SCRATCH` and `TMPDIR` point at the session's private folder.
+Keep every scratch file there.
+The runner uses the same folder name under its own root.
+The project home records the folder, project, role, task and owning sessions in `session-scratch/`.
+A replacement assigned the same issue or review inherits the folder, including holds from earlier sessions.
+Lead notes and pre-existing scratch stay where they are.
+
+The review and recycle jobs retry cleanup from those records after an interruption.
+A review needs a verdict and a confirmed archive.
+A builder needs a closed issue, all related pull requests landed or closed and every owner archived.
+A registered worktree, dirty checkout, stash, untracked file, unpublished commit, running session, open file, handover reference or unavailable evidence keeps the folder.
+`crewmill status` reports scratch size and each waiting folder with its reason.
+On macOS the size counts private bytes and elsewhere it reports apparent bytes.
+The sweep also retries completed work when enabled.
+A `scratch-sweep.off` file pauses these removals too.
+
+`crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root outside the session records.
 A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a git checkout, a registered worktree or a mounted volume, or anything in it cannot be read.
 A live session is one on the roster, or one Paseo lists as anything but closed.
 When Paseo, the roster, `lsof`, `ps`, git or the handovers cannot be read, or Paseo lists no session at all, the pass deletes nothing and runs again an hour later.

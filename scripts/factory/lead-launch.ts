@@ -1,3 +1,4 @@
+import { startWithScratch } from './session-scratch.ts';
 // `crewmill seat launch lead --model <route>`: start a project's first lead
 // session through the agent runtime and seat it on the roster, which replaces
 // starting a session by hand and running `crewmill seat assign lead`. The
@@ -337,28 +338,33 @@ export function launchLead(
     const retry = new Date(Date.parse(at) + LEAD_LAUNCH_GRACE_MS).toISOString();
     let started: string | undefined;
     try {
-      started = runtime.start({
-        role,
-        entry,
-        workspace,
-        title: `${TASK_PROJECT.name} lead`,
-        labels: {
-          team: TASK_PROJECT.team,
+      started = startWithScratch(
+        root,
+        {
           role,
-          launchPath: setupModel ? 'setup' : 'reviewed',
-          phase: '2',
+          entry,
+          workspace,
+          title: `${TASK_PROJECT.name} lead`,
+          labels: {
+            team: TASK_PROJECT.team,
+            role,
+            launchPath: setupModel ? 'setup' : 'reviewed',
+            phase: '2',
+          },
+          env: {
+            FACTORY_AGENT_ROLE: role,
+            ...('root' in made ? { FACTORY_SCRATCH: made.root } : {}),
+            ...(deps.env.FACTORY_PROJECT_ID
+              ? { FACTORY_PROJECT_ID: deps.env.FACTORY_PROJECT_ID }
+              : {}),
+          },
+          prompt: firstLeadPrompt(root),
+          // The owner talks to the lead: its turns never wait behind the others'.
+          interactive: true,
         },
-        env: {
-          FACTORY_AGENT_ROLE: role,
-          ...('root' in made ? { FACTORY_SCRATCH: made.root } : {}),
-          ...(deps.env.FACTORY_PROJECT_ID
-            ? { FACTORY_PROJECT_ID: deps.env.FACTORY_PROJECT_ID }
-            : {}),
-        },
-        prompt: firstLeadPrompt(root),
-        // The owner talks to the lead: its turns never wait behind the others'.
-        interactive: true,
-      }).id;
+        {},
+        (one) => runtime.start(one),
+      ).id;
     } catch (error) {
       out(
         `FAILED: the lead's start in workspace ${workspace} was not confirmed (${firstLine(error)}): it may still start late, so no new launch before ${retry}; once it is listed, crewmill setup --only lead seats it`,

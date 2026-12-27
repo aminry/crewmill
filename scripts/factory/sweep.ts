@@ -174,7 +174,7 @@ function handoverText(folder: string, optional = false) {
   return text;
 }
 
-function gather(deps: SweepDeps): Evidence | string {
+function gather(deps: SweepDeps, retiring = false): Evidence | string {
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
@@ -188,7 +188,7 @@ function gather(deps: SweepDeps): Evidence | string {
     return 'the session list could not be read';
   }
   // An empty list is a wrong answer here: this job runs among live sessions.
-  if (!agents.length) return 'the session list could not be read';
+  if (!agents.length && !retiring) return 'the session list could not be read';
   const roster = deps.roster();
   if (!roster) return 'the roster could not be read';
   const running = agents.filter((one) => one.status !== 'closed');
@@ -250,6 +250,7 @@ function judge(
   deps: SweepDeps,
   evidence: Evidence,
   { root, path, name }: Folder,
+  checkout?: (path: string) => string | null,
 ): Tree {
   if (evidence.ids.some((id) => name.toLowerCase().includes(id)))
     return { keep: 'a live session’s ID is in its name' };
@@ -263,7 +264,13 @@ function judge(
     return { keep: 'holds a registered git worktree' };
   if (names(evidence.handovers, name))
     return { keep: 'a current handover names it' };
-  return walk(deps, root, path, deps.now().getTime() - UNCHANGED_MS);
+  return walk(
+    deps,
+    root,
+    path,
+    checkout ? Infinity : deps.now().getTime() - UNCHANGED_MS,
+    checkout,
+  );
 }
 
 interface Folder {
@@ -311,6 +318,28 @@ function free(deps: SweepDeps, root: string): number | null {
   const row = result.stdout.trim().split('\n').at(-1)?.split(/\s+/);
   const blocks = Number(row?.[3]);
   return result.code === 0 && Number.isFinite(blocks) ? blocks * 1024 : null;
+}
+
+// The archive job supplies task completion instead of the sweep's two age samples.
+export function retirementGuard(
+  deps: SweepDeps,
+  checkout: (path: string) => string | null,
+) {
+  const fault = rootFault(deps.root, rootCheck(deps));
+  const evidence = fault ?? gather(deps, true);
+  return (name: string) => {
+    if (typeof evidence === 'string') return evidence;
+    const path = join(deps.root, name);
+    const reason = beforeDelete(deps, path);
+    if (reason) return reason;
+    const tree = judge(
+      deps,
+      evidence,
+      { root: deps.root, path, name },
+      checkout,
+    );
+    return 'keep' in tree ? tree.keep : beforeDelete(deps, path);
+  };
 }
 
 export function sweep(deps: SweepDeps): SweepResult {
@@ -361,6 +390,11 @@ export function sweep(deps: SweepDeps): SweepResult {
   const kept = new Map<string, string>();
   const reasons = new Map<string, number>();
   for (const folder of folders(deps, deps.root)) {
+    if (
+      /^(session|review)-[a-zA-Z0-9_-]+$/.test(folder.name) &&
+      existsSync(join(folder.path, '.factory-session'))
+    )
+      continue;
     const tree = judge(deps, evidence, folder);
     if ('keep' in tree) {
       kept.set(folder.path, tree.keep);

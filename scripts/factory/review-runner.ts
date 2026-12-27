@@ -1,3 +1,4 @@
+import { adoptScratch, startWithScratch } from './session-scratch.ts';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -575,7 +576,8 @@ function startReview(
   const launchAgent = (): StartOutcome => {
     let agent: string | undefined;
     try {
-      agent = reviewRuntime(deps).start(
+      agent = startWithScratch(
+        deps.paths.root,
         reviewSessionSpec({
           review,
           role,
@@ -586,6 +588,8 @@ function startReview(
           home: deps.paths.root,
           prompt,
         }),
+        { review: review.id, pull: review.repo + '#' + review.number },
+        (one) => reviewRuntime(deps).start(one),
       ).id;
     } catch (error) {
       if (!(error instanceof RuntimeError)) throw error;
@@ -1003,6 +1007,7 @@ export function tickReviews(deps: Deps) {
                 if (agent) {
                   editReview(review, (current, save) => {
                     if (current.status !== 'starting') return;
+                    adoptScratch(deps.paths.root, review.workspace, agent.id);
                     current.agent = agent.id;
                     current.status = 'active';
                     save();

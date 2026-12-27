@@ -8,13 +8,14 @@ import { Worker } from 'node:worker_threads';
 import { takeLock } from './lock.ts';
 import { chmodSync } from 'node:fs';
 import { createServer, createConnection } from 'node:net';
-import { dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   readdirSync,
   lstatSync,
   mkdirSync,
   readFileSync,
+  writeFileSync,
   existsSync,
   rmSync,
   realpathSync,
@@ -67,7 +68,7 @@ export type Request = { version: number } & (
   | { op: 'signal'; turn: Key; signal: 'SIGTERM' | 'SIGKILL' }
   | { op: 'leaders' | 'work'; session: string }
   | { op: 'git'; cwd: string; args: string[]; token?: string }
-  | { op: 'scratch'; active?: string[] }
+  | { op: 'scratch'; active?: string[]; session?: string }
   | { op: 'remove'; item: Removal; active?: string[] }
   | { op: 'relay-reset' }
 );
@@ -244,7 +245,8 @@ export function handler(
                 'launch',
               );
               check(launch);
-              const { cwd } = JSON.parse(readFileSync(launch, 'utf8'));
+              const { cwd, scratch } = JSON.parse(readFileSync(launch, 'utf8'));
+              if (typeof scratch === 'string') active.push(scratch);
               active.push(
                 typeof cwd === 'string' && resolve(cwd) === cwd ? cwd : home,
               );
@@ -474,7 +476,7 @@ export function handler(
         const active = runJob ? owners() : (r.active ?? owners());
         if (runJob) return runJob(home, { ...r, active });
         return r.op === 'scratch'
-          ? inspectFolders(home, active)
+          ? inspectFolders(home, active, undefined, undefined, r.session)
           : removeFolder(home, r.item, active);
       }
       case 'git':
@@ -558,6 +560,31 @@ export function handler(
         check(l.stdin);
         check(dir);
         const shared = sharedCopies(l.shared);
+        const scratch = l.variables.FACTORY_SCRATCH;
+        if (scratch && l.variables.TMPDIR === scratch) {
+          if (
+            dirname(scratch) !== join(home, 'scratch') ||
+            !/^(session|review)-[a-zA-Z0-9_-]+$/.test(basename(scratch))
+          )
+            throw Error('invalid session scratch');
+          check(scratch);
+          const made = mkdirSync(scratch, { recursive: true, mode: 0o700 });
+          check(scratch);
+          const info = lstatSync(scratch);
+          if (info.uid !== process.getuid?.() || info.mode & 0o077)
+            throw Error('unsafe scratch permissions');
+          const marker = join(scratch, '.factory-session');
+          if (made)
+            writeFileSync(marker, basename(scratch), {
+              mode: 0o600,
+              flag: 'wx',
+            });
+          if (
+            !lstatSync(marker).isFile() ||
+            readFileSync(marker, 'utf8') !== basename(scratch)
+          )
+            throw Error('unowned scratch');
+        }
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         writeWhole(
           join(dir, 'launch'),

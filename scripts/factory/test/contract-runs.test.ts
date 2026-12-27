@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { parse } from 'yaml';
 import { contractDue, reserveContract } from '../contract-priority.ts';
-import { ensureScratchRoot } from '../scratch.ts';
+import { MARKER, MARKER_TEXT, ensureScratchRoot } from '../scratch.ts';
 import { homedir } from 'node:os';
 import {
   CONTRACT_RUNS_LOGS,
@@ -1043,6 +1043,11 @@ describe('a pass', () => {
             ?.state,
         ).toBe('passed');
         expect(contractDue(scratch)).toBe(kind === 'held');
+        const session = join(scratch, 'session-test');
+        mkdirSync(session, { mode: 0o700 });
+        writeFileSync(join(session, MARKER), MARKER_TEXT);
+        writeFileSync(join(session, '.factory-session'), 'session-test');
+        expect(contractDue(session)).toBe(kind === 'held');
       } finally {
         release?.();
       }

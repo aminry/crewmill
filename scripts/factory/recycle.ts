@@ -1,3 +1,4 @@
+import { adoptScratch, startWithScratch } from './session-scratch.ts';
 import { gitEnvironment } from './project-bootstrap.ts';
 import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
 
@@ -2492,7 +2493,12 @@ function launch(
 ): string | false | null {
   let started;
   try {
-    started = runtimeOf(deps).start(spec);
+    started = startWithScratch(
+      deps.paths.root,
+      spec,
+      { issue: spec.labels?.[TASK_LABEL] },
+      (one) => runtimeOf(deps).start(one),
+    );
   } catch (error) {
     if (!(error instanceof RuntimeError)) throw error;
     // A start refused before running cannot start late: nothing was asked for.
@@ -2663,6 +2669,7 @@ function startSession(
         forgetLateStart(deps, role, found.workspaceId, listed);
         return 'deferred';
       }
+      adoptScratch(deps.paths.root, found.workspaceId ?? undefined, found.id);
       forgetLateStart(deps, role, found.workspaceId, listed);
       deps.out(
         `recycled ${role}: late start ${found.id.slice(0, 8)} of its launch at ${late.at}`,

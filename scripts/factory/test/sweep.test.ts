@@ -20,6 +20,11 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
+import { startWithScratch, owners } from '../session-scratch.ts';
+import { checkoutHold } from '../scratch-checkout.ts';
+import { collectFinished, retired, scratchStatus } from '../retire-scratch.ts';
+import { realRunner } from '../runner.ts';
+import type { SessionSpec, RuntimeSession } from '../runtime/runtime.ts';
 import { factoryPaths } from '../log.ts';
 import type { Runner, RunResult } from '../runner.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
@@ -124,9 +129,9 @@ function setup() {
       writeFileSync(join(path, file), text);
     return path;
   };
-  const pass = (mode: SweepDeps['mode'] = 'on', change = {}) => {
+  const inputs = (mode: SweepDeps['mode'] = 'on', change = {}): SweepDeps => {
     out.length = 0;
-    return sweep({
+    return {
       paths: factoryPaths({ FACTORY_HOME: home }),
       run,
       now: () => new Date(world.now),
@@ -142,15 +147,29 @@ function setup() {
       lstat: (path) => lstatSync(path),
       out: (line) => out.push(line),
       ...change,
-    });
+    };
   };
+  const pass = (mode: SweepDeps['mode'] = 'on', change = {}) =>
+    sweep(inputs(mode, change));
   /** The dry day, then the pass that deletes. */
   const twice = () => {
     const first = pass();
     world.now += 24 * HOUR;
     return [first, pass()];
   };
-  return { base, root, home, program, world, out, folder, pass, twice, run };
+  return {
+    base,
+    root,
+    home,
+    program,
+    world,
+    out,
+    folder,
+    pass,
+    twice,
+    run,
+    inputs,
+  };
 }
 
 /** Every path under a folder with its type, size, mtime and bytes, to show nothing moved. */
@@ -1238,4 +1257,108 @@ describe('crewmill sweep arguments', () => {
       'usage: crewmill sweep [legacy-list | legacy-pass --delete]',
     );
   });
+});
+
+test('two finished tasks recover after archive, preserve replacements and retry an open folder', () => {
+  const t = setup();
+  const deps = t.inputs();
+  const archived: RuntimeSession[] = [];
+  function launch(id: string, issue?: string, review?: string) {
+    const spec: SessionSpec = {
+      role: 'builder',
+      entry: { provider: 'claude' },
+      workspace: 'example',
+      labels: { team: 'example' },
+      env: { FACTORY_SCRATCH: t.root },
+      prompt: 'work',
+    };
+    if (review) mkdirSync(join(t.root, 'review-' + review), { mode: 0o700 });
+    let own = '';
+    startWithScratch(t.home, spec, { issue, review }, (actual) => {
+      own = actual.env!.FACTORY_SCRATCH!;
+      expect(actual.env!.TMPDIR).toBe(own);
+      return { id };
+    });
+    return own;
+  }
+  const first = launch('one', '1');
+  const second = launch('two', '2');
+  expect(launch('one', '1')).toBe(first);
+  const review = launch('three', undefined, 'abc');
+  const lead = launch('four');
+  writeFileSync(join(lead, 'notes'), 'keep');
+  expect(first).not.toEqual(second);
+  expect(launch('replacement', '1')).toBe(first);
+  for (const id of ['one', 'two', 'three', 'replacement'])
+    archived.push({
+      id,
+      status: 'archived',
+      archivedAt: new Date().toISOString(),
+    });
+  const owner = owners(t.home).find((one) => one.issue === '1')!;
+  expect(retired(owner, archived.slice(0, 3))).toBe(false);
+  expect(retired(owner, archived)).toBe(true);
+  expect(
+    retired(owner, [...archived, { id: 'other', cwd: first, status: 'idle' }]),
+  ).toBe(false);
+  expect(retired({ ...owner, pending: 'start' }, archived)).toBe(false);
+  const busy = join(first, 'busy');
+  writeFileSync(busy, 'scratch');
+  t.world.open.push(busy);
+  deps.runtime = {
+    list: ({ includeArchived }: { includeArchived?: boolean }) =>
+      includeArchived ? archived : [{ id: LIVE, status: 'idle' }],
+  } as SweepDeps['runtime'];
+  // A new pass reads only durable records after the archive process died.
+  collectFinished(deps, 'builder', () => false);
+  expect(existsSync(second)).toBe(true);
+  collectFinished(deps, 'review', () => true);
+  collectFinished(deps, 'builder', () => true);
+  expect(existsSync(review)).toBe(false);
+  expect(existsSync(second)).toBe(false);
+  expect(owners(t.home).find((one) => one.issue === '1')?.waiting).toBe(
+    'a process has it open',
+  );
+  const oldRoot = process.env.FACTORY_SCRATCH;
+  try {
+    process.env.FACTORY_SCRATCH = first;
+    expect(scratchStatus(t.home).join('\n')).toContain('1 waiting');
+    expect(scratchStatus(t.home).join('\n')).toContain('a process has it open');
+  } finally {
+    if (oldRoot === undefined) delete process.env.FACTORY_SCRATCH;
+    else process.env.FACTORY_SCRATCH = oldRoot;
+  }
+  t.world.open.length = 0;
+  collectFinished(deps, 'builder', () => true);
+  expect(existsSync(first)).toBe(false);
+  expect(readFileSync(join(lead, 'notes'), 'utf8')).toBe('keep');
+});
+
+test('a real clean checkout with a local commit, stash or untracked file stays', () => {
+  const t = setup();
+  const path = t.folder('repo');
+  const git = (...args: string[]) => {
+    const result = realRunner('git', ['-C', path, ...args]);
+    expect(result.code).toBe(0);
+    return result.stdout.trim();
+  };
+  git('init', '-q');
+  git('config', 'user.name', 'Tester');
+  git('config', 'user.email', 'test@example.invalid');
+  git('config', 'commit.gpgsign', 'false');
+  git('remote', 'add', 'origin', 'https://github.com/example/example.git');
+  git('add', 'a');
+  git('commit', '-qm', 'published');
+  const published = git('rev-parse', 'HEAD');
+  const run: Runner = (command, args, opts) =>
+    args.includes('ls-remote')
+      ? { code: 0, stdout: published + '\trefs/heads/main\n', stderr: '' }
+      : realRunner(command, args, opts);
+  expect(checkoutHold(path, run)).toBeNull();
+  git('commit', '--allow-empty', '-qm', 'local');
+  expect(checkoutHold(path, run)).toBe('unpushed commit');
+  writeFileSync(join(path, 'extra'), 'save');
+  expect(checkoutHold(path, run)).toContain('untracked');
+  git('stash', 'push', '-u');
+  expect(checkoutHold(path, run)).toContain('stash');
 });

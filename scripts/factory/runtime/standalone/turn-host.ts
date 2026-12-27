@@ -12,7 +12,7 @@
 import type { FolderReading, Removal } from '../../runner-folders.ts';
 import { execFileSync, spawn } from 'node:child_process';
 import { closeSync, openSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { processStart } from '../../lock.ts';
 import { realRunner, type RunResult, type Runner } from '../../runner.ts';
 import {
@@ -127,7 +127,10 @@ export interface TurnHost {
   /** Git in a clone or worktree there. */
   git(cwd: string, args: readonly string[], token?: string): RunResult;
   /** A remote runner reports evidence. The installation applies its retention policy. */
-  scratchEntries?(skip?: (reason: string) => void): {
+  scratchEntries?(
+    skip?: (reason: string) => void,
+    session?: string,
+  ): {
     scratch: FolderReading[];
     worktrees: string[];
   };
@@ -206,7 +209,14 @@ export function launchVariables(
   // The installation's scratch root means nothing there: a session gets the
   // host's own, whether or not its spec named one, or none.
   delete kept.FACTORY_SCRATCH;
-  if (host.scratch) kept.FACTORY_SCRATCH = host.scratch;
+  if (host.scratch) {
+    const folder = basename(variables.FACTORY_SCRATCH ?? '');
+    kept.FACTORY_SCRATCH = /^(session|review)-[a-zA-Z0-9_-]+$/.test(folder)
+      ? join(host.scratch, folder)
+      : host.scratch;
+    if (kept.FACTORY_SCRATCH !== host.scratch)
+      kept.TMPDIR = kept.FACTORY_SCRATCH;
+  }
   return kept;
 }
 

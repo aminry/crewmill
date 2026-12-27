@@ -147,6 +147,14 @@ function onHost(
   return runtime;
 }
 
+test('a remote replacement keeps its own scratch name under the runner root', () => {
+  const variables = launchVariables(
+    { name: 'other', scratch: '/runner/scratch' },
+    { FACTORY_SCRATCH: '/local/session-123', TMPDIR: '/local/session-123' },
+  );
+  expect(variables.FACTORY_SCRATCH).toBe('/runner/scratch/session-123');
+  expect(variables.TMPDIR).toBe(variables.FACTORY_SCRATCH);
+});
 /** A session spec's variables: the allow-listed ones and others that stay on the installation. */
 const specEnv = (t: ReturnType<typeof setup>) => ({
   FACTORY_AGENT_ROLE: 'builder',

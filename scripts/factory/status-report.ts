@@ -1,3 +1,4 @@
+import { scratchStatus } from './retire-scratch.ts';
 import { signalWarnings } from './main-health-state.ts';
 import {
   PROJECT_WARNINGS,
@@ -133,5 +134,5 @@ export function reportStatus(
         )
       : undefined,
     roundGrants: reviews ? roundGrantLines(paths, now) : undefined,
-  });
+  }).concat(scratchStatus(paths.root));
 }

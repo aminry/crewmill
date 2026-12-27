@@ -90,6 +90,15 @@ const runArgs = (...args: Parameters<typeof sessionSpec>) =>
 
 const NOW = '2026-12-01T20:30:00Z';
 const OLD = '3c7d9fd3-3ec5-42c7-9efb-a6b10827ca31';
+function sessionFolder(args: string[], root: string) {
+  const folder = args
+    .find((arg) => arg.startsWith('FACTORY_SCRATCH='))!
+    .slice('FACTORY_SCRATCH='.length);
+  expect(folder.startsWith(join(root, 'session-'))).toBe(true);
+  return folder;
+}
+const instruction =
+  '\nKeep every scratch file in your own $FACTORY_SCRATCH folder.';
 const NEW = 'aaaaaaaa-1111-4222-8333-444444444444';
 const LEAD = '9cf01db2-b5de-49f5-8044-3d6fb5e0b665';
 const OLD_WORKSPACE = 'wks_00000000000000aa';
@@ -624,10 +633,14 @@ describe('who is due', () => {
       '--label',
       '--env',
       '--env',
+      '--env',
       '--json',
     ]);
     // The scratch root the session is told to use, made with its marker.
-    expect(run).toContain(`FACTORY_SCRATCH=${t.deps.scratch}`);
+    const own = sessionFolder(run, t.deps.scratch);
+    expect(run).toContain(`FACTORY_SCRATCH=${own}`);
+    expect(run).toContain(`TMPDIR=${own}`);
+    expect(existsSync(join(own, MARKER))).toBe(true);
     expect(existsSync(join(t.deps.scratch, MARKER))).toBe(true);
     // The role's entry in the table, never the old session's mode or model.
     expect(run[run.indexOf('--mode') + 1]).toBe(SONNET.mode);
@@ -684,7 +697,9 @@ describe('who is due', () => {
     const t = setup();
     recycle(t.deps, t.state);
     const prompt = t.calls.find((call) => call[1] === 'run')!.at(-1)!;
-    expect(prompt).toBe(promptFor('reviewer', t.paths.root, 'g5.md'));
+    expect(prompt).toBe(
+      promptFor('reviewer', t.paths.root, 'g5.md') + instruction,
+    );
     expect(prompt).not.toContain('must never reach');
     expect(prompt).toContain(
       `Read AGENTS.md at the root of your checkout, then docs/agents/README.md and ${t.paths.root}/handover/g5.md. Run crewmill roster for current seats.`,
@@ -2061,14 +2076,16 @@ describe('a standing role that has handed over', () => {
         '--env',
         `FACTORY_AGENT_ROLE=${role}`,
         '--env',
-        `FACTORY_SCRATCH=${t.deps.scratch}`,
+        `FACTORY_SCRATCH=${sessionFolder(run!, t.deps.scratch)}`,
+        '--env',
+        `TMPDIR=${sessionFolder(run!, t.deps.scratch)}`,
         '--json',
         [
           `You are the ${PRODUCT.name} ${title}, a fresh session replacing your predecessor.`,
           `Read AGENTS.md at the root of your checkout, then docs/agents/README.md and ${t.paths.root}/handover/${file}. Run crewmill roster for current seats. For factory operations, see ${new URL('../../../docs/notes/README.md', import.meta.url).pathname}.`,
           'Remove the RECYCLE-OK first line of that handover, then take up the work it names.',
           'When you hand over, write that line as your last act, with nothing of yours still in flight; if work arrives after it, remove the line before you start.',
-        ].join('\n'),
+        ].join('\n') + instruction,
       ]);
       expect(archive).toEqual(['paseo', 'archive', G]);
       // The lead is not asked to replace what the job replaced.
@@ -4444,9 +4461,13 @@ describe('the capacity router (issue 3403)', () => {
       '--env',
       `FACTORY_AGENT_ROLE=${seat?.role ?? role}`,
       ...(scratch ? ['--env', `FACTORY_SCRATCH=${scratch}`] : []),
+      ...(scratch && scratch !== '/scratch'
+        ? ['--env', `TMPDIR=${scratch}`]
+        : []),
       // The run's `--json`, which the job once added after the prompt.
       '--json',
-      promptFor(role, program, file),
+      promptFor(role, program, file) +
+        (scratch && scratch !== '/scratch' ? instruction : ''),
     ];
   }
 
@@ -4531,7 +4552,7 @@ describe('the capacity router (issue 3403)', () => {
           'SHOP backend expert A (Claude)',
           'g5.md',
           NEW_WORKSPACE,
-          t.deps.scratch,
+          sessionFolder(run, t.deps.scratch),
         ),
       ]);
     }
@@ -4557,7 +4578,10 @@ describe('the capacity router (issue 3403)', () => {
         'SHOP backend expert A (Claude)',
         'g6.md',
         NEW_WORKSPACE,
-        t.deps.scratch,
+        sessionFolder(
+          t.calls.find((call) => call[1] === 'run')!,
+          t.deps.scratch,
+        ),
       ),
     ]);
   });
@@ -4898,11 +4922,13 @@ describe('the capacity router (issue 3403)', () => {
         '--env',
         'FACTORY_AGENT_ROLE=backend-a',
         '--env',
-        `FACTORY_SCRATCH=${t.deps.scratch}`,
+        `FACTORY_SCRATCH=${sessionFolder(run!, t.deps.scratch)}`,
+        '--env',
+        `TMPDIR=${sessionFolder(run!, t.deps.scratch)}`,
         '--json',
         promptFor('backend-a', t.program, undefined, true, false, {
           issue: '790',
-        }),
+        }) + instruction,
       ]);
       expect(archive).toEqual(['paseo', 'archive', OLD]);
       const prompt = run.at(-1)!;
@@ -5193,7 +5219,7 @@ describe('the capacity router (issue 3403)', () => {
       ]);
       expect(run).toContain('FACTORY_AGENT_ROLE=g6');
       expect(run!.at(-1)).toBe(
-        promptFor('security', t.paths.root, 'g6.md', true),
+        promptFor('security', t.paths.root, 'g6.md', true) + instruction,
       );
       expect(run!.at(-1)).not.toContain('RECYCLE-OK');
       expect(archive).toEqual(['paseo', 'archive', G]);
@@ -6986,7 +7012,7 @@ describe('the capacity router (issue 3403)', () => {
       expect(run?.at(-1)).toBe(
         promptFor('backend-a', t.program, undefined, false, true, {
           issue: '2656',
-        }),
+        }) + instruction,
       );
       expect(run?.at(-1)).toContain(
         'closed mid-task before it could hand over',
@@ -8183,7 +8209,7 @@ describe('the capacity router (issue 3403)', () => {
       expect(recycle(t.deps, t.state)).toBe('done');
       const [run, archive] = mutating(t.calls);
       expect(run?.at(-1)).toBe(
-        promptFor('security', t.paths.root, 'g6.md', false, true),
+        promptFor('security', t.paths.root, 'g6.md', false, true) + instruction,
       );
       expect(run?.at(-1)).toContain(
         'Your predecessor closed mid-task without handing over',

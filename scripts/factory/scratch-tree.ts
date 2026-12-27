@@ -1,4 +1,4 @@
-import { readdirSync, type Stats } from 'node:fs';
+import { existsSync, readdirSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 export interface Size {
   own: number;
@@ -31,6 +31,7 @@ export function walk(
   root: string,
   top: string,
   changedSince: number,
+  checkout?: (path: string) => string | null,
 ): Tree {
   const size = emptySize();
   let newest = 0;
@@ -48,7 +49,18 @@ export function walk(
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
         for (const name of readdirSync(path)) {
-          if (name === '.git') return { keep: 'holds a git checkout' };
+          if (
+            checkout &&
+            name === 'HEAD' &&
+            existsSync(join(path, 'objects')) &&
+            existsSync(join(path, 'refs')) &&
+            !path.toLowerCase().endsWith('/.git')
+          )
+            return { keep: 'bare repository' };
+          if (name === '.git' || (checkout && name.toLowerCase() === '.git')) {
+            const keep = checkout ? checkout(path) : 'holds a git checkout';
+            if (keep) return { keep };
+          }
           stack.push(join(path, name));
         }
       } else if (found.nlink < 2) size.own += found.blocks * 512;
