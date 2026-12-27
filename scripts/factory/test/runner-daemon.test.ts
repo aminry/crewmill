@@ -632,6 +632,7 @@ it("puts the relay clients first on a turn's PATH, with the relay socket, and re
     'bin/crewmill-task',
     'bin/crewmill-task-i1',
     'bin/gh',
+    'bin/git-remote-crewmill',
   ]);
   expect(statSync(join(home, 'bin')).mode & 0o777).toBe(0o700);
   for (const path of clients) expect(statSync(path).mode & 0o777).toBe(0o700);
