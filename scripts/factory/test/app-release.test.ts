@@ -420,7 +420,7 @@ test('a scheduled job can still start a child after two updates, then its releas
 function tickTrace(job: string, release: string, commands: string[]) {
   return [
     `${release} helper`,
-    ...(['collect', 'recycle'].includes(job)
+    ...(['collect', 'recycle', 'contract-runs'].includes(job)
       ? [`${release} settings bootstrap`]
       : []),
     `${release} settings shell`,
