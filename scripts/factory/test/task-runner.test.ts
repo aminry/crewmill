@@ -45,6 +45,7 @@ import { ensureScratchRoot } from '../scratch.ts';
 import {
   reserveContract,
   builderWaitLine,
+  saveWaits,
   suiteGate,
   builderWaits,
   startGate,
@@ -1184,6 +1185,68 @@ describe('starts follow project account capacity', () => {
       );
       expect(suiteGate(t.home, at(14))).toBeNull();
       recycle({ ...t.deps, retryBuilders: true, now: at(14) }, t.state);
+      expect(runs(t.calls)).toHaveLength(1);
+    } finally {
+      release();
+    }
+  });
+
+  test('a handoff counts a listed builder against the live provider share', () => {
+    reserveGemini();
+    const restore = activeOutcomes(halves);
+    try {
+      const t = setup({
+        events: backlog,
+        startsPerTick: 1,
+        sessions: [
+          {
+            id: 'aaaaaaaa-1111-4222-8333-000000000000',
+            role: 'backend-a',
+            task: '4100',
+            status: 'running',
+            provider: 'claude/claude-sonnet-5-5',
+          },
+        ],
+      });
+      t.deps.routes = ROUTES;
+      weeklyBudget(t.home, 40, 65);
+      const end = suiteGate(t.home, t.deps.now)!;
+      try {
+        recycle(t.deps, t.state);
+        expect(builderWaits(t.home, t.home)).toHaveLength(1);
+      } finally {
+        end();
+      }
+      t.out.length = 0;
+      recycle({ ...t.deps, retryBuilders: true }, t.state);
+      expect(text(t.out)).toContain('issue 4101: codex/');
+      expect(runs(t.calls)).toHaveLength(1);
+    } finally {
+      restore();
+    }
+  });
+
+  test('a new slot inherits the priority clock and can use the gap after a missed handoff', () => {
+    const t = setup({ events: [ready(4100, { train_priority: true })] });
+    t.deps.routes = ROUTES;
+    weeklyBudget(t.home, 43.2, 43.2);
+    const since = Date.parse(NOW);
+    const late = since + 14 * 60_000;
+    saveWaits(
+      t.home,
+      t.home,
+      [{ role: 'backend-z', issue: '4100', urgent: true, since }],
+      since,
+    );
+    expect(
+      ensureScratchRoot(t.deps.scratch, {
+        uid: process.getuid!(),
+        home: homedir(),
+      }),
+    ).toEqual({ root: t.deps.scratch });
+    const release = reserveContract(t.deps.scratch, 'queue');
+    try {
+      recycle({ ...t.deps, now: () => new Date(late) }, t.state);
       expect(runs(t.calls)).toHaveLength(1);
     } finally {
       release();

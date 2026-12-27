@@ -2625,9 +2625,7 @@ function startSession(
   const home = sharedRoot(deps.paths);
   const release = startGate(home, deps.paths.root);
   try {
-    const previous = deps.held?.find(
-      (one) => one.role === role && one.issue === task?.issue,
-    );
+    const previous = deps.held?.find((one) => one.issue === task?.issue);
     const now = deps.now().getTime();
     if (
       !release ||
@@ -2638,9 +2636,8 @@ function startSession(
           ...task,
           role,
           since: previous?.since ?? now,
-          until: previous?.until,
         });
-        saveWaits(home, deps.paths.root, deps.deferredByContract);
+        saveWaits(home, deps.paths.root, deps.deferredByContract, now);
       }
       deps.out('not started: ' + role + ': a contract run has priority');
       return 'deferred' as const;
@@ -6757,7 +6754,12 @@ function runTasks(
     for (const wait of issueWaits(state, now)) deps.out(`waiting: ${wait}`);
   }
   if (deps.deferredByContract)
-    saveWaits(sharedRoot(deps.paths), deps.paths.root, deps.deferredByContract);
+    saveWaits(
+      sharedRoot(deps.paths),
+      deps.paths.root,
+      deps.deferredByContract,
+      deps.now().getTime(),
+    );
   writeSightings(deps, sightings);
   // Advisory: a failure here must not stop the pass or its starts.
   if (!deps.retryBuilders && deps.mode === 'on')
@@ -7567,6 +7569,47 @@ function recycleLocked(deps: Deps, state: FactoryState): Result {
   }
 }
 
+function listedProviders(
+  deps: Deps,
+  eligible: PaseoAgent[],
+  swept: ReadonlySet<string>,
+  pendingArchives: PendingArchive[],
+  late: Map<string, LateStart>,
+  book: CostBook,
+) {
+  // Rebuild from this project's listing each tick. A finished session can
+  // still be visible while its archive propagates. Count its cost row only.
+  const liveProviders = new Map<string, string>();
+  const transfers = readReplaced(deps);
+  for (const pending of pendingArchives) {
+    if (pending.kind === 'session' && pending.owed)
+      transfers.push({
+        old: pending.id,
+        next: pending.owed.next,
+        at: pending.at,
+      });
+  }
+  // Late starts already run, even when their slot cannot adopt them yet.
+  const lateBySlot = new Map<string, string>();
+  for (const [id, start] of late) {
+    lateBySlot.set(start.role, id);
+    if (start.replaces)
+      transfers.push({ old: start.replaces, next: id, at: start.at });
+  }
+  for (const agent of eligible) {
+    if (
+      swept.has(agent.id) ||
+      !builderSession(agent) ||
+      Object.hasOwn(book.finished, agent.id) ||
+      newestSuccessor(transfers, agent.id, eligible)
+    )
+      continue;
+    const { provider } = providerModel(agent.provider);
+    if (provider) liveProviders.set(agent.id, provider);
+  }
+  return { liveProviders, lateBySlot };
+}
+
 function recyclePass(deps: Deps, state: FactoryState): Result {
   if (deps.mode === 'off') {
     deps.out(
@@ -7741,6 +7784,15 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   // the live view and route them through the ordinary fresh-start checks.
   if (deps.retryBuilders) {
     const pulls = openTaskPulls(deps.run);
+    const book = readTaskCosts(deps.paths.root, deps.out);
+    const { liveProviders, lateBySlot } = listedProviders(
+      deps,
+      eligible,
+      swept,
+      pendingArchives,
+      late,
+      book,
+    );
     return (
       runTasks(
         deps,
@@ -7759,9 +7811,9 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         issueCommentReader(deps.run),
         new Map(),
         new Set(),
-        readTaskCosts(deps.paths.root, deps.out),
-        new Map(),
-        new Map([...late].map(([id, start]) => [start.role, id])),
+        book,
+        liveProviders,
+        lateBySlot,
         new Set(),
         leftPullReader(pulls),
         new Map(),
@@ -8020,36 +8072,14 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     leftPullOpen,
   );
   if (hardStops.result) return hardStops.result;
-  // Rebuild from this project's listing each tick. A finished session can
-  // still be visible while its archive propagates. Count its cost row only.
-  const liveProviders = new Map<string, string>();
-  const transfers = readReplaced(deps);
-  for (const pending of pendingArchives) {
-    if (pending.kind === 'session' && pending.owed)
-      transfers.push({
-        old: pending.id,
-        next: pending.owed.next,
-        at: pending.at,
-      });
-  }
-  // Late starts already run, even when their slot cannot adopt them yet.
-  const lateBySlot = new Map<string, string>();
-  for (const [id, start] of late) {
-    lateBySlot.set(start.role, id);
-    if (start.replaces)
-      transfers.push({ old: start.replaces, next: id, at: start.at });
-  }
-  for (const agent of eligible) {
-    if (
-      swept.has(agent.id) ||
-      !builderSession(agent) ||
-      Object.hasOwn(book.finished, agent.id) ||
-      newestSuccessor(transfers, agent.id, eligible)
-    )
-      continue;
-    const { provider } = providerModel(agent.provider);
-    if (provider) liveProviders.set(agent.id, provider);
-  }
+  const { liveProviders, lateBySlot } = listedProviders(
+    deps,
+    eligible,
+    swept,
+    pendingArchives,
+    late,
+    book,
+  );
   const replacedBuilders = new Map<string, string>();
   const replacedArchived = new Set<string>();
   const dryReplaced = new Set<string>();

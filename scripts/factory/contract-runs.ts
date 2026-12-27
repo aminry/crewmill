@@ -2543,7 +2543,7 @@ function installationTurn(
   try {
     release = takeTurn(deps.root, lane, { waitMs });
     if (!release) return null;
-    finish = suiteGate(deps.installation ?? deps.root, deps.now);
+    finish = suiteGate(deps.installation ?? deps.root, deps.now, out);
     if (!finish) {
       out('contract-runs: yielding this turn to builder starts');
       return 'builders' as const;

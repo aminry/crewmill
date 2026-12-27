@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { lockHolder, takeLock, LockBusyError, withLock } from './lock.ts';
 import { rootFault } from './scratch-root.ts';
 
@@ -47,12 +47,38 @@ const gate = (home: string) => join(home, 'contract-start.lock');
 const windowMs = 90_000;
 const deadline = 15 * 60_000;
 
+function validOffer(value: unknown): value is HeldBuilder {
+  if (!value || typeof value !== 'object') return false;
+  const offer = value as Partial<HeldBuilder>;
+  return (
+    typeof offer.role === 'string' &&
+    /^[a-z][a-z0-9-]*$/.test(offer.role) &&
+    typeof offer.issue === 'string' &&
+    /^[1-9][0-9]*$/.test(offer.issue) &&
+    typeof offer.urgent === 'boolean' &&
+    Number.isSafeInteger(offer.since) &&
+    offer.since! >= 0 &&
+    (offer.until === undefined ||
+      (Number.isSafeInteger(offer.until) && offer.until > offer.since!))
+  );
+}
+
+// This is a dispatch hint. Keep valid sibling offers even if a writer
+// left a bad entry, and let the next live pass rebuild a damaged file.
 function readWaits(home: string): Waiting {
   try {
-    return JSON.parse(readFileSync(waits(home), 'utf8'));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
-    throw error;
+    const parsed: unknown = JSON.parse(readFileSync(waits(home), 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      return {};
+    const all: Waiting = {};
+    for (const [project, entries] of Object.entries(parsed)) {
+      if (!isAbsolute(project) || !Array.isArray(entries)) continue;
+      const tasks = entries.filter(validOffer);
+      if (tasks.length) all[project] = tasks;
+    }
+    return all;
+  } catch {
+    return {};
   }
 }
 
@@ -71,17 +97,28 @@ export function builderWaits(home: string, project: string) {
   return readWaits(home)[project] ?? [];
 }
 
-export function saveWaits(home: string, project: string, tasks: HeldBuilder[]) {
+export function saveWaits(
+  home: string,
+  project: string,
+  tasks: HeldBuilder[],
+  now: number,
+) {
   if (!tasks.length && !existsSync(waits(home))) return;
   update(home, (all) => {
     // A suite can end between two refusals in one recycle pass.
     // Preserve its deadline when the pass writes its final list.
     if (tasks.length) {
-      for (const task of tasks) {
-        const earlier = all[project]?.find((one) => one.issue === task.issue);
-        if (earlier?.until) task.until = earlier.until;
-      }
-      all[project] = tasks;
+      all[project] = tasks.map(({ role, issue, urgent, since }) => {
+        const earlier = all[project]?.find((one) => one.issue === issue);
+        const until = earlier?.until;
+        return {
+          role,
+          issue,
+          urgent,
+          since: earlier?.since ?? since,
+          ...(until && until > now ? { until } : {}),
+        };
+      });
     } else delete all[project];
   });
 }
@@ -108,7 +145,7 @@ export function retryDue(
   const tasks = builderWaits(home, project);
   return (
     tasks.length > 0 &&
-    lockHolder(gate(home)).state !== 'held' &&
+    canStart(home) &&
     (!contractDue(scratch) || tasks.some((task) => owesStart(task, now)))
   );
 }
@@ -138,6 +175,11 @@ function tryGate(path: string) {
   }
 }
 
+function canStart(home: string) {
+  const { state } = lockHolder(gate(home));
+  return state === 'free' || state === 'stale';
+}
+
 // Publish the project launch before looking for the suite. Conversely,
 // the suite must publish its lock before listing launches. If both race,
 // at least one sees the other and backs off. A dead launcher leaves a
@@ -147,8 +189,7 @@ export function startGate(home: string, project = home) {
   const release = tryGate(join(home, 'contract-builder-' + key + '.lock'));
   if (!release) return null;
   try {
-    if (['free', 'stale'].includes(lockHolder(gate(home)).state))
-      return release;
+    if (canStart(home)) return release;
   } catch (error) {
     release();
     throw error;
@@ -165,7 +206,11 @@ function launching(home: string) {
   });
 }
 
-export function suiteGate(home: string, clock: () => Date) {
+export function suiteGate(
+  home: string,
+  clock: () => Date,
+  out: (line: string) => void = () => {},
+) {
   const release = tryGate(gate(home));
   if (!release) return null;
   let running = false;
@@ -188,6 +233,10 @@ export function suiteGate(home: string, clock: () => Date) {
               for (const task of tasks)
                 if (!task.until) task.until = end + windowMs;
           });
+      } catch {
+        // A completed suite still owns its result and must post it even
+        // when the advisory wait registry is locked or unwritable.
+        out('contract-runs: could not record the builder handoff');
       } finally {
         release();
       }
