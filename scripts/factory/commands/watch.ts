@@ -300,11 +300,11 @@ export default {
     // The probes --all and --push add after the product's, each run only
     // when the pass keeps its kind.
     const { diskWarning } = await import('../host-pressure.ts');
-    const { hostReadings } = await import('../host-readings.ts');
+    const { freeDiskPercent } = await import('../host-readings.ts');
     let diskUnread = false;
     const localProbes = (jobs: 'all' | 'other') => {
       const wanted = (kind: string) => !onlySet || onlySet.has(kind);
-      const free = wanted('disk-low') ? hostReadings(PRODUCT_DIR).free : null;
+      const free = wanted('disk-low') ? freeDiskPercent(PRODUCT_DIR) : null;
       diskUnread =
         wanted('disk-low') && (free === null || !Number.isFinite(free));
       return [

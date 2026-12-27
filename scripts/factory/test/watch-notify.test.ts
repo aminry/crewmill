@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
+import { diskWarning } from '../host-pressure.ts';
 import type { Roster } from '../product.ts';
 import type { Runner } from '../runner.ts';
 import {
@@ -118,8 +119,10 @@ function setup(
     stopped?: ReadonlySet<string>,
     labels?: (subject: string) => readonly string[],
     escalations?: ReadonlyMap<string, string>,
+    preserveKinds?: ReadonlySet<string>,
   ) =>
     notifyRoutes(lines, {
+      preserveKinds,
       labels,
       escalations,
       ownerRoles: (subject) =>
@@ -305,11 +308,21 @@ test('a persistent roster refusal goes to the lead once until it clears', () => 
 
 test('disk warnings reach the lead once until measured space recovers', () => {
   const t = setup();
-  const line = 'ACTION disk-low factory:disk floor-5% 9.50% free';
-  expect(t.send([line], 0)).toEqual([line]);
-  expect(t.send([line.replace('9.50', '4.00')], 1500)).toEqual([]);
-  t.send([], 1502);
-  expect(t.send([line], 1504)).toEqual([line]);
+  const warning = diskWarning(9.5);
+  expect(warning).toHaveLength(1);
+  expect(t.send(warning, 0)).toEqual(warning);
+  t.send(
+    diskWarning(null),
+    2,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    new Set(['disk-low']),
+  );
+  expect(t.send(diskWarning(4), 1500)).toEqual([]);
+  t.send(diskWarning(12), 1502);
+  expect(t.send(warning, 1504)).toEqual(warning);
 });
 
 test('only the kinds in the table are ever sent', () => {

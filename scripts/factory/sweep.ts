@@ -463,15 +463,22 @@ export function sweep(deps: SweepDeps): SweepResult {
       'python3',
       ['-I', join(import.meta.dirname, 'sweep-size.py'), deps.root],
       {
+        timeout: 120_000,
         input: JSON.stringify(paths),
         encoding: 'utf8',
       },
     );
-    const rows = sizes.status === 0 ? sizes.stdout.trim().split('\n') : [];
+    const rows =
+      sizes.status === 0 && !sizes.signal
+        ? sizes.stdout.trimEnd().split('\n')
+        : [];
     const basis = process.platform === 'darwin' ? 'private' : 'apparent only';
     const ranked = paths.map((path, index) => ({
       path,
-      bytes: Number(rows[index]),
+      bytes:
+        rows.length === paths.length && /^\d+$/.test(rows[index] ?? '')
+          ? Number(rows[index])
+          : NaN,
     }));
     for (const { path, bytes } of ranked
       .sort((a, b) => (b.bytes || 0) - (a.bytes || 0))
@@ -483,9 +490,6 @@ export function sweep(deps: SweepDeps): SweepResult {
   };
 
   if (!armed) {
-    for (const one of found)
-      kept.set(one.path, held.length ? 'sweep held' : 'dry pass');
-    report();
     const total = emptySize();
     for (const one of found) merge(total, one.size);
     for (const one of found) list(one);
@@ -502,6 +506,9 @@ export function sweep(deps: SweepDeps): SweepResult {
         `held: ${held.length} listed folders were used again, so nothing is deleted; remove scratch-sweep.json for another dry day`,
       );
     save({ lastPass: now.toISOString(), ...listing(found), held });
+    for (const one of found)
+      kept.set(one.path, held.length ? 'sweep held' : 'dry pass');
+    report();
     return held.length ? 'held' : 'dry';
   }
 
@@ -553,6 +560,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       );
     }
   }
+  save({ lastPass: now.toISOString(), ...listing(next), armed: true });
   const after = free(deps, root);
   report();
   deps.out(
@@ -560,7 +568,6 @@ export function sweep(deps: SweepDeps): SweepResult {
       before === null || after === null ? '' : `, ${gib(after - before)} freed`
     }`,
   );
-  save({ lastPass: now.toISOString(), ...listing(next), armed: true });
   return 'swept';
 }
 
