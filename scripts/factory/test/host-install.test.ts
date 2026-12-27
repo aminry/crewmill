@@ -1,3 +1,12 @@
+import { existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  installHost,
+  receipt,
+  recordInstall,
+  releaseId,
+} from '../host-install.ts';
+import { updateDue, updateRunner } from '../relay/upgrade.ts';
 import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi, afterEach } from 'vitest';
@@ -27,7 +36,7 @@ vi.mock('node:child_process', async (importOriginal) => {
     ...original,
     spawnSync: (cmd: string, args: string[], options: unknown) =>
       cmd === 'ssh' || cmd === 'ssh-keyscan'
-        ? ssh(cmd, args)
+        ? ssh(cmd, args, options)
         : original.spawnSync(cmd, args, options as never),
   };
 });
@@ -95,12 +104,24 @@ function machine() {
 
 test('a scan proposes a fingerprint, only a confirmed fingerprint pins, changed keys stop every install', () => {
   const { home, check, rotate } = machine();
+  expect(installHost(home, host, {}).ok).toBe(false);
+  expect(
+    ssh.mock.calls.some(
+      ([cmd, args]) => cmd === 'ssh' && args.includes('crewmill-runner'),
+    ),
+  ).toBe(false);
   const initial = scan(host);
   expect(check().lines.join(' ')).toContain(initial.fingerprint);
   expect(() => trust(home, host, 'SHA256:mismatch')).toThrow(/mismatch/);
   trust(home, host, initial.fingerprint);
   expect(check().ok).toBe(true);
   rotate();
+  expect(installHost(home, host, {}).ok).toBe(false);
+  expect(
+    ssh.mock.calls
+      .flatMap(([, args]) => args)
+      .some((arg: string) => arg.startsWith('crewmill-runner install ')),
+  ).toBe(false);
   expect(check()).toMatchObject({
     ok: false,
     install: false,
@@ -179,4 +200,74 @@ test('only scheduler and disk limits accompany the release, and setup previews t
   expect(approvalReason(hostsStep as SetupStep, changes)).toContain(
     'runner jobs',
   );
+});
+
+test('the first deferred transfer uses a tracked archive only and leaves the destination ineligible', () => {
+  const { home, facts } = machine();
+  facts.installed = false;
+  trust(home, host, scan(host).fingerprint);
+  const simulate = ssh.getMockImplementation()!;
+  let archive: Buffer | undefined;
+  ssh.mockImplementation(
+    (command: string, args: string[], options: { input: Buffer }) => {
+      if (args.at(-1)?.startsWith('crewmill-runner install ')) {
+        archive = options.input;
+        return { status: 75, stdout: Buffer.from('deferred') };
+      }
+      return simulate(command, args, options);
+    },
+  );
+  expect(() => installHost(home, host, {})).toThrow(/deferred/);
+  expect(archive?.length).toBeGreaterThan(500);
+  const packed = spawnSync('tar', ['-tzf', '-'], {
+    input: archive!,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  expect(packed.status).toBe(0);
+  const files = packed.stdout.split('\n');
+  expect(files).toContain('scripts/factory/crewmill-runner.ts');
+  expect(files).toContain('pnpm-lock.yaml');
+  expect(
+    files.some(
+      (path) =>
+        path.startsWith('.git/') ||
+        path.includes('node_modules/') ||
+        path === 'installation-settings.json',
+    ),
+  ).toBe(false);
+  expect(existsSync(receipt(home, host))).toBe(false);
+  expect(updateDue(home, host, releaseId())).toBe(false);
+});
+
+test('background updates require a receipt for both this host name and this exact SSH endpoint', () => {
+  const { home } = machine();
+  trust(home, host, scan(host).fingerprint);
+  const sha = releaseId();
+  recordInstall(home, host, 'old');
+  expect(updateDue(home, host, sha)).toBe(true);
+  expect(updateDue(home, { ...host, ssh: 'other' }, sha)).toBe(false);
+  expect(updateDue(home, { ...host, name: 'renamed' }, sha)).toBe(false);
+  recordInstall(home, host, buildId(host, sha));
+  expect(updateDue(home, host, sha)).toBe(false);
+  expect(updateDue(home, { ...host, nice: 9 }, sha)).toBe(true);
+});
+
+test('a replaced destination, incomplete symlink handoff or busy runner never advances the receipt', () => {
+  const { home } = machine();
+  trust(home, host, scan(host).fingerprint);
+  recordInstall(home, host, 'prior');
+  const call = vi.fn();
+  expect(updateRunner(home, { ...host, ssh: 'replacement' }, call)).toBe(false);
+  expect(call).not.toHaveBeenCalled();
+  const build = buildId(host);
+  call
+    .mockReturnValueOnce({ build, published: false })
+    .mockReturnValueOnce(false);
+  expect(updateRunner(home, host, call)).toBe(false);
+  expect(readFileSync(receipt(home, host), 'utf8')).toBe('prior');
+  expect(call).toHaveBeenLastCalledWith({ version: 1, op: 'upgrade-ready' });
+  call.mockReturnValueOnce({ build, published: true });
+  expect(updateRunner(home, host, call)).toBe(true);
+  expect(readFileSync(receipt(home, host), 'utf8')).toBe(build);
 });

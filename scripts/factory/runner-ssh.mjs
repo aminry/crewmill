@@ -2,12 +2,17 @@
 // copied once by the operator, before the first release exists. Never
 // evaluate SSH_ORIGINAL_COMMAND, even during the first installation.
 import process from 'node:process';
+import { DatabaseSync } from 'node:sqlite';
+
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
 import { setTimeout } from 'node:timers';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  readdirSync,
+  realpathSync,
+  writeFileSync,
   mkdirSync,
   mkdtempSync,
   renameSync,
@@ -41,6 +46,9 @@ const run = (command, args, options = {}) =>
 const node = (dir, action, args = [], options = {}) =>
   run(process.execPath, [...flags, runner(dir), action, id, ...args], options);
 
+// Like platform/systemd.ts systemctlEnv, even in a non-interactive ssh shell.
+if (process.platform === 'linux')
+  env.XDG_RUNTIME_DIR ||= '/run/user/' + process.getuid();
 if (process.env.SSH_ORIGINAL_COMMAND === 'false') {
   // Without the forced command, false returns no marker.
   console.log(
@@ -66,7 +74,7 @@ if (process.env.SSH_ORIGINAL_COMMAND === 'false') {
 }
 if (prefix !== 'crewmill-runner' || target !== id || extra.length)
   process.exit(2);
-if (op === 'call' && !arg && !encoded) {
+if (op === 'call' && arg === undefined && encoded === undefined) {
   // Preserve the daemon's framing and its large poll answers.
   const result = node(current, 'call', [], {
     stdio: 'inherit',
@@ -74,7 +82,7 @@ if (op === 'call' && !arg && !encoded) {
   });
   process.exit(result.status ?? 1);
 }
-if (op === 'check' && arg && !encoded && /^[a-z,]+$/.test(arg)) {
+if (op === 'check' && arg && encoded === undefined && /^[a-z,]+$/.test(arg)) {
   const result = node(current, 'check', arg.split(','));
   if (result.status === 0) process.stdout.write(result.stdout);
   process.exit(result.status ?? 1);
@@ -88,11 +96,48 @@ if (
   process.exit(2);
 process.umask(0o077);
 mkdirSync(home, { recursive: true, mode: 0o700 });
-const lock = join(home, 'install.lock');
-mkdirSync(lock);
-const release = mkdtempSync(join(home, 'release-'));
+// The bootstrap predates the first release, so it cannot import that
+// release's lock helper. SQLite's writer lock is released by the kernel
+// even after a lost SSH session, SIGKILL or reboot.
+const config = Buffer.from(encoded, 'base64url').toString();
+try {
+  if (Buffer.from(config).toString('base64url') !== encoded) throw Error();
+  const settings = JSON.parse(config);
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings))
+    throw Error();
+} catch {
+  process.exit(2);
+}
+const db = new DatabaseSync(join(home, 'installer.sqlite'));
+try {
+  db.exec('BEGIN IMMEDIATE');
+} catch (error) {
+  if (error.errcode !== 5) throw error;
+  process.exit(75);
+}
+
+// A dead connection may give a successful exit and no JSON. An empty or
+// torn reply says nothing about whether an upgrade is safe.
+function request(dir, op, timeout) {
+  const result = node(dir, 'call', [], {
+    input: JSON.stringify({ version: 1, op }) + '\n',
+    timeout,
+  });
+  if (result.status !== 0) return;
+  try {
+    return JSON.parse(result.stdout).result;
+  } catch {
+    return;
+  }
+}
+// HOME may be reached through a link (including /var on macOS). Compare
+// physical directories on both sides before pruning a previous release.
+let release;
 let handedToScheduler = false;
 try {
+  const previous = existsSync(current) ? realpathSync(current) : null;
+  release = mkdtempSync(join(home, 'release-'));
+  writeFileSync(join(release, '.managed-release'), arg);
   if (
     run('tar', ['-xzf', '-', '-C', release], {
       stdio: ['inherit', 'ignore', 'pipe'],
@@ -107,8 +152,6 @@ try {
     ).status !== 0
   )
     throw Error('install dependencies with pnpm');
-  const config = Buffer.from(encoded, 'base64url').toString();
-  JSON.parse(config);
   const install = () =>
     node(release, 'install', [config], {
       env: { ...env, RUNNER_BUILD: arg },
@@ -116,13 +159,8 @@ try {
     });
   // Refuse an unresponsive existing daemon. Its state is unknown.
   if (existsSync(current)) {
-    const idle = node(current, 'call', [], {
-      input: '{"version":1,"op":"idle-for-upgrade"}\n',
-      timeout: 10000,
-    });
-    if (idle.status !== 0 || JSON.parse(idle.stdout).result !== true) {
+    if (request(current, 'idle-for-upgrade', 10000) !== true) {
       console.log('deferred');
-
       process.exitCode = 75;
     }
   }
@@ -131,28 +169,37 @@ try {
     if (install().status !== 0) throw Error('job install failed');
     // Confirm the job actually started the requested build before switching
     // the forced command's clients. Keep the old release for outstanding calls.
+    const deadline = Date.now() + 45000;
     let ready = false;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      const hello = node(release, 'call', [], {
-        input: '{"version":1,"op":"hello"}\n',
-        timeout: 2000,
-      });
-      if (
-        hello.status === 0 &&
-        JSON.parse(hello.stdout).result?.build === arg
-      ) {
+    do {
+      if (request(release, 'hello', 2000)?.build === arg) {
         ready = true;
         break;
       }
       await new Promise((done) => setTimeout(done, 250));
-    }
+    } while (Date.now() < deadline);
     if (!ready) throw Error('new runner did not answer');
-    const link = join(lock, 'next');
+    const link = join(home, 'release.next');
+    rmSync(link, { force: true });
     symlinkSync(release, link);
     renameSync(link, current);
+    // The new job and symlink are both live. Preserve one rollback copy.
+    for (const dir of readdirSync(home, { withFileTypes: true })) {
+      if (!dir.isDirectory() || !/^release-[a-zA-Z0-9]{6}$/.test(dir.name))
+        continue;
+      const path = join(home, dir.name);
+      if (
+        path === release ||
+        realpathSync(path) === previous ||
+        !existsSync(join(path, '.managed-release'))
+      )
+        continue;
+      rmSync(path, { recursive: true, force: true });
+    }
     console.log('installed');
   }
 } finally {
-  if (!handedToScheduler) rmSync(release, { recursive: true, force: true });
-  rmSync(lock, { recursive: true, force: true });
+  if (release && !handedToScheduler)
+    rmSync(release, { recursive: true, force: true });
+  db.close();
 }

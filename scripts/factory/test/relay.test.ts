@@ -1,3 +1,4 @@
+import { chmodSync } from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -99,6 +100,9 @@ test('the diagnostic has no arguments, credentials, environment, repository or r
       refused: 'invalid probe',
     });
   }
+  const log = readFileSync(join(home, 'relay.log'), 'utf8');
+  expect(log.split('refused=invalid probe')).toHaveLength(9);
+  expect(log).not.toContain('example');
   expect(await relay.handle('build', { gitProbe: 1 })).toEqual({
     exit: 1,
     stdout: '',
@@ -106,6 +110,51 @@ test('the diagnostic has no arguments, credentials, environment, repository or r
   });
 });
 
+test('an enabled project supplies the fixed Git check, bounded and shared without reporting even HEAD', async () => {
+  const home = testTempDir('git-probe-');
+  writeFileSync(
+    join(home, 'projects.json'),
+    JSON.stringify({
+      version: 1,
+      projects: [
+        { id: 'checkout', repo: 'owner/checkout', home: '.', enabled: true },
+      ],
+    }),
+  );
+  const git = join(home, 'git');
+  const calls = join(home, 'calls');
+  writeFileSync(
+    git,
+    `#!/bin/sh
+echo "$@" >> calls
+if test -f large; then
+  printf '%0300d' 0
+fi
+printf '%040d\tHEAD\n' 1
+`,
+  );
+  chmodSync(git, 0o700);
+  const relay = new Relay({ home, say: () => {}, env: { PATH: home } });
+  const request = { gitProbe: 1 };
+  const ok = { exit: 0, stdout: '', stderr: '' };
+  expect(
+    await Promise.all([relay.handle('x', request), relay.handle('x', request)]),
+  ).toEqual([ok, ok]);
+  expect(readFileSync(calls, 'utf8')).toBe(
+    'ls-remote https://github.com/owner/checkout.git HEAD\n',
+  );
+  writeFileSync(join(home, 'large'), '1');
+  expect(await relay.handle('x', request)).toEqual(ok);
+  const fresh = new Relay({ home, say: () => {}, env: { PATH: home } });
+  expect(await fresh.handle('x', request)).toEqual({
+    exit: 1,
+    stdout: '',
+    stderr: 'git probe failed',
+  });
+  expect(readFileSync(join(home, 'relay.log'), 'utf8')).toContain(
+    'git probe ok',
+  );
+});
 const relays: Relay[] = [];
 afterEach(async () => {
   await Promise.all(relays.splice(0).map((relay) => relay.drain()));

@@ -402,7 +402,12 @@ export function handler(
           home,
           release: RELEASE_ROOT,
           ...(process.env.RUNNER_BUILD
-            ? { build: process.env.RUNNER_BUILD }
+            ? {
+                build: process.env.RUNNER_BUILD,
+                published:
+                  existsSync(join(home, 'release')) &&
+                  realpathSync(join(home, 'release')) === RELEASE_ROOT,
+              }
             : {}),
           platform: process.platform,
           version: 1,

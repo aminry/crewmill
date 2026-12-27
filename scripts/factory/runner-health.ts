@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { join, basename } from 'node:path';
+import { join } from 'node:path';
 import { existsSync, statfsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { exchange, GIT_PROBE } from './relay/client.ts';
@@ -11,12 +11,12 @@ import {
   probeProviderCli,
 } from './setup/probes.ts';
 
-function daemonRequest(home: string, op: 'hello') {
+function daemonHello(id: string) {
   const r = spawnSync(
     process.execPath,
-    [...process.execArgv, process.argv[1]!, 'call', basename(home)],
+    [...process.execArgv, process.argv[1]!, 'call', id],
     {
-      input: JSON.stringify({ version: 1, op }) + '\n',
+      input: JSON.stringify({ version: 1, op: 'hello' }) + '\n',
       encoding: 'utf8',
       timeout: 5000,
       maxBuffer: 16384,
@@ -26,7 +26,7 @@ function daemonRequest(home: string, op: 'hello') {
   const hello: unknown = JSON.parse(r.stdout).result;
   if (!hello || typeof hello !== 'object')
     throw Error('runner did not answer hello');
-  return hello as { version?: number; build?: string };
+  return hello as { version?: number; build?: string; published?: boolean };
 }
 
 export async function runnerHealth(
@@ -34,7 +34,7 @@ export async function runnerHealth(
   id: string,
   providers: string[],
 ) {
-  const hello = daemonRequest(home, 'hello');
+  const hello = daemonHello(id);
   const { blocks, bavail } = statfsSync(home);
   const usage = realRunner('du', ['-sk', home], { timeoutMs: 15000 });
   const checks = providers.map((provider) => {
@@ -47,7 +47,7 @@ export async function runnerHealth(
   return {
     daemon: localScheduler(realRunner).loaded('crewmill.runner.' + id),
     protocol: hello?.version,
-    build: hello?.build,
+    build: hello?.published === true ? hello.build : undefined,
     clients: ['crewmill', 'crewmill-task', 'gh'].every((name) =>
       existsSync(join(home, 'bin', name)),
     ),

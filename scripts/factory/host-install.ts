@@ -339,10 +339,12 @@ export function receipt(home: string, host: RemoteHost) {
 }
 
 export function recordInstall(home: string, host: RemoteHost, build: string) {
-  const file = receipt(home, host),
-    tmp = file + '.' + process.pid;
-  writeFileSync(tmp, build, { mode: 0o600 });
-  renameSync(tmp, file);
+  const file = receipt(home, host);
+  withLock(file + '.lock', () => {
+    const tmp = file + '.' + process.pid;
+    writeFileSync(tmp, build, { mode: 0o600 });
+    renameSync(tmp, file);
+  });
 }
 
 export function installHost(

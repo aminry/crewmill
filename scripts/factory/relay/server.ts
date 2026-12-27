@@ -610,8 +610,10 @@ export class Relay {
     // The only operation outside a turn. No part of a command comes
     // from this socket, including the project and the ref.
     if (raw && typeof raw === 'object' && Object.hasOwn(raw, 'gitProbe')) {
-      if (Object.keys(raw).length !== 1 || Reflect.get(raw, 'gitProbe') !== 1)
+      if (Object.keys(raw).length !== 1 || Reflect.get(raw, 'gitProbe') !== 1) {
+        this.log({ host, started, outcome: 'refused=invalid probe' });
         return { refused: 'invalid probe' };
+      }
       const ok = await this.gitProbe();
       this.log({
         host,

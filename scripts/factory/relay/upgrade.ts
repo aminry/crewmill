@@ -1,6 +1,6 @@
 // One child per pending remote update. No sync ssh or release packaging on
 // the relay's event loop, which serves the commands of every running turn.
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -11,37 +11,54 @@ import {
   recordInstall,
   receipt,
 } from '../host-install.ts';
+import { isEntryPoint } from '../entry-point.ts';
 import { installationRoot } from '../projects.ts';
 import {
   readInstallationSettings,
   type RemoteHost,
 } from '../runtime/settings.ts';
-import { sshCall } from '../runtime/standalone/ssh.ts';
+import { sshCall, type Call } from '../runtime/standalone/ssh.ts';
 
-const pending = new Set<string>();
+const pending = new Map<string, ChildProcess>();
+let stopping = false;
+let releaseSha: string | undefined;
+
+export function updateDue(home: string, host: RemoteHost, sha: string) {
+  const path = receipt(home, host);
+  return existsSync(path) && readFileSync(path, 'utf8') !== buildId(host, sha);
+}
+
+// Stop taking new updates before draining. Let SSH finish the remote
+// handoff before another published release can open the same destination.
+export async function drainUpgrades() {
+  stopping = true;
+  await Promise.all(
+    [...pending.values()].map(
+      (child) =>
+        new Promise<void>((done) => {
+          child.once('close', () => done());
+        }),
+    ),
+  );
+}
+
 export function refreshRunners(
   home: string,
   hosts: RemoteHost[],
   say: (line: string) => void,
 ) {
-  if (!hosts.length) return;
-  const sha = releaseId();
+  if (stopping || !hosts.length) return;
+  releaseSha ??= releaseId();
   for (const host of hosts) {
-    const path = receipt(home, host);
-    if (
-      pending.has(host.name) ||
-      !existsSync(path) ||
-      readFileSync(path, 'utf8') === buildId(host, sha)
-    )
-      continue;
-    pending.add(host.name);
+    if (pending.has(host.name) || !updateDue(home, host, releaseSha)) continue;
     const child = spawn(
       process.execPath,
       [...process.execArgv, fileURLToPath(import.meta.url), host.name],
       { stdio: 'ignore' },
     );
-    child.on('error', () => say('cannot start runner update for ' + host.name));
-    child.once('close', (code) => {
+    pending.set(host.name, child);
+    const complete = (code: number | null) => {
+      if (pending.get(host.name) !== child) return;
       pending.delete(host.name);
       say(
         'host ' +
@@ -50,26 +67,36 @@ export function refreshRunners(
             ? ': runner updated'
             : ': runner update deferred until idle and reachable'),
       );
-    });
+    };
+    child.once('error', () => complete(null));
+    child.once('close', complete);
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+export function updateRunner(home: string, host: RemoteHost, call: Call) {
+  const sha = releaseId();
+  // Settings may have changed between the relay's scan and this process.
+  if (!updateDue(home, host, sha)) return false;
+
+  const hello = call({ version: 1, op: 'hello' }) as {
+    build?: string;
+    published?: boolean;
+  };
+  if (hello?.build !== buildId(host, sha) || hello?.published !== true) {
+    // A read-only preflight avoids repeatedly transferring an archive to a
+    // busy host. The installer still fences launches just before restarting.
+    if (call({ version: 1, op: 'upgrade-ready' }) !== true) return false;
+    sendRelease(home, host, process.env, sha);
+  }
+  recordInstall(home, host, buildId(host, sha));
+  return true;
+}
+
+if (isEntryPoint(import.meta.url)) {
   const home = installationRoot(process.env);
   const host = readInstallationSettings(home).hosts.find(
     (one) => one.name === process.argv[2],
   );
   if (!host) throw Error('host removed');
-  const call = sshCall(home, host);
-  const hello = call({ version: 1, op: 'hello' }) as {
-    build?: string;
-  };
-  const sha = releaseId();
-  if (hello?.build !== buildId(host, sha)) {
-    // A read-only preflight avoids repeatedly transferring an archive to a
-    // busy host. The installer still fences launches just before restarting.
-    if (call({ version: 1, op: 'upgrade-ready' }) !== true) process.exit(75);
-    sendRelease(home, host, process.env, sha);
-  }
-  recordInstall(home, host, buildId(host, sha));
+  if (!updateRunner(home, host, sshCall(home, host))) process.exitCode = 75;
 }
