@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { planShape } from '../../goal/goal.ts';
-import type { GoalGraph } from '../../collectors/goal-plan.ts';
+import type { GoalGraph } from '../../goal/graph.ts';
 import { buildModel } from '../src/model.ts';
 import {
   VIEWS,
@@ -1289,4 +1289,39 @@ test('Plan shows the critical path, widths, dependencies and PR history without 
   expect(views(state).plan).toContain('cycle &lt;bad&gt;');
   goal.fields!.goal_plan = null;
   expect(views(state).plan).not.toContain('class="sheet goal"');
+});
+
+test('unknown task states cannot inject markup or inherit a mark', () => {
+  const { state } = tonight();
+  const graph = state.subjects!['issue:41']!.fields!.goal_plan as GoalGraph;
+  const attack = '" onclick="show(1)"><em>bad</em>';
+  Object.assign(graph.steps[0]![0]!, { state: attack });
+  Object.assign(graph.steps[1]![0]!, { state: 'constructor' });
+  const html = views(state).plan;
+  expect(html).toContain('class="mark waiting"');
+  expect(html).toContain(esc(attack));
+  expect(html).not.toContain(attack);
+  expect(html).not.toContain('mark constructor');
+});
+
+test('Plan ignores malformed folded graphs without losing the other views', () => {
+  const { state } = tonight();
+  const fields = state.subjects!['issue:41']!.fields!;
+  const graph = fields.goal_plan as GoalGraph;
+  const task = graph.steps[0]![0]!;
+  for (const bad of [
+    true,
+    1,
+    'bad',
+    { error: [] },
+    { ...graph, critical: null },
+    { ...graph, steps: {} },
+    { ...graph, steps: [null], critical: ['a'] },
+    { ...graph, steps: [[null]], critical: ['a'] },
+    { ...graph, steps: [[{ ...task, depends: 'bad' }]], critical: ['a'] },
+  ]) {
+    fields.goal_plan = bad;
+    expect(views(state).plan).not.toContain('class="sheet goal"');
+    expect(views(state).plan).toContain('gantt');
+  }
 });

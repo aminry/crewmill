@@ -5,10 +5,13 @@ import { readDesign, planLayers, type DesignReadDeps } from '../goal/goal.ts';
 import { readTaskMarker } from '../goal/records.ts';
 import type { Observation } from '../collect.ts';
 import type { Task } from '../task-store/store.ts';
-import type { PlanTask } from '../goal/plan.ts';
+import {
+  filedGraph,
+  type GoalGraph,
+  type Status,
+  type TaskNode,
+} from '../goal/graph.ts';
 import { secretIn } from '../schema.ts';
-
-type Status = 'done' | 'blocked' | 'running' | 'next' | 'waiting' | 'planned';
 
 function taskStatus(
   issue: Observation | SubjectState | undefined,
@@ -22,21 +25,6 @@ function taskStatus(
   const waiting = issue?.fields?.waiting_for_issues;
   if (Array.isArray(waiting) && waiting.length) return 'waiting';
   return 'next';
-}
-
-export type TaskNode = Pick<
-  PlanTask,
-  'key' | 'title' | 'role' | 'size' | 'depends'
-> & {
-  issue: string | null;
-  pr: string | null;
-  state: Status;
-};
-export interface GoalGraph {
-  pull: number;
-  head: string;
-  critical: string[];
-  steps: TaskNode[][];
 }
 
 // The file command records issue IDs in plan order, which can differ from
@@ -65,9 +53,11 @@ export function goalPlan(
     ? approvals.find((a) => a.head === filed.head)
     : approvals.at(-1);
   const members = new Map<string, string>();
-  for (const task of open) {
+  for (const task of [...open].sort((a, b) => Number(a.id) - Number(b.id))) {
+    if (task.authorLogin?.toLowerCase() !== login.toLowerCase()) continue;
     const marker = readTaskMarker(task.body);
-    if (marker?.goal === goal) members.set(marker.key, task.id);
+    if (marker?.goal === goal && !members.has(marker.key))
+      members.set(marker.key, task.id);
   }
   const prs = Object.values(state.subjects)
     .filter(
@@ -104,12 +94,10 @@ export function goalPlan(
 
   // A filed head is immutable. Keep its validated graph, refreshing just
   // the task status and PR links as issues close and pulls land.
-  const saved = state.subjects['issue:' + goal]?.fields.goal_plan as
-    GoalGraph | { error: string } | undefined;
+  const saved = filedGraph(state.subjects['issue:' + goal]?.fields.goal_plan);
   if (
     filed &&
     saved &&
-    'steps' in saved &&
     saved.head === filed.head &&
     saved.steps.every((layer) =>
       layer.every((task) => task.issue && filed.issues.includes(task.issue)),
@@ -133,17 +121,14 @@ export function goalPlan(
         error: 'The design head has changed since the tasks were filed.',
       };
     const { tasks, errors } = design.check;
-    if (errors.length)
-      return {
-        error:
-          errors
-            .map((e) => `${design.plan}:${e.line}: ${e.message}`)
-            .filter((line) => !secretIn(line))
-            .map((line) => line.slice(0, 500))
-            .slice(0, 10)
-            .join('\n')
-            .slice(0, 500) || 'Invalid plan',
-      };
+    if (errors.length) {
+      const error = errors
+        .slice(0, 10)
+        .map((e) => `${design.plan}:${e.line}: ${e.message}`)
+        .join('\n')
+        .slice(0, 500);
+      return { error: secretIn(error) ? 'Invalid plan' : error };
+    }
     if (!tasks.length) continue;
     if (filed?.head === design.head)
       tasks.forEach((task, index) => {
@@ -162,7 +147,13 @@ export function goalPlan(
         current({ key, title, role, size, depends }),
       ),
     );
-    return { pull, head: design.head, critical, steps };
+    return {
+      pull,
+      head: design.head,
+      filed: filed?.head === design.head,
+      critical,
+      steps,
+    };
   }
   return null;
 }

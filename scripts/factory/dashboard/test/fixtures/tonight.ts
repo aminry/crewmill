@@ -347,6 +347,8 @@ const subjects: Subject[] = [
       goal: true,
       goal_plan: {
         pull: 7,
+        head: 'c'.repeat(40),
+        filed: true,
         critical: ['read-model', 'page', 'docs'],
         steps: [
           [
@@ -358,6 +360,7 @@ const subjects: Subject[] = [
               depends: [],
               state: 'done',
               issue: '42',
+              pr: null,
             },
           ],
           [
@@ -379,6 +382,7 @@ const subjects: Subject[] = [
               depends: ['read-model'],
               state: 'blocked',
               issue: '45',
+              pr: null,
             },
           ],
           [
@@ -390,6 +394,7 @@ const subjects: Subject[] = [
               depends: ['page', 'read-model'],
               state: 'next',
               issue: '44',
+              pr: null,
             },
           ],
         ],

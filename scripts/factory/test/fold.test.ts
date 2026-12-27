@@ -101,6 +101,23 @@ describe('field ownership (G5 change 1)', () => {
     expect(state.problems.ignored).toBe(0);
   });
 
+  test('only the collector can publish the dependency graph on a goal', () => {
+    const subject = 'issue:41';
+    const state = fold(
+      ev({
+        by: 'collector:backlog',
+        subject,
+        fields: { goal_plan: { pull: 7 } },
+      }),
+      ev({ by: AGENT, subject, fields: { goal_plan: { pull: 8 } } }),
+    );
+    expect(state.subjects[subject].fields.goal_plan).toEqual({ pull: 7 });
+    expect(state.problems.ignored).toBe(1);
+    expect(state.problems.recent.at(-1)?.reason).toBe(
+      'only a collector writes fields.goal_plan',
+    );
+  });
+
   test("an agent cannot set a collector's state or its observed facts", () => {
     const state = fold(
       ev({

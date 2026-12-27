@@ -5,7 +5,7 @@
  *
  * Every string that comes from the state is escaped with `esc`.
  */
-import type { GoalGraph, TaskNode } from '../../collectors/goal-plan.ts';
+import { isGoalGraph, type TaskNode } from '../../goal/graph.ts';
 import { safeGithubUrl } from '../../ask-links.ts';
 import { parseHttpsOrigin } from '../../passkey.ts';
 import { DASHBOARD_NAME, PRODUCT } from '../../project.ts';
@@ -938,8 +938,6 @@ export function gantt(waves: WaveView[], clock: Clock) {
   return `<div class="sheet gantt"><div class="chart-head"><span class="label"></span>${axis}</div><ol class="lanes">${rows}</ol><p class="legend">${spans.some(({ wave }) => Number.isFinite(dayOf(wave.target))) ? '<span class="key target"></span>Target' : ''}<span class="key now"></span>Now</p></div>`;
 }
 
-type GoalPlan = GoalGraph | { error: string };
-
 function goalTask(
   task: TaskNode,
   goalID: string,
@@ -957,7 +955,9 @@ function goalTask(
         `<a href="#plan/goal-${esc(goalID)}-${esc(key)}" class="${path && critical[index - 1] === key ? 'critical-edge' : ''}">↑ ${esc(key)}</a>`,
     )
     .join(' ');
-  const kind = task.state === 'planned' ? 'waiting' : task.state;
+  const kind = Object.hasOwn(MARK_LABEL, task.state)
+    ? (task.state as MarkKind)
+    : 'waiting';
   const label = `${mark(kind)} <strong>${esc(task.title)}</strong><small>${esc(task.key)} · ${esc(task.role)} · ${esc(task.size)} · ${esc(task.state)}${task.pr ? ' · PR #' + esc(task.pr) : ''}</small>`;
   const timeline = task.pr
     ? events
@@ -971,18 +971,19 @@ function goalTask(
 function goalGraphs(state: FactoryState, events: LoggedEvent[], clock: Clock) {
   return Object.values(state.subjects ?? {})
     .map((goal) => {
-      const plan = goal.fields?.goal_plan as GoalPlan | undefined;
+      const plan = goal.fields?.goal_plan;
       if (
         goal.kind !== 'issue' ||
         goal.state !== 'open' ||
         !goal.fields?.goal ||
-        !plan
+        !plan ||
+        typeof plan !== 'object'
       )
         return '';
       const title = esc(goal.title ?? 'Goal') + ' #' + esc(goal.id);
-      if ('error' in plan)
+      if ('error' in plan && typeof plan.error === 'string')
         return `<article class="sheet goal"><h3>${title}</h3><p class="goal-error">${mark('wrong')} ${esc(plan.error)}</p></article>`;
-      if (!plan.steps?.length) return '';
+      if (!isGoalGraph(plan)) return '';
       const steps = plan.steps
         .map((layer, index) => {
           const tasks = layer
