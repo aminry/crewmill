@@ -255,7 +255,13 @@ class Answering {
     this.options = options;
     this.state = state;
     this.save = save;
-    this.answers = { ...state.answers, ...options.answers };
+    this.answers = {
+      ...(state.installationJobs !== undefined
+        ? { jobs: state.installationJobs }
+        : {}),
+      ...state.answers,
+      ...options.answers,
+    };
   }
 
   all(): Answers {
@@ -345,6 +351,7 @@ class Answering {
       } else {
         this.answers[question.id] = value;
         this.state.answers[question.id] = value;
+        if (question.id === 'jobs') delete this.state.installationJobs;
         this.save();
       }
     }
@@ -1053,6 +1060,9 @@ async function setupRun(
     options.answers.repo,
   );
   if (!scope.resume) {
+    // Older states kept the installation's optional jobs in the snapshot.
+    if (state.answers.jobs !== undefined)
+      state.installationJobs = state.answers.jobs;
     state.answers = {};
     state.completed = [];
   }
@@ -1261,6 +1271,16 @@ async function setupRun(
       );
     if (request && changes.length) await publish(deps, request, true);
     io.out(io.showDetails ? '  ✓ Verified' : `  ${step.id}: done`);
+    // An answers file can override a remembered list, including with [].
+    // Commit that choice only when the jobs step has verified it.
+    if (
+      step.id === 'jobs' &&
+      options.answers.jobs !== undefined &&
+      !answering.secretIds.has('jobs')
+    ) {
+      state.answers.jobs = options.answers.jobs;
+      delete state.installationJobs;
+    }
     if (!state.completed.includes(step.id)) state.completed.push(step.id);
     answering.save();
   }
@@ -1344,6 +1364,7 @@ function readDoctorAnswers(
       version?: unknown;
       answers?: unknown;
       pendingCheckout?: unknown;
+      installationJobs?: unknown;
     } | null;
     if (
       raw &&
@@ -1356,6 +1377,8 @@ function readDoctorAnswers(
       Object.keys(raw.answers).every((id) => QUESTION_ID.test(id))
     ) {
       const answers = raw.answers as Record<string, AnswerValue>;
+      if (answers.jobs === undefined && isAnswerValue(raw.installationJobs))
+        answers.jobs = raw.installationJobs;
       // Jobs are installation-wide. A shared queue or variable answer needs
       // a repository match before it can describe a different project home.
       const shared =

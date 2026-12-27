@@ -640,11 +640,33 @@ describe('repository selection before resuming stored answers', () => {
     expect(seen).toHaveLength(2);
     expect(seen[1]?.jobs).toEqual(['cost']);
     expect(seen[1]?.mergeQueue).toBe(resume ? 'github' : undefined);
+    const before = readFileSync(setupStatePath(h.home), 'utf8');
+    if (repo) {
+      h.out.length = 0;
+      expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+      const plan = JSON.parse(h.out.join('\n'));
+      expect(plan.answers.jobs).toEqual(['cost']);
+      expect(plan.answers.mergeQueue).toBe(resume ? 'github' : undefined);
+    }
+    expect(readFileSync(setupStatePath(h.home), 'utf8')).toBe(before);
     expect(await runSetup(h.deps, options({ yes: true }))).toBe(0);
+    expect(seen).toHaveLength(3);
+    for (const answers of seen.slice(2)) {
+      expect(answers?.jobs).toEqual(['cost']);
+      expect(answers?.mergeQueue).toBe(resume ? 'github' : undefined);
+    }
+
     const saved = loadSetupState(h.home);
     expect(saved.approvals).toEqual([approval]);
     expect(saved.completed).toEqual(resume ? ['jobs', 'probe'] : ['probe']);
     expect(saved.answers.jobs).toEqual(resume ? ['cost'] : undefined);
+    if (!resume && repo) {
+      expect(await runAutoRepairs(h.deps, 'dry')).toMatchObject({
+        unchecked: [],
+      });
+      expect(seen.at(-1)?.jobs).toEqual(['cost']);
+      expect(seen.at(-1)?.mergeQueue).toBeUndefined();
+    }
     if (!repo) {
       const warning =
         /saved setup answers.*no repository.*run crewmill setup again/i;
