@@ -15,6 +15,12 @@
 #
 # `touch $FACTORY_HOME/workspace-sweep.off` stops it without uninstalling.
 set -euo pipefail
+mode=${1:-off}
+if [[ ${FACTORY_BRANCH_REMOTE:-off} == owner-approved && $mode != off && $mode != --uninstall ]] &&
+   [[ -n ${PASEO_AGENT_ID:-}${CREWMILL_SESSION_ID:-}${FACTORY_AGENT_ROLE:-} ]]; then
+  echo 'workspace-sweep/install.sh: only the owner shell may enable remote branch deletion' >&2
+  exit 2
+fi
 factory_scripts=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 # shellcheck source=scripts/factory/project-env.sh
 . "$factory_scripts/project-env.sh"
@@ -23,9 +29,12 @@ load_factory_project "$factory_scripts"
 home=${FACTORY_HOME:-$HOME/$project_home}
 app="$home/app"
 label="${project_jobs}workspace-sweep"
-mode=${1:-off}
 [[ ${FACTORY_SESSION_RETENTION:-off} =~ ^(off|dry|on)$ ]] || {
   echo 'workspace-sweep/install.sh: FACTORY_SESSION_RETENTION is off, dry or on' >&2
+  exit 2
+}
+[[ ${FACTORY_BRANCH_SWEEP:-off} =~ ^(off|dry|on)$ && ${FACTORY_BRANCH_REMOTE:-off} =~ ^(off|owner-approved)$ ]] || {
+  echo 'workspace-sweep/install.sh: FACTORY_BRANCH_SWEEP is off, dry or on and FACTORY_BRANCH_REMOTE is off or owner-approved' >&2
   exit 2
 }
 [[ $mode == --uninstall ]] && mode=off
@@ -49,6 +58,7 @@ read -r -a runtime_commands <<<"$runtime_text"
 path=$(job_path workspace-sweep/install.sh node python3 "${runtime_commands[@]}" git lsof gh)
 factory_job "$factory_scripts" install "$label" --every 3600 --log "$home/workspace-sweep.log" \
   --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION --env-if-set FACTORY_SESSION_RETENTION \
+  --env-if-set FACTORY_BRANCH_SWEEP --env-if-set FACTORY_BRANCH_REMOTE --env-if-set FACTORY_BRANCH_KEEP \
   --env "FACTORY_PRODUCT_DIR=$home/product" --env "FACTORY_WORKSPACE_SWEEP=$mode" \
   -- /bin/bash "$app/scripts/factory/workspace-sweep/tick.sh"
 echo "the workspace sweep: $mode, session retention: ${FACTORY_SESSION_RETENTION:-off} ($label, log $home/workspace-sweep.log)"
