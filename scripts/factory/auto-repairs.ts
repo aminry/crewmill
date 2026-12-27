@@ -89,8 +89,20 @@ function readState(file: string): PassState {
 const keyOf = (...parts: string[]) =>
   createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 16);
 
-const repairKey = (repair: AutoRepair) =>
-  keyOf(repair.step, repair.check, repair.preview);
+/** A repair's identity, which its failure count and escalation follow. */
+const repairKey = (repair: AutoRepair) => keyOf(repair.step, repair.check);
+
+/**
+ * What a repair would do, for logging it once while it lasts: its preview
+ * without the times a check stamps on each pass (the archived owner's
+ * `checkedAt`), so a lasting repair keeps its key and a changed one is new.
+ */
+const findingKey = (repair: AutoRepair) =>
+  keyOf(
+    repair.step,
+    repair.check,
+    repair.preview.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z/g, ''),
+  );
 
 const named = (repair: AutoRepair) =>
   `${repair.step}/${repair.check}: ${repair.preview}`;
@@ -198,7 +210,7 @@ async function onePass(
     once(keyOf('unchecked', unchecked), `could not check ${told(unchecked)}`);
   for (const repair of report.ownerOnly)
     once(
-      keyOf('owner', repairKey(repair)),
+      keyOf('owner', findingKey(repair)),
       `left for the owner (owner-only): ${named(repair)}`,
     );
   const failed: Record<string, number> = {};
@@ -207,7 +219,7 @@ async function onePass(
   for (const repair of report.repairs) {
     const key = repairKey(repair);
     if (repair.outcome === 'would') {
-      once(key, `would repair ${named(repair)}`);
+      once(findingKey(repair), `would repair ${named(repair)}`);
       continue;
     }
     if (repair.outcome === 'deferred') {

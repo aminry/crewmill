@@ -274,6 +274,33 @@ test('a repair deferred by a held lock runs again on the next tick and is no fai
   expect(w.passes).toHaveLength(3);
 });
 
+test('a repair whose preview carries the time of each pass keeps one finding and one failure count', async () => {
+  const w = world('dry');
+  const stamped = (at: string, outcome: AutoRepair['outcome']) => ({
+    ...repair(outcome, 'pr:7 archived owner', 'Error: refused'),
+    preview: `task-costs.json hardStops[s1] absent -> {"checkedAt":"${at}"}`,
+  });
+  w.queue(
+    report([stamped('2026-12-27T01:00:00.000Z', 'would')]),
+    report([stamped('2026-12-27T01:10:00.000Z', 'would')]),
+  );
+  await autoRepairPass(w.deps);
+  w.later();
+  await autoRepairPass(w.deps);
+  expect(w.log()).toHaveLength(1);
+  w.deps.mode = 'on';
+  w.queue(
+    report([stamped('2026-12-27T01:20:00.000Z', 'failed')]),
+    report([stamped('2026-12-27T01:30:00.000Z', 'failed')]),
+  );
+  w.later();
+  await autoRepairPass(w.deps);
+  w.later();
+  await autoRepairPass(w.deps);
+  expect(w.escalated).toHaveLength(1);
+  expect(w.log().at(-1)).toContain('repair failed (2 in a row)');
+});
+
 test('one pass of a project runs at a time', async () => {
   const w = world('on');
   w.queue(report([repair('applied')]));
