@@ -1191,6 +1191,7 @@ describe('starts follow project account capacity', () => {
   });
 
   test('a handoff rechecks account room before retrying the one held offer', () => {
+    reserveGemini();
     const t = setup({ events: backlog });
     t.deps.routes = ROUTES;
     weeklyBudget(t.home, 43.2, 43.2);
@@ -1204,6 +1205,7 @@ describe('starts follow project account capacity', () => {
     weeklyBudget(t.home, 100, 100);
     recycle({ ...t.deps, retryBuilders: true }, t.state);
     expect(runs(t.calls)).toHaveLength(0);
+    expect(text(t.out)).toContain('no account has room');
     expect(builderWaits(t.home, t.home)).toEqual([]);
   });
 
