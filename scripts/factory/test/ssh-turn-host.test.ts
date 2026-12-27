@@ -1,13 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
   writeFileSync,
   statSync,
   symlinkSync,
 } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test } from 'vitest';
+import { dirname, join } from 'node:path';
+import { describe, expect, test } from 'vitest';
+import type { Request } from '../runner-daemon.ts';
+import {
+  contentHash,
+  hostSharedPath,
+  SHARED_FILE_LIMIT,
+} from '../runtime/standalone/shared-files.ts';
 import { sshHost, sshCall } from '../runtime/standalone/ssh.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -172,4 +182,286 @@ test.each([-1, 1.5])('rejects invalid pid %d', (pid) => {
   expect(() => host.start({} as Parameters<typeof host.start>[0])).toThrow(
     'invalid start',
   );
+});
+
+// Shared files (docs/plans/remote-runtime.md, "Shared files"): the host's
+// answers are untrusted, so a copy comes back only for a `both` file the
+// poll asked about, as a regular file under the limit, written whole by the
+// installation to its own path for it.
+describe('shared files on a remote host', () => {
+  const runnerHome = '/runner/home';
+  const b64 = (text: string) => Buffer.from(text).toString('base64');
+
+  function mirror() {
+    const home = testTempDir('ssh-shared-');
+    const store = createSessionStore({ home });
+    const program = join(home, 'program');
+    mkdirSync(join(program, 'handover'), { recursive: true });
+    const handover = join(program, 'handover', 'backend-a.md');
+    const saved = join(home, 'task-handovers', 'issue-7-x.md');
+    mkdirSync(dirname(saved), { recursive: true });
+    writeFileSync(handover, 'before\n');
+    writeFileSync(saved, 'saved copy\n');
+    const session = randomUUID();
+    mkdirSync(store.turnPath(session, 1), { recursive: true });
+    const files = [
+      { path: handover, direction: 'both' as const },
+      { path: saved, direction: 'in' as const },
+    ];
+    const turn = { session, n: 1, pid: 2, files };
+    const remoteHandover = hostSharedPath(runnerHome, handover);
+    let shared: unknown;
+    const requests: Request[] = [];
+    const host = sshHost('build-1', store, (request) => {
+      requests.push(request);
+      if (request.op === 'hello') return { version: 1, home: runnerHome };
+      if (request.op === 'start') return { pid: 9 };
+      if (request.op !== 'batch') throw Error('unexpected operation');
+      return request.turns.map((cursor) => ({
+        ...cursor,
+        data: { running: true, output: b64('{}\n'), stderr: '', shared },
+      }));
+    });
+    const answer = (value: unknown) => {
+      shared = value;
+    };
+    const output = join(store.turnPath(session, 1), 'output.jsonl');
+    const log = () => {
+      try {
+        return readFileSync(store.logPath(session), 'utf8');
+      } catch {
+        return '';
+      }
+    };
+    return {
+      home,
+      store,
+      host,
+      turn,
+      files,
+      handover,
+      saved,
+      remoteHandover,
+      requests,
+      answer,
+      output,
+      log,
+    };
+  }
+
+  test.each([
+    [
+      'an undeclared path',
+      () => [
+        {
+          path: hostSharedPath(runnerHome, '/etc/hosts'),
+          kind: 'file',
+          data: b64('x'),
+        },
+      ],
+    ],
+    [
+      'an in file',
+      (t: ReturnType<typeof mirror>) => [
+        {
+          path: hostSharedPath(runnerHome, t.saved),
+          kind: 'file',
+          data: b64('x'),
+        },
+      ],
+    ],
+    [
+      'the installation path itself',
+      (t: ReturnType<typeof mirror>) => [
+        { path: t.handover, kind: 'file', data: b64('x') },
+      ],
+    ],
+    [
+      'a path given twice',
+      (t: ReturnType<typeof mirror>) => [
+        { path: t.remoteHandover, kind: 'file', data: b64('x') },
+        { path: t.remoteHandover, kind: 'file', data: b64('y') },
+      ],
+    ],
+    [
+      'an unknown kind',
+      (t: ReturnType<typeof mirror>) => [
+        { path: t.remoteHandover, kind: 'socket' },
+      ],
+    ],
+    [
+      'bytes that are not base64',
+      (t: ReturnType<typeof mirror>) => [
+        { path: t.remoteHandover, kind: 'file', data: 'AA' },
+      ],
+    ],
+    [
+      'a copy over the size limit',
+      (t: ReturnType<typeof mirror>) => [
+        {
+          path: t.remoteHandover,
+          kind: 'file',
+          data: Buffer.alloc(SHARED_FILE_LIMIT + 1).toString('base64'),
+        },
+      ],
+    ],
+    [
+      'a large kind under the limit',
+      (t: ReturnType<typeof mirror>) => [
+        { path: t.remoteHandover, kind: 'large', size: 10 },
+      ],
+    ],
+    ['not a list', () => ({ path: 'x' })],
+  ])(
+    'a poll answer naming %s is refused whole, before any byte is written',
+    (_, forged) => {
+      const t = mirror();
+      t.answer(forged(t));
+      expect(() => t.host.poll([t.turn])).toThrow(/invalid shared/);
+      expect(existsSync(t.output)).toBe(false);
+      expect(readFileSync(t.handover, 'utf8')).toBe('before\n');
+      expect(readdirSync(dirname(t.handover))).toEqual(['backend-a.md']);
+    },
+  );
+
+  test('a start carries the installation copies; a poll asks with what was agreed and takes the session copy whole', () => {
+    const t = mirror();
+    const gone = join(t.home, 'program', 'never-written.md');
+    expect(
+      t.host.start(
+        {
+          session: t.turn.session,
+          n: 1,
+        } as Parameters<typeof t.host.start>[0],
+        [...t.files, { path: gone, direction: 'in' }],
+      ),
+    ).toEqual({ pid: 9 });
+    const start = t.requests.find((one) => one.op === 'start');
+    expect(start && 'launch' in start && start.launch.shared).toEqual([
+      { path: t.remoteHandover, data: b64('before\n') },
+      { path: hostSharedPath(runnerHome, t.saved), data: b64('saved copy\n') },
+      { path: hostSharedPath(runnerHome, gone), data: null },
+    ]);
+
+    t.answer([]);
+    expect(t.host.poll([t.turn])).toEqual([true]);
+    const cursor = () => {
+      const batch = t.requests.filter((one) => one.op === 'batch').at(-1)!;
+      return 'turns' in batch ? batch.turns[0]!.shared : undefined;
+    };
+    // Only the both file is asked about, with the hash of what went out.
+    expect(cursor()).toEqual([
+      { path: t.remoteHandover, hash: contentHash(Buffer.from('before\n')) },
+    ]);
+
+    t.answer([{ path: t.remoteHandover, kind: 'file', data: b64('after\n') }]);
+    expect(t.host.poll([t.turn])).toEqual([true]);
+    expect(readFileSync(t.handover, 'utf8')).toBe('after\n');
+    expect(statSync(t.handover).mode & 0o777).toBe(0o600);
+    expect(readdirSync(dirname(t.handover))).toEqual(['backend-a.md']);
+    expect(readFileSync(t.output, 'utf8')).toBe('{}\n{}\n');
+    t.answer([]);
+    t.host.poll([t.turn]);
+    expect(cursor()).toEqual([
+      { path: t.remoteHandover, hash: contentHash(Buffer.from('after\n')) },
+    ]);
+    expect(t.log()).not.toContain('shared file');
+  });
+
+  test('a link, a non-regular file or one over the limit is refused with one log line a turn, and the rest of the answer is taken', () => {
+    const t = mirror();
+    for (const kind of [
+      { kind: 'link' },
+      { kind: 'other' },
+      { kind: 'large', size: SHARED_FILE_LIMIT + 1 },
+    ]) {
+      t.answer([{ path: t.remoteHandover, ...kind }]);
+      expect(t.host.poll([t.turn])).toEqual([true]);
+      expect(t.host.poll([t.turn])).toEqual([true]);
+    }
+    expect(readFileSync(t.handover, 'utf8')).toBe('before\n');
+    expect(readFileSync(t.output, 'utf8')).toBe('{}\n'.repeat(6));
+    const lines = t
+      .log()
+      .split('\n')
+      .filter((line) => line.includes('not taken'));
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toContain(
+      `turn 1: shared file ${t.handover} not taken: the session's copy on host build-1: it is a link`,
+    );
+    expect(lines[1]).toContain('it is not a regular file');
+    expect(lines[2]).toContain(`over the ${SHARED_FILE_LIMIT}-byte limit`);
+  });
+
+  test("the installation never writes through a link at its own path, and says when the session's copy replaced a change made during the turn", () => {
+    const t = mirror();
+    const target = join(t.home, 'elsewhere.md');
+    writeFileSync(target, 'not the handover\n');
+    rmSync(t.handover);
+    symlinkSync(target, t.handover);
+    t.answer([{ path: t.remoteHandover, kind: 'file', data: b64('after\n') }]);
+    t.host.poll([t.turn]);
+    expect(readFileSync(target, 'utf8')).toBe('not the handover\n');
+    expect(lstatSync(t.handover).isSymbolicLink()).toBe(true);
+    expect(t.log()).toContain(
+      `shared file ${t.handover} not taken: the installation's copy: it is a link`,
+    );
+    // The host need not send the refused copy again this turn.
+    t.host.poll([t.turn]);
+    const asked = t.requests.filter((one) => one.op === 'batch').at(-1)!;
+    expect('turns' in asked && asked.turns[0]!.shared).toEqual([
+      { path: t.remoteHandover, hash: contentHash(Buffer.from('after\n')) },
+    ]);
+    // A start sends no copy of a link, and removes the host's stale one.
+    t.host.start(
+      { session: t.turn.session, n: 1 } as Parameters<typeof t.host.start>[0],
+      t.files,
+    );
+    const sent = t.requests.filter((one) => one.op === 'start').at(-1)!;
+    expect('launch' in sent && sent.launch.shared?.[0]).toEqual({
+      path: t.remoteHandover,
+      data: null,
+    });
+    expect(t.log()).toContain(
+      `turn 1: shared file ${t.handover} not sent: it is a link`,
+    );
+
+    rmSync(t.handover);
+    writeFileSync(t.handover, 'before\n');
+    t.host.start(
+      { session: t.turn.session, n: 1 } as Parameters<typeof t.host.start>[0],
+      t.files,
+    );
+    // A factory write while the turn runs, then the session's own change.
+    writeFileSync(t.handover, 'written by the factory\n');
+    t.host.poll([t.turn]);
+    expect(readFileSync(t.handover, 'utf8')).toBe('after\n');
+    expect(t.log()).toContain(
+      `shared file ${t.handover} changed on the installation while the turn ran; the session's copy replaced it`,
+    );
+  });
+
+  test('a factory write during a turn the session leaves alone is kept, and goes out with the next start', () => {
+    const t = mirror();
+    const start = (n: number) =>
+      t.host.start(
+        { session: t.turn.session, n } as Parameters<typeof t.host.start>[0],
+        t.files,
+      );
+    start(1);
+    writeFileSync(t.handover, 'written by the factory\n');
+    // The host's copy is still the one it was sent, so it answers none.
+    t.answer([]);
+    t.host.poll([t.turn]);
+    expect(readFileSync(t.handover, 'utf8')).toBe('written by the factory\n');
+    mkdirSync(t.store.turnPath(t.turn.session, 2), { recursive: true });
+    start(2);
+    const starts = t.requests.filter((one) => one.op === 'start');
+    const last = starts.at(-1)!;
+    expect('launch' in last && last.launch.shared?.[0]).toEqual({
+      path: t.remoteHandover,
+      data: b64('written by the factory\n'),
+    });
+    expect(t.log()).not.toContain('shared file');
+  });
 });
