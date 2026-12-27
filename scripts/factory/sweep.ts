@@ -558,7 +558,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       record(folder, { keep: 'listing still within dry day' });
       continue;
     }
-    const review = reviews(folder.name, proof);
+    const review = reviews(folder.name);
     if (review === 'unavailable') {
       record(folder, { keep: 'review verdict or archive unavailable' });
       continue;
@@ -608,9 +608,11 @@ export function sweep(deps: SweepDeps): SweepResult {
     if ('keep' in tree && tree.keep === 'folder exceeds time limit' && !fresh) {
       queue.push(folder.name);
       record(folder, { keep: 'checkout deferred to next pass' });
-    } else if (!('keep' in tree) && (needsRemote || review === 'pending'))
+    } else if (!('keep' in tree) && (needsRemote || review === 'pending')) {
+      // Spend pull aliases only on locally eligible folders in this slice.
+      if (review === 'pending') reviews(folder.name, proof);
       pending.push(folder);
-    else record(folder, tree);
+    } else record(folder, tree);
   }
   proof.resolve();
   proof.persist();
@@ -664,6 +666,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       `would delete ${JSON.stringify(one.path)} own ${mib(freed(one.size))}, last change ${new Date(one.newest).toISOString()}`,
     );
   const listing = (batch: typeof found) => {
+    const queued = new Set(queue);
     const carry = Object.entries(state.listed ?? {}).filter(
       ([path]) => carried.has(keyOf(path)) && since(path),
     );
@@ -671,10 +674,10 @@ export function sweep(deps: SweepDeps): SweepResult {
       queue,
       tick: now.toISOString(),
       refusal: Object.fromEntries([
-        ...Object.entries(state.refusal ?? {}).filter(
-          ([dir]) =>
-            waiting && !waiting.has(relative(deps.root, dir).split('/')[0]!),
-        ),
+        ...Object.entries(state.refusal ?? {}).filter(([dir]) => {
+          const folder = relative(deps.root, dir).split('/')[0]!;
+          return queued.has(folder) || (waiting && !waiting.has(folder));
+        }),
         ...refusal,
       ]),
       baseline: state.baseline === true || !queue.length,

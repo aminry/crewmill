@@ -122,7 +122,7 @@ export function sweepReviews(
         outside +
         ' historical review rows cannot qualify a folder',
     );
-  return (name: string, proof: CommitProof) => {
+  return (name: string, proof?: CommitProof) => {
     if (!name.startsWith('review-')) return;
     const row = byFolder.get(name);
     if (!row) return 'unavailable';
@@ -141,6 +141,6 @@ export function sweepReviews(
       later.head !== row.head
     )
       return 'verified';
-    return proof.pull(row.repo, row.number, row.head) ? 'verified' : 'pending';
+    return proof?.pull(row.repo, row.number, row.head) ? 'verified' : 'pending';
   };
 }

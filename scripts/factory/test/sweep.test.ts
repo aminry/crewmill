@@ -323,12 +323,15 @@ describe('checkout evidence in the marked root', () => {
     const t = clones();
     const dir = t.clone('work');
     writeFileSync(join(dir, 'file'), 'only copy');
+    const sibling = t.clone('zz-sibling');
+    writeFileSync(join(sibling, 'file'), 'other copy');
+    let siblingCalls = 0;
     let calls = 0;
     const run: Runner = (cmd, args, opts) => {
       if (cmd === 'git' && args[1] === dir) calls++;
+      if (cmd === 'git' && args[1] === sibling) siblingCalls++;
       return t.run(cmd, args, opts);
     };
-    t.clone('zz-sibling');
     const slice = () => t.installed('on', { run, checkoutLimit: 1 });
     slice();
     expect(calls).toBeGreaterThan(0);
@@ -336,9 +339,16 @@ describe('checkout evidence in the marked root', () => {
     t.world.now += HOUR;
     slice();
     expect(t.out.join('\n')).not.toContain('checkout deferred');
+    expect(siblingCalls).toBeGreaterThan(0);
+    siblingCalls = 0;
     t.folder('unrelated');
     t.world.now += 24 * HOUR;
-    t.pass(run);
+    slice();
+    expect(t.out.join('\n')).toContain('checkout deferred');
+    t.world.now += HOUR;
+    slice();
+    expect(siblingCalls).toBe(0);
+    expect(readFileSync(join(sibling, 'file'), 'utf8')).toBe('other copy');
     expect(calls).toBe(0);
     expect(readFileSync(join(dir, 'file'), 'utf8')).toBe('only copy');
     writeFileSync(join(dir, 'file'), 'saved');
@@ -901,6 +911,56 @@ describe('checkout evidence in the marked root', () => {
       expect(existsSync(dir)).toBe(true);
     for (let n = 1; n <= 7; n++)
       expect(existsSync(join(run, 'p' + n + '.log'))).toBe(true);
+  });
+
+  test('kept reviews cannot spend a pull alias before an eligible folder', () => {
+    const t = clones();
+    const rows = [1, 2].map((number) => {
+      const id = '12345678-1234-4234-8234-' + String(number).padStart(12, '0');
+      const folder = t.folder('review-' + id, { 'notes.md': 'notes' });
+      const clone = join(folder, 'code');
+      git(t.source, 'clone', '-q', '--no-local', t.source, clone);
+      writeFileSync(join(clone, 'file'), 'unsaved');
+      return {
+        id,
+        repo: PRODUCT_REPO,
+        number,
+        reviewer: 'g5',
+        proofPlan: false,
+        head: git(t.source, 'rev-parse', 'HEAD'),
+        status: 'failed',
+        requestedAt: '2026-11-02T00:00:00.000Z',
+        attempts: 1,
+        agent: LIVE.replace(/^a/, '1'),
+        archivedAt: '2026-11-03T00:00:00.000Z',
+      };
+    });
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+    const calls: string[] = [];
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd !== 'gh') return t.run(cmd, args, opts);
+      calls.push(args.at(-1)!);
+      const meter = { limit: 5000, remaining: 4500 };
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          resources: { core: meter, graphql: meter },
+          data: { p0: { pullRequest: { number: 2, state: 'CLOSED' } } },
+        }),
+      };
+    };
+    t.pass(run);
+    expect(calls).toEqual([]);
+    const later = join(t.root, 'review-' + rows[1]!.id);
+    writeFileSync(join(later, 'code', 'file'), 'saved');
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toContain('p0:repository');
+    expect(calls[1]).toContain('pullRequest(number:2)');
+    expect(calls[1]).not.toContain('pullRequest(number:1)');
+    expect(t.out.join('\n')).toContain('would delete ' + JSON.stringify(later));
   });
 
   test('per-project history combines live and monthly records and isolates an unreadable row or source', () => {
