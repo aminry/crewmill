@@ -228,6 +228,25 @@ describe('the watch command keeps the outage only from its routed job', () => {
     ).toMatchObject({ runtime: 'paseo', since: expect.any(String) });
   });
 
+  test("an unreadable host answers file keeps the host notice's send marks", () => {
+    const key = 'host-unanswered host:build-1 down';
+    const sent = (answers: string) => {
+      const t = installation('no-daemon');
+      mkdirSync(join(t.factory, 'hosts'), { recursive: true });
+      writeFileSync(join(t.factory, 'hosts', 'answers.json'), answers);
+      const file = join(t.factory, 'watch-notified.json');
+      writeFileSync(
+        file,
+        JSON.stringify({ [key]: '2026-12-26T03:00:00.000Z' }),
+      );
+      t.run('watch', '--push', '--only', 'host-unanswered', '--notify');
+      return JSON.parse(readFileSync(file, 'utf8')) as Record<string, string>;
+    };
+    expect(sent('{')).toMatchObject({ [key]: '2026-12-26T03:00:00.000Z' });
+    // Read, with no host down: the mark goes, as for any line no longer raised.
+    expect(sent('{"version":1,"hosts":{}}')).not.toHaveProperty(key);
+  });
+
   test('a listing that fails for another reason keeps the send mark', () => {
     const t = installation('other');
     const sent = join(t.factory, 'watch-notified.json');

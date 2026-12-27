@@ -4,7 +4,13 @@
 // request handler), the "SSH connection" to it fails while `down` is set, and
 // each watch tick runs the probe and the routed notices as the watch job does,
 // against a Paseo stand-in that lists the lead and takes its messages.
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
@@ -26,6 +32,7 @@ import { remoteSessionsCheck } from '../setup/remote-sessions.ts';
 import {
   HOST_BACK_KEPT_MIN,
   HOST_TOLD_EVERY_MIN,
+  HOST_UNANSWERED_KIND,
   HOST_UNANSWERED_LIMIT_MIN,
   hostUnansweredHint,
   hostWatch,
@@ -90,7 +97,7 @@ function setup() {
 echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"result":"done"}'
 `,
   );
-  const host = { down: false, refuse: false };
+  const host = { down: false, refuse: false, failStart: false };
   let now = at(0);
   const said: string[] = [];
   const supervisor = new Supervisor({
@@ -100,7 +107,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
     say: (line) => said.push(line),
     command: () => cli,
     remoteCall: () => (request) => {
-      if (host.down) throw Error('runner connection failed');
+      if (host.down || (host.failStart && request.op === 'start'))
+        throw Error('runner connection failed');
       if (host.refuse) throw new RunnerRefusal('runner refused request');
       return runner(request);
     },
@@ -143,9 +151,17 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
       jobFile: join(watchRoot, 'watch-job.json'),
       roster: { lead: LEAD } as Roster,
       env: { PATH: process.env.PATH },
+      // As the watch command does (commands/watch.ts).
+      ...(probe.incomplete
+        ? { preserveKinds: new Set([HOST_UNANSWERED_KIND]) }
+        : {}),
       out: () => {},
     });
-    return { lines: probe.lines, sent: sends.slice(before) };
+    return {
+      lines: probe.lines,
+      sent: sends.slice(before),
+      incomplete: probe.incomplete,
+    };
   };
   return { home, env, store, start, host, tick, said, watchRoot };
 }
@@ -176,8 +192,23 @@ describe('the supervisor keeps when each listed host answered', () => {
     expect(readHostAnswers(t.home)).toEqual({
       'build-1': { checkedAt: iso(4), answeredAt: iso(4) },
     });
-    // The outage is said once, not on every tick, and so is its end.
+    // A second session whose start answer is lost, so its next start fails
+    // beside the first one's poll while the host is down.
+    t.host.down = false;
+    t.host.failStart = true;
+    const starting = t.start();
+    t.tick(5);
+    expect(t.store.read(starting).turn?.starting).toBeDefined();
+    t.host.failStart = false;
+    t.host.down = true;
+    t.tick(6);
+    t.tick(7);
+    t.host.down = false;
+    t.tick(8);
+    // Each outage is said once, not on every tick, and so is its end.
     expect(t.said.filter((line) => line.startsWith('host build-1'))).toEqual([
+      'host build-1: runner connection failed',
+      'host build-1 answers again',
       'host build-1: runner connection failed',
       'host build-1 answers again',
     ]);
@@ -258,7 +289,11 @@ describe('the watch tells the lead about a host that stops answering', () => {
     t.host.down = true;
     // The first unanswered tick starts the count; nothing within the limit.
     for (let minute = 1; minute < 1 + HOST_UNANSWERED_LIMIT_MIN; minute++)
-      expect(t.tick(minute)).toEqual({ lines: [], sent: [] });
+      expect(t.tick(minute)).toEqual({
+        lines: [],
+        sent: [],
+        incomplete: false,
+      });
     const first = t.tick(1 + HOST_UNANSWERED_LIMIT_MIN);
     expect(first.lines).toEqual([down(6, 1)]);
     expect(first.sent).toHaveLength(1);
@@ -287,6 +322,86 @@ describe('the watch tells the lead about a host that stops answering', () => {
     expect(t.tick(70 + HOST_BACK_KEPT_MIN).lines).toEqual([]);
   });
 
+  test('a stale gap after a tell keeps the send mark, so the line is not sent again within the hour', () => {
+    const t = setup();
+    t.start();
+    t.tick(0);
+    t.host.down = true;
+    t.tick(1);
+    expect(t.tick(6).sent).toHaveLength(1);
+    t.tick(8);
+    // The supervisor stops: at 14 its reading from 8 is stale.
+    expect(t.tick(14, { supervisor: false })).toEqual({
+      lines: [],
+      sent: [],
+      incomplete: true,
+    });
+    const again = t.tick(16);
+    expect(again.lines).toEqual([down(16, 1)]);
+    expect(again.sent).toEqual([]);
+    expect(t.tick(6 + HOST_TOLD_EVERY_MIN).sent).toHaveLength(1);
+  });
+
+  test('a new outage after an hourly reminder waits an hour from the reminder', () => {
+    const t = setup();
+    t.start();
+    t.tick(0);
+    t.host.down = true;
+    t.tick(1);
+    expect(t.tick(6).sent).toHaveLength(1);
+    expect(t.tick(66).sent).toHaveLength(1);
+    t.host.down = false;
+    expect(t.tick(70).sent).toHaveLength(1);
+    t.start();
+    t.tick(71);
+    t.host.down = true;
+    t.tick(72);
+    for (let minute = 78; minute < 66 + HOST_TOLD_EVERY_MIN; minute += 4)
+      expect(t.tick(minute).sent).toEqual([]);
+    const told = t.tick(66 + HOST_TOLD_EVERY_MIN);
+    expect(told.lines).toEqual([down(126, 72)]);
+    expect(told.sent).toHaveLength(1);
+  });
+
+  test('an unreadable answers file keeps the send marks until it is read again', () => {
+    const t = setup();
+    t.start();
+    t.tick(0);
+    t.host.down = true;
+    t.tick(1);
+    expect(t.tick(6).sent).toHaveLength(1);
+    const file = hostAnswersPath(t.home);
+    const good = readFileSync(file, 'utf8');
+    writeFileSync(file, '{');
+    expect(t.tick(8, { supervisor: false })).toEqual({
+      lines: [],
+      sent: [],
+      incomplete: true,
+    });
+    writeFileSync(file, good);
+    const again = t.tick(10);
+    expect(again.lines).toEqual([down(10, 1)]);
+    expect(again.sent).toEqual([]);
+  });
+
+  test('a told host taken off the list raises nothing and keeps only when it was told', () => {
+    const t = setup();
+    t.start();
+    t.tick(0);
+    t.host.down = true;
+    t.tick(1);
+    expect(t.tick(6).sent).toHaveLength(1);
+    writeInstallationSettings(
+      t.home,
+      { runtime: 'standalone', hosts: [] },
+      t.env,
+    );
+    expect(t.tick(8)).toEqual({ lines: [], sent: [], incomplete: false });
+    expect(
+      JSON.parse(readFileSync(join(t.watchRoot, 'watch-hosts.json'), 'utf8')),
+    ).toEqual({ 'build-1': { lastTold: iso(6) } });
+  });
+
   test('a host that comes and goes is told at most once an hour', () => {
     const t = setup();
     t.start();
@@ -302,7 +417,11 @@ describe('the watch tells the lead about a host that stops answering', () => {
     t.host.down = true;
     t.tick(10);
     for (let minute = 15; minute < 6 + HOST_TOLD_EVERY_MIN; minute += 5)
-      expect(t.tick(minute)).toEqual({ lines: [], sent: [] });
+      expect(t.tick(minute)).toEqual({
+        lines: [],
+        sent: [],
+        incomplete: false,
+      });
     const told = t.tick(6 + HOST_TOLD_EVERY_MIN);
     expect(told.lines).toEqual([down(66, 10)]);
     expect(told.sent).toHaveLength(1);
@@ -314,7 +433,7 @@ describe('the watch tells the lead about a host that stops answering', () => {
     t.tick(0);
     t.host.down = true;
     t.tick(1);
-    expect(t.tick(10)).toEqual({ lines: [], sent: [] });
+    expect(t.tick(10)).toEqual({ lines: [], sent: [], incomplete: false });
     expect(t.tick(11, { team: 'another-team' }).lines).toEqual([down(11, 1)]);
     // The supervisor stopped: its last reading goes stale, and tells nothing.
     expect(

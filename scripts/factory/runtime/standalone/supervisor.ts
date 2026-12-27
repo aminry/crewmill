@@ -861,7 +861,11 @@ export class Supervisor {
   }
 
   private offline(record: SessionRecord, error?: unknown) {
-    if (error) this.sayHost(hostOf(record), String(error));
+    if (error)
+      this.sayHost(
+        hostOf(record),
+        error instanceof Error ? error.message : String(error),
+      );
     if (
       hostOf(record) !== this.host.name &&
       this.now().getTime() >= Date.parse(record.turn!.deadline) + 600000

@@ -10,17 +10,14 @@
 // current (the supervisor itself is down, which `runtime-down` tells), so it
 // raises nothing and ends nothing.
 //
-// The probe keeps, per host, the outage it saw and when it last told one in
-// `watch-hosts.json`, so an outage that starts within the hour after the
-// last one told waits out that hour before it is told, and the line of a host
-// that answers again goes only for an outage that was told.
-import {
-  chmodSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+// The probe keeps, per host, the outage it saw and when it last told one
+// (its first send, then each hourly resend) in `watch-hosts.json`, so an
+// outage that starts within the hour after the last tell waits out that hour
+// before it is told, and the line of a host that answers again goes only for
+// an outage that was told. A file that cannot be parsed reads as none, which
+// errs toward telling. While a told host's reading is stale the probe reports
+// itself incomplete, so the route keeps the lines' send marks across the gap.
+import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   readHostAnswers,
@@ -29,6 +26,7 @@ import {
 import {
   createSessionStore,
   isHostName,
+  writeWhole,
   type SessionRecord,
 } from './runtime/standalone/store.ts';
 import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
@@ -50,7 +48,7 @@ const FILE = 'watch-hosts.json';
 interface Outage {
   /** The supervisor's first unanswered tick. */
   since: string;
-  /** When this outage was first told. */
+  /** When this outage was last told: its first send, then each hourly resend. */
   told?: string;
   /** When the host was found answering again. */
   back?: string;
@@ -58,7 +56,7 @@ interface Outage {
 
 interface HostMark {
   outage?: Outage;
-  /** When the last outage told was first told. */
+  /** When the lead was last told of an outage on this host. */
   lastTold?: string;
 }
 
@@ -97,14 +95,8 @@ function readMarks(file: string): Marks {
 }
 
 function writeMarks(file: string, marks: Marks) {
-  if (!Object.keys(marks).length) {
-    rmSync(file, { force: true });
-    return;
-  }
-  const temp = `${file}.${process.pid}.tmp`;
-  writeFileSync(temp, `${JSON.stringify(marks)}\n`, { mode: 0o600 });
-  chmodSync(temp, 0o600);
-  renameSync(temp, file);
+  if (!Object.keys(marks).length) rmSync(file, { force: true });
+  else writeWhole(file, `${JSON.stringify(marks)}\n`);
 }
 
 /** Whether a session's turn waits on its host: one running or starting there, or a lost one's stop. */
@@ -161,7 +153,8 @@ const minutes = (from: string, to: number) =>
  * while a host with turns stays unanswered past the limit, and
  * `ACTION host-unanswered host:<name> back <minutes it was down> since <time>`
  * for a while after it answers again. `incomplete` when the readings or the
- * records could not be read, so the notice keeps its send marks.
+ * records could not be read, or a told host's reading is stale, so the
+ * notice keeps its send marks.
  */
 export function hostWatch(deps: HostWatchDeps): {
   lines: string[];
@@ -189,6 +182,7 @@ export function hostWatch(deps: HostWatchDeps): {
   const at = deps.now.toISOString();
   const lines: string[] = [];
   const next: Marks = {};
+  let keepSent = false;
   const recent = (value: string | undefined, limitMin: number) =>
     value !== undefined && now - Date.parse(value) < limitMin * MINUTE;
   for (const name of names) {
@@ -212,7 +206,12 @@ export function hostWatch(deps: HostWatchDeps): {
           outage.told !== undefined ||
           !recent(was.lastTold, HOST_TOLD_EVERY_MIN);
         if (mayTell) {
-          const told = outage.told ?? at;
+          // The route sends the line again an hour after its last send, so
+          // the time told moves to that pass too.
+          const told =
+            outage.told && recent(outage.told, HOST_TOLD_EVERY_MIN)
+              ? outage.told
+              : at;
           mark = { outage: { ...outage, told }, lastTold: told };
           lines.push(
             `ACTION ${HOST_UNANSWERED_KIND} host:${name} down ${down} since ${since} turns ${count}`,
@@ -233,8 +232,12 @@ export function hostWatch(deps: HostWatchDeps): {
     } else if (reading === undefined) {
       // A host no longer listed: the doctor names its sessions.
       mark = was.lastTold ? { lastTold: was.lastTold } : {};
+    } else if (was.outage?.told) {
+      // A stale reading keeps the mark as it was, to go on once it is
+      // current, and the told lines' send marks with it: without them the
+      // route would send the line again as soon as it is back.
+      keepSent = true;
     }
-    // A stale reading keeps the mark as it was, to go on once it is current.
     if (!mark.outage && !recent(mark.lastTold, HOST_TOLD_EVERY_MIN)) continue;
     next[name] = {
       ...(mark.outage ? { outage: mark.outage } : {}),
@@ -243,7 +246,7 @@ export function hostWatch(deps: HostWatchDeps): {
   }
   if (deps.persist && JSON.stringify(next) !== JSON.stringify(prior))
     writeMarks(file, next);
-  return { lines, incomplete: false };
+  return { lines, incomplete: keepSent };
 }
 
 const DOWN =
