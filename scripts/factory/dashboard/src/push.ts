@@ -255,6 +255,7 @@ export interface PushState {
   subscriptions: Subscription[];
   announced: string[];
   reminded?: string[];
+  digestDay?: string;
   /** Last announced incident for the standalone desk or for each registered project. */
   deskLimitNotice?: string;
   projectDeskLimitNotices?: Record<string, string>;
@@ -277,6 +278,9 @@ export function loadPushState(path: string): PushState | null {
       announced: (value.announced ?? []).filter(
         (key) => typeof key === 'string',
       ),
+      ...(typeof value.digestDay === 'string'
+        ? { digestDay: value.digestDay }
+        : {}),
       ...(Array.isArray(value.reminded)
         ? { reminded: value.reminded.filter((key) => typeof key === 'string') }
         : {}),

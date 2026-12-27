@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import type { FactoryState } from './fold.ts';
 import type { Paths } from './log.ts';
 import { record } from './state.ts';
 import { PRODUCT_REPO } from './project.ts';
@@ -55,36 +54,51 @@ export function publishOwnerItem(
   if (!result.written && result.refused) throw new Error(result.reason);
 }
 
+// Dashboard snapshots can lack fields that the terminal fold always fills in.
+interface InboxSubject {
+  kind: string;
+  id: string;
+  state?: string | null;
+  since?: string | null;
+  updated?: string;
+  fields?: Record<string, unknown>;
+  links?: string[];
+}
+
 export function ownerInbox(
-  state: FactoryState,
+  state: {
+    subjects?: Record<string, InboxSubject>;
+    asks_open?: string[];
+    repository?: string;
+  },
   project = PRODUCT_REPO,
   clock = new Date(),
 ): OwnerItem[] {
   const now = clock.getTime();
   const items: OwnerItem[] = [];
-  for (const [id, s] of Object.entries(state.subjects)) {
-    const f = s.fields;
+  for (const [id, s] of Object.entries(state.subjects ?? {})) {
+    if (!s || (s.kind !== 'ref' && s.kind !== 'issue' && s.kind !== 'ask'))
+      continue;
+    if (s.kind === 'ask' && !state.asks_open?.includes(id)) continue;
+    const f = s.fields ?? {};
     const base = {
       id,
       project: state.repository ?? project,
-      links: s.links,
+      links: s.links ?? [],
       ageSeconds: Math.max(
         0,
-        Math.floor((now - Date.parse(s.since ?? s.updated)) / 1000),
+        Math.floor((now - Date.parse(s.since ?? s.updated ?? '')) / 1000),
       ),
       options: [],
       recommendation: null,
       why: null,
       preview: [],
-      blocks: s.links,
+      blocks: s.links ?? [],
     };
-    if (
-      s.kind === 'ask' &&
-      s.state === 'open' &&
-      f.for === 'owner' &&
-      state.asks_open.includes(id)
-    ) {
-      const options = (f.options ?? []) as AskOption[];
+    if (s.kind === 'ask' && s.state === 'open' && f.for === 'owner') {
+      const options = (
+        Array.isArray(f.options) ? f.options : []
+      ) as AskOption[];
       items.push({
         ...base,
         id: s.id,
@@ -97,7 +111,9 @@ export function ownerInbox(
         approval: typeof f.approval === 'string' ? f.approval : undefined,
         answerKind: String(f.answer_kind),
         links:
-          typeof f.context === 'string' ? [...s.links, f.context] : s.links,
+          typeof f.context === 'string'
+            ? [...(s.links ?? []), f.context]
+            : (s.links ?? []),
         command: f.approval
           ? 'crewmill send lead "Please arrange verified approval for ask:' +
             s.id +
@@ -120,7 +136,7 @@ export function ownerInbox(
           'crewmill send lead "Please review and lift the hold on ' + id + '"',
       });
     }
-    if (s.kind === 'ref' && s.id.startsWith('inbox-') && f.inbox) {
+    if (s.kind === 'ref' && s.id?.startsWith('inbox-') && f.inbox) {
       const request = f.inbox as Request;
       if (
         ['setup', 'signin'].includes(request.kind) &&
@@ -143,7 +159,7 @@ export function ownerInbox(
           id,
           ageSeconds: Math.max(
             0,
-            Math.floor((now - Date.parse(s.updated)) / 1000),
+            Math.floor((now - Date.parse(s.updated ?? '')) / 1000),
           ),
         });
     }

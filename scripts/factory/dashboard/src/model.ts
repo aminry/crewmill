@@ -1,4 +1,5 @@
 import { isGoalGraph, type GoalGraph } from '../../goal/graph.ts';
+import { ownerInbox } from '../../inbox.ts';
 import { askCardLinks, type AskLink } from '../../ask-links.ts';
 import { OPERATIONS_SUBJECT } from '../../project-operations.ts';
 import { PRODUCT_REPO } from '../../project.ts';
@@ -359,7 +360,39 @@ export function ownerAsks(
 ): AskView[] {
   const open = new Set(state.asks_open ?? []);
   const repo = state.repository ?? repository ?? PRODUCT_REPO;
-  return subjectsOf(state, 'ask')
+  const requests: AskView[] = [];
+  // Only holds and published requests here. The dashboard parses live asks
+  // below, where it also handles partial options and approval classes.
+  const otherItems = ownerInbox(
+    { subjects: state.subjects },
+    repo,
+    new Date(now),
+  );
+  for (const item of otherItems) {
+    const subject = state.subjects?.[item.id];
+    if (!subject) continue;
+    requests.push({
+      key: item.id,
+      slug: item.id.replace(':', '-'),
+      title:
+        item.kind === 'hold'
+          ? 'Owner hold ' + item.id
+          : item.kind === 'setup'
+            ? 'Setup approval'
+            : 'Provider sign-in',
+      question: item.question,
+      from: 'desk',
+      since:
+        item.kind === 'hold'
+          ? (subject.since ?? subject.updated)
+          : subject.updated,
+      options: [],
+      answerKind: item.kind,
+      links: [],
+      gated: 'Open in the owner shell',
+    });
+  }
+  const decisions = subjectsOf(state, 'ask')
     .filter(
       ([key, subject]) =>
         open.has(key) &&
@@ -405,12 +438,12 @@ export function ownerAsks(
           ? (GATED_APPROVALS[approval] ?? 'Needs the lead')
           : undefined,
       };
-    })
-    .sort(
-      (a, b) =>
-        Number(b.overdue) - Number(a.overdue) ||
-        (time(a.since) || 0) - (time(b.since) || 0),
-    );
+    });
+  return [...decisions, ...requests].sort(
+    (a, b) =>
+      Number(b.overdue) - Number(a.overdue) ||
+      (time(a.since) || 0) - (time(b.since) || 0),
+  );
 }
 
 /** Owner asks resolved in the last day, newest first. */

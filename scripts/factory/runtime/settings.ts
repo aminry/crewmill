@@ -54,7 +54,14 @@ export interface RemoteHost {
   memoryMaxGb?: number;
 }
 
+export interface InboxAlerts {
+  reminderMinutes?: number;
+  digestTime?: string;
+  quietHours?: { start: string; end: string };
+}
+
 export interface InstallationSettings {
+  inboxAlerts?: InboxAlerts;
   version: 1;
   runtime: RuntimeKind;
   /** The remote hosts, in the file's order; empty unless the runtime is standalone. */
@@ -80,7 +87,7 @@ export function isRuntimeKind(value: unknown): value is RuntimeKind {
 
 const require = createRequire(import.meta.url);
 let compiled: ValidateFunction | undefined;
-/** The schema's validator, compiled once and only for a file that lists hosts. */
+/** The schema's validator, compiled once and only for a file with hosts or alerts. */
 function validator(): ValidateFunction {
   if (!compiled) {
     const { default: Ajv2020 } =
@@ -111,6 +118,12 @@ const HOST_FIELDS = Object.keys(schema.$defs.host.properties).join(', ');
 
 /** One schema error as a message the operator can act on. */
 function schemaMessage(error: ErrorObject): string {
+  if (error.instancePath.startsWith('/inboxAlerts')) {
+    const key = where(error.instancePath);
+    if (error.keyword === 'pattern') return `${key} needs a 24-hour HH:MM time`;
+    if (error.keyword === 'additionalProperties')
+      return `${key} has an unknown field ${String(error.params.additionalProperty)}`;
+  }
   const at = where(error.instancePath) || 'the file';
   const params = error.params as Record<string, unknown>;
   switch (error.keyword) {
@@ -155,7 +168,7 @@ function parseHosts(
   raw: Record<string, unknown>,
   runtime: RuntimeKind,
 ): RemoteHost[] {
-  if (raw.hosts === undefined) return [];
+  if (raw.hosts === undefined && raw.inboxAlerts === undefined) return [];
   const validate = validator();
   if (!validate(raw)) {
     // A list that is not one yields one error, not one per entry.
@@ -164,6 +177,7 @@ function parseHosts(
       `${INSTALLATION_SETTINGS_FILE}: ${errors.join('; ')}`,
     );
   }
+  if (raw.hosts === undefined) return [];
   const hosts = raw.hosts as RemoteHost[];
   const seen = new Set<string>();
   for (const [index, host] of hosts.entries()) {
@@ -202,6 +216,7 @@ export function parseInstallationSettings(text: string): InstallationSettings {
   const { version, runtime, ...rest } = raw as Record<string, unknown>;
   const extra = { ...rest };
   delete extra.hosts;
+  delete extra.inboxAlerts;
   if (version !== 1)
     throw new InstallationSettingsError(
       `${INSTALLATION_SETTINGS_FILE} version must be 1`,
@@ -220,6 +235,9 @@ export function parseInstallationSettings(text: string): InstallationSettings {
     version: 1,
     runtime: kind,
     hosts: parseHosts(raw as Record<string, unknown>, kind),
+    ...(rest.inboxAlerts !== undefined
+      ? { inboxAlerts: rest.inboxAlerts as InboxAlerts }
+      : {}),
   };
 }
 
@@ -270,7 +288,7 @@ export function readInstallationSettings(root: string): InstallationSettings {
  * installation without hosts keeps the file it had.
  */
 export function installationSettingsText(
-  settings: Pick<InstallationSettings, 'runtime'> & {
+  settings: Pick<InstallationSettings, 'runtime' | 'inboxAlerts'> & {
     hosts?: readonly RemoteHost[];
   },
 ): string {
@@ -279,6 +297,7 @@ export function installationSettingsText(
     {
       version: 1,
       runtime: settings.runtime,
+      inboxAlerts: settings.inboxAlerts,
       ...(hosts.length ? { hosts } : {}),
     },
     null,
@@ -288,13 +307,15 @@ export function installationSettingsText(
 
 /**
  * Atomically write `<root>/installation-settings.json` with private permissions (0600).
- * `runtime` defaults to `paseo`; omitted `hosts` keeps the ones the file lists,
+ * The runtime defaults to Paseo. Omitted hosts and alerts keep their saved values,
  * and a file that cannot be read is refused rather than its hosts dropped.
  * Refuses the real factory home under VITEST.
  */
 export function writeInstallationSettings(
   root: string,
-  settings: Partial<Pick<InstallationSettings, 'runtime' | 'hosts'>>,
+  settings: Partial<
+    Pick<InstallationSettings, 'runtime' | 'hosts' | 'inboxAlerts'>
+  >,
   env: NodeJS.ProcessEnv = process.env,
 ): InstallationSettings {
   const path = installationSettingsPath(root);
@@ -304,8 +325,10 @@ export function writeInstallationSettings(
     throw new InstallationSettingsError(
       `runtime must be one of ${RUNTIME_KINDS.join(', ')}`,
     );
-  const hosts = settings.hosts ?? readInstallationSettings(root).hosts;
-  const text = installationSettingsText({ runtime, hosts });
+  const previous = readInstallationSettings(root);
+  const hosts = settings.hosts ?? previous.hosts;
+  const inboxAlerts = settings.inboxAlerts ?? previous.inboxAlerts;
+  const text = installationSettingsText({ runtime, hosts, inboxAlerts });
   const next = parseInstallationSettings(text);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);

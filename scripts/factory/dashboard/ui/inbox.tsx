@@ -236,7 +236,16 @@ export function AskCardView({
   ) : null;
 
   let answer;
-  if (ask.gated) {
+  if (
+    ask.gated &&
+    (ask.key.startsWith('ref:') || ask.key.startsWith('issue:'))
+  ) {
+    answer = (
+      <p class="gate-note">
+        Review this item with <code>crewmill inbox</code> in your shell.
+      </p>
+    );
+  } else if (ask.gated) {
     // G6 condition 6: approval-class asks never get an answer control, and
     // list no options: the approval is given in the desk session.
     answer = (

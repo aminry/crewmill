@@ -364,7 +364,16 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     )
       options.alerts.announce(
         projects.flatMap(({ id, store }) =>
-          (store.model?.asks ?? []).map((ask) =>
+          [
+            ...(store.model?.asks ?? []),
+            ...(store.model?.incidents ?? [])
+              .filter((item) => item.state !== 'resolved')
+              .map((item) => ({
+                key: item.key,
+                title: item.title,
+                incident: true,
+              })),
+          ].map((ask) =>
             several
               ? {
                   ...ask,

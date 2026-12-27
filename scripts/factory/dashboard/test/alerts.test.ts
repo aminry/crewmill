@@ -3,6 +3,7 @@ import { request } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { writeFixture } from '../fixture.ts';
+import type { InboxAlerts } from '../../runtime/settings.ts';
 import { Alerts } from '../src/alerts.ts';
 import { createDashboard, type Dashboard } from '../src/http.ts';
 import type { AskView } from '../src/model.ts';
@@ -42,8 +43,10 @@ const fetcher: Fetch = async (url) => {
   sent.push({ url, status: answer });
   return { status: answer };
 };
-const make = () =>
+const make = (schedule?: InboxAlerts) =>
   new Alerts({
+    schedule,
+    timeZone: 'America/Los_Angeles',
     keysPath: join(dir, 'push-keys.json'),
     statePath: join(dir, 'push-state.json'),
     subject: 'https://mac.example.ts.net',
@@ -59,6 +62,92 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 describe('announcing asks', () => {
+  test('defers new items and the digest overnight, lets incidents through and persists attempts', async () => {
+    const schedule = {
+      quietHours: { start: '22:00', end: '07:00' },
+      digestTime: '06:00',
+      reminderMinutes: 30,
+    };
+    const start = Date.parse('2026-12-01T05:59:00Z');
+    const morning = Date.parse('2026-12-01T15:00:00Z');
+    const alerts = make(schedule);
+    alerts.announce([], start);
+    alerts.subscribe(phone);
+    await alerts.pending;
+    const deliver = vi.spyOn(push, 'deliver');
+    try {
+      const item = {
+        ...ask('shop:ask:choice', '[shop] Choose'),
+        slug: 'choice',
+        project: 'shop',
+        since: new Date(start).toISOString(),
+      };
+      const incident = { key: 'incident:a', title: 'Outage', incident: true };
+      alerts.announce([item, incident, ask('closed')], start + 60_000);
+      alerts.announce([item, incident], morning - 1);
+      await alerts.pending;
+      expect(deliver.mock.calls.map(([, message]) => message.tag)).toEqual([
+        'incident:a',
+      ]);
+      const again = make(schedule);
+      again.announce([item, incident], morning);
+      await again.pending;
+      expect(deliver.mock.calls.slice(1).map(([, message]) => message)).toEqual(
+        [
+          {
+            title: 'Needs you',
+            body: item.title,
+            tag: item.key,
+            url: '/?project=shop#ask-choice',
+          },
+          {
+            title: 'Inbox: 1 open',
+            body: item.title,
+            tag: 'inbox-digest',
+            url: '/?project=shop#brief',
+          },
+        ],
+      );
+      const restarted = make(schedule);
+      restarted.announce([item], morning + 1000);
+      restarted.announce([item], morning + 2000);
+      await restarted.pending;
+      expect(
+        deliver.mock.calls.slice(3).map(([, message]) => message.body),
+      ).toEqual(['[shop] Choose (waiting 30m)']);
+    } finally {
+      deliver.mockRestore();
+    }
+  });
+
+  test('lists titles oldest first once per local day, dropping closed items', async () => {
+    const schedule = { digestTime: '09:15' };
+    const at = Date.parse('2026-12-01T17:15:00Z');
+    const alerts = make(schedule);
+    const items = [ask('new'), ask('old')].map((item, i) => ({
+      ...item,
+      since: new Date(at - i * 60000).toISOString(),
+      question: 'private',
+    }));
+    alerts.announce(items, at - 1);
+    alerts.subscribe(phone);
+    await alerts.pending;
+    const deliver = vi.spyOn(push, 'deliver');
+    try {
+      alerts.announce(items, at);
+      await alerts.pending;
+      const again = make(schedule);
+      again.announce(items, at + 1);
+      again.announce([], at + 86400000);
+      await again.pending;
+      expect(deliver.mock.calls.map(([, message]) => message.body)).toEqual([
+        'old\nnew',
+      ]);
+    } finally {
+      deliver.mockRestore();
+    }
+  });
+
   test('the first start takes the asks already open as known, and sends nothing', async () => {
     const alerts = make();
     alerts.announce([ask('ask:old')]);
