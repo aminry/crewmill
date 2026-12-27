@@ -1014,6 +1014,8 @@ function resumeScope(
   pendingCheckout: string | undefined,
   requested?: AnswerValue,
 ) {
+  if (requested !== undefined && !validRepo(requested))
+    throw new SetupStop('setup: repo must be a GitHub owner/repository', 2);
   const context = readContext(deps, 'resume');
   const checkout = resolveProductCheckout(context);
   const installed = checkout && existsSync(checkout);
@@ -1027,6 +1029,10 @@ function resumeScope(
       : validRepo(repo) &&
         validRepo(stored.repo) &&
         repo.toLowerCase() === stored.repo.toLowerCase();
+  if (!resume && stored.repo === undefined && Object.keys(stored).length)
+    deps.io.err(
+      'Saved setup answers were set aside because they name no repository. Run crewmill setup again for the selected repository.',
+    );
   return { repo, resume, pending };
 }
 

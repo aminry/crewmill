@@ -1139,6 +1139,8 @@ The JSON's format is version 1 of `setup/plan.schema.json` (tested against every
 `--answers <file>` is a YAML mapping keyed by question ID, and a run with one stops at the first question it does not answer, naming its ID.
 Each answer a person gives is written at once to `setup-state.json` in the installation home (mode 0600), with the steps that completed, so a run stopped half way resumes and asks nothing it already asked.
 Setup keeps one repository's answers and completed steps at a time.
+When an older snapshot names no repository and a repository is selected, setup and doctor set its answers aside and warn you to run setup again.
+Rerun setup for that repository to restore choices such as optional jobs that doctor should check.
 An explicit repository selects the run, otherwise setup and doctor check the product checkout before reading saved answers.
 Changing repositories starts fresh at the next save, while the installation keeps every approval record.
 Before the clone exists, setup can resume at the same product path or with the same explicit repository.
