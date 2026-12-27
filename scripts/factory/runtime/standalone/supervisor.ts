@@ -247,6 +247,8 @@ export class Supervisor {
       home: options.home,
       git: (cwd, args) => this.host.git(cwd, args),
       host: this.host.name,
+      remote: (name) =>
+        name === this.host.name ? undefined : this.hosts.get(name),
       env,
       now: this.now,
     });

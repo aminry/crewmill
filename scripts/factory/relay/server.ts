@@ -59,7 +59,7 @@ import {
   createSessionStore,
   type SessionRecord,
 } from '../runtime/standalone/store.ts';
-import { advertiseHead, permitsHead } from './git-probe.ts';
+import { advertiseHead, permitsFetch, permitsHead } from './git-probe.ts';
 import { HostLinks, sshLink, type OpenLink } from './link.ts';
 import {
   EXIT_TIMED_OUT,
@@ -485,7 +485,11 @@ export class Relay {
     const all = [...this.running.values()].reduce((a, b) => a + b, 0);
     if (running >= this.perSession || all >= this.total)
       return refuse('too many concurrent relay requests');
-    if (!record) {
+    const fetchOnly =
+      !record &&
+      service === 'git-upload-pack' &&
+      permitsFetch(this.home, host, project, token);
+    if (!record && !fetchOnly) {
       if (!permitsHead(this.home, host, project, token))
         return refuse('git needs a running turn on this host');
       if (service !== 'git-upload-pack')
@@ -512,25 +516,36 @@ export class Relay {
       }
       return;
     }
-    const id = record.env.FACTORY_PROJECT_ID ?? 'factory';
+    const id = record ? (record.env.FACTORY_PROJECT_ID ?? 'factory') : project;
     if (project !== id)
       return refuse('git remote must name the session project');
-    const checkout = this.checkoutOf(record);
+    const checkout = record
+      ? this.checkoutOf(record)
+      : this.projectCheckout(
+          project === 'factory' && !readRegistry(this.home)
+            ? undefined
+            : project,
+        );
     if (typeof checkout !== 'string') return refuse(checkout.refused);
-    const role = record.env.FACTORY_AGENT_ROLE ?? record.role;
-    const env = this.environment('crewmill', record, role);
+    const env = record
+      ? this.environment(
+          'crewmill',
+          record,
+          record.env.FACTORY_AGENT_ROLE ?? record.role,
+        )
+      : this.environment('crewmill');
     env.FACTORY_INSTALLATION_HOME = this.home;
     env.FACTORY_HOME = dirname(checkout);
     env.FACTORY_PRODUCT_DIR = checkout;
     env.CREWMILL_GIT_HOME = this.home;
     env.CREWMILL_GIT_HOST = host;
-    env.CREWMILL_GIT_WORKSPACE = record.workspaceId ?? '';
-    env.CREWMILL_GIT_TURN = record.turn!.relayTokenHash!;
-    env.CREWMILL_BRANCH = this.branchOf(record) ?? '';
-    env.CREWMILL_REVIEW = record.labels.review ? '1' : '0';
+    env.CREWMILL_GIT_WORKSPACE = record?.workspaceId ?? '';
+    env.CREWMILL_GIT_TURN = record?.turn?.relayTokenHash ?? '';
+    env.CREWMILL_BRANCH = record ? (this.branchOf(record) ?? '') : '';
+    env.CREWMILL_REVIEW = record?.labels.review ? '1' : '0';
     const dir = join(this.home, 'relay', host, id + '.git');
     socket.pause();
-    this.running.set(record.id, running + 1);
+    this.running.set(session, running + 1);
     try {
       const child = spawn(
         process.execPath,
@@ -630,7 +645,7 @@ export class Relay {
         );
       this.log({
         host,
-        session: record.id,
+        session,
         command: 'git',
         args: [service, id],
         outcome:
@@ -640,7 +655,7 @@ export class Relay {
       socket.resume();
       socket.end(() => socket.destroy());
     } finally {
-      this.finished(record.id);
+      this.finished(session);
     }
   }
 
@@ -723,8 +738,8 @@ export class Relay {
   /** The environment a command runs with: the relay's own, as the session. */
   private environment(
     command: RelayCommand,
-    record: SessionRecord,
-    role: string,
+    record?: SessionRecord,
+    role?: string,
   ): NodeJS.ProcessEnv {
     if (command === 'gh') {
       const env: NodeJS.ProcessEnv = {};
@@ -747,10 +762,10 @@ export class Relay {
       ...env,
       FACTORY_HOME: this.home,
       FACTORY_PRODUCT_DIR: join(this.home, 'product'),
-      CREWMILL_SESSION_ID: record.id,
+      CREWMILL_SESSION_ID: record?.id,
       CREWMILL_RUNTIME: 'standalone',
       FACTORY_AGENT_ROLE: role,
-      ...(record.env.FACTORY_PROJECT_ID
+      ...(record?.env.FACTORY_PROJECT_ID
         ? { FACTORY_PROJECT_ID: record.env.FACTORY_PROJECT_ID }
         : {}),
     };

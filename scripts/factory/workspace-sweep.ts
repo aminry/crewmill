@@ -37,6 +37,8 @@
 //   - the finished workspaces still waiting, with why, for `crewmill status`.
 //   - on an installation set to `standalone`, a pass of its own over that
 //     runtime's records instead (workspace-sweep-standalone.ts).
+import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
+
 import type { Check } from './setup/step.ts';
 import { withLock } from './lock.ts';
 import { PRODUCT } from './project.ts';
@@ -135,7 +137,9 @@ export function paseoWorktreesRel(
   if (configured) return configured;
   let listed: unknown;
   try {
-    listed = runtimeFor(run, { runtime }).workspace.list();
+    listed = runtimeFor(run, { runtime })
+      .workspace.list()
+      .filter((one) => hostOf(one) === LOCAL_HOST);
   } catch {
     listed = undefined;
   }
@@ -155,7 +159,10 @@ const COMMIT_SHA = /^[0-9a-f]{40}$/;
 const SLUG_PART = /^[A-Za-z0-9_.-]+$/;
 const ROSTER_ROLES: ReadonlySet<string> = new Set(Object.keys(ROW));
 
+import type { Call as RunnerCall } from './runtime/standalone/ssh.ts';
 export interface WorkspaceSweepDeps {
+  program?: string;
+  remoteCall?: (name: string) => RunnerCall;
   /** Installation resolved by the doctor, even for a secondary project. */
   installationHome?: string;
   /** Available only to a confirmed repair. */
@@ -498,6 +505,7 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
   if (!rawWorkspaces.length) return 'the workspace list could not be read';
   const workspaces: PaseoWorkspace[] = [];
   for (const item of rawWorkspaces) {
+    if (hostOf(item) !== LOCAL_HOST) continue;
     if (typeof item.id !== 'string' || typeof item.cwd !== 'string')
       return 'the workspace list had an unreadable entry';
     workspaces.push({

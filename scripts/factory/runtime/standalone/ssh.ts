@@ -13,7 +13,7 @@ import {
   readFileSync,
   statSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { Cursor, Request } from '../../runner-daemon.ts';
 import type { RemoteHost } from '../settings.ts';
 import {
@@ -195,7 +195,12 @@ export function sshCall(
       cwd: dir,
       input: JSON.stringify(request) + '\n',
       encoding: 'utf8',
-      timeout: 10000,
+      timeout:
+        request.op === 'git' ||
+        request.op === 'scratch' ||
+        request.op === 'remove'
+          ? 125000
+          : 10000,
       maxBuffer: 32 * 1024 * 1024,
     });
     if (status !== 0) throw Error('runner connection failed');
@@ -238,7 +243,10 @@ export function sshHost(
   store: SessionStore,
   call: Call,
   limits: RemoteTurnLimits = REMOTE_TURN_LIMITS,
-): TurnHost & { paths(): HostPaths } {
+): TurnHost &
+  Required<Pick<TurnHost, 'scratchEntries' | 'remove'>> & {
+    paths(): HostPaths;
+  } {
   let hello: { home: string; release?: string } | undefined;
   const absolute = (value: unknown): value is string =>
     typeof value === 'string' &&
@@ -258,6 +266,16 @@ export function sshHost(
   }
   const home = () => greet().home;
   const sessionFolder = (id: string) => join(home(), 'sessions', id);
+  // A reply can name only immediate children on the runner. The daemon
+  // checks each component again there before it acts.
+  function child(value: unknown, root: string) {
+    return (
+      typeof value === 'string' &&
+      value === resolve(value) &&
+      dirname(value) === join(home(), root) &&
+      !/[\p{Cc}]/u.test(basename(value))
+    );
+  }
   return {
     name,
     sessionFolder,
@@ -424,8 +442,76 @@ export function sshHost(
     leaders() {
       throw Error('remote starts use durable keys');
     },
-    git() {
-      throw Error('remote workspaces unavailable');
+    git(cwd, args, token) {
+      const answer = call({
+        version: 1,
+        op: 'git',
+        cwd,
+        args: [...args],
+        token,
+      });
+      if (
+        !object(answer) ||
+        !Number.isInteger(answer.code) ||
+        typeof answer.stdout !== 'string' ||
+        typeof answer.stderr !== 'string'
+      )
+        throw Error('invalid git answer');
+      return {
+        code: answer.code as number,
+        stdout: answer.stdout,
+        stderr: answer.stderr,
+      };
+    },
+    scratchEntries(skip) {
+      const reply = call({ version: 1, op: 'scratch' });
+      if (
+        !object(reply) ||
+        !Array.isArray(reply.scratch) ||
+        !Array.isArray(reply.worktrees)
+      )
+        throw Error('invalid folder answer');
+      const scratch: import('../../runner-folders.ts').FolderReading[] = [];
+      const worktrees: string[] = [];
+      for (const entry of reply.scratch) {
+        if (
+          object(entry) &&
+          child(entry.path, 'scratch') &&
+          typeof entry.newest === 'number' &&
+          Number.isFinite(entry.newest) &&
+          (entry.keep === undefined || typeof entry.keep === 'string')
+        ) {
+          scratch.push({
+            path: entry.path as string,
+            newest: entry.newest,
+            keep: entry.keep as string | undefined,
+          });
+        } else skip?.('unsafe scratch entry');
+      }
+      for (const path of reply.worktrees) {
+        if (child(path, 'worktrees')) worktrees.push(path);
+        else skip?.('unsafe worktree entry');
+      }
+      return { scratch, worktrees };
+    },
+    remove(item) {
+      if (
+        'repository' in item
+          ? !child(item.path, 'worktrees') ||
+            !child(item.repository, 'checkouts')
+          : !child(item.path, 'scratch')
+      )
+        throw Error('unsafe removal path');
+      const reply = call({ version: 1, op: 'remove', item });
+      if (
+        object(reply) &&
+        reply.removed === false &&
+        reply.dirty === true &&
+        'repository' in item
+      )
+        return 'dirty';
+      if (!object(reply) || reply.removed !== true)
+        throw Error('runner refused removal');
     },
     paths() {
       const { home, release } = greet();

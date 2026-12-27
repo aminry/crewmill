@@ -27,7 +27,12 @@
 //     (`crewmill workspace-sweep release <workspace>`), and then its changes
 //     are saved under `kept-changes/` in the installation home first;
 //   - one summary line to the lead only when something was removed or archived.
-import { projectHome, readRegistry, registryPath } from './projects.ts';
+import {
+  projectCheckout,
+  projectHome,
+  readRegistry,
+  registryPath,
+} from './projects.ts';
 import { holds } from './workspace-holds.ts';
 import { createHash } from 'node:crypto';
 import {
@@ -52,6 +57,11 @@ import { withLock } from './lock.ts';
 import type { Check } from './setup/step.ts';
 
 import { sharedRoot } from './log.ts';
+import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
+import { loadProjectSnapshot } from './project-file.ts';
+import { programDirectory } from './product.ts';
+import { currentHandovers } from './sweep.ts';
+import { remoteCandidates } from './remote-workspace-sweep.ts';
 import { settleLeftWorkspace } from './runtime/standalone/archive.ts';
 import {
   createSessionStore,
@@ -181,6 +191,7 @@ interface State {
   lastPass?: string;
   /** Group key (its workspace ID) to fingerprint. */
   listed?: Record<string, string>;
+  remote?: Record<string, string>;
   listedAt?: string;
   held?: string[];
   armed?: boolean;
@@ -364,13 +375,16 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
   });
   let records: WorkspaceRecord[];
   try {
-    records = workspaceStore.list();
+    records = workspaceStore.list().filter((one) => hostOf(one) === LOCAL_HOST);
   } catch {
     return 'a workspace record could not be read';
   }
   const sessions: SessionRecord[] = [];
   try {
-    for (const id of sessionStore.ids()) sessions.push(sessionStore.read(id));
+    for (const id of sessionStore.ids()) {
+      const session = sessionStore.read(id);
+      if (hostOf(session) === LOCAL_HOST) sessions.push(session);
+    }
   } catch {
     return 'a session record could not be read';
   }
@@ -1146,6 +1160,27 @@ const strings = (value: unknown): Record<string, string> =>
       )
     : {};
 
+// Every listed project can leave an idle session's work in the same runner
+// scratch root, even when a project is now disabled. Read fresh at removal.
+function installationHandovers(deps: WorkspaceSweepDeps) {
+  if (!deps.program) throw Error('missing handover directory');
+  const root = homeOf(deps);
+  const registry = readRegistry(root);
+  if (!registry && existsSync(registryPath(root)))
+    throw Error('unreadable registry');
+  const texts = [currentHandovers(deps.program, deps.paths.root)];
+  for (const entry of registry?.projects ?? []) {
+    const home = projectHome(root, entry);
+    if (home === deps.paths.root) continue;
+    const checkout = projectCheckout(root, entry);
+    const { config } = loadProjectSnapshot(checkout);
+    const program = programDirectory({}, checkout, config.product.programDir);
+    if (!program) throw Error('missing project program');
+    texts.push(currentHandovers(program, home));
+  }
+  return texts.join('\n');
+}
+
 /** The sweep's pass on an installation set to `standalone` (workspaceSweep dispatches here). */
 export function standaloneWorkspaceSweep(
   deps: WorkspaceSweepDeps,
@@ -1201,6 +1236,16 @@ export function standaloneWorkspaceSweep(
     (state.armed === true ||
       (fresh && state.listed !== undefined && !held.length));
 
+  const remote = remoteCandidates(
+    homeOf(deps),
+    evidence.sessionStore,
+    evidence.workspaceStore,
+    now,
+    deps.out,
+    deps.remoteCall,
+    () => installationHandovers(deps),
+  );
+  const prior = fresh ? strings(state.remote) : {};
   const would = (one: Candidate) =>
     deps.out(
       one.worktree
@@ -1247,6 +1292,7 @@ export function standaloneWorkspaceSweep(
       released,
       lastPass: now.toISOString(),
       ...listing(judged.candidates),
+      remote: Object.fromEntries(remote.map((one) => [one.key, one.print])),
       held,
       waiting: waiting(new Set()),
     });
@@ -1323,6 +1369,19 @@ export function standaloneWorkspaceSweep(
     );
   }
   if (refused) return 'refused';
+  const pending: Record<string, string> = {};
+  for (const one of remote) {
+    if (prior[one.key] === one.print) {
+      try {
+        one.remove();
+        deps.out('removed ' + one.key);
+        continue;
+      } catch {
+        deps.out('kept ' + one.key + ' after recheck');
+      }
+    }
+    pending[one.key] = one.print;
+  }
   deps.out(
     `swept: removed ${tally.removed} worktrees, archived ${tally.archived} workspace records`,
   );
@@ -1331,6 +1390,7 @@ export function standaloneWorkspaceSweep(
     released: stillReleased,
     lastPass: now.toISOString(),
     ...listing(next),
+    remote: pending,
     armed: true,
     waiting: waiting(tally.done),
   });
