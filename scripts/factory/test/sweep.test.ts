@@ -246,6 +246,43 @@ describe('checkout evidence in the marked root', () => {
       expect(existsSync(path)).toBe(true);
   });
 
+  test('only declared temporary folders can discard loose files beside saved clones after their minimum age', () => {
+    const t = clones();
+    const make = (name: string) => {
+      const path = t.folder(name);
+      git(t.source, 'clone', '-q', '--no-local', t.source, join(path, 'code'));
+      return path;
+    };
+    const old = make('shop-export-old');
+    const busy = make('shop-export-busy');
+    const local = make('shop-export-local');
+    git(join(local, 'code'), 'commit', '--allow-empty', '-qm', 'local');
+    const other = make('shop-other-old');
+    const young = t.folder('shop-export-young');
+    const modified = t.world.now;
+    t.world.open.push(join(busy, 'a'));
+    const pass = () =>
+      t.installed('on', {
+        run: t.run,
+        lstat: (path: string) => {
+          const stat = lstatSync(path);
+          if (path === young) stat.mtimeMs = modified + 12 * HOUR;
+          return stat;
+        },
+        scratchSweep: [{ patterns: ['shop-export-*'], minAgeHours: 72 }],
+      });
+    t.world.now += 48 * HOUR;
+    expect(pass()).toBe('dry');
+    expect(t.out.join('\n')).toContain(JSON.stringify(old));
+    expect(t.out.join('\n')).toContain('changed within project minimum age');
+    expect(existsSync(old)).toBe(true);
+    t.world.now += 24 * HOUR;
+    expect(pass()).toBe('swept');
+    expect(existsSync(old)).toBe(false);
+    for (const path of [busy, local, other, young])
+      expect(existsSync(path)).toBe(true);
+  });
+
   test('keeps loose files beside a checkout outside a review', () => {
     const t = clones();
     const mixed = t.folder('task-work', { 'notes.md': 'only copy' });

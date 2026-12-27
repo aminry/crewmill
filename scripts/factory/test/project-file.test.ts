@@ -35,6 +35,23 @@ import {
   writeProjectYaml,
 } from './project-fixture.ts';
 
+test.each([
+  '*',
+  'shop-*',
+  'shop-*/nested',
+  'review-test-*',
+  'contract-local-*',
+  'other-build-*',
+])('refuses unsafe scratch pattern %s', (pattern) => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  if (pattern.startsWith('review-')) config.task.prefix = 'review';
+  if (pattern.startsWith('contract-')) config.task.prefix = 'contract';
+  config.scratchSweep = { patterns: [pattern], minAgeHours: 48 };
+  expect(() => checkProjectData(config, 'main', 'reject')).toThrow(
+    /scratchSweep/,
+  );
+});
+
 const cliPath = resolve(import.meta.dirname, '../project-cli.ts');
 
 function shellSettings(checkout: string) {

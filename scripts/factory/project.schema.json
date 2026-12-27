@@ -8,6 +8,24 @@
     "version": {
       "const": 1
     },
+    "scratchSweep": {
+      "description": "Disposable direct children of the scratch root, scoped to the project's task prefix.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["patterns", "minAgeHours"],
+      "properties": {
+        "patterns": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)+-\\*$"
+          }
+        },
+        "minAgeHours": { "type": "integer", "minimum": 24 }
+      }
+    },
     "preset": {
       "description": "How the project is run, which picks the review policy it takes when it sets none: solo takes G5 on every change but documentation (agent configuration is not documentation), team G5 on every change and G6 too on workflows, settings, manifests and security paths, and custom (the default) adds none.",
       "enum": ["solo", "team", "custom"]

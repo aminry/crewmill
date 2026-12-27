@@ -109,6 +109,25 @@ export default {
     // The owner's one-time OK (2026-12-06), only with the explicit flag.
     if (legacyDelete)
       return legacyPass(deps, '/private/tmp') === 'refused' ? 1 : 0;
+    if (mode !== 'off') {
+      const { PROJECT_DEFAULTS } = await import('../project.ts');
+      const { loadProjectFile } = await import('../project-file.ts');
+      const { projectCheckout, enabledProjects } =
+        await import('../projects.ts');
+      const configs = registry
+        ? enabledProjects(registry).map((entry) => {
+            const config = loadProjectFile(
+              projectCheckout(installation, entry),
+            );
+            if (config.product.repo.toLowerCase() !== entry.repo.toLowerCase())
+              throw new Error('scratch sweep: project repository mismatch');
+            return config;
+          })
+        : [PROJECT_DEFAULTS];
+      deps.scratchSweep = configs.flatMap(
+        (config) => config.scratchSweep ?? [],
+      );
+    }
     const result = sweep(deps);
     return result === 'refused' ? 1 : 0;
   },

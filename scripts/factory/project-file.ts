@@ -331,6 +331,19 @@ function checkProjectConfig(
   // holds to its own field's pattern, as it would if the file stated it.
   if (!validator()(config))
     throw new Error(schemaIssue(validator().errors![0]!));
+  for (const pattern of config.scratchSweep?.patterns ?? []) {
+    const prefix = config.task.prefix + '-';
+    if (
+      !pattern.startsWith(prefix) ||
+      pattern === prefix + '*' ||
+      /^(review|contract|factory|crewmill|dash|checkout|validate|doctor|mergify|pr|main|sweep|bundle|release|branch|recycle)-/.test(
+        pattern,
+      )
+    )
+      throw new Error(
+        'scratchSweep.patterns must use a project task prefix and a specific purpose outside factory names',
+      );
+  }
   if (config.product.base !== branch)
     throw new Error(
       'project.product.base must match the default branch ' + branch,

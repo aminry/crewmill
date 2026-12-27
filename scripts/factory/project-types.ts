@@ -376,6 +376,7 @@ export interface RoutingSettings {
  * what the factory reads, whatever the file left out.
  */
 export interface ProjectFile {
+  scratchSweep?: { patterns: string[]; minAgeHours: number };
   version: 1;
   /** How the project is run; it picks the default review policy. Absent: `custom`. */
   preset?: Preset;

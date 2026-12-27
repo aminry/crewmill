@@ -2626,6 +2626,7 @@ The measurements are for diagnosis only.
 
 `crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root.
 A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.
+An enabled project's optional [`scratchSweep`](../../docs/reference/project-file-defaults.md#scratchsweep) declares when loose files beside checkouts are disposable and can extend the minimum age for a matching folder.
 Each hourly tick takes the next slice of the daily listing, admitting at most 96 checkout candidates, one at a time, with due listings first.
 The installed command runs at lower CPU priority.
 It reads session, handover and host activity together and refreshes that evidence when a deletion is due.

@@ -64,7 +64,10 @@ import {
 } from './sweep-checkout.ts';
 
 import { abandonedProject, LOCAL_RUN_PREFIX } from './contract-directory.ts';
+import type { ProjectFile } from './project-types.ts';
+
 export interface SweepDeps {
+  scratchSweep?: readonly NonNullable<ProjectFile['scratchSweep']>[];
   projects?: readonly { home: string; repo: string }[];
   paths: Paths;
   run: Runner;
@@ -271,7 +274,7 @@ function gather(deps: SweepDeps): Evidence | string {
 function judge(
   deps: SweepDeps,
   evidence: Evidence,
-  { root, path, name }: Folder,
+  { root, path, name, minAgeHours }: Folder,
   inspect?: (directory: string) => string | undefined,
   notes = false,
   until = Date.now() + 60_000,
@@ -288,6 +291,8 @@ function judge(
     return { keep: 'holds a registered git worktree' };
   if (names(evidence.handovers, name))
     return { keep: 'a current handover names it' };
+  // Only the direct child can authorize disposable files outside a checkout.
+  // Repeat this decision on remote retries and immediately before deletion.
   const cutoff = deps.now().getTime() - UNCHANGED_MS;
   if (root !== deps.root && inspect) {
     if (!abandonedProject(path, deps.uid, cutoff))
@@ -310,10 +315,26 @@ function judge(
       true,
     );
   }
-  return walk(deps, root, path, cutoff, inspect, notes, until);
+  const tree = walk(
+    deps,
+    root,
+    path,
+    cutoff,
+    inspect,
+    notes || minAgeHours !== undefined,
+    until,
+  );
+  if (
+    minAgeHours !== undefined &&
+    !('keep' in tree) &&
+    tree.newest >= deps.now().getTime() - minAgeHours * 3_600_000
+  )
+    return { keep: 'changed within project minimum age' };
+  return tree;
 }
 
 interface Folder {
+  minAgeHours?: number;
   root: string;
   path: string;
   name: string;
@@ -425,6 +446,15 @@ export function sweep(deps: SweepDeps): SweepResult {
     (name) => !waiting || waiting.has(name),
   )) {
     if (!one.name.startsWith(LOCAL_RUN_PREFIX)) {
+      // On a shared root every matching project's minimum must be met.
+      for (const rule of deps.scratchSweep ?? []) {
+        if (
+          rule.patterns.some((pattern) =>
+            one.name.startsWith(pattern.slice(0, -1)),
+          )
+        )
+          one.minAgeHours = Math.max(one.minAgeHours ?? 0, rule.minAgeHours);
+      }
       all.push(one);
       continue;
     }
