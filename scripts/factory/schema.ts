@@ -579,6 +579,9 @@ export function eventProblem(raw: unknown, replay = false): string | undefined {
       Number(fields?.id) < 1 ||
       typeof fields?.slug !== 'string' ||
       !/^[\w.-]+\/[\w.-]+$/.test(fields.slug) ||
+      (fields.author !== undefined &&
+        fields.author !== 'owner' &&
+        fields.author !== 'lead') ||
       (fields.cut !== undefined &&
         (typeof fields.cut !== 'string' ||
           !TS.test(fields.cut) ||

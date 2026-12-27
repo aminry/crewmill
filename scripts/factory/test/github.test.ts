@@ -609,6 +609,14 @@ test('GitHub restores an open pull over an inherited landing and offers it for t
         ),
       }),
     });
+  const failedRead = runDoctor({
+    paths,
+    loadKeys: () => ({ keys: [], fetched: false }),
+    checkOpen: () => ({ code: 1, stdout: '', stderr: 'offline' }),
+  });
+  expect(failedRead.ok).toBe(false);
+  expect(failedRead.lines.join(' ')).toContain('unverified owner resolves: 0');
+  expect(failedRead.lines.join(' ')).toContain('Repository check:');
   expect(diagnose().lines.join(' ')).toContain('pr:3722 is open');
   expect(pass(fake.run)[0]?.ok).toBe(true);
   expect(diagnose().lines.join(' ')).toContain('issue:25 is open');

@@ -1183,7 +1183,7 @@ export function planStackedRequeues(
   }
   if (since === null) return empty();
 
-  const saved = readState(statePath(paths.root), state.boundary?.cut);
+  const saved = readState(statePath(paths.root), state.boundary?.recorded);
   const readFloor = Math.max(
     since,
     saved.watermark,
@@ -1566,7 +1566,7 @@ export function applyStackedRequeues(
   if (write) {
     const file = statePath(deps.paths.root);
     if (existsSync(file)) {
-      const existing = readState(file, deps.state.boundary?.cut);
+      const existing = readState(file, deps.state.boundary?.recorded);
       if (deliverPendingNotices(file, existing, deps, say)) failed = true;
     }
   }
@@ -1583,7 +1583,7 @@ export function applyStackedRequeues(
 
   ensureRoot(deps.paths);
   const file = statePath(deps.paths.root);
-  const saved = readState(file, deps.state.boundary?.cut);
+  const saved = readState(file, deps.state.boundary?.recorded);
   const nowMs = deps.now.getTime();
   const incompleteDrafts = new Set<number>();
   const leftClosedAt = [...plan.leftDraftClosedAt];

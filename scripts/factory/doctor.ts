@@ -133,18 +133,21 @@ export function runDoctor(options: DoctorOptions): DoctorReport {
     out.push('Decisions reopened after owner passkey compromise:');
     for (const subject of reopenedOwnerDecisions) out.push(`  - ${subject}`);
   }
-  const conflicts =
-    options.checkOpen &&
-    Object.values(state.subjects).some(
-      (item) => item.kind === 'pr' || item.kind === 'issue',
-    )
-      ? openItemConflicts(state, options.checkOpen)
-      : [];
-  if (options.checkOpen && !state.boundary && state.log_lines) {
+  const conflicts: string[] = [];
+  if (options.checkOpen) {
     try {
-      infer(options.paths, allItems(options.checkOpen, PRODUCT_REPO));
+      if (
+        Object.values(state.subjects).some(
+          (item) => item.kind === 'pr' || item.kind === 'issue',
+        )
+      )
+        conflicts.push(...openItemConflicts(state, options.checkOpen));
+      if (!state.boundary && state.log_lines)
+        infer(options.paths, allItems(options.checkOpen, PRODUCT_REPO));
     } catch (error) {
-      conflicts.push((error as Error).message);
+      conflicts.push(
+        'Repository check: ' + String((error as Error).message).split('\n')[0],
+      );
     }
   }
   out.push(...conflicts);

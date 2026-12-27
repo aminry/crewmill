@@ -9,9 +9,10 @@ Agents record workflow state in an append-only event log instead of sending stat
 
 The first full collection records the GitHub repository ID and the configured owner/repository in one log entry.
 On upgrade the collector reads every page of GitHub's all-state issues listing, including pull requests.
-It looks for the last numbered event more than three minutes older than the item with that number.
-If every listed item was created after that event, the event and earlier numbered records become history.
-If there is overlap, or only the log has a number above the listing's maximum, collection stops and doctor gives the lead a preview command.
+A numbered event more than three minutes older than the item with that number proves that a move occurred.
+When the latest proof predates the oldest listed item, replay retires all numbered events through the last event more than three minutes before the first creation, including numbers above the current maximum.
+With overlapping dates or only a high number, collection continues and the lead receives a single notice.
+Doctor shows the preview command until the lead or owner settles the question.
 A missing number below the maximum is inconclusive because issues can be deleted or transferred.
 GitHub can retain the original creation date of a transferred issue.
 
@@ -25,6 +26,13 @@ crewmill doctor --repository-boundary 2025-01-01T00:00:00Z
 
 Review the count, claims and holds before repeating the command with `--confirm`.
 The command appends one entry and leaves the original log available for reports.
+The current lead session or the owner's shell can preview and confirm.
+If one stray number or a deleted newest issue triggered the alert on an unmoved installation, run `crewmill doctor --repository-boundary unmoved` first.
+Append `--confirm` to accept the repository without retiring anything.
+The log records whether the lead or owner confirmed it.
+While the choice is pending, normal collection, landing and dispatch continue.
+Only a changed slug whose repository ID is unreadable pauses collection and dispatch.
+
 After initialization only a change of the configured name needs a new identity lookup.
 A rename with the same ID keeps active records and any earlier cutoff.
 A changed ID starts a fresh set of issue and pull request records.

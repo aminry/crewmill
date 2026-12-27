@@ -95,6 +95,14 @@ ensure_factory_dependencies() {
     writeFileSync(
       join(scripts, 'factory.ts'),
       `if (process.env.FACTORY_TICK_REEXEC !== undefined) console.log('restart guard leaked');
+if (process.argv[2] === 'collect' && process.env.FACTORY_TEST_OVERHANG) {
+  process.env.FACTORY_PRODUCT_DIR=process.env.FACTORY_TEST_CHECKOUT;
+  const {collectRepository,requireVerifiedRepository}=await import(process.env.FACTORY_TEST_OVERHANG);
+  const paths={root:process.env.FACTORY_HOME,log:process.env.FACTORY_HOME+'/events.jsonl',lock:process.env.FACTORY_HOME+'/events.lock',state:process.env.FACTORY_HOME+'/state.json'};
+  const run=(_,args)=>({code:0,stdout:JSON.stringify(args[1].includes('?')?[{number:2,state:'open',created_at:'2024-01-01T00:00:00Z'}]:{id:16}),stderr:''});
+  collectRepository(paths,run,line=>{console.log(line);return true;},'example/work');
+  requireVerifiedRepository(paths,'example/work');
+}
 if (process.argv[2] === 'collect' && process.env.FACTORY_COLLECT_ADMITTED) console.log('admission flag leaked');
 if (process.argv[2] === 'capacity' && process.env.FACTORY_TICK_ACCOUNTING) console.log('accounting flag leaked');
 console.log('${release}', ...process.argv.slice(2));
@@ -175,6 +183,34 @@ function commandLines(stdout: string) {
         ),
     );
 }
+
+test('a deleted high number leaves the whole tick running through landing and merge passes', () => {
+  const { home, run } = setup(true, false);
+  const log = join(home, 'events.jsonl');
+  const original =
+    JSON.stringify({
+      v: 1,
+      by: 'collector:backlog',
+      ts: '2026-01-01T00:00:00Z',
+      op: 'set',
+      subject: 'issue:55',
+      state: 'open',
+      fields: { labels: ['hold'] },
+    }) + '\n';
+  writeFileSync(log, original);
+  const result = run(undefined, 0, {
+    FACTORY_TEST_OVERHANG: new URL('../repository-boundary.ts', import.meta.url)
+      .href,
+    FACTORY_TEST_CHECKOUT: join(source, '../..'),
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain('unmoved');
+  expect(result.stdout).toContain('candidate collect');
+  expect(result.stdout).toContain('candidate auto-queue --write');
+  expect(result.stdout).toContain('candidate landed --write');
+  expect(result.stdout).toContain('candidate factory-merge --write');
+  expect(readFileSync(log, 'utf8')).toBe(original);
+});
 
 test.each([false, true])(
   'the tick resumes once on the published SHA (starts with app symlink: %s)',

@@ -486,7 +486,7 @@ export function mergifyLanded(deps: LandedDeps): {
       ? rawLogIssue
       : null;
   const stateFile = join(paths.root, 'mergify-landed.json');
-  const state = readState(stateFile, current(paths).boundary?.cut);
+  const state = readState(stateFile, current(paths).boundary?.recorded);
   const save = () => {
     if (!write) return;
     const temp = `${stateFile}.${process.pid}.tmp`;

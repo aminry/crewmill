@@ -14,25 +14,18 @@ export default {
       return realAutoRepairPass();
     }
     if (rest[0] === '--repository-boundary') {
-      const { isCurrentLeadSession } = await import('../lead-check.ts');
       const { readRoster } = await import('../product.ts');
-      if (!isCurrentLeadSession(process.env, readRoster()?.lead))
-        throw new Error('Only the current lead can set a repository boundary.');
       const { commandPaths } = await import('../command-registry.ts');
-      const { ensureRepository, preview } =
-        await import('../repository-boundary.ts');
+      const { boundaryCommand } = await import('../repository-boundary.ts');
       const { realRunner } = await import('../runner.ts');
-      if (
-        !rest[1] ||
-        rest.length > 3 ||
-        (rest.length === 3 && rest[2] !== '--confirm')
-      )
-        return 2;
-      const paths = await commandPaths();
-      for (const line of preview(paths, rest[1])) console.log(line);
-      if (rest[2] === '--confirm')
-        ensureRepository(paths, realRunner, undefined, new Date(), rest[1]);
-      return 0;
+      return boundaryCommand(
+        await commandPaths(),
+        realRunner,
+        rest.slice(1),
+        process.env,
+        () => readRoster()?.lead,
+        (line) => console.log(line),
+      );
     }
     const { doctorCommand } = await import('../setup/cli.ts');
     return doctorCommand(rest);

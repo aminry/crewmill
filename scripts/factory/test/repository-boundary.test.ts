@@ -3,9 +3,12 @@ import { expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { factoryPaths, appendLines } from '../log.ts';
 import { dayReport } from '../cost.ts';
+import { collect } from '../collect.ts';
 import { current, writeSnapshot } from '../state.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import {
+  collectRepository,
+  boundaryCommand,
   requireVerifiedRepository,
   ensureRepository,
   preview,
@@ -43,6 +46,114 @@ const api = (id: number, items: unknown = []) =>
   );
 const offline = () => ({ code: 1, stdout: '', stderr: 'offline' });
 const slug = 'example/one';
+
+test('a single high number leaves collection and dispatch available with one lead notice', () => {
+  const paths = pathsOf();
+  appendLines(paths, [row(1), row(99)]);
+  const message = vi.fn<(line: string) => boolean>(() => true);
+  const run = api(101, [item(1, old)]);
+  const before = readFileSync(paths.log, 'utf8');
+  const passes: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    collectRepository(paths, run, message, slug);
+    if (!i) expect(readFileSync(paths.log, 'utf8')).toBe(before);
+    const reports = collect(
+      ['github', 'backlog', 'history'].map((name) => ({
+        name,
+        collect: () => ({ observations: [] }),
+      })),
+      { paths, run },
+    );
+    expect(reports.every((r) => r.ok)).toBe(true);
+    requireVerifiedRepository(paths, slug);
+    passes.push('collected');
+  }
+  expect(passes).toHaveLength(2);
+  expect(current(paths).boundary).toBeUndefined();
+  expect(current(paths).subjects['issue:99'].fields.labels).toContain('hold');
+  expect(message).toHaveBeenCalledTimes(1);
+  expect(message.mock.calls[0]?.[0]).toContain('unmoved');
+});
+
+test('a proved move retires higher numbers through the last old write, including an append while paging', () => {
+  const paths = pathsOf();
+  appendLines(paths, [row(1)]);
+  const late = '2025-01-23T00:00:00Z';
+  const run = api(101)
+    .mockImplementationOnce(() => reply({ id: 101 }))
+    .mockImplementationOnce(() => {
+      appendLines(paths, [
+        row(90, late),
+        JSON.stringify({
+          v: 1,
+          ts: late,
+          by: 'collector:history',
+          op: 'set',
+          subject: 'pr:91',
+          state: 'landed',
+        }),
+      ]);
+      return reply([item(1)]);
+    });
+  ensureRepository(paths, run, slug, now);
+  expect(current(paths).boundary).toMatchObject({
+    cut: late,
+    recorded: stamp(now),
+  });
+  expect(current(paths).subjects['pr:91']).toBeUndefined();
+  expect(current(paths).subjects['issue:90']).toBeUndefined();
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+test('only the owner shell and roster lead may confirm and the boundary names the writer', () => {
+  const lead = () => 'live-lead';
+  for (const role of ['builder', 'g6', 'lead']) {
+    const paths = pathsOf();
+    const env = { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: 'other' };
+    expect(() =>
+      boundaryCommand(
+        paths,
+        offline,
+        ['unmoved', '--confirm'],
+        env,
+        lead,
+        () => {},
+      ),
+    ).toThrow('current lead');
+    expect(current(paths).log_lines).toBe(0);
+  }
+  for (const author of ['lead', 'owner']) {
+    const paths = pathsOf();
+    const env =
+      author === 'owner'
+        ? {}
+        : { FACTORY_AGENT_ROLE: 'lead', PASEO_AGENT_ID: 'live-lead' };
+    appendLines(paths, [row(99)]);
+    const before = readFileSync(paths.log, 'utf8');
+    const out = vi.fn();
+    expect(boundaryCommand(paths, offline, ['unmoved'], env, lead, out)).toBe(
+      0,
+    );
+    expect(out).toHaveBeenCalled();
+    expect(readFileSync(paths.log, 'utf8')).toBe(before);
+    expect(
+      boundaryCommand(
+        paths,
+        api(101),
+        ['unmoved', '--confirm'],
+        env,
+        lead,
+        out,
+      ),
+    ).toBe(0);
+    const event = JSON.parse(
+      readFileSync(paths.log, 'utf8').trim().split('\n').at(-1)!,
+    );
+    expect(event.fields.author).toBe(author);
+    expect(event.fields.cut).toBeUndefined();
+    expect(current(paths).subjects['issue:99'].fields.labels).toContain('hold');
+  }
+});
 
 test('a quiet upgrade keeps the entire working projection and retries are local', () => {
   const paths = pathsOf();
@@ -166,6 +277,9 @@ test('failed identification, listing and rename preserve both the log and the ac
   }
   ensureRepository(paths, api(101, [item(1, old)]), slug, now);
   const healthy = current(paths);
+  expect(() =>
+    collectRepository(paths, offline, () => true, 'example/next'),
+  ).toThrow('paused');
   expect(() => ensureRepository(paths, offline, 'example/next', now)).toThrow();
   expect(current(paths)).toEqual(healthy);
   expect(() => requireVerifiedRepository(paths, slug)).not.toThrow();

@@ -4,7 +4,7 @@
 // it. A seat is one builder: it works while either of its sessions works, else
 // it is idle while either is idle, else gone while either is gone. Time before
 // a seat's first reading is not counted.
-import type { FactoryState } from './fold.ts';
+import { reportSubjects, type FactoryState } from './fold.ts';
 
 const HOUR = 3_600_000;
 const STATES = ['working', 'idle', 'gone'] as const;
@@ -98,14 +98,16 @@ export function landedBetween(
   from: number,
   to: number,
 ): number {
-  return Object.values(state.subjects).filter((subject) => {
-    if (subject.kind !== 'pr' || subject.state !== 'landed') return false;
-    const { landed_at: landedAt } = subject.fields;
-    const at = Date.parse(
-      typeof landedAt === 'string' ? landedAt : String(subject.since),
-    );
-    return at >= from && at < to;
-  }).length;
+  return reportSubjects(state)
+    .flatMap((rows) => Object.values(rows))
+    .filter((subject) => {
+      if (subject.kind !== 'pr' || subject.state !== 'landed') return false;
+      const { landed_at: landedAt } = subject.fields;
+      const at = Date.parse(
+        typeof landedAt === 'string' ? landedAt : String(subject.since),
+      );
+      return at >= from && at < to;
+    }).length;
 }
 
 export function seatHoursReport(input: {

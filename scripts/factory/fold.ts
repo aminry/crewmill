@@ -84,7 +84,13 @@ export interface DeploymentSettings {
 }
 
 export interface FactoryState {
-  boundary?: { id: number; slug: string; cut?: string; line?: number };
+  boundary?: {
+    id: number;
+    slug: string;
+    cut?: string;
+    recorded?: string;
+    line?: number;
+  };
   archives?: {
     cut: string;
     line: number;
@@ -304,7 +310,10 @@ export function foldLines(
       (row) => line < row.line && Date.parse(event.ts) <= Date.parse(row.cut),
     );
     const target =
-      retired && /^(pr|issue|train):/.test(event.subject)
+      retired &&
+      /^(?:(?:pr|issue|train):|incident:(?:main-safety-attribution|ci-selection-miss)-)/.test(
+        event.subject,
+      )
         ? retired.archive
         : state;
     for (const reason of applyEvent(target, event, {
@@ -428,7 +437,7 @@ export function applyEvent(
       ...state.boundary,
       id,
       slug,
-      ...(cut ? { cut, line: options.line } : {}),
+      ...(cut ? { cut, recorded: event.ts, line: options.line } : {}),
     };
     return [];
   }

@@ -83,7 +83,10 @@ export const escapes: Collector = {
     const skipped = rateProblem(context.run);
     if (skipped) return { observations: [], skipped };
     const store = taskStore(context.run);
-    const cache = readCache(context.paths.root, context.state.boundary?.cut);
+    const cache = readCache(
+      context.paths.root,
+      context.state.boundary?.recorded,
+    );
     const { tasks, nextSince, complete } = store.listChanges(
       cache.since,
       ESCAPE_PAGES_PER_PASS,

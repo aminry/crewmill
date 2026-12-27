@@ -521,7 +521,7 @@ function readCache(
     const cache = JSON.parse(readFileSync(cachePath(context), 'utf8')) as Cache;
     if (
       cache.v === 1 &&
-      !expired(cachePath(context), context.state.boundary?.cut)
+      !expired(cachePath(context), context.state.boundary?.recorded)
     ) {
       // Refs from older rules can miss declarations or hold prose citations.
       // Read each open PR again; keep the agents map.

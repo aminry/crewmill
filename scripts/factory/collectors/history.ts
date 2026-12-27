@@ -167,7 +167,7 @@ export const history: Collector = {
       done?: Record<string, { issue: number; at: string }>;
     } = {};
     try {
-      if (!expired(cachePath(context), context.state.boundary?.cut))
+      if (!expired(cachePath(context), context.state.boundary?.recorded))
         cache = JSON.parse(
           readFileSync(cachePath(context), 'utf8'),
         ) as typeof cache;

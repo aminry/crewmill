@@ -1,4 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  utimesSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -505,6 +511,43 @@ describe('verifyMergifySpine', () => {
 });
 
 describe('requeueStackedDrafts end-to-end', () => {
+  test('a receipt rewritten since the move expires only when the upgrade records it', () => {
+    const previous = harness(stackedWorld());
+    const h = harness(stackedWorld());
+    const file = join(h.paths.root, 'queue-requeue.json');
+    const write = (seat = h) =>
+      requeueStackedDrafts({
+        stepConfig: TEST_STEP_CONFIG,
+        paths: seat.paths,
+        run: seat.run,
+        now: NOW,
+        write: true,
+        state: seat.state,
+        readAreas: () => TEST_AREAS,
+      });
+    expect(write(previous).failed).toBe(false);
+    expect(previous.posts).toHaveLength(2);
+    // Only the home moves. The API for the new repository has no earlier posts.
+    writeFileSync(
+      file,
+      readFileSync(join(previous.paths.root, 'queue-requeue.json')),
+    );
+    const at = (offset: number) => new Date(NOW.getTime() + offset * 60000);
+    utimesSync(file, at(-4), at(-4));
+    h.state.boundary = {
+      slug: 'example/current',
+      id: 15,
+      cut: at(-10).toISOString(),
+      recorded: at(-2).toISOString(),
+    };
+    h.posts.length = 0;
+    expect(write().failed).toBe(false);
+    expect(h.posts).toHaveLength(2);
+    utimesSync(file, at(-1), at(-1));
+    h.posts.length = 0;
+    expect(write().failed).toBe(false);
+    expect(h.posts).toHaveLength(0);
+  });
   test('requeues the innocent member once with one explanatory comment and bare requeue command', () => {
     const world = stackedWorld();
     const h = harness(world);
