@@ -922,7 +922,17 @@ function collectGithub(
 
   // Pull requests that left the open list since the last run: trains first,
   // because a landed train's bot-closed members landed with it.
-  const gone = cache.open.filter((number) => !openNow.has(number));
+  const previouslyOpen = new Set(cache.open);
+  // A move invalidates the cache. A draft first observed after the cut but
+  // closed before verification still needs its final read, even on later passes.
+  if (state.boundary?.cut) {
+    for (const [key, subject] of Object.entries(state.subjects)) {
+      if (subject.state === 'closed' || subject.state === 'landed') continue;
+      const draft = /^train:q([1-9]\d{0,6})$/.exec(key);
+      if (draft) previouslyOpen.add(Number(draft[1]));
+    }
+  }
+  const gone = [...previouslyOpen].filter((number) => !openNow.has(number));
   const landedTrains = new Set<string>();
   const closedTrains = new Set<string>();
   const vanished: {

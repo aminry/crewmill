@@ -1,3 +1,4 @@
+import { appendLines } from '../log.ts';
 import {
   enqueueReview,
   readReviews,
@@ -874,6 +875,62 @@ beforeEach(() => {
     landed: new Set(),
     waits: [],
   };
+});
+
+test('the writing merge pass isolates unverified names and never reassigns receipts on disk', () => {
+  const file = join(paths.root, 'factory-merge.json');
+  const old = 'example/before';
+  const project = { ...FACTORY, repo: PRODUCT_REPO };
+  world.repo = PRODUCT_REPO;
+  const saved = () => JSON.parse(readFileSync(file, 'utf8'));
+  const boundary = (id: number, slug: string, second: number, move = false) => {
+    const ts = `2026-12-09T12:00:0${second}Z`;
+    appendLines(paths, [
+      JSON.stringify({
+        v: 1,
+        op: 'repository',
+        subject: 'collector:repository',
+        by: 'collector:repository',
+        ts,
+        fields: { id, slug, ...(move ? { cut: ts } : {}) },
+      }),
+    ]);
+  };
+  writeFileSync(
+    file,
+    JSON.stringify({
+      repo: old,
+      held: { [old]: [42] },
+      reviewHeads: { [old]: { '42': 'previous' } },
+    }),
+  );
+  boundary(101, old, 1);
+  const before = readFileSync(file, 'utf8');
+  expect(pass({ project }).failed).toBe(true);
+  expect(readFileSync(file, 'utf8')).toBe(before);
+  expect(saved().held[PRODUCT_REPO] ?? []).toEqual([]);
+  expect(saved().held[old]).toEqual([42]);
+  boundary(101, PRODUCT_REPO, 2);
+  expect(pass({ project }).failed).toBe(false);
+  expect(saved().held[old]).toEqual([42]);
+  expect(saved().held[PRODUCT_REPO]).toBeUndefined();
+  boundary(102, 'example/after', 3, true);
+  boundary(102, PRODUCT_REPO, 4);
+  expect(pass({ project, now: '2026-12-10T15:00:00Z' }).failed).toBe(false);
+  expect(saved().held[PRODUCT_REPO] ?? []).toEqual([]);
+  boundary(103, 'example/temporary', 5, true);
+  boundary(103, PRODUCT_REPO, 6);
+  writeFileSync(
+    file,
+    JSON.stringify({
+      held: { [PRODUCT_REPO]: [42], 'example/temporary': [7] },
+    }),
+  );
+  expect(pass({ project, now: '2026-12-10T16:00:00Z' }).failed).toBe(false);
+  expect(saved().held['example/temporary']).toEqual([7]);
+  expect(saved().held[PRODUCT_REPO]).toEqual([42]);
+  // The foreign slot must never be allowed to replace the live view.
+  expect(saved().held['example/temporary']).not.toContain(42);
 });
 
 function branchHistory({

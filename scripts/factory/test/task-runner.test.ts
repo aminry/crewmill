@@ -11869,6 +11869,33 @@ describe('the soft cost limit', () => {
       expect(desk()).toHaveLength(1);
     });
 
+    test('a repository rename alone does not reset the session movement clock', () => {
+      const { t, at, desk } = moving();
+      at(NOW);
+      const book = kept(t.home);
+      const note = book.backstops![OLD]!;
+      const prior = 'example/before';
+      note.heads = { [`${prior}#4007`]: head };
+      writeFileSync(join(t.home, 'task-costs.json'), JSON.stringify(book));
+      appendLines(
+        t.deps.paths,
+        [prior, PRODUCT_REPO].map((slug, i) =>
+          JSON.stringify({
+            v: 1,
+            op: 'repository',
+            by: 'collector:repository',
+            subject: 'collector:repository',
+            fields: { slug, id: 123 },
+            ts: `2026-12-10T10:00:0${i}Z`,
+          }),
+        ),
+      );
+      Object.assign(t.state, current(t.deps.paths));
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(kept(t.home).backstops?.[OLD]?.movedAt).toBeUndefined();
+    });
+
     test('with no push since the check-in the relay goes after the usual reply wait and says so', () => {
       const { at, desk } = moving();
       at(NOW);

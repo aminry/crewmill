@@ -697,6 +697,41 @@ describe('actionable notices for an ownerless pull request', () => {
     });
   });
 
+  test.each([
+    [101, 0],
+    [102, 1],
+  ])('unowned head alerts match only the same ID (%i)', (id, count) => {
+    const t = setup({ issue: 'none' });
+    const earlier = 'example/prior';
+    for (const [index, slug] of [earlier, PRODUCT.repo].entries()) {
+      const ts = `2026-12-01T00:00:0${index}Z`;
+      expect(
+        record(
+          t.paths,
+          () => ({
+            by: 'collector:repository',
+            op: 'repository',
+            subject: 'collector:repository',
+            fields: {
+              id: index ? id : 101,
+              slug,
+              ...(index && id !== 101 ? { cut: ts } : {}),
+            },
+          }),
+          { now: () => new Date(ts) },
+        ).written,
+      ).toBe(true);
+    }
+    writeFileSync(
+      join(t.paths.root, 'unowned-pr-alerts.json'),
+      JSON.stringify({ [`${earlier}#${PR}`]: [HEAD] }),
+    );
+    expect(t.notice({ kind: 'changes', reviewer: 'G6', comment: 1234 })).toBe(
+      true,
+    );
+    expect(t.lead).toHaveLength(count);
+  });
+
   test('an unreadable alert receipt cache is retained and delivery retries', () => {
     const t = setup({ issue: 'none' });
     const file = join(t.paths.root, 'unowned-pr-alerts.json');

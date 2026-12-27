@@ -3,8 +3,16 @@ import { join } from 'node:path';
 import { readTaskCosts, taskCostsPath } from '../task-runner.ts';
 import { PRODUCT_REPO } from '../project.ts';
 import { readFactoryMerge } from '../status.ts';
-import { appendReviewArchive } from '../review-archive.ts';
-import { readAllReviews, readReviews, withReviews } from '../review-request.ts';
+import {
+  appendReviewArchive,
+  reviewArchiveMonthFile,
+} from '../review-archive.ts';
+import {
+  readAllReviews,
+  readReviews,
+  withReviews,
+  compactReviews,
+} from '../review-request.ts';
 import { readRoundGrants, writeRoundGrants } from '../review-grants.ts';
 import { pullRecords, savedRepository } from '../repository-name.ts';
 import { expect, test, vi } from 'vitest';
@@ -537,6 +545,7 @@ test('a grant, running review and recorded task head follow the repository ID ac
   expect(savedRepository(paths)(slug)).toBeUndefined();
   check(false);
   ensureRepository(paths, api(101, [item(1)]), slug, now);
+  check(false);
   ensureRepository(paths, api(101), 'example/two', now);
   writeSnapshot(paths, now);
   ensureRepository(paths, api(101), PRODUCT_REPO, now);
@@ -563,6 +572,7 @@ test('merge receipts follow a verified rename and stay out of a different reposi
   };
   writeFileSync(file, JSON.stringify(receipt));
   ensureRepository(paths, api(101), slug, now);
+  expect(readFactoryMerge(paths.root)).toBeNull();
   ensureRepository(paths, api(101), PRODUCT_REPO, now);
   expect(readFactoryMerge(paths.root)).toEqual({
     ...receipt,
@@ -571,4 +581,85 @@ test('merge receipts follow a verified rename and stay out of a different reposi
   ensureRepository(paths, api(102), 'example/next', now);
   expect(readFactoryMerge(paths.root)).toBeNull();
   expect(readFileSync(file, 'utf8')).toBe(JSON.stringify(receipt));
+});
+
+test('a name that is reused does not transfer grants or sessions of the earlier ID', () => {
+  const paths = pathsOf();
+  const oldTime = new Date('2025-02-28T12:00:00Z');
+  const newer = new Date('2025-03-02T12:00:00Z');
+  const first = '30000000-0000-4000-8000-000000000000';
+  const second = '40000000-0000-4000-8000-000000000000';
+  const target = {
+    repo: PRODUCT_REPO,
+    number: 42,
+    head: 'a'.repeat(40),
+    reviewer: 'g5' as const,
+  };
+  ensureRepository(paths, api(101), PRODUCT_REPO, oldTime);
+  const grants = [
+    {
+      ...target,
+      id: first,
+      reason: 'Another round',
+      by: 'lead:eeeeeeee',
+      grantedAt: oldTime.toISOString(),
+    },
+  ];
+  writeRoundGrants(paths, grants, oldTime);
+  const live = join(paths.root, 'review-sessions.json');
+  const active = { ...target, proofPlan: false, status: 'active', attempts: 1 };
+  writeFileSync(
+    live,
+    JSON.stringify([
+      { ...active, id: first, requestedAt: oldTime.toISOString() },
+    ]),
+  );
+  expect(readReviews(paths)).toHaveLength(1);
+  ensureRepository(paths, api(102), 'example/new', now);
+  expect(readReviews(paths)).toEqual([]);
+  ensureRepository(paths, api(102), PRODUCT_REPO, newer);
+  expect(readRoundGrants(paths)).toEqual([]);
+  expect(readReviews(paths)).toEqual([]);
+  const latest = new Date(newer.getTime() + 1000).toISOString();
+  withReviews(paths, (rows, save) => {
+    rows.push({ ...active, status: 'active', id: second, requestedAt: latest });
+    save();
+  });
+  expect(readReviews(paths).map((row) => row.id)).toEqual([second]);
+  expect(savedRepository(paths)(PRODUCT_REPO)).toBeUndefined();
+});
+
+test('compacting a renamed session retains the original archive key', () => {
+  const paths = pathsOf();
+  ensureRepository(paths, api(101), slug, now);
+  ensureRepository(paths, api(101), PRODUCT_REPO, now);
+  const at = now.toISOString();
+  const archived = {
+    repo: slug,
+    number: 42,
+    reviewer: 'g5',
+    head: 'a'.repeat(40),
+    proofPlan: false,
+    status: 'finished',
+    attempts: 1,
+    id: '50000000-0000-4000-8000-000000000000',
+    requestedAt: at,
+    archivedAt: at,
+  };
+  writeFileSync(
+    join(paths.root, 'review-sessions.json'),
+    JSON.stringify([archived]),
+  );
+  expect(
+    compactReviews(paths, new Date(now.getTime() + 1000), { olderThanMs: 0 }),
+  ).toBe(1);
+  expect(
+    readFileSync(
+      join(paths.root, reviewArchiveMonthFile(at.slice(0, 7))),
+      'utf8',
+    ),
+  ).toBe(JSON.stringify(archived) + '\n');
+  expect(
+    readAllReviews(paths, { pulls: { repo: PRODUCT_REPO, from: 42 } })[0]?.repo,
+  ).toBe(PRODUCT_REPO);
 });

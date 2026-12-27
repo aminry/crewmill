@@ -1,29 +1,30 @@
 import { existsSync } from 'node:fs';
+import { productNames } from './repository-identity.ts';
 import type { FactoryState } from './fold.ts';
 import { factoryPaths, type Paths } from './log.ts';
 import { current } from './state.ts';
 import { PRODUCT_REPO, FACTORY } from './project.ts';
 import { repositoryAfterRename } from './legacy-installation.ts';
 
-/** A later boundary for a reused name supersedes the earlier association. */
 export function repositoryName(
-  state: Pick<FactoryState, 'boundary' | 'repositoryIds'>,
+  state: Pick<FactoryState, 'boundary' | 'repositoryHistory'>,
 ) {
+  const history =
+    state.repositoryHistory ?? (state.boundary ? [state.boundary] : []);
   const configured = PRODUCT_REPO.toLowerCase();
-  const boundary = state.boundary;
-  return (saved: string) => {
-    const key = saved.toLowerCase();
-    if (boundary?.slug.toLowerCase() === key) return PRODUCT_REPO;
-    if (boundary && state.repositoryIds?.[key] !== undefined)
-      return state.repositoryIds[key] === boundary.id
-        ? PRODUCT_REPO
-        : undefined;
-    if (key === configured) return PRODUCT_REPO;
-    // A separate factory repository has its own installation-wide rename.
-    if (key === FACTORY.repo.toLowerCase()) return FACTORY.repo;
+  const known = new Set(history.map((row) => row.slug.toLowerCase()));
+  const matches = productNames(PRODUCT_REPO, history);
+  return (saved: string, at?: string) => {
+    if (matches(saved, at)) return PRODUCT_REPO;
+    if (state.boundary && saved.toLowerCase() === configured) return undefined;
     if (
-      (!boundary || FACTORY.repo !== PRODUCT_REPO) &&
-      repositoryAfterRename(FACTORY.repo, saved) === FACTORY.repo
+      state.boundary &&
+      (FACTORY.repo === PRODUCT_REPO || known.has(saved.toLowerCase()))
+    )
+      return undefined;
+    if (
+      repositoryAfterRename(FACTORY.repo, saved).toLowerCase() ===
+      FACTORY.repo.toLowerCase()
     )
       return FACTORY.repo;
     return undefined;
@@ -39,25 +40,28 @@ export function savedRepository({ root }: Pick<Paths, 'root'>) {
 export function repositoryRows<T extends { repo: string; id: string }>(
   paths: Pick<Paths, 'root'>,
   saved: T[],
+  at: (row: T) => string,
 ) {
   const resolve = savedRepository(paths);
   const rows: T[] = [];
   const inactive: T[] = [];
   const names = new Map<string, string>();
   for (const row of saved) {
-    const repo = resolve(row.repo);
+    const repo = resolve(row.repo, at(row));
     if (!repo) inactive.push(row);
     else {
       names.set(row.id, row.repo);
       rows.push({ ...row, repo });
     }
   }
+  const original = (row: T) => ({
+    ...row,
+    repo: names.get(row.id) ?? row.repo,
+  });
   return {
     rows,
-    stored: (live: readonly T[]) => [
-      ...inactive,
-      ...live.map((row) => ({ ...row, repo: names.get(row.id) ?? row.repo })),
-    ],
+    original,
+    stored: (live: readonly T[]) => [...inactive, ...live.map(original)],
   };
 }
 
@@ -73,7 +77,8 @@ export function pullRecords<T>(
     const name = repo && resolve(repo);
     if (name && number) {
       const target = `${name}#${number}`;
-      result[target] = entries[target] ?? value;
+      if (key === target || !Object.hasOwn(result, target))
+        result[target] = value;
     }
   }
   return result;

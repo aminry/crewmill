@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, test } from 'vitest';
 import type { QueuePull } from '../queue-members.ts';
 import { collect } from '../collect.ts';
 import { github } from '../collectors/github.ts';
-import { factoryPaths, type Paths } from '../log.ts';
+import { appendLines, factoryPaths, type Paths } from '../log.ts';
 import { watchLines } from '../resets/watch.ts';
 import type { Runner } from '../runner.ts';
 import { COLLECTOR_FIELDS } from '../schema.ts';
@@ -374,6 +374,39 @@ describe('a Mergify queue draft in the live collector', () => {
     pass();
     expect(subject('train:q2073')!.fields.members).toEqual([2037, 2053, 2072]);
     expect(subject('train:q2073')!.fields).not.toHaveProperty('members_error');
+  });
+
+  test('a reused draft closed before the boundary was recorded is reconciled without a cache', () => {
+    const train = 'train:q2073';
+    const set = (ts: string, state: string) =>
+      JSON.stringify({
+        v: 1,
+        ts,
+        by: 'collector:github',
+        op: 'set',
+        subject: train,
+        state,
+      });
+    appendLines(paths, [
+      set('2026-12-23T13:43:04Z', 'ci'),
+      set('2026-12-23T13:58:30Z', 'closed'),
+      set('2026-12-27T17:53:31Z', 'ci'),
+      JSON.stringify({
+        v: 1,
+        ts: '2026-12-27T18:03:31Z',
+        by: 'collector:repository',
+        op: 'repository',
+        subject: 'collector:repository',
+        fields: { id: 101, slug: PRODUCT_REPO, cut: '2026-12-23T23:34:58Z' },
+      }),
+    ]);
+    expect(subject(train)?.state).toBe('ci');
+    clock = Date.parse('2026-12-27T18:03:31Z');
+    pass({ closed: true });
+    expect(subject(train)?.state).toBe('closed');
+    calls.length = 0;
+    pass({ closed: true });
+    expect(calls.some((line) => line.endsWith('/pulls/2073'))).toBe(false);
   });
 
   test('a draft that closes hands its members back', () => {

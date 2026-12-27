@@ -1,4 +1,5 @@
-import { cuts } from './fold.ts';
+import { repositoryEvents } from './fold.ts';
+import { productNames } from './repository-identity.ts';
 // Per-model builder outcome reports by work type (role label and project-configured
 // work kind), for `crewmill models` and the weekly cost report (issue #348).
 //
@@ -127,6 +128,7 @@ interface RawPr {
 }
 
 interface ReviewRow {
+  requestedAt?: string;
   id?: string;
   repo?: string;
   number?: number;
@@ -503,7 +505,11 @@ const refusedArchive = (error: unknown) =>
  * A repository's review rows, live and archived: every archive file, since
  * whether a project has review rows at all decides how rounds are counted.
  */
-function readReviewRows(home: string, repo: string): ReviewRow[] {
+function readReviewRows(
+  home: string,
+  repo: string,
+  boundaries: ReturnType<typeof repositoryEvents>,
+): ReviewRow[] {
   const byId = new Map<string, ReviewRow>();
   const anonymous: ReviewRow[] = [];
   const ingest = (row: ReviewRow) => {
@@ -531,10 +537,9 @@ function readReviewRows(home: string, repo: string): ReviewRow[] {
   if (Array.isArray(current)) {
     for (const row of current) ingest(row);
   }
-  const targetRepo = repo.toLowerCase();
+  const matches = productNames(repo, boundaries);
   return [...byId.values(), ...anonymous].filter(
-    (row) =>
-      typeof row.repo === 'string' && row.repo.toLowerCase() === targetRepo,
+    (row) => typeof row.repo === 'string' && matches(row.repo, row.requestedAt),
   );
 }
 
@@ -708,14 +713,15 @@ export function collectProjectModelData(
   const lines = existsSync(eventsPath)
     ? readFileSync(eventsPath, 'utf8').split('\n')
     : [];
-  const partitions = cuts(lines);
+  const boundaries = repositoryEvents(lines);
+  const partitions = boundaries.filter((entry) => entry.cut !== undefined);
   // Only current numbers join the current checkout and slug-keyed review files.
   // Prefix retired numbers internally so reports can still display the original number.
   const scope = (number: string, ts?: string, position = 0) => {
     const period =
       ts &&
       partitions.find(
-        (p) => position < p.line && Date.parse(ts) <= Date.parse(p.cut),
+        (p) => position < p.line && Date.parse(ts) <= Date.parse(p.cut!),
       );
     return period ? period.line + ':' + number : number;
   };
@@ -1404,7 +1410,7 @@ export function collectProjectModelData(
   }
 
   // G5 reviews from review-sessions.json and the review archive.
-  const reviewRows = readReviewRows(home, config.product.repo);
+  const reviewRows = readReviewRows(home, config.product.repo, boundaries);
   const g5Rounds = new Map<string, number>();
   const g5Changes = new Set<string>();
   const g5Local = new Set<string>();

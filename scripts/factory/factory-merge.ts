@@ -1,4 +1,6 @@
-import { savedRepository } from './repository-name.ts';
+import type { FactoryState } from './fold.ts';
+import { current } from './state.ts';
+import { repositoryName, savedRepository } from './repository-name.ts';
 import { repositoryAfterRename } from './legacy-installation.ts';
 // `crewmill factory-merge [--write]`: a repository merges its own pull
 // requests, so nobody has to ask the lead to. Today that is
@@ -1094,6 +1096,7 @@ function onlineCiSlots(run: Runner, repo: string): CiSlotReading {
 interface MergeNames {
   repo: string;
   matches: (key: string) => boolean;
+  writes: Map<object, () => unknown>;
 }
 
 function transferredRecords<T>(
@@ -1101,34 +1104,71 @@ function transferredRecords<T>(
   names: MergeNames,
 ): Record<string, T> {
   const { repo } = names;
-  return Object.fromEntries(
-    Object.entries(from)
-      .filter(([key]) => key !== repo)
-      .map(([key, value]) => [names.matches(key) ? repo : key, value])
-      .concat(Object.hasOwn(from, repo) ? [[repo, from[repo]!]] : []),
-  );
+  const result = { ...from };
+  const key =
+    Object.hasOwn(from, repo) && names.matches(repo)
+      ? repo
+      : Object.keys(from).find(names.matches);
+  delete result[repo];
+  if (key) result[repo] = from[key]!;
+  if (key && key !== repo) {
+    names.writes.set(result, () => {
+      const stored = { ...from };
+      if (Object.hasOwn(result, repo)) stored[key] = result[repo]!;
+      else delete stored[key];
+      return stored;
+    });
+  }
+  return result;
 }
 
+/** A merge pass sees one repository. Preserve the original storage key for
+ * each PR on save. The configured name wins only if it is unambiguous. */
 function transferredWork<T>(
   from: Record<string, Record<string, T>>,
   names: MergeNames,
 ) {
   const { repo } = names;
-  const result = transferredRecords(from, names);
-  for (const [key, records] of Object.entries(from)) {
-    if (key !== repo && names.matches(key))
-      result[repo] = { ...records, ...result[repo] };
+  const keys = Object.keys(from).filter(names.matches);
+  const view: Record<string, T> = Object.create(null);
+  const owners = new Map<string, string>();
+  for (const key of keys) {
+    for (const [number, record] of Object.entries(from[key] ?? {})) {
+      if (key !== repo && owners.get(number) === repo) continue;
+      owners.set(number, key);
+      view[number] = record;
+    }
+  }
+  const result: Record<string, Record<string, T>> = { ...from };
+  delete result[repo];
+  if (keys.length) result[repo] = view;
+  if (keys.some((key) => key !== repo)) {
+    names.writes.set(result, () => {
+      const stored = { ...from };
+      for (const key of keys) stored[key] = Object.create(null);
+      for (const [number, entry] of Object.entries(result[repo] ?? {})) {
+        const key =
+          owners.get(number) ?? (names.matches(repo) ? repo : keys[0]!);
+        (stored[key] ??= {})[number] = entry;
+      }
+      return stored;
+    });
   }
   return result;
 }
 
-function readState(paths: Paths, repo = FACTORY.repo): State {
+function readState(
+  paths: Paths,
+  repo = FACTORY.repo,
+  writes: MergeNames['writes'] = new Map(),
+  resolve = savedRepository(paths),
+): State {
   const file = join(paths.root, 'factory-merge.json');
-  const resolve = savedRepository(paths);
   const names: MergeNames = {
     repo,
+    writes,
     matches: (key) =>
-      repo === PRODUCT_REPO
+      repo === PRODUCT_REPO || repo === FACTORY.repo
         ? resolve(key) === repo
         : repositoryAfterRename(repo, key) === repo,
   };
@@ -1144,7 +1184,9 @@ function readState(paths: Paths, repo = FACTORY.repo): State {
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
       said: read.said && typeof read.said === 'object' ? read.said : {},
-      ...(typeof read.repo === 'string' ? { repo } : {}),
+      ...(typeof read.repo === 'string' && names.matches(read.repo)
+        ? { repo: read.repo }
+        : {}),
       reviews:
         read.reviews && typeof read.reviews === 'object' ? read.reviews : {},
       followups:
@@ -1273,8 +1315,14 @@ export function unownedPulls(
 export function factoryLandingFor(
   paths: Paths,
   owner: string,
+  state?: FactoryState,
 ): FactoryLanding | undefined {
-  const followups = readState(paths).followups;
+  const followups = readState(
+    paths,
+    FACTORY.repo,
+    new Map(),
+    state && repositoryName(state),
+  ).followups;
   return Object.entries(followups[FACTORY.repo] ?? {})
     .flatMap(([number, job]) =>
       job.landing?.owner === owner
@@ -1314,8 +1362,14 @@ export function factoryRefusalPrompts(
   after: number,
   now: Date,
   isCurrent: (number: number, head: string) => boolean = () => true,
+  state?: FactoryState,
 ): string[] {
-  const refusals = readState(paths).refusals;
+  const refusals = readState(
+    paths,
+    FACTORY.repo,
+    new Map(),
+    state && repositoryName(state),
+  ).refusals;
   return Object.entries(refusals[FACTORY.repo] ?? {}).flatMap(
     ([number, refusal]) => {
       if (
@@ -1391,7 +1445,17 @@ export function factoryMerge(deps: MergeDeps): {
   let merged: number | null = null;
   const say = (line: string) => lines.push(`factory-merge: ${line}`);
   const stateFile = join(paths.root, 'factory-merge.json');
-  const state = readState(paths, repo);
+  const writes: MergeNames['writes'] = new Map();
+  const observed = current(paths);
+  if (
+    repo === PRODUCT_REPO &&
+    observed.boundary &&
+    observed.boundary.slug.toLowerCase() !== repo.toLowerCase()
+  ) {
+    say('waiting for collect to verify ' + repo);
+    return { lines, failed: true, merged };
+  }
+  const state = readState(paths, repo, writes, repositoryName(observed));
   const switchedOn = existsSync(join(paths.root, 'factory-merge.on'));
   // A writing pass keeps its state and paces itself; it merges only when switched on.
   const keeps = deps.write;
@@ -1405,7 +1469,11 @@ export function factoryMerge(deps: MergeDeps): {
   const save = () => {
     if (!keeps) return;
     const temp = `${stateFile}.${process.pid}.tmp`;
-    writeFileSync(temp, JSON.stringify(state), { mode: 0o600 });
+    writeFileSync(
+      temp,
+      JSON.stringify(state, (_key, value) => writes.get(value)?.() ?? value),
+      { mode: 0o600 },
+    );
     chmodSync(temp, 0o600);
     renameSync(temp, stateFile);
   };
@@ -3679,7 +3747,7 @@ export function factoryMerge(deps: MergeDeps): {
   for (const number of Object.keys(state.told))
     if (!(number in said)) delete state.told[number];
   state.said = said;
-  state.repo = repo;
+  state.repo ??= repo;
   if (merged !== null) delete state.unowned[merged];
   save();
   return { lines, failed, merged };

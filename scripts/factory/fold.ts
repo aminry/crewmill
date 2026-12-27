@@ -87,9 +87,16 @@ export interface DeploymentSettings {
   productionSmoke: boolean;
 }
 
+export interface RepositoryIdentity {
+  id: number;
+  slug: string;
+  cut?: string;
+  recorded?: string;
+}
+
 export interface FactoryState {
-  /** Most recent numeric ID for each earlier name. The latest is in boundary. */
-  repositoryIds?: Record<string, number>;
+  /** Numeric IDs and names in log order, including the boundary that opened each period. */
+  repositoryHistory?: RepositoryIdentity[];
   boundary?: {
     id: number;
     slug: string;
@@ -242,24 +249,32 @@ export interface FoldOptions {
 
 // A cut covers the old lines through the stated second. A new event
 // appended in the same second belongs to the next repository.
-export function cuts(lines: string[], offset = 0) {
-  const result: { cut: string; line: number }[] = [];
+export function repositoryEvents(lines: string[], offset = 0) {
+  const result: (RepositoryIdentity & { line: number })[] = [];
   for (let i = 0; i < lines.length; ++i) {
     const text = lines[i]!;
     if (!text.includes('collector:repository')) continue;
     try {
       const event = JSON.parse(text);
-      if (
-        event?.op === 'repository' &&
-        event.fields?.cut &&
-        !eventProblem(event, true)
-      )
-        result.push({ cut: String(event.fields.cut), line: offset + i + 1 });
+      if (event?.op === 'repository' && !eventProblem(event, true))
+        result.push({
+          id: event.fields.id,
+          slug: event.fields.slug,
+          cut: event.fields.cut,
+          recorded: event.ts,
+          line: offset + i + 1,
+        });
     } catch {
       // The ordinary replay reports malformed rows.
     }
   }
   return result;
+}
+
+export function cuts(lines: string[], offset = 0) {
+  return repositoryEvents(lines, offset).flatMap(({ cut, line }) =>
+    cut ? [{ cut, line }] : [],
+  );
 }
 
 export function reportSubjects(state?: FactoryState) {
@@ -439,9 +454,10 @@ export function applyEvent(
       slug: string;
       cut?: string;
     };
-    if (state.boundary)
-      (state.repositoryIds ??= {})[state.boundary.slug.toLowerCase()] =
-        state.boundary.id;
+    if (state.boundary) {
+      const history = (state.repositoryHistory ??= [state.boundary]);
+      history.push({ id, slug, recorded: event.ts, ...(cut ? { cut } : {}) });
+    }
     state.boundary = {
       ...state.boundary,
       id,

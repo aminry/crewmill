@@ -3905,7 +3905,7 @@ function tellDeskOfBackstops(
         issue,
         id,
         Date.parse(startedAt),
-        factoryLandingFor(deps.paths, id),
+        factoryLandingFor(deps.paths, id, state),
       )
     ) {
       if (deps.mode === 'dry') {
@@ -4272,7 +4272,7 @@ function reconcileTaskSession(
   if (inspected.Archived) return null;
   if (closedHandoff && inspected.UpdatedAt !== closedHandoff.updatedAt)
     return stays('the session changed before the closed-claim handoff');
-  const factoryLanding = factoryLandingFor(deps.paths, agent.id);
+  const factoryLanding = factoryLandingFor(deps.paths, agent.id, state);
   const created = Date.parse(inspected.CreatedAt);
   const lastDraftWake = draftWakeRecord(state, slot, agent.id);
   // A closed session with no claim answers for no pull request.
@@ -4630,7 +4630,7 @@ function reconcileTaskSession(
       again,
       Date.parse(latest.CreatedAt),
       deps.now(),
-      factoryLandingFor(deps.paths, agent.id),
+      factoryLandingFor(deps.paths, agent.id, state),
     );
     if (still.waiting !== verdict.waiting)
       return stays('the task changed before the idle action');
@@ -5237,7 +5237,7 @@ function stopOverdueTasks(
       )
         continue;
       const elapsedMs = Math.max(activeMs, 0);
-      const landing = factoryLandingFor(deps.paths, agent.id);
+      const landing = factoryLandingFor(deps.paths, agent.id, state);
       if (landing && now.getTime() - landing.at < REVERT_WINDOW_MS) continue;
       handled.add(agent.id);
       const elapsed =
@@ -5336,7 +5336,7 @@ function stopOverdueTasks(
         continue;
       if (!inspected.Archived) {
         if (!agent) continue;
-        const landing = factoryLandingFor(deps.paths, id);
+        const landing = factoryLandingFor(deps.paths, id, state);
         if (landing && now.getTime() - landing.at < REVERT_WINDOW_MS) continue;
         const idle = agent.status === 'idle' || agent.status === 'closed';
         if (!idle && waited < TASK_HARD_STOP_GRACE_MS) continue;
@@ -8080,7 +8080,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         agent,
         Date.parse(inspected.CreatedAt),
         now,
-        factoryLandingFor(deps.paths, agent.id),
+        factoryLandingFor(deps.paths, agent.id, state),
       );
       if (finish.done || finish.waiting === 'handoff') {
         clearPendingWake(agent.id);
@@ -8126,6 +8126,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
                   pull.owner === agent.id &&
                   !pull.draft,
               ) === true,
+            state,
           ),
         );
         const pulls = pullsOf(state, role, issue, agent.id);

@@ -405,6 +405,9 @@ export function readReviews(paths: Paths): ReviewRequest[] {
   return reviewQueue(paths).rows;
 }
 
+// Persist the original name on archival as well as on queue saves.
+const originalNames = new WeakMap<ReviewRequest, string>();
+
 function reviewQueue(paths: Paths) {
   let contents: string;
   try {
@@ -419,14 +422,18 @@ function reviewQueue(paths: Paths) {
   }
   const raw = JSON.parse(contents) as unknown;
   if (!Array.isArray(raw)) throw new Error('Unreadable review session state');
-  return repositoryRows(
+  const queue = repositoryRows(
     paths,
     raw.map((item) => {
       const parsed = parseReviewRow(item);
       if (!parsed) throw new Error('Unreadable review session state');
       return parsed;
     }),
+    (row) => row.requestedAt,
   );
+  for (const row of queue.rows)
+    originalNames.set(row, queue.original(row).repo);
+  return queue;
 }
 
 /** The rows read of one archive file, and how far it was read. */
@@ -449,8 +456,11 @@ function readArchived(
 ): Map<string, ArchivedRead> {
   const read = new Map<string, ArchivedRead>();
   const resolve = savedRepository(paths);
-  const sameRepo = (a: string, b: string) =>
-    resolve(a)?.toLowerCase() === b.toLowerCase();
+  const sameRepo = (a: string, b: string) => {
+    const name = resolve(a);
+    // A reused name needs the row's date. The index only has a name.
+    return name ? name.toLowerCase() === b.toLowerCase() : b === PRODUCT_REPO;
+  };
   for (const file of reviewArchiveFiles(paths.root, scope, sameRepo)) {
     const before = earlier?.get(file);
     const grown = before !== undefined && archiveFileSize(file) >= before.bytes;
@@ -459,7 +469,7 @@ function readArchived(
     for (const value of slice.values) {
       const row = parseReviewRow(value);
       if (!row) continue;
-      const repo = resolve(row.repo);
+      const repo = resolve(row.repo, row.requestedAt);
       if (!repo) continue;
       row.repo = repo;
       if (match(row)) rows.push(row);
@@ -582,7 +592,11 @@ export function compactLoadedReviews(
   }
   if (!toArchive.length) return 0;
   ensureRoot(paths);
-  appendReviewArchive(paths.root, toArchive, now, (path) =>
+  const stored = toArchive.map((row) => ({
+    ...row,
+    repo: originalNames.get(row) ?? row.repo,
+  }));
+  appendReviewArchive(paths.root, stored, now, (path) =>
     refuseRealFactoryHome(path),
   );
   const previous = [...rows];
