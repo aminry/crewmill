@@ -12,9 +12,15 @@ export function outcomeRoute(
   now: Date,
   policy: NonNullable<RoutingSettings['outcomes']> = {},
   held: Choice | null = null,
+  liveProviders: Iterable<string> = [],
 ) {
   const providers = new Map<string, number>();
   let starts = 0;
+  const countStart = (provider: string) => {
+    starts++;
+    providers.set(provider, (providers.get(provider) ?? 0) + 1);
+  };
+  for (const provider of liveProviders) if (provider) countStart(provider);
   const paths = new Set(kind.paths);
   const scores = new Map<
     string,
@@ -24,8 +30,7 @@ export function outcomeRoute(
     entry.provider + '/' + entry.model;
   for (const task of history) {
     if (!task.provider || !task.routing) continue;
-    starts++;
-    providers.set(task.provider, (providers.get(task.provider) ?? 0) + 1);
+    countStart(task.provider);
     if (
       !task.model ||
       task.cost === null ||

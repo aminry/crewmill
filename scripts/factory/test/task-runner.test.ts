@@ -128,11 +128,14 @@ vi.mock('../project.ts', async (importOriginal) => {
   };
 });
 
-function activeOutcomes(providers: Record<string, { ceilingPct: number }>) {
+function activeOutcomes(
+  providers: Record<string, { ceilingPct: number }>,
+  mode: 'on' | 'dry' = 'on',
+) {
   const previous = USAGE_POLICY.routingPolicy;
   USAGE_POLICY.routingPolicy = {
     ...previous,
-    outcomes: { mode: 'on', providers },
+    outcomes: { mode, providers },
   };
   return () => {
     if (previous === undefined) delete USAGE_POLICY.routingPolicy;
@@ -754,7 +757,18 @@ function setup(options: Options = {}) {
     ...(options.projectCaps ? { projectCaps: options.projectCaps } : {}),
     out: (line) => out.push(line),
   };
-  return { deps, state, calls, out, program, home, newTree, lines, pullBodies };
+  return {
+    deps,
+    state,
+    calls,
+    out,
+    program,
+    home,
+    newTree,
+    lines,
+    pullBodies,
+    listed,
+  };
 }
 
 const runs = (calls: string[][]) => calls.filter((call) => call[1] === 'run');
@@ -851,6 +865,149 @@ describe('starts follow project account capacity', () => {
         expect(text(t.out)).toContain(
           'every account with room projects over target',
         );
+    },
+  );
+
+  const halves = { claude: { ceilingPct: 50 }, codex: { ceilingPct: 50 } };
+
+  test.each([true, false])(
+    'charges the listed provider of a late start when its slot can adopt it (%s)',
+    (adopt) => {
+      const LATE = 'dddddddd-1111-4222-8333-444444444444';
+      const LATE_WORKSPACE = 'wks_00000000000000dd';
+      const at = (minutes: number) =>
+        new Date(Date.parse(NOW) + minutes * 60000);
+      reserveGemini();
+      const restore = activeOutcomes(halves);
+      try {
+        const t = setup({
+          events: [ready(4100, { train_priority: true }), ready(4101)],
+          cooldowns: BUILDERS.filter(
+            (role) => role !== 'backend-b' && !(adopt && role === 'backend-a'),
+          ),
+        });
+        t.deps.routes = ROUTES;
+        weeklyBudget(t.home, 40, 65);
+        appendLines(t.deps.paths, t.lines);
+        const cwd = t.newTree;
+        writeFileSync(
+          join(t.deps.paths.root, 'recycle-late-starts.json'),
+          JSON.stringify([
+            {
+              role: 'backend-a',
+              at: NOW,
+              team: PROJECT.team,
+              task: '4100',
+              cwd,
+              workspace: LATE_WORKSPACE,
+            },
+          ]),
+        );
+        const late = {
+          id: LATE,
+          name: 'late',
+          status: 'running',
+          createdAt: at(3).toISOString(),
+          cwd,
+          workspaceId: LATE_WORKSPACE,
+          labels: { team: PROJECT.team, role: 'backend-a', task: '4100' },
+          provider: adopt ? 'codex/gpt-6.2-sol' : 'claude/claude-sonnet-5-5',
+        };
+        // Either already running before its seat is considered, or
+        // visible only on the launch read after the fresh-slot check.
+        if (adopt) {
+          const run = t.deps.run;
+          let reads = 0;
+          t.deps.run = (command, args, opts) => {
+            if (
+              command === 'paseo' &&
+              args[0] === 'ls' &&
+              args.includes('--global') &&
+              text(t.out).includes('route: backend-a') &&
+              ++reads === 2
+            )
+              t.listed.push(late);
+            return run(command, args, opts);
+          };
+        } else t.listed.push(late);
+        t.deps.now = () => at(5);
+        recycle(t.deps, t.state);
+        if (adopt) {
+          expect(text(t.out)).toContain('issue 4100: claude/');
+          expect(text(t.out)).toContain('recycled backend-a: late start');
+        }
+        expect(text(t.out)).toContain(
+          'issue 4101: ' + (adopt ? 'claude/' : 'codex/'),
+        );
+        expect(runs(t.calls)).toHaveLength(1);
+      } finally {
+        restore();
+      }
+    },
+  );
+
+  test.each(['dry', 'on'] as const)(
+    'charges a confirmed first offer before comparing the second in %s routing',
+    (mode) => {
+      reserveGemini();
+      const restore = activeOutcomes(halves, mode);
+      try {
+        const t = setup({ events: backlog, maxBuilderSessions: 2 });
+        t.deps.routes = ROUTES;
+        weeklyBudget(t.home, 40, 65);
+        recycle(t.deps, t.state);
+        const lines = t.out.filter((line) =>
+          line.startsWith('route: backend-'),
+        );
+        expect(lines[0]).toContain('issue 4100: claude/');
+        expect(lines[1]).toContain('issue 4101: codex/');
+        expect(
+          runs(t.calls).map((call) => flag(call, '--provider')?.split('/')[0]),
+        ).toEqual(['claude', mode === 'on' ? 'codex' : 'claude']);
+      } finally {
+        restore();
+      }
+    },
+  );
+
+  test.each(['dry', 'on'] as const)(
+    'rebuilds shares on consecutive passes after a refused launch in %s routing',
+    (mode) => {
+      reserveGemini();
+      const restore = activeOutcomes(halves, mode);
+      try {
+        const t = setup({ events: backlog, startsPerTick: 1 });
+        t.deps.routes = ROUTES;
+        weeklyBudget(t.home, 40, 65);
+        appendLines(t.deps.paths, t.lines);
+        const run = t.deps.run;
+        t.deps.run = (command, args, opts) =>
+          command === 'paseo' && args[0] === 'run'
+            ? { code: 1, stdout: '', stderr: 'launch refused' }
+            : run(command, args, opts);
+        recycle(t.deps, t.state);
+        expect(text(t.out)).toContain('issue 4100: claude/');
+        t.deps.run = run;
+        t.deps.now = () => new Date(Date.parse(NOW) + 15 * 60000);
+        t.out.length = 0;
+        recycle(t.deps, current(t.deps.paths));
+        expect(text(t.out)).toContain('issue 4100: claude/');
+        expect(runs(t.calls)).toHaveLength(1);
+        t.listed.push({
+          id: NEW,
+          name: 'builder',
+          status: 'running',
+          labels: { team: PROJECT.team, role: 'backend-a', task: '4100' },
+          provider: flag(runs(t.calls)[0]!, '--provider'),
+          createdAt: t.deps.now().toISOString(),
+        });
+        t.deps.now = () => new Date(Date.parse(NOW) + 20 * 60000);
+        t.out.length = 0;
+        recycle(t.deps, current(t.deps.paths));
+        expect(text(t.out)).toContain('issue 4101: codex/');
+      } finally {
+        restore();
+      }
     },
   );
 
@@ -4517,6 +4674,58 @@ describe('the task runner starts nothing', () => {
     );
   });
 
+  test.each([false, true])(
+    'a transfer consumes one share even when the predecessor archive fails (%s)',
+    (archiveFails) => {
+      // Two starts can round 60% up to two, three cannot round it up to three.
+      const restore = activeOutcomes({ claude: { ceilingPct: 60 } });
+      try {
+        const t = revivalTick(['backend-b'], { archiveFails });
+        recycle(t.deps, t.state);
+        expect(runs(t.calls)).toHaveLength(2);
+        expect(text(t.out)).toContain('outcomes on issue 4100: claude/');
+      } finally {
+        restore();
+      }
+    },
+  );
+
+  test.each(['pending-archives', 'replaced'])(
+    'rebuilds a single transfer share from %s when both sessions are listed',
+    (record) => {
+      const restore = activeOutcomes({ claude: { ceilingPct: 60 } });
+      try {
+        const first = revivalTick([], {
+          events: [],
+          archiveFails: record === 'pending-archives',
+        });
+        recycle(first.deps, first.state);
+        const file = 'recycle-' + record + '.json';
+        const t = setup({
+          events: [ready(4100)],
+          sessions: [OLD, NEW].map((id) => ({
+            id,
+            role: 'backend-a',
+            status: 'running',
+            task: '4099',
+          })),
+          rows: { 'backend-a': OLD },
+          cooldowns: BUILDERS.filter((slot) => slot !== 'backend-b'),
+          archiveFails: true,
+        });
+        writeFileSync(
+          join(t.deps.paths.root, file),
+          readFileSync(join(first.deps.paths.root, file)),
+        );
+        recycle(t.deps, t.state);
+        expect(text(t.out)).toContain('outcomes on issue 4100: claude/');
+        expect(runs(t.calls)).toHaveLength(1);
+      } finally {
+        restore();
+      }
+    },
+  );
+
   test('an active policy compares a handover once in dry mode and keeps its destination', () => {
     const restore = activeOutcomes({ claude: { ceilingPct: 0 } });
     try {
@@ -5906,6 +6115,65 @@ describe('the task runner archives a finished session', () => {
     expect(text(t.out)).toContain(
       'its task is finished: it holds no claim on issue 4099 (handed back, never taken, or past its TTL)',
     );
+  });
+
+  test('an archive still visible in the list counts once through the cost book', () => {
+    const restore = activeOutcomes({ claude: { ceilingPct: 60 } });
+    try {
+      const t = setup({
+        events: [closedClaim, ready(4100)],
+        sessions: [idle()],
+        staleList: true,
+        cooldowns: BUILDERS.filter((slot) => slot !== 'backend-b'),
+      });
+      recycle(t.deps, t.state);
+      expect(archives(t.calls)).toHaveLength(1);
+      expect(text(t.out)).toContain('outcomes on issue 4100: claude/');
+      expect(runs(t.calls)).toHaveLength(1);
+    } finally {
+      restore();
+    }
+  });
+
+  test('rebuilds from an already booked archive while the listing catches up', () => {
+    const restore = activeOutcomes({ claude: { ceilingPct: 60 } });
+    try {
+      const first = setup({ events: [closedClaim], sessions: [idle()] });
+      recycle(first.deps, first.state);
+      const costs = JSON.parse(
+        readFileSync(join(first.home, 'task-costs.json'), 'utf8'),
+      ) as CostBook;
+      expect(costs.finished[OLD]?.provider).toBe('claude');
+      const t = setup({
+        costs,
+        events: [ready(4100)],
+        sessions: [idle({ status: 'running' })],
+        cooldowns: BUILDERS.filter((slot) => slot !== 'backend-b'),
+      });
+      recycle(t.deps, t.state);
+      expect(text(t.out)).toContain('outcomes on issue 4100: claude/');
+      expect(runs(t.calls)).toHaveLength(1);
+    } finally {
+      restore();
+    }
+  });
+
+  test('a simulated archive retains its share in the dry pass', () => {
+    const restore = activeOutcomes({ claude: { ceilingPct: 40 } });
+    try {
+      const t = setup({
+        mode: 'dry',
+        events: [closedClaim, ready(4100)],
+        sessions: [idle()],
+        cooldowns: BUILDERS.filter((slot) => slot !== 'backend-b'),
+      });
+      recycle(t.deps, t.state);
+      expect(text(t.out)).toContain(
+        'outcomes on issue 4100: no eligible provider within ceilings',
+      );
+    } finally {
+      restore();
+    }
   });
 
   test('then the slot gets a fresh session for the next issue in the same tick', () => {

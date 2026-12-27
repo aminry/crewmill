@@ -1737,7 +1737,7 @@ function sweepDuplicates(
   const roles = new Map<string, PaseoAgent[]>();
   // A session a refused launch made late is the role's replacement, taken
   // later in the pass (startSession): it makes no other session a duplicate.
-  const late = lateSessionIds(deps, listed);
+  const late = listedLateStarts(deps, listed);
   for (const agent of listed) {
     const role = agent.labels?.role;
     if (agent.labels?.team !== TEAM || !role || gone.has(agent.id)) continue;
@@ -2364,9 +2364,9 @@ function finishReplacement(
 function settlePendingArchives(
   deps: Deps,
   stopped: ReadonlySet<string>,
+  list: PendingArchive[],
 ): Set<string> {
   const archived = new Set<string>();
-  const list = readPendingArchives(deps);
   if (!list.length) return archived;
   const now = deps.now();
   const left: PendingArchive[] = [];
@@ -2601,7 +2601,7 @@ function startSession(
   /** The session this launch replaces, if any. */
   replaces?: string,
 ):
-  | { created: string; workspace: string }
+  | { created: string; workspace: string; provider: string }
   | 'deferred'
   | 'refused'
   | 'uncertain'
@@ -2659,7 +2659,12 @@ function startSession(
       deps.out(
         `recycled ${role}: late start ${found.id.slice(0, 8)} of its launch at ${late.at}`,
       );
-      return { created: found.id, workspace: found.workspaceId! };
+      // The retried offer may now prefer a different provider.
+      return {
+        created: found.id,
+        workspace: found.workspaceId!,
+        provider: providerModel(found.provider).provider ?? entry.provider,
+      };
     }
     const until = Date.parse(late.at) + LATE_START_GRACE_MS;
     if (!listed || deps.now().getTime() < until) {
@@ -2840,7 +2845,7 @@ function startSession(
     noStart();
     return null;
   }
-  return { created, workspace };
+  return { created, workspace, provider: entry.provider };
 }
 
 const NO_REASON = 'no reason was logged';
@@ -3062,13 +3067,13 @@ export function lateSession(
 }
 
 /** Each listed session that a refused launch made late. */
-function lateSessionIds(deps: Deps, listed: readonly PaseoAgent[]) {
-  return new Set(
-    liveLateStarts(deps).flatMap((late) => {
-      const found = lateSession(late, listed);
-      return found ? [found.id] : [];
-    }),
-  );
+function listedLateStarts(deps: Deps, listed: readonly PaseoAgent[]) {
+  const starts = new Map<string, LateStart>();
+  for (const late of liveLateStarts(deps)) {
+    const found = lateSession(late, listed);
+    if (found) starts.set(found.id, late);
+  }
+  return starts;
 }
 
 /**
@@ -3080,7 +3085,7 @@ function livePeers(
   live: readonly PaseoAgent[],
   role: string,
 ): number {
-  const late = lateSessionIds(deps, live);
+  const late = listedLateStarts(deps, live);
   return live.filter((one) => one.labels?.role === role && !late.has(one.id))
     .length;
 }
@@ -5826,6 +5831,8 @@ function runTasks(
   closedHandoffs: ReadonlyMap<string, ClosedHandoff>,
   hardStops: ReadonlySet<string>,
   book: CostBook,
+  liveProviders: Map<string, string>,
+  lateBySlot: ReadonlyMap<string, string>,
   revivalOwed: ReadonlySet<string> = new Set(),
   leftPullOpen: LeftPullOpen = leftPullReader(readPulls),
   replacedBuilders: ReadonlyMap<string, string> = new Map(),
@@ -5924,6 +5931,9 @@ function runTasks(
         deps.out('pr-priority: the pass did not finish; the next one retries');
     }
   }
+  // A dry archive leaves the cost book untouched. Keep its share live.
+  for (const id of archived)
+    if (Object.hasOwn(book.finished, id)) liveProviders.delete(id);
   if (results.includes('done')) regenerateRoster(deps);
   // The issue each listed session is on: the one it claimed, else the one it
   // was started for, so no other slot is started for it. A session this pass
@@ -6330,7 +6340,12 @@ function runTasks(
       continue;
     }
     const route = startEntry(deps, slot, router, deps.now(), inactiveRoles, {
-      builder: { issue, state, book },
+      builder: {
+        issue,
+        state,
+        book,
+        liveProviders: withoutSession(liveProviders, lateBySlot.get(slot)),
+      },
       second: pick.second,
     });
     if (!route) continue;
@@ -6497,6 +6512,7 @@ function runTasks(
           : `DRY: would start a fresh ${slot} session for issue ${issue}, open a workspace (${runtimeOf(deps).describe({ kind: 'workspace.create', spec: taskWorkspaceSpec(slot, issue, deps.checkout, now, (workspaceProject(deps) ?? { id: projectIdOf(deps) }).id) })}) and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`,
       );
       started.set(slot, null);
+      liveProviders.set(slot, entry.provider);
       reserved.add(issue);
       results.push('dry');
       continue;
@@ -6628,6 +6644,7 @@ function runTasks(
     }
     const { created } = launch;
     started.set(slot, created);
+    liveProviders.set(created, launch.provider);
     noteRoute(deps, router, slot, route);
     reserved.add(issue);
     delete sightings[slot];
@@ -6705,7 +6722,12 @@ function startEntry(
     logRoute = true,
   }: {
     logRoute?: boolean;
-    builder?: { issue: string; state: FactoryState; book: CostBook };
+    builder?: {
+      issue: string;
+      state: FactoryState;
+      book: CostBook;
+      liveProviders: ReadonlyMap<string, string>;
+    };
     second?: boolean;
   } = {},
 ): (Route & { entry: Entry }) | null {
@@ -6747,6 +6769,7 @@ function startEntry(
       builder.issue,
       builder.state,
       builder.book,
+      builder.liveProviders,
       now,
     );
     if (!recommendation.entry) {
@@ -6760,6 +6783,15 @@ function startEntry(
   return route;
 }
 
+// An adoption or transfer fills the same seat. Compare the offer without
+// its current start, keeping that start for other seats if the offer fails.
+function withoutSession(providers: ReadonlyMap<string, string>, id?: string) {
+  if (!id) return providers;
+  const others = new Map(providers);
+  others.delete(id);
+  return others;
+}
+
 function builderOutcome(
   route: Route & { entry: Entry },
   router: Router,
@@ -6767,6 +6799,7 @@ function builderOutcome(
   issue: string,
   state: FactoryState,
   book: CostBook,
+  liveProviders: ReadonlyMap<string, string>,
   now: Date,
   policy = router.policy.outcomes,
 ) {
@@ -6799,6 +6832,7 @@ function builderOutcome(
     now,
     policy,
     router.choice(role),
+    liveProviders.values(),
   );
 }
 
@@ -7521,8 +7555,12 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   // An archive an earlier pass left pending is settled first, before the
   // session list is judged: a half-done replacement (the roster still naming
   // the old session) is what its owed steps finish.
+  // A failed retry may retire the pending record during settlement.
+  const pendingArchives = readPendingArchives(deps);
   const settled =
-    deps.mode === 'on' ? settlePendingArchives(deps, stopped) : new Set();
+    deps.mode === 'on'
+      ? settlePendingArchives(deps, stopped, pendingArchives)
+      : new Set();
   const found = discover(deps);
   if (typeof found === 'string') {
     deps.out(`DOUBT: ${found}: nothing is done this tick`);
@@ -7542,9 +7580,9 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   // A session a refused launch made late is not a seat of its own yet: the
   // seat it was launched for takes it as its replacement (startSession), so
   // that seat's claim and pull request move to it as in any recycle.
-  const lateIds = lateSessionIds(deps, eligible);
+  const late = listedLateStarts(deps, eligible);
   const listed = eligible.filter(
-    (agent) => !swept.has(agent.id) && !lateIds.has(agent.id),
+    (agent) => !swept.has(agent.id) && !late.has(agent.id),
   );
   const live = listed.filter(
     (agent) => agent.labels?.team === TEAM && agent.status !== 'closed',
@@ -7862,6 +7900,36 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     leftPullOpen,
   );
   if (hardStops.result) return hardStops.result;
+  // Rebuild from this project's listing each tick. A finished session can
+  // still be visible while its archive propagates. Count its cost row only.
+  const liveProviders = new Map<string, string>();
+  const transfers = readReplaced(deps);
+  for (const pending of pendingArchives) {
+    if (pending.kind === 'session' && pending.owed)
+      transfers.push({
+        old: pending.id,
+        next: pending.owed.next,
+        at: pending.at,
+      });
+  }
+  // Late starts already run, even when their slot cannot adopt them yet.
+  const lateBySlot = new Map<string, string>();
+  for (const [id, start] of late) {
+    lateBySlot.set(start.role, id);
+    if (start.replaces)
+      transfers.push({ old: start.replaces, next: id, at: start.at });
+  }
+  for (const agent of eligible) {
+    if (
+      swept.has(agent.id) ||
+      !builderSession(agent) ||
+      Object.hasOwn(book.finished, agent.id) ||
+      newestSuccessor(transfers, agent.id, eligible)
+    )
+      continue;
+    const { provider } = providerModel(agent.provider);
+    if (provider) liveProviders.set(agent.id, provider);
+  }
   const replacedBuilders = new Map<string, string>();
   const replacedArchived = new Set<string>();
   const dryReplaced = new Set<string>();
@@ -8440,7 +8508,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     // but not one a refused launch of the role made late: that one is the
     // replacement startSession takes.
     const fresh = listSessions(deps);
-    const late = fresh ? lateSessionIds(deps, fresh) : new Set<string>();
+    const late = fresh ? listedLateStarts(deps, fresh) : new Set<string>();
     const duplicate = fresh
       ? spawnRefusal(
           fresh.filter((one) => !late.has(one.id)),
@@ -8519,6 +8587,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         taskIssue,
         state,
         book,
+        withoutSession(liveProviders, lateBySlot.get(role) ?? agent.id),
         now,
         {
           ...router.policy.outcomes,
@@ -8567,7 +8636,10 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       deps.out(
         `DRY: would archive ${agent.id.slice(0, 8)}, open a workspace (${runtimeOf(deps).describe({ kind: 'workspace.create', spec: workspaceSpec(role, inspected.Cwd, (workspaceProject(deps) ?? { id: projectIdOf(deps) }).id) })}) and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`,
       );
-      if (slot) dryReplaced.add(agent.id);
+      if (slot) {
+        dryReplaced.add(agent.id);
+        liveProviders.set(agent.id, entry.provider);
+      }
       results.push('dry');
       continue;
     }
@@ -8657,6 +8729,9 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       `recycled ${role}: ${agent.id.slice(0, 8)} to ${created.slice(0, 8)}${archived.code === 0 ? '' : ' (archive of the old one pending: the next pass checks it again)'}`,
     );
     if (slot) {
+      // A transfer supersedes the old start even if its archive needs a retry.
+      liveProviders.delete(agent.id);
+      liveProviders.set(created, started.provider);
       replacedBuilders.set(role, created);
       if (archived.code === 0) replacedArchived.add(agent.id);
       replacements.push({
@@ -8706,6 +8781,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     closedHandoffs,
     hardStops.handled,
     book,
+    liveProviders,
+    lateBySlot,
     revivalOwed,
     leftPullOpen,
     replacedBuilders,
