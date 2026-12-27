@@ -1532,6 +1532,7 @@ describe('standalone workspaces', () => {
         expect(t.store.read(id).status).not.toBe('archived');
         runtime.archive(id, { force: true });
         runtime.archive(id);
+        expect(() => runtime.delete(id)).toThrow(/running turn 1/);
         expect(() => runtime.workspace.archive(tree.id!)).toThrow(
           /used by session/,
         );

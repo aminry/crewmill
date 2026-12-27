@@ -437,9 +437,10 @@ export function createSessionStore(options: SessionStoreOptions) {
         lockPath(id),
         () => {
           const record = store.read(id);
-          if (record.status !== 'archived' || store.activeTurn(record))
+          const active = store.activeTurn(record);
+          if (record.status !== 'archived' || active !== undefined)
             throw new RuntimeError(
-              `session ${id} is ${record.turn ? `running turn ${record.turn.n}` : record.status}; only an archived session whose turn has ended is deleted`,
+              `session ${id} is ${active !== undefined ? `running turn ${active}` : record.status}; only an archived session whose turn has ended is deleted`,
               { reason: 'invalid-shape' },
             );
           rmSync(folder(id), { recursive: true, force: true });
