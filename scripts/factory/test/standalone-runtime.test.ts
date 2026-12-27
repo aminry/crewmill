@@ -2251,6 +2251,71 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
     );
   });
 
+  test('a host whose every signal fails still meets the kill grace, and its stop key waits for an answer', () => {
+    const t = setup();
+    const [stuck, other] = placeTwo(t);
+    let now = new Date();
+    const lines: string[] = [];
+    let answer: unknown = 'not an answer';
+    const supervisor = new Supervisor({
+      home: t.home,
+      now: () => now,
+      say: (line) => lines.push(line),
+      stopGraceMs: 10_000,
+      remoteCall: () => (request) => {
+        switch (request.op) {
+          case 'hello':
+            return { version: 1, home: t.work };
+          case 'start':
+            return { pid: 100 };
+          case 'batch':
+            return request.turns.map((cursor) => ({
+              ...cursor,
+              data: {
+                running: true,
+                output: '',
+                stderr: '',
+                outputSize: cursor.output,
+                stderrSize: cursor.stderr,
+              },
+            }));
+          case 'signal':
+            return answer;
+        }
+        throw Error('unexpected request');
+      },
+    });
+    supervisor.tick();
+    const deadline = Date.parse(t.store.read(stuck).turn!.deadline);
+    now = new Date(deadline);
+    supervisor.tick();
+    expect(t.store.read(stuck).turn?.stopping?.at).toBe(now.toISOString());
+    now = new Date(deadline + 10_000);
+    supervisor.tick();
+    expect(t.store.read(stuck).turn?.stopping?.killedAt).toBe(
+      now.toISOString(),
+    );
+    expect(
+      lines.filter((line) => line.includes('invalid signal answer')),
+    ).toEqual([
+      `session ${stuck} on host build-1: SIGTERM to turn 1 failed: invalid signal answer`,
+      `session ${stuck} on host build-1: SIGKILL to turn 1 failed: invalid signal answer`,
+    ]);
+    now = new Date(deadline + 70_000);
+    supervisor.tick();
+    expect(t.store.read(stuck)).toMatchObject({
+      pendingStop: 1,
+      held: 'turn 1 still ran on host build-1 60 seconds after SIGKILL: stopped waiting for it',
+    });
+    expect(t.store.read(other).turn?.n).toBe(1);
+    // A malformed answer to the stop key keeps it.
+    supervisor.tick();
+    expect(t.store.read(stuck).pendingStop).toBe(1);
+    answer = { pid: 100, running: false };
+    supervisor.tick();
+    expect(t.store.read(stuck).pendingStop).toBeUndefined();
+  });
+
   test('an endless full stream stops at its cap with what arrived kept, and the runner kills it through the stop key', async () => {
     const t = setup();
     const [endless, other] = placeTwo(t);

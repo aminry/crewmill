@@ -592,7 +592,7 @@ export class Supervisor {
     why: NonNullable<ActiveTurn['stopping']>['why'],
   ): SessionRecord {
     const turn = record.turn!;
-    this.hosts.get(hostOf(record))!.signal(this.turnRef(record), 'SIGTERM');
+    this.signalTurn(record, 'SIGTERM');
     this.store.log(
       record.id,
       `turn ${turn.n}: ${why}, SIGTERM to its process group and the processes below it`,
@@ -611,6 +611,27 @@ export class Supervisor {
   }
 
   /**
+   * Signal a running turn through its host. A remote host's failed or
+   * malformed answer does not stop the stop: the grace periods run from the
+   * attempt, so a host that answers no signal still meets the kill grace,
+   * and its key then keeps getting SIGKILL (`pendingStop`).
+   */
+  private signalTurn(record: SessionRecord, signal: 'SIGTERM' | 'SIGKILL') {
+    const host = this.hosts.get(hostOf(record))!;
+    if (host === this.host) {
+      host.signal(this.turnRef(record), signal);
+      return;
+    }
+    try {
+      host.signal(this.turnRef(record), signal);
+    } catch (error) {
+      this.say(
+        `session ${record.id} on host ${host.name}: ${signal} to turn ${record.turn!.n} failed: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  /**
    * Check a running turn, by whether its host says its CLI still runs: end it
    * when its CLI is gone, stop it when it must stop.
    */
@@ -624,7 +645,7 @@ export class Supervisor {
         now - Date.parse(turn.stopping.at) >= this.stopGraceMs &&
         !this.killed.has(key)
       ) {
-        this.hosts.get(hostOf(record))!.signal(this.turnRef(record), 'SIGKILL');
+        this.signalTurn(record, 'SIGKILL');
         this.killed.add(key);
         this.store.log(
           record.id,
