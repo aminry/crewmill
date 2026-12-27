@@ -20,7 +20,7 @@ export function outcomeRoute(
     starts++;
     providers.set(provider, (providers.get(provider) ?? 0) + 1);
   };
-  for (const provider of liveProviders) countStart(provider);
+  for (const provider of liveProviders) if (provider) countStart(provider);
   const paths = new Set(kind.paths);
   const scores = new Map<
     string,
