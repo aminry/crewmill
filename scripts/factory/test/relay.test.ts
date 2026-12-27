@@ -86,7 +86,14 @@ afterEach(async () => {
   await Promise.all(relays.splice(0).map((relay) => relay.drain()));
 });
 
-function setup(options: { timeoutMs?: number; perSession?: number } = {}) {
+function setup(
+  options: Partial<
+    Pick<
+      ConstructorParameters<typeof Relay>[0],
+      'timeoutMs' | 'perSession' | 'programs'
+    >
+  > = {},
+) {
   // A short home: the relay's sockets are in it, and a Unix socket's name
   // is at most 103 bytes.
   const root = realpathSync(testTempDir('r-'));
@@ -573,6 +580,37 @@ describe('the command relay', () => {
     expect(lines[2]).toContain('"--body-file","<file 12 bytes>"');
     expect(lines[3]).toContain(
       'command=crewmill args=["verdict","o/r#1","--as","g6","APPROVE","--body-file","<file 12 bytes>"] refused="crewmill verdict is not for a builder session"',
+    );
+  });
+
+  test('refuses an argument with a NUL byte, and logs a command it could not start', async () => {
+    const t = setup({
+      programs: { crewmill: [''], 'crewmill-task': [''], gh: [''] },
+    });
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { id, token } = t.session('b1');
+    const socket = relaySocket(t.home, 'b1');
+    const nul = await rawRequest(socket, {
+      version: RELAY_PROTOCOL,
+      token,
+      command: 'gh',
+      args: ['issue', 'view', '4\0'],
+    });
+    expect(nul.refused).toBe('an argument holds a NUL byte');
+    // spawn throws for a program it cannot take: the answer and the log say so.
+    const failed = await rawRequest(socket, {
+      version: RELAY_PROTOCOL,
+      token,
+      command: 'gh',
+      args: ['issue', 'view', '4'],
+    });
+    expect(failed.refused).toMatch(/^the relay failed: /);
+    const lines = t.log();
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('refused="an argument holds a NUL byte"');
+    expect(lines[1]).toContain(
+      `host=b1 session=${id} command=gh args=["issue","view","4"] failed=`,
     );
   });
 

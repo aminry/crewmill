@@ -78,10 +78,29 @@ describe('gh', () => {
     // And reads of the same places.
     ['GET', 'repos/owner/repo/actions/secrets'],
     ['GET', 'repos/owner/repo/hooks'],
+    // A segment in another case.
+    ['GET', 'repos/owner/repo/Keys'],
+    ['POST', 'user/GPG_KEYS'],
   ])('refuses gh api %s %s as a credential call', (method, path) => {
     expect(
       refusal('gh', ['api', '-X', method, path, '-f', 'title=x']),
     ).toContain(CREDENTIAL);
+  });
+
+  test('refuses an escape in a gh api path, which GitHub would decode past the segment checks', () => {
+    for (const path of [
+      'repos/owner/repo/key%73',
+      'repos/owner/repo/actions/secret%73',
+      'repos/owner/repo/%2e%2e/%2e%2e/user/keys',
+      'repos/owner/repo%2Fhooks',
+    ])
+      expect(refusal('gh', ['api', path]), path).toMatch(
+        /takes a path on the API/,
+      );
+    // An escape in the query string is a value, not a path.
+    expect(
+      refusal('gh', ['api', 'search/issues?q=is%3Apr+repo%3Ao%2Fr']),
+    ).toBeNull();
   });
 
   test("refuses an option off a form's allow-list, and combined short options", () => {

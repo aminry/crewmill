@@ -782,12 +782,15 @@ function apiRefusal(
   files: FileContents,
 ): string | null {
   const endpoint = parsed.positionals[0]!.replace(/^\//, '');
+  const path = endpoint.split('?')[0]!;
+  // No escape in the path: GitHub decodes one, so `key%73` would be `keys`
+  // past the segment checks below. A query string may hold them.
   if (
     /:\/\/|\.\.|\/\/|\\/.test(endpoint) ||
-    !/^[\w.{}/?&=%+,:@~-]+$/.test(endpoint)
+    !/^[\w.{}/?&=%+,:@~-]+$/.test(endpoint) ||
+    path.includes('%')
   )
     return `gh api takes a path on the API, not ${JSON.stringify(endpoint)}`;
-  const path = endpoint.split('?')[0]!;
   const fields = [
     ...(parsed.options.get('field') ?? []),
     ...(parsed.options.get('raw-field') ?? []),
@@ -803,7 +806,11 @@ function apiRefusal(
   const given = parsed.options.get('method')?.[0]?.toUpperCase();
   const input = parsed.files[0];
   const method = given ?? (fields.length || input ? 'POST' : 'GET');
-  if (path.split('/').some((segment) => CREDENTIAL_SEGMENTS.has(segment)))
+  if (
+    path
+      .split('/')
+      .some((segment) => CREDENTIAL_SEGMENTS.has(segment.toLowerCase()))
+  )
     return `gh api ${path}: ${CREDENTIAL}`;
   if (path === 'graphql') {
     if (method !== 'POST') return 'gh api graphql is a POST';

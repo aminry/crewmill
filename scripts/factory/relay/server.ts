@@ -220,6 +220,8 @@ function readRequest(raw: unknown):
     !request.args.every((arg) => typeof arg === 'string')
   )
     return 'the arguments are not a list of strings';
+  if (request.args.some((arg) => (arg as string).includes('\0')))
+    return 'an argument holds a NUL byte';
   const stdin =
     request.stdin === undefined
       ? Buffer.alloc(0)
@@ -649,6 +651,16 @@ export class Relay {
         started,
       });
       return result;
+    } catch (error) {
+      this.log({
+        host,
+        session: record.id,
+        command,
+        args: shown,
+        outcome: `failed=${JSON.stringify(String(error))}`,
+        started,
+      });
+      throw error;
     } finally {
       rmSync(dir, { recursive: true, force: true });
       const left = (this.running.get(record.id) ?? 1) - 1;
