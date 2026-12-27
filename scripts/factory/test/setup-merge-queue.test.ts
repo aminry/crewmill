@@ -1,5 +1,4 @@
 import { writeFileSync } from 'node:fs';
-import { projectFixture } from './project-fixture.ts';
 import { setupStatePath } from '../setup/state-file.ts';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -45,6 +44,9 @@ import {
   passkeyApply,
   withDashboard,
 } from './setup-passkey.ts';
+
+import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
+import { loadSetupState } from '../setup/state-file.ts';
 
 const REPO = 'acme/shop';
 const ACTIONS = 15368;
@@ -513,6 +515,7 @@ function mockGitHub(options: MockOptions = {}) {
         return fail(403, 'Resource not accessible by integration');
     }
 
+    if (target === 'repos/acme/other' && method === 'GET') return fail(404);
     if (rest === '' && method === 'GET')
       return ok({
         full_name: REPO,
@@ -1396,6 +1399,43 @@ describe('the merge-queue step', () => {
       reason:
         "Mergify already lands this repository's pull requests; switching freezes and drains its queue first",
     });
+  });
+
+  test('only merge-queue scopes preview and apply before reading a resumed engine', async () => {
+    const gh = mockGitHub();
+    const checkout = join(testTempDir('queue-resume-'), 'product');
+    const h = harness(gh, { checkout, interactive: true, typed: ['none'] });
+    const only = 'merge-queue';
+    expect(await runSetup(h.deps, options({ only }))).toBe(0);
+    const first = loadSetupState(h.home);
+    expect(first.answers).toMatchObject({ repo: REPO, mergeQueue: 'none' });
+    const resume = options({ only, answers: {} });
+    expect(await runSetup(h.deps, resume)).toBe(0);
+    h.out.length = 0;
+    expect(
+      await runSetup(h.deps, {
+        ...resume,
+        answers: { repo: 'acme/other' },
+        planJson: true,
+      }),
+    ).toBe(0);
+    expect(JSON.parse(h.out.join('\n')).answers).toEqual({
+      repo: 'acme/other',
+    });
+    projectFixture(
+      checkout,
+      defaultProjectYaml().replace('repo: acme/shop', 'repo: acme/other'),
+    );
+    gh.reads.length = 0;
+    h.out.length = 0;
+    expect(await runSetup(h.deps, { ...resume, planJson: true })).toBe(0);
+    expect(JSON.parse(h.out.join('\n')).answers).toEqual({});
+    expect(loadSetupState(h.home)).toEqual(first);
+    expect(await runSetup(h.deps, resume)).toBe(1);
+    expect(await runDoctorSteps(h.deps)).toBe(1);
+    expect(gh.reads.flat()).toContain('repos/acme/other');
+    expect(gh.reads.flat().join(' ')).not.toContain(REPO);
+    expect(gh.writes).toEqual([]);
   });
 
   test('none: plans nothing on a starter project and checks the ruleset', async () => {

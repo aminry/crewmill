@@ -27,6 +27,8 @@ export interface SetupState {
    * its time and the owner's words; kept after use, for the record.
    */
   approvals: OwnerApproval[];
+  /** The selected product path while onboarding before the clone exists. */
+  pendingCheckout?: string;
   updatedAt?: string;
 }
 
@@ -77,6 +79,9 @@ export function loadSetupState(home: string): SetupState {
     );
   return {
     version: 1,
+    ...(typeof state.pendingCheckout === 'string'
+      ? { pendingCheckout: state.pendingCheckout }
+      : {}),
     answers: { ...state.answers },
     completed: [...state.completed],
     // A state written before approvals were recorded has none.
