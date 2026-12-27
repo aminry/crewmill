@@ -2823,11 +2823,16 @@ if (args[0] === 'ls') {
     });
   }, 180_000);
   test.each([
-    ['past its deadline', false],
-    ['the check-in found silent, at once', true],
+    ['past its deadline', false, {}],
+    [
+      'past its deadline with fresh starts paused',
+      false,
+      { task: { startWaves: [] } },
+    ],
+    ['the check-in found silent, at once', true, {}],
   ])(
     'a CHANGES fix of a live owner %s is taken from it for an idle seat: the owner is told to stop first, then the hand-off is recorded',
-    (_, silent) => {
+    (_, silent, room) => {
       const verdict = {
         head: HEAD,
         reviewer: 'G5',
@@ -2879,7 +2884,7 @@ if (args[0] === 'ls') {
           },
         ],
         // A silent owner is idle: one in a turn is at work.
-        { issues: [5], status: silent ? 'idle' : 'running' },
+        { issues: [5], ...room, status: silent ? 'idle' : 'running' },
       );
       if (silent)
         // The check-in's record of its owner: woken, and silent since.
@@ -2946,11 +2951,6 @@ if (args[0] === 'ls') {
       "the installation's cap with its review reserve",
       { env: { FACTORY_INSTALLATION_MAX_SESSIONS: '2' } },
       "1 sessions run in all projects (1 builder, 0 review, reserving 1 for reviews), the installation's cap is 2 builder and review sessions (crewmill project cap)",
-    ],
-    [
-      'fresh starts paused',
-      { task: { startWaves: [] } },
-      'issue 5 gets no fresh start: task.startWaves is empty, so no fresh task session starts',
     ],
   ] as const)(
     'with no room for the task runner to start an idle seat (%s), a live owner past its deadline keeps its fix and the lead hears',
