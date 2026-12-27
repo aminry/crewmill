@@ -129,7 +129,7 @@ function Brand({ config }: { config: PageConfig }) {
           stroke-width="3"
         />
       </svg>
-      <span class="name">{config.product}</span>
+      <span class="name">{config.project ?? config.product}</span>
       <span class="room">Factory</span>
     </a>
   );

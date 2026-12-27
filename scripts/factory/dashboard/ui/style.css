@@ -1268,6 +1268,8 @@ h1 {
   font-size: 13px;
 }
 .stream .what small {
+  display: block;
+  margin-top: 4px;
   color: var(--faint);
   font-size: 12px;
 }
