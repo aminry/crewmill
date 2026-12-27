@@ -342,7 +342,12 @@ const TERMINAL_STATUSES = new Set<ReviewRequest['status']>([
   'failed',
 ]);
 
-function parseReviewRow(raw: unknown): ReviewRequest | undefined {
+// A normal project process accepts just its own two repositories. The
+// installation sweep supplies the registry because it reads every archive.
+export function parseReviewRow(
+  raw: unknown,
+  installationRepos?: ReadonlySet<string>,
+): ReviewRequest | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const row = raw as ReviewRequest;
   if (typeof row.repo !== 'string') return undefined;
@@ -350,7 +355,10 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
   if (
     typeof row.id !== 'string' ||
     !UUID.test(row.id) ||
-    ![FACTORY.repo, PRODUCT_REPO].includes(repo) ||
+    !(
+      [FACTORY.repo, PRODUCT_REPO].includes(repo) ||
+      installationRepos?.has(repo.toLowerCase())
+    ) ||
     !Number.isSafeInteger(row.number) ||
     row.number < 1 ||
     !['g5', 'g6'].includes(row.reviewer) ||

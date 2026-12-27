@@ -233,7 +233,11 @@ export interface ArchiveSlice {
  * concurrent append caught mid-line is never read as a row. A missing file
  * reads as empty; anything but a regular file is refused.
  */
-export function readArchiveSlice(file: string, offset = 0): ArchiveSlice {
+export function readArchiveSlice(
+  file: string,
+  offset = 0,
+  onDamage?: (line: number) => void,
+): ArchiveSlice {
   let fd: number | undefined;
   try {
     fd = openSync(
@@ -257,14 +261,17 @@ export function readArchiveSlice(file: string, offset = 0): ArchiveSlice {
     if (lastNewline < 0)
       return { values: [], bytes: start, size: start + total };
     const values: unknown[] = [];
+    let lineNumber = 0;
     for (const line of slice
       .subarray(0, lastNewline)
       .toString('utf8')
       .split('\n')) {
+      lineNumber++;
       if (!line) continue;
       try {
         values.push(JSON.parse(line));
       } catch {
+        onDamage?.(lineNumber);
         // A writer stopped mid-line leaves one malformed line; skip it.
       }
     }

@@ -54,8 +54,8 @@ const legacyName = (name: string) =>
   name.startsWith(TASK_PROJECT.prefix + '-') ||
   LEGACY_ROLES.some((pattern) => pattern.test(name));
 
-import { readAllReviews } from './review-request.ts';
-import { factoryPaths } from './log.ts';
+import { sweepReviews } from './sweep-reviews.ts';
+import { UUID } from './review-request.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';
 import { CommitProof, checkoutProblem } from './sweep-checkout.ts';
 
@@ -441,35 +441,13 @@ export function sweep(deps: SweepDeps): SweepResult {
   for (const repo of [deps.repo, ...(deps.protectedRepos ?? [])])
     projects.add(repo);
 
-  // A name alone cannot turn somebody's notes into a retired review.
-  const reviews = new Map<string, boolean | undefined>();
-  if (all.some((one) => one.name.startsWith('review-'))) {
-    for (const home of new Set([
-      deps.paths.root,
-      ...(deps.projects ?? []).map((one) => one.home),
-    ])) {
-      try {
-        for (const row of readAllReviews(
-          factoryPaths({ FACTORY_HOME: home }),
-        )) {
-          const name = 'review-' + row.id;
-          const archived =
-            Number.isFinite(Date.parse(row.archivedAt ?? '')) &&
-            ['finished', 'stale', 'failed'].includes(row.status);
-          const verdict =
-            row.verdict &&
-            ['APPROVE', 'CHANGES', 'WITHDRAWN'].includes(row.verdict.word);
-          reviews.set(
-            name,
-            reviews.has(name) || !archived ? false : verdict ? true : undefined,
-          );
-        }
-      } catch {
-        reviews.clear();
-        break;
-      }
-    }
-  }
+  const reviews = all.some((one) => one.name.startsWith('review-'))
+    ? sweepReviews(
+        new Set([deps.paths.root, ...(deps.projects ?? []).map((p) => p.home)]),
+        projects,
+        deps.out,
+      )
+    : () => undefined;
   const inspect = (dir: string, limit = Date.now() + 60_000) =>
     checkoutProblem(deps.run, dir, deps.root, projects, proof, limit);
   const pending: Folder[] = [];
@@ -498,8 +476,15 @@ export function sweep(deps: SweepDeps): SweepResult {
       record(folder, { keep: 'listing still within dry day' });
       continue;
     }
-    const review = reviews.get(folder.name);
-    if (review === false) {
+    const review = reviews(folder.name, proof);
+    if (
+      review === 'unavailable' &&
+      UUID.test(folder.name.slice('review-'.length))
+    ) {
+      record(folder, { keep: 'review verdict or archive unavailable' });
+      continue;
+    }
+    if (review === 'live') {
       record(folder, { keep: 'review has not finished and archived' });
       continue;
     }
@@ -513,7 +498,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       evidence,
       folder,
       (dir) => {
-        if (folder.name.startsWith('review-') && !reviews.has(folder.name))
+        if (review === 'unavailable')
           return 'review verdict or archive unavailable';
         if (remaining <= 0 || Date.now() >= deadline) {
           if (fresh) return 'folder exceeds checkout budget';
@@ -537,26 +522,27 @@ export function sweep(deps: SweepDeps): SweepResult {
         needsRemote = true;
         return;
       },
-      review === true,
+      review === 'verified' || review === 'pending',
       until,
     );
     if ('keep' in tree && tree.keep === 'folder exceeds time limit' && !fresh) {
       queue.push(folder.name);
       record(folder, { keep: 'checkout deferred to next pass' });
-    } else if (!('keep' in tree) && needsRemote) pending.push(folder);
+    } else if (!('keep' in tree) && (needsRemote || review === 'pending'))
+      pending.push(folder);
     else record(folder, tree);
   }
   proof.resolve();
   for (const folder of pending)
     record(
       folder,
-      proof.saved.size
+      proof.saved.size || proof.retired.size
         ? judge(
             deps,
             evidence,
             folder,
             inspect,
-            reviews.get(folder.name) === true,
+            reviews(folder.name, proof) === 'verified',
           )
         : { keep: 'commit unconfirmed' },
     );
@@ -702,7 +688,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       again,
       one,
       inspect,
-      reviews.get(one.name) === true,
+      reviews(one.name, proof) === 'verified',
     );
     if ('keep' in tree) {
       kept.set(one.path, tree.keep);

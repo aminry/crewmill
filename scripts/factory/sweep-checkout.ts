@@ -42,8 +42,27 @@ export class CommitProof {
     return false;
   }
 
+  // Resolve a missing verdict only for a recorded, archived session.
+  // Include it in the same metered request as independent commit tips.
+  private readonly pulls = new Map<string, Set<string>>();
+  retired = new Set<string>();
+  pull(repo: string, number: number, head: string) {
+    if (
+      !validRepository(repo) ||
+      !Number.isSafeInteger(number) ||
+      number <= 0 ||
+      !sha.test(head)
+    )
+      return false;
+    const key = repo.toLowerCase() + ':' + number;
+    if (this.retired.has(key + ':' + head)) return true;
+    const heads = this.pulls.get(key) ?? new Set<string>();
+    heads.add(head);
+    this.pulls.set(key, heads);
+    return false;
+  }
   resolve() {
-    if (!this.pending.size) return;
+    if (!this.pending.size && !this.pulls.size) return;
     try {
       const api = (args: string[]) => {
         const result = this.run('gh', ['api', ...args], { timeoutMs: 10000 });
@@ -68,12 +87,33 @@ export class CommitProof {
         const [owner, name] = repo!.split('/');
         return `r${i}:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){object(oid:"${oid}"){... on Commit{oid}}}`;
       });
+      const pulls = [...this.pulls.keys()].slice(0, BATCH - fields.length);
+      pulls.forEach((key, i) => {
+        const [repo, number] = key.split(':');
+        const [owner, name] = repo!.split('/');
+        fields.push(
+          `p${i}:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){pullRequest(number:${number}){number state headRefOid}}`,
+        );
+      });
       const reply = api([
         'graphql',
         '-f',
         `query=query { ${fields.join(' ')} }`,
       ]);
       if (reply.errors) return;
+      pulls.forEach((key, i) => {
+        const pr = reply.data?.['p' + i]?.pullRequest;
+        if (!pr || pr.number !== Number(key.split(':')[1])) return;
+        for (const head of this.pulls.get(key)!)
+          if (
+            ['CLOSED', 'MERGED'].includes(pr.state) ||
+            (pr.state === 'OPEN' &&
+              typeof pr.headRefOid === 'string' &&
+              sha.test(pr.headRefOid) &&
+              pr.headRefOid !== head)
+          )
+            this.retired.add(key + ':' + head);
+      });
       entries.forEach((key, i) => {
         if (reply.data?.['r' + i]?.object?.oid === key.split(':')[1])
           this.saved.add(key);

@@ -2552,8 +2552,12 @@ The sweep first checks the files, stash, linked worktrees and commits against or
 It asks GitHub about remaining commits in one batch of at most 40 when both quotas have room above the shared floor.
 A clean two-parent merge also qualifies when Git reproduces its exact tree and both parents are saved.
 It keeps the folder on uncertain evidence.
-Only an archived review with a posted verdict, including a withdrawal, can leave disposable files alongside its checkouts in a review folder.
-An archived failure or stale request with no verdict follows the ordinary rules.
+The sweep reads each registered project's current review table, legacy history and monthly archives.
+A bad record is identified in the log and cannot qualify its folder.
+An archived verdict, including a withdrawal, makes files beside clean review checkouts disposable.
+For a recorded archived session without a verdict, a later request on another head of that pull or a quota-checked report of closure, merge or a new head also proves completion.
+A missing session with no record stays.
+The same Git and activity checks apply to every checkout in a finished review.
 A local contract run keeps its logs even if its process is killed.
 The sweep lists a project directory only if its private owner marker matches its log, the original PID and start time are gone and nothing holds it open.
 Only that marked project directory can go on a later pass.

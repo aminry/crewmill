@@ -203,7 +203,10 @@ describe('checkout evidence in the marked root', () => {
       command === 'git' && args[0] === '-C' && args[1] !== source
         ? realRunner(command, args, options)
         : t.run(command, args, options);
-    const pass = (override: Runner = run) => t.pass('on', { run: override });
+    const pass = (
+      override: Runner = run,
+      projects: SweepDeps['projects'] = [],
+    ) => t.pass('on', { run: override, projects });
     return { ...t, source, clone, pass, run };
   }
   test('deletes only a clean clone and rechecks the proof on the armed pass', () => {
@@ -661,6 +664,111 @@ describe('checkout evidence in the marked root', () => {
       expect(existsSync(dir)).toBe(true);
     for (let n = 1; n <= 7; n++)
       expect(existsSync(join(run, 'p' + n + '.log'))).toBe(true);
+  });
+
+  test('per-project history combines live and monthly records and isolates an unreadable row or source', () => {
+    const t = clones();
+    const other = join(t.base, 'second');
+    mkdirSync(other);
+    const live = join(other, 'review-sessions.json');
+    const archive = join(other, 'review-sessions-archive-2026-11.jsonl');
+    const make = (n: number) => {
+      const id = '12345678-1234-4234-8234-' + String(n).padStart(12, '0');
+      const dir = t.folder('review-' + id, { 'notes.md': 'test' });
+      git(t.source, 'clone', '-q', '--no-local', t.source, join(dir, 'code'));
+      return { id, dir };
+    };
+    const unknown = t.folder('review-76543210-0000-4000-8000-000000000042', {
+      'notes.md': 'unconfirmed',
+    });
+    const ids = Array.from({ length: 10 }, (_, i) => make(i));
+    const archived = (i: number) => ({
+      id: ids[i]!.id,
+      repo: 'example/other',
+      number: i + 1,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: git(t.source, 'rev-parse', 'HEAD'),
+      status: 'finished',
+      requestedAt: '2026-11-02T00:00:00.000Z',
+      attempts: 1,
+      agent: LIVE.replace(/^a/, '1'),
+      archivedAt: '2026-11-03T00:00:00.000Z',
+      verdict: { word: 'APPROVE', id: 42 },
+    });
+    const undecided = (i: number) => ({
+      ...archived(i),
+      verdict: undefined,
+      status: 'failed',
+    });
+    writeFileSync(join(t.home, 'review-sessions.json'), 'invalid');
+    writeFileSync(
+      join(t.home, 'review-sessions-archive.jsonl'),
+      JSON.stringify({ ...archived(9), repo: PRODUCT_REPO }) + '\n',
+    );
+    writeFileSync(
+      live,
+      JSON.stringify([
+        archived(0),
+        { ...archived(1), head: 'damaged' },
+        { ...archived(3), archivedAt: undefined, status: 'active' },
+        {
+          ...archived(7),
+          head: 'f'.repeat(40),
+          number: 7,
+          requestedAt: '2026-11-04T00:00:00Z',
+        },
+      ]),
+    );
+    writeFileSync(
+      archive,
+      [
+        archived(2),
+        'damaged',
+        archived(3),
+        undecided(4),
+        undecided(5),
+        undecided(6),
+        undecided(8),
+      ]
+        .map((item) => (item === 'damaged' ? '{' : JSON.stringify(item)))
+        .join('\n') + '\n',
+    );
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd !== 'gh') return t.run(cmd, args, opts);
+      const meter = { limit: 5000, remaining: 4500 };
+      let reply: unknown = { resources: { core: meter, graphql: meter } };
+      if (args[1] === 'graphql') {
+        const data: Record<string, unknown> = {};
+        for (const m of args
+          .at(-1)!
+          .matchAll(/(p[0-9]+):repository.*?pullRequest\(number:([0-9]+)\)/g)) {
+          const n = Number(m[2]);
+          if ([5, 6].includes(n))
+            data[m[1]!] = {
+              pullRequest: { number: n, state: n === 5 ? 'MERGED' : 'CLOSED' },
+            };
+        }
+        reply = { data };
+      }
+      return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+    };
+    const pass = () => t.pass(run, [{ repo: 'example/other', home: other }]);
+    pass();
+    expect(t.out.join('\n')).toContain('live table');
+    expect(t.out.join('\n')).toContain(ids[1]!.id);
+    expect(t.out.join('\n')).toContain('line 2');
+    t.world.now += 24 * HOUR;
+    pass();
+    expect(existsSync(unknown)).toBe(true);
+    for (const [i, one] of ids.entries())
+      expect(
+        existsSync(one.dir),
+        'fixture ' +
+          i +
+          ' ' +
+          t.out.filter((v) => v.includes(one.id)).join(' '),
+      ).toBe([1, 3, 8].includes(i));
   });
 
   test('only an archived review with a verdict can leave scratch notes beside a clean checkout', () => {

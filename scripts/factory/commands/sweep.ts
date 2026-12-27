@@ -76,11 +76,11 @@ export default {
       );
       return 2;
     }
-    const { enabledProjects, installationRoot, projectHome, readRegistry } =
+    const { installationRoot, projectHome, readRegistry } =
       await import('../projects.ts');
     const installation = installationRoot();
     const registry = readRegistry(installation);
-    const projects = registry ? enabledProjects(registry) : [];
+    const projects = registry ? registry.projects : [];
     const deps: SweepDeps = {
       projects: projects.map((entry) => ({
         repo: entry.repo,
