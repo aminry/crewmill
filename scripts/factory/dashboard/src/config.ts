@@ -1,3 +1,4 @@
+import { DEFAULT_PORT, readSettings } from '../../dashboard-probe.ts';
 /**
  * Where the dashboard reads from and how it listens. The data paths are
  * Platform's (step1-design.md section 1); the owner's settings live outside
@@ -15,7 +16,6 @@
  * request, so a fresh install exposes nothing.
  */
 import { FACTORY_PATHS } from '../../project.ts';
-import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DEFAULT_TIME_ZONE } from './format.ts';
@@ -40,8 +40,7 @@ export interface DashboardConfig {
   timeZone: string;
 }
 
-// 8790 is taken on the owner's Mac (another dashboard, already on tailscale serve).
-export const DEFAULT_PORT = 8796;
+export { DEFAULT_PORT };
 export const DEFAULT_TAILNET_PORT = 8791;
 export const DEFAULT_TAILNET_HTTPS_PORT = 8445;
 
@@ -72,21 +71,7 @@ export function loadConfig(
   const dataDir = env.FACTORY_DATA ?? join(home, FACTORY_PATHS.home);
   const configPath =
     env.FACTORY_DASHBOARD_CONFIG ?? join(home, FACTORY_PATHS.dashboardConfig);
-  let file: Record<string, unknown> = {};
-  try {
-    file = JSON.parse(readFileSync(configPath, 'utf8')) as Record<
-      string,
-      unknown
-    >;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
-      throw new Error(
-        `${configPath} can’t be read: ${(error as Error).message}`,
-        { cause: error },
-      );
-  }
-  if (typeof file !== 'object' || file === null || Array.isArray(file))
-    throw new Error(`${configPath} must hold a JSON object`);
+  const file = readSettings(configPath);
   const text = (value: unknown) =>
     typeof value === 'string' && value.trim() ? value.trim() : undefined;
   const tailnetHost = text(file.tailnet_host);

@@ -1,5 +1,4 @@
 import { isGoalGraph, type GoalGraph } from '../../goal/graph.ts';
-import { ownerHoldSince, ownerInbox } from '../../inbox.ts';
 import { askCardLinks, type AskLink } from '../../ask-links.ts';
 import { OPERATIONS_SUBJECT } from '../../project-operations.ts';
 import { PRODUCT_REPO } from '../../project.ts';
@@ -338,9 +337,13 @@ export function prNumbers(value: unknown): number[] {
 }
 
 function subjectsOf(state: FactoryState, kind: string): [string, Subject][] {
-  return Object.entries(state.subjects ?? {}).filter(
-    ([, subject]) => subject && subject.kind === kind,
-  );
+  const matches: [string, Subject][] = [];
+  const subjects = state.subjects ?? {};
+  for (const key of Object.keys(subjects)) {
+    const subject = subjects[key];
+    if (subject?.kind === kind) matches.push([key, subject]);
+  }
+  return matches;
 }
 
 function options(value: unknown): Option[] {
@@ -360,36 +363,7 @@ export function ownerAsks(
 ): AskView[] {
   const open = new Set(state.asks_open ?? []);
   const repo = state.repository ?? repository ?? PRODUCT_REPO;
-  const requests: AskView[] = [];
-  // Only holds and published requests here. The dashboard parses live asks
-  // below, where it also handles partial options and approval classes.
-  const otherItems = ownerInbox(
-    { subjects: state.subjects },
-    repo,
-    new Date(now),
-  );
-  for (const item of otherItems) {
-    const subject = state.subjects?.[item.id];
-    if (!subject) continue;
-    requests.push({
-      key: item.id,
-      slug: item.id.replace(':', '-'),
-      title:
-        item.kind === 'hold'
-          ? 'Owner hold ' + item.id
-          : item.kind === 'setup'
-            ? 'Setup approval'
-            : 'Provider sign-in',
-      question: item.question,
-      from: 'desk',
-      since: item.kind === 'hold' ? ownerHoldSince(subject) : subject.updated,
-      options: [],
-      answerKind: item.kind,
-      links: [],
-      gated: 'Open in the owner shell',
-    });
-  }
-  const decisions = subjectsOf(state, 'ask')
+  return subjectsOf(state, 'ask')
     .filter(
       ([key, subject]) =>
         open.has(key) &&
@@ -431,16 +405,17 @@ export function ownerAsks(
         links: askCardLinks(subject, repo, bodyEntry),
         // Any approval class marks the ask as gated, an unknown one too: the
         // safe reading of a tag the dashboard doesn't know is "ask the lead".
-        gated: approval
-          ? (GATED_APPROVALS[approval] ?? 'Needs the lead')
-          : undefined,
+        gated:
+          fields.approval !== undefined
+            ? (GATED_APPROVALS[approval ?? ''] ?? 'Needs the lead')
+            : undefined,
       };
-    });
-  return [...decisions, ...requests].sort(
-    (a, b) =>
-      Number(b.overdue) - Number(a.overdue) ||
-      (time(a.since) || 0) - (time(b.since) || 0),
-  );
+    })
+    .sort(
+      (a, b) =>
+        Number(b.overdue) - Number(a.overdue) ||
+        (time(a.since) || 0) - (time(b.since) || 0),
+    );
 }
 
 /** Owner asks resolved in the last day, newest first. */
@@ -662,11 +637,15 @@ function planWaves(state: FactoryState): WaveView[] {
           String(b.fields!.epic ?? ''),
         ),
       );
+    // A stale epic_title can repeat a child issue's title on its siblings.
+    // Keep looking for a heading, falling back to the epic key.
+    const issueTitles = new Set(mine.map((issue) => issue.title));
     const count = { open: 0, closed: 0 };
     for (const issue of mine) {
+      const title = str(issue.fields!.epic_title);
       const epic = epicOf(
         str(issue.fields!.epic) ?? 'Other',
-        str(issue.fields!.epic_title),
+        issueTitles.has(title) ? undefined : title,
       );
       const which = issue.state === 'closed' ? 'closed' : 'open';
       epic.followUps[which] += 1;

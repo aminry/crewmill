@@ -23,7 +23,7 @@ import type { Escalation } from '../escalate.ts';
 import { withAsyncLock } from '../lock.ts';
 import { factoryPaths } from '../log.ts';
 import { PRODUCT } from '../project.ts';
-import { record } from '../state.ts';
+import { current, record } from '../state.ts';
 import type { Runner } from '../runner.ts';
 import { recoveryStep } from '../setup/steps/recovery.ts';
 import { fixtureGit, projectFixture } from './project-fixture.ts';
@@ -443,6 +443,7 @@ test('crewmill doctor --auto rewrites a dependency line dry, then on, from the w
     `#!/bin/sh
 case "$*" in
   *PATCH*) printf '%s\\n' "$*" >>"${ghLog}"; echo '{}' ;;
+  *issues/1[0-3]*) printf '%s\\n' '{"number":'"\${2##*/}"',"title":"Held","state":"open","body":"","labels":[{"name":"blocked"}]}' ;;
   *issues/9*) printf '%s\\n' '${issue}' ;;
   *) echo "unexpected gh $*" >&2; exit 1 ;;
 esac
@@ -461,6 +462,32 @@ esac
     state: 'open',
     fields: { backlog: true, depends_on_unread: ['Depends on: 8'] },
   }));
+  const holds = {
+    'issue:10': 'First part landed in PR #8, waiting for rollout',
+    'issue:11': 'Blocked on tracker #7',
+    'issue:12': 'Waiting for release PRs #5 and #6',
+    'issue:13': 'waiting on issue:8',
+  };
+  for (const [subject, reason] of Object.entries(holds)) {
+    record(paths, () => ({
+      by: 'collector:backlog',
+      op: 'set',
+      subject,
+      state: 'open',
+      fields: { backlog: true, blocked_label: true },
+    }));
+    record(paths, () => ({
+      by: 'collector:desk-issues',
+      op: 'set',
+      subject,
+      fields: { desk_handoff: reason, desk_label_owned: true },
+    }));
+  }
+  const expectHolds = () => {
+    const { subjects } = current(paths);
+    for (const [subject, reason] of Object.entries(holds))
+      expect(subjects[subject]?.fields.desk_handoff).toBe(reason);
+  };
   const env: NodeJS.ProcessEnv = {
     PATH: `${bin}:${process.env.PATH}`,
     HOME: process.env.HOME,
@@ -518,6 +545,7 @@ esac
   // Absent from the project file and the settings: dry.
   const dry = cli('doctor', '--auto');
   expect(dry.status, dry.stderr).toBe(0);
+  expectHolds();
   const log = () => readFileSync(join(home, REPAIR_LOG), 'utf8');
   expect(log()).toMatch(
     /^\S+ dry could not check recovery\/sessions: .*\n\S+ dry would repair state\/issue:9 dependency syntax: issue:9 "Depends on: 8" -> "Depends on: #8"\n$/,
@@ -535,6 +563,8 @@ esac
   rmSync(join(home, 'auto-repairs.json'));
   const on = cli('doctor', '--auto');
   expect(on.status, on.stderr).toBe(0);
+  expectHolds();
+  expect(log()).not.toContain('desk_handoff');
   expect(readFileSync(ghLog, 'utf8')).toContain('body=Depends on: #8');
   expect(
     events().filter((event) => event.note === 'Applied doctor repair'),

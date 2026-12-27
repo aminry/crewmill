@@ -53,6 +53,7 @@ import { bundleUi } from './src/bundle.ts';
 import { createDashboard, type Dashboard } from './src/http.ts';
 import { SetupApply, type ApplyRunResult } from './src/setup-apply.ts';
 import { SetupPlans, type PlanRunResult } from './src/setup-plan.ts';
+import type { Subject } from './src/types.ts';
 import { Store } from './src/store.ts';
 import { fixtureChat } from './test/fixtures/chat.ts';
 import { NOW } from './test/fixtures/tonight.ts';
@@ -186,8 +187,33 @@ async function runStep(
   }
 }
 
-function storeAt(at: string, variant: Variant) {
+function storeAt(at: string, variant: Variant, singleWave = false) {
   writeFixture(at, false, variant);
+  if (singleWave) {
+    const path = join(at, 'state.json');
+    const state = JSON.parse(readFileSync(path, 'utf8'));
+    for (const [key, subject] of Object.entries(
+      state.subjects as Record<string, Subject>,
+    ))
+      if (['task', 'wave', 'issue'].includes(subject.kind))
+        delete state.subjects[key];
+    for (const id of ['601', '602', '603']) {
+      const title = 'Design option ' + id;
+      state.subjects['issue:' + id] = {
+        kind: 'issue',
+        id,
+        title,
+        state: 'open',
+        fields: {
+          backlog: true,
+          wave: 'launch',
+          epic: 'layout',
+          epic_title: id === '603' ? 'Page layout' : 'Design option 602',
+        },
+      };
+    }
+    writeFileSync(path, JSON.stringify(state));
+  }
   return new Store({
     statePath: join(at, 'state.json'),
     logPath: join(at, 'events.jsonl'),
@@ -303,7 +329,7 @@ async function variantPages(name: string) {
     projects: several
       ? [
           { id: 'shop', store, chat: fixtureChat(), setup: setupPlans() },
-          { id: 'blog', store: storeAt(join(dir, 'blog'), 'alpha') },
+          { id: 'blog', store: storeAt(join(dir, 'blog'), 'alpha', true) },
           {
             id: 'a-longer-project-name',
             store: storeAt(join(dir, 'long'), 'trouble'),
@@ -483,6 +509,42 @@ async function variantPages(name: string) {
           },
           `${name}-palette-${size}-${theme}.png`,
         );
+        if (several) {
+          await openTab(page, 'inbox');
+          await page.selectOption('select.project-pick', 'blog');
+          await page.waitForURL('**/?project=blog');
+          await opened(page, 'inbox');
+          if (
+            (await page.textContent('.brand .name')) !== 'blog' ||
+            (await page.inputValue('select.project-pick')) !== 'blog'
+          )
+            report('WRONG PROJECT ' + where('bar'));
+          await openTab(page, 'plan');
+          if ((await page.locator('.view-plan .meter').count()) !== 1)
+            report('REPEATED PROGRESS ' + where('plan'));
+          const names = await page
+            .locator('.epic .top span:first-child')
+            .allTextContents();
+          if (names.join() !== 'layout Page layout')
+            report('WRONG EPIC ' + where('plan'));
+          await openTab(page, 'activity');
+          const spaced = await page.locator('.stream .what small').evaluateAll(
+            (labels) =>
+              labels.length > 0 &&
+              labels.every((label) => {
+                const previous = label.previousElementSibling!;
+                const range = document.createRange();
+                range.selectNodeContents(previous);
+                const before = range.getBoundingClientRect();
+                const source = label.getBoundingClientRect();
+                return (
+                  source.top >= before.bottom + 2 ||
+                  source.left >= before.right + 4
+                );
+              }),
+          );
+          if (!spaced) report('JOINED SOURCE ' + where('activity'));
+        }
         await context.close();
       }
   } finally {

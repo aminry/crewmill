@@ -1,3 +1,4 @@
+import { ownerRequests } from '../src/views.ts';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { join } from 'node:path';
@@ -6,7 +7,7 @@ import { writeFixture } from '../fixture.ts';
 import type { InboxAlerts } from '../../runtime/settings.ts';
 import { Alerts } from '../src/alerts.ts';
 import { createDashboard, type Dashboard } from '../src/http.ts';
-import { ownerAsks, type AskView } from '../src/model.ts';
+import type { AskView } from '../src/model.ts';
 import { MAX_SUBSCRIPTIONS, type Fetch } from '../src/push.ts';
 import * as push from '../src/push.ts';
 import { ASK_REMINDER_MS } from '../../issue-decisions.ts';
@@ -143,7 +144,7 @@ describe('announcing asks', () => {
         },
       },
     };
-    const [hold] = ownerAsks(state, now);
+    const [hold] = ownerRequests(state);
     const items = [
       hold!,
       {

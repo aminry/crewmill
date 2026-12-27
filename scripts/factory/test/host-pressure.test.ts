@@ -1,8 +1,16 @@
 import fs from 'node:fs';
 import { afterEach, expect, test, vi } from 'vitest';
-import { hostHold, hostStatus } from '../host-pressure.ts';
+import { diskWarning, hostHold, hostStatus } from '../host-pressure.ts';
 import { hostReadings } from '../host-readings.ts';
 import { PRODUCT_DIR } from '../project-bootstrap.ts';
+
+test('warns before the builder hold and through a continuing shortage', () => {
+  expect(diskWarning(10.01)).toEqual([]);
+  expect(diskWarning(10)).toEqual([expect.stringContaining('10.00% free')]);
+  expect(diskWarning(4)).toHaveLength(1);
+  expect(diskWarning(null)).toEqual([]);
+  expect(diskWarning(NaN)).toEqual([]);
+});
 
 afterEach(() => {
   vi.mocked(hostReadings).mockReset();

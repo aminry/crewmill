@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
 import { expect, test, vi, afterEach } from 'vitest';
@@ -70,28 +70,17 @@ function fixture(fields: Record<string, unknown>, body = 'Depends on: #8') {
     checks: () => workItemChecks(paths, store, () => store, inspect),
   };
 }
-test('release only a mismatched handoff and retain its reason', async () => {
-  const reason = 'waiting on issue:8'.padEnd(500, 'x');
-  const { checks, paths, set } = fixture({ desk_handoff: reason });
-  const check = checks()[0]!;
-  expect(current(paths).subjects['issue:9']?.fields.desk_handoff).toBe(reason);
-  await check.repair!.apply();
-  expect(
-    current(paths).subjects['issue:9']?.fields.desk_handoff,
-  ).toBeUndefined();
-  const event = JSON.parse(
-    readFileSync(paths.log, 'utf8').trim().split('\n').at(-1)!,
-  );
-  expect(event.by).toBe('collector:doctor');
-  expect(event.note).toBe(reason);
-  set({ desk_handoff: 'waiting on issue:7' });
-  const pending = checks()[0]!.repair!;
-  set({ desk_handoff: 'waiting on issue:9' });
-  await expect(pending.apply()).rejects.toThrow('handoff changed');
+test.each([
+  'First part landed in PR #8, waiting for rollout',
+  'Blocked on tracker #7',
+  'Waiting for release PRs #5 and #6',
+  'waiting on issue:8',
+  'waiting on issue:9',
+  'owner decision on #8',
+])('keep the handoff without proposing a repair: %s', (reason) => {
+  const { checks, paths } = fixture({ desk_handoff: reason });
   expect(checks()).toEqual([]);
-  expect(fixture({ desk_handoff: 'owner decision on #8' }).checks()).toEqual(
-    [],
-  );
+  expect(current(paths).subjects['issue:9']?.fields.desk_handoff).toBe(reason);
 });
 test('normalize unread lists and refuse a concurrent edit', async () => {
   const { checks, task, update } = fixture(

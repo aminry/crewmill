@@ -1,3 +1,4 @@
+import { ownerRequests } from '../src/views.ts';
 import { describe, expect, test } from 'vitest';
 import {
   buildModel,
@@ -959,7 +960,7 @@ test('owner requests have stable alert targets and only a label for the lock scr
       },
     },
   };
-  expect(ownerAsks(state, NOW)).toMatchObject([
+  expect(ownerRequests(state)).toMatchObject([
     {
       key: 'issue:2',
       slug: 'issue-2',

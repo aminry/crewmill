@@ -168,6 +168,7 @@ try {
 // The app is bundled from its sources before the first request.
 const bundle = await bundleUi();
 const dashboard = createDashboard({
+  background: true,
   bundle,
   alerts,
   projects,
