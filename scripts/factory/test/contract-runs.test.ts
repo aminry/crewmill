@@ -14,7 +14,11 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { parse } from 'yaml';
-import { contractDue, reserveContract } from '../contract-priority.ts';
+import {
+  contractDue,
+  reserveContract,
+  startGate,
+} from '../contract-priority.ts';
 import { ensureScratchRoot } from '../scratch.ts';
 import { homedir } from 'node:os';
 import {
@@ -1006,6 +1010,23 @@ describe('a pass', () => {
       .map((name) =>
         readFileSync(join(root, CONTRACT_RUNS_LOGS, name), 'utf8'),
       );
+
+  test('a suite yields to a launch already inside the shared start gate and retries on the next pass', () => {
+    switchOn();
+    markScratch();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    const release = startGate(root)!;
+    try {
+      expect(pass().lines.join(' ')).toContain('yielding this turn');
+      expect(testRuns()).toHaveLength(0);
+      expect(contractDue(scratch)).toBe(false);
+    } finally {
+      release();
+    }
+    expect(pass().ok).toBe(true);
+    expect(testRuns()).toHaveLength(1);
+  });
 
   test.each(['held', 'unreadable'])(
     'a %s priority signal cannot end a lane pass or bypass its suite',

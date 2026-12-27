@@ -42,7 +42,13 @@ import { defaultContextDirs } from '../context.ts';
 import type { Entry, Routes } from '../capacity.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { ensureScratchRoot } from '../scratch.ts';
-import { reserveContract } from '../contract-priority.ts';
+import {
+  reserveContract,
+  builderWaitLine,
+  suiteGate,
+  builderWaits,
+  startGate,
+} from '../contract-priority.ts';
 import { LockBusyError } from '../lock.ts';
 import { appendLines, factoryPaths } from '../log.ts';
 import {
@@ -1107,6 +1113,99 @@ describe('starts follow project account capacity', () => {
       );
     },
   );
+
+  test('back-to-back suites yield one tick to held builders, with no overlapping starts', () => {
+    const t = setup({
+      events: [ready(4100, { train_priority: true }), ...backlog.slice(1)],
+      maxBuilderSessions: 3,
+    });
+    t.deps.routes = ROUTES;
+    weeklyBudget(t.home, 43.2, 43.2);
+    const home = t.deps.paths.root;
+    const end = suiteGate(home, t.deps.now)!;
+    try {
+      recycle(t.deps, t.state);
+      expect(runs(t.calls)).toHaveLength(0);
+      expect(
+        builderWaitLine(home, home, new Date(Date.parse(NOW) + 60_000)),
+      ).toContain('issue:4100 (60s)');
+      recycle({ ...t.deps, retryBuilders: true }, t.state);
+      expect(runs(t.calls)).toHaveLength(0);
+    } finally {
+      end();
+    }
+    expect(suiteGate(home, t.deps.now)).toBeNull();
+    expect(
+      ensureScratchRoot(t.deps.scratch, {
+        uid: process.getuid!(),
+        home: homedir(),
+      }),
+    ).toEqual({ root: t.deps.scratch });
+    const next = reserveContract(t.deps.scratch, 'queue');
+    try {
+      recycle({ ...t.deps, retryBuilders: true }, t.state);
+      const count = runs(t.calls).length;
+      expect(count).toBeGreaterThan(0);
+      expect(count).toBeLessThanOrEqual(3);
+      expect(builderWaits(home, home)).toEqual([]);
+      recycle({ ...t.deps, retryBuilders: true }, t.state);
+      expect(runs(t.calls)).toHaveLength(count);
+    } finally {
+      next();
+    }
+    const launch = startGate(home)!;
+    try {
+      expect(suiteGate(home, t.deps.now)).toBeNull();
+    } finally {
+      launch();
+    }
+    suiteGate(home, t.deps.now)!();
+  });
+
+  test('priority gets the gap before 15 minutes even when the due lane never took a turn', () => {
+    const t = setup({ events: [ready(4100, { train_priority: true })] });
+    t.deps.routes = ROUTES;
+    weeklyBudget(t.home, 43.2, 43.2);
+    expect(
+      ensureScratchRoot(t.deps.scratch, {
+        uid: process.getuid!(),
+        home: homedir(),
+      }),
+    ).toEqual({ root: t.deps.scratch });
+    const release = reserveContract(t.deps.scratch, 'pulls');
+    try {
+      recycle(t.deps, t.state);
+      expect(runs(t.calls)).toHaveLength(0);
+      const at = (minutes: number) => () =>
+        new Date(Date.parse(NOW) + minutes * 60_000);
+      recycle({ ...t.deps, now: at(10) }, t.state);
+      expect(builderWaitLine(t.home, t.home, at(14)())).toContain(
+        'issue:4100 (840s)',
+      );
+      expect(suiteGate(t.home, at(14))).toBeNull();
+      recycle({ ...t.deps, retryBuilders: true, now: at(14) }, t.state);
+      expect(runs(t.calls)).toHaveLength(1);
+    } finally {
+      release();
+    }
+  });
+
+  test('a handoff rechecks account room before retrying the one held offer', () => {
+    const t = setup({ events: backlog });
+    t.deps.routes = ROUTES;
+    weeklyBudget(t.home, 43.2, 43.2);
+    const end = suiteGate(t.home, t.deps.now)!;
+    try {
+      recycle({ ...t.deps, startsPerTick: 1 }, t.state);
+      expect(builderWaits(t.home, t.home)).toHaveLength(1);
+    } finally {
+      end();
+    }
+    weeklyBudget(t.home, 100, 100);
+    recycle({ ...t.deps, retryBuilders: true }, t.state);
+    expect(runs(t.calls)).toHaveLength(0);
+    expect(builderWaits(t.home, t.home)).toEqual([]);
+  });
 
   test('a due contract run defers even the first builder until the turn ends', () => {
     const t = setup({ events: backlog, maxBuilderSessions: 3 });

@@ -47,7 +47,7 @@ import {
 } from 'node:fs';
 import { loadavg } from 'node:os';
 import { join } from 'node:path';
-import { reserveContract } from './contract-priority.ts';
+import { reserveContract, suiteGate } from './contract-priority.ts';
 import { createHash } from 'node:crypto';
 import {
   hostEvidence,
@@ -1620,12 +1620,16 @@ export function contractRuns(deps: ContractRunDeps): boolean {
         }
         const turnWait = deps.turnWaitMs ?? QUEUE_TURN_WAIT_MS;
         const release = installationTurn(
-          root,
-          deps.scratch,
+          deps,
           lane,
           Math.min(turnWait, slack),
           out,
         );
+        if (release === 'builders') {
+          save();
+          stopped = true;
+          return record;
+        }
         if (!release && lane === 'pulls') {
           out(
             'contract-runs: a queue draft has the next turn; the next pass goes on',
@@ -2511,38 +2515,50 @@ export const QUEUE_TURN_WAIT_MS = 30 * 60_000;
 const NEXT_WAIT_MS = 10_000;
 
 function installationTurn(
-  root: string,
-  scratch: string,
+  deps: ContractRunDeps,
   lane: Lane,
   waitMs: number,
   out: (line: string) => void,
 ) {
-  // Another installation can share this scratch root. This signal is
-  // advisory. Only the turn below decides whether a suite may start.
-  let unreserve: () => void;
+  // A sibling installation may already own the advisory scratch signal.
+  // Both lanes still check the builder handoff after taking the turn.
+  let unreserve: (() => void) | undefined;
   try {
-    unreserve = reserveContract(scratch, lane);
+    unreserve = reserveContract(deps.scratch, lane);
   } catch (error) {
     if (!(error instanceof LockBusyError)) throw error;
     out(
       `contract-runs: ${lane} priority lock is busy or unreadable, using the installation turn alone`,
     );
-    return takeTurn(root, lane, { waitMs });
   }
   let release: (() => void) | null = null;
-  try {
-    release = takeTurn(root, lane, { waitMs });
-  } finally {
-    if (!release) unreserve();
-  }
-  if (!release) return null;
-  return () => {
+  let finish: (() => void) | null = null;
+  const unlock = () => {
     try {
-      release();
+      release?.();
     } finally {
-      unreserve();
+      unreserve?.();
     }
   };
+  try {
+    release = takeTurn(deps.root, lane, { waitMs });
+    if (!release) return null;
+    finish = suiteGate(deps.installation ?? deps.root, deps.now);
+    if (!finish) {
+      out('contract-runs: yielding this turn to builder starts');
+      return 'builders' as const;
+    }
+    const end = finish;
+    return () => {
+      try {
+        end();
+      } finally {
+        unlock();
+      }
+    };
+  } finally {
+    if (!finish) unlock();
+  }
 }
 
 /** The release of a turn for one run, or null when the lane does not get one now. */
