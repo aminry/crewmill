@@ -274,6 +274,12 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             projects: projects.map((one) => ({
               id: one.id,
               needs: one.store.views?.needs ?? 0,
+              ...(one.store.views?.agents
+                ? { agents: one.store.views.agents }
+                : {}),
+              ...(one.store.views?.status !== 'ok'
+                ? { status: one.store.views?.status }
+                : {}),
             })),
           }
         : {}),
@@ -383,19 +389,25 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     }
   }
 
-  const countsNow = () =>
-    projects.map((one) => one.store.views?.needs ?? 0).join(',');
-  let counts = countsNow();
+  const switcherData = () =>
+    JSON.stringify(
+      projects.map(({ store }) => [
+        store.views?.needs,
+        store.views?.agents,
+        store.views?.status,
+      ]),
+    );
+  let shared = switcherData();
   /**
    * Tells the streams what changed: those of the projects whose views changed,
-   * and every stream when a project's count changed, since each page's
-   * switcher shows them all.
+   * and every stream when a project's count or sessions change, since
+   * the switcher and Agents cover the installation.
    */
   function pushChanges(changed: readonly DashboardProject[]) {
-    const next = countsNow();
-    if (several && next !== counts) push();
+    const next = switcherData();
+    if (several && next !== shared) push();
     else if (changed.length) push(changed);
-    counts = next;
+    shared = next;
   }
   function refresh() {
     pushChanges(projects.filter(({ store }) => store.refresh()));

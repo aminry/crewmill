@@ -68,7 +68,20 @@ export interface TruthNote {
   after?: Rich[];
 }
 
+export interface AgentRow {
+  id: string;
+  role: string;
+  task: string | null;
+  provider: string | null;
+  model: string | null;
+  account: string | null;
+  status: string;
+  createdAt: string | null;
+  cost: number | null;
+}
+
 export interface ViewData {
+  agents?: AgentRow[];
   /** Bumped whenever the data changes; a message with the same changes nothing. */
   version: number;
   /** The server's clock when it built this; the page moves it on by itself. */
@@ -91,7 +104,12 @@ export interface ViewData {
   /** The page may answer with the owner's passkey (the tailnet listener only). */
   interactive: boolean;
   /** Every project of the installation with what waits in it, when it has several. */
-  projects?: { id: string; needs: number }[];
+  projects?: {
+    id: string;
+    needs: number;
+    agents?: AgentRow[];
+    status?: ViewData['status'];
+  }[];
 }
 
 /** The page's settings, which do not change while it is open. */
