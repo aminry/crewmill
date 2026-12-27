@@ -419,13 +419,18 @@ const options = (overrides: Partial<SetupOptions> = {}): SetupOptions => ({
 });
 
 /** Load a project file text the way startup does: from a commit of a checkout. */
-function loadAtStartup(text: string, base = 'main') {
+function projectCheckout(text: string, base: string) {
   const dir = testTempDir('setup-project-file-checkout-');
   fixtureGit(dir, 'init', '--quiet', '-b', base);
   mkdirSync(join(dir, '.factory'), { recursive: true });
   writeFileSync(join(dir, '.factory/project.yml'), text);
   fixtureGit(dir, 'add', '.');
   fixtureGit(dir, 'commit', '--quiet', '-m', 'project file');
+  return dir;
+}
+
+function loadAtStartup(text: string, base = 'main') {
+  const dir = projectCheckout(text, base);
   const commit = fixtureGit(dir, 'rev-parse', 'HEAD');
   return loadProjectFile(
     dir,
@@ -780,6 +785,55 @@ describe('project and project-file setup steps', () => {
     ).toBe(0);
     expect(h.out).toContain("    checks: build (on main's head)");
   });
+
+  test.each(['acme/first', REPO])(
+    'doctor uses the selected checkout when setup recorded %s',
+    async (repo) => {
+      const file =
+        SOLO_FILE +
+        '\nmainHealth:\n  evidenceJob: Coverage\n  checkSteps: []\n  sources:\n    push: {evidenceJob: Selected job}\n';
+      const checkout = projectCheckout(file, 'main');
+      fixtureGit(checkout, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+      fixtureGit(checkout, 'remote', 'set-head', 'origin', 'main');
+      const gh = mockGitHub({ files: { '.factory/project.yml': file } });
+      const h = harness(gh.run);
+      h.deps.steps = [
+        createProjectStep(),
+        createProjectFileStep(),
+      ] as SetupStep[];
+      const project = testTempDir('doctor-selected-');
+      h.deps.env.FACTORY_HOME = project;
+      h.deps.env.FACTORY_PRODUCT_DIR = checkout;
+      writeFileSync(
+        setupStatePath(h.home),
+        JSON.stringify({ version: 1, answers: { repo }, completed: [] }),
+      );
+      writeFileSync(
+        join(project, 'main-health.json'),
+        JSON.stringify({
+          records: [],
+          reasons: [],
+          signals: [
+            {
+              source: 'push',
+              id: 303,
+              conclusion: 'failure',
+              created: new Date().toISOString(),
+              evidence: { job: 'Selected job', result: 'missing' },
+            },
+          ],
+        }),
+      );
+      expect(await runDoctorSteps(h.deps)).toBe(0);
+      const output = h.out.join('\n');
+      expect(gh.reads).toContain('repos/acme/shop');
+      expect(output).toContain(
+        'project file: .factory/project.yml on main is valid',
+      );
+      expect(output).toContain('Selected job" was missing in run 303');
+      expect(output).not.toContain('acme/first');
+    },
+  );
 
   test('doctor reads failure lists in the selected project home when installation state is shared', async () => {
     const file =

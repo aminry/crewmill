@@ -16,7 +16,7 @@ const APP_ROOT = resolve(import.meta.dirname, '../../..');
  * is there.
  */
 export function resolveProductCheckout(
-  context: SetupContext,
+  context: Pick<SetupContext, 'home' | 'env'>,
   override?: string,
 ): string | null {
   if (override !== undefined) return existsSync(override) ? override : null;
