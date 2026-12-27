@@ -1141,6 +1141,16 @@ Any other session is refused an approval step's changes and may not record an ap
 The lead's prompt points to `docs/notes/setup.md`, which says how to run setup in conversation.
 
 `crewmill doctor` runs every step's `detect` and `verify` and nothing else.
+The doctor's recovery checks also inspect project sessions and finished worktrees.
+Use `crewmill doctor --dry-run` for a preview and `crewmill doctor --fix` to approve each repair.
+A lead or owner can resume a closed builder holding open work or an active reviewer whose pull request is still open at the requested head when the session last ran before the local daemon started.
+After 30 minutes without activity (turn output on standalone, runtime activity on Paseo), the first repair asks the session for progress.
+After another 10 minutes of silence a later pass offers to interrupt that turn and continue in the same session from its handover.
+A fresh preview checks work and progress again, and each repair rechecks immediately before sending.
+For an unused worktree with only untracked files and an exact merged pull request head, the owner can approve saving the files under `kept-changes/` in the installation and archiving the workspace.
+The sweep's session, age, path and open-file guards still apply.
+A tracked, staged or ignored change, an unconfirmed merge or changed contents keep the worktree for inspection.
+
 The `project` step names the repository the installation sets up (the `repo` answer, else the product checkout's project file, else it asks) and reports what GitHub says about it: its default branch and head, the account's permission, the owner's kind and the visibility; it fails when the repository is archived, the account cannot push to it or the default branch has no commits, and it changes nothing (cloning and registering stay with `crewmill onboard`).
 The `project-file` step leaves a repository that has `.factory/project.yml` on its default branch alone and loads that file as startup does (`setup/github-read.ts` `checkProjectText` with unknown fields ignored, and named; a link or anything but a regular file is refused, as startup refuses one).
 The starter file it writes, and the file of an open onboarding pull request, are checked strictly, as `crewmill init` checks one: a field this factory does not know fails.
@@ -2121,6 +2131,10 @@ A slot's session is archived, with its workspace (Paseo removes a clean worktree
 - a pull request naming its issue landed after the session started; an earlier landing on the same issue does not count; or
 - it holds no claim on its issue (it released it, never took one, or let it pass its TTL by the rule `crewmill-task` applies) and started over 15 minutes ago; or
 - it is left behind: Paseo lists it closed, it holds no claim, the collector has seen it closed (the roster session's `closed_since` or its `closed_sessions` entry), and it has been quiet for 15 minutes since then, its last update, and the runner's last draft wake.
+
+A delivered idle wake renews the same claim for four hours under the log lock, even before the collector sees activity.
+When an expired claim still names the session on an open issue, the runner logs the worktree state and archives only a clean checkout whose HEAD is reachable from a remote-tracking ref.
+For dirty, unpushed or unreadable worktrees it wakes the builder once to save and hand back, then tells the desk after 30 minutes if the work remains, or immediately if delivery fails.
 
 A session left behind is archived even with a pull request of its slot open, so its slot frees in the same pass.
 In the same pass, after archiving any finished builder session that still owns an open pull request in the product or factory repository, recycle verifies the live pull request, clears its `factory-owner` and `factory-owner-role` markers, keeping its `factory-owner-project` line, or adding this project's to a body from before that line, for the session that adopts it (and records the cleared owner on product pull requests), and releases any claim the archived session still held on its issues so the next tick starts a fresh session that adopts it (issue 314).
