@@ -676,7 +676,9 @@ export function App({ boot }: { boot: Boot }) {
         >
           <div class="panel-head">
             <MessagesSquare aria-hidden="true" />
-            <h2>Chat</h2>
+            <h2 tabIndex={-1} autoFocus>
+              Chat
+            </h2>
             <button
               type="button"
               class="quiet"

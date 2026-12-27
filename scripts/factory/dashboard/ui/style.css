@@ -1229,6 +1229,16 @@ h1 {
   margin-top: 12px;
 }
 
+/* Share the title, meter and optional counts tracks across each row. */
+@media (width > 700px) {
+  .epic {
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    row-gap: 0;
+  }
+}
+
 /* ------------------------------------------------------------ activity */
 
 .stream > li {
@@ -1364,6 +1374,7 @@ dialog::backdrop {
   color: var(--accent);
 }
 .palette li small {
+  white-space: nowrap;
   margin-left: auto;
   color: var(--muted);
   font-size: 12px;
@@ -1824,6 +1835,9 @@ dialog::backdrop {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.tl-section + .empty {
+  padding: 0;
+}
 .live-output {
-  max-height: 48dvh;
+  overflow: visible;
 }
