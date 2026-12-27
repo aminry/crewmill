@@ -23,7 +23,8 @@ export function merge(into: Size, from: Size) {
   }
 }
 
-export type Tree = { keep: string } | { newest: number; size: Size };
+export type Tree =
+  { keep: string; newest?: number } | { newest: number; size: Size };
 
 /** Walks a folder without following links; stops at the first reason to keep it. */
 export function walk(
@@ -52,12 +53,8 @@ export function walk(
       const found = deps.lstat(path);
       if (found.dev !== device) return { keep: 'holds a mounted volume' };
       const changed = Math.max(found.mtimeMs, found.ctimeMs);
-      if (changed >= changedSince)
-        return {
-          keep: projectAge
-            ? 'changed within project minimum age'
-            : 'changed in the last 24 h',
-        };
+      if (!projectAge && changed >= changedSince)
+        return { keep: 'changed in the last 24 h' };
       newest = Math.max(newest, changed);
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
@@ -104,6 +101,10 @@ export function walk(
         }
       }
     }
+    // A longer age can disqualify an unchanged listing without indicating reuse.
+    // Only a completed traversal can prove its newest timestamp still matches.
+    if (projectAge && newest >= changedSince)
+      return { keep: 'changed within project minimum age', newest };
     if (inspect)
       for (const dir of deferred) {
         if (Date.now() >= until) return { keep: 'folder exceeds time limit' };

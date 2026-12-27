@@ -1,4 +1,4 @@
-import { scratchRules } from '../commands/sweep.ts';
+import { scratchSettings } from '../commands/sweep.ts';
 import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 import { randomUUID } from 'node:crypto';
 import { processStart } from '../lock.ts';
@@ -35,9 +35,57 @@ import { saveSeatState } from '../seat-state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
 test('loads the single project scratch rule from the example', async () => {
-  expect(await scratchRules('', null)).toEqual([
+  expect((await scratchSettings('', null)).scratchSweep).toEqual([
     { repo: PRODUCT_REPO, patterns: ['shop-export-*'], minAgeHours: 72 },
   ]);
+});
+
+test('an unreadable project holds a previously declared rule, but a registry without rules still sweeps', async () => {
+  const t = setup();
+  const root = join(t.base, 'installation');
+  const shop = { id: 'shop', home: '.', repo: 'acme/shop', enabled: true };
+  const blog = { id: 'blog', home: 'blog', repo: 'acme/blog', enabled: true };
+  const registry = { version: 1 as const, projects: [shop, blog] };
+  const plain = defaultProjectYaml().replace(
+    /scratchSweep:[\s\S]*?minAgeHours: 72\n/,
+    '',
+  );
+  projectFixture(join(root, 'product'), plain);
+  const ordinary = t.folder('ordinary');
+  const partial = await scratchSettings(root, registry);
+  expect(partial.scratchSweep).toEqual([]);
+  expect(partial.unavailable).toEqual(['acme/blog']);
+  const pass = async () => t.pass('on', await scratchSettings(root, registry));
+  expect(await pass()).toBe('dry');
+  t.world.now += 24 * HOUR;
+  expect(await pass()).toBe('swept');
+  expect(existsSync(ordinary)).toBe(false);
+  const checkout = join(root, 'blog', 'product');
+  projectFixture(
+    checkout,
+    defaultProjectYaml()
+      .replace('repo: acme/shop', 'repo: acme/blog')
+      .replace('prefix: shop', 'prefix: blog')
+      .replace('shop-export-*', 'blog-export-*'),
+  );
+  const folder = t.folder('blog-export-output');
+  t.world.now += 24 * HOUR;
+  expect(await pass()).toBe('swept');
+  expect(
+    JSON.parse(readFileSync(join(t.home, 'scratch-sweep.json'), 'utf8'))
+      .ruleOwners,
+  ).toEqual(['acme/blog']);
+  renameSync(checkout, join(root, 'missing'));
+  t.world.now += 24 * HOUR;
+  expect(await pass()).toBe('held');
+  expect(t.out.join('\n')).toContain('acme/blog');
+  expect(existsSync(folder)).toBe(true);
+  t.world.now += 72 * HOUR;
+  expect(await pass()).toBe('held');
+  expect(existsSync(folder)).toBe(true);
+  renameSync(join(root, 'missing'), checkout);
+  expect(await pass()).toBe('swept');
+  expect(existsSync(folder)).toBe(true);
 });
 
 test('loads enabled scratch rules and refuses unreadable or mismatched registered settings', async () => {
@@ -46,7 +94,7 @@ test('loads enabled scratch rules and refuses unreadable or mismatched registere
   const blog = { id: 'blog', home: 'blog', repo: 'acme/blog', enabled: true };
   const registry = { version: 1 as const, projects: [shop, blog] };
   projectFixture(join(root, 'product'));
-  await expect(scratchRules(root, registry)).rejects.toThrow();
+  await expect(scratchSettings(root, registry)).rejects.toThrow();
   projectFixture(
     join(root, 'blog', 'product'),
     defaultProjectYaml()
@@ -54,15 +102,19 @@ test('loads enabled scratch rules and refuses unreadable or mismatched registere
       .replace('prefix: shop', 'prefix: blog')
       .replace('shop-export-*', 'blog-export-*'),
   );
-  expect((await scratchRules(root, registry)).map((rule) => rule.repo)).toEqual(
-    ['acme/shop', 'acme/blog'],
-  );
+  expect(
+    (await scratchSettings(root, registry)).scratchSweep.map(
+      (rule) => rule.repo,
+    ),
+  ).toEqual(['acme/shop', 'acme/blog']);
   blog.enabled = false;
-  expect((await scratchRules(root, registry)).map((rule) => rule.repo)).toEqual(
-    ['acme/shop'],
-  );
+  expect(
+    (await scratchSettings(root, registry)).scratchSweep.map(
+      (rule) => rule.repo,
+    ),
+  ).toEqual(['acme/shop']);
   blog.repo = 'acme/wrong';
-  await expect(scratchRules(root, registry)).rejects.toThrow(
+  await expect(scratchSettings(root, registry)).rejects.toThrow(
     /repository mismatch/,
   );
 });
@@ -80,7 +132,7 @@ test.each([true, false])(
         .replace('shop-export-*', 'shop-export-build-*'),
     );
     await expect(
-      scratchRules(root, {
+      scratchSettings(root, {
         version: 1,
         projects: [
           { id: 'shop', home: '.', repo: 'acme/shop', enabled: true },
@@ -303,6 +355,72 @@ describe('checkout evidence in the marked root', () => {
     expect(existsSync(clean)).toBe(false);
     for (const path of [dirty, untracked, stash, local, linked, later])
       expect(existsSync(path)).toBe(true);
+  });
+
+  test.each(['file', 'notes'])(
+    'keeps a write to %s during final rev-list',
+    (file) => {
+      const t = clones();
+      const parent = t.folder('shop-export-race');
+      const dir = join(parent, 'code');
+      git(t.source, 'clone', '-q', '--no-local', t.source, dir);
+      const notes = join(parent, 'a');
+      const path = file === 'file' ? join(dir, 'file') : notes;
+      let final = false;
+      let edited = false;
+      const run: Runner = (cmd, args, opts) => {
+        if (
+          final &&
+          cmd === 'git' &&
+          args[1] === dir &&
+          args.includes('rev-list')
+        ) {
+          writeFileSync(path, 'unsaved edit');
+          edited = true;
+        }
+        return t.run(cmd, args, opts);
+      };
+      const pass = () =>
+        t.installed('on', {
+          run,
+          scratchSweep: [
+            { repo: t.source, patterns: ['shop-export-*'], minAgeHours: 24 },
+          ],
+        });
+      expect(pass()).toBe('dry');
+      t.world.now += 24 * HOUR;
+      t.world.onDf = () => {
+        final = true;
+      };
+      expect(pass()).toBe('swept');
+      expect(edited).toBe(true);
+      expect(readFileSync(path, 'utf8')).toBe('unsaved edit');
+    },
+  );
+
+  test('increasing a declared age waits for a new listing without holding the sweep', () => {
+    const t = setup();
+    const path = t.folder('shop-export-archive');
+    expect(t.pass()).toBe('dry');
+    const pass = () =>
+      t.pass('on', {
+        scratchSweep: [
+          { repo: PRODUCT_REPO, patterns: ['shop-export-*'], minAgeHours: 120 },
+        ],
+      });
+    t.world.now += 24 * HOUR;
+    expect(pass()).toBe('swept');
+    expect(existsSync(path)).toBe(true);
+    expect(t.out.join('\n')).not.toContain('used again');
+    for (let day = 0; day < 3; day++) {
+      t.world.now += 24 * HOUR;
+      expect(pass()).toBe('swept');
+      expect(existsSync(path)).toBe(true);
+    }
+    expect(t.out.join('\n')).toContain('would delete ' + JSON.stringify(path));
+    t.world.now += 24 * HOUR;
+    expect(pass()).toBe('swept');
+    expect(existsSync(path)).toBe(false);
   });
 
   test('only declared temporary folders can discard loose files beside saved clones after their minimum age', () => {

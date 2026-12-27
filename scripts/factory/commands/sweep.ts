@@ -110,24 +110,26 @@ export default {
     // The owner's one-time OK (2026-12-06), only with the explicit flag.
     if (legacyDelete)
       return legacyPass(deps, '/private/tmp') === 'refused' ? 1 : 0;
-    if (mode !== 'off')
-      deps.scratchSweep = await scratchRules(installation, registry);
-    const result = sweep(deps);
+    if (mode === 'off') return 0;
+    const settings = await scratchSettings(installation, registry);
+    const result = sweep({ ...deps, ...settings });
     return result === 'refused' ? 1 : 0;
   },
 } satisfies Command;
 
 /** Any registered project, even a disabled one, can own existing folders. */
-export async function scratchRules(
+export async function scratchSettings(
   installation: string,
   registry: Registry | null,
 ) {
   const { PROJECT_DEFAULTS } = await import('../project.ts');
   if (!registry) {
     const { scratchSweep, product } = PROJECT_DEFAULTS;
-    return scratchSweep
-      ? [{ ...scratchSweep, repo: product.repo.toLowerCase() }]
-      : [];
+    return {
+      scratchSweep: scratchSweep
+        ? [{ ...scratchSweep, repo: product.repo.toLowerCase() }]
+        : [],
+    };
   }
   const { loadProjectFile } = await import('../project-file.ts');
   const { ownProjectRevision } = await import('../project-bootstrap.ts');
@@ -135,17 +137,40 @@ export async function scratchRules(
   const read = (entry: ProjectEntry) => {
     const checkout = projectCheckout(installation, entry);
     const config = loadProjectFile(checkout, ownProjectRevision(checkout));
-    if (config.product.repo.toLowerCase() !== entry.repo.toLowerCase())
-      throw new Error('scratch sweep: project repository mismatch');
     return { entry, config };
   };
-  const enabled = registry.projects.filter((entry) => entry.enabled).map(read);
-  if (!enabled.some(({ config }) => config.scratchSweep)) return [];
+  const matches = ({ entry, config }: ReturnType<typeof read>) =>
+    config.product.repo.toLowerCase() === entry.repo.toLowerCase();
+  // Without a declaration the standard sweep needs no sibling settings.
+  // Preserve the identity of failed reads for the last-good check in sweep().
+  const unavailable: string[] = [];
+  const readable = registry.projects
+    .filter((entry) => entry.enabled)
+    .flatMap((entry) => {
+      try {
+        return [read(entry)];
+      } catch {
+        unavailable.push(entry.repo.toLowerCase());
+        return [];
+      }
+    });
+  if (!readable.some(({ config }) => config.scratchSweep)) {
+    for (const project of readable)
+      if (!matches(project)) unavailable.push(project.entry.repo.toLowerCase());
+    return { scratchSweep: [], unavailable };
+  }
+  if (unavailable.length)
+    throw new Error(
+      'scratch sweep: unavailable project settings for ' +
+        unavailable.join(', '),
+    );
   const all = [
-    ...enabled,
+    ...readable,
     ...registry.projects.filter((entry) => !entry.enabled).map(read),
   ];
-  return enabled.flatMap(({ entry, config }) => {
+  if (!all.every(matches))
+    throw new Error('scratch sweep: project repository mismatch');
+  const scratchSweep = readable.flatMap(({ entry, config }) => {
     const rule = config.scratchSweep;
     if (!rule) return [];
     for (const pattern of rule.patterns) {
@@ -161,4 +186,5 @@ export async function scratchRules(
     }
     return [{ ...rule, repo: entry.repo.toLowerCase() }];
   });
+  return { scratchSweep };
 }

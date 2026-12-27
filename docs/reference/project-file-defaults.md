@@ -101,6 +101,9 @@ Set `minAgeHours` to a whole number of at least 24.
 The newest change anywhere inside must be older than that limit.
 A pattern that overlaps another registered project's task prefix stops the sweep, even when that project is disabled.
 Every checkout in a matching folder must belong to the declaring repository.
+The sweep remembers the repositories that declared rules on the last successful read.
+If settings become unreadable for one of them, or another enabled project currently declares rules while a sibling cannot be checked, the sweep stops and logs the reason.
+When a longer minimum age makes an unchanged folder too young, it waits for a fresh listing after that age.
 The sweep still lists first, waits at least a day and checks for activity and unsaved Git work again before deletion.
 
 ### `product`

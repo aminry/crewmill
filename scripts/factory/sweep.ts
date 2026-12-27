@@ -67,6 +67,7 @@ import { abandonedProject, LOCAL_RUN_PREFIX } from './contract-directory.ts';
 import type { ProjectFile } from './project-types.ts';
 
 export interface SweepDeps {
+  unavailable?: readonly string[];
   scratchSweep?: readonly (NonNullable<ProjectFile['scratchSweep']> & {
     repo: string;
   })[];
@@ -103,6 +104,8 @@ export type SweepResult =
   'off' | 'waiting' | 'dry' | 'held' | 'swept' | 'refused';
 
 interface State {
+  /** Keep prior age restrictions effective even across outages or a disabled sweep. */
+  ruleOwners?: string[];
   lastPass?: string;
   /** The folders the last pass listed, with the newest change in each. */
   listed?: Record<string, number>;
@@ -392,6 +395,32 @@ export function sweep(deps: SweepDeps): SweepResult {
       return 'refused';
     }
   }
+  const missing = deps.unavailable?.filter((repo) =>
+    state.ruleOwners?.includes(repo),
+  );
+  if (missing?.length) {
+    deps.out(
+      'held: cannot read previous scratch rules for ' + missing.join(', '),
+    );
+    return 'held';
+  }
+  const ruleOwners =
+    deps.scratchSweep?.map((rule) => rule.repo) ?? state.ruleOwners;
+  const save = (next: State) => {
+    writeFileSync(
+      `${file}.tmp`,
+      `${JSON.stringify({ ...next, ruleOwners }, null, 2)}\n`,
+      {
+        mode: 0o600,
+      },
+    );
+    renameSync(`${file}.tmp`, file);
+  };
+  // Persist a good read even on an hourly tick between daily rotations.
+  if (
+    JSON.stringify(ruleOwners ?? []) !== JSON.stringify(state.ruleOwners ?? [])
+  )
+    save(state);
   const now = deps.now();
   const started = Date.now();
   // A listing survives its wait in the rotation. A two-day outage clears
@@ -408,12 +437,6 @@ export function sweep(deps: SweepDeps): SweepResult {
     !continuing
   )
     return 'waiting';
-  const save = (next: State) => {
-    writeFileSync(`${file}.tmp`, `${JSON.stringify(next, null, 2)}\n`, {
-      mode: 0o600,
-    });
-    renameSync(`${file}.tmp`, file);
-  };
   if (existsSync(join(deps.paths.root, 'scratch-sweep.off'))) {
     deps.out('off: scratch-sweep.off is there; nothing was looked at');
     save({ lastPass: now.toISOString(), armed: state.armed, held: state.held });
@@ -559,7 +582,9 @@ export function sweep(deps: SweepDeps): SweepResult {
     return reason;
   };
   const pending: Folder[] = [];
+  const newest = new Map<string, number>();
   const record = (folder: Folder, tree: Tree) => {
+    if (tree.newest !== undefined) newest.set(folder.path, tree.newest);
     if ('keep' in tree) {
       kept.set(folder.path, tree.keep);
       reasons.set(tree.keep, (reasons.get(tree.keep) ?? 0) + 1);
@@ -674,7 +699,6 @@ export function sweep(deps: SweepDeps): SweepResult {
       deps.out(`kept ${JSON.stringify(path)}: ${reason}`);
   for (const [reason, count] of reasons) deps.out(`kept ${count}: ${reason}`);
 
-  const newest = new Map(found.map((one) => [one.path, one.newest]));
   const keyOf = (path: string) =>
     dirname(path) === deps.root ? basename(path) : basename(dirname(path));
   const carried = new Set(queue);
@@ -852,17 +876,39 @@ export function sweep(deps: SweepDeps): SweepResult {
       kept.set(one.path, 'review unconfirmed');
       continue;
     }
+    const until = Date.now() + 60_000;
     const tree = judge(
       deps,
       again,
       one,
       (dir) => inspect(one, dir),
       review === 'verified',
+      until,
     );
     if ('keep' in tree) {
       kept.set(one.path, tree.keep);
       deps.out(`kept after all ${JSON.stringify(one.path)}: ${tree.keep}`);
       continue;
+    }
+    // The age-first walk predates every deferred Git call. Re-read all
+    // metadata after the last one, including loose output and earlier clones.
+    if (one.minAgeHours !== undefined) {
+      const latest = walk(
+        deps,
+        one.root,
+        one.path,
+        deps.now().getTime() - one.minAgeHours * 3_600_000,
+        () => undefined,
+        true,
+        until,
+      );
+      if ('keep' in latest || latest.newest !== tree.newest) {
+        const reason =
+          'keep' in latest ? latest.keep : 'changed during checkout inspection';
+        kept.set(one.path, reason);
+        deps.out(`kept after all ${JSON.stringify(one.path)}: ${reason}`);
+        continue;
+      }
     }
     // Right before each delete: the root is still the marked root, and this
     // folder is a real folder directly in it, not a link or a moved thing.
