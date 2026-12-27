@@ -52,6 +52,7 @@ export default {
       {
         paths,
         run: realRunner,
+        processRunner: realRunner,
         now: () => new Date(),
         // A failed archive is checked again over about 30 seconds.
         pause: (ms) =>
