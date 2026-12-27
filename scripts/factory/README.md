@@ -10,9 +10,11 @@ Agents record workflow state in an append-only event log instead of sending stat
 The first full collection records the GitHub repository ID and the configured owner/repository in one log entry.
 On upgrade the collector reads every page of GitHub's all-state issues listing, including pull requests.
 A numbered event more than three minutes older than the item with that number proves that a move occurred.
-When the latest proof predates the oldest listed item, replay retires all numbered events through the last event more than three minutes before the first creation, including numbers above the current maximum.
-With overlapping dates or only a high number, collection continues and the lead receives a single notice.
-Doctor shows the preview command until the lead or owner settles the question.
+After proof, the cutoff is the later of the proof itself and the last numbered event outside the three-minute margin before the first creation.
+An overlap, a number above the current maximum without proof, or a higher number still active after that proposed cutoff needs a decision.
+The collector disregards new numbers filed during pagination when checking the maximum.
+The tick keeps running, and one successful lead notice suppresses further automatic listing for that name.
+Doctor reads the evidence independently and shows the preview command until the lead or owner decides.
 A missing number below the maximum is inconclusive because issues can be deleted or transferred.
 GitHub can retain the original creation date of a transferred issue.
 

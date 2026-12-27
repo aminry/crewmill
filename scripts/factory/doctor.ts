@@ -135,6 +135,7 @@ export function runDoctor(options: DoctorOptions): DoctorReport {
   }
   const conflicts: string[] = [];
   if (options.checkOpen) {
+    const listingStart = state.log_lines;
     try {
       if (
         Object.values(state.subjects).some(
@@ -143,7 +144,11 @@ export function runDoctor(options: DoctorOptions): DoctorReport {
       )
         conflicts.push(...openItemConflicts(state, options.checkOpen));
       if (!state.boundary && state.log_lines)
-        infer(options.paths, allItems(options.checkOpen, PRODUCT_REPO));
+        infer(
+          options.paths,
+          allItems(options.checkOpen, PRODUCT_REPO),
+          listingStart,
+        );
     } catch (error) {
       conflicts.push(
         'Repository check: ' + String((error as Error).message).split('\n')[0],

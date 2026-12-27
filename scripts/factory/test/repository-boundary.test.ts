@@ -75,6 +75,82 @@ test('a single high number leaves collection and dispatch available with one lea
   expect(message.mock.calls[0]?.[0]).toContain('unmoved');
 });
 
+test('a later hold or landing on a previous high number needs a decision, once per installation', () => {
+  const paths = pathsOf();
+  const later = '2025-02-01T12:00:00Z';
+  appendLines(paths, [
+    row(1),
+    row(90, later),
+    JSON.stringify({
+      v: 1,
+      ts: later,
+      by: 'collector:history',
+      op: 'set',
+      subject: 'pr:91',
+      state: 'landed',
+    }),
+  ]);
+  const run = api(101, [item(1, '2025-02-01T10:00:00Z')]);
+  const message = vi.fn(() => true);
+  const before = readFileSync(paths.log, 'utf8');
+  for (let pass = 0; pass < 5; pass++)
+    collectRepository(paths, run, message, slug);
+  expect(readFileSync(paths.log, 'utf8')).toBe(before);
+  expect(current(paths).boundary).toBeUndefined();
+  expect(message).toHaveBeenCalledTimes(1);
+  expect(message).toHaveBeenCalledWith(expect.stringContaining(later));
+  expect(run).toHaveBeenCalledTimes(2);
+  requireVerifiedRepository(paths, slug);
+});
+
+test('a late reused-number proof can fall within the clock margin of the earliest creation', () => {
+  const paths = pathsOf();
+  const proof = '2025-02-01T10:00:00Z';
+  appendLines(paths, [row(1), row(5, proof)]);
+  ensureRepository(
+    paths,
+    api(101, [
+      item(1, '2025-02-01T10:02:00Z'),
+      item(5, '2025-02-01T10:10:00Z'),
+    ]),
+    slug,
+    now,
+  );
+  expect(current(paths).boundary?.cut).toBe(proof);
+  expect(current(paths).subjects['issue:5']).toBeUndefined();
+});
+
+test('the listing maximum is applied only to log lines already there at the start of pagination', () => {
+  const paths = pathsOf();
+  appendLines(paths, [row(1)]);
+  const run = api(101)
+    .mockImplementationOnce(() => reply({ id: 101 }))
+    .mockImplementationOnce(() => {
+      appendLines(paths, [row(55, '2025-02-02T12:00:00Z')]);
+      return reply([item(1)]);
+    });
+  ensureRepository(paths, run, slug, now);
+  expect(current(paths).boundary?.cut).toBe(old);
+  expect(current(paths).subjects['issue:55'].fields.labels).toContain('hold');
+});
+
+test('a later title change does not hide an old active block in the preview', () => {
+  const paths = pathsOf();
+  appendLines(paths, [
+    row(4),
+    JSON.stringify({
+      v: 1,
+      ts: old,
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:4',
+      fields: { blocked_label: true },
+    }),
+    row(4, fresh),
+  ]);
+  expect(current(paths).subjects['issue:4'].updated).toBe(fresh);
+  expect(preview(paths, old)).toContain('issue:4 blocked');
+});
 test('a proved move retires higher numbers through the last old write, including an append while paging', () => {
   const paths = pathsOf();
   appendLines(paths, [row(1)]);

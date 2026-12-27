@@ -104,8 +104,6 @@ export const history: Collector = {
         fields: { members: train.members, landed_at: train.at },
         links: [`commit:${train.sha}`],
       });
-      // An inherited commit title is not proof that its number exists here.
-
       for (const member of train.members)
         observations.push({
           subject: `pr:${member}`,

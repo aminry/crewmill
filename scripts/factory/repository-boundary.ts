@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { writePrivate } from './seat-state.ts';
 import { leadOrOwner } from './lead-check.ts';
 import { allItems, type Item } from './task-store/github.ts';
-import { existsSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { isOwnerHandoff } from './fold.ts';
 import { current, record } from './state.ts';
 import { readTail, type Paths } from './log.ts';
@@ -31,51 +31,61 @@ export function identity(run: Runner, slug: string): Identity {
 }
 
 function* numbered(paths: Paths) {
-  for (const { text } of readTail(paths, 0).lines) {
+  for (const [position, { text }] of readTail(paths, 0).lines.entries()) {
     try {
       const event: FactoryEvent = JSON.parse(text);
       if (eventProblem(event, true)) continue;
       const id =
         /^(?:issue|pr):(\d+)$/.exec(event.subject)?.[1] ??
         (event.op === 'ask' ? linkedIssue(event.links) : null);
-      if (id) yield { number: Number(id), ts: event.ts };
+      if (id) yield { number: Number(id), ts: event.ts, position, event };
     } catch {
       // Doctor reports malformed lines separately.
     }
   }
 }
 
-export function infer(paths: Paths, items: Map<number, Item>) {
+const SKEW_MS = 3 * 60_000;
+
+export function infer(
+  paths: Paths,
+  items: Map<number, Item>,
+  listingStart = Infinity,
+) {
   let first = Infinity;
   let highest = 0;
   for (const item of items.values()) {
-    highest = Math.max(highest, item.number);
     first = Math.min(first, Date.parse(item.created_at));
+    highest = Math.max(highest, item.number);
   }
-  let cut: string | undefined;
-  let beyond = false;
+  let proof: string | undefined;
   let lastBefore: string | undefined;
-  for (const { number, ts } of numbered(paths)) {
+  let higher: string | undefined;
+  for (const { number, ts, position } of numbered(paths)) {
     const item = items.get(number);
-    if (Date.parse(ts) + 180000 < first && (!lastBefore || ts > lastBefore))
-      lastBefore = ts;
-    if (number > highest) beyond = true;
+    const withSkew = Date.parse(ts) + SKEW_MS;
+    // A backdated append can still extend a proven period while paging.
+    // A newly filed number missing from this listing cannot prove overlap.
+    if (withSkew < first && (!lastBefore || ts > lastBefore)) lastBefore = ts;
+    if (position >= listingStart) continue;
+    if (number > highest && (!higher || ts > higher)) higher = ts;
     if (
       item &&
-      Date.parse(ts) + 180000 < Date.parse(item.created_at) &&
-      (!cut || ts > cut)
+      withSkew < Date.parse(item.created_at) &&
+      (!proof || ts > proof)
     )
-      cut = ts;
+      proof = ts;
   }
-  if (cut ? first <= Date.parse(cut) : beyond)
+  // Keep the proof itself even if the first item was created within the
+  // clock margin. Only independent proof permits retiring high numbers.
+  const cut = proof && lastBefore && lastBefore > proof ? lastBefore : proof;
+  if ((cut && first <= Date.parse(cut)) || (higher && (!cut || higher > cut)))
     throw new SuspectedMove(
       'Possible repository move. Preview the last old event time with crewmill doctor --repository-boundary ' +
-        (cut ?? 'YYYY-MM-DDTHH:MM:SSZ') +
+        (higher && (!cut || higher > cut) ? higher : cut) +
         '. If the repository never moved, run crewmill doctor --repository-boundary unmoved. Add --confirm to apply the preview.',
     );
-  // A reused number proves the move. Higher numbers can prove when
-  // activity stopped only after that independent proof.
-  return cut ? lastBefore : undefined;
+  return cut;
 }
 
 class SuspectedMove extends Error {}
@@ -86,6 +96,15 @@ export function collectRepository(
   notice: (message: string) => boolean,
   slug = PRODUCT_REPO,
 ) {
+  const file = join(paths.root, 'repository-move-notified');
+  // Doctor always performs an independent check. A successful notice
+  // suspends automated inference for that slug until a manual decision.
+  try {
+    if (!current(paths).boundary && readFileSync(file, 'utf8').trim() === slug)
+      return;
+  } catch {
+    // No recorded delivery for this repository.
+  }
   try {
     ensureRepository(paths, run, slug);
   } catch (error) {
@@ -93,10 +112,8 @@ export function collectRepository(
     // A recorded slug mismatch, in contrast, requires verification.
     requireVerifiedRepository(paths, slug);
     if (error instanceof SuspectedMove) {
-      const file = join(paths.root, 'repository-move-notified');
       try {
-        if (!existsSync(file) && notice(error.message))
-          writePrivate(file, 'sent\n');
+        if (notice(error.message)) writePrivate(file, slug + '\n');
       } catch {
         // An unavailable lead cannot stop the collection pass. Doctor retains the finding.
       }
@@ -123,7 +140,8 @@ export function ensureRepository(
   if (!manual && prior?.slug === slug) return;
   if (manual) preview(paths, manual);
   const repo = identity(run, slug);
-  const listing = !manual && !prior ? allItems(run, slug) : undefined;
+  const listingStart = !manual && !prior ? current(paths).log_lines : undefined;
+  const listing = listingStart !== undefined ? allItems(run, slug) : undefined;
   const observed = now ?? new Date();
   const result = record(
     paths,
@@ -138,7 +156,7 @@ export function ensureRepository(
         return { refuse: 'Repository changed during check. Retry.' };
       let cut: string | undefined;
       if (manual) cut = manual === 'unmoved' ? undefined : manual;
-      else if (listing) cut = infer(paths, listing);
+      else if (listing) cut = infer(paths, listing, listingStart);
       else if (prior?.id !== repo.id) cut = stamp(observed);
       return {
         by: 'collector:repository',
@@ -204,8 +222,18 @@ export function preview(paths: Paths, cut: string) {
     );
   const held = new Set<string>();
   let count = 0;
-  for (const { ts } of numbered(paths))
-    if (ts <= cut && (!state.boundary?.cut || ts > state.boundary.cut)) count++;
+  for (const { ts, event } of numbered(paths)) {
+    if (ts > cut || (state.boundary?.cut && ts <= state.boundary.cut)) continue;
+    count++;
+    if (
+      event.subject.startsWith('issue:') &&
+      event.fields &&
+      'blocked_label' in event.fields
+    ) {
+      if (event.fields.blocked_label) held.add(event.subject);
+      else held.delete(event.subject);
+    }
+  }
   const lines = [count + ' numbered events would move to history.'];
   for (const [key, row] of Object.entries(state.subjects)) {
     if (row.state !== 'open') continue;
@@ -215,8 +243,7 @@ export function preview(paths: Paths, cut: string) {
       String(row.fields.desk_handoff_since ?? row.updated) <= cut
     )
       lines.push(key + ' held for owner');
-    if (row.kind === 'issue' && row.fields.blocked_label && row.updated <= cut)
-      held.add(key);
+    if (row.kind === 'issue' && !row.fields.blocked_label) held.delete(key);
     if (
       row.kind === 'issue' &&
       row.fields.claimed_by &&

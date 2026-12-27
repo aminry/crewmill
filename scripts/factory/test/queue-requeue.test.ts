@@ -1,3 +1,4 @@
+import { mergifyLanded } from '../mergify-landed.ts';
 import {
   utimesSync,
   existsSync,
@@ -510,6 +511,64 @@ describe('verifyMergifySpine', () => {
   });
 });
 
+test('a landing receipt from between a move and its discovery cannot suppress the reused pull', () => {
+  const h = harness(stackedWorld());
+  const time = (minutes: number) => new Date(NOW.getTime() + minutes * 60000);
+  const cut = time(-10).toISOString().replace('.000Z', 'Z');
+  const result = record(
+    h.paths,
+    () => ({
+      by: 'collector:repository',
+      subject: 'collector:repository',
+      op: 'repository',
+      fields: { id: 64, slug: PRODUCT.repo, cut },
+    }),
+    { now: () => time(-2) },
+  );
+  expect(result.written, result.written ? '' : result.reason).toBe(true);
+  const file = join(h.paths.root, 'mergify-landed.json');
+  writeFileSync(
+    file,
+    JSON.stringify({
+      done: [DRAFT],
+      announced: [DRAFT],
+      watermark: time(-3).getTime(),
+    }),
+  );
+  utimesSync(file, time(-4), time(-4));
+  const run: Runner = (cmd, args) => {
+    if (args[1]?.includes('pulls?state=closed'))
+      return ok([
+        {
+          number: DRAFT,
+          merged_at: time(-1).toISOString(),
+          updated_at: time(-1).toISOString(),
+        },
+      ]);
+    if (args[1] === `repos/${REPO}/pulls/${DRAFT}`)
+      return ok({
+        number: DRAFT,
+        merged_at: time(-1).toISOString(),
+        merged_by: { login: 'example-user' },
+      });
+    return h.run(cmd, args);
+  };
+  const pass = () =>
+    mergifyLanded({
+      paths: h.paths,
+      run,
+      now: NOW,
+      write: true,
+      releaseLog: null,
+      trainLogIssue: null,
+      notify: () => true,
+      describe: () => null,
+    });
+  expect(pass().failed).toBe(false);
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  expect(saved.done).toEqual([DRAFT]);
+  expect(saved.announced).toEqual([]);
+});
 describe('requeueStackedDrafts end-to-end', () => {
   test('a receipt rewritten since the move expires only when the upgrade records it', () => {
     const previous = harness(stackedWorld());
