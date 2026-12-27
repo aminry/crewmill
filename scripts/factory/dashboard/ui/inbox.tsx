@@ -138,8 +138,12 @@ export function AskCardView({
     setStatus('');
   }
 
-  async function submit() {
-    if (!pending) return;
+  function choose(choice: Pending) {
+    if (note.trim()) review(choice);
+    else void submit(choice);
+  }
+
+  async function submit(pending: Pending) {
     if (!pending.answer.trim()) {
       setStatus('Enter an answer first.');
       return;
@@ -165,7 +169,7 @@ export function AskCardView({
         setStatus(ch.data.error || `Refused (${ch.status}).`);
         return;
       }
-      setStatus('Confirm with your passkey...');
+      setStatus(`Confirm with your passkey: ${pending.label}`);
       const assertion = await requestAssertion(ch.data);
       setStatus('Verifying...');
       const res = await postJson(withProject('/api/ask/answer'), {
@@ -221,7 +225,7 @@ export function AskCardView({
                 data-option-id={option.id}
                 disabled={busy}
                 onClick={() =>
-                  review({ answer: option.id, label: option.label })
+                  choose({ answer: option.id, label: option.label })
                 }
               >
                 {body}
@@ -243,7 +247,8 @@ export function AskCardView({
       <>
         <IssueNote issue={ask.issue} />
         <p class="gate-note">
-          <b>{ask.gated}.</b> Give your approval in the desk session.
+          <b>{ask.gated}.</b> Give your approval in the desk session. Refer to{' '}
+          <code>ask:{ask.slug}</code> when you reply to the lead.
         </p>
       </>
     );
@@ -261,7 +266,7 @@ export function AskCardView({
             type="button"
             class="primary"
             disabled={busy}
-            onClick={() => void submit()}
+            onClick={() => void submit(pending)}
           >
             <Fingerprint aria-hidden="true" />
             Confirm with passkey
@@ -330,7 +335,7 @@ export function AskCardView({
               type="button"
               class="primary"
               disabled={busy}
-              onClick={() => review({ answer: 'ack', label: 'Acknowledge' })}
+              onClick={() => choose({ answer: 'ack', label: 'Acknowledge' })}
             >
               <Check aria-hidden="true" />
               Acknowledge
@@ -364,10 +369,10 @@ export function AskCardView({
                   setStatus('Enter an answer first.');
                   return;
                 }
-                review({ answer: text, label: text.trim() });
+                choose({ answer: text, label: text.trim() });
               }}
             >
-              Review answer
+              {note.trim() ? 'Review answer' : 'Sign answer'}
             </button>
           </div>
         ) : null}
@@ -408,7 +413,10 @@ export function AskCardView({
   return (
     <article class="card ask" id={`ask-${ask.slug}`} data-key={ask.key}>
       <header class="card-meta">
-        <span>Asked by {ask.from}</span>
+        <span>
+          {ask.slug.startsWith('owner-msg-') ? 'Message from' : 'Asked by'}{' '}
+          {ask.from}
+        </span>
         {ask.since ? (
           <time dateTime={ask.since}>{seattleTime(ask.since)}</time>
         ) : null}
@@ -533,7 +541,13 @@ function SettingsCard({
   );
 }
 
-export function InboxView({ views }: { views: ViewData }) {
+export function InboxView({
+  views,
+  setup = false,
+}: {
+  views: ViewData;
+  setup?: boolean;
+}) {
   const clock = useClock();
   const model = views.model!;
   const generated = views.generatedAt ?? new Date(clock.now).toISOString();
@@ -550,10 +564,44 @@ export function InboxView({ views }: { views: ViewData }) {
       <Section
         id="needs"
         title="Waiting on you"
-        aside={views.asks.length ? `${views.asks.length} open` : ''}
+        aside={views.needs ? `${views.needs} open` : ''}
       >
-        {views.asks.length ? (
+        {views.needs ? (
           <div class="asks">
+            {views.requests?.map((item) => (
+              <article class="card ask" key={item.id}>
+                <header class="card-meta">
+                  <span>
+                    {
+                      {
+                        hold: 'Owner hold',
+                        setup: 'Setup',
+                        signin: 'Provider sign-in',
+                      }[item.kind]
+                    }
+                  </span>
+                  <span>{item.blocks.join(', ')}</span>
+                </header>
+                <h3>{item.question}</h3>
+                {item.preview.map((line) => (
+                  <p>{line}</p>
+                ))}
+                {item.kind === 'setup' && setup && views.interactive ? (
+                  <a class="button primary" href={withProject('/setup')}>
+                    Review the current plan and apply with your passkey
+                  </a>
+                ) : (
+                  <p class="gate-note">
+                    {item.kind === 'hold'
+                      ? 'Ask the lead to lift this hold'
+                      : item.kind === 'signin'
+                        ? 'Sign in from your terminal, then run the repair check'
+                        : 'Review this step in your terminal'}
+                    : <code>{item.command}</code>
+                  </p>
+                )}
+              </article>
+            ))}
             {views.asks.map((ask) => (
               <AskCardView
                 key={ask.key}
