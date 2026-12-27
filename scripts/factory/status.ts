@@ -1,4 +1,4 @@
-import { hostHold } from './host-pressure.ts';
+import { hostStatus } from './host-pressure.ts';
 import { dependencyEnds, type DependencyEnd } from './collectors/backlog.ts';
 import { perClosedIssueLines } from './task-metrics.ts';
 import {
@@ -423,7 +423,8 @@ export function statusLines(input: StatusInput): string[] {
       'Probes: ' + undeclared.map((name) => name + ' not declared').join(', '),
     );
 
-  const pressure = hostHold();
+  const { hold: pressure, summary } = hostStatus();
+  lines.push(summary);
   if (pressure)
     lines.push(
       `Additional builder starts wait: ${pressure}. Each project may still start its first builder within its caps.`,
