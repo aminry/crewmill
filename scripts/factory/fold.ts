@@ -39,10 +39,6 @@ import {
   type RevokedOwnerKey,
 } from './passkey.ts';
 
-export function isOwnerHandoff(value: unknown): value is string {
-  return typeof value === 'string' && /\bowner\b/i.test(value);
-}
-
 export interface SubjectState {
   kind: Kind;
   id: string;
@@ -511,6 +507,16 @@ export function applyEvent(
       existing.fields.answered_via = 'passkey';
       existing.fields.answered_key = shortFingerprint(checked.key.fingerprint);
     }
+    if (event.fields?.relayed === true) {
+      if (
+        writer.type !== 'agent' ||
+        writer.role !== 'lead' ||
+        existing.fields.for !== 'owner' ||
+        existing.fields.approval !== undefined
+      )
+        return ['only the lead can relay routine owner answers'];
+      existing.fields.answered_via = 'lead-relay';
+    }
     existing.state = 'resolved';
     existing.since = event.ts;
     existing.updated = event.ts;
@@ -606,8 +612,14 @@ export function applyEvent(
         handsOver(writer, subject, event.fields) ||
         releasesClaim(writer, subject, event.fields);
       for (const [key, value] of Object.entries(event.fields)) {
-        if (key === 'desk_handoff_since') {
-          ignored.push('fields.desk_handoff_since is managed by the fold');
+        if (
+          [
+            'desk_handoff_since',
+            'desk_handoff_for',
+            'legacy_owner_hold',
+          ].includes(key)
+        ) {
+          ignored.push(`fields.${key} is managed by the fold`);
           continue;
         }
         if (key === 'outage_by') {
@@ -738,13 +750,26 @@ export function applyEvent(
           delete subject.fields.waiting_role;
           delete subject.fields.waiting_resume_pr;
         }
-        // An owner hold starts when the desk names the owner, even on an
-        // issue opened days ago. Repeated observations keep the original time.
-        if (key === 'desk_handoff') {
-          if (isOwnerHandoff(value))
-            subject.fields.desk_handoff_since ??= event.ts;
-          else delete subject.fields.desk_handoff_since;
+        // A collector can repeat the desk's hold while attaching a comment.
+        if (
+          key === 'desk_handoff' &&
+          (writer.type === 'agent' || value !== subject.fields.desk_handoff)
+        ) {
+          delete subject.fields.legacy_owner_hold;
+          if (value === null) {
+            delete subject.fields.desk_handoff_since;
+            delete subject.fields.desk_handoff_for;
+          } else {
+            const target =
+              writer.type === 'agent' && event.fields?.handoff_for === 'owner'
+                ? 'owner'
+                : 'lead';
+            if (subject.fields.desk_handoff_for !== target)
+              subject.fields.desk_handoff_since = event.ts;
+            subject.fields.desk_handoff_for = target;
+          }
         }
+        if (key === 'handoff_for') continue;
         if (key === 'desk_handoff' && value === null)
           subject.fields.desk_handoff_cleared = event.ts;
         // The label the desk saw belongs to the hold it saw it under: a new

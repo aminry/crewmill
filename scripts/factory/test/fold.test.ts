@@ -665,16 +665,21 @@ test('an owner hold dates from the handoff on an old issue until release', () =>
     ev({ ts: opened, by: 'collector:backlog', subject, state: 'open' }),
     ev({
       ts: held,
+      by: LEAD,
+      subject,
+      fields: { handoff_for: 'owner', desk_handoff: 'Waiting for owner' },
+    }),
+    ev({
       by,
       subject,
       fields: { desk_handoff: 'Waiting for owner' },
     }),
-    ev({ by, subject, fields: { desk_handoff: 'Waiting for owner' } }),
     ev({ by: GITHUB, subject, fields: { desk_handoff_since: opened } }),
   ];
   const current = fold(...events).subjects[subject]!;
   expect(current.since).toBe(opened);
   expect(current.fields.desk_handoff_since).toBe(held);
+  expect(current.fields.desk_handoff_for).toBe('owner');
   expect(
     fold(...events, ev({ by, subject, fields: { desk_handoff: null } }))
       .subjects[subject]!.fields.desk_handoff_since,

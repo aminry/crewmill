@@ -764,6 +764,23 @@ describe('crewmill send <role> <message>', () => {
     expect(t.calls.map((call) => call[1])).toEqual(['ls', 'send']);
   });
 
+  test('only an absent or closed desk signals the owner fallback', () => {
+    for (const agents of [[], [session(ID.lead, undefined, 'closed')]]) {
+      const t = setup({ agents, skipUnloaded: true });
+      expect(t.send('lead', 'OWNER: Proceed?')).toMatchObject({
+        code: 1,
+        unavailable: true,
+      });
+      expect(t.calls).toHaveLength(1);
+    }
+    expect(
+      setup({ listCode: 1 }).send('lead', 'OWNER: Proceed?').unavailable,
+    ).toBeUndefined();
+    expect(
+      setup({ sendCode: 1 }).send('lead', 'OWNER: Proceed?').unavailable,
+    ).toBeUndefined();
+  });
+
   test('skipUnloaded refuses a closed recipient without inspecting or reloading it', () => {
     const t = setup({ skipUnloaded: true });
     const result = t.send('g6', 'check-in');

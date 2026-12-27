@@ -249,10 +249,10 @@ export function sendToRole(
   name: string,
   message: string,
   askerPrefix?: string,
-): { code: number; error?: string } {
-  const fail = (code: number, error: string) => {
+): { code: number; error?: string; unavailable?: boolean } {
+  const fail = (code: number, error: string, unavailable = false) => {
     deps.out(`crewmill send: ${error}`);
-    return { code, error };
+    return { code, error, ...(unavailable ? { unavailable: true } : {}) };
   };
   // The retired release manager's names stay in ROLE_NAMES so that they are
   // answered as retired, not as unknown.
@@ -298,7 +298,7 @@ export function sendToRole(
     );
   const named = deps.roster[role];
   if (!named && !askerPrefix)
-    return fail(1, `the factory roster has no ${name} in its roster`);
+    return fail(1, `the factory roster has no ${name} in its roster`, true);
   let runtime: AgentRuntime;
   try {
     runtime = runtimeFor(deps.run, {
@@ -338,7 +338,8 @@ export function sendToRole(
       return fail(1, 'the asking session is not uniquely listed');
     id = matches[0]!.id as string;
   }
-  if (!id) return fail(1, `the factory roster has no ${name} in its roster`);
+  if (!id)
+    return fail(1, `the factory roster has no ${name} in its roster`, true);
   const problem = recipientProblem(
     agents,
     id,
@@ -348,7 +349,8 @@ export function sendToRole(
       : (unloaded) => reloadProblem(deps.run, unloaded, runtime),
     deps.env,
   );
-  if (problem) return fail(1, `not sent to ${name}: ${problem}`);
+  if (problem)
+    return fail(1, `not sent to ${name}: ${problem}`, Array.isArray(agents));
   const context =
     role === 'lead' && id === named ? (deps.deskContext?.(id) ?? '') : '';
   // A verified current lead session's message to a builder (including a second

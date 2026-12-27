@@ -36,7 +36,9 @@ In the shared factory repository, verify the archived predecessor's project iden
 
 ## Register decisions on the factory desk
 
-When an owner decision is requested in a conversation, register the same decision with `crewmill-task decision` and record the answer or withdrawal there.
+Route `OWNER:` through the lead, who answers directly or opens a decision for the owner.
+Use `crewmill-task resolve <slug> --relayed --answer "<answer>"` to record a routine answer given in chat.
+For an issue hold, the desk adds `--for owner` only when the owner needs to act.
 Some asks stayed in chat and were missing from the dashboard.
 Use the owner's local time when reporting status and generate persisted timestamps from the clock in UTC.
 A guessed timestamp once put the sequence of events out of order.
