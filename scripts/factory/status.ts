@@ -1125,6 +1125,31 @@ export function statusLines(input: StatusInput): string[] {
     '',
     `Sessions: ${[...agents].map(([word, ids]) => `${word} ${ids.length} (${ids.join(', ')})`).join('; ') || 'none seen'}`,
   );
+  const hosts = state.subjects['agent:lead']?.fields.host_slots;
+  if (Array.isArray(hosts))
+    for (const host of hosts) {
+      if (
+        typeof host?.name === 'string' &&
+        Number.isInteger(host.free) &&
+        Number.isInteger(host.maxTurns)
+      )
+        lines.push(
+          `Host ${host.name}: ${host.free}/${host.maxTurns} slots free`,
+        );
+    }
+  const sessionsByHost: string[] = [];
+  for (const agent of of('agent')) {
+    const details = agent.fields.session_details;
+    if (!Array.isArray(details)) continue;
+    for (const session of details) {
+      if (typeof session?.id === 'string' && typeof session.status === 'string')
+        sessionsByHost.push(
+          `${agent.id} ${session.id} (${session.status}) on ${typeof session.host === 'string' ? session.host : 'local'}`,
+        );
+    }
+  }
+  if (sessionsByHost.length)
+    lines.push(capped(sessionsByHost, sessionsByHost.length, ' sessions'));
   // Closed sessions Paseo still lists past the grace recycle gives them
   //: one that holds a claim stays by design, any other is one
   // recycle has not archived.

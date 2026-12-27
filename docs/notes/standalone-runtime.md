@@ -118,6 +118,23 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 - A relayed command must not read the installation's working folder for the session: `gh` forms that infer the branch get the session's branch from its workspace record, and `crewmill-task request-checks` takes the worktree's head as `--worktree-head` from the client.
 - Rehearse the relay with a stand-in `ssh` that runs `crewmill-runner call` locally and forwards `-O forward -R` with a small socket proxy, a scratch installation and a hand-written turn record, and the clients in the runner home's `bin/` run with `env -i` and only the token: it shows the clients, the policy, the drain and reopen and an ended turn's refusal without starting a provider turn.
 
+## A G5 review on a runner
+
+On 2026-12-27 a scratch standalone installation placed a queued G5 review on a runner advertising the review role and Claude.
+I ran the runner daemon in its own home on the same machine, with a separate home for its CLI and a clean environment.
+I used a scratch SSH server pinned to a throwaway key for runner calls and a reverse Unix socket forward for the relay.
+The pull request used the workspaces change at 468a7838 from the checkout, with that commit's diff and full head.
+The scripted reviewer checked the pinned prompt and wrote its verdict under the runner's `scratch/review-<id>`.
+Its installed `crewmill verdict` client sent the body and head through the forward.
+The installation relay authenticated the live turn and ran the verdict handler with that session's ID and G5 role.
+The scratch GitHub service accepted one approval, the command returned zero, the installation marked the review finished and the next pass archived the session and its workspace.
+The integration test in `test/review-sessions.test.ts` repeats the runner, client, relay and queue steps with a local socket link.
+
+When a review waits, compare the Agents page or `crewmill status` with `crewmill hosts`.
+Queued turns already reserve slots, and a host needs both the review role and the routed entry's provider.
+Check the relay connection if a host with room takes no review.
+A remote folder is created by the daemon on the first turn, so a workspace record may precede its folder.
+
 ## Files a session shares with the factory
 
 - A spec declares every file outside the worktree that its prompt names (`SessionSpec.files`): a builder's slot handover as `both`, and a stopped session's saved handover and a bundle's members file as `in` (`slotFiles` in `task-runner.ts`).

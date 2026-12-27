@@ -20,6 +20,7 @@ import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { STEP_LIMIT, untimedSteps, type PassSteps } from './pass-watchdog.ts';
 import { ensureRoot, sharedRoot, type Paths } from './log.ts';
 import { Router } from './router.ts';
+import { reviewHosts } from './review-hosts.ts';
 import { currentProviders } from './runtime-providers.ts';
 import { current, record, type Draft } from './state.ts';
 import { readUsageHistory } from './usage.ts';
@@ -89,6 +90,8 @@ import {
   type ProjectCaps,
 } from './session-caps.ts';
 import {
+  hostOf,
+  LOCAL_HOST,
   RuntimeError,
   runtimeFor,
   sessionNotFound,
@@ -103,6 +106,7 @@ import { readSeatState, readStoppedRoles } from './seat-state.ts';
 import { readUsage, type UsageReadings } from './usage.ts';
 
 interface Agent {
+  host?: string;
   id: string;
   status: string;
   workspaceId?: string;
@@ -110,6 +114,7 @@ interface Agent {
 }
 
 interface Workspace {
+  host?: string;
   workspaceId: string;
   cwd: string;
 }
@@ -209,12 +214,25 @@ function sameFolder(listed: string, folder: string): boolean {
   }
 }
 
+function reviewFolder(
+  workspace: Workspace,
+  review: ReviewRequest,
+  scratch: string,
+) {
+  if (hostOf(workspace) !== hostOf(review)) return false;
+  const name = `review-${review.id}`;
+  // A runner's absolute path must never be resolved on the installation.
+  return review.host
+    ? basename(workspace.cwd) === name
+    : sameFolder(workspace.cwd, join(scratch, name));
+}
+
 const workspaces = (runtime: AgentRuntime): Workspace[] =>
   runtime.workspace
     .list()
     .flatMap((one) =>
       typeof one.id === 'string' && typeof one.cwd === 'string'
-        ? [{ workspaceId: one.id, cwd: one.cwd }]
+        ? [{ workspaceId: one.id, cwd: one.cwd, host: one.host }]
         : [],
     );
 
@@ -244,7 +262,7 @@ export function reviewSessionSpec({
   home,
   prompt,
 }: {
-  review: Pick<ReviewRequest, 'id' | 'reviewer'>;
+  review: Pick<ReviewRequest, 'id' | 'reviewer' | 'host'>;
   role: string;
   entry: Entry;
   title: string;
@@ -257,6 +275,7 @@ export function reviewSessionSpec({
     role,
     title,
     entry,
+    ...(review.host ? { host: review.host } : {}),
     workspace,
     labels: {
       team: TASK_PROJECT.team,
@@ -281,17 +300,24 @@ export function openWorkspace(
   cwd: string,
   title: string,
   configured = PRODUCT.paseoProjectId,
+  host = LOCAL_HOST,
 ): string | undefined {
-  try {
-    mkdirSync(cwd, { mode: 0o700 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  if (host === LOCAL_HOST) {
+    try {
+      mkdirSync(cwd, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    const dir = lstatSync(cwd);
+    if (!dir.isDirectory() || dir.uid !== process.getuid!() || dir.mode & 0o077)
+      return;
   }
-  const dir = lstatSync(cwd);
-  if (!dir.isDirectory() || dir.uid !== process.getuid!() || dir.mode & 0o077)
-    return;
+  const matches = (path: string) =>
+    host === LOCAL_HOST ? sameFolder(path, cwd) : path === cwd;
   const runtime = reviewRuntime(deps);
-  const known = workspaces(runtime).filter((one) => sameFolder(one.cwd, cwd));
+  const known = workspaces(runtime).filter(
+    (one) => hostOf(one) === host && matches(one.cwd),
+  );
   if (known.length > 1)
     throw new Error('More than one review workspace uses the same folder');
   // A new Paseo workspace opens in a Paseo project; the standalone runtime's
@@ -311,13 +337,14 @@ export function openWorkspace(
     : runtime.workspace.create({
         isolation: 'local',
         path: cwd,
+        ...(host === LOCAL_HOST ? {} : { host }),
         ...(project ? { project } : {}),
         title,
       });
   return workspace.id &&
     WORKSPACE.test(workspace.id) &&
     workspace.cwd &&
-    sameFolder(workspace.cwd, cwd)
+    matches(workspace.cwd)
     ? workspace.id
     : undefined;
 }
@@ -439,6 +466,7 @@ function startReview(
   entry: Entry,
   edit: EditReview,
   capGuard?: ReviewCapGuard,
+  placement?: { slot: { name: string }; scratch?: string },
 ): StartOutcome {
   // A proof plan gets no review of its own in one-review mode (review-cap.ts):
   // a request left from before is retired without a session.
@@ -516,7 +544,9 @@ function startReview(
   const prompt = reviewPrompt(deps.run, review, pull, earlier, scope, own);
   const tier = startTier(deps, review, pull, scope, own);
   const round = earlier.length + 1;
-  const cwd = join(root.root, `review-${review.id}`);
+  const host = placement?.slot.name ?? LOCAL_HOST;
+  const scratch = placement?.scratch ?? root.root;
+  const cwd = join(scratch, `review-${review.id}`);
   const title = `${TASK_PROJECT.prefix.toUpperCase()} ${review.reviewer.toUpperCase()} ${reviewTarget(review)}`;
 
   edit(review, (current, save) => {
@@ -525,6 +555,9 @@ function startReview(
     current.scope = scope;
     if (tier) current.tier = tier;
     else delete current.tier;
+    if (hostOf(current) !== host) delete current.workspace;
+    if (host === LOCAL_HOST) delete current.host;
+    else current.host = host;
     current.status = 'starting';
     current.attempts += 1;
     current.startedAt = deps.now().toISOString();
@@ -533,7 +566,8 @@ function startReview(
     delete current.failingSince;
     save();
   });
-  const workspace = review.workspace ?? openWorkspace(deps, cwd, title);
+  const workspace =
+    review.workspace ?? openWorkspace(deps, cwd, title, undefined, host);
   if (!workspace) throw new Error('The review workspace could not be opened');
   edit(review, (current, save) => {
     current.workspace = workspace;
@@ -582,7 +616,7 @@ function startReview(
           entry,
           title,
           workspace,
-          scratch: root.root,
+          scratch,
           home: deps.paths.root,
           prompt,
         }),
@@ -756,11 +790,7 @@ function retireReview(
     )
       return;
     known = workspaces(runtime).find((one) => one.workspaceId === workspace);
-    if (
-      known &&
-      !sameFolder(known.cwd, join(deps.scratch, `review-${review.id}`))
-    )
-      return;
+    if (known && !reviewFolder(known, review, deps.scratch)) return;
   }
   // A session the runtime no longer has needs no archive, and has no cost
   // left to read.
@@ -1014,10 +1044,7 @@ export function tickReviews(deps: Deps) {
                   )
                     return;
                   const known = workspaces(runtime).find((one) =>
-                    sameFolder(
-                      one.cwd,
-                      join(deps.scratch, `review-${review.id}`),
-                    ),
+                    reviewFolder(one, review, deps.scratch),
                   );
                   const putBack = editReview(review, (current, save) => {
                     if (current.status !== 'starting') return undefined;
@@ -1293,6 +1320,9 @@ export function tickReviews(deps: Deps) {
           : undefined;
 
       const noRoom: Reviewer[] = [];
+      const placement = rows.some((row) => row.status === 'queued')
+        ? reviewHosts(runtime, liveListed, sharedRoot(deps.paths), deps.now())
+        : undefined;
       // The roles whose queued reviews wait on a full set of slots, so the
       // queued-review notice reads the wait as this pass saw it.
       const full: Reviewer[] = [];
@@ -1330,7 +1360,7 @@ export function tickReviews(deps: Deps) {
           continue;
         }
         const label = REVIEW_ROLES[reviewer].label;
-        const pick = router().route(label);
+        const pick = router().route(label, 0, undefined, placement?.accepts);
         if (!pick?.entry || !pick.room) {
           noRoom.push(reviewer);
           continue;
@@ -1364,11 +1394,38 @@ export function tickReviews(deps: Deps) {
             // The account's exclusion is the same for every row behind this one.
             // Each launch takes its own route: the one before it moved the
             // role's choice and its account's share of headroom.
-            const route = router().route(label);
-            if (!route?.entry || !route.room) break;
-            const started = step(`start review ${review.id}`, () =>
-              startReview(deps, review, route.entry, editReview, capGuard),
+            const route = router().route(
+              label,
+              0,
+              undefined,
+              placement?.accepts,
             );
+            if (!route?.entry || !route.room) {
+              if (placement && !noRoom.includes(reviewer))
+                noRoom.push(reviewer);
+              break;
+            }
+            const destination = placement?.place(route.entry.provider);
+            if (placement && !destination) {
+              if (!noRoom.includes(reviewer)) noRoom.push(reviewer);
+              break;
+            }
+            const started = step(`start review ${review.id}`, () =>
+              startReview(
+                deps,
+                review,
+                route.entry,
+                editReview,
+                capGuard,
+                destination,
+              ),
+            );
+            if (
+              destination &&
+              (started.outcome === 'launched' ||
+                started.outcome === 'unconfirmed')
+            )
+              destination.slot.free--;
             if (started.outcome === 'held') break;
             if (
               started.outcome === 'busy' ||

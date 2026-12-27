@@ -70,7 +70,8 @@ import { tierForHead, tierOfDelta } from './review-tier-read.ts';
 import { limitFor } from './priority-labels.ts';
 import { REVIEW_WAIT_MIN } from './resets/watch.ts';
 import { json, type Runner } from './runner.ts';
-import { WORKSPACE_ID } from './runtime/runtime.ts';
+import { isHostName } from './runtime/standalone/store.ts';
+import { WORKSPACE_ID, LOCAL_HOST } from './runtime/runtime.ts';
 import { writePrivate } from './seat-state.ts';
 import type { FactoryState } from './fold.ts';
 import { current } from './state.ts';
@@ -142,6 +143,7 @@ export interface ReviewRequest extends ReviewTarget {
   status: 'queued' | 'starting' | 'active' | 'finished' | 'stale' | 'failed';
   attempts: number;
   workspace?: string;
+  host?: string;
   agent?: string;
   startedAt?: string;
   /** This reviewer's verdict number on the pull request, set when the session is prompted. */
@@ -383,6 +385,8 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
     !['queued', 'starting', 'active', 'finished', 'stale', 'failed'].includes(
       row.status,
     ) ||
+    (row.host !== undefined &&
+      (!isHostName(row.host) || row.host === LOCAL_HOST)) ||
     (row.workspace !== undefined &&
       (typeof row.workspace !== 'string' || !WORKSPACE.test(row.workspace))) ||
     (row.agent !== undefined &&

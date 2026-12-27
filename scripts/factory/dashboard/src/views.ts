@@ -372,6 +372,7 @@ export function agentRows(
       const model = typeof session.model === 'string' ? session.model : null;
       rows.push({
         id: session.id,
+        host: typeof session.host === 'string' ? session.host : 'local',
         role,
         status: session.status,
         task: typeof session.task === 'string' ? session.task : null,
@@ -448,8 +449,19 @@ export function buildViews(
   const items = ownerInbox(state, undefined, new Date(clock.now));
   const requests = ownerRequests(state, items);
   const agents = agentRows(Object.values(state.subjects ?? {}));
+  const hosts = state.subjects?.['agent:lead']?.fields?.host_slots;
+  const hostSlots = Array.isArray(hosts)
+    ? hosts.flatMap((host) =>
+        typeof host?.name === 'string' &&
+        Number.isInteger(host.free) &&
+        Number.isInteger(host.maxTurns)
+          ? [`${host.name} · ${host.free}/${host.maxTurns} slots free`]
+          : [],
+      )
+    : [];
   return {
     ...(agents.length ? { agents } : {}),
+    ...(hostSlots.length ? { hostSlots } : {}),
     now: clock.now,
     timeZone: clock.timeZone,
     status: 'ok',

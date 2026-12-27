@@ -10,6 +10,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
+import { handler, relayClients } from '../runner-daemon.ts';
+import { Relay } from '../relay/server.ts';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -176,7 +180,8 @@ const okay = (value: unknown): RunResult => ({
 });
 
 function fixture() {
-  const root = testTempDir('factory-review-sessions-');
+  // Keep the relay socket below the Unix path limit on macOS.
+  const root = testTempDir('rv-');
   const paths = factoryPaths({ FACTORY_HOME: root });
   writeFileSync(join(root, REVIEW_ROLLOUT), '');
   const scratch = join(root, 'scratch');
@@ -579,6 +584,7 @@ function fixture() {
     accounts: Accounts = {},
     mode: 'dry' | 'on' = 'on',
     extra: {
+      runtime?: Parameters<typeof tickReviews>[0]['runtime'];
       reviewLimits?: { g5: number; g6: number };
       projectCaps?: Parameters<typeof tickReviews>[0]['projectCaps'];
     } = {},
@@ -6609,7 +6615,10 @@ out({ type: 'result', subtype: 'success', is_error: false, session_id: id, total
 `;
 
 describe('reviews on the standalone runtime', () => {
-  const standalone = (f: ReturnType<typeof fixture>) => {
+  const standalone = (
+    f: ReturnType<typeof fixture>,
+    remoteCall?: Parameters<typeof createStandaloneRuntime>[0]['remoteCall'],
+  ) => {
     const root = f.paths.root;
     writeInstallationSettings(root, { runtime: 'standalone' });
     const bin = join(root, 'bin');
@@ -6632,6 +6641,7 @@ describe('reviews on the standalone runtime', () => {
       home: root,
       env,
       command: () => claude,
+      remoteCall,
       now: f.now,
       say: () => undefined,
     });
@@ -6687,6 +6697,254 @@ describe('reviews on the standalone runtime', () => {
       stopSupervisor,
     };
   };
+
+  test('a G5 verdict returns from runner scratch through the authenticated relay', async () => {
+    const f = fixture();
+    const root = f.paths.root;
+    const runner = realpathSync(testTempDir('rr-'));
+    const call = handler(runner, 100);
+    const remoteCall = () => (request: Parameters<typeof call>[0]) => {
+      if (request.op === 'start')
+        request.launch.command = join(runner, 'bin', 'claude');
+      return call(request);
+    };
+    const s = standalone(f, remoteCall);
+    const host = {
+      name: 'r',
+      ssh: 'runner',
+      roles: ['review'] as ['review'],
+      providers: ['claude'],
+      maxTurns: 64,
+    };
+    writeInstallationSettings(root, { runtime: 'standalone', hosts: [host] });
+    const runtime = createStandaloneRuntime({
+      home: root,
+      run: f.run,
+      remoteCall,
+    });
+    mkdirSync(join(root, 'product'), { recursive: true });
+    relayClients(runner, 'default');
+    const builder = runtime.start({
+      role: 'platform',
+      workspace: { folder: root },
+      labels: { team: TASK_PROJECT.team, role: 'platform' },
+      entry: { provider: 'claude' },
+      prompt: 'Receive scratch verdict',
+    }).id!;
+    f.controls.owner.id = builder;
+    s.sessions.update(builder, (current) => ({
+      ...current,
+      held: 'awaiting scratch notice',
+    }));
+    // Bridge the relay's child process to this fixture's in-process command
+    // handler so the GitHub double and the review queue are the same ones.
+    const endpoint = join(runner, 'v.sock');
+    const errors: string[] = [];
+    const listener = createServer((socket) => {
+      let data = '';
+      socket.on('data', (chunk) => {
+        data += chunk;
+        if (!data.endsWith('\n')) return;
+        const { args, actor, role } = JSON.parse(data);
+        const code = postVerdict(args, {
+          env: {
+            CREWMILL_SESSION_ID: actor,
+            CREWMILL_RUNTIME: 'standalone',
+            FACTORY_INSTALLATION_HOME: root,
+            FACTORY_HOME: root,
+            FACTORY_AGENT_ROLE: role,
+          },
+          roster: {
+            lead: 'fixture-lead',
+            [f.controls.owner.key]: f.controls.owner.id,
+            qualityReviewer: STANDING_G5,
+          },
+          run: f.run,
+          out: () => {},
+          err: (line) => errors.push(line),
+          standingDisabled: true,
+          reviewSessions: { paths: f.paths, now: f.now },
+        });
+        socket.end(String(code));
+      });
+    }).listen(endpoint);
+    await once(listener, 'listening');
+    onTestFinished(() => {
+      listener.close();
+    });
+    const command = join(root, 'verdict.cjs');
+    writeFileSync(
+      command,
+      `
+      const socket=require('node:net').connect(${JSON.stringify(endpoint)});
+      socket.write(JSON.stringify({args:process.argv.slice(3),actor:process.env.CREWMILL_SESSION_ID,role:process.env.FACTORY_AGENT_ROLE})+'\\n');
+      socket.on('data',code=>process.exitCode=Number(code));
+    `,
+    );
+    const relay = new Relay({
+      home: root,
+      env: {
+        PATH: process.env.PATH,
+        HOME: root,
+        TMPDIR: process.env.TMPDIR,
+        VITEST: '1',
+      },
+      programs: { crewmill: [process.execPath, command] },
+      open: async (_, local) => {
+        symlinkSync(realpathSync(local), join(runner, 'relay.sock'));
+        let close = () => {};
+        const closed = new Promise<void>((done) => {
+          close = done;
+        });
+        return { closed, close: () => close() };
+      },
+      say: () => {},
+    });
+    await relay.serve([host]);
+    onTestFinished(() => relay.drain());
+    standIn(
+      join(runner, 'bin', 'claude'),
+      `#!/usr/bin/env node
+const fs=require('node:fs');
+const prompt=fs.readFileSync(0,'utf8');
+const match=prompt.match(/crewmill verdict '([^']+)' --as g5 .*? --head ([a-f0-9]{40})/);
+if(!match)throw Error('missing pinned verdict');
+fs.writeFileSync('review.md','Verified the exact head.');
+const result=require('node:child_process').spawnSync('crewmill',['verdict',match[1],'--as','g5','APPROVE','--head',match[2],'--body-file','review.md'],{encoding:'utf8'});
+fs.writeFileSync('result.txt',String(result.status));
+console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,result:'Reviewed.',total_cost_usd:0.42}));
+`,
+    );
+    expect(f.ask(PRODUCT_REPO, 4700, 'g5')).toBe(0);
+    f.tick({}, 'on', { runtime });
+    const [row] = readReviews(f.paths);
+    expect(row).toMatchObject({ host: 'r', status: 'active' });
+    await s.turn(row!.agent!);
+    const folder = join(runner, 'scratch', `review-${row!.id}`);
+    expect(statSync(folder).mode & 0o777).toBe(0o700);
+    expect(readFileSync(join(folder, 'review.md'), 'utf8')).toBe(
+      'Verified the exact head.',
+    );
+    expect(f.comments, errors.join(' ')).toHaveLength(1);
+    expect(
+      readFileSync(join(folder, 'result.txt'), 'utf8'),
+      errors.join(' '),
+    ).toBe('0');
+    expect(f.comments[0]!.body).toContain('Verified the exact head.');
+    expect(readReviews(f.paths)).toMatchObject([{ status: 'finished' }]);
+    f.tick({}, 'on', { runtime });
+    expect(runtime.list().map((a) => a.id)).toEqual([builder]);
+    expect(runtime.workspace.list().map((w) => w.id)).toEqual([
+      s.sessions.read(builder).workspaceId,
+    ]);
+  });
+
+  test('an unreachable runner leaves its request queued when local has no slot', () => {
+    const f = fixture();
+    const s = standalone(f);
+    writeFileSync(
+      join(s.root, 'runtime-roles.json'),
+      JSON.stringify({ version: 1, maxTurns: 1, roles: {} }),
+    );
+    s.runtime.start({
+      role: 'platform',
+      entry: { provider: 'claude' },
+      workspace: { folder: s.root },
+      prompt: 'Use the local slot',
+    });
+    writeInstallationSettings(s.root, {
+      runtime: 'standalone',
+      hosts: [
+        {
+          name: 'review',
+          ssh: 'offline',
+          maxTurns: 2,
+          providers: ['claude'],
+          roles: ['review'],
+        },
+      ],
+    });
+    const runtime = createStandaloneRuntime({
+      home: s.root,
+      run: f.run,
+      remoteCall: () => () => {
+        throw Error('disconnected');
+      },
+    });
+    expect(f.ask(PRODUCT_REPO, 4700, 'g5')).toBe(0);
+    f.tick({}, 'on', { runtime });
+    expect(readReviews(f.paths)).toMatchObject([
+      { status: 'queued', attempts: 0 },
+    ]);
+    expect(runtime.list()).toHaveLength(1);
+  });
+
+  test('reviews reserve eligible runner slots before falling back to local', () => {
+    const f = fixture();
+    const s = standalone(f);
+    const runner = join(s.root, 'remote');
+    const host = {
+      name: 'worker',
+      ssh: 'worker',
+      roles: ['review'] as ('review' | 'builder')[],
+      providers: ['claude'],
+      maxTurns: 2,
+    };
+    writeInstallationSettings(s.root, {
+      runtime: 'standalone',
+      hosts: [
+        { ...host, name: 'build', roles: ['builder'], maxTurns: 5 },
+        { ...host, name: 'other', providers: ['codex'], maxTurns: 1 },
+        host,
+      ],
+    });
+    writeFileSync(
+      join(s.root, 'runtime-roles.json'),
+      JSON.stringify({ version: 1, maxTurns: 1, roles: {} }),
+    );
+    const runtime = createStandaloneRuntime({
+      home: s.root,
+      run: f.run,
+      remoteCall: () => () => ({
+        version: 1,
+        home: runner,
+        release: join(runner, 'release'),
+      }),
+    });
+    for (const n of [4700, 4701, 4702, 4703, 4704])
+      expect(f.ask(PRODUCT_REPO, n, 'g5')).toBe(0);
+    f.tick({}, 'on', { runtime, reviewLimits: { g5: 5, g6: 1 } });
+    const rows = readReviews(f.paths);
+
+    expect(rows.map((r) => r.status)).toEqual([
+      'active',
+      'active',
+      'active',
+      'active',
+      'queued',
+    ]);
+    expect(rows.filter((r) => r.host === 'worker')).toHaveLength(2);
+    f.tick({}, 'on', { runtime, reviewLimits: { g5: 5, g6: 1 } });
+    expect(
+      readReviews(f.paths).find((r) => r.status === 'queued')?.attempts,
+    ).toBe(0);
+    expect(
+      s.sessions.read(rows.find((r) => r.host === 'other')!.agent!).entry
+        .provider,
+    ).toBe('codex');
+    for (const row of rows.filter((r) => r.host)) {
+      const cwd = join(runner, 'scratch', `review-${row.id}`);
+      expect(s.sessions.read(row.agent!)).toMatchObject({
+        host: row.host,
+        cwd,
+        env: { FACTORY_SCRATCH: join(runner, 'scratch') },
+      });
+      expect(runtime.workspace.list()).toContainEqual(
+        expect.objectContaining({ id: row.workspace, host: row.host, cwd }),
+      );
+      expect(existsSync(cwd)).toBe(false);
+    }
+  });
 
   test('a G5 review starts, runs its turn, posts its verdict and is archived, all on the standalone runtime', async () => {
     const f = fixture();

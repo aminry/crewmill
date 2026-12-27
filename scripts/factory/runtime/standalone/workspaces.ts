@@ -17,10 +17,11 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { refuseRealSettings } from '../../installation-registry.ts';
 import type { RunResult, Runner } from '../../runner.ts';
 import {
+  REVIEW_FOLDER,
   hostOf,
   LOCAL_HOST,
   RuntimeError,
@@ -171,8 +172,25 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
         spec.title && !/[\n\r]/.test(spec.title) ? spec.title : undefined;
       // A local workspace on a worktree this runtime made is a record of its
       // own: the worktree goes with the last session working in it (archive.ts).
-      if (spec.isolation === 'local' && remote)
-        fail('a runner needs worktree isolation');
+      if (spec.isolation === 'local' && remote) {
+        const scratch = options.remote?.(target)?.scratch;
+        if (
+          !scratch ||
+          !REVIEW_FOLDER.test(basename(path)) ||
+          path !== join(scratch, basename(path))
+        )
+          return fail('a runner needs a review folder under scratch');
+        // The daemon creates the private directory at first launch.
+        return save({
+          version: 1,
+          id,
+          isolation: 'local',
+          host: target,
+          cwd: path,
+          ...(title ? { title } : {}),
+          createdAt: now().toISOString(),
+        });
+      }
       if (spec.isolation === 'local')
         return save({
           version: 1,
