@@ -77,7 +77,8 @@ export function memoryReading(
 // and the mover's check for room use the worker fixture (session-env-setup.ts).
 const testHost = { cpu: 0, memory: 50, free: 50 };
 function useTestHost() {
-  return (process.env.CREWMILL_TEST_WATCH ?? process.env.VITEST) === '1';
+  const fixture = process.env.CREWMILL_TEST_WATCH;
+  return fixture === undefined ? Boolean(process.env.VITEST) : fixture === '1';
 }
 
 export function hostReadings(dir: string) {

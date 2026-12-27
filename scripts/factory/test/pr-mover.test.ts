@@ -2916,7 +2916,7 @@ import os from 'node:os';
 fs.statfsSync = () => ({ blocks: 1000, bavail: 49 });
 os.loadavg = () => [2 * os.cpus().length, 0, 0];
 os.platform = () => 'test';
-os.freemem = () => os.totalmem() / 100;
+os.freemem = () => Math.floor(os.totalmem() / 100);
 `,
       );
       const first = t.tick({}, pathToFileURL(pressure).href);

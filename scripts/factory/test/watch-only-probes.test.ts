@@ -298,6 +298,27 @@ function spiedPass(
   return { called, result };
 }
 
+test('a child inheriting the Vitest environment uses the worker host readings', () => {
+  const child = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '--eval',
+      `import fs from 'node:fs';
+import { hostReadings, freeDiskPercent } from './scripts/factory/host-readings.ts';
+fs.statfsSync = () => ({ bavail: 49, blocks: 1000 });
+console.log(JSON.stringify([hostReadings('.'), freeDiskPercent('.')]));
+`,
+    ],
+    { encoding: 'utf8' },
+  );
+  expect(child.status, child.stderr).toBe(0);
+  expect(JSON.parse(child.stdout)).toEqual([
+    { cpu: 0, memory: 50, free: 50 },
+    50,
+  ]);
+});
+
 test.each([9.9, 4.9])(
   'only the production watch reports %d percent free',
   (free) => {
