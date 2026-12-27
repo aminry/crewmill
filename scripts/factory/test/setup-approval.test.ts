@@ -375,6 +375,7 @@ describe('approval steps', () => {
     expect(approvals).toEqual({
       prerequisites: null,
       runtime: null,
+      hosts: 'installs remote runner jobs and the relay',
       accounts: null,
       project: null,
       'project-file': null,

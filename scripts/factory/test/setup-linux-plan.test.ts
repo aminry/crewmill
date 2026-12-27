@@ -212,7 +212,7 @@ test('the Linux checks find each macOS-only name', () => {
   expect(
     macosMentions(
       [
-        "[11/13] jobs: the installation's jobs (launchd or systemd)",
+        "[12/14] jobs: the installation's jobs (launchd or systemd)",
         'plist: ~/Library/LaunchAgents/io.github.crewmill.watch.plist',
         'load it with launchctl bootstrap gui/501',
         'macOS: sw_vers 15.2',

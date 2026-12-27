@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { takeLock } from '../lock.ts';
 import { installationRoot } from '../projects.ts';
 import { readInstallationSettings } from '../runtime/settings.ts';
+import { refreshRunners, drainRunners } from './upgrade.ts';
 import { Relay } from './server.ts';
 
 const home = installationRoot(process.env);
@@ -47,6 +48,8 @@ async function refresh() {
   try {
     const settings = readInstallationSettings(home);
     await relay.serve(settings.runtime === 'standalone' ? settings.hosts : []);
+    if (settings.runtime === 'standalone')
+      refreshRunners(home, settings.hosts, say);
   } catch (error) {
     // The hosts served stay as they were until the settings read again.
     say(`installation settings: ${(error as Error).message}`);
@@ -58,7 +61,7 @@ function stop(why: string) {
   stopping ??= (async () => {
     clearInterval(timer);
     say(`${why}: draining`);
-    await relay.drain();
+    await drainRunners(relay);
     say('relay stopped');
     unlock();
     process.exit(0);

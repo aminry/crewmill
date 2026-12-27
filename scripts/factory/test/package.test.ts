@@ -286,6 +286,7 @@ esac`,
     expect(plan.steps.map((step) => step.id)).toEqual([
       'prerequisites',
       'runtime',
+      'hosts',
       'project',
       'project-file',
       'installation',
