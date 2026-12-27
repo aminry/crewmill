@@ -135,6 +135,7 @@ crewmill refresh-workflows --write
 crewmill release-freeze off
 crewmill requeue <pr> [--reason <text>]  (post a standalone Mergify command)
 crewmill reset-end <gate>-<recipe> --reason <why>   (the lead only: end an unfinished reset as failed)
+crewmill retire-review <session-id>  the lead or owner: archive an idle review session of a retired repository
 crewmill review-tier replay <first UTC day> <last UTC day> [--write <file>]   the review tiers over merged pull requests, to check the rules (shadow mode)
 crewmill review <repo>#<pr> [--as g5|g6] [--head <sha>] [--again <reason>] [--extra-round] [--checklist]  (--extra-round: the lead only, a G5 round past one-review mode's one re-review)
 crewmill reviews                  the review job's pass: start queued reviews in free slots (recycle/reviews-tick.sh; FACTORY_RECYCLE=on)
@@ -492,6 +493,13 @@ The job runs each pass as a child in its own process group under time bounds (`p
 A pass past a bound is killed with any command it runs, and its locks are removed.
 The job logs `REVIEW ACTION: reviews pass hung:` with the step it was in, and exits 0, so the next pass runs on the job's interval.
 `crewmill verdict` likewise holds `review-sessions.lock` only to read and save its row, never across GitHub or Paseo calls, and serializes concurrent verdicts for the same request under a per-request lock (`review-verdict-<id>.lock`) with a re-read and comparison before every save.
+After a repository move, `crewmill status` lists the old repository's unarchived review sessions with their IDs, roles, pull requests and last activity.
+If the runtime cannot supply an activity time, the report marks the latest recorded queue timestamp.
+The lead or owner can run `crewmill retire-review <session-id>` for one idle session with no background work.
+The command checks the request against the verified repository history and the session against its review labels and workspace, then archives the session and retains its workspace, review record, verdict and cost.
+Repeating the command leaves an archived row alone.
+Dispatch leaves sessions of retired repositories alone.
+
 On each dispatch pass, retired rows (`finished`, `stale` or `failed` with `archivedAt`, after verdict and cost are recorded) older than 24 hours move out of `review-sessions.json` into the review archive so every lock hold reads and writes a small live file.
 The archive is one append-only file per UTC month of the rows' `archivedAt` (`review-sessions-archive-YYYY-MM.jsonl`, `0o600`, fsynced before the live file is rewritten), plus `review-sessions-archive-index.json`, which holds each file's highest pull request number per repository (`review-archive.ts`).
 The single `review-sessions-archive.jsonl` of earlier versions is never written again and is still read.

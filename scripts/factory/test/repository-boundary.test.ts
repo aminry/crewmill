@@ -1,3 +1,7 @@
+import { retireReviewSession, retiredReviewLines } from '../retired-reviews.ts';
+import { REVIEW_ROLES, TASK_PROJECT } from '../project.ts';
+import { REVIEW_LABEL, storedReviews } from '../review-request.ts';
+
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readTaskCosts, taskCostsPath } from '../task-runner.ts';
@@ -674,4 +678,98 @@ test('compacting a renamed session retains the original archive key', () => {
   expect(
     readAllReviews(paths, { pulls: { repo: PRODUCT_REPO, from: 42 } })[0]?.repo,
   ).toBe(PRODUCT_REPO);
+});
+
+test('only the explicitly selected idle session of a proven retired repository is archived once', () => {
+  const paths = pathsOf();
+  const id = '30000000-0000-4000-8000-000000000000';
+  const agent = '40000000-0000-4000-8000-000000000000';
+  const workspace = 'wks_abcdef';
+  const row = {
+    repo: slug,
+    number: 42,
+    head: 'a'.repeat(40),
+    reviewer: 'g5',
+    id,
+    agent,
+    workspace,
+    proofPlan: false,
+    requestedAt: old,
+    status: 'finished',
+    attempts: 1,
+    finishedAt: fresh,
+  };
+  const file = join(paths.root, 'review-sessions.json');
+  const session = {
+    id: agent,
+    status: 'idle',
+    workspaceId: workspace,
+    updatedAt: old,
+    labels: {
+      team: TASK_PROJECT.team,
+      role: REVIEW_ROLES.g5.label,
+      [REVIEW_LABEL]: id,
+    },
+    backgroundWork: { count: 0 },
+  };
+  const runtime = {
+    list: () => [session],
+    inspect: () => ({ id: agent, archived: false, cost: 1.25 }),
+    archive: vi.fn(),
+  };
+  const retire = () => retireReviewSession(paths, agent, runtime);
+  ensureRepository(paths, api(101), slug, new Date(old));
+  ensureRepository(paths, api(101), PRODUCT_REPO, new Date(fresh));
+  writeFileSync(file, JSON.stringify([row]));
+  expect(retiredReviewLines(paths, runtime.list)).toEqual([]);
+  expect(retire).toThrow(/retired repository/);
+  ensureRepository(paths, api(102), 'example/new', now);
+  expect(retire).toThrow(/retired repository/);
+  ensureRepository(
+    paths,
+    api(102),
+    PRODUCT_REPO,
+    new Date(now.getTime() + 1000),
+  );
+  writeFileSync(file, JSON.stringify([{ ...row, repo: 'example/unknown' }]));
+  expect(retire).toThrow(/retired repository/);
+  writeFileSync(file, JSON.stringify([row]));
+  expect(retiredReviewLines(paths, runtime.list)).toEqual([
+    `Retired repository: G5 ${slug}#42 session ${agent} last activity ${old}`,
+  ]);
+  session.status = 'running';
+  expect(retire).toThrow(/idle/);
+  session.status = 'idle';
+  session.backgroundWork.count = 1;
+  expect(retire).toThrow(/background/);
+  session.backgroundWork.count = 0;
+  session.labels.role = 'lead';
+  expect(retire).toThrow(/ownership/);
+  session.labels.role = REVIEW_ROLES.g5.label;
+  expect(runtime.archive).not.toHaveBeenCalled();
+  expect(storedReviews(paths)).toEqual([row]);
+  expect(() =>
+    retireReviewSession(paths, agent, {
+      ...runtime,
+      archive: () => {
+        throw new Error('archive refused');
+      },
+    }),
+  ).toThrow(/archive refused/);
+  expect(storedReviews(paths)).toEqual([row]);
+  expect(retire()).toBe('Archived');
+  expect(retiredReviewLines(paths, runtime.list)).toEqual([]);
+  const saved = readFileSync(file, 'utf8');
+  expect(retire()).toBe('Already archived');
+  expect(readFileSync(file, 'utf8')).toBe(saved);
+  expect(runtime.archive).toHaveBeenCalledExactlyOnceWith(agent, {
+    keepWorkspace: true,
+  });
+  expect(storedReviews(paths)).toEqual([
+    {
+      ...row,
+      archivedAt: expect.any(String),
+      cost: expect.objectContaining({ amount: 1.25 }),
+    },
+  ]);
 });

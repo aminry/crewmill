@@ -416,29 +416,25 @@ export function readReviews(paths: Paths): ReviewRequest[] {
 // Persist the original name on archival as well as on queue saves.
 const originalNames = new WeakMap<ReviewRequest, string>();
 
-function reviewQueue(paths: Paths) {
+export function storedReviews(paths: Paths): ReviewRequest[] {
   let contents: string;
   try {
     contents = readFileSync(reviewsFile(paths), 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-      return {
-        rows: [] as ReviewRequest[],
-        stored: (live: ReviewRequest[]) => live,
-      };
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
   }
   const raw = JSON.parse(contents) as unknown;
   if (!Array.isArray(raw)) throw new Error('Unreadable review session state');
-  const queue = repositoryRows(
-    paths,
-    raw.map((item) => {
-      const parsed = parseReviewRow(item);
-      if (!parsed) throw new Error('Unreadable review session state');
-      return parsed;
-    }),
-    (row) => row.requestedAt,
-  );
+  return raw.map((item) => {
+    const parsed = parseReviewRow(item);
+    if (!parsed) throw new Error('Unreadable review session state');
+    return parsed;
+  });
+}
+
+function reviewQueue(paths: Paths, saved = storedReviews(paths)) {
+  const queue = repositoryRows(paths, saved, (row) => row.requestedAt);
   for (const row of queue.rows)
     originalNames.set(row, queue.original(row).repo);
   return queue;
@@ -678,13 +674,28 @@ export function withReviews<T>(
   action: (rows: ReviewRequest[], save: () => void) => T,
   options: LockOptions = {},
 ): T {
+  return withStoredReviews(
+    paths,
+    (saved, write) => {
+      const queue = reviewQueue(paths, saved);
+      return action(queue.rows, () => write(queue.stored(queue.rows)));
+    },
+    options,
+  );
+}
+
+/** Include inactive repositories only for explicit session retirement. */
+export function withStoredReviews<T>(
+  paths: Paths,
+  action: (saved: ReviewRequest[], write: (rows: ReviewRequest[]) => void) => T,
+  options: LockOptions = {},
+): T {
   ensureRoot(paths);
   return withLock(
     join(paths.root, 'review-sessions.lock'),
     () => {
-      const { rows, stored } = reviewQueue(paths);
-      return action(rows, () =>
-        writePrivate(reviewsFile(paths), JSON.stringify(stored(rows)) + '\n'),
+      return action(storedReviews(paths), (rows) =>
+        writePrivate(reviewsFile(paths), JSON.stringify(rows) + '\n'),
       );
     },
     { timeoutMs: REVIEW_LOCK_WAIT, ...options },
