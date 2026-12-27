@@ -1178,12 +1178,14 @@ export async function runDoctorSteps(
     step: string;
     check: string;
     repair: NonNullable<Check['repair']>;
+    gate: { active: boolean };
   }[] = [];
   const deps = printing(given);
   const { io } = deps;
   const storedAnswers = readDoctorAnswers(deps.home);
   const failed: string[] = [];
   for (const step of deps.steps) {
+    const gate = { active: false };
     io.out(`${step.id}: ${step.title}`);
     // Detect and verify each run even when the other throws, so one broken
     // read hides no other finding.
@@ -1199,9 +1201,21 @@ export async function runDoctorSteps(
     }
     try {
       checks.push(
-        ...(await step.verify(
-          readContext(deps, `${step.id} verify`, storedAnswers, true),
-        )),
+        ...(await step.verify({
+          ...readContext(deps, `${step.id} verify`, storedAnswers, true),
+          repairRunner: (command, args, options) => {
+            if (!gate.active)
+              throw new Error('doctor writes require a confirmed repair');
+            return deps.run(command, args, {
+              ...options,
+              env: {
+                ...deps.env,
+                ...options?.env,
+                FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
+              },
+            });
+          },
+        })),
       );
     } catch (error) {
       checks.push(thrown(`${step.id} verify`, error));
@@ -1215,7 +1229,7 @@ export async function runDoctorSteps(
         io.out(
           `    repair [${repair.access}] ${check.name}: ${repair.preview}`,
         );
-        repairs.push({ step: step.id, check: check.name, repair });
+        repairs.push({ step: step.id, check: check.name, repair, gate });
       }
     }
     const bad = checks.filter((check) => !check.ok).map((check) => check.name);
@@ -1252,7 +1266,7 @@ export async function runDoctorSteps(
     const { appendLines, factoryPaths } = await import('../log.ts');
     let applied = false;
     let errorSeen = false;
-    for (const { step, check, repair } of repairs) {
+    for (const { step, check, repair, gate } of repairs) {
       const allowed =
         (deps.caller.kind === 'owner' && repair.access === 'owner-only') ||
         (repair.access === 'lead-safe' &&
@@ -1293,7 +1307,12 @@ export async function runDoctorSteps(
         };
         const problem = eventProblem(event);
         if (problem) throw new Error(problem);
-        await repair.apply();
+        gate.active = true;
+        try {
+          await repair.apply();
+        } finally {
+          gate.active = false;
+        }
         applied = true;
         appendLines(paths, [JSON.stringify(event)]);
         io.out(`${check}: repaired`);

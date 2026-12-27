@@ -59,7 +59,7 @@ import { RuntimeError } from '../runtime/runtime.ts';
 import { isBuilderRole } from '../builders.ts';
 import { BEGIN, END, ROW } from '../roster.ts';
 import { saveSeatState } from '../seat-state.ts';
-import { MARKER } from '../scratch.ts';
+import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import type { RunResult } from '../runner.ts';
 import { watchLines } from '../resets/watch.ts';
 import { COLLECTOR_FIELDS } from '../schema.ts';
@@ -5604,6 +5604,519 @@ describe('the capacity router (issue 3403)', () => {
           daemonStatus,
           ...options,
         });
+      test('doctor resumes each open builder and reviewer once on a scratch installation after a restart', async () => {
+        const settings: { Mode?: string; Cwd?: string; Archived?: boolean } =
+          {};
+        const f = claimant({ inspectedBy: { [OLD]: settings } });
+        const { REVIEW_LABEL } = await import('../review-request.ts');
+        const { REVIEW_ROLES, TASK_PROJECT } = await import('../project.ts');
+        const { sessionChecks } = await import('../doctor-sessions.ts');
+        const id = '5e0e0e0e-1111-4222-8333-000000000056';
+        const updatedAt = '2026-12-01T19:00:00Z';
+        const review = {
+          id,
+          repo: FACTORY.repo,
+          number: 12,
+          reviewer: 'g5',
+          proofPlan: false,
+          head: 'a'.repeat(40),
+          requestedAt: updatedAt,
+          startedAt: updatedAt,
+          status: 'active',
+          attempts: 1,
+          agent: NEW,
+          workspace: OLD_WORKSPACE,
+          round: 1,
+        };
+        writeFileSync(
+          join(f.paths.root, 'review-sessions.json'),
+          JSON.stringify([review]),
+        );
+        const builder = {
+          id: OLD,
+          status: 'closed',
+          provider: `${SONNET.provider}/${SONNET.model}`,
+          updatedAt,
+          labels: { team: TASK_PROJECT.team, role: 'backend-a' },
+        };
+        // Keep peer installations outside the two-level checkout used by the example.
+        const program = join(f.program, '.factory', 'program');
+        mkdirSync(program, { recursive: true });
+        const userHome = testTempDir('doctor-user-');
+        const scratch = join(userHome, 'scratch');
+        const worktrees = testTempDir('doctor-worktrees-');
+        const reviewCwd = join(scratch, `review-${id}`);
+        const reviewer = {
+          id: NEW,
+          provider: builder.provider,
+          cwd: reviewCwd,
+          status: 'closed',
+          updatedAt,
+          workspaceId: OLD_WORKSPACE,
+          labels: {
+            team: TASK_PROJECT.team,
+            role: REVIEW_ROLES.g5.label,
+            [REVIEW_LABEL]: id,
+          },
+        };
+        let open = true;
+        let moved = false;
+        let ready = false;
+        mkdirSync(scratch, { mode: 0o700 });
+        mkdirSync(reviewCwd, { recursive: true });
+        writeFileSync(join(scratch, MARKER), MARKER_TEXT);
+
+        const overrides: { Mode?: string; Cwd?: string; Archived?: boolean } =
+          {};
+        const run: typeof f.deps.run = (command, args, options) => {
+          if (command === 'gh')
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                state: open ? 'open' : 'closed',
+                head: { sha: moved ? 'b'.repeat(40) : review.head },
+              }),
+              stderr: '',
+            };
+          if (command === 'paseo' && args[0] === 'ls') {
+            if (!ready) throw new Error('daemon unavailable');
+            return {
+              code: 0,
+              stdout: JSON.stringify([
+                builder,
+                reviewer,
+                {
+                  id: LEAD,
+                  status: 'idle',
+                  labels: { team: TASK_PROJECT.team, role: 'lead' },
+                },
+              ]),
+              stderr: '',
+            };
+          }
+          if (
+            command === 'git' &&
+            args.includes('worktree') &&
+            args.includes('list')
+          )
+            return {
+              code: 0,
+              stdout: `worktree ${f.program}\nHEAD ${review.head}\nbranch refs/heads/main\n\n`,
+              stderr: '',
+            };
+          if (command === 'lsof')
+            return {
+              code: 0,
+              stdout: `p${process.pid}\nfcwd\nn${process.cwd()}\n`,
+              stderr: '',
+            };
+          if (command === 'paseo' && args[0] === 'inspect' && args[1] === NEW)
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                Id: NEW,
+                Mode: SONNET.mode,
+                Cwd: reviewCwd,
+                Archived: false,
+                ...overrides,
+              }),
+              stderr: '',
+            };
+          if (
+            command === 'paseo' &&
+            args[0] === 'workspace' &&
+            args[1] === 'ls'
+          )
+            return {
+              code: 0,
+              stdout: JSON.stringify([
+                {
+                  workspaceId: OLD_WORKSPACE,
+                  cwd: reviewCwd,
+                  project: 'scratch',
+                },
+              ]),
+              stderr: '',
+            };
+          if (command === 'paseo' && args[0] === 'project')
+            return { code: 0, stdout: '[]', stderr: '' };
+          return f.deps.run(command, args, options);
+        };
+        const env = {
+          ...process.env,
+          FACTORY_HOME: f.paths.root,
+          FACTORY_INSTALLATION_HOME: f.paths.root,
+          FACTORY_PROGRAM_DIR: program,
+          FACTORY_SCRATCH: scratch,
+          FACTORY_PASEO_WORKTREES: worktrees,
+        };
+        const deps = {
+          env,
+          userHome,
+          approvedRuntime: () => runtimeFor(run, { root: f.paths.root }),
+          run,
+          paths: f.paths,
+          program,
+          now: f.deps.now,
+          runtime: runtimeFor(run, { root: f.paths.root }),
+        };
+        expect(() => sessionChecks(deps)).toThrow(/unavailable/);
+        ready = true;
+        open = false;
+        expect(sessionChecks(deps)).toHaveLength(1);
+        open = true;
+        expect(sessionChecks(deps)).toHaveLength(2);
+        const count = () =>
+          sessionChecks(deps).filter((check) => check.repair).length;
+        for (const [agent, bad] of [
+          [builder, settings],
+          [reviewer, overrides],
+        ] as const) {
+          const provider = agent.provider;
+          agent.provider = 'unreviewed/model';
+          expect(count()).toBe(1);
+          agent.provider = provider;
+          bad.Mode = 'bypassPermissions';
+          expect(count()).toBe(1);
+          delete bad.Mode;
+          bad.Archived = true;
+          expect(count()).toBe(1);
+          delete bad.Archived;
+          bad.Cwd = '/';
+          expect(count(), agent.id).toBe(1);
+          delete bad.Cwd;
+        }
+        const matching = () =>
+          sessionChecks({
+            ...deps,
+            runtime: { ...deps.runtime, list: () => [builder, reviewer] },
+          });
+        const has = (
+          changed: import('../runtime/runtime.ts').RuntimeSession,
+          others: import('../runtime/runtime.ts').RuntimeSession[] = [],
+        ) =>
+          sessionChecks({
+            ...deps,
+            runtime: { ...deps.runtime, list: () => [changed, ...others] },
+          }).some((one) => !!one.repair);
+        const homePeer = {
+          id: LEAD,
+          status: 'running',
+          workspaceId: NEW_WORKSPACE,
+        };
+        const short = join('~', 'scratch', `review-${id}`);
+        expect(has(reviewer, [{ ...homePeer, cwd: short }])).toBe(false);
+        const alias = join(f.paths.root, 'checkout-alias');
+        symlinkSync(reviewCwd, alias);
+        expect(has(reviewer, [{ ...homePeer, cwd: alias }])).toBe(false);
+        const configured = join(worktrees, 'specific-installation');
+        mkdirSync(configured);
+        settings.Cwd = configured;
+        expect(has(builder)).toBe(true);
+        const other = testTempDir('other-installation-');
+        expect(
+          sessionChecks({
+            ...deps,
+            env: { ...deps.env, FACTORY_PASEO_WORKTREES: other },
+          })
+            .filter((one) => one.repair)
+            .map((one) => one.name),
+        ).toEqual([expect.stringContaining(NEW)]);
+        expect(has(builder)).toBe(true);
+        delete settings.Cwd;
+        expect(has({ ...builder, host: 'elsewhere' })).toBe(false);
+        expect(has({ ...builder, backgroundWork: { count: 1 } })).toBe(false);
+        expect(
+          has({
+            ...builder,
+            labels: { ...builder.labels, 'paseo.parent-agent-id': LEAD },
+          }),
+        ).toBe(false);
+        expect(has({ ...reviewer, workspaceId: NEW_WORKSPACE })).toBe(false);
+        expect(
+          has({
+            ...reviewer,
+            labels: { ...reviewer.labels, [REVIEW_LABEL]: OLD },
+          }),
+        ).toBe(false);
+        expect(
+          has(builder, [{ ...builder, id: LEAD, status: 'running' }]),
+        ).toBe(false);
+        expect(
+          has(reviewer, [{ id: LEAD, status: 'running', cwd: reviewCwd }]),
+        ).toBe(false);
+        const note = join(program, 'handover', `${builder.labels.role}.md`);
+        mkdirSync(join(program, 'handover'), { recursive: true });
+        const original = readFileSync(
+          join(f.program, 'handover', `${builder.labels.role}.md`),
+          'utf8',
+        );
+        writeFileSync(note, original);
+        writeFileSync(note, 'Depends on: #14\n');
+        expect(has(builder)).toBe(false);
+        writeFileSync(note, original);
+        const replaceFile = join(f.paths.root, 'recycle-replaced.json');
+        writeFileSync(
+          replaceFile,
+          JSON.stringify([{ old: OLD, next: NEW, at: updatedAt }]),
+        );
+        expect(has(builder)).toBe(false);
+        unlinkSync(replaceFile);
+        const revived = join(f.paths.root, 'recycle-restart-revivals.json');
+        writeFileSync(
+          revived,
+          JSON.stringify({ startedAt: STARTED, sessions: [NEW] }),
+        );
+        expect(has(reviewer)).toBe(false);
+        unlinkSync(revived);
+        const marker = join(
+          f.paths.root,
+          `doctor-turn-${(await import('node:crypto')).createHash('sha256').update(OLD).digest('hex')}.json`,
+        );
+        writeFileSync(marker, '{}');
+        expect(matching().map((check) => check.repair !== undefined)).toEqual([
+          false,
+          true,
+        ]);
+        unlinkSync(marker);
+        const lock = join(f.paths.root, 'recycle.lock');
+        const { withAsyncLock } = await import('../lock.ts');
+        const oldReviewTurn = reviewer.workspaceId;
+        reviewer.workspaceId = NEW_WORKSPACE;
+        expect(has(reviewer)).toBe(false);
+        reviewer.workspaceId = oldReviewTurn;
+        await withAsyncLock(lock, async () => {
+          await expect(
+            sessionChecks(deps)[0]!.repair!.apply(),
+          ).rejects.toThrow();
+        });
+        await withAsyncLock(
+          join(f.paths.root, 'review-sessions.lock'),
+          async () => {
+            await expect(
+              sessionChecks(deps)[1]!.repair!.apply(),
+            ).rejects.toThrow();
+          },
+        );
+        expect(f.calls.filter((call) => call.includes('send'))).toHaveLength(0);
+        expect(count()).toBe(2);
+        moved = true;
+        expect(has(reviewer)).toBe(false);
+        moved = false;
+        const stale = sessionChecks(deps).at(-1)!.repair!;
+        open = false;
+        await expect(stale.apply()).rejects.toThrow(/changed/);
+        open = true;
+        expect(f.calls.filter((call) => call.includes('send'))).toHaveLength(0);
+        // Rehearse the installed doctor's preview, approvals, audit and second pass.
+        const { runDoctorSteps } = await import('../setup/engine.ts');
+        const { recoveryStep } = await import('../setup/steps/recovery.ts');
+        const step = recoveryStep(run, f.deps.now);
+        const lines: string[] = [];
+        const doctor: import('../setup/engine.ts').EngineDeps = {
+          home: f.paths.root,
+          userHome,
+          uid: process.getuid!(),
+          env: {
+            ...process.env,
+            FACTORY_HOME: f.paths.root,
+            FACTORY_INSTALLATION_HOME: f.paths.root,
+            FACTORY_PROGRAM_DIR: program,
+            FACTORY_SCRATCH: scratch,
+            FACTORY_PASEO_WORKTREES: worktrees,
+          },
+          steps: [step],
+          run,
+          caller: { kind: 'owner' },
+          io: {
+            now: f.deps.now,
+            interactive: true,
+            out: (line) => lines.push(line),
+            err: (line) => lines.push('stderr: ' + line),
+            confirm: async () => true,
+            ask: async () => {
+              throw new Error('unexpected question');
+            },
+            waitForPerson: async () => {
+              throw new Error('unexpected wait');
+            },
+          },
+        };
+        expect(
+          await runDoctorSteps(doctor, { fix: true, dryRun: true }),
+          lines.join('\n'),
+        ).toBe(1);
+        expect(
+          lines.filter((line) => line.startsWith('stderr:')),
+          lines.join('\n'),
+        ).toEqual([]);
+        expect(
+          lines.filter((line) => line.includes('repair [lead-safe]')),
+          lines.join('\n'),
+        ).toHaveLength(2);
+        expect(f.calls.filter((call) => call.includes('send'))).toHaveLength(0);
+        expect(
+          await runDoctorSteps(doctor, { fix: true }),
+          lines.join('\n'),
+        ).toBe(0);
+        expect(lines.filter((line) => line.startsWith('stderr:'))).toEqual([]);
+        expect(
+          lines.filter((line) => line.endsWith(': repaired')),
+        ).toHaveLength(2);
+        expect(
+          f.calls
+            .filter((call) => call.includes('send'))
+            .map((call) => call[2]),
+        ).toEqual([OLD, NEW]);
+        expect(sessionChecks(deps)).toHaveLength(0);
+      });
+
+      test('doctor nudges before interrupting and refuses to interrupt after progress', async () => {
+        const f = claimant();
+        const { sessionChecks } = await import('../doctor-sessions.ts');
+        const runtime = runtimeFor(f.deps.run, { root: f.paths.root });
+        const session = {
+          id: OLD,
+          provider: `${SONNET.provider}/${SONNET.model}`,
+          status: 'running',
+          updatedAt: '2026-12-01T19:00:00Z',
+          labels: { team: PROJECT_CONFIG.team, role: 'backend-a' },
+        };
+        let time = Date.parse(NOW);
+        const checks = () =>
+          sessionChecks({
+            run: f.deps.run,
+            env: { FACTORY_PROGRAM_DIR: f.program },
+            userHome: f.paths.root,
+            approvedRuntime: () => runtime,
+            paths: f.paths,
+            program: f.program,
+            now: () => new Date(time),
+            runtime: { ...runtime, list: () => [session] },
+          });
+        let last: 'user_message' | 'assistant_message' = 'user_message';
+        let sent = '';
+        const steer = runtime.send;
+        runtime.send = (id, prompt, behavior) => {
+          sent = prompt;
+          session.updatedAt = new Date(time).toISOString();
+          return steer(id, prompt, behavior);
+        };
+        runtime.logs = () => ({
+          sessionId: OLD,
+          raw: '',
+          messages: [{ id: '1', type: last, text: sent }],
+        });
+        const first = checks()[0]!.repair!;
+        expect(first.preview).toContain('nudge');
+        await first.apply();
+        expect(checks()).toHaveLength(0);
+        time += 11 * 60_000;
+        last = 'assistant_message';
+        expect(checks()).toHaveLength(0);
+        last = 'user_message';
+        const second = checks()[0]!.repair!;
+        expect(second.preview).toContain('recycle');
+        session.updatedAt = new Date(time).toISOString();
+        await expect(second.apply()).rejects.toThrow(/changed/);
+        time += 31 * 60_000;
+        await checks()[0]!.repair!.apply();
+        time += 11 * 60_000;
+        await checks()[0]!.repair!.apply();
+        expect(
+          f.calls.filter((call) => call.includes('send')).at(-1),
+        ).toContain('interrupt');
+        expect(checks()).toHaveLength(0);
+      });
+
+      test('doctor judges the output clock of the exact live standalone turn', async () => {
+        const f = claimant();
+        const { sessionChecks } = await import('../doctor-sessions.ts');
+        const { createSessionStore } =
+          await import('../runtime/standalone/store.ts');
+        const { utimesSync } = await import('node:fs');
+        const root = testTempDir('doctor-slots-');
+        const store = createSessionStore({ home: root, now: f.deps.now });
+        const at = '2026-12-01T18:30:00Z';
+        const session = {
+          id: OLD,
+          provider: `${SONNET.provider}/${SONNET.model}`,
+          status: 'running',
+          updatedAt: at,
+          labels: { team: PROJECT_CONFIG.team, role: 'backend-a' },
+        };
+        const turn = {
+          n: 2,
+          pid: process.pid,
+          startedAt: at,
+          deadline: new Date(Date.parse(NOW) + 60 * 60_000).toISOString(),
+        };
+        store.create({
+          version: 1,
+          id: OLD,
+          role: 'builder',
+          labels: session.labels,
+          entry: { provider: SONNET.provider, mode: SONNET.mode },
+          cwd: join(f.program, PRODUCT.checkoutFromProgram),
+          env: {},
+          provider: { sessionId: NEW, started: true },
+          status: 'running',
+          costUsd: 0,
+          turns: 2,
+          turn,
+          createdAt: at,
+          updatedAt: at,
+          lastActivityAt: at,
+        });
+        const folder = store.turnPath(OLD, turn.n);
+        mkdirSync(folder, { recursive: true });
+        const log = join(folder, 'output.jsonl');
+        writeFileSync(log, '{}\n');
+        const { worktreeRoot } =
+          await import('../runtime/standalone/workspaces.ts');
+        const checkout = join(worktreeRoot(root), 'assigned');
+        mkdirSync(checkout, { recursive: true });
+        const probes: string[] = [];
+        const inner = runtimeFor(f.deps.run, { root: f.paths.root });
+        let location = checkout;
+        const runtime = {
+          ...inner,
+          inspect: (id: string) => ({ ...inner.inspect(id), cwd: location }),
+          kind: 'standalone' as const,
+          list: () => [session],
+        };
+        const checks = () =>
+          sessionChecks({
+            run: (cmd, args, options) => {
+              if (cmd === 'paseo') probes.push(args.join(' '));
+              return f.deps.run(cmd, args, options);
+            },
+            env: { FACTORY_INSTALLATION_HOME: root },
+            userHome: f.paths.root,
+            approvedRuntime: () => runtime,
+            runtime,
+            program: join(f.program, '.factory', 'program'),
+            paths: f.paths,
+            now: f.deps.now,
+          });
+        utimesSync(log, new Date(NOW), new Date(NOW));
+        expect(checks()).toHaveLength(0);
+        utimesSync(log, new Date(at), new Date(at));
+        expect(checks()[0]?.repair?.preview).toContain('nudge');
+        expect(probes.some((call) => call.startsWith('workspace ls'))).toBe(
+          false,
+        );
+        location = testTempDir('foreign-worktrees-');
+        expect(checks(), JSON.stringify(checks())).toHaveLength(0);
+        location = checkout;
+        store.update(OLD, (record) => ({
+          ...record,
+          turn: { ...turn, stopping: { at: NOW, why: 'interrupted' } },
+        }));
+        expect(checks()).toHaveLength(0);
+        expect(f.calls.filter((call) => call.includes('send'))).toHaveLength(0);
+      });
+
       const REVIVED = `due: backend-a (3c7d9fd3): closed while holding claim since before the runtime daemon started at ${STARTED}: revived after a daemon restart`;
       const ASLEEP = 'asleep: holding claim, nothing new (backend-a 3c7d9fd3)';
       const revivals = (paths: Paths) =>

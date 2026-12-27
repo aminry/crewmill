@@ -520,7 +520,13 @@ export async function realEngineDeps(
     home = '';
   }
   return {
-    steps: SETUP_STEPS,
+    steps:
+      forDoctor && home
+        ? [
+            ...SETUP_STEPS,
+            (await import('./steps/recovery.ts')).recoveryStep(realRunner),
+          ]
+        : SETUP_STEPS,
     home,
     userHome: homedir(),
     uid: process.getuid?.() ?? 0,

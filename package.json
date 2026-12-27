@@ -1,6 +1,6 @@
 {
   "name": "crewmill",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "A software factory that runs agent sessions to build, review and land a GitHub repository's issues",
   "license": "Apache-2.0",
   "repository": {

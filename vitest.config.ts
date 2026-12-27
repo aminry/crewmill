@@ -1,5 +1,7 @@
+import type { PoolOptions } from 'vitest/node';
 import { availableParallelism, loadavg } from 'node:os';
 import { defineConfig } from 'vitest/config';
+import { ContractFork } from './scripts/testing/contract-forks.ts';
 import { testWorkers } from './scripts/testing/workers.ts';
 
 // Two sets of tests (scripts/factory/contract/README.md):
@@ -78,6 +80,10 @@ const contract = {
       ...(testTimes ? ['./scripts/testing/child-times-setup.ts'] : []),
     ],
     name: 'contract',
+    pool: {
+      name: 'contract-forks',
+      createPoolWorker: (options: PoolOptions) => new ContractFork(options),
+    },
     include: ['scripts/factory/contract/**/*.test.ts'],
   },
 };
