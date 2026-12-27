@@ -116,9 +116,13 @@ export function startWithScratch(
   spec: SessionSpec,
   task: Pick<Owner, 'issue' | 'review' | 'pull'>,
   start: (spec: SessionSpec) => StartedSession,
+  installation?: string,
 ) {
-  const root = spec.env?.FACTORY_SCRATCH;
-  if (!root) return start(spec);
+  const sessionRoot = spec.env?.FACTORY_SCRATCH;
+  if (!sessionRoot) return start(spec);
+  // A remote review's workspace is created lazily by the runner. Only
+  // open the installation's own matching reservation on this machine.
+  const root = installation ?? sessionRoot;
   const lock = join(home, 'session-scratch.lock');
   const owner = withLock(lock, () => {
     const project = spec.env?.FACTORY_PROJECT_ID || spec.labels?.team;
@@ -154,7 +158,7 @@ export function startWithScratch(
     const folder = join(root, owner.name);
     if (previous && previous.root !== root) throw Error('Scratch root changed');
     const create =
-      !task.review &&
+      (!task.review || (spec.host && spec.host !== LOCAL_HOST)) &&
       (!previous ||
         (recovering && !lstatSync(folder, { throwIfNoEntry: false })));
     if (create) mkdirSync(folder, { mode: 0o700 });
@@ -192,7 +196,7 @@ export function startWithScratch(
     saveOwner(home, owner);
     return owner;
   });
-  const folder = join(root, owner.name);
+  const folder = join(sessionRoot, owner.name);
   let started: StartedSession;
   try {
     started = start({

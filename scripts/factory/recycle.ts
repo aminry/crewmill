@@ -48,6 +48,7 @@ import { defaultContextDirs, type ContextDirs } from './context.ts';
 import { factoryLandingFor, factoryRefusalPrompts } from './factory-merge.ts';
 import { outcomeRoute } from './outcome-routing.ts';
 import { routingFacts, routingSession, routingLabel } from './routing-stats.ts';
+import { pullRecords } from './repository-name.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import {
   endedWhileOpen,
@@ -3902,7 +3903,12 @@ function backstopDiagnosis(
  * notice recorded (the collected state's head, with no read).
  */
 function silenceEnded(
-  notice: { slot: string; heads?: Record<string, string> },
+  notice: {
+    slot: string;
+    heads?: Record<string, string>;
+    movedAt?: string;
+    checkedAt: string;
+  },
   id: string,
   listed: readonly PaseoAgent[],
   state: FactoryState,
@@ -3912,10 +3918,11 @@ function silenceEnded(
     return true;
   if (taskBackstopAnswer(join(program, HANDOVER_DIR, `${notice.slot}.md`), id))
     return true;
-  return Object.entries(notice.heads ?? {}).some(([key, head]) => {
-    const number = key.startsWith(`${PRODUCT.repo}#`)
-      ? key.slice(PRODUCT.repo.length + 1)
-      : undefined;
+  return Object.entries(
+    pullRecords(state, notice.heads ?? {}, notice.movedAt ?? notice.checkedAt),
+  ).some(([key, head]) => {
+    const [repo, number] = key.split('#');
+    if (repo !== PRODUCT.repo) return false;
     const sha = number ? state.subjects[`pr:${number}`]?.sha : undefined;
     return typeof sha === 'string' && sha !== head;
   });
@@ -3957,7 +3964,7 @@ function tellDeskOfBackstops(
         issue,
         id,
         Date.parse(startedAt),
-        factoryLandingFor(deps.paths, id),
+        factoryLandingFor(deps.paths, id, state),
       )
     ) {
       if (deps.mode === 'dry') {
@@ -3984,10 +3991,13 @@ function tellDeskOfBackstops(
     // A head that changed since the notice last looked is the builder at work.
     // A pull request missing from the recorded heads was opened since: a move.
     const heads = pullHeads(pulls);
+    const previous =
+      notice.heads &&
+      pullRecords(state, notice.heads, notice.movedAt ?? notice.checkedAt);
     const pushed =
       heads !== null &&
-      notice.heads !== undefined &&
-      Object.entries(heads).some(([key, sha]) => notice.heads?.[key] !== sha);
+      previous !== undefined &&
+      Object.entries(heads).some(([key, sha]) => previous[key] !== sha);
     const movedAt = pushed ? now.toISOString() : notice.movedAt;
     const lastMove = Math.max(
       Date.parse(movedAt ?? '') || 0,
@@ -4061,7 +4071,15 @@ function tellDeskOfBackstops(
             byLabel: notices.runnerPoolWaitMinByLabel,
           },
           readRuns,
-          ...(notice.pools ? { known: notice.pools } : {}),
+          ...(notice.pools
+            ? {
+                known: pullRecords(
+                  state,
+                  notice.pools,
+                  notice.runsReadAt ?? notice.checkedAt,
+                ),
+              }
+            : {}),
         },
         pulls ?? [],
         now,
@@ -4323,7 +4341,7 @@ function reconcileTaskSession(
   if (inspected.Archived) return null;
   if (closedHandoff && inspected.UpdatedAt !== closedHandoff.updatedAt)
     return stays('the session changed before the closed-claim handoff');
-  const factoryLanding = factoryLandingFor(deps.paths, agent.id);
+  const factoryLanding = factoryLandingFor(deps.paths, agent.id, state);
   const created = Date.parse(inspected.CreatedAt);
   const lastDraftWake = draftWakeRecord(state, slot, agent.id);
   // A closed session with no claim answers for no pull request.
@@ -4681,7 +4699,7 @@ function reconcileTaskSession(
       again,
       Date.parse(latest.CreatedAt),
       deps.now(),
-      factoryLandingFor(deps.paths, agent.id),
+      factoryLandingFor(deps.paths, agent.id, state),
     );
     if (still.waiting !== verdict.waiting)
       return stays('the task changed before the idle action');
@@ -5288,7 +5306,7 @@ function stopOverdueTasks(
       )
         continue;
       const elapsedMs = Math.max(activeMs, 0);
-      const landing = factoryLandingFor(deps.paths, agent.id);
+      const landing = factoryLandingFor(deps.paths, agent.id, state);
       if (landing && now.getTime() - landing.at < REVERT_WINDOW_MS) continue;
       handled.add(agent.id);
       const elapsed =
@@ -5387,7 +5405,7 @@ function stopOverdueTasks(
         continue;
       if (!inspected.Archived) {
         if (!agent) continue;
-        const landing = factoryLandingFor(deps.paths, id);
+        const landing = factoryLandingFor(deps.paths, id, state);
         if (landing && now.getTime() - landing.at < REVERT_WINDOW_MS) continue;
         const idle = agent.status === 'idle' || agent.status === 'closed';
         if (!idle && waited < TASK_HARD_STOP_GRACE_MS) continue;
@@ -8225,7 +8243,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         agent,
         Date.parse(inspected.CreatedAt),
         now,
-        factoryLandingFor(deps.paths, agent.id),
+        factoryLandingFor(deps.paths, agent.id, state),
       );
       if (finish.done || finish.waiting === 'handoff') {
         clearPendingWake(agent.id);
@@ -8271,6 +8289,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
                   pull.owner === agent.id &&
                   !pull.draft,
               ) === true,
+            state,
           ),
         );
         const pulls = pullsOf(state, role, issue, agent.id);

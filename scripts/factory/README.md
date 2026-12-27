@@ -1504,6 +1504,22 @@ The list is `hosts` in `installation-settings.json`, checked against `runtime/in
 - `crewmill hosts` (`hosts-command.ts`) lists `local` with its turn cap and each listed host with its cap, roles, providers and limits, or `--json` the same; with no hosts it says every session runs on `local`.
 - A setup write of the runtime keeps the listed hosts, and the `runtime` step does not offer Paseo while any are listed.
 
+#### Review placement
+
+When a standalone installation lists hosts, the review job picks a provider with room on at least one eligible host, then the eligible host with the most free turns.
+The local host uses its signed-in CLIs and the turn cap in `runtime-roles.json`.
+Remote hosts must list `review` and the provider, and answer the runner greeting.
+Ties follow listing order, local first.
+Running sessions, including those waiting for a turn, count across the whole installation.
+A host that fails its greeting drops out of the pass, and the router tries another provider for the same request.
+A request without a slot stays queued.
+The queue and watch distinguish a wait for a reachable host with a free slot from a wait for provider quota.
+The Agents page and `crewmill status` show the placement and each host's remaining slots at collection time.
+
+A runner creates a private `scratch/review-<id>` folder when the first turn starts.
+Use the relay's `gh api` for the pinned diff and `crewmill verdict` with a body file in the folder.
+The next review pass archives the workspace record, leaving the folder for the runner scratch sweep.
+
 #### Installing a remote runner
 
 1. As the operator, use a dedicated non-root account on a Linux or macOS host with Git, Node 24, pnpm and lsof on its non-interactive SSH PATH.
@@ -1578,7 +1594,8 @@ Those, and a session record that cannot be read, fail the check; with no host li
 
 `SessionSpec`, `WorkspaceSpec`, `RuntimeSession` and `RuntimeWorkspace` carry an optional `host`, which `hostOf` reads as `local` when it is omitted.
 The Paseo runtime refuses a start, a workspace or a dry run's description on any other host with reason `not-implemented`, before it runs `paseo`, so a placement never runs on the installation's host by mistake.
-The standalone runtime starts a session on a listed host and runs its turns there through the host's runner, refuses a workspace there with `not-implemented` until remote workspaces exist, and refuses a host the settings do not list as invalid, writing nothing; a session record that names a host this supervisor does not have lists it, and its supervisor holds its turns rather than run them here.
+The standalone runtime places worktrees and private review folders on listed hosts.
+A host removed from the list receives no new session, and the supervisor holds any sessions that still name it.
 
 #### Bounds on a remote turn
 
@@ -1794,7 +1811,28 @@ The `pr-*` and `train-*` ACTION lines then wait: the watch prints `NOTE state-st
 The lines come back with the first good run.
 The same rule suppresses `review-waiting` while GitHub state is stale.
 Probes of things the state does not hold: `health-not-ok` for production or staging, `staging-push-red` for the latest push-triggered Staging run, `main-push-red` (below), `review-gates-red` for each failed Review gates run, `merge-bypass` (an INCIDENT line, only while the variable MERGE_QUEUE is `mergify`: a main commit since it was set that was not merged by `mergify[bot]` from a pull request whose exact head had a green `Review gates` of the review-gates App, reason `not-mergify`, `no-review-gates` or `no-pr`), and `merge-bypass-unreadable` (an ACTION line, `merge-bypass-unreadable <step> stale <min>`: a read of that probe has failed for 30 minutes, including a 404 or 403 on the repository's variable list; the variable is read from that list, and absent from a complete list means unset; it clears on the first full read), `quota-low` (below), `ci-host-unreachable`, and the nightly full run (the scheduled runs of `ci.yml` on main, and the dispatched runs of it titled as the nightly). The CI hosts' power (the product's declared `hardware` watch probe, INCIDENT lines, one curl per host to its node exporter on port 9100, no login): `hw-psu-ac host:<name> fed <n>` (fewer than two power supplies report an input voltage and current), `hw-psu-state host:<name> odd <n>` (the Status or a PG Fail sensor is not 1), `hw-sensors-stale host:<name> missing 0|stale <seconds>` (no sensor file, or none written for 15 minutes), `hw-exporter-down host:<name> down 0` (twice in a row, and only when something else answered in the same run). The root collector's file adds `hw-psu-redundancy host:<name> ok <n>`, `hw-sel-ac-lost host:<name> events <n>` (AC-lost events of the last 24 hours), `hw-battery host:<name> faults <n>`, `hw-collector-stale` and `hw-collector-failed`, for the hosts in the product's `runner.rootCollectorHosts` settings.
-The same probe adds `hw-cpu-pressure host:<name> busy <percent>` (an ACTION line: the host's CPU pressure, `some`, stayed above 40% for 15 minutes, read from the exporter's cumulative stall time at each tick), which repeats every hour while it lasts and ignores its percent in the dedup key (a changing reading is the same alert; a tick without the line ends it, so a host that dips under 40% and rises again alerts again once its 15-minute window fills).
+The project's hardware hook decides when to report CPU pressure.
+We recommend sampling CPU pressure (`some`, from the exporter's cumulative stall time) and host load at every tick.
+Send an alert only when pressure stays above 40% and load stays above 80% of the host's CPU thread count throughout the same 15 minutes.
+A shift from idle to busy starts a fresh joint window.
+If load or thread count is unreadable, keep the pressure-only rule and append `load-unreadable`.
+For sustained high pressure with spare capacity (for example 51% pressure and load 21 on 72 threads), return a NOTE instead, naming throttled containers when exporter counters identify them.
+
+```text
+ACTION hw-cpu-pressure host:<name> busy <percent>
+ACTION hw-cpu-pressure host:<name> busy <percent> load-unreadable
+NOTE hw-cpu-pressure host:<name> busy <percent> load <load> threads <threads>
+NOTE hw-cpu-pressure host:<name> busy <percent> load <load> threads <threads> containers <name>[,<name>...]
+```
+
+Use a configured host, integer percent from 0 to 100, nonnegative decimal load (up to six digits on either side of the point), and a positive integer thread count of up to six digits.
+List at most 16 container names, each 1 to 64 ASCII letters, digits, dots, underscores or hyphens starting with a letter or digit.
+The original ACTION still works and shares its hourly reminder with the marked form regardless of the percentage.
+A tick without the alert ends that reminder.
+The watch keeps the latest NOTE per host in `crewmill status` for 24 hours and prints a named NOTE locally at most once per host per rolling 24 hours.
+An unnamed reading appears only in status.
+Neither NOTE wakes the lead.
+
 A project's own probe can add kinds of its own: the project file declares each under the probe's `alerts` with its route and interval ([the project file](../../docs/guides/project-file.md#project-declared-hooks)), and the watch runs every such probe on each `--push` pass (`declared-alerts.ts`), with the factory home and the time as arguments, and keeps its output only when every line is in the fixed grammar for a kind it declared; otherwise (or when it declares a factory kind, or the pass's 60-second budget is spent) the watch prints `Declared watch probe <id> failed: <reason>`, exits 1 and keeps those kinds' send times.
 A repeated reminder the lead already knows about may be acknowledged with `crewmill ack <kind> --until <utc> "<note>"`, at most 7 days ahead, for the kinds `actions-budget`, `main-green-overdue`, `main-push-red` and `staging-push-red` only.
 While it holds, the watch records that kind's due lines as delivered and logs them instead of sending them, and each comes back at its interval once it ends (`watch-acks.json` in the factory home).
@@ -1810,7 +1848,7 @@ It ends when a job the budget did not start has started again in one of the newe
 The safety net holds a red run judged that way without investigating it, and main health counts it as `skip`, so it neither turns main red nor clears it.
 A standing `hw-battery` fault may be acknowledged with `crewmill ack hw-battery host:<name> --until <utc> "<note>"` (at most 30 days ahead; `crewmill ack list` and `crewmill ack clear hw-battery host:<name>` inspect or end it; stored atomically in `hw-ack.json` in the factory home).
 The acknowledgement binds to the exact live battery fault set (sensor and state), suppresses `INCIDENT hw-battery` while unchanged and unexpired, and emits `ACTION hw-battery-acked host:<name> faults <n>` once every 24 hours (never including the note); any fault-set change, a clean read (0 faults) or expiry ends the acknowledgement permanently so the next fault alerts as an `INCIDENT` at once, while an unreachable host or stale/failed collector keeps the acknowledgement and still reports its own `INCIDENT`.
-All `hw-*` lines are routed directly to the lead in `watch-notify.ts` and deduplicated across watch restarts in `watch-notified.json` (repeating every 24 hours while still open, `hw-cpu-pressure` every hour); count-bearing incidents (`hw-psu-ac`, `hw-psu-state`, `hw-psu-redundancy`, `hw-sel-ac-lost`, `hw-battery`, `hw-battery-acked`) include their count in the dedup key so any count change alerts immediately, while staleness and outage lines (`hw-sensors-stale`, `hw-collector-stale`, `hw-collector-failed`, `hw-exporter-down`) ignore elapsed seconds.
+All `hw-*` ACTION and INCIDENT lines are routed directly to the lead in `watch-notify.ts` and deduplicated across watch restarts in `watch-notified.json` (repeating every 24 hours while still open, `hw-cpu-pressure` every hour); count-bearing incidents (`hw-psu-ac`, `hw-psu-state`, `hw-psu-redundancy`, `hw-sel-ac-lost`, `hw-battery`, `hw-battery-acked`) include their count in the dedup key so any count change alerts immediately, while staleness and outage lines (`hw-sensors-stale`, `hw-collector-stale`, `hw-collector-failed`, `hw-exporter-down`) ignore elapsed seconds.
 `nightly-red` says the latest finished nightly did not succeed; `nightly-new-failure` names each Firefox or WebKit spec file (`spec:webkit.ai-image.spec.ts`) and each job that reported none (`job:lighthouse`) that it failed in, read from its failed jobs' logs (an engine job whose log cannot be read is named as a job, and the run is read again after an hour); `nightly-missing` that none has finished for 36 hours; `nightly-unreadable` that GitHub has given none for 36 hours (since the time kept in `watch-nightly` in the factory home).
 `main-push-red` is one line for each failed, timed-out or never-started CI run of a push to main since the last green one, ending `landings since the last green run: #<first>..#<last>`: the first and last pull request, in landing order, landed after that green run up to this one.
 Only a green run clears it; a cancelled or unfinished run is unknown, neither red nor green.
@@ -2671,6 +2709,26 @@ What a deletion loses is the runtime's own record of the session: its transcript
 The factory's own records keep their own copies: the cost snapshots (`cost-snapshots.jsonl`) hold each session's cost, role and tokens as they were read while it ran, the review archive holds its review rows with their costs, and the event log holds its events.
 A provider's own transcript outside the runtime (Claude Code's under `~/.claude/projects`, Codex's rollouts) stays.
 Past the retention, a cost report finds a deleted session's role in the snapshots rather than in the runtime's record, which the 7-day week report never needs, since the retention is at least 14 days.
+
+### Branches of finished pull requests
+
+The hourly workspace job also runs an optional branch sweep for each enabled project, including on standalone installations.
+Set `FACTORY_BRANCH_SWEEP=dry workspace-sweep/install.sh on` to list candidates in `workspace-sweep.log`, then use `FACTORY_BRANCH_SWEEP=on` on installation to allow local deletion.
+Omit the variable or set it to `off` to stop the pass.
+Touch `workspace-sweep.off` in the installation home to stop workspace and branch cleanup, or `branch-sweep.off` in a project home to stop just that project's branch cleanup.
+The workspace mode controls only workspaces, so an explicitly enabled branch pass can delete branches even with `workspace-sweep/install.sh dry`.
+Only with the owner's approval, set `FACTORY_BRANCH_REMOTE=owner-approved` when installing the job to include GitHub branches.
+Remote deletion defaults to off and requires both switches, even for branches already listed locally.
+Set `FACTORY_BRANCH_KEEP` to comma-separated exact branch names to keep across the installation, including any custom release lines.
+The sweep always keeps the default branch and release or releases names and their slash, dot, hyphen or underscore variants.
+
+Each project advances through up to twelve names per hour at background disk and CPU priority, while the shared GitHub quota permits.
+The project's `branch-sweep.json` records the cursor and the evidence for each listed candidate under `branch-sweep.lock`.
+A later visit must find the same heads and the same closed pull request at least seven days past closure.
+The head must still match GitHub's pull ref, even where the upstream branch is gone.
+A protected GitHub branch, an open pull using the name as head or base, a worktree using it (including a rebase or bisect), differing heads or an uncertain read keeps the branch.
+The job logs the branch name, commit and pull number before a leased deletion.
+To recover in a scratch clone, run `git fetch origin refs/pull/<number>/head`, compare `git rev-parse FETCH_HEAD` with the logged commit, then run `git branch <name> FETCH_HEAD` only on an exact match.
 
 ## Program folder backup
 

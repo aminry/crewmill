@@ -1,3 +1,4 @@
+import { REVIEW_FOLDER } from './runtime/runtime.ts';
 import {
   workspaceGit,
   inspectFolders,
@@ -557,6 +558,24 @@ export function handler(
             };
           if (l.folder !== dir) throw Error('invalid folder');
           if (l.cwd !== home) check(l.cwd);
+          const runnerRoot = join(home, 'scratch');
+          const freshReview =
+            dirname(l.cwd) === runnerRoot &&
+            !lstatSync(l.cwd, { throwIfNoEntry: false });
+          if (
+            dirname(l.cwd) === runnerRoot &&
+            REVIEW_FOLDER.test(l.cwd.slice(runnerRoot.length + 1))
+          ) {
+            mkdirSync(l.cwd, { recursive: true, mode: 0o700 });
+            check(l.cwd);
+            const dirInfo = lstatSync(l.cwd);
+            if (
+              !dirInfo.isDirectory() ||
+              dirInfo.uid !== process.getuid!() ||
+              dirInfo.mode & 0o077
+            )
+              throw Error('unsafe review folder');
+          }
           for (const name of [
             'pid',
             'launch',
@@ -601,7 +620,7 @@ export function handler(
             if (info.uid !== process.getuid?.() || info.mode & 0o077)
               throw Error('unsafe scratch permissions');
             const marker = join(scratch, '.factory-session');
-            if (made)
+            if (made || (freshReview && scratch === l.cwd))
               writeFileSync(marker, basename(scratch), {
                 mode: 0o600,
                 flag: 'wx',

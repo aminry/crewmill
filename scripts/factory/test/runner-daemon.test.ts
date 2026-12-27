@@ -237,6 +237,55 @@ it('keeps active scratch and refuses writes beyond the home', () => {
   expect(() => run({ version: 2, op: 'hello' })).toThrow();
 });
 
+it.each(['link', 'shared', 'foreign'])(
+  'refuses a %s review folder before starting a CLI',
+  (kind) => {
+    const home = realpathSync(testTempDir('review-'));
+    const call = handler(home, 100);
+    const folder = join(home, 'sessions', 'bad', 'turns', '1');
+    const stdin = join(folder, 'input');
+    const cwd = join(
+      home,
+      'scratch',
+      'review-10000000-0000-4000-8000-000000000000',
+    );
+    mkdirSync(dirname(cwd), { recursive: true });
+    if (kind === 'link') symlinkSync(home, cwd);
+    else {
+      mkdirSync(cwd, { mode: 0o700 });
+      if (kind === 'shared') chmodSync(cwd, 0o750);
+      if (kind === 'foreign') {
+        const uid = process.getuid!();
+        vi.spyOn(process, 'getuid').mockReturnValue(uid + 1);
+      }
+    }
+    try {
+      expect(() =>
+        call({
+          version: 1,
+          op: 'start',
+          launch: {
+            session: 'bad',
+            n: 1,
+            folder,
+            stdin,
+            files: [{ path: stdin, text: '' }],
+            command: process.execPath,
+            args: [stdin],
+            cwd,
+            variables: {},
+            turnVariables: {},
+            provider: Object.keys(STANDALONE_ADAPTERS)[0]!,
+          },
+        }),
+      ).toThrow(kind === 'link' ? 'linked path' : 'unsafe review folder');
+      expect(existsSync(join(folder, 'launch'))).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  },
+);
+
 it('a refused first start does not hold unrelated scratch or block worktree removal', () => {
   const home = realpathSync(testTempDir('bad-start-'));
   const run = handler(home, 100);

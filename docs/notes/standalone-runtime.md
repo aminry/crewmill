@@ -118,6 +118,28 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 - A relayed command must not read the installation's working folder for the session: `gh` forms that infer the branch get the session's branch from its workspace record, and `crewmill-task request-checks` takes the worktree's head as `--worktree-head` from the client.
 - Rehearse the relay with a stand-in `ssh` that runs `crewmill-runner call` locally and forwards `-O forward -R` with a small socket proxy, a scratch installation and a hand-written turn record, and the clients in the runner home's `bin/` run with `env -i` and only the token: it shows the clients, the policy, the drain and reopen and an ended turn's refusal without starting a provider turn.
 
+## A G5 review on a runner
+
+Keep rehearsals on a scratch installation with a private VM or container.
+Before enabling a remote host on any live installation or using the shared Linux host, wait for issue 586 to land and the lead to confirm.
+Landing the review code alone enables no host.
+
+On 2026-12-27 a scratch standalone installation sent a queued G5 review to a separate Ubuntu 24.04 arm64 Lima VM running the runner daemon with Node 24.
+The guest had its own private home, with no installation checkout or credentials from the Mac.
+SSH carried the runner calls and forwarded the runner's Unix socket back to the scratch relay.
+I used the full head of the workspaces change at 468a7838 and the diff of its workspace implementation from the checkout.
+The scripted reviewer checked the pinned prompt and wrote its body file under the runner's `scratch/review-<id>` with the directory mode checked as 0700.
+The installed `crewmill verdict` client sent the body, gate and head through the forward.
+The relay authenticated the live turn, and a test bridge passed the command to the verdict handler with its session ID and G5 role.
+The GitHub double received one approval, the command exited zero and the queue showed the finished review.
+After I removed the host from the scratch settings the next pass still archived the session and workspace record.
+The integration test in `test/review-sessions.test.ts` repeats the runner, client, relay and queue steps with a local socket link.
+
+When the queue reports a host wait, compare the Agents page or `crewmill status` with `crewmill hosts`.
+Queued turns already reserve slots, and a host needs both the review role and the routed entry's provider.
+Check the relay connection if a host with room takes no review.
+A remote folder is created by the daemon on the first turn, so a workspace record may precede its folder.
+
 ## Files a session shares with the factory
 
 - A spec declares every file outside the worktree that its prompt names (`SessionSpec.files`): a builder's slot handover as `both`, and a stopped session's saved handover and a bundle's members file as `in` (`slotFiles` in `task-runner.ts`).

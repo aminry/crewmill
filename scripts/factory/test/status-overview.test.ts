@@ -5,6 +5,22 @@ import { OPERATIONS_SUBJECT } from '../project-operations.ts';
 import { NOW, HEAD, subject, world, input } from './status-fixture.ts';
 
 describe('crewmill status', () => {
+  test('reports host capacity and session placement', () => {
+    const report = input();
+    report.state.subjects['agent:lead']!.fields.host_slots = [
+      { name: 'local', maxTurns: 1, free: 1 },
+      { name: 'remote', maxTurns: 2, free: 1 },
+    ];
+    report.state.subjects['agent:lead']!.fields.session_details = [
+      { id: 'one', status: 'idle' },
+      { id: 'two', status: 'running', host: 'remote' },
+    ];
+    const lines = statusLines(report);
+    expect(lines).toContain('Host local: 1/1 slots free');
+    expect(lines).toContain('Host remote: 1/2 slots free');
+    expect(lines).toContain('  lead one (idle) on local');
+    expect(lines).toContain('  lead two (running) on remote');
+  });
   test('answers each question in one short report', () => {
     const lines = statusLines(input());
     const text = lines.join('\n');

@@ -13,7 +13,6 @@ import {
 // Paseo's limit records, and the cost snapshots. It reads no network and sends nothing, so asking costs no
 // shared quota and wakes nobody.
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { bundleProblems, holdingBundle } from './bundles.ts';
 import { capWarnings, type RegistryCaps } from './cap-warnings.ts';
 import { SEATS } from './builders.ts';
@@ -39,6 +38,7 @@ import { overdueOwnerSummary } from './decision-context.ts';
 import { deskHoldReasons, issueDecisions } from './issue-decisions.ts';
 import { deskLimit, deskLimitStatus } from './desk-limit.ts';
 import type { Report } from './cost.ts';
+import { receiptBook, repositoryState } from './repository-name.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { trainOrder } from './landings.ts';
 import { OPERATIONS_SUBJECT } from './project-operations.ts';
@@ -138,6 +138,7 @@ export interface StatusInput {
   fleetSpend?: string | null;
   /** Kinds of the lead's alerts acknowledged until a time (watch-acks.ts). */
   acks?: string[];
+  cpuPressure?: string[];
   reviewSessions?: string;
   /** The waiting reviews and the next dispatch (review-dispatch.ts). */
   reviewQueue?: readonly string[];
@@ -989,6 +990,7 @@ export function statusLines(input: StatusInput): string[] {
   }
   if (input.actionsBudget) lines.push(input.actionsBudget);
   if (input.fleetSpend) lines.push(input.fleetSpend);
+  lines.push(...(input.cpuPressure ?? []));
   if (input.acks?.length)
     lines.push(`Acknowledged alerts: ${input.acks.join('; ')}`);
 
@@ -1125,6 +1127,31 @@ export function statusLines(input: StatusInput): string[] {
     '',
     `Sessions: ${[...agents].map(([word, ids]) => `${word} ${ids.length} (${ids.join(', ')})`).join('; ') || 'none seen'}`,
   );
+  const hosts = state.subjects['agent:lead']?.fields.host_slots;
+  if (Array.isArray(hosts))
+    for (const host of hosts) {
+      if (
+        typeof host?.name === 'string' &&
+        Number.isInteger(host.free) &&
+        Number.isInteger(host.maxTurns)
+      )
+        lines.push(
+          `Host ${host.name}: ${host.free}/${host.maxTurns} slots free`,
+        );
+    }
+  const sessionsByHost: string[] = [];
+  for (const agent of of('agent')) {
+    const details = agent.fields.session_details;
+    if (!Array.isArray(details)) continue;
+    for (const session of details) {
+      if (typeof session?.id === 'string' && typeof session.status === 'string')
+        sessionsByHost.push(
+          `${agent.id} ${session.id} (${session.status}) on ${typeof session.host === 'string' ? session.host : 'local'}`,
+        );
+    }
+  }
+  if (sessionsByHost.length)
+    lines.push(capped(sessionsByHost, sessionsByHost.length, ' sessions'));
   // Closed sessions Paseo still lists past the grace recycle gives them
   //: one that holds a claim stays by design, any other is one
   // recycle has not archived.
@@ -1346,13 +1373,25 @@ function stringRecord(value: unknown): Record<string, string> {
 /** The merge job's state file, or null when it has not run. */
 export function readFactoryMerge(root: string): StatusInput['factoryMerge'] {
   try {
-    const read = JSON.parse(
-      readFileSync(join(root, 'factory-merge.json'), 'utf8'),
-    ) as { last?: unknown; said?: unknown; repo?: unknown; unowned?: unknown };
+    const book = receiptBook(
+      root,
+      repositoryState({ root }),
+      'factory-merge',
+      FACTORY.repo,
+    );
+    const read = JSON.parse(readFileSync(book.source, 'utf8')) as {
+      last?: unknown;
+      said?: unknown;
+      repo?: unknown;
+      unowned?: unknown;
+    };
+    const repo =
+      typeof read.repo === 'string' ? book.resolve(read.repo) : undefined;
+    if ((book.seed || typeof read.repo === 'string') && !repo) return null;
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
       said: stringRecord(read.said),
-      ...(typeof read.repo === 'string' ? { repo: read.repo } : {}),
+      ...(repo ? { repo } : {}),
       unowned: stringRecord(read.unowned),
     };
   } catch {

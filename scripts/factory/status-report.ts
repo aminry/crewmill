@@ -15,6 +15,7 @@ import { queueGateStatusLine } from './auto-queue.ts';
 import { mainSafetyLine } from './main-safety.ts';
 import { budgetStatusLine } from './actions-budget.ts';
 import { fleetSpendStatusLine } from './fleet-spend.ts';
+import { cpuPressureStatus } from './cpu-pressure.ts';
 import { ackLines } from './watch-acks.ts';
 import { mainHealthLine, quarantineLines } from './main-health.ts';
 import { recordedLimits } from './limit-resume.ts';
@@ -129,6 +130,7 @@ export function reportStatus(
       now,
       OPS_HOOKS.fleetSpendReport,
     ),
+    cpuPressure: cpuPressureStatus(paths.root, now),
     acks: ackLines(paths.root, now),
     reviewSessions,
     reviewQueue: reviews

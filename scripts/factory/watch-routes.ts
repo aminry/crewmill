@@ -224,10 +224,7 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   'hw-collector-stale': { to: 'lead', everyMin: 24 * 60 },
   'hw-collector-failed': { to: 'lead', everyMin: 24 * 60 },
   'hw-exporter-down': { to: 'lead', everyMin: 24 * 60 },
-  // A CI host whose CPU pressure stayed above 40% for 15 minutes: every job on it
-  // slows and the slow ones time out. It repeats
-  // hourly while it lasts; the percent is not in the key, so a changing reading
-  // does not repeat it sooner.
+  // The hook decides when to alert. Changing readings share one hourly key.
   'hw-cpu-pressure': { to: 'lead', everyMin: 60 },
 };
 

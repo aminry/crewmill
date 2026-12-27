@@ -23,6 +23,10 @@ export const DEFAULT_RUNTIME: RuntimeKind = 'paseo';
  */
 export const LOCAL_HOST = 'local';
 
+/** The only scratch folder a remote review workspace may claim. */
+export const REVIEW_FOLDER =
+  /^review-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
 /** The host a spec or a listing names, `local` when it names none. */
 export const hostOf = (item: { host?: string }): string =>
   item.host ?? LOCAL_HOST;
@@ -327,6 +331,7 @@ export interface SharedFile {
  * document in the host's release of the same version.
  */
 export interface HostPaths {
+  scratch?: string;
   /** An installation path a spec shares (SessionSpec.files), or one in the app release, as the session opens it. */
   file(path: string): string;
 }

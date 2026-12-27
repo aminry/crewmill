@@ -24,4 +24,9 @@ node --disable-warning=ExperimentalWarning --experimental-strip-types \
 retention=0
 bash "$factory_scripts/workspace-sweep/session-retention.sh" || retention=$?
 if ((status == 0)); then status=$retention; fi
+if [[ ${FACTORY_BRANCH_SWEEP:-off} != off && ! -e $home/workspace-sweep.off && ! -L $home/workspace-sweep.off ]]; then
+  branches=0
+  bash "$factory_scripts/workspace-sweep/branches.sh" || branches=$?
+  if ((status == 0)); then status=$branches; fi
+fi
 exit "$status"

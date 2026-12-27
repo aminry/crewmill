@@ -52,6 +52,7 @@ export const hostSharedPath = (home: string, path: string): string =>
 /** The paths a session on a host with this runner home and release opens. */
 export function hostPaths(home: string, release: string): HostPaths {
   return {
+    scratch: join(home, 'scratch'),
     file(path) {
       const inRelease = relative(RELEASE_ROOT, path);
       return inRelease === '' ||
