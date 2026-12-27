@@ -1,3 +1,4 @@
+import { Worker } from 'node:worker_threads';
 import { takeLock } from './lock.ts';
 import { chmodSync } from 'node:fs';
 import { createServer, createConnection } from 'node:net';
@@ -80,7 +81,8 @@ export function diskUsage(home: string, budgetGb: number, active: string[]) {
     return { size, mtime };
   }
   let bytes = measure(home).size;
-  for (const root of ['scratch', 'cache', 'logs']) {
+  // Only the installation sweep knows which idle sessions still own scratch.
+  for (const root of ['cache', 'logs']) {
     const dir = join(home, root);
     if (!existsSync(dir) || !lstatSync(dir).isDirectory()) continue;
     for (const name of readdirSync(dir)) {
@@ -98,7 +100,45 @@ export function diskUsage(home: string, budgetGb: number, active: string[]) {
   return { bytes, budgetGb };
 }
 
-export function handler(home: string, stopPct = 95, budgetGb = 50) {
+export type Job =
+  | Extract<Request, { op: 'git' }>
+  | {
+      op: 'work';
+      session: string;
+      active: string[];
+      budgetGb: number;
+      usedPct: number;
+      stopPct: number;
+    };
+
+export function workReport(home: string, job: Extract<Job, { op: 'work' }>) {
+  return {
+    work: sessionWork(realRunner, job.session),
+    ...diskUsage(home, job.budgetGb, job.active),
+    usedPct: job.usedPct,
+    stopPct: job.stopPct,
+  };
+}
+
+function background(home: string, job: Job) {
+  return new Promise<unknown>((resolve, reject) => {
+    const worker = new Worker(new URL('./runner-worker.ts', import.meta.url), {
+      workerData: { home, job },
+    });
+    worker.once('message', resolve);
+    worker.once('error', reject);
+    worker.once('exit', () =>
+      reject(Error('runner worker exited without a reply')),
+    );
+  });
+}
+
+export function handler(
+  home: string,
+  stopPct = 95,
+  budgetGb = 50,
+  runJob?: typeof background,
+) {
   home = privateHome(home);
   if (
     !Number.isFinite(stopPct) ||
@@ -109,7 +149,7 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
   )
     throw Error('invalid disk limits');
   // A stop can arrive before the first launch, creating only fences.
-  // Keep protecting scratch for any incomplete or unrecognised launch.
+  // Keep protecting cache and logs for any incomplete or unrecognised launch.
   function onlyFences(session: string) {
     const turns = join(folder(session), 'turns');
     check(turns);
@@ -125,7 +165,7 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
       })
     );
   }
-  function cleanup() {
+  function activePaths() {
     const active: string[] = [];
     host.poll([]);
     const sessions = join(home, 'sessions');
@@ -144,12 +184,12 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
           )
             active.push(home);
         } catch {
-          // Unknown ownership must retain scratch without blocking other sessions.
+          // Unknown ownership must retain cache and logs without blocking other sessions.
           active.push(home);
         }
       }
     }
-    return diskUsage(home, budgetGb, active);
+    return active;
   }
 
   const folder = (id: string) => {
@@ -241,15 +281,20 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         return { home, platform: process.platform, version: 1 };
       case 'leaders':
         return host.leaders(r.session);
-      case 'work':
-        return {
-          work: sessionWork(realRunner, r.session),
-          ...cleanup(),
+      case 'work': {
+        const job = {
+          op: r.op,
+          session: r.session,
+          active: activePaths(),
+          budgetGb,
           usedPct,
           stopPct,
-        };
+        } as const;
+        return runJob ? runJob(home, job) : workReport(home, job);
+      }
       case 'git':
         check(r.cwd);
+        if (runJob) return runJob(home, r);
         return host.git(r.cwd, r.args);
       case 'sync':
         for (const file of r.files) {
@@ -404,17 +449,31 @@ export function privateHome(home: string) {
 export function serve(home: string) {
   home = privateHome(home);
   const socket = join(home, 'runner.sock');
-  const handle = handler(
+  const dispatch = handler(
     home,
     Number(process.env.RUNNER_STOP_PCT ?? 95),
     Number(process.env.RUNNER_BUDGET_GB ?? 50),
+    background,
   );
+  // A launch must not acquire a cache path between the ownership check and eviction.
+  // Keep mutations ordered, but let turn control bypass the queue.
+  let tail = Promise.resolve();
+  async function handle(request: Request) {
+    if (['poll', 'batch', 'signal', 'hello', 'leaders'].includes(request.op))
+      return dispatch(request);
+    const result = tail.then(() => dispatch(request));
+    tail = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  }
   const lock = join(home, 'daemon.lock');
   const unlock = takeLock(lock, { timeoutMs: 100 });
   rmSync(socket, { force: true });
-  const timer = setInterval(() => {
+  const timer = setInterval(async () => {
     try {
-      handle({ version: 1, op: 'work', session: 'maintenance' });
+      await handle({ version: 1, op: 'work', session: 'maintenance' });
     } catch {
       console.error('runner maintenance failed');
     }
@@ -427,21 +486,29 @@ export function serve(home: string) {
     clearInterval(timer);
     unlock();
   }
-  return createServer((client) => {
+  return createServer({ allowHalfOpen: true }, (client) => {
     client.setTimeout(30000, () => client.destroy());
     let line = '';
     client.on('error', () => {});
-    client.setEncoding('utf8').on('data', (data) => {
+    let received = false;
+    client.on('end', () => {
+      if (!received) client.end();
+    });
+    client.setEncoding('utf8').on('data', async (data) => {
+      if (received) return;
       line += data;
       if (Buffer.byteLength(line) > 16777216) {
         client.destroy();
         return;
       }
       if (!line.includes('\n') || client.writableEnded) return;
+      received = true;
+      // The framing deadline must not truncate a long git operation.
+      client.setTimeout(0);
       try {
         client.end(
           JSON.stringify({
-            result: handle(JSON.parse(line.slice(0, line.indexOf('\n')))),
+            result: await handle(JSON.parse(line.slice(0, line.indexOf('\n')))),
           }) + '\n',
         );
       } catch (error) {

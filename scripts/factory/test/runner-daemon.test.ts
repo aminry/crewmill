@@ -266,6 +266,9 @@ it('a batch isolates missing keys and accepts only poll fields from a cursor', (
 it('a stop delivered before a delayed launch fences the key', () => {
   const home = realpathSync(testTempDir('stop-'));
   const handle = handler(home, 100, 1e-9);
+  const scratch = join(home, 'scratch', 'idle');
+  mkdirSync(scratch, { recursive: true });
+  writeFileSync(join(scratch, 'message'), 'keep');
   const cache = join(home, 'cache', 'old');
   mkdirSync(cache, { recursive: true });
   const turn = { session: 'session', n: 1 };
@@ -277,4 +280,75 @@ it('a stop delivered before a delayed launch fences the key', () => {
   ).toThrow('cancelled turn');
   handle({ version: 1, op: 'work', session: turn.session });
   expect(existsSync(cache)).toBe(false);
+  expect(existsSync(join(scratch, 'message'))).toBe(true);
 });
+
+it.each(['git', 'work'])(
+  'serves poll and signal during %s',
+  async (op) => {
+    const home = realpathSync(testTempDir('io-'));
+    const turn = { session: 'busy', n: 1 };
+    const dir = join(home, 'sessions', turn.session, 'turns', '1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'pid'), '-1');
+    writeFileSync(join(dir, 'output.jsonl'), 'abc');
+    const repo = join(home, 'repo');
+    mkdirSync(repo);
+    if (op === 'work') {
+      for (let i = 0; i < 1500; i++)
+        writeFileSync(join(repo, String(i)), 'data');
+    }
+    const server = serve(home);
+    async function request(fields: object) {
+      const socket = createConnection(join(home, 'runner.sock'));
+      await once(socket, 'connect');
+      socket.end(JSON.stringify({ version: 1, ...fields }) + '\n');
+      let reply = '';
+      for await (const data of socket) reply += data;
+      const response = JSON.parse(reply);
+      if (response.error) throw Error(response.error);
+      return response.result;
+    }
+    await once(server, 'listening');
+    try {
+      // The real git alias waits for the signal's cancellation fence.
+      const slow =
+        op === 'git'
+          ? request({
+              op,
+              cwd: repo,
+              args: [
+                '-c',
+                'alias.slow=!touch started && for i in $(seq 1 100); do test -f ../sessions/new/turns/2/cancelled && exit 0; sleep 0.05; done; exit 1',
+                'slow',
+              ],
+            })
+          : request({ op, session: turn.session });
+      let done = false;
+      const result = slow.finally(() => {
+        done = true;
+      });
+      if (op === 'git') {
+        while (!existsSync(join(repo, 'started')) && !done)
+          await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const poll = await request({ op: 'poll', turn, output: 0, stderr: 0 });
+      const signal = await request({
+        op: 'signal',
+        turn: { session: 'new', n: 2 },
+        signal: 'SIGKILL',
+      });
+      const pending = !done;
+      expect(await result).toMatchObject(
+        op === 'git' ? { code: 0 } : { bytes: expect.any(Number) },
+      );
+      expect(pending).toBe(true);
+      expect(poll).toMatchObject({ output: 'YWJj' });
+      expect(signal).toEqual({ running: false, pid: 0 });
+    } finally {
+      server.close();
+      await once(server, 'close');
+    }
+  },
+  20000,
+);
