@@ -1,13 +1,7 @@
-import {
-  readFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  rmSync,
-} from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { realRunner, type Runner } from './runner.ts';
+import { markedSession } from './scratch-root.ts';
 import { checkoutHold } from './scratch-checkout.ts';
 import { names, walk } from './scratch-tree.ts';
 import {
@@ -122,13 +116,8 @@ export function inspectFolders(
       return hold('a running command names it');
     if (session && session !== basename(path)) return hold('another session');
     const marker = join(path, '.factory-session');
-    if (existsSync(marker)) {
-      if (
-        !session ||
-        session !== basename(path) ||
-        !lstatSync(marker).isFile() ||
-        readFileSync(marker, 'utf8') !== session
-      )
+    if (lstatSync(marker, { throwIfNoEntry: false })) {
+      if (!session || session !== basename(path) || !markedSession(path))
         return hold('reserved for a session');
     } else if (session === basename(path))
       return hold('missing session marker');
@@ -158,6 +147,8 @@ export function removeFolder(
   item: Removal,
   active: string[],
   run: Runner = realRunner,
+  finish: (path: string, commit: () => void) => void = (_path, commit) =>
+    commit(),
 ) {
   const { path } = item;
   // Only direct children qualify. Check the roots and child again on
@@ -179,7 +170,19 @@ export function removeFolder(
       .scratch[0];
     if (!entry || entry.keep || entry.newest !== item.newest)
       throw Error('scratch changed or in use');
-    rmSync(path, { recursive: true });
+    finish(path, () => {
+      const final = lstatSync(path);
+      if (
+        found.dev !== final.dev ||
+        found.ino !== final.ino ||
+        !final.isDirectory() ||
+        final.uid !== process.getuid?.()
+      )
+        throw Error('scratch replaced');
+      if (item.session && !markedSession(path))
+        throw Error('invalid session marker');
+      rmSync(path, { recursive: true });
+    });
   } else {
     if (
       !('repository' in item) ||

@@ -2,7 +2,44 @@
 // checkout. Keep the configured project and its settings out of this import.
 import { legacyScratches } from './legacy-installation.ts';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, normalize } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
+
+export const SESSION_MARKER = '.factory-session';
+export const sessionName = (name: string) =>
+  /^(session|review)-[a-zA-Z0-9_-]+$/.test(name);
+export function markedSession(path: string) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (
+    !stat?.isDirectory() ||
+    stat.uid !== process.getuid?.() ||
+    stat.mode & 0o077 ||
+    !sessionName(basename(path))
+  )
+    return false;
+  const file = join(path, SESSION_MARKER);
+  const marker = lstatSync(file, { throwIfNoEntry: false });
+  return (
+    !!marker?.isFile() &&
+    marker.uid === stat.uid &&
+    marker.size === Buffer.byteLength(basename(path)) &&
+    readFileSync(file, 'utf8') === basename(path)
+  );
+}
+
+export function installationScratch(path: string) {
+  try {
+    if (
+      isAbsolute(path) &&
+      normalize(path) === path &&
+      !path.endsWith('/') &&
+      markedSession(path)
+    )
+      return dirname(path);
+  } catch {
+    // An unreadable child cannot grant access to its parent.
+  }
+  return path;
+}
 
 /** The marker's name; a file of this name and text is what makes a folder a scratch root. */
 export const MARKER = '.factory-scratch-root';
@@ -64,6 +101,12 @@ export function rootFault(
   }
   if (found.isSymbolicLink()) return 'the scratch root is a link';
   if (!found.isDirectory()) return 'the scratch root is not a folder';
+  try {
+    if (lstatSync(join(root, SESSION_MARKER), { throwIfNoEntry: false }))
+      return 'a session folder cannot be the scratch root';
+  } catch {
+    return 'cannot check session ownership';
+  }
   if (found.uid !== uid) return 'the scratch root is not this user’s';
   if ((found.mode & 0o022) !== 0)
     return 'the scratch root can be written by others';

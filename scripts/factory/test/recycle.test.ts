@@ -640,7 +640,8 @@ describe('who is due', () => {
     const own = sessionFolder(run, t.deps.scratch);
     expect(run).toContain(`FACTORY_SCRATCH=${own}`);
     expect(run).toContain(`TMPDIR=${own}`);
-    expect(existsSync(join(own, MARKER))).toBe(true);
+    expect(existsSync(join(own, MARKER))).toBe(false);
+    expect(existsSync(join(own, '.factory-session'))).toBe(true);
     expect(existsSync(join(t.deps.scratch, MARKER))).toBe(true);
     // The role's entry in the table, never the old session's mode or model.
     expect(run[run.indexOf('--mode') + 1]).toBe(SONNET.mode);

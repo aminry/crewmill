@@ -6,33 +6,105 @@ import type { Runner } from './runner.ts';
 // Cached tracking refs alone cannot prove a push. Check each local tip against
 // the server's current heads and tags, including detached HEAD and stashes.
 export function checkoutHold(folder: string, run: Runner): string | null {
-  const git = (...args: string[]) => {
-    const result = run(
-      'git',
-      [
-        '--no-replace-objects',
-        ...cleanupGit,
-        '-c',
-        'core.hooksPath=/dev/null',
-        '-C',
-        folder,
-        ...args,
-      ],
-      {
-        timeoutMs: 15000,
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: '0',
-          GIT_OPTIONAL_LOCKS: '0',
-          GIT_NO_LAZY_FETCH: '1',
-        },
-      },
-    );
-    return result.code === 0 ? result.stdout.trim() : null;
-  };
-  if (!lstatSync(join(folder, '.git')).isDirectory()) return 'linked worktree';
+  const dir = join(folder, '.git');
+  const stat = (file: string) =>
+    lstatSync(join(dir, file), { throwIfNoEntry: false });
+  if (!lstatSync(dir).isDirectory()) return 'linked worktree';
   if (
+    [
+      'commondir',
+      'modules',
+      'objects/info/alternates',
+      'objects/info/http-alternates',
+    ].some((file) => stat(file)) ||
+    lstatSync(join(folder, '.gitmodules'), { throwIfNoEntry: false })
+  )
+    return 'unsupported checkout layout';
+  const config = stat('config');
+  if (!config?.isFile() || config.nlink !== 1 || config.size > 65536)
+    return 'untrusted repository configuration';
+
+  // Read literal values only. Git must not discover the checkout while
+  // reading its configuration or contacting the publishing server.
+  const git = (...args: string[]) => {
+    const reply = run('git', args, {
+      cwd: '/',
+      timeoutMs: 15000,
+      env: {
+        PATH: process.env.PATH,
+        LC_ALL: 'C',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_ALLOW_PROTOCOL: 'https',
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_OPTIONAL_LOCKS: '0',
+        GIT_NO_LAZY_FETCH: '1',
+      },
+    });
+    return !reply.signal && reply.code === 0 ? reply.stdout.trim() : null;
+  };
+  const read = (file: string) =>
     git(
+      'config',
+      '--no-includes',
+      '--file',
+      join(dir, file),
+      '--null',
+      '--list',
+    );
+  const layout = stat('config.worktree');
+  if (layout) {
+    if (!layout.isFile() || layout.nlink !== 1 || layout.size > 4096)
+      return 'untrusted worktree configuration';
+    const raw = read('config.worktree');
+    if (
+      !raw?.endsWith('\0') ||
+      raw
+        .slice(0, -1)
+        .split('\0')
+        .some(
+          (line) => !/^core\.sparsecheckout(cone)?\n(true|false)$/.test(line),
+        )
+    )
+      return 'untrusted worktree configuration';
+  }
+  const settings = read('config');
+  if (!settings?.endsWith('\0')) return 'untrusted repository configuration';
+  let origin = '';
+  for (const line of settings.slice(0, -1).split('\0')) {
+    const [key, value, ...extra] = line.split('\n');
+    if (!key || value === undefined || extra.length)
+      return 'untrusted repository configuration';
+    if (key === 'remote.origin.url') {
+      if (
+        origin ||
+        !/^(https:\/\/github\.com\/|git@github\.com:)[\w.-]+\/[\w.-]+$/.test(
+          value,
+        )
+      )
+        return 'unverified GitHub origin';
+      origin = value.replace('git@github.com:', 'https://github.com/');
+    } else if (
+      !/^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|sparsecheckout|sparsecheckoutcone)|extensions\.(worktreeconfig|objectformat)|remote\.origin\.(fetch|tagopt|promisor|partialclonefilter)|branch\.[^\n]+\.(remote|merge)|user\.(name|email)|commit\.gpgsign)$/.test(
+        key,
+      ) ||
+      (key === 'core.bare' && value !== 'false')
+    )
+      return 'untrusted repository configuration';
+  }
+  if (!origin) return 'unverified GitHub origin';
+  const localGit = (...args: string[]) =>
+    git(
+      '--no-replace-objects',
+      ...cleanupGit,
+      '-c',
+      'core.hooksPath=/dev/null',
+      '--git-dir=' + dir,
+      '--work-tree=' + folder,
+      ...args,
+    );
+  if (
+    localGit(
       'status',
       '--porcelain',
       '--untracked-files=all',
@@ -41,18 +113,14 @@ export function checkoutHold(folder: string, run: Runner): string | null {
     ) !== ''
   )
     return 'dirty or untracked files, or unreadable checkout';
-  if (git('stash', 'list') !== '') return 'stash or unreadable stash';
-  if (git('worktree', 'list', '--porcelain')?.split('worktree ').length !== 2)
-    return 'linked worktrees';
-  const origin = git('remote', 'get-url', 'origin');
+  if (localGit('stash', 'list') !== '') return 'stash or unreadable stash';
   if (
-    !origin ||
-    !/^(https:\/\/github\.com\/|git@github\.com:)[\w.-]+\/[\w.-]+$/.test(origin)
+    localGit('worktree', 'list', '--porcelain')?.split('worktree ').length !== 2
   )
-    return 'unverified GitHub origin';
-  const tips = git('ls-remote', '--refs', 'origin');
-  const refs = git('for-each-ref', '--format=%(objectname)');
-  const head = git('rev-parse', '--verify', 'HEAD');
+    return 'linked worktrees';
+  const tips = git('ls-remote', '--refs', origin);
+  const refs = localGit('for-each-ref', '--format=%(objectname)');
+  const head = localGit('rev-parse', '--verify', 'HEAD');
   if (!tips || refs === null || !head) return 'cannot verify published commits';
   const published = new Set(
     tips.split('\n').map((line) => line.split('\t')[0]),
@@ -62,12 +130,12 @@ export function checkoutHold(folder: string, run: Runner): string | null {
   if (!local.size) return null;
   // A shallow checkout may not know every advertised tip. Only a locally
   // present, freshly verified published tip can cover an older local commit.
-  const known = git('rev-list', '--no-walk', '--all');
+  const known = localGit('rev-list', '--no-walk', '--all');
   if (!known) return 'cannot verify published commits';
   const present = known.split('\n').filter((tip) => published.has(tip));
   if (
     !present.length ||
-    git('rev-list', '--max-count=1', ...local, '--not', ...present) !== ''
+    localGit('rev-list', '--max-count=1', ...local, '--not', ...present) !== ''
   )
     return 'unpushed commit';
   return null;

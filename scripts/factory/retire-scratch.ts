@@ -1,6 +1,13 @@
+import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+
+import { installationScratch, markedSession } from './scratch-root.ts';
+import { createWorkspaceStore } from './runtime/standalone/workspaces.ts';
+import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
+import type { Runner } from './runner.ts';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, rmSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { existsSync, lstatSync, rmSync, realpathSync } from 'node:fs';
+import { join, dirname, sep, resolve } from 'node:path';
 import { withLock } from './lock.ts';
 import { sharedRoot, type Paths } from './log.ts';
 import {
@@ -9,17 +16,43 @@ import {
   saveOwner,
   type Owner,
 } from './session-scratch.ts';
-import { defaultScratchRoot, MARKER, MARKER_TEXT } from './scratch.ts';
+import { defaultScratchRoot, rootFault } from './scratch.ts';
 import { runtimeFor, type RuntimeSession } from './runtime/index.ts';
-import { currentHandovers, retirementGuard, type SweepDeps } from './sweep.ts';
+import { retirementGuard, type SweepDeps } from './sweep.ts';
 
-import { names } from './scratch-tree.ts';
+import { pullsOf } from './task-runner.ts';
+import type { FactoryState } from './fold.ts';
 import { readInstallationSettings } from './runtime/settings.ts';
 import { sshHost, sshCall } from './runtime/standalone/ssh.ts';
 import { createSessionStore } from './runtime/standalone/store.ts';
 
 import { checkoutHold } from './scratch-checkout.ts';
+
+function inside(cwd: string | undefined, path: string) {
+  if (!cwd) return false;
+  const below = (actual: string, folder: string) =>
+    actual === folder || actual.startsWith(folder + sep);
+  if (below(resolve(cwd), resolve(path))) return true;
+  const folder = realpathSync(path);
+  // A stale cwd may already be gone. Resolve its nearest existing ancestor
+  // so an alias into a session child cannot conceal the missing suffix.
+  let ancestor = resolve(cwd);
+  for (;;) {
+    try {
+      return below(realpathSync(ancestor), folder);
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
+        dirname(ancestor) === ancestor
+      )
+        throw error;
+      ancestor = dirname(ancestor);
+    }
+  }
+}
+
 export function retired(row: Owner, listed: RuntimeSession[]) {
+  const path = join(row.root, row.name);
   return (
     !row.pending &&
     row.sessions.length > 0 &&
@@ -29,7 +62,8 @@ export function retired(row: Owner, listed: RuntimeSession[]) {
     !listed.some(
       (one) =>
         !one.archivedAt &&
-        (row.sessions.includes(one.id) || one.cwd === join(row.root, row.name)),
+        (row.sessions.includes(one.id) ||
+          (hostOf(one) === LOCAL_HOST && inside(one.cwd, path))),
     )
   );
 }
@@ -37,59 +71,210 @@ export function retired(row: Owner, listed: RuntimeSession[]) {
 export function removeScratch(
   row: Owner,
   guard: (name: string) => string | null,
+  remote: () => string | null = () => null,
 ) {
   const path = join(row.root, row.name);
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat) return null;
   if (
-    !stat.isDirectory() ||
-    row.inode !== stat.dev + ':' + stat.ino ||
-    !lstatSync(join(path, '.factory-session')).isFile() ||
-    readFileSync(join(path, '.factory-session'), 'utf8') !== row.name ||
-    !lstatSync(join(path, MARKER)).isFile() ||
-    readFileSync(join(path, MARKER), 'utf8') !== MARKER_TEXT
+    stat &&
+    (stat.uid !== process.getuid!() ||
+      row.inode !== stat.dev + ':' + stat.ino ||
+      !markedSession(path))
   )
     return 'ownership changed';
-  const reason = guard(row.name);
-  if (reason) return reason;
+  if (stat) {
+    const keep = guard(row.name);
+    if (keep) return keep;
+  }
+  const hold = remote();
+  if (hold || !stat) return hold;
   const final = lstatSync(path);
-  if (stat.dev !== final.dev || stat.ino !== final.ino) return 'folder changed';
+  if (stat.dev !== final.dev || stat.ino !== final.ino || !markedSession(path))
+    return 'folder changed';
   rmSync(path, { recursive: true });
   return null;
 }
 
-function guardForHosts(row: Owner, deps: SweepDeps) {
-  if (!row.hosts?.length) return null;
-  if (row.hosts.some((name) => !name)) return 'unknown runner';
-  return remoteHold(deps, row);
+// A runner alias can change. Check workspaces and active sessions across
+// every configured host, even for a turn whose archive is still stopping.
+export function hostEvidence(home: string, run: Runner) {
+  const store = createSessionStore({ home });
+  const spaces = createWorkspaceStore({ home, run });
+  return {
+    owned(path: string, ids: string[]) {
+      if (
+        spaces
+          .list()
+          .some(
+            (one) => hostOf(one) !== LOCAL_HOST && insideRunner(one.cwd, path),
+          )
+      )
+        return 'a runner workspace uses it';
+      for (const id of store.ids()) {
+        const record = store.read(id);
+        if (
+          record.status === 'archived' &&
+          store.activeTurn(record) === undefined
+        )
+          continue;
+        if (
+          ids.includes(id) ||
+          (hostOf(record) !== LOCAL_HOST && insideRunner(record.cwd, path))
+        )
+          return 'a runner session uses it';
+      }
+      return null;
+    },
+    connect(name: string) {
+      const config = readInstallationSettings(home).hosts.find(
+        (one) => one.name === name,
+      );
+      if (!config) throw Error('missing runner');
+      return sshHost(name, store, sshCall(home, config));
+    },
+  };
+}
+export function insideRunner(cwd: string, path: string) {
+  return cwd === path || cwd.startsWith(path + '/');
 }
 
-function remoteHold(deps: SweepDeps, row: Owner) {
-  const home = sharedRoot(deps.paths);
-  const notes = currentHandovers(deps.program, deps.paths.root);
-  if (names(notes, row.name)) return 'a current handover names it';
+type SessionHost = Pick<
+  ReturnType<typeof sshHost>,
+  'scratch' | 'scratchEntries' | 'remove'
+>;
+type HostEvidence = {
+  owned: (path: string, ids: string[]) => string | null;
+  connect: (name: string) => SessionHost;
+};
+export function inspectHosts(row: Owner, hosts: HostEvidence) {
+  const removals: (() => void)[] = [];
   for (const name of new Set(row.hosts)) {
-    const config = readInstallationSettings(home).hosts.find(
-      (host) => host.name === name,
-    );
-    if (!config) return 'runner missing';
-    const host = sshHost(
-      name,
-      createSessionStore({ home }),
-      sshCall(home, config),
-    );
-    const path = join(host.scratch!, row.name);
+    const host = hosts.connect(name);
+    if (!host.scratch) return 'missing scratch root';
+    const path = join(host.scratch, row.name);
+    const hold = hosts.owned(path, row.sessions);
+    if (hold) return hold;
     let refused = false;
-    const item = host
+    const one = host
       .scratchEntries(() => {
         refused = true;
       }, row.name)
       .scratch.find((entry) => entry.path === path);
     if (refused) return 'runner evidence unavailable';
-    if (item?.keep) return item.keep;
-    if (item) host.remove({ path, newest: item.newest, session: row.name });
+    if (one?.keep !== undefined) return one.keep || 'runner guard refused';
+    if (one)
+      removals.push(() => {
+        if (hosts.owned(path, row.sessions))
+          throw Error('runner ownership changed');
+        host.remove({ path, newest: one.newest, session: row.name });
+      });
+  }
+  return removals;
+}
+
+function evidenceFor(deps: SweepDeps, row: Owner) {
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: sharedRoot(deps.paths),
+  });
+  const listed = runtime.list({ global: true, includeArchived: true });
+  for (const id of row.sessions) {
+    const one = listed.find((item) => item.id === id);
+    if (one && !one.archivedAt && ['closed', 'archived'].includes(one.status)) {
+      try {
+        if (runtime.inspect(id).archived === true)
+          one.archivedAt = deps.now().toISOString();
+      } catch {
+        return 'session inspection unavailable';
+      }
+    }
+  }
+  if (!retired(row, listed)) return 'archive not confirmed for every session';
+  if (runtime.kind === 'standalone') {
+    const home = sharedRoot(deps.paths);
+    const store = createSessionStore({ home });
+    for (const id of store.ids()) {
+      const current = store.read(id);
+      if (
+        current.status === 'archived' &&
+        store.activeTurn(current) === undefined
+      )
+        continue;
+      if (
+        row.sessions.includes(id) ||
+        (hostOf(current) === LOCAL_HOST &&
+          inside(current.cwd, join(row.root, row.name)))
+      )
+        return 'a session still owns it';
+    }
   }
   return null;
+}
+
+function verifyAndRemove(
+  deps: SweepDeps,
+  row: Owner,
+  done: (row: Owner) => boolean,
+) {
+  if (row.root !== deps.root) return 'scratch root changed';
+  if (
+    rootFault(deps.root, {
+      uid: deps.uid,
+      home: deps.home,
+      repo: deps.repo,
+      protectedRepos: deps.protectedRepos,
+    })
+  )
+    return 'untrusted scratch root';
+  if (!done(row)) return 'work reopened';
+  const live = evidenceFor(deps, row);
+  if (live) return live;
+  const hold = retirementGuard(deps, (path) => checkoutHold(path, deps.run));
+  const localPath = join(row.root, row.name);
+  if (!lstatSync(localPath, { throwIfNoEntry: false }))
+    return row.hosts?.length ? 'local runner evidence unavailable' : null;
+  const reason = removeScratchEvidence(row, hold);
+  if (reason) return reason;
+  const actions = row.hosts?.length
+    ? inspectHosts(row, hostEvidence(sharedRoot(deps.paths), deps.run))
+    : [];
+  if (typeof actions === 'string') return actions;
+  // Git and SSH can take seconds. Gather fresh liveness, file, worktree,
+  // command and handover evidence for this folder after those calls.
+  const active = evidenceFor(deps, row);
+  if (active) return active;
+  const guard = retirementGuard(deps, () => null);
+  if (actions.length) {
+    const reasonNow = guard(row.name);
+    if (reasonNow) return reasonNow;
+  }
+  if (!done(row)) return 'work reopened';
+  for (const remove of actions) remove();
+  if (actions.length) {
+    const changed = evidenceFor(deps, row);
+    if (changed) return changed;
+    return removeScratch(
+      row,
+      retirementGuard(deps, () => null),
+    );
+  }
+  return removeScratch(row, guard);
+}
+
+function removeScratchEvidence(
+  row: Owner,
+  guard: (name: string) => string | null,
+) {
+  const path = join(row.root, row.name);
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return 'session folder missing';
+  if (
+    stat.uid !== process.getuid!() ||
+    row.inode !== stat.dev + ':' + stat.ino ||
+    !markedSession(path)
+  )
+    return 'ownership changed';
+  return guard(row.name);
 }
 
 export function collectFinished(
@@ -98,60 +283,62 @@ export function collectFinished(
   done: (row: Owner) => boolean,
 ) {
   const home = deps.paths.root;
-  const candidates = owners(home).filter(
-    (row) => (kind === 'review' ? row.review : row.issue) && done(row),
-  );
-  if (!candidates.length || existsSync(join(home, 'scratch-sweep.off'))) return;
-  const runtime = runtimeFor(deps.run, {
-    runtime: deps.runtime,
-    root: sharedRoot(deps.paths),
-  });
-  const listed = runtime.list({ global: true, includeArchived: true });
-  for (const candidate of candidates) {
-    if (!candidate.sessions.length || candidate.pending) continue;
-    for (const id of candidate.sessions) {
-      const one = listed.find((item) => item.id === id);
-      if (
-        one &&
-        !one.archivedAt &&
-        one.status === 'archived' &&
-        runtime.inspect(id).archived === true
-      )
-        one.archivedAt = deps.now().toISOString();
-    }
-  }
-  let guard: ReturnType<typeof retirementGuard> | undefined;
-  for (const candidate of candidates) {
-    withLock(join(home, 'session-scratch.lock'), () => {
-      const row = owners(home).find((item) => item.name === candidate.name);
-      if (!row) return;
-      if (
-        row.sessions.length !== candidate.sessions.length ||
-        row.pending !== candidate.pending
-      )
-        return;
-      if (!retired(row, listed) || row.root !== deps.root) {
-        row.waiting =
-          row.root !== deps.root
-            ? 'scratch root changed'
-            : 'archive not confirmed for every session';
-        saveOwner(home, row);
-        return;
-      }
-      try {
-        guard ??= retirementGuard(deps, (path) => checkoutHold(path, deps.run));
-        const keep = guardForHosts(row, deps) || removeScratch(row, guard);
-        if (!keep) {
-          forgetOwner(home, row);
+  if (existsSync(join(home, 'scratch-sweep.off'))) return;
+  const lock = join(home, 'session-scratch.lock');
+  for (const candidate of owners(home)) {
+    if (
+      !(kind === 'review' ? candidate.review : candidate.issue) ||
+      !done(candidate)
+    )
+      continue;
+    // Fence replacements durably. Only the short record transitions share
+    // the launch lock. A crashed cleaner can retry under its own folder lock.
+    withLock(join(home, candidate.name + '.retire.lock'), () => {
+      const row = withLock(lock, () => {
+        const current = owners(home).find((one) => one.name === candidate.name);
+        if (
+          !current ||
+          current.pending ||
+          JSON.stringify(current) !== JSON.stringify(candidate)
+        )
           return;
-        }
-        row.waiting = keep;
+        current.deleting = randomUUID();
+        saveOwner(home, current);
+        return current;
+      });
+      if (!row) return;
+      let keep: string | null;
+      try {
+        keep = verifyAndRemove(deps, row, done);
       } catch {
-        row.waiting = 'could not verify or remove folder';
+        keep = 'could not verify or remove folder';
       }
-      saveOwner(home, row);
+      withLock(lock, () => {
+        const current = owners(home).find((one) => one.name === row.name);
+        if (!current || current.deleting !== row.deleting) return;
+        if (!keep) forgetOwner(home, current);
+        else {
+          delete current.deleting;
+          current.waiting = keep;
+          saveOwner(home, current);
+        }
+      });
     });
   }
+}
+export function builderComplete(row: Owner, state: FactoryState) {
+  const number = row.issue;
+  return (
+    !!number &&
+    state.subjects['issue:' + number]?.state === 'closed' &&
+    row.roles.every((role) =>
+      row.sessions.every((id) =>
+        pullsOf(state, role, number, id).every(
+          (pr) => pr.state === 'landed' || pr.state === 'closed',
+        ),
+      ),
+    )
+  );
 }
 
 export async function collectReviews(deps: SweepDeps) {
@@ -161,7 +348,10 @@ export async function collectReviews(deps: SweepDeps) {
   );
   collectFinished(deps, 'review', (row) => {
     const review = reviews.get(row.review!);
-    return review?.status === 'finished' && !!review.archivedAt;
+    return (
+      !!review?.archivedAt &&
+      ['finished', 'stale', 'failed'].includes(review.status)
+    );
   });
 }
 
@@ -190,18 +380,8 @@ export async function retireScratch(
     }
     if (!kind && rows.some((row) => row.issue)) {
       const { current } = await import('./state.ts');
-      const { pullsOf } = await import('./task-runner.ts');
-      const state = current(paths);
-      collectFinished(
-        deps,
-        'builder',
-        (row) =>
-          state.subjects['issue:' + row.issue]?.state === 'closed' &&
-          row.sessions.every((id) =>
-            pullsOf(state, row.role, row.issue!, id).every(
-              (pr) => pr.state === 'landed' || pr.state === 'closed',
-            ),
-          ),
+      collectFinished(deps, 'builder', (row) =>
+        builderComplete(row, current(paths)),
       );
     }
   } catch {
@@ -213,17 +393,18 @@ export async function retireScratch(
 
 export function scratchStatus(home: string) {
   const configured = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
-  const root = existsSync(join(configured, '.factory-session'))
-    ? dirname(configured)
-    : configured;
-  const result = spawnSync(
-    'python3',
-    ['-I', join(import.meta.dirname, 'sweep-size.py'), root],
-    { input: JSON.stringify([root]), encoding: 'utf8', timeout: 3000 },
-  );
-  const bytes = Number(result.stdout?.trim());
+  const root = installationScratch(configured);
+  const result =
+    rootFault(root, { uid: process.getuid!(), home: homedir() }) === null
+      ? spawnSync(
+          'python3',
+          ['-I', join(import.meta.dirname, 'sweep-size.py'), root],
+          { input: JSON.stringify([root]), encoding: 'utf8', timeout: 3000 },
+        )
+      : undefined;
+  const bytes = Number(result?.stdout?.trim());
   const report =
-    result.status === 0 && result.stdout.trim() && bytes >= 0
+    result?.status === 0 && result.stdout.trim() && bytes >= 0
       ? (bytes / 1024 ** 2).toFixed(1) +
         (process.platform === 'darwin' ? ' MiB private' : ' MiB apparent')
       : 'size unavailable';

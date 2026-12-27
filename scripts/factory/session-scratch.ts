@@ -9,10 +9,11 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, isAbsolute, normalize } from 'node:path';
 import { writePrivate } from './seat-state.ts';
-import { MARKER, MARKER_TEXT } from './scratch.ts';
+import { markedSession, sessionName } from './scratch-root.ts';
 import {
+  RuntimeError,
   LOCAL_HOST,
   type SessionSpec,
   type StartedSession,
@@ -24,6 +25,8 @@ export interface Owner {
   inode: string;
   project: string;
   role: string;
+  roles: string[];
+  deleting?: string;
   issue?: string;
   review?: string;
   pull?: string;
@@ -34,6 +37,40 @@ export interface Owner {
 }
 
 const directory = (home: string) => join(home, 'session-scratch');
+function validOwner(row: Owner, file: string) {
+  const field = (value: unknown): value is string =>
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 1024 &&
+    !/[\r\n\0]/.test(value);
+  const fields = (items: unknown) => Array.isArray(items) && items.every(field);
+  return (
+    row &&
+    typeof row === 'object' &&
+    field(row.name) &&
+    sessionName(row.name) &&
+    file === row.name + '.json' &&
+    field(row.root) &&
+    isAbsolute(row.root) &&
+    normalize(row.root) === row.root &&
+    /^-?\d+:\d+$/.test(row.inode) &&
+    field(row.project) &&
+    field(row.role) &&
+    fields(row.roles) &&
+    row.roles.includes(row.role) &&
+    fields(row.sessions) &&
+    (row.hosts === undefined || fields(row.hosts)) &&
+    [row.waiting, row.pending, row.deleting, row.pull].every(
+      (item) => item === undefined || field(item),
+    ) &&
+    (row.issue === undefined ||
+      (typeof row.issue === 'string' && /^[1-9]\d*$/.test(row.issue))) &&
+    (row.review === undefined
+      ? row.name.startsWith('session-') && row.pull === undefined
+      : !row.issue && row.name === 'review-' + row.review)
+  );
+}
+
 export function owners(home: string): Owner[] {
   const dir = directory(home);
   if (!existsSync(dir)) return [];
@@ -41,11 +78,7 @@ export function owners(home: string): Owner[] {
     .filter((file) => file.endsWith('.json'))
     .map((file) => {
       const row: Owner = JSON.parse(readFileSync(join(dir, file), 'utf8'));
-      if (
-        !/^(session|review)-[a-zA-Z0-9_-]+$/.test(row.name) ||
-        file !== row.name + '.json'
-      )
-        throw Error('Invalid scratch ownership');
+      if (!validOwner(row, file)) throw Error('Invalid scratch ownership');
       return row;
     });
 }
@@ -62,7 +95,7 @@ export function forgetOwner(home: string, row: Owner) {
 export function adoptScratch(
   home: string,
   workspace: string | undefined,
-  id: string,
+  id?: string,
 ) {
   if (!workspace) return;
   withLock(join(home, 'session-scratch.lock'), () => {
@@ -70,7 +103,7 @@ export function adoptScratch(
     if (pending.length !== 1) return;
     const row = pending[0]!;
     delete row.pending;
-    row.sessions.push(id);
+    if (id && !row.sessions.includes(id)) row.sessions.push(id);
     saveOwner(home, row);
   });
 }
@@ -83,7 +116,8 @@ export function startWithScratch(
 ) {
   const root = spec.env?.FACTORY_SCRATCH;
   if (!root) return start(spec);
-  return withLock(join(home, 'session-scratch.lock'), () => {
+  const lock = join(home, 'session-scratch.lock');
+  const owner = withLock(lock, () => {
     const project = spec.env?.FACTORY_PROJECT_ID || spec.labels?.team;
     if (!project) throw Error('No scratch project');
     const previous = owners(home).find(
@@ -99,11 +133,15 @@ export function startWithScratch(
       name: task.review ? 'review-' + task.review : 'session-' + randomUUID(),
       project,
       role: spec.role,
+      roles: [],
       sessions: [],
       ...task,
     };
-    if (!/^(session|review)-[a-zA-Z0-9_-]+$/.test(owner.name))
-      throw Error('Invalid scratch name');
+    if (owner.pending || owner.deleting)
+      throw new RuntimeError('Session scratch is busy', {
+        reason: 'invalid-shape',
+      });
+    if (!sessionName(owner.name)) throw Error('Invalid scratch name');
     const folder = join(root, owner.name);
     if (previous && previous.root !== root) throw Error('Scratch root changed');
     if (!task.review && !previous) mkdirSync(folder, { mode: 0o700 });
@@ -120,36 +158,31 @@ export function startWithScratch(
     if (!previous) {
       if (task.review && readdirSync(folder).length)
         throw Error('Unowned review scratch is not empty');
-      writeFileSync(join(folder, MARKER), MARKER_TEXT, {
-        flag: 'wx',
-        mode: 0o600,
-      });
       writeFileSync(join(folder, '.factory-session'), owner.name, {
         flag: 'wx',
         mode: 0o600,
       });
-      saveOwner(home, owner);
     }
-    if (
-      !lstatSync(join(folder, MARKER)).isFile() ||
-      readFileSync(join(folder, MARKER), 'utf8') !== MARKER_TEXT
-    )
-      throw Error('Invalid session scratch marker');
-    if (
-      !lstatSync(join(folder, '.factory-session')).isFile() ||
-      readFileSync(join(folder, '.factory-session'), 'utf8') !== owner.name
-    )
+    if (!markedSession(folder))
       throw Error('Session scratch ownership changed');
+    if (!owner.roles.includes(spec.role)) owner.roles.push(spec.role);
     owner.role = spec.role;
     delete owner.waiting;
     // Persist the launch intent before calling the daemon. A lost response
     // must never make the previous owner's archive enough to remove the folder.
     owner.pending =
-      typeof spec.workspace === 'string' ? spec.workspace : undefined;
+      typeof spec.workspace === 'string'
+        ? spec.workspace
+        : spec.workspace.folder;
     if (spec.host && spec.host !== LOCAL_HOST)
       (owner.hosts ??= []).push(spec.host);
     saveOwner(home, owner);
-    const started = start({
+    return owner;
+  });
+  const folder = join(root, owner.name);
+  let started: StartedSession;
+  try {
+    started = start({
       ...spec,
       env: { ...spec.env, FACTORY_SCRATCH: folder, TMPDIR: folder },
       prompt: task.review
@@ -157,11 +190,11 @@ export function startWithScratch(
         : spec.prompt +
           '\nKeep every scratch file in your own $FACTORY_SCRATCH folder.',
     });
-    if (started.id) {
-      if (!owner.sessions.includes(started.id)) owner.sessions.push(started.id);
-      delete owner.pending;
-    }
-    saveOwner(home, owner);
-    return started;
-  });
+  } catch (error) {
+    if (error instanceof RuntimeError && error.reason !== 'command-failed')
+      adoptScratch(home, owner.pending);
+    throw error;
+  }
+  if (started.id) adoptScratch(home, owner.pending, started.id);
+  return started;
 }

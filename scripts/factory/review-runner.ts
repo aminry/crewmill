@@ -1024,6 +1024,10 @@ export function tickReviews(deps: Deps) {
                       join(deps.scratch, `review-${review.id}`),
                     ),
                   );
+                  adoptScratch(
+                    deps.paths.root,
+                    review.workspace ?? known?.workspaceId,
+                  );
                   const putBack = editReview(review, (current, save) => {
                     if (current.status !== 'starting') return undefined;
                     if (known && WORKSPACE.test(known.workspaceId))

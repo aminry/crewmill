@@ -2715,7 +2715,7 @@ function launchSession(
         forgetLateStart(deps, role, found.workspaceId, listed);
         return 'deferred';
       }
-      adoptScratch(deps.paths.root, found.workspaceId ?? undefined, found.id);
+      adoptScratch(deps.paths.root, late.workspace, found.id);
       forgetLateStart(deps, role, found.workspaceId, listed);
       deps.out(
         `recycled ${role}: late start ${found.id.slice(0, 8)} of its launch at ${late.at}`,
@@ -2736,6 +2736,7 @@ function launchSession(
       deps.pending?.push(`${role}: ${reason}`);
       return 'deferred';
     }
+    adoptScratch(deps.paths.root, late.workspace);
     forgetLateStart(deps, role, undefined, listed);
     deps.out(
       `${role}: its launch at ${late.at} did not start late in ${LATE_START_GRACE_MS / 60_000} minutes: launching again`,

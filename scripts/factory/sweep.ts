@@ -392,7 +392,9 @@ export function sweep(deps: SweepDeps): SweepResult {
   for (const folder of folders(deps, deps.root)) {
     if (
       /^(session|review)-[a-zA-Z0-9_-]+$/.test(folder.name) &&
-      existsSync(join(folder.path, '.factory-session'))
+      lstatSync(join(folder.path, '.factory-session'), {
+        throwIfNoEntry: false,
+      })
     )
       continue;
     const tree = judge(deps, evidence, folder);

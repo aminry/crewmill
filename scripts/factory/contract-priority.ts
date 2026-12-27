@@ -11,9 +11,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, dirname, basename } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { lockHolder, takeLock, LockBusyError, withLock } from './lock.ts';
-import { rootFault } from './scratch-root.ts';
+import { installationScratch, rootFault } from './scratch-root.ts';
 
 const reservation = (scratch: string, lane: 'queue' | 'pulls') =>
   join(scratch, `contract-priority-${lane}.lock`);
@@ -23,21 +23,10 @@ export function reserveContract(scratch: string, lane: 'queue' | 'pulls') {
 }
 
 export function contractDue(scratch: string) {
-  // A builder can inherit an arbitrary path. Read lock owners only where
-  // the job itself is permitted to write them.
+  // A session uses a private child, but contract reservations remain shared.
+  scratch = installationScratch(scratch);
   if (rootFault(scratch, { uid: process.getuid!(), home: homedir() }) !== null)
     return false;
-  // A session stores its own files in a child but yields the shared lane.
-  if (
-    /^(session|review)-[a-zA-Z0-9_-]+$/.test(basename(scratch)) &&
-    existsSync(join(scratch, '.factory-session'))
-  ) {
-    scratch = dirname(scratch);
-    if (
-      rootFault(scratch, { uid: process.getuid!(), home: homedir() }) !== null
-    )
-      return false;
-  }
   return (['queue', 'pulls'] as const).some(
     (lane) => lockHolder(reservation(scratch, lane)).state === 'held',
   );
