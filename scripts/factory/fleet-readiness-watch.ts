@@ -1,3 +1,4 @@
+import { fleetProgress } from './fleet-progress.ts';
 import { opsHookFailure } from './ops-hook.ts';
 import type { WatchProbe } from './project-types.ts';
 import type { Runner } from './runner.ts';
@@ -33,6 +34,7 @@ function variable(
 }
 
 interface Options {
+  home?: string;
   hook: WatchProbe | undefined;
   repo: string;
   now: Date;
@@ -45,6 +47,7 @@ interface Options {
 }
 
 export function fleetReadinessLines({
+  home,
   hook,
   repo,
   now,
@@ -69,7 +72,10 @@ export function fleetReadinessLines({
     ]);
     if (result.code === 0) {
       if (result.stdout === '') return [];
-      if (result.stdout === `${INCIDENT}\n`) return [INCIDENT];
+      if (result.stdout === `${INCIDENT}\n`) {
+        const detail = home && fleetProgress(home, run);
+        return [detail ? INCIDENT + ' ' + detail : INCIDENT];
+      }
     }
   } catch (error) {
     note(opsHookFailure('Fleet readiness probe failed', error));

@@ -1,8 +1,10 @@
-import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   symlinkSync,
   unlinkSync,
@@ -347,21 +349,28 @@ test('the recovery helper refuses a snapshot superseded on the default branch', 
   expect(existsSync(calls)).toBe(false);
 });
 
-test('the fleet interval tick invokes its declared product entrypoint once', () => {
-  const { bin, calls, env, home, product } = setup();
+function intervalFixture(script: string) {
+  const fixture = setup();
+  const { product, bin } = fixture;
   const settings = parse(defaultProjectYaml()) as ProjectFile;
   const hook = settings.ops.scheduled.find(({ id }) => id === 'runner-fleet');
   expect(hook?.trigger).toBe('interval');
   const entry = join(product, hook!.entrypoint);
   mkdirSync(dirname(entry), { recursive: true });
-  writeFileSync(
-    entry,
-    'printf "%s\\n" "$PWD" "$@" > "$FLEET_CALLS.args"\nprintf "start\\n" >> "$FLEET_CALLS"\n',
-  );
+  writeFileSync(entry, script);
   fixtureGit(product, 'add', hook!.entrypoint);
   fixtureGit(product, 'commit', '-qm', 'Add interval trace');
   fixtureGit(product, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   symlinkSync(process.execPath, join(bin, 'node'));
+  return fixture;
+}
+
+test('the fleet interval tick invokes its declared product entrypoint once', () => {
+  const { calls, env, home, product } = intervalFixture(
+    'printf "%s\\n" "$PWD" "$@" > "$FLEET_CALLS.args"\nprintf "start\\n" >> "$FLEET_CALLS"\n',
+  );
+  // Above both platforms' PID ranges, within the signed kill(2) range.
+  writeFileSync(join(home, '.fleet-tick-99999999-1'), '');
   const config = join(home, 'config with spaces');
   const result = spawnSync(
     '/bin/bash',
@@ -375,8 +384,47 @@ test('the fleet interval tick invokes its declared product entrypoint once', () 
   expect([result.status, result.stdout, result.stderr]).toEqual([0, '', '']);
   expect(readFileSync(calls, 'utf8')).toBe('start\n');
   expect(
+    readdirSync(home).filter((name) => name.startsWith('.fleet-tick-')),
+  ).toEqual([]);
+  expect(
     readFileSync(calls + '.args', 'utf8')
       .trimEnd()
       .split('\n'),
   ).toEqual([product, 'tick', home, config, cli]);
+});
+
+test('fleet shows a live tick wait on stderr and preserves the foreground exit code', async () => {
+  const { env, home } = intervalFixture(`
+if [ "$1" = run ]; then
+  echo status
+  exit 3
+fi
+exec python3 -c '
+import os, time
+print("waiting", flush=True)
+deadline = time.monotonic() + 20
+while not os.path.exists("release") and time.monotonic() < deadline:
+    time.sleep(0.05)
+' private-argument
+`);
+  const tick = spawn(process.execPath, [cli, 'fleet-tick'], { env });
+  const finished = once(tick, 'close');
+  try {
+    // Wait for the child to be visible to ps before taking the snapshot.
+    const first = await Promise.race([once(tick.stdout, 'data'), finished]);
+    expect(String(first[0])).toBe('waiting\n');
+    const result = spawnSync(process.execPath, [cli, 'fleet'], {
+      env,
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    expect([result.status, result.stdout]).toEqual([3, 'status\n']);
+    expect(result.stderr).toMatch(
+      /^fleet tick \d+s, step runner-fleet\/python3 waiting \d+s\n$/,
+    );
+  } finally {
+    writeFileSync(join(home, 'product', 'release'), '');
+    await finished;
+  }
+  expect(tick.exitCode).toBe(0);
 });
