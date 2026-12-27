@@ -2264,28 +2264,37 @@ export type SuiteOutcome =
  * (contract-local.ts) run a suite this way, so a builder's run is the
  * installation's.
  */
+// Both drivers use the same steps. The local driver yields to pending
+// signal handlers before it starts another child.
 export function runSuite(
   step: SuiteStep,
-  run: {
-    dir: string;
-    factory: string;
-    product: string;
-    env: NodeJS.ProcessEnv;
-    /** Adds a line to the run's log. */
-    note: (line: string) => void;
-    /**
-     * Keeps each test's time from the tests' output, for a run the host did
-     * not starve (the installation's runs: contract-times.ts).
-     */
-    keepTestTimes?: (output: string) => void;
-    pace?: StartPace;
-    observed?: (
-      load: number,
-      stretch: ReturnType<typeof worstTestStretch>,
-      evidence: ReturnType<typeof hostEvidence>,
-    ) => void;
-  },
+  run: Parameters<typeof suiteSteps>[0],
 ): SuiteOutcome {
+  const steps = suiteSteps(run);
+  let next = steps.next();
+  while (!next.done) next = steps.next(step(...next.value));
+  return next.value;
+}
+
+export function* suiteSteps(run: {
+  dir: string;
+  factory: string;
+  product: string;
+  env: NodeJS.ProcessEnv;
+  /** Adds a line to the run's log. */
+  note: (line: string) => void;
+  /**
+   * Keeps each test's time from the tests' output, for a run the host did
+   * not starve (the installation's runs: contract-times.ts).
+   */
+  keepTestTimes?: (output: string) => void;
+  pace?: StartPace;
+  observed?: (
+    load: number,
+    stretch: ReturnType<typeof worstTestStretch>,
+    evidence: ReturnType<typeof hostEvidence>,
+  ) => void;
+}): Generator<Parameters<SuiteStep>, SuiteOutcome, RunResult> {
   const { dir, factory, product, env } = run;
   for (const folder of ['home', 'tmp'])
     mkdirSync(join(dir, folder), { recursive: true });
@@ -2294,7 +2303,7 @@ export function runSuite(
     reason,
   });
   if (
-    step(
+    (yield [
       'stage the contract suite',
       'bash',
       [
@@ -2304,7 +2313,7 @@ export function runSuite(
         factory,
       ],
       { timeoutMs: FETCH_TIMEOUT_MS, env },
-    ).code
+    ]).code
   )
     return failed('the contract suite cannot be staged');
   // Each pnpm step runs inside its checkout, not with --dir from the job's
@@ -2312,12 +2321,12 @@ export function runSuite(
   // pins, and anywhere else its latest, which refuses the checkout's pin.
   for (const folder of [factory, product])
     if (
-      step(
+      (yield [
         `pnpm install in ${folder === factory ? 'factory' : 'product'}`,
         'pnpm',
         ['install', '--frozen-lockfile'],
         { timeoutMs: INSTALL_TIMEOUT_MS, env, cwd: folder },
-      ).code
+      ]).code
     )
       return failed('the dependencies cannot be installed');
   // The tests bound chains of real processes by the clock: what the host
@@ -2327,12 +2336,22 @@ export function runSuite(
     join(dir, 'host-pace'),
     TEST_TIMEOUT_MS + 60_000,
   );
-  const tests = step('pnpm test:contract', 'pnpm', ['test:contract'], {
-    timeoutMs: TEST_TIMEOUT_MS,
-    env,
-    cwd: factory,
-  });
-  const samples = stopPace();
+  let tests: RunResult;
+  let samples: ReturnType<typeof stopPace>;
+  try {
+    tests = yield [
+      'pnpm test:contract',
+      'pnpm',
+      ['test:contract'],
+      {
+        timeoutMs: TEST_TIMEOUT_MS,
+        env,
+        cwd: factory,
+      },
+    ];
+  } finally {
+    samples = stopPace();
+  }
   const stretch = worstTestStretch(
     samples,
     testWindows(tests.stdout),
@@ -2349,12 +2368,12 @@ export function runSuite(
       run.note('test times: not kept, the host starved the run');
     else run.keepTestTimes(tests.stdout);
   }
-  const types = step(
+  const types = yield [
     'pnpm typecheck:contract',
     'pnpm',
     ['typecheck:contract'],
     { timeoutMs: TYPECHECK_TIMEOUT_MS, env, cwd: factory },
-  );
+  ];
   const test = tests.code
     ? firstFailingTest(`${tests.stdout}\n${tests.stderr}`)
     : undefined;

@@ -2512,16 +2512,22 @@ The measurements are for diagnosis only.
 
 `crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root.
 A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.
-Each pass takes up to 32 new checkouts in rotation, in addition to rechecking the previous listing.
+Each hourly tick takes the next slice of the daily listing, including at most 32 checkout inspections across new folders and rechecks.
+Each folder waits a full day from its own listing.
+A tick that reaches the end of the rotation waits for the next daily pass.
 The sweep first checks the files, stash, linked worktrees and commits against origin tracking branches without fetching.
 It asks GitHub about remaining commits in one batch of at most 40 when both quotas have room above the shared floor.
 A clean two-parent merge also qualifies when Git reproduces its exact tree and both parents are saved.
 It keeps the folder on uncertain evidence.
-Only an archived review with a posted verdict can leave disposable files alongside its checkouts in a review folder.
+Only an archived review with a posted verdict, including a withdrawal, can leave disposable files alongside its checkouts in a review folder.
+An archived failure or stale request with no verdict follows the ordinary rules.
+A local contract run keeps its logs even if its process is killed.
+The sweep lists a project directory only if its private owner marker matches its log, the original PID and start time are gone and nothing holds it open.
+Only that marked project directory can go on a later pass.
 A live session is one on the roster, or one Paseo lists as anything but closed.
 When Paseo, the roster, `lsof`, `ps`, git or the handovers cannot be read, or Paseo lists no session at all, the pass deletes nothing and runs again an hour later.
 
-`sweep/install.sh off|dry|on` installs the launchd job, which ticks hourly and acts once a day, logging to `scratch-sweep.log` in the factory home.
+`sweep/install.sh off|dry|on` installs the launchd job, which starts a daily rotation and resumes unfinished portions hourly, logging to `scratch-sweep.log` in the factory home.
 With `on`, the first pass is a dry run, and the pass a day later deletes unless a folder it listed was used again.
 Then it stays dry and says so, until a person removes `scratch-sweep.json`.
 A pass deletes only the folders the pass before it listed that have not changed since, so every deletion is logged as `would delete` at least a day earlier.

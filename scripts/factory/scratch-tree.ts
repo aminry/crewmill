@@ -32,15 +32,18 @@ export function walk(
   top: string,
   changedSince: number,
   inspect?: (directory: string) => string | undefined,
+  disposableNotes = false,
 ): Tree {
   const size = emptySize();
   let newest = 0;
-  const stack = [top];
+  let checkout = false;
+  let loose = false;
+  const stack = [{ path: top, inside: false }];
   try {
     // The root's, so a volume mounted on the folder itself is seen too.
     const device = deps.lstat(root).dev;
     while (stack.length) {
-      const path = stack.pop()!;
+      const { path, inside } = stack.pop()!;
       const found = deps.lstat(path);
       if (found.dev !== device) return { keep: 'holds a mounted volume' };
       const changed = Math.max(found.mtimeMs, found.ctimeMs);
@@ -48,8 +51,11 @@ export function walk(
       newest = Math.max(newest, changed);
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
-        for (const name of readdirSync(path)) {
+        const entries = readdirSync(path);
+        const tracked = inside || entries.includes('.git');
+        for (const name of entries) {
           if (name.toLowerCase() === '.git') {
+            checkout = true;
             if (!inspect) return { keep: 'holds a git checkout' };
             const keep = inspect(path);
             if (keep) return { keep };
@@ -63,24 +69,29 @@ export function walk(
             })?.isDirectory()
           )
             return { keep: 'possible bare repository' };
-          stack.push(join(path, name));
+          stack.push({ path: join(path, name), inside: tracked });
         }
-      } else if (found.nlink < 2) size.own += found.blocks * 512;
-      else {
-        const key = `${found.dev}:${found.ino}`;
-        const file = size.linked.get(key);
-        if (file) file.seen += 1;
-        else
-          size.linked.set(key, {
-            blocks: found.blocks,
-            links: found.nlink,
-            seen: 1,
-          });
+      } else {
+        if (!inside) loose = true;
+        if (found.nlink < 2) size.own += found.blocks * 512;
+        else {
+          const key = `${found.dev}:${found.ino}`;
+          const file = size.linked.get(key);
+          if (file) file.seen += 1;
+          else
+            size.linked.set(key, {
+              blocks: found.blocks,
+              links: found.nlink,
+              seen: 1,
+            });
+        }
       }
     }
   } catch {
     return { keep: 'something in it could not be read' };
   }
+  if (checkout && loose && !disposableNotes)
+    return { keep: 'files outside a checkout' };
   return { newest, size };
 }
 

@@ -1,5 +1,13 @@
-import { existsSync, lstatSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  cpSync,
+  mkdtempSync,
+  rmSync,
+  constants,
+} from 'node:fs';
 import { join } from 'node:path';
+import { RATE_FLOOR } from './github-reads.ts';
 import { validRepository } from './scratch-git.ts';
 import { gitEnvironment } from './project-bootstrap.ts';
 import type { Runner } from './runner.ts';
@@ -50,7 +58,7 @@ export class CommitProof {
           Number.isSafeInteger(limit) &&
           limit > 0 &&
           Number.isSafeInteger(remaining) &&
-          remaining > limit * 0.4 + BATCH
+          remaining > limit * RATE_FLOOR + BATCH
         ))
           return;
       }
@@ -79,6 +87,7 @@ export class CommitProof {
 export function checkoutProblem(
   run: Runner,
   directory: string,
+  root: string,
   projects: ReadonlySet<string>,
   proof: CommitProof,
 ) {
@@ -171,7 +180,7 @@ export function checkoutProblem(
     return 'no remote evidence';
   const local = git(
     'rev-list',
-    '--max-count=' + String(BATCH + 1),
+    '--parents',
     '--all',
     '--reflog',
     'HEAD',
@@ -181,40 +190,79 @@ export function checkoutProblem(
   ).trim();
   if (!local) return;
   if (!repo) return 'local commit';
-  let pending = false;
-  for (const oid of local.split('\n').slice(0, BATCH)) {
-    if (!sha.test(oid)) return 'invalid commit';
-    const parts = git('show', '-s', '--format=%T %P', oid).trim().split(' ');
-    if (parts.length === 3 && parts.every((part) => sha.test(part))) {
-      // Compare raw file deltas in both directions, including mode and blob.
-      // A temporary merge must contain exactly each parent's changes on top
-      // of the other. Even merge-tree with alternate storage can freshen a
-      // pack in the checkout and so spoil the unchanged-since-listing test.
-      const [, first, second] = parts;
-      const base = git('merge-base', '--all', first!, second!).trim();
-      const delta = (from: string, to: string) =>
-        git(
-          'diff-tree',
-          '--no-commit-id',
-          '--raw',
-          '--no-abbrev',
-          '--no-renames',
-          '--no-ext-diff',
-          '--no-textconv',
-          '-r',
-          '-z',
-          from,
-          to,
-          '--',
-        );
-      if (
-        sha.test(base) &&
-        delta(base, first!) === delta(second!, oid) &&
-        delta(base, second!) === delta(first!, oid)
-      )
-        continue;
-    }
-    if (!proof.check(repo, oid)) pending = true;
+  // rev-list includes the tips of reflogs too. A saved child proves all
+  // its ancestors, even on an unpublished branch of hundreds of commits.
+  const parents = new Set<string>();
+  const candidates = new Map<string, string[]>();
+  for (const line of local.split('\n')) {
+    const [commit, ...parts] = line.split(' ');
+    if (!commit || !sha.test(commit) || !parts.every((part) => sha.test(part)))
+      return 'invalid commit';
+    candidates.set(commit, parts);
+    for (const part of parts) parents.add(part);
   }
-  if (pending || local.split('\n').length > BATCH) return 'commit unconfirmed';
+  const tips = [...candidates.keys()].filter((commit) => !parents.has(commit));
+  if (!tips.length || tips.length > BATCH) return 'too many independent tips';
+  let pending = false;
+  const needed = new Set(tips);
+  for (const oid of needed) {
+    const parts = candidates.get(oid);
+    if (parts?.length === 2 && matchesMerge(oid, parts[0]!, parts[1]!)) {
+      for (const parent of parts)
+        if (candidates.has(parent)) needed.add(parent);
+    } else if (!proof.check(repo, oid)) pending = true;
+  }
+  if (pending) return 'commit unconfirmed';
+
+  function matchesMerge(commit: string, first: string, second: string) {
+    // merge-tree can freshen loose objects and packs, even via alternates.
+    // Use a private copy for this uncommon path. A shallow or oversized
+    // checkout falls back to the remote proof for the merge itself.
+    if (existsSync(join(metadata, 'shallow'))) return false;
+    const tree = git('rev-parse', commit + '^{tree}').trim();
+    if (!sha.test(tree)) return false;
+    const temp = mkdtempSync(join(root, 'sweep-merge-'));
+    try {
+      let bytes = 0;
+      const objects = join(temp, 'objects');
+      cpSync(join(metadata, 'objects'), objects, {
+        recursive: true,
+        mode: constants.COPYFILE_FICLONE,
+        filter: (file) => {
+          const info = lstatSync(file);
+          bytes += info.size;
+          if (
+            !(info.isDirectory() || info.isFile()) ||
+            bytes > 128 * 1024 * 1024
+          )
+            throw new Error('uncertain git object store');
+          return true;
+        },
+      });
+      const result = run(
+        'git',
+        [
+          '-C',
+          directory,
+          '-c',
+          'core.hooksPath=/dev/null',
+          'merge-tree',
+          '--write-tree',
+          first,
+          second,
+        ],
+        { env: { ...env, GIT_OBJECT_DIRECTORY: objects }, timeoutMs: 5000 },
+      );
+      return (
+        result.code === 0 &&
+        !result.signal &&
+        !result.stderr &&
+        result.stdout.trim() === tree
+      );
+    } catch {
+      return false;
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  }
 }

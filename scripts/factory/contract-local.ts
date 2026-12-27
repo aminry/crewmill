@@ -15,10 +15,18 @@
 // the pulls lane it waits for the turn. The turn's lock, made and removed in
 // the factory project's home, is the only thing it writes outside the scratch
 // root.
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { processStart } from './lock.ts';
 import {
-  runSuite,
+  appendFileSync,
+  writeFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+} from 'node:fs';
+import { basename, join } from 'node:path';
+import {
+  suiteSteps,
   type SuiteOutcome,
   type SuiteStep,
 } from './contract-runs.ts';
@@ -30,7 +38,8 @@ import type { Runner } from './runner.ts';
 const FETCH_TIMEOUT_MS = 5 * 60_000;
 const SHA = /^[0-9a-f]{40}$/;
 /** The prefix of each run's folder in the scratch root. */
-export const LOCAL_RUN_PREFIX = 'contract-local-';
+export { LOCAL_RUN_PREFIX } from './contract-directory.ts';
+import { LOCAL_RUN_PREFIX } from './contract-directory.ts';
 /** The installation's contract turn, for one suite at a time on the host. */
 export interface LocalTurn {
   /** The turn's release, or null while another run has it or claimed it. */
@@ -82,12 +91,17 @@ export async function contractLocal(deps: LocalRunDeps): Promise<number> {
   const terminate = () => {
     interrupted = 143;
   };
+  const hangup = () => {
+    interrupted = 129;
+  };
+  process.on('SIGHUP', hangup);
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', terminate);
   try {
     const code = await runLocal(deps, () => interrupted);
     return interrupted || code;
   } finally {
+    process.off('SIGHUP', hangup);
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', terminate);
   }
@@ -157,8 +171,29 @@ async function runLocal(deps: LocalRunDeps, interrupted: () => number) {
       appendFileSync(log, line + '\n', { mode: 0o600 });
     let outcome: SuiteOutcome;
     try {
+      mkdirSync(dir, { mode: 0o700 });
+      const marker = JSON.stringify({
+        pid: process.pid,
+        start: processStart(process.pid),
+        run: basename(folder),
+        part: basename(dir),
+        token: randomUUID(),
+      });
+      writeFileSync(join(dir, 'owner'), marker + '\n', {
+        mode: 0o600,
+        flag: 'wx',
+      });
+      writeFileSync(log, marker + '\n', { mode: 0o600, flag: 'wx' });
       note(`${target.context} (${id}) at factory ${sha} from ${checkout}`);
-      outcome = runProject(deps, sha, target.url, dir, id, note);
+      outcome = await runProject(
+        deps,
+        sha,
+        target.url,
+        dir,
+        id,
+        note,
+        interrupted,
+      );
       note(
         `result: ${outcome.state}${outcome.state === 'failed' ? ', ' + outcome.reason : ''}`,
       );
@@ -209,15 +244,15 @@ async function waitForTurn(
 }
 
 /** Clones the factory commit and the project into `dir` and runs the suite. */
-function runProject(
+async function runProject(
   deps: LocalRunDeps,
   sha: string,
   url: string,
   dir: string,
   id: string,
   note: (line: string) => void,
-): SuiteOutcome {
-  mkdirSync(dir, { recursive: true });
+  interrupted: () => number,
+): Promise<SuiteOutcome> {
   const step: SuiteStep = (name, command, args, options) => {
     note(`$ ${name}`);
     // Each step in a process group of its own, killed whole when it ends.
@@ -227,8 +262,8 @@ function runProject(
     note(`(exit ${result.code}${result.signal ? `, ${result.signal}` : ''})`);
     return result;
   };
-  const git = (args: string[]) =>
-    step(
+  const git = async (args: string[]) => {
+    const result = step(
       `git ${args.map((arg) => (arg === url ? '<project origin>' : arg)).join(' ')}`,
       'git',
       args,
@@ -237,47 +272,93 @@ function runProject(
         env: deps.gitEnv,
       },
     );
+    await drainSignals();
+    return interrupted()
+      ? { ...result, code: interrupted(), stdout: '' }
+      : result;
+  };
   const factory = join(dir, 'factory');
   const product = join(dir, 'product');
   if (
-    git(['init', '--quiet', '--initial-branch=unborn', factory]).code ||
-    git([
-      '-C',
-      factory,
-      'fetch',
-      '--quiet',
-      '--no-tags',
-      '--depth=1',
-      deps.checkout,
-      sha,
-    ]).code ||
-    git(['-C', factory, 'checkout', '--quiet', '--detach', 'FETCH_HEAD']).code
+    (await git(['init', '--quiet', '--initial-branch=unborn', factory])).code ||
+    (
+      await git([
+        '-C',
+        factory,
+        'fetch',
+        '--quiet',
+        '--no-tags',
+        '--depth=1',
+        deps.checkout,
+        sha,
+      ])
+    ).code ||
+    (
+      await git([
+        '-C',
+        factory,
+        'checkout',
+        '--quiet',
+        '--detach',
+        'FETCH_HEAD',
+      ])
+    ).code
   )
     return { state: 'failed', reason: 'the factory commit cannot be cloned' };
   // A fresh clone has the default branch checked out and `origin/HEAD` set,
   // which is what the factory reads the project's settings from.
   if (
-    git(['clone', '--quiet', '--depth=1', '--no-tags', '--', url, product]).code
+    (
+      await git([
+        'clone',
+        '--quiet',
+        '--depth=1',
+        '--no-tags',
+        '--',
+        url,
+        product,
+      ])
+    ).code
   )
     return { state: 'failed', reason: 'the project cannot be cloned' };
   if (
     deps.projectRef &&
-    (git(['-C', product, 'fetch', '--depth=1', 'origin', deps.projectRef])
-      .code ||
-      git(['-C', product, 'checkout', '--detach', deps.projectRef]).code)
+    ((
+      await git([
+        '-C',
+        product,
+        'fetch',
+        '--depth=1',
+        'origin',
+        deps.projectRef,
+      ])
+    ).code ||
+      (await git(['-C', product, 'checkout', '--detach', deps.projectRef]))
+        .code ||
+      (
+        await git([
+          '-C',
+          product,
+          'update-ref',
+          'refs/remotes/origin/HEAD',
+          deps.projectRef,
+        ])
+      ).code)
   )
     return {
       state: 'failed',
       reason: 'the project commit cannot be checked out',
     };
-  const head = git(['-C', product, 'rev-parse', 'HEAD']).stdout.trim();
+  const head = (await git(['-C', product, 'rev-parse', 'HEAD'])).stdout.trim();
   if (!SHA.test(head))
     return { state: 'failed', reason: 'the project commit cannot be read' };
   note(`project at ${head}`);
   note(
     `rerun: crewmill contract local --project ${id} --ref ${sha} --project-ref ${head}`,
   );
-  return runSuite(step, {
+  await drainSignals();
+  if (interrupted()) return { state: 'failed', reason: 'interrupted' };
+  const steps = suiteSteps({
     dir,
     factory,
     product,
@@ -285,4 +366,16 @@ function runProject(
     note,
     pace: deps.pace,
   });
+  let next = steps.next();
+  while (!next.done) {
+    const result = step(...next.value);
+    await drainSignals();
+    if (interrupted()) {
+      const failure: SuiteOutcome = { state: 'failed', reason: 'interrupted' };
+      steps.return(failure);
+      return failure;
+    }
+    next = steps.next(result);
+  }
+  return next.value;
 }

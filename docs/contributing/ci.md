@@ -89,7 +89,8 @@ pnpm test:contract && pnpm typecheck:contract
 
 On an installation, `crewmill contract local [--project <id>] [--ref <factory ref>]`, run in a factory checkout, does all of this for every other enabled project, or the one named, from fresh clones in the scratch root ([Working on the factory](../../README.md#working-on-the-factory)).
 It reads the project list and each project checkout's origin as `crewmill contract-runs` does, and runs each suite with the same steps (`runSuite` in `scripts/factory/contract-runs.ts`), so a builder sees a break before review instead of on the installation's run after approval.
-It takes the same turn for each suite (`takeTurn`), on the pulls lane's terms but waiting for it, posts no status, keeps no test times and keeps a failed suite's clones, with their path in its line, to look into.
+It takes the same turn for each suite (`takeTurn`), on the pulls lane's terms but waiting for it, posts no status, keeps no test times and removes its clones while keeping the log for each suite.
+The rerun line uses the two commit IDs, setting both the project checkout and its origin default tracking branch to the recorded project commit.
 The loader resolves the project checkout's `origin/HEAD` and reads the config from that commit, including when the checkout is detached.
 Run `git -C product remote set-head origin --auto` to repair a clone with a missing or stale default-branch pointer.
 Project CI runs the contract suite against its own candidate tree and the factory's main branch.

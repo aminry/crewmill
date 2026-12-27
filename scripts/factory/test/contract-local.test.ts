@@ -92,9 +92,13 @@ script=$(node -e 'const s = require("./package.json").scripts[process.argv[1]]; 
 exec sh -c "$script"
 `;
 
-const PASSING_SUITE = `import { readFileSync } from 'node:fs';
+const PASSING_SUITE = `import {execFileSync as git} from 'node:child_process';
+import { readFileSync } from 'node:fs';
 declare const test: (name: string, fn: () => void) => void;
 test('the project file names its repository', () => {
+
+  const ref = (name:string)=>git('git',['-C','product','rev-parse',name],{encoding:'utf8'}).trim();
+  if (ref('origin/HEAD')!==ref('HEAD')) throw new Error('different default');
   const settings: string = readFileSync('product/.factory/project.yml', 'utf8');
   if (!/^ {2}repo: /m.test(settings)) throw new Error('no repository');
 });
@@ -318,13 +322,18 @@ describe('crewmill contract local', { timeout: 90_000 }, () => {
     );
   });
 
-  test.each(['SIGINT', 'SIGTERM'])('cleans up on %s', (signal) => {
+  test.each(['SIGINT', 'SIGTERM', 'SIGHUP'])('cleans up on %s', (signal) => {
     const w = world();
     writeFileSync(
       join(w.bin, 'pnpm'),
       `#!/bin/sh
+if [ -f "$(dirname "$0")/installed" ]; then exit 1; fi
+touch "$(dirname "$0")/installed"
+test -f ../owner || exit 2
+test "$(head -1 ../owner)" = "$(head -1 ../../p1.log)" || exit 2
+echo owner-verified
 kill -s ${signal.slice(3)} "$(cat "$(dirname "$0")/cli.pid")"
-exit 1
+exit 0
 `,
     );
     // exec preserves the PID across the handoff to the actual CLI. The
@@ -341,9 +350,16 @@ exit 1
       ],
       { cwd: w.factory, env: cliEnv(w), timeout: 60_000 },
     );
-    expect(ran.status).toBe(signal === 'SIGINT' ? 130 : 143);
+    expect(ran.status).toBe(
+      signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143,
+    );
     const [folder] = runFolders(w.scratch);
     expect(readdirSync(folder!)).toEqual(['p1.log']);
+    const text = readFileSync(join(folder!, 'p1.log'), 'utf8');
+    expect(text).toContain('owner-verified');
+    expect(text).toContain('pnpm install in factory');
+    expect(text).not.toContain('pnpm install in product');
+    expect(text).toContain('interrupted');
     expect(readFileSync(join(folder!, 'p1.log'), 'utf8')).toContain(
       'project at ',
     );

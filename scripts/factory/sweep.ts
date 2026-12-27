@@ -1,5 +1,5 @@
 // crewmill sweep (the lead, 2026-12-04, after the factory Mac's disk reached
-// 99%; the owner, 2026-12-06: only what our agents provably made): once a day,
+// 99%; the owner, 2026-12-06: only what our agents provably made): in daily rotations,
 // delete unused scratch folders in the factory scratch root (scratch.ts,
 // `FACTORY_SCRATCH`), and nowhere else. The root must carry its marker file; a
 // folder goes only when it is a real folder of this user directly in the
@@ -60,6 +60,7 @@ import { factoryPaths } from './log.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';
 import { CommitProof, checkoutProblem } from './sweep-checkout.ts';
 
+import { abandonedProject, LOCAL_RUN_PREFIX } from './contract-directory.ts';
 export interface SweepDeps {
   projects?: readonly { home: string; repo: string }[];
   paths: Paths;
@@ -99,7 +100,11 @@ interface State {
   /** Listed folders that were used again: the sweep stays dry. */
   held?: string[];
   armed?: boolean;
-  cursor?: string;
+  /** Unvisited children in this daily rotation. */
+  queue?: string[];
+  tick?: string;
+  /** Hourly slices must not inherit the age of the first slice. */
+  listedSince?: Record<string, string>;
 }
 
 interface Evidence {
@@ -258,6 +263,7 @@ function judge(
   evidence: Evidence,
   { root, path, name }: Folder,
   inspect?: (directory: string) => string | undefined,
+  notes = false,
 ): Tree {
   if (evidence.ids.some((id) => name.toLowerCase().includes(id)))
     return { keep: 'a live session’s ID is in its name' };
@@ -271,7 +277,29 @@ function judge(
     return { keep: 'holds a registered git worktree' };
   if (names(evidence.handovers, name))
     return { keep: 'a current handover names it' };
-  return walk(deps, root, path, deps.now().getTime() - UNCHANGED_MS, inspect);
+  const cutoff = deps.now().getTime() - UNCHANGED_MS;
+  if (root !== deps.root && inspect) {
+    if (!abandonedProject(path, deps.uid, cutoff))
+      return { keep: 'contract run active or its ownership unproved' };
+    return walk(
+      deps,
+      root,
+      path,
+      cutoff,
+      (dir) => {
+        const meta = join(dir, '.git');
+        if (
+          !deps.lstat(meta).isDirectory() ||
+          existsSync(join(meta, 'worktrees')) ||
+          existsSync(join(meta, 'refs', 'stash'))
+        )
+          return 'linked or stashed contract checkout';
+        return;
+      },
+      true,
+    );
+  }
+  return walk(deps, root, path, cutoff, inspect, notes);
 }
 
 interface Folder {
@@ -334,9 +362,15 @@ export function sweep(deps: SweepDeps): SweepResult {
     }
   }
   const now = deps.now();
+  const continuing =
+    !!state.queue?.length &&
+    !!state.tick &&
+    now.getTime() - Date.parse(state.tick) >= 60 * 60_000 &&
+    now.getTime() - Date.parse(state.tick) <= PASS_EVERY_MS;
   if (
     state.lastPass &&
-    now.getTime() - Date.parse(state.lastPass) < PASS_EVERY_MS
+    now.getTime() - Date.parse(state.lastPass) < PASS_EVERY_MS &&
+    !continuing
   )
     return 'waiting';
   const save = (next: State) => {
@@ -368,7 +402,28 @@ export function sweep(deps: SweepDeps): SweepResult {
   const found: (Folder & { newest: number; size: Size })[] = [];
   const kept = new Map<string, string>();
   const reasons = new Map<string, number>();
-  const all = folders(deps, deps.root);
+  const waiting = continuing ? new Set(state.queue) : undefined;
+  const all: Folder[] = [];
+  for (const one of folders(
+    deps,
+    deps.root,
+    (name) => !waiting || waiting.has(name),
+  )) {
+    if (!one.name.startsWith(LOCAL_RUN_PREFIX)) {
+      all.push(one);
+      continue;
+    }
+    // Keep every log, and old unmarked runs. Only a marked suite's own
+    // direct directory can be a candidate within a local run.
+    try {
+      for (const part of folders(deps, one.path, (name) =>
+        /^p[0-9]+$/.test(name),
+      ))
+        all.push({ ...part, name: one.name });
+    } catch {
+      kept.set(one.path, 'unreadable local contract run');
+    }
+  }
   const proof = new CommitProof(deps.run);
   const projects = new Set(
     [
@@ -381,7 +436,7 @@ export function sweep(deps: SweepDeps): SweepResult {
     projects.add(repo);
 
   // A name alone cannot turn somebody's notes into a retired review.
-  const reviews = new Map<string, boolean>();
+  const reviews = new Map<string, boolean | undefined>();
   if (all.some((one) => one.name.startsWith('review-'))) {
     for (const home of new Set([
       deps.paths.root,
@@ -392,14 +447,15 @@ export function sweep(deps: SweepDeps): SweepResult {
           factoryPaths({ FACTORY_HOME: home }),
         )) {
           const name = 'review-' + row.id;
+          const archived =
+            Number.isFinite(Date.parse(row.archivedAt ?? '')) &&
+            ['finished', 'stale', 'failed'].includes(row.status);
+          const verdict =
+            row.verdict &&
+            ['APPROVE', 'CHANGES', 'WITHDRAWN'].includes(row.verdict.word);
           reviews.set(
             name,
-            !reviews.has(name) &&
-              row.status === 'finished' &&
-              !!row.verdict &&
-              typeof row.archivedAt === 'string' &&
-              ['APPROVE', 'CHANGES'].includes(row.verdict.word) &&
-              Number.isFinite(Date.parse(row.archivedAt ?? '')),
+            reviews.has(name) || !archived ? false : verdict ? true : undefined,
           );
         }
       } catch {
@@ -409,7 +465,7 @@ export function sweep(deps: SweepDeps): SweepResult {
     }
   }
   const inspect = (dir: string) =>
-    checkoutProblem(deps.run, dir, projects, proof);
+    checkoutProblem(deps.run, dir, deps.root, projects, proof);
   const pending: Folder[] = [];
   const record = (folder: Folder, tree: Tree) => {
     if ('keep' in tree) {
@@ -417,31 +473,35 @@ export function sweep(deps: SweepDeps): SweepResult {
       reasons.set(tree.keep, (reasons.get(tree.keep) ?? 0) + 1);
     } else found.push({ ...folder, ...tree });
   };
-  // Reserve the previous listing first. Rotate the remaining checkout work
-  // past dirty or unreadable folders so they cannot starve later names.
-  let cursor = state.cursor ?? '';
+  // Leave the untouched tail for the next hourly invocation. Each
+  // continuation charges the same budget for old listings as for new ones.
+  const queue: string[] = [];
   let remaining = 32;
   const deadline = Date.now() + 60_000;
-  const previous = new Set(Object.keys(state.listed ?? {}));
-  const rank = (one: Folder) =>
-    previous.has(one.path) ? 0 : one.name > (state.cursor ?? '') ? 1 : 2;
-  for (const folder of all.sort((a, b) => rank(a) - rank(b))) {
+  const since = (path: string) => state.listedSince?.[path] ?? state.listedAt;
+  const day = state.lastPass && continuing ? state.lastPass : now.toISOString();
+  for (const folder of all) {
     const review = reviews.get(folder.name);
     if (review === false) {
       record(folder, { keep: 'review has not finished and archived' });
       continue;
     }
-    const tree = judge(deps, evidence, folder, (dir) => {
-      if (folder.name.startsWith('review-') && !review)
-        return 'review verdict or archive unavailable';
-      if (!previous.has(folder.path)) {
-        if (remaining <= 0 || Date.now() >= deadline)
+    const tree = judge(
+      deps,
+      evidence,
+      folder,
+      (dir) => {
+        if (folder.name.startsWith('review-') && !reviews.has(folder.name))
+          return 'review verdict or archive unavailable';
+        if (remaining <= 0 || Date.now() >= deadline) {
+          queue.push(folder.name);
           return 'checkout deferred to next pass';
+        }
         remaining--;
-        cursor = folder.name;
-      }
-      return inspect(dir);
-    });
+        return inspect(dir);
+      },
+      review === true,
+    );
     if ('keep' in tree && tree.keep === 'commit unconfirmed')
       pending.push(folder);
     else record(folder, tree);
@@ -451,34 +511,73 @@ export function sweep(deps: SweepDeps): SweepResult {
     record(
       folder,
       proof.saved.size
-        ? judge(deps, evidence, folder, inspect)
+        ? judge(
+            deps,
+            evidence,
+            folder,
+            inspect,
+            reviews.get(folder.name) === true,
+          )
         : { keep: 'commit unconfirmed' },
     );
   for (const [reason, count] of reasons) deps.out(`kept ${count}: ${reason}`);
 
   const newest = new Map(found.map((one) => [one.path, one.newest]));
-  const listed =
-    state.listedAt &&
-    now.getTime() - Date.parse(state.listedAt) <= LISTING_GOOD_MS
-      ? state.listed
-      : undefined;
-  const used = Object.entries(listed ?? {})
-    .filter(([path, was]) => existsSync(path) && newest.get(path) !== was)
+  const keyOf = (path: string) =>
+    dirname(path) === deps.root ? basename(path) : basename(dirname(path));
+  const carried = new Set(queue);
+  if (waiting)
+    for (const path of Object.keys(state.listed ?? {}))
+      if (!waiting.has(keyOf(path))) carried.add(keyOf(path));
+  const listed = Object.fromEntries(
+    Object.entries(state.listed ?? {}).filter(([path]) => {
+      const age = now.getTime() - Date.parse(since(path) ?? '');
+      return (
+        age >= PASS_EVERY_MS &&
+        age <= LISTING_GOOD_MS &&
+        !carried.has(keyOf(path))
+      );
+    }),
+  );
+  const used = Object.entries(listed)
+    .filter(
+      ([path, was]) =>
+        existsSync(path) &&
+        newest.get(path) !== was &&
+        kept.get(path) !== 'commit unconfirmed',
+    )
     .map(([path]) => path);
   const held = state.held?.length ? state.held : used;
   const armed =
     deps.mode === 'on' &&
-    (state.armed === true || (listed !== undefined && !held.length));
+    (state.armed === true ||
+      (state.listedAt !== undefined &&
+        now.getTime() - Date.parse(state.listedAt) >= PASS_EVERY_MS &&
+        now.getTime() - Date.parse(state.listedAt) <= LISTING_GOOD_MS &&
+        !held.length));
 
   const list = (one: (typeof found)[number]) =>
     deps.out(
       `would delete ${JSON.stringify(one.path)} own ${mib(freed(one.size))}, last change ${new Date(one.newest).toISOString()}`,
     );
-  const listing = (folders: typeof found) => ({
-    cursor,
-    listed: Object.fromEntries(folders.map((one) => [one.path, one.newest])),
-    listedAt: now.toISOString(),
-  });
+  const listing = (batch: typeof found) => {
+    const carry = Object.entries(state.listed ?? {}).filter(
+      ([path]) => carried.has(keyOf(path)) && since(path),
+    );
+    return {
+      queue,
+      tick: now.toISOString(),
+      listed: Object.fromEntries([
+        ...carry,
+        ...batch.map((one) => [one.path, one.newest]),
+      ]),
+      listedSince: Object.fromEntries([
+        ...carry.map(([path]) => [path, since(path)!]),
+        ...batch.map((one) => [one.path, now.toISOString()]),
+      ]),
+      listedAt: day,
+    };
+  };
 
   const report = () => {
     if (!kept.size) return;
@@ -529,7 +628,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       deps.out(
         `held: ${held.length} listed folders were used again, so nothing is deleted; remove scratch-sweep.json for another dry day`,
       );
-    save({ lastPass: now.toISOString(), ...listing(found), held });
+    save({ lastPass: day, ...listing(found), held });
     for (const one of found)
       kept.set(one.path, held.length ? 'sweep held' : 'dry pass');
     report();
@@ -551,14 +650,20 @@ export function sweep(deps: SweepDeps): SweepResult {
   }
   // Only what the pass before listed, unchanged; the rest waits a pass.
   const due = found.filter((one) => listed?.[one.path] === one.newest);
-  const next = found.filter((one) => !due.includes(one));
+  const next = found.filter((one) => listed?.[one.path] !== one.newest);
   for (const one of next) {
     list(one);
     kept.set(one.path, 'awaiting another listing');
   }
   let deleted = 0;
   for (const one of due) {
-    const tree = judge(deps, again, one, inspect);
+    const tree = judge(
+      deps,
+      again,
+      one,
+      inspect,
+      reviews.get(one.name) === true,
+    );
     if ('keep' in tree) {
       kept.set(one.path, tree.keep);
       deps.out(`kept after all ${JSON.stringify(one.path)}: ${tree.keep}`);
@@ -566,7 +671,11 @@ export function sweep(deps: SweepDeps): SweepResult {
     }
     // Right before each delete: the root is still the marked root, and this
     // folder is a real folder directly in it, not a link or a moved thing.
-    const unsafe = beforeDelete(deps, one.path);
+    const unsafe =
+      one.root === deps.root
+        ? beforeDelete(deps, one.path)
+        : (beforeDelete(deps, one.root) ??
+          beforeDelete(deps, one.path, one.root, false));
     if (unsafe) {
       deps.out(`REFUSED: ${unsafe}; nothing more was deleted`);
       return 'refused';
@@ -588,7 +697,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       );
     }
   }
-  save({ lastPass: now.toISOString(), ...listing(next), armed: true });
+  save({ lastPass: day, ...listing(next), armed: true });
   const after = free(deps, root);
   report();
   deps.out(
