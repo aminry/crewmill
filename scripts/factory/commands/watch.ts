@@ -116,6 +116,7 @@ export default {
     const { sendToRole } = await import('../send.ts');
     const { deliveredResult } = await import('../pr-check-notices.ts');
     const { readyPulls } = await import('../ready-pulls.ts');
+    const { recordPressureNotes } = await import('../cpu-pressure.ts');
     const { current } = await import('../state.ts');
     const { decisionsSinceTurn } = await import('../decision-context.ts');
     const { opsCheckout } = await import('../command-operations.ts');
@@ -603,6 +604,21 @@ export default {
     // --only <kind,...> is a job's: just those kinds (--notify sends the routed ones).
     const queuesReviews = notify && reviewsEnabled(paths);
     lines = kindLines(lines, onlySet, queuesReviews);
+    const pressureNotes = lines.filter((line) =>
+      line.startsWith('NOTE hw-cpu-pressure '),
+    );
+    if (pressureNotes.length) {
+      lines = lines.filter((line) => !line.startsWith('NOTE hw-cpu-pressure '));
+      const due = recordPressureNotes(
+        paths.root,
+        pressureNotes,
+        now,
+        notify || !all,
+      );
+      if (notify) {
+        for (const note of due) process.stdout.write(`${note}\n`);
+      } else lines.push(...due);
+    }
     if (notify) {
       const state = current(paths);
       if (queuesReviews)

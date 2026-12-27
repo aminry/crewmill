@@ -19,6 +19,7 @@ import {
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { contractTimeAlerts, recordTestTimes } from '../contract-times.ts';
 import { PRODUCT, PROJECT, RUNNER_CONFIG } from '../project.ts';
+import { cpuPressureStatus, recordPressureNotes } from '../cpu-pressure.ts';
 import { hardwareOutput } from '../hardware-hook.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { watchLines } from '../resets/watch.ts';
@@ -1290,6 +1291,51 @@ test('the hardware hook accepts the CPU pressure line only because it is routed 
     }),
   ).toBeNull();
   expect(Object.hasOwn(ROUTES, 'hw-cpu-pressure')).toBe(true);
+});
+
+test('a hook can flag unreadable load without changing the hourly route', () => {
+  const line = `ACTION hw-cpu-pressure host:${RUNNER_CONFIG.hosts[0]!.name} busy 51`;
+  const fallback = line + ' load-unreadable';
+  expect(hardwareOutput({ code: 0, stdout: fallback })).toEqual([fallback]);
+  const t = setup();
+  expect(t.send([fallback], 0)).toEqual([fallback]);
+  expect(t.send([line], 30)).toEqual([]);
+});
+
+test('idle host pressure stays local, with at most one named note per host in 24 hours', () => {
+  const root = testTempDir('pressure-');
+  const now = new Date('2026-12-01T00:00:00Z');
+  const later = (hours: number) => new Date(now.getTime() + hours * 3600000);
+  const note = `NOTE hw-cpu-pressure host:${RUNNER_CONFIG.hosts[0]!.name} busy 51 load 21 threads 72`;
+  const named = note + ' containers build-1,worker_2';
+  expect(hardwareOutput({ code: 0, stdout: note + '\n' })).toEqual([note]);
+  expect(hardwareOutput({ code: 0, stdout: named })).toEqual([named]);
+  expect(lineKey(named)).toBeNull();
+  expect(setup().send([named], 0)).toEqual([]);
+  expect(recordPressureNotes(root, [note], now)).toEqual([]);
+  expect(cpuPressureStatus(root, now).join(' ')).toContain(note);
+  expect(recordPressureNotes(root, [named], now, false)).toEqual([]);
+  expect(recordPressureNotes(root, [named, named], now)).toEqual([named]);
+  const changed = named.replace('51', '55');
+  expect(recordPressureNotes(root, [changed], later(23))).toEqual([]);
+  expect(cpuPressureStatus(root, later(23)).join(' ')).toContain(changed);
+  expect(recordPressureNotes(root, [named], later(24))).toEqual([named]);
+  expect(cpuPressureStatus(root, later(48))).toEqual([]);
+  for (const invalid of [
+    note + ' containers ../bad',
+    note + ' containers ' + 'x'.repeat(65),
+    note + ' extra',
+    note.replace('72', '0'),
+    note.replace('51', '101'),
+    note.replace('host:', 'host:unknown-'),
+    named.replace('NOTE', 'ACTION'),
+    note.replace('NOTE', 'INCIDENT'),
+    note.split(' load')[0]!.replace('NOTE', 'ACTION') + ' unknown',
+  ]) {
+    expect(
+      hardwareOutput({ code: 0, stdout: named + '\n' + invalid }),
+    ).toBeNull();
+  }
 });
 
 test('withoutRouted strips delivered hw INCIDENT lines, keeps refused or non-ACTION/INCIDENT lines, and rejects future job timestamps', () => {
