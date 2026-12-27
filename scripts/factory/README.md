@@ -64,6 +64,7 @@ crewmill goal approve <goal> [--design <pr>] [--dry-run]  approve the goal's des
 crewmill goal file <goal> [--yes]  show the issues the approved design head files, and with --yes file one issue per task under the goal (labels, Depends on lines, a marker per task), so a second run files only what is missing
 crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
 crewmill hosts [list] [--json]  the hosts sessions may run on: this installation's own (local) and each remote host installation-settings.json lists, with its turn cap, roles, providers and limits (changes nothing)
+crewmill inbox [answer <slug> <answer> [<other text>]]  list open owner questions or record a shell answer
 crewmill init <owner/repo>
 crewmill installations [list] [--json]
 crewmill installations register <name> <home> [--dashboard-config <path>]
@@ -1400,6 +1401,22 @@ The list is `hosts` in `installation-settings.json`, checked against `runtime/in
 - `crewmill hosts` (`hosts-command.ts`) lists `local` with its turn cap and each listed host with its cap, roles, providers and limits, or `--json` the same; with no hosts it says every session runs on `local`.
 - A setup write of the runtime keeps the listed hosts, and the `runtime` step does not offer Paseo while any are listed.
 
+The supervisor keeps when each listed host last answered in `hosts/answers.json` in the installation home (`runtime/standalone/host-answers.ts`): a host is called only while it has a turn running or starting there, or a lost turn's stop waiting, so a host with none keeps its last reading.
+A tick in which any call to the host was answered (a runner's refusal included) sets `answeredAt` and clears `unansweredSince`; a tick in which every call failed keeps `answeredAt` and sets `unansweredSince` to its own time unless it is already set.
+The file is written when a host's answering changes or a host comes or goes, and at least once a minute while a host is called, so a reading not refreshed for 5 minutes means the supervisor itself has stopped (which `runtime-down` tells).
+
+The watch tells the lead about a remote host that stops answering (`host-unanswered`, `watch-hosts.ts`).
+A host whose reading is current, has been unanswered for 5 minutes, and has a turn of the project there (a session with the project's `team` label, or with none) raises `ACTION host-unanswered host:<name> down <minutes> since <time> turns <n>`, which goes to the lead with `HOST ACTION: <name> has not answered since <time>, ...` and again every hour while it lasts.
+The routed job keeps the outage and when it last told the lead of one (its first send, then each hourly resend) in `watch-hosts.json` in the project's home, so a new outage within the hour after the last tell is held until that hour is over, and a host that comes and goes is told at most once an hour.
+Once a told host answers again, `ACTION host-unanswered host:<name> back <minutes> since <time>` stays raised for 30 minutes and goes to the lead once.
+A host that answered stays answered whether or not the supervisor still calls it, since an idle host's reading goes stale by design, so its `back` line stays its 30 minutes and then goes.
+An unanswered reading the supervisor has not refreshed for 5 minutes raises nothing and changes nothing.
+While a told outage that is not over raises no line (its reading is stale, or its turns are gone for a pass), or the answers file cannot be read, the probe keeps the kind's send marks, so its lines are not sent again early.
+A host taken off the list drops its outage, and the lead's `crewmill watch --all` reads the record without writing it.
+
+`crewmill doctor` names, in the `runtime` step's `remote sessions` check (`setup/remote-sessions.ts`), each session that is not archived and is placed on a host the settings no longer list, each one whose turns are held because its last turn was lost (`host-unreachable` after the turn's deadline and grace), and each lost turn whose stop still waits for its host.
+Those, and a session record that cannot be read, fail the check; with no host listed and nothing to name the check is not shown.
+
 `SessionSpec`, `WorkspaceSpec`, `RuntimeSession` and `RuntimeWorkspace` carry an optional `host`, which `hostOf` reads as `local` when it is omitted.
 The Paseo runtime refuses a start, a workspace or a dry run's description on any other host with reason `not-implemented`, before it runs `paseo`, so a placement never runs on the installation's host by mistake.
 The standalone runtime starts a session on a listed host and runs its turns there through the host's runner, refuses a workspace there with `not-implemented` until remote workspaces exist, and refuses a host the settings do not list as invalid, writing nothing; a session record that names a host this supervisor does not have lists it, and its supervisor holds its turns rather than run them here.
@@ -1632,6 +1649,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `factory-release-ci` goes to the lead once per blocked head and conclusion, using the updater’s existing factory main push-CI check.
   `crewmill status` shows the installed and blocked commits from the updater’s last verdict.
 - `runtime-down` goes to the lead once while the runtime's daemon stays down past 15 minutes, and once in the half hour after it is back (see "Agent runtimes").
+- `host-unanswered` goes to the lead when a remote host with the project's turns has not answered the supervisor for 5 minutes, again every hour while it lasts, and once when it answers again; a host is told at most once an hour (see "Remote hosts").
 - `job-failing` goes to the desk once per failing launchd job until recovery.
   It covers installed `io.github.crewmill.*` jobs that have a failed exit or stale output and no recent successful run.
   The staleness window is three scheduled intervals, with a 10-minute minimum.

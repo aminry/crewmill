@@ -14,7 +14,12 @@ import { join, posix } from 'node:path';
 import { isBuilderRole, seatOf, type BuilderRole } from './builders.ts';
 import { checkoutGit, PRODUCT_DIR } from './project-bootstrap.ts';
 import type { CheckRequestSettings } from './project-types.ts';
-import type { RuntimeKind } from './runtime/runtime.ts';
+import {
+  LOCAL_PATHS,
+  type HostPaths,
+  type RuntimeKind,
+  type SharedFile,
+} from './runtime/runtime.ts';
 import {
   CHECK_REQUEST,
   MAIN_HEALTH,
@@ -754,6 +759,10 @@ export interface SlotPrompt {
   first?: string[];
   decisionContext?: string;
   bundleContext?: string;
+  /** A bundle's member issues as a file the factory wrote (a path on the installation), when too long for the prompt. */
+  bundleFile?: string;
+  /** Where the files the prompt names are, as the session opens them on its host; the installation's own when absent. */
+  paths?: HostPaths;
   /** The verification tracker issue; null for none, absent for the project's setting. */
   verificationIssue?: number | null;
   /** Whether builders self-post measurements to the tracker; NOTICE_SETTINGS.measurementSelfPost when absent. */
@@ -807,12 +816,41 @@ function adoptTarget(ref: string | undefined) {
   };
 }
 
+/** A slot's handover, where its sessions keep their current state. */
+const slotHandover = (program: string, slot: string) =>
+  `${program}/handover/${slot}.md`;
+
+/**
+ * The files outside its worktree that a slot session's prompt names and the
+ * factory shares with it (SessionSpec.files): the slot's handover, which it
+ * writes, and what it only reads: a stopped session's saved handover and a
+ * bundle's member issues. A seat's second session is not given the other
+ * session's handover: a host keeps one copy per installation path, so its
+ * starts would overwrite the copy that session is editing there.
+ */
+export function slotFiles(
+  options: Pick<
+    SlotPrompt,
+    'slot' | 'program' | 'savedHandover' | 'bundleFile'
+  >,
+): SharedFile[] {
+  return [
+    { path: slotHandover(options.program, options.slot), direction: 'both' },
+    ...[options.savedHandover, options.bundleFile]
+      .filter((path): path is string => !!path)
+      .map((path) => ({ path, direction: 'in' as const })),
+  ];
+}
+
 /**
  * A slot session's prompt: fixed text, the paths computed from the slot, and
  * an issue number (digits only) and any recorded owner decisions as JSON data.
+ * Every path outside the checkout is named as the session opens it on its
+ * host (`paths`).
  */
 export function slotPrompt(options: SlotPrompt): string {
   const { slot, program, issue, predecessor } = options;
+  const at = (path: string) => (options.paths ?? LOCAL_PATHS).file(path);
   const unowned = adoptTarget(options.unownedPull);
   const other = adoptTarget(options.otherPull);
   const secondPull =
@@ -825,9 +863,9 @@ export function slotPrompt(options: SlotPrompt): string {
   const reading = `Read ${TASK_PROJECT.rules} at the root of your checkout, then ${TASK_PROJECT.areas}.${
     notebook ? ` Read your role notebook at ${notebook}.` : ''
   }`;
-  const factoryNotes = `For factory operations, see ${TASK_PROJECT.factoryNotes}.`;
+  const factoryNotes = `For factory operations, see ${at(TASK_PROJECT.factoryNotes)}.`;
   const who = `You are a ${TASK_PROJECT.name} builder in the ${slot} slot`;
-  const handover = `${program}/handover/${slot}.md`;
+  const handover = at(slotHandover(program, slot));
   const end = issue
     ? `Your session ends when the pull request for issue ${issue} has landed, when the issue is closed, or when you hand it back with \`crewmill-task release ${issue}\`: then stop, and take no other task (never a second \`crewmill-task next\`). The task runner archives this session once it sees the landing (15 minutes after a factory landing, its revert window) and starts a fresh one for the next issue.`
     : 'Your session ends when that work is done or handed back: then stop, and take no other task (never `crewmill-task next`). The task runner archives this session and starts a fresh one for the next issue.';
@@ -861,7 +899,7 @@ export function slotPrompt(options: SlotPrompt): string {
     seat === slot
       ? []
       : [
-          `${slot} is the second session of the ${seat} seat, which runs while that seat's other session waits. The other session has its own issue, pull request and handover (${program}/handover/${seat}.md): leave those to it.`,
+          `${slot} is the second session of the ${seat} seat, which runs while that seat's other session waits. The other session has its own issue, pull request and handover (the ${seat} slot's): leave those to it.`,
         ];
   const tracker =
     options.verificationIssue === undefined
@@ -898,6 +936,11 @@ export function slotPrompt(options: SlotPrompt): string {
       `${reading} Read the issue next. ${factoryNotes}`,
       ...(options.decisionContext ? [options.decisionContext] : []),
       ...(options.bundleContext ? [options.bundleContext] : []),
+      ...(options.bundleFile
+        ? [
+            `Read the member issue JSON at ${JSON.stringify(at(options.bundleFile))}. It contains the full bodies and completion criteria.`,
+          ]
+        : []),
       keep,
       resources,
       work,
@@ -918,7 +961,7 @@ export function slotPrompt(options: SlotPrompt): string {
   const readHandover =
     predecessor === 'hard-stop'
       ? options.savedHandover
-        ? `${reading} Read ${options.savedHandover}, the copy of the stopped session's handover (${handover} may already hold another task's), copy its current section into ${handover}, then check the worktree (git status) and the live state of the pull request and the reviews before you act: it may be behind. ${factoryNotes}`
+        ? `${reading} Read ${at(options.savedHandover)}, the copy of the stopped session's handover (${handover} may already hold another task's), copy its current section into ${handover}, then check the worktree (git status) and the live state of the pull request and the reviews before you act: it may be behind. ${factoryNotes}`
         : `${reading} No copy of the stopped session's handover was saved: read ${handover}, but it may hold another task's, so trust it only where it names issue #${issue}. Check the worktree (git status) and the live state of the pull request and the reviews before you act. ${factoryNotes}`
       : `${reading} Read ${handover}, then check the worktree (git status) and the live state of what the handover names before you act: it may be behind. ${factoryNotes}`;
   return [

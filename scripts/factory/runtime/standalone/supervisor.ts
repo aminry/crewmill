@@ -70,6 +70,13 @@ import {
   type TurnStart,
 } from './turn-host.ts';
 import { addTokens, costGrowth, turnTokens } from './usage.ts';
+import {
+  hostAnswersChanged,
+  nextHostAnswers,
+  readHostAnswers,
+  writeHostAnswers,
+  type HostAnswers,
+} from './host-answers.ts';
 import { createWorkspaceStore, type WorkspaceStore } from './workspaces.ts';
 
 export {
@@ -187,6 +194,20 @@ export class Supervisor {
   private readonly killed = new Set<string>();
   /** The roles file's last error, so it is said once. */
   private rolesError: string | undefined;
+  /**
+   * This tick's calls to each remote host: `true` once one was answered,
+   * `false` while every one failed (host-answers.ts).
+   */
+  private readonly called = new Map<string, boolean>();
+  /** The hosts' readings as of the last tick, and as last written. */
+  private answers: HostAnswers | undefined;
+  private answersWritten: HostAnswers | undefined;
+  /** The answers file's last error, so it is said once. */
+  private answersError: string | undefined;
+  /** The last failure said for each host (`sayHost`). */
+  private readonly hostSaid = new Map<string, string>();
+  /** The remote hosts this tick's settings list; undefined until read, or when unreadable. */
+  private listed: string[] | undefined;
 
   constructor(options: SupervisorOptions) {
     this.home = options.home;
@@ -230,6 +251,73 @@ export class Supervisor {
 
   /** One pass over every session: end, stop and start turns as their state says. */
   tick(): void {
+    this.called.clear();
+    this.listed = undefined;
+    try {
+      this.pass();
+    } finally {
+      // Unreadable settings name no hosts: their readings stay as they were.
+      if (this.listed) this.recordAnswers(this.listed);
+    }
+  }
+
+  /** A remote host's runner calls, each answer or failure noted for this tick. */
+  private noted(name: string, call: Call): Call {
+    return (request) => {
+      try {
+        const answer = call(request);
+        this.called.set(name, true);
+        return answer;
+      } catch (error) {
+        // A refusal is an answer: the runner is there.
+        if (error instanceof RunnerRefusal) this.called.set(name, true);
+        else if (!this.called.has(name)) this.called.set(name, false);
+        throw error;
+      }
+    };
+  }
+
+  /** A host's failure, said once until it changes or the host answers again. */
+  private sayHost(name: string, text: string) {
+    if (this.hostSaid.get(name) === text) return;
+    this.hostSaid.set(name, text);
+    this.say(`host ${name}: ${text}`);
+  }
+
+  /** Keep when each listed host last answered, for the watch (host-answers.ts). */
+  private recordAnswers(listed: string[]) {
+    for (const [name, answered] of this.called)
+      if (answered && this.hostSaid.delete(name))
+        this.say(`host ${name} answers again`);
+    let prior = this.answers;
+    if (!prior)
+      try {
+        prior = readHostAnswers(this.home);
+        this.answersWritten = prior;
+      } catch (error) {
+        // Written afresh from this tick on.
+        this.say(`host answers unreadable: ${(error as Error).message}`);
+        prior = {};
+      }
+    try {
+      const now = this.now();
+      const next = nextHostAnswers(prior, this.called, listed, now);
+      this.answers = next;
+      if (hostAnswersChanged(this.answersWritten, next, now)) {
+        writeHostAnswers(this.home, next);
+        this.answersWritten = next;
+      }
+      this.answersError = undefined;
+    } catch (error) {
+      const message = (error as Error).message;
+      if (message !== this.answersError)
+        this.say(`host answers not recorded: ${message}`);
+      this.answersError = message;
+    }
+  }
+
+  /** The tick's work. */
+  private pass(): void {
     let roles: RolesFile | Error;
     try {
       roles = readRolesFile(this.home);
@@ -241,14 +329,16 @@ export class Supervisor {
     this.hosts.clear();
     this.hosts.set(this.host.name, this.host);
     try {
-      for (const config of readInstallationSettings(this.home).hosts) {
+      const listed = readInstallationSettings(this.home).hosts;
+      this.listed = listed.map((config) => config.name);
+      for (const config of listed) {
         limits.set(config.name, config.maxTurns);
         this.hosts.set(
           config.name,
           sshHost(
             config.name,
             this.store,
-            this.remoteCall(config),
+            this.noted(config.name, this.remoteCall(config)),
             this.remoteLimits,
           ),
         );
@@ -385,7 +475,7 @@ export class Supervisor {
         });
       } catch (error) {
         unavailable.add(name);
-        this.say('host ' + name + ': ' + (error as Error).message);
+        this.sayHost(name, (error as Error).message);
         for (const record of polled)
           records.set(record.id, this.offline(record));
       }
@@ -584,7 +674,12 @@ export class Supervisor {
 
   /** The turn a record names, as its host knows it. */
   private turnRef(record: SessionRecord): TurnRef {
-    return { session: record.id, n: record.turn!.n, pid: record.turn!.pid };
+    return {
+      session: record.id,
+      n: record.turn!.n,
+      pid: record.turn!.pid,
+      ...(record.files?.length ? { files: record.files } : {}),
+    };
   }
 
   private stopTurn(
@@ -868,7 +963,11 @@ export class Supervisor {
   }
 
   private offline(record: SessionRecord, error?: unknown) {
-    if (error) this.say('host ' + hostOf(record) + ': ' + String(error));
+    if (error)
+      this.sayHost(
+        hostOf(record),
+        error instanceof Error ? error.message : String(error),
+      );
     const turn = record.turn!;
     const expiresAt = turn.exitedAt
       ? Date.parse(turn.exitedAt) + this.remoteLimits.drainGraceMs
@@ -956,7 +1055,7 @@ export class Supervisor {
     const host = this.hosts.get(hostOf(record))!;
     const result = (() => {
       try {
-        return host.start(turn.starting!);
+        return host.start(turn.starting!, record.files);
       } catch (error) {
         if (error instanceof RunnerRefusal) return { error: error.message };
         throw error;

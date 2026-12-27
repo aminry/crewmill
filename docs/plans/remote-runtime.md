@@ -353,6 +353,7 @@ A session reads and writes some files outside its worktree, and the factory read
 - The prompt builders declare them in `SessionSpec.files`: the slot's handover (`both`), a resumed task's saved handover (`in`), and anything else a prompt names on the installation.
   The app release's documents need no copy: the runner's `release/` is the same version, and `paths(host)` maps the folder.
 - Before each turn the supervisor sends an `in` file, or a `both` file that changed on the installation since the last copy, with the start; each `poll` returns a `both` file the session changed, which the supervisor writes on the installation atomically.
+  As built (issue 354), every start carries each declared file's installation copy, so the runner needs no `sync` request of its own, and each poll asks with the hash of the copy last agreed on, kept in the installation's turn folder.
 - While a turn runs, the session's copy wins; between turns, the installation's copy wins and goes out with the next start.
   The relay step checks that the factory writes a slot's handover only between its session's turns, and makes any writer that does not hold off until the turn ends.
 

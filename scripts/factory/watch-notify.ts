@@ -25,6 +25,7 @@ import {
   type LeadReason,
 } from './pr-mover-lines.ts';
 import { REVIEW_QUEUED_KIND, reviewQueuedHint } from './review-queued.ts';
+import { HOST_UNANSWERED_KIND, hostUnansweredHint } from './watch-hosts.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import type { Roster } from './product.ts';
 import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
@@ -413,6 +414,10 @@ function addressees(
   }
   if (to === 'lead' && kind === REVIEW_QUEUED_KIND) {
     const hint = reviewQueuedHint(line);
+    return hint ? [{ role: 'lead', hint }] : [];
+  }
+  if (to === 'lead' && kind === HOST_UNANSWERED_KIND) {
+    const hint = hostUnansweredHint(line);
     return hint ? [{ role: 'lead', hint }] : [];
   }
   if (kind === 'pr-stalled') {

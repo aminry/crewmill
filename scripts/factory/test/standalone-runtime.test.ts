@@ -2069,6 +2069,94 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
       expect(log).toContain('review');
     },
   );
+  test('a remote session opens its shared files where its prompt names them, and its handover comes back to the installation', async () => {
+    const t = setup();
+    writeInstallationSettings(
+      t.home,
+      { runtime: 'standalone', hosts: [buildHost] },
+      t.env,
+    );
+    const handle = handler(t.work, 100);
+    const call: RemoteCall = (request) => handle(request);
+    const runtime = createStandaloneRuntime({
+      home: t.home,
+      run: realRunner,
+      env: t.env,
+      remoteCall: () => call,
+    });
+    const program = join(t.root, 'program');
+    mkdirSync(join(program, 'handover'), { recursive: true });
+    const handover = join(program, 'handover', 'backend-a.md');
+    const saved = join(t.home, 'task-handovers', 'issue-7-old.md');
+    mkdirSync(join(t.home, 'task-handovers'));
+    writeFileSync(handover, 'current\n');
+    writeFileSync(saved, 'saved\n');
+    // The CLI on the host opens only the paths its prompt names.
+    const cli = join(t.root, 'remote-cli');
+    standIn(
+      cli,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const prompt = fs.readFileSync(0, 'utf8');
+const read = /READ (\\S+)/.exec(prompt)[1];
+const write = /WRITE (\\S+)/.exec(prompt)[1];
+fs.appendFileSync(write, 'session read: ' + fs.readFileSync(read, 'utf8'));
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.01, result: 'done' }));
+`,
+    );
+    const paths = runtime.paths!(buildHost.name);
+    expect(runtime.paths!('local').file(handover)).toBe(handover);
+    const there = { saved: paths.file(saved), handover: paths.file(handover) };
+    expect(there).toEqual({
+      saved: join(t.work, 'shared', saved),
+      handover: join(t.work, 'shared', handover),
+    });
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      host: buildHost.name,
+      files: [
+        { path: handover, direction: 'both' },
+        { path: saved, direction: 'in' },
+      ],
+      prompt: `READ ${there.saved}\nWRITE ${there.handover}`,
+    }).id!;
+    expect(t.store.read(id).files).toEqual([
+      { path: handover, direction: 'both' },
+      { path: saved, direction: 'in' },
+    ]);
+    const supervisor = new Supervisor({
+      home: t.home,
+      command: () => cli,
+      remoteCall: () => call,
+      say: () => {},
+    });
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    expect(t.store.read(id).lastTurn?.outcome).toBe('completed');
+    expect(readFileSync(handover, 'utf8')).toBe(
+      'current\nsession read: saved\n',
+    );
+    // An in file never comes back.
+    writeFileSync(there.saved, 'changed on the host\n');
+
+    // Between turns the installation's copy wins and goes out with the next start.
+    writeFileSync(handover, 'rewritten between turns\n');
+    writeFileSync(saved, 'saved again\n');
+    runtime.send(id, `READ ${there.saved}\nWRITE ${there.handover}`);
+    await until(
+      supervisor,
+      () => t.store.read(id).status === 'idle' && t.store.read(id).turns === 2,
+    );
+    expect(readFileSync(handover, 'utf8')).toBe(
+      'rewritten between turns\nsession read: saved again\n',
+    );
+    expect(readFileSync(saved, 'utf8')).toBe('saved again\n');
+    expect(readFileSync(t.store.logPath(id), 'utf8')).not.toContain(
+      'shared file',
+    );
+  });
+
   test('an outage holds a turn only after its deadline and grace, then the runner recovers', () => {
     const t = setup();
     writeInstallationSettings(
