@@ -32,7 +32,9 @@ import {
   RuntimeError,
   type SendBehavior,
   type SessionEntrySpec,
+  type SharedFile,
 } from '../runtime.ts';
+import { sharedFilesRefusal } from './shared-files.ts';
 import type { ModelTotals, QuotaWindow } from './usage.ts';
 
 export const SESSION_STATUSES = [
@@ -137,6 +139,8 @@ export interface SessionRecord {
   interactive?: true;
   /** The host its turns run on (SessionSpec.host); omitted, `local`. */
   host?: string;
+  /** The files outside its worktree it shares with the factory (SessionSpec.files). */
+  files?: SharedFile[];
   createdAt: string;
   updatedAt: string;
   lastActivityAt: string;
@@ -181,7 +185,7 @@ export const isHostName = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-z][a-z0-9-]{0,39}$/.test(value);
 
 /** Write a file whole: a reader sees the old text or the new, never part of one. */
-export function writeWhole(path: string, text: string) {
+export function writeWhole(path: string, text: string | Uint8Array) {
   const staged = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
     writeFileSync(staged, text, { flag: 'wx', mode: 0o600 });
@@ -228,7 +232,8 @@ function parseRecord(raw: unknown, id: string): SessionRecord {
     !isRecord(raw.provider) ||
     typeof raw.provider.sessionId !== 'string' ||
     !(SESSION_STATUSES as readonly unknown[]).includes(raw.status) ||
-    (raw.host !== undefined && !isHostName(raw.host))
+    (raw.host !== undefined && !isHostName(raw.host)) ||
+    sharedFilesRefusal(raw.files) !== null
   )
     throw new RuntimeError(`session record ${id} is not a readable record`, {
       reason: 'invalid-shape',

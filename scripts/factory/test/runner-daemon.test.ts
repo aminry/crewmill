@@ -1,15 +1,27 @@
 import { chmodSync, rmSync, appendFileSync } from 'node:fs';
 import { serve, privateHome } from '../runner-daemon.ts';
-import { symlinkSync, statSync, writeFileSync } from 'node:fs';
+import {
+  lstatSync,
+  readFileSync,
+  symlinkSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { it, expect } from 'vitest';
 import { mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createConnection } from 'node:net';
 import { handler, diskUsage } from '../runner-daemon.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
+import {
+  contentHash,
+  hostSharedPath,
+  RELEASE_ROOT,
+  SHARED_FILE_LIMIT,
+} from '../runtime/standalone/shared-files.ts';
 
 it('adopts a live turn and refuses stale starts', async () => {
   const home = realpathSync(testTempDir('run-'));
@@ -122,13 +134,6 @@ it('keeps active scratch and refuses writes beyond the home', () => {
   expect(existsSync(keep)).toBe(true);
   expect(existsSync(old)).toBe(false);
   const run = handler(home);
-  expect(() =>
-    run({
-      version: 1,
-      op: 'sync',
-      files: [{ path: join(home, '..', 'escape'), text: '' }],
-    }),
-  ).toThrow();
   expect(() => run({ version: 2, op: 'hello' })).toThrow();
 });
 
@@ -137,17 +142,159 @@ it('checks disk settings, linked parents and state writes', () => {
   expect(() => handler(home, NaN)).toThrow();
   expect(() => handler(home, 95, NaN)).toThrow();
   const run = handler(home);
-  expect(run({ version: 1, op: 'hello' })).toMatchObject({ home, version: 1 });
+  expect(run({ version: 1, op: 'hello' })).toMatchObject({
+    home,
+    release: RELEASE_ROOT,
+    version: 1,
+  });
   expect(() =>
     run({ version: 1, op: 'git', cwd: '/', args: ['status'] }),
   ).toThrow();
-  const sync = (path: string) =>
-    run({ version: 1, op: 'sync', files: [{ path, text: 'data' }] });
-  expect(() => sync(join(home, 'sessions', 'abc', 'last'))).toThrow();
-  mkdirSync(join(home, 'shared'));
-  symlinkSync(join(home, 'missing'), join(home, 'shared', 'link'));
-  expect(() => sync(join(home, 'shared', 'link', 'file'))).toThrow();
-  expect(sync(join(home, 'shared', 'nested', 'file'))).toBe(true);
+});
+
+it('a start writes the shared copies it carries, and a poll answers each changed both file or what stands in its place', () => {
+  const home = realpathSync(testTempDir('shared-'));
+  const run = handler(home, 100);
+  const folder = join(home, 'sessions', 'abc', 'turns', '1');
+  const stdin = join(folder, 'input');
+  const handover = hostSharedPath(home, '/program/handover/slot.md');
+  const stale = hostSharedPath(home, '/program/task-handovers/old.md');
+  mkdirSync(dirname(stale), { recursive: true });
+  writeFileSync(stale, 'an earlier session left this');
+  const base64 = (text: string) => Buffer.from(text).toString('base64');
+  const launch = {
+    session: 'abc',
+    n: 1,
+    folder,
+    stdin,
+    files: [{ path: stdin, text: '' }],
+    command: process.execPath,
+    args: ['-e', 'process.exit()', stdin],
+    cwd: home,
+    variables: {},
+    turnVariables: {},
+    provider: Object.keys(STANDALONE_ADAPTERS)[0]!,
+  };
+  const start = (shared: unknown, n = 1) =>
+    run({
+      version: 1,
+      op: 'start',
+      launch: {
+        ...launch,
+        n,
+        folder: join(home, 'sessions', 'abc', 'turns', String(n)),
+        stdin: join(home, 'sessions', 'abc', 'turns', String(n), 'input'),
+        files: [
+          {
+            path: join(home, 'sessions', 'abc', 'turns', String(n), 'input'),
+            text: '',
+          },
+        ],
+        shared: shared as never,
+      },
+    });
+
+  // Nothing is written, and no turn starts, for a copy outside shared/,
+  // through a link, given twice or not in base64.
+  mkdirSync(join(home, 'shared'), { recursive: true });
+  symlinkSync(join(home, 'elsewhere'), join(home, 'shared', 'link'));
+  for (const shared of [
+    [{ path: join(home, 'sessions', 'abc', 'last'), data: base64('x') }],
+    [{ path: join(home, 'shared-other', 'file'), data: base64('x') }],
+    [{ path: join(home, 'shared', 'link', 'file'), data: base64('x') }],
+    [
+      { path: handover, data: base64('x') },
+      { path: handover, data: base64('y') },
+    ],
+    [{ path: handover, data: 'not base64!' }],
+    [{ path: handover, data: 'A'.repeat(4 * (SHARED_FILE_LIMIT / 3 + 2)) }],
+    'not a list',
+  ]) {
+    expect(() => start(shared)).toThrow();
+    expect(existsSync(handover)).toBe(false);
+    expect(existsSync(join(home, 'sessions', 'abc', 'last'))).toBe(false);
+  }
+
+  expect(
+    start([
+      { path: handover, data: base64('first') },
+      { path: stale, data: null },
+    ]),
+  ).toHaveProperty('pid');
+  expect(readFileSync(handover, 'utf8')).toBe('first');
+  expect(existsSync(stale)).toBe(false);
+
+  const turn = { session: 'abc', n: 1 };
+  const poll = (hash: string | null) =>
+    run({
+      version: 1,
+      op: 'poll',
+      turn,
+      output: 0,
+      stderr: 0,
+      shared: [{ path: handover, hash }],
+    }) as { shared: unknown[] };
+  // The copy the installation last agreed on stays here.
+  expect(poll(contentHash(Buffer.from('first'))).shared).toEqual([]);
+  writeFileSync(handover, 'second');
+  expect(poll(contentHash(Buffer.from('first'))).shared).toEqual([
+    { path: handover, kind: 'file', data: base64('second') },
+  ]);
+  // A batch carries the same, and a poll without shared files answers none.
+  expect(
+    run({
+      version: 1,
+      op: 'batch',
+      turns: [
+        {
+          turn,
+          output: 0,
+          stderr: 0,
+          shared: [{ path: handover, hash: null }],
+        },
+        { turn, output: 0, stderr: 0 },
+      ],
+    }),
+  ).toMatchObject([
+    { data: { shared: [{ path: handover, kind: 'file' }] } },
+    { data: expect.not.objectContaining({ shared: expect.anything() }) },
+  ]);
+  writeFileSync(handover, 'x'.repeat(SHARED_FILE_LIMIT + 1));
+  expect(poll(null).shared).toEqual([
+    { path: handover, kind: 'large', size: SHARED_FILE_LIMIT + 1 },
+  ]);
+  rmSync(handover);
+  expect(poll(null).shared).toEqual([]);
+  symlinkSync(stale, handover);
+  expect(poll(null).shared).toEqual([{ path: handover, kind: 'link' }]);
+  rmSync(handover);
+  mkdirSync(handover);
+  expect(poll(null).shared).toEqual([{ path: handover, kind: 'other' }]);
+  // The next start's copy replaces a link the session left, not its target.
+  for (let i = 0; (poll(null) as { running?: boolean }).running; i++) {
+    if (i > 200) throw Error('turn 1 still runs');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+  rmSync(handover, { recursive: true });
+  symlinkSync(stale, handover);
+  writeFileSync(stale, 'target');
+  expect(start([{ path: handover, data: base64('third') }], 2)).toHaveProperty(
+    'pid',
+  );
+  expect(lstatSync(handover).isFile()).toBe(true);
+  expect(readFileSync(handover, 'utf8')).toBe('third');
+  expect(readFileSync(stale, 'utf8')).toBe('target');
+  // A cursor for a path outside shared/ is refused.
+  expect(() =>
+    run({
+      version: 1,
+      op: 'poll',
+      turn,
+      output: 0,
+      stderr: 0,
+      shared: [{ path: join(home, 'sessions', 'abc', 'last'), hash: null }],
+    }),
+  ).toThrow('outside shared');
 });
 
 function killFixture(pid: number) {
