@@ -3,9 +3,22 @@ import { PRODUCT_DIR } from './project-bootstrap.ts';
 import { hostDefaults } from './project-operations.ts';
 import { TASK_PROJECT } from './project.ts';
 
-export function diskWarning(free: number | null) {
+export function diskLines() {
   const floor = TASK_PROJECT.minFreeDiskPct ?? hostDefaults.minFreeDiskPct;
-  if (free === null || !Number.isFinite(free) || free > floor + 5) return [];
+  const warning = Math.min(100, floor + 5);
+  const early = Math.min(
+    100,
+    Math.max(
+      warning + 1,
+      TASK_PROJECT.sweepFreeDiskPct ?? hostDefaults.sweepFreeDiskPct,
+    ),
+  );
+  return { floor, warning, early };
+}
+
+export function diskWarning(free: number | null) {
+  const { floor, warning } = diskLines();
+  if (free === null || !Number.isFinite(free) || free > warning) return [];
   return [
     `ACTION disk-low factory:disk floor-${floor}% ${free.toFixed(2)}% free, additional builder starts pause at ${floor}%`,
   ];

@@ -222,9 +222,13 @@ export default {
       );
     }
     try {
+      const { pressurePass } = await import('../disk-sweep.ts');
       const result = withLock(
         join(paths.root, 'workspace-sweep.lock'),
-        () => workspaceSweep(deps),
+        () =>
+          pressurePass(paths.root, 'workspace', deps, (options) =>
+            workspaceSweep({ ...deps, ...options }),
+          ),
         { timeoutMs: 1_000 },
       );
       return result === 'refused' ? 1 : 0;

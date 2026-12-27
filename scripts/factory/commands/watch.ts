@@ -303,15 +303,25 @@ export default {
     // when the pass keeps its kind.
     const { diskWarning } = await import('../host-pressure.ts');
     const { freeDiskPercent } = await import('../host-readings.ts');
+    const { afterSweeps } = await import('../disk-sweep.ts');
     let diskUnread = false;
     const localProbes = (jobs: 'all' | 'other') => {
       const wanted = (kind: string) => !onlySet || onlySet.has(kind);
       const free = wanted('disk-low') ? freeDiskPercent(PRODUCT_DIR) : null;
+      const warning = diskWarning(free);
+      const disk =
+        notify && wanted('disk-low')
+          ? afterSweeps(sharedRoot(paths), free, now)
+          : warning;
+      // A pending pass must not reset an already delivered disk-low notice.
       diskUnread =
-        wanted('disk-low') && (free === null || !Number.isFinite(free));
+        wanted('disk-low') &&
+        (free === null ||
+          !Number.isFinite(free) ||
+          (warning.length > 0 && disk.length === 0));
       return [
         ...(wanted('queue-draft-no-ci') ? queueAlerts() : []),
-        ...diskWarning(free),
+        ...disk,
         ...(wanted('scratch-root-refused') ? scratch() : []),
         ...(wanted('backup-checkout-skipped') ? backupCheckouts() : []),
         // Only the factory's own project home keeps contract test times.

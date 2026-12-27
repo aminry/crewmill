@@ -1,3 +1,4 @@
+import { pressurePass } from '../disk-sweep.ts';
 import {
   changeWorktreeLock,
   DAY,
@@ -480,6 +481,27 @@ describe('helpers', () => {
       },
     ]);
   });
+});
+
+test('disk pressure advances the full workspace pass once within the hourly and daily waits', () => {
+  const f = makeFixture();
+  const tick = (free: number) => {
+    const deps = f.deps();
+    return pressurePass(
+      f.factoryHome,
+      'workspace',
+      deps,
+      (options) => workspaceSweep({ ...deps, ...options }),
+      free,
+    );
+  };
+  expect(tick(50)).toBe('dry');
+  f.advance(10 * 60000);
+  expect(tick(12)).toBe('waiting');
+  expect(tick(11)).toBe('swept');
+  expect(tick(9)).toBe('waiting');
+  f.advance(4 * 3600000);
+  expect(tick(9)).toBe('swept');
 });
 
 describe('pass lifecycle, stop file and fail-closed evidence', () => {

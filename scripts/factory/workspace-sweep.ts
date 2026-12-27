@@ -173,6 +173,8 @@ const ROSTER_ROLES: ReadonlySet<string> = new Set(Object.keys(ROW));
 
 import type { Call as RunnerCall } from './runtime/standalone/ssh.ts';
 export interface WorkspaceSweepDeps {
+  early?: boolean;
+  kept?: Map<string, string>;
   program?: string;
   remoteCall?: (name: string) => RunnerCall;
   /** Installation resolved by the doctor, even for a secondary project. */
@@ -1806,6 +1808,11 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
   const judged = judgeGroups(deps, evidence, dailyGroups, DAILY, (ws, why) =>
     deps.out(`kept workspace ${ws.workspaceId} (${wsLabel(ws)}): ${why}`),
   );
+  if (deps.kept)
+    for (const group of dailyGroups) {
+      const reason = judged.kept.get(group.members[0]!.workspaceId);
+      if (reason && !group.local) deps.kept.set(group.cwd, reason);
+    }
   for (const group of quickGroups)
     for (const ws of group.members)
       deps.out(
@@ -1853,6 +1860,7 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     }
     const kept = keepReason(entry.path, deps.keepFolders);
     if (kept) {
+      deps.kept?.set(entry.path, kept);
       deps.out('kept worktree ' + JSON.stringify(entry.path) + ': ' + kept);
       continue;
     }
@@ -1878,6 +1886,7 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
           reason: verdict.lockReason,
           names: [],
         });
+      deps.kept?.set(scoped.realPath, verdict.keep);
       wtKept.set(scoped.realPath, verdict.keep);
       deps.out(
         `kept worktree ${JSON.stringify(entry.path)} (${(entry.head ?? 'unknown').slice(0, 9)}): ${verdict.keep}`,
@@ -1975,15 +1984,19 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     (state.armed === true || (hasFreshListing && !held.length));
 
   const logWouldWs = (one: GroupCandidate) => {
+    if (one.worktree)
+      deps.kept?.set(one.worktree.realPath, 'awaiting another listing');
     for (const ws of one.group.members)
       deps.out(
         `would archive workspace ${ws.workspaceId} (${wsLabel(ws)}): ${one.reason}`,
       );
   };
-  const logWouldWt = (one: WorktreeCandidate) =>
+  const logWouldWt = (one: WorktreeCandidate) => {
+    deps.kept?.set(one.realPath, 'awaiting another listing');
     deps.out(
       `would remove worktree ${JSON.stringify(one.entry.path)} (${one.head.slice(0, 9)}): ${one.reason}`,
     );
+  };
   const makeListing = (
     workspaces: GroupCandidate[],
     worktrees: WorktreeCandidate[],
@@ -2102,7 +2115,7 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
   const summary = (stoppedEarly: boolean) => {
     const archived = tally.archived + (quick?.tally.archived ?? 0);
     const stopped = tally.stopped + (quick?.tally.stopped ?? 0);
-    if (archived > 0 || tally.removed > 0 || stopped > 0)
+    if (!deps.early && (archived > 0 || tally.removed > 0 || stopped > 0))
       deps.tell(
         `workspace-sweep: archived ${archived} workspaces, removed ${tally.removed} worktrees${stopped ? `, stopped ${stopped} processes` : ''}${stoppedEarly ? ' (stopped early; see workspace-sweep.log)' : ' (see workspace-sweep.log)'}`,
       );
@@ -2300,6 +2313,13 @@ function quickPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
       );
   });
 
+  if (deps.kept)
+    for (const group of quickGroups) {
+      const reason = judged.kept.get(group.members[0]!.workspaceId);
+      if (!group.local)
+        deps.kept.set(group.cwd, reason ?? 'awaiting the quick pass');
+    }
+
   const age = before ? now.getTime() - Date.parse(before.at) : Number.NaN;
   const fresh =
     Number.isFinite(age) &&
@@ -2427,7 +2447,7 @@ export function workspaceSweep(deps: WorkspaceSweepDeps): WorkspaceSweepResult {
   const now = deps.now();
   const due = (at: unknown, every: number) =>
     !(typeof at === 'string' && at && now.getTime() - Date.parse(at) < every);
-  const dailyDue = due(state.lastPass, PASS_EVERY_MS);
+  const dailyDue = deps.early || due(state.lastPass, PASS_EVERY_MS);
   const quickDue = due(readQuick(state)?.at, QUICK_EVERY_MS);
   if (!dailyDue && !quickDue) return 'waiting';
   const ctx: Ctx = {

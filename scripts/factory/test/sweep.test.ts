@@ -1,3 +1,4 @@
+import { pressurePass, afterSweeps, diskStatus } from '../disk-sweep.ts';
 import { randomUUID } from 'node:crypto';
 import { processStart } from '../lock.ts';
 import { PRODUCT_REPO } from '../project.ts';
@@ -66,6 +67,73 @@ function runFactory(args: string[]) {
     },
   );
 }
+
+test('an early pass carries the listing through the dry day and waits four hours between attempts', () => {
+  const t = setup();
+  const folder = t.folder('old-folder');
+  const tick = (free: number) => {
+    const options = {
+      mode: 'on',
+      now: () => new Date(t.world.now),
+      out: (line: string) => t.out.push(line),
+    };
+    return pressurePass(
+      t.home,
+      'scratch',
+      options,
+      (overrides) => t.pass('on', overrides),
+      free,
+    );
+  };
+  expect(tick(50)).toBe('dry');
+  t.world.now += HOUR;
+  expect(tick(12)).toBe('waiting');
+  expect(tick(11.9)).toBe('dry');
+  expect(existsSync(folder)).toBe(true);
+  expect(diskStatus(t.home, 11.9)).toContain(
+    new Date(t.world.now).toISOString(),
+  );
+  expect(tick(3)).toBe('waiting');
+  t.world.now += 4 * HOUR;
+  expect(tick(3)).toBe('dry');
+  expect(existsSync(folder)).toBe(true);
+});
+
+test('the lead gets only persistent pressure after both passes with the largest kept folder and reason', () => {
+  const t = setup();
+  const now = new Date(t.world.now);
+  const deps = { mode: 'on', now: () => now, out: () => {} };
+  expect(afterSweeps(t.home, 4, now)).toEqual([]);
+  pressurePass(t.home, 'scratch', deps, () => 'dry', 4);
+  expect(afterSweeps(t.home, 4, now)).toEqual([]);
+  pressurePass(
+    t.home,
+    'workspace',
+    deps,
+    ({ kept }) => {
+      kept!.set(t.folder('locked-tree'), 'worktree locked');
+      return 'dry';
+    },
+    4,
+  );
+  expect(afterSweeps(t.home, 11, now)).toEqual([]);
+  const lines = afterSweeps(t.home, 4, now);
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain('change in free space');
+  expect(lines[0]).toContain('locked-tree');
+  expect(lines[0]).toContain('worktree locked');
+  expect(afterSweeps(t.home, null, now)).toEqual([]);
+});
+
+test('an absent sweep cannot mask a shortage, and a new incident gets a fresh wait', () => {
+  const t = setup();
+  const at = (minutes: number) => new Date(t.world.now + minutes * 60000);
+  expect(afterSweeps(t.home, 4, at(0))).toEqual([]);
+  expect(afterSweeps(t.home, 4, at(74))).toEqual([]);
+  expect(afterSweeps(t.home, 4, at(75))[0]).toContain('no recent pass');
+  expect(afterSweeps(t.home, 11, at(76))).toEqual([]);
+  expect(afterSweeps(t.home, 4, at(77))).toEqual([]);
+});
 
 function setup() {
   const base = realpathSync(testTempDir('sweep-'));

@@ -109,7 +109,10 @@ export default {
     // The owner's one-time OK (2026-12-06), only with the explicit flag.
     if (legacyDelete)
       return legacyPass(deps, '/private/tmp') === 'refused' ? 1 : 0;
-    const result = sweep(deps);
+    const { pressurePass } = await import('../disk-sweep.ts');
+    const result = pressurePass(paths.root, 'scratch', deps, (options) =>
+      sweep({ ...deps, ...options }),
+    );
     return result === 'refused' ? 1 : 0;
   },
 } satisfies Command;

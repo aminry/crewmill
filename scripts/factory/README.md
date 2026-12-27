@@ -2048,7 +2048,11 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `duplicate-seat` goes to the lead once for each older session, when a configured report-only role has a session older than another one with the same role label.
   The recycle job only reports these and never archives one: it writes the older sessions' first 8 characters in `duplicate_seats` on the role's `agent:` subject, and clears them when the duplicate is gone (a role whose ages it could not read keeps what it has).
   The state word is `id:<8 characters>` of the older session, so a second duplicate is a new line.
-- `disk-low` goes to the lead once when measured available space on the checkout filesystem reaches five percentage points above the builder floor or lower.
+- `disk-low` goes to the lead once if measured free space on the checkout filesystem stays at or below five percentage points above the builder floor after the sweeps.
+  The notifying watch waits up to 75 minutes for missing reports from the two hourly jobs, then reports any missing pass as well.
+  The notice includes the change in available bytes during each pass and the largest measured kept folders and reasons.
+  The filesystem can have other writers during a pass.
+  Private sizes on macOS exclude shared storage, and other hosts report apparent sizes only.
   A reading above that band resets the notice.
 - `scratch-root-refused` goes to the lead, at once and then hourly, while the scratch root is one `recycle` would refuse, so that its new sessions would start without `FACTORY_SCRATCH` (a stray repository at the root did that for seven hours on 2026-12-07).
   The state word is the reason (`holds-a-git-checkout`, for one); fix the folder and the line stops, and `recycle.log` names the sessions that started without it.
@@ -2616,6 +2620,17 @@ They display pricing and timing coverage and exclude the parent from the closure
 A partial pricing estimate uses the available subtotal.
 Shared review and queue overhead is outside these task-session readings.
 
+## Early sweeps
+
+On each hourly tick below `sweepFreeDiskPct` (12 by default), the scratch and workspace jobs each bring their daily pass forward at most once in four hours.
+Set the integer percentage with `crewmill config apply`.
+The effective line is at least one percentage point above the warning, capped at 100.
+Both jobs wait until the next hourly tick to sample space, so they can start up to an hour apart.
+Run `crewmill status` for the current reading, effective lines and last early pass of each job.
+The jobs take turns under `early-sweep.lock` and reserve each attempt before gathering evidence.
+They keep their installed modes, stop files, listing checks, age limits and normal hourly continuations.
+The lead gets the disk report in place of an early workspace removal summary.
+
 ## Scratch sweep
 
 Each slice logs up to ten largest measured retained scratch folders and why they stayed.
@@ -2627,7 +2642,7 @@ The measurements are for diagnosis only.
 `crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root.
 A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.
 Each hourly tick takes the next slice of the daily listing, admitting at most 96 checkout candidates, one at a time, with due listings first.
-The installed command runs at lower CPU priority.
+The installed command runs at lower CPU and disk priority where supported.
 It reads session, handover and host activity together and refreshes that evidence when a deletion is due.
 Each deletion repeats the local guards including worktree, untracked and ignored files, stash and unpushed refs.
 An unchanged dirty checkout can reuse its previous refusal while a digest over all paths and metadata, including the Git directory, still matches.
@@ -2635,7 +2650,7 @@ That evidence can only prevent deletion.
 A continuation accepts up to five minutes of scheduler jitter.
 A prior listing that is a few seconds short of a full day waits in the tail for another tick.
 Each folder waits a full day from its own listing.
-A tick that reaches the end of the rotation waits for the next daily pass.
+A tick that reaches the end of the rotation waits for the next daily or early pass.
 The sweep first checks the files, stash, linked worktrees and commits against origin tracking branches without fetching.
 It asks GitHub about remaining commits in one batch of at most 96 when both quotas have room above the shared floor.
 A successful answer records the repository node ID and full commit SHA for up to seven days.

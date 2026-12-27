@@ -1373,7 +1373,7 @@ export function standaloneWorkspaceSweep(
   clearReadFolders(deps);
   const now = deps.now();
   const last = typeof state.lastPass === 'string' ? state.lastPass : '';
-  if (last && now.getTime() - Date.parse(last) < PASS_EVERY_MS)
+  if (!deps.early && last && now.getTime() - Date.parse(last) < PASS_EVERY_MS)
     return 'waiting';
   if (existsSync(join(deps.paths.root, 'workspace-sweep.off'))) {
     deps.out('off: workspace-sweep.off is there; nothing was looked at');
@@ -1405,6 +1405,11 @@ export function standaloneWorkspaceSweep(
       .filter((group) => !keepReason(group.anchor.cwd, deps.keepFolders))
       .map((group) => group.key),
   );
+  if (deps.kept)
+    for (const group of groups) {
+      const reason = judged.kept.get(group.key);
+      if (reason && group.anchor.cwd) deps.kept.set(group.anchor.cwd, reason);
+    }
   const age = state.listedAt
     ? now.getTime() - Date.parse(state.listedAt)
     : Number.NaN;
@@ -1431,12 +1436,15 @@ export function standaloneWorkspaceSweep(
     (host, paths) => retainedWorktrees(deps, host, paths),
   );
   const prior = fresh ? strings(state.remote) : {};
-  const would = (one: Candidate) =>
+  const would = (one: Candidate) => {
+    if (one.worktree)
+      deps.kept?.set(one.group.anchor.cwd, 'awaiting another listing');
     deps.out(
       one.worktree
         ? `would remove worktree ${JSON.stringify(one.group.anchor.cwd)} (${one.group.anchor.id}): ${one.reason}`
         : `would archive workspace ${one.group.anchor.id} (${label(one.group.anchor)}): ${one.reason}`,
     );
+  };
   const listing = (candidates: Candidate[]) => ({
     listed: Object.fromEntries(
       candidates.map((one) => [one.group.key, one.fingerprint]),
@@ -1515,7 +1523,7 @@ export function standaloneWorkspaceSweep(
       refused = true;
       break;
     }
-  if (tally.removed || tally.archived)
+  if (!deps.early && (tally.removed || tally.archived))
     deps.tell(
       `workspace-sweep: removed ${tally.removed} standalone worktrees, archived ${tally.archived} workspace records${refused ? ' (stopped early; see workspace-sweep.log)' : ' (see workspace-sweep.log)'}`,
     );
