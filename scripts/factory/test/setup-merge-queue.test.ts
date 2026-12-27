@@ -1504,6 +1504,25 @@ describe('the merge-queue step', () => {
     expect(third.out).toContain('doctor: ok (1 step)');
   });
 
+  test('doctor checks the saved queue without a repository in a single project', async () => {
+    const checkout = projectFixture(testTempDir('queue-single-'), STARTER);
+    const gh = mockGitHub();
+    const h = harness(gh, { checkout });
+    writeFileSync(
+      setupStatePath(h.home),
+      JSON.stringify({
+        version: 1,
+        answers: { mergeQueue: 'mergify' },
+        completed: [],
+      }),
+    );
+    expect(await runDoctorSteps(h.deps)).toBe(1);
+    expect(h.out.join('\n')).toContain(
+      'main does not name mergify in landing.queue',
+    );
+    expect(writesOf(gh)).toEqual([]);
+  });
+
   test.each(['acme/first', undefined])(
     'doctor ignores shared queue answers for a different project (saved repo %s)',
     async (repo) => {

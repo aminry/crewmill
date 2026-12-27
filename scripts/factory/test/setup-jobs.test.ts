@@ -1397,6 +1397,24 @@ describe('jobs validation and crewmill doctor', () => {
     expect(await runDoctorSteps(w.deps)).toBe(1);
     expect(w.out.join('\n')).toContain('FAILED cost:');
 
+    w.deps.env.FACTORY_INSTALLATION_HOME = w.home;
+    w.deps.env.FACTORY_PRODUCT_DIR = join(w.deps.env.FACTORY_HOME, 'missing');
+    w.out.length = 0;
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join('\n')).toContain('FAILED cost:');
+
+    w.out.length = 0;
+    writeFileSync(
+      setupStatePath(w.home),
+      JSON.stringify({
+        version: 1,
+        answers: { jobs: ['cost'] },
+        completed: ['jobs'],
+      }),
+    );
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join('\n')).toContain('FAILED cost:');
+
     // Malformed setup states (bad JSON, wrong version, invalid question ID key) are ignored.
     for (const bad of [
       '{not json',
