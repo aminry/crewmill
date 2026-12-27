@@ -95,6 +95,8 @@ export function sshTarget(
       '-o',
       'BatchMode=yes',
       '-o',
+      'IdentitiesOnly=yes',
+      '-o',
       'ForwardAgent=no',
       '-o',
       'ForwardX11=no',

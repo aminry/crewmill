@@ -21,6 +21,7 @@ import { mergeQueueStep } from './steps/merge-queue.ts';
 import { prerequisitesStep } from './steps/prerequisites.ts';
 import { projectFileStep } from './steps/project-file.ts';
 import { projectStep } from './steps/project.ts';
+import { hostsStep } from './steps/hosts.ts';
 import { runtimeStep } from './steps/runtime.ts';
 import { stateStep } from './steps/state.ts';
 import { verifyStep } from './steps/verify.ts';
@@ -28,6 +29,7 @@ import { verifyStep } from './steps/verify.ts';
 export const SETUP_STEPS: readonly SetupStep[] = [
   prerequisitesStep as SetupStep,
   runtimeStep as SetupStep,
+  hostsStep as SetupStep,
   projectStep as SetupStep,
   projectFileStep as SetupStep,
   installationStep as SetupStep,

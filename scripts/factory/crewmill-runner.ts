@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { mkdirSync, readFileSync } from 'node:fs';
 import { keepRelease } from './release-lock.ts';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -23,6 +24,29 @@ switch (op) {
   case 'call':
     call(home);
     break;
+  case 'check': {
+    const { runnerHealth } = await import('./runner-health.ts');
+    console.log(
+      JSON.stringify(
+        await runnerHealth(
+          home,
+          id,
+          process.argv.slice(4),
+          JSON.parse(readFileSync(0, 'utf8')),
+        ),
+      ),
+    );
+    break;
+  }
+  case 'repair-check': {
+    const { repairRefusal } = await import('./runner-repair.ts');
+    const refused = repairRefusal(home, id);
+    if (refused) {
+      console.log(refused);
+      process.exitCode = 69;
+    }
+    break;
+  }
   case 'install': {
     const config = JSON.parse(process.argv[4] ?? '{}');
     if (!config || typeof config !== 'object' || Array.isArray(config))
@@ -37,8 +61,9 @@ switch (op) {
     )
       throw Error('invalid disk limits');
     privateHome(home);
+    mkdirSync(join(home, 'sessions'), { recursive: true, mode: 0o700 });
     localScheduler(realRunner).install({
-      limits,
+      limits: process.platform === 'darwin' ? { nice: limits.nice } : limits,
       label: 'crewmill.runner.' + id,
       command: [
         process.execPath,
@@ -50,6 +75,7 @@ switch (op) {
       ],
       schedule: { keepAlive: { throttle: 10 } },
       env: [
+        ['RUNNER_BUILD', process.env.RUNNER_BUILD ?? ''],
         ['RUNNER_STOP_PCT', String(diskStopPct)],
         ['RUNNER_BUDGET_GB', String(diskBudgetGb)],
         ['HOME', homedir()],
