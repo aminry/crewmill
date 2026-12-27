@@ -25,6 +25,7 @@ import {
   type KeyPair,
 } from './passkey-fixture.ts';
 import { bundle } from './bundle.ts';
+import { bootOf, inboxOf } from './page.tsx';
 
 const here = import.meta.dirname;
 
@@ -256,9 +257,10 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     const t = await setup();
     const localPage = await httpCall(t.ports.local, '/');
     expect(localPage.status).toBe(200);
-    expect(localPage.body).not.toContain('passkey.js');
-    expect(localPage.body).not.toContain('id="passkey-register"');
-    expect(localPage.body).not.toContain('class="option-btn"');
+    // The app offers passkey devices and answers only when its config says so.
+    expect(bootOf(localPage.body).config.passkeys).toBe(false);
+    expect(bootOf(localPage.body).views.interactive).toBe(false);
+    expect(inboxOf(localPage.body)).not.toContain('class="option-btn"');
 
     // Local POST to challenge and answer returns 405 and changes nothing.
     const ch = await httpCall(t.ports.local, '/api/ask/challenge', {
@@ -339,30 +341,28 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
       headers: { Host: RP_ID, 'Tailscale-User-Login': OWNER_LOGIN },
     });
     expect(page.status).toBe(200);
-    expect(page.body).toContain('/assets/passkey.js');
-    expect(page.body).toContain('id="passkey-register"');
-    expect(page.body).toContain('data-ask-slug="fleet-routing"');
-    expect(page.body).toContain('data-option-id="1"');
+    expect(bootOf(page.body).config.passkeys).toBe(true);
+    expect(bootOf(page.body).views.interactive).toBe(true);
+    const inbox = inboxOf(page.body);
+    expect(inbox).toContain('data-ask-slug="fleet-routing"');
+    expect(inbox).toContain('data-option-id="1"');
     // Approval ask has NO controls, NO options, and NO data-ask-slug.
-    const prodCard = page.body.slice(
-      page.body.indexOf('data-key="ask:prod-deploy"'),
-      page.body.indexOf(
-        '</article>',
-        page.body.indexOf('data-key="ask:prod-deploy"'),
-      ),
+    const prodCard = inbox.slice(
+      inbox.indexOf('data-key="ask:prod-deploy"'),
+      inbox.indexOf('</article>', inbox.indexOf('data-key="ask:prod-deploy"')),
     );
     expect(prodCard).toContain('Give your approval in the desk session');
     expect(prodCard).not.toContain('option-btn');
-    expect(page.body).toContain(
+    expect(inbox).toContain(
       'Answer here with your passkey or in the desk session.',
     );
     expect(prodCard).not.toContain('data-ask-slug');
     // Doubled question check (#2589): question equal to title is printed once.
-    const routineCard = page.body.slice(
-      page.body.indexOf('data-key="ask:fleet-routing"'),
-      page.body.indexOf(
+    const routineCard = inbox.slice(
+      inbox.indexOf('data-key="ask:fleet-routing"'),
+      inbox.indexOf(
         '</article>',
-        page.body.indexOf('data-key="ask:fleet-routing"'),
+        inbox.indexOf('data-key="ask:fleet-routing"'),
       ),
     );
     expect(routineCard).not.toContain('<p class="question">');
@@ -431,9 +431,10 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     const page = await httpCall(t.ports.tailnet, '/', {
       headers: { Host: RP_ID, 'Tailscale-User-Login': OWNER_LOGIN },
     });
-    expect(page.body).toContain('class="answered-asks"');
-    expect(page.body).toContain('Enable fleet routing?');
-    expect(page.body).toContain('Enable now');
+    const inbox = inboxOf(page.body);
+    expect(inbox).toContain('class="sheet rows answered-asks"');
+    expect(inbox).toContain('Enable fleet routing?');
+    expect(inbox).toContain('Enable now');
 
     // Replaying the same used challenge fails and changes nothing.
     const replay = await httpCall(t.ports.tailnet, '/api/ask/answer', {
@@ -522,7 +523,9 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     const page = await httpCall(t.ports.tailnet, '/', {
       headers: t.tailnetHeaders,
     });
-    expect(page.body).toContain('The answer will be posted on issue #3819.');
+    expect(inboxOf(page.body)).toContain(
+      'The answer will be posted on issue #3819.',
+    );
     const reply = {
       ask: 'fleet-routing',
       answer: '1',
@@ -768,25 +771,20 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
       headers: { Host: `localhost:${t.ports.local}` },
     });
     expect(localPage.status).toBe(200);
+    const inbox = inboxOf(localPage.body);
     // Routine card links to configured ORIGIN, never localhost:<port>.
-    const routineCard = localPage.body.slice(
-      localPage.body.indexOf('id="ask-fleet-routing"'),
-      localPage.body.indexOf(
-        '</article>',
-        localPage.body.indexOf('id="ask-fleet-routing"'),
-      ),
+    const routineCard = inbox.slice(
+      inbox.indexOf('id="ask-fleet-routing"'),
+      inbox.indexOf('</article>', inbox.indexOf('id="ask-fleet-routing"')),
     );
     expect(routineCard).toContain(`href="${ORIGIN}/#ask-fleet-routing"`);
     expect(routineCard).toContain('Answer with your passkey');
     expect(routineCard).not.toContain('localhost');
     expect(routineCard).not.toContain('<button');
     // Approval (gated) card gets NO passkey link.
-    const gatedCard = localPage.body.slice(
-      localPage.body.indexOf('id="ask-prod-deploy"'),
-      localPage.body.indexOf(
-        '</article>',
-        localPage.body.indexOf('id="ask-prod-deploy"'),
-      ),
+    const gatedCard = inbox.slice(
+      inbox.indexOf('id="ask-prod-deploy"'),
+      inbox.indexOf('</article>', inbox.indexOf('id="ask-prod-deploy"')),
     );
     expect(gatedCard).not.toContain('ask-passkey-link');
     expect(gatedCard).not.toContain('Answer with your passkey');
@@ -924,10 +922,11 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     const page = await httpCall(t.ports.tailnet, '/', {
       headers: { Host: RP_ID, 'Tailscale-User-Login': OWNER_LOGIN },
     });
-    expect(page.body).not.toContain('data-ask-slug="fleet-routing"');
+    const inbox = inboxOf(page.body);
+    expect(inbox).not.toContain('data-ask-slug="fleet-routing"');
     const answeredRow =
       /<li class="row answered" data-key="answered:ask:fleet-routing"[\s\S]*?<\/li>/.exec(
-        page.body,
+        inbox,
       )?.[0];
     expect(answeredRow).toBeDefined();
     expect(answeredRow).toContain(`Other: ${freeText}`);

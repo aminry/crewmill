@@ -158,7 +158,6 @@ const RUNNING_STATES = new Set([
   'in-train',
 ]);
 
-
 function who(by: string | undefined) {
   if (!by) return '';
   const [role, rest] = by.split(':');

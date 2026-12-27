@@ -9,6 +9,7 @@ export const STATE_WORDS: Record<string, string> = {
   changes: 'changes asked',
   approved: 'approved',
   ready: 'ready',
+  'in-train': 'in a train',
   queued: 'queued',
   checking: 'in checks',
   checked: 'checked',

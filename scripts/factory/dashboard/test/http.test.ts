@@ -186,9 +186,17 @@ describe('the page and the API', () => {
       'truth',
       'version',
     ]);
-    expect(views.model.rail.map((lane: { label: string }) => lane.label)).toEqual(
-      ['Review', 'Approved', 'Checks', 'In a train', 'Main', 'Staging', 'Production'],
-    );
+    expect(
+      views.model.rail.map((lane: { label: string }) => lane.label),
+    ).toEqual([
+      'Review',
+      'Approved',
+      'Checks',
+      'In a train',
+      'Main',
+      'Staging',
+      'Production',
+    ]);
     expect(views.needs).toBe(3);
     const state = JSON.parse((await call('/api/state')).body);
     expect(state.v).toBe(1);

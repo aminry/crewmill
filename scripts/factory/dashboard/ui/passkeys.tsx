@@ -4,7 +4,7 @@
  * passkey and opens a factory pull request that the reviewers check.
  */
 import { useEffect, useState } from 'preact/hooks';
-import { KeyRound, X } from 'lucide-preact';
+import { KeyRound, X } from './icons.ts';
 import {
   bytesToBase64Url,
   passkeyError,
@@ -28,7 +28,9 @@ interface DeviceConfig {
 type PendingChange = Challenge & { target: Key; assertion?: Assertion };
 
 function bytesToHex(buf: ArrayBuffer) {
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return [...new Uint8Array(buf)]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 async function createPasskey(device: string, rpId: string) {
@@ -42,7 +44,10 @@ async function createPasskey(device: string, rpId: string) {
       },
       challenge: crypto.getRandomValues(new Uint8Array(32)),
       pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
-      authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' },
+      authenticatorSelection: {
+        userVerification: 'required',
+        residentKey: 'preferred',
+      },
       attestation: 'none',
       timeout: 60_000,
     },
@@ -50,7 +55,8 @@ async function createPasskey(device: string, rpId: string) {
   const spki = (
     credential?.response as AuthenticatorAttestationResponse | undefined
   )?.getPublicKey?.();
-  if (!credential || !spki) throw new Error('The browser did not return the passkey public key.');
+  if (!credential || !spki)
+    throw new Error('The browser did not return the passkey public key.');
   return {
     device,
     credential_id: bytesToBase64Url(credential.rawId),
@@ -74,8 +80,12 @@ export function PasskeysPanel({ onClose }: { onClose: () => void }) {
     void (async () => {
       setBusy(true);
       try {
-        const response = await fetch('/api/passkey/config', { cache: 'no-store' });
-        const data = (await response.json()) as DeviceConfig & { error?: string };
+        const response = await fetch('/api/passkey/config', {
+          cache: 'no-store',
+        });
+        const data = (await response.json()) as DeviceConfig & {
+          error?: string;
+        };
         if (!response.ok) throw new Error(data.error);
         setConfig(data);
         setTarget(data.devices[0]?.fingerprint ?? '');
@@ -83,7 +93,9 @@ export function PasskeysPanel({ onClose }: { onClose: () => void }) {
           setStatus('Register the first owner passkey through recovery.');
       } catch {
         setConfig(undefined);
-        setStatus('Could not load registered passkeys. Reopen this panel to try again.');
+        setStatus(
+          'Could not load registered passkeys. Reopen this panel to try again.',
+        );
       } finally {
         setBusy(false);
       }
@@ -99,7 +111,9 @@ export function PasskeysPanel({ onClose }: { onClose: () => void }) {
       if (action === 'add' || action === 'recover') {
         const name = device.trim().toLowerCase();
         if (!DEVICE_RE.test(name)) {
-          setStatus('Use lowercase letters, digits, or hyphens (e.g. iphone, mac).');
+          setStatus(
+            'Use lowercase letters, digits, or hyphens (e.g. iphone, mac).',
+          );
           return;
         }
         if (!navigator.credentials?.create) {
@@ -125,7 +139,10 @@ export function PasskeysPanel({ onClose }: { onClose: () => void }) {
       } else {
         change = { action, fingerprint: target, reason };
       }
-      const result = await postJson<PendingChange>('/api/passkey/change', change);
+      const result = await postJson<PendingChange>(
+        '/api/passkey/change',
+        change,
+      );
       if (!result.ok) {
         setStatus(result.data.error || 'Could not prepare the device change.');
         return;
@@ -141,7 +158,11 @@ export function PasskeysPanel({ onClose }: { onClose: () => void }) {
       setStatus(`${verb} ${key.device} · ${key.groupedFingerprint}`);
     } catch (err) {
       setStatus(
-        passkeyError(err, 'Passkey creation was cancelled.', 'Could not prepare the device change.'),
+        passkeyError(
+          err,
+          'Passkey creation was cancelled.',
+          'Could not prepare the device change.',
+        ),
       );
     } finally {
       setBusy(false);
@@ -186,7 +207,12 @@ export function PasskeysPanel({ onClose }: { onClose: () => void }) {
       <div class="panel-head">
         <KeyRound aria-hidden="true" />
         <h2>Owner passkeys</h2>
-        <button type="button" class="quiet" aria-label="Close" onClick={onClose}>
+        <button
+          type="button"
+          class="quiet"
+          aria-label="Close"
+          onClick={onClose}
+        >
           <X aria-hidden="true" />
         </button>
       </div>
@@ -247,11 +273,15 @@ export function PasskeysPanel({ onClose }: { onClose: () => void }) {
           </label>
           {reason === 'compromised' ? (
             <p class="pen">
-              Compromise invalidates all answers from this passkey and reopens affected
-              decisions.
+              Compromise invalidates all answers from this passkey and reopens
+              affected decisions.
             </p>
           ) : null}
-          <button type="button" disabled={removeOff} onClick={() => void prepare('remove')}>
+          <button
+            type="button"
+            disabled={removeOff}
+            onClick={() => void prepare('remove')}
+          >
             Remove a device
           </button>
         </section>
@@ -259,8 +289,15 @@ export function PasskeysPanel({ onClose }: { onClose: () => void }) {
           {status}
         </p>
         {pending ? (
-          <button type="button" class="primary" disabled={busy} onClick={() => void submit()}>
-            {pending.assertion ? 'Retry submission' : 'Confirm with a registered passkey'}
+          <button
+            type="button"
+            class="primary"
+            disabled={busy}
+            onClick={() => void submit()}
+          >
+            {pending.assertion
+              ? 'Retry submission'
+              : 'Confirm with a registered passkey'}
           </button>
         ) : null}
         {prUrl ? (
@@ -271,8 +308,8 @@ export function PasskeysPanel({ onClose }: { onClose: () => void }) {
         <details>
           <summary>Lost all registered passkeys?</summary>
           <p>
-            Enter a device name above and download a public recovery entry for a manually
-            reviewed pull request.
+            Enter a device name above and download a public recovery entry for a
+            manually reviewed pull request.
           </p>
           <button
             type="button"

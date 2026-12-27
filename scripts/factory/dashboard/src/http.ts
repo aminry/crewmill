@@ -223,18 +223,19 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   const assetVersion = options.bundle.version;
   const tag = (body: Buffer) =>
     `"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`;
-  const appFiles: Record<string, { body: Buffer; etag: string; type: string }> = {
-    '/assets/app.js': {
-      body: options.bundle.js,
-      etag: tag(options.bundle.js),
-      type: 'text/javascript; charset=utf-8',
-    },
-    '/assets/app.css': {
-      body: options.bundle.css,
-      etag: tag(options.bundle.css),
-      type: 'text/css; charset=utf-8',
-    },
-  };
+  const appFiles: Record<string, { body: Buffer; etag: string; type: string }> =
+    {
+      '/assets/app.js': {
+        body: options.bundle.js,
+        etag: tag(options.bundle.js),
+        type: 'text/javascript; charset=utf-8',
+      },
+      '/assets/app.css': {
+        body: options.bundle.css,
+        etag: tag(options.bundle.css),
+        type: 'text/css; charset=utf-8',
+      },
+    };
 
   const streams = new Map<
     ServerResponse,
@@ -283,7 +284,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   }
 
   /** The page's settings on this listener. */
-  function pageConfig(listener: Listener, project: DashboardProject): PageConfig {
+  function pageConfig(
+    listener: Listener,
+    project: DashboardProject,
+  ): PageConfig {
     const origin = project.chat?.origin ?? project.store.options.tailnetOrigin;
     return {
       name: DASHBOARD_NAME,
@@ -297,7 +301,8 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             },
           }
         : {}),
-      passkeys: interactiveFor(listener, project) && Boolean(options.ownerDevices),
+      passkeys:
+        interactiveFor(listener, project) && Boolean(options.ownerDevices),
       listener,
       ...(origin ? { tailnetOrigin: origin } : {}),
     };
@@ -591,7 +596,14 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         res.end();
         return;
       }
-      send(res, 200, app.type, app.body, { ETag: app.etag, 'Cache-Control': 'no-cache' }, head);
+      send(
+        res,
+        200,
+        app.type,
+        app.body,
+        { ETag: app.etag, 'Cache-Control': 'no-cache' },
+        head,
+      );
       return;
     }
     const fixed = STATIC[path];
@@ -646,7 +658,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           200,
           'text/html; charset=utf-8',
           renderShell(
-            { config: pageConfig(listener, project!), views: viewsFor(listener, project!) },
+            {
+              config: pageConfig(listener, project!),
+              views: viewsFor(listener, project!),
+            },
             assetVersion,
           ),
           noStore,
@@ -683,7 +698,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           200,
           'text/html; charset=utf-8',
           renderShell(
-            { config: pageConfig(listener, project!), views: viewsFor(listener, project!) },
+            {
+              config: pageConfig(listener, project!),
+              views: viewsFor(listener, project!),
+            },
             assetVersion,
           ),
           noStore,
@@ -744,9 +762,20 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         return;
       }
       case '/api/task': {
-        const n = prNumber(new URL(req.url ?? '/', 'http://dashboard.example').searchParams.get('subject') ?? '');
+        const n = prNumber(
+          new URL(req.url ?? '/', 'http://dashboard.example').searchParams.get(
+            'subject',
+          ) ?? '',
+        );
         if (n === null) {
-          send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ error: 'Name a pull request as pr:N.' }), noStore, head);
+          send(
+            res,
+            400,
+            'application/json; charset=utf-8',
+            JSON.stringify({ error: 'Name a pull request as pr:N.' }),
+            noStore,
+            head,
+          );
           return;
         }
         void serveTask(project!, n, res, head);
@@ -1006,12 +1035,35 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         store.options.repository ?? store.state?.repository,
       );
       if (!timeline) {
-        send(res, 404, 'application/json; charset=utf-8', JSON.stringify({ error: `Nothing is recorded on #${n}.` }), noStore, head);
+        send(
+          res,
+          404,
+          'application/json; charset=utf-8',
+          JSON.stringify({ error: `Nothing is recorded on #${n}.` }),
+          noStore,
+          head,
+        );
         return;
       }
-      send(res, 200, 'application/json; charset=utf-8', JSON.stringify(timeline), noStore, head);
+      send(
+        res,
+        200,
+        'application/json; charset=utf-8',
+        JSON.stringify(timeline),
+        noStore,
+        head,
+      );
     } catch {
-      send(res, 503, 'application/json; charset=utf-8', JSON.stringify({ error: 'The event log could not be read. Try again.' }), noStore, head);
+      send(
+        res,
+        503,
+        'application/json; charset=utf-8',
+        JSON.stringify({
+          error: 'The event log could not be read. Try again.',
+        }),
+        noStore,
+        head,
+      );
     }
   }
 

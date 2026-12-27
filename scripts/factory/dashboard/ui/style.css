@@ -891,15 +891,12 @@ h1 {
   gap: 8px;
 }
 .ticket .ref {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
   color: var(--muted);
-  font: 600 12px/1 var(--ui);
+  font-weight: 600;
 }
-.ticket .ref svg.lucide {
-  width: 14px;
-  height: 14px;
+.ticket svg.ref {
+  width: 15px;
+  height: 15px;
 }
 .ticket .name {
   font-weight: 650;
@@ -951,6 +948,11 @@ h1 {
 .ticket .members {
   display: flex;
   flex-wrap: wrap;
+  gap: 4px;
+}
+.ticket .members .last {
+  display: inline-flex;
+  align-items: center;
   gap: 4px;
 }
 .member {

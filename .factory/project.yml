@@ -67,7 +67,7 @@ review:
       flags: ''
     - source: ^scripts\/factory\/dashboard\/src\/(?:format|model|types)\.ts$
       flags: ''
-    - source: ^scripts\/factory\/dashboard\/public\/(?:dashboard\.css|icon[\w-]*\.png)$
+    - source: ^scripts\/factory\/dashboard\/(?:public\/icon[\w-]*\.png|ui\/[\w-]+\.css)$
       flags: ''
   # No script parses these, but every session here loads them as its rules
   # (CLAUDE.md imports AGENTS.md), so a change to them needs G6 as code does.

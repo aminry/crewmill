@@ -100,7 +100,10 @@ export function Section({
   class?: string;
 }) {
   return (
-    <section class={`block${className ? ` ${className}` : ''}`} aria-labelledby={id}>
+    <section
+      class={`block${className ? ` ${className}` : ''}`}
+      aria-labelledby={id}
+    >
       <header class="block-head">
         <h2 id={id}>{title}</h2>
         {aside ? <span class="aside">{aside}</span> : null}
@@ -154,7 +157,9 @@ export function Chip({
   children: ComponentChildren;
   class?: string;
 }) {
-  return <span class={`chip${className ? ` ${className}` : ''}`}>{children}</span>;
+  return (
+    <span class={`chip${className ? ` ${className}` : ''}`}>{children}</span>
+  );
 }
 
 export function Empty({ children }: { children: ComponentChildren }) {

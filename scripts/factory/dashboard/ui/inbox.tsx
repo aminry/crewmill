@@ -4,7 +4,7 @@
  * day. On the tailnet page an ask is answered here with the owner's passkey.
  */
 import { useState } from 'preact/hooks';
-import { ArrowUpRight, Check, Fingerprint } from 'lucide-preact';
+import { ArrowUpRight, Check, Fingerprint } from './icons.ts';
 import { longDate, seattleTime } from '../src/format.ts';
 import type { AnsweredAskView, Model } from '../src/model.ts';
 import { trainName } from '../../train-name.ts';
@@ -110,7 +110,9 @@ export function Truth({ note }: { note: TruthNote | null }) {
         <div>{body}</div>
       </div>
     );
-  return <div class={note.tone === 'ok' ? 'truth-ok' : 'truth-plain'}>{body}</div>;
+  return (
+    <div class={note.tone === 'ok' ? 'truth-ok' : 'truth-plain'}>{body}</div>
+  );
 }
 
 type Pending = { answer: string; label: string; text?: string };
@@ -216,8 +218,11 @@ export function AskCardView({
               <button
                 type="button"
                 class="option-btn"
+                data-option-id={option.id}
                 disabled={busy}
-                onClick={() => review({ answer: option.id, label: option.label })}
+                onClick={() =>
+                  review({ answer: option.id, label: option.label })
+                }
               >
                 {body}
               </button>
@@ -232,10 +237,10 @@ export function AskCardView({
 
   let answer;
   if (ask.gated) {
-    // G6 condition 6: approval-class asks never get an answer control.
+    // G6 condition 6: approval-class asks never get an answer control, and
+    // list no options: the approval is given in the desk session.
     answer = (
       <>
-        {options}
         <IssueNote issue={ask.issue} />
         <p class="gate-note">
           <b>{ask.gated}.</b> Give your approval in the desk session.
@@ -248,7 +253,9 @@ export function AskCardView({
         <p class="ask-confirm-summary">
           Confirm your answer: <strong>{pending.label}</strong>
         </p>
-        {note.trim() ? <p class="ask-confirm-note">Note: {note.trim()}</p> : null}
+        {note.trim() ? (
+          <p class="ask-confirm-note">Note: {note.trim()}</p>
+        ) : null}
         <div class="actions">
           <button
             type="button"
@@ -274,7 +281,7 @@ export function AskCardView({
     );
   } else if (live) {
     answer = (
-      <div class="ask-controls">
+      <div class="ask-controls" data-ask-slug={ask.slug}>
         {ask.answerKind === 'choice' ? options : null}
         {ask.answerKind === 'choice' && ask.options.length ? (
           <div class="field">
@@ -364,10 +371,13 @@ export function AskCardView({
             </button>
           </div>
         ) : null}
+        <label class="sr-only" for={`ask-note-${ask.slug}`}>
+          Optional note
+        </label>
         <input
           type="text"
+          id={`ask-note-${ask.slug}`}
           class="ask-note"
-          aria-label="Optional note"
           maxLength={500}
           placeholder="Optional note (signed with your answer)"
           autoComplete="off"
@@ -382,7 +392,11 @@ export function AskCardView({
       <>
         {options}
         {ask.tailnetUrl ? (
-          <a class="button primary" href={ask.tailnetUrl} rel="noopener noreferrer">
+          <a
+            class="button primary"
+            href={ask.tailnetUrl}
+            rel="noopener noreferrer"
+          >
             <Fingerprint aria-hidden="true" />
             Answer with your passkey
           </a>
@@ -414,7 +428,10 @@ export function AskCardView({
       {ask.bodyHtml ? (
         // The server's safe Markdown renderer: every source character escaped,
         // links only to https://github.com/ (src/markdown.ts).
-        <div class="ask-body" dangerouslySetInnerHTML={{ __html: ask.bodyHtml }} />
+        <div
+          class="ask-body"
+          dangerouslySetInnerHTML={{ __html: ask.bodyHtml }}
+        />
       ) : null}
       {answer}
       {ask.gated ? null : <IssueNote issue={ask.issue} />}
@@ -460,12 +477,18 @@ function Answered({ items }: { items: AnsweredAskView[] }) {
   if (!items.length) return null;
   return (
     <Section id="answered" title="Answered" aside="last day">
-      <ul class="sheet rows">
+      <ul class="sheet rows answered-asks">
         {items.map((item) => (
-          <li class="row" key={`answered:${item.key}`} data-key={`answered:${item.key}`}>
+          <li
+            class="row answered"
+            key={`answered:${item.key}`}
+            data-key={`answered:${item.key}`}
+          >
             <div class="when">
               {item.answeredAt ? (
-                <time dateTime={item.answeredAt}>{seattleTime(item.answeredAt)}</time>
+                <time dateTime={item.answeredAt}>
+                  {seattleTime(item.answeredAt)}
+                </time>
               ) : null}
               <small>
                 <Ago iso={item.answeredAt} />
@@ -532,7 +555,11 @@ export function InboxView({ views }: { views: ViewData }) {
         {views.asks.length ? (
           <div class="asks">
             {views.asks.map((ask) => (
-              <AskCardView key={ask.key} ask={ask} interactive={views.interactive} />
+              <AskCardView
+                key={ask.key}
+                ask={ask}
+                interactive={views.interactive}
+              />
             ))}
           </div>
         ) : (

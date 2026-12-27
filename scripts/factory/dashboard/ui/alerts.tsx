@@ -5,7 +5,7 @@
  * so there the bell explains how.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { Bell, BellOff, BellRing } from 'lucide-preact';
+import { Bell, BellOff, BellRing } from './icons.ts';
 
 type State = 'hidden' | 'on' | 'off' | 'blocked' | 'install';
 
@@ -58,12 +58,16 @@ export function AlertsButton() {
       try {
         const response = await fetch('/api/push/key', { cache: 'no-store' });
         if (!response.ok) return; // Alerts are off on this server.
-        ctx.current.publicKey = ((await response.json()) as { publicKey: string }).publicKey;
+        ctx.current.publicKey = (
+          (await response.json()) as { publicKey: string }
+        ).publicKey;
       } catch {
         return;
       }
       const supported =
-        'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+        'serviceWorker' in navigator &&
+        'PushManager' in window &&
+        'Notification' in window;
       if (!supported) {
         // On an iPhone, a page gets push only once it is on the Home Screen.
         if (/iPhone|iPad/.test(navigator.userAgent)) setState('install');
@@ -71,7 +75,8 @@ export function AlertsButton() {
       }
       const registration = await navigator.serviceWorker.register('/sw.js');
       ctx.current.registration = registration;
-      ctx.current.subscription = await registration.pushManager.getSubscription();
+      ctx.current.subscription =
+        await registration.pushManager.getSubscription();
       setState(current());
     })();
   }, []);
@@ -87,7 +92,9 @@ export function AlertsButton() {
     try {
       const subscription = ctx.current.subscription;
       if (subscription) {
-        await post('/api/push/unsubscribe', { endpoint: subscription.endpoint });
+        await post('/api/push/unsubscribe', {
+          endpoint: subscription.endpoint,
+        });
         await subscription.unsubscribe();
         ctx.current.subscription = null;
       } else if (Notification.permission !== 'denied') {
@@ -102,7 +109,8 @@ export function AlertsButton() {
       }
     } catch {
       // Left as it was; the button shows the real state below.
-      ctx.current.subscription = await registration.pushManager.getSubscription();
+      ctx.current.subscription =
+        await registration.pushManager.getSubscription();
     } finally {
       setBusy(false);
       setState(current());
@@ -128,8 +136,8 @@ export function AlertsButton() {
       </button>
       {state === 'install' ? (
         <div ref={hint} class="popover" popover="auto">
-          To get alerts on this iPhone, tap Share, then Add to Home Screen, and open the
-          dashboard from there.
+          To get alerts on this iPhone, tap Share, then Add to Home Screen, and
+          open the dashboard from there.
         </div>
       ) : null}
     </>

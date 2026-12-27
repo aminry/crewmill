@@ -7,7 +7,11 @@
     "jsx": "react-jsx",
     "jsxImportSource": "preact"
   },
-  "include": [".factory/*.test.ts", "scripts/**/*.ts",
-    "scripts/**/*.tsx", "vitest.config.ts"],
+  "include": [
+    ".factory/*.test.ts",
+    "scripts/**/*.ts",
+    "scripts/**/*.tsx",
+    "vitest.config.ts"
+  ],
   "exclude": ["scripts/factory/contract"]
 }

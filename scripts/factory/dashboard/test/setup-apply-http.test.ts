@@ -18,6 +18,8 @@ import { SETUP_PLAN } from './fixtures/setup-plan.ts';
 import { NOW } from './fixtures/tonight.ts';
 import { makeAssertion, makeKey, ORIGIN } from './passkey-fixture.ts';
 import { bundle } from './bundle.ts';
+import { setupHtml } from './page.tsx';
+import type { SetupPayload } from '../ui/setup-data.ts';
 
 const here = import.meta.dirname;
 const OWNER = 'owner@example.com';
@@ -135,11 +137,13 @@ function call(
   });
 }
 
-const view = async (tailnet = true) =>
-  JSON.parse((await call('/api/setup', { tailnet })).body) as {
-    state: string;
-    html: string;
-  };
+/** What `/api/setup` answers, and the setup view the page renders from it. */
+const view = async (tailnet = true) => {
+  const payload = JSON.parse(
+    (await call('/api/setup', { tailnet })).body,
+  ) as SetupPayload;
+  return { state: payload.state, html: setupHtml(payload, tailnet) };
+};
 
 /** The challenge, then the owner's passkey answer to it, through the routes. */
 async function applyThroughRoutes(digest = DIGEST) {
@@ -165,23 +169,22 @@ async function applyThroughRoutes(digest = DIGEST) {
 describe('Apply on the setup page', () => {
   test('the tailnet page offers Apply for a step with changes; this Mac’s page only says where it is', async () => {
     await start({ code: 0, stdout: '', stderr: '' });
-    const tailnet = await call('/setup');
-    expect(tailnet.status).toBe(200);
-    expect(tailnet.body).toContain(
-      `<button type="button" class="setup-apply" data-step="github-settings" data-digest="${DIGEST}">Apply</button>`,
+    expect((await call('/setup')).status).toBe(200);
+    const tailnet = (await view()).html;
+    expect(tailnet).toContain(
+      `<button type="button" class="primary setup-apply" data-step="github-settings" data-digest="${DIGEST}">`,
     );
     // Steps with nothing to change or open questions have nothing to apply.
-    expect(tailnet.body.match(/class="setup-apply"/g)).toHaveLength(1);
-    expect(tailnet.body).toContain(
+    expect(tailnet.match(/class="primary setup-apply"/g)).toHaveLength(1);
+    expect(tailnet).toContain(
       'Apply makes one step’s changes with your passkey',
     );
-    const local = await call('/setup', { tailnet: false });
-    expect(local.body).not.toContain('class="setup-apply"');
-    expect(local.body).toContain(
+    expect((await call('/setup', { tailnet: false })).status).toBe(200);
+    const local = (await view(false)).html;
+    expect(local).not.toContain('class="primary setup-apply"');
+    expect(local).toContain(
       'Apply this step from the dashboard on the tailnet, with the owner’s passkey',
     );
-    const script = await call('/assets/webauthn.js');
-    expect(script.status).toBe(200);
   });
 
   test('a valid passkey on the shown digest runs that step, and the page shows the outcome', async () => {
@@ -261,7 +264,7 @@ describe('Apply on the setup page', () => {
     const { html } = await view();
     expect(html).toContain('class="setup-result" data-outcome="failed"');
     expect(html).toContain(
-      'setup: stopped at github-settings: &lt;img src=x onerror=alert(1)&gt; failed',
+      'setup: stopped at github-settings: &lt;img src=x onerror=alert(1)> failed',
     );
     expect(html).not.toContain('<img');
     // The output of a failure is open, so the owner sees why at once.
@@ -305,7 +308,7 @@ describe('Apply on the setup page', () => {
     const during = await view();
     expect(during.state).toBe('applying');
     expect(during.html).toContain('Applying plan');
-    expect(during.html).not.toContain('class="setup-apply"');
+    expect(during.html).not.toContain('class="primary setup-apply"');
     finish({ code: 0, stdout: '', stderr: '' });
     await started.apply.settled();
   });

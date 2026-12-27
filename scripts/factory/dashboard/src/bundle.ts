@@ -3,8 +3,13 @@
  * server starts: the release ships the sources, so there is no built file to
  * go stale or to forget in a package. esbuild keeps only the Preact runtime,
  * the icons the components import and the components themselves.
+ *
+ * It is esbuild's WebAssembly build: the same bundler with no native binary
+ * and no install script, so an install that runs no scripts (an installation's
+ * `pnpm install --ignore-scripts`, or a package manager that refuses
+ * dependencies' build scripts) has a working bundler on any platform.
  */
-import { build } from 'esbuild';
+import { build } from 'esbuild-wasm';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 

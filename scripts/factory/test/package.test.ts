@@ -106,7 +106,10 @@ describe('the tarball', () => {
       'scripts/factory/update.sh',
       'scripts/factory/setup/plan.schema.json',
       'scripts/factory/project.schema.json',
-      'scripts/factory/dashboard/public/client.js',
+      // The app's sources: the dashboard bundles them when it starts.
+      'scripts/factory/dashboard/ui/main.tsx',
+      'scripts/factory/dashboard/ui/style.css',
+      'scripts/factory/dashboard/src/bundle.ts',
     ])
       expect(files).toContain(needed);
     const refused = files.filter(
@@ -114,7 +117,7 @@ describe('the tarball', () => {
         /(^|\/)(test|tests|fixtures|testing|node_modules|\.factory)\//.test(
           file,
         ) ||
-        /\.test\.ts$|(^|\/)test_[^/]*\.py$/.test(file) ||
+        /\.test\.tsx?$|(^|\/)test_[^/]*\.py$/.test(file) ||
         file.startsWith('scripts/factory/example-project/') ||
         file.startsWith('scripts/factory/contract/') ||
         /^scripts\/factory\/dashboard\/(check[^/]*|fixture)\.ts$/.test(file) ||

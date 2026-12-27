@@ -145,6 +145,7 @@
 }
 .setup-step-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 16px 24px 20px;
 }
@@ -240,6 +241,9 @@
   min-width: 0;
 }
 .setup-changes summary {
+  /* A long heading wraps under its own first word, not under the marker. */
+  padding-left: 15px;
+  text-indent: -15px;
   cursor: pointer;
 }
 .setup-changes summary::marker {
@@ -249,7 +253,7 @@
   color: var(--accent);
 }
 .setup-heading {
-  padding-left: 18px;
+  padding-left: 15px;
 }
 .setup-approval {
   margin-top: 6px;
@@ -312,6 +316,7 @@
   overflow-wrap: anywhere;
 }
 .setup-result {
+  min-width: 0;
   margin-top: 10px;
   padding: 10px 14px;
   border-radius: var(--radius-sm);
@@ -359,8 +364,5 @@
   }
   .setup-question {
     padding: 10px 12px;
-  }
-  .setup-question-head {
-    flex-wrap: wrap;
   }
 }

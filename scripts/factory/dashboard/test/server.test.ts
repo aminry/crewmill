@@ -15,7 +15,7 @@ import { fixtureGit, projectFixture } from '../../test/project-fixture.ts';
 
 const root = join(import.meta.dirname, '../../../..');
 const entry = 'scripts/factory/dashboard/server.ts';
-const css = 'scripts/factory/dashboard/public/dashboard.css';
+const css = 'scripts/factory/dashboard/ui/style.css';
 
 test('keeps serving through product landings and exits for a new factory release', async () => {
   const home = realpathSync(testTempDir('dashboard-release-'));
@@ -125,15 +125,17 @@ process.on('message', () => {
 
     const next = join(home, 'app-release.changed0');
     cpSync(initial, next, { recursive: true, verbatimSymlinks: true });
-    const marker = '/* updated factory release */';
-    appendFileSync(join(next, css), `\n${marker}\n`);
+    // A rule, since the bundle drops comments when it minifies.
+    const marker = '.updated-factory-release';
+    appendFileSync(join(next, css), `\n${marker} { order: 1; }\n`);
     fixtureGit(next, 'commit', '--quiet', '-am', 'Update factory assets');
     publish(next);
     await dashboard.poll();
     await dashboard.expectCleanExit();
 
     const restarted = await start();
-    expect(await restarted.get('assets/dashboard.css')).toContain(marker);
+    // The restarted server built its bundle from the new release.
+    expect(await restarted.get('assets/app.css')).toContain(marker);
     const repair = join(home, 'app-release.repair00');
     cpSync(next, repair, { recursive: true, verbatimSymlinks: true });
     expect(fixtureGit(repair, 'rev-parse', 'HEAD')).toBe(

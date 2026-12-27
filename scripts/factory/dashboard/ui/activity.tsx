@@ -39,7 +39,8 @@ export function Incidents({ incidents }: { incidents: IncidentView[] }) {
             <Mark kind={fixed ? 'done' : 'wrong'} />
             <div>
               <h3>{incident.title}</h3>
-              {incident.summary && !repeats(incident.summary, incident.title) ? (
+              {incident.summary &&
+              !repeats(incident.summary, incident.title) ? (
                 <p>{incident.summary}</p>
               ) : null}
               <div class={`note${fixed ? '' : ' pen'}`}>
@@ -67,7 +68,11 @@ export function Incidents({ incidents }: { incidents: IncidentView[] }) {
 
 function Line({ line, open }: { line: LogLine; open: OpenTask }) {
   const clock = useClock();
-  const title = line.highlight ? <span class="hl">{line.title}</span> : line.title;
+  const title = line.highlight ? (
+    <span class="hl">{line.title}</span>
+  ) : (
+    line.title
+  );
   const text = (
     <>
       {line.lead ? `${line.lead} ` : ''}
@@ -109,7 +114,13 @@ function Line({ line, open }: { line: LogLine; open: OpenTask }) {
   );
 }
 
-export function ActivityView({ views, open }: { views: ViewData; open: OpenTask }) {
+export function ActivityView({
+  views,
+  open,
+}: {
+  views: ViewData;
+  open: OpenTask;
+}) {
   return (
     <div class="view-activity">
       <PageHead title="Activity" />
@@ -117,7 +128,9 @@ export function ActivityView({ views, open }: { views: ViewData; open: OpenTask 
         <Section id="stream" title="Live" aside="newest first">
           <ol class="sheet stream" aria-live="polite">
             {views.log.length ? (
-              views.log.map((line) => <Line key={line.key} line={line} open={open} />)
+              views.log.map((line) => (
+                <Line key={line.key} line={line} open={open} />
+              ))
             ) : (
               <li class="empty">No events yet.</li>
             )}

@@ -54,7 +54,9 @@ export function useLive(initial: ViewData): Live {
 
     async function poll() {
       try {
-        const response = await fetch(withProject('/api/views'), { cache: 'no-store' });
+        const response = await fetch(withProject('/api/views'), {
+          cache: 'no-store',
+        });
         if (!response.ok) throw new Error(String(response.status));
         apply(await response.json());
         return true;
@@ -80,7 +82,8 @@ export function useLive(initial: ViewData): Live {
         setConnected(false);
         // The browser retries an interrupted stream by itself; one it closed
         // (a refused or failed response) is reopened here.
-        if (stream?.readyState === EventSource.CLOSED) retry = setTimeout(connect, 5000);
+        if (stream?.readyState === EventSource.CLOSED)
+          retry = setTimeout(connect, 5000);
       });
     }
 

@@ -13,7 +13,7 @@
 import './setup.css';
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { Fingerprint, RefreshCw } from 'lucide-preact';
+import { Fingerprint, RefreshCw } from './icons.ts';
 import {
   postJson,
   requestAssertion,

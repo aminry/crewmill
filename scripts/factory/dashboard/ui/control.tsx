@@ -5,7 +5,7 @@
  * runs. A pull request's card opens its timeline.
  */
 import type { ComponentChildren } from 'preact';
-import { Clock3, GitPullRequest, Server } from 'lucide-preact';
+import { Clock3, GitPullRequest, Server } from './icons.ts';
 import { age } from '../src/format.ts';
 import type { Model, PrView, Ticket, TrainView } from '../src/model.ts';
 import { trainName } from '../../train-name.ts';
@@ -53,7 +53,10 @@ export function LandedMembers({ list }: { list: number[] }) {
   return (
     <>
       {members(list.slice(0, PHONE_MEMBERS_SHOWN))}
-      <span class="members-rest"> {members(list.slice(PHONE_MEMBERS_SHOWN))}</span>
+      <span class="members-rest">
+        {' '}
+        {members(list.slice(PHONE_MEMBERS_SHOWN))}
+      </span>
       <span class="members-more"> +{list.length - PHONE_MEMBERS_SHOWN}</span>
     </>
   );
@@ -84,7 +87,11 @@ const GATE_WRONG = new Set(['failed', 'blocked-budget']);
  * A gate's result in words; a run that never reached the gate says so, and so
  * does one that is no release gate (the release command would refuse it).
  */
-function gateWord(gate: { state: string; confirmed?: boolean; ordinary?: boolean }) {
+function gateWord(gate: {
+  state: string;
+  confirmed?: boolean;
+  ordinary?: boolean;
+}) {
   if (gate.ordinary && gate.state !== 'running')
     return `${gate.state === 'passed' ? 'hosted tests passed' : 'failed'}, not a release gate`;
   if (gate.state === 'failed' && gate.confirmed === false)
@@ -165,7 +172,7 @@ function TrainRow({ train }: { train: TrainView }) {
   return (
     <Row
       rowKey={train.key}
-      when={train.eta ? <ClockOnly iso={train.eta} /> : '—'}
+      when={train.eta ? <ClockOnly iso={train.eta} /> : '-'}
       sub={train.eta ? <Until iso={train.eta} /> : stateWord(train.state)}
       mark="running"
       title={trainTitle(train)}
@@ -188,7 +195,9 @@ function TrainRow({ train }: { train: TrainView }) {
 /** What lands next and when: open trains, timed pull requests, the held. */
 export function LandingNext({ model, open }: { model: Model; open: OpenTask }) {
   const rows = [
-    ...model.openTrains.map((train) => <TrainRow key={train.key} train={train} />),
+    ...model.openTrains.map((train) => (
+      <TrainRow key={train.key} train={train} />
+    )),
     // A blocked PR is listed once, under Held, even if it has a landing time.
     ...model.queue
       .filter((pr) => pr.eta && pr.state !== 'blocked')
@@ -222,7 +231,11 @@ export function LandingNext({ model, open }: { model: Model; open: OpenTask }) {
   ];
   return (
     <ul class="sheet rows">
-      {rows.length ? rows : <li class="empty">Nothing is on its way right now.</li>}
+      {rows.length ? (
+        rows
+      ) : (
+        <li class="empty">Nothing is on its way right now.</li>
+      )}
     </ul>
   );
 }
@@ -253,7 +266,9 @@ function Landed({ model }: { model: Model }) {
           title={trainLabel(train)}
           // A pull request's own landing already says its number.
           detail={
-            train.n.startsWith('pr-') ? undefined : <LandedMembers list={train.members} />
+            train.n.startsWith('pr-') ? undefined : (
+              <LandedMembers list={train.members} />
+            )
           }
           tail={train.sha ? <Chip class="mono">{sha8(train.sha)}</Chip> : null}
         />
@@ -271,7 +286,9 @@ function SmokeLine({ model }: { model: Model }) {
   if (smoke)
     return (
       <>
-        <span class={smoke.state !== 'passed' ? 'pen' : ''}>Smoke {smoke.state}</span>{' '}
+        <span class={smoke.state !== 'passed' ? 'pen' : ''}>
+          Smoke {smoke.state}
+        </span>{' '}
         <Ago iso={smoke.at} />
       </>
     );
@@ -292,7 +309,9 @@ export function ProductionCard({ model }: { model: Model }) {
       </div>
     );
   const smoke = <SmokeLine model={model} />;
-  const hasSmoke = Boolean(model.smoke || prod?.smoke || model.environments.smoke);
+  const hasSmoke = Boolean(
+    model.smoke || prod?.smoke || model.environments.smoke,
+  );
   const trains = prod?.trains.length
     ? `${prod.trains.length === 1 ? 'train' : 'trains'} ${prod.trains.join(', ')}`
     : '';
@@ -346,7 +365,9 @@ export function ProductionCard({ model }: { model: Model }) {
                 Gate on <span class="mono">{sha8(staging.sha)}</span>
               </span>
               {staging.gate ? (
-                <span class={GATE_WRONG.has(staging.gate.state) ? 'pen' : 'muted'}>
+                <span
+                  class={GATE_WRONG.has(staging.gate.state) ? 'pen' : 'muted'}
+                >
                   {gateWord(staging.gate)}
                 </span>
               ) : (
@@ -380,16 +401,16 @@ function TicketCard({ item, open }: { item: Ticket; open: OpenTask }) {
             onClick={() => open(pr.key)}
           />
           <div class="top">
-            <span class="ref">
-              <GitPullRequest aria-hidden="true" />#{pr.n}
-            </span>
+            <GitPullRequest aria-hidden="true" class="ref" />
             {pr.draft ? (
               <span class="badge">draft</span>
             ) : pr.queue ? (
               <span class="badge">{pr.queue}</span>
             ) : null}
           </div>
-          <b class="name">{pr.title}</b>
+          <b class="name">
+            <span class="ref">#{pr.n}</span> {pr.title}
+          </b>
           <div class="meta">
             <span class="role">{pr.role}</span>
             {pr.eta && !blocked ? (
@@ -441,20 +462,33 @@ function TicketCard({ item, open }: { item: Ticket; open: OpenTask }) {
           </div>
           {!landed && shown.length ? (
             <div class="members">
-              {shown.map((n) => (
-                <button
-                  type="button"
-                  class="member"
-                  key={n}
-                  onClick={() => open(`pr:${n}`)}
-                >
-                  #{n}
-                </button>
-              ))}
-              {more > 0 ? <Chip>+{more}</Chip> : null}
+              {shown.map((n, i) => {
+                const member = (
+                  <button
+                    type="button"
+                    class="member"
+                    key={n}
+                    onClick={() => open(`pr:${n}`)}
+                  >
+                    #{n}
+                  </button>
+                );
+                // The count stays beside the last member shown: one flex
+                // item, so it never wraps onto a line of its own.
+                return more > 0 && i === shown.length - 1 ? (
+                  <span class="last" key={n}>
+                    {member}
+                    <Chip>+{more}</Chip>
+                  </span>
+                ) : (
+                  member
+                );
+              })}
             </div>
           ) : null}
-          {train.state === 'red' ? <p class="reason">{redWord(train)}</p> : null}
+          {train.state === 'red' ? (
+            <p class="reason">{redWord(train)}</p>
+          ) : null}
         </li>
       );
     }
@@ -531,7 +565,9 @@ function TicketCard({ item, open }: { item: Ticket; open: OpenTask }) {
           <b class="name mono">{sha8(deploy.sha)}</b>
           <div class="meta">
             <span>
-              {deploy.id === 'production' ? 'Not in the ledger' : `Deploy ${deploy.id}`}
+              {deploy.id === 'production'
+                ? 'Not in the ledger'
+                : `Deploy ${deploy.id}`}
             </span>
             <span>
               <At iso={deploy.at} />
@@ -552,7 +588,10 @@ function TicketCard({ item, open }: { item: Ticket; open: OpenTask }) {
 
 /** A station's count: its tickets, and what its "+N more" stands for. */
 const stationCount = (tickets: Ticket[]) =>
-  tickets.reduce((sum, item) => sum + (item.type === 'more' ? item.count : 1), 0);
+  tickets.reduce(
+    (sum, item) => sum + (item.type === 'more' ? item.count : 1),
+    0,
+  );
 
 export function Lanes({ model, open }: { model: Model; open: OpenTask }) {
   return (
@@ -579,9 +618,17 @@ export function Lanes({ model, open }: { model: Model; open: OpenTask }) {
   );
 }
 
-export function ControlView({ views, open }: { views: ViewData; open: OpenTask }) {
+export function ControlView({
+  views,
+  open,
+}: {
+  views: ViewData;
+  open: OpenTask;
+}) {
   const model = views.model!;
-  const next = model.openTrains.find((train) => train.eta && train.state !== 'red');
+  const next = model.openTrains.find(
+    (train) => train.eta && train.state !== 'red',
+  );
   return (
     <div class="view-control">
       <PageHead title="Control room">

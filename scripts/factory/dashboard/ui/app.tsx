@@ -9,7 +9,13 @@
  * work), the setup page by its path (`/setup`), a pull request's timeline by
  * `#pr-N`, and an ask's card by `#ask-<slug>`.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'preact/hooks';
 import {
   Activity,
   Command,
@@ -25,7 +31,7 @@ import {
   Sun,
   X,
   type LucideIcon,
-} from 'lucide-preact';
+} from './icons.ts';
 import { ActivityView } from './activity.tsx';
 import { AlertsButton } from './alerts.tsx';
 import { Chat } from './chat.tsx';
@@ -65,16 +71,22 @@ export function parseLocation(path: string, hash: string) {
   if (name.startsWith('ask-')) return { route: 'inbox' as Route, ask: name };
   const route = (ALIASES[name] ?? name) as Route;
   return {
-    route: TABS.some((tab) => tab.id === route && route !== 'setup') ? route : ('inbox' as Route),
+    route: TABS.some((tab) => tab.id === route && route !== 'setup')
+      ? route
+      : ('inbox' as Route),
   };
 }
 
 const projectQuery = (config: PageConfig) =>
-  config.project === undefined ? '' : `?project=${encodeURIComponent(config.project)}`;
+  config.project === undefined
+    ? ''
+    : `?project=${encodeURIComponent(config.project)}`;
 
 /** A view's address on this page. */
 export const hrefOf = (route: Route, config: PageConfig) =>
-  route === 'setup' ? `/setup${projectQuery(config)}` : `/${projectQuery(config)}#${route}`;
+  route === 'setup'
+    ? `/setup${projectQuery(config)}`
+    : `/${projectQuery(config)}#${route}`;
 
 type Theme = 'light' | 'dark';
 const systemTheme = (): Theme =>
@@ -101,8 +113,16 @@ function Brand({ config }: { config: PageConfig }) {
         stroke-linejoin="round"
         aria-hidden="true"
       >
-        <path d="M31 21 30 33 6 34 5 8 29 6 30 12 M6 9 7 32 28 33" stroke="var(--ink)" stroke-width="2.6" />
-        <path d="m14 23 22-8m-8-4 9 4-5 9" stroke="var(--accent)" stroke-width="3" />
+        <path
+          d="M31 21 30 33 6 34 5 8 29 6 30 12 M6 9 7 32 28 33"
+          stroke="var(--ink)"
+          stroke-width="2.6"
+        />
+        <path
+          d="m14 23 22-8m-8-4 9 4-5 9"
+          stroke="var(--accent)"
+          stroke-width="3"
+        />
       </svg>
       {config.product}
       <span class="room">Factory</span>
@@ -131,12 +151,20 @@ interface Command {
   run: () => void;
 }
 
-function Palette({ commands, onClose }: { commands: Command[]; onClose: () => void }) {
+function Palette({
+  commands,
+  onClose,
+}: {
+  commands: Command[];
+  onClose: () => void;
+}) {
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const shown = commands.filter((command) =>
-    words.every((word) => `${command.label} ${command.hint ?? ''}`.toLowerCase().includes(word)),
+    words.every((word) =>
+      `${command.label} ${command.hint ?? ''}`.toLowerCase().includes(word),
+    ),
   );
   const pick = (command: Command | undefined) => {
     if (!command) return;
@@ -157,7 +185,9 @@ function Palette({ commands, onClose }: { commands: Command[]; onClose: () => vo
         role="combobox"
         aria-expanded="true"
         aria-controls="palette-list"
-        aria-activedescendant={shown[index] ? `cmd-${shown[index]!.id}` : undefined}
+        aria-activedescendant={
+          shown[index] ? `cmd-${shown[index]!.id}` : undefined
+        }
         onInput={(e) => {
           setQuery(e.currentTarget.value);
           setIndex(0);
@@ -166,7 +196,9 @@ function Palette({ commands, onClose }: { commands: Command[]; onClose: () => vo
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
             const step = e.key === 'ArrowDown' ? 1 : -1;
-            setIndex((i) => (shown.length ? (i + step + shown.length) % shown.length : 0));
+            setIndex((i) =>
+              shown.length ? (i + step + shown.length) % shown.length : 0,
+            );
           } else if (e.key === 'Enter') {
             e.preventDefault();
             pick(shown[index]);
@@ -255,9 +287,16 @@ function TimelinePanel({
       <div class="panel-head">
         <GitPullRequest aria-hidden="true" />
         <h2>
-          {timeline ? `#${timeline.n} ${timeline.title}` : `#${subject.replace(/^pr:/, '')}`}
+          {timeline
+            ? `#${timeline.n} ${timeline.title}`
+            : `#${subject.replace(/^pr:/, '')}`}
         </h2>
-        <button type="button" class="quiet" aria-label="Close" onClick={onClose}>
+        <button
+          type="button"
+          class="quiet"
+          aria-label="Close"
+          onClick={onClose}
+        >
           <X aria-hidden="true" />
         </button>
       </div>
@@ -340,7 +379,9 @@ export function App({ boot }: { boot: Boot }) {
     const root = main.current;
     if (!root) return;
     const now = new Set(
-      [...root.querySelectorAll<HTMLElement>('[data-key]')].map((el) => el.dataset.key!),
+      [...root.querySelectorAll<HTMLElement>('[data-key]')].map(
+        (el) => el.dataset.key!,
+      ),
     );
     const before = keys.current;
     keys.current = now;
@@ -354,7 +395,8 @@ export function App({ boot }: { boot: Boot }) {
 
   function go(next: Route) {
     const href = hrefOf(next, config);
-    if (next === 'setup' || route === 'setup') history.pushState(null, '', href);
+    if (next === 'setup' || route === 'setup')
+      history.pushState(null, '', href);
     else history.pushState(null, '', `#${next}`);
     setRoute(next);
     setTask(null);
@@ -369,7 +411,8 @@ export function App({ boot }: { boot: Boot }) {
 
   function closeTask() {
     setTask(null);
-    if (location.hash.startsWith('#pr-')) history.pushState(null, '', `#${route}`);
+    if (location.hash.startsWith('#pr-'))
+      history.pushState(null, '', `#${route}`);
   }
 
   function toggleTheme() {
@@ -421,7 +464,9 @@ export function App({ boot }: { boot: Boot }) {
         run: () => {
           go('inbox');
           requestAnimationFrame(() =>
-            document.getElementById(`ask-${ask.slug}`)?.scrollIntoView({ block: 'start' }),
+            document
+              .getElementById(`ask-${ask.slug}`)
+              ?.scrollIntoView({ block: 'start' }),
           );
         },
       });
@@ -430,7 +475,8 @@ export function App({ boot }: { boot: Boot }) {
       prs.set(pr.key, `#${pr.n} ${pr.title}`);
     for (const station of model?.rail ?? [])
       for (const item of station.tickets)
-        if (item.type === 'pr') prs.set(item.pr.key, `#${item.pr.n} ${item.pr.title}`);
+        if (item.type === 'pr')
+          prs.set(item.pr.key, `#${item.pr.n} ${item.pr.title}`);
     for (const [key, label] of prs)
       list.push({
         id: key.replace(':', '-'),
@@ -448,11 +494,18 @@ export function App({ boot }: { boot: Boot }) {
       : undefined;
 
   let body;
-  if (route === 'setup' && config.setup) body = <SetupView interactive={config.listener === 'tailnet'} />;
+  if (route === 'setup' && config.setup)
+    body = <SetupView interactive={config.listener === 'tailnet'} />;
   else if (views.status !== 'ok' || !model)
     body = (
       <div class="empty-view">
-        <PageHead title={views.status === 'error' ? 'The factory’s state can’t be read.' : 'No data yet.'} />
+        <PageHead
+          title={
+            views.status === 'error'
+              ? 'The factory’s state can’t be read.'
+              : 'No data yet.'
+          }
+        />
         <p>
           {views.status === 'error'
             ? `${views.message}. The page tries again by itself.`
@@ -460,9 +513,11 @@ export function App({ boot }: { boot: Boot }) {
         </p>
       </div>
     );
-  else if (route === 'control') body = <ControlView views={views} open={openTask} />;
+  else if (route === 'control')
+    body = <ControlView views={views} open={openTask} />;
   else if (route === 'plan') body = <PlanView views={views} />;
-  else if (route === 'activity') body = <ActivityView views={views} open={openTask} />;
+  else if (route === 'activity')
+    body = <ActivityView views={views} open={openTask} />;
   else body = <InboxView views={views} />;
 
   return (
@@ -502,7 +557,10 @@ export function App({ boot }: { boot: Boot }) {
                 <Icon aria-hidden="true" />
                 <span>{tab.label}</span>
                 {tab.id === 'inbox' && views.needs ? (
-                  <span class="count" aria-label={`${views.needs} ${views.needs === 1 ? 'ask' : 'asks'}`}>
+                  <span
+                    class="count"
+                    aria-label={`${views.needs} ${views.needs === 1 ? 'ask' : 'asks'}`}
+                  >
                     {views.needs}
                   </span>
                 ) : null}
@@ -526,52 +584,106 @@ export function App({ boot }: { boot: Boot }) {
           </button>
           <button
             type="button"
-            aria-label={theme === 'dark' ? 'Use the light theme' : 'Use the dark theme'}
+            aria-label={
+              theme === 'dark' ? 'Use the light theme' : 'Use the dark theme'
+            }
             title="Theme"
             onClick={toggleTheme}
           >
-            {theme === 'dark' ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
+            {theme === 'dark' ? (
+              <Sun aria-hidden="true" />
+            ) : (
+              <Moon aria-hidden="true" />
+            )}
           </button>
           <AlertsButton />
           {config.passkeys ? (
-            <button type="button" aria-label="Passkeys" title="Passkeys" onClick={() => setKeysOpen(true)}>
+            <button
+              type="button"
+              aria-label="Passkeys"
+              title="Passkeys"
+              onClick={() => setKeysOpen(true)}
+            >
               <KeyRound aria-hidden="true" />
               <span class="label">Passkeys</span>
             </button>
           ) : null}
           {config.chat ? (
-            <button type="button" class="primary" aria-label="Lead chat" onClick={() => setChatOpen(true)}>
+            <button
+              type="button"
+              class="primary"
+              aria-label="Lead chat"
+              onClick={() => setChatOpen(true)}
+            >
               <MessagesSquare aria-hidden="true" />
               <span class="label">Lead chat</span>
             </button>
           ) : null}
         </div>
       </header>
-      <main ref={main} class={route === 'inbox' || route === 'setup' ? 'narrow' : ''}>
+      <main
+        ref={main}
+        class={route === 'inbox' || route === 'setup' ? 'narrow' : ''}
+      >
         {body}
       </main>
-      <Dialog open={paletteOpen} onClose={() => setPaletteOpen(false)} class="modal" label="Commands">
+      <Dialog
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        class="modal"
+        label="Commands"
+      >
         <Palette commands={commands} onClose={() => setPaletteOpen(false)} />
       </Dialog>
-      <Dialog open={task !== null} onClose={closeTask} class="panel" label="Timeline">
-        {task ? <TimelinePanel subject={task} chat={Boolean(config.chat)} onClose={closeTask} /> : null}
+      <Dialog
+        open={task !== null}
+        onClose={closeTask}
+        class="panel"
+        label="Timeline"
+      >
+        {task ? (
+          <TimelinePanel
+            subject={task}
+            chat={Boolean(config.chat)}
+            onClose={closeTask}
+          />
+        ) : null}
       </Dialog>
       {config.chat ? (
-        <Dialog open={chatOpen} onClose={() => setChatOpen(false)} class="panel" label="Chat">
+        <Dialog
+          open={chatOpen}
+          onClose={() => setChatOpen(false)}
+          class="panel"
+          label="Chat"
+        >
           <div class="panel-head">
             <MessagesSquare aria-hidden="true" />
             <h2>Chat</h2>
-            <button type="button" class="quiet" aria-label="Close" onClick={() => setChatOpen(false)}>
+            <button
+              type="button"
+              class="quiet"
+              aria-label="Close"
+              onClick={() => setChatOpen(false)}
+            >
               <X aria-hidden="true" />
             </button>
           </div>
           <div class="panel-body chat-body">
-            <Chat active={chatOpen} send={config.chat.send} tailnetUrl={tailnetChat} />
+            <Chat
+              active={chatOpen}
+              send={config.chat.send}
+              tailnetUrl={tailnetChat}
+            />
           </div>
         </Dialog>
       ) : null}
       {config.passkeys ? (
-        <Dialog open={keysOpen} onClose={() => setKeysOpen(false)} class="panel" label="Passkeys">
+        <Dialog
+          open={keysOpen}
+          onClose={() => setKeysOpen(false)}
+          class="panel"
+          label="Passkeys"
+        >
           <PasskeysPanel onClose={() => setKeysOpen(false)} />
         </Dialog>
       ) : null}

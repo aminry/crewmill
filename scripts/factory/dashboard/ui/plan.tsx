@@ -8,11 +8,20 @@ import type { ComponentChildren } from 'preact';
 import { shortDate, type Clock } from '../src/format.ts';
 import type { Counts, Model, WaveView } from '../src/model.ts';
 import type { ViewData } from './data.ts';
-import { Empty, Meter, PageHead, Section, StaleNote, useClock } from './parts.tsx';
+import {
+  Empty,
+  Meter,
+  PageHead,
+  Section,
+  StaleNote,
+  useClock,
+} from './parts.tsx';
 
 const DAY = 86_400_000;
 const dayOf = (date: string | undefined) =>
-  date ? Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(date) ? `${date}T12:00:00Z` : date) : NaN;
+  date
+    ? Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(date) ? `${date}T12:00:00Z` : date)
+    : NaN;
 
 const WAVE_STATE: Record<string, string> = {
   running: 'Running',
@@ -58,7 +67,13 @@ export function Tip({
   children?: ComponentChildren;
 }) {
   return (
-    <span class={`tip${className ? ` ${className}` : ''}`} style={style} tabIndex={0} role="img" aria-label={label}>
+    <span
+      class={`tip${className ? ` ${className}` : ''}`}
+      style={style}
+      tabIndex={0}
+      role="img"
+      aria-label={label}
+    >
       {children}
       <span class="tip-box" aria-hidden="true">
         {lines.map((line) => (
@@ -83,7 +98,9 @@ export function WaveSummary({ wave }: { wave: WaveView }) {
       <SplitLine counts={wave} />
       <div class="top sub">
         <span>{WAVE_STATE[wave.state] ?? wave.state}</span>
-        {wave.target ? <span>Target {shortDate(wave.target, clock)}</span> : null}
+        {wave.target ? (
+          <span>Target {shortDate(wave.target, clock)}</span>
+        ) : null}
       </div>
     </div>
   );
@@ -143,7 +160,9 @@ export function Gantt({ waves }: { waves: WaveView[] }) {
   // A label is centred on its week line; one too near an edge is left out.
   const labelled = ticks.filter((t) => Number(x(t)) >= 8 && Number(x(t)) <= 92);
   const date = (t: number) => shortDate(new Date(t).toISOString(), clock);
-  const hasTarget = rows.some(({ wave }) => Number.isFinite(dayOf(wave.target)));
+  const hasTarget = rows.some(({ wave }) =>
+    Number.isFinite(dayOf(wave.target)),
+  );
   return (
     <figure class="sheet gantt" aria-label="Waves over time">
       <div class="chart-head">
@@ -167,7 +186,9 @@ export function Gantt({ waves }: { waves: WaveView[] }) {
             ...(split(wave) ? [split(wave)] : []),
             ...(Number.isFinite(start) ? [`From ${date(start)}`] : []),
             ...(wave.target ? [`Target ${shortDate(wave.target, clock)}`] : []),
-            ...(wave.finished ? [`Finished ${shortDate(wave.finished, clock)}`] : []),
+            ...(wave.finished
+              ? [`Finished ${shortDate(wave.finished, clock)}`]
+              : []),
             WAVE_STATE[wave.state] ?? wave.state,
           ];
           return (
@@ -175,7 +196,9 @@ export function Gantt({ waves }: { waves: WaveView[] }) {
               <div class="label">
                 <b>
                   {short}
-                  {rest.length ? <span class="rest"> · {rest.join(' · ')}</span> : null}
+                  {rest.length ? (
+                    <span class="rest"> · {rest.join(' · ')}</span>
+                  ) : null}
                 </b>
                 <small>
                   {wave.done}/{wave.total}
@@ -190,7 +213,10 @@ export function Gantt({ waves }: { waves: WaveView[] }) {
                     class="span"
                     label={label}
                     lines={tip}
-                    style={{ left: `${x(start)}%`, width: `calc(${x(end)}% - ${x(start)}%)` }}
+                    style={{
+                      left: `${x(start)}%`,
+                      width: `calc(${x(end)}% - ${x(start)}%)`,
+                    }}
                   >
                     <i style={{ width: `${(share * 100).toFixed(2)}%` }} />
                   </Tip>
@@ -211,7 +237,10 @@ export function Gantt({ waves }: { waves: WaveView[] }) {
                   </span>
                 )}
                 {Number.isFinite(dayOf(wave.target)) ? (
-                  <i class="target" style={{ left: `${x(dayOf(wave.target))}%` }} />
+                  <i
+                    class="target"
+                    style={{ left: `${x(dayOf(wave.target))}%` }}
+                  />
                 ) : null}
                 <i class="now" style={{ left: `${x(clock.now)}%` }} />
               </div>
@@ -240,7 +269,9 @@ export function Gantt({ waves }: { waves: WaveView[] }) {
 }
 
 function Epics({ model }: { model: Model }) {
-  const waves = model.waves.filter((wave) => wave.state !== 'done' && wave.epics.length);
+  const waves = model.waves.filter(
+    (wave) => wave.state !== 'done' && wave.epics.length,
+  );
   if (!waves.length) return null;
   return (
     <Section id="epics" title="By epic">
@@ -249,7 +280,8 @@ function Epics({ model }: { model: Model }) {
           // A single-epic card whose wave breakdown matches its sole epic says the
           // count once, on the epic row, rather than repeating it under the heading.
           const waveSplit =
-            wave.epics.length === 1 && split(wave) === split(wave.epics[0]!) ? null : (
+            wave.epics.length === 1 &&
+            split(wave) === split(wave.epics[0]!) ? null : (
               <SplitLine counts={wave} />
             );
           return (
@@ -261,7 +293,8 @@ function Epics({ model }: { model: Model }) {
                   <li class="epic" key={epic.id}>
                     <div class="top">
                       <span>
-                        <b>{epic.id}</b> {epic.title === epic.id ? '' : epic.title}
+                        <b>{epic.id}</b>{' '}
+                        {epic.title === epic.id ? '' : epic.title}
                       </span>
                       <span class="muted">
                         {epic.done}/{epic.total}
@@ -299,7 +332,9 @@ export function PlanView({ views }: { views: ViewData }) {
       </div>
     );
   const clock = useClock();
-  const dated = spans(model.waves, clock).some((span) => Number.isFinite(span.start));
+  const dated = spans(model.waves, clock).some((span) =>
+    Number.isFinite(span.start),
+  );
   return (
     <div class="view-plan">
       <PageHead title="Plan" />

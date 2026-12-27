@@ -9,7 +9,7 @@
  * builds the challenge from the role, its session and the exact text.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { Fingerprint, Send } from 'lucide-preact';
+import { Fingerprint, Send } from './icons.ts';
 import { clockTime, otherDay, shortDate } from '../src/format.ts';
 import type { ChatView } from '../src/chat-view.ts';
 import type { SessionEvent } from '../../runtime/standalone/session-feed.ts';
@@ -99,12 +99,16 @@ function Event({ event, role }: { event: SessionEvent; role: string }) {
       return (
         <li class="chat-tool">
           {event.name}
-          {event.detail ? <span> {oneLine(event.detail, TOOL_CHARS)}</span> : null}
+          {event.detail ? (
+            <span> {oneLine(event.detail, TOOL_CHARS)}</span>
+          ) : null}
         </li>
       );
     case 'ended':
       return (
-        <li class={`chat-ended${event.outcome === 'completed' ? '' : ' wrong'}`}>
+        <li
+          class={`chat-ended${event.outcome === 'completed' ? '' : ' wrong'}`}
+        >
           Turn {event.n} {event.outcome}
           {event.error ? `: ${oneLine(event.error, TOOL_CHARS)}` : ''}
           {event.costUsd ? ` · $${event.costUsd.toFixed(2)}` : ''}
@@ -135,21 +139,27 @@ export function ChatLog({ view }: { view: ChatView }) {
     return (
       <p class="chat-empty">
         This installation runs its sessions on{' '}
-        {view.runtime === 'paseo' ? 'Paseo' : view.runtime}, so the chat with the{' '}
-        {view.role} lives in the Paseo app.
+        {view.runtime === 'paseo' ? 'Paseo' : view.runtime}, so the chat with
+        the {view.role} lives in the Paseo app.
       </p>
     );
   if (view.problem) return <p class="chat-empty">{view.problem}</p>;
   const role = view.role;
   const empty =
-    !view.events.length && !view.earlier && !view.waiting.length && !view.session?.turn;
+    !view.events.length &&
+    !view.earlier &&
+    !view.waiting.length &&
+    !view.session?.turn;
   if (empty)
-    return <p class="chat-empty">Nothing has happened in this {role} session yet.</p>;
+    return (
+      <p class="chat-empty">Nothing has happened in this {role} session yet.</p>
+    );
   return (
     <ol class="chat-list">
       {view.earlier ? (
         <li class="chat-state">
-          Earlier turns are left out here; <code>crewmill chat</code> shows them all.
+          Earlier turns are left out here; <code>crewmill chat</code> shows them
+          all.
         </li>
       ) : null}
       {view.events.map((event) => (
@@ -191,13 +201,17 @@ export function useChat(role: string, active: boolean) {
           );
           const body = (await response.json()) as ChatData & { error?: string };
           if (stopped) return;
-          if (!response.ok) setError(body.error ?? 'The conversation could not be read.');
+          if (!response.ok)
+            setError(body.error ?? 'The conversation could not be read.');
           else {
             setError('');
-            setData((before) => (before?.version === body.version ? before : body));
+            setData((before) =>
+              before?.version === body.version ? before : body,
+            );
           }
         } catch {
-          if (!stopped) setError('The conversation could not be read. Trying again.');
+          if (!stopped)
+            setError('The conversation could not be read. Trying again.');
         }
       }
       if (!stopped) timer = setTimeout(load, CHAT_POLL_MS);
@@ -240,7 +254,8 @@ export function Chat({
   useEffect(() => {
     const el = log.current;
     if (!el || !data || data.version === version.current) return;
-    const atEnd = !version.current || el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    const atEnd =
+      !version.current || el.scrollHeight - el.scrollTop - el.clientHeight < 48;
     version.current = data.version;
     if (atEnd) el.scrollTop = el.scrollHeight;
   }, [data]);
@@ -302,7 +317,10 @@ export function Chat({
       {roles.length > 1 || (roles.length === 1 && roles[0] !== data?.role) ? (
         <label class="chat-pick">
           <span>With</span>
-          <select value={data?.role ?? role} onChange={(e) => setRole(e.currentTarget.value)}>
+          <select
+            value={data?.role ?? role}
+            onChange={(e) => setRole(e.currentTarget.value)}
+          >
             {roles.map((name) => (
               <option value={name}>{name}</option>
             ))}
@@ -358,7 +376,12 @@ export function Chat({
       ) : !send ? (
         <p class="chat-note">
           Sending a message needs your passkey, on{' '}
-          {tailnetUrl ? <a href={tailnetUrl}>the tailnet page</a> : 'the tailnet page'}.
+          {tailnetUrl ? (
+            <a href={tailnetUrl}>the tailnet page</a>
+          ) : (
+            'the tailnet page'
+          )}
+          .
         </p>
       ) : null}
     </div>

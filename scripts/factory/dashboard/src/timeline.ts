@@ -43,7 +43,8 @@ const WRONG = new Set(['red', 'failed', 'failure', 'closed', 'blocked']);
 function markOf(word: string): TimelineEntry['mark'] {
   if (DONE.has(word)) return 'done';
   if (WRONG.has(word)) return word === 'blocked' ? 'blocked' : 'wrong';
-  if (['ci', 'pending', 'in-train', 'checking'].includes(word)) return 'running';
+  if (['ci', 'pending', 'in-train', 'checking'].includes(word))
+    return 'running';
   return 'next';
 }
 
@@ -55,15 +56,20 @@ const runUrl = (repository: string | undefined, run: unknown) =>
 
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
-/** Every event of the pull request and of the trains that carried it, in log order. */
+/**
+ * Every event of the pull request and of the trains that carried it, in log
+ * order. A train carried it once one of its events lists it as a member or the
+ * pull request names the train; the train's later events (how it ended) list
+ * no members, so they count by the train's id from then on.
+ */
 export async function readTaskEvents(
   logPath: string,
   n: number,
 ): Promise<{ pr: FactoryEvent[]; trains: FactoryEvent[] }> {
   const pr: FactoryEvent[] = [];
   const trains: FactoryEvent[] = [];
+  const carried = new Set<string>();
   const own = `"subject":"pr:${n}"`;
-  const number = String(n);
   let lines;
   try {
     lines = createInterface({
@@ -72,7 +78,7 @@ export async function readTaskEvents(
     });
     for await (const line of lines) {
       const mine = line.includes(own);
-      const train = !mine && line.includes('"subject":"train:') && line.includes(number);
+      const train = !mine && line.includes('"subject":"train:');
       if (!mine && !train) continue;
       let event: FactoryEvent;
       try {
@@ -80,13 +86,16 @@ export async function readTaskEvents(
       } catch {
         continue;
       }
-      if (mine && event.subject === `pr:${n}`) pr.push(event);
-      else if (
-        train &&
-        event.subject.startsWith('train:') &&
-        nums(event.fields?.members).includes(n)
-      )
-        trains.push(event);
+      if (mine && event.subject === `pr:${n}`) {
+        pr.push(event);
+        const rode = event.fields?.train;
+        if (typeof rode === 'string' || typeof rode === 'number')
+          carried.add(String(rode));
+      } else if (train && event.subject.startsWith('train:')) {
+        const id = event.subject.slice('train:'.length);
+        if (nums(event.fields?.members).includes(n)) carried.add(id);
+        if (carried.has(id)) trains.push(event);
+      }
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -105,7 +114,8 @@ export function buildTimeline(
 ): TaskTimeline | null {
   const subject = state?.subjects?.[`pr:${n}`];
   if (!events.pr.length && !subject) return null;
-  const repo = repository && REPOSITORY.test(repository) ? repository : undefined;
+  const repo =
+    repository && REPOSITORY.test(repository) ? repository : undefined;
   const entries: TimelineEntry[] = [];
   const reviews = new Map<string, TimelineEntry>();
   let fields: Record<string, unknown> = {};
@@ -169,16 +179,21 @@ export function buildTimeline(
           ...(event.note ? { detail: event.note } : {}),
         });
     }
-    const list = Array.isArray(f.headReviews) ? (f.headReviews as Review[]) : [];
+    const list = Array.isArray(f.headReviews)
+      ? (f.headReviews as Review[])
+      : [];
     for (const review of list) {
-      const key = String(review.id ?? `${review.reviewer}:${review.head}:${review.at}`);
+      const key = String(
+        review.id ?? `${review.reviewer}:${review.head}:${review.at}`,
+      );
       if (reviews.has(key)) continue;
       const word = String(review.word ?? '').toUpperCase();
       const findings = review.findings;
       const entry: TimelineEntry = {
         at: review.at ?? event.ts,
         kind: 'review',
-        mark: word === 'APPROVE' ? 'done' : word === 'CHANGES' ? 'wrong' : 'next',
+        mark:
+          word === 'APPROVE' ? 'done' : word === 'CHANGES' ? 'wrong' : 'next',
         title: `${review.reviewer ?? 'Review'} ${word || 'verdict'}${findings?.round ? ` · round ${findings.round}` : ''}`,
         ...(review.head ? { detail: `On ${review.head.slice(0, 8)}` } : {}),
         ...(findings
@@ -196,8 +211,14 @@ export function buildTimeline(
     }
     // The latest G5 verdict's text, when it says more than its word.
     const g5Text = str(f.g5Text);
-    if (g5Text && g5Text !== fields.g5Text && g5Text.trim().toUpperCase() !== str(f.g5Verdict)?.toUpperCase()) {
-      const last = [...reviews.values()].reverse().find((entry) => entry.title.startsWith('G5'));
+    if (
+      g5Text &&
+      g5Text !== fields.g5Text &&
+      g5Text.trim().toUpperCase() !== str(f.g5Verdict)?.toUpperCase()
+    ) {
+      const last = [...reviews.values()]
+        .reverse()
+        .find((entry) => entry.title.startsWith('G5'));
       if (last && !last.text) last.text = g5Text;
     }
     const ciNow = str(f.ci);
@@ -230,7 +251,8 @@ export function buildTimeline(
         blockers = now;
       }
     }
-    const trainNow = f.train === undefined || f.train === null ? undefined : String(f.train);
+    const trainNow =
+      f.train === undefined || f.train === null ? undefined : String(f.train);
     if (trainNow && trainNow !== train && !landed) {
       train = trainNow;
       entries.push({
@@ -269,12 +291,16 @@ export function buildTimeline(
     n,
     title: title ?? `Pull request #${n}`,
     ...(role ? { role } : {}),
-    ...(subject?.state ?? stateNow ? { state: stateWord(subject?.state ?? stateNow!) } : {}),
+    ...((subject?.state ?? stateNow)
+      ? { state: stateWord(subject?.state ?? stateNow!) }
+      : {}),
     ...(repo ? { url: `https://github.com/${repo}/pull/${n}` } : {}),
-    issues: [...issues].sort((a, b) => a - b).map((issue) => ({
-      n: issue,
-      ...(repo ? { url: `https://github.com/${repo}/issues/${issue}` } : {}),
-    })),
+    issues: [...issues]
+      .sort((a, b) => a - b)
+      .map((issue) => ({
+        n: issue,
+        ...(repo ? { url: `https://github.com/${repo}/issues/${issue}` } : {}),
+      })),
     entries,
   };
 }

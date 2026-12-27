@@ -7,12 +7,7 @@ import type { Model, Option } from '../src/model.ts';
 
 /** A status shape, with its meaning for screen readers. */
 export type MarkKind =
-  | 'running'
-  | 'next'
-  | 'waiting'
-  | 'done'
-  | 'blocked'
-  | 'wrong';
+  'running' | 'next' | 'waiting' | 'done' | 'blocked' | 'wrong';
 
 /** Text with relative times the page keeps current. */
 export type Rich = (string | { ago: string })[];
@@ -127,7 +122,15 @@ export interface Boot {
 /** One thing that happened to a pull request, on its timeline. */
 export interface TimelineEntry {
   at: string;
-  kind: 'opened' | 'state' | 'review' | 'ci' | 'queue' | 'train' | 'landed' | 'note';
+  kind:
+    | 'opened'
+    | 'state'
+    | 'review'
+    | 'ci'
+    | 'queue'
+    | 'train'
+    | 'landed'
+    | 'note';
   mark: MarkKind;
   title: string;
   detail?: string;
