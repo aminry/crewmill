@@ -1,3 +1,4 @@
+import { seedRepository } from './project-fixture.ts';
 // The example project is the project the factory's own tests and CI run
 // against, so these tests prove the factory runs each piece the project
 // declares: its settings, app, input command and operator command.
@@ -381,17 +382,7 @@ describe('the example project', () => {
     const home = join(root, 'state');
     // Exercise a normal pass with the initial repository read already recorded.
     mkdirSync(home, { recursive: true });
-    writeFileSync(
-      join(home, 'events.jsonl'),
-      JSON.stringify({
-        v: 1,
-        ts: '2025-01-01T00:00:00Z',
-        by: 'collector:repository',
-        op: 'repository',
-        subject: 'collector:repository',
-        fields: { id: 105, slug: PRODUCT.repo },
-      }) + '\n',
-    );
+    seedRepository(home, PRODUCT.repo);
     const accounting = join(root, 'accounting');
     const fd = openSync(accounting, 'wx', 0o600);
     const collected = spawnSync(
