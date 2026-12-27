@@ -5,6 +5,7 @@
 // installation's files and changes nothing.
 //
 //   crewmill hosts [list] [--json]
+import { installHost, trust } from './host-install.ts';
 import { installationRoot } from './projects.ts';
 import { LOCAL_HOST, type RuntimeKind } from './runtime/runtime.ts';
 import {
@@ -105,6 +106,33 @@ export function hostsCommand(
     err: (line) => process.stderr.write(`${line}\n`),
   },
 ): number {
+  const [op, name, fingerprint] = rest;
+  if (name && (op === 'trust' || op === 'install')) {
+    if (rest.length !== (op === 'trust' ? 3 : 2)) {
+      deps.err(
+        'usage: crewmill hosts install <name> | trust <name> <SHA256:fingerprint>',
+      );
+      return 2;
+    }
+    try {
+      const home = installationRoot(deps.env);
+      const host = readInstallationSettings(home).hosts.find(
+        (one) => one.name === name,
+      );
+      if (!host) throw Error('no such configured host');
+      if (op === 'trust') {
+        trust(home, host, fingerprint!);
+        deps.out('pinned ' + name + ' ' + fingerprint);
+        return 0;
+      }
+      const state = installHost(home, host, deps.env);
+      state.lines.forEach((line) => deps.out(line));
+      return state.ok ? 0 : 1;
+    } catch (error) {
+      deps.err('crewmill hosts: ' + (error as Error).message);
+      return 1;
+    }
+  }
   const args = rest[0] === 'list' ? rest.slice(1) : rest;
   const json = args[0] === '--json';
   if (args.length > (json ? 1 : 0)) {
