@@ -1,3 +1,7 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { fleetProgress, scheduleFleetReports } from '../fleet-progress.ts';
 import { describe, expect, test, vi } from 'vitest';
 import { fleetReadinessLines } from '../fleet-readiness-watch.ts';
 import type { WatchProbe } from '../project-types.ts';
@@ -90,4 +94,51 @@ describe('the declared fleet readiness Watch probe', () => {
       'Fleet readiness probe failed',
     );
   });
+});
+
+test('a slow tick names its live wait without arguments and disappears on death', () => {
+  const home = testTempDir('fleet-wait-');
+  const start = now.getTime();
+  writeFileSync(join(home, '.fleet-tick-123-' + String(start)), '');
+  const deps = fixture('true');
+  const gh = deps.run.getMockImplementation()!;
+  const processes = [
+    '123 1 S 03:10 /usr/bin/node',
+    '124 123 S 03:00 /bin/bash',
+    '125 124 S 02:11 /bin/sleep',
+    '126 124 S 00:10 private-name',
+    '127 123 R 00:00 /bin/ps',
+  ];
+  const run: Runner = (cmd, args, options) => {
+    if (cmd !== '/bin/ps') return gh(cmd, args, options);
+    expect(args.at(-1)).toBe('pid=,ppid=,stat=,etime=,comm=');
+    return { code: 0, stdout: processes.join('\n'), stderr: '' };
+  };
+  vi.useFakeTimers({ now });
+  try {
+    const log = vi.fn();
+    scheduleFleetReports(() => log(fleetProgress(home, run)));
+    vi.advanceTimersByTime(179_999);
+    expect(log).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    const detail = 'fleet tick 180s, step runner-fleet/sleep waiting 131s';
+    expect(log).toHaveBeenCalledExactlyOnceWith(detail);
+    const read = () =>
+      fleetReadinessLines({ ...deps, now: new Date(), home, run });
+    expect(read()).toEqual([incident + ' ' + detail]);
+    expect(lineKey(read()[0]!)).toBe(lineKey(incident));
+    processes[2] = '125 124 S 00:02 private-name';
+    processes.pop();
+    expect(fleetProgress(home, run)).toBe(
+      'fleet tick 180s, step runner-fleet/other waiting 10s',
+    );
+    processes.shift();
+    expect(read()).toEqual([incident]);
+    processes.push('123 1 S 00:01 node');
+    expect(fleetProgress(home, run)).toBeUndefined();
+    processes.push('123 1 Z 03:10 node');
+    expect(fleetProgress(home, run)).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
 });

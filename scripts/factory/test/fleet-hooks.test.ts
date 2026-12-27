@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   symlinkSync,
   unlinkSync,
@@ -374,6 +375,9 @@ test('the fleet interval tick invokes its declared product entrypoint once', () 
   );
   expect([result.status, result.stdout, result.stderr]).toEqual([0, '', '']);
   expect(readFileSync(calls, 'utf8')).toBe('start\n');
+  expect(
+    readdirSync(home).filter((name) => name.startsWith('.fleet-tick-')),
+  ).toEqual([]);
   expect(
     readFileSync(calls + '.args', 'utf8')
       .trimEnd()
