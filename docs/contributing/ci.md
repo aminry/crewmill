@@ -146,6 +146,9 @@ Each installation lane takes a priority lock in the shared scratch root when a s
 While either lane holds one, the task runner defers new builders across projects, local contract runs wait and builder Vitest runs wait before starting workers.
 Work already running finishes normally.
 A dead holder stops counting, and the next run reclaims its lock.
+A lane that finds the priority lock busy or unreadable warns and takes the usual installation turn, which still serializes suites.
+Builders honor only an approved scratch root.
+A local Vitest start prints its wait and exits with an error after an hour if the reservation persists.
 
 While `pnpm test:contract` runs, a sampler (`scripts/factory/host-pace.ts`) measures every 3 seconds how much longer than its CPU time the host takes to run 300 ms of busy work, and the run's log gets a `host pace:` line naming the slowest stretch of at least 10 seconds.
 A contract test bounds a chain of real processes by the clock, while the installation's host also runs every session's own work: in bursts the load average smooths over, a test's children there ran five to twenty times slower than on a quiet host, past their test's bound (issue 148).
@@ -154,7 +157,7 @@ A failure on a host that ran it at its own pace is judged at once, and a head th
 The suite also takes fewer Vitest workers the busier the host is when it starts (`testWorkers` in `scripts/testing/workers.ts`): it keeps back as many free cores as the load average for the host's other work, since a suite that took every free core ran its own chains of processes up to twice as slow, and the log's `contract tests:` line names the workers and load it started with.
 Each lane keeps its last 250 suite attempts in its contract state file under `runs`.
 Each row names the head, context, private log, start and end in UTC, one-minute load at test start (`load1`), slowest measured stretch as a slowdown factor (`slowest`, null without enough samples), outcome and whether the failure qualified for the starvation policy.
-A retry names the earlier log in `rerunOf`.
+A retry names the earlier log in `rerunOf` and records the cause in `rerunKind` (starvation or a project branch move).
 `crewmill status` counts approved heads and queue drafts waiting for suites since first seen eligible, names the longest wait, and counts actual starvation retries in the retained history.
 It also reports starved failures among the latest 20 measured suites starting at a load of at least 25, combining the lanes by start time.
 

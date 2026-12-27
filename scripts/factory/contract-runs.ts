@@ -56,7 +56,7 @@ import {
   type StartPace,
 } from './host-pace.ts';
 import type { Runner, RunResult } from './runner.ts';
-import { LockBusyError, takeLock, withLock, type LockOptions } from './lock.ts';
+import { LockBusyError, takeLock, type LockOptions } from './lock.ts';
 import { forkHold, readComments } from './fork-release.ts';
 import type { Project } from './project-types.ts';
 import { FACTORY, G6_NAME } from './project.ts';
@@ -209,6 +209,7 @@ interface ContractAttempt {
   starved: boolean;
   state: 'failed' | 'passed';
   rerunOf?: string;
+  rerunKind?: 'starved' | 'project';
 }
 
 export interface ContractState {
@@ -703,14 +704,14 @@ export function contractWaitLine(root: string, now: Date): string | null {
     : 'none waiting';
   const loaded = runs
     .sort((a, b) => Date.parse(b.start) - Date.parse(a.start))
-    .filter((run) => run.load1 >= 25 && run.slowest !== null)
+    .filter(
+      (run) =>
+        Number.isFinite(run.load1) &&
+        run.load1 >= 25 &&
+        Number.isFinite(run.slowest),
+    )
     .slice(0, 20);
-  const starvedLogs = new Set(
-    runs.filter((run) => run.starved).map((run) => run.log),
-  );
-  const retries = runs.filter(
-    (run) => run.rerunOf && starvedLogs.has(run.rerunOf),
-  ).length;
+  const retries = runs.filter((run) => run.rerunKind === 'starved').length;
   return `Contract runs: ${wait}; ${retries} starvation rerun${retries === 1 ? '' : 's'} in ${runs.length} retained runs; ${loaded.filter((run) => run.starved).length} of ${loaded.length} starved at load >= 25`;
 }
 
@@ -1616,6 +1617,7 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           deps.scratch,
           lane,
           Math.min(turnWait, slack),
+          out,
         );
         if (!release && lane === 'pulls') {
           out(
@@ -1647,9 +1649,9 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           startedHeads.add(item.head);
           post(target.context, 'running');
           save();
+          const starvedLog = record.lastStarved?.[target.context]?.result.log;
           const previous =
-            record.lastStarved?.[target.context]?.result.log ??
-            record.projectReruns?.[target.context]?.log;
+            starvedLog ?? record.projectReruns?.[target.context]?.log;
           outcome = runOne(
             deps,
             item,
@@ -1657,13 +1659,11 @@ export function contractRuns(deps: ContractRunDeps): boolean {
             pairs[target.context] ?? '',
             record.projectReruns?.[target.context],
             (attempt) => {
-              state.runs = [
-                ...(state.runs ?? []).slice(-249),
-                {
-                  ...attempt,
-                  ...(previous ? { rerunOf: previous } : {}),
-                },
-              ];
+              if (previous) {
+                attempt.rerunOf = previous;
+                attempt.rerunKind = starvedLog ? 'starved' : 'project';
+              }
+              state.runs = [...(state.runs ?? []).slice(-249), attempt];
             },
           );
           // Asked while the turn is held, so no pulls run gets in before an
@@ -2407,12 +2407,18 @@ export function lockedPass(
   options: LockOptions = {},
   lane: Lane = 'pulls',
 ): boolean {
+  let release: () => void;
   try {
-    return withLock(join(root, laneLock(lane)), pass, options);
+    release = takeLock(join(root, laneLock(lane)), options);
   } catch (error) {
     if (!(error instanceof LockBusyError)) throw error;
     out(`contract-runs: an earlier ${lane} pass is still running`);
     return true;
+  }
+  try {
+    return pass();
+  } finally {
+    release();
   }
 }
 
@@ -2443,8 +2449,20 @@ function installationTurn(
   scratch: string,
   lane: Lane,
   waitMs: number,
+  out: (line: string) => void,
 ) {
-  const unreserve = reserveContract(scratch, lane);
+  // Another installation can share this scratch root. This signal is
+  // advisory. Only the turn below decides whether a suite may start.
+  let unreserve: () => void;
+  try {
+    unreserve = reserveContract(scratch, lane);
+  } catch (error) {
+    if (!(error instanceof LockBusyError)) throw error;
+    out(
+      `contract-runs: ${lane} priority lock is busy or unreadable, using the installation turn alone`,
+    );
+    return takeTurn(root, lane, { waitMs });
+  }
   let release: (() => void) | null = null;
   try {
     release = takeTurn(root, lane, { waitMs });

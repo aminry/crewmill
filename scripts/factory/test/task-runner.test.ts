@@ -41,6 +41,7 @@ import {
 import { defaultContextDirs } from '../context.ts';
 import type { Entry, Routes } from '../capacity.ts';
 import { emptyState, foldLines } from '../fold.ts';
+import { ensureScratchRoot } from '../scratch.ts';
 import { reserveContract } from '../contract-priority.ts';
 import { LockBusyError } from '../lock.ts';
 import { appendLines, factoryPaths } from '../log.ts';
@@ -954,6 +955,12 @@ describe('starts follow project account capacity', () => {
     const t = setup({ events: backlog, maxBuilderSessions: 3 });
     t.deps.routes = ROUTES;
     weeklyBudget(t.home, 43.2, 43.2);
+    expect(
+      ensureScratchRoot(t.deps.scratch, {
+        uid: process.getuid!(),
+        home: homedir(),
+      }),
+    ).toEqual({ root: t.deps.scratch });
     const release = reserveContract(t.deps.scratch, 'queue');
     try {
       recycle(t.deps, t.state);

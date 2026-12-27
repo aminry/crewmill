@@ -64,21 +64,33 @@ export function removeVitestTemp(path: string, parent: string): void {
 
 type VitestProject = { tmpDir?: string };
 
+// The same hour as contract local. Yield the event loop so the runner
+// can shut down while waiting and clean up the project temp directories.
+export async function waitForContract(env: NodeJS.ProcessEnv) {
+  const scratch = env.FACTORY_SCRATCH;
+  if (!scratch || env.FACTORY_CONTRACT === '1' || !contractDue(scratch)) return;
+  process.stderr.write(
+    'Vitest: waiting for installation contract runs before starting workers (up to one hour).\n',
+  );
+  const deadline = performance.now() + 60 * 60_000;
+  do {
+    const left = deadline - performance.now();
+    if (left <= 0)
+      throw new Error(
+        'Vitest: installation contract runs kept priority for an hour. Retry after the run ends.',
+      );
+    await new Promise((done) => setTimeout(done, Math.min(left, 2000)));
+  } while (contractDue(scratch));
+}
+
 /**
  * Vitest `globalSetup`, declared on the root so it runs once for the whole run.
  * Vitest keeps a folder per project (`project.tmpDir`), made before this runs,
  * and leaves them behind when a run is interrupted.
  */
-export default function setup(
+export default async function setup(
   project?: VitestProject & { vitest?: { projects: VitestProject[] } },
 ) {
-  // Wait before launching workers, outside every test's clock. Installation
-  // suites have a clean environment without the builder's scratch setting.
-  const scratch = process.env.FACTORY_SCRATCH;
-  if (scratch && process.env.FACTORY_CONTRACT !== '1') {
-    const sleeper = new Int32Array(new SharedArrayBuffer(4));
-    while (contractDue(scratch)) Atomics.wait(sleeper, 0, 0, 2000);
-  }
   const own = [project, ...(project?.vitest?.projects ?? [])].flatMap(
     (each) => each?.tmpDir ?? [],
   );
@@ -87,6 +99,7 @@ export default function setup(
   process.once('exit', () => {
     for (const path of own) removeVitestTemp(path, parent);
   });
+  await waitForContract(process.env);
   const run = createRunTemp();
   // A fresh, empty home for the run. `crewmill status` and the collectors read
   // the session records under the home folder, so with the real one a test's
