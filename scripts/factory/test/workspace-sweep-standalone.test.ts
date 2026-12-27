@@ -668,13 +668,18 @@ test('archived path successors restart the runner window and change the listing 
 
 test('a runner open-file refusal breaks the pair and a new seat at recheck keeps the worktree', () => {
   const f = runnerFixture();
-  const busy = f.retain('busy');
+  // A failed archive leaves keepWorkspace unset, so the open-file
+  // refusal alone must invalidate the previous listing.
+  const busy = f.make('busy');
+  f.setBusy(busy.cwd);
+  f.oldRuntime.archive(busy.session);
+  expect(f.sessions.read(busy.session).workspaceKept).toBeDefined();
+  expect(f.sessions.read(busy.session).keepWorkspace).toBeUndefined();
   const adopted = f.retain('adopted');
   const held = f.retain('held');
   const holds = join(f.install, 'recycle-held-workspaces');
   mkdirSync(holds);
   f.pass();
-  f.setBusy(busy.cwd);
   let promoted = false;
   f.pass({
     roster: () =>
