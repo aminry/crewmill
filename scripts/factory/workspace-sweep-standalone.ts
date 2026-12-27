@@ -61,7 +61,11 @@ import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
 import { loadProjectSnapshot } from './project-file.ts';
 import { programDirectory } from './product.ts';
 import { currentHandovers } from './sweep.ts';
-import { remoteCandidates } from './remote-workspace-sweep.ts';
+import type { sshHost } from './runtime/standalone/ssh.ts';
+import {
+  remoteCandidates,
+  type RemoteCandidate,
+} from './remote-workspace-sweep.ts';
 import { settleLeftWorkspace } from './runtime/standalone/archive.ts';
 import {
   createSessionStore,
@@ -658,12 +662,11 @@ function worktreeGuards(
   return { realPath, entry };
 }
 
-function judgeGroup(
+function judgeOwners(
   deps: WorkspaceSweepDeps,
   evidence: Evidence,
   group: Group,
-  released: Record<string, Release>,
-): Kept | Candidate {
+) {
   // A rejected push can leave a clean local commit. Retain every
   // workspace on that worktree until the lead resolves the hold.
   if (
@@ -681,7 +684,6 @@ function judgeGroup(
     return { keep: 'held by recycle', finished: false };
   const sessions = judgeSessions(deps, evidence, group);
   if ('keep' in sessions) return sessions;
-  const { anchor } = group;
   const print = (worktree: unknown) =>
     JSON.stringify({
       key: group.key,
@@ -698,6 +700,19 @@ function judgeGroup(
         .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     });
 
+  return { print, own: sessions.own };
+}
+
+function judgeGroup(
+  deps: WorkspaceSweepDeps,
+  evidence: Evidence,
+  group: Group,
+  released: Record<string, Release>,
+): Kept | Candidate {
+  const owners = judgeOwners(deps, evidence, group);
+  if ('keep' in owners) return owners;
+  const { print } = owners;
+  const { anchor } = group;
   let stat: Stats;
   try {
     stat = deps.lstat(anchor.cwd);
@@ -1160,6 +1175,138 @@ const strings = (value: unknown): Record<string, string> =>
       )
     : {};
 
+/** Retry runtime archives only after two matching readings of the records and runner. */
+function retainedWorktrees(
+  deps: WorkspaceSweepDeps,
+  evidence: Evidence,
+  host: ReturnType<typeof sshHost>,
+  paths: string[],
+): RemoteCandidate[] {
+  const store = createWorkspaceStore({
+    home: homeOf(deps),
+    run: deps.run,
+    now: deps.now,
+    remote: (name) => (name === host.name ? host : undefined),
+  });
+  function snapshot(): Evidence {
+    return {
+      ...evidence,
+      workspaceStore: store,
+      // Include aliases when looking for a successor or a conflicting owner.
+      records: store.list().filter((one) => hostOf(one) !== LOCAL_HOST),
+      sessions: evidence.sessionStore
+        .ids()
+        .map((id) => evidence.sessionStore.read(id))
+        .filter((one) => hostOf(one) !== LOCAL_HOST),
+    };
+  }
+  function inspect(
+    current: Evidence,
+    group: Group,
+    listed: string[],
+  ): { keep: string } | { print: string } {
+    const { anchor, members } = group;
+    const owners = judgeOwners(deps, current, group);
+    if ('keep' in owners) return owners;
+    if (
+      members.some((one) => hostOf(one) !== host.name) ||
+      current.records.some(
+        (one) => !members.includes(one) && inside(one.cwd, anchor.cwd),
+      )
+    )
+      return { keep: 'another workspace owns this path' };
+    if (owners.own.some((one) => hostOf(one) !== host.name))
+      return { keep: 'session and workspace hosts disagree' };
+    const repository = anchor.repository;
+    const root = join(host.scratch!, '..');
+    if (
+      !repository ||
+      dirname(repository) !== join(root, 'checkouts') ||
+      dirname(anchor.cwd) !== join(root, 'worktrees')
+    )
+      return { keep: 'outside runner workspace roots' };
+    const listing = host.git(repository, ['worktree', 'list', '--porcelain']);
+    const entries = parseWorktrees(listing.stdout);
+    if (listing.code || entries[0]?.path !== repository)
+      return { keep: 'runner repository unavailable' };
+    const entry = entries.find((one) => one.path === anchor.cwd);
+    const identity = [host.name, anchor.cwd, repository, anchor.branch];
+    // A lost removal reply leaves the record but no folder. The runner
+    // verifies the repository and registration again when archiving.
+    if (!listed.includes(anchor.cwd)) {
+      if (entry && !entry.prunable)
+        return { keep: 'git still lists its worktree' };
+      return { print: owners.print([...identity, 'missing']) };
+    }
+    if (
+      !entry ||
+      entry.main ||
+      entry.bare ||
+      entry.prunable ||
+      entry.locked ||
+      !entry.head ||
+      !COMMIT_SHA.test(entry.head) ||
+      entry.branch !== 'refs/heads/' + anchor.branch
+    )
+      return { keep: 'runner worktree registration changed or locked' };
+    const status = host.git(anchor.cwd, [
+      '--no-optional-locks',
+      '-c',
+      'core.fsmonitor=false',
+      'status',
+      '--porcelain=v1',
+      '--untracked-files=all',
+    ]);
+    if (status.code) return { keep: 'git status unavailable' };
+    if (status.stdout) return { keep: 'uncommitted changes' };
+    return { print: owners.print([...identity, entry.head]) };
+  }
+  const initial = snapshot();
+  const candidates: RemoteCandidate[] = [];
+  for (const group of groupRecords(initial)) {
+    const { anchor } = group;
+    if (hostOf(anchor) !== host.name || anchor.isolation !== 'worktree')
+      continue;
+    const key = JSON.stringify([host.name, anchor.cwd, anchor.id]);
+    try {
+      const reading = inspect(initial, group, paths);
+      if ('keep' in reading) {
+        deps.out('kept ' + key + ': ' + reading.keep);
+        continue;
+      }
+      candidates.push({
+        key,
+        print: reading.print,
+        remove() {
+          const folders = host.scratchEntries();
+          const current = snapshot();
+          const live = groupRecords(current).find(
+            (one) => one.key === group.key,
+          );
+          if (!live || hostOf(live.anchor) !== host.name)
+            return 'workspace changed';
+          const checked = inspect(current, live, folders.worktrees);
+          if ('keep' in checked) return checked.keep;
+          if (checked.print !== reading.print) return 'workspace changed';
+          const result = settleLeftWorkspace(
+            current.sessionStore,
+            store,
+            anchor.id,
+          );
+          if (!result.archived) return result.reason ?? 'archive refused';
+          for (const member of live.members)
+            if (member !== live.anchor)
+              settleLeftWorkspace(current.sessionStore, store, member.id);
+        },
+      });
+      deps.out('listed ' + key + ' for archive');
+    } catch {
+      deps.out('kept ' + key + ': runner inspection failed');
+    }
+  }
+  return candidates;
+}
+
 // Every listed project can leave an idle session's work in the same runner
 // scratch root, even when a project is now disabled. Read fresh at removal.
 function installationHandovers(deps: WorkspaceSweepDeps) {
@@ -1244,6 +1391,7 @@ export function standaloneWorkspaceSweep(
     deps.out,
     deps.remoteCall,
     () => installationHandovers(deps),
+    (host, paths) => retainedWorktrees(deps, evidence, host, paths),
   );
   const prior = fresh ? strings(state.remote) : {};
   const would = (one: Candidate) =>
@@ -1373,12 +1521,17 @@ export function standaloneWorkspaceSweep(
   for (const one of remote) {
     if (prior[one.key] === one.print) {
       try {
-        one.remove();
-        deps.out('removed ' + one.key);
-        continue;
+        const reason = one.remove();
+        if (!reason) {
+          deps.out('removed ' + one.key);
+          continue;
+        }
+        deps.out('kept ' + one.key + ': ' + reason);
       } catch {
         deps.out('kept ' + one.key + ' after recheck');
       }
+      // An intervening hold or failed inspection breaks the matching pair.
+      continue;
     }
     pending[one.key] = one.print;
   }

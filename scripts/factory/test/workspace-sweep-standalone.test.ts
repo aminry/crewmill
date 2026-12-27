@@ -21,6 +21,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
+import type { Call } from '../runtime/standalone/ssh.ts';
 import { handler } from '../runner-daemon.ts';
 import { inspectFolders, removeFolder } from '../runner-folders.ts';
 import { exampleProjectCheckout } from '../../testing/example-project.ts';
@@ -524,6 +525,146 @@ test('shared runner scratch keeps disabled project handovers and fails closed on
   expect(pass()).toBe('swept');
   expect(existsSync(paused)).toBe(true);
   expect(f.logs.join('\n')).toContain('unavailable');
+});
+
+test('the daily pass retries failed and retained runner archives after the last user, including a lost reply', () => {
+  const f = fixture();
+  const runner = join(f.base, 'build');
+  const host = 'build-1';
+  writeInstallationSettings(f.install, {
+    runtime: 'standalone',
+    hosts: [
+      {
+        name: host,
+        ssh: 'runner@build-1.example',
+        maxTurns: 2,
+        roles: ['review'],
+        providers: ['claude'],
+      },
+    ],
+  });
+  const dispatch = handler(runner);
+  let offline = false;
+  let loseReply = false;
+  const call: Call = (request) => {
+    if (offline) throw Error('offline');
+    if (request.op === 'git' && request.args[0] === 'fetch')
+      return dispatch({
+        ...request,
+        args: ['fetch', f.repo, request.args[3]!],
+      });
+    if (request.op === 'remove') {
+      const result = removeFolder(runner, request.item, [], () => ({
+        code: 0,
+        stdout: 'n' + process.cwd() + '\n',
+        stderr: '',
+      }));
+      if (loseReply) throw Error('reply lost');
+      return result;
+    }
+    return dispatch(request);
+  };
+  const runtime = createStandaloneRuntime({
+    home: f.install,
+    run: realRunner,
+    now: () => new Date(OLD_TIME),
+    remoteCall: () => call,
+  });
+  const make = (slug: string) => {
+    const ws = runtime.workspace.create({
+      host,
+      isolation: 'worktree',
+      path: f.repo,
+      project: 'factory',
+      branch: slug,
+      slug,
+      base: 'main',
+    });
+    const cwd = ws.cwd!;
+    const session = f.session({ host, cwd, workspaceId: ws.id! });
+    return { cwd, id: ws.id!, session: session.id };
+  };
+  const failed = make('failed');
+  const retained = make('retained');
+  const dirty = make('dirty');
+  const inherited = make('inherited');
+  const lost = make('lost');
+  const held = make('held');
+  const race = make('race');
+  const recent = make('recent');
+  const holds = join(f.install, 'recycle-held-workspaces');
+  mkdirSync(holds);
+  writeFileSync(join(holds, held.id), held.cwd);
+  offline = true;
+  runtime.archive(failed.session);
+  expect(f.sessions.read(failed.session).workspaceKept).toBeDefined();
+  runtime.archive(retained.session, { keepWorkspace: true });
+  runtime.archive(held.session, { keepWorkspace: true });
+  runtime.archive(race.session, { keepWorkspace: true });
+  runtime.archive(inherited.session, { keepWorkspace: true });
+  offline = false;
+  const successor = f.session({ host, cwd: join(inherited.cwd, 'sub') });
+  writeFileSync(join(dirty.cwd, 'notes'), 'work');
+  runtime.archive(dirty.session);
+  loseReply = true;
+  runtime.archive(lost.session);
+  loseReply = false;
+  expect(existsSync(lost.cwd)).toBe(false);
+  expect(f.record(lost.id).archivedAt).toBeUndefined();
+  f.runtime.archive(recent.session, { keepWorkspace: true });
+  let listings = 0;
+  const pass = () =>
+    f.pass({
+      remoteCall: () => call,
+      out(line) {
+        f.logs.push(line);
+        if (
+          line.startsWith('listed ') &&
+          line.includes(race.id) &&
+          ++listings === 2
+        )
+          f.session({ host, cwd: race.cwd, workspaceId: race.id });
+      },
+    });
+  pass();
+  expect(existsSync(failed.cwd)).toBe(true);
+  expect(f.record(lost.id).archivedAt).toBeUndefined();
+  pass();
+  expect(listings).toBe(2);
+  expect(f.logs.join('\n')).toContain('held by recycle');
+  expect(f.logs.join('\n')).toContain('within 48 h');
+  for (const one of [held, race, recent])
+    expect(existsSync(one.cwd)).toBe(true);
+  for (const one of [failed, retained, lost]) {
+    expect(existsSync(one.cwd)).toBe(false);
+    expect(f.record(one.id).archivedAt).toBeTruthy();
+    expect(f.sessions.read(one.session).workspaceKept).toBeUndefined();
+    expect(f.sessions.read(one.session).keepWorkspace).toBeUndefined();
+  }
+  expect(f.logs.join('\n')).toContain('uncommitted changes');
+  expect(f.logs.join('\n')).toContain(successor.id);
+  expect(readFileSync(join(dirty.cwd, 'notes'), 'utf8')).toBe('work');
+  expect(existsSync(inherited.cwd)).toBe(true);
+  git(dirty.cwd, 'add', 'notes');
+  git(
+    dirty.cwd,
+    '-c',
+    'user.email=test@example.com',
+    '-c',
+    'user.name=Test',
+    'commit',
+    '-qm',
+    'saved',
+  );
+  pass();
+  expect(existsSync(dirty.cwd)).toBe(true);
+  pass();
+  expect(existsSync(dirty.cwd)).toBe(false);
+  expect(f.sessions.read(dirty.session).workspaceKept).toBeUndefined();
+  expect(git(join(runner, 'checkouts', 'factory'), 'show', 'dirty:notes')).toBe(
+    'work',
+  );
+  expect(existsSync(inherited.cwd)).toBe(true);
 });
 
 test('the daily pass lists first, rechecks records and handovers, then removes only unchanged runner folders', () => {
