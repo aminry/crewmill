@@ -103,20 +103,50 @@ def publish(home, candidate):
         if pending.is_symlink():
             pending.unlink()
 
-    # Only prune a managed release after switching, and keep the last one for
-    # rollback and jobs that already resolved it. Never follow an external link.
-    if (
-        older is not None
-        and older not in (app, candidate, old)
-        and older.parent == home
-        and re.fullmatch(r"app-release\.(?:[A-Za-z0-9]{8}|[0-9a-f]{32})", older.name)
-        and older.is_dir()
-    ):
-        shutil.rmtree(older)
+    prune(home, older)
+
+
+def prune(home, older=None):
+    # Only revisit releases retired by publish. A matching directory alone
+    # could still be a candidate under construction.
+    keep = {(home / name).resolve() for name in ("app", "app-previous")}
+    retired = {home / marker.name[1:-len(".retired")] for marker in home.glob(".app-release.*.retired")}
+    if older is not None:
+        retired.add(older)
+    for release in retired:
+        if (
+            release.parent != home
+            or not re.fullmatch(r"app-release\.(?:[A-Za-z0-9]{8}|[0-9a-f]{32})", release.name)
+            or release.is_symlink()
+        ):
+            continue
+        marker = home / f".{release.name}.retired"
+        if release in keep or not release.is_dir():
+            marker.unlink(missing_ok=True)
+            continue
+        # The shell and Node jobs hold shared locks on this checkout's helper.
+        # An older checkout without the helper predates release locking.
+        helper = release / "scripts/factory/project-env.sh"
+        try:
+            lock = helper.open("rb")
+        except FileNotFoundError:
+            shutil.rmtree(release)
+        else:
+            with lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    marker.touch()
+                    continue
+                shutil.rmtree(release)
+        marker.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
     expected = 6 if sys.argv[1:2] == ["hold"] else 4
+    if sys.argv[1:2] == ["prune"] and len(sys.argv) == 3:
+        prune(Path(sys.argv[2]).resolve(strict=True))
+        sys.exit(0)
     if len(sys.argv) < 4 or (sys.argv[1] != "lock-command" and len(sys.argv) != expected):
         raise SystemExit("Expected a command, factory home and path")
     command, home_arg, path_arg = sys.argv[1:4]

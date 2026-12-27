@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { keepRelease } from './release-lock.ts';
 import { isEntryPoint } from './entry-point.ts';
 import { viaInstallation } from './installations-command.ts';
 import { routeToProject } from './project-select.ts';
@@ -9,6 +11,7 @@ import {
 } from './tick-metrics.ts';
 
 if (isEntryPoint(import.meta.url)) {
+  keepRelease(resolve(import.meta.dirname, '../..'));
   // Only this scheduled pass emits its summary. A hook may call the CLI
   // itself and expect JSON on stdout.
   delete process.env.FACTORY_TICK_PROFILE;

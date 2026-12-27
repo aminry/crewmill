@@ -141,6 +141,7 @@ function restPages(pulls: readonly OpenPull[]) {
 }
 
 interface World {
+  missingRelease?: boolean;
   /** GitHub cannot list the open pull requests. */
   listDown?: boolean;
   /** `git ls-remote` finds no merge-queue branch. */
@@ -207,6 +208,17 @@ interface World {
   /** The pass's clock, in place of 2026-12-23T11:00:00Z. */
   now?: string;
 }
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...fs,
+    existsSync: (path: string) =>
+      String(path).endsWith('/run-group.ts') && world?.missingRelease
+        ? false
+        : fs.existsSync(path),
+  };
+});
+
 let world: World;
 let factoryRef = '';
 let root: string;
@@ -666,6 +678,19 @@ describe('a pass', () => {
     expect(testRuns()).toEqual([]);
     expect(statuses()).toEqual([]);
     expect(existsSync(join(root, 'contract-runs.json'))).toBe(false);
+  });
+
+  test('a missing release is named in the log before blaming the fetch', () => {
+    switchOn();
+    world.missingRelease = true;
+    world.pulls = [pull()];
+    pass();
+    const logs = join(root, CONTRACT_RUNS_LOGS);
+    const log = readFileSync(join(logs, readdirSync(logs)[0]!), 'utf8');
+    expect(log).toContain(
+      'result: waiting, the running job is missing its app release',
+    );
+    expect(log).not.toContain('the factory tree cannot be fetched');
   });
 
   test('runs each head once, posts only the context and a word, and keeps the log private', () => {

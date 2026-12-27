@@ -1923,6 +1923,13 @@ function runOne(
   try {
     const factory = join(dir, 'factory');
     const product = join(dir, 'product');
+    const helper = join(import.meta.dirname, 'run-group.ts');
+    const missing = 'the running job is missing its app release (run-group.ts)';
+    if (!existsSync(helper))
+      return finishLog({
+        state: 'waiting',
+        reason: missing,
+      });
     // The factory merge tree: the pull request's head merged into the base.
     if (
       git(['init', '--quiet', '--initial-branch=unborn', factory]).code ||
@@ -1941,7 +1948,9 @@ function runOne(
     )
       return finishLog({
         state: 'waiting',
-        reason: 'the factory tree cannot be fetched',
+        reason: existsSync(helper)
+          ? 'the factory tree cannot be fetched'
+          : missing,
       });
     const merge = git(['-C', factory, 'rev-parse', 'FETCH_HEAD']).stdout.trim();
     const tested =

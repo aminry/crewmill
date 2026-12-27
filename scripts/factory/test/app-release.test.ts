@@ -324,6 +324,13 @@ if (args[0] === process.env.TEST_PUBLISH) {
   execFileSync('python3', ['-I', process.env.TEST_PUBLISHER!, 'publish',
     process.env.FACTORY_HOME!, process.env.TEST_CANDIDATE!]);
 }
+if (process.env.TEST_SECOND) {
+  execFileSync('python3', ['-I', process.env.TEST_PUBLISHER!, 'publish',
+    process.env.FACTORY_HOME!, process.env.TEST_SECOND]);
+  execFileSync(process.execPath, [process.argv[1]!, 'retry'], {
+    env: { ...process.env, TEST_SECOND: '' },
+  });
+}
 if (process.cwd() !== process.env.FACTORY_PRODUCT_DIR) process.exit(3);
 `,
     );
@@ -332,6 +339,9 @@ if (process.cwd() !== process.env.FACTORY_PRODUCT_DIR) process.exit(3);
 
   return (publishDuring = '', extra: NodeJS.ProcessEnv = {}) => {
     writeFileSync(trace, '');
+    const second = join(home, 'app-release.another1');
+    const twice = publishDuring === 'twice';
+    if (twice) mkdirSync(second);
     const result = spawnSync('bash', [join(app, 'scripts/factory', script)], {
       cwd: '/',
       env: {
@@ -341,18 +351,71 @@ if (process.cwd() !== process.env.FACTORY_PRODUCT_DIR) process.exit(3);
         FACTORY_PRODUCT_DIR: product,
         TEST_CANDIDATE: candidate,
         TEST_PUBLISHER: publisher,
-        TEST_PUBLISH: publishDuring,
+        TEST_PUBLISH: twice ? 'contract-runs' : publishDuring,
         TEST_TRACE: trace,
         ...extra,
+        TEST_SECOND: twice ? second : '',
       },
       encoding: 'utf8',
       timeout: 10_000,
     });
     expect(result.status, result.error?.message ?? result.stderr).toBe(0);
-    expect(realpathSync(app)).toBe(candidate);
+    expect(realpathSync(app)).toBe(twice ? second : candidate);
     return readFileSync(trace, 'utf8').trim().split('\n');
   };
 }
+
+test('a contract tick can start a retry from its physical release after two publishes', () => {
+  const run = scheduledTick('contract-runs');
+  expect(run('twice')).toEqual([
+    ...tickTrace('contract-runs', 'previous', ['contract-runs --write']),
+    'previous retry',
+  ]);
+});
+
+test('a scheduled job can still start a child after two updates, then its release is reclaimed', () => {
+  const home = realpathSync(testTempDir('release-job-'));
+  const release = join(home, 'app-release.initial1');
+  const scripts = join(release, 'scripts/factory');
+  mkdirSync(scripts, { recursive: true });
+  for (const file of [
+    'project-env.sh',
+    'release-lock.ts',
+    'run-group.ts',
+    'entry-point.ts',
+  ])
+    cpSync(join(source, file), join(scripts, file));
+  symlinkSync(release, join(home, 'app'));
+  const publisher = join(source, 'app-release.py');
+  writeFileSync(
+    join(scripts, 'job.mjs'),
+    `
+    import { keepRelease } from './release-lock.ts';
+    import { execFileSync } from 'node:child_process';
+    import { mkdirSync } from 'node:fs';
+    import { resolve, join } from 'node:path';
+    const [publisher, home] = process.argv.slice(2);
+    keepRelease(resolve(import.meta.dirname, '../..'));
+    for (const id of ['second01', 'third001']) {
+      const candidate = join(home, 'app-release.' + id);
+      mkdirSync(candidate);
+      execFileSync('python3', ['-I', publisher, 'publish', home, candidate]);
+    }
+    execFileSync(process.execPath, [join(import.meta.dirname, 'run-group.ts'), '5000', 'true']);
+    process.kill(process.pid, 'SIGKILL');
+  `,
+  );
+  const job = spawnSync(
+    node,
+    [join(home, 'app/scripts/factory/job.mjs'), publisher, home],
+    { encoding: 'utf8' },
+  );
+  expect(job.signal, job.stderr).toBe('SIGKILL');
+  expect(existsSync(release)).toBe(true);
+  execFileSync('python3', ['-I', publisher, 'prune', home]);
+  expect(existsSync(release)).toBe(false);
+  expect(existsSync(join(home, 'app-previous'))).toBe(true);
+});
 
 function tickTrace(job: string, release: string, commands: string[]) {
   return [
