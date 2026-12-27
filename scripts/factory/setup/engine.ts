@@ -1357,8 +1357,12 @@ export interface AutoRepair {
   step: string;
   check: string;
   preview: string;
-  /** `would`: a dry pass found it; `applied` and `failed`: a pass that was on. */
-  outcome: 'would' | 'applied' | 'failed';
+  /**
+   * `would`: a dry pass found it; `applied` and `failed`: a pass that was on;
+   * `deferred`: a lock the repair takes (another job's) was held, so it did
+   * not run and is not a failure.
+   */
+  outcome: 'would' | 'applied' | 'failed' | 'deferred';
   error?: string;
 }
 
@@ -1445,7 +1449,13 @@ export async function runAutoRepairs(
             await applyRepair(deps, item, 'watch');
             report.repairs.push(entry(item, 'applied'));
           } catch (error) {
-            report.repairs.push(entry(item, 'failed', error));
+            report.repairs.push(
+              entry(
+                item,
+                error instanceof LockBusyError ? 'deferred' : 'failed',
+                error,
+              ),
+            );
           }
         }
       },

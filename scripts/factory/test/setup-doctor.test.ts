@@ -16,7 +16,7 @@ import type { LoadedOwnerKeys } from '../passkey.ts';
 import { FACTORY, PRODUCT } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { checkRunnerExposure } from '../runner-exposure.ts';
-import { withAsyncLock } from '../lock.ts';
+import { LockBusyError, withAsyncLock } from '../lock.ts';
 import { eventProblem } from '../schema.ts';
 import { rosterPath } from '../seat-state.ts';
 import { doctorCommand, realEngineDeps } from '../setup/cli.ts';
@@ -1125,6 +1125,25 @@ test('the watch pass records no failed repair, refuses sessions and waits for a 
       outcome: 'failed',
       error: 'Error: target moved',
     }),
+  ]);
+  expect(snapshot(home)).toEqual(before);
+  deps.steps = [
+    {
+      ...step,
+      verify: async (context) =>
+        (await step.verify(context)).map((check) => ({
+          ...check,
+          repair: {
+            ...check.repair!,
+            apply: async () => {
+              throw new LockBusyError('recycle.lock is busy');
+            },
+          },
+        })),
+    },
+  ];
+  expect((await runAutoRepairs(deps, 'on')).repairs).toEqual([
+    expect.objectContaining({ check: 'lead-safe', outcome: 'deferred' }),
   ]);
   expect(snapshot(home)).toEqual(before);
   deps.steps = [step];

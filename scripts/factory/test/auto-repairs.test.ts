@@ -212,14 +212,44 @@ test('a pass that found the setup lock held keeps its failure counts', async () 
   const w = world('on');
   const failed = repair('failed', 'builder-a session s1', 'Error: refused');
   w.queue(report([failed]), report([], { busy: true }), report([failed]));
-  for (let pass = 0; pass < 3; pass++) {
-    await autoRepairPass(w.deps);
-    w.later();
-  }
+  await autoRepairPass(w.deps);
+  w.later();
+  await autoRepairPass(w.deps);
+  // The held lock brings the next pass forward to the next tick.
+  w.later(2 * 60_000);
+  await autoRepairPass(w.deps);
+  expect(w.passes).toEqual(['on', 'on', 'on']);
   expect(w.log()).toContain(
     '2026-12-27T01:10:00.000Z on skipped: another setup or doctor repair is running',
   );
   expect(w.escalated).toHaveLength(1);
+});
+
+test('a repair deferred by a held lock runs again on the next tick and is no failure', async () => {
+  const w = world('on');
+  const failed = repair('failed', 'builder-a session s1', 'Error: refused');
+  const deferred = repair(
+    'deferred',
+    'builder-a session s1',
+    'Error: recycle.lock is busy',
+  );
+  w.queue(report([failed]), report([deferred]), report([failed]));
+  await autoRepairPass(w.deps);
+  w.later();
+  await autoRepairPass(w.deps);
+  // Two minutes later, inside the interval: the deferred repair runs again.
+  w.later(2 * 60_000);
+  await autoRepairPass(w.deps);
+  expect(w.passes).toEqual(['on', 'on', 'on']);
+  expect(w.log()).toContain(
+    '2026-12-27T01:10:00.000Z on deferred, a lock was held: recovery/builder-a session s1: nudge builder-a session s1',
+  );
+  // The deferral kept the count of one, and the next failure made it two.
+  expect(w.escalated).toHaveLength(1);
+  // That pass met no held lock, so the interval holds again.
+  w.later(2 * 60_000);
+  await autoRepairPass(w.deps);
+  expect(w.passes).toHaveLength(3);
 });
 
 test('the watch tick runs the pass after its sends', () => {

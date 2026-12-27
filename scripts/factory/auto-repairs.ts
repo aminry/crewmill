@@ -10,7 +10,9 @@
 //
 // Owner-only repairs never run here. A failure with no repair is left to the
 // watch routes and the doctor, as before; a repair that fails on two passes
-// in a row is escalated to the lead (escalate.ts).
+// in a row is escalated to the lead (escalate.ts). A pass that met a held lock
+// (the setup lock, or one a repair takes, such as the recycle job's) runs
+// again on the next tick instead of after its interval.
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
@@ -57,6 +59,8 @@ interface PassState {
   seen: string[];
   /** Consecutive failed passes by repair. */
   failed: Record<string, number>;
+  /** The last pass met a held lock: the next tick runs again. */
+  retry?: true;
 }
 
 function readState(file: string): PassState {
@@ -66,6 +70,7 @@ function readState(file: string): PassState {
     const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<PassState>;
     return {
       ...(typeof raw.at === 'string' ? { at: raw.at } : {}),
+      ...(raw.retry === true ? { retry: true as const } : {}),
       seen: Array.isArray(raw.seen)
         ? raw.seen.filter((key): key is string => typeof key === 'string')
         : [],
@@ -93,9 +98,11 @@ const repairKey = (repair: AutoRepair) =>
 const named = (repair: AutoRepair) =>
   `${repair.step}/${repair.check}: ${repair.preview}`;
 
-/** One line for the log: no line breaks, bounded. */
-const flat = (text: string) =>
-  text.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').slice(0, 400);
+/** No line breaks or other control characters. */
+const oneLine = (text: string) => text.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ');
+
+/** One line for the log: bounded too. */
+const flat = (text: string) => oneLine(text).slice(0, 400);
 
 /** Append to the repair log, keeping its last lines once it grows past its limit. */
 function appendLog(file: string, lines: readonly string[]) {
@@ -118,6 +125,7 @@ export async function autoRepairPass(deps: AutoRepairDeps): Promise<number> {
   const last = Date.parse(previous.at ?? '');
   // A clock set back past the last pass starts a new one.
   if (
+    !previous.retry &&
     Number.isFinite(last) &&
     last <= now.getTime() &&
     now.getTime() - last < AUTO_REPAIR_INTERVAL_MS
@@ -125,10 +133,12 @@ export async function autoRepairPass(deps: AutoRepairDeps): Promise<number> {
     return 0;
   // Recorded before the pass, so a pass that keeps failing costs one try in
   // each interval, not one in every watch tick.
-  writePrivate(
-    stateFile,
-    JSON.stringify({ ...previous, at: now.toISOString() }),
-  );
+  const started: PassState = {
+    at: now.toISOString(),
+    seen: previous.seen,
+    failed: previous.failed,
+  };
+  writePrivate(stateFile, JSON.stringify(started));
   const stamp = now.toISOString();
   const lines: string[] = [];
   const log = (line: string) =>
@@ -161,10 +171,19 @@ export async function autoRepairPass(deps: AutoRepairDeps): Promise<number> {
     );
   const failed: Record<string, number> = {};
   const applied: AutoRepair[] = [];
+  let deferred = false;
   for (const repair of report.repairs) {
     const key = repairKey(repair);
     if (repair.outcome === 'would') {
       once(key, `would repair ${named(repair)}`);
+      continue;
+    }
+    if (repair.outcome === 'deferred') {
+      // Another job holds a lock the repair takes: it waits for the next
+      // tick, with its failure count as it was.
+      log(`deferred, a lock was held: ${named(repair)}`);
+      if (previous.failed[key]) failed[key] = previous.failed[key];
+      deferred = true;
       continue;
     }
     if (repair.outcome === 'applied') {
@@ -184,11 +203,15 @@ export async function autoRepairPass(deps: AutoRepairDeps): Promise<number> {
       });
   }
   if (applied.length) {
-    const listed = applied.slice(0, LISTED).map(named);
+    const listed = applied
+      .slice(0, LISTED)
+      .map((repair) => flat(named(repair)));
     if (applied.length > LISTED)
       listed.push(`and ${applied.length - LISTED} more`);
     const refused = await deps.tellLead(
-      `WATCH: the doctor repaired ${applied.length} by itself (watch repairs on): ${listed.join('; ')}. Log: ${logFile}`,
+      oneLine(
+        `WATCH: the doctor repaired ${applied.length} by itself (watch repairs on): ${listed.join('; ')}. Log: ${logFile}`,
+      ),
     );
     if (refused) log(`could not tell the lead: ${refused}`);
   }
@@ -201,6 +224,7 @@ export async function autoRepairPass(deps: AutoRepairDeps): Promise<number> {
       // A busy pass applied nothing: keep what the last one found as well.
       seen: report.busy ? [...new Set([...previous.seen, ...seen])] : seen,
       failed: report.busy ? previous.failed : failed,
+      ...(report.busy || deferred ? { retry: true } : {}),
     }),
   );
   return 0;
