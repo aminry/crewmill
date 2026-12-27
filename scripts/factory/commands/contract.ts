@@ -9,7 +9,7 @@ const TURN_RETRY_MS = 2_000;
 const TURN_WAIT_MS = 60 * 60_000;
 
 const USAGE =
-  'usage: crewmill contract local [--project <id>] [--ref <factory ref>]\n';
+  'usage: crewmill contract local [--project <id>] [--ref <factory ref>] [--project-ref <project SHA>]\n';
 
 /**
  * The words and the `--name <value>` (or `--name=<value>`) options, each
@@ -41,15 +41,19 @@ function parse(args: readonly string[], names: readonly string[]) {
 export default {
   names: ['contract'],
   usage: [
-    "crewmill contract local [--project <id>] [--ref <factory ref>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps a failed suite's clones",
+    "crewmill contract local [--project <id>] [--ref <factory ref>] [--project-ref <project SHA>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps only the logs",
   ],
   async run(rest) {
-    const parsed = parse(rest, ['project', 'ref']);
+    const parsed = parse(rest, ['project', 'ref', 'project-ref']);
     const given =
       parsed?.words.length === 1 && parsed.words[0] === 'local'
         ? parsed.options
         : null;
-    if (!given) {
+    if (
+      !given ||
+      (given['project-ref'] &&
+        (!given.project || !/^[0-9a-f]{40}$/.test(given['project-ref'])))
+    ) {
       process.stderr.write(USAGE);
       return 2;
     }
@@ -128,7 +132,7 @@ export default {
           }
         : {}),
       now: () => Date.now(),
-      uid: process.getuid!(),
+      projectRef: given['project-ref'],
     });
   },
 } satisfies Command;

@@ -349,7 +349,9 @@ const TERMINAL_STATUSES = new Set<ReviewRequest['status']>([
   'failed',
 ]);
 
-function parseReviewRow(raw: unknown): ReviewRequest | undefined {
+// Structural parsing only. Queue readers apply repositoryRows and the
+// installation sweep checks the registry before accepting any evidence.
+export function parseReviewRow(raw: unknown): ReviewRequest | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const row = raw as ReviewRequest;
   if (

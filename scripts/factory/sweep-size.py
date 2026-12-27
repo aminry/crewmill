@@ -5,6 +5,7 @@ import os
 import stat
 import struct
 import sys
+import time
 
 
 if sys.platform == "darwin":
@@ -28,11 +29,13 @@ def private_size(path):
     return size
 
 
-def measure(root, device):
+def measure(root, device, deadline):
     stack = [root]
     total = 0
     linked = {}
     while stack:
+        if time.monotonic() >= deadline:
+            raise TimeoutError()
         path = stack.pop()
         try:
             info = os.lstat(path)
@@ -56,8 +59,11 @@ def measure(root, device):
 
 if __name__ == "__main__":
     device = os.lstat(sys.argv[1]).st_dev
+    limit = time.monotonic() + float(sys.argv[2])/1000 if len(sys.argv)>2 else float('inf')
     for folder in json.load(sys.stdin):
         try:
-            print(measure(folder, device))
+            print(measure(folder, device, limit))
+        except TimeoutError:
+            print('deferred')
         except OSError:
             print("unknown")

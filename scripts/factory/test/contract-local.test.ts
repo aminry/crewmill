@@ -92,9 +92,13 @@ script=$(node -e 'const s = require("./package.json").scripts[process.argv[1]]; 
 exec sh -c "$script"
 `;
 
-const PASSING_SUITE = `import { readFileSync } from 'node:fs';
+const PASSING_SUITE = `import {execFileSync as git} from 'node:child_process';
+import { readFileSync } from 'node:fs';
 declare const test: (name: string, fn: () => void) => void;
 test('the project file names its repository', () => {
+
+  const ref = (name:string)=>git('git',['-C','product','rev-parse',name],{encoding:'utf8'}).trim();
+  if (ref('origin/HEAD')!==ref('HEAD')) throw new Error('different default');
   const settings: string = readFileSync('product/.factory/project.yml', 'utf8');
   if (!/^ {2}repo: /m.test(settings)) throw new Error('no repository');
 });
@@ -296,38 +300,73 @@ describe('crewmill contract local', { timeout: 90_000 }, () => {
     expect(text.trimEnd().split('\n').at(-1)).toBe('result: passed');
   });
 
-  test('a failing suite prints the failing test, keeps the clones and exits non-zero', () => {
+  test('a failing suite prints the failing test, keeps the log and exits non-zero', () => {
     const w = world();
     breakTheSuite(w);
     const ran = contractLocal(w);
     expect(ran.code).toBe(1);
     const [folder] = runFolders(w.scratch);
-    const kept = join(folder!, 'p1');
+
     expect(ran.lines.at(-1)).toBe(
-      `Contract: project 1 (shop): failed, the contract tests failed: scripts/factory/contract/settings.test.ts > reads a field the factory no longer reads; clones kept in ${kept}, log ${join(folder!, 'p1.log')}`,
+      `Contract: project 1 (shop): failed, the contract tests failed: scripts/factory/contract/settings.test.ts > reads a field the factory no longer reads; log ${join(folder!, 'p1.log')}`,
     );
-    // The clones are there to look into and run again: the factory with the
-    // suite staged and its link to the project, at the project's head.
-    expect(
-      readFileSync(
-        join(kept, 'factory/scripts/factory/contract/settings.test.ts'),
-        'utf8',
-      ),
-    ).toContain(FAILING_TEST);
-    expect(lstatSync(join(kept, 'factory/product')).isSymbolicLink()).toBe(
-      true,
+    expect(readdirSync(folder!)).toEqual(['p1.log']);
+    const text = readFileSync(join(folder!, 'p1.log'), 'utf8');
+    expect(text).toContain('reads a field the factory no longer reads');
+    expect(text).toContain('result: failed, the contract tests failed');
+    const factory = git(w.factory, 'rev-parse', 'HEAD');
+    const project = git(w.project, 'rev-parse', 'HEAD');
+    expect(text).toContain(`project at ${project}`);
+    expect(text).toContain(
+      `crewmill contract local --project shop --ref ${factory} --project-ref ${project}`,
     );
-    expect(git(join(kept, 'product'), 'rev-parse', 'HEAD')).toBe(
-      git(w.project, 'rev-parse', 'HEAD'),
+  });
+
+  test.each(['SIGINT', 'SIGTERM', 'SIGHUP'])('cleans up on %s', (signal) => {
+    const w = world();
+    writeFileSync(
+      join(w.bin, 'pnpm'),
+      `#!/bin/sh
+if [ -f "$(dirname "$0")/installed" ]; then exit 1; fi
+touch "$(dirname "$0")/installed"
+test -f ../owner || exit 2
+test "$(head -1 ../owner)" = "$(head -1 ../../p1.log)" || exit 2
+echo owner-verified
+kill -s ${signal.slice(3)} "$(cat "$(dirname "$0")/cli.pid")"
+exit 0
+`,
     );
-    expect(git(join(kept, 'factory'), 'rev-parse', 'HEAD')).toBe(
-      git(w.factory, 'rev-parse', 'HEAD'),
+    // exec preserves the PID across the handoff to the actual CLI. The
+    // stand-in signals that child only once it has reached the install.
+    const ran = spawnSync(
+      'sh',
+      [
+        '-c',
+        'echo $$ > "$1"; shift; exec "$@"',
+        'sh',
+        join(w.bin, 'cli.pid'),
+        process.execPath,
+        ...cliArgs([]),
+      ],
+      { cwd: w.factory, env: cliEnv(w), timeout: 60_000 },
+    );
+    expect(ran.status).toBe(
+      signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143,
+    );
+    const [folder] = runFolders(w.scratch);
+    expect(readdirSync(folder!)).toEqual(['p1.log']);
+    const text = readFileSync(join(folder!, 'p1.log'), 'utf8');
+    expect(text).toContain('owner-verified');
+    expect(text).toContain('pnpm install in factory');
+    expect(text).not.toContain('pnpm install in product');
+    expect(text).toContain('interrupted');
+    expect(readFileSync(join(folder!, 'p1.log'), 'utf8')).toContain(
+      'project at ',
     );
   });
 
   test('writes nothing outside the scratch root but the turn, which it gives back', () => {
     const w = world();
-    // A failed run keeps the most: both runs, side by side.
     const snapshot = () => tree(w.base, w.scratch, [turnHome(w)]);
     const before = snapshot();
     expect(contractLocal(w).code).toBe(0);
@@ -386,24 +425,13 @@ describe('crewmill contract local', { timeout: 90_000 }, () => {
     90_000,
   );
 
-  test("removes its own earlier run folders unchanged for a day, and a clone failure keeps the run's folder", () => {
+  test('a partial clone failure leaves other runs alone and keeps the log', () => {
     const w = world();
     const old = join(w.scratch, `${LOCAL_RUN_PREFIX}old`);
-    const recent = join(w.scratch, `${LOCAL_RUN_PREFIX}recent`);
-    const other = join(w.scratch, 'other-old');
-    for (const folder of [old, recent, other]) {
-      mkdirSync(join(folder, 'p1/factory'), { recursive: true });
-      writeFileSync(join(folder, 'p1/factory/package.json'), '{}');
-    }
-    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60_000);
-    for (const folder of [old, other])
-      for (const path of [
-        join(folder, 'p1/factory/package.json'),
-        join(folder, 'p1/factory'),
-        join(folder, 'p1'),
-        folder,
-      ])
-        utimesSync(path, twoDaysAgo, twoDaysAgo);
+    mkdirSync(join(old, 'p1/factory'), { recursive: true });
+    const past = new Date(Date.now() - 48 * 60 * 60_000);
+    for (const dir of [join(old, 'p1/factory'), join(old, 'p1'), old])
+      utimesSync(dir, past, past);
     // The project's origin is gone: its clone fails.
     git(
       join(w.installation, 'projects/shop/product'),
@@ -414,18 +442,33 @@ describe('crewmill contract local', { timeout: 90_000 }, () => {
     );
     const ran = contractLocal(w);
     expect(ran.code).toBe(1);
-    expect(ran.lines[0]).toBe(
-      'contract local: removed 1 earlier run folder unchanged for a day',
-    );
-    expect(existsSync(old)).toBe(false);
-    expect(existsSync(recent)).toBe(true);
-    expect(existsSync(other)).toBe(true);
-    const folder = runFolders(w.scratch).find((one) => one !== recent)!;
+    expect(existsSync(join(old, 'p1/factory'))).toBe(true);
+    const folder = runFolders(w.scratch).find((one) => one !== old)!;
+    expect(readdirSync(folder)).toEqual(['p1.log']);
     expect(ran.lines.at(-1)).toBe(
-      `Contract: project 1 (shop): failed, the project cannot be cloned; clones kept in ${join(folder, 'p1')}, log ${join(folder, 'p1.log')}`,
+      `Contract: project 1 (shop): failed, the project cannot be cloned; log ${join(folder, 'p1.log')}`,
     );
   });
 
+  test('the logged command selects the recorded project after its branch moves', () => {
+    const w = world();
+    const good = git(w.factory, 'rev-parse', 'HEAD');
+    const project = git(w.project, 'rev-parse', 'HEAD');
+    writeFileSync(join(w.project, 'after'), 'another tip');
+    commitAll(w.project, 'later');
+    const pinned = contractLocal(
+      w,
+      '--project',
+      'shop',
+      '--ref',
+      good,
+      '--project-ref',
+      project,
+    );
+    expect(pinned.code).toBe(0);
+    const log = pinned.lines.at(-1)!.split(', log ')[1]!;
+    expect(readFileSync(log, 'utf8')).toContain(`project at ${project}`);
+  });
   test('--ref tests another factory commit, and --project names the project', () => {
     const w = world();
     const good = git(w.factory, 'rev-parse', 'HEAD');
@@ -448,15 +491,16 @@ describe('crewmill contract local', { timeout: 90_000 }, () => {
       `contract local: the uncommitted changes in ${w.factory} are not in the run, which tests the commit`,
     );
     expect(head.lines.at(-1)).toMatch(
-      /^Contract: project 1 \(shop\): failed, the contract tests failed; clones kept in /,
+      /^Contract: project 1 \(shop\): failed, the contract tests failed; log /,
     );
 
+    const [failedFolder] = runFolders(w.scratch);
     const earlier = contractLocal(w, '--project', 'shop', '--ref', 'HEAD~1');
     expect(earlier.code).toBe(0);
     // Another commit than the checkout's has nothing to do with its changes.
     expect(earlier.stdout).not.toContain('uncommitted');
     expect(earlier.lines).toContain(
-      `contract local: factory ${good} in ${runFolders(w.scratch).find((folder) => !existsSync(join(folder, 'p1')))}`,
+      `contract local: factory ${good} in ${runFolders(w.scratch).find((folder) => folder !== failedFolder)}`,
     );
 
     const other = contractLocal(w, '--project', 'crewmill');
@@ -471,7 +515,7 @@ describe('crewmill contract local', { timeout: 90_000 }, () => {
     );
     expect(contractLocal(w, '--ref').code).toBe(2);
     expect(contractLocal(w, '--bogus').stderr).toBe(
-      'usage: crewmill contract local [--project <id>] [--ref <factory ref>]\n',
+      'usage: crewmill contract local [--project <id>] [--ref <factory ref>] [--project-ref <project SHA>]\n',
     );
   });
 });

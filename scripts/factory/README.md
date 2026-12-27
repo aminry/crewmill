@@ -78,7 +78,7 @@ crewmill close-tasks [--write]    close the issues of proven tasks (dry by defau
 crewmill collect [--only github,review-tier,actions,queue-runs,deploys,paseo,slots,plan,history,backlog,desk-issues,escapes]
 crewmill config show|apply       read or update project operating settings
 crewmill contract-runs [--write] [--lane queue|pulls]  run each other project's contract suite on the factory's merge-queue drafts, pull requests and base branch, and post a pass or fail status per project (runs only with --write and contract-runs.on in the factory home; contract-runs/tick.sh passes --write, which starts a pulls pass apart when one is due and runs the queue lane)
-crewmill contract local [--project <id>] [--ref <factory ref>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps a failed suite's clones
+crewmill contract local [--project <id>] [--ref <factory ref>] [--project-ref <project SHA>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps only the logs
 crewmill cost rounds <first> <last>        CHANGES rate, verdicts per pull request and new/repeat/miss findings, beside the days before one-round reviews
 crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)
 crewmill cost reviews <first UTC day> <last UTC day>
@@ -2593,21 +2593,52 @@ Shared review and queue overhead is outside these task-session readings.
 
 ## Scratch sweep
 
-Each daily pass logs up to ten largest retained scratch folders and why they stayed.
+Each slice logs up to ten largest measured retained scratch folders and why they stayed.
+Size measurement has a 30-second budget after the retention decisions. If that runs out the report marks incomplete coverage and keeps the completed sizes.
 On macOS it reads private bytes with getattrlist (ATTR_CMNEXT_PRIVATESIZE), excluding blocks shared between folders even when deleting both could release them.
 Elsewhere it labels apparent bytes, and an unavailable measurement is marked explicitly.
 The measurements are for diagnosis only.
 
 `crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root.
-A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a git checkout, a registered worktree or a mounted volume, or anything in it cannot be read.
+A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.
+Each hourly tick takes the next slice of the daily listing, admitting at most 96 checkout candidates, one at a time, with due listings first.
+The installed command runs at lower CPU priority.
+It reads session, handover and host activity together and refreshes that evidence when a deletion is due.
+Each deletion repeats the local guards including worktree, untracked and ignored files, stash and unpushed refs.
+An unchanged dirty checkout can reuse its previous refusal while a digest over all paths and metadata, including the Git directory, still matches.
+That evidence can only prevent deletion.
+A continuation accepts up to five minutes of scheduler jitter.
+A prior listing that is a few seconds short of a full day waits in the tail for another tick.
+Each folder waits a full day from its own listing.
+A tick that reaches the end of the rotation waits for the next daily pass.
+The sweep first checks the files, stash, linked worktrees and commits against origin tracking branches without fetching.
+It asks GitHub about remaining commits in one batch of at most 96 when both quotas have room above the shared floor.
+A successful answer records the repository node ID and full commit SHA for up to seven days.
+The private commit cache has an integrity digest and a damaged or unreadable file starts cold.
+The cache cannot prove that a folder is inactive or unchanged.
+A clean two-parent merge also qualifies when Git reproduces its exact tree and both parents are saved.
+It keeps the folder on uncertain evidence.
+The sweep reads each registered project's current review table, legacy history and monthly archives.
+A bad record is identified in the log and cannot qualify its folder.
+An archived verdict, including a withdrawal, makes files beside clean review checkouts disposable.
+For a recorded archived session without a verdict, a later request on another head of that pull or a quota-checked report of closure, merge or a new head also proves completion.
+A missing session with no record stays.
+The same Git and activity checks apply to every checkout in a finished review.
+A local contract run keeps its logs even if its process is killed.
+The sweep lists a project directory only if its private owner marker matches its log, the original PID and start time are gone and nothing holds it open.
+Only that marked project directory can go on a later pass.
 A live session is one on the roster, or one Paseo lists as anything but closed.
 When Paseo, the roster, `lsof`, `ps`, git or the handovers cannot be read, or Paseo lists no session at all, the pass deletes nothing and runs again an hour later.
 
-`sweep/install.sh off|dry|on` installs the launchd job, which ticks hourly and acts once a day, logging to `scratch-sweep.log` in the factory home.
-With `on`, the first pass is a dry run, and the pass a day later deletes unless a folder it listed was used again.
+`sweep/install.sh off|dry|on` installs the launchd job, which starts a daily rotation and resumes unfinished portions hourly, logging to `scratch-sweep.log` in the factory home.
+With `on`, the first rotation lists every candidate and the second rechecks every listing before arming.
+Using a listed folder again before arming holds deletion for the whole installation.
 Then it stays dry and says so, until a person removes `scratch-sweep.json`.
-A pass deletes only the folders the pass before it listed that have not changed since, so every deletion is logged as `would delete` at least a day earlier.
-A listing older than 48 hours counts for nothing: the next pass only lists again.
+Each deletion needs its own unchanged fingerprint, a listing at least a day old, and fresh local evidence just before removal.
+After arming, reuse restarts the wait for that folder alone.
+A folder keeps its listing and its own timestamp until its next turn.
+A pause longer than 48 hours invalidates all listings.
+A folder that exceeds its own limit of 32 clones or one minute is logged and kept until the next rotation.
 `scratch-sweep.off` in the factory home stops it.
 
 Each deletion's size counts a hard-linked file only when every link is inside the folder.
