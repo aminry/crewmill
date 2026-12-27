@@ -124,7 +124,7 @@ function Brand({ config }: { config: PageConfig }) {
           stroke-width="3"
         />
       </svg>
-      {config.product}
+      <span class="name">{config.product}</span>
       <span class="room">Factory</span>
     </a>
   );
@@ -535,12 +535,14 @@ export function App({ boot }: { boot: Boot }) {
   else if (route === 'activity')
     body = <ActivityView views={views} open={openTask} />;
   else body = <InboxView views={views} />;
+  // An installation with several projects has a project select in the bar.
+  const several = (views.projects?.length ?? 0) > 1;
 
   return (
     <ClockContext.Provider value={{ now: live.now, timeZone: views.timeZone }}>
-      <header class="bar">
+      <header class={several ? 'bar several' : 'bar'}>
         <Brand config={config} />
-        {views.projects && views.projects.length > 1 ? (
+        {several ? (
           <select
             class="project-pick"
             aria-label="Project"
@@ -549,7 +551,7 @@ export function App({ boot }: { boot: Boot }) {
               location.href = `${route === 'setup' ? '/setup' : '/'}?project=${encodeURIComponent(e.currentTarget.value)}`;
             }}
           >
-            {views.projects.map((one) => (
+            {views.projects!.map((one) => (
               <option value={one.id}>
                 {one.id}
                 {one.needs ? ` (${one.needs} waiting)` : ''}

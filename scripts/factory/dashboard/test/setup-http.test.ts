@@ -135,7 +135,11 @@ describe('the setup page', () => {
     expect(JSON.parse((await call('/api/setup')).body).state).toBe('unread');
     // Opening the page reads nothing: only the page's own POST does.
     expect(held.pending).toHaveLength(0);
-    expect(appOf((await call('/')).body)).toContain('href="/setup"');
+    const app = appOf((await call('/')).body);
+    expect(app).toContain('href="/setup"');
+    // One project: no select, and the brand keeps its name.
+    expect(app).toContain('<header class="bar">');
+    expect(app).not.toContain('project-pick');
     const script = await call('/assets/app.js');
     expect(script.status).toBe(200);
     expect(script.headers['content-type']).toBe(

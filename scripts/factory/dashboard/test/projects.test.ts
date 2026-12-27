@@ -133,6 +133,8 @@ describe('the page of an installation with several projects', () => {
       { id: 'blog', needs: blog.store.views!.needs },
     ]);
     const app = appOf(page.body);
+    // The bar makes room for the select on the phone (style.css `.bar.several`).
+    expect(app).toContain('<header class="bar several">');
     expect(app).toContain('<select class="project-pick" aria-label="Project">');
     expect(app).toContain(
       `<option selected value="shop">shop (${shop.store.views!.needs} waiting)</option>`,

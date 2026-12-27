@@ -1484,6 +1484,23 @@ dialog::backdrop {
     min-height: 34px;
     font-size: 13px;
   }
+  /* With several projects the select names the project, so the brand keeps
+     only its mark and the select takes the room, to show its count too. */
+  .bar.several .brand {
+    margin-right: 0;
+  }
+  .bar.several .brand .name {
+    display: none;
+  }
+  .bar.several .project-pick {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: none;
+    margin-right: auto;
+  }
+  .bar.several .fresh {
+    margin-left: 4px;
+  }
   main,
   main.narrow {
     width: calc(100% - 28px);
