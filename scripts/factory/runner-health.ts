@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { existsSync, statfsSync } from 'node:fs';
 import { spawnSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { GIT_REFUSAL } from './relay/protocol.ts';
 import { ID } from './projects.ts';
 import { localScheduler } from './platform/index.ts';
 import { realRunner } from './runner.ts';
@@ -33,7 +34,11 @@ function daemonHello(id: string) {
 // The installation issues the HEAD-only grant after SSH preflight. Never
 // merge it into the environment used for login checks or daemon requests.
 type HeadProbe = { project: string; token: string };
-export async function readProbeHead(home: string, probe: HeadProbe) {
+export async function readProbeHead(
+  home: string,
+  probe: HeadProbe,
+  timeoutMs = 35000,
+) {
   const missing = { relay: false, gitProbe: false };
   if (
     typeof probe?.project !== 'string' ||
@@ -44,8 +49,16 @@ export async function readProbeHead(home: string, probe: HeadProbe) {
     return missing;
   try {
     const { stdout } = await promisify(execFile)(
-      'git',
-      ['ls-remote', 'crewmill::' + probe.project, 'HEAD'],
+      process.execPath,
+      // The helper retries for a minute. Stop Git and its descendants together.
+      [
+        join(import.meta.dirname, 'run-group.ts'),
+        String(timeoutMs),
+        'git',
+        'ls-remote',
+        'crewmill::' + probe.project,
+        'HEAD',
+      ],
       {
         cwd: home,
         env: {
@@ -57,8 +70,6 @@ export async function readProbeHead(home: string, probe: HeadProbe) {
         },
         encoding: 'utf8',
         maxBuffer: 8192,
-        timeout: 35000,
-        killSignal: 'SIGKILL',
       },
     );
     return {
@@ -70,7 +81,7 @@ export async function readProbeHead(home: string, probe: HeadProbe) {
     // upstream path, advertised ref or hash is copied into the report.
     const diagnostic = (error as { stderr?: string }).stderr ?? '';
     return {
-      relay: /git probe|git needs a running turn/.test(diagnostic),
+      relay: diagnostic.includes(GIT_REFUSAL),
       gitProbe: false,
     };
   }

@@ -415,6 +415,37 @@ test('the update child maps a post-transfer idle race to busy status, even after
   expect(updateDue(home, host, releaseId())).toBe(true);
 });
 
+test('without an enabled project the operator can still repair an outdated runner', () => {
+  const { home, check, reply } = machine();
+  trust(home, host, scan(host).fingerprint);
+  writeFileSync(
+    join(home, 'projects.json'),
+    JSON.stringify({
+      version: 1,
+      projects: [
+        { id: 'disabled', repo: 'owner/disabled', home: '.', enabled: false },
+      ],
+    }),
+  );
+  reply.build = 'old';
+  reply.checks[1] = false;
+  reply.usedPct = 95;
+  reply.relay = false;
+  const state = check();
+  expect(state).toMatchObject({
+    ok: false,
+    install: true,
+    relayMissing: false,
+  });
+  const lines = state.lines.join('\n');
+  expect(lines).toContain('claude auth login');
+  expect(lines).toContain('free space');
+  expect(lines).toContain('enable a project');
+  expect(lines).not.toContain('relay round trip failed');
+  reply.build = buildId(host);
+  expect(check().install).toBe(false);
+});
+
 test('SSH carries the host and project grant only on stdin, with the first enabled destination or the single-checkout fallback', () => {
   const { home, check } = machine();
   trust(home, host, scan(host).fingerprint);

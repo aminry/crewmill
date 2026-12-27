@@ -3,7 +3,12 @@
 import { readSync, writeSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { RELAY_PROTOCOL, EXIT_UNAVAILABLE, EXIT_UNKNOWN } from './protocol.ts';
+import {
+  GIT_REFUSAL,
+  RELAY_PROTOCOL,
+  EXIT_UNAVAILABLE,
+  EXIT_UNKNOWN,
+} from './protocol.ts';
 
 function command() {
   const byte = Buffer.alloc(1);
@@ -53,8 +58,9 @@ async function connect(service: string, project: string) {
         );
         const answer = JSON.parse(await line(socket));
         if (answer.connected) return socket;
-        if (!answer.draining)
-          throw Error(answer.refused ?? 'git relay refused the connection');
+        if (typeof answer.refused === 'string')
+          throw Error(GIT_REFUSAL + answer.refused);
+        if (!answer.draining) throw Error('invalid git relay answer');
         // A draining header answer explicitly guarantees no service ran.
         sent = false;
       }
