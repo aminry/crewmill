@@ -105,6 +105,18 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 - A relayed command must not read the installation's working folder for the session: `gh` forms that infer the branch get the session's branch from its workspace record, and `crewmill-task request-checks` takes the worktree's head as `--worktree-head` from the client.
 - Rehearse the relay with a stand-in `ssh` that runs `crewmill-runner call` locally and forwards `-O forward -R` with a small socket proxy, a scratch installation and a hand-written turn record, and the clients in the runner home's `bin/` run with `env -i` and only the token: it shows the clients, the policy, the drain and reopen and an ended turn's refusal without starting a provider turn.
 
+## Files a session shares with the factory
+
+- A spec declares every file outside the worktree that its prompt names (`SessionSpec.files`): a builder's slot handover as `both`, and a stopped session's saved handover and a bundle's members file as `in` (`slotFiles` in `task-runner.ts`).
+  A new file a prompt names on the installation goes in that list, and the prompt names it through `HostPaths.file`, or a session on a remote host is told a path it cannot open.
+- A session on a remote host opens a copy under its runner home's `shared/`, at the file's installation path below it (`runtime/standalone/shared-files.ts`).
+  Every start carries the installation's copies, and each poll brings back a `both` file the session changed, which the installation writes whole to its own path, never through a link there.
+  A host keeps one copy per installation path, so declare a path for one session only: a second session's starts would overwrite the copy the first is editing (a seat's second session is told of the other's handover by name, not path).
+- While a turn runs the session's copy wins, and between turns the installation's does.
+  A factory write to a shared file while a turn runs reaches the host only at the next start; when the session changes the file in that turn too, its copy replaces the factory's and the session's log says so.
+  So a factory writer of a shared file writes it between its session's turns; at the time of writing no factory code writes a slot's handover at all (issue 354 checked every writer).
+- A host's answer is untrusted: a copy for a path the poll did not ask about refuses the whole answer, and a link, a non-regular file or one over the size limit is refused for that file alone, with one log line a turn.
+
 ## Who a caller is
 
 - Read the caller's session through `callerSessionId` and decide a lead-only command with `leadOrOwner` (`scripts/factory/lead-check.ts`), never from `PASEO_AGENT_ID` alone.

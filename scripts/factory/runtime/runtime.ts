@@ -300,7 +300,36 @@ export interface SessionSpec {
    * by mistake.
    */
   host?: string;
+  /**
+   * Files outside its worktree that the factory and the session share, by
+   * their paths on the installation: every file the prompt names there. On
+   * the installation's own host the session opens them where they are; a
+   * session on a remote host gets a copy before each turn, and its changes
+   * to a `both` file come back while the turn runs.
+   */
+  files?: SharedFile[];
 }
+
+/** A file outside a session's worktree that the factory and the session share (SessionSpec.files). */
+export interface SharedFile {
+  /** The file's absolute path on the installation. */
+  path: string;
+  /** `in`: the factory writes it and the session reads it; `both`: the session writes it too. */
+  direction: 'in' | 'both';
+}
+
+/**
+ * Where the files a prompt names are as a session on a host opens them
+ * (AgentRuntime.paths): a shared file's copy, or the app release's own
+ * document in the host's release of the same version.
+ */
+export interface HostPaths {
+  /** An installation path a spec shares (SessionSpec.files), or one in the app release, as the session opens it. */
+  file(path: string): string;
+}
+
+/** The installation's own host: every path is where it is. */
+export const LOCAL_PATHS: HostPaths = { file: (path) => path };
 
 export interface StartedSession {
   /**
@@ -387,6 +416,13 @@ export interface AgentRuntime {
   readonly kind: RuntimeKind;
   /** The providers this runtime can start, each available or not with why. */
   providers(): ProviderInfo[];
+  /**
+   * Where the files a prompt names are as a session on that host opens them;
+   * a runtime without one runs every session on the installation's host
+   * (LOCAL_PATHS). A RuntimeError when the host is not listed or its runner
+   * does not answer.
+   */
+  paths?(host: string): HostPaths;
   start(spec: SessionSpec): StartedSession;
   list(scope?: ListScope): RuntimeSession[];
   send(
