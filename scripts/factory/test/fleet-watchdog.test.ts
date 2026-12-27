@@ -86,8 +86,8 @@ interface MockResponses {
   rateLimit?: string;
   runs?: Record<string, unknown>[];
   branchRuns?: Record<string, Record<string, unknown>[] | null>;
-  jobsByRun?: Record<string, Record<string, unknown>[]>;
-  runDetails?: Record<number, Record<string, unknown>>;
+  jobsByRun?: Record<string, Record<string, unknown>[] | null>;
+  runDetails?: Record<number, Record<string, unknown> | null>;
   cancel?: (runId: number) => {
     code: number;
     stdout?: string;
@@ -149,6 +149,8 @@ function mockRunner(responses: MockResponses) {
     if (method === 'GET' && jobsMatch) {
       const key = `${jobsMatch[1]}:${jobsMatch[2]}`;
       const jobs = responses.jobsByRun?.[key];
+      if (jobs === null)
+        return { code: 1, stdout: '{"status":"404"}', stderr: '' };
       if (!jobs) return { code: 1, stdout: '', stderr: 'HTTP 500' };
       return {
         code: 0,
@@ -161,6 +163,7 @@ function mockRunner(responses: MockResponses) {
     );
     if (method === 'GET' && detailMatch) {
       const detail = responses.runDetails?.[Number(detailMatch[1])];
+      if (detail === null) return { code: 1, stdout: '', stderr: 'HTTP 503' };
       if (!detail) return { code: 1, stdout: '', stderr: 'HTTP 404' };
       return { code: 0, stdout: JSON.stringify(detail), stderr: '' };
     }
@@ -192,6 +195,99 @@ function mockRunner(responses: MockResponses) {
 }
 
 describe('fleetWatchdog', () => {
+  test.each(['run', 'jobs'])(
+    'ends cancellation with an unknown result on a missing %s',
+    (missing) => {
+      const stateFile = join(testTempDir('fleet-gone-'), FLEET_WATCHDOG_STATE);
+      const options = {
+        repo: REPO,
+        workflow: WORKFLOW,
+        fleetLabel: FLEET_LABEL,
+        stateFile,
+        now: NOW,
+        write: true,
+      };
+      const first = mockRunner({
+        runs: [workflowRun(6021)],
+        jobsByRun: { '6021:1': [job(1, { created_at: isoAgo(12 * 60_000) })] },
+        rerun: () => ({ code: 1, stderr: 'HTTP 500' }),
+      });
+      // Allow the immediate status lookup to lag, then check again next pass.
+      expect(
+        fleetWatchdog({ ...options, run: first.run }).pendingRerun,
+      ).toEqual([6021]);
+      const next = mockRunner({
+        runDetails: missing === 'jobs' ? { 6021: workflowRun(6021) } : {},
+        jobsByRun: { '6021:1': null },
+      });
+      const logs: string[] = [];
+      const result = fleetWatchdog({
+        ...options,
+        run: next.run,
+        out: (line) => logs.push(line),
+      });
+      expect(logs).toContainEqual(
+        expect.stringContaining('gone, result unknown'),
+      );
+      expect(next.calls.flat()).not.toContain('POST');
+      expect(pendingFleetWatchdogRuns(stateFile, NOW.getTime())).toEqual(
+        new Set(),
+      );
+      expect(result.pendingRerun).toEqual([]);
+      expect(result.ok).toBe(true);
+      expect(
+        JSON.parse(readFileSync(stateFile, 'utf8')).runs['6021'].state,
+      ).toBe('gone');
+      const later = mockRunner({ runs: [workflowRun(6021)] });
+      const reloaded = fleetWatchdog({ ...options, run: later.run });
+      expect(reloaded.ok).toBe(true);
+      expect(later.calls.flat()).toContain(
+        `repos/${REPO}/actions/workflows/${WORKFLOW}/runs?status=in_progress&per_page=100`,
+      );
+      expect(later.calls.flat().some((arg) => arg.includes('/runs/6021'))).toBe(
+        false,
+      );
+    },
+  );
+
+  test('retries missing jobs on discovery and keeps cancellation pending on a transient run error', () => {
+    const stateFile = join(testTempDir('fleet-retry-'), FLEET_WATCHDOG_STATE);
+    const options = {
+      repo: REPO,
+      workflow: WORKFLOW,
+      fleetLabel: FLEET_LABEL,
+      stateFile,
+      now: NOW,
+      write: true,
+    };
+    const runs = [workflowRun(6022)];
+    const fresh = mockRunner({ runs, jobsByRun: { '6022:1': null } });
+    expect(fleetWatchdog({ ...options, run: fresh.run }).ok).toBe(true);
+    expect(fresh.calls.flat()).not.toContain('POST');
+    if (existsSync(stateFile)) {
+      expect(
+        JSON.parse(readFileSync(stateFile, 'utf8')).runs['6022'],
+      ).toBeUndefined();
+    }
+
+    const visible = mockRunner({
+      runs,
+      jobsByRun: { '6022:1': [job(1)] },
+      rerun: () => ({ code: 1, stderr: 'HTTP 500' }),
+    });
+    const retry = fleetWatchdog({ ...options, run: visible.run });
+    expect(retry.cancelled).toEqual([6022]);
+    expect(retry.pendingRerun).toEqual([6022]);
+
+    const unavailable = mockRunner({ runDetails: { 6022: null } });
+    const deferred = fleetWatchdog({ ...options, run: unavailable.run });
+    expect(deferred.ok).toBe(false);
+    expect(deferred.pendingRerun).toEqual([6022]);
+    expect(JSON.parse(readFileSync(stateFile, 'utf8')).runs['6022'].state).toBe(
+      'cancelling',
+    );
+  });
+
   test('cancels and re-runs the whole workflow for a stuck fleet run', () => {
     const dir = testTempDir('fleet-watchdog-stuck-');
     const stateFile = join(dir, FLEET_WATCHDOG_STATE);

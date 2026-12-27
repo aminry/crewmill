@@ -22,9 +22,16 @@ const WORKFLOW_FILE = /^[A-Za-z0-9._-]{1,100}\.ya?ml$/;
 const SAFE_LABEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const RUN_ID_KEY = /^[1-9]\d*$/;
 const ATTEMPT_KEY = /^[1-9]\d*:[1-9]\d*$/;
-const WATCHDOG_STATES = new Set(['cancelling', 'reran', 'done', 'failed']);
+const WATCHDOG_STATES = new Set([
+  'cancelling',
+  'reran',
+  'done',
+  'failed',
+  'gone',
+]);
 
-export type WatchdogRunState = 'cancelling' | 'reran' | 'done' | 'failed';
+export type WatchdogRunState =
+  'cancelling' | 'reran' | 'done' | 'failed' | 'gone';
 
 export interface WatchdogRunRecord {
   state: WatchdogRunState;
@@ -122,7 +129,7 @@ function readAttemptJobs(
   repo: string,
   runId: number,
   attempt: number,
-): WorkflowJob[] | null {
+): WorkflowJob[] | 'gone' | null {
   const collected: WorkflowJob[] = [];
   for (let page = 1; page <= MAX_JOB_PAGES; page++) {
     const query = page === 1 ? 'per_page=100' : `per_page=100&page=${page}`;
@@ -130,7 +137,8 @@ function readAttemptJobs(
       run,
       `repos/${repo}/actions/runs/${runId}/attempts/${attempt}/jobs?${query}`,
     );
-    if (!response.ok || !Array.isArray(response.data.jobs)) return null;
+    if (!response.ok) return response.kind === 'not_found' ? 'gone' : null;
+    if (!Array.isArray(response.data.jobs)) return null;
     const pageJobs = response.data.jobs as WorkflowJob[];
     collected.push(...pageJobs);
     const totalCount = response.data.total_count;
@@ -411,6 +419,14 @@ export function fleetWatchdog({
     dirty = false;
   };
 
+  const markGone = (id: number, record: WatchdogRunRecord) => {
+    record.state = 'gone';
+    save();
+    out(
+      `fleet-watchdog: run ${id} gone, result unknown; ending cancellation wait`,
+    );
+  };
+
   let limited: string | undefined;
   try {
     limited = rateProblem(run);
@@ -608,8 +624,7 @@ export function fleetWatchdog({
     const detail = ghJson<WorkflowRun>(run, `repos/${repo}/actions/runs/${id}`);
     if (!detail.ok) {
       if (detail.kind === 'not_found') {
-        record.state = 'failed';
-        save();
+        markGone(id, record);
       } else {
         ok = false;
         pendingRerun.push(id);
@@ -689,6 +704,10 @@ export function fleetWatchdog({
       }
       jobReads++;
       const jobs = readAttemptJobs(run, repo, id, record.attempt);
+      if (jobs === 'gone') {
+        markGone(id, record);
+        continue;
+      }
       if (!jobs) {
         ok = false;
         pendingRerun.push(id);
@@ -779,6 +798,7 @@ export function fleetWatchdog({
     const attemptKey = `${item.id}:${attempt}`;
     if (
       handledInPhase1.has(item.id) ||
+      state.runs[idKey]?.state === 'gone' ||
       state.runs[idKey]?.state === 'cancelling'
     )
       continue;
@@ -788,6 +808,9 @@ export function fleetWatchdog({
 
     jobReads++;
     const jobs = readAttemptJobs(run, repo, item.id, attempt);
+    // Discovery has no pending cancellation. A fresh listing can retry a
+    // newly visible attempt whose jobs have yet to appear.
+    if (jobs === 'gone') continue;
     if (!jobs) {
       ok = false;
       continue;
