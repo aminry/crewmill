@@ -2,6 +2,7 @@
 // exact call, file, agent or command; `makeChange` is the only code in setup
 // that changes anything, and the engine reaches it only through a step's
 // `context.perform`, which refuses a change the step did not plan.
+import { isDashboardProbe, probeOptions } from '../dashboard-probe.ts';
 import {
   chmodSync,
   mkdirSync,
@@ -693,6 +694,7 @@ const REPORTERS = new Set(['sw_vers', 'uname', 'whoami', 'id']);
  * factory checkout's origin/main outside this runner, as the doctor always has.
  */
 export function readsOnly(command: string, args: readonly string[]) {
+  if (isDashboardProbe(command, args)) return true;
   if (command === 'lsof')
     return args.length === 3 && args.join(' ') === '-n -P -FpRucfn';
   if (command === 'ps')
@@ -765,6 +767,9 @@ export function readOnlyRunner(run: Runner, phase: string): Runner {
       throw new Error(
         `setup: ${phase} is read-only: refused ${shellLine(command, args.slice(0, 4))}`,
       );
+    // Node preload, coverage and proxy settings can change even a fixed read.
+    if (isDashboardProbe(command, args))
+      return run(command, args, probeOptions());
     if (command !== 'git') return run(command, args, options);
     return run(command, args, {
       ...options,

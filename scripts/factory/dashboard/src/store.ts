@@ -6,7 +6,7 @@
  * log itself.
  */
 import { readFileSync, statSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { readCollectSchedule } from '../../collect-schedule.ts';
 import { buildModel, showsInLog, type Model } from './model.ts';
 import { readLog, sameLog, tailLog } from './log.ts';
@@ -83,6 +83,7 @@ export class Store {
   views: Views | null = null;
   /** Bumped whenever the views' data changes. */
   version = 0;
+  private scheduleStamp = '';
   private stateStamp = '';
   private logStamp = '';
   private logId: string | null = null;
@@ -93,6 +94,16 @@ export class Store {
 
   constructor(options: StoreOptions) {
     this.options = options;
+  }
+
+  /** A worker owns its render cache. Local errors must compare against
+   * the newly published views, never an error from before recovery. */
+  accept(update: Pick<Store, 'snapshot' | 'model' | 'views'>) {
+    this.snapshot = update.snapshot;
+    this.model = update.model;
+    this.views = update.views;
+    this.viewsJson = '';
+    this.version += 1;
   }
 
   private now() {
@@ -150,9 +161,18 @@ export class Store {
    * Re-reads what changed and re-renders. Returns true when the views
    * changed. Safe to call often: unchanged files are not read.
    */
-  refresh(): boolean {
+  refresh(tick = this.views?.now !== this.now()): boolean {
+    let changed = tick;
+    const scheduleStamp = stamp(
+      join(dirname(this.options.statePath), 'collect-schedule'),
+    );
+    if (scheduleStamp !== this.scheduleStamp) {
+      this.scheduleStamp = scheduleStamp;
+      changed = true;
+    }
     const stateStamp = stamp(this.options.statePath);
     if (stateStamp !== this.stateStamp) {
+      changed = true;
       this.stateStamp = stateStamp;
       const before = this.snapshot;
       this.snapshot = readSnapshot(this.options.statePath);
@@ -170,6 +190,7 @@ export class Store {
     if (this.options.truthPath) {
       const truthStamp = stamp(this.options.truthPath);
       if (truthStamp !== this.truthStamp) {
+        changed = true;
         this.truthStamp = truthStamp;
         try {
           const report = JSON.parse(
@@ -186,10 +207,11 @@ export class Store {
     }
     const logStamp = stamp(this.options.logPath);
     if (logStamp !== this.logStamp) {
+      changed = true;
       this.logStamp = logStamp;
       if (this.snapshot.status === 'ok') this.readOn();
     }
-    return this.render();
+    return changed && this.render();
   }
 
   /** Re-renders with the current clock; true when the views changed. */
