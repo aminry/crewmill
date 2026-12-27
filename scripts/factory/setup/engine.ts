@@ -4,7 +4,7 @@
 // read-only runner, and apply makes a change only through `perform`, which
 // takes nothing the step's plan did not return.
 
-import { mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runner } from '../runner.ts';
 import {
@@ -28,6 +28,8 @@ import {
 import { realHomeGuard } from './home-guard.ts';
 import type { SetupPasskeyProof } from './passkey-approval.ts';
 import type { OwnerKey } from '../passkey.ts';
+import { resolveProductCheckout, targetRepo } from './product-checkout.ts';
+import { validRepo } from './github-read.ts';
 import type { SetupState } from './state-file.ts';
 import { printable } from '../printable.ts';
 import {
@@ -1005,6 +1007,29 @@ function printing(deps: EngineDeps): EngineDeps {
 /** Held by a setup run that may change something. */
 export const SETUP_LOCK = 'setup.lock';
 
+/** Scope the whole resume snapshot before any step sees its first answers. */
+function resumeScope(
+  deps: EngineDeps,
+  stored: Answers,
+  pendingCheckout: string | undefined,
+  requested?: AnswerValue,
+) {
+  const context = readContext(deps, 'resume');
+  const checkout = resolveProductCheckout(context);
+  const installed = checkout && existsSync(checkout);
+  // An unreadable checkout cannot vouch for a previously stored repository.
+  // Before cloning, resume only at the same selected product path.
+  const pending = installed ? undefined : (checkout ?? undefined);
+  const repo = requested ?? (installed ? targetRepo(context).repo : undefined);
+  const resume =
+    repo === undefined
+      ? pending === pendingCheckout
+      : validRepo(repo) &&
+        validRepo(stored.repo) &&
+        repo.toLowerCase() === stored.repo.toLowerCase();
+  return { repo, resume, pending };
+}
+
 async function setupRun(
   deps: EngineDeps,
   options: SetupOptions,
@@ -1015,12 +1040,26 @@ async function setupRun(
   const steps = selectSteps(deps.steps, options.only);
   checkGivenApprovals(deps, options, steps);
   const state = loadSetupState(deps.home);
+  const scope = resumeScope(
+    deps,
+    state.answers,
+    state.pendingCheckout,
+    options.answers.repo,
+  );
+  if (!scope.resume) {
+    state.answers = {};
+    state.completed = [];
+  }
+  if (scope.pending) state.pendingCheckout = scope.pending;
+  else delete state.pendingCheckout;
   const passkey = options.ownerPasskey
     ? await checkOwnerPasskey(deps, options, state)
     : undefined;
   const changesNothing = options.dryRun || options.planJson;
   const guard = await realHomeGuard(deps.env);
   const answering: Answering = new Answering(deps, options, state, () => {
+    if (validRepo(scope.repo) && !answering.secretIds.has('repo'))
+      state.answers.repo = scope.repo;
     if (!changesNothing)
       saveSetupState(deps.home, state, answering.secretIds, io.now(), guard);
   });
@@ -1217,11 +1256,6 @@ async function setupRun(
     if (request && changes.length) await publish(deps, request, true);
     io.out(io.showDetails ? '  ✓ Verified' : `  ${step.id}: done`);
     if (!state.completed.includes(step.id)) state.completed.push(step.id);
-    if (
-      typeof options.answers.repo === 'string' &&
-      !answering.secretIds.has('repo')
-    )
-      state.answers.repo = options.answers.repo;
     answering.save();
   }
   if (options.planJson) {
@@ -1291,12 +1325,17 @@ async function publish(
 }
 
 /** Read non-secret stored answers for `crewmill doctor` without importing log.ts. */
-function readDoctorAnswers(home: string): Answers | undefined {
+function readDoctorAnswers(deps: EngineDeps): Answers | undefined {
+  const { home } = deps;
   if (!home) return undefined;
   try {
     const raw = JSON.parse(
       readFileSync(join(home, 'setup-state.json'), 'utf8'),
-    ) as { version?: unknown; answers?: unknown } | null;
+    ) as {
+      version?: unknown;
+      answers?: unknown;
+      pendingCheckout?: unknown;
+    } | null;
     if (
       raw &&
       typeof raw === 'object' &&
@@ -1307,7 +1346,15 @@ function readDoctorAnswers(home: string): Answers | undefined {
       isAnswerValue(raw.answers) &&
       Object.keys(raw.answers).every((id) => QUESTION_ID.test(id))
     )
-      return raw.answers as Answers;
+      return resumeScope(
+        deps,
+        raw.answers as Answers,
+        typeof raw.pendingCheckout === 'string'
+          ? raw.pendingCheckout
+          : undefined,
+      ).resume
+        ? (raw.answers as Answers)
+        : undefined;
   } catch {
     // Missing or unreadable setup state: doctor continues without stored answers.
   }
@@ -1405,7 +1452,7 @@ export async function runDoctorSteps(
   const repairs: OfferedRepair[] = [];
   const deps = printing(given);
   const { io } = deps;
-  const storedAnswers = readDoctorAnswers(deps.home);
+  const storedAnswers = readDoctorAnswers(deps);
   const failed: string[] = [];
   for (const step of deps.steps) {
     const gate = { active: false };
@@ -1581,7 +1628,7 @@ export async function runAutoRepairs(
     throw new Error(
       'doctor: the automatic repair pass is for the watch job or the lead',
     );
-  const storedAnswers = readDoctorAnswers(deps.home);
+  const storedAnswers = readDoctorAnswers(deps);
   const offered: OfferedRepair[] = [];
   const report: AutoRepairReport = {
     repairs: [],

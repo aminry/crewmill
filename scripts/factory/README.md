@@ -1138,6 +1138,10 @@ The JSON's format is version 1 of `setup/plan.schema.json` (tested against every
 `--only <step>` runs one step, and `<owner/repo>` answers the `repo` question.
 `--answers <file>` is a YAML mapping keyed by question ID, and a run with one stops at the first question it does not answer, naming its ID.
 Each answer a person gives is written at once to `setup-state.json` in the installation home (mode 0600), with the steps that completed, so a run stopped half way resumes and asks nothing it already asked.
+Setup keeps one repository's answers and completed steps at a time.
+An explicit repository selects the run, otherwise setup and doctor check the product checkout before reading saved answers.
+Changing repositories starts fresh at the next save, while the installation keeps every approval record.
+Before the clone exists, setup can resume at the same product path or with the same explicit repository.
 A question marked `remember: false` is an approval: its answer counts only in the run that gives it, from the prompt, the answers file or the command line, and is never written to or read from the setup state.
 After a person answers a question, the step detects again before it plans, so an answer that names something on disk (the `installation` step's `checkout`) is planned from what is there.
 A question marked `secret` is asked at a hidden prompt only: it is never read from an answers file and never written to the setup state, and the state writer refuses one.
