@@ -99,7 +99,11 @@ export interface TurnHost {
    */
   turnFolder(session: string, n: number): string;
   /** Why the host cannot run this provider's turns for a session with these variables, from what the CLI would load there; null when it can. */
-  refusal(provider: string, variables: Record<string, string>): string | null;
+  refusal(
+    provider: string,
+    variables: Record<string, string>,
+    turn?: Pick<TurnLaunch, 'cwd' | 'args'>,
+  ): string | null;
   /**
    * Start a turn's CLI; the error when none started. It throws only when
    * nothing started (the turn's files could not be written), and the turn's
@@ -404,11 +408,13 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
     mcpConfigPath: (session) => store.mcpConfigPath(session),
     turnFolder: (session, n) => store.turnPath(session, n),
 
-    refusal(provider, variables) {
+    refusal(provider, variables, turn) {
       // The CLI's own environment, the session's variables (`HOME` included)
       // over the supervisor's, is what decides what it loads.
       const one = adapter(provider);
-      return one.hostRefusal(hostEnvironment(one, base, variables));
+      const why = one.hostRefusal(hostEnvironment(one, base, variables));
+      if (why || provider !== 'gemini' || !turn) return why;
+      return geminiWorkspaceRefusal(turn.cwd, turn.args);
     },
 
     start(launch) {

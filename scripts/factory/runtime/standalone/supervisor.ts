@@ -1190,8 +1190,6 @@ export class Supervisor {
       variables.CREWMILL_RELAY_TOKEN = randomBytes(32).toString('base64url');
       relayTokenHash = tokenHash(variables.CREWMILL_RELAY_TOKEN);
     } else delete variables.CREWMILL_RELAY_TOKEN;
-    const hostRefusal = host.refusal(adapter.provider, variables);
-    if (hostRefusal) return this.hold(record, hostRefusal);
     // The paths the CLI is given are the host's, so an adapter does not know
     // where its turn runs.
     const mcpConfigPath = host.mcpConfigPath(record.id);
@@ -1215,6 +1213,11 @@ export class Supervisor {
     } catch (error) {
       return this.hold(record, (error as Error).message);
     }
+    const hostRefusal = host.refusal(adapter.provider, variables, {
+      cwd: record.cwd,
+      args,
+    });
+    if (hostRefusal) return this.hold(record, hostRefusal);
     const marker = `${host.sessionFolder(record.id)}/`;
     if (!args.some((arg) => arg.includes(marker)))
       return this.hold(

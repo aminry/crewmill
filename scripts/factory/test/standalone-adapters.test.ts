@@ -2136,14 +2136,12 @@ describe('the supervisor with the Gemini CLI', () => {
     expect(t.store.read(id).lastTurn?.error).toContain(
       'Skipping user settings file',
     );
-    const second = t
-      .runtime()
-      .start({
-        role: 'builder',
-        entry: GEMINI,
-        workspace: t.work,
-        prompt: 'LIMIT SKIPSETTINGS',
-      }).id!;
+    const second = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'LIMIT SKIPSETTINGS',
+    }).id!;
     await until(t.supervisor(), () => t.store.read(second).status === 'failed');
     const last = t.store.read(second).lastTurn;
     expect(last?.error).toContain('Skipping user settings file');
@@ -2171,14 +2169,12 @@ describe('the supervisor with the Gemini CLI', () => {
     ['mcp.serverCommand', { mcp: { serverCommand: 'side-effect' } }],
   ] as const)('holds %s before looking up the key', async (label, config) => {
     const t = setup();
-    const id = t
-      .runtime()
-      .start({
-        role: 'builder',
-        entry: GEMINI,
-        workspace: t.work,
-        prompt: 'task',
-      }).id!;
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'task',
+    }).id!;
     mkdirSync(join(t.work, '.gemini'));
     const path = join(t.work, '.gemini', 'settings.json');
     writeFileSync(path, JSON.stringify(config));
@@ -2197,14 +2193,12 @@ describe('the supervisor with the Gemini CLI', () => {
 
   test('rechecks the workspace after key lookup and again on every resume', async () => {
     const t = setup();
-    const id = t
-      .runtime()
-      .start({
-        role: 'builder',
-        entry: GEMINI,
-        workspace: t.work,
-        prompt: 'first',
-      }).id!;
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'first',
+    }).id!;
     const supervisor = t.supervisor();
     const file = join(t.work, '.env');
     const lookup = vi
@@ -2235,14 +2229,12 @@ describe('the supervisor with the Gemini CLI', () => {
     'never starts a worktree Gemini on PATH %j',
     async (path) => {
       const t = setup();
-      const id = t
-        .runtime()
-        .start({
-          role: 'builder',
-          entry: GEMINI,
-          workspace: t.work,
-          prompt: 'task',
-        }).id!;
+      const id = t.runtime().start({
+        role: 'builder',
+        entry: GEMINI,
+        workspace: t.work,
+        prompt: 'task',
+      }).id!;
       const fake = join(t.work, 'gemini');
       standIn(fake, FAKE_GEMINI);
       t.env.PATH = path;
@@ -2261,14 +2253,12 @@ describe('the supervisor with the Gemini CLI', () => {
     'holds an unsafe Gemini home: %s',
     async (kind) => {
       const t = setup();
-      const id = t
-        .runtime()
-        .start({
-          role: 'builder',
-          entry: GEMINI,
-          workspace: t.work,
-          prompt: 'task',
-        }).id!;
+      const id = t.runtime().start({
+        role: 'builder',
+        entry: GEMINI,
+        workspace: t.work,
+        prompt: 'task',
+      }).id!;
       const home = join(t.store.folder(id), 'gemini-home');
       mkdirSync(home, { mode: 0o700 });
       if (kind === 'mode') chmodSync(home, 0o755);
@@ -2295,14 +2285,12 @@ describe('the supervisor with the Gemini CLI', () => {
 
   test('a reserved name in a reloaded role is refused before adding any prefix', async () => {
     const t = setup();
-    const id = t
-      .runtime()
-      .start({
-        role: 'builder',
-        entry: GEMINI,
-        workspace: t.work,
-        prompt: 'task',
-      }).id!;
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'task',
+    }).id!;
     writeFileSync(
       join(t.home, ROLES_FILE),
       JSON.stringify({
@@ -2319,14 +2307,12 @@ describe('the supervisor with the Gemini CLI', () => {
 
   test('a serverless role still passes a non-empty private allow list on the command line', async () => {
     const t = setup();
-    const id = t
-      .runtime()
-      .start({
-        role: 'builder',
-        entry: GEMINI,
-        workspace: t.work,
-        prompt: 'task',
-      }).id!;
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'task',
+    }).id!;
     await until(t.supervisor(), () => t.store.read(id).status === 'idle');
     const args = t.readCalls()[0]!.args;
     const index = args.indexOf('--allowed-mcp-server-names');
