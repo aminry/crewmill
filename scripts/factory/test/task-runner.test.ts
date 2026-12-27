@@ -842,7 +842,7 @@ describe('starts follow project account capacity', () => {
       weeklyBudget(t.home, claude, codex);
       recycle(t.deps, t.state);
       expect(runs(t.calls).map((call) => flag(call, '--provider'))).toEqual([
-        ...Array.from({ length: counts[0]! }, () => 'claude/claude-opus-5-5'),
+        ...Array.from({ length: counts[0]! }, () => 'claude/claude-opus-5-6'),
         ...Array.from({ length: counts[1]! }, () => 'codex/gpt-6.2-sol'),
       ]);
       if (over)
@@ -974,7 +974,7 @@ describe('starts follow project account capacity', () => {
     recycle(first.deps, first.state);
     const launched = runs(first.calls);
     expect(launched.map((call) => flag(call, '--provider'))).toEqual(
-      Array.from({ length: 3 }, () => 'claude/claude-opus-5-5'),
+      Array.from({ length: 3 }, () => 'claude/claude-opus-5-6'),
     );
 
     const second = setup({
@@ -1009,20 +1009,20 @@ describe('starts follow project account capacity', () => {
       {
         id: reviewerId,
         role: 'reviewer',
-        provider: 'claude/claude-opus-5-5',
+        provider: 'claude/claude-opus-5-6',
         status: 'idle',
       },
       {
         id: securityId,
         role: 'security',
-        provider: 'claude/claude-opus-5-5',
+        provider: 'claude/claude-opus-5-6',
         status: 'idle',
       },
       {
         id: foreignId,
         team: 'elsewhere',
         role: 'backend-a',
-        provider: 'claude/claude-opus-5-5',
+        provider: 'claude/claude-opus-5-6',
         status: 'running',
       },
     ];
@@ -1038,7 +1038,7 @@ describe('starts follow project account capacity', () => {
     recycle(withoutReview.deps, withoutReview.state);
     expect(
       runs(withoutReview.calls).map((call) => flag(call, '--provider')),
-    ).toEqual(Array.from({ length: 3 }, () => 'claude/claude-opus-5-5'));
+    ).toEqual(Array.from({ length: 3 }, () => 'claude/claude-opus-5-6'));
 
     const withReview = setup({
       events: backlog,
@@ -1050,7 +1050,7 @@ describe('starts follow project account capacity', () => {
           id: perReviewId,
           role: 'reviewer',
           review: '11111111-1111-4111-8111-111111111111',
-          provider: 'claude/claude-opus-5-5',
+          provider: 'claude/claude-opus-5-6',
           status: 'running',
         },
       ],
@@ -1061,8 +1061,8 @@ describe('starts follow project account capacity', () => {
     expect(
       runs(withReview.calls).map((call) => flag(call, '--provider')),
     ).toEqual([
-      'claude/claude-opus-5-5',
-      'claude/claude-opus-5-5',
+      'claude/claude-opus-5-6',
+      'claude/claude-opus-5-6',
       'codex/gpt-6.2-sol',
     ]);
   });
@@ -1089,7 +1089,7 @@ describe('starts follow project account capacity', () => {
       id: `aaaaaaaa-1111-4222-8333-${String(i).padStart(12, '0')}`,
       status: 'running',
       task: String(4090 - i),
-      provider: 'claude/claude-opus-5-5',
+      provider: 'claude/claude-opus-5-6',
     }));
     const t = setup({ events: backlog, sessions });
     delete t.deps.maxBuilderSessions;
