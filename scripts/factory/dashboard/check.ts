@@ -1,25 +1,33 @@
 /**
- * The dashboard's browser check: every view of every fixture variant at
- * 390 x 844, 1024 x 768 and 1440 x 900, light and dark, in Chromium. It fails
- * on a console error, horizontal overflow, a child spilling out of its box,
- * or a label its box clips (ellipsis truncation is meant and allowed), and
- * saves a full-page screenshot of each for a pixel pass.
+ * The dashboard's browser check: every view (Inbox, Control room, Plan,
+ * Activity and Setup) of every fixture variant at 390 x 844, 1024 x 768 and
+ * 1440 x 900, light and dark, in Chromium, with the chat, timeline and
+ * command palette open over it. It fails on a console error, horizontal
+ * overflow, a child spilling out of its box, a label its box clips (ellipsis
+ * truncation is meant and allowed), or, where the tab bar is fixed to the
+ * bottom, content the bar covers at the end of the page. It saves a
+ * full-page screenshot of each for a pixel pass.
  *
  * It renders the setup page the same way: a plan with every preview open, a
  * failed read and a read going; and the tailnet setup page with Apply, an
  * apply going, and the outcomes an apply can have. Then it applies a step
  * through the page with a stand-in passkey, and a stale one.
  *
- * Then it checks the page live: a new event rises into the Log, a new
- * snapshot's ask reaches Needs you and the badge, the section links switch
- * views, and the page says "Reconnecting" while the server is down and
- * recovers by itself when it is back.
+ * Then it checks the page live: a new event rises into Activity, a new
+ * snapshot's ask reaches the Inbox and the tab badge, the tabs switch views,
+ * and the page says "Reconnecting" while the server is down and recovers by
+ * itself when it is back. It checks the theme toggle, the Cmd-K palette, a
+ * pull request's timeline panel, an ask's address, the Plan chart's tooltips,
+ * and the project select of an installation with several projects.
  *
  *   node --disable-warning=ExperimentalWarning --experimental-strip-types \
  *     scripts/factory/dashboard/check.ts <out dir> [variant ...]
  *
+ * Its scratch files go under `FACTORY_SCRATCH` (the scratch root by default).
+ *
  * Ported from Design's mockup checker (factory/dashboard/tools/dash-shots.mjs).
  */
+import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,
   mkdirSync,
@@ -29,24 +37,29 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { request as httpRequest } from 'node:http';
-import { tmpdir } from 'node:os';
+import {
+  createServer as createHttpServer,
+  request as httpRequest,
+} from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import { writeFixture } from './fixture.ts';
 import { PRODUCT_DIR } from '../project-bootstrap.ts';
+import { defaultScratchRoot } from '../scratch.ts';
 import { projectDisplayFont } from './src/display-font.ts';
 import { Alerts } from './src/alerts.ts';
+import { bundleUi } from './src/bundle.ts';
 import { createDashboard, type Dashboard } from './src/http.ts';
 import { SetupApply, type ApplyRunResult } from './src/setup-apply.ts';
 import { SetupPlans, type PlanRunResult } from './src/setup-plan.ts';
 import { Store } from './src/store.ts';
-import { VIEWS } from './src/render.ts';
 import { fixtureChat } from './test/fixtures/chat.ts';
 import { NOW } from './test/fixtures/tonight.ts';
 import { SETUP_PLAN } from './test/fixtures/setup-plan.ts';
 import { makeAssertion, makeKey, ORIGIN } from './test/passkey-fixture.ts';
 import { VARIANTS, type Variant } from './test/fixtures/variants.ts';
-import { chromium, type Page } from '@playwright/test';
+import { chromium, type BrowserContext, type Page } from '@playwright/test';
 
 const here = import.meta.dirname;
 const out = process.argv[2];
@@ -55,6 +68,7 @@ if (!out) {
   process.exit(2);
 }
 const only = process.argv.slice(3);
+const wanted = (name: string) => !only.length || only.includes(name);
 mkdirSync(out, { recursive: true });
 
 const SIZES = [
@@ -62,9 +76,39 @@ const SIZES = [
   [1024, 768, 'tablet'],
   [1440, 900, 'desktop'],
 ] as const;
+const THEMES = ['light', 'dark'] as const;
+type Theme = (typeof THEMES)[number];
+
+/** The app's views, as the tab bar names them. */
+const ROUTES = [
+  ['inbox', 'Inbox'],
+  ['control', 'Control room'],
+  ['plan', 'Plan'],
+  ['activity', 'Activity'],
+  ['setup', 'Setup'],
+] as const;
+type Route = (typeof ROUTES)[number][0];
+const LABEL = Object.fromEntries(ROUTES) as Record<Route, string>;
+
 // Boxes whose children must stay inside them, and that must not clip text.
-const BOXES =
-  '.setup-more, .setup-step-head, .setup-question, .setup-detail, .setup-approval, .setup-refresh, .sheet, .ask, .row, .ticket, .chip, .option, .incident, .ev, .wave, .epic, .prod, .lane .label, .station h3, .block > .head, .topbar, .fresh, .alerts, .tabs a, .top-tabs a, .projects .project, .lede, .gate-note, .stale, .chat-log, .chat-msg, .chat-actions';
+const BOXES = [
+  // The bar and its tabs.
+  '.bar, .brand, .tools, .tools > button, .tools > a.button, .fresh, .alerts, .project-pick, .tabs a',
+  // Shared parts.
+  '.page-head, .block-head, .sheet, .card, .chip, .badge, .stale, .empty-state, .empty-view',
+  // Inbox.
+  '.lede, .briefing, .truth, .truth-ok, .truth-plain, .ask .card-meta, .ask .links, .option, .option-btn, .option-head, .ask-confirm, .ask-controls .inline, .ask-controls .field, .gate-note, .reply-note, .settings, .row, .row .what, .what-button',
+  // Control room.
+  '.lane h3, .ticket, .ticket .top, .ticket .meta, .ticket .members, .prod, .prod li',
+  // Plan.
+  '.wave, .wave .top, .epic, .epic .top, .epics, .chart-head, .gantt-row .label, .legend',
+  // Activity.
+  '.ev, .ev .what, .incident',
+  // The panels and the palette.
+  '.panel-head, .tl, .tl-head, .tl-summary, .chat, .chat-log, .chat-msg, .chat-actions, .chat-form, .passkeys section, .palette li button',
+  // Setup.
+  '.setup-lede, .setup-status, .setup-step-head, .setup-question, .setup-question-head, .setup-detail, .setup-approval, .setup-apply-row, .setup-apply-status, .setup-result, .setup-refresh, .setup-lines, .setup-changes',
+].join(', ');
 
 /** The name of the check's installation with several projects, besides the fixture variants. */
 const SEVERAL = 'projects';
@@ -72,6 +116,8 @@ const SEVERAL = 'projects';
 const SETUP = 'setup';
 /** The name of the check of Apply on the tailnet setup page. */
 const APPLY = 'apply';
+/** The name of the check of the page's controls: theme, palette, timeline, tooltips. */
+const CONTROLS = 'controls';
 /** The owner's tailnet login and the Mac's tailnet name, for the apply check. */
 const APPLY_OWNER = 'owner@example.com';
 const APPLY_HOST = 'mac.example.ts.net';
@@ -94,63 +140,192 @@ function setupPlans(
   });
 }
 
-const scratch = mkdtempSync(join(tmpdir(), 'dash-check-'));
+const scratchRoot = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+mkdirSync(scratchRoot, { recursive: true });
+const scratch = mkdtempSync(join(scratchRoot, 'dash-check-'));
+const bundle = await bundleUi();
+const started = Date.now();
 let problems = 0;
 const browser = await chromium.launch();
 try {
-  for (const name of [...VARIANTS, SEVERAL].filter(
-    (v) => !only.length || only.includes(v),
-  )) {
-    const dir = join(scratch, name);
-    const storeAt = (at: string, variant: Variant) => {
-      writeFixture(at, false, variant);
-      return new Store({
-        statePath: join(at, 'state.json'),
-        logPath: join(at, 'events.jsonl'),
-        timeZone: 'America/Los_Angeles',
-        now: () => NOW,
-      });
-    };
-    // The installation with several projects: the page of the first, with the switcher.
-    const several = name === SEVERAL;
-    const store = storeAt(dir, several ? 'tonight' : (name as Variant));
-    const dashboard = createDashboard({
-      ...(several
-        ? {
-            projects: [
-              { id: 'shop', store, chat: fixtureChat(), setup: setupPlans() },
-              { id: 'blog', store: storeAt(join(dir, 'blog'), 'alpha') },
-              {
-                id: 'a-longer-project-name',
-                store: storeAt(join(dir, 'long'), 'trouble'),
-              },
-            ],
-          }
-        : {
-            projects: [
-              { id: '', store, chat: fixtureChat(), setup: setupPlans() },
-            ],
-          }),
-      access: { localPort: 0 },
-      publicDir: join(here, 'public'),
-      // What this installation's owner sees: its project's heading font.
-      displayFont: projectDisplayFont(PRODUCT_DIR),
-      // Alerts on, so the bell is on every screen; nothing is ever sent.
-      alerts: new Alerts({
-        keysPath: join(dir, 'push-keys.json'),
-        statePath: join(dir, 'push-state.json'),
-        subject: 'https://mac.example.ts.net',
-        fetcher: async () => ({ status: 201 }),
-      }),
+  for (const name of [...VARIANTS, SEVERAL].filter(wanted))
+    await variantPages(name);
+  if (wanted(SETUP)) await setupPages();
+  if (wanted(APPLY)) await applyPages();
+  if (wanted('live')) await live();
+  if (wanted(CONTROLS)) await controls();
+  if (wanted(SEVERAL)) await liveProjects();
+} finally {
+  await browser.close();
+  rmSync(scratch, { recursive: true, force: true });
+}
+console.log(
+  problems
+    ? `FAILED: ${problems} problems`
+    : 'PASSED: no console errors, overflow, spills, clipped labels or covered content; live updates, reconnection and the controls work',
+);
+console.log(`Took ${Math.round((Date.now() - started) / 1000)}s`);
+
+function report(line: string) {
+  problems += 1;
+  console.log(line);
+}
+
+/** Runs one named step of a check, reporting its first failing line. */
+async function runStep(
+  prefix: string,
+  name: string,
+  run: () => Promise<unknown>,
+) {
+  try {
+    await run();
+  } catch (error) {
+    report(`${prefix} ${name}: ${(error as Error).message.split('\n')[0]}`);
+  }
+}
+
+function storeAt(at: string, variant: Variant) {
+  writeFixture(at, false, variant);
+  return new Store({
+    statePath: join(at, 'state.json'),
+    logPath: join(at, 'events.jsonl'),
+    timeZone: 'America/Los_Angeles',
+    now: () => NOW,
+  });
+}
+
+/**
+ * A browser context at one size and theme. The theme is the owner's pick
+ * (localStorage `theme`), set before the page loads, on a device of the
+ * other scheme, so the pick is what draws the page.
+ */
+async function themed(width: number, height: number, theme: Theme) {
+  const context = await browser.newContext({
+    viewport: { width, height },
+    deviceScaleFactor: 2,
+    colorScheme: theme === 'dark' ? 'light' : 'dark',
+  });
+  await context.addInitScript((pick) => {
+    localStorage.setItem('theme', pick);
+  }, theme);
+  return context;
+}
+
+/** Reports the page's console errors and uncaught exceptions under `where()`. */
+function watch(page: Page, where: () => string) {
+  page.on('console', (message) => {
+    if (message.type() === 'error')
+      report(`ERROR ${where()}: ${message.text()} (${message.location().url})`);
+  });
+  page.on('pageerror', (error) =>
+    report(`PAGEERROR ${where()}: ${error.message}`),
+  );
+}
+
+/** The tab of `route` in the tab bar. */
+function tab(page: Page, route: Route) {
+  return page.locator('nav.tabs a', { hasText: LABEL[route] });
+}
+
+/** Waits until `route` is the open view: its tab is current and it is drawn. */
+async function opened(page: Page, route: Route, timeout = 5000) {
+  await page.waitForFunction(
+    ({ route, label }) => {
+      const current = document.querySelector('nav.tabs a[aria-current="page"]');
+      if (!current?.textContent?.includes(label)) return false;
+      if (route === 'setup')
+        return (
+          document.getElementById('setup-view')?.dataset.state !== undefined &&
+          document.getElementById('setup-view')?.dataset.state !== 'loading'
+        );
+      return Boolean(
+        document.querySelector(`main .view-${route}, main .empty-view`),
+      );
+    },
+    { route, label: LABEL[route] },
+    { timeout },
+  );
+}
+
+/** Opens `route` through its tab, as the owner does. */
+async function openTab(page: Page, route: Route) {
+  await tab(page, route).click();
+  await opened(page, route);
+}
+
+/**
+ * A full-page screenshot. Playwright paints position:fixed elements at the
+ * viewport fold in full-page screenshots, stamping the phone tab bar across
+ * mid-page content, so the bar is anchored to the page bottom during the
+ * capture, and put back after it.
+ */
+async function fullShot(page: Page, file: string) {
+  // No hover state from the last click is drawn into the page.
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => {
+    const tabs = document.querySelector<HTMLElement>('nav.tabs');
+    const bar = document.querySelector<HTMLElement>('header.bar');
+    if (tabs && bar && getComputedStyle(tabs).position === 'fixed') {
+      scrollTo(0, 0);
+      document.body.style.position = 'relative';
+      // The sticky bar would be the anchored tab bar's containing block.
+      bar.style.position = 'static';
+      tabs.style.position = 'absolute';
+    }
+  });
+  try {
+    // The settled screen: animations run to their end.
+    await page.screenshot({
+      path: join(out, file),
+      fullPage: true,
+      animations: 'disabled',
     });
-    const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
+  } finally {
+    await page.evaluate(() => {
+      const tabs = document.querySelector<HTMLElement>('nav.tabs');
+      const bar = document.querySelector<HTMLElement>('header.bar');
+      if (tabs) tabs.style.position = '';
+      if (bar) bar.style.position = '';
+      document.body.style.position = '';
+    });
+  }
+}
+
+/** Every view of one fixture variant (or of the several-projects installation). */
+async function variantPages(name: string) {
+  const dir = join(scratch, name);
+  // The installation with several projects: the page of the first, with the select.
+  const several = name === SEVERAL;
+  const store = storeAt(dir, several ? 'tonight' : (name as Variant));
+  const dashboard = createDashboard({
+    projects: several
+      ? [
+          { id: 'shop', store, chat: fixtureChat(), setup: setupPlans() },
+          { id: 'blog', store: storeAt(join(dir, 'blog'), 'alpha') },
+          {
+            id: 'a-longer-project-name',
+            store: storeAt(join(dir, 'long'), 'trouble'),
+          },
+        ]
+      : [{ id: '', store, chat: fixtureChat(), setup: setupPlans() }],
+    access: { localPort: 0 },
+    publicDir: join(here, 'public'),
+    bundle,
+    // What this installation's owner sees: its project's heading font.
+    displayFont: projectDisplayFont(PRODUCT_DIR),
+    // Alerts on, so the bell is on every screen; nothing is ever sent.
+    alerts: new Alerts({
+      keysPath: join(dir, 'push-keys.json'),
+      statePath: join(dir, 'push-state.json'),
+      subject: 'https://mac.example.ts.net',
+      fetcher: async () => ({ status: 201 }),
+    }),
+  });
+  const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
+  try {
     for (const [width, height, size] of SIZES)
-      for (const theme of ['light', 'dark'] as const) {
-        const context = await browser.newContext({
-          viewport: { width, height },
-          deviceScaleFactor: 2,
-          colorScheme: theme,
-        });
+      for (const theme of THEMES) {
+        const context = await themed(width, height, theme);
         // Headless Chromium always reports notifications as denied; the
         // owner's phone starts at "default" (not chosen yet), so the pages
         // here report that, and the bell shows the state the owner sees.
@@ -161,98 +336,177 @@ try {
         });
         const page = await context.newPage();
         await page.clock.setFixedTime(NOW);
-        const report = (line: string) => {
-          problems += 1;
-          console.log(`${line}`);
-        };
-        const where = (view: string) => `${name} ${view} ${size} ${theme}`;
-        let view = 'brief';
-        page.on('console', (message) => {
-          if (message.type() === 'error')
-            report(`ERROR ${where(view)}: ${message.text()}`);
-        });
-        page.on('pageerror', (error) =>
-          report(`PAGEERROR ${where(view)}: ${error.message}`),
+        let view = 'inbox';
+        const where = (what = view) => `${name} ${what} ${size} ${theme}`;
+        watch(page, where);
+        await page.goto(
+          `http://127.0.0.1:${local}/${several ? '?project=shop' : ''}#inbox`,
         );
-        await page.goto(`http://127.0.0.1:${local}/`);
         await page.evaluate(() => document.fonts.ready);
+        const drawn = await page.evaluate(
+          () => document.documentElement.dataset.theme,
+        );
+        if (drawn !== theme)
+          report(
+            `THEME ${where('bar')}: the page draws ${drawn}, not the saved ${theme}`,
+          );
         // With alerts on, the bell shows once the page has asked for the key.
         await page
-          .waitForFunction(
-            () => !document.getElementById('alerts')?.hidden,
-            null,
-            { timeout: 5000 },
-          )
+          .locator('button.alerts')
+          .waitFor({ timeout: 5000 })
           .catch(() =>
-            report(
-              `NO BELL ${where('top bar')}: the alerts button stayed hidden`,
-            ),
+            report(`NO BELL ${where('bar')}: the alerts button never showed`),
           );
-        for (const id of [...VIEWS.map((one) => one.id), 'chat']) {
-          view = id;
-          await page.evaluate((target) => {
-            location.hash = target;
-          }, id);
-          await page.waitForFunction(
-            (target) => document.body.dataset.view === target,
-            id,
-          );
-          if (id === 'chat')
-            await page
-              .waitForSelector('#chat-log .chat-list', { timeout: 5000 })
-              .catch(() =>
-                report(`NO CHAT ${where(id)}: the conversation did not load`),
-              );
-          await page.waitForTimeout(150);
-          for (const { kind, detail } of await layoutProblems(
-            page,
-            `.view[data-view="${id}"]`,
-          ))
-            report(`${kind} ${where(id)}: ${detail}`);
-          // Playwright paints position:fixed elements at the viewport fold in
-          // full-page screenshots, stamping the phone tab bar across mid-page
-          // content. Anchor it to the page bottom during
-          // capture, then restore fixed positioning for live checks.
-          await page.evaluate(() => {
-            const tabs = document.querySelector<HTMLElement>('.tabs');
-            if (tabs && getComputedStyle(tabs).position === 'fixed') {
-              document.body.style.position = 'relative';
-              tabs.style.position = 'absolute';
-            }
-          });
+        if (several && !(await page.locator('select.project-pick').count()))
+          report(`NO SELECT ${where('bar')}: there is no project select`);
+        for (const [route] of ROUTES) {
+          view = route;
           try {
-            await page.screenshot({
-              path: join(out, `${name}-${id}-${size}-${theme}.png`),
-              fullPage: true,
-            });
-          } finally {
+            if (route === 'inbox') await opened(page, route);
+            else await openTab(page, route);
+          } catch (error) {
+            report(
+              `NO VIEW ${where()}: ${(error as Error).message.split('\n')[0]}`,
+            );
+            continue;
+          }
+          if (route === 'setup') {
+            // The plan is read on the page's first open; wait for the read.
+            await page
+              .locator(
+                '#setup-view[data-state="ok"], #setup-view[data-state="error"]',
+              )
+              .waitFor({ timeout: 5000 })
+              .catch(() => report(`NO PLAN ${where()}: the read never ended`));
             await page.evaluate(() => {
-              const tabs = document.querySelector<HTMLElement>('.tabs');
-              if (tabs) tabs.style.position = '';
-              document.body.style.position = '';
+              for (const details of document.querySelectorAll('main details'))
+                (details as HTMLDetailsElement).open = true;
             });
           }
+          await page.waitForTimeout(150);
+          for (const { kind, detail } of await layoutProblems(page, 'main'))
+            report(`${kind} ${where()}: ${detail}`);
+          const covered = await tabsCover(page);
+          if (covered) report(`COVERED ${where()}: ${covered}`);
+          await fullShot(page, `${name}-${route}-${size}-${theme}.png`);
+          if (route === 'control') {
+            view = 'timeline';
+            await panelShot(
+              page,
+              where,
+              async () => {
+                const open = page.locator('.ticket-open').first();
+                if (!(await open.count())) return false;
+                await open.click();
+                await page.waitForFunction(
+                  () => {
+                    const body = document.querySelector(
+                      'dialog.panel[open] .panel-body',
+                    );
+                    return Boolean(
+                      body?.querySelector('.tl-summary') ||
+                      (body?.querySelector('p.empty') &&
+                        !body.textContent?.includes('Loading the timeline')),
+                    );
+                  },
+                  null,
+                  { timeout: 5000 },
+                );
+                return true;
+              },
+              `${name}-timeline-${size}-${theme}.png`,
+            );
+          }
         }
+        view = 'chat';
+        await panelShot(
+          page,
+          where,
+          async () => {
+            await page.click('button[aria-label="Lead chat"]');
+            await page
+              .locator('dialog.panel[open] .chat-log .chat-list')
+              .waitFor({ timeout: 5000 });
+            return true;
+          },
+          `${name}-chat-${size}-${theme}.png`,
+        );
+        view = 'palette';
+        await panelShot(
+          page,
+          where,
+          async () => {
+            await page.keyboard.press('ControlOrMeta+k');
+            await page
+              .locator('dialog.modal[open] #palette-input')
+              .waitFor({ timeout: 3000 });
+            return true;
+          },
+          `${name}-palette-${size}-${theme}.png`,
+        );
         await context.close();
       }
+  } finally {
     await dashboard.close();
   }
-  if (!only.length || only.includes(SETUP)) await setupPages();
-  if (!only.length || only.includes(APPLY)) await applyPages();
-  if (!only.length || only.includes('live')) await live();
-  if (!only.length || only.includes(SEVERAL)) await liveProjects();
-} finally {
-  await browser.close();
-  rmSync(scratch, { recursive: true, force: true });
 }
-console.log(
-  problems
-    ? `FAILED: ${problems} problems`
-    : 'PASSED: no console errors, overflow, spills or clipped labels; live updates and reconnection work',
-);
+
+/**
+ * Opens a panel or the palette with `open`, checks its layout, saves the
+ * screen and closes it again with Escape.
+ */
+async function panelShot(
+  page: Page,
+  where: () => string,
+  open: () => Promise<boolean>,
+  file: string,
+) {
+  try {
+    if (!(await open())) return;
+  } catch (error) {
+    report(`NO PANEL ${where()}: ${(error as Error).message.split('\n')[0]}`);
+    return;
+  }
+  await page.waitForTimeout(150);
+  for (const { kind, detail } of await layoutProblems(page, 'dialog[open]'))
+    report(`${kind} ${where()}: ${detail}`);
+  await page.screenshot({ path: join(out, file), animations: 'disabled' });
+  await page.keyboard.press('Escape');
+  await page
+    .locator('dialog[open]')
+    .waitFor({ state: 'detached', timeout: 3000 })
+    .catch(() => report(`STUCK ${where()}: Escape did not close it`));
+}
+
+/**
+ * Where the tab bar is fixed to the bottom, whether it covers the end of the
+ * page: scrolled to the bottom, the last content of main must end above the
+ * top of the bar. Null when nothing is covered.
+ */
+async function tabsCover(page: Page) {
+  return page.evaluate(() => {
+    const tabs = document.querySelector<HTMLElement>('nav.tabs');
+    if (!tabs || getComputedStyle(tabs).position !== 'fixed') return null;
+    const y = scrollY;
+    scrollTo(0, document.documentElement.scrollHeight);
+    const top = tabs.getBoundingClientRect().top;
+    let last: { bottom: number; el: Element } | null = null;
+    for (const el of document.querySelectorAll('main *')) {
+      const r = el.getBoundingClientRect();
+      // Content of a closed <details> has a box but is not drawn.
+      if (!r.width || !r.height || !el.checkVisibility()) continue;
+      const style = getComputedStyle(el);
+      if (style.visibility === 'hidden' || style.position === 'fixed') continue;
+      if (!last || r.bottom > last.bottom) last = { bottom: r.bottom, el };
+    }
+    scrollTo(0, y);
+    if (!last || last.bottom <= top + 0.5) return null;
+    return `the tab bar (top ${Math.round(top)}) covers ${last.el.tagName.toLowerCase()}.${last.el.className} "${(last.el.textContent ?? '').trim().slice(0, 40)}" (bottom ${Math.round(last.bottom)})`;
+  });
+}
 
 async function live() {
-  const dir = join(scratch, 'live');
+  const dir = join(scratch, 'live-check');
   writeFixture(dir, false, 'tonight');
   const serve = async (port: number) => {
     const dashboard = createDashboard({
@@ -264,6 +518,7 @@ async function live() {
       }),
       access: { localPort: 0 },
       publicDir: join(here, 'public'),
+      bundle,
       pollMs: 100,
     });
     const ports = await dashboard.listen({ local: port, tailnet: 0 });
@@ -276,23 +531,16 @@ async function live() {
     viewport: { width: 1440, height: 900 },
   });
   const page = await context.newPage();
+  page.on('pageerror', (error) => report(`PAGEERROR live: ${error.message}`));
   await page.clock.setFixedTime(NOW);
-  const step = async (name: string, run: () => Promise<unknown>) => {
-    try {
-      await run();
-    } catch (error) {
-      problems += 1;
-      console.log(`LIVE ${name}: ${(error as Error).message.split('\n')[0]}`);
-    }
-  };
+  const live = (name: string, run: () => Promise<unknown>) =>
+    runStep('LIVE', name, run);
   try {
     await page.goto(`http://127.0.0.1:${port}/#log`);
-    await step('the Log opens from its link', () =>
-      page.waitForFunction(() => document.body.dataset.view === 'log', null, {
-        timeout: 3000,
-      }),
+    await live('the Log address opens Activity', () =>
+      opened(page, 'activity', 3000),
     );
-    await step('a new event rises into the Log', async () => {
+    await live('a new event rises into Activity', async () => {
       appendFileSync(
         join(dir, 'events.jsonl'),
         JSON.stringify({
@@ -305,24 +553,37 @@ async function live() {
         }) + '\n',
       );
       await page
-        .locator('#view-log .ev.rise', { hasText: 'Live check event' })
+        .locator('main .view-activity .ev.rise', {
+          hasText: 'Live check event',
+        })
         .waitFor({ timeout: 5000 });
     });
-    await step('a tab link switches the view', async () => {
-      await page.click('.top-tabs a[data-view="brief"]');
-      await page.waitForFunction(
-        () => document.body.dataset.view === 'brief',
-        null,
-        { timeout: 3000 },
-      );
-      const current = await page.getAttribute(
-        '.top-tabs a[data-view="brief"]',
-        'aria-current',
-      );
-      if (current !== 'page')
-        throw new Error('the Brief link is not marked current');
+    await live('a tab switches the view', async () => {
+      await openTab(page, 'inbox');
+      if ((await tab(page, 'inbox').getAttribute('aria-current')) !== 'page')
+        throw new Error('the Inbox tab is not marked current');
+      if (!/#inbox$/.test(page.url()))
+        throw new Error(`the address is ${page.url()}, not #inbox`);
+      await openTab(page, 'plan');
+      await page.goBack();
+      await opened(page, 'inbox', 3000);
     });
-    await step('a new ask reaches Needs you and the badge', async () => {
+    await live('a tab switch shows nothing as new', async () => {
+      // Only what a new snapshot brings rises in; a view opened from its
+      // tab shows what was already there.
+      await openTab(page, 'control');
+      const risen = await page.locator('main .rise').count();
+      if (risen)
+        throw new Error(`${risen} items of the Control room rise in as new`);
+      await openTab(page, 'inbox');
+    });
+    await live('a new ask reaches the Inbox and the tab badge', async () => {
+      await openTab(page, 'inbox');
+      // Past any rise of the switch, so only the new ask rises below.
+      await page.waitForTimeout(4200);
+      const before = Number(
+        (await page.locator('nav.tabs .count').textContent()) ?? '0',
+      );
       const path = join(dir, 'state.json');
       const state = JSON.parse(readFileSync(path, 'utf8'));
       state.subjects['ask:live-check'] = {
@@ -343,30 +604,33 @@ async function live() {
       writeFileSync(`${path}.tmp`, JSON.stringify(state));
       renameSync(`${path}.tmp`, path);
       await page
-        .locator('.ask.rise', { hasText: 'A new ask from the live check' })
+        .locator('main .ask.rise', { hasText: 'A new ask from the live check' })
         .waitFor({ timeout: 5000 });
       await page.waitForFunction(
-        () => document.querySelector('.top-tabs .count')?.textContent === '4',
-        null,
+        (count) =>
+          document.querySelector('nav.tabs .count')?.textContent ===
+          String(count),
+        before + 1,
         { timeout: 3000 },
       );
     });
-    await step('the page says so while the server is down', async () => {
+    await live('the page says so while the server is down', async () => {
       await dashboard.close();
       await page.waitForFunction(
         () =>
-          document.querySelector('#fresh .conn')?.textContent ===
-          'Reconnecting',
+          document.querySelector('.bar .fresh .conn')?.textContent ===
+            'Reconnecting' &&
+          document.querySelector('.bar .fresh')?.classList.contains('down'),
         null,
         { timeout: 5000 },
       );
     });
-    await step('and recovers by itself when it is back', async () => {
+    await live('and recovers by itself when it is back', async () => {
       ({ dashboard } = await serve(port));
       await page.waitForFunction(
         () =>
-          document.querySelector('#fresh .conn')?.textContent === 'Live' &&
-          !document.body.dataset.conn,
+          document.querySelector('.bar .fresh .conn')?.textContent === 'Live' &&
+          !document.querySelector('.bar .fresh')?.classList.contains('down'),
         null,
         { timeout: 15000 },
       );
@@ -375,6 +639,310 @@ async function live() {
     await context.close();
     await dashboard.close();
   }
+}
+
+/**
+ * The page's controls on one project with chat and setup: the theme toggle,
+ * the Cmd-K palette, a pull request's timeline panel, an ask's address and
+ * the Plan chart's tooltips, on a desktop and a phone.
+ */
+async function controls() {
+  const dir = join(scratch, CONTROLS);
+  const dashboard = createDashboard({
+    projects: [
+      {
+        id: '',
+        store: storeAt(dir, 'tonight'),
+        chat: fixtureChat(),
+        setup: setupPlans(),
+      },
+    ],
+    access: { localPort: 0 },
+    publicDir: join(here, 'public'),
+    bundle,
+  });
+  const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
+  const base = `http://127.0.0.1:${local}`;
+  const check = (name: string, run: () => Promise<unknown>) =>
+    runStep('CONTROLS', name, run);
+  try {
+    for (const [width, height, size] of [SIZES[0], SIZES[2]]) {
+      const context = await browser.newContext({
+        viewport: { width, height },
+        colorScheme: 'light',
+      });
+      const page = await context.newPage();
+      page.on('pageerror', (error) =>
+        report(`PAGEERROR ${CONTROLS} ${size}: ${error.message}`),
+      );
+      await page.clock.setFixedTime(NOW);
+      const at = (name: string) => `${name} (${size})`;
+      try {
+        await page.goto(`${base}/#inbox`);
+        await check(at('the theme toggle switches and keeps the theme'), () =>
+          toggleTheme(page),
+        );
+        await check(at('Cmd-K opens the palette and goes to a view'), () =>
+          paletteGoes(page),
+        );
+        await check(at('a ticket opens its timeline from /api/task'), () =>
+          timelineOpens(page, base),
+        );
+        await check(at('an ask’s address scrolls to its card'), () =>
+          askAddress(page, base),
+        );
+        await check(at('every Gantt bar shows its exact numbers'), () =>
+          ganttTips(page, base),
+        );
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
+    await dashboard.close();
+  }
+}
+
+async function toggleTheme(page: Page) {
+  const theme = () =>
+    page.evaluate(() => document.documentElement.dataset.theme);
+  if ((await theme()) !== 'light')
+    throw new Error(`a light device draws ${await theme()} before any pick`);
+  await page.click('button[aria-label="Use the dark theme"]');
+  await page.waitForFunction(
+    () => document.documentElement.dataset.theme === 'dark',
+    null,
+    { timeout: 3000 },
+  );
+  if ((await page.evaluate(() => localStorage.getItem('theme'))) !== 'dark')
+    throw new Error('the pick is not saved');
+  await page.reload();
+  await page.waitForFunction(
+    () => document.documentElement.dataset.theme === 'dark',
+    null,
+    { timeout: 3000 },
+  );
+  await page.click('button[aria-label="Use the light theme"]');
+  await page.waitForFunction(
+    () => document.documentElement.dataset.theme === 'light',
+    null,
+    { timeout: 3000 },
+  );
+}
+
+async function paletteGoes(page: Page) {
+  const palette = page.locator('dialog.modal[open]');
+  await page.keyboard.press('ControlOrMeta+k');
+  await must('Cmd-K opens it', palette.waitFor({ timeout: 3000 }));
+  if (
+    !(await page.evaluate(() => document.activeElement?.id === 'palette-input'))
+  )
+    throw new Error('the palette input does not have the focus');
+  await page.keyboard.type('plan');
+  await page.keyboard.press('Enter');
+  await must(
+    'Enter closes it',
+    palette.waitFor({ state: 'detached', timeout: 3000 }),
+  );
+  await must('Enter opens the Plan', opened(page, 'plan', 3000));
+  if (!/#plan$/.test(page.url()))
+    throw new Error(`the address is ${page.url()}, not #plan`);
+  // The bar's button opens it too; arrows pick, and a pull request opens
+  // its timeline.
+  await page.click('.bar button[aria-label="Commands"]');
+  await must('the button opens it', palette.waitFor({ timeout: 3000 }));
+  await page.keyboard.type('timeline');
+  const shown = await page.locator('#palette-list [role="option"]').count();
+  if (shown < 2) throw new Error(`only ${shown} pull requests to pick`);
+  await page.keyboard.press('ArrowDown');
+  const picked = await page
+    .locator('#palette-list [aria-selected="true"]')
+    .textContent();
+  const n = /#(\d+)/.exec(picked ?? '')?.[1];
+  if (!n || picked === null)
+    throw new Error(`ArrowDown picked "${picked}", not a pull request`);
+  await page.keyboard.press('Enter');
+  await must(
+    `Enter opens the timeline of #${n}`,
+    page
+      .locator('dialog.panel[open] .panel-head h2', { hasText: `#${n}` })
+      .waitFor({ timeout: 5000 }),
+  );
+  await page.keyboard.press('Escape');
+  await must(
+    'Escape closes the timeline',
+    page.locator('dialog[open]').waitFor({ state: 'detached', timeout: 3000 }),
+  );
+  // Escape closes it without going anywhere.
+  await page.keyboard.press('ControlOrMeta+k');
+  await must('Cmd-K opens it again', palette.waitFor({ timeout: 3000 }));
+  await page.keyboard.press('Escape');
+  await must(
+    'Escape closes it',
+    palette.waitFor({ state: 'detached', timeout: 3000 }),
+  );
+  await must('Escape stays on the Plan', opened(page, 'plan', 3000));
+}
+
+/** Waits for `promise`, naming `what` failed when it does. */
+async function must<T>(what: string, promise: Promise<T>) {
+  try {
+    return await promise;
+  } catch (error) {
+    throw new Error(`${what}: ${(error as Error).message.split('\n')[0]}`, {
+      cause: error,
+    });
+  }
+}
+
+async function timelineOpens(page: Page, base: string) {
+  await page.goto(`${base}/#control`);
+  await opened(page, 'control');
+  const open = page.locator('.ticket-open').first();
+  const label = (await open.getAttribute('aria-label')) ?? '';
+  const n = /#(\d+)/.exec(label)?.[1];
+  if (!n) throw new Error(`the first ticket's button says "${label}"`);
+  const [response] = await Promise.all([
+    page.waitForResponse(
+      (one) =>
+        new URL(one.url()).pathname === '/api/task' &&
+        new URL(one.url()).searchParams.get('subject') === `pr:${n}`,
+      { timeout: 5000 },
+    ),
+    open.click(),
+  ]);
+  if (response.status() !== 200)
+    throw new Error(`/api/task answered ${response.status()}`);
+  const body = (await response.json()) as { n: number; title: string };
+  const panel = page.locator('dialog.panel[open]');
+  await panel
+    .locator('.panel-head h2', { hasText: `#${n} ${body.title}` })
+    .waitFor({ timeout: 3000 });
+  await panel.locator('.timeline, .panel-body > p.empty').first().waitFor();
+  if (!new RegExp(`#pr-${n}$`).test(page.url()))
+    throw new Error(`the address is ${page.url()}, not #pr-${n}`);
+  await panel.locator('button[aria-label="Close"]').click();
+  await panel.waitFor({ state: 'detached', timeout: 3000 });
+  if (!/#control$/.test(page.url()))
+    throw new Error(`closing left the address at ${page.url()}`);
+  // The timeline's own address, opened as a link, opens it over the
+  // Control room.
+  await page.goto('about:blank');
+  await page.goto(`${base}/#pr-${n}`);
+  await must(
+    `the address #pr-${n} opens it`,
+    panel
+      .locator('.panel-head h2', { hasText: `#${n} ${body.title}` })
+      .waitFor({ timeout: 5000 }),
+  );
+  await opened(page, 'control');
+  // An address that changes to another timeline as the panel closes opens
+  // that one: the close runs once, and leaves the new address alone.
+  const other = await page.evaluate(async (n) => {
+    const dialog = document.querySelector('dialog.panel[open]')!;
+    const next = [...document.querySelectorAll('.ticket-open')]
+      .map((one) => /#(\d+)/.exec(one.getAttribute('aria-label') ?? '')?.[1])
+      .find((one) => one && one !== n);
+    let closes = 0;
+    dialog.addEventListener(
+      'close',
+      () => {
+        closes += 1;
+        if (closes === 1) location.hash = `#pr-${next}`;
+      },
+      { capture: true },
+    );
+    dialog
+      .querySelector<HTMLButtonElement>('button[aria-label="Close"]')!
+      .click();
+    await new Promise((done) => setTimeout(done, 500));
+    return next;
+  }, n);
+  await must(
+    `the address #pr-${other}, set as #${n} closed, opens its timeline`,
+    panel
+      .locator('.panel-head h2', { hasText: `#${other} ` })
+      .waitFor({ timeout: 5000 }),
+  );
+  if (!new RegExp(`#pr-${other}$`).test(page.url()))
+    throw new Error(`the address is ${page.url()}, not #pr-${other}`);
+}
+
+async function askAddress(page: Page, base: string) {
+  await page.goto(`${base}/#inbox`);
+  await opened(page, 'inbox');
+  const ids = await page
+    .locator('main article.ask')
+    .evaluateAll((cards) => cards.map((card) => card.id));
+  const id = ids.at(-1);
+  if (!id) throw new Error('the Inbox has no asks');
+  await page.goto(`${base}/#${id}`);
+  await opened(page, 'inbox');
+  await page.waitForTimeout(200);
+  const place = await page.evaluate((id) => {
+    const card = document.getElementById(id)!.getBoundingClientRect();
+    const bar = document.querySelector('header.bar')!.getBoundingClientRect();
+    const end = document.documentElement.scrollHeight - innerHeight;
+    return {
+      top: card.top,
+      bar: bar.bottom,
+      // A card near the end of the page sits lower: the page cannot scroll on.
+      bottom: scrollY >= end - 1,
+    };
+  }, id);
+  if (
+    place.top < place.bar - 1 ||
+    (place.top > place.bar + 24 && !place.bottom)
+  )
+    throw new Error(
+      `#${id} sits at ${Math.round(place.top)}px, the bar ends at ${Math.round(place.bar)}px`,
+    );
+}
+
+async function ganttTips(page: Page, base: string) {
+  await page.goto(`${base}/#plan`);
+  await opened(page, 'plan');
+  const rows = page.locator('.gantt .gantt-row:has(.tip)');
+  const count = await rows.count();
+  if (!count) throw new Error('the Plan chart has no bars');
+  for (let i = 0; i < count; i += 1) {
+    const row = rows.nth(i);
+    const bar = row.locator('.tip');
+    const [done, total] = (
+      (await row.locator('.label small').textContent()) ?? ''
+    )
+      .split('/')
+      .map(Number) as [number, number];
+    const share = total ? Math.round((Math.min(done, total) / total) * 100) : 0;
+    const want = `${done} of ${total} done (${share}%)`;
+    const title = (await row.locator('.label b').textContent())!.split(
+      ' · ',
+    )[0]!;
+    for (const how of ['hover', 'focus'] as const) {
+      await page.mouse.move(0, 0);
+      await page.evaluate(() =>
+        (document.activeElement as HTMLElement)?.blur(),
+      );
+      if (how === 'hover') await bar.hover();
+      else await bar.focus();
+      const box = bar.locator('.tip-box');
+      await box.waitFor({ state: 'visible', timeout: 2000 }).catch(() => {
+        throw new Error(`${title}: no tooltip on ${how}`);
+      });
+      const text = (await box.innerText()).replace(/\s+/g, ' ');
+      if (!text.includes(want) || !text.includes(title))
+        throw new Error(`${title} on ${how}: "${text}" does not say "${want}"`);
+      const edge = await box.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return { left: r.left, right: r.right, top: r.top, width: innerWidth };
+      });
+      if (edge.left < 0 || edge.right > edge.width || edge.top < 0)
+        throw new Error(
+          `${title} on ${how}: the tooltip runs off the screen (${Math.round(edge.left)} to ${Math.round(edge.right)} of ${edge.width}, top ${Math.round(edge.top)})`,
+        );
+    }
+  }
+  await page.mouse.move(0, 0);
 }
 
 /**
@@ -414,42 +982,36 @@ async function setupPages() {
     ],
     access: { localPort: 0 },
     publicDir: join(here, 'public'),
+    bundle,
     displayFont: projectDisplayFont(PRODUCT_DIR),
   });
   const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
   try {
     for (const [width, height, size] of SIZES)
-      for (const theme of ['light', 'dark'] as const) {
-        const context = await browser.newContext({
-          viewport: { width, height },
-          deviceScaleFactor: 2,
-          colorScheme: theme,
-        });
+      for (const theme of THEMES) {
+        const context = await themed(width, height, theme);
         const page = await context.newPage();
         await page.clock.setFixedTime(NOW);
         let state = 'plan';
         const where = () => `${SETUP} ${state} ${size} ${theme}`;
-        page.on('console', (message) => {
-          if (message.type() === 'error')
-            report(`ERROR ${where()}: ${message.text()}`);
-        });
-        page.on('pageerror', (error) =>
-          report(`PAGEERROR ${where()}: ${error.message}`),
-        );
+        watch(page, where);
         for (const project of ['plan', 'failed', 'reading']) {
           state = project;
           await page.goto(`http://127.0.0.1:${local}/setup?project=${project}`);
           await page.evaluate(() => document.fonts.ready);
+          await page
+            .locator('#setup-view:not([data-state="loading"])')
+            .waitFor({ timeout: 5000 })
+            .catch(() => report(`NO PLAN ${where()}: the page never loaded`));
           await page.evaluate(() => {
             for (const details of document.querySelectorAll('details'))
               details.open = true;
           });
           for (const { kind, detail } of await layoutProblems(page, 'main'))
             report(`${kind} ${where()}: ${detail}`);
-          await page.screenshot({
-            path: join(out, `${SETUP}-${project}-${size}-${theme}.png`),
-            fullPage: true,
-          });
+          const covered = await tabsCover(page);
+          if (covered) report(`COVERED ${where()}: ${covered}`);
+          await fullShot(page, `${SETUP}-${project}-${size}-${theme}.png`);
         }
         await context.close();
       }
@@ -457,31 +1019,30 @@ async function setupPages() {
       viewport: { width: 1440, height: 900 },
     });
     const page = await context.newPage();
+    page.on('pageerror', (error) =>
+      report(`PAGEERROR ${SETUP}: ${error.message}`),
+    );
     await page.clock.setFixedTime(NOW);
-    const step = async (name: string, run: () => Promise<unknown>) => {
-      try {
-        await run();
-      } catch (error) {
-        report(`SETUP ${name}: ${(error as Error).message.split('\n')[0]}`);
-      } finally {
-        // A step's stand-in answers never outlive it.
-        await page.unrouteAll();
-      }
+    const check = async (name: string, run: () => Promise<unknown>) => {
+      await runStep('SETUP', name, run);
+      // A step's stand-in answers never outlive it.
+      await page.unrouteAll();
     };
+    const refresh = page.locator('main button.setup-refresh');
     try {
       await page.goto(`http://127.0.0.1:${local}/setup?project=failed`);
-      await step('Refresh reads the plan again', async () => {
-        await page.click('#setup-refresh');
+      await check('Refresh reads the plan again', async () => {
+        await refresh.click();
         await page.waitForFunction(
           () =>
             document.getElementById('setup-view')?.dataset.state === 'error' &&
-            !(document.getElementById('setup-refresh') as HTMLButtonElement)
+            !document.querySelector<HTMLButtonElement>('main .setup-refresh')!
               .disabled,
           null,
           { timeout: 5000 },
         );
       });
-      await step('a refused refresh says why', async () => {
+      await check('a refused refresh says why', async () => {
         await page.route('**/api/setup/refresh*', (route) =>
           route.fulfill({
             status: 403,
@@ -491,7 +1052,7 @@ async function setupPages() {
             }),
           }),
         );
-        await page.click('#setup-refresh');
+        await refresh.click();
         await page
           .locator('.setup-refused', {
             hasText:
@@ -499,27 +1060,21 @@ async function setupPages() {
           })
           .waitFor({ timeout: 3000 });
       });
-      await step(
+      await check(
         'a refresh that cannot reach the dashboard says so',
         async () => {
           await page.route('**/api/setup/refresh*', (route) => route.abort());
-          await page.click('#setup-refresh');
+          await refresh.click();
           await page
             .locator('.setup-refused', {
               hasText: 'Could not reach the dashboard',
             })
             .waitFor({ timeout: 3000 });
-          if (
-            await page.evaluate(
-              () =>
-                (document.getElementById('setup-refresh') as HTMLButtonElement)
-                  .disabled,
-            )
-          )
+          if (await refresh.isDisabled())
             throw new Error('Refresh stayed disabled');
         },
       );
-      await step(
+      await check(
         'a page never read reads the plan on its first open',
         async () => {
           await page.goto(`http://127.0.0.1:${local}/setup?project=unread`);
@@ -531,11 +1086,21 @@ async function setupPages() {
           await page.locator('.setup-step').first().waitFor({ timeout: 3000 });
         },
       );
-      await step('the dashboard links to the setup page', async () => {
-        await page.goto(`http://127.0.0.1:${local}/?project=plan`);
-        await page.click('.topbar .setup-link');
+      await check('the Setup tab opens the setup page and back', async () => {
+        await page.goto(`http://127.0.0.1:${local}/?project=plan#inbox`);
+        await openTab(page, 'setup');
         await page.waitForURL(/\/setup\?project=plan$/, { timeout: 3000 });
         await page.locator('.setup-step').first().waitFor({ timeout: 3000 });
+        await openTab(page, 'control');
+        await page.waitForURL(/\/\?project=plan#control$/, { timeout: 3000 });
+      });
+      await check('the project select keeps the setup page', async () => {
+        await page.goto(`http://127.0.0.1:${local}/setup?project=plan`);
+        await page.selectOption('select.project-pick', 'failed');
+        await page.waitForURL(/\/setup\?project=failed$/, { timeout: 3000 });
+        await page
+          .locator('#setup-view[data-state="error"]')
+          .waitFor({ timeout: 5000 });
       });
     } finally {
       await context.close();
@@ -543,6 +1108,84 @@ async function setupPages() {
   } finally {
     await dashboard.close();
   }
+}
+
+/**
+ * Plays `tailscale serve` for the tailnet origin: an HTTP proxy that the
+ * browser asks to CONNECT to the origin, which ends TLS itself (with a
+ * throwaway certificate) and hands each request to the tailnet listener
+ * `port()` names, with the headers Tailscale adds. It streams the answers,
+ * so the page's live stream works through it as it does on the tailnet.
+ */
+async function tailnetProxy(dir: string, port: () => number) {
+  mkdirSync(dir, { recursive: true });
+  const key = join(dir, 'key.pem');
+  const cert = join(dir, 'cert.pem');
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-keyout',
+      key,
+      '-out',
+      cert,
+      '-days',
+      '1',
+      '-nodes',
+      '-subj',
+      `/CN=${APPLY_HOST}`,
+      '-addext',
+      `subjectAltName=DNS:${APPLY_HOST}`,
+    ],
+    { stdio: 'pipe' },
+  );
+  const tls = createHttpsServer(
+    { key: readFileSync(key), cert: readFileSync(cert) },
+    (req, res) => {
+      const upstream = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: port(),
+          path: req.url,
+          method: req.method,
+          headers: {
+            ...req.headers,
+            host: APPLY_HOST,
+            'tailscale-user-login': APPLY_OWNER,
+          },
+        },
+        (answer) => {
+          res.writeHead(answer.statusCode ?? 502, answer.headers);
+          answer.pipe(res);
+        },
+      );
+      upstream.on('error', () => res.destroy());
+      res.on('close', () => upstream.destroy());
+      req.pipe(upstream);
+    },
+  );
+  const sockets = new Set<Socket>();
+  const proxy = createHttpServer();
+  proxy.on('connect', (_req, socket: Socket, head: Buffer) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => socket.destroy());
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (head.length) socket.unshift(head);
+    tls.emit('connection', socket);
+  });
+  await new Promise<void>((done) => proxy.listen(0, '127.0.0.1', done));
+  return {
+    server: `http://127.0.0.1:${(proxy.address() as { port: number }).port}`,
+    close: () => {
+      for (const socket of sockets) socket.destroy();
+      proxy.close();
+      tls.close();
+    },
+  };
 }
 
 /**
@@ -653,6 +1296,7 @@ async function applyPages() {
       },
       tailnetOrigin: ORIGIN,
       publicDir: join(here, 'public'),
+      bundle,
       displayFont: projectDisplayFont(PRODUCT_DIR),
     });
     dashboards.set(id, {
@@ -662,75 +1306,39 @@ async function applyPages() {
   }
   /** The dashboard the tailnet origin reaches now. */
   let serving = 'ready';
+  const proxy = await tailnetProxy(
+    join(dir, 'tls'),
+    () => dashboards.get(serving)!.tailnet,
+  );
   const open = (page: Page, id: string) => {
     serving = id;
     return page.goto(`${ORIGIN}/setup`);
   };
-  // The browser opens the tailnet origin; `tailscale serve` is played by a
-  // route that hands each request to the tailnet listener with its headers.
-  const serve = async (page: Page) =>
-    page.route(`${ORIGIN}/**`, async (route) => {
-      const asked = new URL(route.request().url());
-      const body = route.request().postDataBuffer();
-      const answer = await new Promise<{
-        status: number;
-        headers: Record<string, string>;
-        body: Buffer;
-      }>((done, fail) => {
-        const forwarded = httpRequest(
-          {
-            host: '127.0.0.1',
-            port: dashboards.get(serving)!.tailnet,
-            path: `${asked.pathname}${asked.search}`,
-            method: route.request().method(),
-            headers: {
-              ...route.request().headers(),
-              host: APPLY_HOST,
-              'tailscale-user-login': APPLY_OWNER,
-            },
-          },
-          (res) => {
-            const chunks: Buffer[] = [];
-            res.on('data', (chunk: Buffer) => chunks.push(chunk));
-            res.on('end', () =>
-              done({
-                status: res.statusCode ?? 502,
-                headers: Object.fromEntries(
-                  Object.entries(res.headers).map(([name, value]) => [
-                    name,
-                    String(value),
-                  ]),
-                ),
-                body: Buffer.concat(chunks),
-              }),
-            );
-          },
-        );
-        forwarded.on('error', fail);
-        forwarded.end(body ?? undefined);
-      });
-      await route.fulfill(answer);
+  /** A context whose browser reaches the tailnet origin through the proxy. */
+  const tailnet = (options: Parameters<typeof browser.newContext>[0] = {}) =>
+    browser.newContext({
+      ...options,
+      // Playwright sends loopback through a proxy too; the local
+      // listener is reached directly, as on the Mac.
+      proxy: { server: proxy.server, bypass: '127.0.0.1' },
+      ignoreHTTPSErrors: true,
     });
   try {
     for (const [width, height, size] of SIZES)
-      for (const theme of ['light', 'dark'] as const) {
-        const context = await browser.newContext({
+      for (const theme of THEMES) {
+        const context = await tailnet({
           viewport: { width, height },
           deviceScaleFactor: 2,
-          colorScheme: theme,
+          colorScheme: theme === 'dark' ? 'light' : 'dark',
         });
+        await context.addInitScript((pick) => {
+          localStorage.setItem('theme', pick);
+        }, theme);
         const page = await context.newPage();
         await page.clock.setFixedTime(NOW);
-        await serve(page);
         let state = 'ready';
         const where = () => `${APPLY} ${state} ${size} ${theme}`;
-        page.on('console', (message) => {
-          if (message.type() === 'error')
-            report(`ERROR ${where()}: ${message.text()}`);
-        });
-        page.on('pageerror', (error) =>
-          report(`PAGEERROR ${where()}: ${error.message}`),
-        );
+        watch(page, where);
         for (const id of [...shots.map((one) => one.id), 'local']) {
           state = id;
           if (id === 'local')
@@ -739,67 +1347,27 @@ async function applyPages() {
             );
           else await open(page, id);
           await page.evaluate(() => document.fonts.ready);
+          await page
+            .locator('#setup-view:not([data-state="loading"])')
+            .waitFor({ timeout: 5000 })
+            .catch(() => report(`NO PLAN ${where()}: the page never loaded`));
           for (const { kind, detail } of await layoutProblems(page, 'main'))
             report(`${kind} ${where()}: ${detail}`);
-          await page.screenshot({
-            path: join(out, `${APPLY}-${id}-${size}-${theme}.png`),
-            fullPage: true,
-          });
+          const covered = await tabsCover(page);
+          if (covered) report(`COVERED ${where()}: ${covered}`);
+          await fullShot(page, `${APPLY}-${id}-${size}-${theme}.png`);
         }
         await context.close();
       }
 
-    const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
-    });
+    const context = await tailnet({ viewport: { width: 1440, height: 900 } });
+    await standInPasskey(context, (challenge) => makeAssertion(key, challenge));
     const page = await context.newPage();
-    await serve(page);
-    // The authenticator: Node signs the challenge with the registered key.
-    await page.exposeFunction('signForCheck', (challenge: string) =>
-      makeAssertion(key, challenge),
+    page.on('pageerror', (error) =>
+      report(`PAGEERROR ${APPLY}: ${error.message}`),
     );
-    await page.addInitScript(() => {
-      const bytes = (text: string) =>
-        Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) =>
-          c.charCodeAt(0),
-        ).buffer;
-      const text = (buffer: ArrayBuffer) =>
-        btoa(String.fromCharCode(...new Uint8Array(buffer)))
-          .replace(/\+/g, '-')
-          .replace(/\//g, '_')
-          .replace(/=+$/, '');
-      Object.defineProperty(navigator, 'credentials', {
-        value: {
-          get: async (options: CredentialRequestOptions) => {
-            const signed = await (
-              window as unknown as {
-                signForCheck: (challenge: string) => Promise<{
-                  credential_id: string;
-                  authenticator_data: string;
-                  client_data_json: string;
-                  signature: string;
-                }>;
-              }
-            ).signForCheck(text(options.publicKey!.challenge as ArrayBuffer));
-            return {
-              rawId: bytes(signed.credential_id),
-              response: {
-                authenticatorData: bytes(signed.authenticator_data),
-                clientDataJSON: bytes(signed.client_data_json),
-                signature: bytes(signed.signature),
-              },
-            };
-          },
-        },
-      });
-    });
-    const check = async (name: string, run: () => Promise<unknown>) => {
-      try {
-        await run();
-      } catch (error) {
-        report(`APPLY ${name}: ${(error as Error).message.split('\n')[0]}`);
-      }
-    };
+    const check = (name: string, run: () => Promise<unknown>) =>
+      runStep('APPLY', name, run);
     await check('Apply runs the step and shows its outcome', async () => {
       await open(page, 'ready');
       await page.click('button.setup-apply');
@@ -814,6 +1382,7 @@ async function applyPages() {
     });
     await check('Apply on a plan that changed asks to refresh', async () => {
       await open(page, 'changed');
+      await page.locator('button.setup-apply').waitFor({ timeout: 5000 });
       // The plan is read again and now plans something else.
       const last = changed.setup.status().last;
       if (!last?.ok) throw new Error('the plan did not load');
@@ -827,6 +1396,7 @@ async function applyPages() {
       await page.screenshot({
         path: join(out, `${APPLY}-changed-desktop-light.png`),
         fullPage: true,
+        animations: 'disabled',
       });
       await page.click('.setup-apply-status .setup-reload');
       await page.waitForFunction(
@@ -837,27 +1407,66 @@ async function applyPages() {
     });
     await context.close();
   } finally {
+    proxy.close();
     for (const { dashboard } of dashboards.values()) await dashboard.close();
   }
 }
 
-function report(line: string) {
-  problems += 1;
-  console.log(line);
+/** The authenticator in the page: Node signs each challenge with `sign`. */
+async function standInPasskey(
+  context: BrowserContext,
+  sign: (challenge: string) => unknown,
+) {
+  await context.exposeFunction('signForCheck', sign);
+  await context.addInitScript(() => {
+    const bytes = (text: string) =>
+      Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) =>
+        c.charCodeAt(0),
+      ).buffer;
+    const text = (view: Uint8Array) =>
+      btoa(String.fromCharCode(...view))
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/, '');
+    Object.defineProperty(navigator, 'credentials', {
+      value: {
+        get: async (options: CredentialRequestOptions) => {
+          const challenge = options.publicKey!.challenge;
+          const view =
+            challenge instanceof ArrayBuffer
+              ? new Uint8Array(challenge)
+              : new Uint8Array(
+                  challenge.buffer,
+                  challenge.byteOffset,
+                  challenge.byteLength,
+                );
+          const signed = await (
+            window as unknown as {
+              signForCheck: (challenge: string) => Promise<{
+                credential_id: string;
+                authenticator_data: string;
+                client_data_json: string;
+                signature: string;
+              }>;
+            }
+          ).signForCheck(text(view));
+          return {
+            rawId: bytes(signed.credential_id),
+            response: {
+              authenticatorData: bytes(signed.authenticator_data),
+              clientDataJSON: bytes(signed.client_data_json),
+              signature: bytes(signed.signature),
+            },
+          };
+        },
+      },
+    });
+  });
 }
 
-/** The switcher of an installation with several projects follows the other projects live. */
+/** The project select of an installation with several projects follows the other projects live. */
 async function liveProjects() {
   const dir = join(scratch, 'live-projects');
-  const storeAt = (at: string, variant: Variant) => {
-    writeFixture(at, false, variant);
-    return new Store({
-      statePath: join(at, 'state.json'),
-      logPath: join(at, 'events.jsonl'),
-      timeZone: 'America/Los_Angeles',
-      now: () => NOW,
-    });
-  };
   const dashboard = createDashboard({
     projects: [
       { id: 'shop', store: storeAt(join(dir, 'shop'), 'tonight') },
@@ -865,6 +1474,7 @@ async function liveProjects() {
     ],
     access: { localPort: 0 },
     publicDir: join(here, 'public'),
+    bundle,
     pollMs: 100,
   });
   const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
@@ -872,39 +1482,49 @@ async function liveProjects() {
     viewport: { width: 1440, height: 900 },
   });
   const page = await context.newPage();
+  page.on('pageerror', (error) =>
+    report(`PAGEERROR ${SEVERAL}: ${error.message}`),
+  );
   await page.clock.setFixedTime(NOW);
-  const step = async (name: string, run: () => Promise<unknown>) => {
-    try {
-      await run();
-    } catch (error) {
-      problems += 1;
-      console.log(`LIVE ${name}: ${(error as Error).message.split('\n')[0]}`);
-    }
-  };
+  const check = (name: string, run: () => Promise<unknown>) =>
+    runStep('LIVE', name, run);
+  const blog = page.locator('select.project-pick option[value="blog"]');
   try {
-    await page.goto(`http://127.0.0.1:${local}/`);
-    await step(
-      'a change in the other project reaches the switcher',
+    await page.goto(`http://127.0.0.1:${local}/#control`);
+    await check('the select names every project', async () => {
+      const values = await page
+        .locator('select.project-pick option')
+        .evaluateAll((options) =>
+          options.map((one) => (one as HTMLOptionElement).value),
+        );
+      if (values.join() !== 'shop,blog')
+        throw new Error(`the select offers ${values.join()}`);
+      if ((await page.inputValue('select.project-pick')) !== 'shop')
+        throw new Error('the select does not show the open project');
+    });
+    await check(
+      'a change in the other project reaches the select',
       async () => {
-        if (
-          await page
-            .locator('.projects a[href="/?project=blog"] .count')
-            .count()
-        )
+        if (/waiting/.test((await blog.textContent()) ?? ''))
           throw new Error('the alpha project already shows a count');
         writeFixture(join(dir, 'blog'), false, 'tonight');
-        await page
-          .locator('.projects a[href="/?project=blog"] .count')
-          .waitFor({ timeout: 5000 });
+        await page.waitForFunction(
+          () =>
+            /\(\d+ waiting\)/.test(
+              document.querySelector('select.project-pick option[value="blog"]')
+                ?.textContent ?? '',
+            ),
+          null,
+          { timeout: 5000 },
+        );
       },
     );
-    await step('the switcher opens the other project', async () => {
-      await page.click('.projects a[href="/?project=blog"]');
-      await page.waitForFunction(
-        () => document.body.dataset.project === 'blog',
-        null,
-        { timeout: 3000 },
-      );
+    await check('the select opens the other project', async () => {
+      await page.selectOption('select.project-pick', 'blog');
+      await page.waitForURL(/\/\?project=blog$/, { timeout: 3000 });
+      await opened(page, 'inbox', 3000);
+      if ((await page.inputValue('select.project-pick')) !== 'blog')
+        throw new Error('the select does not show the open project');
     });
   } finally {
     await context.close();
@@ -923,17 +1543,26 @@ async function layoutProblems(page: Page, scope: string) {
   const spills = await page.evaluate(
     ({ selector, scope }) => {
       const found: string[] = [];
-      const visible = document.querySelector(scope)!;
+      const visible = document.querySelector(scope);
+      if (!visible) return [`nothing matches ${scope}`];
       const boxes = [
         ...visible.querySelectorAll<HTMLElement>(selector),
-        ...document.querySelectorAll<HTMLElement>(
-          '.topbar, .topbar *, .tabs a',
-        ),
+        ...document.querySelectorAll<HTMLElement>('header.bar, header.bar *'),
       ];
+      /** Whether `el` is laid out on its own, out of `box`: fixed, or in a fixed element. */
+      const detached = (el: Element, box: Element) => {
+        for (
+          let at: Element | null = el;
+          at && at !== box;
+          at = at.parentElement
+        )
+          if (getComputedStyle(at).position === 'fixed') return true;
+        return false;
+      };
       for (const box of new Set(boxes)) {
         if (!box.matches(selector)) continue;
         const b = box.getBoundingClientRect();
-        if (!b.width) continue;
+        if (!b.width || !box.checkVisibility()) continue;
         const style = getComputedStyle(box);
         const clips = /hidden|clip|auto|scroll/.test(style.overflowX);
         if (
@@ -942,21 +1571,21 @@ async function layoutProblems(page: Page, scope: string) {
           box.scrollWidth > box.clientWidth + 1
         )
           found.push(
-            `clipped ${box.className}: "${box.textContent!.trim().slice(0, 40)}" (${box.scrollWidth} > ${box.clientWidth})`,
+            `clipped ${box.tagName.toLowerCase()}.${box.className}: "${box.textContent!.trim().slice(0, 40)}" (${box.scrollWidth} > ${box.clientWidth})`,
           );
         if (clips) continue;
         for (const el of box.querySelectorAll<HTMLElement>('*')) {
           const r = el.getBoundingClientRect();
-          if (!r.width) continue;
+          if (!r.width || !el.checkVisibility()) continue;
           const own = getComputedStyle(el);
-          if (own.textOverflow === 'ellipsis' || own.position === 'fixed')
-            continue;
-          // Rail stops and status marks sit on edges by design, and the
-          // highlighter's swash hangs past the text as the mockups'.
-          if (el.matches('.stop, .mark, .mark *, .hl')) continue;
+          if (own.textOverflow === 'ellipsis' || detached(el, box)) continue;
+          // Status marks sit on edges by design, the highlighter's swash
+          // hangs past the text as the mockups', and screen-reader text is
+          // a 1px box by design.
+          if (el.matches('.mark, .mark *, .hl, .sr-only')) continue;
           if (r.right > b.right + 1 || r.left < b.left - 1) {
             found.push(
-              `spills ${box.className} > ${el.tagName.toLowerCase()}.${el.className}: "${el.textContent!.trim().slice(0, 40)}" by ${Math.round(Math.max(r.right - b.right, b.left - r.left))}px`,
+              `spills ${box.tagName.toLowerCase()}.${box.className} > ${el.tagName.toLowerCase()}.${el.className}: "${el.textContent!.trim().slice(0, 40)}" by ${Math.round(Math.max(r.right - b.right, b.left - r.left))}px`,
             );
             break;
           }
@@ -967,10 +1596,37 @@ async function layoutProblems(page: Page, scope: string) {
         const style = getComputedStyle(el);
         if (style.whiteSpace !== 'nowrap' || style.textOverflow === 'ellipsis')
           continue;
-        if (/hidden|clip/.test(style.overflowX) || !el.clientWidth) continue;
+        if (
+          /hidden|clip/.test(style.overflowX) ||
+          !el.clientWidth ||
+          !el.checkVisibility()
+        )
+          continue;
         if (el.scrollWidth > el.clientWidth + 1)
           found.push(
             `overruns ${el.tagName.toLowerCase()}.${el.className}: "${el.textContent!.trim().slice(0, 40)}" (${el.scrollWidth} > ${el.clientWidth})`,
+          );
+      }
+      // A select draws its chosen option's text itself, and cuts it off
+      // without an ellipsis when the box is too narrow for it: a copy that
+      // holds only that option, at its natural width, says what it needs.
+      for (const select of [
+        ...visible.querySelectorAll<HTMLSelectElement>('select'),
+        ...document.querySelectorAll<HTMLSelectElement>('header.bar select'),
+      ]) {
+        if (!select.clientWidth || !select.checkVisibility()) continue;
+        const label = select.selectedOptions[0]?.textContent ?? '';
+        const copy = select.cloneNode(false) as HTMLSelectElement;
+        copy.append(new Option(label));
+        copy.style.cssText =
+          'position:absolute;visibility:hidden;width:auto;min-width:0;max-width:none;flex:none';
+        select.parentElement!.append(copy);
+        const needs = copy.getBoundingClientRect().width;
+        copy.remove();
+        const has = select.getBoundingClientRect().width;
+        if (needs > has + 1)
+          found.push(
+            `clipped select.${select.className}: "${label.slice(0, 40)}" (${Math.round(needs)} > ${Math.round(has)})`,
           );
       }
       return [...new Set(found)];

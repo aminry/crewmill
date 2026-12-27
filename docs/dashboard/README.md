@@ -18,5 +18,5 @@ The navigation moves to the bottom on small screens.
 Preact provides keyed reconciliation for streaming cards and familiar JSX with a small runtime.
 esbuild bundles only imported Lucide icons and application code in memory on startup.
 The prototype lives outside package files.
-Shipping requires building static assets before packing and staging source installs, including the same assets in both and verifying their presence.
+The shipped dashboard (`scripts/factory/dashboard/`) builds the same way, in memory at startup with esbuild's WebAssembly build, so packed and source installs serve the same bundle with no built files, and `check-runtime` builds it before an installation publishes a release.
 Serve scripts from self under CSP and move dynamic inline styles to classes before enforcing self-only styles.

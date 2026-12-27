@@ -66,7 +66,8 @@ function readRange(path: string, from: number, to: number): Buffer {
   }
 }
 
-function isEvent(value: unknown): value is FactoryEvent {
+/** Whether a parsed log line is an event: an object with a string time, op and subject. */
+export function isEvent(value: unknown): value is FactoryEvent {
   const event = value as FactoryEvent | null;
   return (
     typeof event === 'object' &&
