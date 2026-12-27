@@ -34,6 +34,7 @@
 //   crewmill goal file <goal> [--yes]  show the issues the approved design head files, and with --yes file one issue per task under the goal (labels, Depends on lines, a marker per task), so a second run files only what is missing
 //   crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
 //   crewmill hosts [list] [--json]  the hosts sessions may run on: this installation's own (local) and each remote host installation-settings.json lists, with its turn cap, roles, providers and limits (changes nothing)
+//   crewmill inbox [answer <slug> <answer> [<other text>]]  list open owner questions or record a shell answer
 //   crewmill init <owner/repo>
 //   crewmill installations [list] [--json]
 //   crewmill installations register <name> <home> [--dashboard-config <path>]
