@@ -172,6 +172,10 @@
         "paseoWorktrees": {
           "$ref": "#/$defs/relativePath"
         },
+        "worktreeKeep": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^/[^\\u0000]+$" }
+        },
         "checkout": {
           "$ref": "#/$defs/relativePath"
         },
