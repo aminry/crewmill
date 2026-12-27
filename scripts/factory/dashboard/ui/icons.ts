@@ -3,6 +3,7 @@
  * re-exports every icon it has, which the bundler would read file by file on
  * each server start; these few are all the page needs.
  */
+export { default as Users } from 'lucide-preact/dist/esm/icons/users.js';
 export type { LucideIcon } from 'lucide-preact';
 export { default as Activity } from 'lucide-preact/dist/esm/icons/activity.js';
 export { default as ArrowUpRight } from 'lucide-preact/dist/esm/icons/arrow-up-right.js';

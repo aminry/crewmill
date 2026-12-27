@@ -149,6 +149,9 @@ export interface RuntimeSession {
   id: string;
   name?: string;
   provider?: string;
+  /** Cumulative USD through the last reported turn. */
+  cost?: number;
+  model?: string;
   /**
    * What the session is doing, in Paseo's names, which every runtime reports
    * and the factory reads: `running` (a turn runs, or work waits for one),

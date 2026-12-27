@@ -203,6 +203,26 @@ describe('the page and the API', () => {
     expect(state.log_offset).toBe(statSync(join(dir, 'events.jsonl')).size);
   });
 
+  test('the poll adds a listed session and drops it after archive', async () => {
+    await start();
+    const path = join(dir, 'state.json');
+    const snapshot = JSON.parse((await call('/api/state')).body);
+    const id = 'abcdef12-0000-4000-8000-000000000001';
+    const fields = { session_details: [{ id, status: 'running', cost: 0.5 }] };
+    snapshot.subjects['agent:lead'] = { kind: 'agent', id: 'lead', fields };
+    writeFileSync(path, JSON.stringify(snapshot));
+    dashboard.refresh();
+    expect(JSON.parse((await call('/api/views')).body).agents).toMatchObject([
+      { id, role: 'lead', status: 'running', cost: 0.5 },
+    ]);
+    delete snapshot.subjects['agent:lead'].fields.session_details;
+    writeFileSync(path, JSON.stringify(snapshot));
+    dashboard.refresh();
+    expect(JSON.parse((await call('/api/views')).body)).not.toHaveProperty(
+      'agents',
+    );
+  });
+
   test('says there is no data yet before Platform writes any', async () => {
     await start({ fixture: false });
     const views = JSON.parse((await call('/api/views')).body);

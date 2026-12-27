@@ -1909,3 +1909,51 @@ dialog::backdrop {
 .depends a {
   min-width: 0;
 }
+
+.agent-filters {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: end;
+  margin-bottom: 16px;
+}
+.agent-filters label {
+  flex: 1 1 130px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.agent-filters select {
+  display: block;
+  width: 100%;
+  padding: 8px;
+  margin-top: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+}
+.agents ul {
+  padding: 0;
+  list-style: none;
+}
+.agents li {
+  display: grid;
+  grid-template-columns: 1.3fr 1fr 2fr 1fr;
+  gap: 12px;
+  padding: 16px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.agents li + li {
+  border-top: 1px solid var(--line);
+}
+@media (max-width: 700px) {
+  .agents li {
+    grid-template-columns: 3fr 2fr;
+  }
+  .tabs a {
+    min-width: 0;
+    font-size: clamp(9px, 2.8vw, 11px);
+  }
+}
