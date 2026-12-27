@@ -697,6 +697,103 @@ describe('actionable notices for an ownerless pull request', () => {
     });
   });
 
+  test.each([
+    [101, 0],
+    [102, 1],
+  ])('unowned head alerts match only the same ID (%i)', (id, count) => {
+    const t = setup({ issue: 'none' });
+    const earlier = 'example/prior';
+    for (const [index, slug] of [earlier, PRODUCT.repo].entries()) {
+      const ts = `2026-12-01T00:00:0${index}Z`;
+      expect(
+        record(
+          t.paths,
+          () => ({
+            by: 'collector:repository',
+            op: 'repository',
+            subject: 'collector:repository',
+            fields: {
+              id: index ? id : 101,
+              slug,
+              ...(index && id !== 101 ? { cut: ts } : {}),
+            },
+          }),
+          { now: () => new Date(ts) },
+        ).written,
+      ).toBe(true);
+    }
+    writeFileSync(
+      join(t.paths.root, 'unowned-pr-alerts.json'),
+      JSON.stringify({ [`${earlier}#${PR}`]: [HEAD] }),
+    );
+    expect(t.notice({ kind: 'changes', reviewer: 'G6', comment: 1234 })).toBe(
+      true,
+    );
+    expect(t.lead).toHaveLength(count);
+  });
+
+  test('an alert under a reused name is delivered once for the new ID', () => {
+    const t = setup({ issue: 'none' });
+    const path = join(t.paths.root, 'unowned-pr-alerts.json');
+    writeFileSync(path, JSON.stringify({ [`${PRODUCT.repo}#${PR}`]: [HEAD] }));
+    for (const [i, slug] of [
+      PRODUCT.repo,
+      'example/temporary',
+      PRODUCT.repo,
+    ].entries()) {
+      const ts = `2026-12-01T00:00:0${i}Z`;
+      expect(
+        record(
+          t.paths,
+          () => ({
+            by: 'collector:repository',
+            op: 'repository',
+            subject: 'collector:repository',
+            fields: {
+              slug,
+              id: i ? 102 : 101,
+              ...(i === 1 ? { cut: ts } : {}),
+            },
+          }),
+          { now: () => new Date(ts) },
+        ).written,
+      ).toBe(true);
+    }
+    for (let i = 0; i < 3; i++)
+      expect(t.notice({ kind: 'changes', reviewer: 'G6', comment: 1234 })).toBe(
+        true,
+      );
+    expect(t.lead).toHaveLength(1);
+    const saved = JSON.parse(
+      readFileSync(join(t.paths.root, 'unowned-pr-alerts.102.json'), 'utf8'),
+    );
+    expect(saved[`${PRODUCT.repo}#${PR}`]).toEqual([HEAD]);
+  });
+
+  test('unverified product targets leave alert receipts and lead delivery alone', () => {
+    const t = setup({ issue: 'none' });
+    expect(
+      record(
+        t.paths,
+        () => ({
+          by: 'collector:repository',
+          op: 'repository',
+          subject: 'collector:repository',
+          fields: { slug: 'example/earlier', id: 999 },
+        }),
+        { now: () => new Date(NOW) },
+      ).written,
+    ).toBe(true);
+    const file = join(t.paths.root, 'unowned-pr-alerts.json');
+    const original = JSON.stringify({ [`${PRODUCT.repo}#${PR}`]: [HEAD] });
+    writeFileSync(file, original);
+    expect(t.notice({ kind: 'changes', reviewer: 'G6', comment: 1234 })).toBe(
+      false,
+    );
+    expect(t.lead).toHaveLength(0);
+    expect(readFileSync(file, 'utf8')).toBe(original);
+  });
+
   test('an unreadable alert receipt cache is retained and delivery retries', () => {
     const t = setup({ issue: 'none' });
     const file = join(t.paths.root, 'unowned-pr-alerts.json');

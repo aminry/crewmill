@@ -1,3 +1,4 @@
+import { appendLines } from '../log.ts';
 import {
   enqueueReview,
   readReviews,
@@ -874,6 +875,158 @@ beforeEach(() => {
     landed: new Set(),
     waits: [],
   };
+});
+
+test('the writing merge pass isolates unverified names and never reassigns receipts on disk', () => {
+  const file = join(paths.root, 'factory-merge.json');
+  const old = 'example/before';
+  const project = { ...FACTORY, repo: PRODUCT_REPO };
+  world.repo = PRODUCT_REPO;
+  const saved = () => JSON.parse(readFileSync(file, 'utf8'));
+  const boundary = (id: number, slug: string, second: number, move = false) => {
+    const ts = `2026-12-09T12:00:0${second}Z`;
+    appendLines(paths, [
+      JSON.stringify({
+        v: 1,
+        op: 'repository',
+        subject: 'collector:repository',
+        by: 'collector:repository',
+        ts,
+        fields: { id, slug, ...(move ? { cut: ts } : {}) },
+      }),
+    ]);
+  };
+  writeFileSync(
+    file,
+    JSON.stringify({
+      repo: old,
+      held: { [old]: [42] },
+      reviewHeads: { [old]: { '42': 'previous' } },
+    }),
+  );
+  boundary(101, old, 1);
+  const before = readFileSync(file, 'utf8');
+  expect(pass({ project }).failed).toBe(true);
+  expect(readFileSync(file, 'utf8')).toBe(before);
+  expect(saved().held[PRODUCT_REPO] ?? []).toEqual([]);
+  expect(saved().held[old]).toEqual([42]);
+  boundary(101, PRODUCT_REPO, 2);
+  expect(pass({ project }).failed).toBe(false);
+  expect(saved().held[old]).toEqual([42]);
+  expect(saved().held[PRODUCT_REPO]).toBeUndefined();
+  boundary(102, 'example/after', 3, true);
+  boundary(102, PRODUCT_REPO, 4);
+  expect(pass({ project, now: '2026-12-10T15:00:00Z' }).failed).toBe(false);
+  expect(saved().held[PRODUCT_REPO] ?? []).toEqual([]);
+  boundary(103, 'example/temporary', 5, true);
+  boundary(103, PRODUCT_REPO, 6);
+  writeFileSync(
+    file,
+    JSON.stringify({
+      held: {
+        [PRODUCT_REPO]: [42],
+        'example/temporary': [7],
+        [FACTORY.repo]: [19],
+      },
+    }),
+  );
+  expect(pass({ project, now: '2026-12-10T16:00:00Z' }).failed).toBe(false);
+  expect(saved().held['example/temporary']).toEqual([7]);
+  expect(saved().held[PRODUCT_REPO]).toEqual([42]);
+  // A new file is scoped to the verified numeric identity. The old file
+  // keeps the old hold even while the live view records another hold.
+  const scoped = join(paths.root, 'factory-merge.103.json');
+  const third = JSON.parse(readFileSync(scoped, 'utf8'));
+  expect(third.held['example/temporary']).toEqual([7]);
+  expect(third.held[FACTORY.repo]).toEqual([19]);
+  expect(third.held[PRODUCT_REPO]).toBeUndefined();
+  third.held[PRODUCT_REPO] = [77];
+  third.alerts[PRODUCT_REPO] = { admit: '2026-12-10T16:00:00.000Z' };
+  writeFileSync(scoped, JSON.stringify(third));
+  const paced = () => pass({ project, now: '2026-12-10T16:01:00Z' });
+  const beforeCalls = world.calls.length;
+  expect(paced().failed).toBe(false);
+  expect(paced().failed).toBe(false);
+  expect(world.calls).toHaveLength(beforeCalls);
+  expect(JSON.parse(readFileSync(scoped, 'utf8'))).toEqual(third);
+
+  const again = '2026-12-10T16:06:00Z';
+  expect(pass({ project, now: again }).failed).toBe(false);
+  const after = JSON.parse(readFileSync(scoped, 'utf8'));
+  expect(after.last).toBe(new Date(again).toISOString());
+  expect(after.held[PRODUCT_REPO]).toEqual([77]);
+  expect(after.alerts[PRODUCT_REPO]).toEqual(third.alerts[PRODUCT_REPO]);
+});
+
+test('a recreated repository retains new receipts across writing passes with no temporary alias', () => {
+  const book = join(paths.root, 'factory-merge.102.json');
+  world.repo = PRODUCT_REPO;
+  const project = { ...FACTORY, repo: PRODUCT_REPO };
+  appendLines(
+    paths,
+    [101, 102].map((id) => {
+      const ts = `2026-12-09T12:00:0${id - 100}Z`;
+      return JSON.stringify({
+        v: 1,
+        ts,
+        op: 'repository',
+        by: 'collector:repository',
+        subject: 'collector:repository',
+        fields: { id, slug: PRODUCT_REPO, ...(id === 102 ? { cut: ts } : {}) },
+      });
+    }),
+  );
+  const old = join(paths.root, 'factory-merge.json');
+  writeFileSync(old, JSON.stringify({ held: { [PRODUCT_REPO]: [42] } }));
+  expect(pass({ project, now: '2026-12-10T17:00:00Z' }).failed).toBe(false);
+  const saved = JSON.parse(readFileSync(book, 'utf8'));
+  expect(saved.held[PRODUCT_REPO] ?? []).toEqual([]);
+  saved.held[PRODUCT_REPO] = [77];
+  saved.alerts[PRODUCT_REPO] = { admit: '2026-12-10T17:00:00.000Z' };
+  writeFileSync(book, JSON.stringify(saved));
+  for (const minute of ['06', '12']) {
+    const now = `2026-12-10T17:${minute}:00Z`;
+    expect(pass({ project, now }).failed).toBe(false);
+    const view = JSON.parse(readFileSync(book, 'utf8'));
+    expect(view.last).toBe(new Date(now).toISOString());
+    expect(view.held[PRODUCT_REPO]).toEqual([77]);
+    expect(view.alerts[PRODUCT_REPO]).toEqual(saved.alerts[PRODUCT_REPO]);
+  }
+});
+
+test('product repository reuse does not switch an independent factory merge job between files', () => {
+  expect(FACTORY.repo).not.toBe(PRODUCT_REPO);
+  const file = join(paths.root, 'factory-merge.json');
+  writeFileSync(
+    file,
+    JSON.stringify({ repo: FACTORY.repo, held: { [FACTORY.repo]: [77] } }),
+  );
+  for (const [index, slug] of [
+    PRODUCT_REPO,
+    PRODUCT_REPO,
+    'example/next',
+  ].entries()) {
+    const ts = `2026-12-09T12:00:0${index}Z`;
+    appendLines(paths, [
+      JSON.stringify({
+        v: 1,
+        ts,
+        op: 'repository',
+        by: 'collector:repository',
+        subject: 'collector:repository',
+        fields: { slug, id: 101 + index, ...(index ? { cut: ts } : {}) },
+      }),
+    ]);
+    const now = `2026-12-10T1${index}:00:00Z`;
+    expect(pass({ now }).failed).toBe(false);
+    expect(readFactoryMerge(paths.root)?.last).toBe(
+      new Date(now).toISOString(),
+    );
+    expect(existsSync(join(paths.root, 'factory-merge.102.json'))).toBe(false);
+    expect(JSON.parse(readFileSync(file, 'utf8')).held[FACTORY.repo]).toEqual([
+      77,
+    ]);
+  }
 });
 
 function branchHistory({

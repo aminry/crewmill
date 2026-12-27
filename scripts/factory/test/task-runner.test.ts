@@ -42,7 +42,14 @@ import { defaultContextDirs } from '../context.ts';
 import type { Entry, Routes } from '../capacity.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { ensureScratchRoot } from '../scratch.ts';
-import { reserveContract } from '../contract-priority.ts';
+import {
+  reserveContract,
+  builderWaitLine,
+  saveWaits,
+  suiteGate,
+  builderWaits,
+  startGate,
+} from '../contract-priority.ts';
 import { LockBusyError } from '../lock.ts';
 import { appendLines, factoryPaths } from '../log.ts';
 import {
@@ -1107,6 +1114,163 @@ describe('starts follow project account capacity', () => {
       );
     },
   );
+
+  test('back-to-back suites yield one tick to held builders, with no overlapping starts', () => {
+    const t = setup({
+      events: [ready(4100, { train_priority: true }), ...backlog.slice(1)],
+      maxBuilderSessions: 3,
+    });
+    t.deps.routes = ROUTES;
+    weeklyBudget(t.home, 43.2, 43.2);
+    const home = t.deps.paths.root;
+    const end = suiteGate(home, t.deps.now)!;
+    try {
+      recycle(t.deps, t.state);
+      expect(runs(t.calls)).toHaveLength(0);
+      expect(
+        builderWaitLine(home, home, new Date(Date.parse(NOW) + 60_000)),
+      ).toContain('issue:4100 (60s)');
+      recycle({ ...t.deps, retryBuilders: true }, t.state);
+      expect(runs(t.calls)).toHaveLength(0);
+    } finally {
+      end();
+    }
+    expect(suiteGate(home, t.deps.now)).toBeNull();
+    expect(
+      ensureScratchRoot(t.deps.scratch, {
+        uid: process.getuid!(),
+        home: homedir(),
+      }),
+    ).toEqual({ root: t.deps.scratch });
+    const next = reserveContract(t.deps.scratch, 'queue');
+    try {
+      recycle({ ...t.deps, retryBuilders: true }, t.state);
+      const count = runs(t.calls).length;
+      expect(count).toBeGreaterThan(0);
+      expect(count).toBeLessThanOrEqual(3);
+      expect(builderWaits(home, home)).toEqual([]);
+      recycle({ ...t.deps, retryBuilders: true }, t.state);
+      expect(runs(t.calls)).toHaveLength(count);
+    } finally {
+      next();
+    }
+    const launch = startGate(home)!;
+    try {
+      expect(suiteGate(home, t.deps.now)).toBeNull();
+    } finally {
+      launch();
+    }
+    suiteGate(home, t.deps.now)!();
+  });
+
+  test('priority gets the gap before 15 minutes even when the due lane never took a turn', () => {
+    const t = setup({ events: [ready(4100, { train_priority: true })] });
+    t.deps.routes = ROUTES;
+    weeklyBudget(t.home, 43.2, 43.2);
+    expect(
+      ensureScratchRoot(t.deps.scratch, {
+        uid: process.getuid!(),
+        home: homedir(),
+      }),
+    ).toEqual({ root: t.deps.scratch });
+    const release = reserveContract(t.deps.scratch, 'pulls');
+    try {
+      recycle(t.deps, t.state);
+      expect(runs(t.calls)).toHaveLength(0);
+      const at = (minutes: number) => () =>
+        new Date(Date.parse(NOW) + minutes * 60_000);
+      recycle({ ...t.deps, now: at(10) }, t.state);
+      expect(builderWaitLine(t.home, t.home, at(14)())).toContain(
+        'issue:4100 (840s)',
+      );
+      expect(suiteGate(t.home, at(14))).toBeNull();
+      recycle({ ...t.deps, retryBuilders: true, now: at(14) }, t.state);
+      expect(runs(t.calls)).toHaveLength(1);
+    } finally {
+      release();
+    }
+  });
+
+  test('a handoff counts a listed builder against the live provider share', () => {
+    reserveGemini();
+    const restore = activeOutcomes(halves);
+    try {
+      const t = setup({
+        events: backlog,
+        startsPerTick: 1,
+        sessions: [
+          {
+            id: 'aaaaaaaa-1111-4222-8333-000000000000',
+            role: 'backend-a',
+            task: '4100',
+            status: 'running',
+            provider: 'claude/claude-sonnet-5-5',
+          },
+        ],
+      });
+      t.deps.routes = ROUTES;
+      weeklyBudget(t.home, 40, 65);
+      const end = suiteGate(t.home, t.deps.now)!;
+      try {
+        recycle(t.deps, t.state);
+        expect(builderWaits(t.home, t.home)).toHaveLength(1);
+      } finally {
+        end();
+      }
+      t.out.length = 0;
+      recycle({ ...t.deps, retryBuilders: true }, t.state);
+      expect(text(t.out)).toContain('issue 4101: codex/');
+      expect(runs(t.calls)).toHaveLength(1);
+    } finally {
+      restore();
+    }
+  });
+
+  test('a new slot inherits the priority clock and can use the gap after a missed handoff', () => {
+    const t = setup({ events: [ready(4100, { train_priority: true })] });
+    t.deps.routes = ROUTES;
+    weeklyBudget(t.home, 43.2, 43.2);
+    const since = Date.parse(NOW);
+    const late = since + 14 * 60_000;
+    saveWaits(
+      t.home,
+      t.home,
+      [{ role: 'backend-z', issue: '4100', urgent: true, since }],
+      since,
+    );
+    expect(
+      ensureScratchRoot(t.deps.scratch, {
+        uid: process.getuid!(),
+        home: homedir(),
+      }),
+    ).toEqual({ root: t.deps.scratch });
+    const release = reserveContract(t.deps.scratch, 'queue');
+    try {
+      recycle({ ...t.deps, now: () => new Date(late) }, t.state);
+      expect(runs(t.calls)).toHaveLength(1);
+    } finally {
+      release();
+    }
+  });
+
+  test('a handoff rechecks account room before retrying the one held offer', () => {
+    reserveGemini();
+    const t = setup({ events: backlog });
+    t.deps.routes = ROUTES;
+    weeklyBudget(t.home, 43.2, 43.2);
+    const end = suiteGate(t.home, t.deps.now)!;
+    try {
+      recycle({ ...t.deps, startsPerTick: 1 }, t.state);
+      expect(builderWaits(t.home, t.home)).toHaveLength(1);
+    } finally {
+      end();
+    }
+    weeklyBudget(t.home, 100, 100);
+    recycle({ ...t.deps, retryBuilders: true }, t.state);
+    expect(runs(t.calls)).toHaveLength(0);
+    expect(text(t.out)).toContain('no account has room');
+    expect(builderWaits(t.home, t.home)).toEqual([]);
+  });
 
   test('a due contract run defers even the first builder until the turn ends', () => {
     const t = setup({ events: backlog, maxBuilderSessions: 3 });
@@ -11867,6 +12031,65 @@ describe('the soft cost limit', () => {
       ]);
       at('2026-12-10T11:30:00Z');
       expect(desk()).toHaveLength(1);
+    });
+
+    test('two check-ins under a reused name keep the first observed head', () => {
+      const { t, at, desk } = moving();
+      const transitions = [
+        PRODUCT_REPO,
+        'example/intermediate',
+        PRODUCT_REPO,
+      ].map((slug, i) => {
+        const ts = `2026-12-09T08:00:0${i}Z`;
+        return JSON.stringify({
+          v: 1,
+          ts,
+          op: 'repository',
+          by: 'collector:repository',
+          subject: 'collector:repository',
+          fields: { slug, id: i ? 102 : 101, ...(i === 1 ? { cut: ts } : {}) },
+        });
+      });
+      appendLines(t.deps.paths, transitions);
+      foldLines(t.state, transitions);
+      at(NOW);
+      expect(kept(t.home).backstops?.[OLD]?.heads).toEqual({
+        [`${PRODUCT_REPO}#4007`]: head,
+      });
+      at('2026-12-10T10:10:00Z');
+      at('2026-12-10T10:20:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(kept(t.home).backstops?.[OLD]?.heads).toEqual({
+        [`${PRODUCT_REPO}#4007`]: head,
+      });
+      expect(kept(t.home).backstops?.[OLD]?.movedAt).toBeUndefined();
+    });
+
+    test('a repository rename alone does not reset the session movement clock', () => {
+      const { t, at, desk } = moving();
+      at(NOW);
+      const book = kept(t.home);
+      const note = book.backstops![OLD]!;
+      const prior = 'example/before';
+      note.heads = { [`${prior}#4007`]: head };
+      writeFileSync(join(t.home, 'task-costs.json'), JSON.stringify(book));
+      appendLines(
+        t.deps.paths,
+        [prior, PRODUCT_REPO].map((slug, i) =>
+          JSON.stringify({
+            v: 1,
+            op: 'repository',
+            by: 'collector:repository',
+            subject: 'collector:repository',
+            fields: { slug, id: 123 },
+            ts: `2026-12-10T10:00:0${i}Z`,
+          }),
+        ),
+      );
+      Object.assign(t.state, current(t.deps.paths));
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(kept(t.home).backstops?.[OLD]?.movedAt).toBeUndefined();
     });
 
     test('with no push since the check-in the relay goes after the usual reply wait and says so', () => {

@@ -2738,11 +2738,12 @@ if (args[0] === 'ls') {
 `,
     );
     /** One watch tick, with more of its environment (a cap that changed since, say). */
-    const tick = (env: Record<string, string> = {}) =>
+    const tick = (env: Record<string, string> = {}, preload?: string) =>
       spawnSync(
         process.execPath,
         [
           '--experimental-strip-types',
+          ...(preload ? ['--import', preload] : []),
           join(import.meta.dirname, '..', 'factory.ts'),
           'watch',
           '--push',
@@ -2905,7 +2906,20 @@ if (args[0] === 'ls') {
             },
           }),
         );
-      const first = t.tick();
+      // The mover checks builder headroom in the watch child, outside the
+      // worker's mocks. Force the host past all three limits.
+      const pressure = join(t.root, 'pressure.mjs');
+      writeFileSync(
+        pressure,
+        `import fs from 'node:fs';
+import os from 'node:os';
+fs.statfsSync = () => ({ blocks: 1000, bavail: 49 });
+os.loadavg = () => [2 * os.cpus().length, 0, 0];
+os.platform = () => 'test';
+os.freemem = () => Math.floor(os.totalmem() / 100);
+`,
+      );
+      const first = t.tick({}, pathToFileURL(pressure).href);
       expect(first.stdout).toContain(
         `pr-mover: handed the g5 fix of ${PRODUCT_REPO}#5 at ${HEAD} to a builder seat from its live owner: done`,
       );

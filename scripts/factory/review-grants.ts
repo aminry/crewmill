@@ -12,6 +12,7 @@
 // again under the lock before it spends one.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { repositoryRows } from './repository-name.ts';
 import type { Paths } from './log.ts';
 import type { Reviewer } from './review-request.ts';
 import { writePrivate } from './seat-state.ts';
@@ -96,6 +97,23 @@ const grantsFile = (paths: Pick<Paths, 'root'>) =>
 
 /** Every recorded grant; none when the file is absent. An unreadable file throws. */
 export function readRoundGrants(paths: Pick<Paths, 'root'>): RoundGrant[] {
+  const { rows, stored } = repositoryRows(
+    paths,
+    storedGrants(paths),
+    (grant) => grant.grantedAt,
+  );
+  saveGrants.set(rows, stored);
+  return rows;
+}
+
+// The lock holder must restore the names it read even if a boundary was
+// collected while it was deciding a grant. The array carries no extra field.
+const saveGrants = new WeakMap<
+  readonly RoundGrant[],
+  (grants: readonly RoundGrant[]) => RoundGrant[]
+>();
+
+function storedGrants(paths: Pick<Paths, 'root'>): RoundGrant[] {
   let contents: string;
   try {
     contents = readFileSync(grantsFile(paths), 'utf8');
@@ -118,7 +136,8 @@ export function writeRoundGrants(
   grants: readonly RoundGrant[],
   now: Date,
 ): void {
-  const kept = grants.filter(
+  const restore = saveGrants.get(grants);
+  const kept = (restore ? restore(grants) : grants).filter(
     (grant) => now.getTime() - Date.parse(grant.grantedAt) < ROUND_GRANT_TTL_MS,
   );
   writePrivate(grantsFile(paths), JSON.stringify(kept) + '\n');

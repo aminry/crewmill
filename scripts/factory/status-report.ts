@@ -1,3 +1,4 @@
+import { builderWaitLine } from './contract-priority.ts';
 import { signalWarnings } from './main-health-state.ts';
 import {
   PROJECT_WARNINGS,
@@ -13,6 +14,7 @@ import { queueGateStatusLine } from './auto-queue.ts';
 import { mainSafetyLine } from './main-safety.ts';
 import { budgetStatusLine } from './actions-budget.ts';
 import { fleetSpendStatusLine } from './fleet-spend.ts';
+import { cpuPressureStatus } from './cpu-pressure.ts';
 import { ackLines } from './watch-acks.ts';
 import { mainHealthLine, quarantineLines } from './main-health.ts';
 import { recordedLimits } from './limit-resume.ts';
@@ -100,7 +102,13 @@ export function reportStatus(
       ? queueGateStatusLine(paths.root, now)
       : undefined,
     mainSafety: mainSafetyLine(paths.root),
-    contractWait: contractWaitLine(paths.root, now),
+    contractWait:
+      [
+        contractWaitLine(paths.root, now),
+        builderWaitLine(sharedRoot(paths), paths.root, now),
+      ]
+        .filter(Boolean)
+        .join('\n') || null,
     contractForks: contractForksLine(paths.root),
     contractTimes: contractTimesLines(paths.root),
     mainHealth: MAIN_HEALTH
@@ -121,6 +129,7 @@ export function reportStatus(
       now,
       OPS_HOOKS.fleetSpendReport,
     ),
+    cpuPressure: cpuPressureStatus(paths.root, now),
     acks: ackLines(paths.root, now),
     reviewSessions,
     reviewQueue: reviews

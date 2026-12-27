@@ -10,6 +10,7 @@
 // in it: the worktree is left to such sessions, not held by them.
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
+import type { ExpectedWorktree } from '../../worktree-evidence.ts';
 import { hostOf } from '../runtime.ts';
 import type { SessionRecord, SessionStore } from './store.ts';
 import type { WorkspaceRecord, WorkspaceStore } from './workspaces.ts';
@@ -83,6 +84,7 @@ export function settleArchivedWorkspace(
   sessions: SessionStore,
   workspaces: WorkspaceStore,
   id: string,
+  expected?: ExpectedWorktree,
 ): void {
   const record = sessions.read(id);
   if (
@@ -111,7 +113,10 @@ export function settleArchivedWorkspace(
     sessions.log(id, 'workspace kept: ' + reason);
     return;
   }
-  if (!workspace.archivedAt && !settle(sessions, workspaces, id, workspace))
+  if (
+    !workspace.archivedAt &&
+    !settle(sessions, workspaces, id, workspace, expected)
+  )
     return;
   // A local workspace on a worktree this runtime made (a replacement's, or a
   // resumed task's): the worktree goes with the last session working in it,
@@ -143,6 +148,7 @@ export function settleLeftWorkspace(
   sessions: SessionStore,
   workspaces: WorkspaceStore,
   id: string,
+  expected?: ExpectedWorktree,
 ): { archived: boolean; reason?: string } {
   const workspace = workspaces.read(id);
   const own = sessions
@@ -185,7 +191,7 @@ export function settleLeftWorkspace(
     (a.archivedAt ?? '').localeCompare(b.archivedAt ?? ''),
   )[own.length - 1];
   if (last) {
-    settleArchivedWorkspace(sessions, workspaces, last.id);
+    settleArchivedWorkspace(sessions, workspaces, last.id, expected);
     if (workspaces.read(id).archivedAt) return done();
     return {
       archived: false,
@@ -203,7 +209,7 @@ export function settleLeftWorkspace(
     };
   let outcome: { removed: boolean; reason?: string };
   try {
-    outcome = workspaces.archive(id);
+    outcome = workspaces.archive(id, expected);
   } catch (error) {
     return {
       archived: false,
@@ -225,6 +231,7 @@ function settle(
   workspaces: WorkspaceStore,
   id: string,
   workspace: WorkspaceRecord,
+  expected?: ExpectedWorktree,
 ): boolean {
   const { holders, heirs } = workspaceUsers(
     sessions,
@@ -248,7 +255,7 @@ function settle(
     };
   else
     try {
-      outcome = workspaces.archive(workspace.id);
+      outcome = workspaces.archive(workspace.id, expected);
     } catch (error) {
       // A locked worktree, one with submodules, a moved repository: git
       // refused, and the worktree stays with git's reason.

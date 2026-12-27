@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -218,8 +218,15 @@ test.each(['project', 'installation'])(
       owner === 'project' ? home : testTempDir('fleet-installation-');
     const inherited =
       owner === 'project' ? {} : { FACTORY_INSTALLATION_HOME: locked };
-    const result = spawnSync(
+    // Apple's launcher can warn about DARWIN_USER_TEMP_DIR in a sandbox.
+    // Start the lock holder directly so its stderr stays part of the check.
+    const python = execFileSync(
       'python3',
+      ['-I', '-c', 'import sys; print(sys.executable)'],
+      { env, encoding: 'utf8', stdio: 'pipe', timeout: 15_000 },
+    ).trim();
+    const result = spawnSync(
+      python,
       [
         '-I',
         '-c',

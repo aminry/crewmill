@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import { CPU_NOTE } from './cpu-pressure.ts';
 import { OpsHookRefusal, runOpsHook } from './ops-hook.ts';
 import { PRODUCT_DIR } from './project-bootstrap.ts';
 import { OPS_HOOKS, PRODUCT_CONFIG_COMMIT, RUNNER_CONFIG } from './project.ts';
@@ -46,6 +47,18 @@ export function hardwareOutput(result: HookResult): string[] | null {
   if (result.code !== 0) return null;
   const lines = result.stdout.split('\n').filter(Boolean);
   for (const line of lines) {
+    const note = CPU_NOTE.exec(line);
+    if (note && subjects.has(note[1]!)) continue;
+    const pressure =
+      /^ACTION hw-cpu-pressure (host:[a-z0-9-]+) busy (?:100|[1-9]?[0-9]) load-unreadable$/.exec(
+        line,
+      );
+    if (
+      pressure &&
+      subjects.has(pressure[1]!) &&
+      Object.hasOwn(ROUTES, 'hw-cpu-pressure')
+    )
+      continue;
     const match =
       /^(?:INCIDENT|ACTION) (hw-[a-z-]+) (host:[a-z0-9-]+) [a-z-]+ \d+(?:\.\d+)?(?:e[+-]\d+)?$/.exec(
         line,

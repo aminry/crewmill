@@ -17,10 +17,19 @@ product="$home/product"
 if [[ -f $log ]] && (($(wc -c <"$log") > 1000000)); then
   tail -n 1000 "$log" >"$log.tmp" && mv "$log.tmp" "$log"
 fi
+# The 20-second job also picks up the handoff after a contract suite.
 # Most installations' passes are this short until reviews get sessions.
-[[ -f $home/review-sessions.on ]] || exit 0
+retry=${FACTORY_INSTALLATION_HOME:-$home}/contract-builders.json
+[[ -f $home/review-sessions.on || -f $retry ]] || exit 0
 FACTORY_PRODUCT_DIR="$product" load_factory_bootstrap "$factory_scripts"
 cd "$product"
 export FACTORY_PRODUCT_DIR="$product"
-exec node --disable-warning=ExperimentalWarning --experimental-strip-types \
-  "$factory_scripts/factory.ts" reviews
+factory=(node --disable-warning=ExperimentalWarning --experimental-strip-types "$factory_scripts/factory.ts")
+result=0
+if [[ -f $retry ]]; then
+  FACTORY_RETRY_BUILDERS=1 "${factory[@]}" recycle || result=$?
+fi
+if [[ -f $home/review-sessions.on ]]; then
+  "${factory[@]}" reviews || result=$?
+fi
+exit "$result"

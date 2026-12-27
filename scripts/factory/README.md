@@ -343,6 +343,12 @@ The note is best effort: the carry check is read once, when the notice goes out,
 Wait for this notice before requesting final review.
 The `Contract runs` line of `crewmill status` shows how many approved heads and queue drafts await suites, the longest wait from the first eligible listing, reruns caused by starvation and the number of starved suites among the last 20 measured runs at any load ([Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)).
 A due or running suite takes priority over fresh builder sessions, local contract suites and builder Vitest starts through a lock per lane in the shared scratch root.
+Each project signals a builder launch before checking `contract-start.lock`, which a suite holds before checking for launches in any project.
+When a suite ends, it gives held tasks a 90-second window to start before another suite can take the turn.
+The 20-second review job checks `contract-builders.json` even with review sessions off and retries the held offers under each project's recycle lock, up to one tick's limit, checking current capacity and eligibility again.
+A priority issue waiting 13 minutes 30 seconds also gets this window before the next suite, even if the previous lane signalled without running.
+A running suite finishes first.
+`crewmill status` lists the held slots, issues and elapsed seconds per project.
 While the installation runs the contract suites (`contract-runs.on` in the factory project's home, [Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)), the same pass reads their results for each open factory pull request's current head from that project's `contract-runs.json` (`contract-notices.ts`), with no GitHub read.
 When a suite failed on the head, the live builder that owns the pull request hears once per head which `Contract: project <n>` failed and why, the first test Vitest reported failing and the run's log in `contract-runs/` of that home, since the merge job refuses the head until every suite passes.
 A new head that fails again is told again, and a delivery that fails is tried on the next pass.
@@ -1813,7 +1819,28 @@ The `pr-*` and `train-*` ACTION lines then wait: the watch prints `NOTE state-st
 The lines come back with the first good run.
 The same rule suppresses `review-waiting` while GitHub state is stale.
 Probes of things the state does not hold: `health-not-ok` for production or staging, `staging-push-red` for the latest push-triggered Staging run, `main-push-red` (below), `review-gates-red` for each failed Review gates run, `merge-bypass` (an INCIDENT line, only while the variable MERGE_QUEUE is `mergify`: a main commit since it was set that was not merged by `mergify[bot]` from a pull request whose exact head had a green `Review gates` of the review-gates App, reason `not-mergify`, `no-review-gates` or `no-pr`), and `merge-bypass-unreadable` (an ACTION line, `merge-bypass-unreadable <step> stale <min>`: a read of that probe has failed for 30 minutes, including a 404 or 403 on the repository's variable list; the variable is read from that list, and absent from a complete list means unset; it clears on the first full read), `quota-low` (below), `ci-host-unreachable`, and the nightly full run (the scheduled runs of `ci.yml` on main, and the dispatched runs of it titled as the nightly). The CI hosts' power (the product's declared `hardware` watch probe, INCIDENT lines, one curl per host to its node exporter on port 9100, no login): `hw-psu-ac host:<name> fed <n>` (fewer than two power supplies report an input voltage and current), `hw-psu-state host:<name> odd <n>` (the Status or a PG Fail sensor is not 1), `hw-sensors-stale host:<name> missing 0|stale <seconds>` (no sensor file, or none written for 15 minutes), `hw-exporter-down host:<name> down 0` (twice in a row, and only when something else answered in the same run). The root collector's file adds `hw-psu-redundancy host:<name> ok <n>`, `hw-sel-ac-lost host:<name> events <n>` (AC-lost events of the last 24 hours), `hw-battery host:<name> faults <n>`, `hw-collector-stale` and `hw-collector-failed`, for the hosts in the product's `runner.rootCollectorHosts` settings.
-The same probe adds `hw-cpu-pressure host:<name> busy <percent>` (an ACTION line: the host's CPU pressure, `some`, stayed above 40% for 15 minutes, read from the exporter's cumulative stall time at each tick), which repeats every hour while it lasts and ignores its percent in the dedup key (a changing reading is the same alert; a tick without the line ends it, so a host that dips under 40% and rises again alerts again once its 15-minute window fills).
+The project's hardware hook decides when to report CPU pressure.
+We recommend sampling CPU pressure (`some`, from the exporter's cumulative stall time) and host load at every tick.
+Send an alert only when pressure stays above 40% and load stays above 80% of the host's CPU thread count throughout the same 15 minutes.
+A shift from idle to busy starts a fresh joint window.
+If load or thread count is unreadable, keep the pressure-only rule and append `load-unreadable`.
+For sustained high pressure with spare capacity (for example 51% pressure and load 21 on 72 threads), return a NOTE instead, naming throttled containers when exporter counters identify them.
+
+```text
+ACTION hw-cpu-pressure host:<name> busy <percent>
+ACTION hw-cpu-pressure host:<name> busy <percent> load-unreadable
+NOTE hw-cpu-pressure host:<name> busy <percent> load <load> threads <threads>
+NOTE hw-cpu-pressure host:<name> busy <percent> load <load> threads <threads> containers <name>[,<name>...]
+```
+
+Use a configured host, integer percent from 0 to 100, nonnegative decimal load (up to six digits on either side of the point), and a positive integer thread count of up to six digits.
+List at most 16 container names, each 1 to 64 ASCII letters, digits, dots, underscores or hyphens starting with a letter or digit.
+The original ACTION still works and shares its hourly reminder with the marked form regardless of the percentage.
+A tick without the alert ends that reminder.
+The watch keeps the latest NOTE per host in `crewmill status` for 24 hours and prints a named NOTE locally at most once per host per rolling 24 hours.
+An unnamed reading appears only in status.
+Neither NOTE wakes the lead.
+
 A project's own probe can add kinds of its own: the project file declares each under the probe's `alerts` with its route and interval ([the project file](../../docs/guides/project-file.md#project-declared-hooks)), and the watch runs every such probe on each `--push` pass (`declared-alerts.ts`), with the factory home and the time as arguments, and keeps its output only when every line is in the fixed grammar for a kind it declared; otherwise (or when it declares a factory kind, or the pass's 60-second budget is spent) the watch prints `Declared watch probe <id> failed: <reason>`, exits 1 and keeps those kinds' send times.
 A repeated reminder the lead already knows about may be acknowledged with `crewmill ack <kind> --until <utc> "<note>"`, at most 7 days ahead, for the kinds `actions-budget`, `main-green-overdue`, `main-push-red` and `staging-push-red` only.
 While it holds, the watch records that kind's due lines as delivered and logs them instead of sending them, and each comes back at its interval once it ends (`watch-acks.json` in the factory home).
@@ -1829,7 +1856,7 @@ It ends when a job the budget did not start has started again in one of the newe
 The safety net holds a red run judged that way without investigating it, and main health counts it as `skip`, so it neither turns main red nor clears it.
 A standing `hw-battery` fault may be acknowledged with `crewmill ack hw-battery host:<name> --until <utc> "<note>"` (at most 30 days ahead; `crewmill ack list` and `crewmill ack clear hw-battery host:<name>` inspect or end it; stored atomically in `hw-ack.json` in the factory home).
 The acknowledgement binds to the exact live battery fault set (sensor and state), suppresses `INCIDENT hw-battery` while unchanged and unexpired, and emits `ACTION hw-battery-acked host:<name> faults <n>` once every 24 hours (never including the note); any fault-set change, a clean read (0 faults) or expiry ends the acknowledgement permanently so the next fault alerts as an `INCIDENT` at once, while an unreachable host or stale/failed collector keeps the acknowledgement and still reports its own `INCIDENT`.
-All `hw-*` lines are routed directly to the lead in `watch-notify.ts` and deduplicated across watch restarts in `watch-notified.json` (repeating every 24 hours while still open, `hw-cpu-pressure` every hour); count-bearing incidents (`hw-psu-ac`, `hw-psu-state`, `hw-psu-redundancy`, `hw-sel-ac-lost`, `hw-battery`, `hw-battery-acked`) include their count in the dedup key so any count change alerts immediately, while staleness and outage lines (`hw-sensors-stale`, `hw-collector-stale`, `hw-collector-failed`, `hw-exporter-down`) ignore elapsed seconds.
+All `hw-*` ACTION and INCIDENT lines are routed directly to the lead in `watch-notify.ts` and deduplicated across watch restarts in `watch-notified.json` (repeating every 24 hours while still open, `hw-cpu-pressure` every hour); count-bearing incidents (`hw-psu-ac`, `hw-psu-state`, `hw-psu-redundancy`, `hw-sel-ac-lost`, `hw-battery`, `hw-battery-acked`) include their count in the dedup key so any count change alerts immediately, while staleness and outage lines (`hw-sensors-stale`, `hw-collector-stale`, `hw-collector-failed`, `hw-exporter-down`) ignore elapsed seconds.
 `nightly-red` says the latest finished nightly did not succeed; `nightly-new-failure` names each Firefox or WebKit spec file (`spec:webkit.ai-image.spec.ts`) and each job that reported none (`job:lighthouse`) that it failed in, read from its failed jobs' logs (an engine job whose log cannot be read is named as a job, and the run is read again after an hour); `nightly-missing` that none has finished for 36 hours; `nightly-unreadable` that GitHub has given none for 36 hours (since the time kept in `watch-nightly` in the factory home).
 `main-push-red` is one line for each failed, timed-out or never-started CI run of a push to main since the last green one, ending `landings since the last green run: #<first>..#<last>`: the first and last pull request, in landing order, landed after that green run up to this one.
 Only a green run clears it; a cancelled or unfinished run is unknown, neither red nor green.
@@ -2640,7 +2667,10 @@ Ignored files go with a removed worktree, as with every `git worktree remove`.
 On a standalone installation with runners, the daily workspace pass lists each host separately.
 For a recorded runner worktree, the pass checks the roster, recycle holds and sessions, including successors working inside the folder.
 It waits until the records and archived sessions are at least 48 hours old and lists a clean worktree twice with the same branch and commit before retrying archive.
-The runner checks for active turns, open files and changes again at removal.
+The runner checks the expected branch and commit or the expected absence again at removal, along with active turns, open files and changes.
+It queues removal with worktree creation and disables the repository's filesystem monitor for cleanup.
+Worktree removal alone requires request version 2.
+During a rolling upgrade, a version mismatch keeps the worktree for a later pass.
 Dirty work stays on the runner until committed or discarded.
 If removal succeeded but its reply was lost, two matching listings of the missing folder let the runtime settle the workspace and its archived sessions.
 The pass lists clean linked worktrees without an owner and unused scratch folders unchanged for at least 24 hours.
