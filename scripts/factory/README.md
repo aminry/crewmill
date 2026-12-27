@@ -1194,11 +1194,14 @@ The JSON's format is version 1 of `setup/plan.schema.json` (tested against every
 `--only <step>` runs one step, and `<owner/repo>` answers the `repo` question.
 `--answers <file>` is a YAML mapping keyed by question ID, and a run with one stops at the first question it does not answer, naming its ID.
 Each answer a person gives is written at once to `setup-state.json` in the installation home (mode 0600), with the steps that completed, so a run stopped half way resumes and asks nothing it already asked.
-Setup keeps one repository's answers and completed steps at a time.
+Setup keeps one repository's answers and completed steps at a time, sharing only the optional job list (`jobs`) across the installation.
+When a save replaces the repository snapshot, setup moves its `answers.jobs` to `installationJobs` in the same version 1 file.
+Setup and doctor read either location, including an empty list.
+An interactive selection or a verified jobs step with an explicit list replaces the saved choice.
 When an older snapshot names no repository and a repository is selected, setup and doctor in a shared project home warn you to run setup again before reusing repository answers.
 Read-only doctor in a single project still checks legacy choices such as the merge queue.
 Doctor keeps checking installation-wide jobs across project homes while their answers are on disk.
-Rerun setup for that repository to restore choices such as optional jobs that doctor should check.
+If a previous setup already discarded the list, select the optional jobs again with `crewmill setup --only jobs`.
 An explicit repository selects the run, otherwise setup and doctor check the product checkout before reading saved answers.
 Changing repositories starts fresh at the next save, while the installation keeps every approval record.
 Before the clone exists, setup can resume at the same product path or with the same explicit repository.
