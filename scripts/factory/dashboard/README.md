@@ -40,6 +40,10 @@ node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/fa
 It reads `~/.local/share/crewmill/state.json` and `events.jsonl` (or the directory in `FACTORY_DATA`).
 With neither file yet, the page says there is no data and fills in by itself when the collector writes them.
 
+While the first snapshot loads, the page shows a loading message and receives the completed views over the event stream.
+Each project reads its own files in a worker and groups changes over 100 ms.
+Doctor and watch give the local listener two seconds to answer `GET /healthz` with HTTP 204, including while those readers are busy.
+
 It listens on two ports, both on `127.0.0.1` only:
 
 - **8796**, for this Mac: open `http://127.0.0.1:8796/`. (the first choice, is another dashboard's on the owner's Mac.)

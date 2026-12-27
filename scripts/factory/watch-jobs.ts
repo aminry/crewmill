@@ -1,9 +1,11 @@
+import { dashboardResponds } from './dashboard-probe.ts';
+import { homedir } from 'node:os';
 // Watch the installation's loaded jobs, through the scheduler that runs them
 // (platform/scheduler.ts: launchd on macOS, systemd user units on Linux).
 // Scheduled jobs can exit successfully without writing a log (for example, a
 // sweep with no work). A new run with a clean previous exit is progress as
 // much as new log output.
-import { escapeRegExp, FACTORY_JOB_PREFIX } from './project.ts';
+import { escapeRegExp, FACTORY_JOB_PREFIX, FACTORY_PATHS } from './project.ts';
 import {
   chmodSync,
   readFileSync,
@@ -40,6 +42,8 @@ export interface JobDeps {
   scheduler: Scheduler;
   root: string;
   /** The collector watches the watch job, using its own state. */
+  env?: NodeJS.ProcessEnv;
+  userHome?: string;
   scope: 'watch' | 'other' | 'all';
 }
 
@@ -314,11 +318,31 @@ export function jobLines(deps: JobDeps): string[] {
       if (before[label]) progress[label] = before[label];
       continue;
     }
+    const subject = `job:${label}`;
+    if (
+      label === `${FACTORY_JOB_PREFIX}dashboard` &&
+      read.state.running &&
+      read.state.pid
+    ) {
+      const env = deps.env ?? process.env;
+      const config =
+        env.FACTORY_DASHBOARD_CONFIG ??
+        join(
+          deps.userHome ?? env.HOME ?? homedir(),
+          FACTORY_PATHS.dashboardConfig,
+        );
+      // A release restart bundles the UI before binding. Only defer a refused
+      // probe for a PID whose start we can positively date.
+      if (
+        !dashboardResponds(deps.run, config, env) &&
+        (elapsedMs(deps.run, read.state.pid) ?? Infinity) >= 10_000
+      )
+        lines.push(`INCIDENT job-failing ${subject} dashboard unresponsive`);
+    }
     const runs = read.state.runs ?? NaN;
     if (!Number.isSafeInteger(runs)) continue;
     const { exit, signal, failedExit } = exitStatus(read.state);
     const prior = before[label];
-    const subject = `job:${label}`;
     const exitLine = `INCIDENT job-failing ${subject} exit ${signal ? 'signal' : exit}`;
     const running = read.state.running;
     const pid = read.state.pid;
