@@ -14,15 +14,11 @@
 // (the setup lock, or one a repair takes, such as the recycle job's) runs
 // again on the next tick instead of after its interval.
 import { createHash } from 'node:crypto';
-import {
-  appendFileSync,
-  existsSync,
-  readFileSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Escalation } from './escalate.ts';
+import { LockBusyError, withAsyncLock } from './lock.ts';
+import { secretIn } from './schema.ts';
 import type { WatchRepairMode } from './project-types.ts';
 import { writePrivate } from './seat-state.ts';
 import type { AutoRepair, AutoRepairReport } from './setup/engine.ts';
@@ -32,6 +28,7 @@ export const AUTO_REPAIR_INTERVAL_MS = 10 * 60_000;
 /** The log the lead reads, in the project home. */
 export const REPAIR_LOG = 'repairs.log';
 const STATE = 'auto-repairs.json';
+const LOCK = 'auto-repairs.lock';
 const LOG_LIMIT = 1_000_000;
 const LOG_KEPT_LINES = 2_000;
 /** Consecutive failed passes of one repair before the lead is told. */
@@ -98,11 +95,19 @@ const repairKey = (repair: AutoRepair) =>
 const named = (repair: AutoRepair) =>
   `${repair.step}/${repair.check}: ${repair.preview}`;
 
-/** No line breaks or other control characters. */
-const oneLine = (text: string) => text.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ');
+/** No line breaks, control or format characters. */
+const oneLine = (text: string) =>
+  text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ');
 
 /** One line for the log: bounded too. */
 const flat = (text: string) => oneLine(text).slice(0, 400);
+
+/**
+ * Text from outside the factory (a command's error, a check's failure) as
+ * the log keeps it: withheld when it looks like a secret, as escalate.ts does.
+ */
+const told = (text: string) =>
+  secretIn(text) ? '(withheld: it looked like a secret)' : text;
 
 /** Append to the repair log, keeping its last lines once it grows past its limit. */
 function appendLog(file: string, lines: readonly string[]) {
@@ -113,12 +118,39 @@ function appendLog(file: string, lines: readonly string[]) {
     .split('\n')
     .filter(Boolean)
     .slice(-LOG_KEPT_LINES);
-  writeFileSync(file, kept.join('\n') + '\n', { mode: 0o600 });
+  writePrivate(file, kept.join('\n') + '\n');
 }
 
-/** The watch job's pass: 0 when it ran or was not due, 1 when it could not run. */
+/**
+ * The watch job's pass: 0 when it ran, was not due or another pass of the
+ * project was running, 1 when it could not run. One pass of a project runs
+ * at a time (the watch job's and a lead's), so two never take the same
+ * repairs or write the record and log at once.
+ */
 export async function autoRepairPass(deps: AutoRepairDeps): Promise<number> {
-  if (deps.mode === 'off') return 0;
+  const { mode } = deps;
+  if (mode === 'off') return 0;
+  try {
+    return await withAsyncLock(
+      join(deps.root, LOCK),
+      () => onePass(deps, mode),
+      {
+        timeoutMs: 0,
+      },
+    );
+  } catch (error) {
+    if (!(error instanceof LockBusyError)) throw error;
+    deps.out(
+      `${deps.now().toISOString()} ${deps.mode} skipped: another repair pass of this project is running`,
+    );
+    return 0;
+  }
+}
+
+async function onePass(
+  deps: AutoRepairDeps,
+  mode: 'dry' | 'on',
+): Promise<number> {
   const now = deps.now();
   const stateFile = join(deps.root, STATE);
   const previous = readState(stateFile);
@@ -146,9 +178,9 @@ export async function autoRepairPass(deps: AutoRepairDeps): Promise<number> {
   const logFile = join(deps.root, REPAIR_LOG);
   let report: AutoRepairReport;
   try {
-    report = await deps.pass(deps.mode);
+    report = await deps.pass(mode);
   } catch (error) {
-    log(`pass failed: ${String(error)}`);
+    log(`pass failed: ${told(String(error))}`);
     appendLog(logFile, lines);
     lines.forEach((line) => deps.out(line));
     return 1;
@@ -163,7 +195,7 @@ export async function autoRepairPass(deps: AutoRepairDeps): Promise<number> {
     if (!seenBefore.has(key)) log(line);
   };
   for (const unchecked of report.unchecked)
-    once(keyOf('unchecked', unchecked), `could not check ${unchecked}`);
+    once(keyOf('unchecked', unchecked), `could not check ${told(unchecked)}`);
   for (const repair of report.ownerOnly)
     once(
       keyOf('owner', repairKey(repair)),
@@ -193,14 +225,21 @@ export async function autoRepairPass(deps: AutoRepairDeps): Promise<number> {
     }
     const count = (previous.failed[key] ?? 0) + 1;
     failed[key] = count;
-    log(`repair failed (${count} in a row) ${named(repair)}: ${repair.error}`);
+    log(
+      `repair failed (${count} in a row) ${named(repair)}: ${told(repair.error ?? '')}`,
+    );
     if (count >= FAILURES_TO_ESCALATE)
-      await deps.escalate(`doctor-repair:${key}`, {
-        what: `the watch job's doctor repair ${repair.step}/${repair.check} failed on ${count} passes in a row`,
-        evidence: repair.error ?? 'no error text',
-        tried: repair.preview,
-        decide: `repair it by hand (crewmill doctor --fix) or switch the pass off with crewmill config apply {"watchRepairs":"off"}`,
-      });
+      try {
+        await deps.escalate(`doctor-repair:${key}`, {
+          what: `the watch job's doctor repair ${repair.step}/${repair.check} failed on ${count} passes in a row`,
+          evidence: repair.error ?? 'no error text',
+          tried: repair.preview,
+          decide: `repair it by hand (crewmill doctor --fix) or switch the pass off with crewmill config apply {"watchRepairs":"off"}`,
+        });
+      } catch (error) {
+        // The log and the record still get this pass; the next one raises it again.
+        log(`could not escalate ${named(repair)}: ${told(String(error))}`);
+      }
   }
   if (applied.length) {
     const listed = applied
@@ -208,12 +247,14 @@ export async function autoRepairPass(deps: AutoRepairDeps): Promise<number> {
       .map((repair) => flat(named(repair)));
     if (applied.length > LISTED)
       listed.push(`and ${applied.length - LISTED} more`);
-    const refused = await deps.tellLead(
-      oneLine(
-        `WATCH: the doctor repaired ${applied.length} by itself (watch repairs on): ${listed.join('; ')}. Log: ${logFile}`,
-      ),
-    );
-    if (refused) log(`could not tell the lead: ${refused}`);
+    const refused = await deps
+      .tellLead(
+        oneLine(
+          `WATCH: the doctor repaired ${applied.length} by itself (watch repairs on): ${listed.join('; ')}. Log: ${logFile}`,
+        ),
+      )
+      .catch((error: unknown) => String(error));
+    if (refused) log(`could not tell the lead: ${told(refused)}`);
   }
   appendLog(logFile, lines);
   lines.forEach((line) => deps.out(line));

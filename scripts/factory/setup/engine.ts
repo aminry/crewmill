@@ -1241,7 +1241,15 @@ async function applyRepair(
   } finally {
     gate.active = false;
   }
-  appendLines(paths, [JSON.stringify(event)]);
+  try {
+    appendLines(paths, [JSON.stringify(event)]);
+  } catch (error) {
+    // Not the repair's own lock: the change is made, so this is a failure.
+    throw new Error(
+      `the repair was applied, but its event log record failed: ${String(error)}`,
+      { cause: error },
+    );
+  }
 }
 
 /** `crewmill doctor`: collect findings before offering any repairs. */
@@ -1380,7 +1388,8 @@ export interface AutoRepairReport {
  * The watch job's repair pass (`crewmill doctor --auto`, auto-repairs.ts):
  * verify each step as `crewmill doctor` does, then, with `on`, apply every
  * lead-safe repair through the same writer gate and event record as an
- * approved `crewmill doctor --fix`, recorded with caller `watch`. A dry pass
+ * approved `crewmill doctor --fix`, recorded with caller `watch` (or `lead`
+ * when the seated lead runs it). A dry pass
  * only reports what it would repair. No person confirms, so an owner-only
  * repair is never applied, and a session other than the seated lead is
  * refused before any check runs.
@@ -1446,7 +1455,11 @@ export async function runAutoRepairs(
       async () => {
         for (const item of offered) {
           try {
-            await applyRepair(deps, item, 'watch');
+            await applyRepair(
+              deps,
+              item,
+              deps.caller.kind === 'lead' ? 'lead' : 'watch',
+            );
             report.repairs.push(entry(item, 'applied'));
           } catch (error) {
             report.repairs.push(

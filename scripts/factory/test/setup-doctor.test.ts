@@ -1099,6 +1099,37 @@ test('the watch pass applies only lead-safe repairs and logs each as the watch',
   });
 });
 
+test('the seated lead running the pass is recorded as the lead', async () => {
+  const { deps, done } = repairWorld();
+  deps.caller = { kind: 'lead', session: 'lead-session' };
+  expect((await runAutoRepairs(deps, 'on')).repairs).toEqual([
+    expect.objectContaining({ check: 'lead-safe', outcome: 'applied' }),
+  ]);
+  expect([...done]).toEqual(['lead-safe']);
+  const [event] = readFileSync(factoryPaths(deps.env).log, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  expect(event.fields.caller).toBe('lead');
+});
+
+test('a repair whose event record fails after it applied is a failure, not a deferral', async () => {
+  const { deps, done } = repairWorld();
+  // The event log cannot be appended to once the repair has made its change.
+  mkdirSync(factoryPaths(deps.env).log);
+  const report = await runAutoRepairs(deps, 'on');
+  expect([...done]).toEqual(['lead-safe']);
+  expect(report.repairs).toEqual([
+    expect.objectContaining({
+      check: 'lead-safe',
+      outcome: 'failed',
+      error: expect.stringContaining(
+        'the repair was applied, but its event log record failed',
+      ),
+    }),
+  ]);
+});
+
 test('the watch pass records no failed repair, refuses sessions and waits for a held lock', async () => {
   const { deps, home, done } = repairWorld();
   const step = deps.steps[0]!;

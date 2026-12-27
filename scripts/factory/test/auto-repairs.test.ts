@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { fileTempDir, testTempDir } from '../../testing/temp-dir.ts';
 import {
@@ -20,10 +20,30 @@ import {
   type AutoRepairDeps,
 } from '../auto-repairs.ts';
 import type { Escalation } from '../escalate.ts';
+import { withAsyncLock } from '../lock.ts';
 import { factoryPaths } from '../log.ts';
 import { PRODUCT } from '../project.ts';
 import { record } from '../state.ts';
+import type { Runner } from '../runner.ts';
+import { recoveryStep } from '../setup/steps/recovery.ts';
 import { fixtureGit, projectFixture } from './project-fixture.ts';
+
+// The worktree checks, standing in for a finished worktree's owner-only repair.
+vi.mock('../workspace-sweep.ts', async (original) => ({
+  ...(await original<typeof import('../workspace-sweep.ts')>()),
+  workspaceChecks: () => [
+    {
+      name: 'worktree w1',
+      ok: false,
+      lines: [],
+      repair: {
+        access: 'owner-only',
+        preview: 'archive worktree w1',
+        apply: async () => {},
+      },
+    },
+  ],
+}));
 import type { AutoRepair, AutoRepairReport } from '../setup/engine.ts';
 
 const start = Date.parse('2026-12-27T01:00:00Z');
@@ -252,6 +272,99 @@ test('a repair deferred by a held lock runs again on the next tick and is no fai
   w.later(2 * 60_000);
   await autoRepairPass(w.deps);
   expect(w.passes).toHaveLength(3);
+});
+
+test('one pass of a project runs at a time', async () => {
+  const w = world('on');
+  w.queue(report([repair('applied')]));
+  await withAsyncLock(join(w.root, 'auto-repairs.lock'), async () => {
+    expect(await autoRepairPass(w.deps)).toBe(0);
+  });
+  expect(w.passes).toEqual([]);
+  expect(w.out).toEqual([
+    '2026-12-27T01:00:00.000Z on skipped: another repair pass of this project is running',
+  ]);
+  // Not recorded as a pass, so the next tick runs it.
+  expect(existsSync(join(w.root, 'auto-repairs.json'))).toBe(false);
+  expect(await autoRepairPass(w.deps)).toBe(0);
+  expect(w.passes).toEqual(['on']);
+});
+
+test('a lead notice or escalation that throws still leaves the log and the record', async () => {
+  const w = world('on');
+  const failed = repair('failed', 'g5 session s2', 'Error: refused');
+  w.queue(
+    report([failed]),
+    report([repair('applied'), failed]),
+    report([failed]),
+  );
+  w.deps.tellLead = async () => {
+    throw new Error('paseo send hung');
+  };
+  w.deps.escalate = async () => {
+    throw new Error('escalations.lock is busy');
+  };
+  for (let pass = 0; pass < 3; pass++) {
+    expect(await autoRepairPass(w.deps)).toBe(0);
+    w.later();
+  }
+  expect(w.log()).toEqual([
+    '2026-12-27T01:00:00.000Z on repair failed (1 in a row) recovery/g5 session s2: nudge g5 session s2: Error: refused',
+    '2026-12-27T01:10:00.000Z on repaired recovery/builder-a session s1: nudge builder-a session s1',
+    '2026-12-27T01:10:00.000Z on repair failed (2 in a row) recovery/g5 session s2: nudge g5 session s2: Error: refused',
+    '2026-12-27T01:10:00.000Z on could not escalate recovery/g5 session s2: nudge g5 session s2: Error: escalations.lock is busy',
+    '2026-12-27T01:10:00.000Z on could not tell the lead: Error: paseo send hung',
+    // The record of the second pass was kept: the count goes on.
+    '2026-12-27T01:20:00.000Z on repair failed (3 in a row) recovery/g5 session s2: nudge g5 session s2: Error: refused',
+    '2026-12-27T01:20:00.000Z on could not escalate recovery/g5 session s2: nudge g5 session s2: Error: escalations.lock is busy',
+  ]);
+});
+
+test('the log withholds secret-shaped text and keeps its last lines past its limit', async () => {
+  const w = world('dry');
+  const token = 'ghp_' + 'a'.repeat(36);
+  w.queue(report([], { unchecked: [`recovery/sessions: token ${token}`] }));
+  writeFileSync(
+    join(w.root, REPAIR_LOG),
+    Array.from({ length: 4_000 }, (_, n) => `old ${n} ${'x'.repeat(300)}`).join(
+      '\n',
+    ) + '\n',
+  );
+  await autoRepairPass(w.deps);
+  const lines = w.log();
+  expect(lines).toHaveLength(2_000);
+  expect(lines.at(-1)).toBe(
+    '2026-12-27T01:00:00.000Z dry could not check (withheld: it looked like a secret)',
+  );
+  expect(lines.join('\n')).not.toContain(token);
+  expect(lines[0]).toMatch(/^old 2001 /);
+});
+
+test('the pass leaves the worktree checks, all owner-only, out of the recovery step', async () => {
+  const home = testTempDir('auto-repairs-recovery-');
+  const run: Runner = () => ({ code: 1, stdout: '', stderr: 'no runtime' });
+  const context = {
+    home,
+    userHome: home,
+    env: {
+      ...process.env,
+      FACTORY_HOME: home,
+      FACTORY_PROGRAM_DIR: home,
+      FACTORY_PASEO_WORKTREES: join(home, 'worktrees'),
+      FACTORY_SCRATCH: join(home, 'scratch'),
+    },
+    run,
+    checking: true,
+    perform: async () => {
+      throw new Error('doctor changes nothing');
+    },
+  };
+  const names = async (step: ReturnType<typeof recoveryStep>) =>
+    (await step.verify(context)).map((check) => check.name);
+  expect(await names(recoveryStep(run))).toContain('worktree w1');
+  expect(
+    await names(recoveryStep(run, undefined, { worktrees: false })),
+  ).not.toContain('worktree w1');
 });
 
 test('the watch tick runs the pass after its sends', () => {

@@ -1159,12 +1159,15 @@ The switch is `watch.repairs` in `.factory/project.yml` or `watchRepairs` in `cr
 A pass verifies only the checks that declare lead-safe repairs: the `state` step's work items, behind its event log replay against origin/main's owner passkeys (read from the installed app's `origin/main`, which `update.sh` fetches, with no fetch of its own), and the `recovery` step's sessions.
 It leaves out the checkout, runner exposure and worktree checks, which have no lead-safe repair.
 `dry` appends each repair it would make to `repairs.log` in the project home, once while the same repair stays found, and changes nothing else.
-`on` applies each one as an approved `crewmill doctor --fix` would, through the same writer gate, under `setup.lock`, and records it in the event log as `Applied doctor repair` with caller `watch`; it logs each one and sends the lead one `WATCH:` message a pass that lists them.
+`on` applies each one as an approved `crewmill doctor --fix` would, through the same writer gate, under `setup.lock`, and records it in the event log as `Applied doctor repair` with caller `watch` (`lead` when the seated lead runs the pass); it logs each one and sends the lead one `WATCH:` message a pass that lists them.
 A pass that finds `setup.lock` held applies nothing and says so in the log, and a repair whose own lock another job holds (the recycle job's `recycle.lock`, which the session repairs take without waiting) is logged as deferred and counts as no failure; either way the pass runs again on the next tick, not after its interval.
 An owner-only repair never runs from the pass: it is logged as left for the owner.
 A check whose own code could not run is logged once while it lasts (an event log replay that failed, so that no work item was checked, among them), and a failure with no repair is left to the watch routes and `crewmill doctor`, as before.
 A repair that fails on two passes in a row is escalated to the lead (`escalate.ts`, key `doctor-repair:<hash>`), and again every four hours while it keeps failing.
-`repairs.log` keeps its last 2,000 lines once it passes 1 MB, and the pass's lines also go to `watch.log`.
+A repair that made its change but whose event record failed counts as a failed repair, not a deferred one.
+One pass of a project runs at a time, under `auto-repairs.lock` in the project home: a pass that finds it held does nothing and runs on the next tick.
+A lead notice or escalation that fails is logged, and the pass still writes its log and record.
+`repairs.log` keeps its last 2,000 lines once it passes 1 MB, rewritten whole, withholds text that looks like a secret, and the pass's lines also go to `watch.log`.
 The pass refuses to run inside a session other than the seated lead.
 
 The `project` step names the repository the installation sets up (the `repo` answer, else the product checkout's project file, else it asks) and reports what GitHub says about it: its default branch and head, the account's permission, the owner's kind and the visibility; it fails when the repository is archived, the account cannot push to it or the default branch has no commits, and it changes nothing (cloning and registering stay with `crewmill onboard`).
