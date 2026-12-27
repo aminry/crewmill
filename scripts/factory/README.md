@@ -1517,12 +1517,12 @@ The numbers are `REMOTE_TURN_LIMITS` in `runtime/standalone/remote-limits.ts`:
 | A turn's `output.jsonl` on the installation                            | 512 MiB                                      |
 | A turn's `stderr.log` on the installation                              | 16 MiB                                       |
 | One poll of a host, both streams of all its turns                      | 2 MiB, each stream asked for 64 KiB to 1 MiB |
-| Drain grace, from the first answer that the CLI ended with output left | 15 minutes                                   |
+| Drain grace, from the first answer that the CLI ended with output left | At least 15 minutes, at most 16,384 seconds  |
 | Kill grace, after the SIGKILL that follows SIGTERM's grace             | 60 seconds                                   |
 
 - Each poll answer gives each stream's new bytes and its size on the runner, so a CLI that has ended with output still to hand over (`draining`) is told from one whose output has all arrived, however full the last chunk.
 - A draining turn takes no slot of its host's `maxTurns` and has no deadline, since its CLI has ended.
-  Its drain grace is kept in the record (`turn.exitedAt`), so a restart does not renew it, and a host that answers that the turn runs again gets only the rest of it.
+  Its drain grace is kept in the record (`turn.exitedAt` and `turn.drainGraceMs`), so a restart does not renew it, and a host that answers that the turn runs again gets only the rest of it.
 - An answer whose stream size on the runner passes that stream's cap keeps none of its bytes.
 - On a cap, the drain grace, or a turn that still runs a kill grace after its SIGKILL (`turn.stopping.killedAt`), the supervisor stops waiting: the turn ends as `lost`, its messages go back to the inbox marked as possibly repeated, and the session is held with the reason, such as `turn 3 on host build-1 wrote more than the 512 MiB cap on its output.jsonl: stopped it and kept what arrived`.
   Its slot is free in the same tick, and the bytes that arrived stay in the turn's folder.
@@ -1534,7 +1534,9 @@ Why these numbers:
 
 - The largest whole Claude Code session transcript on the factory's Mac, many turns of a long builder session, was 278 MB on 2026-12-26, and one turn writes less than its session's transcript; the CLIs write next to nothing on standard error.
 - A 2 MiB poll answer is about 2.7 MiB of base64, well inside the SSH call's 10-second limit on a slow link and its 32 MiB output buffer.
-- A turn alone on its host drains 1 MiB a tick, so its whole output cap in under ten minutes, inside the drain grace; sixteen turns or more on one host get 64 KiB a stream each.
+- Each stream gets at least 64 KiB per poll even when sixteen or more turns share the host.
+  The first answer that the CLI ended sets the grace to the longer of 15 minutes and two seconds per remaining 64 KiB chunk of the larger backlog, since both streams drain together.
+  At the 512 MiB cap this allows 8,192 polls with room for a slow tick, even if the host gains turns, and a runner sending one byte a tick still times out.
 - A runner answers a SIGKILL'd turn ended at its next poll, a second later; a minute leaves room for a slow link without holding the session for long.
 
 ### The relay (`relay/`)
