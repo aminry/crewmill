@@ -1,3 +1,5 @@
+import { issueGitProbe } from './relay/git-probe.ts';
+import { readRegistry } from './projects.ts';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -142,7 +144,11 @@ function remote(
     {
       cwd: dir,
       input,
-      timeout: input ? 360000 : 60000,
+      timeout: command.startsWith('crewmill-runner check ')
+        ? 90000
+        : input
+          ? 360000
+          : 60000,
       maxBuffer: 32768,
       killSignal: 'SIGKILL',
     },
@@ -225,11 +231,19 @@ function inspectHost(home: string, host: RemoteHost, env: NodeJS.ProcessEnv) {
     );
   lines.push(host.name + ': ' + facts.platform + ' scheduler, Node and Git OK');
   if (!facts.installed) return fail('runner missing; run ' + command, true);
+  const registry = readRegistry(home);
+  const project = registry
+    ? registry.projects.find((one) => one.enabled)?.id
+    : 'factory';
+  if (!project) return fail('enable a project to check Git through the relay');
+  // Keep the grant off both command lines, the forced command and logs.
+  const token = issueGitProbe(home, host.name, project);
   const checked = remote(
     home,
     host,
     'crewmill-runner check ' + id + ' ' + host.providers.join(','),
     env,
+    Buffer.from(JSON.stringify({ project, token })),
   );
   if (checked.status !== 0)
     return fail(

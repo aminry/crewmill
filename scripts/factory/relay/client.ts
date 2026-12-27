@@ -84,8 +84,7 @@ type Exchange =
  * One connection: wait for the relay's greeting, send the request, read the
  * answer. Nothing counts as sent before the greeting said the relay takes it.
  */
-export const GIT_PROBE = '{"gitProbe":1}\n';
-export function exchange(
+function exchange(
   path: string,
   request: string,
   greetMs: number,
@@ -128,8 +127,6 @@ export function exchange(
     );
     socket.on('data', (data: string) => {
       buffer += data;
-      if (request === GIT_PROBE && buffer.length > 1024)
-        return settle({ sent: true, answer: undefined });
       for (;;) {
         const end = buffer.indexOf('\n');
         if (end < 0) return;
@@ -147,7 +144,7 @@ export function exchange(
           if (message?.ready !== true || message.relay !== RELAY_PROTOCOL)
             return settle({ sent: false, why: 'the relay did not greet' });
           sent = true;
-          if (request !== GIT_PROBE) clearTimeout(greeting);
+          clearTimeout(greeting);
           socket.write(request);
           continue;
         }

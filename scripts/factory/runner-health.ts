@@ -1,8 +1,9 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync, statfsSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
-import { exchange, GIT_PROBE } from './relay/client.ts';
+import { spawnSync, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { ID } from './projects.ts';
 import { localScheduler } from './platform/index.ts';
 import { realRunner } from './runner.ts';
 import {
@@ -29,12 +30,60 @@ function daemonHello(id: string) {
   return hello as { version?: number; build?: string; published?: boolean };
 }
 
+// The installation issues the HEAD-only grant after SSH preflight. Never
+// merge it into the environment used for login checks or daemon requests.
+type HeadProbe = { project: string; token: string };
+export async function readProbeHead(home: string, probe: HeadProbe) {
+  const missing = { relay: false, gitProbe: false };
+  if (
+    typeof probe?.project !== 'string' ||
+    !ID.test(probe.project) ||
+    typeof probe.token !== 'string' ||
+    !/^[a-zA-Z0-9_-]{43}$/.test(probe.token)
+  )
+    return missing;
+  try {
+    const { stdout } = await promisify(execFile)(
+      'git',
+      ['ls-remote', 'crewmill::' + probe.project, 'HEAD'],
+      {
+        cwd: home,
+        env: {
+          PATH: join(home, 'bin') + ':' + (process.env.PATH || '/usr/bin:/bin'),
+          HOME: home,
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_TERMINAL_PROMPT: '0',
+          CREWMILL_RELAY_TOKEN: probe.token,
+        },
+        encoding: 'utf8',
+        maxBuffer: 8192,
+        timeout: 35000,
+        killSignal: 'SIGKILL',
+      },
+    );
+    return {
+      relay: true,
+      gitProbe: /^(?:[a-f0-9]{40}|[a-f0-9]{64})\tHEAD\n?$/.test(stdout),
+    };
+  } catch (error) {
+    // A refusal after the greeting proves transport. No stderr, token,
+    // upstream path, advertised ref or hash is copied into the report.
+    const diagnostic = (error as { stderr?: string }).stderr ?? '';
+    return {
+      relay: /git probe|git needs a running turn/.test(diagnostic),
+      gitProbe: false,
+    };
+  }
+}
+
 export async function runnerHealth(
   home: string,
   id: string,
   providers: string[],
+  probe: HeadProbe,
 ) {
   const hello = daemonHello(id);
+  const health = await readProbeHead(home, probe);
   const { blocks, bavail } = statfsSync(home);
   const usage = realRunner('du', ['-sk', home], { timeoutMs: 15000 });
   const checks = providers.map((provider) => {
@@ -43,17 +92,15 @@ export async function runnerHealth(
     const detection = probeProviderCli(cli, realRunner, process.env, homedir());
     return detection.loggedIn && !detection.standaloneRefusal;
   });
-  const response = await exchange(join(home, 'relay.sock'), GIT_PROBE, 11000);
   return {
     daemon: localScheduler(realRunner).loaded('crewmill.runner.' + id),
     protocol: hello?.version,
     build: hello?.published === true ? hello.build : undefined,
-    clients: ['crewmill', 'crewmill-task', 'gh'].every((name) =>
-      existsSync(join(home, 'bin', name)),
+    clients: ['crewmill', 'crewmill-task', 'gh', 'git-remote-crewmill'].every(
+      (name) => existsSync(join(home, 'bin', name)),
     ),
     checks,
-    relay: response.sent && !!response.answer,
-    gitProbe: response.sent && response.answer?.exit === 0,
+    ...health,
     usedPct: Math.ceil(100 * (1 - bavail / blocks)),
     // du does no eviction, unlike the maintenance work request.
     gb:

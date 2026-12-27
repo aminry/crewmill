@@ -41,6 +41,10 @@ function gateway() {
     else console.log('records');
     process.exit(69);
  }
+ if(op==='check'){
+   const data=JSON.parse(fs.readFileSync(0,'utf8'));
+   console.log(JSON.stringify({received:data.project==='factory'&&data.token==='fixture',argv:!process.argv.includes('fixture')}));
+ }
  if(op==='install'){
    if(process.env.BREAK==='kill' && process.ppid>1){
       fs.rmSync(saved,{force:true});
@@ -90,11 +94,12 @@ function gateway() {
     command?: string,
     idle = '{"result":true}',
     extra: NodeJS.ProcessEnv = {},
+    input = '',
   ) =>
     spawnSync(process.execPath, ['scripts/factory/runner-ssh.mjs', 'default'], {
       encoding: 'utf8',
       timeout: 12000,
-      input: '',
+      input,
       env: {
         HOME: home,
         PATH: bin + ':/usr/bin:/bin',
@@ -213,4 +218,17 @@ test('only explicit operator repair can recover an interrupted handoff, and only
   expect(existsSync(join(home, 'loaded'))).toBe(false);
   expect(run(repair, undefined, { EMERGENCY: 'safe' }).status).toBe(0);
   expect(readlinkSync(live)).not.toBe(before);
+});
+
+test('the forced SSH entry passes the doctor credential over stdin to the checked release', () => {
+  const { run } = gateway();
+  expect(run(install).status).toBe(0);
+  const response = run(
+    'crewmill-runner check default codex',
+    undefined,
+    {},
+    JSON.stringify({ project: 'factory', token: 'fixture' }),
+  );
+  expect(response.status).toBe(0);
+  expect(JSON.parse(response.stdout)).toEqual({ received: true, argv: true });
 });

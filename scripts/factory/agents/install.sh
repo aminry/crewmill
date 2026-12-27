@@ -48,7 +48,7 @@ task_command=crewmill-task${FACTORY_INSTALLATION:+-$FACTORY_INSTALLATION}
 # The agent runtime's commands: the standalone runtime's provider CLIs.
 runtime_text=$(runtime_tools "$factory_scripts" "$home" standalone)
 read -r -a runtime_commands <<<"$runtime_text"
-path=$(job_path agents/install.sh --first "$commands" git node gh "${runtime_commands[@]}")
+path=$(job_path agents/install.sh --first "$commands" git node python3 gh "${runtime_commands[@]}")
 node=$(command -v node)
 factory_job "$factory_scripts" install "$label" --keep-alive 10 --log "$home/agents.log" --cwd "$home" \
   --env "PATH=$path" --env "FACTORY_HOME=$home" --env "FACTORY_PRODUCT_DIR=$home/product" \

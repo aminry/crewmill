@@ -1,3 +1,5 @@
+import { readsOnly, readOnlyRunner } from '../setup/changes.ts';
+import { dashboardResponds } from '../dashboard-probe.ts';
 import {
   registerInstallation,
   registryFile,
@@ -1302,6 +1304,15 @@ describe('jobs validation and crewmill doctor', () => {
     w.out.length = 0;
     expect(await runDoctorSteps(w.deps)).toBe(0);
     expect(w.out).toContain('  jobs: ok');
+    const healthy = w.deps.run;
+    w.deps.run = (command, args, options) =>
+      command === process.execPath && args.join(' ').includes('/healthz')
+        ? { code: 1, stdout: '', stderr: '' }
+        : healthy(command, args, options);
+    w.out.length = 0;
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join(' ')).toContain('dashboard did not answer');
+    w.deps.run = healthy;
     const log = join(w.home, 'backup.log');
     writeFileSync(log, 'earlier pass\nrefused: missing handovers\n');
     const run = w.deps.run;
@@ -1688,4 +1699,55 @@ describe('jobs on Linux', () => {
       fix: `load ${label('watch')} with systemctl --user enable --now ${label('watch')}.service (or run ${join(SCRIPTS_DIR, 'watch/install.sh')})`,
     });
   });
+});
+
+test('jobs verification permits only the exact local dashboard probe', () => {
+  expect(
+    dashboardResponds(
+      (command, args, options) => {
+        expect(options?.env).toEqual({ NODE_V8_COVERAGE: '' });
+        expect(readsOnly('node', args)).toBe(false);
+        expect(readsOnly(command, ['-p', ...args.slice(1)])).toBe(false);
+        for (const port of ['0', '08796', '65536', '-1', 'bad'])
+          expect(readsOnly(command, ['-e', args[1]!, port])).toBe(false);
+        const check = readOnlyRunner((_, __, safe) => {
+          expect(safe?.env).toEqual({ NODE_V8_COVERAGE: '' });
+          expect(safe?.timeoutMs).toBe(2000);
+          return ok;
+        }, 'jobs');
+        check(command, args, {
+          env: {
+            NODE_OPTIONS: '--cpu-prof',
+            NODE_V8_COVERAGE: 'coverage',
+            NODE_USE_ENV_PROXY: '1',
+            HTTP_PROXY: 'http://proxy.invalid',
+          },
+        });
+
+        expect(readsOnly(command, args)).toBe(true);
+        expect(readsOnly(command, [...args, 'extra'])).toBe(false);
+        expect(readsOnly(command, ['-e', args[1] + ' ', args[2]!])).toBe(false);
+        expect(args[2]).toBe('12345');
+        return ok;
+      },
+      'unused',
+      { FACTORY_DASHBOARD_PORT: '12345' },
+    ),
+  ).toBe(true);
+});
+
+test('a malformed dashboard config or invalid port fails before starting a process', () => {
+  const path = join(testTempDir('probe-'), 'dashboard.json');
+  const run = vi.fn(() => ok);
+  for (const file of [
+    '{',
+    'null',
+    '{"port":true}',
+    '{"port":"08796"}',
+    '{"port":65536}',
+  ]) {
+    writeFileSync(path, file);
+    expect(dashboardResponds(run, path, {})).toBe(false);
+  }
+  expect(run).not.toHaveBeenCalled();
 });

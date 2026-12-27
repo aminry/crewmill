@@ -630,6 +630,7 @@ export function relayClients(home: string, installation: string): string[] {
     ['crewmill', 'crewmill'],
     ['crewmill-task', 'crewmill-task'],
     ['gh', 'gh'],
+    ['git-remote-crewmill', 'git-remote-crewmill'],
   ];
   if (installation !== 'default')
     names.push(
@@ -638,12 +639,16 @@ export function relayClients(home: string, installation: string): string[] {
     );
   for (const [name, command] of names) {
     const path = join(bin, name);
+    const entry =
+      command === 'git-remote-crewmill'
+        ? sh(fileURLToPath(new URL('./relay/git-client.ts', import.meta.url)))
+        : `${sh(client)} ${command}`;
     writeWhole(
       path,
       [
         '#!/bin/sh',
         '# Crewmill relay client: the command runs on the installation.',
-        `CREWMILL_RELAY_SOCKET=${sh(join(home, 'relay.sock'))} exec ${sh(process.execPath)} --disable-warning=ExperimentalWarning --experimental-strip-types ${sh(client)} ${command} "$@"`,
+        `CREWMILL_RELAY_SOCKET=${sh(join(home, 'relay.sock'))} exec ${sh(process.execPath)} --disable-warning=ExperimentalWarning --experimental-strip-types ${entry} "$@"`,
         '',
       ].join('\n'),
     );

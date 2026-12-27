@@ -49,16 +49,17 @@ import {
 } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { printable } from '../printable.ts';
-import { projectCheckout, readRegistry } from '../projects.ts';
+import { ID, projectCheckout, readRegistry } from '../projects.ts';
 import { hostOf, SESSION_ID_VARIABLES } from '../runtime/runtime.ts';
 import type { RemoteHost } from '../runtime/settings.ts';
 import {
   createSessionStore,
   type SessionRecord,
 } from '../runtime/standalone/store.ts';
+import { advertiseHead, permitsHead } from './git-probe.ts';
 import { HostLinks, sshLink, type OpenLink } from './link.ts';
 import {
   EXIT_TIMED_OUT,
@@ -365,7 +366,9 @@ export class Relay {
     // socket here is one a relay that did not stop cleanly left.
     if (lstatSync(path, { throwIfNoEntry: false })?.isSocket())
       rmSync(path, { force: true });
-    const server = createServer((socket) => this.connection(name, socket));
+    const server = createServer({ allowHalfOpen: true }, (socket) =>
+      this.connection(name, socket),
+    );
     await new Promise<void>((done, fail) => {
       server.once('error', fail);
       server.listen(path, () => {
@@ -403,6 +406,9 @@ export class Relay {
     const chunks: Buffer[] = [];
     let size = 0;
     let taken = false;
+    socket.on('end', () => {
+      if (!taken) socket.end();
+    });
     socket.setTimeout(30_000, () => {
       if (!taken) socket.destroy();
     });
@@ -429,6 +435,16 @@ export class Relay {
       } catch {
         raw = undefined;
       }
+      if (raw && typeof raw === 'object' && 'service' in raw) {
+        // The helper waits for connected before sending a single pack
+        // byte. Keep reading through EOF for refusals and HEAD probes too.
+        const task = this.git(host, raw, socket);
+        this.inFlight.add(task);
+        void task
+          .catch(() => socket.destroy())
+          .finally(() => this.inFlight.delete(task));
+        return;
+      }
       const task = this.handle(host, raw);
       this.inFlight.add(task);
       void task
@@ -437,6 +453,201 @@ export class Relay {
         )
         .finally(() => this.inFlight.delete(task));
     });
+  }
+
+  /** Authenticate the JSON header before switching this socket to git's wire protocol. */
+  private async git(host: string, raw: object, socket: Socket) {
+    const started = Date.now();
+    const { version, token, service, project } = raw as Record<string, unknown>;
+    const valid =
+      version === RELAY_PROTOCOL &&
+      typeof token === 'string' &&
+      /^[A-Za-z0-9_-]{16,128}$/.test(token) &&
+      typeof project === 'string' &&
+      ID.test(project);
+    const record = valid ? this.sessionOf(host, token) : null;
+    const refuse = (refused: string) => {
+      this.log({
+        host,
+        session: record?.id,
+        command: 'git',
+        outcome: 'refused=' + JSON.stringify(refused),
+        started,
+      });
+      socket.end(JSON.stringify({ refused }) + '\n', () => socket.destroy());
+    };
+    if (!valid)
+      return refuse('expected a git request naming a project and token');
+    if (service !== 'git-upload-pack' && service !== 'git-receive-pack')
+      return refuse('unknown git service');
+    const session = record?.id ?? 'probe:' + host;
+    const running = this.running.get(session) ?? 0;
+    const all = [...this.running.values()].reduce((a, b) => a + b, 0);
+    if (running >= this.perSession || all >= this.total)
+      return refuse('too many concurrent relay requests');
+    if (!record) {
+      if (!permitsHead(this.home, host, project, token))
+        return refuse('git needs a running turn on this host');
+      if (service !== 'git-upload-pack')
+        return refuse('git probe can only read HEAD');
+      const checkout = this.projectCheckout(
+        project === 'factory' && !readRegistry(this.home) ? undefined : project,
+      );
+      if (typeof checkout !== 'string') return refuse(checkout.refused);
+      try {
+        this.running.set(session, running + 1);
+        const head = await advertiseHead(checkout, this.env);
+        socket.end('{"connected":true}\n' + head);
+        this.log({
+          host,
+          command: 'git',
+          args: ['probe', project],
+          outcome: 'exit=0',
+          started,
+        });
+      } catch {
+        refuse('git probe could not read upstream HEAD');
+      } finally {
+        this.finished(session);
+      }
+      return;
+    }
+    const id = record.env.FACTORY_PROJECT_ID ?? 'factory';
+    if (project !== id)
+      return refuse('git remote must name the session project');
+    const checkout = this.checkoutOf(record);
+    if (typeof checkout !== 'string') return refuse(checkout.refused);
+    const role = record.env.FACTORY_AGENT_ROLE ?? record.role;
+    const env = this.environment('crewmill', record, role);
+    env.FACTORY_INSTALLATION_HOME = this.home;
+    env.FACTORY_HOME = dirname(checkout);
+    env.FACTORY_PRODUCT_DIR = checkout;
+    env.CREWMILL_GIT_HOME = this.home;
+    env.CREWMILL_GIT_HOST = host;
+    env.CREWMILL_GIT_WORKSPACE = record.workspaceId ?? '';
+    env.CREWMILL_GIT_TURN = record.turn!.relayTokenHash!;
+    env.CREWMILL_BRANCH = this.branchOf(record) ?? '';
+    env.CREWMILL_REVIEW = record.labels.review ? '1' : '0';
+    const dir = join(this.home, 'relay', host, id + '.git');
+    socket.pause();
+    this.running.set(record.id, running + 1);
+    try {
+      const child = spawn(
+        process.execPath,
+        [
+          '--experimental-strip-types',
+          fileURLToPath(new URL('./git-service.ts', import.meta.url)),
+          service,
+          dir,
+        ],
+        {
+          cwd: checkout,
+          env,
+          detached: true,
+          stdio: 'pipe',
+        },
+      );
+      child.stdin.on('error', () => {});
+      child.stdout.on('error', () => socket.destroy());
+      // Git advertises before the client's pre-push tests and can go quiet
+      // again during an upstream push. Both use the original request deadline,
+      // including when draining. No shorter socket timeout is safe here.
+      const stop = (signal: NodeJS.Signals) => {
+        if (child.pid)
+          try {
+            process.kill(-child.pid, signal);
+          } catch {
+            // The process group has already exited.
+          }
+      };
+      let sent = false;
+      let updating = false;
+      let reason = '';
+      let killer: NodeJS.Timeout | undefined;
+      child.stderr.on('data', (chunk: Buffer) => {
+        // Only our fixed categories may cross to the host or relay log.
+        // Git and Node diagnostics can contain origin credentials and paths.
+        const category = chunk.toString().trim();
+        if (
+          [
+            'repository busy',
+            'preparation failed',
+            'upstream refresh failed',
+            'previous refresh failed',
+            'policy setup failed',
+            'pack service failed',
+            'push refused',
+            'upstream rejected the push',
+            'push outcome unknown',
+            'policy failed',
+          ].includes(category)
+        )
+          reason = category;
+      });
+      const timer = setTimeout(() => {
+        reason = 'git timed out';
+        stop('SIGTERM');
+        killer = setTimeout(() => stop('SIGKILL'), this.graceMs);
+      }, this.timeoutMs);
+      const exit = await new Promise<number>((done) => {
+        child.once('error', () => done(127));
+        child.once('close', (code) => done(code ?? 1));
+        child.once('spawn', () => {
+          // The service answers connected only after a successful refresh.
+          socket.once('data', () => {
+            updating = service === 'git-receive-pack';
+          });
+          socket.pipe(child.stdin);
+          if (socket.readableEnded || socket.destroyed) child.stdin.end();
+          socket.once('close', () => {
+            child.stdin.end();
+            // Drain the pack even when the host leaves before the service ends.
+            child.stdout.unpipe(socket);
+            child.stdout.resume();
+          });
+          child.stdout.once('data', () => {
+            sent = true;
+          });
+          child.stdout.pipe(socket, { end: false });
+        });
+      });
+      clearTimeout(timer);
+      // Once the deadline has fired, let the grace timer reach the whole
+      // group even if the receiver exits before the upstream hook.
+      if (killer && sent && updating && !socket.destroyed) {
+        // Fatal side-band packet to send-pack. The hook may have delivered
+        // the update before its process group reached the time limit.
+        reason = 'push outcome unknown';
+        const message =
+          '\x03Push outcome unknown: read the remote ref before pushing again.\n';
+        socket.write(
+          (message.length + 4).toString(16).padStart(4, '0') + message + '0000',
+        );
+      }
+      if (!sent && !socket.destroyed)
+        socket.write(
+          JSON.stringify({ refused: reason || 'git service failed' }) + '\n',
+        );
+      this.log({
+        host,
+        session: record.id,
+        command: 'git',
+        args: [service, id],
+        outcome:
+          'exit=' + exit + (reason ? ' reason=' + JSON.stringify(reason) : ''),
+        started,
+      });
+      socket.resume();
+      socket.end(() => socket.destroy());
+    } finally {
+      this.finished(record.id);
+    }
+  }
+
+  private finished(id: string) {
+    const left = (this.running.get(id) ?? 1) - 1;
+    if (left > 0) this.running.set(id, left);
+    else this.running.delete(id);
   }
 
   /** The record of the turn on `host` whose token this is, or null. */
@@ -486,7 +697,12 @@ export class Relay {
 
   /** The checkout a session's commands run in: its project's, by the spec's project ID. */
   private checkoutOf(record: SessionRecord): string | { refused: string } {
-    const project = record.env.FACTORY_PROJECT_ID;
+    return this.projectCheckout(record.env.FACTORY_PROJECT_ID);
+  }
+
+  private projectCheckout(
+    project: string | undefined,
+  ): string | { refused: string } {
     let checkout = join(this.home, 'product');
     const registry = readRegistry(this.home);
     if (project) {
@@ -568,64 +784,9 @@ export class Relay {
     }
   }
 
-  private probe?: Promise<boolean>;
-  private probeUntil = 0;
-  // Coalesce simultaneous health checks and bound how often a runner
-  // can make the installation contact its own project's remote.
-  private gitProbe() {
-    if (this.probe && Date.now() < this.probeUntil) return this.probe;
-    const entry = readRegistry(this.home)?.projects.find((p) => p.enabled);
-    if (!entry) return Promise.resolve(false);
-    this.probeUntil = Date.now() + 15000;
-    this.probe = new Promise<boolean>((resolve) => {
-      const child = spawn(
-        'git',
-        ['ls-remote', 'https://github.com/' + entry.repo + '.git', 'HEAD'],
-        {
-          cwd: this.home,
-          env: { ...this.env, GIT_TERMINAL_PROMPT: '0' },
-          stdio: ['ignore', 'pipe', 'ignore'],
-          timeout: 8000,
-          killSignal: 'SIGKILL',
-        },
-      );
-      let output = '';
-      child.stdout.on('data', (data) => {
-        if (output.length + data.length > 256) {
-          child.kill('SIGKILL');
-          resolve(false);
-        } else output += data;
-      });
-      child.once('error', () => resolve(false));
-      child.once('close', (code) =>
-        resolve(code === 0 && /^[a-f0-9]{40,64}\tHEAD$/m.test(output)),
-      );
-    });
-    return this.probe;
-  }
-
   /** Decide a request and run it; its answer. Every request writes one line to relay.log. */
   async handle(host: string, raw: unknown): Promise<RelayAnswer> {
     const started = Date.now();
-    // The only operation outside a turn. No part of a command comes
-    // from this socket, including the project and the ref.
-    if (raw && typeof raw === 'object' && Object.hasOwn(raw, 'gitProbe')) {
-      if (Object.keys(raw).length !== 1 || Reflect.get(raw, 'gitProbe') !== 1) {
-        this.log({ host, started, outcome: 'refused=invalid probe' });
-        return { refused: 'invalid probe' };
-      }
-      const ok = await this.gitProbe();
-      this.log({
-        host,
-        started,
-        outcome: ok ? 'git probe ok' : 'git probe failed',
-      });
-      return {
-        exit: ok ? 0 : 1,
-        stdout: '',
-        stderr: ok ? '' : 'git probe failed',
-      };
-    }
     const request = readRequest(raw);
     if (typeof request === 'string') {
       this.log({
@@ -740,9 +901,7 @@ export class Relay {
       throw error;
     } finally {
       rmSync(dir, { recursive: true, force: true });
-      const left = (this.running.get(record.id) ?? 1) - 1;
-      if (left > 0) this.running.set(record.id, left);
-      else this.running.delete(record.id);
+      this.finished(record.id);
     }
   }
 

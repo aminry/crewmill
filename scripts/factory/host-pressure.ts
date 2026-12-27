@@ -3,6 +3,14 @@ import { PRODUCT_DIR } from './project-bootstrap.ts';
 import { hostDefaults } from './project-operations.ts';
 import { TASK_PROJECT } from './project.ts';
 
+export function diskWarning(free: number | null) {
+  const floor = TASK_PROJECT.minFreeDiskPct ?? hostDefaults.minFreeDiskPct;
+  if (free === null || !Number.isFinite(free) || free > floor + 5) return [];
+  return [
+    `ACTION disk-low factory:disk floor-${floor}% ${free.toFixed(2)}% free, additional builder starts pause at ${floor}%`,
+  ];
+}
+
 export function hostHold(reading = hostReadings(PRODUCT_DIR)): string | null {
   const { cpu, memory, free, pressure } = reading;
   const { maxCpuLoadPct, maxMemoryUsedPct, minFreeDiskPct } = {

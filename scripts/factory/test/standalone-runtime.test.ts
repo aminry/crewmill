@@ -7,6 +7,7 @@ import type { Call as RemoteCall } from '../runtime/standalone/ssh.ts';
 // stand-in `claude` that answers in Claude Code's stream-json shape and writes
 // down every call it gets.
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
   chmodSync,
   existsSync,
@@ -17,6 +18,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  watch,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -354,7 +356,9 @@ describe('the standalone runtime', () => {
     expect(t.lines).toEqual([]);
   });
 
-  test('the interface’s start on a new local workspace, default send, resume, wait and describe', async () => {
+  test('the interface’s start on a new local workspace, default send, resume, wait and describe', async ({
+    signal,
+  }) => {
     const t = setup();
     const runtime = t.runtime();
     // `wait` blocks its process, as a factory command's does: the supervisor
@@ -405,6 +409,17 @@ describe('the standalone runtime', () => {
       });
       runtime.send(started.id!, 'SLEEP', 'queue');
       expect(() => runtime.wait(started.id!, 1)).toThrow(/still has a turn/);
+      // The wait can time out with SLEEP still queued. Archive a running
+      // turn here and force the mid-spawn ordering in its own test below.
+      const waitForChange = async (folder: string, done: () => boolean) => {
+        const changes = watch(join(t.home, folder), { signal });
+        try {
+          while (!done()) await once(changes, 'change', { signal });
+        } finally {
+          changes.close();
+        }
+      };
+      await waitForChange('sessions', () => !!t.store.read(started.id!).turn);
       runtime.archive(started.id!, { force: true });
       expect(runtime.resume(started.id!, 'again')).toMatchObject({
         delivered: false,
@@ -413,12 +428,10 @@ describe('the standalone runtime', () => {
       expect(() => runtime.wait(started.id!, 0)).toThrow(/invalid timeout/);
       // The supervisor stops the archived session's turn before it goes, and
       // settles its workspace just after the turn's end is recorded (issue 201).
-      const deadline = Date.now() + 20_000;
-      while (
-        (t.store.read(started.id!).turn || runtime.workspace.list().length) &&
-        Date.now() < deadline
-      )
-        await sleep(50);
+      await waitForChange(
+        'workspaces',
+        () => runtime.workspace.list().length === 0,
+      );
       expect(t.store.read(started.id!).turn).toBeUndefined();
       // The local workspace opened with the session goes with it; its folder stays.
       expect(runtime.workspace.list()).toEqual([]);
@@ -1328,6 +1341,44 @@ describe('the standalone runtime', () => {
     );
     await until(supervisor, () =>
       [builder, other, lead].every((id) => t.store.read(id).status === 'idle'),
+    );
+  });
+
+  test('an archive between spawn and recording the pid stops the CLI on the next tick', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: { folder: t.work },
+      prompt: 'SLEEP',
+    }).id!;
+    const supervisor = t.supervisor();
+    const update = supervisor.store.update;
+    vi.spyOn(supervisor.store, 'update').mockImplementationOnce(
+      (session, change) => {
+        runtime.archive(id, { force: true });
+        // Both reads let the old wait finish before this write published
+        // the PID between the wait and the assertion (issue 523).
+        expect(t.store.read(id).turn).toBeUndefined();
+        expect(runtime.workspace.list()).toEqual([]);
+        expect(existsSync(t.work)).toBe(true);
+        return update(session, change);
+      },
+    );
+    supervisor.tick();
+    const turn = t.store.read(id).turn!;
+    expect(alive(turn.pid)).toBe(true);
+    expect(turn.stopping).toBeUndefined();
+    expect(t.store.read(id).status).toBe('archived');
+    supervisor.tick();
+    expect(t.store.read(id).turn?.stopping?.why).toBe('archived');
+    // The command line disappears on exit, but kill(pid, 0) can still see
+    // the child until Node reaps it on a later event loop turn.
+    await until(supervisor, () => !t.store.read(id).turn && !alive(turn.pid));
+    expect(alive(turn.pid)).toBe(false);
+    expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
+      /turn 1 started \(pid \d+\)\n.*turn 1: archived, SIGTERM/,
     );
   });
 

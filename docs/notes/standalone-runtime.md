@@ -102,7 +102,7 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 - An unprivileged scratch sshd can authenticate the forced command and still refuse a remote Unix socket forward.
   Check the server's ability to forward before troubleshooting the Git login.
   The relay and Git checks use the same socket the clients use.
-  The Git health check is a fixed installation-side HEAD lookup until the session Git helper lands.
+  The command uses the installed Git remote helper with a host and project grant for HEAD only, passed to the forced command through standard input.
 - For a release rehearsal, start one long turn on a scratch runner, send the new archive, check exit 75 and the same live PID by polling, end the turn and retry.
   The idle check in the daemon is serialized with launches.
   Keep that check immediately before installing the replacement job, even when an earlier preflight saw an idle host.

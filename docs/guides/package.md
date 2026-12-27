@@ -96,9 +96,10 @@ For the first publication, follow the [owner checklist](#owner-checklist-for-the
 
 ### Owner checklist for the first publication
 
-After the `v0.1.0` rehearsal passes, keep `PUBLISH_RELEASE` unset until the owner completes these steps.
+After the `v0.1.1` rehearsal passes, keep `PUBLISH_RELEASE` unset until the owner completes these steps.
 
-1. Sign in to the public npm registry with npm 11.12 or later and confirm the account with `npm whoami`.
+1. Turn on two-factor authentication for the npm account, since npm refuses to publish or to add a trusted publisher without it.
+   Then sign in to the public npm registry with `npm login` and confirm the account with `npm whoami`.
    In a new empty directory outside the checkout, create the two placeholder files and check that `npm pack --dry-run` lists only those files.
 
    ```sh
@@ -112,19 +113,20 @@ After the `v0.1.0` rehearsal passes, keep `PUBLISH_RELEASE` unset until the owne
    # Crewmill
 
    This placeholder reserves the package name for trusted publishing.
-   The first usable release, 0.1.0, will follow.
+   The first usable release, 0.1.1, will follow.
    EOF
    npm pack --dry-run
    ```
 
 2. Publish the placeholder under the `bootstrap` tag so npm can register the trusted publisher.
+   `npm trust` needs npm 11.15 or later, which `npx` runs without changing the installed npm.
    Verify the repository, workflow and environment with `npm trust list`, then deprecate only the placeholder.
 
    ```sh
    npm publish --access public --tag bootstrap
-   npm trust github crewmill --file release.yml --repo aminry/crewmill --env release
-   npm trust list crewmill
-   npm deprecate crewmill@0.0.1-bootstrap.0 "Placeholder for trusted publishing. Use crewmill 0.1.0 once released."
+   npx -y npm@^11.15.0 trust github crewmill --file release.yml --repo aminry/crewmill --env release --allow-publish
+   npx -y npm@^11.15.0 trust list crewmill
+   npm deprecate crewmill@0.0.1-bootstrap.0 "Placeholder for trusted publishing. Use crewmill 0.1.1 once released."
    ```
 
 3. Create a fine-grained GitHub token limited to `aminry/homebrew-crewmill` with Contents read and write.
@@ -132,5 +134,5 @@ After the `v0.1.0` rehearsal passes, keep `PUBLISH_RELEASE` unset until the owne
    Tell the lead when both npm trust and the environment secret are ready.
 
 The lead then enables `PUBLISH_RELEASE` and publishes the stable GitHub release for the rehearsed tag.
-After owner approval, the workflow publishes `crewmill@0.1.0` as `latest` with provenance and updates the tap.
+After owner approval, the workflow publishes `crewmill@0.1.1` as `latest` with provenance and updates the tap.
 Compare the SHA-256 of the registry tarball with the rehearsal formula before checking both installs.

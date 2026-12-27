@@ -1,8 +1,14 @@
 import { drainRunners, upgradeMessage } from '../relay/upgrade.ts';
-import { chmodSync } from 'node:fs';
+import { readProbeHead } from '../runner-health.ts';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import { commitOperations, operationsPath } from '../project-operations.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
   existsSync,
+  symlinkSync,
+  utimesSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -11,8 +17,12 @@ import {
 } from 'node:fs';
 import { createConnection, createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { exampleProjectCheckout } from '../../testing/example-project.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { standIn } from '../../testing/stand-in.ts';
+import { issueGitProbe, permitsHead } from '../relay/git-probe.ts';
+import { relayClients } from '../runner-daemon.ts';
 import { runClient } from '../relay/client.ts';
 import { HostLinks, sshLink, type OpenLink } from '../relay/link.ts';
 import {
@@ -84,78 +94,6 @@ if (wait) {
 } else finish();
 `;
 
-test('the diagnostic has no arguments, credentials, environment, repository or ref from a runner', async () => {
-  const home = testTempDir('probe-');
-  const relay = new Relay({ home, say: () => {} });
-  for (const extra of [
-    { args: [] },
-    { repo: 'other' },
-    { env: {} },
-    { ref: 'HEAD' },
-    { token: 'example' },
-    { command: 'git' },
-    { environment: {} },
-    { gitProbe: 2 },
-  ]) {
-    expect(await relay.handle('build', { gitProbe: 1, ...extra })).toEqual({
-      refused: 'invalid probe',
-    });
-  }
-  const log = readFileSync(join(home, 'relay.log'), 'utf8');
-  expect(log.split('refused=invalid probe')).toHaveLength(9);
-  expect(log).not.toContain('example');
-  expect(await relay.handle('build', { gitProbe: 1 })).toEqual({
-    exit: 1,
-    stdout: '',
-    stderr: 'git probe failed',
-  });
-});
-
-test('an enabled project supplies the fixed Git check, bounded and shared without reporting even HEAD', async () => {
-  const home = testTempDir('git-probe-');
-  writeFileSync(
-    join(home, 'projects.json'),
-    JSON.stringify({
-      version: 1,
-      projects: [
-        { id: 'checkout', repo: 'owner/checkout', home: '.', enabled: true },
-      ],
-    }),
-  );
-  const git = join(home, 'git');
-  const calls = join(home, 'calls');
-  writeFileSync(
-    git,
-    `#!/bin/sh
-echo "$@" >> calls
-if test -f large; then
-  printf '%0300d' 0
-fi
-printf '%040d\tHEAD\n' 1
-`,
-  );
-  chmodSync(git, 0o700);
-  const relay = new Relay({ home, say: () => {}, env: { PATH: home } });
-  const request = { gitProbe: 1 };
-  const ok = { exit: 0, stdout: '', stderr: '' };
-  expect(
-    await Promise.all([relay.handle('x', request), relay.handle('x', request)]),
-  ).toEqual([ok, ok]);
-  expect(readFileSync(calls, 'utf8')).toBe(
-    'ls-remote https://github.com/owner/checkout.git HEAD\n',
-  );
-  writeFileSync(join(home, 'large'), '1');
-  expect(await relay.handle('x', request)).toEqual(ok);
-  const fresh = new Relay({ home, say: () => {}, env: { PATH: home } });
-  expect(await fresh.handle('x', request)).toEqual({
-    exit: 1,
-    stdout: '',
-    stderr: 'git probe failed',
-  });
-  expect(readFileSync(join(home, 'relay.log'), 'utf8')).toContain(
-    'git probe ok',
-  );
-});
 const relays: Relay[] = [];
 afterEach(async () => {
   await Promise.all(relays.splice(0).map((relay) => relay.drain()));
@@ -316,6 +254,659 @@ function setup(
     says,
   };
 }
+
+async function gitFixture(timeoutMs = 20_000) {
+  const t = setup({ timeoutMs, graceMs: 300 });
+  const trace = join(t.home, 'git-events');
+  t.env.GIT_TRACE2_EVENT = trace;
+  const relay = t.make();
+  await relay.serve([hostConfig('b1')]);
+  const runner = join(t.root, 'runner');
+  relayClients(runner, 'default');
+  symlinkSync(relaySocket(t.home, 'b1'), join(runner, 'relay.sock'));
+  const checkout = exampleProjectCheckout(join(t.home, 'product'));
+  const upstream = join(t.root, 'origin.git');
+  const local = (cwd: string, ...args: string[]) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  local(t.root, 'clone', '--quiet', '--bare', checkout, upstream);
+  local(checkout, 'remote', 'add', 'origin', upstream);
+  local(checkout, 'push', '--quiet', 'origin', 'HEAD:refs/pull/7/head');
+  const remote = join(runner, 'checkout');
+  const git = async (who: string, ...args: string[]) =>
+    (
+      await promisify(execFile)('git', args, {
+        cwd: runner,
+        env: {
+          ...t.env,
+          PATH: join(runner, 'bin') + ':' + process.env.PATH,
+          CREWMILL_RELAY_TOKEN: who,
+        },
+        timeout: 20000,
+      })
+    ).stdout.trim();
+  return { t, checkout, upstream, local, remote, git, trace, runner, relay };
+}
+
+test('the helper retries an explicit drain after its header and stops on refusal', async () => {
+  const home = realpathSync(testTempDir('g-'));
+  relayClients(home, 'default');
+  let count = 0;
+  const sock = join(home, 'relay.sock');
+  const server = createServer((client) => {
+    client.write(JSON.stringify({ relay: RELAY_PROTOCOL, ready: true }) + '\n');
+    client.once('data', () =>
+      client.end(
+        JSON.stringify(
+          ++count === 1 ? { draining: true } : { refused: 'wrong host' },
+        ) + '\n',
+      ),
+    );
+  });
+  await new Promise<void>((done) => server.listen(sock, done));
+  try {
+    await expect(
+      promisify(execFile)('git', ['ls-remote', 'crewmill::factory', 'HEAD'], {
+        cwd: home,
+        env: {
+          HOME: home,
+          PATH: join(home, 'bin') + ':' + process.env.PATH,
+          CREWMILL_RELAY_TOKEN: randomBytes(32).toString('base64url'),
+        },
+        timeout: 10000,
+      }),
+    ).rejects.toThrow('wrong host');
+    expect(count).toBe(2);
+  } finally {
+    server.close();
+  }
+});
+
+test('a turn ending between receive-pack advertisement and the update revokes the push', async () => {
+  const { t, git, remote, upstream, local } = await gitFixture();
+  const workspaceId = 'ws-123456789abc';
+  mkdirSync(join(t.home, 'workspaces'));
+  writeFileSync(
+    join(t.home, 'workspaces', workspaceId + '.json'),
+    JSON.stringify({ branch: 'topic', host: 'b1' }),
+  );
+  const { id, token } = t.session('b1', { workspaceId });
+  await git(token, 'clone', 'crewmill::factory', remote);
+  // pre-push runs after receive-pack advertises its refs.
+  standIn(
+    join(remote, '.git/hooks/pre-push'),
+    '#!/bin/sh\ntouch advertised\nwhile test ! -f proceed; do sleep 0.05; done\n',
+  );
+  const pushing = expect(
+    git(token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic'),
+  ).rejects.toThrow('turn no longer active');
+  try {
+    await vi.waitFor(
+      () => expect(existsSync(join(remote, 'advertised'))).toBe(true),
+      { timeout: 10000 },
+    );
+    t.store.update(id, (record) => {
+      const ended = { ...record };
+      delete ended.turn;
+      return { ...ended, status: 'idle' };
+    });
+  } finally {
+    writeFileSync(join(remote, 'proceed'), '');
+    await pushing;
+  }
+  expect(local(upstream, 'branch', '--list', 'topic')).toBe('');
+});
+
+test('a stalled receiver leaves other readers free and EOF and draining end the service', async () => {
+  const { t, runner, relay, git } = await gitFixture(6500);
+  const { token } = t.session('b1');
+  const open = async () => {
+    const client = spawn(
+      join(runner, 'bin', 'git-remote-crewmill'),
+      ['origin', 'factory'],
+      {
+        cwd: runner,
+        env: { ...t.env, CREWMILL_RELAY_TOKEN: token },
+      },
+    );
+    const exit = new Promise<void>((resolve) =>
+      client.once('close', () => resolve()),
+    );
+    client.stdin.on('error', () => {});
+    client.stdin.write('connect git-receive-pack\n');
+    let answer = '';
+    for await (const chunk of client.stdout.iterator({
+      destroyOnReturn: false,
+    })) {
+      answer += chunk.toString();
+      if (answer.endsWith('0000')) break;
+    }
+    expect(answer).toContain('refs/heads/main');
+    client.stdout.resume();
+    return { client, exit };
+  };
+  const one = await open();
+  try {
+    // The relay cannot clear a ref lock while this reader is still live.
+    const stale = join(t.home, 'relay/b1/factory.git/refs/heads/main.lock');
+    writeFileSync(stale, '');
+    const other = t.session('b1');
+    expect(
+      await git(other.token, 'ls-remote', 'crewmill::factory', 'HEAD'),
+    ).toContain('HEAD');
+    expect(existsSync(stale)).toBe(true);
+    one.client.stdin.end();
+    await one.exit;
+  } finally {
+    one.client.kill();
+  }
+  const idle = await open();
+  expect(
+    existsSync(join(t.home, 'relay/b1/factory.git/refs/heads/main.lock')),
+  ).toBe(false);
+  try {
+    await relay.drain();
+    await idle.exit;
+  } finally {
+    idle.client.kill();
+  }
+});
+
+test('a refresh prunes an old name before creating a nested branch in either direction', async () => {
+  const { t, git, local, checkout } = await gitFixture();
+  const { token } = t.session('b1');
+  const create = (branch: string) =>
+    local(checkout, 'push', '--quiet', 'origin', 'HEAD:refs/heads/' + branch);
+  const refs = () =>
+    git(token, 'ls-remote', 'crewmill::factory', 'refs/heads/feature*');
+  create('feature');
+  expect(await refs()).toContain('refs/heads/feature');
+  let old = 'feature';
+  for (const branch of ['feature/child', 'feature']) {
+    local(checkout, 'push', '--quiet', 'origin', ':refs/heads/' + old);
+    create(branch);
+    utimesSync(
+      join(t.home, 'relay/b1/factory.git/last-fetch'),
+      new Date(0),
+      new Date(0),
+    );
+    expect(await refs()).toBe(
+      local(checkout, 'rev-parse', 'HEAD') + '\trefs/heads/' + branch,
+    );
+    old = branch;
+  }
+});
+
+async function pushingFixture(deadline: number) {
+  const setup = await gitFixture(deadline);
+  const { t, git, remote } = setup;
+  const workspaceId = 'ws-123456789abc';
+  mkdirSync(join(t.home, 'workspaces'));
+  writeFileSync(
+    join(t.home, 'workspaces', workspaceId + '.json'),
+    JSON.stringify({ branch: 'topic', host: 'b1' }),
+  );
+  const { id, token } = t.session('b1', { workspaceId });
+  await git(token, 'clone', 'crewmill::factory', remote);
+  const push = () =>
+    git(token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic');
+  return { ...setup, id, push };
+}
+
+test('drain lets a quiet upstream receive finish after slow client tests', async () => {
+  const { push, local, remote, upstream, relay } = await pushingFixture(12000);
+  standIn(join(remote, '.git/hooks/pre-push'), '#!/bin/sh\nsleep 1\n');
+  standIn(
+    join(upstream, 'hooks/pre-receive'),
+    '#!/bin/sh\ntouch receiving\nsleep 4\n',
+  );
+  const pending = push();
+  await vi.waitFor(
+    () => expect(existsSync(join(upstream, 'receiving'))).toBe(true),
+    { timeout: 10000 },
+  );
+  await Promise.all([relay.drain(), pending]);
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
+});
+
+test('a slow pre-push hook can run until the same overall deadline as a pack', async () => {
+  const { push, local, remote, upstream } = await pushingFixture(9000);
+  standIn(join(remote, '.git/hooks/pre-push'), '#!/bin/sh\nsleep 3.5\n');
+  await push();
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
+});
+
+test('overall timeout during the upstream push reports the uncertainty and the safe next read', async () => {
+  const { push, upstream } = await pushingFixture(6500);
+  standIn(
+    join(upstream, 'hooks/pre-receive'),
+    "#!/bin/sh\ntrap '' TERM\necho $$ > receiving\nsleep 12\n",
+  );
+  await expect(push()).rejects.toThrow(
+    'read the remote ref before pushing again',
+  );
+  const hook = Number(readFileSync(join(upstream, 'receiving'), 'utf8'));
+  expect(hook).toBeGreaterThan(1);
+  await vi.waitFor(() => expect(() => process.kill(hook, 0)).toThrow(/ESRCH/), {
+    timeout: 3000,
+  });
+});
+
+test('an unreadable session at the hook refuses the push without installation paths or a stack', async () => {
+  const { push, local, t, id, remote, upstream } = await pushingFixture(12000);
+  standIn(
+    join(remote, '.git/hooks/pre-push'),
+    '#!/bin/sh\ntouch advertised\nwhile test ! -f proceed; do sleep 0.05; done\n',
+  );
+  const pushing = push().catch((error: { stderr: string }) => error.stderr);
+  try {
+    await vi.waitFor(
+      () => expect(existsSync(join(remote, 'advertised'))).toBe(true),
+      { timeout: 10000 },
+    );
+    writeFileSync(join(t.home, 'sessions', id + '.json'), '{');
+  } finally {
+    writeFileSync(join(remote, 'proceed'), '');
+  }
+  const error = await pushing;
+  expect(error).toContain('policy failed');
+  expect(error).not.toContain(t.home);
+  expect(error).not.toMatch(/at .*\.ts:|Error:|node:internal/);
+  expect(local(upstream, 'branch', '--list', 'topic')).toBe('');
+});
+
+test('a service PID reused by another user cannot block the next fetch', async () => {
+  const { t, git } = await gitFixture();
+  const { token } = t.session('b1');
+  const users = join(t.home, 'relay/b1/factory.git/services');
+  mkdirSync(users, { recursive: true });
+  const stale = join(users, '2000000000');
+  writeFileSync(stale, '');
+  // Simulate the kernel response without probing another user's processes.
+  const preload = join(t.home, 'group.mjs');
+  writeFileSync(
+    preload,
+    `const signal=process.kill;
+ process.kill=(pid,sig)=>{
+   if(pid===-2000000000 && sig===0) throw Object.assign(Error('permission denied'),{code:'EPERM'});
+   return signal(pid,sig);
+ };`,
+  );
+  t.env.NODE_OPTIONS = '--import=' + pathToFileURL(preload).href;
+  expect(await git(token, 'ls-remote', 'crewmill::factory', 'HEAD')).toContain(
+    'HEAD',
+  );
+  expect(existsSync(stale)).toBe(false);
+});
+
+test('a registered project applies seats added at the installation root to Git pushes', async () => {
+  const { t, local, git, remote, upstream } = await gitFixture();
+  const project = 'projects/alpha';
+  local(t.home, 'clone', '--quiet', upstream, join(t.home, project, 'product'));
+  writeFileSync(
+    join(t.home, 'projects.json'),
+    JSON.stringify({
+      version: 1,
+      projects: [
+        { id: 'alpha', home: project, repo: 'acme/shop', enabled: true },
+      ],
+    }),
+  );
+  commitOperations(operationsPath(t.home, 'acme/shop'), {
+    addBuilderSeats: [
+      { role: 'builder-c', key: 'builderC', row: 'Builder C', label: 'web' },
+    ],
+  });
+  const workspaceId = 'ws-123456789abc';
+  mkdirSync(join(t.home, 'workspaces'));
+  writeFileSync(
+    join(t.home, 'workspaces', workspaceId + '.json'),
+    JSON.stringify({ branch: 'topic', host: 'b1' }),
+  );
+  const { token } = t.session('b1', {
+    workspaceId,
+    role: 'builder-c',
+    env: { FACTORY_PROJECT_ID: 'alpha', FACTORY_AGENT_ROLE: 'builder-c' },
+  });
+  await git(token, 'clone', 'crewmill::alpha', remote);
+  await git(token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic');
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
+});
+
+test('the product can prune a parent after a relay refresh without breaking pack traversal', async () => {
+  const { t, git, checkout, local, remote } = await gitFixture();
+  const { token } = t.session('b1');
+  const commit = (parent: string) =>
+    local(
+      checkout,
+      '-c',
+      'user.name=Builder',
+      '-c',
+      'user.email=builder@example.org',
+      'commit-tree',
+      'HEAD^{tree}',
+      '-p',
+      parent,
+      '-m',
+      'pull',
+    );
+  const parent = commit('HEAD');
+  const publish = (hash: string) =>
+    local(checkout, 'push', '--quiet', 'origin', hash + ':refs/pull/7/head');
+  publish(parent);
+  await git(token, 'ls-remote', 'crewmill::factory', 'HEAD');
+  const child = commit(parent);
+  publish(child);
+  utimesSync(
+    join(t.home, 'relay/b1/factory.git/last-fetch'),
+    new Date(0),
+    new Date(0),
+  );
+  await git(token, 'ls-remote', 'crewmill::factory', 'HEAD');
+  local(checkout, 'gc', '--prune=now');
+  expect(() => local(checkout, 'cat-file', '-e', parent)).toThrow();
+  local(t.root, 'init', '--quiet', remote);
+  await git(
+    token,
+    '-C',
+    remote,
+    'fetch',
+    'crewmill::factory',
+    'refs/pull/7/head',
+  );
+  expect(local(remote, 'rev-parse', 'FETCH_HEAD^')).toBe(parent);
+});
+
+test('reports an upstream refresh error without disclosing the installation path', async () => {
+  const { t, git, local, checkout } = await gitFixture();
+  const { token } = t.session('b1');
+  local(
+    checkout,
+    'remote',
+    'set-url',
+    'origin',
+    join(t.root, 'inaccessible.git'),
+  );
+  await expect(
+    git(token, 'ls-remote', 'crewmill::factory', 'HEAD'),
+  ).rejects.toThrow('upstream refresh failed');
+  expect(t.log().join('\n')).toContain('upstream refresh failed');
+  expect(t.log().join('\n')).not.toContain('inaccessible.git');
+});
+
+test('hosts check through the installed helper returns only relay and HEAD status, and a real fetch cannot obtain objects', async () => {
+  const { t, runner, git } = await gitFixture();
+  const token = issueGitProbe(t.home, 'b1', 'factory');
+  expect(await readProbeHead(runner, { project: 'factory', token })).toEqual({
+    relay: true,
+    gitProbe: true,
+  });
+  expect(t.log().join('\n')).not.toContain(token);
+  const dest = join(runner, 'work');
+  execFileSync('git', ['init', '--quiet', dest]);
+  await expect(
+    git(token, '-C', dest, 'fetch', 'crewmill::factory', 'HEAD'),
+  ).rejects.toThrow();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60001);
+  try {
+    await expect(
+      git(token, 'ls-remote', 'crewmill::factory', 'HEAD'),
+    ).rejects.toThrow(/running turn/);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('a host probe reads only HEAD through the installed helper without a running turn', async () => {
+  const { t, checkout, local, git, remote } = await gitFixture();
+  const token = issueGitProbe(t.home, 'b1', 'factory');
+  expect(await git(token, 'ls-remote', 'crewmill::factory', 'HEAD')).toBe(
+    local(checkout, 'rev-parse', 'HEAD') + '\tHEAD',
+  );
+  expect(await git(token, 'ls-remote', 'crewmill::factory')).toBe(
+    local(checkout, 'rev-parse', 'HEAD') + '\tHEAD',
+  );
+  await expect(
+    git(token, 'clone', 'crewmill::factory', remote),
+  ).rejects.toThrow();
+  await expect(
+    git(
+      token,
+      '-C',
+      checkout,
+      'push',
+      'crewmill::factory',
+      'HEAD:refs/heads/probe',
+    ),
+  ).rejects.toThrow('only read HEAD');
+  await expect(
+    git(token, 'ls-remote', 'crewmill::another', 'HEAD'),
+  ).rejects.toThrow('running turn');
+  expect(permitsHead(t.home, 'b2', 'factory', token)).toBe(false);
+  expect(await t.client('b1', token, 'gh', ['pr', 'view', '4'])).toMatchObject({
+    code: EXIT_REFUSED,
+  });
+  expect(permitsHead(t.home, 'b1', 'factory', token)).toBe(true);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60001);
+  try {
+    expect(permitsHead(t.home, 'b1', 'factory', token)).toBe(false);
+  } finally {
+    clock.mockRestore();
+  }
+  expect(existsSync(join(t.home, 'relay', 'b1', 'factory.git'))).toBe(false);
+  expect(t.log().join('\n')).not.toContain(token);
+});
+
+test('git refreshes once under concurrent reads and caches the advertisement for 30 seconds', async () => {
+  const { t, git, trace } = await gitFixture();
+  const { token } = t.session('b1');
+  const run = (...args: string[]) => git(token, ...args);
+  await run('ls-remote', 'crewmill::factory', 'HEAD');
+  const stamp = join(t.home, 'relay/b1/factory.git/last-fetch');
+  const first = statSync(stamp).mtimeMs;
+  await run('ls-remote', 'crewmill::factory', 'HEAD');
+  expect(statSync(stamp).mtimeMs).toBe(first);
+  utimesSync(stamp, new Date(0), new Date(0));
+  await Promise.all([
+    run('ls-remote', 'crewmill::factory', 'HEAD'),
+    run('ls-remote', 'crewmill::factory', 'HEAD'),
+  ]);
+  expect(statSync(stamp).mtimeMs).toBeGreaterThan(first);
+  const fetches = readFileSync(trace, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+    .filter((event) => event.event === 'cmd_name' && event.name === 'fetch');
+  expect(fetches).toHaveLength(2);
+});
+
+test('real git clients clone, fetch pull heads and push through the host socket under branch and upstream policy', async () => {
+  const { t, checkout, upstream, local, remote, git } = await gitFixture();
+  const adopted = 'refs/heads/backend-b/adopted';
+  local(checkout, 'push', '--quiet', 'origin', 'HEAD:' + adopted);
+  const workspaceId = 'ws-123456789abc';
+  mkdirSync(join(t.home, 'workspaces'));
+  writeFileSync(
+    join(t.home, 'workspaces', workspaceId + '.json'),
+    JSON.stringify({ branch: 'topic', host: 'b1', isolation: 'worktree' }),
+  );
+  const { token, id } = t.session('b1', { workspaceId });
+  const review = t.session('b1', { workspaceId, labels: { review: 'g5' } });
+  await expect(
+    git(token, 'ls-remote', 'crewmill::other', 'HEAD'),
+  ).rejects.toThrow('session project');
+  await git(token, 'clone', 'crewmill::factory', remote);
+  expect(local(remote, 'remote', 'get-url', 'origin')).toBe(
+    'crewmill::factory',
+  );
+  const run = (...args: string[]) => git(token, '-C', remote, ...args);
+  await run('fetch', 'origin', 'refs/pull/7/head');
+  expect(local(remote, 'rev-parse', 'FETCH_HEAD')).toBe(
+    local(checkout, 'rev-parse', 'HEAD'),
+  );
+  await run('switch', '-c', 'topic');
+  await run(
+    '-c',
+    'user.name=Builder',
+    '-c',
+    'user.email=builder@example.org',
+    'commit',
+    '--allow-empty',
+    '-m',
+    'work',
+  );
+  await expect(
+    git(review.token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic'),
+  ).rejects.toThrow('only builders');
+  const lead = t.session('b1', {
+    workspaceId,
+    role: 'lead',
+    env: { FACTORY_AGENT_ROLE: 'lead' },
+  });
+  await expect(
+    git(lead.token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic'),
+  ).rejects.toThrow('only builders');
+  await expect(run('push', 'origin', 'HEAD:refs/tags/new')).rejects.toThrow(
+    'only branches',
+  );
+  await expect(run('push', 'origin', 'HEAD:refs/heads/other')).rejects.toThrow(
+    'workspace branch',
+  );
+  const path = join(t.home, 'workspaces', workspaceId + '.json');
+  const original = readFileSync(path, 'utf8');
+  writeFileSync(
+    path,
+    JSON.stringify({ ...JSON.parse(original), branch: 'main' }),
+  );
+  await expect(run('push', 'origin', 'HEAD:refs/heads/main')).rejects.toThrow(
+    'base branch',
+  );
+  writeFileSync(path, original);
+  await run('push', 'origin', 'HEAD:refs/heads/topic');
+  expect(local(upstream, 'rev-parse', 'refs/heads/topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
+  await expect(run('push', 'origin', ':refs/heads/topic')).rejects.toThrow(
+    'deletion',
+  );
+  // A session inherits only its own active claims in this project's event log.
+  const by = 'backend-a:' + id.slice(0, 8);
+  const utc = (at: number) => new Date(at).toISOString().slice(0, 19) + 'Z';
+  const now = utc(Date.now());
+  const event = (
+    by: string,
+    subject: string,
+    fields: Record<string, unknown>,
+    state?: string,
+  ) => JSON.stringify({ v: 1, ts: now, by, subject, op: 'set', fields, state });
+  const pull = (
+    n: number,
+    branch: string,
+    fork: boolean,
+    owner?: string,
+    owner_role?: string,
+  ) =>
+    event(
+      'collector:github',
+      'pr:' + n,
+      { branch, foreign_head: fork, refs: ['issue:7'], owner, owner_role },
+      'draft',
+    );
+  writeFileSync(
+    join(t.home, 'events.jsonl'),
+    [
+      event('collector:backlog', 'issue:7', {}, 'open'),
+      event(by, 'issue:7', {
+        claimed_by: by,
+        claimed_at: now,
+        claim_until: utc(Date.now() + 3600000),
+      }),
+      pull(1, 'backend-b/fork', true),
+      pull(2, 'backend-b/adopted', false, undefined, 'backend-a'),
+      pull(4, 'backend-b/other-role', false, undefined, 'backend-b'),
+      pull(3, 'backend-b/owned', false, review.id),
+      '',
+    ].join('\n'),
+  );
+  await expect(
+    run('push', 'origin', 'HEAD:refs/heads/backend-b/fork'),
+  ).rejects.toThrow('claimed same-repository');
+  await expect(
+    git(
+      t.session('b1').token,
+      '-C',
+      remote,
+      'push',
+      'origin',
+      'HEAD:refs/heads/backend-b/adopted',
+    ),
+  ).rejects.toThrow('claimed same-repository');
+  await expect(
+    run('push', 'origin', 'HEAD:refs/heads/backend-b/owned'),
+  ).rejects.toThrow('claimed same-repository');
+  await expect(
+    run('push', 'origin', 'HEAD:refs/heads/backend-b/other-role'),
+  ).rejects.toThrow('claimed same-repository');
+  await expect(
+    git(
+      review.token,
+      '-C',
+      remote,
+      'push',
+      'origin',
+      'HEAD:refs/heads/backend-b/adopted',
+    ),
+  ).rejects.toThrow('only builders');
+  await run('push', 'origin', 'HEAD:refs/heads/backend-b/adopted');
+  expect(local(upstream, 'rev-parse', 'backend-b/adopted')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
+  await run(
+    '-c',
+    'user.name=Builder',
+    '-c',
+    'user.email=builder@example.org',
+    'commit',
+    '--allow-empty',
+    '-m',
+    'again',
+  );
+  local(
+    checkout,
+    'push',
+    '--quiet',
+    '--force',
+    'origin',
+    'HEAD:refs/heads/backend-b/adopted',
+  );
+  for (const flag of [[], ['--force']]) {
+    await expect(
+      run('push', ...flag, 'origin', 'HEAD:refs/heads/backend-b/adopted'),
+    ).rejects.toThrow('stale info');
+  }
+  expect(local(upstream, 'rev-parse', 'backend-b/adopted')).toBe(
+    local(checkout, 'rev-parse', 'HEAD'),
+  );
+  standIn(
+    join(upstream, 'hooks/pre-receive'),
+    '#!/bin/sh\necho upstream-denial >&2\nexit 1\n',
+  );
+  await expect(run('push', 'origin', 'HEAD:refs/heads/topic')).rejects.toThrow(
+    'upstream-denial',
+  );
+  expect(
+    local(
+      join(t.home, 'relay/b1/factory.git'),
+      'rev-parse',
+      'refs/heads/topic',
+    ),
+  ).toBe(local(upstream, 'rev-parse', 'refs/heads/topic'));
+}, 90000);
 
 describe('the command relay', () => {
   test('serves a socket per host and runs a request only for a turn running on that host, by its token', async () => {

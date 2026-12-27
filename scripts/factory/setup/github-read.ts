@@ -171,7 +171,7 @@ export function checkProjectText(
   base: string,
   unknownFields: UnknownFields = 'reject',
 ):
-  | { config: ProjectFile; ignored: string[]; error: null }
+  | { config: ProjectFile; ignored: string[]; warnings: string[]; error: null }
   | { config: null; error: string } {
   if (Buffer.byteLength(text) > MAX_PROJECT_FILE_BYTES)
     return { config: null, error: 'exceeds 256 KiB' };
@@ -186,8 +186,13 @@ export function checkProjectText(
   }
   let config: ProjectFile;
   let ignored: string[];
+  let warnings: string[];
   try {
-    ({ config, ignored } = checkProjectData(parsed, base, unknownFields));
+    ({ config, ignored, warnings } = checkProjectData(
+      parsed,
+      base,
+      unknownFields,
+    ));
   } catch (error) {
     return { config: null, error: (error as Error).message };
   }
@@ -196,5 +201,5 @@ export function checkProjectText(
       config: null,
       error: `project.product.repo (${config.product.repo}) does not match ${repo}`,
     };
-  return { config, ignored, error: null };
+  return { config, ignored, warnings, error: null };
 }

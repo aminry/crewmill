@@ -14,6 +14,7 @@
  * release changes, the server exits cleanly and launchd (KeepAlive) starts it
  * again on the new code.
  */
+import { keepRelease } from '../release-lock.ts';
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -39,6 +40,7 @@ import {
 
 const here = import.meta.dirname;
 const root = resolve(here, '../../..');
+keepRelease(root);
 
 const config = loadConfig();
 const fixed = process.env.FACTORY_DASHBOARD_NOW
@@ -165,6 +167,7 @@ try {
 // The app is bundled from its sources before the first request.
 const bundle = await bundleUi();
 const dashboard = createDashboard({
+  background: true,
   bundle,
   alerts,
   projects,

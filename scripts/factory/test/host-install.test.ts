@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { permitsHead } from '../relay/git-probe.ts';
 import { spawnSync } from 'node:child_process';
 import {
   installHost,
@@ -412,4 +413,44 @@ test('the update child maps a post-transfer idle race to busy status, even after
   expect(upgradeMessage(host.name, code)).toContain('deferred');
   expect(readFileSync(receipt(home, host), 'utf8')).toBe('prior');
   expect(updateDue(home, host, releaseId())).toBe(true);
+});
+
+test('SSH carries the host and project grant only on stdin, with the first enabled destination or the single-checkout fallback', () => {
+  const { home, check } = machine();
+  trust(home, host, scan(host).fingerprint);
+  const inspect = (id: string) => {
+    ssh.mockClear();
+    const result = check();
+    expect(result.ok).toBe(true);
+    const call = ssh.mock.calls.find(
+      ([program, args]) =>
+        program === 'ssh' && args.at(-1)?.startsWith('crewmill-runner check '),
+    );
+    expect(call).toBeDefined();
+    const [, args, options] = call!;
+    const grant = JSON.parse(options.input.toString());
+    expect(Object.keys(grant).sort()).toEqual(['project', 'token']);
+    expect(grant.project).toBe(id);
+    expect(permitsHead(home, host.name, id, grant.token)).toBe(true);
+    expect(permitsHead(home, 'other', id, grant.token)).toBe(false);
+    expect(args.join(' ').includes(grant.token)).toBe(false);
+    expect(JSON.stringify(result).includes(grant.token)).toBe(false);
+  };
+  inspect('factory');
+  writeFileSync(
+    join(home, 'projects.json'),
+    JSON.stringify({
+      version: 1,
+      projects: [
+        {
+          id: 'disabled',
+          repo: 'owner/disabled',
+          home: 'projects/disabled',
+          enabled: false,
+        },
+        { id: 'enabled', repo: 'owner/enabled', home: '.', enabled: true },
+      ],
+    }),
+  );
+  inspect('enabled');
 });

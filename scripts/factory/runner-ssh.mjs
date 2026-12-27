@@ -84,7 +84,10 @@ if (op === 'call' && arg === undefined && encoded === undefined) {
   process.exit(result.status ?? 1);
 }
 if (op === 'check' && arg && encoded === undefined && /^[a-z,]+$/.test(arg)) {
-  const result = node(current, 'check', arg.split(','));
+  // Forward the short-lived Git grant only on standard input.
+  const result = node(current, 'check', arg.split(','), {
+    stdio: ['inherit', 'pipe', 'ignore'],
+  });
   if (result.status === 0) process.stdout.write(result.stdout);
   process.exit(result.status ?? 1);
 }

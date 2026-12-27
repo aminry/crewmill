@@ -15,10 +15,11 @@
  *
  * install.sh runs it at install and every 15 minutes under launchd.
  */
+import { keepRelease } from '../release-lock.ts';
 import { DEPLOYMENT_SETTINGS, PRODUCT } from '../project.ts';
 import { truthSourceLabel } from './src/format.ts';
 import { execFile, spawnSync } from 'node:child_process';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { collect } from '../collect.ts';
 import { actions } from '../collectors/actions.ts';
@@ -44,6 +45,7 @@ import {
   truthList,
 } from './src/truth.ts';
 
+keepRelease(resolve(import.meta.dirname, '../../..'));
 const exec = promisify(execFile);
 const repo = PRODUCT_DIR;
 const config = loadConfig();

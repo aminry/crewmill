@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { keepRelease } from './release-lock.ts';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -7,6 +8,7 @@ import { call, serve, privateHome, relayClients } from './runner-daemon.ts';
 import { localScheduler } from './platform/index.ts';
 import { realRunner } from './runner.ts';
 
+keepRelease(resolve(import.meta.dirname, '../..'));
 const [op, id] = process.argv.slice(2);
 if (!id || !/^[a-zA-Z0-9-]+$/.test(id))
   throw Error('expected installation name');
@@ -25,7 +27,14 @@ switch (op) {
   case 'check': {
     const { runnerHealth } = await import('./runner-health.ts');
     console.log(
-      JSON.stringify(await runnerHealth(home, id, process.argv.slice(4))),
+      JSON.stringify(
+        await runnerHealth(
+          home,
+          id,
+          process.argv.slice(4),
+          JSON.parse(readFileSync(0, 'utf8')),
+        ),
+      ),
     );
     break;
   }

@@ -464,12 +464,13 @@ export function statusLines(input: StatusInput): string[] {
 
   if (TASK_PROJECT.startWaves !== undefined) {
     const counts = new Map<string, number>();
-    for (const { state, fields } of of('issue')) {
+    for (const issue of of('issue')) {
+      const { fields } = issue;
       const { wave } = fields;
       if (
-        state !== 'open' ||
+        issue.state !== 'open' ||
         fields.backlog === false ||
-        issueAllowsTaskStart(fields)
+        issueAllowsTaskStart(state, issue)
       )
         continue;
       const label =
@@ -479,8 +480,12 @@ export function statusLines(input: StatusInput): string[] {
       counts.set(label, (counts.get(label) ?? 0) + 1);
     }
     const held = [...counts].sort(([a], [b]) => a.localeCompare(b));
+    const note =
+      TASK_PROJECT.startWaves.length === 0
+        ? '. Takeovers of open pull requests still start.'
+        : '';
     lines.push(
-      `Task start wave hold: ${held.map(([label, count]) => `${label} (${count})`).join(', ') || 'no open issues'}`,
+      `Task start wave hold: ${held.map(([label, count]) => `${label} (${count})`).join(', ') || 'no held issues'}${note}`,
     );
   }
 
