@@ -250,6 +250,11 @@ function Dialog({
   children: preact.ComponentChildren;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  // Whether the page still has it open: closing it from the page (`open`
+  // turning false) fires the dialog's own close event too, which must not
+  // close it a second time.
+  const shown = useRef(open);
+  shown.current = open;
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
@@ -261,10 +266,16 @@ function Dialog({
       ref={ref}
       class={className}
       aria-label={label}
-      onClose={onClose}
+      onClose={() => {
+        // Escape, or the page closing it; only the first counts.
+        if (shown.current) {
+          shown.current = false;
+          onClose();
+        }
+      }}
       onClick={(e) => {
         // A click on the backdrop lands on the dialog itself.
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) e.currentTarget.close();
       }}
     >
       {open ? children : null}
@@ -323,7 +334,8 @@ export function App({ boot }: { boot: Boot }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [theme, setTheme] = useState<Theme>(savedTheme);
   const main = useRef<HTMLElement>(null);
-  const keys = useRef<Set<string> | null>(null);
+  /** The items the open view showed, and which view that was. */
+  const keys = useRef<{ route: Route; shown: Set<string> } | null>(null);
 
   // The address changes the view; the browser's back and forward work.
   useEffect(() => {
@@ -384,10 +396,11 @@ export function App({ boot }: { boot: Boot }) {
       ),
     );
     const before = keys.current;
-    keys.current = now;
-    if (!before) return;
+    keys.current = { route, shown: now };
+    // A view just opened shows what it has; nothing in it is new.
+    if (!before || before.route !== route) return;
     for (const el of root.querySelectorAll<HTMLElement>('[data-key]')) {
-      if (before.has(el.dataset.key!)) continue;
+      if (before.shown.has(el.dataset.key!)) continue;
       el.classList.add('rise');
       setTimeout(() => el.classList.remove('rise'), 4000);
     }

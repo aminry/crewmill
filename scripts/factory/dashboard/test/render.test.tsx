@@ -831,7 +831,7 @@ describe('a plan without dates', () => {
     const { state } = tonight();
     delete state.subjects!['wave:2b']!.fields!.target;
     const html = gantt(state);
-    expect(html.match(/class="tip span"/g)).toHaveLength(2);
+    expect(html.match(/class="tip span[" ]/g)).toHaveLength(2);
     expect(html).toContain('No dates in the plan');
   });
 });
@@ -1100,7 +1100,7 @@ describe('what the live collector writes, on the page', () => {
   test('the Plan draws a running wave from its start to now, and says what it knows of the rest', () => {
     const html = views(live()).plan;
     // Waves 2a and 2b are running: a bar each. Wave 0 is done and its finish isn't recorded.
-    expect(html.match(/class="tip span"/g)).toHaveLength(2);
+    expect(html.match(/class="tip span[" ]/g)).toHaveLength(2);
     expect(html).toContain('Started Nov 24');
     expect(html).not.toContain('class="target"');
     // "Wave 2a: Core and accounts" splits like "Wave 2a · ...".

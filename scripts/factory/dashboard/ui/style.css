@@ -412,7 +412,14 @@ textarea::placeholder {
   background: var(--accent);
 }
 .tools .kbd {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
   font: 600 13px/1 var(--ui);
+}
+.tools .kbd svg {
+  width: 13px;
+  height: 13px;
 }
 .fresh {
   display: inline-flex;
@@ -1148,6 +1155,15 @@ h1 {
   pointer-events: none;
   z-index: 5;
 }
+.tip-start .tip-box {
+  left: 0;
+  transform: none;
+}
+.tip-end .tip-box {
+  left: auto;
+  right: 0;
+  transform: none;
+}
 .tip-box span:first-child {
   font-weight: 700;
 }
@@ -1186,10 +1202,14 @@ h1 {
 .key.now {
   border-left: 2px solid var(--red);
 }
-.key.done {
+.key.done,
+.key.finished {
   width: 12px;
   border-radius: 3px;
   background: var(--accent);
+}
+.key.finished {
+  background: var(--mint);
 }
 .epic-grid {
   display: grid;

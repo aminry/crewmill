@@ -58,17 +58,20 @@ export function Tip({
   lines,
   class: className,
   style,
+  align = 'center',
   children,
 }: {
   label: string;
   lines: string[];
   class?: string;
   style?: Record<string, string>;
+  /** Which edge of the bar the box lines up with, so it stays on screen. */
+  align?: 'start' | 'center' | 'end';
   children?: ComponentChildren;
 }) {
   return (
     <span
-      class={`tip${className ? ` ${className}` : ''}`}
+      class={`tip${className ? ` ${className}` : ''}${align === 'center' ? '' : ` tip-${align}`}`}
       style={style}
       tabIndex={0}
       role="img"
@@ -213,6 +216,14 @@ export function Gantt({ waves }: { waves: WaveView[] }) {
                     class="span"
                     label={label}
                     lines={tip}
+                    // A bar near either edge keeps its box inside the chart.
+                    align={
+                      (Number(x(start)) + Number(x(end))) / 2 < 35
+                        ? 'start'
+                        : (Number(x(start)) + Number(x(end))) / 2 > 65
+                          ? 'end'
+                          : 'center'
+                    }
                     style={{
                       left: `${x(start)}%`,
                       width: `calc(${x(end)}% - ${x(start)}%)`,
@@ -263,6 +274,12 @@ export function Gantt({ waves }: { waves: WaveView[] }) {
           <span class="key done" />
           Done
         </span>
+        {dated.some(({ wave }) => wave.state === 'done') ? (
+          <span>
+            <span class="key finished" />
+            Finished
+          </span>
+        ) : null}
       </figcaption>
     </figure>
   );
