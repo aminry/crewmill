@@ -83,7 +83,9 @@ A registry with no enabled project is an error at startup, not a reason to serve
 
 Phone alerts cover all projects through the same devices.
 Tap an alert to open the item's card in its project.
-A reminder follows once after four hours if the item is still open.
+A reminder follows once four hours after the initial alert if the item is still open.
+Its waiting time and the digest order use the age of the request, including time held overnight.
+When upgrading, the first snapshot starts the reminder clock for existing items and preserves previous reminder attempts.
 At 09:00 in the dashboard's time zone, a daily digest lists open titles oldest first, with a count of any that do not fit.
 It opens the project with the oldest item and skips empty inboxes.
 The first start treats existing items as known and skips a digest whose time has already passed.
@@ -102,6 +104,8 @@ To change that schedule, add this field alongside `version` in the installation'
 ```
 
 Each setting is optional.
+An invalid schedule logs a warning and the dashboard uses the defaults until you correct the file and restart.
+Run `crewmill doctor` for the settings error.
 Use 24-hour local times and a reminder age in whole minutes from 1 to 525600.
 Quiet hours start at the first time and end just before the second, wrapping across midnight if needed.
 Omit them or set equal times for alerts around the clock.

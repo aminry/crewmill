@@ -65,6 +65,11 @@ interface InboxSubject {
   links?: string[];
 }
 
+export function ownerHoldSince(subject: InboxSubject) {
+  const since = subject.fields?.desk_handoff_since;
+  return typeof since === 'string' ? since : subject.updated;
+}
+
 export function ownerInbox(
   state: {
     subjects?: Record<string, InboxSubject>;
@@ -130,6 +135,10 @@ export function ownerInbox(
       items.push({
         ...base,
         kind: 'hold',
+        ageSeconds: Math.max(
+          0,
+          Math.floor((now - Date.parse(ownerHoldSince(s) ?? '')) / 1000),
+        ),
         question: f.desk_handoff,
         blocks: [id],
         command:

@@ -131,7 +131,15 @@ export class Alerts {
   }
 
   /** Announces the asks not announced yet; forgets the ones now closed. */
-  announce(asks: readonly AlertAsk[], now = Date.now()) {
+  announce(
+    inbox: readonly AlertAsk[],
+    now = Date.now(),
+    incidents: readonly AlertAsk[] = [],
+  ) {
+    const asks: AlertAsk[] = [
+      ...inbox,
+      ...incidents.map((item) => ({ ...item, incident: true })),
+    ];
     const schedule = this.options.schedule;
     const local = this.clock.format(now);
     const day = local.slice(0, 10);
@@ -145,12 +153,14 @@ export class Alerts {
         : digestTime;
     const due = time >= deliveryTime;
     const open = new Set(asks.map((ask) => ask.key));
-    if (!this.state?.primed) {
-      // Avoid a burst when enabling alerts after the day's digest time.
+    if (!this.state?.primed || !this.state.announcedAt) {
+      // On upgrade the old baseline only covers decisions. Start the clock
+      // for inherited items now, preserving any reminders already attempted.
       this.state = {
         ...this.state,
         subscriptions: this.state?.subscriptions ?? [],
         announced: [...open],
+        announcedAt: Object.fromEntries([...open].map((key) => [key, now])),
         primed: true,
         ...(due ? { digestDay: day } : {}),
       };
@@ -158,6 +168,7 @@ export class Alerts {
     }
     const state = this.state;
     const known = new Set(state.announced);
+    const attempts = state.announcedAt!;
     const fresh = asks.filter(
       (ask) => !known.has(ask.key) && (!quiet || ask.incident),
     );
@@ -172,7 +183,7 @@ export class Alerts {
               known.has(ask.key) &&
               !ask.incident &&
               !reminded.has(ask.key) &&
-              now - Date.parse(ask.since ?? '') >= delay,
+              now - (attempts[ask.key] ?? now) >= delay,
           )
         : [];
     const digest = due && !quiet && state.digestDay !== day;
@@ -184,6 +195,9 @@ export class Alerts {
     )
       return;
     state.announced = [...kept, ...fresh.map((ask) => ask.key)];
+    state.announcedAt = Object.fromEntries(
+      state.announced.map((key) => [key, attempts[key] ?? now]),
+    );
     state.reminded = [...reminded, ...reminders.map((ask) => ask.key)];
     if (digest) state.digestDay = day;
     // Persist attempts before delivery so a restart cannot repeat them.
@@ -206,8 +220,16 @@ export class Alerts {
       });
     };
     for (const ask of fresh) notify(ask);
-    const waiting = minutes % 60 === 0 ? minutes / 60 + 'h' : minutes + 'm';
-    for (const ask of reminders) notify(ask, ` (waiting ${waiting})`);
+    for (const ask of reminders) {
+      const opened = Date.parse(ask.since ?? '');
+      const since = Number.isFinite(opened) ? opened : attempts[ask.key]!;
+      const age = Math.max(0, Math.floor((now - since) / 60_000));
+      const hours = Math.floor(age / 60);
+      const waiting = hours
+        ? `${hours}h` + (age % 60 ? ` ${age % 60}m` : '')
+        : `${age}m`;
+      notify(ask, ` (waiting ${waiting})`);
+    }
     if (digest && state.subscriptions.length) {
       const items = asks
         .filter((item) => !item.incident)

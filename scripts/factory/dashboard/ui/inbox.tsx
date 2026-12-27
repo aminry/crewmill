@@ -431,9 +431,9 @@ export function AskCardView({
       <h3>{ask.title}</h3>
       {ask.summary ? (
         <p class="ask-summary">{ask.summary}</p>
-      ) : (
+      ) : ask.key.startsWith('ask:') ? (
         <p class="ask-summary no-summary">No summary recorded.</p>
-      )}
+      ) : null}
       {ask.bodyHtml ? (
         // The server's safe Markdown renderer: every source character escaped,
         // links only to https://github.com/ (src/markdown.ts).

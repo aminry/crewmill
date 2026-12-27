@@ -255,6 +255,8 @@ export interface PushState {
   subscriptions: Subscription[];
   announced: string[];
   reminded?: string[];
+  /** First alert attempt per open item. Its absence marks a pre-inbox file. */
+  announcedAt?: Record<string, number>;
   digestDay?: string;
   /** Last announced incident for the standalone desk or for each registered project. */
   deskLimitNotice?: string;
@@ -278,6 +280,15 @@ export function loadPushState(path: string): PushState | null {
       announced: (value.announced ?? []).filter(
         (key) => typeof key === 'string',
       ),
+      ...(value.announcedAt && typeof value.announcedAt === 'object'
+        ? {
+            announcedAt: Object.fromEntries(
+              Object.entries(value.announcedAt).filter(([, when]) =>
+                Number.isFinite(when),
+              ),
+            ),
+          }
+        : {}),
       ...(typeof value.digestDay === 'string'
         ? { digestDay: value.digestDay }
         : {}),

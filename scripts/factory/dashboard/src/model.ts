@@ -1,5 +1,5 @@
 import { isGoalGraph, type GoalGraph } from '../../goal/graph.ts';
-import { ownerInbox } from '../../inbox.ts';
+import { ownerHoldSince, ownerInbox } from '../../inbox.ts';
 import { askCardLinks, type AskLink } from '../../ask-links.ts';
 import { OPERATIONS_SUBJECT } from '../../project-operations.ts';
 import { PRODUCT_REPO } from '../../project.ts';
@@ -382,10 +382,7 @@ export function ownerAsks(
             : 'Provider sign-in',
       question: item.question,
       from: 'desk',
-      since:
-        item.kind === 'hold'
-          ? (subject.since ?? subject.updated)
-          : subject.updated,
+      since: item.kind === 'hold' ? ownerHoldSince(subject) : subject.updated,
       options: [],
       answerKind: item.kind,
       links: [],

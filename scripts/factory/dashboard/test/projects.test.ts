@@ -448,6 +448,31 @@ describe('phone alerts across projects', () => {
     ]);
   });
 
+  test('sends only unresolved incidents with their project and a distinct key', () => {
+    const projects = [project('shop', 'tonight'), project('blog', 'tonight')];
+    const announce = vi.fn();
+    dashboard = createDashboard({
+      projects: projects.map(({ entry }) => entry),
+      access: { localPort: 0 },
+      publicDir: join(here, '../public'),
+      bundle,
+      alerts: { announce, announceDeskLimit: vi.fn() } as unknown as Alerts,
+    });
+    const open = projects[0]!.store.model!.incidents.filter(
+      (item) => item.state !== 'resolved',
+    );
+    expect(open.length).toBeGreaterThan(0);
+    expect(announce.mock.calls.at(-1)![2]).toEqual(
+      ['shop', 'blog'].flatMap((project) =>
+        open.map((item) => ({
+          key: project + ':' + item.key,
+          title: '[' + project + '] ' + item.title,
+          project,
+        })),
+      ),
+    );
+  });
+
   test('reports simultaneous desk limits for both projects', () => {
     const shop = project('shop', 'tonight');
     const blog = project('blog', 'tonight');

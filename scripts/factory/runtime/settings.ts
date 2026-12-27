@@ -283,6 +283,23 @@ export function readInstallationSettings(root: string): InstallationSettings {
   return parseInstallationSettings(text);
 }
 
+// The dashboard only needs the alert schedule. Doctor's runtime step
+// and writers still use the strict reader so a typo stays visible.
+export function dashboardInboxAlerts(
+  root: string,
+  warn: (line: string) => void = console.warn,
+) {
+  try {
+    return readInstallationSettings(root).inboxAlerts;
+  } catch (error) {
+    if (!(error instanceof InstallationSettingsError)) throw error;
+    warn(
+      'Invalid installation-settings.json. Using default inbox alert times. Run crewmill doctor for details.',
+    );
+    return undefined;
+  }
+}
+
 /**
  * The file's text for these settings: `hosts` only when it lists one, so an
  * installation without hosts keeps the file it had.

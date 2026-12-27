@@ -37,6 +37,7 @@ import {
   DEFAULT_RUNTIME,
   INSTALLATION_SETTINGS_FILE,
   InstallationSettingsError,
+  dashboardInboxAlerts,
   installationSettingsPath,
   parseInstallationSettings,
   paseoInspectArgs,
@@ -767,6 +768,28 @@ describe('Paseo argument lists match today’s CLI calls', () => {
 });
 
 describe('installation settings name the runtime and default to paseo', () => {
+  test('keeps the dashboard available while the doctor reader and writer reject a bad schedule', () => {
+    const root = testTempDir('invalid-schedule-');
+    const warnings: string[] = [];
+    for (const inboxAlerts of [{ digestTime: '30:00' }, { typo: true }]) {
+      writeFileSync(
+        installationSettingsPath(root),
+        JSON.stringify({ version: 1, inboxAlerts }),
+      );
+      expect(
+        dashboardInboxAlerts(root, (line) => warnings.push(line)),
+      ).toBeUndefined();
+      expect(() => readInstallationSettings(root)).toThrow(/inboxAlerts/);
+      expect(() =>
+        writeInstallationSettings(root, { runtime: 'paseo' }),
+      ).toThrow(/inboxAlerts/);
+    }
+    expect(warnings).toEqual([
+      expect.stringContaining('doctor'),
+      expect.stringContaining('doctor'),
+    ]);
+  });
+
   test('checks inbox alert times and preserves the schedule on runtime changes', () => {
     const installRoot = testTempDir('runtime-install-');
     const inboxAlerts = {

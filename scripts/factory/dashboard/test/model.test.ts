@@ -936,8 +936,12 @@ test('owner requests have stable alert targets and only a label for the lock scr
         kind: 'issue',
         id: '2',
         state: 'open',
-        updated,
-        fields: { desk_handoff: 'Owner must review' },
+        since: new Date(NOW - 10 * 86400000).toISOString(),
+        updated: new Date(NOW + 60000).toISOString(),
+        fields: {
+          desk_handoff_since: updated,
+          desk_handoff: 'Owner must review',
+        },
       },
       'ref:inbox-abc': {
         kind: 'ref',
