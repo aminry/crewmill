@@ -3,18 +3,23 @@
  * (G6 build condition V3):
  *
  * 1. Registers a real ES256 WebAuthn passkey on the simulated tailnet HTTPS origin
- *    for the initial trust root, then uses the dashboard to add a second key.
- * 2. Answers a routine choice ask with a note (`credentials.get` + UV), confirming
- *    the card moves to Answered with the time, events.jsonl verifies cleanly from
- *    scratch in the fold, and the lead notice carries only slug + option ID.
+ *    for the initial trust root.
+ * 2. Answers a routine choice ask with a note in the Inbox: an option button,
+ *    Back, the option again, then "Confirm with passkey" (`credentials.get` + UV),
+ *    confirming the card moves to Answered with the time, events.jsonl verifies
+ *    cleanly from scratch in the fold, and the lead notice carries only slug +
+ *    option ID; then answers another with the Other answer field.
  * 3. Turns UV off (`WebAuthn.setUserVerified(..., false)`) and confirms the server
  *    refuses the assertion and leaves the ask open.
  * 4. Replays an assertion made for another ask and confirms the server refuses it
  *    and leaves the target ask open.
- * 5. Opens the local listener (127.0.0.1) and confirms zero answer buttons and zero
- *    Passkey registration UI.
+ * 5. Opens the local listener (127.0.0.1) and confirms zero answer buttons, no
+ *    Passkeys button, and a link from each open card to the tailnet card.
+ * 6. Adds a second device through the Passkeys panel, confirmed with the first.
+ * 7. Removes the first device through the panel, confirmed with the second.
  *
- * Run locally with Playwright Chromium installed:
+ * It fails on an uncaught exception in the page. Run locally with Playwright
+ * Chromium installed:
  *   node --disable-warning=ExperimentalWarning --experimental-strip-types \
  *     scripts/factory/dashboard/check-passkey.ts
  */
@@ -42,6 +47,7 @@ import {
 import { defaultScratchRoot } from '../scratch.ts';
 import { current, writeSnapshot } from '../state.ts';
 import { Answers } from './src/answers.ts';
+import { bundleUi } from './src/bundle.ts';
 import { createDashboard } from './src/http.ts';
 import { OwnerDevices } from './src/owner-devices.ts';
 import { Store } from './src/store.ts';
@@ -286,6 +292,7 @@ try {
       localPort: 0,
     },
     publicDir: join(here, 'public'),
+    bundle: await bundleUi(),
   });
   const ports = await dashboard.listen({ local: 0, tailnet: 0 });
   tailnetPort = ports.tailnet;
@@ -296,6 +303,8 @@ try {
   try {
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
     const cdp = await context.newCDPSession(page);
     await cdp.send('WebAuthn.enable');
     const { authenticatorId } = await cdp.send(
@@ -360,15 +369,16 @@ try {
 
     // 2. Answer ask:fleet-routing through the 3-step confirm flow (option -> confirm -> back -> confirm -> passkey).
     const secretNote = 'Chromium e2e private note';
-    const card = page.locator('article.ask[data-ask-slug="fleet-routing"]');
+    const card = page.locator('main article.ask#ask-fleet-routing');
     await card.locator('.ask-note').fill(secretNote);
-    await card.locator('button[data-option-id="1"]').click();
+    await card.locator('button.option-btn[data-option-id="1"]').click();
     // Clicking an option opens the confirm step without answering yet.
     const confirmBox = card.locator('.ask-confirm');
     await confirmBox.waitFor({ state: 'visible' });
     assert(
-      (await confirmBox.locator('.ask-confirm-choice').textContent()) ===
-        'Enable now',
+      (await confirmBox
+        .locator('.ask-confirm-summary strong')
+        .textContent()) === 'Enable now',
       'confirm step must name the chosen option',
     );
     assert(
@@ -382,16 +392,18 @@ try {
       'ask must remain open before clicking Confirm with passkey',
     );
     // Going back restores option buttons and preserves the note.
-    await confirmBox.locator('.ask-confirm-back').click();
+    await confirmBox.getByRole('button', { name: 'Back' }).click();
     await card.locator('.ask-controls').waitFor({ state: 'visible' });
     assert(
       (await card.locator('.ask-note').inputValue()) === secretNote,
       'going back must preserve the note',
     );
     // Choose again and confirm with passkey.
-    await card.locator('button[data-option-id="1"]').click();
+    await card.locator('button.option-btn[data-option-id="1"]').click();
     await confirmBox.waitFor({ state: 'visible' });
-    await confirmBox.locator('.ask-confirm-submit').click();
+    await confirmBox
+      .getByRole('button', { name: 'Confirm with passkey' })
+      .click();
     const answeredRow = page.locator(
       '.answered-asks [data-key="answered:ask:fleet-routing"]',
     );
@@ -431,17 +443,20 @@ try {
 
     // 2b. Answer ask:other-choice with the Other answer free-text field.
     const otherText = 'Defer until next week';
-    const otherCard = page.locator('article.ask[data-ask-slug="other-choice"]');
-    await otherCard.locator('.ask-other-text').fill(otherText);
-    await otherCard.locator('button[data-answer-other="true"]').click();
+    const otherCard = page.locator('main article.ask#ask-other-choice');
+    await otherCard.locator('#ask-other-other-choice').fill(otherText);
+    await otherCard.getByRole('button', { name: 'Use other answer' }).click();
     const otherConfirm = otherCard.locator('.ask-confirm');
     await otherConfirm.waitFor({ state: 'visible' });
     assert(
-      (await otherConfirm.locator('.ask-confirm-choice').textContent()) ===
-        `Other: ${otherText}`,
+      (await otherConfirm
+        .locator('.ask-confirm-summary strong')
+        .textContent()) === `Other: ${otherText}`,
       'confirm step must name Other answer text',
     );
-    await otherConfirm.locator('.ask-confirm-submit').click();
+    await otherConfirm
+      .getByRole('button', { name: 'Confirm with passkey' })
+      .click();
     const otherAnsweredRow = page.locator(
       '.answered-asks [data-key="answered:ask:other-choice"]',
     );
@@ -610,9 +625,15 @@ try {
     // 5. Local port has zero answer buttons/passkey controls and links each open card to tailnetOrigin.
     const localPage = await context.newPage();
     await localPage.goto(`http://127.0.0.1:${ports.local}/`);
+    await localPage.locator('main article.ask').first().waitFor();
     assert(
-      (await localPage.locator('#passkey-register').count()) === 0,
-      'local port must have no #passkey-register',
+      (await localPage.locator('button[aria-label="Passkeys"]').count()) ===
+        0 && (await localPage.locator('.passkeys').count()) === 0,
+      'local port must have no Passkeys button or panel',
+    );
+    assert(
+      (await localPage.locator('.ask-controls, .ask-note').count()) === 0,
+      'local port must have no answer controls',
     );
     assert(
       (await localPage.locator('.option-btn').count()) === 0,
@@ -622,9 +643,9 @@ try {
       (await localPage.locator('.ask-confirm').count()) === 0,
       'local port must have no .ask-confirm',
     );
-    const localLink = localPage.locator(
-      'article#ask-second-ask a.ask-passkey-link',
-    );
+    const localLink = localPage.locator('article#ask-second-ask a.button', {
+      hasText: 'Answer with your passkey',
+    });
     assert(
       (await localLink.count()) === 1 &&
         (await localLink.getAttribute('href')) === `${origin}/#ask-second-ask`,
@@ -634,19 +655,33 @@ try {
       'PASS 5: local port shows zero passkey controls and links open cards to configured tailnetOrigin',
     );
 
-    await page.click('#passkey-register');
-    await page.fill('#passkey-device', 'phone');
-    await page.click('#passkey-create');
-    await page.locator('#passkey-confirm').waitFor();
-    const additionStatus =
-      (await page.textContent('#passkey-reg-status')) ?? '';
+    const panel = page.locator('dialog.panel[open] .passkeys');
+    const openPanel = async () => {
+      await page.click('.bar button[aria-label="Passkeys"]');
+      // The panel lists the registered devices once it has read them.
+      await panel
+        .getByLabel('Device name')
+        .and(page.locator(':enabled'))
+        .waitFor();
+    };
+    const confirm = panel.getByRole('button', {
+      name: 'Confirm with a registered passkey',
+    });
+    const status = panel.locator('.ask-status');
+    await openPanel();
+    await panel.getByLabel('Device name').fill('phone');
+    await panel.getByRole('button', { name: 'Add a device' }).click();
+    await confirm.waitFor();
+    const additionStatus = (await status.textContent()) ?? '';
     assert(
       /^Add phone · (?:[0-9A-F]{4}-){3}[0-9A-F]{4}$/.test(additionStatus),
       'show the new device and fingerprint before confirmation',
     );
     assert(opened === 0, 'clicking Add a device must not open a PR');
-    await page.click('#passkey-confirm');
-    const prLink = page.locator('#passkey-pr');
+    await confirm.click();
+    const prLink = panel.getByRole('link', {
+      name: 'Open factory pull request',
+    });
     await prLink.waitFor();
     assert(
       (await prLink.getAttribute('href')) ===
@@ -670,28 +705,35 @@ try {
     console.log(
       'PASS 6: add device with a real WebAuthn assertion and a reviewed-branch Git origin',
     );
-    await page.click('#passkey-register');
-    await page.click('#passkey-register');
-    await page.selectOption('#passkey-remove-target', root.fingerprint);
-    await page.selectOption('#passkey-remove-reason', 'compromised');
-    const warning = page.locator('#passkey-compromised-warning');
+    // Reopened, the panel reads the devices again: both are registered now.
+    await page.keyboard.press('Escape');
+    await panel.waitFor({ state: 'detached' });
+    await openPanel();
+    const target = panel.getByLabel('Registered device');
+    await target.and(page.locator(':enabled')).waitFor();
+    await target.selectOption(root.fingerprint);
+    const reason = panel.getByLabel('Reason for removal');
+    await reason.selectOption('compromised');
+    const warning = panel.locator('p.pen', {
+      hasText: 'Compromise invalidates all answers',
+    });
     assert(
       await warning.isVisible(),
       'compromise warns that signed decisions can reopen',
     );
-    await page.selectOption('#passkey-remove-reason', 'removed');
+    await reason.selectOption('removed');
     assert(
       !(await warning.isVisible()),
       'routine removal hides the compromise warning',
     );
-    await page.click('#passkey-remove');
-    await page.locator('#passkey-confirm').waitFor();
+    await panel.getByRole('button', { name: 'Remove a device' }).click();
+    await confirm.waitFor();
     assert(
-      (await page.textContent('#passkey-reg-status')) ===
+      (await status.textContent()) ===
         `Remove mac · ${shortFingerprint(root.fingerprint)}`,
       'show the exact removal target',
     );
-    await page.click('#passkey-confirm');
+    await confirm.click();
     await prLink.waitFor();
     assert(
       (await prLink.getAttribute('href')) ===
@@ -711,6 +753,7 @@ try {
     console.log(
       'PASS 7: remove the initial device with a real assertion from the added device',
     );
+    assert(pageErrors.length === 0, `the page threw: ${pageErrors.join('; ')}`);
   } finally {
     await browser.close();
     await dashboard.close();
