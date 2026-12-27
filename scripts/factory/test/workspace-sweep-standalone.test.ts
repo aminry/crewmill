@@ -22,6 +22,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
+import type { Call } from '../runtime/standalone/ssh.ts';
 import { handler } from '../runner-daemon.ts';
 import { inspectFolders, removeFolder } from '../runner-folders.ts';
 import { exampleProjectCheckout } from '../../testing/example-project.ts';
@@ -525,6 +526,346 @@ test('shared runner scratch keeps disabled project handovers and fails closed on
   expect(pass()).toBe('swept');
   expect(existsSync(paused)).toBe(true);
   expect(f.logs.join('\n')).toContain('unavailable');
+});
+
+function runnerFixture() {
+  const f = fixture();
+  const runner = join(f.base, 'build');
+  const host = 'build-1';
+  writeInstallationSettings(f.install, {
+    runtime: 'standalone',
+    hosts: [
+      {
+        name: host,
+        ssh: 'runner@build-1.example',
+        maxTurns: 2,
+        roles: ['review'],
+        providers: ['claude'],
+      },
+    ],
+  });
+  const dispatch = handler(runner);
+  let offline = false;
+  let loseReply = false;
+  let busy = '';
+  const hidden = new Set<string>();
+  const openFiles = () => ({
+    code: 0,
+    stdout: 'n' + process.cwd() + '\n' + (busy ? 'n' + busy + '\n' : ''),
+    stderr: '',
+  });
+  const call: Call = (request) => {
+    if (offline) throw Error('offline');
+    if (request.op === 'scratch') {
+      const folders = inspectFolders(runner, [], openFiles);
+      return {
+        ...folders,
+        worktrees: folders.worktrees.filter((path) => !hidden.has(path)),
+      };
+    }
+    if (request.op === 'git' && request.args[0] === 'fetch')
+      return dispatch({
+        ...request,
+        args: ['fetch', f.repo, request.args[3]!],
+      });
+    if (request.op === 'remove') {
+      const result = removeFolder(runner, request.item, [], openFiles);
+      if (loseReply) throw Error('reply lost');
+      return result;
+    }
+    return dispatch(request);
+  };
+  const runtime = createStandaloneRuntime({
+    home: f.install,
+    run: realRunner,
+    now: () => new Date(OLD_TIME),
+    remoteCall: () => call,
+  });
+  const make = (slug: string) => {
+    const ws = runtime.workspace.create({
+      host,
+      isolation: 'worktree',
+      path: f.repo,
+      project: 'factory',
+      branch: slug,
+      slug,
+      base: 'main',
+    });
+    const cwd = ws.cwd!;
+    const session = f.session({ host, cwd, workspaceId: ws.id! });
+    return { cwd, id: ws.id!, session: session.id };
+  };
+  const pass = (overrides: Partial<WorkspaceSweepDeps> = {}) =>
+    f.pass({ remoteCall: () => call, ...overrides });
+  const retain = (slug: string) => {
+    const ws = make(slug);
+    runtime.archive(ws.session, { keepWorkspace: true });
+    return ws;
+  };
+  return {
+    ...f,
+    runner,
+    host,
+    call,
+    oldRuntime: runtime,
+    make,
+    pass,
+    retain,
+    disconnect(value: boolean) {
+      offline = value;
+    },
+    dropReply(value: boolean) {
+      loseReply = value;
+    },
+    setBusy(path: string) {
+      busy = path;
+    },
+    hide(path: string) {
+      hidden.add(path);
+    },
+  };
+}
+
+test('archived path successors restart the runner window and change the listing even on the same commit', () => {
+  const f = runnerFixture();
+  const fresh = f.retain('fresh');
+  const changed = f.retain('changed');
+  const alias = f.retain('alias');
+  const protectedTree = f.retain('protected');
+  const seat = f.retain('seat');
+  const archived = (cwd: string, host = f.host, labels = {}) =>
+    f.session({
+      cwd: join(cwd, 'sub'),
+      host,
+      labels,
+      status: 'archived',
+      archivedAt: new Date(OLD_TIME).toISOString(),
+    });
+  archived(alias.cwd, 'renamed');
+  archived(protectedTree.cwd, f.host, { purpose: 'owner-brainstorm' });
+  const seated = archived(seat.cwd);
+  const pass = () =>
+    f.pass({ roster: () => ({ lead: f.lead.id, backendA: seated.id }) });
+  pass();
+  const next = f.session({ cwd: join(fresh.cwd, 'sub'), host: f.host });
+  f.runtime.archive(next.id, { keepWorkspace: true });
+  archived(changed.cwd);
+  pass();
+  for (const one of [fresh, changed, alias, protectedTree, seat])
+    expect(existsSync(one.cwd)).toBe(true);
+  const log = f.logs.join('\n');
+  expect(log).toContain('session and workspace hosts disagree');
+  expect(log).toContain('label purpose=owner-brainstorm');
+  expect(log).toContain('holds a roster session');
+  expect(log).toContain('archived with its workspace kept within 48 h');
+  pass();
+  expect(existsSync(changed.cwd)).toBe(false);
+  expect(existsSync(fresh.cwd)).toBe(true);
+  pass(); // Exactly 48 hours since the successor archived. First fresh listing.
+  expect(existsSync(fresh.cwd)).toBe(true);
+  pass();
+  expect(existsSync(fresh.cwd)).toBe(false);
+});
+
+test('a runner open-file refusal breaks the pair and a new seat at recheck keeps the worktree', () => {
+  const f = runnerFixture();
+  // A failed archive leaves keepWorkspace unset, so the open-file
+  // refusal alone must invalidate the previous listing.
+  const busy = f.make('busy');
+  f.setBusy(busy.cwd);
+  f.oldRuntime.archive(busy.session);
+  expect(f.sessions.read(busy.session).workspaceKept).toBeDefined();
+  expect(f.sessions.read(busy.session).keepWorkspace).toBeUndefined();
+  const adopted = f.retain('adopted');
+  const held = f.retain('held');
+  const holds = join(f.install, 'recycle-held-workspaces');
+  mkdirSync(holds);
+  f.pass();
+  let promoted = false;
+  f.pass({
+    roster: () =>
+      promoted
+        ? { lead: f.lead.id, backendA: adopted.session }
+        : { lead: f.lead.id },
+    out(line) {
+      f.logs.push(line);
+      if (line.startsWith('listed ') && line.includes(adopted.id))
+        promoted = true;
+      if (line.startsWith('listed ') && line.includes(held.id))
+        writeFileSync(join(holds, held.id), held.cwd);
+    },
+  });
+  expect(existsSync(held.cwd)).toBe(true);
+  expect(existsSync(adopted.cwd)).toBe(true);
+  expect(existsSync(busy.cwd)).toBe(true);
+  expect(f.sessions.read(busy.session).workspaceKept).toBeDefined();
+  f.setBusy('');
+  f.pass();
+  expect(existsSync(busy.cwd)).toBe(true);
+  f.pass();
+  expect(existsSync(busy.cwd)).toBe(false);
+});
+
+test('a failed handover read discards the whole runner listing including retained records', () => {
+  const f = runnerFixture();
+  const ws = f.retain('handover');
+  f.pass();
+  mkdirSync(join(f.runner, 'scratch', 'needs-notes'), { recursive: true });
+  f.pass({ program: undefined });
+  expect(f.logs.join('\n')).toContain('runner or records unavailable');
+  expect(existsSync(ws.cwd)).toBe(true);
+  expect(f.sessions.read(ws.session).keepWorkspace).toBe(true);
+});
+
+test('runner archive refuses ambiguous owners, unsafe roots and changed registrations before settlement', () => {
+  const f = runnerFixture();
+  const alter = (id: string, changes: object) => {
+    const path = join(f.install, 'workspaces', id + '.json');
+    writeFileSync(path, JSON.stringify({ ...f.record(id), ...changes, id }));
+  };
+  const conflict = f.retain('conflict');
+  const sibling = 'ws-0123456789ab';
+  writeFileSync(
+    join(f.install, 'workspaces', sibling + '.json'),
+    JSON.stringify({ ...f.record(conflict.id), id: sibling, host: 'alias' }),
+  );
+  const outside = f.retain('outside');
+  alter(outside.id, { repository: f.repo });
+  const slash = f.retain('slash');
+  alter(slash.id, { cwd: slash.cwd + '/' });
+  const empty = f.retain('empty');
+  alter(empty.id, { branch: '' });
+  const locked = f.retain('locked');
+  git(join(f.runner, 'checkouts', 'factory'), 'worktree', 'lock', locked.cwd);
+  const switched = f.retain('switched');
+  git(switched.cwd, 'switch', '-c', 'other');
+  const missing = f.retain('missing');
+  f.hide(missing.cwd);
+  f.hide(locked.cwd);
+  f.pass();
+  f.pass();
+  for (const [ws, why] of [
+    [conflict, 'another workspace owns this path'],
+    [outside, 'outside runner workspace roots'],
+    [slash, 'outside runner workspace roots'],
+    [empty, 'missing runner branch'],
+    [locked, 'runner worktree locked'],
+    [switched, 'runner worktree registration changed or locked'],
+    [missing, 'git still lists its worktree'],
+  ] as const) {
+    expect(
+      f.logs.some((line) => line.includes(ws.id) && line.includes(why)),
+      why,
+    ).toBe(true);
+    expect(f.sessions.read(ws.session).keepWorkspace).toBe(true);
+    expect(f.record(ws.id).archivedAt).toBeUndefined();
+    expect(existsSync(ws.cwd)).toBe(true);
+  }
+});
+
+test('a runner worktree kept after archive still obeys local.worktreeKeep on retry', () => {
+  const f = runnerFixture();
+  const one = f.retain('kept-on-runner');
+  const saved = PRODUCT.worktreeKeep;
+  try {
+    PRODUCT.worktreeKeep = [one.cwd];
+    f.pass();
+    f.pass();
+    expect(f.logs.join('\n')).toContain(
+      'protected by local.worktreeKeep ' + JSON.stringify(one.cwd),
+    );
+    expect(f.record(one.id).archivedAt).toBeUndefined();
+    expect(f.sessions.read(one.session).keepWorkspace).toBe(true);
+    expect(existsSync(one.cwd)).toBe(true);
+  } finally {
+    if (saved === undefined) delete PRODUCT.worktreeKeep;
+    else PRODUCT.worktreeKeep = saved;
+  }
+});
+
+test('the daily pass retries failed and retained runner archives after the last user, including a lost reply', () => {
+  const f = runnerFixture();
+  const { make, host, runner, oldRuntime: runtime } = f;
+  const failed = make('failed');
+  const retained = make('retained');
+  const dirty = make('dirty');
+  const inherited = make('inherited');
+  const lost = make('lost');
+  const held = make('held');
+  const race = make('race');
+  const recent = make('recent');
+  const holds = join(f.install, 'recycle-held-workspaces');
+  mkdirSync(holds);
+  writeFileSync(join(holds, held.id), held.cwd);
+  f.disconnect(true);
+  runtime.archive(failed.session);
+  expect(f.sessions.read(failed.session).workspaceKept).toBeDefined();
+  runtime.archive(retained.session, { keepWorkspace: true });
+  runtime.archive(held.session, { keepWorkspace: true });
+  runtime.archive(race.session, { keepWorkspace: true });
+  runtime.archive(inherited.session, { keepWorkspace: true });
+  f.disconnect(false);
+  const successor = f.session({ host, cwd: join(inherited.cwd, 'sub') });
+  writeFileSync(join(dirty.cwd, 'notes'), 'work');
+  runtime.archive(dirty.session);
+  f.dropReply(true);
+  runtime.archive(lost.session);
+  f.dropReply(false);
+  expect(existsSync(lost.cwd)).toBe(false);
+  expect(f.record(lost.id).archivedAt).toBeUndefined();
+  f.runtime.archive(recent.session, { keepWorkspace: true });
+  let listings = 0;
+  const pass = () =>
+    f.pass({
+      out(line) {
+        f.logs.push(line);
+        if (
+          line.startsWith('listed ') &&
+          line.includes(race.id) &&
+          ++listings === 2
+        )
+          f.session({ host, cwd: race.cwd, workspaceId: race.id });
+      },
+    });
+  pass();
+  expect(existsSync(failed.cwd)).toBe(true);
+  expect(f.record(lost.id).archivedAt).toBeUndefined();
+  pass();
+  expect(listings).toBe(2);
+  expect(f.logs.join('\n')).toContain('held by recycle');
+  expect(f.logs.join('\n')).toContain('within 48 h');
+  for (const one of [held, race, recent])
+    expect(existsSync(one.cwd)).toBe(true);
+  for (const one of [failed, retained, lost]) {
+    expect(existsSync(one.cwd)).toBe(false);
+    expect(f.record(one.id).archivedAt).toBeTruthy();
+    expect(f.sessions.read(one.session).workspaceKept).toBeUndefined();
+    expect(f.sessions.read(one.session).keepWorkspace).toBeUndefined();
+  }
+  expect(f.logs.join('\n')).toContain('uncommitted changes');
+  expect(f.logs.join('\n')).toContain(successor.id);
+  expect(readFileSync(join(dirty.cwd, 'notes'), 'utf8')).toBe('work');
+  expect(existsSync(inherited.cwd)).toBe(true);
+  git(dirty.cwd, 'add', 'notes');
+  git(
+    dirty.cwd,
+    '-c',
+    'user.email=test@example.com',
+    '-c',
+    'user.name=Test',
+    'commit',
+    '-qm',
+    'saved',
+  );
+  pass();
+  expect(existsSync(dirty.cwd)).toBe(true);
+  pass();
+  expect(existsSync(dirty.cwd)).toBe(false);
+  expect(f.sessions.read(dirty.session).workspaceKept).toBeUndefined();
+  expect(git(join(runner, 'checkouts', 'factory'), 'show', 'dirty:notes')).toBe(
+    'work',
+  );
+  expect(existsSync(inherited.cwd)).toBe(true);
 });
 
 test('the daily pass lists first, rechecks records and handovers, then removes only unchanged runner folders', () => {
