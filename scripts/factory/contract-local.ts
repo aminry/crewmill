@@ -23,6 +23,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  lstatSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
@@ -199,6 +200,15 @@ async function runLocal(deps: LocalRunDeps, interrupted: () => number) {
       );
     } finally {
       try {
+        // Keep the matching owner record intact if the host kills us
+        // while removing either of the two large directories.
+        if (lstatSync(dir, { throwIfNoEntry: false })?.isDirectory())
+          for (const child of ['factory', 'product'])
+            rmSync(join(dir, child), {
+              recursive: true,
+              force: true,
+              maxRetries: 3,
+            });
         rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
       } finally {
         release();

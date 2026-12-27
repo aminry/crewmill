@@ -33,6 +33,7 @@ export function walk(
   changedSince: number,
   inspect?: (directory: string) => string | undefined,
   disposableNotes = false,
+  until = Infinity,
 ): Tree {
   const size = emptySize();
   let newest = 0;
@@ -43,6 +44,7 @@ export function walk(
     // The root's, so a volume mounted on the folder itself is seen too.
     const device = deps.lstat(root).dev;
     while (stack.length) {
+      if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
       const { path, inside } = stack.pop()!;
       const found = deps.lstat(path);
       if (found.dev !== device) return { keep: 'holds a mounted volume' };
@@ -54,6 +56,7 @@ export function walk(
         const entries = readdirSync(path);
         const tracked = inside || entries.includes('.git');
         for (const name of entries) {
+          if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
           if (name.toLowerCase() === '.git') {
             checkout = true;
             if (!inspect) return { keep: 'holds a git checkout' };

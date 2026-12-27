@@ -10,11 +10,10 @@
 // root is what makes a folder ours. Anything that cannot be read keeps the
 // folder, and evidence that cannot be read stops the whole pass.
 //
-// The first day is a dry run. With FACTORY_SWEEP=on the next pass deletes, unless a
-// folder it listed was used again; then it stays dry until a person removes
-// scratch-sweep.json. A pass deletes only what the pass before it listed and
-// has not changed since, so every deletion was logged at least a day earlier.
-// A listing older than 48 hours counts for nothing. `scratch-sweep.off` in the factory home stops it.
+// Finish a dry rotation and its full recheck. If a listed folder was
+// used again the sweep stays dry until a person removes scratch-sweep.json.
+// Once armed each folder still needs its own unchanged day-old listing.
+// After 48 hours off, start with a new listing. `scratch-sweep.off` in the factory home stops it.
 //
 // `legacyList` is the read-only look at the old agent folders in /private/tmp
 // (the sweep never touches them): count, size and name groups, for a person's
@@ -100,6 +99,9 @@ interface State {
   /** Listed folders that were used again: the sweep stays dry. */
   held?: string[];
   armed?: boolean;
+  /** A complete first rotation is required before the verifying one. */
+  baseline?: boolean;
+  verifying?: boolean;
   /** Unvisited children in this daily rotation. */
   queue?: string[];
   tick?: string;
@@ -264,6 +266,7 @@ function judge(
   { root, path, name }: Folder,
   inspect?: (directory: string) => string | undefined,
   notes = false,
+  until = Date.now() + 60_000,
 ): Tree {
   if (evidence.ids.some((id) => name.toLowerCase().includes(id)))
     return { keep: 'a live session’s ID is in its name' };
@@ -299,7 +302,7 @@ function judge(
       true,
     );
   }
-  return walk(deps, root, path, cutoff, inspect, notes);
+  return walk(deps, root, path, cutoff, inspect, notes, until);
 }
 
 interface Folder {
@@ -362,11 +365,14 @@ export function sweep(deps: SweepDeps): SweepResult {
     }
   }
   const now = deps.now();
-  const continuing =
-    !!state.queue?.length &&
-    !!state.tick &&
-    now.getTime() - Date.parse(state.tick) >= 60 * 60_000 &&
-    now.getTime() - Date.parse(state.tick) <= PASS_EVERY_MS;
+  // A listing survives its wait in the rotation. A two-day outage clears
+  // all listings, including the old single-timestamp format.
+  const elapsed =
+    now.getTime() - Date.parse(state.tick ?? state.listedAt ?? '');
+  if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > LISTING_GOOD_MS)
+    state = { armed: state.armed, held: state.held };
+  const continuing = !!state.queue?.length;
+  if (continuing && elapsed < 55 * 60_000) return 'waiting';
   if (
     state.lastPass &&
     now.getTime() - Date.parse(state.lastPass) < PASS_EVERY_MS &&
@@ -381,7 +387,7 @@ export function sweep(deps: SweepDeps): SweepResult {
   };
   if (existsSync(join(deps.paths.root, 'scratch-sweep.off'))) {
     deps.out('off: scratch-sweep.off is there; nothing was looked at');
-    save({ ...state, lastPass: now.toISOString() });
+    save({ lastPass: now.toISOString(), armed: state.armed, held: state.held });
     return 'off';
   }
   const fault = rootFault(deps.root, rootCheck(deps));
@@ -464,8 +470,8 @@ export function sweep(deps: SweepDeps): SweepResult {
       }
     }
   }
-  const inspect = (dir: string) =>
-    checkoutProblem(deps.run, dir, deps.root, projects, proof);
+  const inspect = (dir: string, limit = Date.now() + 60_000) =>
+    checkoutProblem(deps.run, dir, deps.root, projects, proof, limit);
   const pending: Folder[] = [];
   const record = (folder: Folder, tree: Tree) => {
     if ('keep' in tree) {
@@ -477,15 +483,31 @@ export function sweep(deps: SweepDeps): SweepResult {
   // continuation charges the same budget for old listings as for new ones.
   const queue: string[] = [];
   let remaining = 32;
-  const deadline = Date.now() + 60_000;
+  let deadline = Infinity;
   const since = (path: string) => state.listedSince?.[path] ?? state.listedAt;
   const day = state.lastPass && continuing ? state.lastPass : now.toISOString();
   for (const folder of all) {
+    // An early invocation must never borrow time from the listing of
+    // another folder. Resume it at the end after the full 24 hours.
+    const listedTime = Date.parse(since(folder.path) ?? '');
+    if (
+      state.listed?.[folder.path] !== undefined &&
+      now.getTime() - listedTime < PASS_EVERY_MS
+    ) {
+      queue.push(folder.name);
+      record(folder, { keep: 'listing still within dry day' });
+      continue;
+    }
     const review = reviews.get(folder.name);
     if (review === false) {
       record(folder, { keep: 'review has not finished and archived' });
       continue;
     }
+    // A single candidate may consume a slice, but it cannot reserve the
+    // head of the queue forever. Give a partially visited one one fresh try.
+    const fresh = remaining === 32;
+    const until = Date.now() + 60_000;
+    let needsRemote = false;
     const tree = judge(
       deps,
       evidence,
@@ -494,16 +516,34 @@ export function sweep(deps: SweepDeps): SweepResult {
         if (folder.name.startsWith('review-') && !reviews.has(folder.name))
           return 'review verdict or archive unavailable';
         if (remaining <= 0 || Date.now() >= deadline) {
+          if (fresh) return 'folder exceeds checkout budget';
           queue.push(folder.name);
           return 'checkout deferred to next pass';
         }
+        if (remaining === 32) deadline = until;
         remaining--;
-        return inspect(dir);
+        let reason;
+        try {
+          reason = inspect(dir, Math.min(until, deadline));
+        } catch (error) {
+          if (Date.now() >= Math.min(until, deadline))
+            return 'folder exceeds time limit';
+          throw error;
+        }
+        if (Date.now() >= until) return 'folder exceeds time limit';
+        if (reason !== 'commit unconfirmed') return reason;
+        // Collect every independent detached checkout before resolving the
+        // single batch. One missing answer still keeps the whole folder.
+        needsRemote = true;
+        return;
       },
       review === true,
+      until,
     );
-    if ('keep' in tree && tree.keep === 'commit unconfirmed')
-      pending.push(folder);
+    if ('keep' in tree && tree.keep === 'folder exceeds time limit' && !fresh) {
+      queue.push(folder.name);
+      record(folder, { keep: 'checkout deferred to next pass' });
+    } else if (!('keep' in tree) && needsRemote) pending.push(folder);
     else record(folder, tree);
   }
   proof.resolve();
@@ -520,6 +560,9 @@ export function sweep(deps: SweepDeps): SweepResult {
           )
         : { keep: 'commit unconfirmed' },
     );
+  for (const [path, reason] of kept)
+    if (reason.startsWith('folder exceeds '))
+      deps.out(`kept ${JSON.stringify(path)}: ${reason}`);
   for (const [reason, count] of reasons) deps.out(`kept ${count}: ${reason}`);
 
   const newest = new Map(found.map((one) => [one.path, one.newest]));
@@ -532,11 +575,7 @@ export function sweep(deps: SweepDeps): SweepResult {
   const listed = Object.fromEntries(
     Object.entries(state.listed ?? {}).filter(([path]) => {
       const age = now.getTime() - Date.parse(since(path) ?? '');
-      return (
-        age >= PASS_EVERY_MS &&
-        age <= LISTING_GOOD_MS &&
-        !carried.has(keyOf(path))
-      );
+      return age >= PASS_EVERY_MS && !carried.has(keyOf(path));
     }),
   );
   const used = Object.entries(listed)
@@ -548,13 +587,12 @@ export function sweep(deps: SweepDeps): SweepResult {
     )
     .map(([path]) => path);
   const held = state.held?.length ? state.held : used;
+  const verifying = continuing
+    ? state.verifying === true
+    : state.baseline === true;
   const armed =
     deps.mode === 'on' &&
-    (state.armed === true ||
-      (state.listedAt !== undefined &&
-        now.getTime() - Date.parse(state.listedAt) >= PASS_EVERY_MS &&
-        now.getTime() - Date.parse(state.listedAt) <= LISTING_GOOD_MS &&
-        !held.length));
+    (state.armed === true || (verifying && !queue.length && !held.length));
 
   const list = (one: (typeof found)[number]) =>
     deps.out(
@@ -567,6 +605,8 @@ export function sweep(deps: SweepDeps): SweepResult {
     return {
       queue,
       tick: now.toISOString(),
+      baseline: state.baseline === true || !queue.length,
+      verifying,
       listed: Object.fromEntries([
         ...carry,
         ...batch.map((one) => [one.path, one.newest]),

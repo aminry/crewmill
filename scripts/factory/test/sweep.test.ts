@@ -22,7 +22,7 @@ import {
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { factoryPaths } from '../log.ts';
 import { realRunner, type Runner, type RunResult } from '../runner.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
@@ -250,7 +250,7 @@ describe('checkout evidence in the marked root', () => {
     expect(readFileSync(join(mixed, 'notes.md'), 'utf8')).toBe('only copy');
   });
 
-  test('finishes 70 clean checkouts across hourly slices, each listed a full day earlier', () => {
+  function rotation() {
     const t = clones();
     const clean = t.clone('example');
     const copied = new Map<string, string>();
@@ -277,18 +277,109 @@ describe('checkout evidence in the marked root', () => {
       mkdirSync(join(folder, '.git'));
       dirs.push(folder);
     }
-    const tick = () => {
-      t.pass(run);
-      t.world.now += HOUR;
-      return dirs.filter((path) => existsSync(path)).length;
+    return { ...t, dirs, run };
+  }
+
+  test('70 clean folders and one oversized folder drain in exactly eleven uneven invocations with no early deletion', () => {
+    const t = rotation();
+    const huge = t.folder('000-too-many', {});
+    for (let i = 0; i < 33; i++)
+      mkdirSync(join(huge, String(i), '.git'), { recursive: true });
+    const plain = t.folder('plain');
+    const other = t.folder('notes');
+    t.world.open.push(join(other, 'a'));
+    const start = t.world.now;
+    // The first listing spends a tick on the oversized folder. Every
+    // subsequent deletion requires a completed dry recheck of this rotation.
+    const tick = (hour: number) => {
+      t.world.now = start + hour * HOUR + (hour % 2 === 0 ? 900 : 0);
+      t.pass(t.run);
+      return t.dirs.filter((path) => existsSync(path)).length;
     };
-    expect(tick()).toBe(70);
-    expect(tick()).toBe(70);
-    expect(tick()).toBe(70);
+    for (const hour of [0, 1, 2, 3, 24, 25, 26]) {
+      expect(tick(hour)).toBe(70);
+      if (hour === 0)
+        expect(t.out.join('\n')).toContain('folder exceeds checkout budget');
+      expect(existsSync(plain)).toBe(true);
+    }
+    const rest = tick(27);
+    expect(
+      rest,
+      t.out
+        .filter((line) => !line.includes('largest'))
+        .slice(-5)
+        .join('\n'),
+    ).toBe(64);
+    expect(existsSync(plain)).toBe(true);
+    expect(tick(48)).toBe(64);
+    expect(existsSync(plain)).toBe(false);
+    expect(tick(49)).toBe(32);
+    expect(tick(50)).toBe(0);
+    expect(existsSync(huge)).toBe(true);
+    expect(existsSync(other)).toBe(true);
+    expect(
+      readdirSync(t.root)
+        .filter((name) => name !== MARKER)
+        .sort(),
+    ).toEqual(['000-too-many', 'notes']);
+  });
+
+  test('a slow candidate leaves the next hourly slice free and its reason is logged', () => {
+    const t = rotation();
+    const slow = t.folder('000-too-slow', {});
+    mkdirSync(join(slow, '.git'));
+    const original = Date.now;
+    let time = original();
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => time);
+    try {
+      const run: Runner = (cmd, args, opts) => {
+        if (cmd === 'git' && args[1] === slow) time += 61_000;
+        return t.run(cmd, args, opts);
+      };
+      t.pass(run);
+      expect(t.out.join('\n')).toContain(
+        JSON.stringify(slow) + ': folder exceeds time limit',
+      );
+      t.world.now += HOUR;
+      t.pass(run);
+      expect(t.out.join('\n')).toContain('dry: 32 folders');
+      expect(existsSync(slow)).toBe(true);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  test('hourly work survives a rotation beyond 48 hours and a short gap between ticks', () => {
+    const t = rotation();
+    const start = t.world.now;
+    const left = (hour: number) => {
+      t.world.now = start + hour * HOUR;
+      t.pass(t.run);
+      return t.dirs.filter(existsSync).length;
+    };
+    // Twenty-hour gaps keep the tail in progress. A pass covers three
+    // slices, so the first listing is 60 hours old at its next turn.
+    for (const hour of [0, 20, 40, 60, 80]) expect(left(hour)).toBe(70);
+    expect(left(100)).toBe(64);
+    expect(left(120)).toBe(32);
+    expect(left(140)).toBe(0);
+  });
+
+  test('a late dry slice noticing reuse holds all the slices', () => {
+    const t = rotation();
+    for (let i = 0; i < 3; i++) {
+      t.pass(t.run);
+      t.world.now += HOUR;
+    }
+    const victim = [...t.dirs].sort().at(-1)!;
+    writeFileSync(join(victim, 'new'), 'unsaved');
     t.world.now += 21 * HOUR;
-    expect(tick()).toBe(38);
-    expect(tick()).toBe(6);
-    expect(tick()).toBe(0);
+    for (let i = 0; i < 3; i++) {
+      t.pass(t.run);
+      t.world.now += HOUR;
+    }
+    expect(t.out.join('\n')).toContain('held:');
+    expect(t.dirs.every((path) => existsSync(path))).toBe(true);
   });
 
   test('batches detached heads, saves API quota, and keeps uncertain answers and stashes', () => {
@@ -311,6 +402,7 @@ describe('checkout evidence in the marked root', () => {
       git(first, 'commit', '--allow-empty', '-qm', 'chain-' + i);
     const parent = git(first, 'rev-parse', 'HEAD^');
     const second = detached('second');
+    const pair = t.folder('two-checkouts', {});
     const third = detached('no-answer');
     const shallow = t.clone('shallow');
     git(
@@ -339,6 +431,8 @@ describe('checkout evidence in the marked root', () => {
     const ids = [first, second, third].map((dir) =>
       git(dir, 'rev-parse', 'HEAD'),
     );
+    renameSync(first, join(pair, 'first'));
+    renameSync(second, join(pair, 'second'));
     let calls = 0;
     let remaining = 100;
     const run: Runner = (cmd, args, opts) => {
@@ -371,7 +465,7 @@ describe('checkout evidence in the marked root', () => {
     remaining = 0;
     t.world.now += 24 * HOUR;
     expect(t.pass(run)).toBe('swept');
-    expect(existsSync(first)).toBe(true);
+    expect(existsSync(join(pair, 'first'))).toBe(true);
     expect(existsSync(plain)).toBe(false);
     remaining = 4500;
     for (let i = 0; i < 2; i++) {
@@ -380,8 +474,9 @@ describe('checkout evidence in the marked root', () => {
     }
     expect(calls).toBe(3);
     expect(existsSync(shallow)).toBe(false);
-    expect(existsSync(first)).toBe(false);
-    expect(existsSync(second)).toBe(false);
+    expect(existsSync(join(pair, 'first'))).toBe(false);
+    expect(existsSync(join(pair, 'second'))).toBe(false);
+    expect(existsSync(pair)).toBe(false);
     expect(existsSync(third)).toBe(true);
     expect(existsSync(stash)).toBe(true);
   });
@@ -474,7 +569,23 @@ describe('checkout evidence in the marked root', () => {
     expect(seen.size).toBe(40);
     t.world.now += 23 * HOUR;
     t.pass(run);
+    expect(existsSync(other)).toBe(true);
+    t.world.now += HOUR;
+    expect(t.pass(run)).toBe('swept');
+    const late = t.folder('later');
+    t.world.now += 23 * HOUR;
+    t.pass(run);
     expect(existsSync(other)).toBe(false);
+    expect(existsSync(late)).toBe(true);
+    t.world.now += HOUR;
+    t.pass(run);
+    t.world.now += 23 * HOUR;
+    t.pass(run);
+    expect(t.out.join('\n')).toContain('checkout deferred to next pass');
+    expect(existsSync(late)).toBe(false);
+    expect(
+      readdirSync(t.root).filter((name) => name.startsWith('code-')),
+    ).toHaveLength(40);
   });
 
   test('a crashed local run leaves only its private log after two checks of its owner and open files', () => {

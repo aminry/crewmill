@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # The scratch sweep job (scripts/factory/sweep.ts), separate from
 # install.sh. It deletes agent scratch folders in /private/tmp that nothing
-# uses, once a day.
+# uses, starting daily and continuing hourly.
 #
 #   sweep/install.sh off         no job (the default, and what --uninstall means)
-#   sweep/install.sh dry         once a day: logs what it would delete, deletes nothing
-#   sweep/install.sh on          a dry day first, then deletes, unless a listed folder was used again
+#   sweep/install.sh dry         daily and hourly while work remains: logs what it would delete, deletes nothing
+#   sweep/install.sh on          lists and rechecks in full before deleting, holds on reuse in the dry rotation
 #   sweep/install.sh --uninstall
 #
 # `touch $FACTORY_HOME/scratch-sweep.off` stops it without uninstalling.

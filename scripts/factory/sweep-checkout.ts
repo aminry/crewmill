@@ -90,6 +90,7 @@ export function checkoutProblem(
   root: string,
   projects: ReadonlySet<string>,
   proof: CommitProof,
+  until: number,
 ) {
   const metadata = join(directory, '.git');
   if (!lstatSync(metadata).isDirectory())
@@ -119,6 +120,11 @@ export function checkoutProblem(
     GIT_NO_REPLACE_OBJECTS: '1',
     GIT_TERMINAL_PROMPT: '0',
   };
+  const budget = () => {
+    const time = until - Date.now();
+    if (time <= 0) throw new Error('checkout time exhausted');
+    return Math.min(time, 5000);
+  };
   const git = (...args: string[]) => {
     const result = run(
       'git',
@@ -133,7 +139,7 @@ export function checkoutProblem(
         'core.hooksPath=/dev/null',
         ...args,
       ],
-      { env, timeoutMs: 5000 },
+      { env, timeoutMs: budget() },
     );
     if (
       result.code !== 0 ||
@@ -229,6 +235,7 @@ export function checkoutProblem(
         recursive: true,
         mode: constants.COPYFILE_FICLONE,
         filter: (file) => {
+          budget();
           const info = lstatSync(file);
           bytes += info.size;
           if (
@@ -251,7 +258,7 @@ export function checkoutProblem(
           first,
           second,
         ],
-        { env: { ...env, GIT_OBJECT_DIRECTORY: objects }, timeoutMs: 5000 },
+        { env: { ...env, GIT_OBJECT_DIRECTORY: objects }, timeoutMs: budget() },
       );
       return (
         result.code === 0 &&
