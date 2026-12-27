@@ -26,6 +26,16 @@ import {
   SHARED_FILE_LIMIT,
 } from '../runtime/standalone/shared-files.ts';
 
+it('reserves an idle scheduler handoff against a racing launch', () => {
+  const home = realpathSync(testTempDir('handoff-'));
+  const handle = handler(home, 100);
+  expect(handle({ version: 1, op: 'upgrade-ready' })).toBe(true);
+  expect(handle({ version: 1, op: 'idle-for-upgrade' })).toBe(true);
+  expect(
+    handle({ version: 1, op: 'start', launch: {} as never }),
+  ).toMatchObject({ retryLater: true });
+});
+
 it('adopts a live turn and refuses stale starts', async () => {
   const home = realpathSync(testTempDir('run-'));
   const folder = join(home, 'sessions', 'abc', 'turns', '2');
@@ -81,6 +91,9 @@ it('adopts a live turn and refuses stale starts', async () => {
     expect(statSync(home).mode & 0o777).toBe(0o700);
     expect(statSync(join(home, 'runner.sock')).mode & 0o777).toBe(0o600);
     expect(first.pid).toBeGreaterThan(0);
+    expect(handler(home, 100)({ version: 1, op: 'idle-for-upgrade' })).toBe(
+      false,
+    );
     await new Promise((done) => setTimeout(done, 200));
     daemon.kill('SIGKILL');
     await once(daemon, 'exit');

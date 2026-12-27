@@ -82,6 +82,30 @@ if (wait) {
 } else finish();
 `;
 
+test('the diagnostic has no arguments, credentials, environment, repository or ref from a runner', async () => {
+  const home = testTempDir('probe-');
+  const relay = new Relay({ home, say: () => {} });
+  for (const extra of [
+    { args: [] },
+    { repo: 'other' },
+    { env: {} },
+    { ref: 'HEAD' },
+    { token: 'example' },
+    { command: 'git' },
+    { environment: {} },
+    { gitProbe: 2 },
+  ]) {
+    expect(await relay.handle('build', { gitProbe: 1, ...extra })).toEqual({
+      refused: 'invalid probe',
+    });
+  }
+  expect(await relay.handle('build', { gitProbe: 1 })).toEqual({
+    exit: 1,
+    stdout: '',
+    stderr: 'git probe failed',
+  });
+});
+
 const relays: Relay[] = [];
 afterEach(async () => {
   await Promise.all(relays.splice(0).map((relay) => relay.drain()));

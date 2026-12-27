@@ -54,6 +54,7 @@ export type Cursor = {
 };
 export type Request = { version: number } & (
   | { op: 'hello' }
+  | { op: 'idle-for-upgrade' | 'upgrade-ready' }
   | { op: 'batch'; turns: Cursor[] }
   | { op: 'start'; launch: TurnLaunch }
   | ({ op: 'poll' } & Cursor)
@@ -367,6 +368,7 @@ export function handler(
     }
     return { pid, running };
   }
+  let pauseStartsUntil = 0;
   function handle(r: Request): unknown {
     if (r.version !== 1) throw Error('runner requires version 1');
     const { blocks, bavail } = statfsSync(home);
@@ -399,6 +401,9 @@ export function handler(
         return {
           home,
           release: RELEASE_ROOT,
+          ...(process.env.RUNNER_BUILD
+            ? { build: process.env.RUNNER_BUILD }
+            : {}),
           platform: process.platform,
           version: 1,
         };
@@ -426,7 +431,18 @@ export function handler(
         check(r.cwd);
         if (runJob) return runJob(home, r);
         return host.git(r.cwd, r.args);
+      case 'upgrade-ready':
+        return activePaths().length === 0;
+      case 'idle-for-upgrade': {
+        // Serialized with launches. Fence new launches through the scheduler
+        // handoff, expiring the fence if the installer dies before restart.
+        if (activePaths().length) return false;
+        pauseStartsUntil = Date.now() + 120000;
+        return true;
+      }
       case 'start': {
+        if (Date.now() < pauseStartsUntil)
+          return { error: 'runner upgrading', retryLater: true };
         const l = r.launch;
         const dir = turnPath(l.session, l.n);
         const last = join(folder(l.session), 'last');

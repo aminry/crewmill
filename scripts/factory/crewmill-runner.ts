@@ -21,6 +21,13 @@ switch (op) {
   case 'call':
     call(home);
     break;
+  case 'check': {
+    const { runnerHealth } = await import('./runner-health.ts');
+    console.log(
+      JSON.stringify(await runnerHealth(home, id, process.argv.slice(4))),
+    );
+    break;
+  }
   case 'install': {
     const config = JSON.parse(process.argv[4] ?? '{}');
     if (!config || typeof config !== 'object' || Array.isArray(config))
@@ -36,7 +43,7 @@ switch (op) {
       throw Error('invalid disk limits');
     privateHome(home);
     localScheduler(realRunner).install({
-      limits,
+      limits: process.platform === 'darwin' ? { nice: limits.nice } : limits,
       label: 'crewmill.runner.' + id,
       command: [
         process.execPath,
@@ -48,6 +55,7 @@ switch (op) {
       ],
       schedule: { keepAlive: { throttle: 10 } },
       env: [
+        ['RUNNER_BUILD', process.env.RUNNER_BUILD ?? ''],
         ['RUNNER_STOP_PCT', String(diskStopPct)],
         ['RUNNER_BUDGET_GB', String(diskBudgetGb)],
         ['HOME', homedir()],

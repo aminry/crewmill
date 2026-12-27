@@ -65,6 +65,8 @@ crewmill goal approve <goal> [--design <pr>] [--dry-run]  approve the goal's des
 crewmill goal file <goal> [--yes]  show the issues the approved design head files, and with --yes file one issue per task under the goal (labels, Depends on lines, a marker per task), so a second run files only what is missing
 crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
 crewmill hosts [list] [--json]  the hosts sessions may run on: this installation's own (local) and each remote host installation-settings.json lists, with its turn cap, roles, providers and limits (changes nothing)
+crewmill hosts trust <name> <SHA256:fingerprint>   pin the SSH Ed25519 host key after checking it on the host console
+crewmill hosts install <name>  send this release over SSH and install or update the user job, runner and clients
 crewmill inbox [answer <slug> <answer> [<other text>]]  list open owner questions or record a shell answer
 crewmill init <owner/repo>
 crewmill installations [list] [--json]
@@ -1103,6 +1105,8 @@ A step that waits during `apply` (for a queue to empty, or a pull request's chec
 
 The registered steps run in this order:
 `prerequisites` checks the system (macOS, or Linux whose systemd user manager answers, found at `/run/user/<uid>` when XDG_RUNTIME_DIR is unset), Git, the Node version in `.nvmrc`, pnpm (asked from the factory checkout, whose `package.json` pins the version Corepack runs), Python 3 and `gh` (with its login and scopes), reporting each missing tool's install command and running install commands only with `--yes`;
+`hosts` checks the remote runner accounts, previews each needed installation and the relay job for approval and verifies the result (see "Remote hosts" below).
+With no hosts it reports that in a single line and moves on without a change, question or approval.
 `runtime` detects Paseo and its daemon alongside the `claude`, `codex`, `agy` and `gemini` CLIs, their login status, whether the standalone adapter knows their version and whether it refuses to run one on this Mac, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), records `runtime` in `installation-settings.json` in the installation home, and, when Paseo runs the sessions, warns which of the operator's own MCP servers they would load ("Paseo and the operator's MCP servers" below);
 `project` names the repository and reports what GitHub says about it;
 `project-file` leaves an existing project file alone, or writes a starter one and opens the onboarding pull request;
@@ -1423,6 +1427,51 @@ The list is `hosts` in `installation-settings.json`, checked against `runtime/in
 - The owner's limits are optional and change nothing when absent: `diskBudgetGb` for the runner home's whole footprint, `diskStopPct` for the root filesystem use above which no new turn starts, and `cpuQuotaPct`, `nice` and `memoryMaxGb` for the runner's scheduler job.
 - `crewmill hosts` (`hosts-command.ts`) lists `local` with its turn cap and each listed host with its cap, roles, providers and limits, or `--json` the same; with no hosts it says every session runs on `local`.
 - A setup write of the runtime keeps the listed hosts, and the `runtime` step does not offer Paseo while any are listed.
+
+#### Installing a remote runner
+
+1. As the operator, use a dedicated non-root account on a Linux or macOS host with Git, Node 24 and pnpm on its non-interactive SSH PATH.
+   On Linux check `systemctl --user show --property=Version` as that account, and on macOS sign in to the account's desktop for its launchd domain.
+   The installer uses the user scheduler without sudo.
+   Check the host's SSH policy with its operator first.
+   It needs Unix socket forwarding back to the installation, with TCP forwarding and local forwarding disabled for this account.
+2. Make an installation-only identity with `ssh-keygen -t ed25519 -f ~/.ssh/runner-build` and set `User`, `IdentityFile ~/.ssh/runner-build` and `IdentitiesOnly yes` for the configured SSH destination.
+   From the host console copy the installation release's `scripts/factory/runner-ssh.mjs` into the dedicated account's `~/.ssh/runner-ssh.mjs`.
+   Give that account this line in `~/.ssh/authorized_keys`, replacing the public key placeholder with the contents of `runner-build.pub` and `default` with the installation name if named.
+   Use an absolute Node path when SSH's PATH needs it.
+
+   ```text
+   restrict,port-forwarding,command="node .ssh/runner-ssh.mjs default" <installation public key>
+   ```
+
+   This fixed entry point accepts the runner call, release installation and checks only.
+   The key needs permission to forward the relay's Unix socket, hence `port-forwarding` after `restrict`.
+   Keep the bootstrap and the account off the turn's ordinary PATH.
+
+3. Run `crewmill setup --only hosts --dry-run` and compare the proposed SHA256 fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the host console.
+   Only after they match, run the printed `crewmill hosts trust <name> <fingerprint>` and repeat setup.
+   The command scans again and records only that fingerprint's matching public key under the installation's `hosts/known_hosts`.
+   A changed key fails the doctor even when the relay has an open connection.
+   Check the change independently and repeat the trust command to replace that destination's pin.
+4. Apply the hosts step or run `crewmill hosts install <name>` with the installation's relay job on (`bash scripts/factory/relay/install.sh on` in the installation's app).
+   It sends a Git archive of the installation release and only that host's scheduler and disk limits to the forced command.
+   The runner installs production dependencies with the release's frozen lockfile and no lifecycle scripts.
+   Linux uses systemd user service CPUQuota, Nice and MemoryMax, macOS the launch agent's Nice.
+   Sign in to each listed provider separately on the dedicated account as the report directs.
+   Keep the GitHub login and installation credentials on the installation.
+5. Run `crewmill doctor` to see the SSH user, forced command, tools, scheduler, release, protocol, relay clients, provider logins and disk limits.
+   The round trip and Git check use the forwarded socket.
+   Ahead of the git remote helper, the entire probe is a fixed request without arguments.
+   The installation selects the first enabled registry project, runs `git ls-remote` for HEAD with an eight-second limit and a 256-byte output bound, and replies with success or a fixed failure.
+   It shares that result for 15 seconds.
+   This checks the installation's Git access through the relay and leaves the session's own Git transport for the git relay task.
+
+After a successful install, the relay compares the release and scheduler limits with its installation receipt every 30 seconds.
+A new release goes beside the last one.
+The daemon serializes its idle check with turn launches and defers while any turn runs or its state is uncertain.
+A short pause on new starts covers the scheduler handoff, and the installer waits for the new daemon to answer with the requested build before switching the link.
+An unreachable or busy runner keeps its old receipt and the relay retries.
+A missing receipt means the operator has yet to install that destination.
 
 The supervisor keeps when each listed host last answered in `hosts/answers.json` in the installation home (`runtime/standalone/host-answers.ts`): a host is called only while it has a turn running or starting there, or a lost turn's stop waiting, so a host with none keeps its last reading.
 A tick in which any call to the host was answered (a runner's refusal included) sets `answeredAt` and clears `unansweredSince`; a tick in which every call failed keeps `answeredAt` and sets `unansweredSince` to its own time unless it is already set.

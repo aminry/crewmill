@@ -568,9 +568,62 @@ export class Relay {
     }
   }
 
+  private probe?: Promise<boolean>;
+  private probeUntil = 0;
+  // Coalesce simultaneous health checks and bound how often a runner
+  // can make the installation contact its own project's remote.
+  private gitProbe() {
+    if (this.probe && Date.now() < this.probeUntil) return this.probe;
+    const entry = readRegistry(this.home)?.projects.find((p) => p.enabled);
+    if (!entry) return Promise.resolve(false);
+    this.probeUntil = Date.now() + 15000;
+    this.probe = new Promise<boolean>((resolve) => {
+      const child = spawn(
+        'git',
+        ['ls-remote', 'https://github.com/' + entry.repo + '.git', 'HEAD'],
+        {
+          cwd: this.home,
+          env: { ...this.env, GIT_TERMINAL_PROMPT: '0' },
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 8000,
+          killSignal: 'SIGKILL',
+        },
+      );
+      let output = '';
+      child.stdout.on('data', (data) => {
+        if (output.length + data.length > 256) {
+          child.kill('SIGKILL');
+          resolve(false);
+        } else output += data;
+      });
+      child.once('error', () => resolve(false));
+      child.once('close', (code) =>
+        resolve(code === 0 && /^[a-f0-9]{40,64}\tHEAD$/m.test(output)),
+      );
+    });
+    return this.probe;
+  }
+
   /** Decide a request and run it; its answer. Every request writes one line to relay.log. */
   async handle(host: string, raw: unknown): Promise<RelayAnswer> {
     const started = Date.now();
+    // The only operation outside a turn. No part of a command comes
+    // from this socket, including the project and the ref.
+    if (raw && typeof raw === 'object' && Object.hasOwn(raw, 'gitProbe')) {
+      if (Object.keys(raw).length !== 1 || Reflect.get(raw, 'gitProbe') !== 1)
+        return { refused: 'invalid probe' };
+      const ok = await this.gitProbe();
+      this.log({
+        host,
+        started,
+        outcome: ok ? 'git probe ok' : 'git probe failed',
+      });
+      return {
+        exit: ok ? 0 : 1,
+        stdout: '',
+        stderr: ok ? '' : 'git probe failed',
+      };
+    }
     const request = readRequest(raw);
     if (typeof request === 'string') {
       this.log({
