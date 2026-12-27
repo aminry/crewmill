@@ -1035,6 +1035,66 @@ describe('a pass', () => {
     ).toBe(false);
   });
 
+  test('a stall between timed tests is recorded separately from starvation during a passing test', () => {
+    switchOn();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.approved = () => true;
+    const samples = paced(1);
+    for (const sample of samples.slice(12)) sample.at += 60_000;
+    world.pace = samples;
+    world.testOutput =
+      TEST_TIME_PREFIX +
+      JSON.stringify({
+        file: 'scripts/factory/contract/hooks.test.ts',
+        name: 'quiet',
+        ms: 15000,
+        start: samples[0]!.at,
+        timeoutMs: 30000,
+        state: 'passed',
+      }) +
+      '\n';
+    pass();
+    expect(readContractState(root).runs![0]).toMatchObject({
+      slowest: 1,
+      starved: false,
+      state: 'passed',
+      host: { samples: 30 },
+    });
+  });
+
+  test('a passing suite counts a starved test at low load without a retry', () => {
+    switchOn();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.approved = () => true;
+    world.pace = paced(5);
+    world.testOutput =
+      TEST_TIME_PREFIX +
+      JSON.stringify({
+        file: 'scripts/factory/contract/hooks.test.ts',
+        name: 'slow',
+        ms: 26000,
+        start: world.pace[0]!.at,
+        timeoutMs: 30000,
+        state: 'passed',
+      }) +
+      '\n';
+    pass();
+    const history = readContractState(root);
+    expect(history.runs).toHaveLength(1);
+    expect(history.runs![0]).toMatchObject({
+      state: 'passed',
+      starved: true,
+      slowest: 5,
+    });
+    history.runs![0]!.load1 = 12;
+    writeFileSync(join(root, stateFile('pulls')), JSON.stringify(history));
+    expect(contractWaitLine(root, new Date(history.runs![0]!.start))).toContain(
+      '1 of 1 starved at any load',
+    );
+  });
+
   test('an approved head reserves the host, records slow retries and clears its wait after a pass', () => {
     markScratch();
     switchOn();
@@ -1077,10 +1137,10 @@ describe('a pass', () => {
       'none waiting; 1 starvation rerun',
     );
     const history = readContractState(root);
-    for (const run of history.runs!) run.load1 = 25;
+    for (const run of history.runs!) run.load1 = 12;
     writeFileSync(join(root, stateFile('pulls')), JSON.stringify(history));
     expect(contractWaitLine(root, new Date(world.now))).toContain(
-      '1 of 2 starved at load >= 25',
+      '1 of 2 starved at any load',
     );
     writeFileSync(
       join(root, stateFile('pulls')),
@@ -1094,7 +1154,7 @@ describe('a pass', () => {
       }),
     );
     expect(contractWaitLine(root, new Date(world.now))).toContain(
-      '1 of 2 starved at load >= 25',
+      '1 of 2 starved at any load',
     );
   });
 

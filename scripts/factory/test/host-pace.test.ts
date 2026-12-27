@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from 'vitest';
 import {
+  hostCounters,
+  hostEvidence,
   measureSlice,
   PACE_INTERVAL_MS,
   PACE_SLICE_MS,
@@ -14,6 +16,7 @@ import {
   STARVED_SLOWDOWN,
   STARVED_WINDOW_MS,
   worstStretch,
+  worstTestStretch,
   type PaceSample,
 } from '../host-pace.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -221,5 +224,86 @@ test('the sampler refuses to start without a file, a time limit and its parent',
       expect(readFileSync(file, 'utf8')).toBe('');
       done();
     });
+  });
+});
+
+test('a single long slice can starve a test even without a following sample', () => {
+  const samples = [{ at: START, cpu: 300, wall: 25800 }];
+  expect(
+    worstTestStretch(samples, [{ start: START, ms: 27000 }])?.slowdown,
+  ).toBe(86);
+  expect(
+    worstTestStretch(samples, [{ start: START + 24000, ms: 27000 }]),
+  ).toBeNull();
+});
+
+test('macOS pressure, swapped bytes and the busiest disk interval survive the sampler file', () => {
+  const read = (n: number) =>
+    hostCounters('darwin', (path) => {
+      if (path.endsWith('sysctl')) return '2';
+      if (path.endsWith('vm_stat'))
+        return (
+          'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nSwapins: ' +
+          n +
+          '.\nSwapouts: ' +
+          n * 2 +
+          '.'
+        );
+      return '"Operations (Read)"=' + n + ',"Total Time (Read)"=' + n * 2000000;
+    });
+  const samples = parsePace(
+    [1, 3]
+      .map(
+        (n) => START + n * 3000 + ' 300 300 ' + JSON.stringify(read(n)) + '\n',
+      )
+      .join(''),
+  );
+  expect(hostEvidence(samples, null)).toMatchObject({
+    pressure: ['warning'],
+    swapIn: 32768,
+    swapOut: 65536,
+    diskWaitMs: 2,
+    ioWaitPct: null,
+  });
+});
+
+test('the record distinguishes pressure during the slowest stretch from pressure later', () => {
+  const samples = steady(8, 1);
+  samples[0]!.counters = { pressure: 'normal', swapOut: 10 };
+  samples[1]!.counters = { pressure: 'warning', swapOut: 30 };
+  samples[7]!.counters = { pressure: 'critical', swapOut: 100 };
+  expect(
+    hostEvidence(samples, { from: START, to: START + 10000, slowdown: 3 }),
+  ).toMatchObject({
+    swapOut: 90,
+    duringSlowest: { pressure: ['normal', 'warning'], swapOut: 20 },
+  });
+});
+
+test('Linux counter resets and missing probes leave gaps in the evidence', () => {
+  const counters = hostCounters('linux', (path) => {
+    if (path.endsWith('stat') && !path.endsWith('vmstat'))
+      return 'cpu  40 0 10 40 10 0 0 0';
+    if (path.endsWith('vmstat')) return 'pswpin 10\npswpout 20';
+    return 'some avg10=1.20 avg60=0.00 avg300=0.00 total=10';
+  });
+  const samples = steady(3, 1);
+  samples[0]!.counters = counters;
+  samples[1]!.counters = {
+    ...counters,
+    ticks: 200,
+    waitTicks: 30,
+    swapOut: 1,
+    swapIn: 15,
+  };
+  samples[2]!.counters = hostCounters('linux', () => {
+    throw new Error('unavailable');
+  });
+  expect(hostEvidence(samples, null)).toMatchObject({
+    pressure: ['1.20'],
+    swapIn: 5,
+    swapOut: null,
+    ioWaitPct: 20,
+    diskWaitMs: null,
   });
 });

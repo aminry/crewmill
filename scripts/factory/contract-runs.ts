@@ -35,6 +35,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -49,10 +50,11 @@ import { join } from 'node:path';
 import { reserveContract } from './contract-priority.ts';
 import { createHash } from 'node:crypto';
 import {
+  hostEvidence,
   paceSummary,
   startPace,
   starved,
-  worstStretch,
+  worstTestStretch,
   type StartPace,
 } from './host-pace.ts';
 import type { Runner, RunResult } from './runner.ts';
@@ -67,6 +69,7 @@ import {
   parseTestTimes,
   recordTestTimes,
   TEST_NAME_MAX,
+  TEST_TIME_PREFIX,
 } from './contract-times.ts';
 
 export const CONTRACT_RUNS_STATE = 'contract-runs.json';
@@ -205,7 +208,9 @@ interface ContractAttempt {
   load1: number;
   /** Wall time divided by CPU time over the slowest measured stretch. */
   slowest: number | null;
-  /** Failed tests eligible for the existing starvation policy. */
+  host?: ReturnType<typeof hostEvidence>;
+  update?: 'recent' | 'during' | 'none';
+  /** A slow stretch counts even when the tests passed. */
   starved: boolean;
   state: 'failed' | 'passed';
   rerunOf?: string;
@@ -702,17 +707,17 @@ export function contractWaitLine(root: string, now: Date): string | null {
   const wait = first
     ? `${waits.length} waiting, longest ${first.subject} for ${Math.max(0, Math.floor((now.getTime() - first.since) / 60000))} min`
     : 'none waiting';
-  const loaded = runs
+  const measured = runs
     .sort((a, b) => Date.parse(b.start) - Date.parse(a.start))
     .filter(
       (run) =>
         Number.isFinite(run.load1) &&
-        run.load1 >= 25 &&
+        typeof run.starved === 'boolean' &&
         Number.isFinite(run.slowest),
     )
     .slice(0, 20);
   const retries = runs.filter((run) => run.rerunKind === 'starved').length;
-  return `Contract runs: ${wait}; ${retries} starvation rerun${retries === 1 ? '' : 's'} in ${runs.length} retained runs; ${loaded.filter((run) => run.starved).length} of ${loaded.length} starved at load >= 25`;
+  return `Contract runs: ${wait}; ${retries} starvation rerun${retries === 1 ? '' : 's'} in ${runs.length} retained runs; ${measured.filter((run) => run.starved).length} of ${measured.length} starved at any load`;
 }
 
 /** The fork pull requests a pass tracks: the FORK_TRACK_LIMIT newest by creation. */
@@ -1877,6 +1882,32 @@ export function draftProvenance(
   return null;
 }
 
+// The updater publishes a prepared app by replacing its link atomically.
+function installationUpdate(root: string, start: number) {
+  try {
+    const published = lstatSync(join(root, 'app')).ctimeMs;
+    if (published >= start) return 'during';
+    return start - published <= 10 * 60_000 ? 'recent' : 'none';
+  } catch {
+    return undefined;
+  }
+}
+
+function testWindows(output: string) {
+  const windows: { start: number; ms: number }[] = [];
+  for (const line of output.split('\n')) {
+    if (!line.startsWith(TEST_TIME_PREFIX)) continue;
+    try {
+      const { start, ms } = JSON.parse(line.slice(TEST_TIME_PREFIX.length));
+      if (Number.isFinite(start) && Number.isFinite(ms) && ms >= 0)
+        windows.push({ start, ms });
+    } catch {
+      // The test process may have stopped mid-line.
+    }
+  }
+  return windows;
+}
+
 /** Runs one project's suite on one head in a scratch folder of its own. */
 function runOne(
   deps: ContractRunDeps,
@@ -2096,6 +2127,8 @@ function runOne(
     const start = deps.now().toISOString();
     let load1 = loadavg()[0]!;
     let slowest: number | null = null;
+    let hostStarved = false;
+    let host: ContractAttempt['host'];
     const suite = runSuite(step, {
       dir,
       factory,
@@ -2104,7 +2137,9 @@ function runOne(
       note,
       keepTestTimes,
       pace: deps.pace,
-      observed: (load, stretch) => {
+      observed: (load, stretch, evidence) => {
+        host = evidence;
+        hostStarved = starved(stretch);
         load1 = load;
         slowest = stretch?.slowdown ?? null;
       },
@@ -2117,7 +2152,9 @@ function runOne(
       end: deps.now().toISOString(),
       load1,
       slowest,
-      starved: suite.state === 'failed' && !!suite.starved,
+      host,
+      update: installationUpdate(deps.root, Date.parse(start)),
+      starved: hostStarved,
       state: suite.state,
     });
     return finishLog({ ...suite, ...ran });
@@ -2224,7 +2261,11 @@ export function runSuite(
      */
     keepTestTimes?: (output: string) => void;
     pace?: StartPace;
-    observed?: (load: number, stretch: ReturnType<typeof worstStretch>) => void;
+    observed?: (
+      load: number,
+      stretch: ReturnType<typeof worstTestStretch>,
+      evidence: ReturnType<typeof hostEvidence>,
+    ) => void;
   },
 ): SuiteOutcome {
   const { dir, factory, product, env } = run;
@@ -2273,8 +2314,11 @@ export function runSuite(
     env,
     cwd: factory,
   });
-  const stretch = worstStretch(stopPace());
-  run.observed?.(load, stretch);
+  const samples = stopPace();
+  const stretch = worstTestStretch(samples, testWindows(tests.stdout));
+  const evidence = hostEvidence(samples, stretch);
+  run.observed?.(load, stretch, evidence);
+  run.note('host readings: ' + JSON.stringify(evidence));
   const pace = paceSummary(stretch);
   run.note(pace);
   if (run.keepTestTimes) {

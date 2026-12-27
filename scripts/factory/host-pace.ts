@@ -14,7 +14,7 @@
 // while a busy loop and the tests' own children ran two to three times slower.
 // The sampler adds a tenth of one core, and it ends when its parent does (one
 // that ended before it started included) or after <max ms>.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -38,6 +38,147 @@ export interface PaceSample {
   /** The slice's wall and CPU time, in milliseconds. */
   wall: number;
   cpu: number;
+  counters?: HostCounters;
+}
+
+// Only numeric counters and the OS pressure level leave the sampler.
+// Disk time on macOS counts concurrent requests separately. Linux iowait
+// is CPU time spent waiting for I/O, so keep the units distinct.
+interface HostCounters {
+  pressure?: string;
+  swapIn?: number;
+  swapOut?: number;
+  diskNs?: number;
+  operations?: number;
+  waitTicks?: number;
+  ticks?: number;
+}
+
+export function hostCounters(
+  platform: string,
+  read: (path: string) => string,
+): HostCounters {
+  const counters: HostCounters = {};
+  const optional = (path: string) => {
+    try {
+      return read(path);
+    } catch {
+      return '';
+    }
+  };
+  if (platform === 'darwin') {
+    const stats = optional('/usr/bin/vm_stat');
+    const level = optional('/usr/sbin/sysctl').trim();
+    counters.pressure = new Map([
+      ['1', 'normal'],
+      ['2', 'warning'],
+      ['4', 'critical'],
+    ]).get(level);
+    const size = Number(/page size of (\d+) bytes/.exec(stats)?.[1]);
+    counters.swapIn = size * Number(/^Swapins:\s+(\d+)\./m.exec(stats)?.[1]);
+    counters.swapOut = size * Number(/^Swapouts:\s+(\d+)\./m.exec(stats)?.[1]);
+    const disks = optional('/usr/sbin/ioreg');
+    const sum = (key: string) => {
+      const values = [
+        ...disks.matchAll(/"(Operations|Total Time) \((Read|Write)\)"=(\d+)/g),
+      ].filter((match) => match[1] === key);
+      return values.length ? values.reduce((n, m) => n + Number(m[3]), 0) : NaN;
+    };
+    counters.operations = sum('Operations');
+    counters.diskNs = sum('Total Time');
+  }
+  if (platform === 'linux') {
+    const vm = optional('/proc/vmstat');
+    counters.swapIn = Number(/^pswpin (\d+)$/m.exec(vm)?.[1]);
+    counters.swapOut = Number(/^pswpout (\d+)$/m.exec(vm)?.[1]);
+    const cpu = /^cpu\s+(.+)$/m
+      .exec(optional('/proc/stat'))?.[1]
+      ?.trim()
+      .split(/\s+/)
+      .slice(0, 8)
+      .map(Number);
+    if (cpu) {
+      counters.waitTicks = cpu[4];
+      counters.ticks = cpu.reduce((a, b) => a + b, 0);
+    }
+    counters.pressure = /^some avg10=([\d.]+)/m.exec(
+      optional('/proc/pressure/memory'),
+    )?.[1];
+  }
+  return counters;
+}
+
+function readCounter(path: string) {
+  if (path.startsWith('/proc/')) return readFileSync(path, 'utf8');
+  const args = path.endsWith('sysctl')
+    ? ['-n', 'kern.memorystatus_vm_pressure_level']
+    : path.endsWith('ioreg')
+      ? ['-r', '-c', 'IOBlockStorageDriver', '-d', '1']
+      : [];
+  return execFileSync(path, args, {
+    encoding: 'utf8',
+    timeout: 1000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+}
+
+export function hostEvidence(
+  samples: readonly PaceSample[],
+  stretch: PaceStretch | null,
+) {
+  const overlap = stretch
+    ? samples.filter(
+        (sample, index) =>
+          sample.at + sample.wall >= stretch.from &&
+          (samples[index - 1]?.at ?? sample.at) <= stretch.to,
+      )
+    : [];
+  return {
+    platform: process.platform,
+    samples: samples.length,
+    from: stretch?.from,
+    to: stretch?.to,
+    ...summarizeCounters(samples),
+    duringSlowest: stretch ? summarizeCounters(overlap) : undefined,
+  };
+}
+
+function summarizeCounters(samples: readonly PaceSample[]) {
+  const readings = samples.filter((s) => s.counters);
+  const pressure = new Set<string>();
+  let swapIn: number | null = null;
+  let swapOut: number | null = null;
+  let diskWaitMs: number | null = null;
+  let ioWaitPct: number | null = null;
+  for (const [index, sample] of readings.entries()) {
+    const current = sample.counters!;
+    if (current.pressure) pressure.add(current.pressure);
+    const before = readings[index - 1]?.counters;
+    if (!before) continue;
+    const delta = (key: Exclude<keyof HostCounters, 'pressure'>) =>
+      Number.isFinite(current[key]) && Number.isFinite(before[key])
+        ? current[key]! - before[key]!
+        : NaN;
+    if (delta('swapIn') >= 0) swapIn = (swapIn ?? 0) + delta('swapIn');
+    if (delta('swapOut') >= 0) swapOut = (swapOut ?? 0) + delta('swapOut');
+    if (delta('operations') > 0 && delta('diskNs') >= 0)
+      diskWaitMs = Math.max(
+        diskWaitMs ?? 0,
+        delta('diskNs') / delta('operations') / 1e6,
+      );
+    if (delta('ticks') > 0 && delta('waitTicks') >= 0)
+      ioWaitPct = Math.max(
+        ioWaitPct ?? 0,
+        (100 * delta('waitTicks')) / delta('ticks'),
+      );
+  }
+  return {
+    pressure: [...pressure],
+    swapIn,
+    swapOut,
+    diskWaitMs,
+    ioWaitPct,
+  };
 }
 
 /** The slowest stretch of a run, as worstStretch finds it. */
@@ -66,9 +207,20 @@ export function measureSlice(now: () => number = Date.now): string {
 export function parsePace(text: string): PaceSample[] {
   const samples: PaceSample[] = [];
   for (const line of text.split('\n')) {
-    const match = /^(\d+) (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)$/.exec(line);
+    const match = /^(\d+) (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)(?: (\{.*\}))?$/.exec(
+      line,
+    );
     if (!match || !(Number(match[3]) > 0)) continue;
+    let counters: HostCounters | undefined;
+    if (match[4]) {
+      try {
+        counters = JSON.parse(match[4]);
+      } catch {
+        continue;
+      }
+    }
     samples.push({
+      ...(counters && { counters }),
       at: Number(match[1]),
       wall: Number(match[2]),
       cpu: Number(match[3]),
@@ -120,6 +272,50 @@ export function worstStretch(
       if (!worst || slowdown > worst.slowdown)
         worst = { from, to: span.to, slowdown };
       break;
+    }
+  }
+  return worst;
+}
+
+/** Keep a long slice even when it is the last observation of the run.
+ * A stalled sampler also leaves a gap between the end of a slice and
+ * the next start. Charge each interval only to tests that overlapped it.
+ * Older reporters and killed suites may have no test clocks at all.
+ */
+export function worstTestStretch(
+  samples: readonly PaceSample[],
+  tests: readonly { start: number; ms: number }[],
+): PaceStretch | null {
+  if (!tests.length) return worstStretch(samples);
+  let worst: PaceStretch | null = null;
+  for (const test of tests) {
+    if (test.ms < STARVED_WINDOW_MS) continue;
+    const end = test.start + test.ms;
+    const inside = samples.filter(
+      (sample) => sample.at >= test.start && sample.at + sample.wall <= end,
+    );
+    const stretch = worstStretch(inside);
+    if (stretch && (!worst || stretch.slowdown > worst.slowdown))
+      worst = stretch;
+    for (const [index, sample] of samples.entries()) {
+      const from = Math.max(test.start, sample.at);
+      const to = Math.min(end, sample.at + sample.wall);
+      const slowdown = sample.wall / sample.cpu;
+      if (
+        to - from >= STARVED_WINDOW_MS &&
+        (!worst || slowdown > worst.slowdown)
+      )
+        worst = { from, to, slowdown };
+      const next = samples[index + 1];
+      if (!next) continue;
+      const gapStart = Math.max(test.start, sample.at + sample.wall);
+      const gapEnd = Math.min(end, next.at);
+      const late = (gapEnd - gapStart) / PACE_INTERVAL_MS;
+      if (
+        gapEnd - gapStart >= STARVED_WINDOW_MS &&
+        (!worst || late > worst.slowdown)
+      )
+        worst = { from: gapStart, to: gapEnd, slowdown: late };
     }
   }
   return worst;
@@ -186,8 +382,15 @@ if (isEntryPoint(import.meta.url)) {
   const tick = () => {
     // Orphaned or past its time: nothing reads it any more.
     if (process.ppid !== parent || Date.now() > end) process.exit(0);
-    appendFileSync(file, measureSlice());
-    setTimeout(tick, PACE_INTERVAL_MS);
+    const slice = measureSlice();
+    const began = performance.now();
+    const counters = hostCounters(process.platform, readCounter);
+    appendFileSync(
+      file,
+      slice.trimEnd() + ' ' + JSON.stringify(counters) + '\n',
+    );
+    const overhead = performance.now() - began;
+    setTimeout(tick, Math.max(0, PACE_INTERVAL_MS - overhead));
   };
   tick();
 }

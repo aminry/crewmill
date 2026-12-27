@@ -358,7 +358,10 @@ describe('the reporter', () => {
         options: { timeout },
         meta: () => ({}),
         result: () => ({ state }),
-        diagnostic: () => (duration === undefined ? undefined : { duration }),
+        diagnostic: () =>
+          duration === undefined
+            ? undefined
+            : { duration, startTime: 1780000000000 },
       }) as unknown as Parameters<TestTimesReporter['onTestCaseResult']>[0];
     try {
       reporter.onTestCaseResult(testCase('suite > passes', 'passed', 12.6));
@@ -372,6 +375,7 @@ describe('the reporter', () => {
     expect(JSON.parse(written[1]!.slice(TEST_TIME_PREFIX.length))).toEqual({
       file: FILE,
       name: 'times out',
+      start: 1780000000000,
       ms: 5_001,
       timeoutMs: 5_000,
       state: 'failed',
