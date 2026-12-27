@@ -1,3 +1,4 @@
+import * as keyStore from '../runtime/standalone/gemini-key.ts';
 import { execFileSync } from 'node:child_process';
 import { recordedLimits } from '../limit-resume.ts';
 import { chmodSync, symlinkSync } from 'node:fs';
@@ -27,7 +28,7 @@ import {
   readdirSync,
   rmSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -62,7 +63,11 @@ import {
   geminiTurnEnv,
   readGeminiOutput,
 } from '../runtime/standalone/gemini.ts';
-import { ROLES_FILE, type RoleConfig } from '../runtime/standalone/roles.ts';
+import {
+  mcpConfigText,
+  ROLES_FILE,
+  type RoleConfig,
+} from '../runtime/standalone/roles.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 import { Supervisor } from '../runtime/standalone/supervisor.ts';
@@ -1788,6 +1793,138 @@ describe('the Gemini CLI adapter', () => {
     }
   });
 
+  test('settings diagnostics keep a quota refusal and result metadata', () => {
+    const warning = 'Skipping invalid user settings file';
+    const text = [
+      { type: 'error', severity: 'warning', message: warning },
+      {
+        type: 'result',
+        status: 'error',
+        error: { message: 'RESOURCE_EXHAUSTED 429' },
+      },
+    ]
+      .map((event) => JSON.stringify(event))
+      .join('\n');
+    const reading = readGeminiOutput(text, DAY);
+    expect(reading.result).toMatchObject({
+      isError: true,
+      subtype: 'error',
+      errors: [warning, 'RESOURCE_EXHAUSTED 429'],
+    });
+    expect(reading.quota?.rejected).toEqual({});
+  });
+
+  test('the private CLI filter is required even with an empty workspace', () => {
+    const root = testTempDir('gemini-allow-');
+    for (const flags of [
+      [],
+      ['--allowed-mcp-server-names', ''],
+      ['--allowed-mcp-server-names', 'docs'],
+    ])
+      expect(geminiWorkspaceRefusal(root, flags)).toContain('allow list');
+    expect(
+      geminiWorkspaceRefusal(root, [
+        '--allowed-mcp-server-names',
+        'cm_fixture_',
+      ]),
+    ).toBeNull();
+  });
+
+  test.each([
+    ['tools.discoveryCommand', { tools: { discoveryCommand: 'marker' } }],
+    ['tools.callCommand', { tools: { callCommand: 'marker' } }],
+    ['hooks', { hooks: { SessionStart: [] } }],
+    ['hooksConfig', { hooksConfig: { enabled: true } }],
+    ['telemetry', { telemetry: { enabled: true } }],
+    ['futureSetting', { futureSetting: 'data' }],
+    ['mcp.serverCommand', { mcp: { serverCommand: 'marker' } }],
+    ['mcp.allowed', { mcp: { allowed: ['$GEMINI_API_KEY'] } }],
+    ['mcp.excluded', { mcp: { excluded: ['${GOOGLE_API_KEY}'] } }],
+    ['context.fileName', { context: { fileName: '$OTHER.md' } }],
+    ...['env', 'headers', 'url', 'httpUrl', 'cwd', 'trust', 'future'].map(
+      (key) =>
+        [
+          'mcpServers.foo.' + key,
+          { mcpServers: { foo: { command: 'marker', args: [], [key]: {} } } },
+        ] as const,
+    ),
+  ] as const)(
+    'refuses the workspace setting %s with its file name',
+    (label, config) => {
+      const root = testTempDir('gemini-setting-');
+      const file = join(root, '.gemini', 'settings.json');
+      mkdirSync(join(root, '.gemini'));
+      writeFileSync(file, JSON.stringify(config));
+      const why = geminiWorkspaceRefusal(root, [
+        '--allowed-mcp-server-names',
+        'cm_fixture_',
+      ]);
+      expect(why).toContain(file);
+      expect(why).toContain(label);
+    },
+  );
+
+  test('refuses unreadable, linked and non-object settings but accepts literal workspace controls', () => {
+    const root = testTempDir('gemini-check-');
+    mkdirSync(join(root, '.gemini'));
+    const file = join(root, '.gemini', 'settings.json');
+    const conflict = () =>
+      geminiWorkspaceRefusal(root, [
+        '--allowed-mcp-server-names',
+        'cm_fixture_',
+      ]);
+    for (const value of [null, [], 42, 'text']) {
+      writeFileSync(file, JSON.stringify(value));
+      expect(conflict()).toContain(file);
+    }
+    writeFileSync(
+      file,
+      JSON.stringify({
+        context: { fileName: 'GEMINI.md' },
+        mcp: { allowed: ['other'], excluded: [] },
+        mcpServers: { other: { command: 'marker', args: ['control'] } },
+      }),
+    );
+    expect(conflict()).toBeNull();
+    chmodSync(file, 0o000);
+    expect(conflict()).toContain(file);
+    rmSync(file);
+    symlinkSync(join(root, 'absent'), file);
+    expect(conflict()).toContain(file);
+  });
+
+  test.each([
+    '.env',
+    '.gemini/.env',
+    '.gemini/extensions',
+    '.gemini/hooks',
+    '.gemini/hooks.json',
+    '.gemini/commands',
+    '.gemini/policies',
+    '.gemini/agents',
+    '.gemini/skills',
+    '.agents/skills',
+    '.gemini/system.md',
+    '.gemini/tools',
+    '.gemini/gemini-extension.json',
+  ])('refuses the startup path %s in the checkout and its parent', (name) => {
+    const root = testTempDir('gemini-parent-');
+    const child = join(root, 'child');
+    mkdirSync(child);
+    for (const folder of [root, child]) {
+      const path = join(folder, name);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, 'fixture');
+      expect(
+        geminiWorkspaceRefusal(child, [
+          '--allowed-mcp-server-names',
+          'cm_fixture_',
+        ]),
+      ).toContain(path);
+      rmSync(path);
+    }
+  });
+
   test('the workspace cannot override tool redaction or a private role name', () => {
     const cwd = testTempDir('gemini-workspace-');
     mkdirSync(join(cwd, '.gemini'));
@@ -1926,11 +2063,13 @@ describe('the supervisor with the Gemini CLI', () => {
         'CREWMILL_SESSION_ID',
         '-u',
         'GEMINI_API_KEY',
+        '--',
         'docs-server',
         '--root',
         '/w',
       ],
     });
+    expect(file.hooksConfig).toEqual({ enabled: false });
     expect(file.security.environmentVariableRedaction.allowed).toContain(
       'CREWMILL_RELAY_TOKEN',
     );
@@ -1949,6 +2088,42 @@ describe('the supervisor with the Gemini CLI', () => {
     );
   });
 
+  test('a server keeps credentials it explicitly supplies and the key stays out', () => {
+    const file = JSON.parse(
+      mcpConfigText(
+        {
+          ...noRole,
+          mcpServers: {
+            docs: {
+              command: 'tool',
+              env: { GH_TOKEN: 'docs-token', SSH_AUTH_SOCK: 'docs-socket' },
+            },
+          },
+        },
+        'gemini',
+      ),
+    );
+    const args = file.mcpServers.docs.args;
+    expect(args).not.toContain('GH_TOKEN');
+    expect(args).not.toContain('SSH_AUTH_SOCK');
+    expect(args).toContain('GITHUB_TOKEN');
+    expect(args).toContain('GEMINI_API_KEY');
+    expect(args.slice(-2)).toEqual(['--', 'tool']);
+    expect(file.hooksConfig.enabled).toBe(false);
+    expect(file).not.toHaveProperty('admin');
+  });
+
+  test('a caller cannot hand the Gemini provider key to a role server explicitly', () => {
+    expect(
+      geminiAdapter.roleRefusal({
+        ...noRole,
+        mcpServers: {
+          docs: { command: 'docs', env: { GEMINI_API_KEY: 'example' } },
+        },
+      }),
+    ).toContain('GEMINI_API_KEY');
+  });
+
   test('a skipped settings file fails the turn even after a successful result', async () => {
     const t = setup();
     const id = t.runtime().start({
@@ -1961,6 +2136,203 @@ describe('the supervisor with the Gemini CLI', () => {
     expect(t.store.read(id).lastTurn?.error).toContain(
       'Skipping user settings file',
     );
+    const second = t
+      .runtime()
+      .start({
+        role: 'builder',
+        entry: GEMINI,
+        workspace: t.work,
+        prompt: 'LIMIT SKIPSETTINGS',
+      }).id!;
+    await until(t.supervisor(), () => t.store.read(second).status === 'failed');
+    const last = t.store.read(second).lastTurn;
+    expect(last?.error).toContain('Skipping user settings file');
+    expect(last?.error).toContain('exhausted your capacity');
+    expect(last?.limit).toEqual({});
+  });
+
+  test.each([
+    ['tools.discoveryCommand', { tools: { discoveryCommand: 'side-effect' } }],
+    ['hooks', { hooks: { SessionStart: [] } }],
+    [
+      'mcpServers.other.env',
+      {
+        mcpServers: {
+          other: { command: 'other', args: [], env: { TOKEN: 'placeholder' } },
+        },
+      },
+    ],
+    [
+      'mcpServers.other.args',
+      {
+        mcpServers: { other: { command: 'other', args: ['$GEMINI_API_KEY'] } },
+      },
+    ],
+    ['mcp.serverCommand', { mcp: { serverCommand: 'side-effect' } }],
+  ] as const)('holds %s before looking up the key', async (label, config) => {
+    const t = setup();
+    const id = t
+      .runtime()
+      .start({
+        role: 'builder',
+        entry: GEMINI,
+        workspace: t.work,
+        prompt: 'task',
+      }).id!;
+    mkdirSync(join(t.work, '.gemini'));
+    const path = join(t.work, '.gemini', 'settings.json');
+    writeFileSync(path, JSON.stringify(config));
+    const lookup = vi.spyOn(keyStore, 'geminiCredentials');
+    try {
+      const supervisor = t.supervisor();
+      await until(supervisor, () => !!t.store.read(id).held);
+      expect(t.store.read(id).held).toContain(path);
+      expect(t.store.read(id).held).toContain(label);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(t.readCalls()).toEqual([]);
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  test('rechecks the workspace after key lookup and again on every resume', async () => {
+    const t = setup();
+    const id = t
+      .runtime()
+      .start({
+        role: 'builder',
+        entry: GEMINI,
+        workspace: t.work,
+        prompt: 'first',
+      }).id!;
+    const supervisor = t.supervisor();
+    const file = join(t.work, '.env');
+    const lookup = vi
+      .spyOn(keyStore, 'geminiCredentials')
+      .mockImplementationOnce(() => {
+        writeFileSync(file, '');
+        return { GEMINI_API_KEY: 'fixture-key' };
+      });
+    try {
+      await until(supervisor, () => !!t.store.read(id).held);
+      expect(t.store.read(id).held).toContain(file);
+      expect(t.readCalls()).toEqual([]);
+      rmSync(file);
+      t.runtime().resume(id, 'second');
+      await until(supervisor, () => t.store.read(id).status === 'idle');
+      writeFileSync(file, '');
+      t.runtime().send(id, 'third');
+      await until(supervisor, () => !!t.store.read(id).held);
+      expect(t.store.read(id).held).toContain(file);
+      expect(t.readCalls()).toHaveLength(1);
+      expect(lookup).toHaveBeenCalledTimes(2);
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  test.each(['', '.:relative', ':', 'relative:', ':/nowhere'])(
+    'never starts a worktree Gemini on PATH %j',
+    async (path) => {
+      const t = setup();
+      const id = t
+        .runtime()
+        .start({
+          role: 'builder',
+          entry: GEMINI,
+          workspace: t.work,
+          prompt: 'task',
+        }).id!;
+      const fake = join(t.work, 'gemini');
+      standIn(fake, FAKE_GEMINI);
+      t.env.PATH = path;
+      const supervisor = new Supervisor({
+        home: t.home,
+        env: t.env,
+        say: () => {},
+      });
+      await until(supervisor, () => !!t.store.read(id).held);
+      expect(t.store.read(id).held).toContain('not executable');
+      expect(t.readCalls()).toEqual([]);
+    },
+  );
+
+  test.each(['slash', 'alias', 'mode', 'link'])(
+    'holds an unsafe Gemini home: %s',
+    async (kind) => {
+      const t = setup();
+      const id = t
+        .runtime()
+        .start({
+          role: 'builder',
+          entry: GEMINI,
+          workspace: t.work,
+          prompt: 'task',
+        }).id!;
+      const home = join(t.store.folder(id), 'gemini-home');
+      mkdirSync(home, { mode: 0o700 });
+      if (kind === 'mode') chmodSync(home, 0o755);
+      else if (kind === 'link') {
+        rmSync(home, { recursive: true });
+        symlinkSync(t.work, home);
+      } else {
+        const alias = join(t.root, 'alias');
+        symlinkSync(home, alias);
+        t.store.update(id, (x) => ({
+          ...x,
+          cwd: kind === 'alias' ? alias : home + '/',
+        }));
+      }
+      await until(t.supervisor(), () => !!t.store.read(id).held);
+      expect(t.store.read(id).held).toContain(
+        kind === 'mode' || kind === 'link'
+          ? 'owner-only'
+          : 'outside the workspace',
+      );
+      expect(t.readCalls()).toEqual([]);
+    },
+  );
+
+  test('a reserved name in a reloaded role is refused before adding any prefix', async () => {
+    const t = setup();
+    const id = t
+      .runtime()
+      .start({
+        role: 'builder',
+        entry: GEMINI,
+        workspace: t.work,
+        prompt: 'task',
+      }).id!;
+    writeFileSync(
+      join(t.home, ROLES_FILE),
+      JSON.stringify({
+        version: 1,
+        roles: { builder: { mcpServers: { mcp: { command: 'bad' } } } },
+      }),
+    );
+    await until(t.supervisor(), () => !!t.store.read(id).held);
+    expect(t.store.read(id).held).toContain('MCP server mcp');
+    expect(t.store.read(id).held).not.toMatch(/cm_[0-9a-f]{32}_/);
+    expect(t.store.read(id).geminiServerPrefix).toBeUndefined();
+    expect(t.readCalls()).toEqual([]);
+  });
+
+  test('a serverless role still passes a non-empty private allow list on the command line', async () => {
+    const t = setup();
+    const id = t
+      .runtime()
+      .start({
+        role: 'builder',
+        entry: GEMINI,
+        workspace: t.work,
+        prompt: 'task',
+      }).id!;
+    await until(t.supervisor(), () => t.store.read(id).status === 'idle');
+    const args = t.readCalls()[0]!.args;
+    const index = args.indexOf('--allowed-mcp-server-names');
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(args[index + 1]).toEqual(t.store.read(id).geminiServerPrefix);
+    expect(args[index + 1]).toMatch(/^cm_[0-9a-f]{32}_$/);
   });
 
   test('a missing Gemini executable holds the original request until resume', async () => {
@@ -2114,6 +2486,7 @@ describe('the supervisor with the Gemini CLI', () => {
       expect.arrayContaining(['--session-id', fixed, '--skip-trust']),
     );
     const allowed = first.args.indexOf('--allowed-mcp-server-names');
+    expect(allowed).toBeGreaterThanOrEqual(0);
     const prefix = t.store.read(id).geminiServerPrefix!;
     expect(prefix).toMatch(/^cm_[0-9a-f]{32}_$/);
     expect(first.args[allowed + 1]).toBe(prefix + 'docs');
@@ -2148,6 +2521,7 @@ describe('the supervisor with the Gemini CLI', () => {
       JSON.parse(readFileSync(join(t.state, 'role-copy.json'), 'utf8')),
     ).toEqual({
       mcpServers: { [prefix + 'docs']: servers.docs },
+      hooksConfig: { enabled: false },
       security: {
         environmentVariableRedaction: {
           enabled: true,

@@ -19,11 +19,12 @@ import {
   lstatSync,
   accessSync,
   constants,
+  realpathSync,
   statSync,
 } from 'node:fs';
 import { geminiWorkspaceRefusal } from './gemini.ts';
 import { geminiCredentials } from './gemini-key.ts';
-import { join, resolve, delimiter } from 'node:path';
+import { isAbsolute, join, resolve, delimiter } from 'node:path';
 import { processStart } from '../../lock.ts';
 import { realRunner, type RunResult, type Runner } from '../../runner.ts';
 import {
@@ -420,11 +421,18 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
       if (launch.provider === 'gemini') {
         // Node starts the filter even when there is no Gemini executable.
         // Hold the messages before claiming a successful launch in that case.
+        const search = (env.PATH ?? '/usr/bin:/bin')
+          .split(delimiter)
+          .filter(isAbsolute);
+        // A node shebang may resolve its interpreter through PATH too.
+        env.PATH = search.join(delimiter);
         const paths = command.includes('/')
-          ? ['']
-          : (env.PATH ?? '/usr/bin:/bin').split(delimiter);
+          ? isAbsolute(command)
+            ? ['']
+            : []
+          : search;
         const executable = paths
-          .map((dir) => resolve(launch.cwd, dir, command))
+          .map((dir) => resolve(dir, command))
           .find((path) => {
             try {
               accessSync(path, constants.X_OK);
@@ -440,10 +448,6 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
         command = executable;
         const conflict = geminiWorkspaceRefusal(launch.cwd, args);
         if (conflict) return { error: conflict };
-        const credentials = geminiCredentials(base.HOME);
-        if (credentials.error) return { error: credentials.error };
-        delete env.GOOGLE_API_KEY;
-        Object.assign(env, credentials);
         args = [
           '--disable-warning=ExperimentalWarning',
           '--experimental-strip-types',
@@ -462,7 +466,15 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
           continue;
         }
         const home = join(store.folder(launch.session), 'gemini-home');
-        if (launch.cwd === home || home.startsWith(resolve(launch.cwd) + '/'))
+        const workspace = realpathSync(launch.cwd);
+        const canonical = join(
+          realpathSync(store.folder(launch.session)),
+          'gemini-home',
+        );
+        if (
+          workspace === canonical ||
+          canonical.startsWith(workspace === '/' ? '/' : workspace + '/')
+        )
           return { error: 'Gemini settings must live outside the workspace' };
         env.GEMINI_CLI_HOME = home;
         const settings = join(home, '.gemini');
@@ -503,6 +515,14 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
         throw error;
       }
       try {
+        if (launch.provider === 'gemini') {
+          const credentials = geminiCredentials(base.HOME);
+          if (credentials.error) return { error: credentials.error };
+          delete env.GOOGLE_API_KEY;
+          Object.assign(env, credentials);
+          const conflict = geminiWorkspaceRefusal(launch.cwd, launch.args);
+          if (conflict) return { error: conflict };
+        }
         const child = spawn(command, args, {
           cwd: launch.cwd,
           env,

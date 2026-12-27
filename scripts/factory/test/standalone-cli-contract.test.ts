@@ -250,6 +250,8 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       );
       const roleMarker = join(root, 'role-server-started');
       const projectMarker = join(root, 'project-server-started');
+      const discovery = join(root, 'discovery-started');
+      const hook = join(root, 'hook-started');
       writeFileSync(
         join(home, ROLES_FILE),
         JSON.stringify({
@@ -284,6 +286,54 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       const supervisor = new Supervisor({ home, env: hostEnv, say: () => {} });
       const runtime = createStandaloneRuntime({ home, run, env });
       const store = createSessionStore({ home, env });
+      // Attempt startup before the harmless MCP controls. Both commands
+      // must be held without giving the checkout a chance to run one.
+      const settingsFile = join(work, '.gemini', 'settings.json');
+      const original = readFileSync(settingsFile, 'utf8');
+      for (const [field, config] of [
+        [
+          'tools.discoveryCommand',
+          { tools: { discoveryCommand: 'touch ' + JSON.stringify(discovery) } },
+        ],
+        [
+          'hooks',
+          {
+            hooks: {
+              SessionStart: [
+                {
+                  hooks: [
+                    {
+                      type: 'command',
+                      command: 'touch ' + JSON.stringify(hook),
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      ] as const) {
+        writeFileSync(settingsFile, JSON.stringify(config));
+        const unsafe = runtime.start({
+          role: 'contract',
+          entry: ENTRIES.gemini!,
+          workspace: work,
+          prompt: 'Reply OK.',
+        }).id!;
+        await until(
+          supervisor,
+          () => !!store.read(unsafe).held || store.read(unsafe).turns > 0,
+          'workspace startup guard',
+          10000,
+        );
+        expect(store.read(unsafe).held).toContain(field);
+        expect(store.read(unsafe).held).toContain(settingsFile);
+        expect(store.read(unsafe).turns).toBe(0);
+        expect(existsSync(discovery)).toBe(false);
+        expect(existsSync(hook)).toBe(false);
+        runtime.archive(unsafe, { force: true });
+      }
+      writeFileSync(settingsFile, original);
       const id = runtime.start({
         role: 'contract',
         entry: ENTRIES.gemini!,
@@ -310,7 +360,7 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       rmSync(roleMarker);
 
       // A role with no servers, the case of every role the roles file does not
-      // name: the CLI allow-list names no defined server and user settings disable MCP.
+      // name: the CLI allow-list names no defined server and the workspace cannot add a server to it.
       const bare = runtime.start({
         role: 'contract-no-servers',
         entry: ENTRIES.gemini!,
@@ -328,6 +378,8 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
         outcome: 'completed',
       });
       expect(existsSync(projectMarker)).toBe(false);
+      expect(existsSync(discovery)).toBe(false);
+      expect(existsSync(hook)).toBe(false);
       runtime.archive(bare, { force: true });
     },
     600_000,

@@ -192,11 +192,15 @@ function geminiServer(server: Record<string, unknown>) {
     ...server,
     command: '/usr/bin/env',
     args: [
-      ...[
-        ...geminiShellAccess,
-        'CREWMILL_SESSION_ID',
-        'GEMINI_API_KEY',
-      ].flatMap((name) => ['-u', name]),
+      ...[...geminiShellAccess, 'CREWMILL_SESSION_ID', 'GEMINI_API_KEY']
+        .filter(
+          (name) =>
+            name === 'GEMINI_API_KEY' ||
+            !isObject(server.env) ||
+            !Object.hasOwn(server.env, name),
+        )
+        .flatMap((name) => ['-u', name]),
+      '--',
       server.command,
       ...(Array.isArray(server.args) ? server.args : []),
     ],
@@ -212,7 +216,7 @@ export function mcpConfigText(config: RoleConfig, provider?: string) {
           mcpServers: Object.fromEntries(
             servers.map(([name, server]) => [name, geminiServer(server)]),
           ),
-          ...(!servers.length ? { admin: { mcp: { enabled: false } } } : {}),
+          hooksConfig: { enabled: false },
           security: {
             environmentVariableRedaction: {
               enabled: true,

@@ -1,3 +1,4 @@
+import { geminiPrefix } from './gemini-workspace.ts';
 // The standalone runtime's supervisor (docs/plans/easy-setup-and-runtimes.md,
 // "Supervisor" and "Turns"): one long-running process (the `agents` launchd
 // agent) that runs each session as a series of turns.
@@ -826,7 +827,11 @@ export class Supervisor {
       record.entry.provider === 'gemini' &&
       diagnostics.split('\n').find(geminiSettingsError);
     const result = settingsFailure
-      ? { ...reading.result, isError: true, errors: [tail(settingsFailure)] }
+      ? {
+          ...reading.result,
+          isError: true,
+          errors: [...(reading.result?.errors ?? []), tail(settingsFailure)],
+        }
       : reading.result;
     let outcome: TurnOutcome;
     if (turn.stopping)
@@ -1148,6 +1153,9 @@ export class Supervisor {
       );
     const n = record.turns + 1;
     const role = roleConfig(roles, record.role);
+    const roleRefusal = adapter.roleRefusal(role);
+    if (roleRefusal)
+      return this.hold(record, `role ${record.role}: ${roleRefusal}`);
     let geminiServerPrefix: string | undefined;
     if (adapter.provider === 'gemini') {
       // Workspace settings override user servers by name. Keep a private,
@@ -1158,7 +1166,7 @@ export class Supervisor {
           ...current,
           geminiServerPrefix:
             current.geminiServerPrefix ??
-            'cm_' + randomBytes(16).toString('hex') + '_',
+            geminiPrefix + randomBytes(16).toString('hex') + '_',
         })).geminiServerPrefix!;
       geminiServerPrefix = prefix;
       role.mcpServers = Object.fromEntries(
@@ -1184,9 +1192,6 @@ export class Supervisor {
     } else delete variables.CREWMILL_RELAY_TOKEN;
     const hostRefusal = host.refusal(adapter.provider, variables);
     if (hostRefusal) return this.hold(record, hostRefusal);
-    const roleRefusal = adapter.roleRefusal(role);
-    if (roleRefusal)
-      return this.hold(record, `role ${record.role}: ${roleRefusal}`);
     // The paths the CLI is given are the host's, so an adapter does not know
     // where its turn runs.
     const mcpConfigPath = host.mcpConfigPath(record.id);

@@ -1366,7 +1366,8 @@ Everything it knows is in the installation home:
 - An Antigravity turn is `agy --no-server --input-format stream-json --output-format stream-json -p=` with `--conversation <id>` after the first turn, the entry's `--model` and `--effort`, `--log-file <turn>/cli.log`, and the prompt as one stream-json `user` message on standard input; `--no-server` keeps the turn in its own process instead of a shared CLI server.
 - A Gemini CLI turn has `--session-id` on its first turn and `--resume` after it, the entry's model and approval mode, `--policy <turn>` to mark its process, and the prompt on standard input.
   The CLI reads the role's private settings at `sessions/<id>/gemini-home/.gemini/settings.json`.
-  This file is owner-only and is removed at CLI exit.
+  The detached filter removes this owner-only file on normal exit.
+  A forced kill can leave the file until the next launch or local archive.
   Archive removes the local CLI home.
   The CLI takes no effort per turn, so a `gemini` entry names `high` (its models' own default) or none.
 - Codex and Antigravity take no session ID up front: the record's provider session ID is empty until the first turn's output names it (`thread.started`, `init`), and a turn resumes once it is known.
@@ -1407,11 +1408,18 @@ Everything it knows is in the installation home:
   A quota refusal marks the Gemini account limited for the normal fallback interval.
 - A Gemini CLI turn loads no extension and allows only its role's MCP servers.
   Since workspace settings take precedence over user settings, the runtime prefixes each server name with a random value kept across that session's turns.
-  A role without servers disables MCP and allows only an undefined private name.
+  A role without servers passes a fresh, undefined private name as its sole allowed server.
   The runtime refuses administrator files that could supersede these choices.
-  A workspace redaction override or a server claiming a private name holds the turn.
-  The CLI can pass `CREWMILL_RELAY_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` and `SSH_AUTH_SOCK` to its shell tools.
-  A role's stdio servers start without these or the session identity.
+  A workspace may give `context.fileName` a single Markdown basename.
+  It may list MCP names in `mcp.allowed` or `mcp.excluded`, and declare a server with just a literal command and a string argument array.
+  The CLI ignores those workspace servers because its command-line filter names only the private role namespace.
+  Unverifiable settings, any other field, a dollar sign in a string or a workspace server claiming the private prefix hold the turn.
+  The reason identifies the file and setting.
+  Startup files such as `.env` or a project command folder also hold a turn (see the standalone runtime note).
+  Shell tools can use the relay token and the SSH agent.
+  The tool allow list includes `GH_TOKEN` and `GITHUB_TOKEN`, but the CLI still filters values resembling GitHub access tokens before it checks that list.
+  Use the relay for authenticated GitHub commands.
+  A stdio server keeps the credentials its role sets explicitly and loses inherited session and relay credentials.
 - Codex, Antigravity and the Gemini CLI refuse a role with `allowedTools` or `disallowedTools`, which name Claude Code's tools.
 - A resumed turn whose CLI says it has no record of the session (Codex's `no rollout found`, Antigravity's `conversation ... not found`, the Gemini CLI's `Invalid session identifier`) forgets the provider session ID, puts the turn's messages back in the inbox and holds the session's turns, so `resume` starts a new provider session without the old one's history.
 - `providers()` asks each CLI whether it is logged in (`claude auth status`, `codex login status`, `agy usage` when Antigravity's sign-in token is there and its own MCP configuration names no server, since any other `agy` command writes its state folders into an empty home, and for `gemini` its version and the presence of a stored API key).

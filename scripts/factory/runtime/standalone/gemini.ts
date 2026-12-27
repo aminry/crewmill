@@ -29,7 +29,7 @@
 //   stats (that process's own, which a resumed headless turn does not carry
 //   over) at list price, per model. A turn stopped by a signal still ends with
 //   a `result` that carries its stats.
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { geminiHome, geminiKeyPresent, storeGeminiKey } from './gemini-key.ts';
 import { dirname, join } from 'node:path';
 import type { SessionEntrySpec } from '../runtime.ts';
@@ -93,6 +93,8 @@ function serverRefusal(
   // Keep the CLI's special server name reserved before adding the prefix.
   if (name === 'mcp')
     return 'MCP server mcp has the name the Gemini CLI gives the operator’s mcp.serverCommand; give it another name';
+  if (isObject(config.env) && Object.hasOwn(config.env, 'GEMINI_API_KEY'))
+    return 'MCP server ' + name + ' cannot set GEMINI_API_KEY';
   for (const [key, value] of Object.entries(config)) {
     const odd = `the Gemini CLI cannot take MCP server ${name}’s ${key}`;
     switch (key) {
@@ -186,39 +188,7 @@ export function geminiTurnEnv(
   return env;
 }
 
-// Workspace settings take precedence over the private user file. Refuse
-// changes to tool credentials and collisions with this session's servers
-// before loading a key. Only the CLI may merge the other workspace settings.
-export function geminiWorkspaceRefusal(
-  cwd: string,
-  args: readonly string[],
-): string | null {
-  const path = join(cwd, '.gemini', 'settings.json');
-  try {
-    const config: unknown = JSON.parse(readFileSync(path, 'utf8'));
-    if (!isObject(config)) return 'Invalid Gemini workspace settings: ' + path;
-    if (
-      isObject(config.security) &&
-      'environmentVariableRedaction' in config.security
-    )
-      return 'Gemini workspace settings override credential redaction: ' + path;
-    const servers = config.mcpServers;
-    const index = args.indexOf('--allowed-mcp-server-names');
-    if (index < 0 || !args[index + 1]) return 'Missing Gemini MCP allow list';
-    if (
-      isObject(servers) &&
-      args[index + 1]!.split(',').some((name) => Object.hasOwn(servers, name))
-    )
-      return (
-        'Gemini workspace settings override a private role server: ' + path
-      );
-    return null;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT'
-      ? null
-      : 'Cannot verify Gemini workspace settings: ' + path;
-  }
-}
+export { geminiWorkspaceRefusal } from './gemini-workspace.ts';
 
 /** Administrator files can override role restrictions. */
 export function geminiSystemFiles(
@@ -338,11 +308,14 @@ export function readGeminiOutput(text: string, day: string): TurnReading {
       if (cost !== undefined) reading.turnCostUsd = cost;
     }
   }
-  if (errors.some(geminiSettingsError))
+  const warnings = errors.filter(geminiSettingsError);
+  if (warnings.length)
     reading.result = {
+      ...reading.result,
       isError: true,
-      errors: errors.filter(geminiSettingsError),
+      errors: [...new Set([...(reading.result?.errors ?? []), ...warnings])],
     };
+
   if (
     reading.result?.isError &&
     reading.result.errors.some((message) =>

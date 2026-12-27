@@ -54,7 +54,7 @@ The host calls Keychain with the host user's home even when the test process has
 - A CLI whose standard input or output is not a terminal runs headless and reads its prompt from standard input, so a turn needs no `-p`.
 - Headless in a folder it does not trust, the CLI refuses to run at all; untrusted, it would also start no MCP server and hold every approval mode at `default`, so a turn passes `--skip-trust`.
 - An empty `--allowed-mcp-server-names` value produced an invalid policy with an empty server name and no result.
-  A role with no servers disables MCP and passes an unused random name so the CLI still filters workspace servers.
+  A role with no servers passes an unused random name so the CLI still filters workspace servers.
 - The CLI rejected a system settings file because the file and all its parents must be root-owned on this host.
   The turn still reported success, but its role's marker server never started.
   Give each session private user settings instead.
@@ -69,6 +69,35 @@ The host calls Keychain with the host user's home even when the test process has
   Per model, `input_tokens` holds the cached part (`cached`), and `output_tokens` leaves out the thinking that `total_tokens` counts.
 - There is no per-turn effort flag; Gemini 3 chat models default to `thinkingLevel` HIGH in the CLI's model configs.
 - The CLI relaunches itself as a child Node process with the same arguments in the same process group and forwards signals to it.
+
+### Startup inputs checked for 0.74.1
+
+A checkout can start a discovery command before any shell-tool redaction, or interpolate a variable into a setting as the CLI reads the file.
+Compare these lookups with the installed bundle on every new release.
+The known-version check in setup and doctor flags a new CLI line for an operator to inspect before extending the list.
+It reports a new version, so never treat a green availability probe alone as proof that the startup inputs stayed the same.
+
+- `loadSettings` reads the private user's `.gemini/settings.json` and the trusted working folder's `.gemini/settings.json`.
+  The CLI expands variables in settings before filtering tool environments.
+  The host accepts only a Markdown basename in `context.fileName`, MCP name lists in `mcp.allowed` and `mcp.excluded`, and unprefixed workspace server definitions containing a literal `command` and literal `args` array.
+  The CLI ignores these workspace servers because its own command-line allow list has the session's prefixed names only.
+  The host rejects dollar signs even when JSON escaping spells them, private server names, links, malformed settings, and every other key.
+  This includes `tools.discoveryCommand`, `tools.callCommand`, `mcp.serverCommand`, `hooks`, `hooksConfig`, telemetry and changes to redaction.
+  User settings also disable hooks.
+- `findEnvFile` walks up from the working folder for `.gemini/.env` and `.env` and can fall back to the same paths under the account home.
+  Refuse either on the way to the filesystem root, including the host user's home on that path.
+  The private CLI home has no shared login or extensions.
+- The CLI's storage paths name `.gemini/commands`, `.gemini/policies`, `.gemini/agents`, `.gemini/skills` and `.agents/skills`.
+  Command discovery, policy compilation, project agents and both skill sources are refused, even when a noninteractive run would skip a particular loader.
+  The turn's own `--policy` folder is outside the checkout.
+- Extension discovery uses the user's extensions folder, and `--extensions none` turns extensions off.
+  Refuse workspace `.gemini/extensions`, `.gemini/gemini-extension.json`, `.gemini/hooks`, `.gemini/hooks.json` and `.gemini/tools` as well.
+  The hold also covers `.gemini/system.md`, `.gemini/theme.json`, `.gemini/policy`, `.gemini/plugins`, `.gemini/agent-skills`, `.agents/agents` and `.agents/commands` as a precaution.
+  The CLI can use a system prompt from `GEMINI_SYSTEM_MD`.
+- The memory loader reads `GEMINI.md` in the worktree and its parents as model context, and the file searcher uses `.geminiignore` and `.gitignore` as patterns.
+  They are data here.
+  The guard covers both the lexical and resolved path to the worktree.
+  It runs before asking the store, again before spawning the detached process, and inside it before spawning the CLI, on resume too.
 
 ## Reviews on it
 

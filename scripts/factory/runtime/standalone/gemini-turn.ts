@@ -1,5 +1,6 @@
 // The detached group leader owns the pipes so a supervisor or runner can
 // exit at any time. Only this process and its CLI need the turn credential.
+import { geminiWorkspaceRefusal } from './gemini-workspace.ts';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { rmSync, writeFileSync } from 'node:fs';
@@ -14,6 +15,11 @@ if (!key) process.exit(1);
 const [command, ...args] = process.argv.slice(2);
 // The host signals the whole group. Stay to collect the CLI's final result.
 process.on('SIGTERM', () => {});
+const conflict = geminiWorkspaceRefusal(process.cwd(), args);
+if (conflict) {
+  writeFileSync(2, 'Invalid Gemini settings: ' + conflict + '\n');
+  process.exit(1);
+}
 const cli = spawn(command!, args, { stdio: ['inherit', 'pipe', 'pipe'] });
 delete process.env.GEMINI_API_KEY;
 cli.on('error', () => {
