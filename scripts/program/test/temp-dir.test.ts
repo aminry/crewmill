@@ -2,7 +2,14 @@
 // The first tests run under the real setup file and read, in a later test,
 // what an earlier one left, so they depend on the file's order.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import * as fs from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative } from 'node:path';
 import {
@@ -13,10 +20,12 @@ import {
   expect,
   onTestFinished,
   test,
+  vi,
 } from 'vitest';
 import {
   createTempDirs,
   fileTempDir,
+  removeTree,
   testTempDir,
   type TempDirHooks,
 } from '../../testing/temp-dir.ts';
@@ -29,6 +38,57 @@ function fill(dir: string, folders = 3, files = 5) {
       writeFileSync(join(dir, `d${i}`, `f${j}`), 'x');
   }
 }
+
+test('reports only slow cleanup with separate walk and removal costs and no paths', () => {
+  const file = fakeFile();
+  const dir = file.testTempDir('temp-dir-clone-');
+  fill(dir);
+  const empty = fakeFile();
+  const fast = empty.testTempDir('temp-dir-empty-');
+  const output = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  const clock = vi.spyOn(performance, 'now');
+  try {
+    clock
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(10)
+      .mockReturnValueOnce(10)
+      .mockReturnValueOnce(20);
+    empty.end();
+    expect(existsSync(fast)).toBe(false);
+    expect(output).not.toHaveBeenCalled();
+
+    clock
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(250)
+      .mockReturnValueOnce(250)
+      .mockReturnValueOnce(10250);
+    file.end();
+    expect(output).toHaveBeenCalledTimes(1);
+    const line = String(output.mock.calls[0]![0]);
+    expect(line).toMatch(/^Slow temp cleanup: .*\n$/);
+    expect(line).not.toContain(dir);
+    expect(JSON.parse(line.slice('Slow temp cleanup: '.length))).toEqual({
+      roots: 1,
+      walk: { entries: 19, wallMs: 250, cpuMs: expect.any(Number) },
+      removal: { inputEntries: 19, wallMs: 10000, cpuMs: expect.any(Number) },
+    });
+  } finally {
+    clock.mockRestore();
+    output.mockRestore();
+  }
+});
+
+test('repairs inaccessible folders before removal and leaves link targets alone', () => {
+  const dir = testTempDir('temp-dir-locked-');
+  const target = testTempDir('temp-dir-target-');
+  fill(dir);
+  symlinkSync(target, join(dir, 'link'), 'dir');
+  chmodSync(target, 0o500);
+  chmodSync(join(dir, 'd0'), 0);
+  removeTree(dir);
+  expect(existsSync(dir)).toBe(false);
+  expect(fs.statSync(target).mode & 0o777).toBe(0o500);
+});
 
 const fromModule = testTempDir('temp-dir-module-');
 let fromBeforeAll = '';
