@@ -1,9 +1,14 @@
 // The detached group leader owns the pipes so a supervisor or runner can
 // exit at any time. Only this process and its CLI need the turn credential.
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { rmSync, writeFileSync } from 'node:fs';
 import type { Readable } from 'node:stream';
 
+// Remote runners may never learn that a session was archived. Drop the
+// private settings on CLI exit and restore them at the next launch.
+const settings = join(process.env.GEMINI_CLI_HOME!, '.gemini', 'settings.json');
+process.once('exit', () => rmSync(settings, { force: true }));
 const key = process.env.GEMINI_API_KEY;
 if (!key) process.exit(1);
 const [command, ...args] = process.argv.slice(2);

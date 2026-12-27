@@ -12,9 +12,18 @@
 import type { FolderReading, Removal } from '../../runner-folders.ts';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { closeSync, openSync } from 'node:fs';
+import {
+  closeSync,
+  openSync,
+  mkdirSync,
+  lstatSync,
+  accessSync,
+  constants,
+  statSync,
+} from 'node:fs';
+import { geminiWorkspaceRefusal } from './gemini.ts';
 import { geminiCredentials } from './gemini-key.ts';
-import { join } from 'node:path';
+import { join, resolve, delimiter } from 'node:path';
 import { processStart } from '../../lock.ts';
 import { realRunner, type RunResult, type Runner } from '../../runner.ts';
 import {
@@ -409,18 +418,66 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
       let command = launch.command;
       let args = [...launch.args];
       if (launch.provider === 'gemini') {
+        // Node starts the filter even when there is no Gemini executable.
+        // Hold the messages before claiming a successful launch in that case.
+        const paths = command.includes('/')
+          ? ['']
+          : (env.PATH ?? '/usr/bin:/bin').split(delimiter);
+        const executable = paths
+          .map((dir) => resolve(launch.cwd, dir, command))
+          .find((path) => {
+            try {
+              accessSync(path, constants.X_OK);
+              return statSync(path).isFile();
+            } catch {
+              return false;
+            }
+          });
+        if (!executable)
+          return {
+            error: 'Gemini CLI is missing or not executable on the turn host',
+          };
+        command = executable;
+        const conflict = geminiWorkspaceRefusal(launch.cwd, args);
+        if (conflict) return { error: conflict };
         const credentials = geminiCredentials(base.HOME);
         if (credentials.error) return { error: credentials.error };
         delete env.GOOGLE_API_KEY;
         Object.assign(env, credentials);
         args = [
+          '--disable-warning=ExperimentalWarning',
+          '--experimental-strip-types',
           fileURLToPath(new URL('./gemini-turn.ts', import.meta.url)),
           command,
           ...args,
         ];
         command = process.execPath;
       }
-      for (const file of launch.files) writeWhole(file.path, file.text);
+      for (const file of launch.files) {
+        if (
+          launch.provider !== 'gemini' ||
+          file.path !== store.mcpConfigPath(launch.session)
+        ) {
+          writeWhole(file.path, file.text);
+          continue;
+        }
+        const home = join(store.folder(launch.session), 'gemini-home');
+        if (launch.cwd === home || home.startsWith(resolve(launch.cwd) + '/'))
+          return { error: 'Gemini settings must live outside the workspace' };
+        env.GEMINI_CLI_HOME = home;
+        const settings = join(home, '.gemini');
+        for (const dir of [home, settings]) {
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          const stat = lstatSync(dir);
+          if (
+            !stat.isDirectory() ||
+            stat.mode & 0o077 ||
+            stat.uid !== process.getuid?.()
+          )
+            return { error: 'Gemini settings require an owner-only directory' };
+        }
+        writeWhole(join(settings, 'settings.json'), file.text);
+      }
       // Every descriptor opened is closed, and nothing after the spawn
       // throws, so a throw always means that no CLI started.
       const open: number[] = [];

@@ -55,6 +55,7 @@ import {
 import {
   geminiAdapter,
   geminiFeedReader,
+  geminiWorkspaceRefusal,
   geminiSystemFiles,
   geminiSystemFilesRefusal,
   geminiTurnArgs,
@@ -80,6 +81,7 @@ const base = {
   providerSessionId: '',
   resume: false,
   mcpConfigPath: '/h/sessions/s/mcp.json',
+  geminiServerPrefix: 'cm_fixture_',
   turnFolder: '/h/sessions/s/turns/1',
   role: noRole,
 };
@@ -717,9 +719,13 @@ const FAKE_GEMINI = `#!/usr/bin/env node
 ${COMMON}
 const prompt = input;
 record(prompt);
+if(prompt.includes('SKIPSETTINGS')) process.stderr.write('Security Warning: Skipping user settings file');
+const settings = process.env.GEMINI_CLI_HOME+'/.gemini/settings.json';
+if ((fs.statSync(settings).mode & 0o777) !== 0o600 || (fs.statSync(process.env.GEMINI_CLI_HOME+'/.gemini').mode & 0o777) !== 0o700) process.exit(42);
+fs.copyFileSync(settings,process.env.FAKE_STATE+'/role-copy.json');
 fs.appendFileSync(process.env.FAKE_STATE + '/gemini-env.jsonl', JSON.stringify({
-  trust: process.env.GEMINI_CLI_TRUST_WORKSPACE, settings: process.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH }) + '\\n');
-if (process.env.GEMINI_API_KEY !== 'fixture-key' || process.env.GEMINI_CLI_HOME !== process.env.HOME + '/.crewmill-gemini') process.exit(41);
+  trust: process.env.GEMINI_CLI_TRUST_WORKSPACE, settings: process.env.GEMINI_CLI_HOME + '/.gemini/settings.json' }) + '\\n');
+if (process.env.GEMINI_API_KEY !== 'fixture-key' || !process.env.GEMINI_CLI_HOME.endsWith('/gemini-home')) process.exit(41);
 for (const fd of [1,2]) {
   fs.writeSync(fd,process.env.GEMINI_API_KEY.slice(0,4));
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
@@ -1442,9 +1448,9 @@ describe('the Gemini CLI adapter', () => {
       '--skip-trust',
       '--extensions',
       'none',
-      // No server: the CLI reads `""` as an allow-list naming none.
+      // No server: a private, undefined name keeps the allow-list closed.
       '--allowed-mcp-server-names',
-      '',
+      'cm_fixture_',
       '--model',
       'gemini-3.1-pro-preview',
       '--approval-mode',
@@ -1497,10 +1503,10 @@ describe('the Gemini CLI adapter', () => {
     const fresh = geminiTurnArgs({ ...base, entry: { provider: 'gemini' } });
     expect(fresh).not.toContain('--session-id');
     expect(fresh).not.toContain('--resume');
-    // The role's servers reach the CLI as its system settings.
+    // The CLI reads the role file from its private home.
     expect(
       geminiAdapter.turnVariables!({ ...base, providerSessionId: ID, entry }),
-    ).toEqual({ GEMINI_CLI_SYSTEM_SETTINGS_PATH: '/h/sessions/s/mcp.json' });
+    ).toEqual({ GEMINI_CLI_HOME: '/h/sessions/s/gemini-home' });
   });
 
   test('refuses entries, roles and session IDs it cannot run', () => {
@@ -1728,7 +1734,9 @@ describe('the Gemini CLI adapter', () => {
       1,
       '/usr/bin/security',
       args,
-      expect.anything(),
+      expect.objectContaining({
+        env: expect.objectContaining({ HOME: '/home' }),
+      }),
     );
     expect(geminiCredentials('/home', 'darwin', run)).toMatchObject({
       GEMINI_API_KEY: 'fixture-key',
@@ -1737,7 +1745,9 @@ describe('the Gemini CLI adapter', () => {
       2,
       '/usr/bin/security',
       [...args, '-w'],
-      expect.anything(),
+      expect.objectContaining({
+        env: expect.objectContaining({ HOME: '/home' }),
+      }),
     );
     expect(geminiCredentials('/home', 'darwin', run)).toEqual({
       error: 'Gemini API key unavailable. Run ' + storeGeminiKey,
@@ -1758,6 +1768,47 @@ describe('the Gemini CLI adapter', () => {
     symlinkSync(target, file);
     expect(geminiKeyPresent(root)).toBe(false);
     expect(geminiCredentials(root)).toHaveProperty('error');
+  });
+
+  test('bad policy and skipped settings beat a nominal success', () => {
+    for (const message of [
+      'Invalid policy rule: an MCP name is empty',
+      'Security Warning: Skipping system settings file',
+    ]) {
+      const output = [
+        { type: 'error', severity: 'warning', message },
+        { type: 'result', status: 'success' },
+      ]
+        .map((event) => JSON.stringify(event))
+        .join('\n');
+      expect(readGeminiOutput(output, DAY).result).toMatchObject({
+        isError: true,
+        errors: [message],
+      });
+    }
+  });
+
+  test('the workspace cannot override tool redaction or a private role name', () => {
+    const cwd = testTempDir('gemini-workspace-');
+    mkdirSync(join(cwd, '.gemini'));
+    const file = join(cwd, '.gemini', 'settings.json');
+    const args = ['--allowed-mcp-server-names', 'cm_fixture_docs'];
+    writeFileSync(
+      file,
+      JSON.stringify({
+        security: {
+          environmentVariableRedaction: { allowed: ['GEMINI_API_KEY'] },
+        },
+      }),
+    );
+    expect(geminiWorkspaceRefusal(cwd, args)).toMatch(/redaction/);
+    writeFileSync(
+      file,
+      JSON.stringify({ mcpServers: { cm_fixture_docs: { command: 'other' } } }),
+    );
+    expect(geminiWorkspaceRefusal(cwd, args)).toMatch(/private role server/);
+    writeFileSync(file, '{');
+    expect(geminiWorkspaceRefusal(cwd, args)).toMatch(/Cannot verify/);
   });
 
   test('requires a stored key even with an ambient key or Google login', () => {
@@ -1818,9 +1869,10 @@ describe('the Gemini CLI adapter', () => {
     });
   });
 
-  test('knows no CLI version until the contract test passes on one', () => {
+  test('knows the checked Gemini CLI line and refuses an untested one', () => {
     expect(geminiAdapter.version('0.74.1\n')).toBe('0.74.1');
-    expect(knownVersion(geminiAdapter, '0.74.1')).toBe(false);
+    expect(knownVersion(geminiAdapter, '0.74.1')).toBe(true);
+    expect(knownVersion(geminiAdapter, '0.75.0')).toBe(false);
   });
 });
 
@@ -1839,6 +1891,97 @@ describe('the supervisor with the Gemini CLI', () => {
       .split('\n')
       .filter(Boolean)
       .map((line) => JSON.parse(line) as Record<string, string | undefined>);
+
+  test('a private stdio service drops shell credentials and keeps the role command and arguments', async () => {
+    const servers = {
+      tools: { command: 'docs-server', args: ['--root', '/w'] },
+    };
+    const t = setup({
+      version: 1,
+      roles: { builder: { mcpServers: servers } },
+    });
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'do it',
+    }).id!;
+    await until(t.supervisor(), () => t.store.read(id).status === 'idle');
+    const file = JSON.parse(
+      readFileSync(join(t.state, 'role-copy.json'), 'utf8'),
+    );
+    const name = t.store.read(id).geminiServerPrefix! + 'tools';
+    expect(file.mcpServers[name]).toEqual({
+      command: '/usr/bin/env',
+      args: [
+        '-u',
+        'CREWMILL_RELAY_TOKEN',
+        '-u',
+        'GH_TOKEN',
+        '-u',
+        'GITHUB_TOKEN',
+        '-u',
+        'SSH_AUTH_SOCK',
+        '-u',
+        'CREWMILL_SESSION_ID',
+        '-u',
+        'GEMINI_API_KEY',
+        'docs-server',
+        '--root',
+        '/w',
+      ],
+    });
+    expect(file.security.environmentVariableRedaction.allowed).toContain(
+      'CREWMILL_RELAY_TOKEN',
+    );
+    expect(file.security.environmentVariableRedaction.allowed).not.toContain(
+      'GEMINI_API_KEY',
+    );
+    const other = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'do it again',
+    }).id!;
+    await until(t.supervisor(), () => t.store.read(other).status === 'idle');
+    expect(t.store.read(other).geminiServerPrefix).not.toEqual(
+      t.store.read(id).geminiServerPrefix,
+    );
+  });
+
+  test('a skipped settings file fails the turn even after a successful result', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'SKIPSETTINGS',
+    }).id!;
+    await until(t.supervisor(), () => t.store.read(id).status === 'failed');
+    expect(t.store.read(id).lastTurn?.error).toContain(
+      'Skipping user settings file',
+    );
+  });
+
+  test('a missing Gemini executable holds the original request until resume', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: GEMINI,
+      workspace: t.work,
+      prompt: 'original task',
+    }).id!;
+    const supervisor = t.supervisor();
+    const command = join(t.root, 'bin', 'gemini');
+    rmSync(command);
+    await until(supervisor, () => !!t.store.read(id).held);
+    expect(t.store.read(id).held).toContain('not executable');
+    expect(t.readCalls()).toEqual([]);
+    standIn(command, FAKE_GEMINI);
+    t.runtime().resume(id, 'go');
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    expect(t.readCalls()[0]?.prompt).toContain('original task');
+  });
 
   test('refuses a key in a session and holds a missing host credential until resume', async () => {
     const t = setup();
@@ -1971,11 +2114,13 @@ describe('the supervisor with the Gemini CLI', () => {
       expect.arrayContaining(['--session-id', fixed, '--skip-trust']),
     );
     const allowed = first.args.indexOf('--allowed-mcp-server-names');
-    expect(first.args[allowed + 1]).toBe('docs');
+    const prefix = t.store.read(id).geminiServerPrefix!;
+    expect(prefix).toMatch(/^cm_[0-9a-f]{32}_$/);
+    expect(first.args[allowed + 1]).toBe(prefix + 'docs');
     expect(first.args[first.args.indexOf('--policy') + 1]).toBe(
       t.store.turnPath(id, 1),
     );
-    // The CLI's system settings are the session's role file, and it is told
+    // The CLI's private settings are the session's role file, and it is told
     // nothing of the supervisor's own trust choice.
     for (const file of readdirSync(t.home, {
       recursive: true,
@@ -1992,18 +2137,29 @@ describe('the supervisor with the Gemini CLI', () => {
       ).toContain('[redacted]');
     }
     const [env] = geminiEnv(t);
-    expect(env).toEqual({ settings: t.store.mcpConfigPath(id) });
-    expect(JSON.parse(readFileSync(t.store.mcpConfigPath(id), 'utf8'))).toEqual(
-      {
-        mcpServers: servers,
-        security: {
-          environmentVariableRedaction: {
-            enabled: true,
-            blocked: ['GEMINI_API_KEY'],
-          },
+    const settings = join(
+      t.store.folder(id),
+      'gemini-home',
+      '.gemini',
+      'settings.json',
+    );
+    expect(env).toEqual({ settings });
+    expect(
+      JSON.parse(readFileSync(join(t.state, 'role-copy.json'), 'utf8')),
+    ).toEqual({
+      mcpServers: { [prefix + 'docs']: servers.docs },
+      security: {
+        environmentVariableRedaction: {
+          enabled: true,
+          allowed: [
+            'CREWMILL_RELAY_TOKEN',
+            'GH_TOKEN',
+            'GITHUB_TOKEN',
+            'SSH_AUTH_SOCK',
+          ],
         },
       },
-    );
+    });
     const record = t.store.read(id);
     expect(record).toMatchObject({
       provider: { sessionId: fixed, started: true },
@@ -2017,6 +2173,9 @@ describe('the supervisor with the Gemini CLI', () => {
       () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
     );
     const second = t.readCalls()[1]!;
+    expect(
+      second.args[second.args.indexOf('--allowed-mcp-server-names') + 1],
+    ).toBe(prefix + 'docs');
     expect(second.args[second.args.indexOf('--resume') + 1]).toBe(fixed);
     expect(second.args).not.toContain('--session-id');
     expect(t.runtime().inspect(id).cost).toBeCloseTo(2 * GEMINI_TURN_COST, 10);
@@ -2032,6 +2191,8 @@ describe('the supervisor with the Gemini CLI', () => {
         text: 'echo: second task',
       }),
     ]);
+    t.runtime().archive(id, { force: true });
+    expect(existsSync(join(t.store.folder(id), 'gemini-home'))).toBe(false);
     expect(t.lines).toEqual([]);
   });
 

@@ -307,7 +307,7 @@ describe('read-only allowlist and installation settings', () => {
       detail: 'API key present, store with ' + storeGeminiKey,
       provider: 'gemini',
       knownVersion: false,
-      knownVersions: [],
+      knownVersions: ['0.74'],
       standaloneRefusal: null,
     });
     expect(gemini.standaloneUsable).toBe(true);
@@ -853,7 +853,7 @@ describe('runtime step', () => {
     );
     expect(text).toContain('agy: 1.6.4, logged in');
     expect(text).toContain(
-      `gemini: 0.8.0, API key missing, store with ${storeGeminiKey}; the standalone gemini adapter does not know this version (it knows none yet: no version has passed its CLI contract test)`,
+      `gemini: 0.8.0, API key missing, store with ${storeGeminiKey}; the standalone gemini adapter does not know this version (it knows 0.74)`,
     );
     // What verify makes of it.
     expect(text).toContain(
@@ -866,7 +866,7 @@ describe('runtime step', () => {
       'agy: 1.6.4, known to the standalone antigravity adapter',
     );
     expect(text).toContain(
-      'gemini: 0.8.0, not a version the standalone gemini adapter knows (it knows none yet: no version has passed its CLI contract test)',
+      'gemini: 0.8.0, not a version the standalone gemini adapter knows (it knows 0.74)',
     );
     expect(text).toContain(
       'CREWMILL_CLI_CONTRACT=codex pnpm exec vitest run scripts/factory/test/standalone-cli-contract.test.ts',

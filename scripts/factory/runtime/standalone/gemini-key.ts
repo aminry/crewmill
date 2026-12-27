@@ -37,7 +37,12 @@ function lookup(
         'gemini',
         ...(reveal ? ['-w'] : []),
       ],
-      { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'] },
+      {
+        env: { ...process.env, HOME: home },
+        encoding: 'utf8',
+        timeout: 10000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      },
     );
     return result.status === 0
       ? reveal
@@ -89,5 +94,5 @@ export function geminiCredentials(
   }
   if (!key || /[\s\0]/.test(key))
     return { error: 'Gemini API key unavailable. Run ' + storeGeminiKey };
-  return { GEMINI_CLI_HOME: geminiHome(home), GEMINI_API_KEY: key };
+  return { GEMINI_API_KEY: key };
 }

@@ -16,13 +16,9 @@
 //   server, and holds every approval mode at `default`.
 // - A role gets exactly its own MCP servers. `--extensions none` loads no
 //   extension (each may bring servers of its own), `--allowed-mcp-server-names`
-//   names only the role's servers (`""` names none: the CLI then starts no
-//   server), and the CLI's system settings, which take precedence over the
-//   operator's user and the workspace's settings, are the session's role file
-//   (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`), so a server the operator names the
-//   same is the role's. That file replaces the operator's own system settings
-//   and system defaults for the turn, so the adapter runs no turn while the
-//   operator has either.
+//   names only the role's servers under a private prefix. The user settings
+//   in the session's isolated home disable MCP for a role with no servers.
+//   System files take precedence, so the host refuses those as before.
 // - `--policy <turn folder>` loads the turn's folder as a policy folder, which
 //   holds no `.toml` file and so adds no rule; its path on the command line
 //   marks the process as the session's turn.
@@ -33,7 +29,7 @@
 //   stats (that process's own, which a resumed headless turn does not carry
 //   over) at list price, per model. A turn stopped by a signal still ends with
 //   a `result` that carries its stats.
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { geminiHome, geminiKeyPresent, storeGeminiKey } from './gemini-key.ts';
 import { dirname, join } from 'node:path';
 import type { SessionEntrySpec } from '../runtime.ts';
@@ -87,14 +83,14 @@ const stringMap = (value: unknown) =>
 
 /**
  * Why the CLI cannot take one MCP server from the roles file's Claude Code
- * shape as it is, or null: the role file is the CLI's system settings file, so
+ * shape as it is, or null: the role file is the CLI's user settings file, so
  * every key must be one the CLI's own server settings take the same way.
  */
 function serverRefusal(
   name: string,
   config: Record<string, unknown>,
 ): string | null {
-  // `mcp.serverCommand` in the operator's settings names a server `mcp`.
+  // Keep the CLI's special server name reserved before adding the prefix.
   if (name === 'mcp')
     return 'MCP server mcp has the name the Gemini CLI gives the operator’s mcp.serverCommand; give it another name';
   for (const [key, value] of Object.entries(config)) {
@@ -152,8 +148,12 @@ export function geminiTurnArgs(input: TurnInput): string[] {
     '--skip-trust',
     '--extensions',
     'none',
+    // An empty name is invalid in 0.74. Keep the command-line allow list
+    // even when a workspace enables MCP for a role with no servers.
     '--allowed-mcp-server-names',
-    Object.keys(input.role.mcpServers).join(','),
+    Object.keys(input.role.mcpServers).join(',') ||
+      input.geminiServerPrefix ||
+      refuse('the Gemini CLI needs a private MCP namespace'),
     ...(entry.model === undefined ? [] : ['--model', entry.model]),
     ...(entry.mode === undefined
       ? []
@@ -166,16 +166,16 @@ export function geminiTurnArgs(input: TurnInput): string[] {
   ];
 }
 
-/** The turn's own variables: the role's servers as the CLI's system settings. */
+/** The CLI reads the role's settings in its own session home. */
 export const geminiTurnVariables = (input: TurnInput) => ({
-  GEMINI_CLI_SYSTEM_SETTINGS_PATH: input.mcpConfigPath,
+  GEMINI_CLI_HOME: join(dirname(input.mcpConfigPath), 'gemini-home'),
 });
 
 /**
  * A turn's environment: the supervisor's and the session's, without nesting,
  * and without the variable that would decide the worktree's trust in place of
  * `--skip-trust`. The operator's own system settings path stays for the host
- * check; the turn's own variable replaces it (`geminiTurnVariables`).
+ * check, since a system file can supersede the role.
  */
 export function geminiTurnEnv(
   base: NodeJS.ProcessEnv,
@@ -186,11 +186,41 @@ export function geminiTurnEnv(
   return env;
 }
 
-/**
- * The operator's system files a turn would drop: the system settings, which the
- * role's file replaces, and the system defaults when the CLI finds them beside
- * the system settings (`GEMINI_CLI_SYSTEM_DEFAULTS_PATH` set keeps them).
- */
+// Workspace settings take precedence over the private user file. Refuse
+// changes to tool credentials and collisions with this session's servers
+// before loading a key. Only the CLI may merge the other workspace settings.
+export function geminiWorkspaceRefusal(
+  cwd: string,
+  args: readonly string[],
+): string | null {
+  const path = join(cwd, '.gemini', 'settings.json');
+  try {
+    const config: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isObject(config)) return 'Invalid Gemini workspace settings: ' + path;
+    if (
+      isObject(config.security) &&
+      'environmentVariableRedaction' in config.security
+    )
+      return 'Gemini workspace settings override credential redaction: ' + path;
+    const servers = config.mcpServers;
+    const index = args.indexOf('--allowed-mcp-server-names');
+    if (index < 0 || !args[index + 1]) return 'Missing Gemini MCP allow list';
+    if (
+      isObject(servers) &&
+      args[index + 1]!.split(',').some((name) => Object.hasOwn(servers, name))
+    )
+      return (
+        'Gemini workspace settings override a private role server: ' + path
+      );
+    return null;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? null
+      : 'Cannot verify Gemini workspace settings: ' + path;
+  }
+}
+
+/** Administrator files can override role restrictions. */
 export function geminiSystemFiles(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
@@ -208,10 +238,8 @@ export function geminiSystemFiles(
 }
 
 /**
- * Why no Gemini CLI turn may run here: a turn's system settings are its role's
- * file, which would replace the operator's own system settings or defaults
- * (an administrator's choices among them). It fails closed: a path it cannot
- * check refuses as one that is there.
+ * Administrator files can override the role and its redaction settings.
+ * Refuse a file that the host cannot check too.
  */
 export function geminiSystemFilesRefusal(
   env: NodeJS.ProcessEnv,
@@ -226,7 +254,7 @@ export function geminiSystemFilesRefusal(
     }
   });
   return found.length
-    ? `the Gemini CLI's system settings (${found.join(', ')}) would be left out of each turn, whose system settings are its role's; the standalone runtime runs no Gemini CLI turn while they are there`
+    ? `the Gemini CLI's system settings (${found.join(', ')}) would be left out of each turn's isolation check; the standalone runtime runs no Gemini CLI turn while they are there`
     : null;
 }
 
@@ -288,8 +316,8 @@ export function readGeminiOutput(text: string, day: string): TurnReading {
       flush();
     } else if (event.type === 'error') {
       if (
-        event.severity === 'error' &&
         typeof event.message === 'string' &&
+        (event.severity === 'error' || geminiSettingsError(event.message)) &&
         event.message
       )
         errors.push(event.message);
@@ -310,6 +338,11 @@ export function readGeminiOutput(text: string, day: string): TurnReading {
       if (cost !== undefined) reading.turnCostUsd = cost;
     }
   }
+  if (errors.some(geminiSettingsError))
+    reading.result = {
+      isError: true,
+      errors: errors.filter(geminiSettingsError),
+    };
   if (
     reading.result?.isError &&
     reading.result.errors.some((message) =>
@@ -363,13 +396,18 @@ export function geminiFeedReader(): FeedReader {
   };
 }
 
+export function geminiSettingsError(line: string) {
+  return /(?:invalid|skipping|skipped|ignored|failed to (?:load|parse|read)|could not (?:load|parse|read)).{0,90}\b(?:polic(?:y|ies)|settings|MCP server)\b|(?:settings|polic(?:y|ies)).{0,60}(?:invalid|skipped|ignored|parse error)/i.test(
+    line,
+  );
+}
+
 export const geminiAdapter: ProviderAdapter = {
   provider: 'gemini',
   command: 'gemini',
   version: versionIn,
-  // No version has passed the CLI contract test yet, so the doctor reports
-  // every installed one as a version the adapter does not know.
-  knownVersions: [],
+  // 0.74.1 passed the real supervisor and MCP contracts.
+  knownVersions: ['0.74'],
   fixesSessionId: true,
   entryRefusal: geminiEntryRefusal,
   roleRefusal: geminiRoleRefusal,

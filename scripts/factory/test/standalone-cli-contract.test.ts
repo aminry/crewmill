@@ -19,6 +19,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   realpathSync,
   writeFileSync,
 } from 'node:fs';
@@ -240,9 +241,13 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       // A stdio server that records that it was started and exits, so the
       // CLI's connection to it fails at once instead of at its timeout.
       const marker = join(root, 'marker.sh');
-      writeFileSync(marker, '#!/bin/sh\necho started > "$1"\n', {
-        mode: 0o755,
-      });
+      writeFileSync(
+        marker,
+        '#!/bin/sh\nif [ -n "$GEMINI_API_KEY$CREWMILL_RELAY_TOKEN$CREWMILL_SESSION_ID$GH_TOKEN$GITHUB_TOKEN$SSH_AUTH_SOCK" ]; then echo leaked; else echo started; fi > "$1"\n',
+        {
+          mode: 0o755,
+        },
+      );
       const roleMarker = join(root, 'role-server-started');
       const projectMarker = join(root, 'project-server-started');
       writeFileSync(
@@ -262,13 +267,21 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       writeFileSync(
         join(work, '.gemini', 'settings.json'),
         JSON.stringify({
+          mcp: { allowed: ['projectmarker', 'rolemarker'] },
           mcpServers: {
             projectmarker: { command: marker, args: [projectMarker] },
             rolemarker: { command: marker, args: [projectMarker] },
           },
         }),
       );
-      const supervisor = new Supervisor({ home, env, say: () => {} });
+      const hostEnv = {
+        ...env,
+        CREWMILL_RELAY_TOKEN: 'contract-only',
+        GH_TOKEN: 'contract-only',
+        GITHUB_TOKEN: 'contract-only',
+        SSH_AUTH_SOCK: 'contract-only',
+      };
+      const supervisor = new Supervisor({ home, env: hostEnv, say: () => {} });
       const runtime = createStandaloneRuntime({ home, run, env });
       const store = createSessionStore({ home, env });
       const id = runtime.start({
@@ -289,13 +302,15 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       // The positive control: this CLI starts a role's server, as the role
       // names it, not as the workspace does.
       expect(existsSync(roleMarker)).toBe(true);
+      // The marker records only a boolean outcome. It never records a credential.
+      expect(readFileSync(roleMarker, 'utf8').trim()).toBe('started');
       expect(existsSync(projectMarker)).toBe(false);
       runtime.archive(id, { force: true });
+      expect(existsSync(join(store.folder(id), 'gemini-home'))).toBe(false);
+      rmSync(roleMarker);
 
       // A role with no servers, the case of every role the roles file does not
-      // name: the turn passes `--allowed-mcp-server-names ""`, which must stay
-      // "none" and never become "no filter", so the same workspace's servers
-      // still do not start.
+      // name: the CLI allow-list names no defined server and user settings disable MCP.
       const bare = runtime.start({
         role: 'contract-no-servers',
         entry: ENTRIES.gemini!,
@@ -307,6 +322,7 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
         () => store.read(bare).turns === 1 && !store.read(bare).turn,
         'the turn of the role with no servers',
       );
+      expect(existsSync(roleMarker)).toBe(false);
       const none = store.read(bare);
       expect(none.lastTurn, none.lastTurn?.error).toMatchObject({
         outcome: 'completed',

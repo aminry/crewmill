@@ -24,6 +24,7 @@
 // - Every spawn, signal, process listing and git call goes through the
 //   supervisor's turn host (turn-host.ts): the installation's own, or, in a
 //   later step, a remote host's runner.
+import { geminiSettingsError } from './gemini.ts';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
@@ -819,8 +820,14 @@ export class Supervisor {
       sawInit: false,
       texts: [],
     };
-    const stderr = tail(readText(join(folder, 'stderr.log')));
-    const result = reading.result;
+    const diagnostics = readText(join(folder, 'stderr.log'));
+    const stderr = tail(diagnostics);
+    const settingsFailure =
+      record.entry.provider === 'gemini' &&
+      diagnostics.split('\n').find(geminiSettingsError);
+    const result = settingsFailure
+      ? { ...reading.result, isError: true, errors: [tail(settingsFailure)] }
+      : reading.result;
     let outcome: TurnOutcome;
     if (turn.stopping)
       outcome = turn.stopping.why === 'timed-out' ? 'timed-out' : 'interrupted';
@@ -1141,6 +1148,26 @@ export class Supervisor {
       );
     const n = record.turns + 1;
     const role = roleConfig(roles, record.role);
+    let geminiServerPrefix: string | undefined;
+    if (adapter.provider === 'gemini') {
+      // Workspace settings override user servers by name. Keep a private,
+      // stable namespace across restarts even for pre-existing records.
+      const prefix =
+        record.geminiServerPrefix ??
+        this.store.update(record.id, (current) => ({
+          ...current,
+          geminiServerPrefix:
+            current.geminiServerPrefix ??
+            'cm_' + randomBytes(16).toString('hex') + '_',
+        })).geminiServerPrefix!;
+      geminiServerPrefix = prefix;
+      role.mcpServers = Object.fromEntries(
+        Object.entries(role.mcpServers).map(([name, server]) => [
+          prefix + name,
+          server,
+        ]),
+      );
+    }
 
     // The session's variables as its host gets them: on a remote host only
     // the allow-listed ones, so the supervisor's environment and the spec's
@@ -1171,6 +1198,7 @@ export class Supervisor {
       entry: record.entry,
       ...(record.title ? { title: record.title } : {}),
       mcpConfigPath,
+      geminiServerPrefix,
       turnFolder: hostFolder,
       role,
     };
