@@ -49,7 +49,7 @@ The plan builds on these parts rather than replacing them:
 - **Doctor and setup**: `crewmill doctor` checks every setup step, and setup previews every change and records the owner's yes.
 - **Goal mode**: `crewmill goal` plans an outcome in a design pull request whose `crewmill-tasks` block is checked and filed.
 - **Runtimes**: Paseo and the standalone runtime, and the remote runtime plan in progress ([remote-runtime.md](remote-runtime.md), issues #348 to #359).
-- **The npm package**: it packs and runs setup, but is not published ([package guide](../guides/package.md)).
+- **The npm package**: it packs and runs setup, and is published on npm and Homebrew since 0.1.1 ([package guide](../guides/package.md)).
 
 ## Wave 1: the owner's and the lead's time
 
