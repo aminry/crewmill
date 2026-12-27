@@ -483,6 +483,37 @@ describe('helpers', () => {
   });
 });
 
+test('an early daily inspection keeps the original dry day and does not stop or archive anything', () => {
+  const f = makeFixture();
+  const worktree = addPaseoWorktree(f, 'dry-day');
+  addFinished(f, 'wks_first', worktree.path);
+  const second = addPaseoWorktree(f, 'dry-server');
+  addFinished(f, 'wks_server', second.path);
+  strayServer(f, second.path);
+  expect(workspaceSweep(f.deps())).toBe('dry');
+  const first = readState(f);
+  expect(first.listedWorkspaces).toHaveProperty('wks_first');
+  expect(Object.keys(first.listedStops as object)).toHaveLength(2);
+  f.advance(3600000);
+  expect(workspaceSweep(f.deps({ early: true }))).toBe('dry');
+  expect(readState(f).armed).not.toBe(true);
+  expect(readState(f).listedAt).toBe(first.listedAt);
+  expect(readState(f).listedWorkspaces).toEqual(first.listedWorkspaces);
+  expect(readState(f).listedStops).toEqual(first.listedStops);
+  expect(f.archivedCalls).toEqual([]);
+  expect(f.killCalls).toEqual([]);
+  expect(f.removeCalls).toEqual([]);
+  expect(existsSync(worktree.path)).toBe(true);
+  f.advance(PASS_EVERY_MS - 3600000);
+  expect(workspaceSweep(f.deps())).toBe('swept');
+  expect(readState(f).armed).toBe(true);
+  expect(f.archivedCalls).toEqual([['workspace', 'archive', 'wks_first']]);
+  expect(f.killCalls).toEqual([
+    ['-TERM', '7001'],
+    ['-TERM', '7002'],
+  ]);
+});
+
 test('disk pressure advances the full workspace pass once within the hourly and daily waits', () => {
   const f = makeFixture();
   const tick = (free: number) => {
@@ -496,6 +527,8 @@ test('disk pressure advances the full workspace pass once within the hourly and 
     );
   };
   expect(tick(50)).toBe('dry');
+  f.advance(PASS_EVERY_MS);
+  expect(tick(50)).toBe('swept');
   f.advance(10 * 60000);
   expect(tick(12)).toBe('waiting');
   expect(tick(11)).toBe('swept');
@@ -2445,6 +2478,37 @@ describe('the quick lane for merged or closed pull requests (issue 4904)', () =>
     expect(f.told).toEqual([
       'workspace-sweep: archived 2 workspaces, removed 0 worktrees (see workspace-sweep.log)',
     ]);
+  });
+
+  test('the next ordinary daily summary counts quick and pressure work exactly once', () => {
+    const f = makeFixture();
+    f.setArchiveRemoves('last');
+    const tree = addPaseoWorktree(f, 'summary-pressure');
+    addFinished(f, 'wks_early', tree.path);
+    armed(f, {
+      lastPass: iso(BASE_TIME - PASS_EVERY_MS),
+      quick: {
+        at: iso(BASE_TIME),
+        workspaces: {},
+        stops: {},
+        tally: { archived: 3, stopped: 2 },
+      },
+    });
+    expect(workspaceSweep(f.deps({ early: true }))).toBe('swept');
+    f.advance(4 * 3600000);
+    expect(workspaceSweep(f.deps({ early: true }))).toBe('swept');
+    expect(f.archivedCalls).toEqual([['workspace', 'archive', 'wks_early']]);
+    expect(f.told).toEqual([]);
+    f.advance(PASS_EVERY_MS);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.told).toEqual([
+      expect.stringContaining(
+        'archived 4 workspaces, removed 0 worktrees, stopped 2 processes',
+      ),
+    ]);
+    f.advance(PASS_EVERY_MS);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.told).toHaveLength(1);
   });
 
   test('quick-lane counts told in a refused daily summary are not told again', () => {

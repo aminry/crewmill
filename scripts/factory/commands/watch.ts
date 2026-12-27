@@ -311,7 +311,7 @@ export default {
       const warning = diskWarning(free);
       const disk =
         notify && wanted('disk-low')
-          ? afterSweeps(sharedRoot(paths), free, now)
+          ? afterSweeps(sharedRoot(paths), free, now, paths.root)
           : warning;
       // A pending pass must not reset an already delivered disk-low notice.
       diskUnread =

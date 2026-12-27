@@ -263,6 +263,8 @@ interface State {
   held?: string[];
   armed?: boolean;
   quick?: QuickListing;
+  /** Daily work done under pressure since the last regular summary. */
+  deferredSummary?: { archived: number; removed: number; stopped: number };
   /** Locked worktrees already told to the lead: path to lock reason. */
   outsideNotices?: Record<string, WorktreeNotice>;
   outsideListed?: string[];
@@ -1979,9 +1981,13 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
       })
     : [];
   const held = previousHolds.length ? previousHolds : used;
+  // An early inspection during the first dry day must compare against the
+  // original listing. Replacing it would either shorten or restart that day.
+  const observing =
+    !state.armed && hasFreshListing && listingAge < PASS_EVERY_MS;
   const armed =
     deps.mode === 'on' &&
-    (state.armed === true || (hasFreshListing && !held.length));
+    (state.armed === true || (hasFreshListing && !observing && !held.length));
 
   const logWouldWs = (one: GroupCandidate) => {
     if (one.worktree)
@@ -2032,6 +2038,7 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
     );
   // What the daily lane does not own stays as the quick lane left it.
   const keepQuick = {
+    deferredSummary: state.deferredSummary,
     ...(readQuick(state) ? { quick: readQuick(state)! } : {}),
     scanAfter,
     outsideNotices: notices,
@@ -2059,8 +2066,19 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
       );
     ctx.save({
       ...keepQuick,
-      lastPass: now.toISOString(),
-      ...makeListing(wsFound, wtFound, judged.stops),
+      ...(observing
+        ? {
+            lastPass: state.lastPass,
+            listedAt: state.listedAt,
+            listedWorkspaces: state.listedWorkspaces,
+            listedWorktrees: state.listedWorktrees,
+            listedStops: state.listedStops,
+            outsideListed: state.outsideListed,
+          }
+        : {
+            lastPass: now.toISOString(),
+            ...makeListing(wsFound, wtFound, judged.stops),
+          }),
       held,
       waiting: waiting('listed for the next daily pass'),
     });
@@ -2113,19 +2131,31 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
   const tally = newTally();
   const quick = readQuick(state);
   const summary = (stoppedEarly: boolean) => {
-    const archived = tally.archived + (quick?.tally.archived ?? 0);
-    const stopped = tally.stopped + (quick?.tally.stopped ?? 0);
-    if (!deps.early && (archived > 0 || tally.removed > 0 || stopped > 0))
+    const archived = tally.archived + count(state.deferredSummary?.archived);
+    const stopped = tally.stopped + count(state.deferredSummary?.stopped);
+    const removed = tally.removed + count(state.deferredSummary?.removed);
+    // Quick passes add to their own tally every hour. Carry early daily
+    // actions separately so neither source is counted twice or lost.
+    const counts = deps.early
+      ? {
+          deferredSummary: { archived, stopped, removed },
+          quick: quick ?? undefined,
+        }
+      : {
+          deferredSummary: undefined,
+          quick: quick
+            ? { ...quick, tally: { archived: 0, stopped: 0 } }
+            : undefined,
+        };
+    const totalArchived = archived + (quick?.tally.archived ?? 0);
+    const totalStopped = stopped + (quick?.tally.stopped ?? 0);
+    if (!deps.early && (totalArchived || removed || totalStopped))
       deps.tell(
-        `workspace-sweep: archived ${archived} workspaces, removed ${tally.removed} worktrees${stopped ? `, stopped ${stopped} processes` : ''}${stoppedEarly ? ' (stopped early; see workspace-sweep.log)' : ' (see workspace-sweep.log)'}`,
+        `workspace-sweep: archived ${totalArchived} workspaces, removed ${removed} worktrees${totalStopped ? `, stopped ${totalStopped} processes` : ''}${stoppedEarly ? ' (stopped early; see workspace-sweep.log)' : ' (see workspace-sweep.log)'}`,
       );
-    // The quick lane's counts are told now, so a rerun of a refused pass
-    // does not tell them again.
-    if (stoppedEarly && quick && (quick.tally.archived || quick.tally.stopped))
-      ctx.save({
-        ...ctx.state,
-        quick: { ...quick, tally: { archived: 0, stopped: 0 } },
-      });
+    if (stoppedEarly && (totalArchived || removed || totalStopped))
+      ctx.save({ ...ctx.state, ...counts });
+    return counts;
   };
 
   // A seven-day candidate can be the last tree of a slow batch. Refresh
@@ -2213,16 +2243,14 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
   deps.out(
     `swept: archived ${tally.archived} workspaces, removed ${tally.removed} worktrees, stopped ${tally.stopped} processes`,
   );
-  summary(false);
+  const counts = summary(false);
   const left = waiting('listed for the next daily pass');
   for (const id of tally.archivedIds) delete left.workspaces[id];
   ctx.save({
     scanAfter,
     outsideNotices: notices,
     reportedLocks,
-    ...(quick
-      ? { quick: { ...quick, tally: { archived: 0, stopped: 0 } } }
-      : {}),
+    ...counts,
     lastPass: now.toISOString(),
     ...makeListing(nextWs, nextWt, nextStops),
     armed: true,

@@ -2049,7 +2049,8 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   The recycle job only reports these and never archives one: it writes the older sessions' first 8 characters in `duplicate_seats` on the role's `agent:` subject, and clears them when the duplicate is gone (a role whose ages it could not read keeps what it has).
   The state word is `id:<8 characters>` of the older session, so a second duplicate is a new line.
 - `disk-low` goes to the lead once if measured free space on the checkout filesystem stays at or below five percentage points above the builder floor after the sweeps.
-  The notifying watch waits up to 75 minutes for missing reports from the two hourly jobs, then reports any missing pass as well.
+  Each project watch waits up to 75 minutes for missing reports from the two hourly jobs, then reports any missing pass as well.
+  Recovery on another checkout does not clear this wait.
   The notice includes the change in available bytes during each pass and the largest measured kept folders and reasons.
   The filesystem can have other writers during a pass.
   Private sizes on macOS exclude shared storage, and other hosts report apparent sizes only.
@@ -2629,7 +2630,11 @@ Both jobs wait until the next hourly tick to sample space, so they can start up 
 Run `crewmill status` for the current reading, effective lines and last early pass of each job.
 The jobs take turns under `early-sweep.lock` and reserve each attempt before gathering evidence.
 They keep their installed modes, stop files, listing checks, age limits and normal hourly continuations.
+A pressure pass during the first dry day preserves the original listing and its time for the full 24 hours on both runtimes.
 The lead gets the disk report in place of an early workspace removal summary.
+The next ordinary daily summary includes the accumulated early and quick work.
+A busy lock or an unwritable reservation leaves the normal tick available.
+An unreadable runtime, a refusal or a waiting pass lets the next hourly tick retry.
 
 ## Scratch sweep
 

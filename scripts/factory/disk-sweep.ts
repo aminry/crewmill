@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { diskLines, diskWarning } from './host-pressure.ts';
 import { freeDiskPercent } from './host-readings.ts';
 import { PRODUCT_DIR } from './project-bootstrap.ts';
-import { withLock } from './lock.ts';
+import { runtimeDaemonDown } from './runtime/runtime.ts';
+import { takeLock, LockBusyError } from './lock.ts';
 import { largestKept } from './sweep-size.ts';
 
 const hour = 3600000;
@@ -75,72 +76,101 @@ export function pressurePass<T extends string>(
     free >= diskLines().early
   )
     return run({});
-  return withLock(
-    join(root, 'early-sweep.lock'),
-    () => {
-      const now = deps.now();
-      const prior = readPass(root, kind);
-      if (prior && now.getTime() - Date.parse(prior.at) < cooldown)
-        return run({});
-      const file = join(root, 'early-' + kind + '.json');
-      const pass: Pass = {
-        at: now.toISOString(),
-        result: 'started',
-        summary: '',
-        largest: [],
-      };
-      const save = () => {
-        writeFileSync(file + '.tmp', JSON.stringify(pass), { mode: 0o600 });
-        renameSync(file + '.tmp', file);
-      };
+  const due = () => {
+    const prior = readPass(root, kind);
+    if (!prior) return true;
+    // An incomplete evidence read can be retried on the next hourly tick.
+    // A crash leaves 'started' and keeps the full reservation.
+    const retry = ['waiting', 'refused', 'daemon down', 'off'].includes(
+      prior.result,
+    );
+    return (
+      deps.now().getTime() - Date.parse(prior.at) >=
+      (retry ? 55 * 60000 : cooldown)
+    );
+  };
+  if (!due()) return run({});
+  let unlock: () => void;
+  try {
+    unlock = takeLock(join(root, 'early-sweep.lock'), { timeoutMs: 1000 });
+  } catch (error) {
+    deps.out(
+      error instanceof LockBusyError
+        ? 'early-sweep.lock busy: running the normal tick'
+        : 'early-sweep.lock unavailable: running the normal tick',
+    );
+    return run({});
+  }
+  try {
+    // Another writer could have reserved our pass between the read and lock.
+    if (!due()) return run({});
+    const now = deps.now();
+    const file = join(root, 'early-' + kind + '.json');
+    const pass: Pass = {
+      at: now.toISOString(),
+      result: 'started',
+      summary: '',
+      largest: [],
+    };
+    const save = () => {
+      writeFileSync(file + '.tmp', JSON.stringify(pass), { mode: 0o600 });
+      renameSync(file + '.tmp', file);
+    };
+    try {
       save();
-      const before = available();
-      const start = Date.now();
-      const out = deps.out;
-      const kept = new Map<string, string>();
-      const report = (line: string) => {
-        out(line);
-        if (/^(swept|dry|held|REFUSED|off):/.test(line))
-          pass.summary = line.slice(0, 220);
-        if (line.startsWith('largest kept ') && pass.largest.length < 3)
-          pass.largest.push(line.slice(0, 320));
-      };
-      out('early ' + kind + ' sweep at ' + free.toFixed(2) + '% free');
-      let result: T;
-      try {
-        result = run({ early: true, kept, out: report });
-      } catch (error) {
-        pass.result = 'failed';
-        save();
-        throw error;
-      }
-      const after = available();
-      const remaining = 170000 - (Date.now() - start);
-      if (kept.size && remaining > 0)
-        largestKept(
-          PRODUCT_DIR,
-          kept,
-          [...kept.keys()],
-          Math.min(15000, remaining),
-          report,
-        );
-      if (!pass.largest.length)
-        pass.largest.push(
-          kept.size
-            ? 'kept sizes unavailable: time budget spent'
-            : 'no measured kept folders',
-        );
-      pass.result = result;
-      const change =
-        before === null || after === null
-          ? 'free space change unavailable'
-          : after - before + ' bytes change in free space';
-      pass.summary = [pass.summary, change].filter(Boolean).join(', ');
+    } catch {
+      deps.out(
+        'could not reserve early ' + kind + ' sweep: running the normal tick',
+      );
+      return run({});
+    }
+    const before = available();
+    const start = Date.now();
+    const out = deps.out;
+    const kept = new Map<string, string>();
+    const report = (line: string) => {
+      out(line);
+      if (/^(swept|dry|held|REFUSED|off):/.test(line))
+        pass.summary = line.slice(0, 220);
+      if (line.startsWith('largest kept ') && pass.largest.length < 3)
+        pass.largest.push(line.slice(0, 320));
+    };
+    out('early ' + kind + ' sweep at ' + free.toFixed(2) + '% free');
+    let result: T;
+    try {
+      result = run({ early: true, kept, out: report });
+    } catch (error) {
+      pass.result = runtimeDaemonDown(error) ? 'daemon down' : 'failed';
       save();
-      return result;
-    },
-    { timeoutMs: 180000 },
-  );
+      throw error;
+    }
+    const after = available();
+    const remaining = 170000 - (Date.now() - start);
+    if (kept.size && remaining > 0)
+      largestKept(
+        PRODUCT_DIR,
+        kept,
+        [...kept.keys()],
+        Math.min(15000, remaining),
+        report,
+      );
+    if (!pass.largest.length)
+      pass.largest.push(
+        kept.size
+          ? 'kept sizes unavailable: time budget spent'
+          : 'no measured kept folders',
+      );
+    pass.result = result;
+    const change =
+      before === null || after === null
+        ? 'free space change unavailable'
+        : after - before + ' bytes change in free space';
+    pass.summary = [pass.summary, change].filter(Boolean).join(', ');
+    save();
+    return result;
+  } finally {
+    unlock();
+  }
 }
 
 export function diskStatus(root: string, free = freeDiskPercent(PRODUCT_DIR)) {
@@ -165,9 +195,14 @@ export function diskStatus(root: string, free = freeDiskPercent(PRODUCT_DIR)) {
 
 // A notified watch gives both hourly jobs a chance, even on an abrupt
 // drop. A missing or stopped job must never silence the lead indefinitely.
-export function afterSweeps(root: string, free: number | null, now: Date) {
+export function afterSweeps(
+  root: string,
+  free: number | null,
+  now: Date,
+  projectRoot = root,
+) {
   const warning = diskWarning(free);
-  const file = join(root, 'disk-low-since');
+  const file = join(projectRoot, 'disk-low-since');
   if (!warning.length) {
     if (free !== null && Number.isFinite(free)) {
       try {

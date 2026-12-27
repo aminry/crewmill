@@ -1,6 +1,7 @@
 import { pressurePass, afterSweeps, diskStatus } from '../disk-sweep.ts';
 import { randomUUID } from 'node:crypto';
-import { processStart } from '../lock.ts';
+import { RuntimeError } from '../runtime/runtime.ts';
+import { takeLock, processStart } from '../lock.ts';
 import { PRODUCT_REPO } from '../project.ts';
 import { CommitProof } from '../sweep-checkout.ts';
 // Real folders in a temporary root; only paseo, lsof, ps, git and df answer
@@ -71,6 +72,7 @@ function runFactory(args: string[]) {
 test('an early pass carries the listing through the dry day and waits four hours between attempts', () => {
   const t = setup();
   const folder = t.folder('old-folder');
+  const attempts: number[] = [];
   const tick = (free: number) => {
     const options = {
       mode: 'on',
@@ -81,7 +83,10 @@ test('an early pass carries the listing through the dry day and waits four hours
       t.home,
       'scratch',
       options,
-      (overrides) => t.pass('on', overrides),
+      (overrides) => {
+        if (overrides.early) attempts.push(t.world.now);
+        return t.pass('on', overrides);
+      },
       free,
     );
   };
@@ -94,8 +99,10 @@ test('an early pass carries the listing through the dry day and waits four hours
     new Date(t.world.now).toISOString(),
   );
   expect(tick(3)).toBe('waiting');
+  expect(attempts).toHaveLength(1);
   t.world.now += 4 * HOUR;
   expect(tick(3)).toBe('dry');
+  expect(attempts).toHaveLength(2);
   expect(existsSync(folder)).toBe(true);
 });
 
@@ -133,6 +140,104 @@ test('an absent sweep cannot mask a shortage, and a new incident gets a fresh wa
   expect(afterSweeps(t.home, 4, at(75))[0]).toContain('no recent pass');
   expect(afterSweeps(t.home, 11, at(76))).toEqual([]);
   expect(afterSweeps(t.home, 4, at(77))).toEqual([]);
+});
+
+test('a busy pressure lock still runs the normal job and a cooldown tick never takes that lock', () => {
+  const t = setup();
+  const deps = {
+    mode: 'on',
+    now: () => new Date(t.world.now),
+    out: (line: string) => t.out.push(line),
+  };
+  const tick = (kind: 'workspace' | 'scratch') =>
+    pressurePass(
+      t.home,
+      kind,
+      deps,
+      (options) => (options.early ? 'early' : 'ordinary'),
+      7,
+    );
+  expect(tick('scratch')).toBe('early');
+  const release = takeLock(join(t.home, 'early-sweep.lock'));
+  try {
+    t.out.length = 0;
+    expect(tick('scratch')).toBe('ordinary');
+    expect(t.out).toEqual([]);
+    expect(tick('workspace')).toBe('ordinary');
+    expect(t.out.join(' ')).toContain('early-sweep.lock busy');
+  } finally {
+    release();
+  }
+  expect(tick('workspace')).toBe('early');
+});
+
+test('an unwritable reservation leaves the normal tick available exactly once', () => {
+  const t = setup();
+  const out = (line: string) => t.out.push(line);
+  mkdirSync(join(t.home, 'early-scratch.json.tmp'));
+  const pass = vi.fn(() => 'dry');
+  expect(
+    pressurePass(
+      t.home,
+      'scratch',
+      { mode: 'on', now: () => new Date(), out },
+      pass,
+      7,
+    ),
+  ).toBe('dry');
+  expect(pass.mock.calls).toEqual([[{}]]);
+  expect(t.out.join(' ')).toContain('could not reserve');
+});
+
+test.each(['waiting', 'refused', 'daemon down'])(
+  'retries %s next hour',
+  (reason) => {
+    const t = setup();
+    const deps = {
+      mode: 'on',
+      now: () => new Date(t.world.now),
+      out: () => {},
+    };
+    const tick = () =>
+      pressurePass(
+        t.home,
+        'scratch',
+        deps,
+        ({ early }) => {
+          if (!early) return 'normal';
+          if (reason === 'daemon down')
+            throw new RuntimeError('daemon down', {
+              daemonDown: { runtime: 'paseo', code: 'DAEMON_NOT_RUNNING' },
+            });
+          return reason;
+        },
+        8,
+      );
+    if (reason === 'daemon down') expect(tick).toThrow('daemon down');
+    else expect(tick()).toBe(reason);
+    t.world.now += HOUR;
+    expect(
+      pressurePass(
+        t.home,
+        'scratch',
+        deps,
+        ({ early }) => (early ? 'dry' : 'normal'),
+        8,
+      ),
+    ).toBe('dry');
+  },
+);
+
+test('a healthy project cannot clear the wait on another filesystem', () => {
+  const t = setup();
+  const a = t.folder('project-a');
+  const b = t.folder('project-b');
+  const now = new Date(t.world.now);
+  expect(afterSweeps(t.home, 4, now, a)).toEqual([]);
+  expect(afterSweeps(t.home, 50, now, b)).toEqual([]);
+  expect(
+    afterSweeps(t.home, 4, new Date(t.world.now + 2 * HOUR), a),
+  ).toHaveLength(1);
 });
 
 function setup() {

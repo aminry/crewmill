@@ -284,6 +284,34 @@ function fixture() {
 
 import { workspaceChecks } from '../workspace-sweep.ts';
 
+test('standalone under pressure keeps the first listing through the dry day and reports removals once the ordinary pass resumes', () => {
+  const f = fixture();
+  const ws = f.worktree('pressure');
+  f.archived(ws, { keepWorkspace: true });
+  f.backdate(ws.cwd);
+  const state = () =>
+    JSON.parse(readFileSync(join(f.install, STANDALONE_SWEEP_STATE), 'utf8'));
+  expect(f.pass()).toBe('dry');
+  const first = state();
+  expect(first.listed).toHaveProperty(ws.id);
+  f.at(BASE_TIME + 3600000);
+  expect(f.pass({ early: true })).toBe('dry');
+  expect(state().listedAt).toBe(first.listedAt);
+  expect(state().armed).not.toBe(true);
+  expect(existsSync(ws.cwd)).toBe(true);
+  expect(f.removes).toEqual([]);
+  f.at(BASE_TIME + DAY);
+  expect(f.pass({ early: true })).toBe('swept');
+  expect(existsSync(ws.cwd)).toBe(false);
+  expect(f.told).toEqual([]);
+  expect(f.pass()).toBe('swept');
+  expect(f.told).toEqual([
+    expect.stringContaining('removed 1 standalone worktrees'),
+  ]);
+  expect(f.pass()).toBe('swept');
+  expect(f.told).toHaveLength(1);
+});
+
 test('doctor saves only untracked leftovers at an exact merged head and rechecks the preview', async () => {
   const f = fixture();
   const ws = f.worktree('doctor');
