@@ -1,5 +1,12 @@
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
+import { refuseRealFactoryHome } from './log.ts';
 import { withLock } from './lock.ts';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -42,9 +49,9 @@ export function recordPressureNotes(
   root: string,
   notes: string[],
   now: Date,
-  emit = true,
 ): string[] {
   if (!notes.length) return [];
+  refuseRealFactoryHome(root);
   const path = file(root);
   return withLock(path + '.lock', () => {
     const state = readings(root);
@@ -55,20 +62,49 @@ export function recordPressureNotes(
       if (!host) continue;
       let lastNote = state[host]?.lastNote;
       if (
-        emit &&
         line.includes(' containers ') &&
-        (lastNote === undefined || at - lastNote >= DAY)
+        (lastNote === undefined || lastNote > at || at - lastNote >= DAY)
       ) {
         due.push(line);
         lastNote = at;
       }
       state[host] = { line, at, lastNote };
     }
-    const tmp = path + '.tmp';
-    writeFileSync(tmp, JSON.stringify(state));
-    renameSync(tmp, path);
+    const tmp = `${path}.${process.pid}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(state), { mode: 0o600, flag: 'wx' });
+      chmodSync(tmp, 0o600);
+      renameSync(tmp, path);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
     return due;
   });
+}
+
+// Keep informational readings out of the router even when local storage fails.
+export function pressureWatchLines(
+  root: string,
+  lines: string[],
+  now: Date,
+  notify: boolean,
+  log: (line: string) => void,
+): string[] {
+  const notes = lines.filter((line) =>
+    line.startsWith('NOTE hw-cpu-pressure '),
+  );
+  if (!notes.length) return lines;
+  const alerts = lines.filter(
+    (line) => !line.startsWith('NOTE hw-cpu-pressure '),
+  );
+  if (notify) {
+    try {
+      for (const note of recordPressureNotes(root, notes, now)) log(note);
+    } catch {
+      process.stderr.write('Could not record local CPU pressure notes.\n');
+    }
+  }
+  return alerts;
 }
 
 export function cpuPressureStatus(root: string, now: Date): string[] {

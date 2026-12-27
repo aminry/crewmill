@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { diskWarning } from '../host-pressure.ts';
 import type { Roster } from '../product.ts';
 import type { Runner } from '../runner.ts';
@@ -19,7 +19,13 @@ import {
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { contractTimeAlerts, recordTestTimes } from '../contract-times.ts';
 import { PRODUCT, PROJECT, RUNNER_CONFIG } from '../project.ts';
-import { cpuPressureStatus, recordPressureNotes } from '../cpu-pressure.ts';
+import { statusLines } from '../status.ts';
+import { input } from './status-fixture.ts';
+import {
+  cpuPressureStatus,
+  pressureWatchLines,
+  recordPressureNotes,
+} from '../cpu-pressure.ts';
 import { hardwareOutput } from '../hardware-hook.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { watchLines } from '../resets/watch.ts';
@@ -1300,6 +1306,16 @@ test('a hook can flag unreadable load without changing the hourly route', () => 
   const t = setup();
   expect(t.send([fallback], 0)).toEqual([fallback]);
   expect(t.send([line], 30)).toEqual([]);
+  const reverse = setup();
+  expect(reverse.send([line], 0)).toEqual([line]);
+  expect(reverse.send([fallback], 30)).toEqual([]);
+  expect(reverse.send([fallback], 60)).toEqual([fallback]);
+  for (const invalid of [
+    fallback.replace('host:', 'host:unknown-'),
+    fallback.replace('busy 51', 'busy 101'),
+    fallback.replace('ACTION', 'INCIDENT'),
+  ])
+    expect(hardwareOutput({ code: 0, stdout: invalid })).toBeNull();
 });
 
 test('idle host pressure stays local, with at most one named note per host in 24 hours', () => {
@@ -1314,14 +1330,33 @@ test('idle host pressure stays local, with at most one named note per host in 24
   expect(setup().send([named], 0)).toEqual([]);
   expect(recordPressureNotes(root, [note], now)).toEqual([]);
   expect(cpuPressureStatus(root, now).join(' ')).toContain(note);
-  expect(recordPressureNotes(root, [named], now, false)).toEqual([]);
+  const action = note.split(' load')[0]!.replace('NOTE', 'ACTION');
+  const log = vi.fn();
+  expect(pressureWatchLines(root, [named, action], now, false, log)).toEqual([
+    action,
+  ]);
+  expect(log).not.toHaveBeenCalled();
+  expect(cpuPressureStatus(root, now).join(' ')).not.toContain('containers');
+  expect(
+    statusLines(input({ now, cpuPressure: cpuPressureStatus(root, now) })).join(
+      '\n',
+    ),
+  ).toContain(note);
   expect(recordPressureNotes(root, [named, named], now)).toEqual([named]);
-  const changed = named.replace('51', '55');
+  const changed = named.replace('busy 51', 'busy 55');
   expect(recordPressureNotes(root, [changed], later(23))).toEqual([]);
   expect(cpuPressureStatus(root, later(23)).join(' ')).toContain(changed);
   expect(recordPressureNotes(root, [named], later(24))).toEqual([named]);
   expect(cpuPressureStatus(root, later(48))).toEqual([]);
+  const sixteen =
+    note +
+    ' containers ' +
+    Array.from({ length: 16 }, (_, i) => 'job' + i).join(',');
+  expect(hardwareOutput({ code: 0, stdout: sixteen })).toEqual([sixteen]);
   for (const invalid of [
+    sixteen + ',extra',
+    note.replace('load 21', 'load -1'),
+    note.replace('load 21', 'load NaN'),
     note + ' containers ../bad',
     note + ' containers ' + 'x'.repeat(65),
     note + ' extra',
@@ -1336,6 +1371,49 @@ test('idle host pressure stays local, with at most one named note per host in 24
       hardwareOutput({ code: 0, stdout: named + '\n' + invalid }),
     ).toBeNull();
   }
+});
+
+test('only scheduled notification writes pressure state and storage failures preserve alerts', () => {
+  const root = testTempDir('pressure-watch-');
+  const path = join(root, 'cpu-pressure.json');
+  const now = new Date();
+  const alert = `ACTION hw-cpu-pressure host:${RUNNER_CONFIG.hosts[0]!.name} busy 51`;
+  const note =
+    alert.replace('ACTION', 'NOTE') + ' load 21 threads 72 containers build';
+  const log = vi.fn();
+  expect(pressureWatchLines(root, [note, alert], now, false, log)).toEqual([
+    alert,
+  ]);
+  expect(existsSync(path)).toBe(false);
+  expect(pressureWatchLines(root, [note, alert], now, true, log)).toEqual([
+    alert,
+  ]);
+  expect(log.mock.calls).toEqual([[note]]);
+  const bad = join(root, 'missing');
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  try {
+    const remaining = pressureWatchLines(bad, [note, alert], now, true, log);
+    expect(remaining).toEqual([alert]);
+    expect(stderr).toHaveBeenCalledTimes(1);
+    expect(setup().send(remaining, 0)).toEqual([alert]);
+  } finally {
+    stderr.mockRestore();
+  }
+  const future = now.getTime() + 3600000;
+  const host = alert.split(' ')[2]!;
+  const reading = { line: note, at: future, lastNote: future };
+  writeFileSync(
+    path,
+    JSON.stringify({
+      [host]: reading,
+      'host:other': { line: note, at: now.getTime() },
+      bad: null,
+    }),
+  );
+  expect(cpuPressureStatus(root, now)).toEqual([]);
+  expect(recordPressureNotes(root, [note], now)).toEqual([note]);
+  writeFileSync(path, '{');
+  expect(cpuPressureStatus(root, now)).toEqual([]);
 });
 
 test('withoutRouted strips delivered hw INCIDENT lines, keeps refused or non-ACTION/INCIDENT lines, and rejects future job timestamps', () => {
