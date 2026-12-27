@@ -280,6 +280,33 @@ describe('asks (Design 5)', () => {
   const resolve = (by: string, answer: string) =>
     ev({ by, op: 'resolve', subject: 'ask:r2', fields: { answer } });
 
+  test.each([
+    [LEAD, 'owner', 'ask:r2', 'production'],
+    [LEAD, 'owner', 'ask:goal-41-aaaaaaaaaaaa', undefined],
+    [RM, 'owner', 'ask:r2', undefined],
+    [LEAD, 'lead', 'ask:r2', undefined],
+  ] as const)(
+    'event replay refuses relay by %s for %s on %s with class %s',
+    (by, audience, subject, approval) => {
+      const opening = JSON.parse(ask(AGENT, audience));
+      opening.subject = subject;
+      opening.fields.approval = approval;
+      const state = fold(
+        JSON.stringify(opening),
+        ev({
+          by,
+          op: 'resolve',
+          subject,
+          fields: { answer: '1', relayed: true },
+        }),
+      );
+      expect(state.problems.malformed).toBe(0);
+      expect(state.problems.ignored).toBe(1);
+      expect(state.subjects[subject]!.state).toBe('open');
+      expect(state.subjects[subject]!.fields.answered_via).toBeUndefined();
+    },
+  );
+
   test('an ask opens, and is resolved once', () => {
     const state = fold(ask(), resolve(LEAD, '2'), resolve(LEAD, '1'));
     expect(state.subjects['ask:r2']).toMatchObject({
@@ -656,6 +683,23 @@ test('a release keeps the dependency wait, and a later claim by another role cle
   expect(taken.subjects[issue].fields).toEqual({ claimed_by: operator });
 });
 
+test('only a desk action can set the owner flag or migration marker', () => {
+  const subject = 'issue:42';
+  const state = fold(
+    ev({ by: 'collector:backlog', subject, state: 'open' }),
+    ev({
+      by: 'collector:desk-issues',
+      subject,
+      fields: { desk_handoff: 'Review', handoff_for: 'owner' },
+    }),
+    ev({ by: LEAD, subject, fields: { desk_handoff_for: 'owner' } }),
+    ev({ by: LEAD, subject, fields: { legacy_owner_hold: true } }),
+  );
+  expect(state.subjects[subject]!.fields.desk_handoff_for).toBe('lead');
+  expect(state.subjects[subject]!.fields.legacy_owner_hold).toBeUndefined();
+  expect(state.problems.ignored).toBe(2);
+});
+
 test('an owner hold dates from the handoff on an old issue until release', () => {
   const subject = 'issue:42';
   const by = 'collector:desk-issues';
@@ -665,16 +709,21 @@ test('an owner hold dates from the handoff on an old issue until release', () =>
     ev({ ts: opened, by: 'collector:backlog', subject, state: 'open' }),
     ev({
       ts: held,
+      by: LEAD,
+      subject,
+      fields: { handoff_for: 'owner', desk_handoff: 'Waiting for owner' },
+    }),
+    ev({
       by,
       subject,
       fields: { desk_handoff: 'Waiting for owner' },
     }),
-    ev({ by, subject, fields: { desk_handoff: 'Waiting for owner' } }),
     ev({ by: GITHUB, subject, fields: { desk_handoff_since: opened } }),
   ];
   const current = fold(...events).subjects[subject]!;
   expect(current.since).toBe(opened);
   expect(current.fields.desk_handoff_since).toBe(held);
+  expect(current.fields.desk_handoff_for).toBe('owner');
   expect(
     fold(...events, ev({ by, subject, fields: { desk_handoff: null } }))
       .subjects[subject]!.fields.desk_handoff_since,

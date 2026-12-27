@@ -34,10 +34,17 @@ export async function runFleetCommand(
   const config =
     process.env.FACTORY_FLEET_CONFIG ??
     join(process.env.HOME ?? '', FACTORY_PATHS.configDir);
-  return runFleetHook(id, hook, paths.root, [
-    verb === 'fleet-tick' ? 'tick' : 'run',
-    resolve(paths.root),
-    config ? resolve(config) : config,
-    factoryEntrypoint,
-  ]);
+  const { fleetProgress, monitorFleetTick } =
+    await import('./fleet-progress.ts');
+  const run = () =>
+    runFleetHook(id, hook, paths.root, [
+      verb === 'fleet-tick' ? 'tick' : 'run',
+      resolve(paths.root),
+      config ? resolve(config) : config,
+      factoryEntrypoint,
+    ]);
+  if (verb === 'fleet-tick') return monitorFleetTick(paths.root, run);
+  const progress = fleetProgress(paths.root);
+  if (progress) process.stderr.write(progress + '\n');
+  return run();
 }

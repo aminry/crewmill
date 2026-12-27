@@ -1469,7 +1469,10 @@ test('the dashboard counts the same open owner items as the shell and gives each
     kind: 'issue',
     id: '12',
     state: 'open',
-    fields: { desk_handoff: 'Waiting for owner review' },
+    fields: {
+      desk_handoff_for: 'owner',
+      desk_handoff: 'Waiting for owner review',
+    },
   };
   for (const kind of ['setup', 'signin']) {
     const id = 'inbox-' + kind;

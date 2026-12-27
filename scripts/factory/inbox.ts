@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
-import { isOwnerHandoff } from './fold.ts';
 import type { Paths } from './log.ts';
-import { record } from './state.ts';
+import { record, recordBatch } from './state.ts';
 import { PRODUCT_REPO } from './project.ts';
-import type { AskOption } from './schema.ts';
+import { requiresVerifiedAnswer, type AskOption } from './schema.ts';
 
 export interface OwnerItem {
   id: string;
@@ -127,7 +126,7 @@ export function ownerInbox(
         approval: typeof f.approval === 'string' ? f.approval : undefined,
         answerKind: String(f.answer_kind),
         links: typeof f.context === 'string' ? [...links, f.context] : links,
-        command: f.approval
+        command: requiresVerifiedAnswer(s.id, f.approval)
           ? 'crewmill send lead "Please arrange verified approval for ask:' +
             s.id +
             '"'
@@ -137,7 +136,8 @@ export function ownerInbox(
     if (
       s.kind === 'issue' &&
       s.state === 'open' &&
-      isOwnerHandoff(f.desk_handoff)
+      f.desk_handoff_for === 'owner' &&
+      typeof f.desk_handoff === 'string'
     ) {
       items.push({
         ...base,
@@ -181,4 +181,100 @@ export function ownerInbox(
     }
   }
   return items.sort((a, b) => b.ageSeconds - a.ageSeconds);
+}
+
+/** One routed watch tick. A failed delivery leaves all items due. */
+export function remindLead(
+  paths: Paths,
+  state: import('./fold.ts').FactoryState,
+  now: Date,
+  deliver: (message: string) => boolean,
+) {
+  if (!leadNotice(state, now)) return;
+  const failure = 'Lead reminder delivery failed';
+  const result = recordBatch(
+    paths,
+    (current) => {
+      const notice = leadNotice(current, now);
+      if (!notice) return { skip: 'nothing due' };
+      return {
+        drafts: notice.pending.map((subject) => ({
+          by: 'collector:inbox',
+          subject,
+          op: 'note' as const,
+          note: 'Lead notified.',
+        })),
+        beforeWrite: () => (deliver(notice.message) ? undefined : failure),
+      };
+    },
+    { now: () => now },
+  );
+  if (!result.written && result.refused && result.reason !== failure)
+    throw new Error(result.reason);
+}
+
+function leadNotice(state: import('./fold.ts').FactoryState, now: Date) {
+  const pending: string[] = [];
+  const migrated: string[] = [];
+  const overdue: string[] = [];
+  function due(id: string, instance: string) {
+    const receipt =
+      'ref:inbox-r-' +
+      createHash('sha256')
+        .update(id + ':' + instance)
+        .digest('hex')
+        .slice(0, 24);
+    if (state.subjects[receipt]) return false;
+    pending.push(receipt);
+    return true;
+  }
+  for (const [id, s] of Object.entries(state.subjects)) {
+    if (
+      s.kind === 'issue' &&
+      s.state === 'open' &&
+      s.fields.legacy_owner_hold === true &&
+      due(id, 'migration')
+    )
+      migrated.push(id);
+  }
+  for (const item of ownerInbox(state, PRODUCT_REPO, now)) {
+    if (!Number.isFinite(item.ageSeconds) || item.ageSeconds < 24 * 3600)
+      continue;
+    const ask = item.kind === 'decision' || item.kind === 'message';
+    const id = ask ? 'ask:' + item.id : item.id;
+    const s = state.subjects[id];
+    if (!s) continue;
+    const opened =
+      item.kind === 'hold' ? ownerHoldSince(s) : ask ? s.since : s.updated;
+    if (!opened || !due(id, opened)) continue;
+    if (item.kind === 'hold')
+      overdue.push(
+        item.id +
+          ': crewmill-task unblock ' +
+          item.id +
+          ' after the owner replies.',
+      );
+    else if (!ask || requiresVerifiedAnswer(s.id, s.fields.approval))
+      overdue.push(id + ': arrange verified completion with the owner.');
+    else
+      overdue.push(
+        id +
+          ': crewmill-task resolve ' +
+          item.id +
+          ' --relayed --answer "<answer>" if answered in chat, or crewmill-task withdraw ' +
+          item.id +
+          ' --reason "<why>" if obsolete.',
+      );
+  }
+  if (!pending.length) return;
+  const notice = [];
+  if (migrated.length)
+    notice.push(
+      'These former owner holds now belong to the lead: ' +
+        migrated.join(', ') +
+        '. Flag any that still need the owner with crewmill-task blocked issue:<N> "<reason>" --for owner.',
+    );
+  if (overdue.length)
+    notice.push('Owner items open for at least 24 hours:', ...overdue);
+  return { pending, message: notice.join('\n') };
 }

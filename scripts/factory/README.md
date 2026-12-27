@@ -170,6 +170,7 @@ Set `FACTORY_AGENT_ROLE` to your roster role (`platform`, `rm`, `g5`, ...); `PAS
 ```
 node scripts/factory/task.ts ready 1378 --sha <full sha>
 node scripts/factory/task.ts blocked 1357 "breakpoint short at 1181px"
+node scripts/factory/task.ts blocked issue:1357 "Choose the rollout window" --for owner
 node scripts/factory/task.ts unblock 1357
 node scripts/factory/task.ts decision r2-allocation --question "..." --option "1: ..." --option "2: ..." --recommend 1 --for lead
 node scripts/factory/task.ts resolve r2-allocation --answer 1
@@ -810,6 +811,26 @@ BLOCKED or DECISION messages to the lead keep the queued delivery.
 After an interrupt, check that the message reached the session's log (`paseo logs <id> --tail 5`).
 
 A bare number is a pull request and a plan task ID is a task; anything else is `<kind>:<id>`.
+
+## Routing questions to the owner
+
+Send `crewmill send lead "OWNER: <question>"` from a builder session.
+The live lead receives the question with commands to answer the builder directly or forward it with `crewmill-task decision <slug> --for owner --question "<question>" --summary "<why it matters>"`.
+When the roster has no live lead, the factory opens the owner message directly.
+If session lookup or delivery fails without establishing that the lead is absent, check the error and retry.
+
+Issue holds belong to the lead by default, including holds that mention earlier owner approval.
+Only the desk can send a hold to the owner with `crewmill-task blocked issue:<N> "<reason>" --for owner`.
+Repeating the command without the flag returns a hold to the lead, and `crewmill-task unblock issue:<N>` releases it.
+At upgrade, existing holds go to the lead and the routed watch lists the ones dated as owner holds in the previous snapshot in one notice.
+
+After an owner reply in chat, the lead records it with `crewmill-task resolve <slug> --relayed --answer "<answer>"`.
+Use the option ID for a choice and add `--text "<details>"` for other.
+The log records the lead's identity and marks the answer as an unverified relay.
+For a goal approval, the owner signs the design head on the dashboard.
+The lead cannot relay a goal approval or an approval-class answer.
+For an obsolete question use `crewmill-task withdraw <slug> --reason "<why>"`.
+The routed watch reminds the lead once per owner item open for 24 hours, with the applicable commands, and retries a failed delivery.
 
 ## Rules the code enforces
 
@@ -1793,6 +1814,13 @@ A pass that keeps none of the push-and-nightly hook's kinds (`health-not-ok`, `c
 The quota is read only for `quota-low`, the Actions budget only for its incident and the run kinds it can hold (`BUDGET_KINDS`), and the merge bypass, queue draft, scratch root, backup, contract test time and launchd job probes only for their own kinds.
 `contract-test-slow` reads only the factory home's `contract-test-times.json` (`contract-times.ts`): one line for each contract test whose slowest of the installation's last 20 contract runs used over 80% of its time limit, `contract-test-slow contract-test:<hash> slow <percent> Contract: project <n>: a test in <file> took ...`, naming the test's file but not its name, which is code of the head under test and which `crewmill status` shows; to the lead once for each test ([Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)).
 Without the hook's answer, a `--push` pass tells the hardware probe that something else answered when GitHub answered the quota read, which costs no quota; `--all` still asks the hook for its reachability check before it runs the hardware probe.
+While a scheduled fleet tick is running, `crewmill fleet` prints the oldest live tick's wait on stderr and Watch includes it in a stale readiness incident.
+After three minutes the tick writes the same detail to stderr every minute.
+The step follows the longest running child at each level under the runner-fleet hook.
+The wait is the elapsed time of that command in seconds, capped at the tick age.
+Only known command names appear, with `other` for unknown executables.
+A tick removes its PID and start time marker from the project home on exit, and readers check the process age and state in case it was killed.
+
 The fleet controller reports sustained GitHub failure separately: Platform hears at three consecutive failed passes or 15 minutes, and the desk hears after an hour.
 A successful pass clears the outage.
 
@@ -2582,7 +2610,11 @@ A read of the changes uses a private `.workspace-sweep-read-*` folder in the ins
 Ignored files go with a removed worktree, as with every `git worktree remove`.
 
 On a standalone installation with runners, the daily workspace pass lists each host separately.
-An open workspace record keeps its runner worktree, including a dirty one left at archive.
+For a recorded runner worktree, the pass checks the roster, recycle holds and sessions, including successors working inside the folder.
+It waits until the records and archived sessions are at least 48 hours old and lists a clean worktree twice with the same branch and commit before retrying archive.
+The runner checks for active turns, open files and changes again at removal.
+Dirty work stays on the runner until committed or discarded.
+If removal succeeded but its reply was lost, two matching listings of the missing folder let the runtime settle the workspace and its archived sessions.
 The pass lists clean linked worktrees without an owner and unused scratch folders unchanged for at least 24 hours.
 It logs the reasons it kept other folders.
 Only an armed pass can remove a folder from the previous listing, after checking its owners, changes and runner path again.
