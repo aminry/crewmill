@@ -280,6 +280,8 @@ export function createStandaloneRuntime(
       if (value === undefined) continue;
       if (!ENV_NAME.test(name))
         refuse(`invalid environment variable ${JSON.stringify(name)}`);
+      if (name === 'GEMINI_API_KEY')
+        refuse('store the Gemini API key on the turn host');
       sessionEnv[name] = value;
     }
     if (

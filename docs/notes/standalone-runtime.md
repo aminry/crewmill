@@ -41,24 +41,69 @@ These held for `codex-cli 0.171.0` and `agy 1.6.4` on 2026-12-25; the CLI contra
 - Any `agy` command but `--version` writes `~/.gemini/antigravity-cli` and `~/.gemini/config` into an empty home, so the probes run `agy usage` only when the sign-in token file (`~/.gemini/antigravity-cli/antigravity-oauth-token`) is there.
 - The Gemini CLI (`gemini`) is a different CLI from Antigravity's `agy`; the factory's own Gemini entries run on Antigravity, and the `gemini` adapter runs Google's CLI on its own account.
 
-## What the Gemini CLI's source showed
+## What the Gemini CLI showed
 
-The `gemini` adapter was built from the published `@google/gemini-cli` 0.74.1 bundle and stand-ins, on 2026-12-25, without the real CLI signed in on the factory's Mac.
-None of this has been checked against a real turn yet, so the adapter lists no known version, and the CLI contract test with `CREWMILL_CLI_CONTRACT=gemini` is the first check of each point.
+Gemini CLI 0.74.1 passed the scratch supervisor contract with the stored API key.
+The first reply, the remembered word after resume, the interrupt during `sleep 120`, the next reply and the recorded cost all passed.
+Use `CREWMILL_CLI_CONTRACT=gemini pnpm exec vitest run scripts/factory/test/standalone-cli-contract.test.ts` to check a new line.
+Each run uses API quota.
+The host calls Keychain with the host user's home even when the test process has an empty home.
 
 - `--session-id <uuid>` starts a new session with that ID and refuses one that exists; `--resume <uuid>` finds a recorded one, and one it never recorded fails before any output with `Error resuming session: Invalid session identifier "<id>"` on standard error.
   So, unlike Codex and Antigravity, the runtime fixes the ID up front, as it does for Claude Code.
 - A CLI whose standard input or output is not a terminal runs headless and reads its prompt from standard input, so a turn needs no `-p`.
 - Headless in a folder it does not trust, the CLI refuses to run at all; untrusted, it would also start no MCP server and hold every approval mode at `default`, so a turn passes `--skip-trust`.
-- `--allowed-mcp-server-names ""` is the CLI's own way to name no server, and `--extensions none` loads no extension; extension servers go through the same allow-list.
-- The CLI has no flag for a settings file, only `GEMINI_CLI_SYSTEM_SETTINGS_PATH`, whose system settings outrank the user's and the workspace's; the system defaults file is looked up beside it unless `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` names one.
-  A Claude Code `mcpServers` entry (`type` stdio, http or sse, `command`, `args`, `env`, `url`, `headers`) is a valid Gemini CLI server entry as it is.
-- The operator's `mcp.serverCommand` setting adds a server named `mcp` after the settings are merged, which would replace a role server of that name.
+- An empty `--allowed-mcp-server-names` value produced an invalid policy with an empty server name and no result.
+  A role with no servers passes an unused random name so the CLI still filters workspace servers.
+- The CLI rejected a system settings file because the file and all its parents must be root-owned on this host.
+  The turn still reported success, but its role's marker server never started.
+  Give each session private user settings instead.
+  The workspace can override a user server by name, so the host prefixes the role's names with a fresh random namespace per session and passes those exact names on the command line.
+  Resume keeps the prefix.
+  The real contract started the role's marker with the key and relay credentials absent, and neither workspace marker for either role, including a workspace naming its own allow list and a server under the role's original name.
+- The host writes the settings as 0600 under a 0700 directory in the session, outside the worktree.
+  The turn removes them on exit and archive removes the local CLI home.
+  Keep the session home stable for resume.
 - No flag names a file the CLI writes, so `--policy <turn folder>` marks the turn's process: a policy folder with no `.toml` file adds no rule.
 - The stream-json `result` carries the process's own stats (a headless resume does not restore the session's earlier totals), and a turn stopped by SIGTERM still writes one, with status `error` and `Operation cancelled.`.
   Per model, `input_tokens` holds the cached part (`cached`), and `output_tokens` leaves out the thinking that `total_tokens` counts.
 - There is no per-turn effort flag; Gemini 3 chat models default to `thinkingLevel` HIGH in the CLI's model configs.
 - The CLI relaunches itself as a child Node process with the same arguments in the same process group and forwards signals to it.
+
+### Startup inputs checked for 0.74.1
+
+A checkout can start a discovery command before any shell-tool redaction, or interpolate a variable into a setting as the CLI reads the file.
+Compare these lookups with the installed bundle on every new release.
+The known-version check in setup and doctor flags a new CLI line for an operator to inspect before extending the list.
+It reports a new version, so never treat a green availability probe alone as proof that the startup inputs stayed the same.
+
+- `loadSettings` reads the private user's `.gemini/settings.json` and the trusted working folder's `.gemini/settings.json`.
+  The CLI expands variables in settings before filtering tool environments.
+  The host accepts only a Markdown basename in `context.fileName`, MCP name lists in `mcp.allowed` and `mcp.excluded`, and unprefixed workspace server definitions containing a literal `command` and literal `args` array.
+  The CLI ignores these workspace servers because its own command-line allow list has the session's prefixed names only.
+  The host rejects dollar signs even when JSON escaping spells them, private server names, links, malformed settings, and every other key.
+  This includes `tools.discoveryCommand`, `tools.callCommand`, `mcp.serverCommand`, `hooks`, `hooksConfig`, telemetry and changes to redaction.
+  User settings also disable hooks.
+- `findEnvFile` walks up from the working folder for `.gemini/.env` and `.env` and can fall back to the same paths under the account home.
+  Refuse either on the way to the filesystem root, including the host user's home on that path.
+  The private CLI home has no shared login or extensions.
+  In 0.74.1 only `findEnvFile` walks the parents for startup configuration.
+  `Storage.getWorkspaceSettingsPath`, project commands, policy, agents and skill folders resolve against the working directory.
+  `GEMINI_CLI_HOME` points the user lookups at the private session home.
+  A parent folder with ordinary user settings, skills or a linked `.gemini` folder is common on a turn host.
+  Hold a linked parent's `.gemini/.env` too if it exists or the check fails.
+  The installed CLI contract keeps discovery and session-start markers in the parent's settings while the nested workspace runs both role controls.
+- The CLI's storage paths name `.gemini/commands`, `.gemini/policies`, `.gemini/agents`, `.gemini/skills` and `.agents/skills`.
+  Command discovery, policy compilation, project agents and both skill sources are refused, even when a noninteractive run would skip a particular loader.
+  The turn's own `--policy` folder is outside the checkout.
+- Extension discovery uses the user's extensions folder, and `--extensions none` turns extensions off.
+  Refuse workspace `.gemini/extensions`, `.gemini/gemini-extension.json`, `.gemini/hooks`, `.gemini/hooks.json` and `.gemini/tools` as well.
+  The hold also covers `.gemini/system.md`, `.gemini/theme.json`, `.gemini/policy`, `.gemini/plugins`, `.gemini/agent-skills`, `.agents/agents` and `.agents/commands` as a precaution.
+  The CLI can use a system prompt from `GEMINI_SYSTEM_MD`.
+- The memory loader reads `GEMINI.md` in the worktree and its parents as model context, and the file searcher uses `.geminiignore` and `.gitignore` as patterns.
+  They are data here.
+  The guard covers both the lexical and resolved path to the worktree.
+  It runs before asking the store, again before spawning the detached process, and inside it before spawning the CLI, on resume too.
 
 ## Reviews on it
 
