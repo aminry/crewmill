@@ -1630,3 +1630,68 @@ test('terminal presentation is opt-in and leaves the script and JSON plan intact
   expect(await runSetup(script.deps, options({ planJson: true }))).toBe(0);
   expect(json.out).toEqual(script.out);
 });
+
+test.each([true, false])(
+  'terminal keeps notices and failed check diagnostics (ok=%s)',
+  async (ok) => {
+    const heading = 'Decisions reopened after owner passkey compromise:';
+    const pending = 'a lost turn may still run on the worker';
+    const h = harness([
+      {
+        ...fileStep(join(testTempDir('setup-notices-'), 'settings'), 'x'),
+        id: 'state',
+        detect: async () => ({
+          facts: null,
+          lines: [
+            'warning: first hold',
+            'checkout',
+            'log',
+            'warning: later hold',
+          ],
+        }),
+        plan: () => [],
+        verify: async () => [
+          {
+            name: 'event log',
+            ok: true,
+            lines: ['malformed: 2', heading, '  - decision-1'],
+          },
+          { name: 'remote sessions', ok: true, lines: [pending] },
+          {
+            name: 'provider',
+            ok: true,
+            lines: ['warning: provider unavailable', '  - account'],
+            error: 'probe unavailable',
+          },
+          {
+            name: 'checkout',
+            ok,
+            lines: ['checkout diagnostics'],
+            fix: 'repair checkout',
+          },
+        ],
+      },
+    ]);
+    h.deps.io.showDetails = async () => false;
+    expect(await runSetup(h.deps, options())).toBe(ok ? 0 : 1);
+    expect(h.out).toEqual(
+      expect.arrayContaining([
+        '  warning: first hold',
+        '  warning: later hold',
+        '  malformed: 2',
+        '  ' + heading,
+        '    - decision-1',
+        '  ' + pending,
+        '  warning: provider unavailable',
+        '    - account',
+      ]),
+    );
+    expect(h.out.join('\n')).not.toContain('✓ warning:');
+    expect(h.err).toContain('probe unavailable');
+    if (!ok) {
+      expect(h.out).toContain('  checkout diagnostics');
+      expect(h.out).toContain('  FAILED checkout: repair checkout');
+      expect(h.out).not.toContain('  ✓ Verified');
+    }
+  },
+);

@@ -369,11 +369,16 @@ function detectionLines(detected: Detected) {
 }
 
 async function showDetection(io: SetupIo, step: string, detected: Detected) {
-  const lines = detectionLines(detected);
+  const detectedLines = detectionLines(detected);
   if (!io.showDetails) {
     io.out('  detected:');
-    for (const line of indent(lines, '    ')) io.out(line);
+    for (const line of indent(detectedLines, '    ')) io.out(line);
     return;
+  }
+  const lines: string[] = [];
+  for (const line of detectedLines) {
+    if (/^\s*warning:/i.test(line)) io.out('  ' + line);
+    else lines.push(line);
   }
   const command =
     step === 'first-work'
@@ -967,6 +972,7 @@ function shownQuestion(question: Question): Question {
 
 function printing(deps: EngineDeps): EngineDeps {
   const { io } = deps;
+  const { showDetails } = io;
   return {
     ...deps,
     io: {
@@ -976,6 +982,14 @@ function printing(deps: EngineDeps): EngineDeps {
       // The person sees a printable copy; the engine parses what they type
       // against its own question, so the value taken is unchanged.
       ask: (question) => io.ask(shownQuestion(question)),
+      ...(showDetails
+        ? {
+            showDetails: (message?: string) =>
+              showDetails(
+                message === undefined ? undefined : printable(message),
+              ),
+          }
+        : {}),
       confirm: (text) => io.confirm(printable(text)),
       waitForPerson: (change) =>
         io.waitForPerson({
@@ -1180,13 +1194,20 @@ async function setupRun(
       readContext(deps, `${step.id} verify`, publicAnswers(answering)),
     );
     const failed = checks.filter((check) => !check.ok);
-    if (!io.showDetails || failed.length) reportChecks(io, checks, '  ');
-    else
-      for (const check of checks) {
-        if (check.error) io.err(check.error);
-        for (const line of check.lines)
-          if (/warning:/i.test(line)) io.out('  ' + line);
-      }
+    // A successful event replay can reopen decisions after passkey compromise.
+    // A remote session can still be running while its stop is pending.
+    // Keep the whole notice, including subjects and other continuation lines.
+    const reported =
+      !io.showDetails || failed.length
+        ? checks
+        : checks.filter(
+            (check) =>
+              check.name === 'event log' ||
+              check.name === 'remote sessions' ||
+              check.error ||
+              check.lines.some((line) => /warning:/i.test(line)),
+          );
+    reportChecks(io, reported, '  ');
     for (const check of checks) Object.assign(result, check.result);
     if (failed.length)
       throw new SetupStop(
