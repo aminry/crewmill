@@ -75,6 +75,8 @@ export interface ActiveTurn {
    * the drain grace to hand the rest over (remote-limits.ts).
    */
   exitedAt?: string;
+  /** Fixed at first exit, before later polls can change the reported sizes. */
+  drainGraceMs?: number;
 }
 
 export interface EndedTurn {

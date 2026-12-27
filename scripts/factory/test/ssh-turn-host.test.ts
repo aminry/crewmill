@@ -170,7 +170,7 @@ test('an ended CLI drains by the sizes its runner reports, and a stream past its
   const kept = (file: string) =>
     existsSync(join(dir, file)) ? readFileSync(join(dir, file), 'utf8') : '';
   // Ended, with more of its output on the runner than this chunk.
-  expect(reply(false, 'first ', 16)).toBe('draining');
+  expect(reply(false, 'first ', 16)).toEqual({ draining: 10 });
   // A chunk that ends exactly at the stream's end is the end, however full.
   expect(reply(false, 'second', 12)).toBe(false);
   expect(kept('output.jsonl')).toBe('first second');

@@ -398,10 +398,11 @@ export function sshHost(
         if (shared.length) takeShared(turns[i]!, mirrors[i]!, shared);
         if (running) return true;
         const cursor = cursors[i]!;
-        return cursor.output + output.length < outputSize ||
-          cursor.stderr + stderr.length < stderrSize
-          ? ('draining' as const)
-          : false;
+        const remaining = Math.max(
+          outputSize - cursor.output - output.length,
+          stderrSize - cursor.stderr - stderr.length,
+        );
+        return remaining > 0 ? { draining: remaining } : false;
       });
     },
     signal({ session, n }, signal) {
