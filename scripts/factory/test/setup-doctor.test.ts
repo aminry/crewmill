@@ -534,7 +534,7 @@ esac`,
     'paseo',
     `case "$*" in
   "--version") echo '0.19.2' ;;
-  "provider models claude --json") echo '[{"id":"claude-opus-5-5"}]' ;;
+  "provider models claude --json") echo '[{"id":"claude-opus-5-6"}]' ;;
   "status --json") echo '{"pid":4242,"daemonVersion":"0.19.2","localDaemon":"running","providers":[{"provider":"claude","available":true,"error":null}]}' ;;
   "usage ls --refresh --json"|"usage ls --json") echo '[]' ;;
   "ls --json --background --global") echo '[]' ;;
@@ -665,11 +665,11 @@ esac`,
     '    seat state: not initialized',
     `    Paseo project: ${PRODUCT.paseoProjectId} (product.paseoProjectId)`,
     '    lead: none seated',
-    '    lead routes: antigravity-opus (antigravity/claude-opus-5-5, no account), opus (claude/claude-opus-5-5), astra (codex/gpt-6.2-astra, no account)',
+    '    lead routes: antigravity-opus (antigravity/claude-opus-5-5, no account), opus (claude/claude-opus-5-6), astra (codex/gpt-6.2-astra, no account)',
     '  changes: 2',
     `    1. run ${seat} init: initialize the private seat state`,
     `       creates ${home}/seat-state.json and ${home}/handover/`,
-    `    2. run ${seat} launch lead --model opus: start the lead session on claude/claude-opus-5-5 and seat it`,
+    `    2. run ${seat} launch lead --model opus: start the lead session on claude/claude-opus-5-6 and seat it`,
     '       starts a paid session through the runtime, in a local workspace on the product checkout',
     `       labels: team and role=lead; writes the Lead row of ${home}/roster.md`,
     // From the owner's shell the digest is shown, with no --approve needed.
@@ -779,7 +779,7 @@ esac`,
         options: [
           {
             value: 'opus',
-            label: 'claude/claude-opus-5-5 (account claude) - preset: opus',
+            label: 'claude/claude-opus-5-6 (account claude) - preset: opus',
           },
         ],
         suggestion: 'opus',

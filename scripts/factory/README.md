@@ -1669,9 +1669,9 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   The lead and the retired release manager are never replaced.
   Each role starts on an entry of `ROUTES` in `recycle.ts` (the capacity router): an ordered list of provider, model, thinking and mode.
   The order is the owner's (2026-12-16): Claude models wherever possible, with other providers only as failover.
-  Every builder: Claude `claude-opus-5-5` in `auto`, then Claude `claude-sonnet-5-5` in `auto`, then Codex `gpt-6.2-sol` in `auto-review`, then Antigravity `gemini-4-neon` in `full-access`.
-  G5: Claude `claude-opus-5-5`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`, then Codex `gpt-6.2-astra`.
-  G6: Claude `claude-opus-5-5`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`.
+  Every builder: Claude `claude-opus-5-6` in `auto`, then Claude `claude-sonnet-5-6` in `auto`, then Codex `gpt-6.2-sol` in `auto-review`, then Antigravity `gemini-4-neon` in `full-access`.
+  G5: Claude `claude-opus-5-6`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`, then Codex `gpt-6.2-astra`.
+  G6: Claude `claude-opus-5-6`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`.
   The order applies to new and replaced sessions only.
   The headroom router (`router.ts`) picks the account a new or replaced session of a builder, G5, G6 or the desk starts on, and the role's first entry on that account.
   Hard rules rule an account out first, as before the router: G6 never on Codex, an ended subscription, an account reserved for other roles, a limit seen in an error, and a reading at 85% or more of its 5-hour window or 90% or more of its week.
@@ -1696,7 +1696,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   A closed unarchived roster session (enabled in factory seat state) that still holds a live claim on an open issue, an open pull request, or a pending active Paseo heartbeat is revived in one tick under the same guards, transferring any open-issue claim to the new session: a valid `RECYCLE-OK` handover gets the usual replacement, and any other handover gets a fresh session that reads it with mid-task guidance.
   A closed session with no held work and no `RECYCLE-OK` line is left alone.
   A working session is never moved to another provider.
-  `crewmill capacity` prints each account (limited until when, at a usage limit, or free) and, in plain words, where each role would start now and why (for example "backend-a would start on claude/claude-sonnet-5-5: claude projects 41% at reset vs codex 165% (over target) (preferred and within target)"), and changes nothing.
+  `crewmill capacity` prints each account (limited until when, at a usage limit, or free) and, in plain words, where each role would start now and why (for example "backend-a would start on claude/claude-sonnet-5-6: claude projects 41% at reset vs codex 165% (over target) (preferred and within target)"), and changes nothing.
   Under each account it prints the weekly use, the routing pace line and the even pace, the burn over the last 6 and 24 hours, the use projected at the weekly reset, the working sessions open at the latest poll, the learned cost per working session-hour, and the projected use at reset with one more session of each role that can start there (`usage-projection.ts`).
   These come from `usage-history.jsonl` in the factory home: each usage poll of the collect tick appends the readings it got and the open working sessions (each session of a team the project registry lists, by account and role, named by its first 8 characters), and polls older than 8 days are dropped.
   The working sessions leave out each team's standing seats (its report-only roles, such as the desk and the standing G5 and G6 seats, unless the session carries the `review` label of a per-review session) and every session of a team outside the registry, so their open hours do not dilute the cost of one more builder session.

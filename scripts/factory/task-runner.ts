@@ -965,7 +965,7 @@ export interface TaskCost {
   };
   slot: string;
   issue: string | null;
-  /** The provider and model Paseo lists for the session (`claude`, `claude-sonnet-5-5`), or null. */
+  /** The provider and model Paseo lists for the session (`claude`, `claude-sonnet-5-6`), or null. */
   provider: string | null;
   model: string | null;
   /** Paseo dollars or the priced Codex subtotal at archive time. Null when unknown. */

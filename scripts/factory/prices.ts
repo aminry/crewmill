@@ -33,6 +33,8 @@ export interface Price extends Card {
  * List prices in dollars per million tokens, standard tier, for the models the
  * team runs, from each provider's own price list.
  *
+ * Anthropic (https://platform.claude.com/docs/en/about-claude/pricing, read
+ * 2026-12-27 UTC): Opus and Sonnet 5.6 retain their respective 5.5 rates.
  * Anthropic (the claude-api skill's model table and migration notes, cached
  * 2026-11-03): a 5-minute cache write is 1.25x input and a 1-hour one 2x;
  * cache reads are 0.05x on Claude Opus 5.5 and Claude Sonnet 5.5, 0.025x on
@@ -58,6 +60,20 @@ export const PRICES: Record<string, Price> = {
     cacheWrite5m: 10,
     cacheWrite1h: 16,
     cacheRead: 0.2,
+  },
+  'claude-opus-5-6': {
+    input: 4,
+    output: 20,
+    cacheWrite5m: 5,
+    cacheWrite1h: 8,
+    cacheRead: 0.2,
+  },
+  'claude-sonnet-5-6': {
+    input: 2,
+    output: 10,
+    cacheWrite5m: 2.5,
+    cacheWrite1h: 4,
+    cacheRead: 0.1,
   },
   'claude-opus-5-5': {
     input: 4,

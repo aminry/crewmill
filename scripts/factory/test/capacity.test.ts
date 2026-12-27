@@ -35,11 +35,11 @@ vi.mock('../project.ts', async (importOriginal) => {
 const NOW = new Date('2026-12-10T00:00:00Z');
 const CLAUDE: Entry = {
   provider: 'claude',
-  model: 'claude-sonnet-5-5',
+  model: 'claude-sonnet-5-6',
   thinking: 'high',
   mode: 'auto',
 };
-const OPUS: Entry = { ...CLAUDE, model: 'claude-opus-5-5' };
+const OPUS: Entry = { ...CLAUDE, model: 'claude-opus-5-6' };
 const CODEX: Entry = {
   provider: 'codex',
   model: 'gpt-6.2-sol',
@@ -460,11 +460,11 @@ describe('crewmill capacity', () => {
       NO_READING,
       'roles:',
       `  lead would start on antigravity/claude-opus-5-5: ${unread}`,
-      `  reviewer would start on claude/claude-opus-5-5: ${unread}`,
-      `  security would start on claude/claude-opus-5-5: ${unread}`,
+      `  reviewer would start on claude/claude-opus-5-6: ${unread}`,
+      `  security would start on claude/claude-opus-5-6: ${unread}`,
       // Second sessions have no line of their own: they use their seat's.
       ...SEATS.map(({ role }) => role).map(
-        (role) => `  ${role} would start on claude/claude-opus-5-5: ${unread}`,
+        (role) => `  ${role} would start on claude/claude-opus-5-6: ${unread}`,
       ),
     ]);
     const out: Accounts = {

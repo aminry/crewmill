@@ -46,11 +46,11 @@ afterEach(() => vi.restoreAllMocks());
 const HOUR = 60 * 60_000;
 const OPUS: Entry = {
   provider: 'claude',
-  model: 'claude-opus-5-5',
+  model: 'claude-opus-5-6',
   thinking: 'high',
   mode: 'auto',
 };
-const SONNET: Entry = { ...OPUS, model: 'claude-sonnet-5-5' };
+const SONNET: Entry = { ...OPUS, model: 'claude-sonnet-5-6' };
 const SOL: Entry = {
   provider: 'codex',
   model: 'gpt-6.2-sol',
@@ -471,11 +471,11 @@ describe('no flapping', () => {
       by: 'collector:recycle',
       op: 'note',
       subject: 'route:backend-a',
-      note: 'backend-a starts on claude/claude-opus-5-5: claude projects 20% at reset vs codex 60% (preferred and within target)',
+      note: 'backend-a starts on claude/claude-opus-5-6: claude projects 20% at reset vs codex 60% (preferred and within target)',
       fields: {
         account: 'claude',
         since: NOW.toISOString(),
-        entry: 'claude/claude-opus-5-5',
+        entry: 'claude/claude-opus-5-6',
         switched_from: null,
         started_role: 'backend-a',
       },
@@ -866,13 +866,13 @@ describe('crewmill capacity', () => {
     const lines = capacityLines(routes, {}, NOW, usage);
     expect(lines.slice(lines.indexOf('roles:'))).toEqual([
       'roles:',
-      '  backend-a would start on claude/claude-sonnet-5-5: claude projects 42% at reset vs codex 166% (over target) (preferred and within target)',
+      '  backend-a would start on claude/claude-sonnet-5-6: claude projects 42% at reset vs codex 166% (over target) (preferred and within target)',
     ]);
     const state = held('backend-a', 'codex', at(-10));
     expect(
       capacityLines(routes, {}, NOW, usage, undefined, [], state),
     ).toContain(
-      '  backend-a would start on claude/claude-sonnet-5-5: claude projects 42% at reset vs codex 166% (over target) (preferred and within target; switched from codex)',
+      '  backend-a would start on claude/claude-sonnet-5-6: claude projects 42% at reset vs codex 166% (over target) (preferred and within target; switched from codex)',
     );
   });
 });
