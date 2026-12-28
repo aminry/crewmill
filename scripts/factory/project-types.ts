@@ -701,6 +701,7 @@ export interface ProjectFile {
     repairs?: WatchRepairMode;
   };
   ops: {
+    runtimeSchedules?: Record<string, number>;
     scheduled: ScheduledHook[];
     watchProbes: WatchProbe[];
     operatorCommands?: Record<string, string>;

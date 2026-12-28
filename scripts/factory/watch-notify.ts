@@ -371,6 +371,7 @@ export function lineKey(line: string): string | null {
   const match = LINE.exec(line);
   if (!match) return null;
   const [, kind, subject, state, count] = match;
+  if (kind === 'sweep-week') return `${kind} ${subject} ${count}`;
   if (kind === 'job-failing') return `${kind} ${subject}`;
   if (kind === 'merge-bypass-unreadable') return kind;
   return Object.hasOwn(ROUTES, kind!) && ROUTES[kind!]?.includeCount

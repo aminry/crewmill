@@ -4,6 +4,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  renameSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -29,7 +30,9 @@ import {
   formatBytes,
   REMOTE_TURN_LIMITS,
 } from '../runtime/standalone/remote-limits.ts';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { standIn } from '../../testing/stand-in.ts';
+import { spawnSync } from 'node:child_process';
 import { createServer, type AddressInfo } from 'node:net';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -186,34 +189,31 @@ test('an ended CLI drains by the sizes its runner reports, and a stream past its
 });
 
 test("strict SSH uses only installation pins, only over the relay's master, and rotates the master after trust", async () => {
-  const home = testTempDir('ssh-pins-');
+  const home = testTempDir('s-');
   const dir = join(home, 'hosts');
   mkdirSync(dir);
   const pin = join(dir, 'known_hosts');
   const bin = join(home, 'ssh');
-  writeFileSync(
+  standIn(
     bin,
     `#!/bin/sh
-node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -- "$@"
+printf '%s\\0' "$@" >args
+echo '{"result":[]}'
 `,
-    { mode: 0o700 },
   );
-  const masters: ChildProcess[] = [];
-  /**
-   * The relay's master for a host: a socket at its control path
-   * (relay/link.ts), which is relative to the hosts folder, as ssh's is.
-   */
+  const masters: ReturnType<typeof createServer>[] = [];
   const up = async (h: string, c: typeof config) => {
     const { dir: at, control } = sshTarget(h, c);
     if (masterUp(at, control)) return;
-    const master = spawn(
-      process.execPath,
-      ['-e', "require('net').createServer().listen(process.argv[1])", control],
-      { cwd: at, stdio: 'ignore' },
-    );
+    // Bind a short name to fit macOS's socket path limit, then move it
+    // to the relative control path the relay would use from this folder.
+    const socket = join(at, 's');
+    const master = createServer();
     masters.push(master);
-    while (!masterUp(at, control))
-      await new Promise((done) => setTimeout(done, 20));
+    master.listen(socket);
+    await once(master, 'listening');
+    renameSync(socket, join(at, control));
+    expect(masterUp(at, control)).toBe(true);
   };
   const before = process.env.PATH;
   const config = {
@@ -226,7 +226,12 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
   try {
     process.env.PATH = home + ':' + before;
     const call = sshCall(home, config);
-    const args = () => call({ version: 1, op: 'hello' }) as string[];
+    const args = (run = call) => {
+      const file = join(dir, 'args');
+      rmSync(file, { force: true });
+      run({ version: 1, op: 'hello' });
+      return readFileSync(file, 'utf8').split('\0').slice(0, -1);
+    };
     expect(args).toThrow();
     writeFileSync(pin, 'original');
     // With no master the relay holds, no call reaches ssh at all.
@@ -255,7 +260,8 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
     // A call never opens or keeps a master of its own.
     expect(first.some((a) => a.startsWith('ControlPersist='))).toBe(false);
     expect(first).not.toContain('ControlMaster=auto');
-    const control = () => args().find((a) => a.startsWith('ControlPath='));
+    const control = (run = call) =>
+      args(run).find((a) => a.startsWith('ControlPath='));
     const initial = control();
     expect(control()).toBe(initial);
     writeFileSync(pin, 'replacement');
@@ -266,15 +272,10 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
     expect(statSync(dir).mode & 0o777).toBe(0o700);
     const pathFor = async (name: string, ssh: string) => {
       await up(home, { ...config, name, ssh });
-      return (
-        sshCall(home, { ...config, name, ssh })({
-          version: 1,
-          op: 'hello',
-        }) as string[]
-      ).find((a) => a.startsWith('ControlPath='));
+      return control(sshCall(home, { ...config, name, ssh }));
     };
     expect(await pathFor('a', 'bc')).not.toBe(await pathFor('ab', 'c'));
-    writeFileSync(bin, '#!/bin/sh\nexit 255\n');
+    standIn(bin, '#!/bin/sh\nexit 255\n');
     expect(args).toThrow(/connection failed/);
     const other = join(home, 'other');
     writeFileSync(other, 'pin');
@@ -286,7 +287,7 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
     );
   } finally {
     process.env.PATH = before;
-    for (const master of masters) master.kill();
+    for (const master of masters) master.close();
   }
 });
 
