@@ -2,7 +2,8 @@
 // page hands it to `crewmill setup --owner-passkey`: checked against the
 // owner keys and the dashboard's origin, held to the digest the owner saw,
 // recorded in the setup state, and used for that step only.
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -126,7 +127,7 @@ function harness(
       home,
       userHome: home,
       uid: 501,
-      env: { FACTORY_HOME: home },
+      env: { FACTORY_HOME: home, FACTORY_PRODUCT_DIR: join(home, 'product') },
       run,
       caller,
       io: {
@@ -199,6 +200,193 @@ const apply = (
 
 describe('a passkey yes from the dashboard', () => {
   const key = makeKey('iphone', 'cred-setup-1');
+
+  const previewOptions: SetupOptions = {
+    only: 'settings',
+    dryRun: false,
+    planJson: true,
+    yes: false,
+    answers: { repo: REPO },
+    draft: {},
+  };
+
+  test('each answer refreshes dependent validators and hidden questions stay out of detection', async () => {
+    const probes: unknown[] = [];
+    const step: SetupStep = {
+      ...settingsStep({ label: true }),
+      detect: async (context) => {
+        probes.push(context.answers);
+        return { facts: true, lines: [] };
+      },
+      questions: (_, answers) => [
+        { id: 'mode', kind: 'text', prompt: 'Route' },
+        ...(answers.mode === 'custom'
+          ? []
+          : [{ id: 'old', kind: 'text' as const, prompt: 'Old' }]),
+        { id: 'lead', kind: 'text', prompt: 'Lead' },
+        {
+          id: 'reviewers',
+          kind: 'list',
+          prompt: 'Reviewers',
+          validate: () => (answers.lead === 'a' ? undefined : 'choose a lead'),
+        },
+      ],
+    };
+    const h = harness([step], [key.ownerKey]);
+    const draft = { reviewers: ['b'], lead: 'a', mode: 'custom' };
+    expect(await runSetup(h.deps, { ...previewOptions, draft })).toBe(0);
+    expect(JSON.parse(h.out.join('\n')).answers).toMatchObject(draft);
+    expect(
+      await runSetup(h.deps, {
+        ...previewOptions,
+        draft: { ...draft, old: 'hidden' },
+      }),
+    ).toBe(2);
+    for (const answers of probes) expect(answers).not.toHaveProperty('old');
+  });
+
+  test('a draft requires one repository and one preview or signed apply', async () => {
+    const h = harness([settingsStep({ label: true })], [key.ownerKey]);
+    for (const options of [
+      { only: '' },
+      { answers: {} },
+      { planJson: false },
+      { planJson: false, dryRun: true },
+    ])
+      expect(await runSetup(h.deps, { ...previewOptions, ...options })).toBe(2);
+    expect(existsSync(join(h.home, 'setup-state.json'))).toBe(false);
+  });
+
+  test('an unreadable or different checkout refuses a draft without touching stored state', async () => {
+    const h = harness([settingsStep({ label: true })], [key.ownerKey]);
+    const path = join(h.home, 'setup-state.json');
+    const original = JSON.stringify({
+      version: 1,
+      answers: { repo: REPO },
+      completed: [],
+      approvals: [],
+    });
+    writeFileSync(path, original);
+    const product = join(h.home, 'product');
+    mkdirSync(product);
+    expect(await runSetup(h.deps, previewOptions)).toBe(STALE_PLAN);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+    const { projectFixture } = await import('./project-fixture.ts');
+    projectFixture(product);
+    const { checkoutRepo } = await import('../setup/product-checkout.ts');
+    const repository = checkoutRepo(product).repo;
+    expect(repository).toBeTruthy();
+    const other =
+      repository?.toLowerCase() === REPO.toLowerCase() ? 'Other/Shop' : REPO;
+    expect(
+      await runSetup(h.deps, { ...previewOptions, answers: { repo: other } }),
+    ).toBe(STALE_PLAN);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+  });
+
+  test('signed answer-only steps recheck inherited and typed answers before writing', async () => {
+    const step: SetupStep = {
+      ...settingsStep({ label: true }),
+      id: 'jobs',
+      questions: () => [
+        { id: 'jobs', kind: 'list', prompt: 'Jobs' },
+        { id: 'once', kind: 'boolean', prompt: 'Start?', remember: false },
+      ],
+    };
+    const h = harness([step], [key.ownerKey]);
+    const path = join(h.home, 'setup-state.json');
+    const seed = (model: string, jobs: string[] = []) =>
+      writeFileSync(
+        path,
+        JSON.stringify({
+          version: 1,
+          answers: { repo: REPO, model, jobs },
+          completed: [],
+          approvals: [],
+        }),
+      );
+    seed('first');
+    const draft = { jobs: [], once: false };
+    const original = readFileSync(path, 'utf8');
+    expect(
+      await runSetup(h.deps, {
+        only: 'jobs',
+        dryRun: false,
+        planJson: true,
+        yes: false,
+        answers: { repo: REPO },
+        draft,
+      }),
+    ).toBe(0);
+    const preview = JSON.parse(h.out.join('\n'));
+    const digest = preview.steps[0].digest;
+    expect(digest).toMatch(/^[0-9a-f]{16}$/);
+    expect(preview.steps[0].changes).toEqual([]);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+    const signed = apply('jobs', digest, proof(key, { step: 'jobs', digest }), {
+      draft,
+    });
+    expect(
+      await runSetup(h.deps, { ...signed, draft: { ...draft, once: true } }),
+    ).toBe(STALE_PLAN);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+    seed('first', ['another-job']);
+    const masked = readFileSync(path, 'utf8');
+    expect(await runSetup(h.deps, signed)).toBe(STALE_PLAN);
+    expect(readFileSync(path, 'utf8')).toBe(masked);
+    seed('concurrent');
+    const concurrent = readFileSync(path, 'utf8');
+    expect(await runSetup(h.deps, signed)).toBe(STALE_PLAN);
+    expect(readFileSync(path, 'utf8')).toBe(concurrent);
+    seed('first');
+    expect(await runSetup(h.deps, signed)).toBe(0);
+    const state = loadSetupState(h.home);
+    expect(state.answers).toEqual({ repo: REPO, model: 'first', jobs: [] });
+    expect(state.approvals).toHaveLength(1);
+    expect(await runSetup(h.deps, signed)).toBe(2);
+  });
+
+  test('a repository switch keeps installation jobs and rejects secrets before detection sees them', async () => {
+    const probes: unknown[] = [];
+    const step: SetupStep = {
+      ...settingsStep({ label: true }),
+      detect: async (context) => {
+        probes.push(context.answers);
+        return { facts: true, lines: [] };
+      },
+      questions: () => [
+        { id: 'token', kind: 'text', secret: true, prompt: 'Hidden' },
+      ],
+    };
+    const h = harness([step], [key.ownerKey]);
+    const path = join(h.home, 'setup-state.json');
+    const original = JSON.stringify({
+      version: 1,
+      answers: { repo: 'Other/Shop', jobs: [], model: 'private' },
+      completed: [],
+      approvals: [],
+    });
+    writeFileSync(path, original);
+    const options = {
+      only: 'settings',
+      dryRun: false,
+      planJson: true,
+      yes: false,
+      answers: { repo: REPO },
+      draft: {},
+    };
+    expect(await runSetup(h.deps, options)).toBe(0);
+    const preview = JSON.parse(h.out.join('\n'));
+    expect(preview.answers).toEqual({ repo: REPO, jobs: [] });
+    expect(preview.steps[0].digest).toBeNull();
+    expect(
+      await runSetup(h.deps, { ...options, draft: { token: 'hidden-value' } }),
+    ).toBe(2);
+    expect(probes.length).toBeGreaterThan(0);
+    for (const answers of probes) expect(answers).not.toHaveProperty('token');
+    expect([...h.out, ...h.err].join('')).not.toContain('hidden-value');
+    expect(readFileSync(path, 'utf8')).toBe(original);
+  });
 
   test('applies the step it signed and records the yes with its passkey, from any caller', async () => {
     for (const caller of [OWNER, BUILDER]) {
@@ -439,6 +627,55 @@ describe('the plan the page shows', () => {
     expect(plan.steps[0].approval.digest).toBe(DIGEST);
     expect(plan.steps[1].approval).toBeNull();
   });
+});
+
+test('setup rejects malformed dashboard input on stdin before starting a step', () => {
+  const home = testTempDir('setup-stdin-');
+  const plan = ['--plan', '--json'];
+  const signed = [
+    '--yes',
+    '--approve',
+    'settings=' + DIGEST,
+    '--owner-passkey',
+    '-',
+  ];
+  const cases: [string[], string][] = [
+    [[], '{"answers":{}}'],
+    [plan, '{"answers":{"repo":"Other/Shop"}}'],
+    [plan, '{"answers":{"bad id":true}}'],
+    [plan, '{"answers":{"bad":1e999}}'],
+    [signed, '{"answers":{},"proof":{}}'],
+  ];
+  for (const [flags, input] of cases) {
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--experimental-strip-types',
+        join(import.meta.dirname, '../factory.ts'),
+        'setup',
+        REPO,
+        '--only',
+        'settings',
+        '--answers',
+        '-',
+        ...flags,
+      ],
+      {
+        input,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: home,
+          FACTORY_HOME: home,
+          FACTORY_PRODUCT_DIR: join(home, 'product'),
+          FACTORY_INSTALLATION_HOME: home,
+        },
+      },
+    );
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stderr).toMatch(/invalid dashboard input|owner passkey/);
+  }
+  expect(existsSync(join(home, 'setup-state.json'))).toBe(false);
 });
 
 describe('crewmill setup --owner-passkey', () => {

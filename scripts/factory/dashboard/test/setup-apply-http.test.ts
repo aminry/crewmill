@@ -60,6 +60,11 @@ async function start(
   const apply = new SetupApply({
     origin: ORIGIN,
     repository: 'example/shop',
+    preview: async () => ({
+      code: 0,
+      stdout: JSON.stringify(SETUP_PLAN),
+      stderr: '',
+    }),
     plan: () => {
       const last = setup.status().last;
       return last?.ok ? last.plan : null;
@@ -273,6 +278,36 @@ describe('Apply on the setup page', () => {
     expect((await view(false)).html).toContain(
       'class="setup-result" data-outcome="failed"',
     );
+  });
+
+  test('preview requires the owner on the configured tailnet origin and a matching project', async () => {
+    const h = await start({ code: 0, stdout: '', stderr: '' });
+    const path = '/api/setup/preview';
+    const body = { repository: 'example/shop', step: 'runtime', answers: {} };
+    expect((await call(path, { body, tailnet: false })).status).toBe(405);
+    expect(
+      (await call(path, { body, headers: { Origin: 'https://other.invalid' } }))
+        .status,
+    ).toBe(403);
+    expect(
+      (
+        await call(path, {
+          body,
+          headers: { 'Tailscale-User-Login': 'other@example.com' },
+        })
+      ).status,
+    ).toBe(403);
+    for (const route of [
+      path,
+      '/api/setup/apply/challenge',
+      '/api/setup/apply',
+    ])
+      expect((await call(route + '?project=other', { body })).status).toBe(404);
+    expect(
+      (await call(path, { body: { ...body, answers: { repo: 'other/shop' } } }))
+        .status,
+    ).toBe(400);
+    expect(h.runs).toEqual([]);
   });
 
   test('the passkey routes exist only on the tailnet listener, from its configured origin', async () => {

@@ -138,7 +138,11 @@ export interface PlanRunResult {
   failure?: string;
 }
 
-export type PlanRun = () => Promise<PlanRunResult>;
+export interface StepDraft {
+  step: string;
+  answers: Record<string, unknown>;
+}
+export type PlanRun = (draft?: StepDraft) => Promise<PlanRunResult>;
 
 export interface PlanCommandOptions {
   /** The factory's command script, `scripts/factory/factory.ts`. */
@@ -163,7 +167,7 @@ const sizeOf = (bytes: number) =>
 export function planCommand(options: PlanCommandOptions): PlanRun {
   const timeoutMs = options.timeoutMs ?? PLAN_TIMEOUT_MS;
   const limit = options.outputLimit ?? PLAN_OUTPUT_LIMIT;
-  return () =>
+  return (draft) =>
     new Promise((resolve) => {
       const child = spawn(
         process.execPath,
@@ -175,12 +179,19 @@ export function planCommand(options: PlanCommandOptions): PlanRun {
           options.repo,
           '--plan',
           '--json',
+          ...(draft ? ['--only', draft.step, '--answers', '-'] : []),
         ],
         {
           cwd: options.cwd,
           env: options.env,
-          stdio: ['ignore', 'pipe', 'pipe'],
+          stdio: ['pipe', 'pipe', 'pipe'],
         },
+      );
+      child.stdin.on('error', () => {
+        /* Early command exit is handled on close. */
+      });
+      child.stdin.end(
+        draft ? JSON.stringify({ answers: draft.answers }) : undefined,
       );
       const out: Buffer[] = [];
       const err: Buffer[] = [];
