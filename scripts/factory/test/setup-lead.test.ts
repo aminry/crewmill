@@ -1,3 +1,4 @@
+import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import { readsOnly } from '../setup/changes.ts';
 import { liveModels } from '../setup/lead-models.ts';
 import { spawnSync } from 'node:child_process';
@@ -671,6 +672,7 @@ describe('crewmill seat launch', () => {
     const home = testTempDir('seat-launch-');
     const child = join(home, 'scratch', 'session-parent');
     mkdirSync(child, { mode: 0o700, recursive: true });
+    writeFileSync(join(home, 'scratch', MARKER), MARKER_TEXT);
     writeFileSync(join(child, '.factory-session'), 'session-parent');
     saveSeatState(home, []);
 
