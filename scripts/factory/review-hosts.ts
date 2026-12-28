@@ -51,11 +51,12 @@ export function sessionHosts(
   now: Date,
   role: 'builder' | 'review' = 'review',
   preferred?: string,
+  includeLocalOnly = false,
 ) {
   if (runtime.kind !== 'standalone') return;
   const settings = readInstallationSettings(home);
   const { hosts } = settings;
-  if (!hosts.length) return;
+  if (!hosts.length && !includeLocalOnly) return;
   const slots = hostSlots(home, sessions, settings);
   const providers = currentProviders(runtime, home, now);
   const eligible = hosts.filter((host) => host.roles.includes(role));
@@ -76,6 +77,7 @@ export function sessionHosts(
       .sort((a, b) => b.free - a.free)[0];
   }
   return {
+    capacityKnown: slots.length > 0,
     supports: ({ provider }: { provider: string }) =>
       !cannotStart(providers, { provider }) ||
       eligible.some((host) => host.providers.includes(provider)),

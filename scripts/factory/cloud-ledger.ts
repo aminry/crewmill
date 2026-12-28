@@ -31,11 +31,20 @@ export interface Rental {
   limits: CloudLimits;
   closed?: number;
   failure?: string;
+  host?: {
+    provider: string;
+    pool: string;
+    instance?: string;
+    ready?: boolean;
+    idleSince?: number;
+    draining?: string;
+  };
 }
 
 interface Ledger {
   limits: CloudLimits | typeof disabledCloud;
   rentals: Rental[];
+  retryAfter?: number;
   wait?: string;
   checked: number;
 }
@@ -64,6 +73,8 @@ function update<T>(root: string, change: (ledger: Ledger) => T): T {
     db.prepare('INSERT OR REPLACE INTO ledger VALUES(1,?)').run(
       JSON.stringify(ledger),
     );
+    // Apply the same invariants to the serialized result before it can replace a readable snapshot.
+    read(db);
     db.exec('COMMIT');
     return result;
   } finally {
@@ -77,6 +88,7 @@ function read(db: DatabaseSync): Ledger {
   const ledger: Ledger = JSON.parse(String(row.data));
   if (!Array.isArray(ledger.rentals)) throw new Error('Invalid cloud ledger');
   monthStart(ledger.checked);
+  if (ledger.retryAfter !== undefined) monthStart(ledger.retryAfter);
   integer(ledger.limits.monthly);
   integer(ledger.limits.machines);
   if (
@@ -92,6 +104,15 @@ function read(db: DatabaseSync): Ledger {
       !nonempty(rental.id) ||
       ids.has(rental.id) ||
       !nonempty(rental.demand) ||
+      (rental.host !== undefined &&
+        (!nonempty(rental.host?.pool) ||
+          !nonempty(rental.host.provider) ||
+          (rental.host.ready !== undefined &&
+            (rental.host.ready !== true || !nonempty(rental.host.instance))) ||
+          (rental.host.idleSince !== undefined &&
+            integer(rental.host.idleSince) < rental.start) ||
+          (rental.host.draining !== undefined &&
+            !nonempty(rental.host.draining)))) ||
       (rental.failure !== undefined && !nonempty(rental.failure)) ||
       validate(rental.limits, rental.start) ||
       rental.expiry !== rental.start + rental.limits.lifetimeMs ||
@@ -114,6 +135,36 @@ function snapshot(root: string) {
   } finally {
     db.close();
   }
+}
+
+export function saveHost(
+  root: string,
+  id: string,
+  host: NonNullable<Rental['host']>,
+  now: number,
+) {
+  if (!existsSync(file(root))) throw new Error('Unknown cloud request');
+  update(root, (ledger) => {
+    const rental = ledger.rentals.find(
+      (r) => r.id === id && r.closed === undefined,
+    );
+    if (!rental?.host || rental.host.draining)
+      throw new Error('Inactive cloud host');
+    if (
+      host.provider !== rental.host.provider ||
+      host.pool !== rental.host.pool ||
+      (rental.host.ready &&
+        (!host.ready || host.instance !== rental.host.instance))
+    )
+      throw new Error('Changed cloud identity');
+    if (
+      integer(now) < ledger.checked ||
+      (host.idleSince !== undefined && host.idleSince > now)
+    )
+      throw new Error('Invalid host time');
+    ledger.checked = now;
+    rental.host = host;
+  });
 }
 
 export function cloudRentals(root: string) {
@@ -249,6 +300,8 @@ function refusal(
   inventory: Inventory,
   request: Rental,
 ) {
+  if (ledger.retryAfter !== undefined && now < ledger.retryAfter)
+    return 'bootstrap cooldown';
   const { limits } = request;
   const invalid = validate(limits, now);
   if (invalid) return invalid;
@@ -292,7 +345,10 @@ export function reserveCloud(
   limits: CloudLimits,
   inventory: Inventory,
   now: number,
+  host?: Pick<NonNullable<Rental['host']>, 'provider' | 'pool'>,
 ) {
+  if (host !== undefined && (!nonempty(host?.pool) || !nonempty(host.provider)))
+    throw new Error('Invalid cloud identity');
   if (!nonempty(demand)) throw new Error('Missing cloud demand');
   const month = monthStart(now);
   return update(root, (ledger) => {
@@ -305,6 +361,7 @@ export function reserveCloud(
     const request: Rental = {
       id: randomUUID(),
       demand,
+      ...(host ? { host } : {}),
       start: now,
       expiry: now + limits.lifetimeMs,
       limits,
@@ -353,11 +410,32 @@ export function reconcileCloud(
     }
     if (
       failure === undefined &&
+      rental.failure &&
+      rental.host?.ready &&
+      !rental.host.draining &&
+      inventory.observedAt >= rental.start &&
+      inventory.observedAt <= now &&
+      now - inventory.observedAt <= 60000 &&
+      inventory.requests.includes(id) &&
+      createSettled
+    ) {
+      delete rental.failure;
+      if (ledger.wait === 'cleanup unresolved')
+        ledger.wait = blocker(
+          ledger.rentals.filter((r) => r.closed === undefined),
+          inventory,
+          now,
+        );
+    }
+    if (
+      failure === undefined &&
       createSettled === true &&
       inventory.observedAt === now &&
       now > rental.start &&
       !inventory.requests.includes(id)
     ) {
+      if (rental.host?.draining && !rental.host.ready)
+        ledger.retryAfter = now + 15 * 60_000;
       rental.closed = now;
       const active = ledger.rentals.filter((r) => r.closed === undefined);
       ledger.wait = !ledger.limits.monthly
@@ -396,7 +474,13 @@ export function cloudStatus(root: string, now: Date): string[] {
         `  ${r.id} expires ${new Date(r.expiry).toISOString()}${at >= r.expiry ? ' expired, cleanup pending' : ''}${r.failure ? ' cleanup: ' + cleanupReason(r.failure) : ''}`,
       );
     }
-    if (ledger.wait) lines.push('Cloud waiting: ' + cleanupReason(ledger.wait));
+    if (ledger.retryAfter && at < ledger.retryAfter)
+      lines.push(
+        'Cloud bootstrap cooldown until ' +
+          new Date(ledger.retryAfter).toISOString(),
+      );
+    if (ledger.wait && ledger.wait !== 'bootstrap cooldown')
+      lines.push('Cloud waiting: ' + cleanupReason(ledger.wait));
     return lines;
   } catch {
     return ['Cloud ledger unreadable, check spending and cleanup'];
