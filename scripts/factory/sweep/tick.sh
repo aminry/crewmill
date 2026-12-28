@@ -14,5 +14,11 @@ if [[ -f $log ]] && (($(wc -c <"$log") > 2000000)); then
   tail -n 5000 "$log" >"$log.tmp" && mv "$log.tmp" "$log"
 fi
 cd "$product"
-exec nice -n 12 node --disable-warning=ExperimentalWarning --experimental-strip-types \
+priority=(nice -n 12)
+if command -v taskpolicy >/dev/null; then
+  priority=(taskpolicy -b "${priority[@]}")
+elif command -v ionice >/dev/null; then
+  priority=(ionice -c 3 "${priority[@]}")
+fi
+exec "${priority[@]}" node --disable-warning=ExperimentalWarning --experimental-strip-types \
   "$factory_scripts/factory.ts" sweep

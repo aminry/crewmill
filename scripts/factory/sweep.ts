@@ -19,7 +19,7 @@
 // (the sweep never touches them): count, size and name groups, for a person's
 // one-time decision.
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { largestKept } from './sweep-size.ts';
 import {
   existsSync,
   lstatSync,
@@ -71,6 +71,7 @@ export interface SweepDeps {
   scratchSweep?: readonly (NonNullable<ProjectFile['scratchSweep']> & {
     repo: string;
   })[];
+  early?: boolean;
   projects?: readonly { home: string; repo: string }[];
   paths: Paths;
   run: Runner;
@@ -432,7 +433,8 @@ export function sweep(deps: SweepDeps): SweepResult {
   // Between rotations a changed rule still needs a runtime-guarded state write.
   const betweenPasses = continuing
     ? elapsed < 55 * 60_000
-    : !!state.lastPass &&
+    : !deps.early &&
+      !!state.lastPass &&
       now.getTime() - Date.parse(state.lastPass) < PASS_EVERY_MS;
   if (betweenPasses && !ownersChanged) return 'waiting';
   if (existsSync(join(deps.paths.root, 'scratch-sweep.off'))) {
@@ -779,43 +781,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       deps.out('kept sizes unavailable: tick time budget spent');
       return;
     }
-    const sizes = spawnSync(
-      'python3',
-      [
-        '-I',
-        join(import.meta.dirname, 'sweep-size.py'),
-        deps.root,
-        String(left),
-      ],
-      {
-        timeout: Math.ceil(left) + 1000,
-        input: JSON.stringify(paths),
-        encoding: 'utf8',
-      },
-    );
-    const rows =
-      sizes.status === 0 && !sizes.signal
-        ? sizes.stdout.trimEnd().split('\n')
-        : [];
-    if (rows.length !== paths.length || rows.includes('deferred'))
-      deps.out(
-        'kept sizes incomplete: largest known only, other sizes unavailable',
-      );
-    const basis = process.platform === 'darwin' ? 'private' : 'apparent only';
-    const ranked = paths.map((path, index) => ({
-      path,
-      bytes:
-        rows.length === paths.length && /^\d+$/.test(rows[index] ?? '')
-          ? Number(rows[index])
-          : NaN,
-    }));
-    for (const { path, bytes } of ranked
-      .sort((a, b) => (b.bytes || 0) - (a.bytes || 0))
-      .slice(0, 10)) {
-      deps.out(
-        `largest kept ${JSON.stringify(path)} ${Number.isFinite(bytes) ? basis + ' ' + bytes + ' bytes' : 'size unavailable'}: ${kept.get(path)}`,
-      );
-    }
+    largestKept(deps.root, kept, paths, left, deps.out);
   };
 
   if (!armed) {

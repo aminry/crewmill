@@ -1113,6 +1113,7 @@
         },
         "maxCpuLoadPct": { "$ref": "#/$defs/positiveInteger" },
         "maxMemoryUsedPct": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "sweepFreeDiskPct": { "type": "integer", "minimum": 1, "maximum": 100 },
         "minFreeDiskPct": { "type": "integer", "minimum": 1, "maximum": 100 },
         "maxBuilderSessions": {
           "$ref": "#/$defs/positiveInteger"

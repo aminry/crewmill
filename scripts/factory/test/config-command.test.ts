@@ -266,12 +266,14 @@ test('one CLI call applies two seats and a builder cap to the next process and a
     maxCpuLoadPct: 150,
     maxMemoryUsedPct: 99,
     minFreeDiskPct: 5,
+    sweepFreeDiskPct: 12,
   });
   const patch = {
     addBuilderSeats: extraSeats,
     maxCpuLoadPct: 100000,
     maxMemoryUsedPct: 100,
     minFreeDiskPct: 100,
+    sweepFreeDiskPct: 16,
     maxBuilderSessions: before.maxBuilderSessions + 2,
     startsPerTick: 2,
     waveOrder: ['maintenance', 'launch'],
@@ -290,6 +292,7 @@ test('one CLI call applies two seats and a builder cap to the next process and a
     maxCpuLoadPct: 100000,
     maxMemoryUsedPct: 100,
     minFreeDiskPct: 100,
+    sweepFreeDiskPct: 16,
     maxBuilderSessions: patch.maxBuilderSessions,
     startsPerTick: patch.startsPerTick,
     waveOrder: patch.waveOrder,
@@ -302,6 +305,7 @@ test('one CLI call applies two seats and a builder cap to the next process and a
   expect(status.stdout).toContain(
     `Builder sessions: at most ${patch.maxBuilderSessions}`,
   );
+  expect(status.stdout).toContain('early sweep below 100%');
   expect(status.stdout).toContain('Additional builder starts wait: free disk');
   expect(status.stdout).toContain('builder-c, builder-d');
   expect(status.stdout).toContain('Rehearse builder capacity');
@@ -416,7 +420,12 @@ test.each([
     'Only installation operating settings',
   ],
   [{ modelRoutes: { security: ['astra'] } }, 'outside the role'],
-  ...['maxCpuLoadPct', 'maxMemoryUsedPct', 'minFreeDiskPct'].flatMap((key) =>
+  ...[
+    'maxCpuLoadPct',
+    'maxMemoryUsedPct',
+    'minFreeDiskPct',
+    'sweepFreeDiskPct',
+  ].flatMap((key) =>
     [
       0,
       -1,

@@ -86,7 +86,9 @@ Keep its slices as long as a test child's own bursts of work: macOS runs a threa
 
 When a watch and a dry hook slow down together, measure each from the parent's call to the child's first instruction, through imports, then through dispatch and exit (issue 581).
 The watch starts more commands of its own, so its elapsed time includes their waits.
-The contract reporter sees only direct children, and the host pace sampler measures CPU work.
+The contract reporter sees only direct children.
+Compare the host record's `processStarts` and `unfinishedStarts` with the slow tests, CPU pace and pressure counters.
+Keep child launches in separate processes because a blocked spawn on the CPU sampler's clock looks like a missed slice and can trigger a retry.
 
 On one Mac with Node 24.22.3, the same queue tree and project revision gave these wall times in milliseconds for one worker alone and the mean of six simultaneous one-worker runs.
 Each run selected just these three cases and used the original deadlines and assertions.

@@ -633,6 +633,7 @@ export interface ProjectFile {
     maxCpuLoadPct?: number;
     maxMemoryUsedPct?: number;
     minFreeDiskPct?: number;
+    sweepFreeDiskPct?: number;
     maxBuilderSessions: number;
     /** @deprecated Use the headroom-based admission policy. */
     maxBuilderSessionsWithoutAccount?: { account: string; limit: number };

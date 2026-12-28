@@ -237,6 +237,7 @@ The project is then its own factory repository, as this one is: its seats open t
 | `task.maxCpuLoadPct` | 150 percent of logical CPU count (one-minute load average). |
 | `task.maxMemoryUsedPct` | 99 percent of physical memory. |
 | `task.minFreeDiskPct` | 5 percent of the working filesystem. |
+| `task.sweepFreeDiskPct` | 12 percent free for early scratch and workspace sweeps. |
 | `task.maxBuilderSessions` | The number of builder seats in the file. |
 | `task.maxBuilderSessionsWithoutAccount` | Deprecated and ignored. |
 | `task.maxSecondSessions` | Every seat may run a second session. |

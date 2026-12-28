@@ -116,7 +116,10 @@ export default {
       return legacyPass(deps, '/private/tmp') === 'refused' ? 1 : 0;
     if (mode === 'off') return 0;
     const settings = await scratchSettings(installation, registry);
-    const result = sweep({ ...deps, ...settings });
+    const { pressurePass } = await import('../disk-sweep.ts');
+    const result = pressurePass(paths.root, 'scratch', deps, (options) =>
+      sweep({ ...deps, ...settings, ...options }),
+    );
     return result === 'refused' ? 1 : 0;
   },
 } satisfies Command;

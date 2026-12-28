@@ -1,8 +1,10 @@
 import sweepCommand, { scratchSettings } from '../commands/sweep.ts';
 import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
+import { pressurePass, afterSweeps, diskStatus } from '../disk-sweep.ts';
 import { sweepReport, sweepLines } from '../sweep-report.ts';
 import { randomUUID } from 'node:crypto';
-import { processStart } from '../lock.ts';
+import { RuntimeError } from '../runtime/runtime.ts';
+import { takeLock, processStart } from '../lock.ts';
 import { PRODUCT_REPO } from '../project.ts';
 import { CommitProof } from '../sweep-checkout.ts';
 // Real folders in a temporary root; only paseo, lsof, ps, git and df answer
@@ -80,7 +82,14 @@ test.each(['dry', 'on'])('sweep %s reports completed passes', async (mode) => {
     vi.spyOn(runner, 'realRunner').mockImplementation(t.run);
     vi.spyOn(product, 'readRoster').mockReturnValue({ g6: GATE } as never);
     const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    // Exercise the pressure wrapper and ordinary entry with the same rules.
+    const host = await import('../host-readings.ts');
+    vi.spyOn(host, 'freeDiskPercent').mockReturnValue(mode === 'dry' ? 3 : 50);
     expect(await sweepCommand.run([])).toBe(0);
+    if (mode === 'dry')
+      expect(output.mock.calls.flat().join('')).toContain(
+        'early scratch sweep',
+      );
     const reason = 'changed within project minimum age';
     expect(output.mock.calls.flat().join('')).toContain('kept 1: ' + reason);
     const recorded = readFileSync(history, 'utf8');
@@ -286,6 +295,262 @@ function runFactory(args: string[]) {
     },
   );
 }
+
+test('a deferred early workspace size is logged without adding a protected item to the weekly counts', () => {
+  const t = setup();
+  const lines: string[] = [];
+  const report = sweepReport('workspace', (line) => lines.push(line));
+  const now = new Date();
+  const clock = vi.spyOn(Date, 'now');
+  try {
+    let elapsed = 0;
+    clock.mockImplementation(() => elapsed);
+    pressurePass(
+      t.home,
+      'workspace',
+      { mode: 'dry', now: () => now, out: report.out },
+      ({ out, kept }) => {
+        const tree = t.folder('locked');
+        kept!.set(tree, 'worktree locked');
+        out!(
+          'kept worktree ' + JSON.stringify(tree) + ': worktree locked',
+          'worktree locked',
+        );
+        elapsed = 169999.9999999;
+        return 'dry';
+      },
+      9,
+    );
+  } finally {
+    clock.mockRestore();
+  }
+  expect(lines.join(' ')).toContain('kept sizes incomplete');
+  report.workspaceResult('dry', t.home, t.root, now);
+  const saved = JSON.parse(
+    readFileSync(join(t.home, 'workspace-passes.json'), 'utf8'),
+  );
+  expect(saved.at(-1).kept).toEqual({ 'worktree locked': 1 });
+});
+
+test('an early workspace report forwards the keep reason and removal kind to the weekly log', () => {
+  const t = setup();
+  const out = vi.fn();
+  pressurePass(
+    t.home,
+    'workspace',
+    { mode: 'dry', now: () => new Date(), out },
+    (options) => {
+      options.out!('kept record', 'worktree locked');
+      options.out!('removed record', undefined, 'worktree');
+      return 'dry';
+    },
+    9,
+  );
+  expect(out).toHaveBeenCalledWith('kept record', 'worktree locked');
+  expect(out).toHaveBeenCalledWith('removed record', undefined, 'worktree');
+});
+
+test('an early pass carries the listing through the dry day and waits four hours between attempts', () => {
+  const t = setup();
+  const folder = t.folder('old-folder');
+  const attempts: number[] = [];
+  const tick = (free: number) => {
+    const options = {
+      mode: 'on',
+      now: () => new Date(t.world.now),
+      out: (line: string) => t.out.push(line),
+    };
+    return pressurePass(
+      t.home,
+      'scratch',
+      options,
+      (overrides) => {
+        if (overrides.early) attempts.push(t.world.now);
+        return t.pass('on', overrides);
+      },
+      free,
+    );
+  };
+  expect(tick(50)).toBe('dry');
+  t.world.now += HOUR;
+  expect(tick(12)).toBe('waiting');
+  expect(tick(11.9)).toBe('dry');
+  expect(existsSync(folder)).toBe(true);
+  expect(diskStatus(t.home, 11.9)).toContain(
+    new Date(t.world.now).toISOString(),
+  );
+  expect(tick(3)).toBe('waiting');
+  expect(attempts).toHaveLength(1);
+  t.world.now += 4 * HOUR;
+  expect(tick(3)).toBe('dry');
+  expect(attempts).toHaveLength(2);
+  expect(existsSync(folder)).toBe(true);
+});
+
+test('the lead gets only persistent pressure after both passes with the largest kept folder and reason', () => {
+  const t = setup();
+  const now = new Date(t.world.now);
+  const deps = { mode: 'on', now: () => now, out: () => {} };
+  expect(afterSweeps(t.home, 4, now)).toEqual([]);
+  pressurePass(t.home, 'scratch', deps, () => 'dry', 4);
+  expect(afterSweeps(t.home, 4, now)).toEqual([]);
+  pressurePass(
+    t.home,
+    'workspace',
+    deps,
+    ({ kept }) => {
+      kept!.set(t.folder('locked-tree'), 'worktree locked');
+      return 'dry';
+    },
+    4,
+  );
+  expect(afterSweeps(t.home, 11, now)).toEqual([]);
+  const lines = afterSweeps(t.home, 4, now);
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain('change in free space');
+  expect(lines[0]).toContain('locked-tree');
+  expect(lines[0]).toContain('worktree locked');
+  expect(afterSweeps(t.home, null, now)).toEqual([]);
+});
+
+test('an absent sweep cannot mask a shortage, and a new incident gets a fresh wait', () => {
+  const t = setup();
+  const at = (minutes: number) => new Date(t.world.now + minutes * 60000);
+  expect(afterSweeps(t.home, 4, at(0))).toEqual([]);
+  expect(afterSweeps(t.home, 4, at(74))).toEqual([]);
+  expect(afterSweeps(t.home, 4, at(75))[0]).toContain('no recent pass');
+  expect(afterSweeps(t.home, 11, at(76))).toEqual([]);
+  expect(afterSweeps(t.home, 4, at(77))).toEqual([]);
+});
+
+test('a busy pressure lock still runs the normal job and a cooldown tick never takes that lock', () => {
+  const t = setup();
+  const deps = {
+    mode: 'on',
+    now: () => new Date(t.world.now),
+    out: (line: string) => t.out.push(line),
+  };
+  const tick = (kind: 'workspace' | 'scratch') =>
+    pressurePass(
+      t.home,
+      kind,
+      deps,
+      (options) => (options.early ? 'early' : 'ordinary'),
+      7,
+    );
+  expect(tick('scratch')).toBe('early');
+  const release = takeLock(join(t.home, 'early-sweep.lock'));
+  try {
+    t.out.length = 0;
+    expect(tick('scratch')).toBe('ordinary');
+    expect(t.out).toEqual([]);
+    expect(tick('workspace')).toBe('ordinary');
+    expect(t.out.join(' ')).toContain('early-sweep.lock busy');
+  } finally {
+    release();
+  }
+  expect(tick('workspace')).toBe('early');
+});
+
+test('an unwritable reservation leaves the normal tick available exactly once', () => {
+  const t = setup();
+  const out = (line: string) => t.out.push(line);
+  mkdirSync(join(t.home, 'early-scratch.json.tmp'));
+  const pass = vi.fn(() => 'dry');
+  expect(
+    pressurePass(
+      t.home,
+      'scratch',
+      { mode: 'on', now: () => new Date(), out },
+      pass,
+      7,
+    ),
+  ).toBe('dry');
+  expect(pass.mock.calls).toEqual([[{}]]);
+  expect(t.out.join(' ')).toContain('could not reserve');
+});
+
+test.each(['success', 'exception'])(
+  'an unwritable final report preserves the sweep outcome on %s',
+  (scenario) => {
+    const t = setup();
+    const options = {
+      mode: 'on',
+      now: () => new Date(),
+      out: (line: string) => t.out.push(line),
+    };
+    const original = new Error('sweep failed');
+    const run = () =>
+      pressurePass(
+        t.home,
+        'scratch',
+        options,
+        () => {
+          mkdirSync(join(t.home, 'early-scratch.json.tmp'));
+          if (scenario === 'exception') throw original;
+          return 'swept';
+        },
+        4,
+      );
+    if (scenario === 'exception') expect(run).toThrow(original);
+    else expect(run()).toBe('swept');
+    expect(t.out.join(' ')).toContain(
+      'could not save the early scratch report',
+    );
+    expect(diskStatus(t.home, 4)).toContain('started');
+  },
+);
+
+test.each(['waiting', 'refused', 'daemon down'])(
+  'retries %s next hour',
+  (reason) => {
+    const t = setup();
+    const deps = {
+      mode: 'on',
+      now: () => new Date(t.world.now),
+      out: () => {},
+    };
+    const tick = () =>
+      pressurePass(
+        t.home,
+        'scratch',
+        deps,
+        ({ early }) => {
+          if (!early) return 'normal';
+          if (reason === 'daemon down')
+            throw new RuntimeError('daemon down', {
+              daemonDown: { runtime: 'paseo', code: 'DAEMON_NOT_RUNNING' },
+            });
+          return reason;
+        },
+        8,
+      );
+    if (reason === 'daemon down') expect(tick).toThrow('daemon down');
+    else expect(tick()).toBe(reason);
+    t.world.now += HOUR;
+    expect(
+      pressurePass(
+        t.home,
+        'scratch',
+        deps,
+        ({ early }) => (early ? 'dry' : 'normal'),
+        8,
+      ),
+    ).toBe('dry');
+  },
+);
+
+test('a healthy project cannot clear the wait on another filesystem', () => {
+  const t = setup();
+  const a = t.folder('project-a');
+  const b = t.folder('project-b');
+  const now = new Date(t.world.now);
+  expect(afterSweeps(t.home, 4, now, a)).toEqual([]);
+  expect(afterSweeps(t.home, 50, now, b)).toEqual([]);
+  expect(
+    afterSweeps(t.home, 4, new Date(t.world.now + 2 * HOUR), a),
+  ).toHaveLength(1);
+});
 
 function setup() {
   const base = realpathSync(testTempDir('sweep-'));

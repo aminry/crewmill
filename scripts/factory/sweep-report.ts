@@ -159,7 +159,12 @@ export function sweepReport(source: Source, out: (line: string) => void) {
       if (source === 'scratch' && reason)
         pass.kept[clean(reason[2]!)] = Number(reason[1]);
       else if (source === 'workspace' && line.startsWith('kept ')) {
-        if (line.includes(' in the quick lane: ')) return;
+        // The size probe can report partial coverage without identifying a folder.
+        if (
+          line.startsWith('kept sizes ') ||
+          line.includes(' in the quick lane: ')
+        )
+          return;
         keep(keepReason ?? workspaceReason(line));
       }
       const largest = /^largest kept ("(?:[^"\\]|\\.)*") ([\s\S]+)$/.exec(line);
