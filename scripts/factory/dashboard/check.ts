@@ -2014,10 +2014,12 @@ async function taskPages() {
               width < 1200
             )
               throw new Error('Wrong chat layout');
-            for (const path of ['issues/12', 'pull/13', 'actions/runs/14']) {
-              const link = panel.locator(
-                'a[href="https://github.com/shop/repo/' + path + '"]',
-              );
+            for (const destination of [
+              'https://github.com/shop/repo/issues/12',
+              'https://github.com/shop/repo/pull/13',
+              'https://github.com/shop/repo/actions/runs/14',
+            ]) {
+              const link = panel.locator('a[href="' + destination + '"]');
               await link.focus();
               if ((await link.getAttribute('target')) !== '_blank')
                 throw new Error('Lost the current view');
@@ -2026,7 +2028,7 @@ async function taskPages() {
                 await page.keyboard.press('Enter');
                 const popup = await opened;
                 await popup.waitForLoadState();
-                if (new URL(popup.url()).pathname !== '/shop/repo/' + path)
+                if (popup.url() !== destination)
                   throw new Error('Wrong repository target');
                 await popup.close();
                 await page.bringToFront();
