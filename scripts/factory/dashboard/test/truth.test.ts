@@ -23,6 +23,8 @@ import {
   type Truth,
 } from '../src/truth.ts';
 import { NOW, tonight } from './fixtures/tonight.ts';
+import { factoryPaths } from '../../log.ts';
+import type { RunWatchHook } from '../../watch-hook.ts';
 import { PRODUCT_REPO } from '../../project.ts';
 
 const clock = { now: NOW, timeZone: 'America/Los_Angeles' };
@@ -413,6 +415,7 @@ describe('reading the truth', () => {
           event: 'workflow_dispatch',
           conclusion: 'failure',
           status: 'completed',
+          databaseId: 2,
           createdAt: '2026-12-01T18:02:52Z',
         },
         {
@@ -473,6 +476,10 @@ describe('reading the truth', () => {
       run,
       getJson,
       Date.parse('2026-12-01T18:45:00Z'),
+      {
+        paths: gatePaths,
+        invoke: gateReader('failed'),
+      },
     );
     expect(truth.openPrs).toEqual([
       {
@@ -563,6 +570,30 @@ describe('reading the truth', () => {
   });
 });
 
+const gatePaths = factoryPaths({ FACTORY_HOME: testTempDir('gate-') });
+
+function gateReader(state: string, selected = 2): RunWatchHook {
+  return (id, args, input) => {
+    expect(args[0]).toBe(gatePaths.root);
+    expect(id).toBe('actions');
+    expect(JSON.parse(input!)).toEqual({ seen: [], running: [] });
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        calls: 2,
+        observations: [
+          {
+            subject: selected === 2 ? 'gate:1' : 'gate:2',
+            state: state === 'blocked-budget' ? 'failed' : 'blocked-budget',
+            fields: {},
+          },
+          { subject: `gate:${selected}`, state, fields: {} },
+        ],
+      }),
+    };
+  };
+}
+
 // A dispatch can succeed without running one hosted test (staging's budgets, or
 // a superseded build). The brief shows nothing for it, so the check must not
 // expect `passed` either.
@@ -580,6 +611,7 @@ describe('the staging gate the check expects', () => {
     runs: ReturnType<typeof dispatch>[],
     hosted: Record<number, string>,
     step = 'Run hosted staging suite',
+    invoke = gateReader('failed'),
   ) => {
     const truth = await gatherTruth(
       async (command, args) => {
@@ -602,9 +634,78 @@ describe('the staging gate the check expects', () => {
       },
       async () => ({ build }),
       Date.parse('2026-12-08T04:00:00Z'),
+      { paths: gatePaths, invoke },
     );
     return truth.stagingGate;
   };
+
+  const failure = (invoke: RunWatchHook) =>
+    expected([dispatch(2, 'failure', '02')], {}, undefined, invoke);
+
+  test.each([
+    ['blocked-budget', 'blocked-budget', 0],
+    ['failed', 'blocked-budget', 1],
+    ['blocked-budget', 'passed', 1],
+    ['blocked-budget', 'running', 1],
+    ['blocked-budget', 'none', 1],
+    ['blocked-budget', 'failed', 1],
+  ] as const)(
+    'reads %s independently when staging shows %s',
+    async (actual, shown, exit) => {
+      const truth = truthOfTonight();
+      truth.stagingGate = await failure(gateReader(actual));
+      const dashboard = model();
+      if (shown === 'none') delete dashboard.staging!.gate;
+      else dashboard.staging!.gate!.state = shown;
+      const result = await checkWithRecheck({
+        readState: () => ({ model: dashboard, generatedAt: truth.at }),
+        gather: async () => truth,
+        collectFresh: async () => true,
+      });
+      const report = confirmTruth(
+        result!,
+        confirmTruth({ ...result!, stateAt: new Date(0).toISOString() }),
+      );
+      expect(report.findings.map((f) => f.check)).toEqual(
+        exit ? ['the gate on the staging build'] : [],
+      );
+      expect(truthExitCode(report)).toBe(exit);
+    },
+  );
+
+  test('defers a failed gate whose actions read failed or omitted that run', async () => {
+    await expect(failure(() => ({ code: 1, stdout: '' }))).rejects.toThrow(
+      ListUnavailable,
+    );
+    await expect(
+      failure(() => ({
+        code: 0,
+        stdout: JSON.stringify({ calls: 1, observations: [] }),
+      })),
+    ).rejects.toThrow(ListUnavailable);
+  });
+
+  test.each(['passed', 'running'])(
+    'defers a completed failure reported as %s',
+    async (state) => {
+      await expect(failure(gateReader(state))).rejects.toThrow(ListUnavailable);
+    },
+  );
+
+  test('defers conflicting observations of the selected dispatch', async () => {
+    await expect(
+      failure(() => ({
+        code: 0,
+        stdout: JSON.stringify({
+          calls: 2,
+          observations: [
+            { subject: 'gate:2', state: 'blocked-budget', fields: {} },
+            { subject: 'gate:2', state: 'failed', fields: {} },
+          ],
+        }),
+      })),
+    ).rejects.toThrow(ListUnavailable);
+  });
 
   test('is found among dispatches only, however many landing runs came after it', async () => {
     const landing = Array.from({ length: 40 }, (_, i) => ({
@@ -645,7 +746,14 @@ describe('the staging gate the check expects', () => {
     expect(await expected(runs, { 2: 'success' })).toMatchObject({
       conclusion: 'success',
     });
-    expect(await expected(runs, { 2: 'skipped' })).toMatchObject({
+    expect(
+      await expected(
+        runs,
+        { 2: 'skipped' },
+        undefined,
+        gateReader('failed', 1),
+      ),
+    ).toMatchObject({
       conclusion: 'failure',
     });
   });
