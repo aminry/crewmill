@@ -775,3 +775,16 @@ test('a value derived from another holds to the pattern of its own field', () =>
     'project.product.checkout has an invalid format',
   );
 });
+
+test('large pull request notices require an explicit positive line count', () => {
+  expect(load(SOLO).review.largePullRequest).toBeUndefined();
+  const configured = SOLO.replace(
+    'review:',
+    'review:\n  largePullRequest: { lines: 400, exclude: [vendor, src/schema.ts] }',
+  );
+  expect(load(configured).review.largePullRequest).toEqual({
+    lines: 400,
+    exclude: ['vendor', 'src/schema.ts'],
+  });
+  expect(() => load(configured.replace('lines: 400', 'lines: 0'))).toThrow();
+});

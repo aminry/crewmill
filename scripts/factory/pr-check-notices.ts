@@ -12,8 +12,15 @@ import {
 import { AT_LIMIT, lostRunner, mayHaveHitItsLimit } from './ci-jobs.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
+import { cachedSizes } from './collectors/review-tier.ts';
+import {
+  sizeNotices,
+  type SizeReceipts,
+  type SizeSettings,
+} from './pull-size.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import {
+  PROJECT_CONFIG,
   CHECK_REQUEST,
   FACTORY,
   FACTORY_CI,
@@ -212,6 +219,7 @@ function conflictsWithDefaultBranch(pull: LatestPull) {
 
 type Result = 'green' | 'red';
 interface Delivery {
+  sizeReceipts?: SizeReceipts;
   head: string;
   owner: string;
   result?: Result;
@@ -261,6 +269,7 @@ interface Deps {
   run: Runner;
   paths?: Paths;
   stateFile: string;
+  sizeSetting?: SizeSettings;
   owners: ReadonlySet<string>;
   sleepers?: ReadonlyMap<string, { role: string; issue: string | null }>;
   reviews?: () => readonly ReviewActivity[];
@@ -1100,6 +1109,8 @@ export function prCheckNotices(deps: Deps): boolean {
     deps.out(`pr-check-notices: ${limited}`);
     return true;
   }
+  const setting = deps.sizeSetting ?? PROJECT_CONFIG.review.largePullRequest;
+  const sizes = setting ? cachedSizes(dirname(deps.stateFile), setting) : {};
   const deliveries = readDeliveries(deps.stateFile);
   const save = () => writePrivate(deps.stateFile, JSON.stringify(deliveries));
   const pendingFleetCancels = pendingFleetWatchdogRuns(
@@ -1309,6 +1320,7 @@ export function prCheckNotices(deps: Deps): boolean {
         const asleep = deps.sleepers?.has(owner) === true;
         const reviewRequests = deps.reviews;
         const check = {
+          sizeReceipts: delivered?.sizeReceipts,
           head,
           owner,
           result: previous,
@@ -1326,6 +1338,29 @@ export function prCheckNotices(deps: Deps): boolean {
           deliveries[subject] = { ...check, ...patch };
           save();
         };
+        const cached = sizes[pull.number];
+        if (
+          setting &&
+          config.repo === PRODUCT.repo &&
+          cached?.head === head &&
+          cached.result &&
+          cached.size
+        ) {
+          const sizeReceipts = delivered?.sizeReceipts ?? {};
+          check.sizeReceipts = sizeReceipts;
+          sizeNotices(
+            subject,
+            cached.size,
+            setting.lines,
+            sizeReceipts,
+            (recipient, message) =>
+              recipient === 'lead'
+                ? deps.notifyLead?.(message) === true
+                : deps.notify(owner, message, asleep ? true : undefined) ===
+                  true,
+            () => remember({ ...delivered, sizeReceipts }),
+          );
+        }
         const checkReviews =
           asleep &&
           !check.reviewWake &&

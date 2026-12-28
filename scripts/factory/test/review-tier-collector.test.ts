@@ -1185,3 +1185,48 @@ test('guardedPathOf and reviewTierCollector follow explicit review.policy and in
   pass([reviewTierCollector(undefined, freezeWithFloor)]);
   expect(tierOf(54)?.tier).toBe(3);
 });
+
+test('size uses only the existing PR file list, even after merging the base', () => {
+  const setting = { lines: 100, exclude: ['vendor', 'src/skip.ts'] };
+  const collector = reviewTierCollector(undefined, undefined, setting);
+  const calls: string[] = [];
+  let head = sha('a');
+  api = (path) => {
+    calls.push(path);
+    if (!path.includes('/files?'))
+      return { head: { sha: head }, base: { ref: PRODUCT.base } };
+    return [
+      'src/app.ts',
+      'test/a.ts',
+      'vendor/a.ts',
+      'src/skip.ts',
+      'pnpm-lock.yaml',
+      'package-lock.json',
+      'yarn.lock',
+      'src/a.generated.ts',
+      'generated/a.ts',
+      'src/b.ts',
+      'unsafe\nmessage',
+    ].map((filename, i) => ({
+      filename,
+      additions: i === 0 ? 90 : 10,
+      deletions: 10,
+      patch: '',
+    }));
+  };
+  for (head of [sha('a'), sha('b')]) {
+    seed({ number: 5, head });
+    pass([collector]);
+    pass([collector]);
+    const cache = JSON.parse(
+      readFileSync(join(paths.root, 'review-tier-cache.json'), 'utf8'),
+    );
+    expect(cache.prs[5].size).toEqual({
+      lines: 140,
+      tests: 20,
+      largest: ['src/app.ts (100)', 'src/b.ts (20)', '[path omitted] (20)'],
+    });
+  }
+  expect(calls).toHaveLength(4);
+  expect(calls.filter((path) => path.includes('/files?'))).toHaveLength(2);
+});

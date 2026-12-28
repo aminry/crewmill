@@ -13,7 +13,8 @@ import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Collector, Observation } from '../collect.ts';
 import { labelsNeedG6 } from '../review-facts.ts';
-import { PRODUCT, REVIEW_POLICY } from '../project.ts';
+import { measurePull, type PullSize, type SizeSettings } from '../pull-size.ts';
+import { PRODUCT, PROJECT_CONFIG, REVIEW_POLICY } from '../project.ts';
 import type { CompiledReviewPolicy } from '../review-policy.ts';
 import { HeadMoved, readFilesTier } from '../review-tier-read.ts';
 import {
@@ -39,6 +40,7 @@ interface CachedTier {
   at: number;
   /** Missing when the read failed or the head moved under it. */
   result?: TierResult;
+  size?: PullSize;
   /** The head moved under the read: not a failure, and read again at once. */
   moved?: true;
 }
@@ -86,15 +88,22 @@ export type ReadFilesTier = (
   head: string,
 ) => TierResult;
 
+function cacheKey(policy: CompiledReviewPolicy, setting?: SizeSettings) {
+  return setting
+    ? JSON.stringify([policy.fingerprint, setting.exclude ?? []])
+    : policy.fingerprint;
+}
+
+export function cachedSizes(root: string, setting: SizeSettings) {
+  return readCache(root, cacheKey(REVIEW_POLICY, setting)).prs;
+}
+
 export function reviewTierCollector(
   read?: ReadFilesTier,
   policy: CompiledReviewPolicy = REVIEW_POLICY,
+  setting = PROJECT_CONFIG.review.largePullRequest,
 ): Collector {
-  const reader: ReadFilesTier =
-    read ??
-    ((run, repo, number, head) =>
-      readFilesTier(run, repo, number, head, policy));
-  const policyKey = policy.fingerprint;
+  const policyKey = cacheKey(policy, setting);
   return {
     name: 'review-tier',
     collect(context) {
@@ -148,7 +157,19 @@ export function reviewTierCollector(
             const head = subject.sha!;
             const entry: CachedTier = { head, at: now };
             try {
-              entry.result = reader(context.run, PRODUCT.repo, number, head);
+              entry.result = read
+                ? read(context.run, PRODUCT.repo, number, head)
+                : readFilesTier(
+                    context.run,
+                    PRODUCT.repo,
+                    number,
+                    head,
+                    policy,
+                    (files) => {
+                      if (setting)
+                        entry.size = measurePull(files, setting.exclude);
+                    },
+                  );
             } catch (error) {
               // The head moved under the read: what was read may be the new
               // head's files, so no tier is kept, and the next pass reads the

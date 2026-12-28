@@ -4,7 +4,8 @@ import { describe, expect, test, vi } from 'vitest';
 import { parse } from 'yaml';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { FLEET_WATCHDOG_STATE } from '../fleet-watchdog.ts';
-import { FACTORY, FACTORY_CI, PRODUCT } from '../project.ts';
+import { REVIEW_TIER_RULE } from '../collectors/review-tier.ts';
+import { FACTORY, FACTORY_CI, PRODUCT, REVIEW_POLICY } from '../project.ts';
 import { prCheckNotices } from '../pr-check-notices.ts';
 import type { Runner } from '../runner.ts';
 
@@ -2554,4 +2555,60 @@ test('defers reporting a cancelled Factory CI run while fleet-watchdog is waitin
   pendingFleetCancellation(deps.stateFile, factory!.runId);
   expect(tick()).toBe(true);
   expect(notices).toEqual([greenMessage(incidents[0]!)]);
+});
+
+test('large PR notices survive pushes and shrinkage and retry only the missing recipient', () => {
+  const { deps, events, notices, tick } = fixture();
+  const product = events[0]!;
+  const notifyLead = vi.fn(() => true).mockReturnValueOnce(false);
+  const sizeSetting = { lines: 100 };
+  const check = (lines: number) => {
+    writeFileSync(
+      join(dirname(deps.stateFile), 'review-tier-cache.json'),
+      JSON.stringify({
+        v: 1,
+        rule: REVIEW_TIER_RULE,
+        policy: JSON.stringify([REVIEW_POLICY.fingerprint, []]),
+        prs: {
+          [product.number]: {
+            head: product.head,
+            result: { tier: 1 },
+            size: { lines, tests: 50, largest: ['src/app.ts (90)'] },
+          },
+        },
+      }),
+    );
+    expect(prCheckNotices({ ...deps, notifyLead, sizeSetting })).toBe(true);
+  };
+  check(99);
+  expect(notices).toEqual([
+    greenMessage(incidents[0]!),
+    greenMessage(incidents[1]!),
+  ]);
+  notices.length = 0;
+  check(100);
+  check(100);
+  expect(notices).toEqual([
+    [
+      productOwner,
+      `${PRODUCT.repo}#3816 has 100 changed lines (limit 100) plus 50 test lines. Largest files: src/app.ts (90). Propose a split or explain in one sentence why it should stay whole.`,
+    ],
+  ]);
+  expect(notifyLead).toHaveBeenCalledTimes(2);
+  expect(notifyLead).toHaveBeenCalledWith(
+    `${PRODUCT.repo}#3816 has 100 changed lines (limit 100) plus 50 test lines. Largest files: src/app.ts (90).`,
+  );
+  product.head = product.latestHead = nextHead;
+  check(50);
+  check(101);
+  check(199);
+  expect(notifyLead).toHaveBeenCalledTimes(2);
+  check(200);
+  check(201);
+  expect(notifyLead).toHaveBeenCalledTimes(3);
+  expect(
+    notices.filter(([, text]) => text.includes('Propose a split')),
+  ).toHaveLength(2);
+  expect(tick()).toBe(true);
+  expect(notifyLead).toHaveBeenCalledTimes(3);
 });
