@@ -149,6 +149,7 @@ function makeSiblingProductCheckout(team: string, prefix: string) {
   return exampleProjectCheckout(dir, (settings) => {
     (settings.project as Record<string, unknown>).team = team;
     (settings.task as Record<string, unknown>).prefix = prefix;
+    delete settings.scratchSweep;
   });
 }
 
