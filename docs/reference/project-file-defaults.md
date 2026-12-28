@@ -193,6 +193,7 @@ A seat's `row` defaults to the role's words capitalized (`platform-a`: `Platform
 | `review.roles` | G5 as `reviewer` with the header `### G5 review of #{number} at {head}`, and G6 as `security` with the header `g6-{verdict} {head}` and the verdicts `approved`, `changes` and `withdrawn`. |
 | `review.exempt` | Documentation as the `solo` preset counts it: `docs/` and Markdown, but agent configuration. |
 | `review.scriptReadMarkdown` | `AGENTS.md`, `CLAUDE.md`, `task.rules` and `task.areas`, which every session loads as its rules. |
+| `review.largePullRequest` | Off. Set `lines` to a positive integer and optionally list files or directories under `exclude`. |
 | `review.sessions` | 6 review sessions per role. |
 | `review.policy` | The preset's (see [Presets](#presets)); none for `custom`. |
 
@@ -243,6 +244,7 @@ The project is then its own factory repository, as this one is: its seats open t
 | `task.maxSecondSessions` | Every seat may run a second session. |
 | `task.modelRoutes` | Each role's reviewed default route. |
 | `task.bundleChangedLines` | `600` |
+| `task.maxResumes` | `2` (0 to 5). |
 | `task.verificationIssue` | None. |
 | `task.capabilities` | None. |
 | `task.waveOrder` | None: no wave goes first. |

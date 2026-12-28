@@ -553,6 +553,7 @@ export const TASK_PROJECT = {
   ),
   costFactor: PROJECT.costNoteMultiple,
   taskBackstopMs: 3 * 60 * 60_000,
+  maxResumes: config.task.maxResumes ?? 2,
   taskHardStopMs: 8 * 60 * 60_000,
 };
 

@@ -339,6 +339,48 @@ test.each([true, false])(
   },
 );
 
+test('a stopped session keeps a clean worktree with a local commit past the resume window', () => {
+  const f = fixture();
+  const ws = f.worktree('unpublished');
+  git(ws.cwd, 'commit', '--allow-empty', '-qm', 'progress');
+  // A replacement makes the origin tip look like a descendant of local work.
+  const tip = git(ws.cwd, 'rev-parse', 'origin/main');
+  const fake = git(
+    ws.cwd,
+    'commit-tree',
+    'HEAD^{tree}',
+    '-p',
+    'HEAD',
+    '-m',
+    'replacement',
+  );
+  git(ws.cwd, 'replace', tip, fake);
+  expect(
+    git(ws.cwd, 'for-each-ref', '--contains', 'HEAD', 'refs/remotes/origin'),
+  ).toContain('origin/main');
+  f.archived(ws, { keepWorkspace: true });
+  f.backdate(ws.cwd);
+  f.pass();
+  f.at(BASE_TIME + DAY);
+  f.pass();
+  expect(f.logs.join('\n')).toContain('HEAD could not be confirmed on origin');
+  expect(existsSync(ws.cwd)).toBe(true);
+  expect(f.removes).toEqual([]);
+});
+
+test('a local kept worktree stays if the origin read fails even on a published HEAD', () => {
+  const f = fixture();
+  const ws = f.worktree('unverified');
+  f.archived(ws, { keepWorkspace: true });
+  f.backdate(ws.cwd);
+  f.fail((cmd, args) => cmd === 'git' && args.includes('for-each-ref'));
+  f.pass();
+  f.pass();
+  expect(f.logs.join('\n')).toContain('HEAD could not be confirmed on origin');
+  expect(existsSync(ws.cwd)).toBe(true);
+  expect(f.removes).toEqual([]);
+});
+
 test('standalone under pressure keeps the first listing through the dry day and reports removals once the ordinary pass resumes', () => {
   const f = fixture();
   const ws = f.worktree('pressure');
@@ -738,6 +780,56 @@ test('local archive and runner orphan inspection and removal leave configured mo
   expect(existsSync(dirty.cwd)).toBe(true);
   expect(existsSync(marker)).toBe(false);
 });
+
+test.each(['local-only', 'unreadable'])(
+  'a runner keeps %s work past the resume window',
+  (mode) => {
+    const f = runnerFixture();
+    const ws = f.retain('evidence');
+    if (mode === 'local-only')
+      git(
+        ws.cwd,
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.org',
+        'commit',
+        '--allow-empty',
+        '-qm',
+        'progress',
+      );
+    const reads: string[][] = [];
+    const pass = () =>
+      f.pass({
+        remoteCall: () => (request) => {
+          if (request.op === 'git' && request.args.includes('for-each-ref')) {
+            reads.push([...request.args]);
+            if (mode === 'unreadable')
+              return { code: 128, stdout: '', stderr: 'unreadable' };
+          }
+          return f.call(request);
+        },
+      });
+    pass();
+    pass();
+    expect(reads.length).toBeGreaterThanOrEqual(2);
+    expect(reads[0]).toEqual(
+      expect.arrayContaining([
+        '--no-optional-locks',
+        'core.fsmonitor=false',
+        '--no-replace-objects',
+        '--contains',
+        '--',
+        'refs/remotes/origin',
+      ]),
+    );
+    expect(f.logs.join('\n')).toContain(
+      'HEAD could not be confirmed on origin',
+    );
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(f.record(ws.id).archivedAt).toBeUndefined();
+  },
+);
 
 test('a version 1 runner refuses checked removal and still handles ordinary calls', () => {
   const f = runnerFixture();
@@ -1458,6 +1550,8 @@ describe('the workspace sweep on the standalone runtime', () => {
       { id: own.id, cwd: own.cwd },
       { keepWorkspace: true },
     );
+    // The resumed builder published the commit before stopping.
+    git(ws.cwd, 'push', '-q', 'origin', 'HEAD:refs/heads/resumed');
     f.backdate(ws.cwd);
     expect(f.pass()).toBe('dry');
     expect(f.logs.join('\n')).toContain(`would remove worktree "${ws.cwd}"`);

@@ -135,6 +135,7 @@ export function readFilesTier(
   number: number,
   head: string,
   policy: CompiledReviewPolicy = REVIEW_POLICY,
+  onFiles?: (files: readonly TierFile[]) => void,
 ): TierResult {
   const files = readTierFiles(run, repo, number);
   const pull = json<{ head?: { sha?: string }; base?: { ref?: string } }>(
@@ -143,6 +144,7 @@ export function readFilesTier(
     ['api', `repos/${repo}/pulls/${number}`],
   );
   if (pull.head?.sha !== head) throw new HeadMoved(repo, number);
+  onFiles?.(files);
   const defaultBase = pull.base?.ref === PRODUCT.base;
   return classifyFiles(
     files,

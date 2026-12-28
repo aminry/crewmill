@@ -336,6 +336,15 @@ test('a section the file states keeps every value it states, and the rest of it 
   expect(labels.flaky).toBe('flaky');
 });
 
+test('a project may disable resumes or allow up to five', () => {
+  const project = (limit: number) =>
+    load(SOLO + `task:\n  maxResumes: ${limit}\n`);
+  for (const limit of [0, 1, 5])
+    expect(project(limit).task.maxResumes).toBe(limit);
+  for (const limit of [-1, 1.5, 6])
+    expect(() => project(limit)).toThrow('task.maxResumes');
+});
+
 test('a field the schema does not know still fails with its path', () => {
   for (const [yaml, path] of [
     [SOLO + 'presets: solo\n', 'project contains an unknown field'],
@@ -774,4 +783,18 @@ test('a value derived from another holds to the pattern of its own field', () =>
   expect(() => load(SOLO.replace('repo: acme/shop', 'repo: acme/..'))).toThrow(
     'project.product.checkout has an invalid format',
   );
+});
+
+test('large pull request notices require an explicit positive line count', () => {
+  expect(load(SOLO).review.largePullRequest).toBeUndefined();
+  const configured = SOLO.replace(
+    'review:',
+    'review:\n  largePullRequest: { lines: 400, exclude: [vendor, src/schema.ts] }',
+  );
+  expect(load(configured).review.largePullRequest).toEqual({
+    lines: 400,
+    exclude: ['vendor', 'src/schema.ts'],
+  });
+  expect(() => load(configured.replace('lines: 400', 'lines: 0'))).toThrow();
+  expect(() => load(configured.replace('vendor', '../vendor'))).toThrow();
 });

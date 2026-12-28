@@ -14,8 +14,17 @@ import {
 import { AT_LIMIT, lostRunner, mayHaveHitItsLimit } from './ci-jobs.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
+import { readTierCache } from './review-tier-cache.ts';
+import {
+  sizeNotices,
+  validSize,
+  type SizeReceipts,
+  type SizeSettings,
+} from './pull-size.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import {
+  PROJECT_CONFIG,
+  REVIEW_POLICY,
   CHECK_REQUEST,
   FACTORY,
   FACTORY_CI,
@@ -216,6 +225,7 @@ function conflictsWithBase(pull: LatestPull, repo: string, base: string) {
 
 type Result = 'green' | 'red';
 interface Delivery {
+  sizeReceipts?: SizeReceipts;
   head: string;
   owner: string;
   result?: Result;
@@ -265,6 +275,7 @@ interface Deps {
   run: Runner;
   paths?: Paths;
   stateFile: string;
+  sizeSetting?: SizeSettings;
   owners: ReadonlySet<string>;
   sleepers?: ReadonlyMap<string, { role: string; issue: string | null }>;
   reviews?: () => readonly ReviewActivity[];
@@ -1105,6 +1116,14 @@ export function prCheckNotices(deps: Deps): boolean {
     deps.out(`pr-check-notices: ${limited}`);
     return true;
   }
+  const setting = deps.sizeSetting ?? PROJECT_CONFIG.review.largePullRequest;
+  const sizes = setting
+    ? readTierCache(
+        deps.paths?.root ?? dirname(deps.stateFile),
+        REVIEW_POLICY,
+        setting,
+      ).prs
+    : {};
   const deliveries = readDeliveries(deps.stateFile);
   const save = () => writePrivate(deps.stateFile, JSON.stringify(deliveries));
   const pendingFleetCancels = pendingFleetWatchdogRuns(
@@ -1315,6 +1334,7 @@ export function prCheckNotices(deps: Deps): boolean {
         const asleep = deps.sleepers?.has(owner) === true;
         const reviewRequests = deps.reviews;
         const check = {
+          sizeReceipts: delivered?.sizeReceipts,
           head,
           owner,
           result: previous,
@@ -1332,6 +1352,57 @@ export function prCheckNotices(deps: Deps): boolean {
           deliveries[subject] = { ...check, ...patch };
           save();
         };
+        const readPull = () => api<LatestPull>(`pulls/${pull.number}`);
+        const matches = (latest: LatestPull) =>
+          latest.number === pull.number &&
+          latest.state === 'open' &&
+          latest.head?.sha === head &&
+          latest.head.ref === pull.headRefName &&
+          latest.head.repo?.full_name === config.repo &&
+          checkOwner(deps, config.repo, latest.head.ref, latest) === owner;
+        const cached = sizes[pull.number];
+        if (
+          setting &&
+          config.repo === PRODUCT.repo &&
+          cached?.head === head &&
+          cached.result &&
+          validSize(cached.size)
+        ) {
+          const sizeReceipts = delivered?.sizeReceipts ?? {};
+          check.sizeReceipts = sizeReceipts;
+          // Only a due notice needs a fresh ownership check. A delivery
+          // failure must leave the usual check and conflict pass running.
+          try {
+            let current: boolean | undefined;
+            sizeNotices(
+              subject,
+              cached.size,
+              setting.lines,
+              sizeReceipts,
+              (recipient, message) => {
+                current ??= matches(readPull());
+                if (!current) return false;
+                const sent =
+                  recipient === 'lead'
+                    ? deps.notifyLead?.(message)
+                    : deps.notify(owner, message, asleep ? true : undefined);
+                if (sent === false) {
+                  ok = false;
+                  deps.out(
+                    `pr-check-notices: ${subject}: size notice to ${recipient} failed`,
+                  );
+                }
+                return sent === true;
+              },
+              () => remember({ ...delivered, sizeReceipts }),
+            );
+          } catch (error) {
+            ok = false;
+            deps.out(
+              `pr-check-notices: ${subject}: size notice: ${failureReason(error)}`,
+            );
+          }
+        }
         const checkReviews =
           asleep &&
           !check.reviewWake &&
@@ -1431,16 +1502,8 @@ export function prCheckNotices(deps: Deps): boolean {
           }
           if (!notice && !inspectConflict && !retry?.cancelNoticePending)
             continue;
-          // Check the live head and owner after reading CI and again after
-          // inspecting paths. A push or a base update can arrive during either.
-          const readPull = () => api<LatestPull>(`pulls/${pull.number}`);
-          const matches = (latest: LatestPull) =>
-            latest.number === pull.number &&
-            latest.state === 'open' &&
-            latest.head?.sha === head &&
-            latest.head.ref === pull.headRefName &&
-            latest.head.repo?.full_name === config.repo &&
-            checkOwner(deps, config.repo, latest.head.ref, latest) === owner;
+          // Recheck the head and owner after CI and again after looking up
+          // paths. A push or a base update can arrive during either read.
           let latest = readPull();
           if (!matches(latest)) continue;
           if (inspectConflict) {

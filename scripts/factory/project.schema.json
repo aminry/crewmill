@@ -768,6 +768,18 @@
             "$ref": "#/$defs/regex"
           }
         },
+        "largePullRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lines"],
+          "properties": {
+            "lines": { "type": "integer", "minimum": 1 },
+            "exclude": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/relativePath" }
+            }
+          }
+        },
         "scriptReadMarkdown": {
           "type": "array",
           "items": {
@@ -1151,6 +1163,12 @@
               ]
             }
           }
+        },
+        "maxResumes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5,
+          "default": 2
         },
         "bundleChangedLines": {
           "$ref": "#/$defs/positiveInteger"
