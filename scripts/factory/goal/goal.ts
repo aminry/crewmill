@@ -175,6 +175,7 @@ export function goalMessage(repo: string, task: Task): string {
 }
 
 export interface OpenGoalDeps {
+  opened?: (goal: Task) => void;
   store: TaskStore;
   roles: readonly string[];
   /** Tell the lead; null when the caller is the lead itself. */
@@ -234,6 +235,7 @@ export function openGoal(deps: OpenGoalDeps, text: string): number {
     return 1;
   }
   deps.out(`https://github.com/${store.target}/issues/${goal.id}`);
+  deps.opened?.(goal);
   if (!deps.send) {
     deps.out(
       `this is the lead's session: plan the goal as its issue says (${GOAL_STATUS} comes from crewmill goal check)`,

@@ -145,7 +145,7 @@ export function filedComment(
  * behind GitHub's writes, so it is not the only read. Two issues for one key
  * keep the lower number.
  */
-function filedIssues(
+export function filedIssues(
   store: TaskStore,
   goal: Task,
   since: string | null,
@@ -183,6 +183,17 @@ function filedIssues(
   return { byKey, doubles };
 }
 
+export function filingSince(
+  approvals: readonly { at: string | null }[],
+): string | null {
+  const first = approvals
+    .map((one) => Date.parse(one.at ?? ''))
+    .reduce((a, b) => Math.min(a, b), Infinity);
+  return Number.isFinite(first)
+    ? new Date(first - SINCE_MARGIN_MS).toISOString()
+    : null;
+}
+
 /** File a goal's approved tasks, or show what would be filed. 0 when nothing is left to file, or the preview. */
 export function fileGoal(deps: FileDeps, id: string): number {
   const fail = (line: string) => {
@@ -215,17 +226,7 @@ export function fileGoal(deps: FileDeps, id: string): number {
     const problem = designProblem(design, id);
     if (problem)
       return fail(`${repo}#${approval.pull} cannot be filed: ${problem}`);
-    const first = records.approvals
-      .map((one) => Date.parse(one.at ?? ''))
-      .reduce((a, b) => Math.min(a, b), Infinity);
-    filed = filedIssues(
-      store,
-      goal,
-      Number.isFinite(first)
-        ? new Date(first - SINCE_MARGIN_MS).toISOString()
-        : null,
-      login,
-    );
+    filed = filedIssues(store, goal, filingSince(records.approvals), login);
   } catch (error) {
     return fail((error as Error).message.split('\n')[0]!);
   }

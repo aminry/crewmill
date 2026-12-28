@@ -3,6 +3,7 @@
 // check` checks a design pull request at its head and posts the result as a
 // commit status. GitHub is a fake behind the real GitHub Issues task store, so
 // every call the command makes is the one it makes against GitHub.
+import { goalRequest } from '../dashboard/src/goals.ts';
 import { describe, expect, test } from 'vitest';
 import {
   checkDesignPull,
@@ -182,6 +183,21 @@ function opening(world = github()) {
 
 const OUTCOME =
   'Owners can see every setting and where it comes from on one page.\n\nToday they read three files.';
+
+test('the dashboard retries a failed notification against the open issue', () => {
+  const gh = opening();
+  const deps = { ...gh.deps, run: gh.run, askState: () => null };
+  const create = { kind: 'create' } as const;
+  expect(goalRequest(deps, create, OUTCOME, () => ({ code: 1 }))).toMatchObject(
+    { status: 502, body: { issue: '41' } },
+  );
+  expect(goalRequest(deps, create, OUTCOME, gh.deps.send)).toMatchObject({
+    status: 200,
+    body: { issue: '41' },
+  });
+  expect(gh.world.creates).toBe(1);
+  expect(gh.sent).toEqual([goalMessage(REPO, gh.store.get('41')!)]);
+});
 
 describe('crewmill goal', () => {
   test('opens exactly one goal issue labelled goal and tells the lead', () => {
