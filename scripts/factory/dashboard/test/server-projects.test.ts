@@ -806,6 +806,19 @@ test('the chat page reads a standalone lead and sends it the owner’s passkey-c
     Host: RP_ID,
     'Tailscale-User-Login': 'owner@example.com',
   };
+  const wrong = await fetch(new URL('api/goals?project=unknown', server.url));
+  expect(wrong.status).toBe(404);
+  for (const route of ['challenge', 'send']) {
+    const rejected = await post(
+      server.tailnet,
+      'api/chat/' + route + '?project=unknown',
+      { role: 'lead', text: 'Wrong project' },
+    );
+    expect(rejected.status).toBe(404);
+  }
+  const invalidGoal = await fetch(new URL('api/goals?goal=bad', server.url));
+  expect(invalidGoal.status, server.output()).toBe(400);
+  expect(invalidGoal.headers.get('cache-control')).toBe('no-store');
   const view = await fetch(new URL('api/chat?role=lead', server.url));
   expect(view.status, server.output()).toBe(200);
   const read = (await view.json()) as ChatData;
