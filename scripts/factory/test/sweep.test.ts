@@ -88,6 +88,29 @@ test('an unreadable project holds a previously declared rule, but a registry wit
   expect(existsSync(folder)).toBe(true);
 });
 
+test('a rule change between passes waits for runtime evidence before saving owners', () => {
+  const t = setup();
+  t.folder('shop-export-one');
+  expect(t.pass()).toBe('dry');
+  const file = join(t.home, 'scratch-sweep.json');
+  const before = readFileSync(file, 'utf8');
+  const pass = () =>
+    t.pass('on', {
+      scratchSweep: [
+        { repo: PRODUCT_REPO, patterns: ['shop-export-*'], minAgeHours: 72 },
+      ],
+    });
+  t.world.fails = 'ps';
+  expect(pass()).toBe('refused');
+  expect(readFileSync(file, 'utf8')).toBe(before);
+  t.world.fails = '';
+  expect(pass()).toBe('waiting');
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
+    ...JSON.parse(before),
+    ruleOwners: [PRODUCT_REPO],
+  });
+});
+
 test('loads enabled scratch rules and refuses unreadable or mismatched registered settings', async () => {
   const root = testTempDir('scratch-config-');
   const shop = { id: 'shop', home: '.', repo: 'acme/shop', enabled: true };

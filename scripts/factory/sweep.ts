@@ -416,11 +416,8 @@ export function sweep(deps: SweepDeps): SweepResult {
     );
     renameSync(`${file}.tmp`, file);
   };
-  // Persist a good read even on an hourly tick between daily rotations.
-  if (
-    JSON.stringify(ruleOwners ?? []) !== JSON.stringify(state.ruleOwners ?? [])
-  )
-    save(state);
+  const ownersChanged =
+    JSON.stringify(ruleOwners ?? []) !== JSON.stringify(state.ruleOwners ?? []);
   const now = deps.now();
   const started = Date.now();
   // A listing survives its wait in the rotation. A two-day outage clears
@@ -430,13 +427,12 @@ export function sweep(deps: SweepDeps): SweepResult {
   if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > LISTING_GOOD_MS)
     state = { armed: state.armed, held: state.held };
   const continuing = !!state.queue?.length;
-  if (continuing && elapsed < 55 * 60_000) return 'waiting';
-  if (
-    state.lastPass &&
-    now.getTime() - Date.parse(state.lastPass) < PASS_EVERY_MS &&
-    !continuing
-  )
-    return 'waiting';
+  // Between rotations a changed rule still needs a runtime-guarded state write.
+  const betweenPasses = continuing
+    ? elapsed < 55 * 60_000
+    : !!state.lastPass &&
+      now.getTime() - Date.parse(state.lastPass) < PASS_EVERY_MS;
+  if (betweenPasses && !ownersChanged) return 'waiting';
   if (existsSync(join(deps.paths.root, 'scratch-sweep.off'))) {
     deps.out('off: scratch-sweep.off is there; nothing was looked at');
     save({ lastPass: now.toISOString(), armed: state.armed, held: state.held });
@@ -456,6 +452,10 @@ export function sweep(deps: SweepDeps): SweepResult {
     deps.out(`REFUSED: ${evidence}; nothing was deleted`);
     return 'refused';
   }
+
+  // A daemon outage must leave the previous good settings and listings intact.
+  if (ownersChanged) save(state);
+  if (betweenPasses) return 'waiting';
 
   const found: (Folder & { newest: number; size: Size })[] = [];
   const kept = new Map<string, string>();
