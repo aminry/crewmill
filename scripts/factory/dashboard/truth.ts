@@ -99,14 +99,19 @@ const gather = async () => {
     console.error(
       `truth: another fetch moved origin/${PRODUCT.base} during ours; the retry fetched it`,
     );
-  return gatherTruth(run, async (url) => {
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(15_000),
-      redirect: 'error',
-    });
-    if (!response.ok) throw new Error(`${url}: ${response.status}`);
-    return response.json();
-  });
+  return gatherTruth(
+    run,
+    async (url) => {
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(15_000),
+        redirect: 'error',
+      });
+      if (!response.ok) throw new Error(`${url}: ${response.status}`);
+      return response.json();
+    },
+    undefined,
+    { paths },
+  );
 };
 
 const collectFresh = async () =>

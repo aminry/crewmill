@@ -10,6 +10,11 @@
  * runs it against the live state and writes `truth-latest.json`, which the
  * page shows: what it found, or that it is clean, with its age.
  */
+import { actionsCollector } from '../../collectors/actions.ts';
+import { emptyState } from '../../fold.ts';
+import { factoryPaths, type Paths } from '../../log.ts';
+import { realRunner } from '../../runner.ts';
+import type { RunWatchHook } from '../../watch-hook.ts';
 import { PRODUCT } from '../../project.ts';
 import {
   chmodSync,
@@ -429,6 +434,7 @@ export async function gatherTruth(
   run: Run,
   getJson: GetJson,
   now = Date.now(),
+  actions?: { paths: Paths; invoke?: RunWatchHook },
 ): Promise<Truth> {
   const since = new Date(now - RECENT).toISOString();
   const json = <T>(text: string) => JSON.parse(text) as T;
@@ -516,7 +522,7 @@ export async function gatherTruth(
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   // A dispatch can succeed and run no hosted test (staging's budgets, or a
   // superseded build): the newest run that tested something counts.
-  let gate: (typeof dispatches)[number] | undefined;
+  let gate: Truth['stagingGate'] = null;
   for (const item of dispatches) {
     if (item.status === 'completed' && item.conclusion === 'success') {
       const { jobs } = JSON.parse(
@@ -539,7 +545,29 @@ export async function gatherTruth(
       );
       if (!tested) continue;
     }
-    gate = item;
+    let conclusion =
+      item.status === 'completed' ? item.conclusion : item.status;
+    if (item.status === 'completed' && item.conclusion === 'failure') {
+      // Empty history forces the actions hook to inspect completed gates
+      // independently of the dashboard's stored classification.
+      const result = actionsCollector(actions?.invoke).collect({
+        paths: actions?.paths ?? factoryPaths(),
+        now: new Date(now),
+        state: emptyState(),
+        env: process.env,
+        run: realRunner,
+      });
+      const matches = result.observations.filter(
+        (entry) => entry.subject === `gate:${item.databaseId}`,
+      );
+      const observed = matches.length === 1 ? matches[0] : undefined;
+      if (observed?.state === 'blocked-budget') conclusion = 'blocked-budget';
+      else if (observed?.state !== 'failed')
+        throw new ListUnavailable(
+          `truth: cannot classify staging gate ${item.databaseId}`,
+        );
+    }
+    gate = { conclusion, at: item.createdAt };
     break;
   }
   const smoke = json<{ conclusion: string; createdAt: string }[]>(smokeRuns)[0];
@@ -569,15 +597,7 @@ export async function gatherTruth(
     mainAt: mainAt ? new Date(mainAt).toISOString() : undefined,
     productionSha: build(production),
     stagingSha,
-    stagingGate: !stagingWorkflow
-      ? undefined
-      : gate
-        ? {
-            conclusion:
-              gate.status === 'completed' ? gate.conclusion : gate.status,
-            at: gate.createdAt,
-          }
-        : null,
+    stagingGate: stagingWorkflow ? gate : undefined,
     smoke: !workflows.productionSmoke
       ? undefined
       : smoke
