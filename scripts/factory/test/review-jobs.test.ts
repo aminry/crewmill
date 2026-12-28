@@ -182,6 +182,7 @@ if (tool === 'gh') {
   if (/\\/pulls\\/42$/.test(path))
     reply({
       state: 'open',
+      mergeable: true,
       head: { sha: '${HEAD}', repo: { full_name: '${FACTORY.repo}' } },
       base: { sha: '${'b'.repeat(40)}' },
       body: ${JSON.stringify(body)},

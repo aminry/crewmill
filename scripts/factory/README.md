@@ -365,9 +365,12 @@ A new head that fails again is told again, and a delivery that fails is tried on
 A pull request of this project with no live builder as its owner goes to the lead once per head as `ACTION contract-red-unowned`; one of another project is left to that project's pass (`pr-contract-notices.json`).
 Only checked fields reach the notice: the context, a log name of the runs' own shape, a contract test file with a bounded, printable name, and a reason cut to one printable line.
 The task check-in counts such a head as its owner's next step rather than a wait: its wake names the failed suites, and a seat's second session does not take it for a pull request waiting to land.
-For a product draft targeting the default branch, the check watcher sends `pr-conflict` once per head to the marked live owner when GitHub confirms a conflict and has no Draft checks run for that head.
+For an open draft without a hold label, the check watcher sends `pr-conflict` once per head to the marked live owner when GitHub confirms a conflict, even after checks passed.
 It reports the conflict paths it can verify and asks the builder to merge the base, resolve the conflicts and push, with a reminder to re-measure affected caps or shard weights.
-GitHub can start Draft checks after the conflict is resolved.
+Merge the base and push the resolution before requesting a review or granting an extra round.
+Both commands retry an unknown answer once within three seconds, then proceed with one information line when it is still unknown.
+An automatic request waits up to ten minutes for the collector, then proceeds on an unknown result and logs it once per head when asking.
+Only a confirmed conflict holds reviews or grants, and a review already running continues.
 
 ### Request a fresh review
 

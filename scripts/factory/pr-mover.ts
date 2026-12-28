@@ -120,6 +120,9 @@ import type { CompiledReviewPolicy } from './review-policy.ts';
 import {
   missingId,
   pendingFinalReviews,
+  automaticMerge,
+  MERGE_CONFLICT,
+  MERGE_UNCONFIRMED,
   REVIEW_QUEUE_BUSY,
   REVIEW_REQUEST_FAILED,
   type ReadyPulls,
@@ -262,6 +265,7 @@ export interface MoverRecord {
   head: string;
   /** When a pass first saw this head: the clock a new head resets. */
   headSince: string;
+  mergeUnknownAt?: number;
   /** When the owner of the next step last changed on this head. */
   ownerSince?: string;
   state: MoverState;
@@ -396,6 +400,11 @@ function readRecord(number: string, raw: unknown): MoverRecord | undefined {
       ? entry.actions.flatMap((one) => readAction(one) ?? [])
       : [],
   };
+  if (
+    typeof entry.mergeUnknownAt === 'number' &&
+    Number.isFinite(entry.mergeUnknownAt)
+  )
+    record.mergeUnknownAt = entry.mergeUnknownAt;
   const gates = gateList(entry.gates);
   if (gates) record.gates = gates;
   const checks = entry.checks as Record<string, unknown> | undefined;
@@ -974,6 +983,13 @@ function pass(deps: MoverDeps): string[] {
             actions: [],
           };
     file.prs[number] = record;
+    const merge = automaticMerge(
+      deps.state.collectors.github?.ok === false
+        ? undefined
+        : subject.fields.mergeable,
+      record,
+      now,
+    );
     let pending = pendingFinalReviews(rows, PRODUCT_REPO, pr, head);
     /**
      * The head's checks: a green read or told is the head's for good; a red
@@ -1064,10 +1080,20 @@ function pass(deps: MoverDeps): string[] {
             : 'done'
           : answer.err.some(
                 (line) =>
-                  line === REVIEW_QUEUE_BUSY || line === REVIEW_REQUEST_FAILED,
+                  line === REVIEW_QUEUE_BUSY ||
+                  line === REVIEW_REQUEST_FAILED ||
+                  line.endsWith(MERGE_CONFLICT),
               )
             ? 'error'
             : 'refused';
+      if (
+        ask.result === 'done' &&
+        (merge === 'unconfirmed' ||
+          answer.out.some((line) => line.includes(MERGE_UNCONFIRMED)))
+      )
+        deps.out(
+          `pr-mover: ${PRODUCT_REPO}#${number} at ${head}: ${MERGE_UNCONFIRMED}`,
+        );
       deps.out(
         `pr-mover: asked the owed review of ${PRODUCT_REPO}#${number} at ${head}: ${ask.result}${
           answer.code === 0 ? '' : ` (${(answer.err[0] ?? '').slice(0, 200)})`
@@ -1077,6 +1103,13 @@ function pass(deps: MoverDeps): string[] {
 
     /** Build step 1 on a settled draft: ask its owed review, or say what blocks it. */
     const act = () => {
+      if (merge === 'conflict') {
+        deps.out(
+          `pr-mover: ${PRODUCT_REPO}#${number} at ${head}: ${MERGE_CONFLICT}`,
+        );
+        return;
+      }
+      if (merge === 'wait') return;
       if (!green()) return;
       const asked = lastAsk();
       // An ask with no result was cut off by a stopped pass (this one holds

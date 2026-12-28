@@ -94,6 +94,7 @@ function fixture() {
     files: [{ filename: 'scripts/factory/test/watch-hook.test.ts' }],
     truncatedFileList: false,
     draft: true,
+    labels: [] as { name: string }[],
     workflowBlob,
     retryAccepted: true,
     headRepo: item.repo,
@@ -149,6 +150,7 @@ function fixture() {
       number: event.number,
       state: 'open',
       draft: event.draft,
+      labels: event.labels,
       mergeable: event.mergeable,
       title: event.title,
       body: body(event.owner),
@@ -166,7 +168,10 @@ function fixture() {
     const repoPath = path.slice(`repos/${event.repo}/`.length);
     if (repoPath.startsWith('pulls?state=open&'))
       return answer(event.open ? [pull] : []);
-    if (repoPath === `git/ref/heads/${PRODUCT.base}`)
+    if (
+      repoPath ===
+      `git/ref/heads/${event.baseRef.split('/').map(encodeURIComponent).join('/')}`
+    )
       return answer({ object: { sha: event.baseTip } });
     if (repoPath === `pulls/${event.number}`)
       return answer({
@@ -1998,14 +2003,225 @@ test('a draft with no Draft checks run gets one conflict notice when its base mo
   );
 });
 
-test('draft conflict detection leaves heads with a Draft checks run to the check notifier', () => {
-  const { deps, events, notices, tick } = fixture();
-  events[0]!.mergeable = false;
-  events[0]!.status = 'in_progress';
+test.each(['green', 'in progress', 'red', 'no run'])(
+  'a conflicting draft with checks %s gets exactly one notice per head across CI changes',
+  (status) => {
+    const { events, notices, tick } = fixture();
+    events[1]!.open = false;
+    const pull = events[0]!;
+    pull.mergeable = false;
+    pull.hasRun = status !== 'no run';
+    if (status === 'in progress') {
+      pull.status = 'in_progress';
+      pull.conclusion = null;
+    }
+    const fail = () => {
+      pull.hasRun = true;
+      pull.status = 'completed';
+      pull.conclusion = 'failure';
+      pull.jobs = [completed('Draft checks', 'failure')];
+    };
+    if (status === 'red') fail();
+    const conflicts = () =>
+      notices.filter(([, line]) => line.startsWith('pr-conflict'));
+    const reds = () =>
+      notices.filter(([, line]) => line.startsWith('Draft checks red'));
+    expect(tick()).toBe(true);
+    expect(conflicts()).toEqual([
+      [productOwner, expect.stringContaining(pull.head)],
+    ]);
+    expect(reds()).toHaveLength(status === 'red' ? 1 : 0);
+    fail();
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(conflicts()).toHaveLength(1);
+    expect(reds()).toEqual([
+      [productOwner, expect.stringContaining(pull.head)],
+    ]);
+    pull.runHead = pull.head = pull.latestHead = nextHead;
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(conflicts()).toHaveLength(2);
+    expect(conflicts()[1]).toEqual([
+      productOwner,
+      expect.stringContaining(nextHead),
+    ]);
+    expect(reds()).toHaveLength(2);
+  },
+);
+
+test('a previous red does not suppress a conflict after the base moves', () => {
+  const { events, notices, tick } = fixture();
   events[1]!.open = false;
+  const pull = events[0]!;
+  pull.conclusion = 'failure';
+  pull.jobs = [completed('Draft checks', 'failure')];
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('Draft checks red')],
+  ]);
+  pull.mergeable = false;
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('Draft checks red')],
+    [productOwner, expect.stringContaining('pr-conflict')],
+  ]);
+});
+
+test('a draft whose owner is gone waits for recovery', () => {
+  const { deps, events, notices, tick } = fixture();
+  events[1]!.open = false;
+  events[0]!.mergeable = false;
+  deps.owners.delete(productOwner);
   expect(tick()).toBe(true);
   expect(notices).toEqual([]);
   expect(deps.conflictPaths).not.toHaveBeenCalled();
+});
+
+test('a push during path lookup prevents both conflict and check delivery for the old head', () => {
+  const { deps, events, notices, tick } = fixture();
+  events[1]!.open = false;
+  const pull = events[0]!;
+  pull.mergeable = false;
+  deps.conflictPaths.mockImplementationOnce(() => {
+    pull.latestHead = nextHead;
+    return [];
+  });
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  pull.latestHead = pull.head;
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('pr-conflict')],
+  ]);
+});
+
+test('a draft gets one conflict notice after its green run, waiting through hold and unknown', () => {
+  const { deps, events, notices, tick } = fixture();
+  const pull = events[0]!;
+  events[1]!.open = false;
+  expect(tick()).toBe(true);
+  expect(notices[0]?.[1]).toContain('green');
+  notices.length = 0;
+  pull.mergeable = null;
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  pull.mergeable = false;
+  pull.labels = [{ name: 'hold' }];
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  expect(deps.conflictPaths).not.toHaveBeenCalled();
+  pull.labels = [];
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('pr-conflict')],
+  ]);
+  expect(deps.conflictPaths).toHaveBeenCalledTimes(1);
+});
+
+test('one bounded retry of unknown mergeability can confirm a draft conflict in this pass', () => {
+  const { events, tick, run, notices } = fixture();
+  const pull = events[0]!;
+  events[1]!.open = false;
+  pull.status = 'in_progress';
+  pull.mergeable = null;
+  const reply = run.getMockImplementation()!;
+  let reads = 0;
+  run.mockImplementation((command, args) => {
+    if (args[1] === `repos/${pull.repo}/pulls/${pull.number}` && ++reads === 2)
+      pull.mergeable = false;
+    return reply(command, args);
+  });
+  expect(tick()).toBe(true);
+  expect(reads).toBe(3); // First read, one retry and the final ownership check.
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('pr-conflict')],
+  ]);
+});
+
+test('a clean collected pair skips the PR read after green until the live base moves', () => {
+  const { events, tick, run, notices, deps } = fixture();
+  events[1]!.open = false;
+  const pull = events[0]!;
+  expect(tick()).toBe(true);
+  run.mockClear();
+  const fields = { mergeable: 'MERGEABLE', mergeBaseTip: pull.baseTip };
+  const collected = () => ({ sha: pull.head, fields });
+  expect(prCheckNotices({ ...deps, collected })).toBe(true);
+  expect(
+    run.mock.calls.filter(([, args]) => args[1]?.includes('/git/ref/heads/')),
+  ).toHaveLength(1);
+  expect(
+    run.mock.calls.some(([, args]) =>
+      args[1]?.endsWith(`/pulls/${pull.number}`),
+    ),
+  ).toBe(false);
+  pull.mergeable = false;
+  pull.baseTip = '1'.repeat(40);
+  expect(prCheckNotices({ ...deps, collected })).toBe(true);
+  expect(notices[1]).toEqual([
+    productOwner,
+    expect.stringContaining('pr-conflict'),
+  ]);
+});
+
+test('a failed ledger fold falls back to a fresh pull read', () => {
+  const { events, notices, deps } = fixture();
+  events[1]!.open = false;
+  events[0]!.mergeable = false;
+  const collected = () => {
+    throw new Error('ledger unavailable');
+  };
+  expect(prCheckNotices({ ...deps, collected })).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('pr-conflict')],
+  ]);
+});
+
+test('a product draft on another base never inspects the default checkout', () => {
+  const { events, notices, tick, deps } = fixture();
+  events[1]!.open = false;
+  const pull = events[0]!;
+  pull.baseRef = 'release/next';
+  pull.mergeable = false;
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('Merge release/next')],
+  ]);
+  expect(deps.conflictPaths).not.toHaveBeenCalled();
+});
+
+test.each(['release/../main', 'release/./main', 'release//main'])(
+  'a malformed target %s is never used as a ref path',
+  (base) => {
+    const { events, tick, notices, run } = fixture();
+    events[1]!.open = false;
+    const pull = events[0]!;
+    pull.baseRef = base;
+    pull.hasRun = false;
+    pull.mergeable = false;
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([]);
+    expect(
+      run.mock.calls.some(([, args]) => args[1]?.includes('git/ref/heads')),
+    ).toBe(false);
+  },
+);
+
+test('a factory draft with checks in progress gets a conflict notice', () => {
+  const { events, notices, tick, deps } = fixture();
+  events[0]!.open = false;
+  const pull = events[1]!;
+  pull.status = 'in_progress';
+  pull.baseRef = FACTORY.base;
+  pull.mergeable = false;
+  expect(tick()).toBe(true);
+  expect(deps.conflictPaths).not.toHaveBeenCalled();
+  expect(notices).toEqual([
+    [factoryOwner, expect.stringContaining('pr-conflict')],
+  ]);
 });
 
 test('draft conflict notices retry failed deliveries and follow a new conflicting head', () => {
@@ -2560,8 +2776,18 @@ test('defers reporting a cancelled Factory CI run while fleet-watchdog is waitin
 function sizeFixture() {
   const base = fixture();
   const notifyLead = vi.fn(() => true);
-  const deps = { ...base.deps, notifyLead, sizeSetting: { lines: 100 } };
   const product = base.events[0]!;
+  // A stable green draft still has a live-target check after issue 659.
+  // Keep the clean collector result here so only a due size delivery needs
+  // to read the pull request again. A base move must invalidate it.
+  const fields = { mergeable: 'MERGEABLE', mergeBaseTip: product.baseTip };
+  const deps = {
+    ...base.deps,
+    notifyLead,
+    sizeSetting: { lines: 100 },
+    collected: (number: number) =>
+      number === product.number ? { sha: product.head, fields } : undefined,
+  };
   const cache = (lines: number, patch: Record<string, unknown> = {}) => {
     const entry = {
       result: { tier: 1 },
