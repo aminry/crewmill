@@ -77,6 +77,19 @@ interface RunnerJob {
   strategy?: { matrix?: Record<string, unknown> };
 }
 
+// Actions looks up matrix properties without regard to case. Reject collisions
+// so a second spelling cannot replace a label we have already checked.
+function matrixFields(value: unknown): Map<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const fields = new Map<string, unknown>();
+  for (const [key, item] of Object.entries(value)) {
+    const name = key.toLowerCase();
+    if (fields.has(name)) return;
+    fields.set(name, item);
+  }
+  return fields;
+}
+
 // Approve only images this repository uses. A group can select an installation's
 // machine even with a hosted-looking label. Unknown expressions fail closed.
 function hosted(job: RunnerJob): boolean {
@@ -88,22 +101,20 @@ function hosted(job: RunnerJob): boolean {
   if (!expression) return image(runner);
   const literal = /^'([^']+)'$/.exec(expression);
   if (literal) return image(literal[1]);
-  const axis = /^matrix\.([\w-]+)$/i.exec(expression)?.[1];
-  const matrix = job.strategy?.matrix;
+  const axis = /^matrix\.([\w-]+)$/i.exec(expression)?.[1]?.toLowerCase();
+  const matrix = matrixFields(job.strategy?.matrix);
   if (!axis || !matrix || ['include', 'exclude'].includes(axis)) return false;
-  const values = matrix[axis];
-  const include = matrix.include ?? [];
+  const values = matrix.get(axis);
+  const include = matrix.has('include') ? matrix.get('include') : [];
   return (
     Array.isArray(values) &&
     values.length > 0 &&
     values.every(image) &&
     Array.isArray(include) &&
-    include.every(
-      (entry) =>
-        entry &&
-        typeof entry === 'object' &&
-        (!(axis in entry) || image(entry[axis])),
-    )
+    include.every((entry) => {
+      const fields = matrixFields(entry);
+      return fields && (!fields.has(axis) || image(fields.get(axis)));
+    })
   );
 }
 
@@ -141,7 +152,37 @@ test.each([
   expect(hosted(job)).toBe(false);
 });
 
+test.each([
+  { os: ['ubuntu-24.04'], include: [{ OS: 'crewmill' }] },
+  { os: ['ubuntu-24.04'], OS: ['crewmill'] },
+  { os: ['ubuntu-24.04'], Include: [{ os: 'crewmill' }] },
+  { os: ['ubuntu-24.04'], include: [{ os: 'ubuntu-24.04', OS: 'crewmill' }] },
+  { os: ['ubuntu-24.04'], include: [['crewmill']] },
+  { os: ['ubuntu-24.04'], include: [], INCLUDE: [{ os: 'crewmill' }] },
+])('rejects ambiguous or unsafe runner matrices %j', (matrix) => {
+  expect(hosted({ 'runs-on': '${{ matrix.os }}', strategy: { matrix } })).toBe(
+    false,
+  );
+});
+
+test.each(['Include', 'EXCLUDE'])('rejects reserved axis %s', (axis) => {
+  expect(
+    hosted({
+      'runs-on': '${{ matrix.' + axis + ' }}',
+      strategy: { matrix: { [axis]: ['ubuntu-24.04'] } },
+    }),
+  ).toBe(false);
+});
+
 test('resolves hosted labels in lists, matrices and literal expressions', () => {
+  expect(
+    hosted({
+      'runs-on': '${{ matrix.OS }}',
+      strategy: {
+        matrix: { os: ['ubuntu-24.04'], include: [{ OS: 'ubuntu-24.04' }] },
+      },
+    }),
+  ).toBe(true);
   expect(hosted({ 'runs-on': ['ubuntu-24.04'] })).toBe(true);
   expect(
     hosted({
