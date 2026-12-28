@@ -1795,9 +1795,18 @@ export function draftChecksGreen(
   pull: { number: number; headRefOid: string; headRefName: string },
   settings: CheckRequestSettings | null = CHECK_REQUEST,
 ): boolean {
-  const config = ownChecks();
   if (deliveredResult(stateFile, pull.number, pull.headRefOid) === 'green')
     return true;
+  return currentDraftNotice(run, pull, settings)?.result === 'green';
+}
+
+/** Read the head even if a prior attempt has already been reported. */
+export function currentDraftNotice(
+  run: Runner,
+  pull: { number: number; headRefOid: string; headRefName: string },
+  settings: CheckRequestSettings | null = CHECK_REQUEST,
+): Notice | null {
+  const config = ownChecks();
   try {
     const api: Api = (path) =>
       json(run, 'gh', ['api', `repos/${config.repo}/${path}`]);
@@ -1820,8 +1829,8 @@ export function draftChecksGreen(
           undefined,
           requested && { ...requested, unrequested: new Set() },
         );
-    return notice?.result === 'green';
+    return notice;
   } catch {
-    return false;
+    return null;
   }
 }

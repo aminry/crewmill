@@ -167,10 +167,10 @@ type Read = <T>(path: string) => T;
 type Diagnosis =
   'regression' | 'infrastructure' | 'known-flake' | 'unclassified';
 
-function classify(
+export function classify(
   read: Read,
   run: Runner,
-  failure: MainPushFailure,
+  failure: Pick<MainPushFailure, 'conclusion' | 'databaseId'>,
 ): Diagnosis {
   if (failure.conclusion === 'startup_failure') return 'infrastructure';
   const { jobs, total_count: total } = read<{

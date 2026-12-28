@@ -1175,6 +1175,11 @@ function transferredWork<T>(
   return result;
 }
 
+export function admittedDrop(paths: Paths, number: number, head: string) {
+  const entry = readState(paths, PRODUCT_REPO).queue[PRODUCT_REPO]?.[number];
+  return entry?.head === head && !entry.adopted ? entry.dequeued : undefined;
+}
+
 function readState(
   paths: Paths,
   repo = FACTORY.repo,

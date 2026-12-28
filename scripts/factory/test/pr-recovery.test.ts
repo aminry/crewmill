@@ -1096,6 +1096,22 @@ describe('actionable notices for an ownerless pull request', () => {
     expect(readRecovery({ ...recovery, handoff: undefined })).toBeUndefined();
   });
 
+  test('a gone builder leaves its red draft to the next seat only while it is a draft', () => {
+    const t = setup({ ownerStatus: 'closed' });
+    Object.assign(t.pull, { draft: true, labels: [] });
+    expect(t.notice({ kind: 'draft-red' })).toBe(true);
+    const state = current(t.paths);
+    const recovery = readRecovery(
+      state.subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
+    )!;
+    expect(recoveryMessage(recovery)).toContain('Draft checks failed');
+    const start = () =>
+      recoveryStartable(state, String(ISSUE), recovery, t.run, new Date(NOW));
+    expect(start()).toBe('ready');
+    Object.assign(t.pull, { draft: false });
+    expect(start()).toBe('stale');
+  });
+
   test('a stale Self-check head is a recovery of its own, and its message names the head it states', () => {
     const t = setup({ ownerStatus: 'closed' });
     const stated = 'b'.repeat(40);

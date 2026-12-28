@@ -6,8 +6,14 @@
  * What a fix is routed for: a gate's CHANGES verdict on the head, or a
  * Self-check that names another head (rule 1's stale head).
  */
-export type FixCause = 'g5' | 'g6' | 'self-check';
-export const FIX_CAUSES: readonly FixCause[] = ['g5', 'g6', 'self-check'];
+export type FixCause = 'g5' | 'g6' | 'self-check' | 'draft-red' | 'dequeue';
+export const FIX_CAUSES: readonly FixCause[] = [
+  'g5',
+  'g6',
+  'self-check',
+  'draft-red',
+  'dequeue',
+];
 
 /**
  * Why a fix went to the lead rather than a seat. `no-room` is the one that
@@ -28,10 +34,10 @@ export type LeadReason = (typeof LEAD_REASONS)[number];
 
 /** A fix's deadline, to its owner: `<cause>:<head>` and when it ends. */
 export const DEADLINE_LINE =
-  /^ACTION pr-deadline pr:([1-9]\d{0,9}) (g5|g6|self-check):([0-9a-f]{40}) (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z)$/;
+  /^ACTION pr-deadline pr:([1-9]\d{0,9}) (g5|g6|self-check|draft-red|dequeue):([0-9a-f]{40}) (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z)$/;
 /** A fix no seat could take, to the lead: `<cause>:<head>` and why. */
 export const UNROUTED_LINE = new RegExp(
-  `^ACTION pr-unrouted pr:([1-9]\\d{0,9}) (g5|g6|self-check):([0-9a-f]{40}) (${LEAD_REASONS.join('|')})$`,
+  `^ACTION pr-unrouted pr:([1-9]\\d{0,9}) (g5|g6|self-check|draft-red|dequeue):([0-9a-f]{40}) (${LEAD_REASONS.join('|')})$`,
 );
 
 /**
