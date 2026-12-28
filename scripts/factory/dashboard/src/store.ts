@@ -196,11 +196,18 @@ export class Store {
       changed = true;
     }
     const root = dirname(this.options.statePath);
-    const costStamp = ['task-costs.json', 'review-sessions.json']
-      .map((name) => join(root, name))
-      .concat(reviewArchiveFiles(root))
-      .map((file) => file + ':' + stamp(file))
-      .join(':');
+    const files = ['task-costs.json', 'review-sessions.json'].map((name) =>
+      join(root, name),
+    );
+    let costStamp = files.map(stamp).join(':');
+    try {
+      for (const file of reviewArchiveFiles(root))
+        costStamp += ':' + file + ':' + stamp(file);
+    } catch {
+      // Directory access can fail while individual files are still readable.
+      // Re-read the inputs when listing the history becomes possible again.
+      costStamp += ':unreadable';
+    }
     const stateStamp = stamp(this.options.statePath);
     if (costStamp !== this.costStamp || stateStamp !== this.stateStamp) {
       this.costStamp = costStamp;
@@ -295,14 +302,20 @@ export class Store {
           // The cost book may be unavailable while the fold is readable.
         }
       }
-      this.analytics ??= readAnalytics(
-        factoryPaths({ FACTORY_HOME: root }),
-        state as unknown as Fold,
-        this.options.project ?? '',
-        repository,
-        new Date(clock.now),
-      );
-      views.analytics = { ...this.analytics, stale: views.fresh.late };
+      try {
+        this.analytics ??= readAnalytics(
+          factoryPaths({ FACTORY_HOME: root }),
+          state as unknown as Fold,
+          this.options.project ?? '',
+          repository,
+          new Date(clock.now),
+        );
+        views.analytics = { ...this.analytics, stale: views.fresh.late };
+      } catch {
+        // A partial fold may support the other views but lack analytics inputs.
+        // Leave this project out of the published samples until the next read.
+        this.analytics = undefined;
+      }
       views.tasks = taskSnapshot(
         state,
         this.options.project ?? '',

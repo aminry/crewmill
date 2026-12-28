@@ -275,6 +275,51 @@ describe('the page of an installation with several projects', () => {
     ).toBe(404);
   });
 
+  test('a review history change publishes analytics across projects without changing the selected version', async () => {
+    const shop = project('shop', 'tonight');
+    const blog = project('blog', 'alpha');
+    shop.store.options.repository = 'org/shop';
+    blog.store.options.repository = 'org/blog';
+    const path = join(blog.dir, 'state.json');
+    const state = JSON.parse(readFileSync(path, 'utf8'));
+    state.repository = 'org/blog';
+    delete state.boundary;
+    delete state.repositoryHistory;
+    writeFileSync(path, JSON.stringify(state));
+    writeFileSync(join(blog.dir, 'review-sessions.json'), '[]');
+    const { local } = await serve([shop.entry, blog.entry]);
+    const initial = JSON.parse(
+      (await call(local, '/api/views?project=shop')).body,
+    ) as ViewData;
+    expect(initial.analyticsProjects?.map((s) => s.project)).toEqual([
+      'shop',
+      'blog',
+    ]);
+    const feed = stream(local, '/api/stream?project=shop');
+    try {
+      await feed.opened;
+      const previous = feed.messages.at(-1)!;
+      const before = previous.analyticsProjects!.find(
+        (s) => s.project === 'blog',
+      )!;
+      expect(before.unavailable).not.toContain('reviews');
+      writeFileSync(join(blog.dir, 'review-sessions.json'), '{');
+      await expect
+        .poll(
+          () =>
+            feed.messages
+              .at(-1)
+              ?.analyticsProjects?.find((s) => s.project === 'blog')
+              ?.unavailable,
+          { timeout: 5000 },
+        )
+        .toContain('reviews');
+      expect(feed.messages.at(-1)?.version).toBe(previous.version);
+    } finally {
+      feed.close();
+    }
+  });
+
   test('tells a stream of one project about its own changes and every stream about the counts', async () => {
     const shop = project('shop', 'tonight');
     const blog = project('blog', 'empty');
@@ -407,6 +452,28 @@ describe('the page of an installation with several projects', () => {
 });
 
 describe('a single project', () => {
+  test('a sole registered project uses its sample id even when the switcher is absent', async () => {
+    const only = project('shop', 'alpha');
+    only.store.options.repository = 'org/shop';
+    const { local } = await serve([only.entry]);
+    const page = await call(local, '/');
+    const boot = bootOf(page.body);
+    expect(boot.config.project).toBeUndefined();
+    expect(boot.views.analytics?.project).toBe('shop');
+    const html = appOf(
+      {
+        ...boot,
+        views: {
+          ...boot.views,
+          analytics: { ...boot.views.analytics!, unavailable: [] },
+        },
+      },
+      '/#analytics',
+    );
+    expect(html).toContain('1/1 projects');
+    expect(html).not.toContain('Project unavailable');
+  });
+
   test('a named single project refuses another project on an issue read', async () => {
     const shop = project('shop', 'tonight');
     const { local } = await serve([shop.entry]);

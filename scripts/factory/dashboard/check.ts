@@ -712,8 +712,18 @@ async function analyticsPages() {
             new MessageEvent('views', {
               data: JSON.stringify({
                 ...views,
-                version: views.version + 1,
-                analyticsProjects: [snapshot],
+                // A shared update can leave the selected reader's version unchanged.
+                version: views.version,
+                analyticsProjects: [
+                  snapshot,
+                  {
+                    ...snapshot,
+                    project: 'blog',
+                    asOf: new Date(views.now).toISOString(),
+                    unavailable: ['repository'],
+                    landings: [],
+                  },
+                ],
               }),
             }),
           );

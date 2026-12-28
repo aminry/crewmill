@@ -1,10 +1,13 @@
-import { writeFileSync } from 'node:fs';
+import { unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createDashboard } from '../src/http.ts';
 import { Store } from '../src/store.ts';
 import { bundle } from './bundle.ts';
 import { PRODUCT_REPO } from '../../project.ts';
-import { REVIEW_ARCHIVE } from '../../review-archive.ts';
+import {
+  reviewArchiveMonthFile,
+  REVIEW_ARCHIVE,
+} from '../../review-archive.ts';
 import type { FactoryState } from '../../fold.ts';
 import { factoryPaths } from '../../log.ts';
 import { COST_KEEP } from '../../task-runner.ts';
@@ -76,6 +79,113 @@ function input() {
     land,
   };
 }
+function reader() {
+  const paths = factoryPaths({ FACTORY_HOME: testTempDir('analytics-store-') });
+  const source = input();
+  source.land(1, 2, { owner: a });
+  writeFileSync(paths.state, JSON.stringify(source.state));
+  writeFileSync(paths.log, '');
+  writeFileSync(join(paths.root, 'review-sessions.json'), '[]');
+  const store = new Store({
+    statePath: paths.state,
+    logPath: paths.log,
+    repository: repo,
+    project: 'one',
+    timeZone: 'UTC',
+    now: () => now.getTime(),
+  });
+  store.refresh();
+  return { store, paths };
+}
+
+test('a rejected newer repository cannot replace an enabled reader for that slug', () => {
+  const source = input();
+  source.land(1, 2);
+  const sample = analyticsSnapshot(source);
+  const rejected = analyticsSnapshot({
+    ...source,
+    project: 'wrong',
+    repo: repo.toUpperCase(),
+    now: new Date(now.getTime() + 1),
+    unavailable: ['repository'],
+  });
+  expect(analytics([sample, rejected], window).landings).toEqual(
+    sample.landings,
+  );
+  expect(analytics([rejected], window).projects).toEqual([]);
+});
+
+test('a partial fold and a non-directory leave the rest of the dashboard readable', () => {
+  const { store, paths } = reader();
+  const invalidRoot = new Store({
+    ...store.options,
+    statePath: join(paths.state, 'state.json'),
+  });
+  invalidRoot.refresh();
+  expect(invalidRoot.views).toBeDefined();
+  writeFileSync(paths.state, JSON.stringify({ v: 1 }));
+  store.refresh();
+  expect(store.snapshot.status).toBe('ok');
+  expect(store.views?.analytics).toBeUndefined();
+  expect(store.views?.tasks).toBeDefined();
+});
+
+test('the published analytics retain the original date and samples across bad state and worker replacement', () => {
+  const { store, paths } = reader();
+  const previous = store.views!.analytics!;
+  expect(previous.landings).toHaveLength(1);
+  writeFileSync(paths.state, '{');
+  store.refresh();
+  expect(store.views?.analytics).toEqual({ ...previous, stale: true });
+  unlinkSync(paths.state);
+  store.refresh();
+  expect(store.views?.analytics).toEqual({ ...previous, stale: true });
+  const restarted = new Store(store.options);
+  restarted.refresh();
+  expect(restarted.views?.analytics).toBeUndefined();
+  store.accept(restarted);
+  expect(store.views?.analytics).toEqual({ ...previous, stale: true });
+});
+
+test('a monthly archive and a log append independently refresh the cached samples', () => {
+  const { store, paths } = reader();
+  expect(store.views?.analytics?.landings[0]?.rounds).toBe(0);
+  const archived = { ...review(a, b, 1), archivedAt: at(0) };
+  writeFileSync(
+    join(paths.root, reviewArchiveMonthFile('2026-12')),
+    JSON.stringify(archived) + '\n',
+  );
+  store.refresh();
+  expect(store.views?.analytics?.landings[0]?.rounds).toBe(1);
+  expect(store.views?.analytics?.checks).toEqual([]);
+  const ciChecks = completedChecks('a', [
+    {
+      name: 'test',
+      workflowName: 'build',
+      workflowRunId: 7,
+      completedAt: at(1),
+      conclusion: 'SUCCESS',
+      databaseId: 12,
+    },
+  ]);
+  writeFileSync(
+    paths.log,
+    JSON.stringify({
+      v: 1,
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:1',
+      ts: at(1),
+      fields: { ciChecks },
+    }) + '\n',
+    { flag: 'a' },
+  );
+  store.refresh();
+  expect(store.views?.analytics?.checks).toMatchObject([
+    { number: 1, first: { run: 7 } },
+  ]);
+});
+
 function review(id: string, agent: string, round: number): ReviewRequest {
   return {
     id,

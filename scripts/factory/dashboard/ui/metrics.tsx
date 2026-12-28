@@ -104,8 +104,14 @@ function Evidence({ report, close }: { report: Report; close: () => void }) {
             <p>
               {c.repo} · {c.workflow} / {c.job} · {c.head.slice(0, 8)}
             </p>
-            <a href={c.first.url}>First run · {c.first.result}</a>
-            {c.retry && <a href={c.retry.url}>Retry · {c.retry.result}</a>}
+            <a target="_blank" rel="noopener noreferrer" href={c.first.url}>
+              First run · {c.first.result}
+            </a>
+            {c.retry && (
+              <a target="_blank" rel="noopener noreferrer" href={c.retry.url}>
+                Retry · {c.retry.result}
+              </a>
+            )}
           </article>
         ))}
       </div>
@@ -141,22 +147,28 @@ export function AnalyticsView({
     key: Column | 'model';
     ascending: boolean;
   }>({ key: 'landed', ascending: false });
-  const selected = useMemo(
+  const available = useMemo(
     () =>
       (
         views.analyticsProjects ?? (views.analytics ? [views.analytics] : [])
-      ).filter((s) => !project || s.project === project),
+      ).filter(
+        (s) =>
+          (!project || s.project === project) &&
+          !s.unavailable.includes('repository'),
+      ),
     [views.analytics, views.analyticsProjects, project],
   );
-  const ids = views.projects?.map((p) => p.id) ?? [current ?? ''];
+  const ids = views.projects?.map((p) => p.id) ?? [
+    current ?? views.analytics?.project ?? '',
+  ];
   const models = new Set(
-    selected.flatMap((s) => s.landings.map((l) => l.model)),
+    available.flatMap((s) => s.landings.map((l) => l.model)),
   );
   if (model) models.add(model);
   const valid = !!range.from && !!range.until && range.from < range.until;
   const report = useMemo(
-    () => analytics(selected, { ...range, model }),
-    [selected, range, model],
+    () => analytics(available, { ...range, model }),
+    [available, range, model],
   );
   const [page, setPage] = useState(0);
   const lastPage = Math.max(
@@ -175,11 +187,11 @@ export function AnalyticsView({
         until > range.from && rows.length < 31;
       ) {
         const from = new Date(Date.parse(until) - day).toISOString();
-        rows.push({ from, ...analytics(selected, { from, until, model }) });
+        rows.push({ from, ...analytics(available, { from, until, model }) });
         until = from;
       }
     return rows;
-  }, [selected, range, model, valid, offset]);
+  }, [available, range, model, valid, offset]);
   const ranked = [...report.models].sort((a, b) => {
     const key = sort.key;
     if (key === 'model')
@@ -193,9 +205,6 @@ export function AnalyticsView({
       a.model.localeCompare(b.model)
     );
   });
-  const available = selected.filter(
-    (s) => !s.unavailable.includes('repository'),
-  );
   const expected = project ? [project] : ids;
   const missing = expected.filter(
     (id) => !available.some((s) => s.project === id),
@@ -377,7 +386,9 @@ export function AnalyticsView({
               </summary>
               <button
                 onClick={() =>
-                  setDetail(analytics(selected, { ...range, model: row.model }))
+                  setDetail(
+                    analytics(available, { ...range, model: row.model }),
+                  )
                 }
               >
                 View {row.landed} {row.landed === 1 ? 'landing' : 'landings'}{' '}
