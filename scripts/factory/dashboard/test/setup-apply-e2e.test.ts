@@ -43,10 +43,10 @@ afterEach(async () => {
 });
 
 describe('Apply from the setup page to a real setup run', () => {
-  test(
-    'the owner’s passkey on the shown plan of the lead step starts and seats the lead, and setup records the yes',
+  test.each([false, true])(
+    'the owner’s passkey on the shown plan of the lead step starts and seats the lead, and setup records the yes (draft %s)',
     { timeout: 240_000 },
-    async () => {
+    async (withDraft) => {
       const root = testTempDir('setup-apply-e2e-');
       const factory = scratchFactory(root, [key.ownerKey]);
       const home = join(root, 'home');
@@ -126,13 +126,45 @@ describe('Apply from the setup page to a real setup run', () => {
         `data-step="lead" data-digest="${digest}"`,
       );
 
+      let signedDigest = digest;
+      if (withDraft) {
+        const draft = {
+          repository: PRODUCT_REPO,
+          step: 'lead',
+          answers: { 'lead.model': 'opus' },
+        };
+        const invalid = await tailnetCall(tailnet, '/api/setup/preview', {
+          ...draft,
+          answers: { 'lead.model': false },
+        });
+        expect(invalid.status).toBe(422);
+        expect(JSON.parse(invalid.body).field).toBe('lead.model');
+        const before = readFileSync(join(home, 'setup-state.json'), 'utf8');
+        const preview = await tailnetCall(tailnet, '/api/setup/preview', draft);
+        expect(preview.status).toBe(200);
+        signedDigest = JSON.parse(preview.body).plan.steps[0].digest;
+        expect(signedDigest).toMatch(/^[0-9a-f]{16}$/);
+        expect(signedDigest).not.toBe(digest);
+        expect(readFileSync(join(home, 'setup-state.json'), 'utf8')).toBe(
+          before,
+        );
+        expect(
+          (
+            await tailnetCall(tailnet, '/api/setup/preview', {
+              ...draft,
+              repository: 'Other/Shop',
+            })
+          ).status,
+        ).toBe(400);
+      }
+
       // The owner presses Apply and touches their passkey.
       const challenge = await tailnetCall(
         tailnet,
         '/api/setup/apply/challenge',
         {
           step: 'lead',
-          digest,
+          digest: signedDigest,
         },
       );
       expect(challenge.status).toBe(200);
@@ -142,7 +174,7 @@ describe('Apply from the setup page to a real setup run', () => {
       };
       const applied = await tailnetCall(tailnet, '/api/setup/apply', {
         step: 'lead',
-        digest,
+        digest: signedDigest,
         nonce: issued.nonce,
         assertion: makeAssertion(key, issued.challenge),
       });
@@ -171,7 +203,7 @@ describe('Apply from the setup page to a real setup run', () => {
       expect(state.approvals).toEqual([
         expect.objectContaining({
           step: 'lead',
-          digest,
+          digest: signedDigest,
           by: 'owner:iphone',
           passkey: expect.objectContaining({
             device: 'iphone',
@@ -191,7 +223,7 @@ describe('Apply from the setup page to a real setup run', () => {
       // The same passkey answer again is refused, by the page and by setup.
       const replay = await tailnetCall(tailnet, '/api/setup/apply', {
         step: 'lead',
-        digest,
+        digest: signedDigest,
         nonce: issued.nonce,
         assertion: makeAssertion(key, issued.challenge),
       });
