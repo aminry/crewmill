@@ -863,6 +863,7 @@ function judgeAll(
     for (const record of group.members)
       deps.out(
         `kept workspace ${record.id} (${label(record)})${record === group.anchor ? '' : ` in the worktree of ${group.anchor.id}`}: ${verdict.keep}`,
+        verdict.keep,
       );
   }
   return judged;
@@ -1222,6 +1223,7 @@ function retainedWorktrees(
   deps: WorkspaceSweepDeps,
   host: ReturnType<typeof sshHost>,
   paths: string[],
+  reported: Set<string>,
 ): RemoteCandidate[] {
   function snapshot(): Ownership {
     const fresh = readOwnership(deps, host);
@@ -1296,15 +1298,17 @@ function retainedWorktrees(
     const { anchor } = group;
     if (hostOf(anchor) !== host.name || anchor.isolation !== 'worktree')
       continue;
+    reported.add(anchor.cwd);
     const key = JSON.stringify([host.name, anchor.cwd, anchor.id]);
     try {
       const reading = inspect(initial, group, paths);
       if ('keep' in reading) {
-        deps.out('kept ' + key + ': ' + reading.keep);
+        deps.out('kept ' + key + ': ' + reading.keep, reading.keep);
         continue;
       }
       candidates.push({
         key,
+        kind: 'worktree',
         print: reading.print,
         remove() {
           const folders = host.scratchEntries();
@@ -1335,7 +1339,10 @@ function retainedWorktrees(
       });
       deps.out('listed ' + key + ' for archive');
     } catch {
-      deps.out('kept ' + key + ': runner inspection failed');
+      deps.out(
+        'kept ' + key + ': runner inspection failed',
+        'runner inspection failed',
+      );
     }
   }
   return candidates;
@@ -1436,7 +1443,7 @@ export function standaloneWorkspaceSweep(
     deps.out,
     deps.remoteCall,
     () => installationHandovers(deps),
-    (host, paths) => retainedWorktrees(deps, host, paths),
+    (host, paths, reported) => retainedWorktrees(deps, host, paths, reported),
   );
   const prior = fresh ? strings(state.remote) : {};
   const would = (one: Candidate) => {
@@ -1601,12 +1608,12 @@ export function standaloneWorkspaceSweep(
       try {
         const reason = one.remove();
         if (!reason) {
-          deps.out('removed ' + one.key);
+          deps.out('removed ' + one.key, undefined, one.kind);
           continue;
         }
-        deps.out('kept ' + one.key + ': ' + reason);
+        deps.out('kept ' + one.key + ': ' + reason, reason);
       } catch {
-        deps.out('kept ' + one.key + ' after recheck');
+        deps.out('kept ' + one.key + ' after recheck', 'changed after recheck');
       }
       // An intervening hold or failed inspection breaks the matching pair.
       continue;

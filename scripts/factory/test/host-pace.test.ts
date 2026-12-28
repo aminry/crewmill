@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import {
   hostCounters,
   hostEvidence,
@@ -105,6 +105,198 @@ test('one measurement spends its slice of CPU time and says how long it took', (
   expect(sample!.wall).toBeGreaterThan(0);
 });
 
+test('process peaks retain independent start times even across a missed CPU tick', () => {
+  const samples = parsePace(
+    [
+      '1000 300 300',
+      'start true 1300 2400.5',
+      'start true 4300 2.0',
+      'start git 1301 10.0',
+      '7000 300 300',
+      'start git 7300 4500.0',
+      'start true 7300',
+    ].join('\n'),
+  );
+  expect(hostEvidence(samples, null).processStarts).toEqual({
+    true: { at: 1300, ms: 2400.5 },
+    git: { at: 7300, ms: 4500 },
+  });
+  expect(worstStretch(samples)).toBeNull();
+});
+
+test('a timeout and a pending start survive beside a successful peak', () => {
+  const samples = parsePace(
+    [
+      '1000 300 300',
+      'start true 1100 2.0',
+      'start true 4100 pending',
+      'start true 4100 30001.5 timeout',
+      'start git 4200 pending',
+      'start git 4200 17.',
+    ].join('\n'),
+    35000,
+  );
+  expect(hostEvidence(samples, null).unfinishedStarts).toEqual({
+    true: { at: 4100, ms: 30001.5 },
+    git: { at: 4200, ms: 30800 },
+  });
+  expect(hostEvidence(samples, null).processStarts).toEqual({
+    true: { at: 1100, ms: 2 },
+    git: null,
+  });
+});
+
+test.each([1, 4])(
+  'an 11 s launch preserves the CPU verdict at %ix slowdown',
+  (slowdown) => {
+    const cpu = Array.from(
+      { length: 5 },
+      (_, i) => `${1000 + i * 3300} ${300 * slowdown} 300`,
+    );
+    const baseline = parsePace(cpu.join('\n'));
+    const measured = parsePace(
+      [
+        cpu[0],
+        'start true 1300 pending',
+        ...cpu.slice(1),
+        'start true 1300 11000.0',
+      ].join('\n'),
+    );
+    expect(hostEvidence(measured, null).processStarts.true).toEqual({
+      at: 1300,
+      ms: 11000,
+    });
+    expect(measured.map((sample) => sample.at)).toEqual(
+      baseline.map((sample) => sample.at),
+    );
+    expect(worstStretch(measured)).toEqual(worstStretch(baseline));
+    expect(starved(worstStretch(baseline))).toBe(slowdown === 4);
+    expect(starved(worstStretch(measured))).toBe(
+      starved(worstStretch(baseline)),
+    );
+  },
+);
+
+test('a stalled spawn and a failing command leave the CPU sampler independent', async () => {
+  const dir = testTempDir('host-pace-');
+  const file = join(dir, 'pace');
+  const preload = join(dir, 'stall.cjs');
+  writeFileSync(
+    preload,
+    `
+    const cp = require('node:child_process');
+    const { syncBuiltinESMExports } = require('node:module');
+    const original = cp.spawn;
+    let first = true;
+    cp.spawn = (cmd, args, options) => {
+      if (cmd === 'true') {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 11000);
+      }
+      if (cmd === 'git') {
+        if (!first) return original('/bin/sleep', ['20'], options);
+        first = false;
+        return original('/usr/bin/false', [], options);
+      }
+      return original(cmd,args,options);
+    };
+    syncBuiltinESMExports();
+  `,
+  );
+  vi.stubEnv('NODE_OPTIONS', '--require "' + preload + '"');
+  let stop;
+  try {
+    stop = startPace(file, 60000);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+  const deadline = Date.now() + 20000;
+  let log = '';
+  while (Date.now() < deadline) {
+    if (existsSync(file)) log = readFileSync(file, 'utf8');
+    if (
+      log.includes(' failed') &&
+      log.match(/start true \d+ \d+\.\d+/) &&
+      log.match(/start git \d+ pending/g)?.length === 2
+    )
+      break;
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  const samples = stop();
+  const evidence = hostEvidence(samples, null);
+  expect(evidence.processStarts.true?.ms).toBeGreaterThanOrEqual(11000);
+  expect(evidence.processStarts.git).toBeNull();
+  expect(log.match(/start git \d+ failed/g)).toHaveLength(1);
+  expect(log.match(/start git \d+ pending/g)).toHaveLength(2);
+  expect(evidence.unfinishedStarts?.git?.ms).toBeGreaterThan(PACE_INTERVAL_MS);
+  const blocked = evidence.processStarts.true!;
+  expect(
+    samples.some(
+      (sample) => sample.at > blocked.at && sample.at < blocked.at + 11000,
+    ),
+  ).toBe(true);
+});
+
+test('the probe records a timeout and kills its next pending child on stop', async () => {
+  const dir = testTempDir('host-pace-');
+  const file = join(dir, 'pace');
+  const preload = join(dir, 'hold.cjs');
+  const pidFile = join(dir, 'held');
+  writeFileSync(
+    preload,
+    `
+    const cp = require('node:child_process');
+    const original = cp.spawn;
+    let first = true;
+    cp.spawn = (cmd, args, options) => {
+      if (cmd !== 'git') return original(cmd, args, options);
+      if (first) {
+        first = false;
+        return original('/bin/sleep', ['20'], { ...options, timeout: 100 });
+      }
+      const held = original('/bin/sleep', ['20'], options);
+      require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(held.pid));
+      return held;
+    };
+    require('node:module').syncBuiltinESMExports();
+  `,
+  );
+  const script = fileURLToPath(new URL('../host-pace.ts', import.meta.url));
+  const probe = spawn(
+    process.execPath,
+    ['--require', preload, script, file, '60000', String(process.pid), 'git'],
+    { stdio: 'ignore' },
+  );
+  let pid: number;
+  try {
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), {
+      timeout: 15000,
+      interval: 100,
+    });
+    pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(process.kill(pid, 0)).toBe(true);
+    const log = readFileSync(file, 'utf8');
+    const timeout = /^start git (\d+) (\d+\.\d+) timeout$/m.exec(log);
+    expect(timeout).toBeTruthy();
+    const at = Number(timeout![1]);
+    const ms = Number(timeout![2]);
+    expect(ms).toBeGreaterThan(0);
+    const samples = parsePace('1000 300 300\n' + timeout![0]);
+    expect(hostEvidence(samples, null).unfinishedStarts?.git).toEqual({
+      at,
+      ms,
+    });
+  } finally {
+    probe.kill();
+  }
+  await vi.waitFor(
+    () =>
+      expect(() => process.kill(pid, 0)).toThrowError(
+        expect.objectContaining({ code: 'ESRCH' }),
+      ),
+    { timeout: 5000, interval: 100 },
+  );
+});
+
 test('the real sampler measures until it is stopped, and then writes nothing more', async () => {
   const file = join(testTempDir('host-pace-'), 'pace');
   const stop = startPace(file, 60_000);
@@ -117,10 +309,22 @@ test('the real sampler measures until it is stopped, and then writes nothing mor
     }
   };
   const deadline = Date.now() + 20_000;
-  while (read().length < 2 && Date.now() < deadline)
+  while (Date.now() < deadline) {
+    const samples = read();
+    if (
+      samples.length >= 2 &&
+      samples[0]?.starts?.true &&
+      samples[0]?.starts?.git
+    )
+      break;
     await new Promise((done) => setTimeout(done, 100));
+  }
   const samples = stop();
   expect(samples.length).toBeGreaterThanOrEqual(2);
+  expect(hostEvidence(samples, null).processStarts).toMatchObject({
+    true: { at: expect.any(Number), ms: expect.any(Number) },
+    git: { at: expect.any(Number), ms: expect.any(Number) },
+  });
   for (const sample of samples)
     expect(sample.cpu).toBeGreaterThanOrEqual(PACE_SLICE_MS);
   await new Promise((done) => setTimeout(done, PACE_INTERVAL_MS + 1_000));

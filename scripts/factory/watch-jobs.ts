@@ -384,10 +384,6 @@ export function jobLines(deps: JobDeps): string[] {
       continue;
     }
     const seconds = deps.scheduler.interval(label);
-    const staleMin =
-      seconds > 0
-        ? Math.max(DEFAULT_STALE_MIN, (seconds * 3) / 60)
-        : DEFAULT_STALE_MIN;
     if (seconds > 0 && running && pid) {
       // A periodic pass can take longer than its scheduling interval. Use
       // the age of this process, including on the first watch sample. Retain
@@ -411,11 +407,16 @@ export function jobLines(deps: JobDeps): string[] {
     if (!(seconds > 0) && running) continue;
     const log = read.state.log?.endsWith('.log') ? read.state.log : undefined;
     const updated = log?.startsWith(`${deps.root}/`) ? mtime(log) : 0;
-    const age = Math.floor(
-      (now - Math.max(at, updated <= now ? updated : 0)) / MINUTE,
-    );
-    if (age >= staleMin)
-      lines.push(`INCIDENT job-failing ${subject} stale ${age}`);
+    const last = Math.max(at, updated <= now ? updated : 0);
+    const elapsed = now - last;
+    // Keep the ten-minute floor inclusive, but allow exactly two intervals.
+    const twoIntervals = seconds > 0 ? 2 * seconds * 1000 : 0;
+    if (elapsed >= DEFAULT_STALE_MIN * MINUTE && elapsed > twoIntervals) {
+      const evidence = runs === 0 ? 'never' : new Date(last).toISOString();
+      lines.push(
+        `INCIDENT job-failing ${subject} stale ${Math.floor(elapsed / MINUTE)} last run observed: ${evidence}`,
+      );
+    }
   }
   const temp = `${file}.${process.pid}.tmp`;
   writeFileSync(temp, JSON.stringify(progress), { mode: 0o600 });

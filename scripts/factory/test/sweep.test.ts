@@ -1,4 +1,5 @@
 import { pressurePass, afterSweeps, diskStatus } from '../disk-sweep.ts';
+import { sweepReport, sweepLines } from '../sweep-report.ts';
 import { randomUUID } from 'node:crypto';
 import { RuntimeError } from '../runtime/runtime.ts';
 import { takeLock, processStart } from '../lock.ts';
@@ -26,13 +27,29 @@ import {
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { describe, expect, test, vi } from 'vitest';
+import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { factoryPaths } from '../log.ts';
 import { realRunner, type Runner, type RunResult } from '../runner.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import { legacyList, legacyPass, sweep, type SweepDeps } from '../sweep.ts';
 import { saveSeatState } from '../seat-state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+
+const fixture = vi.hoisted(() => ({ skipSizes: false }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const commands = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...commands,
+    spawnSync(...args: Parameters<typeof commands.spawnSync>) {
+      if (
+        fixture.skipSizes &&
+        args[1]?.includes(join(import.meta.dirname, '../sweep-size.py'))
+      )
+        return { status: null, stdout: '' };
+      return commands.spawnSync(...args);
+    },
+  };
+});
 
 const HOUR = 60 * 60_000;
 const LIVE = 'aaaaaaaa-1111-2222-3333-444444444444';
@@ -68,6 +85,24 @@ function runFactory(args: string[]) {
     },
   );
 }
+
+test('an early workspace report forwards the keep reason and removal kind to the weekly log', () => {
+  const t = setup();
+  const out = vi.fn();
+  pressurePass(
+    t.home,
+    'workspace',
+    { mode: 'dry', now: () => new Date(), out },
+    (options) => {
+      options.out!('kept record', 'worktree locked');
+      options.out!('removed record', undefined, 'worktree');
+      return 'dry';
+    },
+    9,
+  );
+  expect(out).toHaveBeenCalledWith('kept record', 'worktree locked');
+  expect(out).toHaveBeenCalledWith('removed record', undefined, 'worktree');
+});
 
 test('an early pass carries the listing through the dry day and waits four hours between attempts', () => {
   const t = setup();
@@ -492,6 +527,12 @@ describe('checkout evidence in the marked root', () => {
 
   test('the installed slice prioritizes listed work and finishes a thousand checkouts in eleven ticks', () => {
     const t = rotation();
+    // Size reporting walks the same retained folders on every tick. Exercise
+    // its unavailable result here and the real helper in the size tests.
+    fixture.skipSizes = true;
+    onTestFinished(() => {
+      fixture.skipSizes = false;
+    });
     const before = t.world.now;
     for (let i = 70; i < 1000; i++) {
       const folder = t.folder('copy-' + i, {});
@@ -1521,6 +1562,14 @@ describe('the scratch sweep', () => {
     expect(t.pass()).toBe('swept');
     expect(old.filter((path) => existsSync(path))).toEqual([]);
     expect(t.out.at(-1)).toMatch(/^swept: 4 folders; free .* freed$/);
+    const report = sweepReport('scratch', () => {});
+    t.out.forEach((line) => report.out(line));
+    const at = new Date(t.world.now);
+    report.finish(t.home, t.base, at);
+    const week = new Date(at.getTime() + 7 * 86400000);
+    expect(sweepLines(t.home, week)[0]).toMatch(
+      /removed 4 folders .*free [0-9.]+ GiB to [0-9.]+ GiB/,
+    );
   });
 
   test('a file and a link are never touched, nor what a link points to; a name decides nothing inside the root', () => {

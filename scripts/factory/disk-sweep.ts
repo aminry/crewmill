@@ -1,3 +1,4 @@
+import type { WorkspaceSweepDeps } from './workspace-sweep.ts';
 import {
   rmSync,
   readFileSync,
@@ -21,7 +22,7 @@ type Kind = (typeof kinds)[number];
 interface PassOptions {
   early?: boolean;
   kept?: Map<string, string>;
-  out?: (line: string) => void;
+  out?: WorkspaceSweepDeps['out'];
 }
 
 interface Pass {
@@ -65,7 +66,7 @@ function available() {
 export function pressurePass<T extends string>(
   root: string,
   kind: Kind,
-  deps: { mode: string; now: () => Date; out: (line: string) => void },
+  deps: { mode: string; now: () => Date; out: WorkspaceSweepDeps['out'] },
   run: (options: PassOptions) => T,
   free = freeDiskPercent(PRODUCT_DIR),
 ) {
@@ -137,8 +138,8 @@ export function pressurePass<T extends string>(
     const start = Date.now();
     const out = deps.out;
     const kept = new Map<string, string>();
-    const report = (line: string) => {
-      out(line);
+    const report: WorkspaceSweepDeps['out'] = (line, ...evidence) => {
+      out(line, ...evidence);
       if (/^(swept|dry|held|REFUSED|off):/.test(line))
         pass.summary = line.slice(0, 220);
       if (line.startsWith('largest kept ') && pass.largest.length < 3)

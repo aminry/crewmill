@@ -135,6 +135,7 @@ crewmill refresh-workflows --write
 crewmill release-freeze off
 crewmill requeue <pr> [--reason <text>]  (post a standalone Mergify command)
 crewmill reset-end <gate>-<recipe> --reason <why>   (the lead only: end an unfinished reset as failed)
+crewmill retire-review <session-id>  the lead or owner: archive an idle review session of a retired repository
 crewmill review-tier replay <first UTC day> <last UTC day> [--write <file>]   the review tiers over merged pull requests, to check the rules (shadow mode)
 crewmill review <repo>#<pr> [--as g5|g6] [--head <sha>] [--again <reason>] [--extra-round] [--checklist]  (--extra-round: the lead only, a G5 round past one-review mode's one re-review)
 crewmill reviews                  the review job's pass: start queued reviews in free slots (recycle/reviews-tick.sh; FACTORY_RECYCLE=on)
@@ -494,6 +495,13 @@ The job runs each pass as a child in its own process group under time bounds (`p
 A pass past a bound is killed with any command it runs, and its locks are removed.
 The job logs `REVIEW ACTION: reviews pass hung:` with the step it was in, and exits 0, so the next pass runs on the job's interval.
 `crewmill verdict` likewise holds `review-sessions.lock` only to read and save its row, never across GitHub or Paseo calls, and serializes concurrent verdicts for the same request under a per-request lock (`review-verdict-<id>.lock`) with a re-read and comparison before every save.
+After a repository move, `crewmill status` lists the old repository's unarchived review sessions with their IDs, roles, pull requests and last activity.
+If the runtime cannot supply an activity time, the report marks the latest recorded queue timestamp.
+The lead or owner can run `crewmill retire-review <session-id>` for one idle session with no background work.
+The command checks the request against the verified repository history and the session against its review labels and workspace, then archives the session and retains its workspace, review record, verdict and cost.
+Repeating the command leaves an archived row alone.
+Dispatch leaves sessions of retired repositories alone.
+
 On each dispatch pass, retired rows (`finished`, `stale` or `failed` with `archivedAt`, after verdict and cost are recorded) older than 24 hours move out of `review-sessions.json` into the review archive so every lock hold reads and writes a small live file.
 The archive is one append-only file per UTC month of the rows' `archivedAt` (`review-sessions-archive-YYYY-MM.jsonl`, `0o600`, fsynced before the live file is rewritten), plus `review-sessions-archive-index.json`, which holds each file's highest pull request number per repository (`review-archive.ts`).
 The single `review-sessions-archive.jsonl` of earlier versions is never written again and is still read.
@@ -896,7 +904,11 @@ After a reopen it checks that the head ends with a successful `Pre-queue checks`
 Once every Draft checks run on the head has ended, it reruns only what that needs, once per head: the job alone (`actions/jobs/<id>/rerun`) when every other job of its run passed or was skipped, otherwise the run's failed and cancelled jobs (`rerun-failed-jobs`), and tells the owner.
 A run started by a label other than the project's `noTask` label has only `Pre-queue checks (ignored label)`, and a run whose every job skipped (the refresh's own `closed` run) ran nothing, so neither counts.
 A second miss, a rerun GitHub refused, or no run with the job 10 minutes after the reopen, sends the lead one `ESCALATE:` line (kept until delivered); a new head or a closed pull request ends the check.
-It checks at most 5 pull requests a tick, never-checked and longest-unchecked first, and drops one with a log line 24 hours after its reopen.
+While the pull request is a draft or carries the configured hold label, it pauses both the 10-minute grace period and the 24-hour limit.
+Once ready and unheld, it counts jobs that ran during the wait.
+A newly observed pause starts at the previous check or the reopen if this is the first check, so a collector outage during a hold can leave time for verification after release.
+It checks up to 5 active entries per tick, reading up to 10 pulls to allow for drafts and holds, never-checked and longest-unchecked first.
+It logs and drops an entry after 24 hours of active verification.
 
 ## Task issues (`crewmill close-tasks`)
 
@@ -1941,7 +1953,8 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `host-unanswered` goes to the lead when a remote host with the project's turns has not answered the supervisor for 5 minutes, again every hour while it lasts, and once when it answers again; a host is told at most once an hour (see "Remote hosts").
 - `job-failing` goes to the desk once per failing launchd job until recovery.
   It covers installed `io.github.crewmill.*` jobs that have a failed exit or stale output and no recent successful run.
-  The staleness window is three scheduled intervals, with a 10-minute minimum.
+  An idle job alerts when more than two scheduled intervals have passed since the last observed run or log output, with a 10-minute minimum.
+  The line includes the observation time, or says the counter still reads zero.
   For a periodic job with a live launchd PID, the current run's age takes precedence over output and run-counter progress.
   Its ceiling is the greater of 30 minutes and three scheduled intervals, with a 33-minute minimum for recycle's multi-project pass (the first whole-minute boundary past the reported 32-minute healthy progress gap).
   The watch compares the measured age to the ceiling in milliseconds and prints the elapsed whole minutes in an alert.
@@ -2048,6 +2061,19 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `duplicate-seat` goes to the lead once for each older session, when a configured report-only role has a session older than another one with the same role label.
   The recycle job only reports these and never archives one: it writes the older sessions' first 8 characters in `duplicate_seats` on the role's `agent:` subject, and clears them when the duplicate is gone (a role whose ages it could not read keeps what it has).
   The state word is `id:<8 characters>` of the older session, so a second duplicate is a new line.
+- `watch-history-unreadable` tells the lead once until the watch can read its schedule or sweep history again.
+- `schedule-missing` goes to the lead once per lapse for each runtime schedule in `ops.runtimeSchedules`.
+  The watch keeps the last run across a completed or missing schedule and starts a two-interval grace period when it has never seen a run.
+  A successful run clears the alert.
+- `disk-falling` reports two successive drops in free space across three consecutive UTC days with successful sweep passes.
+  Each completed UTC day's last measured pass counts, including a dry pass.
+  The total drop must reach the larger of 1 GiB and 1% of the filesystem's capacity.
+  A partial workspace pass contributes completed removals to the weekly tally and leaves out the disk sample.
+  The weekly reasons come from the most recent daily inventory with kept items, since a quick pass logs only changes.
+  The lead gets one line per decline with the latest scratch ranking, which can be partial when a pass runs out of time.
+- `sweep-week` sends the lead one line for the previous Monday through Sunday UTC when there were completed passes, including weeks with zero deletions.
+  It gives the totals, the latest keep reasons and measured space at the first pass and the latest one.
+  Scratch and workspace commands copy their own output into bounded logs in the factory home (`scratch-passes.json` and `workspace-passes.json`, at most 360 passes each over 15 days).
 - `disk-low` goes to the lead once if measured free space on the checkout filesystem stays at or below five percentage points above the builder floor after the sweeps.
   Each project watch waits up to 75 minutes for missing reports from the two hourly jobs, then reports any missing pass as well.
   Recovery on another checkout does not clear this wait.
