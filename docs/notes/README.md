@@ -1,6 +1,7 @@
 # Factory area notes
 
 - [Sessions and recycling](sessions.md)
+- [Checking a leftover search](orphan-searches.md)
 - [Messaging and reviews](messaging.md)
 - [Capacity and costs](capacity.md)
 - [Verification and maintenance](maintenance.md)
