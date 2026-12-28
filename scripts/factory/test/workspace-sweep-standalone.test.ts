@@ -653,7 +653,7 @@ test('shared runner scratch keeps disabled project handovers and fails closed on
   expect(f.logs.join('\n')).toContain('unavailable');
 });
 
-function runnerFixture() {
+function runnerFixture(upstream?: Runner) {
   const f = fixture();
   const runner = join(f.base, 'build');
   const host = 'build-1';
@@ -681,6 +681,8 @@ function runnerFixture() {
   });
   const call: Call = (request) => {
     if (offline) throw Error('offline');
+    if (upstream && request.op === 'hello')
+      return { ...(dispatch(request) as object), containers: true };
     if (request.op === 'scratch') {
       const folders = inspectFolders(runner, [], openFiles);
       return {
@@ -702,7 +704,7 @@ function runnerFixture() {
   };
   const runtime = createStandaloneRuntime({
     home: f.install,
-    run: realRunner,
+    run: upstream ?? realRunner,
     now: () => new Date(OLD_TIME),
     remoteCall: () => call,
   });
@@ -2142,4 +2144,41 @@ test('the same operating keep protects a clean standalone record, doctor and exp
     if (old === undefined) delete PRODUCT.worktreeKeep;
     else PRODUCT.worktreeKeep = old;
   }
+});
+
+test('archiving and the two retained sweep passes use the installation runner for publication', () => {
+  const lookups: string[] = [];
+  const upstream: Runner = (command, words, options) => {
+    if (command === 'git' && words[0] === 'check-ref-format')
+      return { code: 0, stdout: '', stderr: '' };
+    if (command === 'git' && words[2] === 'ls-remote') {
+      expect(words[1]).toBe(join(f.install, 'product'));
+      expect(options?.timeoutMs).toBe(30000);
+      const branch = words.at(-1)!;
+      lookups.push(branch);
+      return {
+        code: 0,
+        stdout: git(f.repo, 'rev-parse', 'HEAD') + '\t' + branch + '\n',
+        stderr: '',
+      };
+    }
+    return f.deps().run(command, words, options);
+  };
+  const f = runnerFixture(upstream);
+  const first = f.make('container-now');
+  f.oldRuntime.archive(first.session);
+  expect(lookups).toEqual(['refs/heads/container-now']);
+  expect(existsSync(first.cwd)).toBe(false);
+  const held = f.retain('container-later');
+  const pass = () => f.pass({ run: upstream });
+  pass();
+  expect(lookups, f.logs.slice(-6).join('\n')).toContain(
+    'refs/heads/container-later',
+  );
+  expect(existsSync(held.cwd)).toBe(true);
+  pass();
+  expect(
+    lookups.filter((one) => one === 'refs/heads/container-later').length,
+  ).toBeGreaterThanOrEqual(3);
+  expect(existsSync(held.cwd)).toBe(false);
 });
