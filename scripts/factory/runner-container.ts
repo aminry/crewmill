@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, verify, createPublicKey } from 'node:crypto';
 import {
   chmodSync,
   readlinkSync,
@@ -21,6 +21,38 @@ import {
 
 export interface ContainerPolicy {
   image: string;
+  release?: { publicKey: string; build: string };
+}
+
+// Rehearsals use an independent release key and a disposable runner.
+// Production selection stays fenced until the provider canary.
+export function verifiedContainerPolicy(
+  home: string,
+  publicKey: string,
+  build: string,
+  run: Runner = realRunner,
+): ContainerPolicy {
+  const key = createPublicKey(publicKey);
+  const bytes = readFileSync(join(home, 'containers.json'));
+  const signature = readFileSync(join(home, 'containers.sig'));
+  if (
+    key.asymmetricKeyType !== 'ed25519' ||
+    !verify(null, bytes, key, signature)
+  )
+    throw Error('invalid container release signature');
+  const manifest = JSON.parse(bytes.toString('utf8'));
+  if (
+    !build ||
+    manifest.build !== build ||
+    manifest.proxy !== 'codex-responses-v1' ||
+    typeof manifest.image !== 'string' ||
+    !(Date.parse(manifest.expires) > Date.now())
+  )
+    throw Error('incompatible or expired container release');
+  const policy = { image: manifest.image, release: { publicKey, build } };
+  requireRootless(policy, run);
+  verifyLocalImage(policy, run);
+  return policy;
 }
 
 export function containerPolicy(home: string): ContainerPolicy | undefined {
@@ -111,7 +143,16 @@ export function prepareContainer(
     launch.variables.CREWMILL_SESSION_ID !== launch.session
   )
     throw Error('container requires a Codex session and relay token');
-  requireRootless(policy, run);
+  if (policy.release) {
+    const { publicKey, build } = policy.release;
+    if (
+      verifiedContainerPolicy(home, publicKey, build, run).image !==
+      policy.image
+    )
+      throw Error('container release changed');
+  } else {
+    requireRootless(policy, run);
+  }
   if (
     dirname(launch.cwd) !== join(home, 'worktrees') ||
     /[:,]/.test(home + launch.cwd)
@@ -270,7 +311,9 @@ export function prepareContainer(
     'exec env -i CREWMILL_RELAY_TOKEN="$CREWMILL_RELAY_TOKEN" "$@"',
     output,
     ...Object.entries(variables).map(([key, value]) => key + '=' + value),
-    'codex',
+    'node',
+    '/usr/local/lib/container-codex.ts',
+    String(launch.n),
     ...cli,
   );
   return { command: 'podman', args, env };
@@ -380,6 +423,14 @@ function onlyChild(home: string, cwd: string) {
 
 // No host Git reads a checkout once its configuration or hooks have been
 // writable by a guest, including during the installation's sweeps.
+function verifyLocalImage(policy: ContainerPolicy, run: Runner) {
+  if (
+    podman(['image', 'inspect', '--format', '{{.Id}}', policy.image], run) !==
+    policy.image.slice(7)
+  )
+    throw Error('unverified local container image');
+}
+
 export function inspectGit(
   policy: ContainerPolicy,
   cwd: string,
@@ -387,6 +438,7 @@ export function inspectGit(
   run: Runner,
 ) {
   requireRootless(policy, run);
+  verifyLocalImage(policy, run);
   return run(
     'podman',
     [

@@ -289,7 +289,11 @@ export function handler(
     groupLeaders:
       containers && process.platform === 'linux' ? hostLeaders : undefined,
     wrapTurn: containers
-      ? (launch) => prepareContainer(home, containers, launch)
+      ? (launch) => {
+          if (!containers.release)
+            throw Error('missing signed container release');
+          return prepareContainer(home, containers, launch);
+        }
       : undefined,
     store: {
       folder,

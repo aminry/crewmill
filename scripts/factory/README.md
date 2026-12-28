@@ -1763,7 +1763,21 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
 - A container runner is reserved for rootless Podman on Linux.
   A `containers.json` entry in the runner home or a set `RUNNER_CONTAINERS` refuses startup pending a verified image digest and a working session proxy.
   This backend has no real provider proof yet.
-  Its rehearsal supplies an image ID directly to the request handler on an isolated machine.
+  Only a disposable rehearsal supplies a policy to the handler.
+  Sign the exact bytes of the runner home's `containers.json` with a rehearsal Ed25519 key and put the binary signature in `containers.sig`.
+  The manifest names the runner `build`, an ISO `expires` timestamp, `proxy` set to `codex-responses-v1` and `image` set to the full local `sha256:` image ID.
+  Supply the trusted public key and build independently to `verifiedContainerPolicy`.
+  Before each launch the runner checks the signature, expiry, compatibility and rootless engine's image ID again.
+  A changed image requires a fresh session.
+  Install `container-codex.ts` in the image at `/usr/local/lib/container-codex.ts` with Node 24.
+  The wrapper probes the relay before starting Codex and binds a loopback HTTP listener in the session's network namespace.
+  Only the installation relay receives the Responses key and the request limit per turn through its `responses` option.
+  Substitute a fake transport in the rehearsal.
+  The relay checks the host, active turn token, session, deadline and assigned Codex model on each request.
+  Only a streaming POST to the fixed Responses route can spend a request.
+  The installation charges each attempt before sending and keeps the count across restarts.
+  The guest uses its temporary relay grant as the local API token.
+  Keep placement disabled until the real CLI start and resume proof.
   Each session keeps a stopped container between turns and a separate checkout with its own Git history.
   The runner lists the branch and base it registered outside the guest mounts.
   A throwaway container with a read-only checkout and no network runs the Git checks before retirement.
