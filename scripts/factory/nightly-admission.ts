@@ -21,7 +21,7 @@ import {
   type CIRun,
 } from './release-ci.ts';
 import type { Runner } from './runner.ts';
-import { withHeavyRuns } from './heavy-runs.ts';
+import { fixRunAt, withHeavyRuns } from './heavy-runs.ts';
 import { isRecord } from './watch-hook.ts';
 
 const HOUR = 3_600_000;
@@ -36,6 +36,7 @@ function nightlyDay(at: number) {
 
 interface NightlyState {
   firstObserved?: number;
+  fixesDay?: number;
   latestPassed?: number;
   deferredDay?: number;
   deferredReason?: string;
@@ -56,6 +57,7 @@ function isNightlyState(value: unknown, now: number): value is NightlyState {
       value.latestPassed,
       value.deferredDay,
       value.dispatchAt,
+      value.fixesDay,
     ].some((at) => at !== undefined && !timestamp(at))
   )
     return false;
@@ -132,6 +134,7 @@ export function nightlyAdmission({
   now,
   run,
   project,
+  fixes,
   freeze,
   out,
 }: {
@@ -139,6 +142,10 @@ export function nightlyAdmission({
   now: Date;
   run: Runner;
   project: CIProject & { pool: string };
+  fixes?: (
+    dispatches: CIRun[] | null,
+    schedules: CIRun[] | null,
+  ) => import('./full-run-fixes.ts').FixDecision;
   freeze: () => boolean | null;
   out: (line: string) => void;
 }) {
@@ -180,6 +187,21 @@ export function nightlyAdmission({
         today.some((item) => Date.parse(item.created_at) >= day))
     )
       return;
+  }
+  const decision = fixes?.(dispatches, schedules);
+  if (decision?.hold) {
+    withHeavyRuns(root, (heavy) => heavy.fixes(decision.hold));
+    state.fixesDay = day;
+    save(root, state);
+    return;
+  }
+  if (
+    !decision?.due &&
+    (state.fixesDay === day || (fixRunAt(root) ?? 0) >= day + DUE_DELAY)
+  ) {
+    state.fixesDay = day;
+    save(root, state);
+    return;
   }
   const branches = dispatches && releaseBranchRuns(run, project);
   const hold =
@@ -343,7 +365,7 @@ export function nightlyPriorityLines(
     const id = Number(/^ACTION nightly-red run:(\d+) /u.exec(line)?.[1]);
     return !isId(id) || !state.cancelled?.includes(id);
   });
-  if (age >= WINDOW)
+  if (age >= WINDOW && state.fixesDay !== nightlyDay(now.getTime()))
     lines.push(
       `INCIDENT nightly-overdue workflow:ci stale ${Math.floor(age / 60_000)} no passing nightly or recorded release substitute in 30 hours`,
     );

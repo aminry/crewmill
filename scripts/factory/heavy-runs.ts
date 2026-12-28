@@ -31,6 +31,8 @@ const LOCK = 'heavy-runs.lock';
 const LOCK_WAIT_MS = 30_000;
 
 interface Ledger {
+  fixRunAt?: number;
+  fixHold?: { id: number; until: number; pulls: number[]; issues?: number[] };
   dispatched: Partial<Record<HeavyKind, number>>;
   waiting: Partial<Record<HeavyKind, number>>;
 }
@@ -50,6 +52,24 @@ function times(value: unknown): Partial<Record<HeavyKind, number>> {
   return out;
 }
 
+function parseFixHold(raw: unknown) {
+  if (!raw || typeof raw !== 'object') return;
+  const value = raw as Partial<FixHold>;
+  const id = (number: unknown) =>
+    Number.isSafeInteger(number) && Number(number) > 0;
+  if (
+    id(value.id) &&
+    typeof value.until === 'number' &&
+    Number.isSafeInteger(value.until) &&
+    Array.isArray(value.pulls) &&
+    value.pulls.length &&
+    value.pulls.every(id) &&
+    (value.issues === undefined ||
+      (Array.isArray(value.issues) && value.issues.every(id)))
+  )
+    return value as FixHold;
+}
+
 function read(path: string): Ledger {
   if (!existsSync(path)) return { dispatched: {}, waiting: {} };
   try {
@@ -57,7 +77,15 @@ function read(path: string): Ledger {
       string,
       unknown
     >;
-    return { dispatched: times(raw.dispatched), waiting: times(raw.waiting) };
+    return {
+      dispatched: times(raw.dispatched),
+      waiting: times(raw.waiting),
+      fixHold: parseFixHold(raw.fixHold),
+      fixRunAt:
+        typeof raw.fixRunAt === 'number' && Number.isSafeInteger(raw.fixRunAt)
+          ? raw.fixRunAt
+          : undefined,
+    };
   } catch {
     // An unreadable record holds nothing back; the run list still does.
     return { dispatched: {}, waiting: {} };
@@ -68,7 +96,20 @@ function read(path: string): Ledger {
 const recent = (at: number | undefined, now: number, window: number) =>
   at !== undefined && now - at < window && at - now <= SKEW_MS;
 
+export type FixHold = NonNullable<Ledger['fixHold']>;
+
+export function pendingFixes(root: string) {
+  return read(join(root, FILE)).fixHold;
+}
+
+// A safety net that releases the hold may finish before today's nightly
+// first polls. Its replacement still counts once the listing lag has elapsed.
+export function fixRunAt(root: string) {
+  return read(join(root, FILE)).fixRunAt;
+}
+
 export interface HeavyRuns {
+  fixes(hold: FixHold | undefined): void;
   /** Why a run of this kind must wait for the other's dispatch or wait, or null. */
   hold(kind: HeavyKind, now: number): string | null;
   /** Record that this kind was dispatched now. */
@@ -89,6 +130,11 @@ export function withHeavyRuns<T>(
       const ledger = read(path);
       let changed = false;
       const heavy: HeavyRuns = {
+        fixes(hold) {
+          if (!hold && !ledger.fixHold) return;
+          ledger.fixHold = hold;
+          changed = true;
+        },
         hold(kind, now) {
           const other: HeavyKind =
             kind === 'nightly' ? 'safety-net' : 'nightly';
@@ -103,6 +149,10 @@ export function withHeavyRuns<T>(
           return null;
         },
         dispatched(kind, now) {
+          if (ledger.fixHold) {
+            ledger.fixRunAt = now;
+            delete ledger.fixHold;
+          }
           ledger.dispatched[kind] = now;
           delete ledger.waiting[kind];
           changed = true;

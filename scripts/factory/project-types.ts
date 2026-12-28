@@ -330,6 +330,7 @@ export interface ReviewSessionSettings {
 export interface MainSafetySettings {
   dueMinutes: number;
   dueLandings: number;
+  holdForFixes?: boolean;
   revert: boolean;
 }
 

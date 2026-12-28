@@ -851,9 +851,23 @@ export default {
               ciProject,
               'workflow_dispatch',
             ));
+          const { fullRunFixes, personCancelled } =
+            await import('../full-run-fixes.ts');
+          const now = new Date();
           mainSafetyTick({
+            fixes: () =>
+              fullRunFixes(
+                paths.root,
+                now.getTime(),
+                realRunner,
+                { ...ciProject, owner: PRODUCT.owner },
+                MAIN_SAFETY.holdForFixes !== false,
+                baseDispatches,
+              ),
+            personCancelled: (id) =>
+              personCancelled(realRunner, PRODUCT.repo, id),
             paths,
-            now: new Date(),
+            now,
             github: safetyGitHub(realRunner, PRODUCT_DIR),
             settings: MAIN_SAFETY,
             releaseHold: () =>

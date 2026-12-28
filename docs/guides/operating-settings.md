@@ -48,6 +48,7 @@ See [the watch job's repairs](../../scripts/factory/README.md#the-watch-jobs-rep
 The patch also accepts `"queueGate": { "waitLimitMinutes": 60, "maxCapacityWaitMinutes": 90 }` to override the queue gate's wait limit or capacity-wait excuse bound for the selected project.
 Set an individual `queueGate` field to `null` to restore its default, or set `"queueGate": null` to restore all queue gate defaults.
 The patch also accepts `"mainSafety": { "dueMinutes": 30, "dueLandings": 5, "revert": true }` to override the post-merge main safety-net cadence and automatic revert switch for the selected project.
+Set `"mainSafety": { "holdForFixes": false }` to keep automatic full CI on its normal cadence while fixes for a red full run await landing.
 Set an individual `mainSafety` field to `null` to restore its default, or set `"mainSafety": null` to restore all main safety-net defaults.
 A project can also supply defaults under `mainSafety` in `.factory/project.yml`.
 The patch also accepts `"sessions": { "retentionDays": 60 }`, the days an archived session of the project's team is kept before the opt-in session retention pass may delete it (an integer from 14 to 3650, default 30; see [Session retention](../../scripts/factory/README.md#session-retention)).

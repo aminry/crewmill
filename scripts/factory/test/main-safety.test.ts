@@ -133,6 +133,8 @@ function harness() {
   const tick = (
     releaseHold = (): string | null => null,
     options?: {
+      fixes?: Parameters<typeof mainSafetyTick>[0]['fixes'];
+      personCancelled?: (id: number) => boolean;
       settings?: MainSafetySettings;
       withRevert?: boolean;
       fullRunHold?: (head: string | undefined) => string | null;
@@ -142,6 +144,8 @@ function harness() {
       paths,
       now: new Date(now),
       github,
+      fixes: options?.fixes,
+      personCancelled: options?.personCancelled,
       settings: options?.settings,
       releaseHold,
       fullRunHold: options?.fullRunHold,
@@ -156,6 +160,7 @@ function harness() {
     options?: {
       settings?: MainSafetySettings;
       withRevert?: boolean;
+      fixes?: Parameters<typeof mainSafetyTick>[0]['fixes'];
     },
   ) => {
     now += minutes * 60_000;
@@ -520,6 +525,34 @@ describe('main CI safety net', () => {
     h.runs[0]!.status = 'completed';
     h.runs[0]!.conclusion = 'success';
     h.advance();
+    expect(h.github.startFull).toHaveBeenCalledOnce();
+  });
+
+  test('a person cancelling waits the configured period from completion even with enough landings', () => {
+    const h = harness();
+    h.runs.unshift({
+      ...completed(202, 1, 'cancelled', start - 3600000),
+      updated_at: new Date(start - 60000).toISOString(),
+    });
+    for (let i = 2; i <= 7; i++) h.add(i);
+    h.tick(() => null, { personCancelled: () => true });
+    expect(h.github.startFull).not.toHaveBeenCalled();
+    h.advance(30);
+    expect(h.github.startFull).toHaveBeenCalledOnce();
+  });
+
+  test('a hold survives cancellation and makes the safety net due on release without a landing', () => {
+    const h = harness();
+    h.runs.unshift(completed(202, 1, 'cancelled', start - 10000));
+    h.tick(() => null, {
+      fixes: () => ({
+        hold: { id: 201, until: start + 3600000, pulls: [91] },
+      }),
+    });
+    expect(h.github.startFull).not.toHaveBeenCalled();
+    expect(mainSafetyLine(h.paths.root, new Date(start))).toContain('#91');
+    h.runs.shift();
+    h.advance(4, { fixes: () => ({ due: true }) });
     expect(h.github.startFull).toHaveBeenCalledOnce();
   });
 

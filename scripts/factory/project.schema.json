@@ -66,6 +66,10 @@
           "minimum": 1,
           "maximum": 10080
         },
+        "holdForFixes": {
+          "type": "boolean",
+          "description": "Wait up to 12 hours after a failed full run for pending fixes. Defaults to true."
+        },
         "dueLandings": {
           "$ref": "#/$defs/positiveInteger"
         },

@@ -2310,7 +2310,7 @@ A watch message counts the route kind of each of its lines; a message sent with 
 ## Main CI safety net
 
 The routed watch starts full CI on the normal pool once `mainSafety.dueMinutes` (default 30) have passed since the latest full run was created with at least one landing after its SHA, or once `mainSafety.dueLandings` (default 5) landings of any kind have come after its SHA, whichever comes first.
-With no landing after the latest full run, no new run is dispatched.
+With no landing after the latest full run, the normal cadence waits for a landing.
 A green release `Full CI` dispatch on a `release/*` branch or a `release-*` tag can stand as the latest full run for its commit, so the safety net does not test that commit again, only when all of these hold (process review 2026-12-22 pm, recommendation 3):
 its commit is in the base's first-parent history at or after the newest commit a safety net tested, so an older commit that passes late outranks nothing;
 and it passed every lane the newest green safety net passed (job names without their shard suffix, from both whole job lists), since a release dispatch can skip a lane the safety net runs, such as a lane that runs only with an input of `product.ci.fullRunInputs`.
@@ -2318,7 +2318,14 @@ A red, cancelled or running release run counts nothing, an unreadable list or jo
 A due safety net waits while a release window is open (above), a release run (with a merge-freeze probe configured) or a nightly (`Nightly full CI`, dispatched or scheduled) is active on the configured CI workflow; a replay does not wait for a nightly.
 It also waits while a run of that workflow on the base, from a push or a dispatch, is queued or in progress for the commit it would test, so it never starts a second full run of the same commit.
 A project whose CI workflow on the base branch declares no `workflow_dispatch` trigger with the `mainSafetyNet` input and every input of `product.ci.fullRunInputs` has no safety net: its push CI is taken to run the whole suite, and the job makes no GitHub call.
-A project can set `mainSafety` (`dueMinutes`, `dueLandings`, `revert`) in `.factory/project.yml`, and the lead or owner can override those knobs through `crewmill config apply`.
+When every failed test of the latest red full run on the base has a pending fix, both automatic dispatchers wait up to 12 hours from completion for the fixes to land.
+The safety net continues attribution and reverts during the wait.
+The factory reads closing directives on same-repository pull requests targeting the base and matches their issues to failing specs, including issues linked by trusted authors from the standing main health issue.
+A closed fix without a merge, incomplete evidence or an uncovered failure lets dispatch proceed.
+A held nightly counts for its day and the next full run consumes the wait.
+Set `mainSafety.holdForFixes` to false to disable this wait.
+After a person's cancellation the safety net waits `dueMinutes` from cancellation unless the pending fixes already call for a replacement.
+A project can set `mainSafety` (`dueMinutes`, `dueLandings`, `holdForFixes`, `revert`) in `.factory/project.yml`, and the lead or owner can override those knobs through `crewmill config apply`.
 A project can also declare `mainSafety.suiteRoots`: for each known suite (`worker`, `web`, `shared`, `program`, `helpers`, `smoke`, `stack`, `browser`, `e2e`), a list of repository-relative folders ending in `/` that its test files must sit under. A declared suite replaces that suite's default roots, and only `.factory/project.yml` sets them, not `config apply`.
 Any other name (lower case letters, digits and `-`, up to 40 characters, at most 30 suites in all) adds a suite of the project's own, such as the same tests replayed in a second environment, with roots checked the same way.
 Its entries in `MAIN_SAFETY_SPECS` and the replay report are read only for files under its roots, it has no browser projects (an entry naming one is refused), and main health counts its failures as unit failures.

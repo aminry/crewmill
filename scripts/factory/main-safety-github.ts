@@ -80,6 +80,8 @@ export function fullRunDispatchable(workflow: string): boolean {
 }
 
 export interface Run {
+  updated_at?: string;
+  run_attempt?: number;
   id: number;
   created_at: string;
   head_sha: string;

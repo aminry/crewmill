@@ -143,6 +143,9 @@ export function mainSafetySettings(config: ProjectFile): MainSafetySettings {
       config.mainSafety?.dueMinutes ?? DEFAULT_MAIN_SAFETY_DUE_MINUTES,
     dueLandings:
       config.mainSafety?.dueLandings ?? DEFAULT_MAIN_SAFETY_DUE_LANDINGS,
+    ...(config.mainSafety?.holdForFixes === undefined
+      ? {}
+      : { holdForFixes: config.mainSafety.holdForFixes }),
     revert: config.mainSafety?.revert ?? DEFAULT_MAIN_SAFETY_REVERT,
   };
 }
@@ -501,7 +504,12 @@ function queueGatePatch(value: unknown): Record<string, unknown> {
   return Object.fromEntries(entries);
 }
 
-const mainSafetyKeys = new Set(['dueMinutes', 'dueLandings', 'revert']);
+const mainSafetyKeys = new Set([
+  'dueMinutes',
+  'dueLandings',
+  'revert',
+  'holdForFixes',
+]);
 
 function mainSafetyPatch(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value))

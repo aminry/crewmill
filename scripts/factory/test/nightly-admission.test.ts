@@ -54,11 +54,63 @@ function harness() {
   }));
   const freeze = vi.fn<() => boolean | null>(() => false);
   const out = vi.fn();
-  const tick = () => nightlyAdmission({ root, now, run, project, freeze, out });
+  const tick = (fixes?: Parameters<typeof nightlyAdmission>[0]['fixes']) =>
+    nightlyAdmission({ root, now, run, project, freeze, out, fixes });
   const commands = (kind: string) =>
     run.mock.calls.filter(([, args]) => args[0] === kind);
   return { root, dispatches, schedules, now, run, freeze, out, tick, commands };
 }
+
+test('a safety net after expiry covers a nightly even when its first tick is late', () => {
+  const h = harness();
+  const at = first.getTime();
+  withHeavyRuns(h.root, (heavy) =>
+    heavy.fixes({ id: 201, until: at, pulls: [91] }),
+  );
+  withHeavyRuns(h.root, (heavy) => heavy.dispatched('safety-net', at));
+  h.now.setUTCMinutes(50);
+  h.tick(() => ({}));
+  expect(h.commands('workflow')).toEqual([]);
+});
+
+test('a held night is recorded through restart, suppresses the missing alert and accepts one safety net', () => {
+  const h = harness();
+  const at = first.getTime();
+  writeFileSync(
+    join(h.root, 'nightly-admission.json'),
+    JSON.stringify({ firstObserved: at - 48 * 3600000 }),
+  );
+  h.tick(() => ({
+    hold: { id: 201, pulls: [10, 11], until: at + 3600000 },
+  }));
+  expect(h.commands('workflow')).toEqual([]);
+  expect(
+    nightlyPriorityLines(h.root, h.now, [
+      'ACTION nightly-missing run:101 stale 2200',
+    ]),
+  ).toEqual([]);
+  withHeavyRuns(h.root, (heavy) => {
+    heavy.dispatched('safety-net', at + 60000);
+  });
+  h.now.setUTCMinutes(45);
+  h.tick(() => ({}));
+  expect(h.commands('workflow')).toEqual([]);
+});
+
+test('when the nightly sees the last landing first it sends one dispatch and holds back the safety net', () => {
+  const h = harness();
+  const at = first.getTime();
+  h.tick(() => ({ hold: { id: 201, until: at + 3600000, pulls: [12] } }));
+  h.now.setUTCMinutes(10);
+  h.tick(() => ({ due: true }));
+  expect(h.commands('workflow')).toHaveLength(1);
+  expect(
+    withHeavyRuns(h.root, (heavy) => heavy.hold('safety-net', h.now.getTime())),
+  ).toContain('nightly full CI');
+  h.now.setUTCMinutes(55);
+  h.tick(() => ({}));
+  expect(h.commands('workflow')).toHaveLength(1);
+});
 
 test('an open release window defers the nightly, and it dispatches once the tool removes the window', async () => {
   const { rmSync, utimesSync } = await import('node:fs');
