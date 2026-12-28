@@ -1,5 +1,6 @@
 import {
   FIX_WINDOW,
+  SKEW_MS,
   validHold,
   withHeavyRuns,
   type FixHold,
@@ -116,10 +117,16 @@ export function fullRunFixes(
   const red = ['failure', 'timed_out', 'startup_failure'].includes(
     latest?.conclusion ?? '',
   );
-  const pauseEnd = Date.parse(latest?.updated_at ?? '') + 30 * 60000;
-  const pause =
-    red && pauseEnd > at && pauseEnd <= at + 1800000 ? pauseEnd : undefined;
+  const finished = Date.parse(latest?.updated_at ?? '');
   return withHeavyRuns(root, (heavy) => {
+    const saved = heavy.record.redUntil;
+    const deadline =
+      runs === null
+        ? saved
+        : red && finished <= at + SKEW_MS
+          ? finished + 30 * 60_000
+          : undefined;
+    const pause = deadline && deadline > at ? deadline : undefined;
     heavy.record.redUntil = pause;
     const old = heavy.record.fixHold;
     if (!old) return { pause };
@@ -141,7 +148,10 @@ export function fullRunFixes(
       }
       if (!next.released) return { hold: next };
     }
-    return { due: next.landed, pause };
+    // The lead already used the naming window for this failure.
+    if (pause && since >= pause - 30 * 60_000)
+      heavy.record.redUntil = undefined;
+    return { due: next.landed, pause: heavy.record.redUntil };
   });
 }
 

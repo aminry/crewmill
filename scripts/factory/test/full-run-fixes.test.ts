@@ -74,7 +74,7 @@ function setup() {
   });
   const hold = (ids = [1, 2, 3], at = now, reason = 'waiting for reviewers') =>
     changeHold(root, at, run, project, { pulls: ids, reason });
-  const decide = (at = now, runs: CIRun[] = []) =>
+  const decide = (at = now, runs: CIRun[] | null = []) =>
     fullRunFixes(root, at, run, project, runs);
   const read = () => fixState(root).fixHold;
   return { root, run, pulls, hold, decide, read };
@@ -333,4 +333,52 @@ test('status can read a registered project before its first installation tick', 
   const missing = join(testTempDir('status-'), 'new');
   expect(mainSafetyLine(missing)).toContain('no safety-net run recorded');
   expect(existsSync(missing)).toBe(false);
+});
+
+test('a red run can finish during the tick and a failed read retains only its original deadline', () => {
+  const h = setup();
+  const failed = { ...red, updated_at: new Date(now + 1).toISOString() };
+  const deadline = now + 1 + 30 * 60_000;
+  expect(h.decide(now, [failed]).pause).toBe(deadline);
+  expect(h.decide(now + 5000, null).pause).toBe(deadline);
+  expect(h.decide(deadline - 1, null).pause).toBe(deadline);
+  expect(h.decide(deadline, null).pause).toBeUndefined();
+  expect(
+    h.decide(now, [
+      { ...failed, updated_at: new Date(now + 3600000).toISOString() },
+    ]).pause,
+  ).toBeUndefined();
+});
+test.each(['landing', 'release'])(
+  '%s ends the naming window for the earlier failure',
+  (kind) => {
+    const h = setup();
+    expect(h.decide(now, [red]).pause).toBeDefined();
+    h.hold([1]);
+    if (kind === 'landing') h.pulls.p1!.state = 'MERGED';
+    else changeHold(h.root, now + 60000, h.run, project);
+    const decision = h.decide(now + 60000, [red]);
+    expect(decision.pause).toBeUndefined();
+    expect(Boolean(decision.due)).toBe(kind === 'landing');
+    expect(fixState(h.root).redUntil).toBeUndefined();
+    expect(h.decide(now + 120000, null).pause).toBeUndefined();
+  },
+);
+test('a red that finishes during the named wait keeps its own pause after the last landing', () => {
+  const h = setup();
+  h.hold([1]);
+  h.pulls.p1!.state = 'MERGED';
+  const later = { ...red, updated_at: new Date(now + 5000).toISOString() };
+  expect(h.decide(now + 60000, [later]).pause).toBe(now + 5000 + 30 * 60000);
+});
+test('status reads the previous atomic snapshot during admission and leaves damage for the writer to report once', () => {
+  const h = setup();
+  h.hold([9]);
+  const file = join(h.root, 'heavy-runs.json');
+  withHeavyRuns(h.root, () =>
+    expect(mainSafetyLine(h.root, new Date(now))).toContain('#9'),
+  );
+  writeFileSync(file, '{');
+  expect(mainSafetyLine(h.root, new Date(now))).not.toContain('#9');
+  expect(readFileSync(file, 'utf8')).toBe('{');
 });

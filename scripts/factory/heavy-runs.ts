@@ -120,11 +120,8 @@ function read(path: string, bad: () => void = () => {}): Ledger {
 const recent = (at: number | undefined, now: number, window: number) =>
   at !== undefined && now - at < window && at - now <= SKEW_MS;
 
-// Status can cover a registered project before its home has been created.
-export function fixState(root: string): Ledger {
-  if (!existsSync(join(root, FILE))) return { dispatched: {}, waiting: {} };
-  return withHeavyRuns(root, (heavy) => heavy.record);
-}
+// Status can read the last atomic snapshot without waiting behind GitHub.
+export const fixState = (root: string) => read(join(root, FILE));
 export interface HeavyRuns {
   readonly record: Ledger;
   /** A new base run or a confirmed dispatch consumes the current wait. */
