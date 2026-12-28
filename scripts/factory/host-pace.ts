@@ -40,11 +40,29 @@ export interface PaceSample {
   wall: number;
   cpu: number;
   counters?: HostCounters;
+  residents?: ReturnType<typeof largestResidents>;
   starts?: Partial<Record<'true' | 'git', { at: number; ms: number }>>;
   stalled?: Partial<Record<'true' | 'git', { at: number; ms: number }>>;
 }
 
-// Only numeric counters and the OS pressure level leave the sampler.
+export function largestResidents(rows: string) {
+  // macOS ps ucomm is the short command name, never the argument vector.
+  const totals = new Map<
+    string,
+    { name: string; count: number; rssKiB: number }
+  >();
+  for (const row of rows.split('\n')) {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(row);
+    if (!match) continue;
+    const name = match[2]!.trim();
+    const group = totals.get(name) ?? { name, count: 0, rssKiB: 0 };
+    group.count++;
+    group.rssKiB += Number(match[1]);
+    totals.set(name, group);
+  }
+  return [...totals.values()].sort((a, b) => b.rssKiB - a.rssKiB).slice(0, 5);
+}
+
 // Disk time on macOS counts concurrent requests separately. Linux iowait
 // is CPU time spent waiting for I/O, so keep the units distinct.
 interface HostCounters {
@@ -144,6 +162,20 @@ export function hostEvidence(
   };
 }
 
+// The retained normal runs peaked at 63 ms (median git) and 24 ms (true).
+// Both critical runs crossed one second. Normal runs can too (issue 736).
+export function memoryStarvation(host: ReturnType<typeof hostEvidence>) {
+  if (!host.pressure.includes('critical')) return;
+  const ms = Math.max(
+    host.processStarts.git?.ms ?? 0,
+    host.processStarts.true?.ms ?? 0,
+  );
+  if (ms < 1000) return;
+  const swap =
+    host.swapOut === null ? '' : `, ${host.swapOut} bytes swapped out`;
+  return `critical memory pressure, ${Math.round(ms)} ms process start${swap}`;
+}
+
 function summarizeCounters(
   samples: readonly PaceSample[],
   stretch?: PaceStretch,
@@ -239,6 +271,14 @@ export function parsePace(text: string, stoppedAt = Date.now()): PaceSample[] {
         const ms = Number(start[3]);
         const readings = start[4] ? stalled : peaks;
         if (ms > (readings[command]?.ms ?? -1)) readings[command] = { at, ms };
+      }
+      continue;
+    }
+    if (line.startsWith('residents ') && samples.length) {
+      try {
+        samples.at(-1)!.residents = JSON.parse(line.slice('residents '.length));
+      } catch {
+        // A partial snapshot leaves the counters intact.
       }
       continue;
     }
@@ -486,6 +526,7 @@ if (isEntryPoint(import.meta.url)) {
     probe();
     setInterval(probe, PACE_INTERVAL_MS);
   } else {
+    let captured = false;
     const tick = () => {
       // Orphaned or past its time: nothing reads it any more.
       if (process.ppid !== parent || Date.now() > end) process.exit(0);
@@ -501,6 +542,22 @@ if (isEntryPoint(import.meta.url)) {
           JSON.stringify(counters) +
           '\n',
       );
+      if (!captured && counters.pressure === 'critical') {
+        captured = true;
+        try {
+          const rows = execFileSync('/bin/ps', ['-A', '-o', 'rss=,ucomm='], {
+            encoding: 'utf8',
+            timeout: 2000,
+            stdio: ['ignore', 'pipe', 'ignore'],
+          });
+          appendFileSync(
+            file,
+            'residents ' + JSON.stringify(largestResidents(rows)) + '\n',
+          );
+        } catch {
+          // Keep sampling even when the host cannot start ps.
+        }
+      }
       const overhead = performance.now() - began;
       setTimeout(tick, Math.max(0, PACE_INTERVAL_MS - overhead));
     };

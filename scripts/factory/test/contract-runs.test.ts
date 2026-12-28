@@ -15,6 +15,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { parse } from 'yaml';
+import { hostReadings } from '../host-readings.ts';
 import {
   contractDue,
   reserveContract,
@@ -1482,6 +1483,59 @@ describe('a pass', () => {
     expect(testRuns()).toEqual([]);
   });
 
+  test('critical pressure and slow launches rerun a failed suite at 2.3x and keep process names private', () => {
+    switchOn();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.testCode = 1;
+    const samples = paced(2.3);
+    const at = samples[0]!.at;
+    samples[0]!.starts = { git: { at, ms: 5108.6 }, true: { at, ms: 1961.1 } };
+    samples[0]!.counters = { pressure: 'normal', swapOut: 0 };
+    samples[1]!.counters = { pressure: 'warning', swapOut: 0 };
+    samples[2]!.counters = { pressure: 'critical', swapOut: 61086990336 };
+    samples[2]!.residents = [
+      { name: 'example-worker', count: 4, rssKiB: 1024 },
+    ];
+    world.pace = samples;
+    const retry = pass().lines.join(' ');
+    expect(retry).toContain('critical memory pressure');
+    expect(retry).toContain('61086990336 bytes swapped out');
+    expect(readContractState(root).runs![0]).toMatchObject({
+      starved: true,
+      slowest: 2.3,
+    });
+    expect(runLogs().join('')).toContain('example-worker');
+    expect(JSON.stringify(readContractState(root))).not.toContain(
+      'example-worker',
+    );
+    pass();
+    pass();
+    expect(testRuns()).toHaveLength(STARVED_RERUNS + 1);
+    expect(
+      readContractState(root).heads[HEAD]!.results['Contract: project 1']!
+        .reason,
+    ).toContain('critical memory pressure');
+  });
+
+  test('normal pressure with slow launches still judges a test failure immediately', () => {
+    switchOn();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.testCode = 1;
+    world.pace = paced(2);
+    const first = world.pace[0]!;
+    first.counters = { pressure: 'normal', swapOut: 0 };
+    first.starts = {
+      git: { at: first.at, ms: 1543 },
+      true: { at: first.at, ms: 1071.2 },
+    };
+    pass();
+    expect(
+      readContractState(root).heads[HEAD]!.results['Contract: project 1'],
+    ).toMatchObject({ state: 'failed', reason: 'the contract tests failed' });
+  });
+
   test('a suite that fails on a host that ran it at its own pace, or only twice as slow, is judged at once', () => {
     for (const slowdown of [1, 2]) {
       root = testTempDir('contract-runs-');
@@ -1614,6 +1668,9 @@ describe('a pass', () => {
         targets: against,
         write: true,
         now: () => new Date(clock),
+        sleep: (ms) => {
+          clock += ms;
+        },
         out: (line) => lines.push(line),
         buildEnv: (dir) => contractBuildEnv(dir, scratch, { PATH: '/bin' }),
         pace: () => () => world.pace ?? [],
@@ -1967,6 +2024,67 @@ describe('a pass', () => {
       queuePass();
       expect(runs).toHaveLength(1);
       expect(resultOf(30)).toMatchObject({ state: 'passed' });
+    });
+
+    test('the queue waits once through warning and critical pressure and starts when the reading disappears', () => {
+      switchOn();
+      world.pulls = drafts(1);
+      host(MINUTE, () => 0);
+      const reading = { cpu: 0, memory: 50, free: 50 };
+      vi.mocked(hostReadings)
+        .mockReturnValueOnce({ ...reading, pressure: 'warning' })
+        .mockReturnValueOnce({ ...reading, pressure: 'critical' });
+      const start = clock;
+      expect(
+        queuePass().filter((line) => line.includes('memory pressure')),
+      ).toHaveLength(1);
+      expect(runs[0]!.from).toBe(start + 10000);
+    });
+
+    test('a first run has a two minute cap even with ample queue time', () => {
+      switchOn();
+      world.pulls = drafts(1);
+      host(MINUTE, () => 0);
+      const start = clock;
+      for (let poll = 0; poll <= 24; poll++)
+        vi.mocked(hostReadings).mockReturnValueOnce({
+          cpu: 0,
+          memory: 50,
+          free: 50,
+          pressure: 'warning',
+        });
+      queuePass();
+      expect(clock).toBe(start + 2 * MINUTE);
+      expect(runs).toEqual([]);
+      expect(resultOf(30)).toMatchObject({
+        state: 'failed',
+        reason: expect.stringContaining('memory pressure'),
+      });
+    });
+
+    test('persistent pressure consumes only the remaining queue slack and posts a failure', () => {
+      switchOn();
+      world.pulls = drafts(1);
+      host(10 * MINUTE, () => 1);
+      planned(OPENED, { ms: 10 * MINUTE });
+      clock = deadlineOf(30) - QUEUE_TIMEOUT_MARGIN_MS - 10 * MINUTE - 2000;
+      const start = clock;
+      const reader = vi.mocked(hostReadings);
+      reader.mockReturnValue({
+        cpu: 0,
+        memory: 50,
+        free: 50,
+        pressure: 'critical',
+      });
+      try {
+        queuePass();
+        expect(clock).toBe(start + 2000);
+        expect(runs).toEqual([]);
+        expect(judgedAt.get(30)).toBeLessThan(deadlineOf(30));
+        expect(resultOf(30)!.reason).toContain('memory pressure');
+      } finally {
+        reader.mockReturnValue({ cpu: 0, memory: 50, free: 50 });
+      }
     });
 
     test('a rerun waits for its turn no longer than the time it has left, then is judged on its starved run', () => {

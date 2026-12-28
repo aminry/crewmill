@@ -147,6 +147,12 @@ It summarizes pressure and I/O across testing and separately for sampling interv
 On macOS it records bytes swapped in and out and the highest interval mean disk service time in milliseconds from block storage counters.
 On Linux it records memory stall percentages over ten seconds, pages swapped in and out and the highest interval percentage of CPU time in I/O wait.
 A null counter means there was no usable pair of readings.
+Critical macOS memory pressure and a completed launch taking at least one second during the same test run also count as starvation.
+The launch threshold caught both critical runs in issue 736 (5,109 and 1,527 ms for git) while the median peak across 123 normal runs was 63 ms for git and 24 ms for true.
+The first critical sample also records the five largest groups by resident memory in the private log, with short command name, count and total KiB.
+Before checkout and again before tests, warning or critical macOS pressure holds a suite for up to two minutes in total.
+If pressure persists, the check fails with that reason.
+The queue limits this wait to its remaining slack, using five minutes for an unmeasured suite and the last measured duration for a starvation rerun.
 The update field records publication of an app during the attempt or in the preceding ten minutes when the installation link is available.
 A retry names the earlier log in `rerunOf` and records the cause in `rerunKind` (starvation or a project branch move).
 `crewmill status` counts approved heads and queue drafts waiting for suites since first seen eligible, names the longest wait, and counts actual starvation retries in the retained history.

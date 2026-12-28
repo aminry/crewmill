@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test, vi } from 'vitest';
 import {
+  largestResidents,
+  memoryStarvation,
   hostCounters,
   hostEvidence,
   measureSlice,
@@ -592,4 +594,32 @@ test('the slow slice uses its preceding counter reading and excludes later activ
       hostEvidence(readings, { from, to, slowdown: 60 }).duringSlowest,
     ).toMatchObject({ swapOut: 20, diskWaitMs: 5 });
   }
+});
+
+test('only completed slow probes under critical pressure qualify, even without swap counters', () => {
+  const samples = steady(5, 2.3);
+  samples[0]!.counters = { pressure: 'critical' };
+  samples[0]!.starts = { true: { at: START, ms: 999 } };
+  expect(memoryStarvation(hostEvidence(samples, null))).toBeUndefined();
+  samples[0]!.starts.true!.ms = 1000;
+  expect(memoryStarvation(hostEvidence(samples, null))).toContain(
+    'memory pressure',
+  );
+  for (const pressure of ['warning', '1.20', undefined]) {
+    samples[0]!.counters = { pressure };
+    expect(memoryStarvation(hostEvidence(samples, null))).toBeUndefined();
+  }
+});
+
+test('the private memory snapshot groups short names by total resident size', () => {
+  const top = largestResidents('  200 worker\n 350 editor\n 200 worker\n');
+  expect(top).toEqual([
+    { name: 'worker', count: 2, rssKiB: 400 },
+    { name: 'editor', count: 1, rssKiB: 350 },
+  ]);
+  const samples = parsePace(
+    '1000 300 300\nresidents ' + JSON.stringify(top) + '\n',
+  );
+  expect(samples[0]!.residents).toEqual(top);
+  expect(JSON.stringify(hostEvidence(samples, null))).not.toContain('worker');
 });

@@ -27,6 +27,7 @@ import {
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
+  pressureWait,
   suiteSteps,
   type SuiteOutcome,
   type SuiteStep,
@@ -287,6 +288,9 @@ async function runProject(
       ? { ...result, code: interrupted(), stdout: '' }
       : result;
   };
+  const wait = pressureWait(dir, deps.out);
+  const blocked = wait();
+  if (blocked) return { state: 'failed', reason: blocked };
   const factory = join(dir, 'factory');
   const product = join(dir, 'product');
   if (
@@ -369,6 +373,7 @@ async function runProject(
   await drainSignals();
   if (interrupted()) return { state: 'failed', reason: 'interrupted' };
   const steps = suiteSteps({
+    wait,
     dir,
     factory,
     product,
