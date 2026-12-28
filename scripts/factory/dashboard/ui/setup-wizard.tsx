@@ -173,6 +173,8 @@ export function SetupWizard({
   const [preview, show] = useState<{
     step: SetupStepData;
     read: SetupPlanRead;
+    reviewing: boolean;
+    through?: number;
   } | null>(null);
   const [pending, setPending] = useState(false);
   const [error, fail] = useState<(Preview & { error: string }) | null>(null);
@@ -180,21 +182,23 @@ export function SetupWizard({
   const steps = read.steps;
   const current = steps[index];
   const locked = busy || pending;
-  const shown =
+  const detection =
     preview?.read === read && preview.step.id === current?.id
-      ? preview.step
+      ? preview
       : undefined;
+  const shown = detection?.step;
   const step = shown ?? current;
-  // The first read, like a partial preview, can contain saved conditional
-  // answers. After a settled edit, only detection knows which fields follow.
+  // Returning to edit keeps the questions from the latest detection. Only
+  // an edit to a settled answer invalidates the questions that follow it.
   const detected = step?.questions ?? [];
-  const gate =
-    !step || shown
-      ? -1
-      : detected.findIndex(
-          (q) => !q.open && drafts[step.id]?.[q.id] !== undefined,
-        );
+  const gate = detection
+    ? (detection.through ?? -1)
+    : detected.findIndex(
+        (q) => !q.open && current && drafts[current.id]?.[q.id] !== undefined,
+      );
   const questions = gate < 0 ? detected : detected.slice(0, gate + 1);
+  const ready = !!detection?.reviewing;
+  const redetecting = detection?.through !== undefined;
   const applied = (s: SetupStepData) =>
     s.apply?.result?.outcome === 'applied' &&
     // A run-only answer reopens after verification, including a dry verify.
@@ -227,8 +231,9 @@ export function SetupWizard({
   }, [read, busy]);
   const installation = steps.find((s) => s.id === 'installation');
   useLayoutEffect(() => {
-    heading.current?.focus();
-  }, [index, shown]);
+    // Trimming follow-ups must keep focus in the field being typed.
+    if (!redetecting) heading.current?.focus();
+  }, [index, shown, ready, redetecting]);
   function go(to: number) {
     show(null);
     fail(null);
@@ -266,17 +271,25 @@ export function SetupWizard({
         });
         return;
       }
-      // Only user edits survive Back. Re-evaluate suggestions after detection.
+      // A successful detection replaces the old question list and offer.
       clearNote(step.id);
-      show({ step: data.step, read });
+      const result = data.step;
+      show({
+        step: result,
+        read,
+        reviewing:
+          result.changes !== null && !result.questions.some((q) => q.open),
+      });
     } catch {
       fail({ error: 'Dashboard unavailable. Reconnect and preview again.' });
     } finally {
       setPending(false);
     }
   }
-  const ready =
-    shown && shown.changes !== null && !shown.questions.some((q) => q.open);
+  function editAnswers() {
+    if (detection) show({ ...detection, reviewing: false });
+    fail(null);
+  }
   const terminal = questions.some((q) => q.secret && q.open);
   const confirmed = !!current && applied(current) && !shown;
   function refresh() {
@@ -291,7 +304,7 @@ export function SetupWizard({
       onKeyDown={(e) => {
         if (e.key === 'Escape' && !locked) {
           e.stopPropagation();
-          if (ready) show(null);
+          if (ready) editAnswers();
           else if (index < 0) close();
           else go(index - 1);
         }
@@ -378,9 +391,14 @@ export function SetupWizard({
                           fail(null);
                           const edits = { ...drafts[step.id], [q.id]: value };
                           if (!q.open) {
-                            show(null);
-                            // Discard explicit edits from the previous branch too.
-                            for (const later of questions.slice(position + 1))
+                            show({
+                              read,
+                              step,
+                              reviewing: false,
+                              through: position,
+                            });
+                            // Prune against the full detection, including hidden edits.
+                            for (const later of detected.slice(position + 1))
                               delete edits[later.id];
                           }
                           save({ ...drafts, [step.id]: edits });
@@ -450,12 +468,15 @@ export function SetupWizard({
                 : null}
           </p>
         )}
-        {shown && !ready && (
-          <p role="status">
-            Detection found more questions. Answer them and check this step
-            again.
-          </p>
-        )}
+        {shown &&
+          !ready &&
+          shown.questions.some((q) => q.open) &&
+          !redetecting && (
+            <p role="status">
+              Detection found more questions. Answer them and check this step
+              again.
+            </p>
+          )}
         {error && (
           <p role="alert">
             {error.error}{' '}
@@ -481,10 +502,8 @@ export function SetupWizard({
           <button
             disabled={locked}
             onClick={() => {
-              if (ready) {
-                show(null);
-                fail(null);
-              } else if (index < 0) close();
+              if (ready) editAnswers();
+              else if (index < 0) close();
               else go(index - 1);
             }}
           >

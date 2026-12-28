@@ -1375,6 +1375,14 @@ async function applyPages() {
       ],
     },
   );
+  // A settled field shared by both provider presets follows the routing
+  // choice, before the custom-only name. The owner can edit both in one run.
+  labels.questions.push({
+    id: 'region',
+    kind: 'text',
+    prompt: 'Region',
+    open: false,
+  });
   const savedName = {
     id: 'provider.name',
     kind: 'text',
@@ -1398,6 +1406,7 @@ async function applyPages() {
               answers: {
                 ...wizardPlan.answers,
                 provider: 'custom',
+                region: 'saved-region',
                 [savedName.id]: 'stored-name',
               },
               steps: [
@@ -1426,39 +1435,15 @@ async function applyPages() {
     const apply = new SetupApply({
       preview: async (draft) => {
         const answers = draft?.answers;
-        if (answers?.provider === 'custom') {
-          return {
-            code: 0,
-            stdout: JSON.stringify({
-              ...wizardPlan,
-              answers,
-              steps: [
-                {
-                  ...labels,
-                  changes: null,
-                  previews: null,
-                  digest: null,
-                  questions: [
-                    ...labels.questions
-                      .filter((q) => !q.secret)
-                      .map((q) => ({ ...q, open: false })),
-                    {
-                      ...savedName,
-                      open: true,
-                      suggestion: 'custom-name',
-                    },
-                  ],
-                },
-              ],
-            }),
-            stderr: '',
-          };
-        }
+        // Detect with the saved region when a provider edit omitted it.
+        // The custom route can need another question before it settles.
+        const custom = answers?.provider === 'custom';
+        const needsName = custom && answers.region !== 'second-region';
         if (
           Object.hasOwn(answers ?? {}, 'provider.name') ||
           answers?.host !== 'runner' ||
           answers.taskRunner !== false ||
-          answers.provider !== 'local' ||
+          (!custom && answers.provider !== 'local') ||
           JSON.stringify(answers['github.labels']) !== '[]' ||
           Object.hasOwn(answers, 'token')
         )
@@ -1467,17 +1452,26 @@ async function applyPages() {
             stdout: '',
             stderr: 'setup: question host (github-settings): invalid',
           };
+        const settled = labels.questions
+          .filter((q) => !q.secret)
+          .map((q) => ({ ...q, open: false }));
         return {
           code: 0,
           stdout: JSON.stringify({
             ...wizardPlan,
-            answers,
+            answers: { region: 'saved-region', ...answers },
             steps: [
               {
                 ...labels,
-                questions: labels.questions
-                  .filter((q) => !q.secret)
-                  .map((q) => ({ ...q, open: false })),
+                questions: needsName
+                  ? [
+                      ...settled,
+                      { ...savedName, open: true, suggestion: 'custom-name' },
+                    ]
+                  : settled,
+                ...(needsName
+                  ? { changes: null, previews: null, digest: null }
+                  : {}),
               },
             ],
           }),
@@ -1678,9 +1672,10 @@ async function applyPages() {
             .catch(() => {
               throw new Error('Missing terminal prompt');
             });
-          if ((await card.locator('input').count()) !== 4)
+          if ((await card.locator('input').count()) !== 5)
             throw new Error('Secret in browser');
           const host = card.getByLabel('Host name');
+          const region = card.getByLabel('Region', { exact: true });
           const customName = card.getByLabel('Custom name');
           if ((await customName.inputValue()) !== 'stored-name')
             throw new Error('Missing stored provider answer');
@@ -1727,6 +1722,37 @@ async function applyPages() {
           await click('Preview');
           await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
           await click('Back');
+          // A ready detection can settle an untouched saved field. Editing it
+          // still requires a fresh offer for both edits before the first Apply.
+          await region.waitFor({ timeout: 3000 }).catch(() => {
+            throw new Error('Back hid the second saved field');
+          });
+          if ((await region.inputValue()) !== 'saved-region')
+            throw new Error('Second saved answer lost');
+          await region.fill('');
+          await page.keyboard.type('first-region');
+          if (
+            !(await region.evaluate(
+              (input) => input === document.activeElement,
+            ))
+          )
+            throw new Error('Editing a saved field moved focus');
+          const pairRequest = page.waitForRequest(
+            (r) => r.url().includes('/api/setup/preview'),
+            { timeout: 5000 },
+          );
+          await click('Preview');
+          const pair = (await pairRequest).postDataJSON().answers;
+          if (
+            pair.provider !== 'local' ||
+            pair.region !== 'first-region' ||
+            Object.hasOwn(pair, 'provider.name')
+          )
+            throw new Error('Saved choices did not preview together');
+          await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
+          await card.locator('h2').press('Escape');
+          if ((await region.inputValue()) !== 'first-region')
+            throw new Error('Escape lost the second edit');
           await card.getByLabel('Provider').selectOption('custom');
           // Hold detection at the request boundary until the form is locked.
           let release!: () => void;
@@ -1758,6 +1784,19 @@ async function applyPages() {
             release();
           }
           await customName.waitFor({ timeout: 5000 });
+          await customName.fill('old-branch');
+          await region.fill('');
+          await page.keyboard.type('second-region');
+          if (
+            (await region.inputValue()) !== 'second-region' ||
+            (await customName.count())
+          )
+            throw new Error(
+              'Editing a partial detection lost the edited field or kept the following field',
+            );
+          await click('Preview');
+          await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
+          await click('Back');
           await card.getByLabel('Provider').selectOption('local');
           if (await card.getByLabel('Custom name').count())
             throw new Error('Editing the provider left its hidden question');
