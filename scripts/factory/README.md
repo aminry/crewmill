@@ -1724,7 +1724,7 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
   Its rehearsal supplies an image ID directly to the request handler on an isolated machine.
   Each session keeps a stopped container between turns and a linked checkout with its own private common Git directory.
   The relay forwards into `forward/relay.sock` so reconnecting can replace the socket without exposing the runner home.
-  The image must supply Codex and the relay clients on its own PATH, and a writable `/home/worker` for the unprivileged runner UID.
+  The image must supply Codex and the relay clients on its own PATH, and a writable `/opt/worker` for the unprivileged runner UID.
   Retiring a worktree also requires its head to match its branch on origin.
 - The runner daemon writes the clients into `<runner home>/bin/` (`crewmill`, `crewmill-task`, `gh`) when it starts, and puts that folder first on every turn's `PATH` with `CREWMILL_RELAY_SOCKET`.
   A client exits `75` with `relay unavailable: nothing was sent` when it has no token or socket, or the relay does not answer within 60 seconds; `76` with `outcome unknown` when the connection drops after it sent the request, which it never sends again; `77` when the relay or the client's own check refuses it, with the reason; and otherwise with the command's own code (`124` after the time limit).

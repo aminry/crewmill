@@ -220,7 +220,7 @@ export function prepareContainer(
     CREWMILL_RELAY_TOKEN: token,
   };
   const variables: Record<string, string> = {
-    HOME: '/home/worker',
+    HOME: '/opt/worker',
     PATH: '/usr/local/bin:/usr/bin:/bin',
     CREWMILL_RELAY_SOCKET: join(relay, 'relay.sock'),
     FACTORY_SCRATCH: scratch,
