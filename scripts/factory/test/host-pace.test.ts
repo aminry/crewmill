@@ -601,6 +601,8 @@ test('only completed slow probes under critical pressure qualify, even without s
   samples[0]!.counters = { pressure: 'critical' };
   samples[0]!.starts = { true: { at: START, ms: 999 } };
   expect(memoryStarvation(hostEvidence(samples, null))).toBeUndefined();
+  samples[0]!.stalled = { git: { at: START, ms: 30000 } };
+  expect(memoryStarvation(hostEvidence(samples, null))).toBeUndefined();
   samples[0]!.starts.true!.ms = 1000;
   expect(memoryStarvation(hostEvidence(samples, null))).toContain(
     'memory pressure',
@@ -622,4 +624,21 @@ test('the private memory snapshot groups short names by total resident size', ()
   );
   expect(samples[0]!.residents).toEqual(top);
   expect(JSON.stringify(hostEvidence(samples, null))).not.toContain('worker');
+});
+
+test('a truncated private line leaves the five largest resident groups intact', () => {
+  const top = largestResidents(
+    '1 one\n3 three\n2 two\n6 six\n4 four\n5 five\n',
+  );
+  expect(top.map((group) => group.name)).toEqual([
+    'six',
+    'five',
+    'four',
+    'three',
+    'two',
+  ]);
+  const samples = parsePace(
+    '1000 300 300\nresidents ' + JSON.stringify(top) + '\nresidents [{',
+  );
+  expect(samples[0]!.residents).toEqual(top);
 });

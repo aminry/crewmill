@@ -401,6 +401,11 @@ const pass = (
     now: () => new Date(world.now ?? '2026-12-23T11:00:00Z'),
     out: (line) => lines.push(line),
     buildEnv: (dir) => contractBuildEnv(dir, scratch, { PATH: '/bin' }),
+    sleep: (ms) => {
+      world.now = new Date(
+        Date.parse(world.now ?? '2026-12-23T11:00:00Z') + ms,
+      ).toISOString();
+    },
     pace: () => () => world.pace ?? [],
     ...(world.approved ? { approved: world.approved } : {}),
     ...(notifyLead ? { notifyLead } : {}),
@@ -1483,6 +1488,40 @@ describe('a pass', () => {
     expect(testRuns()).toEqual([]);
   });
 
+  test.each([false, true])(
+    'pending checks on main and pulls recover after a pressure hold (after installs: %s)',
+    (afterInstall) => {
+      switchOn();
+      world.pulls = [pull()];
+      const reader = vi.mocked(hostReadings);
+      const normal = { cpu: 0, memory: 50, free: 50 };
+      if (afterInstall) reader.mockReturnValueOnce(normal);
+      reader.mockReturnValue({ ...normal, pressure: 'critical' });
+      try {
+        pass();
+        expect(testRuns()).toEqual([]);
+        expect(world.calls.some(({ command }) => command === 'pnpm')).toBe(
+          afterInstall,
+        );
+        expect(readContractState(root).runs ?? []).toEqual([]);
+        for (const head of [MAIN, HEAD]) {
+          expect(readContractState(root).heads[head]?.results ?? {}).toEqual(
+            {},
+          );
+        }
+        expect(
+          statuses()
+            .map((call) => call.args.join(' '))
+            .join(' '),
+        ).not.toContain('state=failure');
+      } finally {
+        reader.mockReturnValue(normal);
+      }
+      pass();
+      expect(testRuns()).toHaveLength(2);
+    },
+  );
+
   test('critical pressure and slow launches rerun a failed suite at 2.3x and keep process names private', () => {
     switchOn();
     world.baseUnlisted = true;
@@ -1511,6 +1550,12 @@ describe('a pass', () => {
     );
     pass();
     pass();
+    const attempts = readContractState(root).runs!;
+    expect(attempts[1]).toMatchObject({
+      rerunOf: attempts[0]!.log,
+      rerunKind: 'starved',
+    });
+    expect(JSON.stringify(statuses())).not.toContain('example-worker');
     expect(testRuns()).toHaveLength(STARVED_RERUNS + 1);
     expect(
       readContractState(root).heads[HEAD]!.results['Contract: project 1']!
@@ -2060,6 +2105,55 @@ describe('a pass', () => {
         state: 'failed',
         reason: expect.stringContaining('memory pressure'),
       });
+    });
+
+    test('checkout and test startup share one cap even when the probe itself stalls', () => {
+      switchOn();
+      world.pulls = drafts(1);
+      host(MINUTE, () => 0);
+      const normal = { cpu: 0, memory: 50, free: 50 };
+      const reader = vi.mocked(hostReadings);
+      const start = clock;
+      reader
+        .mockImplementationOnce(() => {
+          clock += 3000;
+          return { ...normal, pressure: 'warning' };
+        })
+        .mockReturnValueOnce(normal)
+        .mockReturnValue({ ...normal, pressure: 'critical' });
+      try {
+        const lines = queuePass();
+        expect(
+          lines.filter((line) => line.includes('waiting up to two minutes')),
+        ).toHaveLength(1);
+        expect(clock).toBe(start + 2 * MINUTE);
+        expect(world.calls.some((call) => call.args.includes('install'))).toBe(
+          true,
+        );
+        expect(runs).toEqual([]);
+        expect(readContractState(root, 'queue').runs ?? []).toEqual([]);
+        expect(resultOf(30)?.state).toBe('failed');
+      } finally {
+        reader.mockReturnValue(normal);
+      }
+    });
+
+    test('the draft behind caps the front pressure wait', () => {
+      switchOn();
+      world.pulls = drafts(2);
+      host(5 * MINUTE, () => 0);
+      clock = deadlineOf(31) - QUEUE_TIMEOUT_MARGIN_MS - 10 * MINUTE - 2000;
+      const start = clock;
+      const reading = { cpu: 0, memory: 50, free: 50, pressure: 'warning' };
+      vi.mocked(hostReadings)
+        .mockReturnValueOnce(reading)
+        .mockReturnValueOnce(reading);
+      queuePass();
+      expect(judgedAt.get(30)).toBe(start + 2000);
+      expect(runs.map((run) => run.draft)).toEqual([31]);
+      expect(runs[0]!.to).toBeLessThan(
+        deadlineOf(31) - QUEUE_TIMEOUT_MARGIN_MS,
+      );
     });
 
     test('persistent pressure consumes only the remaining queue slack and posts a failure', () => {

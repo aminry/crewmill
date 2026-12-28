@@ -25,6 +25,7 @@ import {
   rmSync,
   lstatSync,
 } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { basename, join } from 'node:path';
 import {
   pressureWait,
@@ -87,20 +88,19 @@ export async function contractLocal(deps: LocalRunDeps): Promise<number> {
   // Synchronous children defer signal callbacks until Node regains control.
   // Let the current step return before removing its working directory.
   let interrupted = 0;
-  const interrupt = () => {
-    interrupted = 130;
+  const stop = new AbortController();
+  const cancel = (code: number) => {
+    interrupted = code;
+    stop.abort();
   };
-  const terminate = () => {
-    interrupted = 143;
-  };
-  const hangup = () => {
-    interrupted = 129;
-  };
+  const interrupt = () => cancel(130);
+  const terminate = () => cancel(143);
+  const hangup = () => cancel(129);
   process.on('SIGHUP', hangup);
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', terminate);
   try {
-    const code = await runLocal(deps, () => interrupted);
+    const code = await runLocal(deps, () => interrupted, stop.signal);
     return interrupted || code;
   } finally {
     process.off('SIGHUP', hangup);
@@ -109,7 +109,11 @@ export async function contractLocal(deps: LocalRunDeps): Promise<number> {
   }
 }
 
-async function runLocal(deps: LocalRunDeps, interrupted: () => number) {
+async function runLocal(
+  deps: LocalRunDeps,
+  interrupted: () => number,
+  signal: AbortSignal,
+) {
   const { run, out, checkout } = deps;
   const resolved = run(
     'git',
@@ -160,6 +164,33 @@ async function runLocal(deps: LocalRunDeps, interrupted: () => number) {
     const dir = join(folder, `p${number}`);
     const log = join(folder, `p${number}.log`);
     const name = `${target.context} (${id})`;
+    const poll = pressureWait(deps.scratch, (reason) =>
+      out(
+        'contract local: waiting up to two minutes for ' + reason + ' to clear',
+      ),
+    );
+    const wait = async () => {
+      const steps = poll();
+      let tick = steps.next();
+      while (!tick.done) {
+        try {
+          await delay(tick.value, undefined, { signal });
+        } catch (error) {
+          if (!signal.aborted) throw error;
+        }
+        if (interrupted()) return 'interrupted';
+        tick = steps.next();
+      }
+      await drainSignals();
+      return interrupted() ? 'interrupted' : tick.value;
+    };
+    const blocked = await wait();
+    if (interrupted()) return interrupted();
+    if (blocked) {
+      out(name + ': ' + blocked);
+      failures++;
+      continue;
+    }
     const release = await waitForTurn(deps, interrupted);
     if (!release) {
       if (interrupted()) return interrupted();
@@ -195,6 +226,7 @@ async function runLocal(deps: LocalRunDeps, interrupted: () => number) {
         id,
         note,
         interrupted,
+        wait,
       );
       note(
         `result: ${outcome.state}${outcome.state === 'failed' ? ', ' + outcome.reason : ''}`,
@@ -263,6 +295,7 @@ async function runProject(
   id: string,
   note: (line: string) => void,
   interrupted: () => number,
+  wait: () => Promise<string | null>,
 ): Promise<SuiteOutcome> {
   const step: SuiteStep = (name, command, args, options) => {
     note(`$ ${name}`);
@@ -288,9 +321,6 @@ async function runProject(
       ? { ...result, code: interrupted(), stdout: '' }
       : result;
   };
-  const wait = pressureWait(dir, deps.out);
-  const blocked = wait();
-  if (blocked) return { state: 'failed', reason: blocked };
   const factory = join(dir, 'factory');
   const product = join(dir, 'product');
   if (
@@ -373,7 +403,6 @@ async function runProject(
   await drainSignals();
   if (interrupted()) return { state: 'failed', reason: 'interrupted' };
   const steps = suiteSteps({
-    wait,
     dir,
     factory,
     product,
@@ -383,6 +412,12 @@ async function runProject(
   });
   let next = steps.next();
   while (!next.done) {
+    if (next.value === 'pressure') {
+      const reason = await wait();
+      if (reason) return { state: 'failed', reason };
+      next = steps.next({ code: 0, stdout: '', stderr: '' });
+      continue;
+    }
     const result = step(...next.value);
     await drainSignals();
     if (interrupted()) {

@@ -16,8 +16,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import { describe, expect, test } from 'vitest';
-import { LOCAL_RUN_PREFIX } from '../contract-local.ts';
+import { describe, expect, test, vi } from 'vitest';
+import { hostReadings } from '../host-readings.ts';
+import {
+  contractLocal as runLocal,
+  LOCAL_RUN_PREFIX,
+} from '../contract-local.ts';
 import { QUEUE_NEXT_LOCK, TURN_LOCK } from '../contract-runs.ts';
 import { reserveContract } from '../contract-priority.ts';
 import { takeLock } from '../lock.ts';
@@ -279,6 +283,69 @@ const breakTheSuite = (w: World) => {
 // Each test chains real processes (the CLI, Git, Node, the stand-ins), so it
 // gets room past the suite's default on a busy host.
 describe('crewmill contract local', { timeout: 90_000 }, () => {
+  test.each([false, true])(
+    'SIGINT while waiting for memory stops before the next command and releases the turn (after install: %s)',
+    async (afterInstall) => {
+      const scratch = testTempDir('contract-local-stop-');
+      const calls: string[] = [];
+      const take = vi.fn();
+      const release = vi.fn();
+      take.mockReturnValue(release);
+      const normal = { cpu: 0, memory: 50, free: 50 };
+      const reader = vi.mocked(hostReadings);
+      if (afterInstall) reader.mockReturnValueOnce(normal);
+      reader.mockReturnValueOnce({ ...normal, pressure: 'critical' });
+      const sampler = vi.fn(() => () => []);
+      const lines: string[] = [];
+      const code = await runLocal({
+        scratch,
+        checkout: scratch,
+        ref: 'HEAD',
+        targets: [
+          {
+            id: 'demo',
+            target: {
+              context: 'Contract: project 1',
+              repo: 'owner/demo',
+              url: 'local',
+            },
+          },
+        ],
+        run: (command, args) => {
+          calls.push(command + ' ' + args.join(' '));
+          return { code: 0, stdout: '1'.repeat(40), stderr: '' };
+        },
+        out: (line) => {
+          lines.push(line);
+          if (line.includes('memory pressure'))
+            setImmediate(() => process.emit('SIGINT'));
+        },
+        err: () => {},
+        gitEnv: {},
+        buildEnv: () => ({}),
+        now: Date.now,
+        pace: sampler,
+        turn: { take, retryMs: 5, maxWaitMs: 5000, sleep: vi.fn() },
+      });
+      expect(code).toBe(130);
+      expect(
+        lines.filter((line) => line.startsWith('contract local: waiting')),
+      ).toHaveLength(1);
+      expect(take).toHaveBeenCalledTimes(afterInstall ? 1 : 0);
+      expect(release).toHaveBeenCalledTimes(afterInstall ? 1 : 0);
+      expect(
+        calls.filter((call) => call.startsWith('pnpm install')),
+      ).toHaveLength(afterInstall ? 2 : 0);
+      expect(calls.some((call) => call.includes('test:contract'))).toBe(false);
+      expect(sampler).not.toHaveBeenCalled();
+      expect(
+        runFolders(scratch)
+          .flatMap((folder) => readdirSync(folder))
+          .some((name) => /^p\d+$/.test(name)),
+      ).toBe(false);
+    },
+  );
+
   test('a passing suite prints a pass line with its log and leaves no clone', () => {
     const w = world();
     const factorySha = git(w.factory, 'rev-parse', 'HEAD');

@@ -1665,14 +1665,8 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           const starvedLog = record.lastStarved?.[target.context]?.result.log;
           const previous =
             starvedLog ?? record.projectReruns?.[target.context]?.log;
-          const wait = pressureWait(
-            deps.root,
-            deps.out,
-            () => slackOf(target.context, 5 * 60_000),
-            deps.sleep,
-          );
           outcome = runOne(
-            wait,
+            () => slackOf(target.context, 5 * 60_000),
             deps,
             item,
             target,
@@ -1929,39 +1923,34 @@ function testWindows(output: string) {
 // last measured duration for a rerun and five minutes per unmeasured suite.
 export function pressureWait(
   root: string,
-  out: (line: string) => void,
+  log: (reason: string) => void,
   slack: () => number = () => Infinity,
-  sleep = (ms: number) => {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  },
+  now = () => performance.now(),
 ) {
   let remaining = 120_000;
   let logged = false;
-  return () => {
+  return function* (): Generator<number, string | null> {
     for (;;) {
+      const start = now();
       const reason = memoryHold(hostReadings(root).pressure);
       if (!reason) return null;
       if (!logged) {
-        out(
-          'contract-runs: waiting up to two minutes for ' +
-            reason +
-            ' to clear',
-        );
+        log(reason);
         logged = true;
       }
-      const left = Math.min(remaining, slack());
-      if (left <= 0) return 'the suite could not start under ' + reason;
+      const probe = now() - start;
+      const left = Math.min(remaining - probe, slack());
+      if (!(left > 0)) return 'the suite could not start under ' + reason;
       const delay = Math.min(5000, left);
-      const start = performance.now();
-      sleep(delay);
-      remaining -= Math.max(delay, performance.now() - start);
+      yield delay;
+      remaining -= Math.max(probe + delay, now() - start);
     }
   };
 }
 
 /** Runs one project's suite on one head in a scratch folder of its own. */
 function runOne(
-  wait: () => string | null,
+  slack: () => number,
   deps: ContractRunDeps,
   item: WorkItem,
   target: ContractTarget,
@@ -2007,8 +1996,40 @@ function runOne(
         )
       : [];
   try {
+    const poll = pressureWait(
+      deps.root,
+      (reason) =>
+        deps.out(
+          'contract-runs: waiting up to two minutes for ' +
+            reason +
+            ' to clear',
+        ),
+      slack,
+      () => deps.now().getTime(),
+    );
+    const wait = () => {
+      const steps = poll();
+      let tick = steps.next();
+      while (!tick.done) {
+        if (deps.sleep) deps.sleep(tick.value);
+        else
+          Atomics.wait(
+            new Int32Array(new SharedArrayBuffer(4)),
+            0,
+            0,
+            tick.value,
+          );
+        tick = steps.next();
+      }
+      return tick.value;
+    };
+    const held = (reason: string): Outcome =>
+      finishLog({
+        state: item.kind === 'queue' ? 'failed' : 'waiting',
+        reason,
+      });
     const blocked = wait();
-    if (blocked) return finishLog({ state: 'failed', reason: blocked });
+    if (blocked) return held(blocked);
     const factory = join(dir, 'factory');
     const product = join(dir, 'product');
     // The factory merge tree: the pull request's head merged into the base.
@@ -2202,6 +2223,7 @@ function runOne(
         slowest = stretch?.slowdown ?? null;
       },
     });
+    if (suite.state === 'blocked') return held(suite.reason);
     measured({
       head: item.head,
       context: target.context,
@@ -2319,16 +2341,21 @@ export type SuiteOutcome =
 // signal handlers before it starts another child.
 export function runSuite(
   step: SuiteStep,
-  run: Parameters<typeof suiteSteps>[0],
-): SuiteOutcome {
+  run: Parameters<typeof suiteSteps>[0] & { wait: () => string | null },
+): SuiteOutcome | { state: 'blocked'; reason: string } {
   const steps = suiteSteps(run);
   let next = steps.next();
-  while (!next.done) next = steps.next(step(...next.value));
+  while (!next.done) {
+    if (next.value === 'pressure') {
+      const blocked = run.wait();
+      if (blocked) return { state: 'blocked', reason: blocked };
+      next = steps.next({ code: 0, stdout: '', stderr: '' });
+    } else next = steps.next(step(...next.value));
+  }
   return next.value;
 }
 
 export function* suiteSteps(run: {
-  wait?: () => string | null;
   dir: string;
   factory: string;
   product: string;
@@ -2347,7 +2374,7 @@ export function* suiteSteps(run: {
     evidence: ReturnType<typeof hostEvidence>,
     hostStarved: boolean,
   ) => void;
-}): Generator<Parameters<SuiteStep>, SuiteOutcome, RunResult> {
+}): Generator<Parameters<SuiteStep> | 'pressure', SuiteOutcome, RunResult> {
   const { dir, factory, product, env } = run;
   for (const folder of ['home', 'tmp'])
     mkdirSync(join(dir, folder), { recursive: true });
@@ -2382,8 +2409,8 @@ export function* suiteSteps(run: {
       ]).code
     )
       return failed('the dependencies cannot be installed');
-  const blocked = run.wait?.();
-  if (blocked) return failed(blocked);
+  // Both drivers check again here, after the installs and before the sampler.
+  yield 'pressure';
   // The tests bound chains of real processes by the clock: what the host
   // gave them decides whether a failure is the change's.
   const load = loadavg()[0]!;
