@@ -125,7 +125,7 @@ The factory's own check is a separate setting, `factory.gateCheck` (its name, ap
 A forged queue command waits until the check passes and then enters the queue, so what the check does not judge stays as open as it is today, held only by the merge job's audit on its next pass:
 
 - The window between a freeze (or the queue switched off) and the pass that refreshes the checks: at most one pass, about 5 minutes, in which a forged command on an approved head that already contains `main` can still land.
-- The installation's contract runs: `Contract runs` is a commit status, which a session's login can post, and sits in `merge_conditions` beside Factory CI's `Contract projects` job.
+- The installation's contract runs: `Contract runs` is a commit status, which a session's login can post, and sits in `merge_conditions` beside `Factory CI result`.
   That is a test-coverage gap, not a review gap, and is unchanged by this design.
 - A carried G6 approval needs the clean-merge proof, which `judge` runs in a scratch root under the runner's temporary folder, fetching the same-repository heads with its read-only token.
   Should that fail on the runner, a carried G6 approval fails closed: the check stays red until G6 approves the exact head.

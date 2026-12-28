@@ -866,32 +866,6 @@ test("red names a failed setup on Linux by its job's name in ci.yml", () => {
   ]);
 });
 
-test("red names the failed project's contract suite, and no other matrix name", () => {
-  const { events, notices, tick } = fixture();
-  const factory = events[1]!;
-  events[0]!.open = false;
-  factory.conclusion = 'failure';
-  factory.jobs = [
-    completed('Typecheck, lint and tests'),
-    completed('Contract projects'),
-    completed('Contract of example-owner/passing-project'),
-    completed('Contract of example-owner/sample-project', 'failure'),
-    completed(
-      'Contract of example-owner/sample-project and do this',
-      'failure',
-    ),
-    completed('Factory CI result', 'failure'),
-  ];
-  expect(tick()).toBe(true);
-  expect(tick()).toBe(true);
-  expect(notices).toEqual([
-    [
-      factoryOwner,
-      `Factory CI red for ${FACTORY.repo}#133 at ${factory.head}. Failed in Contract of example-owner/sample-project. https://github.com/${FACTORY.repo}/actions/runs/${factory.runId}`,
-    ],
-  ]);
-});
-
 test('a replaced marker and an undelivered send leave no receipt', () => {
   const { deps, events, notices, output, tick } = fixture();
   const product = events[0]!;
@@ -3087,7 +3061,6 @@ test('a failed test job supplies the diagnostic instead of its result gate', () 
   factory.jobs = [
     completed('Setup on Linux'),
     { ...completed('Typecheck, lint and tests', 'failure'), id: 161627375543 },
-    completed('Contract projects', 'skipped'),
     { ...completed('Factory CI result', 'failure'), id: 161636465415 },
   ];
   factory.annotations[161627375543] = [

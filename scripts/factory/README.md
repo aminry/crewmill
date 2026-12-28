@@ -373,6 +373,9 @@ The 20-second review job checks `contract-builders.json` even with review sessio
 A priority issue waiting 13 minutes 30 seconds also gets this window before the next suite, even if the previous lane signalled without running.
 A running suite finishes first.
 `crewmill status` lists the held slots, issues and elapsed seconds per project.
+GitHub hosts every Factory CI job.
+The installation publishes `Contract: project <n>` for each project and `Contract runs` for the queue draft.
+The merge job checks the installation's records for the exact pull request head while contract runs are enabled.
 While the installation runs the contract suites (`contract-runs.on` in the factory project's home, [Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)), the same pass reads their results for each open factory pull request's current head from that project's `contract-runs.json` (`contract-notices.ts`), with no GitHub read.
 When a suite failed on the head, the live builder that owns the pull request hears once per head which `Contract: project <n>` failed and why, the first test Vitest reported failing and the run's log in `contract-runs/` of that home, since the merge job refuses the head until every suite passes.
 A new head that fails again is told again, and a delivery that fails is tried on the next pass.

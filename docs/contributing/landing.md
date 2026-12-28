@@ -26,13 +26,14 @@ Unknown gate names outside `review.roles` are a configuration error and stop the
 When `review.policy` is absent, it defaults to `review.exempt` as a class with `[g5]`, `default: [g5, g6]` and `maxRounds: null`.
 When the policy requires G5, G5 approves the exact head with a `### G5 review of #N at <full head sha>` (or `re-review`) comment whose verdict is **APPROVE**, and G5's latest verdict counts.
 When the policy requires G6, G6 approves the exact head with a `g6-approved <full head sha>` comment, and a `g6-changes <full head sha>` or `g6-withdrawn <full head sha>` comment supersedes an earlier approval.
-When the policy requires no gates for a pull request's changed paths, it lands on green `Factory CI result` alone through the merge job and Mergify admission.
+A pull request whose paths require no review gates still needs the checks below.
 Reviewers use [`crewmill verdict`](../../scripts/factory/README.md#post-a-review-verdict) to post these comments.
 
 `crewmill factory-merge` (`scripts/factory/factory-merge.ts`), run by the collect tick, admits a pull request when all of these hold on its exact head, and with the merge queue off squash-merges it with `--match-head-commit`:
 
 - it is open, into `main`, from a branch of this repository, not a draft, and has no `hold` label;
 - every gate the active review policy requires for its changed paths (or `default` if the file list is empty or truncated) has a latest verdict that approves the head;
+- while installation contract runs are enabled, each current project passed or was unaffected on the exact head;
 - the latest `Factory CI result` from GitHub Actions passed on the head;
 - with the merge queue off, the head contains the current `main` (GitHub's comparison is not behind it).
 
@@ -101,6 +102,7 @@ Where it would have merged an admitted head, it posts a bare `@mergifyio queue` 
 The head no longer has to contain the current `main`, so approvals stay valid while `main` moves, and only a real conflict needs the builder's merge of `main` and a review of it: the job reads GitHub's mergeability before admitting and tells the owner when the merge would conflict (or the desk when there is no live owner).
 Mergify (`.mergify.yml`) tests the head on top of `main` and the pull requests ahead of it in a draft pull request, runs Factory CI there and squash-merges it.
 A queue rule admits only a ready pull request into `main` without `hold` whose `Factory CI result` from GitHub Actions and `Review gates` from the review-gates app passed ([The review-gates check](#the-review-gates-check)); it puts up to two pull requests in one draft, runs up to three drafts at once, gives a draft 60 minutes, and restarts the drafts when anything else lands on `main`.
+Both queue rules require the installation's `Contract runs` status on the commit Mergify tests.
 A pull request that is first in the queue and already contains `main` merges on its own checks, with no second run.
 
 Each later pass follows every head it admitted:
@@ -188,8 +190,8 @@ The commit identity check (`scripts/ci/check-commit-identities.ts`) needs no exc
 ## Outside contributions
 
 Pull requests from forks are off until `factory.forks: true` in `.factory/project.yml`.
-The merge job takes them only while the repository is public, since a private one runs every job on the factory's own slots, with the projects' deploy keys.
-In the public repository Factory CI and `Public text` run on GitHub-hosted runners with no secret, so a fork's CI never reaches an installation's runner.
+The merge job accepts forks only while the repository is public.
+Factory CI and `Public text` run on GitHub-hosted runners with no secret, so a fork's CI never reaches an installation's runner.
 With it on, the merge job takes a fork only in the factory's own repository and only while the merge queue is on, and it treats everything in it as untrusted.
 
 - No session owns a fork: every reader of owner markers drops each line of a fork's body that mentions one, and a fork's branch names no role (`ownerReadable` in `scripts/factory/pr-owner-markers.ts`, and `sessionOwner` for every recorded owner), so its verdict notices go to the lead, its check and landing notices go to no session, and no builder adopts it.
@@ -202,6 +204,6 @@ With it on, the merge job takes a fork only in the factory's own repository and 
 - The factory never asks a fork's reviews itself: the lead reads each head and asks for it (`crewmill review '<repo>#<pr>' --as g6 --head <sha>`, and the same for G5).
 - A reviewer reads a fork's head through the GitHub API only, and never checks out, builds, installs or runs any of it (`review-prompt.ts`).
   A change to a workflow, `.mergify.yml` or `.factory/` in a fork is a blocking finding, since a fork's workflow can add a job of any name.
-- No job on an installation runs a fork's code until G6 approved its exact head and the lead released that head (`crewmill fork-release`): only then do the installation's contract runs run it, and Factory CI's `Contract of ...` jobs never do.
+- No job on an installation runs a fork's code until G6 approved its exact head and the lead released that head (`crewmill fork-release`): only then do the installation's contract runs run it.
   While the contract runs are on (`contract-runs.on`), the merge job waits on a fork's contract record as on any other, and an unreleased fork waits for its release.
 - A fork's landing that turns `main` red gets the same automatic revert as any other, owned by the lead, who is told (`revertOwner` in `scripts/factory/main-revert.ts`).
