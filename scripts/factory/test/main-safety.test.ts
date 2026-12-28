@@ -14,7 +14,7 @@ import {
   mainSafetyLine,
   mainSafetyTick,
 } from '../main-safety.ts';
-import { withHeavyRuns } from '../heavy-runs.ts';
+import { fixState, withHeavyRuns } from '../heavy-runs.ts';
 import { PRODUCT, PROJECT } from '../project.ts';
 import type { MainSafetySettings } from '../project-types.ts';
 import { notifyRoutes } from '../watch-notify.ts';
@@ -133,6 +133,8 @@ function harness() {
   const tick = (
     releaseHold = (): string | null => null,
     options?: {
+      fixes?: Parameters<typeof mainSafetyTick>[0]['fixes'];
+      personCancelled?: (id: number) => boolean;
       settings?: MainSafetySettings;
       withRevert?: boolean;
       fullRunHold?: (head: string | undefined) => string | null;
@@ -142,6 +144,8 @@ function harness() {
       paths,
       now: new Date(now),
       github,
+      fixes: options?.fixes,
+      personCancelled: options?.personCancelled,
       settings: options?.settings,
       releaseHold,
       fullRunHold: options?.fullRunHold,
@@ -156,6 +160,7 @@ function harness() {
     options?: {
       settings?: MainSafetySettings;
       withRevert?: boolean;
+      fixes?: Parameters<typeof mainSafetyTick>[0]['fixes'];
     },
   ) => {
     now += minutes * 60_000;
@@ -520,6 +525,94 @@ describe('main CI safety net', () => {
     h.runs[0]!.status = 'completed';
     h.runs[0]!.conclusion = 'success';
     h.advance();
+    expect(h.github.startFull).toHaveBeenCalledOnce();
+  });
+
+  test('a person cancelling waits the configured period from completion even with enough landings', () => {
+    const h = harness();
+    h.runs.unshift({
+      ...completed(202, 1, 'cancelled', start - 3600000),
+      updated_at: new Date(start - 60000).toISOString(),
+    });
+    for (let i = 2; i <= 7; i++) h.add(i);
+    h.tick(() => null, { personCancelled: () => true });
+    expect(h.github.startFull).not.toHaveBeenCalled();
+    h.advance(30);
+    expect(h.github.startFull).toHaveBeenCalledOnce();
+  });
+
+  test('a hold survives cancellation and makes the safety net due as the last fix lands', () => {
+    const h = harness();
+    h.runs.unshift(completed(202, 1, 'cancelled', start - 10000));
+    withHeavyRuns(
+      h.paths.root,
+      (heavy) =>
+        (heavy.record.fixHold = {
+          reason: 'replay',
+          until: start + 3600000,
+          pulls: [91],
+        }),
+    );
+    h.tick(() => null, {
+      fixes: () => ({
+        hold: { reason: 'replay', until: start + 3600000, pulls: [91] },
+      }),
+    });
+    expect(h.github.startFull).not.toHaveBeenCalled();
+    expect(mainSafetyLine(h.paths.root, new Date(start))).toContain('#91');
+    h.runs.shift();
+    const pending = fixState(h.paths.root).fixHold;
+    withHeavyRuns(
+      h.paths.root,
+      (heavy) =>
+        (heavy.record.fixHold = { ...pending!, landed: true, released: true }),
+    );
+    h.advance(4, { fixes: () => ({ due: true }) });
+    expect(h.github.startFull).toHaveBeenCalledOnce();
+  });
+
+  test('expiry after a partial landing survives a refused dispatch, even 95 minutes later', () => {
+    const h = harness();
+    h.github.startFull = vi.fn(() => false);
+    const hold = {
+      reason: 'replay',
+      until: start + 60000,
+      pulls: [93],
+      landed: true,
+    };
+    withHeavyRuns(h.paths.root, (heavy) => (heavy.record.fixHold = hold));
+    h.tick(() => null, { fixes: () => ({ hold }) });
+    const options = {
+      fixes: () => ({ due: Boolean(fixState(h.paths.root).fixHold) }),
+    };
+    h.advance(35, options);
+    expect(h.github.startFull).toHaveBeenCalledTimes(1);
+    expect(fixState(h.paths.root).fixHold).toEqual(hold);
+    h.advance(60, options);
+    expect(h.github.startFull).toHaveBeenCalledTimes(2);
+    h.github.startFull = vi.fn(() => true);
+    h.advance(35, options);
+    expect(h.github.startFull).toHaveBeenCalledOnce();
+    expect(fixState(h.paths.root).fixHold).toBeUndefined();
+  });
+  test('one unreadable tick during a wait does not by itself rerun the same SHA', () => {
+    const h = harness();
+    const hold = { reason: 'replay', until: start + 3600000, pulls: [93] };
+    withHeavyRuns(h.paths.root, (heavy) => (heavy.record.fixHold = hold));
+    h.tick(() => null, { fixes: () => ({ hold }) });
+    h.advance(4, { fixes: () => ({}) });
+    expect(h.github.startFull).not.toHaveBeenCalled();
+    h.advance(4, { fixes: () => ({ hold }) });
+    expect(mainSafetyLine(h.paths.root, new Date(start + 8 * 60000))).toContain(
+      '#93',
+    );
+  });
+  test('a just-finished failure gives the lead time even when the normal landing cadence is due', () => {
+    const h = harness();
+    for (let i = 2; i <= 6; i++) h.add(i);
+    h.tick(() => null, { fixes: () => ({ pause: start + 30 * 60_000 }) });
+    expect(h.github.startFull).not.toHaveBeenCalled();
+    h.advance(31, { fixes: () => ({}) });
     expect(h.github.startFull).toHaveBeenCalledOnce();
   });
 

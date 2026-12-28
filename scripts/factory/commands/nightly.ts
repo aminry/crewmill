@@ -54,12 +54,21 @@ export default {
       process.stderr.write(`${failure}\n`);
       return 1;
     }
+    const { fullRunFixes } = await import('../full-run-fixes.ts');
     const now = new Date();
     withLock(join(paths.root, 'nightly-admission.lock'), () =>
       nightlyAdmission({
         root: paths.root,
         now,
         run: realRunner,
+        fixes: (dispatches, schedules) =>
+          fullRunFixes(
+            paths.root,
+            now.getTime(),
+            realRunner,
+            ciProject,
+            dispatches && schedules ? [...dispatches, ...schedules] : null,
+          ),
         project: { ...ciProject, pool: RUNNER_CONFIG.nightlyPool },
         freeze: () => freeze(now),
         out: (line) => process.stdout.write(`${now.toISOString()} ${line}\n`),
