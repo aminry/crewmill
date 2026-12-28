@@ -182,6 +182,27 @@ test('doctor names a finished workspace held by recycle without failing setup', 
   expect(out.join('\n')).toContain('project home ' + home);
 });
 
+test('doctor skips the identity warning when a public project sets it', async () => {
+  const { checkout, home } = world();
+  vi.doMock('../project.ts', async (load) => ({
+    ...(await load<typeof import('../project.ts')>()),
+    COMMIT_IDENTITY: { name: 'Seat', email: 'seat@users.noreply.github.com' },
+  }));
+  try {
+    const { deps, out } = doctorDeps(
+      [createStateStep({ loadKeys: keys, checkout })],
+      home,
+      exposureRunner([]),
+    );
+    expect(await runDoctorSteps(deps)).toBe(0);
+    const report = out.join('\n');
+    expect(report).toContain('runner exposure ' + PRODUCT.repo + ': public');
+    expect(report).not.toContain('commitIdentity');
+  } finally {
+    vi.doUnmock('../project.ts');
+  }
+});
+
 test("reports everything the doctor reported before steps, plus the state step's verify result, and changes nothing", async () => {
   const { checkout, home } = world();
   const step = createStateStep({ loadKeys: keys, checkout });

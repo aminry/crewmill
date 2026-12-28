@@ -70,17 +70,27 @@ function git(cwd: string, args: string[]) {
   });
 }
 
-export function checkRange(base: string, head: string, cwd = process.cwd()) {
-  const range = base ? `${base}..${head}` : head;
+/** Inspect commits reachable from head except those reachable from any base.
+ * Factory jobs can call this directly from a checkout without invoking a hook.
+ * Git read errors throw. Only an empty list permits the push.
+ */
+export function checkRange(
+  base: string | string[],
+  head: string,
+  cwd = process.cwd(),
+) {
+  const exclude = Array.isArray(base) ? base : [base];
+  const range = [head, ...exclude.filter(Boolean).map((id) => '^' + id)];
   const expected = Number(
-    git(cwd, ['rev-list', '--count', '--end-of-options', range]).trim(),
+    git(cwd, ['rev-list', '--count', '--end-of-options', ...range]).trim(),
   );
   const log = git(cwd, [
     'log',
+    '--no-show-signature',
     '--no-mailmap',
     '--format=%H%x00%ae%x00%ce%x00',
     '--end-of-options',
-    range,
+    ...range,
   ]);
   return identityFindings(log, expected);
 }
@@ -108,7 +118,10 @@ function checkPush(remote: string) {
   const base = knownCommit(tracking + 'HEAD') ?? knownCommit(tracking + 'main');
   for (const line of readFileSync(0, 'utf8').split('\n')) {
     if (!line) continue;
-    const [, local, , old] = line.split(' ');
+    const fields = line.split(' ');
+    const [, local, , old] = fields;
+    if (fields.length !== 4 || !fields[0] || !fields[2])
+      throw new Error('Invalid push update');
     if (
       !local ||
       !old ||
@@ -118,7 +131,11 @@ function checkPush(remote: string) {
     if (/^0+$/.test(local)) continue;
     const head = knownCommit(local);
     if (!head) throw new Error('Unknown push tip');
-    findings.push(...checkRange(knownCommit(old) ?? base ?? '', head));
+    const exclude = [];
+    if (base) exclude.push(base);
+    const previous = knownCommit(old);
+    if (previous) exclude.push(previous);
+    findings.push(...checkRange(exclude, head));
   }
   return findings;
 }

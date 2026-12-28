@@ -1,4 +1,8 @@
-import { commitEnvironment, hookDirectory } from './commit-identity.ts';
+import {
+  commitEnvironment,
+  hookDirectory,
+  turnIdentity,
+} from './commit-identity.ts';
 import { createHash, verify, createPublicKey } from 'node:crypto';
 import {
   chmodSync,
@@ -85,6 +89,7 @@ function podman(args: string[], run: Runner = realRunner) {
 }
 
 interface RecordData {
+  identityHooks?: boolean;
   session: string;
   branch: string;
   base: string;
@@ -130,6 +135,9 @@ export function prepareContainer(
   launch: TurnLaunch,
   run: Runner = realRunner,
 ) {
+  const author = turnIdentity(launch.variables);
+  if (author && /[:,]/.test(hookDirectory))
+    throw Error('invalid hook mount path');
   const path = recordPath(home, launch.session);
   const name = identity(home, launch.session);
   const root = dirname(path);
@@ -179,6 +187,8 @@ export function prepareContainer(
       data.base !== workspace.base)
   )
     throw Error('container workspace or image changed');
+  if (data && (data.identityHooks ?? false) !== Boolean(author))
+    throw Error('container identity mounts changed');
   if (data?.active != null) throw Error('container turn still active');
   const engine = (...args: string[]) => podman(args, run);
   if (!data) {
@@ -214,7 +224,7 @@ export function prepareContainer(
       '--workdir',
       launch.cwd,
       ...mount(launch.cwd),
-      ...(launch.variables.GIT_AUTHOR_EMAIL
+      ...(author
         ? [
             ...mount(hookDirectory, '/opt/identity/git-hooks', true),
             ...mount(
@@ -270,6 +280,7 @@ export function prepareContainer(
       base: workspace.base,
       cwd: launch.cwd,
       image: policy.image,
+      identityHooks: Boolean(author),
       active: null,
       files: [],
     };
@@ -307,14 +318,10 @@ export function prepareContainer(
     )
       variables[key] = launch.variables[key]!;
   }
-  if (variables.GIT_AUTHOR_NAME && variables.GIT_AUTHOR_EMAIL)
-    Object.assign(
-      variables,
-      commitEnvironment(
-        { name: variables.GIT_AUTHOR_NAME, email: variables.GIT_AUTHOR_EMAIL },
-        '/opt/identity/git-hooks',
-      ),
-    );
+  Object.assign(
+    variables,
+    commitEnvironment(author, '/opt/identity/git-hooks'),
+  );
   // Pass the token by name only. Neither the command line nor the
   // long-lived container configuration can contain the turn's secret.
   const args = ['exec', '-i', '--env', 'CREWMILL_RELAY_TOKEN'];

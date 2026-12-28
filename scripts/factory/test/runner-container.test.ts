@@ -474,7 +474,16 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   expect(existsSync(tree('two'))).toBe(true);
 });
 
-it('adopts a recorded turn, fences other sessions and resumes with a new grant', () => {
+it.each([false, true])(
+  'adopts a recorded turn, fences other sessions and resumes with a new grant (identity %s)',
+  exerciseContainer,
+);
+
+function exerciseContainer(configured: boolean) {
+  const author = {
+    GIT_AUTHOR_NAME: 'Seat',
+    GIT_AUTHOR_EMAIL: 'seat@users.noreply.github.com',
+  };
   const home = join(realpathSync(testTempDir('podman-')), 'runner with spaces');
   const cwd = join(home, 'worktrees', 'one');
   const common = join(home, 'private');
@@ -524,6 +533,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
         CREWMILL_SESSION_ID: session,
         CREWMILL_RELAY_TOKEN: 'grant-' + n,
         FACTORY_SCRATCH: '/foreign',
+        ...(configured ? author : {}),
         UNLISTED: 'outside',
       },
       turnVariables: { OTHER: 'outside' },
@@ -531,6 +541,26 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
   };
   const warn = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
+    for (const bad of [
+      { GIT_AUTHOR_EMAIL: author.GIT_AUTHOR_EMAIL },
+      { GIT_AUTHOR_NAME: author.GIT_AUTHOR_NAME },
+      { ...author, GIT_AUTHOR_EMAIL: 'other@example.invalid' },
+      { ...author, GIT_AUTHOR_NAME: '<bad>' },
+      { ...author, GIT_AUTHOR_NAME: 2 as unknown as string },
+    ]) {
+      const attempt = turn(1);
+      const variables = { ...attempt.variables };
+      delete variables.GIT_AUTHOR_NAME;
+      delete variables.GIT_AUTHOR_EMAIL;
+      expect(() =>
+        prepareContainer(
+          home,
+          { image },
+          { ...attempt, variables: Object.assign(variables, bad) },
+          run,
+        ),
+      ).toThrow(/commitIdentity/);
+    }
     const start = () => prepareContainer(home, { image }, turn(1), run);
     mkdirSync(join(home, 'sessions', 'not.a.session'));
     writeFileSync(join(home, 'sessions', 'unrelated.txt'), 'ignore');
@@ -548,7 +578,10 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
         {
           ...turn(1),
           session: 'test.dot',
-          variables: { ...turn(1).variables, CREWMILL_SESSION_ID: 'test.dot' },
+          variables: {
+            ...turn(1).variables,
+            CREWMILL_SESSION_ID: 'test.dot',
+          },
         },
         run,
       ),
@@ -646,9 +679,26 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
       create.filter((x) => x.endsWith(':rw') || x.endsWith(':ro')),
     ).toEqual([
       cwd + ':' + cwd + ':rw',
+      ...(configured
+        ? [
+            expect.stringMatching(/:.*identity\/git-hooks:ro$/),
+            expect.stringMatching(
+              /:.*identity\/check-commit-identities.ts:ro$/,
+            ),
+          ]
+        : []),
       home + '/forward:' + home + '/forward:ro',
       home + '/sessions/one/exchange:' + home + '/shared:rw',
     ]);
+    if (configured) {
+      expect(first.args).toContain('GIT_AUTHOR_NAME=Seat');
+      expect(first.args).toContain(
+        'GIT_COMMITTER_EMAIL=' + author.GIT_AUTHOR_EMAIL,
+      );
+      expect(first.args).toContain(
+        'GIT_CONFIG_VALUE_0=/opt/identity/git-hooks',
+      );
+    } else expect(first.args.join(' ')).not.toContain('GIT_');
     const secondSession = {
       ...turn(1),
       session: 'second',
@@ -669,6 +719,14 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
         run,
       ),
     ).toThrow(/image changed/);
+    const changed = turn(2);
+    if (configured) {
+      delete changed.variables.GIT_AUTHOR_NAME;
+      delete changed.variables.GIT_AUTHOR_EMAIL;
+    } else Object.assign(changed.variables, author);
+    expect(() => prepareContainer(home, { image }, changed, run)).toThrow(
+      /identity mounts changed/,
+    );
     const locked = join(dirname(file), 'locked');
     mkdirSync(locked);
     writeFileSync(join(locked, 'artifact'), 'data');
@@ -711,7 +769,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
   } finally {
     warn.mockRestore();
   }
-});
+}
 
 it('carries the handler policy into a separate Git worker', async () => {
   const home = realpathSync(testTempDir('runner-worker-'));

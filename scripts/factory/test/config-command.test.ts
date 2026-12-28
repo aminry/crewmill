@@ -12,6 +12,7 @@ import { loadProjectFile } from '../project-file.ts';
 import {
   operatingSettings,
   operationsPath,
+  mergeOperations,
   readOperations,
   stageOperations,
 } from '../project-operations.ts';
@@ -95,6 +96,20 @@ test('commit identity is local to operating settings and clears with null', () =
   const show = () =>
     JSON.parse(f.run(['config', 'show']).stdout).commitIdentity;
   expect(show()).toBeNull();
+  for (const bad of [
+    1,
+    false,
+    [],
+    'seat',
+    { ...identity, extra: true },
+    { email: identity.email },
+    ...['', ' seat', 'seat ', '<seat>', 'seat\nname', 'seat\x00'].map(
+      (name) => ({ ...identity, name }),
+    ),
+  ])
+    expect(() => mergeOperations({}, { commitIdentity: bad })).toThrow(
+      /commitIdentity/,
+    );
   expect(
     f.apply({
       commitIdentity: { ...identity, email: 'private@example.invalid' },

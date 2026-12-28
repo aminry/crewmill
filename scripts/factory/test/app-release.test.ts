@@ -308,6 +308,7 @@ function scheduledTick(job: string) {
       'project-file.ts',
       'project-defaults.ts',
       'project-operations.ts',
+      'commit-identity.ts',
       'local-settings.ts',
       'model-routes.ts',
       'project-roles.ts',
@@ -317,6 +318,10 @@ function scheduledTick(job: string) {
       'project.ts',
     ])
       cpSync(join(source, file), join(scripts, file));
+    cpSync(
+      join(source, '../ci/check-commit-identities.ts'),
+      join(scripts, '../ci/check-commit-identities.ts'),
+    );
 
     writeFileSync(
       join(scripts, 'project-env.sh'),

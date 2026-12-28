@@ -84,6 +84,17 @@ With the lead, on each installation, after the scratch rehearsal:
    Run `crewmill doctor` to check for a public project missing the setting.
    Applying `{"commitIdentity":null}` restores the machine defaults for new sessions.
 
+3. Set the public identity in each existing seat clone and each installation's product clone before the first public commit:
+
+   ```sh
+   git -C <clone> config user.name '<public name>'
+   git -C <clone> config user.email '<GitHub noreply address>'
+   ```
+
+   Hold the public cutover until the job that saves unfinished work on recycle and the job that reverts a broken main branch both use the public identity and check their commits before pushing.
+   Both jobs run outside sessions and bypass Git hooks.
+   The revert job creates a fresh checkout, so configuring the product clone alone cannot cover it.
+
 ## Push and set up the public repository
 
 Only after the owner's explicit go for this release:

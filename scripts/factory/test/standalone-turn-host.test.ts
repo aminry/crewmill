@@ -30,6 +30,35 @@ import {
   type TurnRef,
 } from '../runtime/standalone/turn-host.ts';
 
+test('the turn host discards wire Git overrides and refuses incomplete or invalid authors', () => {
+  const read = (env: Record<string, string>) =>
+    turnEnvironment(STANDALONE_ADAPTERS.claude, {}, { id: 'seat', env });
+  const wire = {
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'core.hooksPath',
+    GIT_CONFIG_VALUE_0: '/foreign',
+    GIT_CONFIG_PARAMETERS: "'core.hooksPath'='/foreign'",
+    GIT_COMMITTER_NAME: 'Other',
+    GIT_COMMITTER_EMAIL: 'other@example.invalid',
+    GIT_AUTHOR_DATE: '0',
+  };
+  const off = read(wire);
+  for (const name of Object.keys(wire)) expect(off).not.toHaveProperty(name);
+  const name = { GIT_AUTHOR_NAME: 'Seat' };
+  const email = { GIT_AUTHOR_EMAIL: 'seat@users.noreply.github.com' };
+  for (const bad of [
+    name,
+    email,
+    { ...name, GIT_AUTHOR_EMAIL: 'other@example.invalid' },
+    { ...email, GIT_AUTHOR_NAME: '<bad>' },
+  ])
+    expect(() => read({ ...wire, ...bad })).toThrow(/commitIdentity/);
+  const on = read({ ...wire, ...name, ...email });
+  expect(on.GIT_CONFIG_PARAMETERS).toBeUndefined();
+  expect(on.GIT_CONFIG_VALUE_0).toMatch(/\/ci\/git-hooks$/);
+  expect(on.GIT_COMMITTER_EMAIL).toBe(email.GIT_AUTHOR_EMAIL);
+});
+
 const RUNNER = '/srv/runner/install-1';
 const HOST = 'build-1';
 

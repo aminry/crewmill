@@ -8,7 +8,13 @@ export interface CommitIdentity {
 
 export function commitIdentity(value: unknown): CommitIdentity | undefined {
   if (value === undefined) return undefined;
-  if (value && typeof value === 'object') {
+  if (
+    value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.hasOwn(value, 'name') &&
+    Object.hasOwn(value, 'email')
+  ) {
     const { name, email } = value as Partial<CommitIdentity>;
     if (
       Object.keys(value).length === 2 &&
@@ -24,6 +30,13 @@ export function commitIdentity(value: unknown): CommitIdentity | undefined {
   throw new Error(
     'Expected commitIdentity with a name and GitHub noreply email',
   );
+}
+
+// Revalidate the two forwarded fields together before starting a turn.
+export function turnIdentity(variables: Record<string, string>) {
+  const { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email } = variables;
+  if (name === undefined && email === undefined) return undefined;
+  return commitIdentity({ name, email });
 }
 
 export const hookDirectory = join(import.meta.dirname, '../ci/git-hooks');

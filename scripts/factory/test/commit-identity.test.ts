@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { commitEnvironment } from '../commit-identity.ts';
+import { hookDirectory, commitEnvironment } from '../commit-identity.ts';
 import { onboardingSpec } from '../init.ts';
 import { operationsPath, commitOperations } from '../project-operations.ts';
 
@@ -65,6 +65,45 @@ test('session commits and push checks follow a fresh clone despite global defaul
     });
     run('push', 'origin', 'topic');
     expect(git(bare, ['rev-parse', 'topic'])).toBe(run('rev-parse', 'HEAD'));
+    // An existing topic can have a newer legacy base after a rebase.
+    git(seed, ['commit', '--allow-empty', '-m', 'Older contributor']);
+    git(seed, ['push', bare, 'main']);
+    run('fetch', 'origin');
+    run('commit', '--allow-empty', '-m', 'Rebased work');
+    run('rebase', '--onto', 'origin/main', 'origin/topic');
+    run('push', '--force-with-lease', 'origin', 'topic');
+    expect(git(bare, ['rev-parse', 'topic'])).toBe(run('rev-parse', 'HEAD'));
+
+    const missing = 'f'.repeat(40);
+    const update =
+      'refs/heads/topic ' +
+      missing +
+      ' refs/heads/topic ' +
+      run('rev-parse', 'HEAD');
+    for (const input of [update, update + ' extra', 'malformed']) {
+      const hook = spawnSync(
+        join(hookDirectory, 'pre-push'),
+        ['origin', bare],
+        {
+          cwd: clone,
+          input: input + '\n',
+          encoding: 'utf8',
+          env: { PATH: process.env.PATH, HOME: root, ...env },
+        },
+      );
+      expect(hook.status).toBe(1);
+      expect(hook.stderr).toContain('Cannot verify commit identities');
+      expect(hook.stderr).not.toContain(other);
+    }
+    run('push', 'origin', 'HEAD:refs/heads/disposable');
+    run('push', 'origin', '--delete', 'disposable');
+    git(
+      bare,
+      ['show-ref', '--verify', '--quiet', 'refs/heads/disposable'],
+      {},
+      1,
+    );
+
     for (const field of ['AUTHOR', 'COMMITTER']) {
       git(clone, ['commit', '--allow-empty', '-m', 'Wrong'], {
         ...env,
