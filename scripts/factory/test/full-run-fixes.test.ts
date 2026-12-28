@@ -1,4 +1,4 @@
-import { writeFileSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import command from '../commands/main-safety.ts';
 import { test, expect, vi, afterEach } from 'vitest';
@@ -327,4 +327,10 @@ test('the shared gate excludes the other job when the last fix lands and retains
   expect(h.read()?.landed).toBe(true);
   withHeavyRuns(h.root, (heavy) => heavy.confirmed('nightly', now + 120000));
   expect(h.decide(now + 120100).due).toBeFalsy();
+});
+
+test('status can read a registered project before its first installation tick', () => {
+  const missing = join(testTempDir('status-'), 'new');
+  expect(mainSafetyLine(missing)).toContain('no safety-net run recorded');
+  expect(existsSync(missing)).toBe(false);
 });
