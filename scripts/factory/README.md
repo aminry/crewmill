@@ -362,8 +362,9 @@ The task check-in counts such a head as its owner's next step rather than a wait
 For an open draft without a hold label, the check watcher sends `pr-conflict` once per head to the marked live owner when GitHub confirms a conflict, even after checks passed.
 It reports the conflict paths it can verify and asks the builder to merge the base, resolve the conflicts and push, with a reminder to re-measure affected caps or shard weights.
 Merge the base and push the resolution before requesting a review or granting an extra round.
-Both commands read an unknown merge state once more and ask the caller to retry if GitHub is still computing it.
-The automatic request waits for a clean result, and a review already running continues.
+Both commands retry an unknown answer once within three seconds, then proceed with one information line when it is still unknown.
+An automatic request waits up to ten minutes for the collector, then proceeds on an unknown result and logs it once per head when asking.
+Only a confirmed conflict holds reviews or grants, and a review already running continues.
 
 ### Request a fresh review
 

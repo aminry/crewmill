@@ -27,7 +27,8 @@ import {
   writeRoundGrants,
 } from './review-grants.ts';
 import {
-  mergeRefusal,
+  MERGE_CONFLICT,
+  MERGE_UNCONFIRMED,
   reviewCandidate,
   otherProjectPull,
   OTHER_PROJECT_PULL,
@@ -129,9 +130,8 @@ export function grantRound(
       );
       return 1;
     }
-    const refusal = mergeRefusal(pull);
-    if (refusal) {
-      deps.err(`${PREFIX}: ${refusal}`);
+    if (pull.mergeable === false) {
+      deps.err(`${PREFIX}: ${MERGE_CONFLICT}`);
       return 1;
     }
     // Only an owner marker on a branch of the repository itself names the
@@ -166,6 +166,8 @@ export function grantRound(
           grantedAt: now.toISOString(),
         });
         writeRoundGrants(deps.paths, grants, now);
+        if (pull.mergeable !== true)
+          deps.out(`${PREFIX}: ${MERGE_UNCONFIRMED}`);
         deps.out(
           `granted: one extra ${GATE} round on ${repo}#${number} at ${head} for ${whom}; tell it to ask again with crewmill review '${repo}#${number}' --head ${head}, which spends the grant`,
         );

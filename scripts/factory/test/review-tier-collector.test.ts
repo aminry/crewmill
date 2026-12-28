@@ -334,7 +334,7 @@ test('a pull request in a train is not read, and keeps its cache', () => {
 
 test.each([
   ['CONFLICTING', 'Merge the base first'],
-  ['UNKNOWN', 'not determined mergeability'],
+  ['UNKNOWN', ''],
   ['MERGEABLE', ''],
 ])(
   'automatic requests use the collected %s state for both watch lines',
@@ -369,6 +369,37 @@ test.each([
   },
 );
 
+test.each(['UNKNOWN', undefined])(
+  'a watch waits at most ten minutes on %s, then queues the eligible gates with one information line',
+  (mergeable) => {
+    seed({ number: 5, head: sha('a') });
+    const state = current(paths);
+    state.subjects['pr:5']!.fields.mergeable = mergeable;
+    const output: string[] = [];
+    const run = (minutes: number) =>
+      queueOverdueReviews(
+        paths,
+        state,
+        ['g5', 'g6'].map(
+          (gate) => `ACTION review-waiting pr:5 ${gate}:${sha('a')} 121`,
+        ),
+        new Date(clock + minutes * 60000),
+        (line) => output.push(line),
+      );
+    run(0);
+    run(9);
+    expect(readReviews(paths)).toEqual([]);
+    expect(output).toEqual([]);
+    run(10);
+    run(11);
+    expect(readReviews(paths).map((r) => r.reviewer)).toEqual(['g5', 'g6']);
+    expect(output).toEqual([
+      expect.stringContaining('could not confirm mergeability'),
+    ]);
+    expect(state.subjects['pr:5']!.fields.mergeable).toBe(mergeable);
+  },
+);
+
 test('a skipped collector at the rate floor cannot reuse a clean observation', () => {
   seed({ number: 5, head: sha('a') });
   const state = current(paths);
@@ -382,7 +413,18 @@ test('a skipped collector at the rate floor cannot reuse a clean observation', (
     (text) => out.push(text),
   );
   expect(readReviews(paths)).toEqual([]);
-  expect(out.join(' ')).toContain('mergeability');
+  expect(out).toEqual([]);
+  queueOverdueReviews(
+    paths,
+    state,
+    [`ACTION review-waiting pr:5 g5:${sha('a')} 131`],
+    new Date(clock + 10 * 60_000),
+    (text) => out.push(text),
+  );
+  expect(readReviews(paths)).toHaveLength(1);
+  expect(out).toEqual([
+    expect.stringContaining('could not confirm mergeability'),
+  ]);
 });
 
 test('an overdue review takes the ledger tier with no read, and one already asked is left alone', () => {

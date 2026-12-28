@@ -324,7 +324,7 @@ describe('the state of a pull request, from the facts', () => {
 });
 
 describe('review-owed: a settled draft with a complete Self-check', () => {
-  test.each(['CONFLICTING', 'UNKNOWN'])(
+  test.each(['CONFLICTING'])(
     'waits for a fresh collector result on %s',
     (mergeable) => {
       const t = world();
@@ -338,6 +338,25 @@ describe('review-owed: a settled draft with a complete Self-check', () => {
       expect(t.asks).toEqual(['5 a']);
     },
   );
+
+  test('a settled draft waits ten minutes for an unknown answer and asks once without changing the verdict', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    seed({ number: 5, fields: { mergeable: 'UNKNOWN' } });
+    // The normal settle period is already time spent awaiting the batch.
+    t.pass();
+    clock += 9 * MINUTE;
+    t.pass();
+    expect(t.asks).toEqual([]);
+    clock += MINUTE;
+    t.pass();
+    t.pass();
+    expect(t.asks).toEqual(['5 a']);
+    expect(
+      t.out.filter((line) => line.includes('could not confirm mergeability')),
+    ).toHaveLength(1);
+    expect(current(paths).subjects['pr:5']!.fields.mergeable).toBe('UNKNOWN');
+  });
 
   test('a failed collector after green holds even a previously clean draft', () => {
     const t = world();
