@@ -292,7 +292,6 @@ export function submitQueueCommand(
           row.number === number &&
           row.head === head &&
           !(
-            command === 'requeue' &&
             automatic.supersedeQueueBefore !== undefined &&
             row.command === 'queue' &&
             row.at < automatic.supersedeQueueBefore

@@ -276,6 +276,17 @@ export function classifyDraftRunFailures(
       jobs: [],
     };
 
+  // A later pending job takes precedence over every terminal classification.
+  if (
+    jobs.some(
+      (job) =>
+        job &&
+        ((job.status !== undefined && job.status !== 'completed') ||
+          job.conclusion === null),
+    )
+  )
+    return { kind: 'pending' };
+  const possibleLimits: DraftJob[] = [];
   const plain = (value: unknown): value is string =>
     typeof value === 'string' &&
     PLAIN_NAME.test(value) &&
@@ -301,8 +312,6 @@ export function classifyDraftRunFailures(
     });
     if (!job || typeof job.name !== 'string' || !job.name)
       return reject('job unreadable');
-    if (job.status !== undefined && job.status !== 'completed')
-      return { kind: 'pending' };
     if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
     if (
       !positiveId(job.id) ||
@@ -319,12 +328,8 @@ export function classifyDraftRunFailures(
     const failedStep = job.steps.some((step) => step.conclusion === 'failure');
     if (job.conclusion === 'cancelled') {
       if (failedStep) return reject('failed step in cancelled job');
-      if (mayHaveHitItsLimit(job.started_at, job.completed_at)) {
-        const limit = hitLimit(job.id);
-        if (limit === null)
-          return reject('timeout status unread for ' + job.name);
-        if (limit) reportLoss(job, 'hit its time limit');
-      }
+      if (mayHaveHitItsLimit(job.started_at, job.completed_at))
+        possibleLimits.push(job);
       continue;
     }
     if (job.conclusion !== 'failure' && job.conclusion !== 'timed_out')
@@ -345,8 +350,11 @@ export function classifyDraftRunFailures(
       return reject('incomplete failure record');
     if (job.conclusion === 'timed_out' && failedStep)
       return reject('failed step before timeout');
+    if (isRollUp(job.name) && job.conclusion === 'timed_out')
+      return reject('timed-out roll-up job');
     if (job.conclusion === 'timed_out') reportLoss(job, 'hit its time limit');
-    else if (isNoVerdict(job.name)) reportLoss(job, 'no verdict');
+    else if (!isRollUp(job.name) && isNoVerdict(job.name))
+      reportLoss(job, 'no verdict');
     else failed.push({ ...job, steps: job.steps });
   }
   const ownFailed = failed.filter((job) => !isRollUp(job.name));
@@ -406,6 +414,20 @@ export function classifyDraftRunFailures(
         };
       reportLoss(job, 'runner lost');
     } else failedTests = true;
+  }
+  // Consult annotations only after validating the complete job list and checks.
+  for (const job of possibleLimits) {
+    const limit = hitLimit(job.id);
+    if (limit === null || (limit && isRollUp(job.name)))
+      return {
+        kind: 'not-test-only',
+        reason:
+          limit === null
+            ? `timeout status unread for ${job.name}`
+            : 'timed-out roll-up job',
+        jobs: [job.name],
+      };
+    if (limit) reportLoss(job, 'hit its time limit');
   }
   if (losses.length) {
     if (failedTests)
@@ -804,6 +826,7 @@ interface PendingNotice {
 }
 
 interface RequeueRecord {
+  knownFlake?: boolean;
   draft: number;
   runId: number;
   at: number;
@@ -833,8 +856,10 @@ function readState(file: string, cut?: string): RequeueState {
     for (const [key, entry] of Object.entries(read.requeued ?? {})) {
       if (
         /^[1-9]\d*:[0-9a-f]{40}$/.test(key) &&
-        positiveId(entry?.draft) &&
-        positiveId(entry?.runId) &&
+        ((positiveId(entry?.draft) && positiveId(entry?.runId)) ||
+          (entry?.knownFlake === true &&
+            entry.draft === 0 &&
+            entry.runId === 0)) &&
         Number.isFinite(entry?.at) &&
         typeof entry?.posted === 'boolean'
       ) {
@@ -857,6 +882,7 @@ function readState(file: string, cut?: string): RequeueState {
               }
             : undefined;
         requeued[key] = {
+          ...(entry.knownFlake === true ? { knownFlake: true } : {}),
           draft: entry.draft,
           runId: entry.runId,
           at: entry.at,
@@ -890,6 +916,73 @@ function saveState(file: string, state: RequeueState) {
   writePrivate(
     file,
     JSON.stringify({ done, requeued, watermark: state.watermark }),
+  );
+}
+
+export function draftReserved(
+  root: string,
+  member: number,
+  head: string,
+  draft: number,
+  cut?: string,
+) {
+  if (!positiveId(draft)) return false;
+  const reservation = readState(statePath(root), cut).requeued[
+    `${member}:${head}`
+  ];
+  return reservation?.draft === draft;
+}
+
+/** The red hook supplies only a member and head. Reserve under the same
+ * queue command lock as area and lost-job retries, before posting anything. */
+export function queueKnownFlake(
+  {
+    paths,
+    run,
+    now,
+    state,
+  }: Pick<StackedRequeueDeps, 'paths' | 'run' | 'now' | 'state'>,
+  member: number,
+  head: string,
+): boolean {
+  const file = statePath(paths.root);
+  const key = `${member}:${head}`;
+  if (existsSync(join(paths.root, 'mergify-landed.off'))) return false;
+  return (
+    submitQueueCommand({ paths, run }, member, head, 'queue', undefined, {
+      notifyOwner: false,
+      supersedeQueueBefore: now.getTime(),
+      reserve: (pull) => {
+        const saved = readState(file, state.boundary?.recorded);
+        if (
+          saved.requeued[key] ||
+          (pull.labels ?? []).some(({ name }) => HOLD_LABELS.has(name)) ||
+          isHeldPull(REPO, pull.labels) ||
+          pullHeldByDecision(
+            REPO,
+            member,
+            pullLinkedIssues(
+              REPO,
+              pull.body ?? '',
+              pull.head?.ref ?? '',
+              state,
+            ),
+            state,
+          )
+        )
+          return false;
+        // No draft/run identifiers in this hook's queue event.
+        saved.requeued[key] = {
+          knownFlake: true,
+          draft: 0,
+          runId: 0,
+          posted: false,
+          at: now.getTime(),
+        };
+        saveState(file, saved);
+        return true;
+      },
+    }) !== null
   );
 }
 
@@ -1371,6 +1464,13 @@ export function planStackedRequeues(
       }
       if (pull.state !== 'open') continue;
       if (
+        (pull.labels ?? []).some(({ name }) => name === 'queued') ||
+        inOtherQueueDraft(state, number, draft.number)
+      ) {
+        holding = number;
+        continue;
+      }
+      if (
         pullHeldByDecision(
           REPO,
           number,
@@ -1379,13 +1479,6 @@ export function planStackedRequeues(
         )
       )
         continue;
-      if (
-        (pull.labels ?? []).some(({ name }) => name === 'queued') ||
-        inOtherQueueDraft(state, number, draft.number)
-      ) {
-        holding = number;
-        continue;
-      }
       const spineEntry = spine.members.find((one) => one.number === number)!;
       if (
         isHeldPull(REPO, pull.labels) ||
@@ -1555,10 +1648,15 @@ export function planStackedRequeues(
           ? [
               `Requeuing #${candidate.member} once after queue draft #${draft.number} lost jobs.`,
               `https://github.com/${REPO}/actions/runs/${failure.runId}`,
-              ...failure.losses.map(
-                (loss) => `- ${loss.name} on ${loss.runner} (${loss.reason})`,
-              ),
+              ...failure.losses
+                .slice(0, TESTS_SHOWN)
+                .map(
+                  (loss) => `- ${loss.name} on ${loss.runner} (${loss.reason})`,
+                ),
               '',
+              ...(failure.losses.length > TESTS_SHOWN
+                ? [`... (+${failure.losses.length - TESTS_SHOWN} more)`]
+                : []),
               areaRequeueMarker(draft.number),
               areaRequeueHeadMarker(candidate.head),
             ].join('\n')
@@ -1626,7 +1724,8 @@ function deliverPendingNotices(
       continue;
     }
     const owners = ownerRolesOf(deps.state, `pr:${member}`);
-    const fallback = `The factory could not confirm an automatic requeue for #${member} after stacked queue draft #${entry.draft} failed in ${pending.jobs.join(', ')}. Run: https://github.com/${REPO}/actions/runs/${entry.runId}. Check the pull request before retrying.`;
+    const jobs = [...new Set(pending.jobs)].slice(0, TESTS_SHOWN);
+    const fallback = `The factory could not confirm an automatic requeue for #${member} after queue draft #${entry.draft} failed in ${jobs.join(', ')}. Run: https://github.com/${REPO}/actions/runs/${entry.runId}. Check the pull request before retrying.`;
     const missed = notifyDequeue(
       deps.notify,
       owners,
@@ -1634,7 +1733,7 @@ function deliverPendingNotices(
       entry.secondRun
         ? [
             `#${member} lost jobs again at the same head. https://github.com/${REPO}/actions/runs/${entry.runId} and https://github.com/${REPO}/actions/runs/${entry.secondRun}.`,
-            ...pending.jobs.map(
+            ...jobs.map(
               (name) =>
                 `${name} hit its time limit twice. The change itself may hang.`,
             ),
@@ -1648,12 +1747,17 @@ function deliverPendingNotices(
     } else {
       failed = true;
       say(
-        `#${member}: could not tell ${missed.join(' and ')} about unconfirmed requeue after stacked queue draft #${entry.draft}`,
+        `#${member}: could not tell ${missed.join(' and ')} about ${entry.secondRun ? 'repeated loss' : 'unconfirmed requeue'} after queue draft #${entry.draft}`,
       );
     }
   }
   if (dirty) saveState(file, saved);
   return failed;
+}
+
+function requeueReason(action: PlannedRequeue) {
+  if (action.losses) return `${action.losses.length} lost jobs`;
+  return `areas: ${action.areas.join(', ')}; mapped: ${numbered(action.mappedMembers)}`;
 }
 
 /**
@@ -1685,7 +1789,7 @@ export function applyStackedRequeues(
   if (!write) {
     for (const action of plan.actions)
       say(
-        `would requeue #${action.member} at ${action.head.slice(0, 12)} after stacked queue draft #${action.draft} (areas: ${action.areas.join(', ')}; mapped: ${numbered(action.mappedMembers)})`,
+        `would requeue #${action.member} at ${action.head.slice(0, 12)} after queue draft #${action.draft} (${requeueReason(action)})`,
       );
     return { lines, failed, requeuedKeys };
   }
@@ -1711,7 +1815,11 @@ export function applyStackedRequeues(
     prior.pendingNotice = {
       repeated: true,
       receipts: [],
-      jobs: repeat.limits.filter((name) => prior.limits?.includes(name)),
+      jobs: [
+        ...new Set(
+          repeat.limits.filter((name) => prior.limits?.includes(name)),
+        ),
+      ].slice(0, TESTS_SHOWN),
     };
     saveState(file, saved);
     if (deliverPendingNotices(file, saved, deps, say)) failed = true;
@@ -1737,6 +1845,10 @@ export function applyStackedRequeues(
           notifyOwner: false,
           supersedeQueueBefore: action.dequeuedAt,
           reserve: (pull) => {
+            // The hook may have claimed this head after planning but before
+            // submitQueueCommand acquired queue-commands.lock.
+            const latest = readState(file, deps.state.boundary?.recorded);
+            Object.assign(saved.requeued, latest.requeued);
             if (
               saved.requeued[key] ||
               isHeldPull(REPO, pull.labels) ||
@@ -1786,19 +1898,21 @@ export function applyStackedRequeues(
       saveState(file, saved);
       requeuedKeys.add(`${action.draft}:${action.member}`);
       say(
-        `requeued #${action.member} at ${action.head.slice(0, 12)} after stacked queue draft #${action.draft} (areas: ${action.areas.join(', ')}; mapped: ${numbered(action.mappedMembers)})`,
+        `requeued #${action.member} at ${action.head.slice(0, 12)} after queue draft #${action.draft} (${requeueReason(action)})`,
       );
     } catch {
       failed = true;
       incompleteDrafts.add(action.draft);
       leftClosedAt.push(action.draftClosedAt);
       say(
-        `#${action.member} at ${action.head.slice(0, 12)}: could not confirm requeue after stacked queue draft #${action.draft}`,
+        `#${action.member} at ${action.head.slice(0, 12)}: could not confirm requeue after queue draft #${action.draft}`,
       );
       if (reserved) {
-        const safeJobs = action.jobs.map((name) =>
-          SAFE_JOB.test(name) ? name : '(job name withheld: see the run)',
-        );
+        const safeJobs = [...new Set(action.jobs)]
+          .slice(0, TESTS_SHOWN)
+          .map((name) =>
+            SAFE_JOB.test(name) ? name : '(job name withheld: see the run)',
+          );
         saved.requeued[key] = {
           draft: action.draft,
           runId: action.runId,

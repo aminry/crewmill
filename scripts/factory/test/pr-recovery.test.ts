@@ -514,6 +514,36 @@ describe('actionable notices for an ownerless pull request', () => {
     ).toBeUndefined();
   });
 
+  test('the posted draft keeps its claim on a red retry even without an areas hook', () => {
+    const hook = OPS_HOOKS.testAreas;
+    delete OPS_HOOKS.testAreas;
+    try {
+      const t = setup({ ownerStatus: 'closed' });
+      writeFileSync(
+        join(t.paths.root, 'queue-requeue.json'),
+        JSON.stringify({
+          done: [DRAFT],
+          requeued: {
+            [`${PR}:${HEAD}`]: {
+              draft: DRAFT,
+              runId: 1234,
+              posted: true,
+              at: Date.parse('2026-12-20T05:44:00Z'),
+            },
+          },
+          watermark: Date.parse('2026-12-20T05:44:00Z'),
+        }),
+      );
+      expect(t.notice({ kind: 'red', draft: DRAFT, run: 1234 })).toBeNull();
+      expect(
+        current(t.paths).subjects[`issue:${ISSUE}`]!.fields.claimed_by,
+      ).toBe(CLAIM);
+      expect(t.calls).toEqual([]);
+    } finally {
+      OPS_HOOKS.testAreas = hook;
+    }
+  });
+
   test('a red report retried after a stacked requeue retains the predecessor claim before and after queue acknowledgement', () => {
     expect(OPS_HOOKS.testAreas).toBeDefined();
     const t = setup({

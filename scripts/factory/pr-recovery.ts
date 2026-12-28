@@ -45,6 +45,7 @@ import { queueRequested } from './queue-command.ts';
 import { CHECK_REQUEST } from './project.ts';
 import { currentHeadReviews, gatesApproved } from './review-facts.ts';
 import { pendingFoldIns } from './fold-in-hold.ts';
+import { draftReserved } from './queue-requeue.ts';
 import { readTestedMembers } from './mergify-hook.ts';
 import { QueueRuleError } from './queue-members.ts';
 import { writePrivate } from './seat-state.ts';
@@ -448,9 +449,8 @@ export function recoverPull(
 ): RecoverPull {
   return (target) => {
     const { repo, number, head, notice } = target;
-    // Stacked-draft auto-requeue receipts currently suppress the red hook
-    // only in their posting pass. Until red retries have durable suppression,
-    // use ordinary red delivery and verified dequeue recovery for these projects.
+    // Area projects keep their existing verified dequeue recovery. A project
+    // without areas can still have a lost-job receipt for this exact draft.
     if (notice.kind === 'red' && OPS_HOOKS.testAreas) return null;
     const { takeover, ...rest } = target;
     if (
@@ -461,6 +461,18 @@ export function recoverPull(
       }) ||
       (takeover && !UUID.test(takeover.owner)) ||
       (repo !== PRODUCT.repo && !factoryNamesIssues())
+    )
+      return null;
+    if (
+      notice.kind === 'red' &&
+      repo === PRODUCT.repo &&
+      draftReserved(
+        paths.root,
+        number,
+        head,
+        notice.draft,
+        current(paths).boundary?.recorded,
+      )
     )
       return null;
     const product = repo === PRODUCT.repo;
