@@ -3,11 +3,11 @@ import { reportStatus } from '../status-report.ts';
 import { current } from '../state.ts';
 import { factoryPaths } from '../log.ts';
 import { execFile, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
+import { testTempDir } from '../../testing/temp-dir.ts';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { vi, beforeEach, afterEach, expect, it } from 'vitest';
+import { vi, beforeEach, expect, it } from 'vitest';
 import {
   cloudRentals,
   cloudStatus,
@@ -18,9 +18,8 @@ import {
 
 let root: string;
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'cloud-'));
+  root = testTempDir('cloud-');
 });
-afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 const minute = 60000;
 const start = Date.parse('2026-12-31T23:58:30Z');
