@@ -491,11 +491,16 @@ export function requestChecks(options: RequestChecksOptions): number {
           { askedAt, suites, runs },
         );
         if (live.requestedChecks === 'unknown') return unreadable;
-        if (
-          live.requestedChecks === 'failure' ||
-          live.requestedChecks === 'pending' ||
-          !live.missing.length
-        )
+        if (live.requestedChecks === 'failure') {
+          const link =
+            'runId' in live
+              ? `https://github.com/${repo}/actions/runs/${live.runId}`
+              : `https://github.com/${repo}/pull/${pr}/checks`;
+          return {
+            refuse: `live checks on head ${head} are failure results. Rerun the failed jobs or push a fix: ${link}`,
+          };
+        }
+        if (live.requestedChecks === 'pending' || !live.missing.length)
           return {
             refuse: `checks on head ${head} are ${live.requestedChecks}; no new request needed`,
           };

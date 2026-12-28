@@ -1127,6 +1127,8 @@ test.each(['success', 'failure'])(
     ];
     expect(world.ask()).toBe(1);
     expect(world.err.at(-1)).toContain('are ' + conclusion);
+    if (conclusion === 'failure')
+      expect(world.err.at(-1)).toContain('/actions/runs/42');
     expect(writes(world.calls)).toEqual([]);
   },
 );
@@ -1172,4 +1174,18 @@ test('a retry requires a full page and an identifiable unfinished workflow', () 
     'DELETE',
     'POST',
   ]);
+});
+
+test('a failed prerequisite before a light success links the failed run on retry', () => {
+  const world = staleMissingHead();
+  world.state.suites = {
+    nodes: [laterRun('SUCCESS'), suite('COMPLETED', 'FAILURE')],
+  };
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain(
+    'Rerun the failed jobs or push a fix: https://github.com/' +
+      PRODUCT.repo +
+      '/actions/runs/42',
+  );
+  expect(writes(world.calls)).toEqual([]);
 });
