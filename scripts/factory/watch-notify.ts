@@ -337,9 +337,13 @@ const SELF_CHECK =
   /^ACTION review-self-check pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) ([a-z0-9,-]+)$/;
 /** What a routed fix is for, in a `pr-deadline` or `pr-unrouted` hint. */
 const fixText = (cause: string, number: string, head: string) =>
-  cause === 'self-check'
-    ? `the Self-check of #${number} names another head than ${head.slice(0, 9)}`
-    : `${cause.toUpperCase()} asked for changes on #${number} at ${head.slice(0, 9)} and no fix is pushed`;
+  cause === 'draft-red'
+    ? `draft checks failed on #${number} at ${head.slice(0, 9)}`
+    : cause === 'dequeue'
+      ? `#${number} left the queue at ${head.slice(0, 9)} and needs a fix`
+      : cause === 'self-check'
+        ? `the Self-check of #${number} names another head than ${head.slice(0, 9)}`
+        : `${cause.toUpperCase()} asked for changes on #${number} at ${head.slice(0, 9)} and no fix is pushed`;
 const UNROUTED_HINT: Readonly<Record<LeadReason, string>> = {
   'no-seat':
     'its owner let the deadline pass and no builder seat is free to take it: fix it, free a seat, or hold it',

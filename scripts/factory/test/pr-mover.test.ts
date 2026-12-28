@@ -787,6 +787,261 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     return r;
   }
 
+  describe.each(['draft-red', 'dequeue'] as const)(
+    '%s on a builder head',
+    (cause) => {
+      const wait = STATE_LIMIT_MIN['draft-red'].normal * MINUTE;
+      function failed(status = 'idle') {
+        const t = world();
+        issue();
+        const draft = cause === 'draft-red';
+        seed({
+          number: 5,
+          draft,
+          labels: draft ? [] : ['dequeued'],
+          fields: { refs: ['issue:40'] },
+        });
+        t.delivered = draft ? 'red' : 'green';
+        t.green = !draft;
+        const r = routed(
+          t,
+          status === 'gone' ? [] : [listed(OWNER, 'platform', status)],
+        );
+        t.route!.needsFix = () => true;
+        return { t, r };
+      }
+
+      test('an idle owner hears to stop before one takeover on the head', () => {
+        const { t, r } = failed();
+        t.pass();
+        clock += wait;
+        expect(t.pass()).toContain(deadline(due(clock + wait), cause));
+        expect(r.log).toEqual([]);
+        clock += wait;
+        t.pass();
+        clock += wait;
+        t.pass();
+        expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+        expect(r.targets[0]).toMatchObject({
+          head: HEAD,
+          notice: { kind: cause },
+          takeover: { owner: OWNER },
+        });
+      });
+
+      test('a separate recovery starts its own wait after a failed attempt', () => {
+        const { t, r } = failed('gone');
+        r.result = false;
+        t.pass();
+        expect(record(5)!.actions.at(-1)).toMatchObject({
+          kind: 'handoff',
+          result: 'error',
+        });
+        clock += 2 * wait;
+        recordEvent(paths, () => ({
+          by: 'collector:recycle',
+          op: 'set',
+          subject: 'pr:5',
+          fields: {
+            pr_recovery: {
+              repo: PRODUCT_REPO,
+              number: 5,
+              head: HEAD,
+              owner: OWNER,
+              notice: { kind: cause },
+            },
+          },
+        }));
+        expect(t.pass().join()).not.toContain('pr-unrouted');
+        expect(
+          record(5)!
+            .actions.filter((one) => one.kind === 'handoff')
+            .map((one) => one.result),
+        ).toEqual(['error', 'done']);
+        clock += wait;
+        expect(t.pass()).toContain(unrouted('not-taken', cause));
+        expect(r.log).toEqual(['recover']);
+      });
+
+      test('an unfinished unowned attempt is settled in place', () => {
+        const { t, r } = failed('gone');
+        recordEvent(paths, () => ({
+          by: 'collector:recycle',
+          op: 'set',
+          subject: 'pr:5',
+          fields: { owner: null },
+        }));
+        t.pass();
+        expect(r.log).toEqual(['recover']);
+        const file = readMoverFile(paths).file;
+        delete file.prs['5']!.actions.at(-1)!.result;
+        writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
+        recordEvent(paths, () => ({
+          by: 'collector:recycle',
+          op: 'set',
+          subject: 'pr:5',
+          fields: {
+            pr_recovery: {
+              repo: PRODUCT_REPO,
+              number: 5,
+              head: HEAD,
+              owner: null,
+              notice: { kind: cause },
+            },
+          },
+        }));
+        clock += ASK_RETRY_MS;
+        t.pass();
+        expect(
+          record(5)!
+            .actions.filter((one) => one.kind === 'handoff')
+            .map((one) => one.result),
+        ).toEqual(['done']);
+        expect(r.log).toEqual(['recover']);
+      });
+
+      test.each([false, true])(
+        'adoption cannot transfer this head twice (crash %s)',
+        (crash) => {
+          const { t, r } = failed();
+          t.pass();
+          clock += wait;
+          t.pass();
+          clock += wait;
+          t.pass();
+          expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+          if (crash) {
+            const file = readMoverFile(paths).file;
+            delete file.prs['5']!.actions.at(-1)!.result;
+            writeFileSync(
+              join(paths.root, 'pr-mover.json'),
+              JSON.stringify(file),
+            );
+            recordEvent(paths, () => ({
+              by: 'collector:recycle',
+              op: 'set',
+              subject: 'pr:5',
+              fields: {
+                pr_recovery: {
+                  repo: PRODUCT_REPO,
+                  number: 5,
+                  head: HEAD,
+                  owner: OWNER,
+                  notice: { kind: cause },
+                  handoff: true,
+                  takeover: true,
+                },
+              },
+            }));
+            clock += ASK_RETRY_MS;
+            t.pass();
+            expect(record(5)!.actions.at(-1)).toMatchObject({
+              kind: 'handoff',
+              result: 'done',
+            });
+          }
+          recordEvent(paths, () => ({
+            by: 'collector:recycle',
+            op: 'set',
+            subject: 'pr:5',
+            fields: { pr_recovery: null, owner: SEAT },
+          }));
+          r.listing = [listed(SEAT, 'platform')];
+          t.pass();
+          clock += 2 * wait;
+          expect(t.pass().join()).not.toContain('pr-deadline');
+          clock += wait;
+          t.pass();
+          expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+        },
+      );
+
+      test('a retry that fails on the same head needs its own warning', () => {
+        const { t, r } = failed();
+        t.pass();
+        clock += wait;
+        expect(t.pass()).toContain(deadline(due(clock + wait), cause));
+        clock += wait;
+        t.route!.needsFix = () => false;
+        expect(t.pass().join()).not.toContain('pr-deadline');
+        t.route!.needsFix = () => true;
+        clock += CHECKS_RECHECK_MS;
+        expect(t.pass()).toContain(deadline(due(clock + wait), cause));
+        expect(r.log).toEqual([]);
+      });
+
+      test('a gone owner needs no warning', () => {
+        const { t, r } = failed('gone');
+        t.pass();
+        expect(r.log).toEqual(['recover']);
+        expect(r.targets[0]?.handoff).toBeUndefined();
+        expect(r.targets[0]?.factoryAdmission).toBeUndefined();
+        expect(r.targets[0]?.notice.kind).toBe(cause);
+      });
+
+      test('a turn prevents a warning and a takeover', () => {
+        const { t, r } = failed('running');
+        t.pass();
+        clock += wait;
+        expect(t.pass().join()).not.toContain('pr-deadline');
+        r.listing = [listed(OWNER, 'platform')];
+        expect(t.pass()).toContain(deadline(due(clock + wait), cause));
+        r.listing = [listed(OWNER, 'platform', 'running')];
+        clock += wait;
+        expect(t.pass().join()).not.toContain('pr-deadline');
+        expect(r.log).toEqual([]);
+      });
+
+      test('the lead hears when no seat is free', () => {
+        const { t, r } = failed();
+        r.listing = [
+          listed(OWNER, 'platform'),
+          ...SEATS.map((seat, i) =>
+            listed(
+              `0000000${i.toString(16)}-0000-4000-8000-000000000000`,
+              seat.role,
+            ),
+          ),
+        ];
+        t.pass();
+        clock += wait;
+        t.pass();
+        clock += wait;
+        expect(t.pass()).toContain(unrouted('no-seat', cause));
+        expect(r.log).toEqual([]);
+      });
+
+      test.each(['push', 'hold', 'decision', 'rerun'])(
+        '%s interrupts a deadline',
+        (change) => {
+          const { t, r } = failed();
+          t.pass();
+          clock += wait;
+          expect(t.pass()).toContain(deadline(due(clock + wait), cause));
+          if (change === 'push')
+            seed({ number: 5, head: sha('b'), fields: { refs: ['issue:40'] } });
+          else if (change === 'hold')
+            seed({
+              number: 5,
+              labels: ['hold'],
+              fields: { refs: ['issue:40'] },
+            });
+          else if (change === 'decision')
+            recordEvent(paths, () => ({
+              by: 'collector:desk-issues',
+              op: 'set',
+              subject: 'issue:40',
+              fields: { desk_handoff: 'lead decision' },
+            }));
+          else t.route!.needsFix = () => false;
+          clock += wait;
+          expect(t.pass().join()).not.toContain('pr-deadline');
+          expect(r.log).toEqual([]);
+        },
+      );
+    },
+  );
+
   test('a live owner gets a deadline once its time is up, then an idle seat takes the fix from it', () => {
     const t = world();
     issue();
