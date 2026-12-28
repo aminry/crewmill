@@ -181,6 +181,27 @@ process.exit(1);
   };
 }
 
+test('the notifying watch retains the disk receipt while waiting and clears it only on recovery', () => {
+  const f = factory(90, true);
+  const sent = join(f.home, 'watch-notified.json');
+  const key = 'disk-low factory:disk floor-5%';
+  const before = { [key]: new Date().toISOString() };
+  writeFileSync(sent, JSON.stringify(before));
+  const watch = () => f.watch('--all', '--only', 'disk-low', '--notify');
+  const pending = watch();
+  expect(pending.status, pending.stderr).toBe(0);
+  expect(existsSync(join(f.home, 'disk-low-since'))).toBe(true);
+  expect(JSON.parse(readFileSync(sent, 'utf8'))).toEqual(before);
+  writeFileSync(
+    join(f.home, 'disk.mjs'),
+    "import fs from 'node:fs';fs.statfsSync=()=>({bavail:110,blocks:1000});",
+  );
+  const healthy = watch();
+  expect(healthy.status, healthy.stderr).toBe(0);
+  expect(existsSync(join(f.home, 'disk-low-since'))).toBe(false);
+  expect(JSON.parse(readFileSync(sent, 'utf8'))).not.toHaveProperty(key);
+});
+
 test('a reviewed schedule reaches the runtime through the watch command', () => {
   const f = factory(undefined, false, { checks: 120 });
   const result = f.watch('--push', '--only', 'schedule-missing');

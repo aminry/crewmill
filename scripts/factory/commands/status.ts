@@ -9,6 +9,8 @@ export default {
   async run(rest) {
     const { current } = await import('../state.ts');
     const { reportStatus } = await import('../status-report.ts');
+    const { diskStatus } = await import('../disk-sweep.ts');
+    const { sharedRoot } = await import('../log.ts');
     const paths = await commandPaths();
     if (rest.length > 0) {
       process.stderr.write('usage: crewmill status\n');
@@ -19,6 +21,7 @@ export default {
     const state = current(paths);
     for (const line of reportStatus(paths, state, now))
       process.stdout.write(`${line}\n`);
+    process.stdout.write(diskStatus(sharedRoot(paths)) + '\n');
     return 0;
   },
 } satisfies Command;
