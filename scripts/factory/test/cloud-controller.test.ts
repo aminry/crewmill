@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
 import { expirePool } from '../cloud-controller.ts';
-import { cloudRentals } from '../cloud-ledger.ts';
+import { cloudRentals, saveHost } from '../cloud-ledger.ts';
 import { scriptedCloud as setup } from './scripted-cloud.ts';
 const minute = 60_000;
 it('serializes the last machine across projects and recovers a lost reply by token', () => {
@@ -123,9 +123,11 @@ it('keeps an occupied host across a failed inventory and refuses to delete forei
   t.pool.list = list;
   t.tick();
   expect(t.hosts.size).toBe(1);
+  expect(t.status()).not.toContain('cleanup unresolved');
   t.resources[1]!.pool = 'foreign';
   t.tick(31 * minute);
   expect(t.status()).toContain('ownership');
+  expect(t.hosts.size).toBe(0);
   expect(t.resources).toHaveLength(3);
   expect(cloudRentals(t.root)).toHaveLength(1);
 });
@@ -166,4 +168,123 @@ it('permits one create across two controller processes sharing the last reservat
   expect(cloudRentals(t.root).map((r) => r.id)).toEqual(
     replies.filter(Boolean),
   );
+});
+
+it('persists a launch cooldown after failed image verification and complete cleanup', () => {
+  const t = setup();
+  const probe = t.pool.probe;
+  t.pool.probe = (...args) => ({ ...probe(...args), verifiedImage: false });
+  t.restart().request('a', 'builder');
+  t.tick();
+  expect(t.resources).toEqual([]);
+  expect(t.restart().request('b', 'builder')).toBeUndefined();
+  expect(t.status()).toContain('cooldown');
+  t.tick(15 * minute);
+  expect(t.restart().request('b', 'builder')).toBeTruthy();
+});
+
+it('attempts every expired group while rejecting malformed sweep inputs and foreign resources', () => {
+  const t = setup();
+  t.restart().request('a', 'builder');
+  const one = t.resources[0]!;
+  for (const token of ['second', 'foreign', ' '])
+    t.resources.push({
+      ...one,
+      token,
+      pool: token === 'foreign' ? 'elsewhere' : one.pool,
+    });
+  const calls: string[] = [];
+  t.pool.remove = (token) => {
+    calls.push(token);
+    if (token === one.token) throw new Error('transient');
+  };
+  expect(() => expirePool(t.pool.tag, t.pool, Infinity)).toThrow();
+  expect(() => expirePool(' ', t.pool, one.expiry)).toThrow();
+  expect(calls).toEqual([]);
+  expect(() => expirePool(t.pool.tag, t.pool, one.expiry)).toThrow('pending');
+  expect(calls).toEqual([one.token, 'second']);
+});
+
+it.each([-1, 1])('blocks stale or future inventory (%s)', (delta) => {
+  const t = setup();
+  const list = t.pool.list;
+  t.pool.list = () => ({ ...list(), observedAt: t.now() + delta });
+  expect(() => t.restart().request('a', 'builder')).toThrow('inventory');
+  expect(t.resources).toEqual([]);
+});
+
+it('honors a racing placement at idle and before expiry', () => {
+  const t = setup();
+  t.restart().request('a', 'builder');
+  t.tick();
+  const forced: boolean[] = [];
+  t.pool.fence = (_, force) => {
+    forced.push(force);
+    return false;
+  };
+  let handovers = 0;
+  t.pool.handover = () => {
+    handovers++;
+  };
+  t.tick(11 * minute);
+  expect(t.hosts.size).toBe(1);
+  t.tick(15 * minute);
+  expect(forced).toEqual([false, false]);
+  expect(handovers).toBe(1);
+  expect(t.resources).toHaveLength(3);
+});
+
+it('fences a partially published host on clock regression and resumes cleanup on recovery', () => {
+  const t = setup();
+  const now = t.now();
+  const id = t.restart().request('a', 'builder')!;
+  const publish = t.pool.publish;
+  const rental = cloudRentals(t.root)[0]!;
+  t.pool.publish = (...args) => {
+    publish(...args);
+    // Another ledger user advances the durable timestamp during registration.
+    saveHost(t.root, id, rental.host!, now + 100);
+  };
+  expect(() => t.tick()).toThrow('incomplete');
+  expect(t.hosts.has(id)).toBe(false);
+  expect(cloudRentals(t.root)[0]?.start).toBe(now);
+  t.tick(6 * minute);
+  expect(t.resources).toEqual([]);
+  expect(cloudRentals(t.root)).toEqual([]);
+});
+
+it('rejects whitespace instance IDs before probing', () => {
+  const t = setup();
+  t.restart().request('a', 'builder');
+  for (const r of t.resources) r.instance = ' ';
+  t.tick();
+  expect(t.hosts.size).toBe(0);
+  expect(t.resources).toEqual([]);
+});
+
+it('reports orphan resources without releasing or deleting them', () => {
+  const t = setup();
+  t.restart().request('a', 'builder');
+  t.resources.push({ ...t.resources[0]!, token: 'unknown' });
+  t.tick();
+  expect(t.messages.join(' ')).toContain('untracked resources');
+  expect(t.resources.some((x) => x.token === 'unknown')).toBe(true);
+  expect(t.restart().request('b', 'builder')).toBeUndefined();
+});
+
+it('keeps fencing later rentals when an earlier one cannot persist cleanup', () => {
+  const t = setup();
+  t.pool.limits.machines = 2;
+  const a = t.restart().request('a', 'builder')!;
+  const b = t.restart().request('b', 'builder')!;
+  t.tick();
+  expect(t.hosts.size).toBe(2);
+  const rental = cloudRentals(t.root)[0]!;
+  saveHost(t.root, a, rental.host!, t.now() + 32 * minute);
+  expect(() => t.tick(31 * minute)).toThrow('incomplete');
+  expect(t.hosts.has(a)).toBe(false);
+  expect(t.hosts.has(b)).toBe(false);
+  t.tick(2 * minute);
+  expect(t.resources).toEqual([]);
+  expect(cloudRentals(t.root)).toEqual([]);
 });

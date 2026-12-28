@@ -6794,35 +6794,34 @@ function runTasks(
       accepts: hosts?.accepts,
     });
     const destination = route && hosts?.place(route.entry.provider);
-    if (
-      !route ||
-      (hosts && !destination) ||
-      (!hosts && !move && previousHost && previousHost !== LOCAL_HOST)
-    ) {
-      if (route)
-        deps.out(`waiting: ${slot}: no eligible builder host has room`);
-      if (hosts && deps.controller && (move || !previousHost)) {
-        // Repeat account, margin and outcome checks without the fixed-slot filter.
-        const candidate =
-          route ??
-          startEntry(deps, slot, router, deps.now(), inactiveRoles, {
+    const overflow = !!hosts && !destination;
+    if (route && overflow)
+      deps.out(`waiting: ${slot}: no eligible builder host has room`);
+    const controller = deps.controller;
+    // Apply identical account and startability checks to a move to a new host.
+    const candidate =
+      route ??
+      (overflow && hosts.capacityKnown && controller && (move || !previousHost)
+        ? startEntry(deps, slot, router, deps.now(), inactiveRoles, {
             ...offer,
             logRoute: false,
-          });
-        if (candidate?.room && !hosts.accepts(candidate.entry)) {
-          try {
-            deps.controller.request(
-              JSON.stringify([projectIdOf(deps), issue, slot]),
-              candidate.entry.provider,
-            );
-          } catch {
-            deps.out('Cloud admission unavailable');
-          }
-        }
-      }
+          })
+        : null);
+    if (!candidate) continue;
+    const { entry } = candidate;
+    if (
+      overflow &&
+      (!controller ||
+        !hosts.capacityKnown ||
+        (!move && previousHost) ||
+        !candidate.room ||
+        hosts.accepts(entry))
+    )
+      continue;
+    if (!hosts && !move && previousHost && previousHost !== LOCAL_HOST) {
+      deps.out(`waiting: ${slot}: no eligible builder host has room`);
       continue;
     }
-    const { entry } = route;
     const host = destination?.slot.name ?? LOCAL_HOST;
     let pushed: string | undefined;
     if (!resume && runtime.kind === 'standalone') {
@@ -6842,7 +6841,7 @@ function runTasks(
     if (
       resume &&
       predecessor &&
-      (host !== previousHost || predecessor.released)
+      (overflow || host !== previousHost || predecessor.released)
     ) {
       // A hard stop has already released the claim. Follow the exact pull
       // the successor will adopt, even when it predates this workspace.
@@ -6859,7 +6858,7 @@ function runTasks(
     }
     if (
       predecessor &&
-      (host !== previousHost || predecessor.released) &&
+      (overflow || host !== previousHost || predecessor.released) &&
       !pushed
     ) {
       deps.out(`waiting: ${slot}: cannot recover the last pushed branch`);
@@ -6886,6 +6885,18 @@ function runTasks(
       // tick: the slot's ordinary candidates keep the 30-minute gap.
       if (resume) resumes.delete(slot);
       else pending.set(slot, issues);
+      continue;
+    }
+    if (overflow && controller) {
+      reserved.add(issue);
+      try {
+        controller.request(
+          JSON.stringify([projectIdOf(deps), issue]),
+          entry.provider,
+        );
+      } catch {
+        deps.out('Cloud admission unavailable');
+      }
       continue;
     }
     const saved = resume
@@ -7167,7 +7178,7 @@ function runTasks(
     const { created } = launch;
     started.set(slot, created);
     liveProviders.set(created, launch.provider);
-    noteRoute(deps, router, slot, route);
+    noteRoute(deps, router, slot, candidate);
     reserved.add(issue);
     delete sightings[slot];
     last[slot] = now.toISOString();

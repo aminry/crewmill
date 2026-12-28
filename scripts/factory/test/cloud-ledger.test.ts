@@ -12,6 +12,7 @@ import {
   cloudRentals,
   cloudStatus,
   reserveCloud,
+  saveHost,
   reconcileCloud,
   type CloudLimits,
 } from '../cloud-ledger.ts';
@@ -404,4 +405,31 @@ it('includes installation reservations in the project status report', () => {
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+it('rolls back invalid host writes and preserves the readable reservation', () => {
+  const host = { pool: 'group', provider: 'builder' };
+  expect(() => saveHost(root, 'unknown', host, start)).toThrow();
+  for (const bad of [
+    { ...host, pool: ' ' },
+    { ...host, provider: '' },
+  ])
+    expect(() =>
+      reserveCloud(root, 'a', limits, inventory(), start, bad),
+    ).toThrow();
+  const id = reserveCloud(root, 'a', limits, inventory(), start, host).request!
+    .id;
+  for (const bad of [
+    { ...host, pool: 'other' },
+    { ...host, provider: 'other' },
+    { ...host, ready: true, instance: ' ' },
+    { ...host, idleSince: start - 1 },
+    { ...host, idleSince: start + 1 },
+  ]) {
+    expect(() => saveHost(root, id, bad, start)).toThrow();
+    expect(cloudRentals(root)[0]?.host).toEqual(host);
+  }
+  expect(() => saveHost(root, id, host, start - 1)).toThrow();
+  expect(cloudRentals(root)[0]?.host).toEqual(host);
+  expect(status()).toContain(id);
 });

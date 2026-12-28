@@ -76,11 +76,14 @@ export function expirePool(
   api: Pick<CloudPool, 'list' | 'remove'>,
   now: number,
 ) {
+  if (!pool.trim() || !Number.isSafeInteger(now) || now < 0)
+    throw new Error('Invalid expiry scope');
   const { resources } = api.list();
+  let failed = false;
   for (const token of new Set(resources.map((r) => r.token))) {
     const group = resources.filter((r) => r.token === token);
     if (
-      token &&
+      token?.trim() &&
       group.every(
         (r) =>
           r.pool === pool &&
@@ -89,8 +92,13 @@ export function expirePool(
           r.expiry <= now,
       )
     )
-      api.remove(token, group);
+      try {
+        api.remove(token, group);
+      } catch {
+        failed = true;
+      }
   }
+  if (failed) throw new Error('Cloud expiry removal pending');
 }
 
 function inventory(list: Listing): Inventory {
@@ -138,10 +146,11 @@ export function cloudController(
   }
 
   function drain(r: Rental, reason: string) {
-    if (r.host && !r.host.draining)
-      saveHost(root, r.id, { ...r.host, draining: reason });
     try {
+      // Local placement and relay fencing must survive a failed ledger write.
       if (!pool.fence(r.id, true)) return fail(r, 'fencing pending');
+      if (r.host && !r.host.draining)
+        saveHost(root, r.id, { ...r.host, draining: reason }, clock());
       const { list } = inspect();
       const group = list.resources.filter((x) => x.token === r.id);
       if (group.some((x) => x.pool !== pool.tag || x.expiry !== r.expiry))
@@ -166,17 +175,20 @@ export function cloudController(
   function visit(r: Rental, list: Listing, now: number) {
     const host = r.host;
     const group = list.resources.filter((x) => x.token === r.id);
-    if (group.some((x) => x.pool !== pool.tag || x.expiry !== r.expiry))
+    if (
+      !host ||
+      host.pool !== pool.tag ||
+      group.some((x) => x.pool !== pool.tag || x.expiry !== r.expiry)
+    ) {
+      if (!pool.fence(r.id, true)) return fail(r, 'fencing pending');
       return fail(r, 'ambiguous ownership');
-
-    if (!host) return fail(r, 'missing launch metadata');
-    if (host.pool !== pool.tag) return fail(r, 'pool mismatch');
+    }
     if (host.draining || now >= r.expiry)
       return drain(r, host.draining ?? 'expired');
     const lead = Math.min(5 * minute, Math.floor(r.limits.lifetimeMs / 5));
     const cutoff = r.expiry - lead;
     if (now >= cutoff) {
-      if (host.ready && pool.occupied(r.id)) {
+      if (host.ready && (pool.occupied(r.id) || !pool.fence(r.id, false))) {
         pool.handover(r.id);
         report('Cloud ' + r.id + ': expiry approaching, handover requested');
         return;
@@ -192,7 +204,7 @@ export function cloudController(
     const instance = machines[0]?.instance;
     if (
       machines.length !== 1 ||
-      !instance ||
+      !instance?.trim() ||
       group.some((x) => x.instance !== instance)
     )
       return drain(r, 'incomplete host inventory');
@@ -219,18 +231,24 @@ export function cloudController(
           return drain(r, 'bootstrap timeout');
         stage = 'registration';
         pool.publish(r.id, instance, key, host.provider, cutoff);
-        saveHost(root, r.id, { ...host, instance, ready: true, idleSince: at });
+        saveHost(
+          root,
+          r.id,
+          { ...host, instance, ready: true, idleSince: at },
+          at,
+        );
       } catch {
         drain(r, stage + ' failed');
       }
       return;
     }
     if (instance !== host.instance) return drain(r, 'instance changed');
+    if (r.failure) reconcileCloud(root, r.id, now, inventory(list), true);
     if (pool.occupied(r.id)) {
       if (host.idleSince !== undefined)
-        saveHost(root, r.id, { ...host, idleSince: undefined });
+        saveHost(root, r.id, { ...host, idleSince: undefined }, now);
     } else if (host.idleSince === undefined) {
-      saveHost(root, r.id, { ...host, idleSince: now });
+      saveHost(root, r.id, { ...host, idleSince: now }, now);
     } else if (now - host.idleSince >= 10 * minute && pool.fence(r.id, false)) {
       drain(r, 'idle');
     }
@@ -240,14 +258,41 @@ export function cloudController(
     tick() {
       withLock(lock, () => {
         const rentals = cloudRentals(root);
+        if (!rentals.length && (!pool.limits.monthly || !pool.limits.machines))
+          return;
+        let listing;
+        try {
+          listing = inspect();
+        } catch {
+          for (const r of rentals) {
+            try {
+              if (clock() >= r.expiry) pool.fence(r.id, true);
+              fail(r, 'inventory unavailable');
+            } catch {
+              report('Cloud ' + r.id + ': check unavailable');
+            }
+          }
+          report('Cloud inventory unavailable');
+          return;
+        }
+        const { list, now } = listing;
+        const ids = new Set(rentals.map((r) => r.id));
+        if (list.resources.some((x) => !ids.has(x.token)))
+          report('Cloud untracked resources, check pool ownership');
+        let failed = false;
         for (const r of rentals) {
           try {
-            const { list, now } = inspect();
             visit(r, list, now);
           } catch {
-            fail(r, 'inventory or host check failed');
+            try {
+              fail(r, 'host check failed');
+            } catch {
+              failed = true;
+              report('Cloud ' + r.id + ': ledger unavailable');
+            }
           }
         }
+        if (failed) throw new Error('Cloud reconciliation incomplete');
       });
     },
     request(demand: string, provider: string) {

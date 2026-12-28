@@ -77,6 +77,7 @@ export function sessionHosts(
       .sort((a, b) => b.free - a.free)[0];
   }
   return {
+    capacityKnown: slots.length > 0,
     supports: ({ provider }: { provider: string }) =>
       !cannotStart(providers, { provider }) ||
       eligible.some((host) => host.providers.includes(provider)),
