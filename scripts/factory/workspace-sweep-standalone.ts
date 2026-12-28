@@ -91,6 +91,8 @@ import {
   parseWorktrees,
   cleanupGit,
   cleanupStatus,
+  publication,
+  reportedHead,
   type ExpectedWorktree,
   PASS_EVERY_MS,
   readOpenFiles,
@@ -1311,6 +1313,20 @@ function retainedWorktrees(
     const status = host.git(anchor.cwd, cleanupStatus());
     if (status.code) return { keep: 'git status unavailable' };
     if (status.stdout) return { keep: 'uncommitted changes' };
+    const expected = { head: entry.head, branch: entry.branch };
+    if (host.containers) {
+      const { guestReportedHead } = publication(
+        homeOf(deps),
+        repository,
+        expected,
+        reportedHead(host.git(anchor.cwd, ['rev-parse', 'HEAD'])),
+        deps.run,
+      );
+      return {
+        print: owners.print([...identity, entry.head, { guestReportedHead }]),
+        expected: { ...expected, guestReportedHead },
+      };
+    }
     if (owners.own.some((session) => session.keepWorkspace)) {
       const published = host.git(anchor.cwd, [
         ...cleanupGit,
@@ -1321,10 +1337,7 @@ function retainedWorktrees(
           keep: 'the kept workspace HEAD could not be confirmed on origin',
         };
     }
-    return {
-      print: owners.print([...identity, entry.head]),
-      expected: { head: entry.head, branch: entry.branch },
-    };
+    return { print: owners.print([...identity, entry.head]), expected };
   }
   const initial = snapshot();
   const candidates: RemoteCandidate[] = [];

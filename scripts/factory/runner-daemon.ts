@@ -1,4 +1,11 @@
 import {
+  containerPolicy,
+  type ContainerPolicy,
+  prepareContainer,
+  stopContainer,
+  hostLeaders,
+} from './runner-container.ts';
+import {
   workspaceGit,
   inspectFolders,
   removeFolder,
@@ -164,10 +171,14 @@ export function workReport(home: string, job: Extract<Job, { op: 'work' }>) {
   };
 }
 
-function background(home: string, job: Job) {
+export function background(
+  home: string,
+  job: Job,
+  containers?: ContainerPolicy,
+) {
   return new Promise<unknown>((resolve, reject) => {
     const worker = new Worker(new URL('./runner-worker.ts', import.meta.url), {
-      workerData: { home, job },
+      workerData: { home, job, containers },
     });
     worker.once('message', resolve);
     worker.once('error', reject);
@@ -182,6 +193,7 @@ export function handler(
   stopPct = 95,
   budgetGb = 50,
   runJob?: typeof background,
+  containers = containerPolicy(home),
 ) {
   home = privateHome(home);
   if (
@@ -268,8 +280,17 @@ export function handler(
     if (!Number.isSafeInteger(n) || n < 0) throw Error('invalid turn');
     return join(folder(id), 'turns', String(n));
   };
-  const relaySocket = join(home, 'relay.sock');
+  const relaySocket = containers
+    ? join(home, 'forward', 'relay.sock')
+    : join(home, 'relay.sock');
+  if (containers)
+    mkdirSync(dirname(relaySocket), { recursive: true, mode: 0o700 });
   const host = createLocalTurnHost({
+    groupLeaders:
+      containers && process.platform === 'linux' ? hostLeaders : undefined,
+    wrapTurn: containers
+      ? (launch) => prepareContainer(home, containers, launch)
+      : undefined,
     store: {
       folder,
       turnPath,
@@ -397,6 +418,7 @@ export function handler(
     const running = pid > 0 && host.poll([turn])[0] === true;
     if (!running) {
       if (pid) host.finish(turn);
+      if (containers) stopContainer(home, key.session, key.n);
       writeWhole(path, '-1');
     }
     return { pid, running };
@@ -444,6 +466,7 @@ export function handler(
         return {
           home,
           release: RELEASE_ROOT,
+          ...(containers ? { containers: true } : {}),
           ...(process.env.RUNNER_BUILD
             ? {
                 build: process.env.RUNNER_BUILD,
@@ -471,24 +494,24 @@ export function handler(
           usedPct,
           stopPct,
         } as const;
-        return runJob ? runJob(home, job) : workReport(home, job);
+        return runJob ? runJob(home, job, containers) : workReport(home, job);
       }
       case 'scratch':
       case 'remove': {
         const owners = () => activePaths(true);
         const active = runJob ? owners() : (r.active ?? owners());
-        if (runJob) return runJob(home, { ...r, active });
+        if (runJob) return runJob(home, { ...r, active }, containers);
         return r.op === 'scratch'
           ? inspectFolders(home, active)
-          : removeFolder(home, r.item, active);
+          : removeFolder(home, r.item, active, realRunner, containers);
       }
       case 'git':
         check(r.cwd);
         if (r.args[0] === 'worktree' && r.args[1] === 'add')
           check(r.args.at(-2)!);
 
-        if (runJob) return runJob(home, r);
-        return workspaceGit(home, r.cwd, r.args, r.token);
+        if (runJob) return runJob(home, r, containers);
+        return workspaceGit(home, r.cwd, r.args, r.token, containers);
       case 'upgrade-ready':
         return activePaths().length === 0;
       case 'idle-for-upgrade': {
@@ -499,6 +522,9 @@ export function handler(
         return true;
       }
       case 'start': {
+        // Configuration installed after startup must also fence a native daemon.
+        if (!containers && containerPolicy(home))
+          throw Error('restart the runner for containers');
         if (
           Date.now() < pauseStartsUntil ||
           (process.env.RUNNER_BUILD && !published())
@@ -603,8 +629,12 @@ export function handler(
         writeWhole(join(dir, 'pid'), '0');
         writeWhole(join(folder(l.session), 'pending'), String(l.n));
         function failedStart() {
-          rmSync(join(dir, 'pid'), { force: true });
-          rmSync(pending, { force: true });
+          try {
+            if (containers) stopContainer(home, l.session, l.n);
+          } finally {
+            rmSync(join(dir, 'pid'), { force: true });
+            rmSync(pending, { force: true });
+          }
         }
         const result = (() => {
           try {
@@ -665,8 +695,11 @@ export function handler(
           if (!existsSync(pid)) return { running: false, pid: 0 };
         }
         const current = state(r.turn);
-        if (current.running && ['SIGTERM', 'SIGKILL'].includes(r.signal))
+        if (current.running && ['SIGTERM', 'SIGKILL'].includes(r.signal)) {
           host.signal({ ...r.turn, pid: current.pid }, r.signal);
+          if (containers && r.signal === 'SIGKILL')
+            stopContainer(home, r.turn.session, r.turn.n);
+        }
         return current;
       }
       default:
@@ -685,7 +718,14 @@ const sh = (word: string) => `'${word.replaceAll("'", `'\\''`)}'`;
  * release's relay client for that command, written whole on every start so
  * they follow the runner's release.
  */
-export function relayClients(home: string, installation: string): string[] {
+export function relayClients(
+  home: string,
+  installation: string,
+  containers = containerPolicy(home),
+): string[] {
+  const relay = containers
+    ? join(home, 'forward', 'relay.sock')
+    : join(home, 'relay.sock');
   const bin = join(home, 'bin');
   mkdirSync(bin, { recursive: true, mode: 0o700 });
   chmodSync(bin, 0o700);
@@ -712,7 +752,7 @@ export function relayClients(home: string, installation: string): string[] {
       [
         '#!/bin/sh',
         '# Crewmill relay client: the command runs on the installation.',
-        `CREWMILL_RELAY_SOCKET=${sh(join(home, 'relay.sock'))} exec ${sh(process.execPath)} --disable-warning=ExperimentalWarning --experimental-strip-types ${entry} "$@"`,
+        `CREWMILL_RELAY_SOCKET=${sh(relay)} exec ${sh(process.execPath)} --disable-warning=ExperimentalWarning --experimental-strip-types ${entry} "$@"`,
         '',
       ].join('\n'),
     );

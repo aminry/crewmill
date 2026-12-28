@@ -1754,6 +1754,18 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
 - It runs at most 4 requests per session and 32 in all, each for up to 15 minutes, then SIGTERM on its process group and SIGKILL 10 seconds later, to what is left of the group too once its leader has ended; a request it has taken runs to its end whatever its client does.
 - Before it stops it drains: a new request gets `draining`, which the client reads as nothing sent and waits for the next relay, the running ones finish, and then it closes the hosts' connections and removes their sockets.
 - Every request writes one line to `relay.log` in the home: the time, the host, the session, the command and its arguments with field and body values cut and each file shown by its size, the exit code or the refusal and the duration, never its output.
+- A container runner is reserved for rootless Podman on Linux.
+  A `containers.json` entry in the runner home or a set `RUNNER_CONTAINERS` refuses startup pending a verified image digest and a working session proxy.
+  This backend has no real provider proof yet.
+  Its rehearsal supplies an image ID directly to the request handler on an isolated machine.
+  Each session keeps a stopped container between turns and a separate checkout with its own Git history.
+  The runner lists the branch and base it registered outside the guest mounts.
+  A throwaway container with a read-only checkout and no network runs the Git checks before retirement.
+  Branch publication comes from the installation relay.
+  A guest that lies about being clean can lose its own unpushed edits when the published head matches, so push frequently.
+  The relay forwards into `forward/relay.sock` so reconnecting can replace the socket without exposing the runner home.
+  The image must supply Codex and the relay clients on its own PATH, and a writable `/opt/worker` for the unprivileged runner UID.
+  Retiring a worktree also requires its head to match its branch on origin.
 - The runner daemon writes the clients into `<runner home>/bin/` (`crewmill`, `crewmill-task`, `gh`) when it starts, and puts that folder first on every turn's `PATH` with `CREWMILL_RELAY_SOCKET`.
   A client exits `75` with `relay unavailable: nothing was sent` when it has no token or socket, or the relay does not answer within 60 seconds; `76` with `outcome unknown` when the connection drops after it sent the request, which it never sends again; `77` when the relay or the client's own check refuses it, with the reason; and otherwise with the command's own code (`124` after the time limit).
 
