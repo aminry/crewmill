@@ -105,6 +105,25 @@ test('one measurement spends its slice of CPU time and says how long it took', (
   expect(sample!.wall).toBeGreaterThan(0);
 });
 
+test('process peaks retain independent start times even across a missed CPU tick', () => {
+  const samples = parsePace(
+    [
+      '1000 300 300',
+      'start true 1300 2400.5',
+      'start true 4300 2.0',
+      'start git 1301 10.0',
+      '7000 300 300',
+      'start git 7300 4500.0',
+      'start true 7300',
+    ].join('\n'),
+  );
+  expect(hostEvidence(samples, null).processStarts).toEqual({
+    true: { at: 1300, ms: 2400.5 },
+    git: { at: 7300, ms: 4500 },
+  });
+  expect(worstStretch(samples)).toBeNull();
+});
+
 test('the real sampler measures until it is stopped, and then writes nothing more', async () => {
   const file = join(testTempDir('host-pace-'), 'pace');
   const stop = startPace(file, 60_000);
@@ -121,6 +140,10 @@ test('the real sampler measures until it is stopped, and then writes nothing mor
     await new Promise((done) => setTimeout(done, 100));
   const samples = stop();
   expect(samples.length).toBeGreaterThanOrEqual(2);
+  expect(hostEvidence(samples, null).processStarts).toMatchObject({
+    true: { at: expect.any(Number), ms: expect.any(Number) },
+    git: { at: expect.any(Number), ms: expect.any(Number) },
+  });
   for (const sample of samples)
     expect(sample.cpu).toBeGreaterThanOrEqual(PACE_SLICE_MS);
   await new Promise((done) => setTimeout(done, PACE_INTERVAL_MS + 1_000));

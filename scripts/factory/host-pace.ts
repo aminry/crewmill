@@ -39,6 +39,7 @@ export interface PaceSample {
   wall: number;
   cpu: number;
   counters?: HostCounters;
+  starts?: Partial<Record<'true' | 'git', { at: number; ms: number }>>;
 }
 
 // Only numeric counters and the OS pressure level leave the sampler.
@@ -129,11 +130,24 @@ export function hostEvidence(
   return {
     platform: process.platform,
     samples: samples.length,
+    processStarts: {
+      true: slowestStart(samples, 'true'),
+      git: slowestStart(samples, 'git'),
+    },
     from: stretch?.from,
     to: stretch?.to,
     ...summarizeCounters(samples),
     duringSlowest: stretch ? summarizeCounters(samples, stretch) : undefined,
   };
+}
+
+function slowestStart(samples: readonly PaceSample[], command: 'true' | 'git') {
+  let peak;
+  for (const sample of samples) {
+    const start = sample.starts?.[command];
+    if (start && (!peak || start.ms > peak.ms)) peak = start;
+  }
+  return peak ?? null;
 }
 
 function summarizeCounters(
@@ -215,6 +229,18 @@ export function measureSlice(now: () => number = Date.now): string {
 export function parsePace(text: string): PaceSample[] {
   const samples: PaceSample[] = [];
   for (const line of text.split('\n')) {
+    const start = /^start (true|git) (\d+) (\d+\.\d+)$/.exec(line);
+    if (start) {
+      const last = samples.at(-1);
+      if (last) {
+        last.starts ??= {};
+        const command = start[1] === 'git' ? 'git' : 'true';
+        const ms = Number(start[3]);
+        if (ms > (last.starts[command]?.ms ?? -1))
+          last.starts[command] = { at: Number(start[2]), ms };
+      }
+      continue;
+    }
     // The CPU line is already durable if a probe hangs or the suite ends.
     const probe = /^counters (\d+) (\{.*\})$/.exec(line);
     if (probe) {
@@ -405,6 +431,32 @@ if (isEntryPoint(import.meta.url)) {
     );
     process.exit(2);
   }
+  // Keep slow children off the CPU sampling clock and allow only one of each.
+  const pending = new Set<string>();
+  const probe = () => {
+    for (const command of ['true', 'git']) {
+      if (pending.has(command)) continue;
+      const at = Date.now();
+      const began = performance.now();
+      try {
+        const child = spawn(command, command === 'git' ? ['--version'] : [], {
+          stdio: 'ignore',
+          timeout: 30_000,
+        });
+        pending.add(command);
+        child.on('error', () => pending.delete(command));
+        child.once('exit', (code) => {
+          pending.delete(command);
+          if (code === 0) {
+            const ms = (performance.now() - began).toFixed(1);
+            appendFileSync(file, `start ${command} ${at} ${ms}\n`);
+          }
+        });
+      } catch {
+        // Process limits can also prevent spawning the probe.
+      }
+    }
+  };
   const tick = () => {
     // Orphaned or past its time: nothing reads it any more.
     if (process.ppid !== parent || Date.now() > end) process.exit(0);
@@ -420,4 +472,6 @@ if (isEntryPoint(import.meta.url)) {
     setTimeout(tick, Math.max(0, PACE_INTERVAL_MS - overhead));
   };
   tick();
+  probe();
+  setInterval(probe, PACE_INTERVAL_MS);
 }
