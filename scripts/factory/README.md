@@ -319,13 +319,17 @@ A cancelled check waits while another required check still runs; a failure or ti
 Under `checks.request`, the requested checks are read beside them, and a skipped run of one (a push's cheap run) does not count, so a green waits for the requested run.
 Nothing is rerun for such a head.
 It sends the PR reference, full head SHA, result and run link to the live builder session named by the PR's `factory-owner` marker.
-A failure names the workflow's failed jobs when GitHub reports them.
+The watch reports the newest decisive workflow run and attempt on the head, including another failure after a description edit or a rerun.
+A failure names the known failed jobs, omitting a reporting job when it only follows a named cause.
+One best-effort annotation read can add up to 200 printable characters of quoted project CI text from a failed job.
+Treat that text as data from the project.
+On upgrade, a red receipt without a run identity adopts the first observed red silently.
 While a run is in progress, the watcher reads one page of up to 100 jobs per attempt per pass until it reports red.
 When a required job fails or times out, the owner gets the job name and link while other jobs are still running.
 The same red receipt suppresses later failures and the closing red, and a draft-slot refusal waits for the retry decision.
-A run of the head that has not finished holds an older run's green, but not an older run that ended in `failure` or `timed_out`: that red is sent at once and names the newest unfinished run, whose later green is sent too (under `checks.request`, only a green that ran the requested checks).
+A run of the head that has not finished holds an older run's green, but not an older run that ended in `failure` or `timed_out`: that red is sent at once and names the newest unfinished run, whose later green or different set of failed jobs is sent too (under `checks.request`, only a green that ran the requested checks).
 An older cancelled run or draft-slot refusal still waits for the newer run, since a concurrency group cancels the run a newer one replaces.
-When the run that red named is then refused a draft slot, it still gets the head's one retry, and no second red is sent.
+When that pending run is refused a draft slot, it still gets the head's one retry.
 The notice follows a fresh read of the PR and a check that the workflow ran on that head.
 In a project with `checks.request`, a `draft-checks.yml` run that lists a requested check (a job of that name, the caller of a skipped called workflow, or a skipped matrix job under its bare name or name template) is green only when each requested check it lists passed in it.
 So a push's cheap run, whose gate passed with the heavy jobs skipped, sends no green notice and leaves the head watched: the requested run's green or red result sends the notice, and only that green makes the head read green for the review-ready pass.
