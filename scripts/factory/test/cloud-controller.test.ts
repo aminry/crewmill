@@ -318,6 +318,7 @@ it.each([1, minute + 1])(
     expect(remaining?.failure).toBeUndefined();
     expect(remaining?.host?.idleSince).toBeUndefined();
     expect(t.status()).not.toContain('cleanup unresolved');
+    expect(t.status()).not.toContain('Cloud waiting:');
     t.pool.occupied = () => false;
     t.tick();
     expect(cloudRentals(t.root)[0]?.host?.idleSince).toBe(t.now());
@@ -326,3 +327,27 @@ it.each([1, minute + 1])(
     expect(cloudRentals(t.root)).toEqual([]);
   },
 );
+
+it('fences an expired second host when a slow occupancy check outlasts inventory and refresh fails', () => {
+  const t = setup();
+  t.pool.limits.machines = 2;
+  const first = t.restart().request('one', 'builder')!;
+  const second = t.restart().request('two', 'builder')!;
+  t.tick();
+  expect(t.hosts.size).toBe(2);
+  t.pool.occupied = (id) => {
+    if (id === first) {
+      t.advance(2 * minute);
+      t.pool.list = () => {
+        throw new Error('inventory unavailable');
+      };
+    }
+    return true;
+  };
+  t.tick(t.pool.limits.lifetimeMs - minute);
+  expect(t.hosts.has(second)).toBe(false);
+  expect(t.resources.some((x) => x.token === second)).toBe(true);
+  expect(
+    cloudRentals(t.root).find((r) => r.id === second)?.failure,
+  ).toBeTruthy();
+});

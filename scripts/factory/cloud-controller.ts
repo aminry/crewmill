@@ -167,6 +167,7 @@ export function cloudController(
       // The ledger requires a post-delete observation at the settlement instant.
       reconcileCloud(root, r.id, after.observedAt, inventory(after), true);
       report('Cloud ' + r.id + ': ' + reason + ', cleanup confirmed');
+      return after;
     } catch {
       fail(r, reason + ' - cleanup failed');
     }
@@ -238,7 +239,7 @@ export function cloudController(
           at,
         );
       } catch {
-        drain(r, stage + ' failed');
+        return drain(r, stage + ' failed');
       }
       return;
     }
@@ -255,7 +256,7 @@ export function cloudController(
       checked - host.idleSince >= 10 * minute &&
       pool.fence(r.id, false)
     ) {
-      drain(r, 'idle');
+      return drain(r, 'idle');
     }
   }
 
@@ -292,9 +293,12 @@ export function cloudController(
             if (now - list.observedAt > minute || now < list.observedAt) {
               ({ list, now } = inspect());
             }
-            visit(r, list, now);
+            // Reuse confirmed post-delete inventory so a closed token cannot
+            // look like an orphan when the next host clears a failed check.
+            list = visit(r, list, now) ?? list;
           } catch {
             try {
+              if (clock() >= r.expiry) pool.fence(r.id, true);
               fail(r, 'host check failed');
             } catch {
               failed = true;
