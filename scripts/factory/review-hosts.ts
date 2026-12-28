@@ -2,6 +2,7 @@ import {
   hostOf,
   LOCAL_HOST,
   type AgentRuntime,
+  type HostPaths,
   type RuntimeSession,
 } from './runtime/index.ts';
 import { readInstallationSettings } from './runtime/settings.ts';
@@ -36,17 +37,20 @@ export function hostSlots(
   );
 }
 
-export interface ReviewDestination {
+export interface SessionDestination {
   slot: { name: string; free: number };
   scratch?: string;
+  paths?: HostPaths;
 }
 
 /** One dispatch pass. Reserve a slot as soon as a launch may have reached the runtime. */
-export function reviewHosts(
+export function sessionHosts(
   runtime: AgentRuntime,
   sessions: readonly Pick<RuntimeSession, 'status' | 'host'>[],
   home: string,
   now: Date,
+  role: 'builder' | 'review' = 'review',
+  preferred?: string,
 ) {
   if (runtime.kind !== 'standalone') return;
   const settings = readInstallationSettings(home);
@@ -54,12 +58,13 @@ export function reviewHosts(
   if (!hosts.length) return;
   const slots = hostSlots(home, sessions, settings);
   const providers = currentProviders(runtime, home, now);
-  const eligible = hosts.filter((host) => host.roles.includes('review'));
+  const eligible = hosts.filter((host) => host.roles.includes(role));
   const unavailable = new Set<string>();
   function choose(provider: string) {
     return slots
       .filter(
         (slot) =>
+          (!preferred || slot.name === preferred) &&
           slot.free > 0 &&
           !unavailable.has(slot.name) &&
           (slot.name === LOCAL_HOST
@@ -75,14 +80,14 @@ export function reviewHosts(
       !cannotStart(providers, { provider }) ||
       eligible.some((host) => host.providers.includes(provider)),
     accepts: (entry: { provider: string }) => !!choose(entry.provider),
-    place(provider: string): ReviewDestination | undefined {
+    place(provider: string): SessionDestination | undefined {
       for (let slot = choose(provider); slot; slot = choose(provider)) {
         if (slot.name === LOCAL_HOST) return { slot };
         try {
-          const scratch = runtime.paths?.(slot.name).scratch;
-          if (scratch) return { slot, scratch };
+          const paths = runtime.paths?.(slot.name);
+          if (paths?.scratch) return { slot, scratch: paths.scratch, paths };
         } catch {
-          // Try the next eligible host. A failed hello reserves no review attempt.
+          // Try the next eligible host. A failed hello reserves no launch attempt.
         }
         unavailable.add(slot.name);
       }

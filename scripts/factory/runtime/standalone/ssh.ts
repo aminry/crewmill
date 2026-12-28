@@ -61,6 +61,8 @@ function pins(path: string) {
 }
 
 export class RunnerRefusal extends Error {}
+/** No SSH transport. A daemon refusal or a malformed answer is not a disconnect. */
+export class RunnerOffline extends Error {}
 
 /**
  * How the installation reaches a host over SSH: the folder its connections
@@ -190,7 +192,9 @@ export function sshCall(
   return (request) => {
     const { dir, control, args } = runnerCallCommand(home, host, env);
     if (!masterUp(dir, control))
-      throw Error('runner connection failed: the relay holds no connection');
+      throw new RunnerOffline(
+        'runner connection failed: the relay holds no connection',
+      );
     const { status, stdout } = spawnSync('ssh', args, {
       cwd: dir,
       input: JSON.stringify(request) + '\n',
@@ -203,7 +207,7 @@ export function sshCall(
           : 10000,
       maxBuffer: 32 * 1024 * 1024,
     });
-    if (status !== 0) throw Error('runner connection failed');
+    if (status !== 0) throw new RunnerOffline('runner connection failed');
     return runnerReply(stdout);
   };
 }

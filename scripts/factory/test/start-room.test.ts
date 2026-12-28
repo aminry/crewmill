@@ -96,6 +96,17 @@ describe('the room left to start a slot', () => {
     expect(roomRefusal(third!, [first!, second!], limits(), unread)).toBe(null);
   });
 
+  test('a local builder and a builder on another runner use the same project cap', () => {
+    const elsewhere = { ...builder(2, second!), host: 'runner-1' };
+    const roles = [builder(1, first!), elsewhere].map((one) => one.labels.role);
+    expect(
+      roomRefusal(third!, roles, limits({ maxBuilders: 2 }), unread),
+    ).toContain('2 builder sessions run');
+    expect(
+      roomRefusal(third!, roles, limits({ maxBuilders: 3 }), unread),
+    ).toBeNull();
+  });
+
   test("the builder cap counts each seat's first session", () => {
     expect(
       roomRefusal(

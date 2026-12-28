@@ -6170,6 +6170,102 @@ describe('the capacity router (issue 3403)', () => {
           ),
         ) as unknown;
 
+      test.each([
+        ['offline', 119, false, undefined, false],
+        ['busy', 121, false, undefined, false],
+        ['offline', 121, true, 'adopted/topic', false],
+        ['offline', 121, true, 'foreign/topic', true],
+        ['offline', 121, true, undefined, false],
+        ['offline', 122, true, undefined, false],
+      ] as const)(
+        'an unreachable builder with work reply %s after %i minutes moves only with its pushed branch',
+        (work, age, move, adopted, foreign) => {
+          const t = claimant(
+            adopted
+              ? {
+                  events: [
+                    ...openIssueClaim,
+                    {
+                      subject: 'pr:2660',
+                      state: 'draft',
+                      by: 'collector:slots',
+                      fields: {
+                        refs: ['issue:2656'],
+                        owner: OLD,
+                        owner_role: 'backend-a',
+                        foreign_head: foreign,
+                        branch: adopted,
+                      },
+                    },
+                  ],
+                }
+              : {},
+          );
+
+          if (age === 122) {
+            t.deps.routes = { ...ONE_ENTRY, 'backend-a': [SONNET, CODEX] };
+            t.deps.limit = (id) => (id === OLD ? hours(3) : null);
+          }
+          const inner = runtimeFor(t.deps.run, { root: t.paths.root });
+          mkdirSync(join(t.program, 'wt-new'), { recursive: true });
+          const create = vi.fn<typeof inner.workspace.create>(() => ({
+            id: NEW_WORKSPACE,
+            cwd: join(t.program, 'wt-new'),
+          }));
+          const start = vi.fn<typeof inner.start>(() => ({
+            id: 'aaaaaaaa-1111-4222-8333-444444444444',
+          }));
+          const branch = 'backend-a/issue-2656-20261201-1900';
+          t.deps.runtime = {
+            ...inner,
+            kind: 'standalone',
+            list: (filter) =>
+              inner.list(filter).map((one) =>
+                one.id !== OLD
+                  ? one
+                  : {
+                      ...one,
+                      status: 'error',
+                      host: 'missing',
+                      workspaceId: OLD_WORKSPACE,
+                      cwd: inner.inspect(OLD).cwd,
+                      held: 'host-unreachable',
+                      heldAt: new Date(
+                        t.deps.now().getTime() - age * 60000,
+                      ).toISOString(),
+                    },
+              ),
+            remoteWork: () => work,
+            workspace: {
+              ...inner.workspace,
+              create,
+              list: () => [
+                {
+                  id: OLD_WORKSPACE,
+                  cwd: inner.inspect(OLD).cwd,
+                  host: 'missing',
+                  branch,
+                },
+              ],
+            },
+            start,
+          };
+          recycle(t.deps, t.state);
+          expect(create, t.out.join('\n')).toHaveBeenCalledTimes(move ? 1 : 0);
+          if (move) {
+            const expected = adopted && !foreign ? adopted : branch;
+            expect(create.mock.calls[0]![0]).toMatchObject({
+              isolation: 'worktree',
+              branch: expected,
+              base: 'origin/' + expected,
+            });
+            expect(start.mock.calls[0]?.[0].prompt, t.out.join('\n')).toContain(
+              'Unpushed commits',
+            );
+          }
+        },
+      );
+
       test('a claimant with no pull request closed before the daemon started is revived from its handover in the next pass', () => {
         const t = claimant();
         expect(recycle(t.deps, t.state)).toBe('done');

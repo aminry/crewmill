@@ -586,6 +586,16 @@ describe('a session stuck at its usage limit', () => {
       weekly('antigravity-gemini', 10),
     ];
     const accounts = { claude: limited(at(300)) };
+    // A replacement must run where the builder keeps its worktree.
+    expect(
+      router({ routes, usage, accounts }).replacement(
+        'backend-a',
+        at(300),
+        'claude',
+        undefined,
+        (entry) => entry.provider === SOL.provider,
+      ),
+    ).toMatchObject({ entry: SOL });
     // The most headroom: Gemini, not the Codex next in the list.
     expect(
       router({ routes, usage, accounts }).replacement(

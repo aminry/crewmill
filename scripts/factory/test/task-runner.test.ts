@@ -64,6 +64,9 @@ import {
   pullHeads,
 } from '../recycle.ts';
 import { KEY, ROW } from '../roster.ts';
+import { RuntimeError } from '../runtime/runtime.ts';
+import { createPaseoRuntime } from '../runtime/paseo.ts';
+import { writeInstallationSettings } from '../runtime/settings.ts';
 import type { RunResult, Runner } from '../runner.ts';
 import { current, record } from '../state.ts';
 import * as stateModule from '../state.ts';
@@ -1017,6 +1020,56 @@ describe('starts follow project account capacity', () => {
       }
     },
   );
+
+  test('dispatches a new task into a builder runner worktree with its handover mirrored there', () => {
+    const t = setup({ events: [ready(4100)] });
+    const inner = createPaseoRuntime(t.deps.run);
+    writeInstallationSettings(t.home, {
+      runtime: 'standalone',
+      hosts: [
+        {
+          name: 'build',
+          ssh: 'build',
+          roles: ['builder'],
+          providers: ['claude', 'codex'],
+          maxTurns: 12,
+        },
+      ],
+    });
+    writeFileSync(
+      join(t.home, 'runtime-roles.json'),
+      JSON.stringify({ version: 1, maxTurns: 1, roles: {} }),
+    );
+    const create = vi.fn<typeof inner.workspace.create>(() => ({
+      id: NEW_WORKSPACE,
+      cwd: '/runner/worktrees/assigned',
+      host: 'build',
+    }));
+    const start = vi.fn<typeof inner.start>(() => ({ id: NEW }));
+    t.deps.runtime = {
+      ...inner,
+      kind: 'standalone',
+      start,
+      paths: () => ({
+        file: (path) => '/runner/shared' + path,
+        scratch: '/runner/scratch',
+      }),
+      workspace: { ...inner.workspace, create },
+    };
+    recycle(t.deps, t.state);
+    expect(create.mock.calls[0]?.[0], t.out.join('\n')).toMatchObject({
+      host: 'build',
+      isolation: 'worktree',
+      base: 'origin/main',
+    });
+    expect(start.mock.calls[0]?.[0]).toMatchObject({
+      host: 'build',
+      role: 'backend-a',
+      workspace: NEW_WORKSPACE,
+      labels: { task: '4100' },
+      prompt: expect.stringContaining('/runner/shared'),
+    });
+  });
 
   test('active routing launches and charges the selected account, and can defer a start', () => {
     const restore = activeOutcomes({
@@ -13111,6 +13164,48 @@ describe('the soft cost limit', () => {
     expect(warnings()).toHaveLength(1);
   });
 
+  test('a hard stop keeps the claim until the archived session finishes cancelling requests', () => {
+    const t = setup({
+      active: { [OLD]: WORKED },
+      events: [claimed],
+      sessions: [
+        {
+          id: OLD,
+          role: 'backend-a',
+          task: '4099',
+          status: 'running',
+          created: '2026-12-10T02:00:00Z',
+        },
+      ],
+      cooldowns: only,
+    });
+    appendLines(t.deps.paths, t.lines);
+    const inner = createPaseoRuntime(t.deps.run);
+    const archive = vi.fn<typeof inner.archive>((id, options) => {
+      inner.archive(id, options);
+      if (archive.mock.calls.length === 1)
+        throw new RuntimeError('relay ledger locked');
+    });
+    t.deps.runtime = { ...inner, kind: 'standalone', archive };
+    const pass = (time: string) => {
+      t.deps.now = () => new Date(time);
+      return recycle(t.deps, current(t.deps.paths));
+    };
+    const owner = () =>
+      current(t.deps.paths).subjects['issue:4099']?.fields.claimed_by;
+    pass(NOW);
+    expect(pass('2026-12-10T10:10:00Z')).toBe('failed');
+    expect(inner.inspect(OLD).archived).toBe(true);
+    expect(owner()).toBe('backend-a:' + OLD.slice(0, 8));
+    pass('2026-12-10T10:11:00Z');
+    expect(archive).toHaveBeenCalledTimes(2);
+    expect(archive).toHaveBeenNthCalledWith(2, OLD, {
+      force: true,
+      keepWorkspace: true,
+    });
+    expect(owner()).toBeUndefined();
+  });
+
   test('a hard stop whose archive fails fails the pass at once and leaves nothing pending', () => {
     const t = setup({
       active: { [OLD]: WORKED },
@@ -13372,6 +13467,166 @@ describe('the soft cost limit', () => {
       sends(calls).filter((call) => call[2] === LEAD);
     const prompt = (calls: string[][]) => runs(calls)[0]!.at(-1)!;
 
+    test.each([
+      ['free', 'assigned'],
+      ['busy', 'assigned'],
+      ['unread', 'assigned'],
+      ['offline', 'missing'],
+      ['offline', 'stale'],
+      ['offline', 'fork'],
+      ['offline', 'closed'],
+      ['offline', 'unread'],
+    ] as const)(
+      'resumes a hard stop when the runner is %s and the old branch or pull is %s',
+      (work, source) => {
+        const adopted = 'backend-a/adopted';
+        const t = setup({
+          events: [ready(4099), openPull(adopted)],
+          pulls:
+            source === 'closed'
+              ? []
+              : [
+                  {
+                    number: 4010,
+                    branch: adopted,
+                    owner: OLD,
+                    ownerRole: 'backend-a',
+                    fork: source === 'fork',
+                  },
+                ],
+          cooldowns: only,
+          costs: {
+            ...book([]),
+            hardStops: { [OLD]: stopped({ deskAt: '2026-12-10T09:56:00Z' }) },
+          },
+        });
+        appendLines(t.deps.paths, t.lines);
+        const inner = createPaseoRuntime(t.deps.run);
+        if (source === 'unread') {
+          const run = t.deps.run;
+          t.deps.run = (command, args, ...rest) =>
+            command === 'gh' && args[1]?.includes('/pulls?')
+              ? { code: 1, stdout: '', stderr: 'unavailable' }
+              : run(command, args, ...rest);
+        }
+        const branch = 'backend-a/issue-4099-20261210-0200';
+        const cwd = '/runner/worktrees/assigned';
+        const host = 'build';
+        writeInstallationSettings(t.home, {
+          runtime: 'standalone',
+          hosts:
+            work === 'offline'
+              ? []
+              : [
+                  {
+                    name: host,
+                    ssh: 'build',
+                    roles: ['builder'],
+                    providers: ['claude'],
+                    maxTurns: 2,
+                  },
+                ],
+        });
+        writeFileSync(
+          join(t.home, 'runtime-roles.json'),
+          JSON.stringify({ version: 1, maxTurns: 6, roles: {} }),
+        );
+        const git = (...args: string[]) =>
+          execFileSync('git', args, {
+            cwd: t.newTree,
+            encoding: 'utf8',
+          }).trim();
+        if (source === 'missing' || source === 'stale') {
+          git('init', '-q');
+          const commit = (message: string) =>
+            git(
+              '-c',
+              'user.name=Test',
+              '-c',
+              'user.email=test@example.org',
+              'commit',
+              '--allow-empty',
+              '-qm',
+              message,
+            );
+          commit('old');
+          if (source === 'stale') git('branch', 'origin/' + branch);
+          commit('adopted');
+          git('branch', 'origin/' + adopted);
+        }
+        const create = vi.fn<typeof inner.workspace.create>((spec) => {
+          if (
+            (source === 'missing' || source === 'stale') &&
+            spec.isolation === 'worktree'
+          ) {
+            expect(git('rev-parse', spec.base)).toBe(git('rev-parse', 'HEAD'));
+          }
+          return {
+            id: NEW_WORKSPACE,
+            cwd: work === 'offline' ? t.newTree : cwd,
+          };
+        });
+        const start = vi.fn<typeof inner.start>(() => ({ id: NEW }));
+        const old = {
+          id: OLD,
+          workspaceId: OLD_WORKSPACE,
+          cwd,
+          host,
+          status: 'closed',
+          createdAt: stopped().startedAt,
+          held: 'host-unreachable',
+          heldAt: '2026-12-10T06:00:00Z',
+        };
+        t.deps.runtime = {
+          ...inner,
+          kind: 'standalone',
+          start,
+          list: (scope) => (scope?.includeArchived ? [old] : inner.list(scope)),
+          inspect: (id) => ({
+            ...inner.inspect(id),
+            cwd,
+            createdAt: old.createdAt,
+            archived: true,
+          }),
+          remoteWork: () => work,
+          paths: () => ({
+            file: (path) => '/runner/shared' + path,
+            scratch: '/runner/scratch',
+          }),
+          workspace: {
+            ...inner.workspace,
+            create,
+            list: () => [{ id: OLD_WORKSPACE, cwd, host, branch }],
+          },
+        };
+        recycle(t.deps, t.state);
+        if (source === 'unread' || work === 'busy' || work === 'unread') {
+          expect(create).not.toHaveBeenCalled();
+          expect(start).not.toHaveBeenCalled();
+          return;
+        }
+        expect(create, t.out.join('\n')).toHaveBeenCalledTimes(1);
+        if (work === 'free') {
+          expect(create.mock.calls[0]![0]).toMatchObject({
+            isolation: 'local',
+            path: cwd,
+            host,
+          });
+          expect(start.mock.calls[0]![0].host).toBe(host);
+        } else {
+          expect(create.mock.calls[0]![0]).toMatchObject({
+            isolation: 'worktree',
+            branch: source === 'closed' || source === 'fork' ? branch : adopted,
+            base:
+              'origin/' +
+              (source === 'closed' || source === 'fork' ? branch : adopted),
+          });
+          expect(start.mock.calls[0]?.[0].prompt, t.out.join('\n')).toContain(
+            'Unpushed commits',
+          );
+        }
+      },
+    );
     test('a replay of a stop the desk already heard of starts the slot on the next tick with the claim and the saved handover', () => {
       const t = setup({
         events: [ready(4099), openPull()],

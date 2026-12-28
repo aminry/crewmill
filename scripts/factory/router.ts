@@ -470,8 +470,12 @@ export class Router {
    * room. An account is refused only for exclusions, real limit errors, or
    * current usage at 100% (less `margin` for second sessions).
    */
-  builderRoute(role: string, margin = 0): Route | null {
-    return this.pick(role, margin, undefined, true);
+  builderRoute(
+    role: string,
+    margin = 0,
+    placement?: (entry: Entry) => boolean,
+  ): Route | null {
+    return this.pick(role, margin, undefined, true, placement);
   }
 
   private pick(
@@ -585,6 +589,7 @@ export class Router {
     reset: Date,
     account?: string,
     gapMs = REPLACE_GAP_MS,
+    placement?: (entry: Entry) => boolean,
   ): { entry: Entry; route: Route & { entry: Entry } } | { why: string } {
     const now = this.input.now;
     const gap = reset.getTime() - now.getTime();
@@ -596,7 +601,7 @@ export class Router {
       return {
         why: `its usage limit resets at ${reset.toISOString()}, and its role has no other entry to move to: the watch job resumes it`,
       };
-    const route = this.route(role, 0, account);
+    const route = this.route(role, 0, account, placement);
     return route?.entry && route.room
       ? { entry: route.entry, route }
       : {
