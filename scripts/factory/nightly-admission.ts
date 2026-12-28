@@ -21,7 +21,7 @@ import {
   type CIRun,
 } from './release-ci.ts';
 import type { Runner } from './runner.ts';
-import { withHeavyRuns } from './heavy-runs.ts';
+import { fixState, withHeavyRuns } from './heavy-runs.ts';
 import { isRecord } from './watch-hook.ts';
 
 const HOUR = 3_600_000;
@@ -36,6 +36,7 @@ function nightlyDay(at: number) {
 
 interface NightlyState {
   firstObserved?: number;
+  fixesDay?: number;
   latestPassed?: number;
   deferredDay?: number;
   deferredReason?: string;
@@ -56,6 +57,7 @@ function isNightlyState(value: unknown, now: number): value is NightlyState {
       value.latestPassed,
       value.deferredDay,
       value.dispatchAt,
+      value.fixesDay,
     ].some((at) => at !== undefined && !timestamp(at))
   )
     return false;
@@ -132,6 +134,7 @@ export function nightlyAdmission({
   now,
   run,
   project,
+  fixes,
   freeze,
   out,
 }: {
@@ -139,6 +142,10 @@ export function nightlyAdmission({
   now: Date;
   run: Runner;
   project: CIProject & { pool: string };
+  fixes?: (
+    dispatches: CIRun[] | null,
+    schedules: CIRun[] | null,
+  ) => import('./full-run-fixes.ts').FixDecision;
   freeze: () => boolean | null;
   out: (line: string) => void;
 }) {
@@ -224,6 +231,22 @@ export function nightlyAdmission({
     save(root, state);
     return;
   }
+  // Preempt queued runs for release priority above, even on a credited day.
+  const decision = fixes?.(dispatches, schedules);
+  if (decision?.pause || decision?.hold) {
+    state.fixesDay = day;
+    save(root, state);
+    return;
+  }
+  if ((fixState(root).fixRunAt ?? 0) >= day + DUE_DELAY && !decision?.due) {
+    state.fixesDay = day;
+    save(root, state);
+    return;
+  }
+  if (state.fixesDay === day) {
+    delete state.fixesDay;
+    save(root, state);
+  }
   if (!dispatches || !schedules || state.skipped?.day === day) return;
   const nightlies = [...dispatches, ...schedules].filter(
     (item) => isNightly(item) && !state.cancelled?.includes(item.id),
@@ -279,7 +302,7 @@ export function nightlyAdmission({
       }
       return false;
     }
-    heavy.dispatched('nightly', at);
+    heavy.dispatched('nightly', at, false);
     return true;
   });
   if (!admitted) {
@@ -317,6 +340,8 @@ export function nightlyAdmission({
     ],
     { timeoutMs: 20_000 },
   );
+  if (sent.code === 0)
+    withHeavyRuns(root, (heavy) => heavy.confirmed('nightly', at));
   out(
     sent.code === 0
       ? 'Dispatched the nightly on the current base.'
@@ -332,8 +357,11 @@ export function nightlyPriorityLines(
   const state = read(root, now.getTime());
   if (!state) return legacy;
   const last =
-    Math.max(state.latestPassed ?? 0, state.skipped?.at ?? 0) ||
-    state.firstObserved;
+    Math.max(
+      state.latestPassed ?? 0,
+      state.skipped?.at ?? 0,
+      state.fixesDay === undefined ? 0 : state.fixesDay + DUE_DELAY,
+    ) || state.firstObserved;
   // With no usable timestamp, only the product probe knows how long the
   // dispatcher or API has been unavailable.
   if (last === undefined) return legacy;

@@ -9,6 +9,7 @@
 // waits for it, so when both unblock together the safety net starts first.
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isId } from './release-ci.ts';
 import { withLock } from './lock.ts';
 
 export type HeavyKind = 'nightly' | 'safety-net';
@@ -30,7 +31,10 @@ const FILE = 'heavy-runs.json';
 const LOCK = 'heavy-runs.lock';
 const LOCK_WAIT_MS = 30_000;
 
-interface Ledger {
+export interface Ledger {
+  redUntil?: number;
+  fixRunAt?: number;
+  fixHold?: FixHold;
   dispatched: Partial<Record<HeavyKind, number>>;
   waiting: Partial<Record<HeavyKind, number>>;
 }
@@ -50,15 +54,63 @@ function times(value: unknown): Partial<Record<HeavyKind, number>> {
   return out;
 }
 
-function read(path: string): Ledger {
+export const FIX_WINDOW = 12 * 3600000;
+export interface FixHold {
+  until: number;
+  pulls: number[];
+  reason: string;
+  landed?: boolean;
+  released?: boolean;
+}
+const isTime = (n: unknown, ahead = 0): n is number =>
+  typeof n === 'number' &&
+  Number.isSafeInteger(n) &&
+  n > 0 &&
+  n <= Date.now() + SKEW_MS + ahead;
+export function validHold(h: FixHold) {
+  const { until, pulls, reason } = h;
+  if (!isTime(until, FIX_WINDOW) || until <= FIX_WINDOW) return false;
+  if (
+    typeof reason !== 'string' ||
+    !reason.trim() ||
+    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(reason)
+  )
+    return false;
+  if (
+    !Array.isArray(pulls) ||
+    !pulls.length ||
+    pulls.length > 10 ||
+    new Set(pulls).size !== pulls.length
+  )
+    return false;
+  return (
+    pulls.every(isId) &&
+    [h.landed, h.released].every(
+      (value) => value === undefined || typeof value === 'boolean',
+    )
+  );
+}
+function read(path: string, bad: () => void = () => {}): Ledger {
   if (!existsSync(path)) return { dispatched: {}, waiting: {} };
   try {
     const raw = JSON.parse(readFileSync(path, 'utf8')) as Record<
       string,
       unknown
     >;
-    return { dispatched: times(raw.dispatched), waiting: times(raw.waiting) };
+    const hold = raw.fixHold as FixHold | undefined;
+    const ledger: Ledger = {
+      dispatched: times(raw.dispatched),
+      waiting: times(raw.waiting),
+    };
+    if (hold !== undefined) {
+      if (hold && validHold(hold)) ledger.fixHold = hold;
+      else bad();
+    }
+    if (isTime(raw.fixRunAt)) ledger.fixRunAt = raw.fixRunAt;
+    if (isTime(raw.redUntil, LISTING_LAG_MS)) ledger.redUntil = raw.redUntil;
+    return ledger;
   } catch {
+    bad();
     // An unreadable record holds nothing back; the run list still does.
     return { dispatched: {}, waiting: {} };
   }
@@ -68,11 +120,17 @@ function read(path: string): Ledger {
 const recent = (at: number | undefined, now: number, window: number) =>
   at !== undefined && now - at < window && at - now <= SKEW_MS;
 
+// Status can read the last atomic snapshot without waiting behind GitHub.
+export const fixState = (root: string) => read(join(root, FILE));
 export interface HeavyRuns {
+  readonly record: Ledger;
+  /** A new base run or a confirmed dispatch consumes the current wait. */
+  replaced(created: number): void;
   /** Why a run of this kind must wait for the other's dispatch or wait, or null. */
   hold(kind: HeavyKind, now: number): string | null;
-  /** Record that this kind was dispatched now. */
-  dispatched(kind: HeavyKind, now: number): void;
+  /** Reserve before dispatch, credit the replacement only after confirmation. */
+  dispatched(kind: HeavyKind, now: number, confirmed?: boolean): void;
+  confirmed(kind: HeavyKind, now: number): void;
   /** Record that a due run of this kind is waiting on a hold now. */
   waiting(kind: HeavyKind, now: number): void;
 }
@@ -86,10 +144,26 @@ export function withHeavyRuns<T>(
     join(root, LOCK),
     () => {
       const path = join(root, FILE);
-      const ledger = read(path);
       let changed = false;
+      const ledger = read(path, () => {
+        if (!changed)
+          process.stderr.write(
+            'ACTION main-safety: damaged heavy-runs.json, ignoring invalid hold.\n',
+          );
+        changed = true;
+      });
+      const before = JSON.stringify(ledger);
       const heavy: HeavyRuns = {
+        record: ledger,
+        replaced(at) {
+          if (!ledger.fixHold || at < ledger.fixHold.until - FIX_WINDOW) return;
+          ledger.fixRunAt = at;
+          delete ledger.fixHold;
+        },
         hold(kind, now) {
+          const fix = ledger.fixHold;
+          if (fix && !fix.released && fix.until > now)
+            return 'lead hold for fixes';
           const other: HeavyKind =
             kind === 'nightly' ? 'safety-net' : 'nightly';
           const sent = ledger.dispatched[other];
@@ -102,7 +176,12 @@ export function withHeavyRuns<T>(
             return 'a due main CI safety net waits to go first';
           return null;
         },
-        dispatched(kind, now) {
+
+        confirmed(kind, now) {
+          if (ledger.dispatched[kind] === now) heavy.replaced(now);
+        },
+        dispatched(kind, now, confirmed = true) {
+          if (confirmed && ledger.fixHold) heavy.replaced(now);
           ledger.dispatched[kind] = now;
           delete ledger.waiting[kind];
           changed = true;
@@ -113,7 +192,7 @@ export function withHeavyRuns<T>(
         },
       };
       const result = body(heavy);
-      if (changed) {
+      if (changed || JSON.stringify(ledger) !== before) {
         writeFileSync(path + '.new', JSON.stringify(ledger), { mode: 0o600 });
         renameSync(path + '.new', path);
       }

@@ -2,7 +2,7 @@
 // workflow's concurrency groups are the second guard against overlapping runs.
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { withHeavyRuns } from './heavy-runs.ts';
+import { fixState, withHeavyRuns } from './heavy-runs.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
 import type { AttributedLanding, SafetyRevertResult } from './main-revert.ts';
@@ -56,6 +56,8 @@ interface Deps {
   now: Date;
   github: SafetyGitHub;
   settings?: MainSafetySettings;
+  fixes?: () => import('./full-run-fixes.ts').FixDecision;
+  personCancelled?: (id: number) => boolean;
   releaseHold: () => string | null;
   /**
    * Why a full safety net waits for another heavy full run (`heavyRunHold`
@@ -96,7 +98,19 @@ export function mainSafetyLine(root: string, now = new Date()): string {
   // nightly's deferral, so the status line names it (issue 505, release flow).
   const window = releaseWindowHold(root, now);
   const held = window ? `; held: ${window}` : '';
-  return mainSafetyRunLine(root) + held;
+  const { fixHold: fixes, redUntil: pause } = fixState(root);
+  const waiting =
+    fixes && !fixes.released && fixes.until > now.getTime()
+      ? `; held for fixes ${fixes.pulls.map((id) => '#' + id).join(', ')} until ${new Date(fixes.until).toISOString()}: ${fixes.reason}`
+      : '';
+  return (
+    mainSafetyRunLine(root) +
+    held +
+    waiting +
+    (pause && pause > now.getTime()
+      ? '; red pause until ' + new Date(pause).toISOString()
+      : '')
+  );
 }
 
 function mainSafetyRunLine(root: string): string {
@@ -488,13 +502,23 @@ export function mainSafetyTick(deps: Deps): void {
       latest && since === null && history.length > 0,
     );
     const hasLanding = fellOffHistory || landingCount > 0;
+    const fixes = deps.fixes?.() ?? {};
+    const cancelled = latest?.conclusion === 'cancelled';
+    const completed = Date.parse(latest?.updated_at ?? '');
+    const cooling =
+      cancelled &&
+      Number.isFinite(completed) &&
+      at - completed < dueMs &&
+      deps.personCancelled?.(latest.id);
     const due =
-      !latest ||
-      latest.conclusion === 'cancelled' ||
-      latest.conclusion === 'startup_failure' ||
-      (hasLanding && at - Date.parse(latest.created_at) >= dueMs) ||
-      fellOffHistory ||
-      landingCount >= settings.dueLandings;
+      fixes.due ||
+      (!cooling &&
+        (!latest ||
+          cancelled ||
+          latest.conclusion === 'startup_failure' ||
+          (hasLanding && at - Date.parse(latest.created_at) >= dueMs) ||
+          fellOffHistory ||
+          landingCount >= settings.dueLandings));
     const active = runs.filter((run) => run.status !== 'completed');
     const superseded = (older: Run, newer: Run) =>
       older.id < newer.id &&
@@ -524,6 +548,8 @@ export function mainSafetyTick(deps: Deps): void {
           (between(history, run.head_sha)?.length ?? 0) > 1,
       );
     if (
+      !fixes.pause &&
+      !fixes.hold &&
       due &&
       (active.length === 0 || replaceAtDeadline) &&
       (!state.dispatchAt || at - state.dispatchAt >= RETRY_MS)
@@ -538,14 +564,19 @@ export function mainSafetyTick(deps: Deps): void {
       const hold = withHeavyRuns(paths.root, (heavy) => {
         const why = outside ?? heavy.hold('safety-net', at);
         if (why) heavy.waiting('safety-net', at);
-        else heavy.dispatched('safety-net', at);
+        else heavy.dispatched('safety-net', at, false);
         return why;
       });
       if (!hold) {
         state.dispatchAt = at;
         save();
+        const confirmed = github.startFull();
+        if (confirmed)
+          withHeavyRuns(paths.root, (heavy) =>
+            heavy.confirmed('safety-net', at),
+          );
         deps.out(
-          github.startFull()
+          confirmed
             ? 'Dispatched full main CI safety net.'
             : 'Full main CI dispatch was not confirmed.',
         );
