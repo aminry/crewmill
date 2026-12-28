@@ -244,6 +244,7 @@ The project is then its own factory repository, as this one is: its seats open t
 | `task.maxSecondSessions` | Every seat may run a second session. |
 | `task.modelRoutes` | Each role's reviewed default route. |
 | `task.bundleChangedLines` | `600` |
+| `task.maxResumes` | `2` (0 to 5). |
 | `task.verificationIssue` | None. |
 | `task.capabilities` | None. |
 | `task.waveOrder` | None: no wave goes first. |

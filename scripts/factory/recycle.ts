@@ -1,3 +1,7 @@
+import {
+  productQueueEngine,
+  queueEntryFromField,
+} from './merge-queue/index.ts';
 import { gitEnvironment } from './project-bootstrap.ts';
 import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
 
@@ -255,6 +259,7 @@ import {
   type Finish,
   type TaskCost,
   type TaskHardStop,
+  type StopWork,
 } from './task-runner.ts';
 import { dependencyWait } from './dependency-ref.ts';
 import {
@@ -917,7 +922,12 @@ export interface SlotTask {
    * request it adopts (`pr:N` or `factory-pr:N`) and the saved handover's path,
    * when one exists.
    */
-  resumed?: { pull: string; savedHandover?: string; left?: boolean };
+  resumed?: {
+    pull: string;
+    savedHandover?: string;
+    summary?: string;
+    left?: boolean;
+  };
   /** The runtime the session runs on, for what its prompt says of it (Paseo when absent). */
   runtime?: RuntimeKind;
 }
@@ -972,6 +982,7 @@ export function promptFor(
       savedHandover: task.resumed?.savedHandover,
       adoptPull: task.resumed?.pull,
       leftBehind: task.resumed?.left,
+      stopSummary: task.resumed?.summary,
       first: wake,
       decisionContext: task.decisionContext,
       bundleContext: task.bundleContext,
@@ -4633,41 +4644,7 @@ function reconcileTaskSession(
     tree = 'unknown';
     try {
       if (!trusted) throw new Error('unverified task checkout');
-      const env = {
-        ...gitEnvironment(),
-        GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_ATTR_NOSYSTEM: '1',
-        GIT_TERMINAL_PROMPT: '0',
-        GIT_NO_LAZY_FETCH: '1',
-      };
-      const git = (...args: string[]) =>
-        execFileSync(
-          'git',
-          [
-            '--no-optional-locks',
-            '--no-replace-objects',
-            '-c',
-            'core.fsmonitor=false',
-            '-c',
-            'core.hooksPath=/dev/null',
-            '-C',
-            cwd,
-            ...args,
-          ],
-          {
-            env,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-            timeout: 5000,
-          },
-        ).trim();
-      const dir = canonicalPath(git('rev-parse', '--absolute-git-dir'));
-      if (
-        !underRoots(dir, deps.roots) ||
-        !samePath(git('rev-parse', '--show-toplevel'), cwd)
-      )
-        throw new Error('unverified git directory');
+      const git = worktreeReader(deps, cwd);
       const branch = git('branch', '--show-current');
       const base = `${slot}/issue-${issue}`;
       protect ||= branch === base || branch.startsWith(base + '-');
@@ -4883,12 +4860,17 @@ function reconcileTaskSession(
         roots: deps.roots,
         folders: [again.cwd, inspected.Cwd, folder],
       });
+  const leftProgress =
+    left && issue !== null && isIssueNumber(issue)
+      ? {
+          issue,
+          work: stoppedWork(deps, inspected.Cwd, hostOf(agent)),
+          resumes: resumeCount(book, agent.id, issue),
+        }
+      : undefined;
   const skipIssues =
-    left &&
-    issue !== null &&
-    isIssueNumber(issue) &&
-    stoppedBefore(book, agent.id, issue)
-      ? new Set([issue])
+    leftProgress && resumeBlock(book, agent.id, leftProgress)
+      ? new Set([leftProgress.issue])
       : undefined;
   if (deps.mode === 'dry') {
     const clearable = SESSION.test(agent.id)
@@ -5051,6 +5033,7 @@ function reconcileTaskSession(
       slot,
       issue,
       kind: 'left',
+      ...leftProgress,
       pull: leftPull,
       ...(cleanup.cleared.has(leftPull) ? { clearedAt: at } : {}),
       startedAt: inspected.CreatedAt,
@@ -5195,8 +5178,10 @@ function saveFinishedTask(
 const TASK_HARD_STOP_GRACE_MS = 10 * 60_000;
 /** The most one recycle pass adds to a running session's active time: about a pass and a half. */
 const ACTIVE_SAMPLE_CAP_MS = 15 * 60_000;
+const ACTIVE_WARNING_MS = TASK_PROJECT.taskHardStopMs - 30 * 60_000;
 /** A task whose session waits this long in all is stopped whatever its active time: three hard stops. */
 const TASK_WALL_CEILING_MS = 24 * 60 * 60_000;
+const WALL_WARNING_MS = TASK_WALL_CEILING_MS - 60 * 60_000;
 /** A stopped task is resumed only within this long of its archive; an older one is the lead's. */
 const TASK_RESUME_WINDOW_MS = 48 * 3_600_000;
 /** How long the desk waits for a stopped task's fresh session to start before it is told of the stop. */
@@ -5233,11 +5218,119 @@ function saveStoppedHandover(
     ?.slice(0, 500);
 }
 
-/** Whether another session of the same issue was already resumed after a hard stop: this stop is its second. */
-function stoppedBefore(book: CostBook, id: string, issue: string) {
-  return Object.entries(book.hardStops ?? {}).some(
-    ([other, stop]) => other !== id && stop.issue === issue && stop.resumedAt,
-  );
+function worktreeReader(deps: Deps, cwd: string) {
+  const env = {
+    ...gitEnvironment(),
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_NO_LAZY_FETCH: '1',
+  };
+  const git = (...args: string[]) =>
+    execFileSync(
+      'git',
+      [
+        '--no-optional-locks',
+        '--no-replace-objects',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-C',
+        cwd,
+        ...args,
+      ],
+      {
+        env,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000,
+      },
+    ).trim();
+  const dir = canonicalPath(git('rev-parse', '--absolute-git-dir'));
+  if (
+    !underRoots(dir, deps.roots) ||
+    !samePath(git('rev-parse', '--show-toplevel'), cwd)
+  )
+    throw new Error('unverified git directory');
+  return git;
+}
+
+function stoppedWork(deps: Deps, folder: string, host: string): StopWork {
+  const work: StopWork = {};
+  try {
+    if (host !== LOCAL_HOST || !folder) return work;
+    const cwd = canonicalPath(fullPath(folder));
+    if (!underRoots(cwd, deps.roots) || samePath(cwd, deps.checkout))
+      return work;
+    const git = worktreeReader(deps, cwd);
+    work.branch = git('branch', '--show-current') || undefined;
+    work.head = git('rev-parse', '--verify', 'HEAD');
+    work.clean = !git('status', '--porcelain', '--untracked-files=normal');
+    if (work.branch) {
+      const remote = 'refs/remotes/origin/' + work.branch;
+      if (
+        !git('for-each-ref', '--format=%(refname)', '--', remote)
+          .split('\n')
+          .includes(remote)
+      ) {
+        work.pushed = false;
+      } else {
+        work.pushed = !git('rev-list', '-1', work.head, '--not', remote, '--');
+      }
+    }
+  } catch {
+    // Missing evidence stays unknown. Never use it to discard a workspace.
+  }
+  return work;
+}
+
+function workSummary(work?: StopWork) {
+  const clean =
+    work?.clean === undefined
+      ? 'cleanliness unknown'
+      : work.clean
+        ? 'clean'
+        : 'dirty';
+  const pushed =
+    work?.pushed === undefined
+      ? 'push status unknown'
+      : work.pushed
+        ? 'pushed'
+        : 'unpublished commits';
+  return `Worktree ${JSON.stringify(work?.branch ?? '(branch unknown)')} at ${work?.head ?? 'unknown HEAD'}: ${clean}, ${pushed}.`;
+}
+
+function previousResume(book: CostBook, id: string, issue: string) {
+  return Object.entries(book.hardStops ?? {})
+    .filter(
+      ([other, stop]) => other !== id && stop.issue === issue && stop.resumedAt,
+    )
+    .sort(
+      ([, a], [, b]) => Date.parse(b.resumedAt!) - Date.parse(a.resumedAt!),
+    )[0]?.[1];
+}
+
+function resumeCount(book: CostBook, id: string, issue: string) {
+  const previous = previousResume(book, id, issue);
+  return previous ? (previous.resumes ?? 0) + 1 : 0;
+}
+
+function resumeBlock(
+  book: CostBook,
+  id: string,
+  stop: Pick<TaskHardStop, 'issue' | 'resumes' | 'work'>,
+) {
+  const count = stop.resumes ?? resumeCount(book, id, stop.issue);
+  if (count >= TASK_PROJECT.maxResumes)
+    return 'the project resume limit was reached';
+  if (!count) return;
+  const previous = previousResume(book, id, stop.issue);
+  if (!previous?.work?.head || !stop.work?.head)
+    return 'commit progress could not be verified';
+  if (previous.work.head === stop.work.head)
+    return 'no new commit since the last stop';
 }
 
 /**
@@ -5293,7 +5386,7 @@ function leftPullReader(
  * Whether a fresh session should continue a task its session left at the
  * eight-hour hard stop, or left behind when it closed holding no
  * claim with its pull request open (`kind: 'left'`): the stop is
- * archived and recent, was not resumed or refused, is the task's first, and
+ * archived and recent, was not resumed or refused, has budget and progress, and
  * the issue is still open and unclaimed with an open pull request of the
  * slot's own (for a left-behind session, the one it left, still unadopted and
  * not held by a label).
@@ -5313,7 +5406,7 @@ function resumable(
     !stop.resumeSkipped &&
     age >= 0 &&
     age <= TASK_RESUME_WINDOW_MS &&
-    !stoppedBefore(book, id, stop.issue) &&
+    !resumeBlock(book, id, stop) &&
     resumableIssue(state, stop.issue, now) &&
     (stop.kind === 'left'
       ? (() => {
@@ -5364,6 +5457,7 @@ function stopOverdueTasks(
         const seen = active[agent.id];
         const since = seen ? now.getTime() - Date.parse(seen.seenAt) : 0;
         active[agent.id] = {
+          ...seen,
           ms:
             (seen?.ms ?? 0) +
             (agent.status === 'running' && since > 0
@@ -5383,24 +5477,83 @@ function stopOverdueTasks(
         state.subjects['issue:' + issue]?.state === 'closed' ||
         // A missing or unreadable listed creation time is NaN and falls
         // through to inspect, whose CreatedAt decides.
-        wallMs < TASK_PROJECT.taskHardStopMs ||
-        (activeMs < TASK_PROJECT.taskHardStopMs &&
-          wallMs < TASK_WALL_CEILING_MS)
+        wallMs < ACTIVE_WARNING_MS ||
+        (activeMs < ACTIVE_WARNING_MS && wallMs < WALL_WARNING_MS)
       )
         continue;
       const inspected = inspect(deps, agent.id);
       if (!inspected || inspected.Id !== agent.id || inspected.Archived)
         continue;
       const wall = now.getTime() - Date.parse(inspected.CreatedAt);
+      const recipient = {
+        run: deps.run,
+        runtime: runtimeOf(deps),
+        env: process.env,
+        out: deps.out,
+        skipUnloaded: true,
+        roster: { ...roster, [ROLE_NAMES[slot]!]: agent.id },
+      };
+      const sample = active[agent.id];
+      const activeDue =
+        wall >= ACTIVE_WARNING_MS &&
+        activeMs >= ACTIVE_WARNING_MS &&
+        !sample?.activeWarnedAt;
+      const wallDue = wall >= WALL_WARNING_MS && !sample?.wallWarnedAt;
+      const landing = factoryLandingFor(deps.paths, agent.id, state);
       // Never before eight hours of wall time from the inspected creation.
       if (
         !(wall >= TASK_PROJECT.taskHardStopMs) ||
         (activeMs < TASK_PROJECT.taskHardStopMs &&
           !(wall >= TASK_WALL_CEILING_MS))
-      )
+      ) {
+        if (
+          !sample ||
+          (!activeDue && !wallDue) ||
+          deps.mode === 'dry' ||
+          agent.status === 'closed' ||
+          taskLanded(
+            state,
+            slot,
+            issue,
+            agent.id,
+            Date.parse(inspected.CreatedAt),
+            landing,
+          ) ||
+          pullsOf(state, slot, issue, agent.id).some((pr) => {
+            if (DONE_PR.has(pr.state ?? '')) return false;
+            if (pr.state === 'queued') return true;
+            const status = productQueueEngine().status({
+              repo: PRODUCT.repo,
+              number: Number(pr.id),
+              labels: Array.isArray(pr.fields.labels)
+                ? pr.fields.labels.filter(
+                    (label): label is string => typeof label === 'string',
+                  )
+                : [],
+              queueEntry: queueEntryFromField(pr.fields.queueEntry),
+            });
+            return status.kind === 'queued' || status.kind === 'checking';
+          })
+        )
+          continue;
+        const limits = [];
+        if (activeDue)
+          limits.push(`${elapsedTime(activeMs)} of eight active hours`);
+        if (wallDue) limits.push(`${elapsedTime(wall)} of 24 hours in all`);
+        if (
+          sendToRole(
+            recipient,
+            slot,
+            `TASK WARNING: You have used ${limits.join(' and ')} on issue ${issue}. Commit and push your work now, then record the branch, head and next step in your handover.`,
+          ).code === 0
+        ) {
+          if (activeDue) sample.activeWarnedAt = now.toISOString();
+          if (wallDue) sample.wallWarnedAt = now.toISOString();
+          writeCosts(deps, book, now);
+        }
         continue;
+      }
       const elapsedMs = Math.max(activeMs, 0);
-      const landing = factoryLandingFor(deps.paths, agent.id, state);
       if (landing && now.getTime() - landing.at < REVERT_WINDOW_MS) continue;
       handled.add(agent.id);
       const elapsed =
@@ -5422,19 +5575,14 @@ function stopOverdueTasks(
       // Persist the deadline before the best-effort message. A failed send
       // or an unloaded session must not extend the hard limit.
       writeCosts(deps, book, now);
-      if (agent.status !== 'closed')
+      if (agent.status !== 'closed') {
+        const work = stoppedWork(deps, inspected.Cwd, hostOf(agent));
         sendToRole(
-          {
-            run: deps.run,
-            runtime: runtimeOf(deps),
-            env: process.env,
-            out: deps.out,
-            skipUnloaded: true,
-            roster: { ...roster, [ROLE_NAMES[slot]!]: agent.id },
-          },
+          recipient,
           slot,
-          `TASK HARD STOP: You have spent ${elapsed} on issue ${issue}. Update the current section of your handover now with the state, branch, head and next step, then end your turn. The factory will archive this session once it is idle or after ten minutes.`,
+          `TASK HARD STOP: Commit and push your work first. ${workSummary(work)} You have spent ${elapsed} on issue ${issue}. Update the current section of your handover now with the state, branch, head and next step, then end your turn. The factory will archive this session once it is idle or after ten minutes.`,
         );
+      }
     }
   }
 
@@ -5451,7 +5599,7 @@ function stopOverdueTasks(
       // Once the desk was told, an unowned pull request hands the issue back
       // to any seat (G6 on #256): either the lead cleared an uncleared marker
       // by hand, or recycle had already cleared a first stop's markers and
-      // same-slot resume did not start (`stop.clearedAt`, issue 314). Second
+      // same-slot resume did not start (`stop.clearedAt`, issue 314). Blocked
       // stops keep their markers (`skipIssues`), so they still wait for the
       // lead's manual clear.
       if (!open || (open === 'unowned' && stop.deskAt)) {
@@ -5565,6 +5713,21 @@ function stopOverdueTasks(
         );
         continue;
       }
+      // A retry after archive can no longer see the session in the live list.
+      let host = agent ? hostOf(agent) : LOCAL_HOST;
+      if (!agent && onStandalone(deps)) {
+        host = 'unknown';
+        try {
+          const archived = runtimeOf(deps)
+            .list({ includeArchived: true })
+            .find((one) => one.id === id && one.createdAt === startedAt);
+          if (archived) host = hostOf(archived);
+        } catch {
+          // An unavailable runner list must not redirect a remote path here.
+        }
+      }
+      stop.work = stoppedWork(deps, inspected.Cwd, host);
+      stop.resumes = resumeCount(book, id, issue);
       stop.lastStatus = saveStoppedHandover(deps, slot, issue, id, startedAt);
       stop.archivedAt = now.toISOString();
       saveFinishedTask(
@@ -5606,17 +5769,17 @@ function stopOverdueTasks(
     }
     // A task with an open pull request goes on in a fresh session of its slot
     // (runTasks): the desk hears of it only if that does not start in time.
-    const second = stoppedBefore(book, id, issue);
-    // Said generally when either stop was a left-behind one.
+    const block = resumeBlock(book, id, stop);
+    const count = stop.resumes ?? resumeCount(book, id, issue);
     const afterLeft =
-      leftStop ||
-      Object.entries(stops).some(
-        ([other, earlier]) =>
-          other !== id &&
-          earlier.issue === issue &&
-          earlier.resumedAt &&
-          earlier.kind === 'left',
-      );
+      leftStop || previousResume(book, id, issue)?.kind === 'left';
+    const reason = block
+      ? count === 1
+        ? afterLeft
+          ? 'Its task was already resumed once after a stop, and it is not resumed again. '
+          : 'This is its second hard stop: its first was resumed in a fresh session, and it is not resumed again. '
+        : `The task has used ${count} resumes. `
+      : '';
     if (
       now.getTime() - Date.parse(stop.archivedAt!) < TASK_RESUME_WAIT_MS &&
       resumable(current(deps.paths), book, id, stop, now, leftPullOpen)
@@ -5665,14 +5828,14 @@ function stopOverdueTasks(
         (leftStop
           ? `closed holding no claim and was archived after ${elapsed}, leaving its pull request ${stop.pull} open. `
           : `was archived at its task hard stop after ${elapsed}. `) +
-        (second
-          ? afterLeft
-            ? 'Its task was already resumed once after a stop, and it is not resumed again. '
-            : 'This is its second hard stop: its first was resumed in a fresh session, and it is not resumed again. '
+        workSummary(stop.work) +
+        ' ' +
+        (block
+          ? reason + `Reason: ${block}. `
           : stop.resumeSkipped
             ? `It was not resumed: ${stop.resumeSkipped}. `
             : '') +
-        (leftStop && stop.clearedAt && !second
+        (leftStop && stop.clearedAt && !block
           ? 'Its owner markers were already cleared, so another slot can adopt it on the next tick. '
           : '') +
         (existsSync(savedHandover)
@@ -6681,6 +6844,7 @@ function runTasks(
         ? {
             resumed: {
               pull: resume.pull,
+              summary: `This is the task's ${(resume.stop.resumes ?? 0) === 0 ? 'second session' : 'resume number ' + ((resume.stop.resumes ?? 0) + 1)} (resume limit ${TASK_PROJECT.maxResumes}). ${workSummary(resume.stop.work)}`,
               ...(resume.stop.kind === 'left' ? { left: true } : {}),
               ...(saved && existsSync(saved) ? { savedHandover: saved } : {}),
             },

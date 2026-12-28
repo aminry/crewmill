@@ -1164,6 +1164,12 @@
             }
           }
         },
+        "maxResumes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5,
+          "default": 2
+        },
         "bundleChangedLines": {
           "$ref": "#/$defs/positiveInteger"
         },
