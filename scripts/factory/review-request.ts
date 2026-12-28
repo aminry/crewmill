@@ -1588,11 +1588,15 @@ export function requestReview(args: string[], deps: RequestDeps): number {
             ? `the factory has not collected ${head} yet; ask again in a few minutes`
             : wait === 'not-requested'
               ? `no checks are requested for ${head}: run crewmill-task request-checks pr:${number} first`
-              : wait === 'running'
-                ? `the requested checks have not passed on ${head} yet; ask again once they have`
-                : wait === 'missing'
-                  ? `required checks missing on head ${head}: rerun them, or run crewmill-task request-checks pr:${number} again`
-                  : null;
+              : wait === 'unknown'
+                ? `the requested checks on ${head} are unknown; ask again after the next collection`
+                : wait === 'failed'
+                  ? `the requested checks failed on ${head}; ask again once they pass`
+                  : wait === 'running'
+                    ? `the requested checks have not passed on ${head} yet; ask again once they have`
+                    : wait === 'missing'
+                      ? `required checks missing on head ${head}: rerun them, or run crewmill-task request-checks pr:${number} again`
+                      : null;
         if (why && !deps.lead) return `crewmill review: ${why}`;
         if (why)
           deps.err(`crewmill review: asking as the lead, although ${why}`);

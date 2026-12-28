@@ -1318,7 +1318,9 @@ function collectGithub(
     if (!tip) unavailable.add(pull.number);
     else if (tip !== saved.fields.mergeBaseTip) refreshChecks.add(pull.number);
   }
-  const checks = batchRollups(run, [...changed, ...refreshChecks]);
+  const checks = batchRollups(run, [...changed, ...refreshChecks], {
+    includeRequestSuites: Boolean(checkRequest),
+  });
 
   for (const pull of pulls) {
     const cached = cache.prs[pull.number];
@@ -1335,6 +1337,19 @@ function collectGithub(
               pull.privateFork || context !== FORK_SECURITY_STATUS,
           )
         : null;
+    const requestFields = state.subjects[`pr:${pull.number}`]?.fields;
+    const evidence =
+      checkRequest &&
+      requestFields?.checks_requested_head === pull.headRefOid &&
+      typeof requestFields.checks_requested_at === 'string'
+        ? {
+            askedAt: requestFields.checks_requested_at,
+            suites:
+              check?.head === pull.headRefOid
+                ? (check.requestSuites ?? null)
+                : null,
+          }
+        : undefined;
     const reviewCarry =
       check?.reviewCarry?.head === pull.headRefOid
         ? check.reviewCarry
@@ -1387,7 +1402,7 @@ function collectGithub(
       if (!train)
         Object.assign(
           facts,
-          checkRequestFacts(statusCheckRollup, checkRequest),
+          checkRequestFacts(statusCheckRollup, checkRequest, evidence),
         );
       const ciActivity = train ? ciActivityOf(rollup) : undefined;
       if (ciActivity) facts.ciActivity = ciActivity;
@@ -1432,10 +1447,10 @@ function collectGithub(
       const ci = headMoved ? 'pending' : (train ? trainCiOf : ciOf)(rollup);
       if (ci) cached.facts.ci = ci;
       else delete cached.facts.ci;
-      if (statusCheckRollup) {
+      if (statusCheckRollup || evidence) {
         const requested = train
           ? {}
-          : checkRequestFacts(statusCheckRollup, checkRequest);
+          : checkRequestFacts(statusCheckRollup, checkRequest, evidence);
         delete cached.facts.requestedChecks;
         delete cached.facts.requiredChecksMissing;
         Object.assign(cached.facts, requested);

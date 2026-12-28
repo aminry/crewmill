@@ -110,6 +110,7 @@ interface FakePull {
   /** The issues GitHub closes when the pull request lands. */
   closing?: number[];
   gateTruncated?: boolean;
+  requestSuites?: unknown;
   missingRollup?: boolean;
   checks?: {
     status?: string;
@@ -194,6 +195,14 @@ function fakeGitHub(
       nodes: [
         {
           commit: {
+            ...(query.includes('requestSuites:')
+              ? {
+                  requestSuites:
+                    pull.requestSuites === undefined
+                      ? { nodes: [], pageInfo: { hasPreviousPage: false } }
+                      : pull.requestSuites,
+                }
+              : {}),
             oid: pull.gateHead ?? pull.head,
             checkSuites: query.includes(
               `appId: ${PRODUCT.reviewGates.appId}`,
@@ -4508,6 +4517,22 @@ test('a requested gate job created late counts as running while its run is pendi
       },
     })).written,
   ).toBe(true);
+  const suite = (
+    status: string,
+    conclusion: string | null = null,
+    file = 'draft-checks.yml',
+  ) => ({
+    databaseId: 50,
+    status,
+    conclusion,
+    workflowRun: {
+      databaseId: 51,
+      createdAt: subject().fields.checks_requested_at,
+      event: 'pull_request',
+      file: { path: '.github/workflows/' + file },
+    },
+  });
+  pull.requestSuites = { nodes: [suite('IN_PROGRESS')] };
   // Every job that exists finished; the gate has no check run yet while
   // its run is pending, well past the grace.
   clock += 10 * 60_000;
@@ -4516,6 +4541,34 @@ test('a requested gate job created late counts as running while its run is pendi
   expect(subject().fields.ci).toBe('success');
   expect(subject().fields.requestedChecks).toBe('pending');
   expect(wait()).toBe('running');
+  // No job named in settings exists yet, and the text workflow is unrelated.
+  pull.checks = [];
+  fake.calls.length = 0;
+  pull.requestSuites = { nodes: [suite('QUEUED')] };
+  expect(pass()).toBe(true);
+  expect(subject().fields.requestedChecks).toBe('pending');
+  expect(wait()).toBe('running');
+  expect(
+    fake.calls.filter((call) => call.startsWith('gh api graphql [')),
+  ).toEqual(['gh api graphql [603]']);
+  expect(fake.calls.some((call) => call.includes('actions/runs'))).toBe(false);
+  pull.requestSuites = { nodes: [suite('COMPLETED', 'FAILURE')] };
+  expect(pass()).toBe(true);
+  expect(subject().fields.requestedChecks).toBe('failure');
+  expect(wait()).toBe('failed');
+  pull.requestSuites = null;
+  expect(pass()).toBe(true);
+  expect(subject().fields.requestedChecks).toBe('unknown');
+  expect(wait()).toBe('unknown');
+  pull.requestSuites = {
+    nodes: [
+      suite('COMPLETED', 'CANCELLED'),
+      suite('IN_PROGRESS', null, 'text.yml'),
+    ],
+  };
+  expect(pass()).toBe(true);
+  expect(wait()).toBe('missing');
+  pull.requestSuites = { nodes: [suite('COMPLETED', 'SUCCESS')] };
   // The gate is created and passes, moving no timestamp.
   pull.checks = [
     ...labelRun('COMPLETED'),
@@ -4526,6 +4579,7 @@ test('a requested gate job created late counts as running while its run is pendi
   expect(wait()).toBeNull();
 
   // A run that completed and never created the gate: missing.
+  pull.requestSuites = undefined;
   pull.head = sha('b');
   pull.updatedAt = '2026-12-01T10:30:00Z';
   pull.checks = labelRun('IN_PROGRESS');
@@ -4541,9 +4595,11 @@ test('a requested gate job created late counts as running while its run is pendi
       },
     })).written,
   ).toBe(true);
+  pull.requestSuites = { nodes: [suite('IN_PROGRESS')] };
   clock += 10 * 60_000;
   expect(pass()).toBe(true);
   expect(wait()).toBe('running');
+  pull.requestSuites = { nodes: [suite('COMPLETED', 'SUCCESS')] };
   pull.checks = labelRun('COMPLETED');
   expect(pass()).toBe(true);
   expect(subject().fields.requestedChecks).toBe('absent');
