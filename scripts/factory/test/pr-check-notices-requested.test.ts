@@ -438,7 +438,7 @@ test('a job that only resembles a requested check leaves it to another workflow'
 });
 
 const stillRunning = (id: number, requested = false) =>
-  ` Run ${id} on this head is still running, and a green from it${requested ? ' that runs the requested checks' : ''} is reported too.`;
+  ` Run ${id} on this head is still running, and its green${requested ? ' with the requested checks' : ''} or a different failure will be reported.`;
 /** A run of the head GitHub has not finished: queued or in progress. */
 const pendingRun = (id: number, status = 'queued'): Run => ({
   id,
@@ -705,3 +705,52 @@ test.each([
     expect(notices).toEqual([notice('red', 101, ' Failed in Draft checks.')]);
   },
 );
+
+test('a pending run failing elsewhere reports its new cause once', () => {
+  const { runs, notices, tick } = fixture(null);
+  runs.push(
+    { id: 100, conclusion: 'failure', jobs: [job('Draft checks', 'failure')] },
+    pendingRun(101),
+  );
+  expect(tick()).toBe(true);
+  finish(runs[1]!, {
+    id: 101,
+    status: 'completed',
+    conclusion: 'failure',
+    jobs: [job('Draft inputs', 'failure')],
+  });
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    notice('red', 100, ` Failed in Draft checks.${stillRunning(101)}`),
+    notice('red', 101, ' Failed in Draft inputs.'),
+  ]);
+});
+
+test('a skipped run and an intervening cancellation leave only the newest decisive red', () => {
+  const { runs, notices, tick, jobReads } = fixture(null);
+  const failure = (id: number) => ({
+    id,
+    conclusion: 'failure',
+    jobs: [job('Draft checks', 'failure')],
+  });
+  runs.push(failure(100));
+  expect(tick()).toBe(true);
+  runs.push(
+    {
+      id: 101,
+      conclusion: 'cancelled',
+      jobs: [job('Draft checks', 'cancelled')],
+    },
+    { id: 102, conclusion: 'skipped', jobs: [] },
+    failure(103),
+    failure(104),
+  );
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    notice('red', 100, ' Failed in Draft checks.'),
+    notice('red', 104, ' Failed in Draft checks.'),
+  ]);
+  expect(jobReads(101) + jobReads(102) + jobReads(103)).toBe(0);
+});

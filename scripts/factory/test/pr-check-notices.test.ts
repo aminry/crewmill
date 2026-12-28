@@ -814,7 +814,7 @@ test('red lists known failed jobs and a successful retry gets one green note', (
   expect(notices).toEqual([
     [
       factoryOwner,
-      `Factory CI red for ${FACTORY.repo}#133 at ${factory.head}. Failed in Typecheck, lint and tests and Factory CI result. https://github.com/${FACTORY.repo}/actions/runs/${factory.runId}`,
+      `Factory CI red for ${FACTORY.repo}#133 at ${factory.head}. Failed in Typecheck, lint and tests. https://github.com/${FACTORY.repo}/actions/runs/${factory.runId}`,
     ],
   ]);
 
@@ -849,7 +849,7 @@ test("red names a failed setup on Linux by its job's name in ci.yml", () => {
   expect(notices).toEqual([
     [
       factoryOwner,
-      `Factory CI red for ${FACTORY.repo}#133 at ${factory.head}. Failed in ${linuxSetup} and Factory CI result. https://github.com/${FACTORY.repo}/actions/runs/${factory.runId}`,
+      `Factory CI red for ${FACTORY.repo}#133 at ${factory.head}. Failed in ${linuxSetup}. https://github.com/${FACTORY.repo}/actions/runs/${factory.runId}`,
     ],
   ]);
 });
@@ -875,7 +875,7 @@ test("red names the failed project's contract suite, and no other matrix name", 
   expect(notices).toEqual([
     [
       factoryOwner,
-      `Factory CI red for ${FACTORY.repo}#133 at ${factory.head}. Failed in Contract of example-owner/sample-project and Factory CI result. https://github.com/${FACTORY.repo}/actions/runs/${factory.runId}`,
+      `Factory CI red for ${FACTORY.repo}#133 at ${factory.head}. Failed in Contract of example-owner/sample-project. https://github.com/${FACTORY.repo}/actions/runs/${factory.runId}`,
     ],
   ]);
 });
@@ -1301,7 +1301,7 @@ test.each([
     ];
     const red = [
       product.owner,
-      `Draft checks red for ${product.repo}#${product.number} at ${product.head}. Failed in Draft checks. Run ${product.runId} on this head is still running, and a green from it is reported too. https://github.com/${product.repo}/actions/runs/${older}`,
+      `Draft checks red for ${product.repo}#${product.number} at ${product.head}. Failed in Draft checks. Run ${product.runId} on this head is still running, and its green or a different failure will be reported. https://github.com/${product.repo}/actions/runs/${older}`,
     ];
     expect(tick()).toBe(true);
     expect(notices).toEqual([red]);
@@ -1606,7 +1606,7 @@ test('does not take a called workflow step named like the slot guard for a refus
   expect(retries()).toEqual([]);
   expect(notices).toHaveLength(1);
   expect(notices[0]?.[1]).toContain(
-    'Failed in Factory contract / Factory contract tests and Pre-queue checks.',
+    'Failed in Factory contract / Factory contract tests.',
   );
 });
 
@@ -1827,7 +1827,7 @@ test.each([
     expect(retries()).toEqual([]);
     expect(notices).toHaveLength(1);
     expect(notices[0]?.[1]).toContain(
-      'Failed in Draft criterion preflight and Draft criterion coverage and Pre-queue checks.',
+      'Failed in Draft criterion preflight and Draft criterion coverage.',
     );
   },
 );
@@ -2926,4 +2926,166 @@ test('a thrown size send leaves both check deliveries running', () => {
     `pr-check-notices: ${PRODUCT.repo}#3816: size notice: transport unavailable`,
   );
   expect(notices).toEqual(incidents.map(greenMessage));
+});
+
+test('description edits and reruns each get one red across restarts and failed delivery', () => {
+  const { events, notices, tick, deps, run } = fixture();
+  events[1]!.open = false;
+  const pull = events[0]!;
+  pull.conclusion = 'failure';
+  pull.jobs = [
+    { ...completed('Draft checks', 'failure'), id: 321 },
+    preQueueAfterFailedJob(),
+  ];
+  pull.annotations[321] = [
+    { annotation_level: 'warning', message: 'ignore' },
+    { annotation_level: 'failure', message: 'test failed\n' + 'x'.repeat(500) },
+  ];
+  expect(tick()).toBe(true);
+  expect(notices[0]?.[1]).toContain('Failed in Draft checks.');
+  expect(notices[0]?.[1]).toContain('Project CI text: "test failed');
+  expect(notices[0]?.[1]).toMatch(/^[ -~]+$/);
+  expect(notices[0]![1].length).toBeLessThan(500);
+  pull.body = 'Revised description';
+  pull.runId += 2;
+  pull.olderRuns = [
+    { id: pull.runId - 1, conclusion: 'failure', run_attempt: 1 },
+  ];
+  pull.annotations[321] = 'unreadable';
+  deps.notify.mockReturnValueOnce(false);
+  expect(tick()).toBe(false);
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(2);
+  expect(notices[1]).toEqual([
+    productOwner,
+    expect.stringContaining(
+      'Failed in Draft checks. https://github.com/' +
+        pull.repo +
+        '/actions/runs/' +
+        pull.runId,
+    ),
+  ]);
+  expect(
+    run.mock.calls.filter(([, args]) => args[1]?.includes('/annotations')),
+  ).toHaveLength(2);
+  pull.attempt++;
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(3);
+});
+
+test('a green between two reds on one head does not stop the watch', () => {
+  const { events, notices, tick } = fixture();
+  events[1]!.open = false;
+  const pull = events[0]!;
+  for (const conclusion of ['failure', 'success', 'failure']) {
+    pull.runId++;
+    pull.conclusion = conclusion;
+    pull.jobs = [completed('Draft checks', conclusion)];
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+  }
+  expect(notices.map(([, text]) => text.split(' ')[2])).toEqual([
+    'red',
+    'green',
+    'red',
+  ]);
+});
+
+test('a legacy red is baselined silently before the next failure', () => {
+  const { events, deps, notices, tick } = fixture();
+  events[1]!.open = false;
+  const pull = events[0]!;
+  writeFileSync(
+    deps.stateFile,
+    JSON.stringify({
+      [pull.repo + '#' + pull.number]: {
+        head: pull.head,
+        owner: pull.owner,
+        result: 'red',
+      },
+    }),
+  );
+  pull.conclusion = 'failure';
+  pull.jobs = [completed('Draft checks', 'failure')];
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  pull.runId++;
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(1);
+});
+
+test('a failed gate is named when it is the only known failure', () => {
+  const { events, notices, tick } = fixture();
+  events[0]!.open = false;
+  const factory = events[1]!;
+  factory.conclusion = 'failure';
+  factory.jobs = [completed('Factory CI result', 'failure')];
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [factoryOwner, expect.stringContaining('Failed in Factory CI result.')],
+  ]);
+});
+
+test('a later failure still wakes a closed owner and withholds a credential annotation', () => {
+  const { events, deps, sleepers, tick } = fixture();
+  events[1]!.open = false;
+  const pull = events[0]!;
+  pull.conclusion = 'failure';
+  pull.jobs = [{ ...completed('Draft checks', 'failure'), id: 321 }];
+  pull.annotations[321] = [
+    { annotation_level: 'failure', message: 'password=examplefixture' },
+  ];
+  expect(tick()).toBe(true);
+  sleepers.set(productOwner, { role: 'platform', issue: null });
+  pull.runId++;
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(deps.notify).toHaveBeenCalledTimes(2);
+  expect(deps.notify).toHaveBeenLastCalledWith(
+    productOwner,
+    expect.not.stringContaining('examplefixture'),
+    true,
+  );
+});
+
+// Factory CI run 52264879352: the test job and its result gate failed.
+// The first failure annotation on the test job was the runner's exit code.
+test('a failed test job supplies the diagnostic instead of its result gate', () => {
+  const { events, notices, tick, run } = fixture();
+  events[0]!.open = false;
+  const factory = events[1]!;
+  factory.runId = 52264879352;
+  factory.conclusion = 'failure';
+  factory.jobs = [
+    completed('Setup on Linux'),
+    { ...completed('Typecheck, lint and tests', 'failure'), id: 161627375543 },
+    completed('Contract projects', 'skipped'),
+    { ...completed('Factory CI result', 'failure'), id: 161636465415 },
+  ];
+  factory.annotations[161627375543] = [
+    {
+      annotation_level: 'failure',
+      message: 'Process completed with exit code 1.',
+    },
+  ];
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [
+      factoryOwner,
+      expect.stringContaining(
+        'Failed in Typecheck, lint and tests. Project CI text: "Process completed with exit code 1."',
+      ),
+    ],
+  ]);
+  expect(
+    run.mock.calls
+      .filter(([, args]) => args[1]?.includes('/annotations'))
+      .map(([, args]) => args[1]),
+  ).toEqual([
+    `repos/${FACTORY.repo}/check-runs/161627375543/annotations?per_page=100`,
+  ]);
 });

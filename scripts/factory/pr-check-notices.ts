@@ -11,7 +11,12 @@ import {
   FLEET_WATCHDOG_STATE,
   pendingFleetWatchdogRuns,
 } from './fleet-watchdog.ts';
-import { AT_LIMIT, lostRunner, mayHaveHitItsLimit } from './ci-jobs.ts';
+import {
+  isRollUp,
+  AT_LIMIT,
+  lostRunner,
+  mayHaveHitItsLimit,
+} from './ci-jobs.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import { readTierCache } from './review-tier-cache.ts';
@@ -237,11 +242,15 @@ interface Delivery {
    * for the requested checks they list, so their jobs are not read again.
    */
   unrequested?: string[];
-  /**
-   * The run a red told early named as still running (issue 73): its own
-   * draft-slot refusal still gets the head's one retry, without a second red.
-   */
-  toldPending?: number;
+  /** Last workflow verdict, scoped to this owner and head. Old files only stored result. */
+  workflow?: {
+    runId: number;
+    attempt: number;
+    failedJobs: string[];
+    pending: string[];
+  };
+  /** Cache even an empty annotation while delivery is retried. */
+  diagnostic?: { key: string; line: string };
   retry?: {
     runId: number;
     waitUntil: number;
@@ -717,8 +726,7 @@ function runningFailure(
  * head and is reported at once, naming the newest pending run, whose green is
  * then reported too since it differs from the red told. An older cancelled
  * run or draft-slot refusal waits for the newer run, which judges the head
- * again. When the run named as pending (`toldPending`) then ends in a
- * draft-slot refusal, it is returned for its retry although a red was told.
+ * again. A pending run still gets its own retry decision before delivery.
  */
 function checkResult(
   api: Api,
@@ -727,17 +735,23 @@ function checkResult(
   previous?: Result,
   pendingCancels?: ReadonlySet<number>,
   request?: Requested & { unrequested: Set<string> },
-  toldPending?: number,
+  last?: Delivery['workflow'],
   reportRunning = false,
 ): Notice | null {
   let pending: WorkflowRun | undefined;
   for (const run of runs) {
+    // A held green or a disappearing run must never expose an older red.
+    if (last && run.id < last.runId) return null;
+    const key = `${run.id}/${run.run_attempt}`;
+    if (previous && run.id === last?.runId && run.run_attempt <= last.attempt)
+      return null;
     if (run.status !== 'completed') {
       if (
         reportRunning &&
         run.status === 'in_progress' &&
         run.conclusion === null &&
         previous !== 'red' &&
+        !last?.pending.includes(key) &&
         !pendingCancels?.has(run.id)
       ) {
         const early = runningFailure(api, config, run, request);
@@ -756,13 +770,12 @@ function checkResult(
     if (!result) continue;
     if (pending && result === 'red' && !failedOnItsOwn.has(run.conclusion!))
       continue;
-    const key = `${run.id}/${run.run_attempt}`;
     if (result === 'green' && request?.unrequested.has(key)) continue;
     // Only a check request needs the jobs to tell a held green from a push
     // run's cheap one, which the walk passes over.
     if (result === 'green' && pending && !request) return null;
-    const recheck = result === 'red' && run.id === toldPending;
-    if (result === previous && !recheck) return null;
+    if (result === 'green' && previous === 'green' && (!request || !last))
+      return null;
 
     const { jobs, total_count: count } = api<{
       jobs: Job[];
@@ -794,14 +807,13 @@ function checkResult(
       run.run_attempt === 1 &&
       isDraftSlotRefusal(jobs);
     if (slotRefusal && pending) continue;
-    if (result === previous && !slotRefusal) return null;
     const matrix = 'matrixJobs' in config ? config.matrixJobs : undefined;
     const matrixJobs = [
       ...new Set(
         jobs.map(({ name }) => name).filter((name) => matrix?.name.test(name)),
       ),
     ].sort();
-    const failedJobs = config.jobs
+    const named = config.jobs
       .flatMap((name) =>
         name === matrix?.after ? [name, ...matrixJobs] : name,
       )
@@ -810,6 +822,18 @@ function checkResult(
           (job) => job.name === name && failures.has(job.conclusion ?? ''),
         ),
       );
+    // Keep a gate when it is the only evidence or its own step failed.
+    const causes = named.filter((name) => {
+      if (config.repo === FACTORY.repo) return name !== factoryCiGate;
+      if (name !== preQueueCheck) return !isRollUp(name);
+      return jobs.some(
+        (job) =>
+          job.name === name &&
+          failures.has(job.conclusion ?? '') &&
+          !failedOnlyAt(job, 'Require the checks of this run'),
+      );
+    });
+    const failedJobs = causes.length ? causes : named;
     return {
       runId: run.id,
       attempt: run.run_attempt,
@@ -1106,6 +1130,36 @@ export function failureReason(error: unknown): string {
   );
 }
 
+/** Only one check read. An annotation is untrusted even on the factory workflow. */
+function failureAnnotation(api: Api, notice: Notice): string {
+  const job = notice.jobs.find(
+    (job) =>
+      failedOnItsOwn.has(job.conclusion ?? '') &&
+      notice.failedJobs.includes(job.name) &&
+      job.id &&
+      validId(job.id),
+  );
+  if (!job) return '';
+  try {
+    const notes = api<{ annotation_level: string; message: string }[]>(
+      `check-runs/${job.id}/annotations?per_page=100`,
+    );
+    const message = notes.find(
+      (note) => note?.annotation_level === 'failure',
+    )?.message;
+    if (typeof message !== 'string' || secretIn(message)) return '';
+    const line = message
+      .replace(/[^ -~]+/g, ' ')
+      .trim()
+      .slice(0, 200);
+    return line && !secretIn(line)
+      ? ` Project CI text: ${JSON.stringify(line)}`
+      : '';
+  } catch {
+    return '';
+  }
+}
+
 /** The scheduled watcher calls this under its lock. Persist each successful send. */
 export function prCheckNotices(deps: Deps): boolean {
   if (deps.owners.size === 0) return true;
@@ -1343,7 +1397,8 @@ export function prCheckNotices(deps: Deps): boolean {
           reviewWake: priorOwner?.reviewWake,
           reviewCheckedAt: priorOwner?.reviewCheckedAt,
           unrequested: priorHead?.unrequested,
-          toldPending: priorOwner?.toldPending,
+          workflow: priorOwner?.workflow,
+          diagnostic: priorOwner?.diagnostic,
           // A streak of failed checks spans pushes, since its cause may.
           failedTicks: delivered?.failedTicks,
           failureTold: delivered?.failureTold,
@@ -1424,8 +1479,13 @@ export function prCheckNotices(deps: Deps): boolean {
           refPath !== null &&
           !pull.labels.some(({ name }) => name === FACTORY.holdLabel) &&
           !conflictHeads?.includes(head);
+        // A description edit can start a new workflow without moving the head.
+        // Keep listing attempts after green, but skip the jobs already told.
         const checksDone =
-          previous === 'green' && !asleep && !retry?.cancelNoticePending;
+          inPlace !== null &&
+          previous === 'green' &&
+          !asleep &&
+          !retry?.cancelNoticePending;
         let failure: string | undefined;
         try {
           // A clean batch is useful only for the same head and live base.
@@ -1475,23 +1535,10 @@ export function prCheckNotices(deps: Deps): boolean {
                 told,
                 config.repo === FACTORY.repo ? pendingFleetCancels : undefined,
                 requested && { ...requested, unrequested },
-                check.toldPending,
+                check.workflow,
                 true,
               );
           const label = byChecks ? requiredChecksLabel : config.label;
-          // The run a red named as pending is looked at again only until it
-          // finishes: a refused draft slot comes back as the notice.
-          const toldRun = workflowRuns.runs.find(
-            ({ id }) => id === check.toldPending,
-          );
-          if (
-            check.toldPending !== undefined &&
-            notice?.runId !== check.toldPending &&
-            (!toldRun || toldRun.status === 'completed')
-          ) {
-            check.toldPending = undefined;
-            remember({});
-          }
           // Keep only this head's listed runs, so the record stays bounded.
           const listed = workflowRuns.runs
             .map((run) => `${run.id}/${run.run_attempt}`)
@@ -1590,6 +1637,20 @@ export function prCheckNotices(deps: Deps): boolean {
             continue;
 
           const base = latest.base;
+          const workflow =
+            byChecks || !notice
+              ? undefined
+              : {
+                  runId: notice.runId,
+                  attempt: notice.attempt,
+                  failedJobs: notice.failedJobs,
+                  pending: workflowRuns.runs
+                    .filter(
+                      (run) =>
+                        run.id > notice.runId && run.status !== 'completed',
+                    )
+                    .map((run) => `${run.id}/${run.run_attempt}`),
+                };
           if (checkReviews && notice?.result === 'green') {
             if (
               !base ||
@@ -1633,7 +1694,7 @@ export function prCheckNotices(deps: Deps): boolean {
                 true,
               );
               if (sent === true) {
-                remember({ result: 'green', reviewWake: true });
+                remember({ result: 'green', reviewWake: true, workflow });
               } else if (sent === false) {
                 ok = false;
                 deps.out(`pr-check-notices: ${subject}: delivery failed`);
@@ -1646,8 +1707,19 @@ export function prCheckNotices(deps: Deps): boolean {
           }
           if (!notice) continue;
 
-          // The pending run named in a red told early, back for its retry.
-          const toldAlready = notice.result === previous;
+          const key = `${notice.runId}/${notice.attempt}`;
+          const last = check.workflow;
+          // An old red has no identity. Adopt the current failure without
+          // replaying it. A pending attempt shares only the same named causes.
+          const overlap =
+            last?.pending.includes(key) &&
+            !notice.early &&
+            notice.failedJobs.length > 0 &&
+            notice.failedJobs.length === last.failedJobs.length &&
+            notice.failedJobs.every((name) => last.failedJobs.includes(name));
+          const toldAlready =
+            notice.result === previous &&
+            (!last || overlap || previous === 'green');
           let retried = retry;
           const retryCancelled =
             !retry && cancelledOnly(config, workflowRuns, notice);
@@ -1708,7 +1780,7 @@ export function prCheckNotices(deps: Deps): boolean {
             remember({
               result: toldAlready ? previous : undefined,
               retry: retried,
-              toldPending: undefined,
+              workflow: toldAlready ? workflow : undefined,
             });
             const endpoint = retrySlot ? 'rerun-failed-jobs' : 'rerun';
             const rerun = read('gh', [
@@ -1733,19 +1805,21 @@ export function prCheckNotices(deps: Deps): boolean {
           }
 
           if (toldAlready) {
-            remember({ toldPending: undefined, retry: retried });
+            remember({ workflow, retry: retried });
             continue;
           }
           const jobs = notice.failedJobs.length
             ? ` Failed in ${notice.failedJobs.join(' and ')}.`
-            : '';
+            : notice.result === 'red' && !byChecks
+              ? ' GitHub gave no recognized failed job.'
+              : '';
           // Under a check request a push run's cheap green is not the head's.
           const running = notice.early ? ' Other jobs are still running.' : '';
           const pendingNote = notice.pendingChecks
             ? ` ${notice.pendingChecks.join(' and ')} ${notice.pendingChecks.length === 1 ? 'is' : 'are'} still running on this head, and a green from ${notice.pendingChecks.length === 1 ? 'it' : 'them'} is reported too.`
             : notice.pendingRun === undefined
               ? ''
-              : ` Run ${notice.pendingRun} on this head is still running, and a green from it${requested ? ' that runs the requested checks' : ''} is reported too.`;
+              : ` Run ${notice.pendingRun} on this head is still running, and its green${requested ? ' with the requested checks' : ''} or a different failure will be reported.`;
           const carry = carryNote(
             read,
             config.repo,
@@ -1753,16 +1827,25 @@ export function prCheckNotices(deps: Deps): boolean {
             head,
             pull.labels.map(({ name }) => name),
           );
+          let detail = '';
+          if (!byChecks && notice.result === 'red') {
+            if (check.diagnostic?.key !== key) {
+              check.diagnostic = { key, line: failureAnnotation(api, notice) };
+              remember({ retry: retried });
+            }
+            detail = check.diagnostic.line;
+          }
           const sent = deps.notify(
             owner,
-            `${label} ${notice.result} for ${subject} at ${head}.${jobs}${running}${pendingNote}${carry} ${notice.link}`,
+            `${label} ${notice.result} for ${subject} at ${head}.${jobs}${running}${pendingNote}${detail}${carry} ${notice.link}`,
             notice.result === 'red' && asleep ? true : undefined,
           );
           if (sent === true) {
             remember({
               result: notice.result,
               retry: retried,
-              toldPending: notice.pendingRun,
+              workflow,
+              diagnostic: undefined,
             });
           } else if (sent === false) {
             ok = false;
