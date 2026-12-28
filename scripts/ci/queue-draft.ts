@@ -1,7 +1,5 @@
-// Mergify's merge-queue draft text, read the same way by Factory CI
-// (contract-projects.ts, which checks out only scripts/ci) and by the
-// installation (queue-members.ts, contract-runs.ts). The tests pin each form
-// to real drafts: scripts/factory/test/queue-title.test.ts and
+// The installation reads Mergify drafts in queue-members.ts and contract-runs.ts.
+// Tests use real drafts in scripts/factory/test/queue-title.test.ts and
 // scripts/ci/test/contract-projects.test.ts.
 
 /**

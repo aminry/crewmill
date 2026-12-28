@@ -86,8 +86,7 @@ function fixture() {
     runs: 'ok' as 'ok' | string,
     jobs: [
       job('Typecheck, lint and tests'),
-      job('Contract projects', 'skipped'),
-      job('Contract of ${{ matrix.project.repo }}', 'skipped'),
+      job('Setup on Linux'),
       job('Factory CI result'),
     ],
     leadAnswers: true,
@@ -330,7 +329,7 @@ test('a failed check logs its reason, and a streak is told to the lead once', ()
 test('a new streak after a clean check is told again', () => {
   const { github, tick, told } = fixture();
   // Red, so each tick reads the runs again (a green head is not re-read).
-  github.jobs[3] = job('Factory CI result', 'failure');
+  github.jobs[2] = job('Factory CI result', 'failure');
   github.runs = 'gh: HTTP 502: Bad Gateway';
   for (let ticks = 0; ticks < FAILED_TICKS; ticks++) tick();
   expect(told).toHaveLength(1);

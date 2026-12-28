@@ -141,17 +141,8 @@ const factoryLinuxSetup = 'Setup on Linux';
 const factoryJobs = [
   'Typecheck, lint and tests',
   factoryLinuxSetup,
-  'Contract projects',
   ...FACTORY.requiredChecks.map((check) => check.name),
 ];
-// A notice names a failed job only when the name is known, since the PR's own
-// workflow names its jobs. Each contract suite's job carries a listed project's
-// repository (.github/workflows/ci.yml), so only that exact shape passes.
-const factoryMatrixJobs = {
-  after: 'Contract projects',
-  name: /^Contract of [A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/,
-};
-
 const repositories = [
   {
     repo: PRODUCT.repo,
@@ -169,7 +160,6 @@ const repositories = [
     requiredJobs: factoryRequiredJobs,
     listedJobs: factoryListedChecks,
     jobs: factoryJobs,
-    matrixJobs: factoryMatrixJobs,
   },
 ];
 
@@ -699,8 +689,7 @@ function runningFailure(
         request?.checks.includes(name) ||
         request?.alsoRequired?.includes(name) ||
         (config.repo === PRODUCT.repo && PRODUCT.queueChecks.includes(name)) ||
-        (config.repo === FACTORY.repo &&
-          (name === factoryLinuxSetup || factoryMatrixJobs.name.test(name)))),
+        (config.repo === FACTORY.repo && name === factoryLinuxSetup)),
   );
   if (!failed) return null;
   const link = `https://github.com/${config.repo}/actions/runs/${run.id}`;
@@ -857,21 +846,11 @@ function checkResult(
       run.run_attempt === 1 &&
       isDraftSlotRefusal(jobs);
     if (slotRefusal && pending) continue;
-    const matrix = 'matrixJobs' in config ? config.matrixJobs : undefined;
-    const matrixJobs = [
-      ...new Set(
-        jobs.map(({ name }) => name).filter((name) => matrix?.name.test(name)),
+    const named = config.jobs.filter((name) =>
+      jobs.some(
+        (job) => job.name === name && failures.has(job.conclusion ?? ''),
       ),
-    ].sort();
-    const named = config.jobs
-      .flatMap((name) =>
-        name === matrix?.after ? [name, ...matrixJobs] : name,
-      )
-      .filter((name) =>
-        jobs.some(
-          (job) => job.name === name && failures.has(job.conclusion ?? ''),
-        ),
-      );
+    );
     // Keep a gate when it is the only evidence or its own step failed.
     const causes = named.filter((name) => {
       if (config.repo === FACTORY.repo) return name !== factoryCiGate;
