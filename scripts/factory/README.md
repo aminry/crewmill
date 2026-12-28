@@ -330,7 +330,10 @@ While a run is in progress, the watcher reads one page of up to 100 jobs per att
 When a required job fails or times out, the owner gets the job name and link while other jobs are still running.
 The same red receipt suppresses later failures and the closing red, and a draft-slot refusal waits for the retry decision.
 A run of the head that has not finished holds an older run's green, but not an older run that ended in `failure` or `timed_out`: that red is sent at once and names the newest unfinished run, whose later green or different set of failed jobs is sent too (under `checks.request`, only a green that ran the requested checks).
-An older cancelled run or draft-slot refusal still waits for the newer run, since a concurrency group cancels the run a newer one replaces.
+A newer non-skipped run of the same workflow and head replaces a cancellation, even when the newer run finished with only the light jobs.
+The notice and queue can then use an earlier full success, even if the owner already heard red for the cancellation.
+When only light runs succeeded and the requested run was cancelled, the owner gets a reminder to run `crewmill-task request-checks pr:<number>` again.
+A draft-slot refusal waits while a newer run is pending.
 When that pending run is refused a draft slot, it still gets the head's one retry.
 The notice follows a fresh read of the PR and a check that the workflow ran on that head.
 In a project with `checks.request`, a `draft-checks.yml` run that lists a requested check (a job of that name, the caller of a skipped called workflow, or a skipped matrix job under its bare name or name template) is green only when each requested check it lists passed in it.
