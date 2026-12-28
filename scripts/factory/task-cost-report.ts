@@ -296,6 +296,7 @@ function taskRow(
   state: FactoryState,
   reviews: readonly ReviewRequest[],
   claims: readonly Claim[],
+  repository: string,
 ): TaskRow {
   const missing: string[] = [];
   let builder = 0;
@@ -310,7 +311,7 @@ function taskRow(
   }
   const numbers = new Set(pulls);
   const own = reviews.filter(
-    (row) => row.repo === PRODUCT_REPO && numbers.has(row.number),
+    (row) => row.repo === repository && numbers.has(row.number),
   );
   // A request no session took cost nothing; one a session took has a cost record, or should.
   const started = own.filter((row) => row.agent && !row.unstarted);
@@ -408,6 +409,8 @@ function taskRow(
 
 /** Each task that finished in the `days` before `now`, most known dollars first. */
 export function taskCosts(inputs: {
+  repository?: string;
+  currentOnly?: boolean;
   book: Pick<CostBook, 'finished'>;
   reviews: readonly ReviewRequest[];
   state: FactoryState;
@@ -437,6 +440,7 @@ export function taskCosts(inputs: {
           subjects: old ? latest.subjects : state.subjects,
         },
       });
+    if (inputs.currentOnly) return partition(false);
     const before = partition(true);
     const after = partition(false);
     return {
@@ -540,6 +544,7 @@ export function taskCosts(inputs: {
       state,
       reviews,
       claims,
+      inputs.repository ?? PRODUCT_REPO,
     );
     const pruned =
       covered && group.issue
@@ -693,6 +698,21 @@ export function taskCostReport(
   days: number,
 ): string {
   const problems: string[] = [];
+  return renderTaskCosts(
+    readTaskRows(paths, state, now, days, PRODUCT_REPO, problems),
+    problems,
+  );
+}
+
+export function readTaskRows(
+  paths: Paths,
+  state: FactoryState,
+  now: Date,
+  days: number,
+  repository: string,
+  problems: string[] = [],
+  currentOnly = false,
+) {
   const book = readTaskCosts(paths.root, (line) =>
     problems.push(
       `${line}, so no builder session is known and the tasks below (if any) are not all there is`,
@@ -715,8 +735,14 @@ export function taskCostReport(
   const reviews = readAllReviews(paths, {
     since: new Date(since - DAY_MS),
   });
-  return renderTaskCosts(
-    taskCosts({ book, reviews, state, claims, now, days }),
-    problems,
-  );
+  return taskCosts({
+    book,
+    reviews,
+    state,
+    claims,
+    now,
+    days,
+    repository,
+    currentOnly,
+  });
 }

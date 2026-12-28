@@ -13,7 +13,13 @@ import { createInterface } from 'node:readline';
 import { trainName } from '../../train-name.ts';
 import { isEvent } from './log.ts';
 import type { FactoryEvent, FactoryState } from './types.ts';
-import type { TaskTimeline, TimelineEntry } from '../ui/data.ts';
+import { excludedPull, issueNumbers, taskLink } from './tasks.ts';
+import type {
+  IssueCard,
+  IssueHistory,
+  TaskTimeline,
+  TimelineEntry,
+} from '../ui/data.ts';
 import { stateWord } from '../ui/words.ts';
 
 /** The pull request a subject names, or null for anything else. */
@@ -185,6 +191,7 @@ export function buildTimeline(
   events: { pr: FactoryEvent[]; trains: FactoryEvent[] },
   state: FactoryState | null,
   repository?: string,
+  identities = false,
 ): TaskTimeline | null {
   const subject = state?.subjects?.[`pr:${n}`];
   if (!events.pr.length && !subject) return null;
@@ -265,6 +272,9 @@ export function buildTimeline(
       const entry: TimelineEntry = {
         at: review.at ?? event.ts,
         kind: 'review',
+        ...(identities
+          ? { gate: review.reviewer, round: findings?.round, head: review.head }
+          : {}),
         mark:
           word === 'APPROVE' ? 'done' : word === 'CHANGES' ? 'wrong' : 'next',
         title: `${review.reviewer ?? 'Review'} ${word || 'verdict'}${findings?.round ? ` · round ${findings.round}` : ''}`,
@@ -305,6 +315,7 @@ export function buildTimeline(
       entries.push({
         at: event.ts,
         kind: 'ci',
+        ...(identities ? { run: run?.id, head: event.sha } : {}),
         mark: markOf(ciNow),
         title: `CI ${ciNow}`,
         ...(jobs.length ? { detail: `Failed: ${jobs.join(', ')}` } : {}),
@@ -333,6 +344,7 @@ export function buildTimeline(
         kind: 'train',
         mark: 'running',
         title: `In ${trainName(trainNow)}`,
+        ...(identities ? { train: trainNow } : {}),
       });
     }
     fields = { ...fields, ...f };
@@ -350,6 +362,7 @@ export function buildTimeline(
       at: event.ts,
       kind: 'train',
       mark: markOf(event.state),
+      ...(identities ? { train: id, run: run?.id } : {}),
       title: `${trainName(id)} ${stateWord(event.state)}`,
       ...(str(f.failed_jobs)
         ? { detail: `Failed: ${String(f.failed_jobs).replace(/_/g, ' ')}` }
@@ -376,4 +389,167 @@ export function buildTimeline(
       })),
     entries,
   };
+}
+
+// Discover former attempts as well as current links. A train can precede the
+// first closing reference, so collect the references before reading the linked timelines.
+export async function readIssueHistory(
+  logPath: string,
+  row: IssueCard,
+  state: FactoryState | null,
+): Promise<IssueHistory> {
+  const { project, repository, subject, n } = row;
+  const history: IssueHistory = {
+    project,
+    repository,
+    subject,
+    n,
+    pulls: [...row.pulls],
+    entries: [],
+    gap: false,
+  };
+  const linked = new Set(row.pulls.map((p) => p.n));
+  // Log records are deltas. Once excluded, even later unmarked notes and
+  // links on this number must stay out of the response.
+  const excluded = new Set<number>();
+  const events = new Map<number, FactoryEvent[]>();
+  const trains: FactoryEvent[] = [];
+  let seen = false;
+  // The first scan finds historical references. Only materialize the
+  // matching pulls in the second, even if a reference came at landing.
+  async function scan(discover: boolean) {
+    const stream = createReadStream(logPath, { encoding: 'utf8' });
+    const lines = createInterface({ input: stream, crlfDelay: Infinity });
+
+    try {
+      for await (const line of lines) {
+        const key = /"subject"\s*:\s*"(issue:\d+|pr:\d+|train:[^"]+)"/.exec(
+          line,
+        )?.[1];
+        if (!key) {
+          if (line.includes(subject)) history.gap = true;
+          continue;
+        }
+        const number = prNumber(key);
+        if (discover) {
+          if (
+            key !== subject &&
+            (!number ||
+              (!line.includes('foreign_head') &&
+                !line.includes('not_a_pr') &&
+                (linked.has(number) || !line.includes(String(n)))))
+          )
+            continue;
+        } else if (
+          !key.startsWith('train:') &&
+          (!number || !linked.has(number))
+        )
+          continue;
+        let event: FactoryEvent | null;
+        try {
+          event = taskEvent(JSON.parse(line));
+        } catch {
+          history.gap = true;
+          continue;
+        }
+        if (!event) {
+          history.gap = true;
+          continue;
+        }
+        const pr = prNumber(event.subject);
+        if (pr) {
+          if (
+            excludedPull(event.fields) ||
+            excludedPull(state?.subjects?.['pr:' + pr]?.fields)
+          )
+            excluded.add(pr);
+          if (excluded.has(pr)) continue;
+          if (discover) {
+            if (issueNumbers(event.fields ?? {}).includes(n)) linked.add(pr);
+          } else if (linked.has(pr)) {
+            if (!events.has(pr)) events.set(pr, []);
+            events.get(pr)!.push(event);
+          }
+        } else if (!discover && event.subject.startsWith('train:'))
+          trains.push(event);
+        else if (discover && event.subject === subject) {
+          const claim = str(event.fields?.claimed_by);
+          const title = claim
+            ? 'Claimed by ' + claim.split(':')[0]
+            : event.fields?.claimed_by === null
+              ? 'Claim released'
+              : event.state
+                ? stateWord(event.state)
+                : event.note;
+          if (title)
+            history.entries.push({
+              link: taskLink(project, repository, 'issue', n),
+              at: event.ts,
+              kind: seen ? 'state' : 'opened',
+              mark: event.state === 'closed' ? 'done' : 'next',
+              title,
+              detail: event.note !== title ? event.note : undefined,
+            });
+          if (title) seen = true;
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    } finally {
+      lines.close();
+      stream.destroy();
+    }
+  }
+  await scan(true);
+  if (linked.size) await scan(false);
+  history.gap ||= !seen;
+  if (!seen) {
+    const issue = state?.subjects?.[subject];
+    if (issue?.since)
+      history.entries.push({
+        link: taskLink(project, repository, 'issue', n),
+        at: issue.since,
+        kind: 'state',
+        mark: 'next',
+        title: stateWord(issue.state ?? 'open'),
+      });
+  }
+  history.pulls = history.pulls.filter(
+    (p) =>
+      !excluded.has(p.n) && !excludedPull(state?.subjects?.[p.subject]?.fields),
+  );
+  for (const id of linked) {
+    if (excluded.has(id) || excludedPull(state?.subjects?.['pr:' + id]?.fields))
+      continue;
+    const link = taskLink(project, repository, 'pr', id);
+    if (!row.pulls.some((p) => p.n === id)) history.pulls.push(link);
+    const pr = events.get(id) ?? [];
+    if (!pr.length) history.gap = true;
+    const carried = new Set(
+      pr.flatMap((event) => {
+        const id = event.fields?.train;
+        return typeof id === 'string' || typeof id === 'number'
+          ? [String(id)]
+          : [];
+      }),
+    );
+    const timeline = buildTimeline(
+      id,
+      {
+        pr,
+        trains: trains.filter((event) => {
+          const train = event.subject.slice(6);
+          if (nums(event.fields?.members).includes(id)) carried.add(train);
+          return carried.has(train);
+        }),
+      },
+      state,
+      repository,
+      true,
+    );
+    for (const entry of timeline?.entries ?? [])
+      history.entries.push({ ...entry, link });
+  }
+  history.entries.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  return history;
 }

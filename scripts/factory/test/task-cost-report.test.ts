@@ -1,3 +1,5 @@
+import { taskSnapshot } from '../dashboard/src/tasks.ts';
+import type { FactoryState as DashboardState } from '../dashboard/src/types.ts';
 import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -199,6 +201,65 @@ describe('crewmill cost tasks', () => {
     expect(taskCosts({ ...before, state, now: NOW, days: 7 }).tasks).toEqual(
       taskCosts({ ...before, now: NOW, days: 7 }).tasks,
     );
+  });
+  test('current cards exclude archived and other-repository spend for the same numbers', () => {
+    const sample = fixture();
+    const repo = 'sample/current';
+    const result = taskCosts({
+      ...sample,
+      now: NOW,
+      days: 7,
+      repository: repo,
+      currentOnly: true,
+      reviews: [
+        review(11, 'g5', 1, 20, 20, { repo: 'sample/other' }),
+        review(11, 'g5', 1, 3, 20, { repo }),
+      ],
+      state: {
+        ...sample.state,
+        archives: [{ cut: at(48), line: 1, subjects: sample.state.subjects }],
+      },
+      book: {
+        finished: {
+          ...sample.book.finished,
+          [SESSION.old]: finished('101', 99, 50),
+        },
+      },
+    });
+    expect(result.tasks.find((t) => t.issue === '101')).toMatchObject({
+      total: 9,
+      firstRounds: 3,
+    });
+    expect(result.tasks.some((t) => t.total >= 99)).toBe(false);
+    const subjects: NonNullable<DashboardState['subjects']> = {};
+    for (const id of ['101', '102'])
+      subjects['issue:' + id] = {
+        kind: 'issue',
+        id,
+        state: 'closed',
+        fields: { backlog: true },
+      };
+    subjects['pr:11'] = {
+      kind: 'pr',
+      id: '11',
+      fields: { fixedIssues: [101, 102] },
+    };
+    const cards = taskSnapshot(
+      { v: 1, subjects },
+      'current',
+      repo,
+      NOW.getTime(),
+      [],
+      result.tasks,
+    );
+    expect(cards.rows.find((row) => row.n === 101)).toMatchObject({
+      sharedPr: 11,
+      spend: { total: 9, incomplete: false },
+    });
+    expect(cards.rows.find((row) => row.n === 102)).toMatchObject({
+      sharedPr: 11,
+      spend: { total: 0, incomplete: true },
+    });
   });
   test('the split adds up to the task total, and rounds beyond the first are counted apart', () => {
     const result = taskCosts({ ...fixture(), now: NOW, days: 7 });
