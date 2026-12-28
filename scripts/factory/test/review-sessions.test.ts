@@ -3437,6 +3437,15 @@ describe("the lead's grant of an extra round (issue 264)", () => {
     return { f, grant, g5At, out, err, rows };
   };
 
+  test('an already capped gate reports the round limit even while mergeability is pending', () => {
+    const { f, rows } = capped();
+    f.controls.mergeable = null;
+    f.controls.session = OWNER;
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
+    expect(f.warnings.at(-1)).toContain('grant-round');
+    expect(rows(THIRD)).toEqual([]);
+  });
+
   test('an unknown state resolved by the second read uses that answer and head', () => {
     const { f, grant, g5At, err } = capped();
     f.controls.mergeable = null;

@@ -1400,11 +1400,6 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       );
       return 1;
     }
-    const refusal = mergeRefusal(pull);
-    if (!checklist && refusal) {
-      deps.err(`crewmill review: ${refusal}`);
-      return 1;
-    }
     // Read once, and only for a request that makes a new row.
     let tier: StoredTier | undefined;
     let tierRead = false;
@@ -1534,6 +1529,11 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     // still ask, and is told what the head waits on. It comes after the round
     // cap: a refusal past the limit is final and needs no collected state.
     const checksRefusal = (): string | undefined => {
+      // A round that policy already forbids stays refused for that reason,
+      // even while GitHub computes the merge. Check every eligible gate before
+      // it can enter either the session queue or the legacy path.
+      const merge = mergeRefusal(pull);
+      if (merge) return `crewmill review: ${merge}`;
       const checkRequest =
         deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
       if (checkRequest && repo === PRODUCT_REPO) {

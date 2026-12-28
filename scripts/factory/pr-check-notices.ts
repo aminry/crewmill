@@ -1381,7 +1381,9 @@ export function prCheckNotices(deps: Deps): boolean {
                 checks: null,
               }
             : headRuns(api, config, pull, sharedBranch, inPlace, requested);
-          inPlace = heads.checks ?? null;
+          // A conflict-only pass did not probe for a workflow. Its empty run
+          // list says nothing about where this repository reads checks.
+          if (!checksDone) inPlace = heads.checks ?? null;
           const told =
             checkReviews && previous === 'green' ? undefined : previous;
           const unrequested = new Set(check.unrequested);

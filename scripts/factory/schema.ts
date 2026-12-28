@@ -186,6 +186,9 @@ export const COLLECTOR_FIELDS = new Set([
   'routingPaths',
   'reviewGuarded',
   'reviewGates',
+  // Only GitHub may say if this head can merge into the observed base tip.
+  'mergeable',
+  'mergeBaseTip',
   // The required queue checks Mergify waits on for good (approved-waiting.ts).
   'queueDeadChecks',
   // When those checks ended, which starts the 20 minutes (approved-waiting.ts).

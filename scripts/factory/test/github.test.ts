@@ -1230,6 +1230,35 @@ describe('the GitHub collector', () => {
     ).toEqual(['pending', 'failure', 'failure', 'success']);
   });
 
+  test.each(['CONFLICTING', 'MERGEABLE'])(
+    'agent writes cannot replace the collected %s result or pin it to a different base',
+    (mergeable) => {
+      const pull = { number: 1, head: sha('a'), baseTip: sha('b'), mergeable };
+      const fake = fakeGitHub([pull]);
+      pass(fake.run);
+      const fields = () => current(paths).subjects['pr:1']!.fields;
+      const verdict = { mergeable, mergeBaseTip: sha('b') };
+      expect(fields()).toMatchObject(verdict);
+      expect(COLLECTOR_FIELDS.has('mergeable')).toBe(true);
+      expect(COLLECTOR_FIELDS.has('mergeBaseTip')).toBe(true);
+      const opposite = mergeable === 'MERGEABLE' ? 'CONFLICTING' : 'MERGEABLE';
+      record(paths, () => ({
+        by: 'lead:88f005b3',
+        op: 'set',
+        subject: 'pr:1',
+        fields: { mergeable: opposite, mergeBaseTip: sha('c') },
+      }));
+      expect(fields()).toMatchObject(verdict);
+      pull.baseTip = sha('c');
+      pull.mergeable = opposite;
+      pass(fake.run);
+      expect(fields()).toMatchObject({
+        mergeable: opposite,
+        mergeBaseTip: sha('c'),
+      });
+    },
+  );
+
   test('a base push refreshes the same draft in the batch even after CI passed', () => {
     const pull: FakePull = {
       number: 1,
