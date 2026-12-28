@@ -9,11 +9,15 @@
 // labels are applied to the cached answer on every pass, so a label that
 // arrives later raises the tier without another read. The tier a pull request
 // shows is the highest it has had (`raiseTier`).
-import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  readTierCache,
+  writeTierCache,
+  type CachedTier,
+} from '../review-tier-cache.ts';
+export { REVIEW_TIER_RULE } from '../review-tier-cache.ts';
 import type { Collector, Observation } from '../collect.ts';
 import { labelsNeedG6 } from '../review-facts.ts';
-import { measurePull, type PullSize, type SizeSettings } from '../pull-size.ts';
+import { measurePull } from '../pull-size.ts';
 import { PRODUCT, PROJECT_CONFIG, REVIEW_POLICY } from '../project.ts';
 import type { CompiledReviewPolicy } from '../review-policy.ts';
 import { HeadMoved, readFilesTier } from '../review-tier-read.ts';
@@ -28,58 +32,10 @@ import {
 import { rateProblem } from '../github-reads.ts';
 import type { Runner } from '../runner.ts';
 
-/** Bump when the tier rules in review-tier.ts change: every head is read again once. */
-export const REVIEW_TIER_RULE = 1;
 /** New heads read in one pass, so a first run or a burst of pushes stays cheap. */
 export const TIER_READS_PER_PASS = 8;
 /** A failed read is tried again after this long. */
 export const TIER_RETRY_MS = 15 * 60_000;
-
-interface CachedTier {
-  head: string;
-  at: number;
-  /** Missing when the read failed or the head moved under it. */
-  result?: TierResult;
-  size?: PullSize;
-  /** The head moved under the read: not a failure, and read again at once. */
-  moved?: true;
-}
-
-interface TierCache {
-  v: 1;
-  rule: number;
-  policy?: string;
-  prs: Record<string, CachedTier>;
-}
-
-const cachePath = (root: string) => join(root, 'review-tier-cache.json');
-
-function readCache(root: string, policyKey: string): TierCache {
-  try {
-    const cache = JSON.parse(
-      readFileSync(cachePath(root), 'utf8'),
-    ) as TierCache;
-    if (
-      cache.v === 1 &&
-      cache.rule === REVIEW_TIER_RULE &&
-      cache.policy === policyKey &&
-      cache.prs !== null &&
-      typeof cache.prs === 'object' &&
-      !Array.isArray(cache.prs)
-    )
-      return cache;
-  } catch {
-    // A missing or damaged cache only costs a read of each open head.
-  }
-  return { v: 1, rule: REVIEW_TIER_RULE, policy: policyKey, prs: {} };
-}
-
-function writeCache(root: string, cache: TierCache) {
-  const temp = `${cachePath(root)}.${process.pid}.tmp`;
-  writeFileSync(temp, JSON.stringify(cache), { mode: 0o600 });
-  chmodSync(temp, 0o600);
-  renameSync(temp, cachePath(root));
-}
 
 /** Pull requests that are over. A PR in a train is not read, but keeps its cache. */
 const OVER = new Set(['landed', 'closed']);
@@ -91,22 +47,11 @@ export type ReadFilesTier = (
   head: string,
 ) => TierResult;
 
-function cacheKey(policy: CompiledReviewPolicy, setting?: SizeSettings) {
-  return setting
-    ? JSON.stringify([policy.fingerprint, setting.exclude ?? []])
-    : policy.fingerprint;
-}
-
-export function cachedSizes(root: string, setting: SizeSettings) {
-  return readCache(root, cacheKey(REVIEW_POLICY, setting)).prs;
-}
-
 export function reviewTierCollector(
   read?: ReadFilesTier,
   policy: CompiledReviewPolicy = REVIEW_POLICY,
   setting = PROJECT_CONFIG.review.largePullRequest,
 ): Collector {
-  const policyKey = cacheKey(policy, setting);
   return {
     name: 'review-tier',
     collect(context) {
@@ -127,7 +72,7 @@ export function reviewTierCollector(
       const open = tracked.filter(
         ({ subject }) => subject.state !== 'in-train',
       );
-      const cache = readCache(context.paths.root, policyKey);
+      const cache = readTierCache(context.paths.root, policy, setting);
       const trackedNumbers = new Set(
         tracked.map(({ number }) => String(number)),
       );
@@ -193,7 +138,7 @@ export function reviewTierCollector(
       }).length;
       if (failing)
         skipped ??= `review tier: ${failing} of ${open.length} open heads have no tier (their reads failed)`;
-      writeCache(context.paths.root, cache);
+      writeTierCache(context.paths.root, cache);
 
       const observations: Observation[] = [];
       for (const { number, subject } of open) {

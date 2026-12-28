@@ -12,7 +12,7 @@ import {
 import { AT_LIMIT, lostRunner, mayHaveHitItsLimit } from './ci-jobs.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
-import { cachedSizes } from './collectors/review-tier.ts';
+import { readTierCache } from './review-tier-cache.ts';
 import {
   sizeNotices,
   validSize,
@@ -22,6 +22,7 @@ import {
 import type { CheckRequestSettings } from './project-types.ts';
 import {
   PROJECT_CONFIG,
+  REVIEW_POLICY,
   CHECK_REQUEST,
   FACTORY,
   FACTORY_CI,
@@ -1112,7 +1113,11 @@ export function prCheckNotices(deps: Deps): boolean {
   }
   const setting = deps.sizeSetting ?? PROJECT_CONFIG.review.largePullRequest;
   const sizes = setting
-    ? cachedSizes(deps.paths?.root ?? dirname(deps.stateFile), setting)
+    ? readTierCache(
+        deps.paths?.root ?? dirname(deps.stateFile),
+        REVIEW_POLICY,
+        setting,
+      ).prs
     : {};
   const deliveries = readDeliveries(deps.stateFile);
   const save = () => writePrivate(deps.stateFile, JSON.stringify(deliveries));

@@ -4,7 +4,7 @@ import { describe, expect, test, vi } from 'vitest';
 import { parse } from 'yaml';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { FLEET_WATCHDOG_STATE } from '../fleet-watchdog.ts';
-import { REVIEW_TIER_RULE } from '../collectors/review-tier.ts';
+import { REVIEW_TIER_RULE } from '../review-tier-cache.ts';
 import { FACTORY, FACTORY_CI, PRODUCT, REVIEW_POLICY } from '../project.ts';
 import { prCheckNotices } from '../pr-check-notices.ts';
 import type { Runner } from '../runner.ts';
