@@ -46,6 +46,7 @@ interface World {
   owner: string;
   labels: string[];
   suites?: unknown;
+  afterPost?: () => void;
   annotation?: string;
   annotationError?: boolean;
   checkRuns: {
@@ -131,7 +132,10 @@ function fixture(world: Partial<World> = {}) {
       state.labels = state.labels.filter((one) => !path.endsWith(`/${one}`));
       return ok([]);
     }
-    if (args.includes('POST')) return ok({});
+    if (args.includes('POST')) {
+      state.afterPost?.();
+      return ok({});
+    }
     return { code: 1, stdout: '', stderr: 'unexpected' };
   };
   let clock = Date.parse('2026-12-23T08:00:00.000Z');
@@ -707,10 +711,13 @@ test('a head whose checks never ran is asked again, and one still running is not
   expect(writes(world.calls)).toEqual([]);
   // They never ran, past the grace: the head is asked again.
   collected('absent');
-  world.state.checkRuns.push(
-    { id: 2, name: 'Heavy suite', status: 'queued', conclusion: null },
-    { id: 3, name: 'Browser suite', status: 'queued', conclusion: null },
-  );
+  // Queued jobs appear only after the second request reaches GitHub.
+  world.state.afterPost = () => {
+    world.state.checkRuns.push(
+      { id: 2, name: 'Heavy suite', status: 'queued', conclusion: null },
+      { id: 3, name: 'Browser suite', status: 'queued', conclusion: null },
+    );
+  };
   world.state.labels = ['run-heavy'];
   world.calls.length = 0;
   expect(world.ask()).toBe(0);
@@ -1078,12 +1085,91 @@ test.each(['CANCELLED', 'SKIPPED'])(
   },
 );
 
-test('a skipped run preserves an earlier workflow failure', () => {
-  const suites = {
-    nodes: [suite('COMPLETED', 'FAILURE'), laterRun('SKIPPED')],
-    pageInfo: { hasPreviousPage: false },
+test.each(['SKIPPED', 'SUCCESS'])(
+  'a later %s run preserves an earlier workflow failure',
+  (conclusion) => {
+    const suites = {
+      nodes: [suite('COMPLETED', 'FAILURE'), laterRun(conclusion)],
+      pageInfo: { hasPreviousPage: false },
+    };
+    expect(
+      checkRequestFacts([], label, { askedAt, suites }).requestedChecks,
+    ).toBe('failure');
+  },
+);
+
+function staleMissingHead() {
+  const world = fixture({ checkRuns: [] });
+  expect(world.ask()).toBe(1);
+  record(world.paths, () => ({
+    by: 'collector:github',
+    op: 'set',
+    subject: 'pr:4601',
+    sha: head,
+    fields: { foreign_head: false, requestedChecks: 'absent' },
+  }));
+  world.state.labels = ['run-heavy'];
+  world.calls.length = 0;
+  return world;
+}
+
+test.each(['success', 'failure'])(
+  'a live %s stops a stale retry',
+  (conclusion) => {
+    const world = staleMissingHead();
+    world.state.suites = {
+      nodes: [suite('COMPLETED', conclusion.toUpperCase())],
+    };
+    world.state.checkRuns = [
+      compileJob(1, 'success', 10, 'Draft checks'),
+      compileJob(2, conclusion, 10, 'Heavy suite'),
+      compileJob(3, 'success', 10, 'Browser suite'),
+    ];
+    expect(world.ask()).toBe(1);
+    expect(world.err.at(-1)).toContain('are ' + conclusion);
+    expect(writes(world.calls)).toEqual([]);
+  },
+);
+
+test('a retry requires a full page and an identifiable unfinished workflow', () => {
+  const world = staleMissingHead();
+  const cancelled = suite('COMPLETED', 'CANCELLED');
+  const dynamic = {
+    ...laterRun('SUCCESS'),
+    status: 'QUEUED',
+    conclusion: null,
+    workflowRun: { ...laterRun('SUCCESS').workflowRun, file: null },
   };
-  expect(
-    checkRequestFacts([], label, { askedAt, suites }).requestedChecks,
-  ).toBe('failure');
+  world.state.suites = {
+    nodes: [cancelled],
+    pageInfo: { hasPreviousPage: true },
+  };
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain('push a new commit');
+  expect(writes(world.calls)).toEqual([]);
+  world.state.suites = { nodes: [cancelled, dynamic] };
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain('could not read');
+  expect(writes(world.calls)).toEqual([]);
+  dynamic.status = 'COMPLETED';
+  world.state.suites = {
+    nodes: [
+      cancelled,
+      dynamic,
+      {
+        app: { slug: 'github-actions' },
+        status: 'COMPLETED',
+        workflowRun: null,
+      },
+    ],
+  };
+  world.state.afterPost = () => {
+    world.state.suites = { nodes: [laterRun('SUCCESS')] };
+  };
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain('required checks missing');
+  expect(writes(world.calls).map((call) => call[3])).toEqual([
+    'DELETE',
+    'POST',
+  ]);
 });

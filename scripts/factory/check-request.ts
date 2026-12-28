@@ -154,6 +154,7 @@ export function unconfirmedChecks(
 interface RequestEvidence {
   askedAt: string;
   suites: RequestSuites | null;
+  runs?: NonNullable<ReturnType<typeof requestRuns>>;
 }
 
 const ACTIVE = new Set([
@@ -170,6 +171,7 @@ function requestRuns(
   suites: RequestSuites | null,
   settings: CheckRequestSettings,
   askedAt: string,
+  retry = false,
 ) {
   const since = Math.floor(Date.parse(askedAt) / 1000) * 1000;
   if (!suites || !Array.isArray(suites.nodes) || !Number.isFinite(since))
@@ -179,6 +181,7 @@ function requestRuns(
   const event =
     settings.kind === 'label' ? 'pull_request' : 'workflow_dispatch';
   let latest;
+  let failure;
   let active;
   let activeId = 0;
   let runId = 0;
@@ -190,9 +193,13 @@ function requestRuns(
       continue;
     }
     if (suite.app && suite.app.slug !== 'github-actions') continue;
+    const finished = upper(suite.status) === 'COMPLETED';
+    // A completed suite with no workflow identity cannot be cancelled by
+    // a retry. The collector still accounts for uncertainty in its verdict.
     const run = suite.workflowRun;
     if (!run) {
-      if (suite.app) ambiguous = true;
+      if (retry && finished) continue;
+      if (suite.app || retry) ambiguous = true;
       continue;
     }
     if (run.event !== event || Date.parse(run.createdAt) < since) continue;
@@ -202,16 +209,23 @@ function requestRuns(
     )
       continue;
     if (!Number.isSafeInteger(run.databaseId) || run.databaseId <= 0) {
+      if (retry && finished) continue;
       ambiguous = true;
       continue;
     }
     if (!run.file?.path || !Number.isFinite(Date.parse(run.createdAt))) {
+      if (retry && finished) continue;
       unreadableRun = Math.max(unreadableRun, run.databaseId);
       continue;
     }
-    if (upper(suite.status) === 'COMPLETED') {
+    if (finished) {
       if (upper(suite.conclusion) === 'SKIPPED') continue;
       if (!suite.conclusion) ambiguous = true;
+      if (
+        FAILED.has(upper(suite.conclusion)) &&
+        run.databaseId > (failure?.workflowRun?.databaseId ?? 0)
+      )
+        failure = suite;
     } else if (ACTIVE.has(upper(suite.status))) {
       if (run.databaseId > activeId) {
         active = suite;
@@ -227,6 +241,8 @@ function requestRuns(
   }
   return {
     latest: active ?? latest,
+    failure,
+    activeId,
     runId: activeId || runId,
     ambiguous,
     unreadableRun,
@@ -247,14 +263,22 @@ function requestState(
     missing: unconfirmedChecks(checks, settings),
   });
   if (!evidence) return byName(items);
-  const runs = requestRuns(evidence.suites, settings, evidence.askedAt);
+  const runs =
+    evidence.runs ?? requestRuns(evidence.suites, settings, evidence.askedAt);
   if (!runs) return unknown;
   // A cheap check's name alone cannot identify the workflow when we have
   // the suite listing. Only the matching suite can promise a later gate.
   const byJob = byName(
     items.map((item) => ({ ...item, runStatus: undefined })),
   );
-  const { latest, runId, ambiguous, unreadableRun } = runs;
+  // A light success has no evidence that a failed prerequisite recovered.
+  const priorFailure =
+    byJob.requestedChecks === 'absent' && !runs.activeId
+      ? runs.failure
+      : undefined;
+  const latest = priorFailure ?? runs.latest;
+  const runId = priorFailure?.workflowRun?.databaseId ?? runs.runId;
+  const { ambiguous, unreadableRun } = runs;
   if (!latest)
     return (ambiguous || unreadableRun) && byJob.missing.length
       ? unknown
@@ -450,18 +474,30 @@ export function requestChecks(options: RequestChecksOptions): number {
           return { refuse: `checks are already requested for head ${head}` };
         // The fold can lag a running workflow. Recheck under the same lock
         // as the write, before toggling a label can cancel that workflow.
-        const runs = requestRuns(
-          readSuites(run, repo, head),
-          settings,
-          String(prior.fields.checks_requested_at),
-        );
-        if (runs?.latest && ACTIVE.has(upper(runs.latest.status)))
+        const suites = readSuites(run, repo, head);
+        const askedAt = String(prior.fields.checks_requested_at);
+        const runs = requestRuns(suites, settings, askedAt, true);
+        if (runs?.activeId)
           return {
-            refuse: `checks are still running on head ${head}: https://github.com/${repo}/actions/runs/${runs.runId}`,
+            refuse: `checks are still running on head ${head}: https://github.com/${repo}/actions/runs/${runs.activeId}`,
           };
-        if (!runs || runs.ambiguous || runs.unreadableRun)
+        const unreadable = {
+          refuse: `could not read the workflow runs for head ${head}; push a new commit if the listing stays incomplete`,
+        };
+        if (!runs || runs.ambiguous || runs.unreadableRun) return unreadable;
+        const live = requestState(
+          headChecks(run, repo, head, suites),
+          settings,
+          { askedAt, suites, runs },
+        );
+        if (live.requestedChecks === 'unknown') return unreadable;
+        if (
+          live.requestedChecks === 'failure' ||
+          live.requestedChecks === 'pending' ||
+          !live.missing.length
+        )
           return {
-            refuse: `could not read the workflow runs for head ${head}`,
+            refuse: `checks on head ${head} are ${live.requestedChecks}; no new request needed`,
           };
       }
       return {
