@@ -30,6 +30,7 @@
 //   ones finish within their time limit, and only then closes the hosts'
 //   connections.
 // - Every request writes one line to `relay.log` in the home, without its output.
+import { responses, type ResponsesPolicy } from './responses.ts';
 import { timingSafeEqual } from 'node:crypto';
 import { relayBusy, trackRequest } from './in-flight.ts';
 import { spawn } from 'node:child_process';
@@ -169,6 +170,7 @@ export function loggedArgs(
 }
 
 export interface RelayOptions {
+  responses?: ResponsesPolicy;
   /** The installation's home: its session records, its checkouts, `relay.log`. */
   home: string;
   /** The relay's own environment, which commands start from. */
@@ -283,6 +285,7 @@ function unknownOutcome() {
 }
 
 export class Relay {
+  private readonly responses?: ResponsesPolicy;
   private readonly home: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly programs: Record<RelayCommand, readonly string[]>;
@@ -301,6 +304,7 @@ export class Relay {
 
   constructor(options: RelayOptions) {
     this.home = options.home;
+    this.responses = options.responses;
     this.env = options.env ?? process.env;
     const node = [
       process.execPath,
@@ -447,6 +451,48 @@ export class Relay {
         raw = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       } catch {
         raw = undefined;
+      }
+      if (raw && typeof raw === 'object' && 'responses' in raw) {
+        const started = Date.now();
+        let session: string | undefined;
+        let held: string | undefined;
+        let status = 502;
+        const task = responses(
+          createSessionStore({ home: this.home, env: this.env }).folder,
+          this.responses,
+          raw as Record<string, unknown>,
+          socket,
+          (token) => {
+            const record = this.sessionOf(host, token);
+            if (record) session = record.id;
+            return record;
+          },
+          (id) => {
+            const running = this.running.get(id) ?? 0;
+            const total = [...this.running.values()].reduce((a, b) => a + b, 0);
+            if (running >= this.perSession || total >= this.total) return false;
+            this.running.set(id, running + 1);
+            held = id;
+            return true;
+          },
+          (code) => {
+            status = code;
+          },
+        ).finally(() => {
+          if (held) this.finished(held);
+          this.log({
+            host,
+            session,
+            command: 'responses',
+            outcome: 'status=' + status,
+            started,
+          });
+        });
+        this.inFlight.add(task);
+        void task
+          .catch(() => socket.destroy())
+          .finally(() => this.inFlight.delete(task));
+        return;
       }
       if (raw && typeof raw === 'object' && 'service' in raw) {
         // The helper waits for connected before sending a single pack

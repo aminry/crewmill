@@ -1,3 +1,4 @@
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { writeInstallationSettings } from '../runtime/settings.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 import { createWorkspaceStore } from '../runtime/standalone/workspaces.ts';
@@ -10,6 +11,8 @@ vi.mock('node:fs', async (load) => {
 import { createHash } from 'node:crypto';
 import { relayForward } from '../relay/link.ts';
 import {
+  verifiedContainerPolicy,
+  inspectGit,
   prepareContainer,
   hostLeaders,
   removeGuestDirectory,
@@ -154,6 +157,7 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
     }
     expect(cmd).toBe('podman');
     if (words[0] === 'info') return ok('linux true');
+    if (words[0] === 'image') return ok(policy.image.slice(7));
     if (words[0] === 'rm') return ok('', refuse ? 1 : 0);
     if (words[0] === 'stop') return ok('');
     expect(words).not.toContain('--env');
@@ -585,6 +589,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     expect(readFileSync(file, 'utf8')).toBe('from installation');
     writeFileSync(file, 'from guest');
     expect(first.command).toBe('podman');
+    expect(first.args).toContain('/usr/local/lib/container-codex.ts');
     expect(first.args).toContain(id);
     expect(first.env.CREWMILL_RELAY_TOKEN).toBe('grant-1');
     expect(first.args.join(' ')).not.toMatch(/grant-1|outside|foreign/);
@@ -708,6 +713,7 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
       'echo "$1" >> "' + pidLog + '"',
       'case "$1" in',
       ' info) echo "linux true";;',
+      ' image) echo "' + policy.image.slice(7) + '";;',
       ' container) if [ "$2" = exists ]; then exit 1; fi; echo "' +
         'e'.repeat(64) +
         '\n' +
@@ -721,7 +727,10 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
     { mode: 0o700 },
   );
   vi.stubEnv('PATH', bin + ':' + process.env.PATH);
-  const guest = () => handler(home, 100, 50, undefined, policy);
+  const { key, manifest, save } = signedRelease(home);
+  save(manifest);
+  const approved = verifiedContainerPolicy(home, key, 'r1');
+  const guest = () => handler(home, 100, 50, undefined, approved);
   const turn = { session: 'mine', n: 1 };
   const folder = join(home, 'sessions', 'mine', 'turns', '1');
   const stdin = join(folder, 'prompt');
@@ -744,6 +753,10 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
   const signals = () => readFileSync(pidLog, 'utf8').split('\n');
   const stop = (signal: 'SIGTERM' | 'SIGKILL') =>
     guest()({ version: 1, op: 'signal', turn, signal });
+  expect(handler(home, 100, 50, undefined, policy)(start)).toEqual({
+    error: 'missing signed container release',
+  });
+  expect(signals()).not.toContain('exec');
   const result = guest()(start) as { pid: number };
   try {
     await vi.waitFor(() => expect(signals()).toContain('exec'));
@@ -773,6 +786,22 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
     files: [{ path: prompt, text: 'fixture' }],
     args: ['exec', '-o', join(second, 'last-message.txt'), '-'],
   };
+  const resume = () => prepareContainer(home, approved, next);
+  save({ ...manifest, image: 'sha256:' + 'b'.repeat(64) });
+  const changed = { ...policy, release: approved.release };
+  const inspect: Runner = (_, args) => ({
+    code: 0,
+    stdout: args[0] === 'info' ? 'linux true' : 'b'.repeat(64),
+    stderr: '',
+  });
+  expect(() => prepareContainer(home, changed, next, inspect)).toThrow(
+    /release changed/,
+  );
+  save({ ...manifest, expires: '2000-01-01' });
+  expect(resume).toThrow(/expired/);
+  writeFileSync(join(home, 'containers.json'), '{}');
+  expect(resume).toThrow(/signature/);
+  save(manifest);
   guest()({ ...start, launch: next });
   await vi.waitFor(() =>
     expect(
@@ -870,4 +899,65 @@ it('cleans up read-only guest directories without following a sibling link', () 
   expect(existsSync(tree)).toBe(false);
   expect(lstatSync(peer).mode).toEqual(before);
   expect(readFileSync(join(peer, 'data'), 'utf8')).toBe('retained');
+});
+
+function signedRelease(home: string) {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const key = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const manifest = {
+    build: 'r1',
+    proxy: 'codex-responses-v1',
+    image: policy.image,
+    expires: new Date(Date.now() + 60000).toISOString(),
+  };
+  const save = (data: object) => {
+    const bytes = Buffer.from(JSON.stringify(data));
+    writeFileSync(join(home, 'containers.json'), bytes);
+    writeFileSync(join(home, 'containers.sig'), sign(null, bytes, privateKey));
+  };
+  return { key, manifest, save };
+}
+
+it('admits only a signed, current release matching the exact local image and runner', () => {
+  const home = testTempDir('signed-container-');
+  const { key, manifest, save } = signedRelease(home);
+  save(manifest);
+  const verify = (image = policy.image) =>
+    verifiedContainerPolicy(home, key, 'r1', (_, args) => ({
+      code: 0,
+      stdout: args[0] === 'info' ? 'linux true' : image.slice(7),
+      stderr: '',
+    }));
+  expect(verify()).toEqual({
+    ...policy,
+    release: { publicKey: key, build: 'r1' },
+  });
+  expect(() => verify('sha256:' + 'b'.repeat(64))).toThrow(
+    /local container image/,
+  );
+  writeFileSync(join(home, 'containers.json'), '{}');
+  expect(() => verify()).toThrow(/signature/);
+  for (const change of [
+    { build: 'r2' },
+    { proxy: null },
+    { expires: '2000-01-01' },
+  ]) {
+    save({ ...manifest, ...change });
+    expect(() => verify()).toThrow(/release/);
+  }
+});
+
+it('rejects a tag resolving to another image before starting the Git inspector', () => {
+  const seen: string[] = [];
+  expect(() =>
+    inspectGit(policy, '/worktrees/one', ['status'], (_, args) => {
+      seen.push(args[0]!);
+      return {
+        code: 0,
+        stdout: args[0] === 'info' ? 'linux true' : 'b'.repeat(64),
+        stderr: '',
+      };
+    }),
+  ).toThrow(/local container image/);
+  expect(seen).toEqual(['info', 'image']);
 });
