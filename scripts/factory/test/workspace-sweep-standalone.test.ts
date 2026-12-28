@@ -1,3 +1,6 @@
+import { basename } from 'node:path';
+import { SESSION_MARKER } from '../scratch-root.ts';
+import { PRODUCT_REPO } from '../project.ts';
 // The workspace sweep on an installation set to `standalone` (issue 199): the
 // runtime's kept worktrees (uncommitted changes, a hard-stopped task's) and
 // records whose folders are gone, under the Paseo sweep's two-pass,
@@ -11,11 +14,11 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  renameSync,
   readFileSync,
   realpathSync,
   rmSync,
   chmodSync,
-  renameSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -1196,7 +1199,128 @@ test('the daily pass retries failed and retained runner archives after the last 
   expect(existsSync(inherited.cwd)).toBe(true);
 });
 
-test('the daily pass lists first, rechecks records and handovers, then removes only unchanged runner folders', () => {
+test.each([
+  'issue',
+  'standing',
+  'missing',
+  'relaunch',
+  'unreadable',
+  'loose',
+] as const)(
+  'a runner keeps a %s child during its reservation and refreshes history at removal',
+  (kind) => {
+    const f = fixture();
+    const runner = join(f.base, 'runner');
+    const scratch = join(runner, 'scratch');
+    const program = join(f.base, 'program');
+    mkdirSync(join(program, HANDOVER_DIR), { recursive: true });
+    const config = {
+      name: 'build-1',
+      ssh: 'runner@build-1.example',
+      maxTurns: 2,
+      roles: ['review' as const],
+      providers: ['claude'],
+    };
+    writeInstallationSettings(f.install, {
+      runtime: 'standalone',
+      hosts: [config],
+    });
+    const folder = 's-0123456789abcd';
+    const path = join(scratch, folder);
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+    writeFileSync(join(path, SESSION_MARKER), folder);
+    const evidence = () => ({
+      code: 0,
+      stdout: 'n' + process.cwd() + '\n',
+      stderr: '',
+    });
+    const dispatch = handler(runner);
+    const label = (kind === 'standing' ? 'seat:' : '') + folder;
+    const place = () =>
+      f.session({ host: config.name, cwd: f.repo, labels: { scratch: label } });
+    const tick = () =>
+      f.pass({
+        program,
+        runtime: f.runtime,
+        remoteCall: () => (request) => {
+          if (request.op === 'scratch')
+            return inspectFolders(runner, [], evidence);
+          if (request.op === 'remove')
+            return removeFolder(runner, request.item, [], evidence);
+          return dispatch(request);
+        },
+      });
+    const day = 24 * 3600000;
+    const at = (hours: number) =>
+      new Date(BASE_TIME - hours * 3600000).toISOString();
+    if (kind !== 'missing') {
+      f.at(BASE_TIME - day);
+      place();
+      tick();
+      expect(f.logs.join(' ')).toContain('reserved for a live session');
+      expect(existsSync(path)).toBe(true);
+      f.sessions
+        .ids()
+        .map((id) => f.sessions.read(id))
+        .filter((one) => one.labels.scratch === label)
+        .forEach((one) =>
+          f.sessions.update(one.id, (actual) => ({
+            ...actual,
+            status: 'archived',
+            archivedAt: at(kind === 'loose' ? 120 : 1),
+          })),
+        );
+      f.at(BASE_TIME);
+      if (kind === 'loose') {
+        const note = join(path, 'work');
+        writeFileSync(note, 'late');
+        const written = new Date(BASE_TIME - 3600000);
+        utimesSync(note, written, written);
+      }
+      tick();
+      expect(f.logs.join(' ')).toContain(
+        kind === 'loose'
+          ? 'last 24 h'
+          : kind === 'standing'
+            ? 'standing session'
+            : 'session archived',
+      );
+    } else {
+      tick();
+      expect(f.logs.join(' ')).toContain('session history missing');
+    }
+    const note = join(path, 'work');
+    writeFileSync(note, 'recent');
+    expect(existsSync(note)).toBe(true);
+    f.at(BASE_TIME + day);
+    tick();
+    if (kind === 'missing' || kind === 'standing') {
+      f.at(BASE_TIME + (kind === 'standing' ? 7 : 6) * day);
+      tick();
+    }
+    expect(existsSync(path)).toBe(true);
+    if (kind === 'relaunch') place();
+    if (kind === 'unreadable') {
+      const id = f.sessions
+        .ids()
+        .find((id) => f.sessions.read(id).labels.scratch === label)!;
+      writeFileSync(join(f.install, 'sessions', id + '.json'), '{');
+    }
+    f.at(
+      BASE_TIME + (kind === 'standing' ? 8 : kind === 'missing' ? 7 : 2) * day,
+    );
+    tick();
+    expect(existsSync(path), f.logs.slice(-9).join(' ')).toBe(
+      kind === 'relaunch' || kind === 'unreadable',
+    );
+  },
+);
+test.each([false, true])(
+  'the daily pass lists first, rechecks records and handovers, then removes only unchanged runner folders (archived verdict: %s)',
+  checkRunnerSweep,
+);
+
+function checkRunnerSweep(withVerdict: boolean) {
   const f = fixture();
   const runner = join(f.base, 'build');
   const dispatch = handler(runner);
@@ -1223,6 +1347,42 @@ test('the daily pass lists first, rechecks records and handovers, then removes o
     mkdirSync(path, { recursive: true });
     return path;
   };
+  const id = '12345678-1234-4234-8234-123456789012';
+  const archived = make('review-' + id);
+  const unknown = make('review-' + id.slice(0, -1) + '3');
+  const cloned = make('review-' + id.slice(0, -1) + '4');
+  git(f.repo, 'clone', '-q', '--no-local', f.repo, join(cloned, 'code'));
+  const lost = make('review-' + id.slice(0, -1) + '5');
+  const corrupt = make('review-' + id.slice(0, -1) + '6');
+  const foreign = make('review-' + id.slice(0, -1) + '7');
+  const review = {
+    id,
+    repo: PRODUCT_REPO,
+    number: 1,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: 'a'.repeat(40),
+    status: 'finished',
+    requestedAt: new Date().toISOString(),
+    attempts: 1,
+    archivedAt: new Date().toISOString(),
+    verdict: { word: 'APPROVE', id: 123 },
+  };
+  writeFileSync(
+    join(f.install, 'review-sessions.json'),
+    JSON.stringify([
+      ...(withVerdict ? [review] : []),
+      { ...review, id: basename(cloned).slice(7) },
+      {
+        ...review,
+        id: basename(lost).slice(7),
+        ended: 'agent-lost',
+        verdict: undefined,
+      },
+      { id: basename(corrupt).slice(7) },
+      { ...review, id: basename(foreign).slice(7), repo: 'external/unknown' },
+    ]),
+  );
   const stale = make('orphaned');
   const named = make('handed-over');
   const changed = make('resumed');
@@ -1316,14 +1476,27 @@ test('the daily pass lists first, rechecks records and handovers, then removes o
     ).toBe(true);
   const later = make('later');
   expect(pass()).toBe('swept');
-  expect(removed.sort()).toEqual([local, stale, stopped].sort());
+  if (withVerdict) {
+    expect(removed.sort()).toEqual([local, stale, stopped, archived].sort());
+  } else {
+    expect(removed.sort()).toEqual([local, stale, stopped].sort());
+    expect(existsSync(archived)).toBe(true);
+  }
+  expect(existsSync(unknown)).toBe(true);
+  expect(
+    f.logs.some(
+      (line) => line.includes(cloned) && line.includes('holds a git checkout'),
+    ),
+  ).toBe(true);
+  for (const folder of [cloned, lost, corrupt, foreign])
+    expect(existsSync(folder)).toBe(true);
   const root = testTempDir('runner-report-');
   const monday = Date.parse('2026-12-07T00:00:00Z');
   report.finish(root, root, new Date(monday), 2 ** 30);
   const row = JSON.parse(
     readFileSync(join(root, 'workspace-passes.json'), 'utf8'),
   )[0];
-  expect(row.folders).toBe(3);
+  expect(row.folders).toBe(withVerdict ? 4 : 3);
   expect(row.worktrees).toBe(0);
   expect(row.kept['runner or records unavailable']).toBe(2);
   expect(row.kept['unsafe worktree entry']).toBeGreaterThan(0);
@@ -1341,7 +1514,28 @@ test('the daily pass lists first, rechecks records and handovers, then removes o
   expect(existsSync(stale)).toBe(false);
   expect(pass()).toBe('swept');
   expect(existsSync(later)).toBe(false);
-});
+  if (!withVerdict) {
+    const file = join(f.install, 'review-sessions.json');
+    for (const rows of [
+      '{',
+      JSON.stringify([{ ...review, ended: 'agent-lost', verdict: undefined }]),
+      JSON.stringify([{ ...review, repo: 'external/unknown' }]),
+    ]) {
+      writeFileSync(file, rows);
+      pass();
+      pass();
+      expect(existsSync(archived)).toBe(true);
+    }
+    writeFileSync(
+      file,
+      JSON.stringify([{ ...review, status: 'stale', verdict: undefined }]),
+    );
+    pass();
+    expect(existsSync(archived)).toBe(true);
+    pass();
+    expect(existsSync(archived), f.logs.slice(-8).join(' ')).toBe(false);
+  }
+}
 
 describe('the workspace sweep on the standalone runtime', () => {
   test('a dirty kept worktree stays, is told to the lead once, and goes once its changes are committed', () => {

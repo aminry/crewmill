@@ -1,3 +1,4 @@
+import { sessionSpec as privateSpec } from './session-scratch.ts';
 import {
   productQueueEngine,
   queueEntryFromField,
@@ -2605,7 +2606,9 @@ function launch(
 ): string | false | null {
   let started;
   try {
-    started = runtimeOf(deps).start(spec);
+    started = runtimeOf(deps).start(
+      privateSpec(spec, spec.labels?.[TASK_LABEL], deps.out),
+    );
   } catch (error) {
     if (!(error instanceof RuntimeError)) throw error;
     // A start refused before running cannot start late: nothing was asked for.

@@ -1,8 +1,81 @@
 // Scratch trust checks are also used before Vitest stages its example
 // checkout. Keep the configured project and its settings out of this import.
+import { createHash } from 'node:crypto';
 import { legacyScratches } from './legacy-installation.ts';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, normalize } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
+
+// An 80-bit name fits under the macOS socket budget. Check the full
+// identity on reuse, since a digest alone cannot establish ownership.
+export const scratchKey = (project: string, kind: string, task: string) =>
+  createHash('sha256')
+    .update(JSON.stringify([project, kind, task]))
+    .digest('base64url')
+    .slice(0, 14);
+export const SESSION_MARKER = '.factory-session';
+export const sessionName = (name: string) =>
+  /^(session|s)-[a-zA-Z0-9_-]+$/.test(name);
+// A marker of the wrong kind still reserves the path. The more restrictive
+// markedSession check is required before giving a session access.
+export function reservedSession(path: string) {
+  return (
+    /^(session-|s-[0-9A-Za-z_-]{14}$)/.test(basename(path)) ||
+    !!lstatSync(join(path, SESSION_MARKER), { throwIfNoEntry: false })
+  );
+}
+export function markedSession(path: string) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (
+    !stat?.isDirectory() ||
+    stat.uid !== process.getuid?.() ||
+    stat.mode & 0o077 ||
+    !sessionName(basename(path))
+  )
+    return false;
+  const file = join(path, SESSION_MARKER);
+  const marker = lstatSync(file, { throwIfNoEntry: false });
+  return (
+    !!marker?.isFile() &&
+    marker.uid === stat.uid &&
+    marker.nlink === 1 &&
+    marker.size <= 2048 &&
+    validMarker(path, readFileSync(file, 'utf8'))
+  );
+}
+
+export function validMarker(path: string, content: string) {
+  const name = basename(path);
+  if (content === name) return true;
+  try {
+    const row = JSON.parse(content);
+    return (
+      row?.name === name &&
+      typeof row.project === 'string' &&
+      !!row.project &&
+      typeof row.task === 'string' &&
+      !!row.task &&
+      ['issue', 'seat'].includes(row.kind) &&
+      name === 's-' + scratchKey(row.project, row.kind, row.task)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function installationScratch(path: string) {
+  try {
+    if (
+      isAbsolute(path) &&
+      normalize(path) === path &&
+      !path.endsWith('/') &&
+      markedSession(path)
+    )
+      return dirname(path);
+  } catch {
+    // An unreadable child cannot grant access to its parent.
+  }
+  return path;
+}
 
 /** The marker's name; a file of this name and text is what makes a folder a scratch root. */
 export const MARKER = '.factory-scratch-root';
@@ -64,6 +137,12 @@ export function rootFault(
   }
   if (found.isSymbolicLink()) return 'the scratch root is a link';
   if (!found.isDirectory()) return 'the scratch root is not a folder';
+  try {
+    if (lstatSync(join(root, SESSION_MARKER), { throwIfNoEntry: false }))
+      return 'a session folder cannot be the scratch root';
+  } catch {
+    return 'cannot check session ownership';
+  }
   if (found.uid !== uid) return 'the scratch root is not this user’s';
   if ((found.mode & 0o022) !== 0)
     return 'the scratch root can be written by others';
@@ -144,4 +223,40 @@ function realpathOr(path: string): string {
   } catch {
     return path;
   }
+}
+
+// A replacement or resumed turn can share the same child. A quiet process
+// list alone cannot release it. Index one global history per sweep reading.
+export function sessionReservations(
+  records: readonly {
+    labels?: Record<string, string>;
+    archivedAt?: string | null;
+  }[],
+  now: number,
+) {
+  const owners = new Map<string, { latest: number; standing: boolean }>();
+  for (const one of records) {
+    const label = one.labels?.scratch;
+    if (!label) continue;
+    if (typeof label !== 'string') throw Error('invalid session label');
+    const name = label.replace(/^seat:/, '');
+    const owner = owners.get(name) ?? { latest: 0, standing: false };
+    const at = Date.parse(one.archivedAt ?? '');
+    owner.latest = Math.max(owner.latest, Number.isFinite(at) ? at : Infinity);
+    owner.standing ||= label.startsWith('seat:');
+    owners.set(name, owner);
+  }
+  return (folder: string, newest: number) => {
+    const record = owners.get(folder);
+    if (record?.latest === Infinity) return 'reserved for a live session';
+    const unknown = !record;
+    const latest = Math.max(newest, record?.latest ?? 0);
+    const days = unknown || record?.standing ? 7 : 1;
+    if (!Number.isFinite(latest) || now - latest < days * 86400000)
+      return unknown
+        ? 'session history missing, keeping seven quiet days'
+        : days === 7
+          ? 'standing session used in the last seven days'
+          : 'session archived or used in the last 24 h';
+  };
 }

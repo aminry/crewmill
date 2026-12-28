@@ -28,7 +28,7 @@ import {
 import { foldInReason, pendingFoldIns } from './fold-in-hold.ts';
 import { FACTORY, type Project } from './project.ts';
 import { realRunner, type Runner } from './runner.ts';
-import { defaultScratchRoot } from './scratch.ts';
+import { sharedScratchRoot } from './scratch.ts';
 
 const FACTORY_ROOT = resolve(import.meta.dirname, '../..');
 const SHA = /^[0-9a-f]{40}$/;
@@ -348,7 +348,7 @@ function main(args: string[], env: NodeJS.ProcessEnv) {
   const repo = String(env.GITHUB_REPOSITORY ?? FACTORY.repo);
   if (repo.toLowerCase() !== FACTORY.repo.toLowerCase())
     throw new Error(`${repo} is not ${FACTORY.repo}`);
-  const scratch = env.FACTORY_SCRATCH || defaultScratchRoot();
+  const scratch = sharedScratchRoot(env.FACTORY_SCRATCH);
   const check = reviewGatesCheck(
     FACTORY,
     number,

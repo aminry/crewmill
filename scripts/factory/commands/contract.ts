@@ -67,7 +67,7 @@ export default {
     const { installationTargets } = await import('../contract-targets.ts');
     const { realRunner } = await import('../runner.ts');
     const { gitEnvironment } = await import('../project-bootstrap.ts');
-    const { defaultScratchRoot, ensureScratchRoot } =
+    const { sharedScratchRoot, ensureScratchRoot } =
       await import('../scratch.ts');
     const err = (line: string) => process.stderr.write(`${line}\n`);
 
@@ -87,7 +87,7 @@ export default {
       );
       return 2;
     }
-    const scratch = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+    const scratch = sharedScratchRoot();
     const checked = ensureScratchRoot(scratch, {
       uid: process.getuid!(),
       home: homedir(),

@@ -16,7 +16,7 @@ export default {
     const { realRunner } = await import('../runner.ts');
     const { projectWorktrees } = await import('../session-listing.ts');
     const { transcriptContext } = await import('../context.ts');
-    const { defaultScratchRoot } = await import('../scratch.ts');
+    const { sharedScratchRoot } = await import('../scratch.ts');
     const { recycle } = await import('../recycle.ts');
     const { current } = await import('../state.ts');
     const { programDirectory } = await import('../product.ts');
@@ -32,7 +32,7 @@ export default {
       return 2;
     }
     const retryBuilders = process.env.FACTORY_RETRY_BUILDERS === '1';
-    const scratch = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+    const scratch = sharedScratchRoot();
     const { sharedRoot } = await import('../log.ts');
     if (retryBuilders) {
       const { retryDue } = await import('../contract-priority.ts');

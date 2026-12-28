@@ -68,3 +68,14 @@ Use the checkout's current handover rules for providers with no Claude Code hook
 
 When a dry recycle reports `FACTORY_RECYCLE=off`, inspect the installed launchd job and `recycle.log` before concluding the job is disabled.
 The interactive dry run has its own environment and once reported recycling off while the installed job used `FACTORY_RECYCLE=on`.
+
+## Keep a task's scratch across replacements
+
+Keep every scratch file in your session's `FACTORY_SCRATCH`, including temporary clones and verdict files.
+A successor on the same issue receives that folder, even when the builder slot changes.
+Leave the `.factory-session` ownership marker in place so commands can identify the shared root.
+Only the installation scratch root holds `.factory-scratch-root`.
+A session folder cannot serve as another scratch root.
+Keep the PR draft beside your other session files so the task CLI finds it.
+Builders and standing roles also use that path for temporary files.
+Reviews use their existing review workspace for scratch and inherit the usual temporary directory for socket paths.

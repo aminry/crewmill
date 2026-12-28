@@ -7483,7 +7483,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
       expect(s.sessions.read(row.agent!)).toMatchObject({
         host: row.host,
         cwd,
-        env: { FACTORY_SCRATCH: join(runner, 'scratch') },
+        env: { FACTORY_SCRATCH: cwd },
       });
       expect(runtime.workspace.list()).toContainEqual(
         expect.objectContaining({ id: row.workspace, host: row.host, cwd }),
@@ -7531,6 +7531,10 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     await s.turn(agent);
     const [call] = s.readCalls();
     expect(call!.cwd).toBe(folder);
+    expect(s.sessions.read(agent).env?.TMPDIR).toBeUndefined();
+    expect(call!.prompt).toContain(
+      'git clone --filter=blob:none --depth=1 --single-branch --no-tags',
+    );
     expect(call!.prompt).toContain(
       `crewmill verdict '${PRODUCT_REPO}#4700' --as g5`,
     );
@@ -7545,7 +7549,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     );
     expect(call!.env).toEqual({
       FACTORY_AGENT_ROLE: 'g5',
-      FACTORY_SCRATCH: f.scratch,
+      FACTORY_SCRATCH: join(f.scratch, `review-${row!.id}`),
       FACTORY_HOME: f.paths.root,
       CREWMILL_RUNTIME: 'standalone',
       CREWMILL_SESSION_ID: agent,

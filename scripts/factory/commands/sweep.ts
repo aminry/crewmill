@@ -25,7 +25,7 @@ export default {
     const { realRunner } = await import('../runner.ts');
     const { defaultContextDirs } = await import('../context.ts');
     const { legacyList, legacyPass, sweep } = await import('../sweep.ts');
-    const { defaultScratchRoot, scratchRoots } = await import('../scratch.ts');
+    const { sharedScratchRoot, scratchRoots } = await import('../scratch.ts');
 
     const legacyDelete =
       rest.length === 2 && rest[0] === 'legacy-pass' && rest[1] === '--delete';
@@ -58,7 +58,7 @@ export default {
       return 2;
     }
     // A test never acts in the real scratch root either (G6 N2).
-    const scratch = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+    const scratch = sharedScratchRoot();
     if (
       process.env.VITEST &&
       realHomes()

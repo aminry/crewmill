@@ -39,7 +39,7 @@ export default {
       DEFAULT_REPO_SLUG,
       workspaceSweep,
     } = await import('../workspace-sweep.ts');
-    const { defaultScratchRoot, scratchRoots } = await import('../scratch.ts');
+    const { sharedScratchRoot, scratchRoots } = await import('../scratch.ts');
     const { sendToRole } = await import('../send.ts');
 
     const { releaseStandaloneWorktree } =
@@ -57,7 +57,7 @@ export default {
       return 2;
     }
     const home = homedir();
-    const scratch = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+    const scratch = sharedScratchRoot();
     // A test never asks the real Paseo where an unset folder is.
     const paseoWorktrees =
       process.env.FACTORY_PASEO_WORKTREES ??

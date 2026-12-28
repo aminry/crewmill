@@ -1,3 +1,4 @@
+import { mkdirSync } from 'node:fs';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
@@ -416,7 +417,7 @@ function fixture(repo = PRODUCT.repo, archived = repo === FACTORY.repo) {
       env: {
         FACTORY_AGENT_ROLE: identity.role,
         PASEO_AGENT_ID: identity.session,
-        FACTORY_SCRATCH: paths.root,
+        FACTORY_SCRATCH: join(paths.root, 'session-pr'),
       },
       out: (text) => messages.push(text),
       err: (text) => messages.push(text),
@@ -625,7 +626,10 @@ test('keeps interactive collection read-only and refuses repair when Paseo is un
 
 test('builder opens and edits read the current session draft in scratch', () => {
   const replay = fixture();
-  const file = join(replay.paths.root, `pr-body-${claimant}.md`);
+  const child = join(replay.paths.root, 'session-pr');
+  mkdirSync(child, { mode: 0o700 });
+  writeFileSync(join(child, '.factory-session'), 'session-pr');
+  const file = join(child, `pr-body-${claimant}.md`);
   writeFileSync(file, prose);
   expect(
     replay.command('pr-open', frontendBranch, '--title', 'One header'),

@@ -276,6 +276,18 @@ describe('the standalone runtime', () => {
     expect(runtime.list({ includeArchived: true })[0]!.status).toBe('closed');
   });
 
+  test('a scratch history listing rejects a corrupt session record', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const dir = join(t.home, 'sessions');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '12345678-1234-4234-8234-123456789012.json'), '{');
+    expect(runtime.list({ includeArchived: true })).toEqual([]);
+    expect(() =>
+      runtime.list({ includeArchived: true, requireReadable: true }),
+    ).toThrow();
+  });
+
   test('a session survives a supervisor restart and resumes its provider session on the next message', async () => {
     const t = setup();
     const id = t.runtime().start({

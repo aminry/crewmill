@@ -1,3 +1,4 @@
+import { installationScratch } from './scratch-root.ts';
 // `crewmill onboard` and `crewmill offboard`: put a GitHub project under a factory
 // installation on this Mac, or take it out again. The guide is
 // docs/guides/onboarding.md.
@@ -152,7 +153,9 @@ export function realOnboardDeps(scripts: string): OnboardDeps {
     home,
     env: process.env,
     scripts,
-    scratch: process.env.FACTORY_SCRATCH || join(home, FACTORY_SCRATCH),
+    scratch: installationScratch(
+      process.env.FACTORY_SCRATCH || join(home, FACTORY_SCRATCH),
+    ),
     out: (line) => process.stdout.write(`${line}\n`),
     err: (line) => process.stderr.write(`${line}\n`),
     run: realRunner,

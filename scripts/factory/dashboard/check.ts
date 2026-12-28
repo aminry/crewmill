@@ -46,7 +46,7 @@ import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import { writeFixture } from './fixture.ts';
 import { PRODUCT_DIR } from '../project-bootstrap.ts';
-import { defaultScratchRoot } from '../scratch.ts';
+import { sharedScratchRoot } from '../scratch.ts';
 import { projectDisplayFont } from './src/display-font.ts';
 import { Alerts } from './src/alerts.ts';
 import { bundleUi } from './src/bundle.ts';
@@ -143,7 +143,7 @@ function setupPlans(
   });
 }
 
-const scratchRoot = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+const scratchRoot = sharedScratchRoot();
 mkdirSync(scratchRoot, { recursive: true });
 const scratch = mkdtempSync(join(scratchRoot, 'dash-check-'));
 const bundle = await bundleUi();
