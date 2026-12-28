@@ -3007,14 +3007,27 @@ test('a legacy red is baselined silently before the next failure', () => {
       },
     }),
   );
+  pull.status = 'queued';
+  pull.olderRuns = [
+    {
+      id: pull.runId - 1,
+      conclusion: 'failure',
+      run_attempt: 1,
+      status: 'completed',
+    },
+  ];
+  pull.olderJobs[pull.runId - 1] = [completed('Draft checks', 'failure')];
   pull.conclusion = 'failure';
   pull.jobs = [completed('Draft checks', 'failure')];
   expect(tick()).toBe(true);
   expect(tick()).toBe(true);
   expect(notices).toEqual([]);
-  pull.runId++;
+  pull.status = 'completed';
   expect(tick()).toBe(true);
   expect(notices).toHaveLength(1);
+  pull.runId++;
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(2);
 });
 
 test('a failed gate is named when it is the only known failure', () => {
@@ -3088,4 +3101,68 @@ test('a failed test job supplies the diagnostic instead of its result gate', () 
   ).toEqual([
     `repos/${FACTORY.repo}/check-runs/161627375543/annotations?per_page=100`,
   ]);
+});
+
+test('a newer slot retry holds the older receipt while queued and reports its own failed attempt', () => {
+  const { product, retries, notices, tick, run } = draftSlotRefusal();
+  const refused = product.jobs;
+  const failed = [{ ...completed('Draft checks', 'failure'), id: 321 }];
+  product.jobs = failed;
+  expect(tick()).toBe(true);
+  const first = product.runId;
+  product.olderRuns = [
+    { id: first, conclusion: 'failure', run_attempt: 1, status: 'completed' },
+  ];
+  product.olderJobs[first] = failed;
+  product.runId++;
+  product.jobs = refused;
+  expect(tick()).toBe(true);
+  expect(retries()).toHaveLength(1);
+  product.attempt = 2;
+  product.status = 'queued';
+  product.conclusion = null;
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(1);
+  expect(
+    run.mock.calls.filter(([, args]) => args[1]?.includes('/annotations')),
+  ).toHaveLength(1);
+  product.status = 'completed';
+  product.conclusion = 'failure';
+  product.jobs = failed;
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(retries()).toHaveLength(1);
+  expect(notices).toEqual(
+    [first, product.runId].map((id) => [
+      product.owner,
+      expect.stringContaining('/actions/runs/' + id),
+    ]),
+  );
+});
+
+test('a delivered green review wake clears the diagnostic of a failed red delivery', () => {
+  const { pull, deps, tick } = missingReviewIncident();
+  const passed = pull.jobs;
+  pull.conclusion = 'failure';
+  pull.jobs = [
+    { ...completed('Typecheck, lint and tests', 'failure'), id: 321 },
+  ];
+  pull.annotations[321] = [
+    { annotation_level: 'failure', message: 'obsolete diagnostic' },
+  ];
+  deps.notify.mockReturnValueOnce(false);
+  expect(tick()).toBe(false);
+  expect(readFileSync(deps.stateFile, 'utf8')).toContain('obsolete diagnostic');
+  pull.attempt++;
+  pull.conclusion = 'success';
+  pull.jobs = passed;
+  expect(tick()).toBe(true);
+  expect(deps.notify).toHaveBeenLastCalledWith(
+    pull.owner,
+    expect.stringContaining('CI is green'),
+    true,
+  );
+  expect(readFileSync(deps.stateFile, 'utf8')).not.toContain(
+    'obsolete diagnostic',
+  );
 });

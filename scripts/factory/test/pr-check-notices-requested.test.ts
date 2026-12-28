@@ -754,3 +754,26 @@ test('a skipped run and an intervening cancellation leave only the newest decisi
   ]);
   expect(jobReads(101) + jobReads(102) + jobReads(103)).toBe(0);
 });
+
+test('silencing the same pending cause does not silence a later description edit', () => {
+  const { runs, notices, tick } = fixture(null);
+  const failed = (id: number) => ({
+    id,
+    status: 'completed',
+    conclusion: 'failure',
+    jobs: [job('Draft checks', 'failure')],
+  });
+  runs.push(failed(100), pendingRun(101));
+  expect(tick()).toBe(true);
+  runs.push(pendingRun(102));
+  finish(runs[1]!, failed(101));
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(1);
+  finish(runs[2]!, failed(102));
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    notice('red', 100, ` Failed in Draft checks.${stillRunning(101)}`),
+    notice('red', 102, ' Failed in Draft checks.'),
+  ]);
+});

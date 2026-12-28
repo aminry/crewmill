@@ -1694,7 +1694,12 @@ export function prCheckNotices(deps: Deps): boolean {
                 true,
               );
               if (sent === true) {
-                remember({ result: 'green', reviewWake: true, workflow });
+                remember({
+                  result: 'green',
+                  reviewWake: true,
+                  workflow,
+                  diagnostic: undefined,
+                });
               } else if (sent === false) {
                 ok = false;
                 deps.out(`pr-check-notices: ${subject}: delivery failed`);
@@ -1720,6 +1725,14 @@ export function prCheckNotices(deps: Deps): boolean {
           const toldAlready =
             notice.result === previous &&
             (!last || overlap || previous === 'green');
+          // Silently adopting a verdict advances the cursor but cannot name
+          // another pending attempt on the builder's behalf.
+          const silentWorkflow = workflow && {
+            ...workflow,
+            pending: workflow.pending.filter((attempt) =>
+              last?.pending.includes(attempt),
+            ),
+          };
           let retried = retry;
           const retryCancelled =
             !retry && cancelledOnly(config, workflowRuns, notice);
@@ -1778,9 +1791,8 @@ export function prCheckNotices(deps: Deps): boolean {
               waitUntil: Date.now() + RETRY_START_MS,
             };
             remember({
-              result: toldAlready ? previous : undefined,
               retry: retried,
-              workflow: toldAlready ? workflow : undefined,
+              workflow: toldAlready ? silentWorkflow : last,
             });
             const endpoint = retrySlot ? 'rerun-failed-jobs' : 'rerun';
             const rerun = read('gh', [
@@ -1805,7 +1817,7 @@ export function prCheckNotices(deps: Deps): boolean {
           }
 
           if (toldAlready) {
-            remember({ workflow, retry: retried });
+            remember({ workflow: silentWorkflow, retry: retried });
             continue;
           }
           const jobs = notice.failedJobs.length
@@ -1965,10 +1977,10 @@ export function deliveredResult(
 /**
  * Whether the Draft checks (Factory CI in the factory's own repository, or
  * the project's required checks where it runs neither) passed on the pull
- * request's head. A green the check notice told for this
- * head answers with no GitHub read, since the notice pass never reads a head
- * again once it told it green. Any other head is read: its Draft runs, then
- * the jobs of the newest finished one (two requests). That covers a head
+ * request's head. A green receipt answers here without a GitHub read.
+ * The watcher continues checking workflow attempts for later failures on
+ * the same head. Otherwise read the Draft runs and then the jobs of the
+ * newest finished run (two requests). That covers a head
  * told red too: the record holds what was told, a delivery fact, and a later
  * run's green is told only to a live owner, so a red told before its owner
  * ended would otherwise stand for a green head (issue 110). A run with no
