@@ -75,7 +75,14 @@ function httpCall(
   });
 }
 
-async function setup(opts: { key?: KeyPair; issue?: string } = {}) {
+async function setup(
+  opts: {
+    key?: KeyPair;
+    issue?: string;
+    goal?: string;
+    currentGoal?: (slug: string, question: string) => boolean;
+  } = {},
+) {
   const dir = testTempDir('shop-dash-answers-');
   const paths = factoryPaths({ FACTORY_HOME: dir });
   const key = opts.key ?? makeKey();
@@ -88,7 +95,7 @@ async function setup(opts: { key?: KeyPair; issue?: string } = {}) {
       ts: '2026-12-10T04:50:00Z',
       by: 'platform:abc12345',
       op: 'ask',
-      subject: 'ask:fleet-routing',
+      subject: 'ask:' + (opts.goal ?? 'fleet-routing'),
       ...(opts.issue ? { links: [`issue:${opts.issue}`] } : {}),
       title: 'Enable fleet routing?',
       fields: {
@@ -157,6 +164,7 @@ async function setup(opts: { key?: KeyPair; issue?: string } = {}) {
   const askerNotices: string[] = [];
   const refusals: string[] = [];
   const answers = new Answers({
+    ...(opts.currentGoal ? { currentGoal: opts.currentGoal } : {}),
     paths,
     origin: ORIGIN,
     loadKeys: () => ({ keys: [key.ownerKey], fetched: true }),
@@ -253,6 +261,54 @@ async function setup(opts: { key?: KeyPair; issue?: string } = {}) {
 }
 
 describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
+  test.each([
+    ['moved', 409, 'open', 1],
+    ['missing', 409, 'open', 0],
+    ['invalid signature', 403, 'open', 0],
+    ['current', 200, 'resolved', 1],
+    ['expired during read', 410, 'open', 1],
+  ] as const)(
+    'goal approval with %s design verification',
+    async (scenario, status, state, reads) => {
+      const goal = 'goal-41-dddddddddddd';
+      const calls: string[] = [];
+      const t = await setup({
+        goal,
+        ...(scenario === 'missing'
+          ? {}
+          : {
+              currentGoal: (slug: string) => {
+                calls.push(slug);
+                if (scenario === 'expired during read') t.advance(600000);
+                return scenario !== 'moved';
+              },
+            }),
+      });
+      const post = (route: string, body: object) =>
+        httpCall(t.ports.tailnet, '/api/ask/' + route, {
+          method: 'POST',
+          headers: t.tailnetHeaders,
+          body: JSON.stringify(body),
+        });
+      const choice = { ask: goal, answer: '1' };
+      const issued = await post('challenge', choice);
+      expect(issued.status).toBe(200);
+      const { nonce, challenge } = JSON.parse(issued.body);
+      const assertion = makeAssertion(
+        t.key,
+        scenario === 'invalid signature' ? 'A'.repeat(43) : challenge,
+      );
+      const result = await post('answer', { ...choice, nonce, assertion });
+      expect(result.status, result.body).toBe(status);
+      expect(calls).toEqual(reads ? [goal] : []);
+      const folded = current(t.paths, {
+        ownerKeys: [t.key.ownerKey],
+        ownerOrigin: ORIGIN,
+      });
+      expect(folded.subjects['ask:' + goal]?.state).toBe(state);
+    },
+  );
+
   test('local listener stays GET/HEAD only for asks and hides passkey controls (G6 B & V5)', async () => {
     const t = await setup();
     const localPage = await httpCall(t.ports.local, '/');

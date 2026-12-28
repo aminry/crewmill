@@ -24,6 +24,12 @@ export function diskWarning(free: number | null) {
   ];
 }
 
+export function memoryHold(pressure: string | undefined) {
+  return pressure === 'warning' || pressure === 'critical'
+    ? 'macOS memory pressure ' + pressure
+    : null;
+}
+
 export function hostHold(reading = hostReadings(PRODUCT_DIR)): string | null {
   const { cpu, memory, free, pressure } = reading;
   const { maxCpuLoadPct, maxMemoryUsedPct, minFreeDiskPct } = {
@@ -34,8 +40,8 @@ export function hostHold(reading = hostReadings(PRODUCT_DIR)): string | null {
   if (!Number.isFinite(memory)) return 'memory use unavailable';
   if (cpu >= maxCpuLoadPct)
     return `CPU load ${cpu.toFixed(1)}% reaches ${maxCpuLoadPct}%`;
-  if (pressure && pressure !== 'normal')
-    return `macOS memory pressure ${pressure}`;
+  const hold = memoryHold(pressure);
+  if (hold) return hold;
   if (memory >= maxMemoryUsedPct)
     return `memory use ${memory.toFixed(1)}% reaches ${maxMemoryUsedPct}%`;
   if (free === null || !Number.isFinite(free)) return 'free disk unavailable';

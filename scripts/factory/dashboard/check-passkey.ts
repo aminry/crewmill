@@ -97,6 +97,12 @@ try {
     `refusing non-throwaway factory root: ${paths.root}`,
   );
   const now = Date.parse('2026-12-10T05:00:00Z');
+  let designHead = 'c'.repeat(40);
+  const approval = 'goal-41-' + 'd'.repeat(12);
+  const question =
+    'Approve goal #41 "One page" as planned in pull request #7 at ' +
+    'd'.repeat(8) +
+    ', and file its 1 task?';
   const events = [
     {
       v: 1,
@@ -183,6 +189,23 @@ try {
         recommend_why: 'Default safe choice.',
       },
     },
+    {
+      v: 1,
+      ts: '2026-12-10T04:54:00Z',
+      by: 'lead:12345678',
+      op: 'ask',
+      subject: 'ask:' + approval,
+      title: question,
+      fields: {
+        for: 'owner',
+        question,
+        answer_kind: 'choice',
+        options: [
+          { id: '1', label: 'Approve' },
+          { id: '2', label: 'Not yet' },
+        ],
+      },
+    },
   ];
   writeFileSync(
     paths.log,
@@ -261,6 +284,10 @@ try {
   };
   const notices: string[] = [];
   const answers = new Answers({
+    currentGoal: (slug, text) =>
+      slug === approval &&
+      text === question &&
+      designHead.startsWith(slug.slice(-12)),
     paths,
     origin,
     loadKeys,
@@ -514,6 +541,130 @@ try {
       'one tap must record the signed owner acknowledgement',
     );
     console.log('PASS 2c: one tap and passkey acknowledged the owner message');
+    // The project and lead are disposable. Use the registered credential and real answer routes.
+    let changed = false;
+    const goal = { id: '41', title: 'One page', state: 'open' };
+    await page.route('**/api/goals*', (route) =>
+      route.fulfill({
+        json: {
+          goal,
+          goals: [goal],
+          repo: PRODUCT_REPO,
+          roles: ['backend'],
+          checkedAt: new Date().toISOString(),
+          choices: [7],
+          pull: 7,
+          design: {
+            head: designHead,
+            problems: [],
+            check: {
+              errors: [],
+              tasks: [
+                {
+                  key: 'page',
+                  title: changed ? 'All settings' : 'One page',
+                  role: 'backend',
+                  size: 'M',
+                  acceptance: ['Complete'],
+                  depends: [],
+                },
+              ],
+            },
+          },
+          ask: { slug: 'goal-41-' + designHead.slice(0, 12), state: 'open' },
+          issues: [],
+        },
+      }),
+    );
+    const sent: string[] = [];
+    await page.route('**/api/chat/challenge*', (route) =>
+      route.fulfill({
+        json: {
+          nonce: 'scratch',
+          preview: 'Proposed outcome',
+          rpId: RP_ID,
+          timeoutMs: 10000,
+          allowCredentials: [root.credential_id],
+          challenge: Buffer.alloc(32, 2).toString('base64url'),
+        },
+      }),
+    );
+    await page.route('**/api/chat/send*', (route) => {
+      const payload = route.request().postDataJSON();
+      if (!payload.assertion?.signature || payload.role !== 'lead')
+        return route.abort();
+      sent.push(payload.goal.kind);
+      return route.fulfill({ json: { ok: true, issue: '41' } });
+    });
+    await page.evaluate(() => {
+      location.hash = 'plan/goals';
+    });
+    const goals = page.locator('.goals-page');
+    const clickGoal = (name: string) =>
+      goals.getByRole('button', { name, exact: true }).click({ timeout: 5000 });
+    await clickGoal('New goal');
+    await goals.locator('textarea').fill(goal.title);
+    await clickGoal('Preview goal');
+    await clickGoal('Confirm with passkey');
+    await goals.locator('fieldset input').first().fill('All settings');
+    await clickGoal('Request revision');
+    await clickGoal('Check and preview revision');
+    await clickGoal('Confirm with passkey');
+    await goals
+      .getByText(/Waiting for the lead to revise/)
+      .waitFor({ timeout: 5000 });
+    assert(
+      sent.join(',') === 'create,revise',
+      'goal entry and revision signed',
+    );
+    changed = true;
+    const checkedHead = 'd'.repeat(40);
+    designHead = 'e'.repeat(40);
+    await clickGoal('Refresh');
+    await goals
+      .locator('code')
+      .filter({ hasText: designHead })
+      .waitFor({ timeout: 5000 });
+    assert(
+      (await goals.locator('article.ask').count()) === 0,
+      'a pushed design hides an old ask',
+    );
+    designHead = checkedHead;
+    await clickGoal('Refresh');
+    await goals
+      .locator('code')
+      .filter({ hasText: designHead })
+      .waitFor({ timeout: 5000 });
+    await goals.getByLabel('I reviewed this head').check();
+    const goalCard = goals.locator('article.ask');
+    await goalCard.locator('.ask-note').fill('Reviewed the revision.');
+    await goalCard.locator('button.option-btn[data-option-id="1"]').click();
+    await goalCard
+      .getByRole('button', { name: 'Confirm with passkey' })
+      .click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('.goals-page')
+          ?.textContent?.includes('Answered.') ||
+        document
+          .querySelector('.goals-page')
+          ?.textContent?.includes('Waiting for lead'),
+      undefined,
+      { timeout: 8000 },
+    );
+    assert(
+      current(paths, { ownerKeys: registeredKeys, ownerOrigin: origin })
+        .subjects['ask:' + approval]?.state === 'resolved',
+      'approval persisted with a verified passkey',
+    );
+    await page.unroute('**/api/goals*');
+    await page.unroute('**/api/chat/challenge*');
+    await page.unroute('**/api/chat/send*');
+    await page.evaluate(() => {
+      location.hash = 'inbox';
+    });
+    console.log('PASS: signed goal flow in Plan');
 
     // 3. UV off: server MUST refuse assertion and leave ask:second-ask open.
     await cdp.send('WebAuthn.setUserVerified', {

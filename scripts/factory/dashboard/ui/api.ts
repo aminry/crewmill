@@ -4,6 +4,8 @@
  * the assertion back. The server builds and checks every challenge.
  */
 
+import type { PageConfig } from './data.ts';
+
 let project: string | undefined;
 
 /** Sets the project every request names, when the installation has several. */
@@ -113,3 +115,8 @@ export function passkeyError(err: unknown, cancelled: string, failed: string) {
 /** Asks the live data to be read again now (after an answer, say). */
 export const refreshViews = () =>
   window.dispatchEvent(new CustomEvent('factory:refresh'));
+
+export const projectQuery = (config: PageConfig) =>
+  config.project === undefined
+    ? ''
+    : `?project=${encodeURIComponent(config.project)}`;

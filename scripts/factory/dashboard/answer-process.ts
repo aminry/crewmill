@@ -1,3 +1,5 @@
+import { projectGoals } from './project-goals.ts';
+import { currentGoalAsk } from './src/goals.ts';
 /** Run the answer flow under one project's reviewed configuration. */
 import { Answers } from './src/answers.ts';
 import type { AnswerReply, AnswerRequest } from './src/project-answers.ts';
@@ -27,6 +29,8 @@ const paths = factoryPaths();
 const answers = new Answers({
   paths,
   origin,
+  currentGoal: (slug, question) =>
+    currentGoalAsk(projectGoals(paths), slug, question),
   notifyResolved: (ask, event) =>
     notifyDecision(
       {

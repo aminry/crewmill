@@ -155,6 +155,7 @@ try {
     await variantPages(name);
   if (wanted(SETUP)) await setupPages();
   if (wanted(APPLY) || wanted('wizard')) await applyPages();
+  if (wanted('tasks')) await taskPages();
   if (wanted('live')) await live();
   if (wanted(CONTROLS)) await controls();
   if (wanted(SEVERAL)) await liveProjects();
@@ -410,6 +411,110 @@ async function variantPages(name: string) {
               for (const details of document.querySelectorAll('main details'))
                 (details as HTMLDetailsElement).open = true;
             });
+          }
+
+          if (route === 'plan' && name === 'tonight') {
+            const tasks = [
+              {
+                key: 'start',
+                title: 'Read the goal',
+                acceptance: ['Ready'],
+                role: 'backend',
+                size: 'S',
+                depends: [],
+              },
+              {
+                key: 'finish',
+                title: 'Finish the work',
+                acceptance: ['Verified'],
+                role: 'backend',
+                size: 'M',
+                depends: ['start'],
+              },
+            ];
+            let head = 'a'.repeat(40);
+            const goal = { id: '41', title: 'Plan a change', state: 'open' };
+            await page.route('**/api/goals*', (route) => {
+              const detail = new URL(route.request().url()).searchParams.has(
+                'goal',
+              );
+              return route.fulfill({
+                json: detail
+                  ? {
+                      goal,
+                      repo: 'example/repo',
+                      roles: ['backend'],
+                      checkedAt: new Date().toISOString(),
+                      choices: [7],
+                      pull: 7,
+                      design: {
+                        head,
+                        problems: [],
+                        check: { tasks, errors: [] },
+                      },
+                      ask: {
+                        slug: 'goal-41-' + head.slice(0, 12),
+                        state: null,
+                      },
+                      issues: [{ id: '52', key: 'start', state: 'open' }],
+                    }
+                  : { goals: [goal] },
+              });
+            });
+            await page.locator('a[href="#plan/goals"]').first().click();
+            await page.locator('.goal-row').focus();
+            await page.keyboard.press('Enter');
+            const nodes = page.locator('.goal-node > button:first-child');
+            await nodes.nth(1).waitFor({ timeout: 4000 });
+            for (const mode of ['List', 'Graph']) {
+              await page
+                .getByRole('button', { name: mode, exact: true })
+                .click();
+              await nodes.first().focus();
+              await page.keyboard.press('Tab');
+              if (
+                !(await nodes
+                  .nth(1)
+                  .evaluate((el) => el === document.activeElement))
+              )
+                await nodes.nth(1).focus();
+              await page.keyboard.press('Enter');
+              const editor = page.locator('.goal-work aside');
+              await editor
+                .getByText('finish', { exact: true })
+                .first()
+                .waitFor({ timeout: 3000 });
+              if (await editor.locator('.goal-return').isVisible()) {
+                await editor.locator('.goal-return').focus();
+                await page.keyboard.press('Escape');
+                await editor
+                  .locator('.goal-return')
+                  .waitFor({ state: 'hidden', timeout: 3000 });
+              }
+              if (
+                !(await nodes.first().innerText()).includes('#52') ||
+                !(await nodes.nth(1).innerText()).includes('start') ||
+                !(await nodes.nth(1).innerText()).includes('Pending')
+              )
+                report('Goal graph differs from list ' + where());
+              for (const { kind, detail } of await layoutProblems(page, 'main'))
+                report(kind + ' goals ' + where() + detail);
+            }
+            head = 'b'.repeat(40);
+            await page
+              .locator('.goals-page')
+              .getByText('Refresh', { exact: true })
+              .click();
+            await page
+              .locator('.goals-page code')
+              .getByText(head)
+              .waitFor({ timeout: 5000 });
+            await page.locator('.goals-page button').first().click();
+            await page
+              .locator('a[href="#plan"]')
+              .filter({ hasText: 'Waves' })
+              .click();
+            await page.unroute('**/api/goals*');
           }
           if (route === 'plan' && name === 'tonight') {
             const graph = page.locator('main .goal');
@@ -2220,3 +2325,219 @@ async function layoutProblems(page: Page, scope: string) {
 }
 
 process.exit(problems ? 1 : 0);
+
+/** Two repositories deliberately use the same issue and PR numbers. */
+async function taskPages() {
+  for (const [width, height, size] of SIZES)
+    for (const theme of THEMES) {
+      const dir = join(scratch, 'tasks-' + size + theme);
+      function project(id: string) {
+        const at = join(dir, id);
+        const store = storeAt(at, 'tonight');
+        store.options.repository = id + '/repo';
+        return { id, store, chat: fixtureChat() };
+      }
+      function update(id: string, blocked: boolean) {
+        const path = join(dir, id, 'state.json');
+        const state = JSON.parse(readFileSync(path, 'utf8'));
+        state.subjects['issue:87654'] = {
+          kind: 'issue',
+          id: '87654',
+          title: id + ' guide',
+          state: 'open',
+          since: new Date(NOW).toISOString(),
+          fields: { backlog: true, blocked_label: blocked },
+        };
+        state.subjects['issue:87655'] = {
+          kind: 'issue',
+          id: '87655',
+          title: 'Delivery example',
+          state: 'open',
+          fields: { backlog: true },
+        };
+        state.subjects['pr:87656'] = {
+          kind: 'pr',
+          id: '87656',
+          state: 'open',
+          fields: { refs: ['issue:87655'], draft: true },
+        };
+        writeFileSync(path, JSON.stringify(state));
+      }
+      const projects = [project('shop'), project('blog')];
+      for (const project of projects) {
+        update(project.id, true);
+        const event = {
+          v: 1,
+          op: 'set',
+          subject: 'pr:87656',
+          state: 'open',
+          ts: new Date(NOW).toISOString(),
+          title: project.id + ' delivery',
+          fields: { refs: ['issue:87655'] },
+        };
+        appendFileSync(
+          join(dir, project.id, 'events.jsonl'),
+          JSON.stringify(event) + '\n',
+        );
+      }
+      const serve = () =>
+        createDashboard({
+          projects,
+          access: { localPort: 0 },
+          publicDir: join(here, 'public'),
+          bundle,
+          pollMs: 100,
+        });
+      let dashboard = serve();
+      const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
+      const context = await themed(width, height, theme);
+      try {
+        const page = await context.newPage();
+        page.setDefaultTimeout(4500);
+        watch(page, () => 'tasks ' + size + ' ' + theme);
+        await page.clock.setFixedTime(NOW);
+        await runStep('TASKS', size + ' ' + theme, async () => {
+          await page.goto(
+            'http://127.0.0.1:' + local + '/?project=shop#control',
+          );
+          await page.locator('.room-links a[href="#tasks"]').click();
+          if (await page.locator('[id="issue-blog/87654"]').count())
+            throw new Error('Expected the selected project only');
+          const scope = page.getByLabel('Task scope');
+          await scope.selectOption('all');
+          const card = page.locator('[id="issue-blog/87654"]');
+          const lane = page.getByLabel('Lane', { exact: true });
+          if (width <= 1100 && (await lane.inputValue()) !== 'Stuck')
+            throw new Error('Expected Stuck first');
+          if (
+            (await page.locator('.task-lane:visible').count()) !==
+            (width <= 1100 ? 1 : 6)
+          )
+            throw new Error('Wrong lane count');
+          if (
+            await page.evaluate(
+              () => document.documentElement.scrollWidth > innerWidth,
+            )
+          )
+            throw new Error('Board overflows viewport');
+          await card.focus();
+          await page.screenshot({
+            path: join(out, 'tasks-' + size + '-' + theme + '.png'),
+          });
+          const request = page.waitForRequest((r) =>
+            r.url().includes('/api/issue?'),
+          );
+          await page.keyboard.press('Enter');
+          const url = new URL((await request).url());
+          if (
+            url.searchParams.get('project') !== 'blog' ||
+            url.searchParams.get('subject') !== 'issue:87654'
+          )
+            throw new Error('Wrong issue');
+          await page.locator('.issue-panel .timeline').waitFor();
+          await page.locator('.issue-panel summary').click();
+          await page
+            .locator('.issue-panel details p', { hasText: /unavailable/ })
+            .waitFor()
+            .catch(() => {
+              throw new Error('Output state missing');
+            });
+          await page.locator('.issue-panel summary').click();
+          if (
+            (await page
+              .locator('.issue-panel .button')
+              .getAttribute('href')) !== '/?project=blog#chat/issue-87654'
+          )
+            throw new Error('Wrong chat project');
+          if (await page.locator('.issue-panel a[href*="#pr-"]').count())
+            throw new Error('Unexpected PR');
+          await page.screenshot({
+            path: join(out, 'issue-' + size + '-' + theme + '.png'),
+          });
+          // Keep the visible issue and its keyboard target while the stream
+          // reconnects, even when only the other project's snapshot changed.
+          await dashboard.close();
+          await page.locator('.task-age', { hasText: /blog.*Stale/ }).waitFor();
+          if (!(await card.count()))
+            throw new Error('Dropped the last known card');
+          update('blog', false);
+          dashboard = serve();
+          await dashboard.listen({ local, tailnet: 0 });
+          await page
+            .locator('.task-age', { hasText: /blog.*Stale/ })
+            .waitFor({ state: 'hidden', timeout: 15000 });
+          await page
+            .locator('.issue-panel')
+            .getByText(/Planning/)
+            .waitFor()
+            .catch(() => {
+              throw new Error('blocker did not clear');
+            });
+          await page.keyboard.press('Escape');
+          await page
+            .locator('[id="issue-blog/87654"]:focus')
+            .waitFor()
+            .catch(() => {
+              throw new Error('focus lost ' + page.url().split('#')[1]);
+            });
+          if ((await scope.inputValue()) !== 'all')
+            throw new Error('Lost scope');
+          update('blog', true);
+          await page
+            .locator('.task-lane:first-child a:focus')
+            .waitFor()
+            .catch(() => {
+              throw new Error('Moved focus lost');
+            });
+          if (width <= 1100) await lane.selectOption('Working');
+          await page.locator('[id="issue-blog/87655"]').click();
+          const link = page.locator('.issue-links a[href*="#pr-87656"]');
+          await link.waitFor().catch(() => {
+            throw new Error('Missing Delivery link');
+          });
+          if ((await link.getAttribute('href')) !== '/?project=blog#pr-87656')
+            throw new Error('Wrong Delivery target');
+          await link.click();
+          await page.locator('dialog[open] .timeline').waitFor();
+          await page
+            .locator('dialog[open] h2', { hasText: 'blog delivery' })
+            .waitFor();
+          await page.goBack();
+          await page
+            .locator('.issue-panel[open]')
+            .waitFor()
+            .catch(() => {
+              throw new Error('Panel missing after Back');
+            });
+          await page.getByRole('button', { name: 'Back', exact: true }).click();
+          await page
+            .locator('[id="issue-blog/87655"]:focus')
+            .waitFor()
+            .catch(async () => {
+              throw new Error(
+                'After Delivery ' +
+                  (await page.evaluate(() =>
+                    JSON.stringify([
+                      location.hash,
+                      history.state,
+                      document.activeElement?.tagName,
+                      document.activeElement?.id,
+                      document.querySelector<HTMLSelectElement>(
+                        '.task-selector',
+                      )?.value,
+                      document.querySelector<HTMLSelectElement>(
+                        '.task-filters select',
+                      )?.value,
+                    ]),
+                  )),
+              );
+            });
+          if ((await scope.inputValue()) !== 'all')
+            throw new Error('Lost project filter after Delivery');
+        });
+      } finally {
+        await context.close();
+        await dashboard.close();
+      }
+    }
+}

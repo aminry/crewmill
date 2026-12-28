@@ -357,8 +357,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       // The project switcher: every project with what waits for the owner in it.
       ...(several
         ? {
-            taskProjects: projects.flatMap(
-              ({ store }) => store.views?.tasks ?? [],
+            taskProjects: projects.flatMap(({ store }) =>
+              store.views?.tasks
+                ? [{ ...store.views.tasks, version: store.version }]
+                : [],
             ),
             projects: projects.map((one) => ({
               id: one.id,
