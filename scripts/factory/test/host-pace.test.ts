@@ -195,7 +195,7 @@ test('a stalled spawn and a failing command leave the CPU sampler independent', 
       if (cmd === 'git') {
         if (!first) return original('/bin/sleep', ['20'], options);
         first = false;
-        return original('/bin/false', [], options);
+        return original('/usr/bin/false', [], options);
       }
       return original(cmd,args,options);
     };
@@ -234,6 +234,67 @@ test('a stalled spawn and a failing command leave the CPU sampler independent', 
       (sample) => sample.at > blocked.at && sample.at < blocked.at + 11000,
     ),
   ).toBe(true);
+});
+
+test('the probe records a timeout and kills its next pending child on stop', async () => {
+  const dir = testTempDir('host-pace-');
+  const file = join(dir, 'pace');
+  const preload = join(dir, 'hold.cjs');
+  const pidFile = join(dir, 'held');
+  writeFileSync(
+    preload,
+    `
+    const cp = require('node:child_process');
+    const original = cp.spawn;
+    let first = true;
+    cp.spawn = (cmd, args, options) => {
+      if (cmd !== 'git') return original(cmd, args, options);
+      if (first) {
+        first = false;
+        return original('/bin/sleep', ['20'], { ...options, timeout: 100 });
+      }
+      const held = original('/bin/sleep', ['20'], options);
+      require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(held.pid));
+      return held;
+    };
+    require('node:module').syncBuiltinESMExports();
+  `,
+  );
+  const script = fileURLToPath(new URL('../host-pace.ts', import.meta.url));
+  const probe = spawn(
+    process.execPath,
+    ['--require', preload, script, file, '60000', String(process.pid), 'git'],
+    { stdio: 'ignore' },
+  );
+  let pid: number;
+  try {
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), {
+      timeout: 15000,
+      interval: 100,
+    });
+    pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(process.kill(pid, 0)).toBe(true);
+    const log = readFileSync(file, 'utf8');
+    const timeout = /^start git (\d+) (\d+\.\d+) timeout$/m.exec(log);
+    expect(timeout).toBeTruthy();
+    const at = Number(timeout![1]);
+    const ms = Number(timeout![2]);
+    expect(ms).toBeGreaterThan(0);
+    const samples = parsePace('1000 300 300\n' + timeout![0]);
+    expect(hostEvidence(samples, null).unfinishedStarts?.git).toEqual({
+      at,
+      ms,
+    });
+  } finally {
+    probe.kill();
+  }
+  await vi.waitFor(
+    () =>
+      expect(() => process.kill(pid, 0)).toThrowError(
+        expect.objectContaining({ code: 'ESRCH' }),
+      ),
+    { timeout: 5000, interval: 100 },
+  );
 });
 
 test('the real sampler measures until it is stopped, and then writes nothing more', async () => {
