@@ -55,6 +55,13 @@ import {
   refusalLogger,
   type ApiResult,
 } from './answers.ts';
+import { MAX_OUTCOME } from '../../goal/goal.ts';
+import {
+  goalAction,
+  goalRequest,
+  type GoalAction,
+  type GoalDeps,
+} from './goals.ts';
 import { CHAT_TEXT_LIMIT, type ChatView } from './chat-view.ts';
 
 /** How many of a session's latest events the page holds. */
@@ -66,6 +73,7 @@ const SENT_KEPT = 50;
 export interface ChatChallengePayload {
   v: 1;
   purpose: 'owner-chat-message';
+  goal?: GoalAction;
   repository: string;
   role: string;
   session: string;
@@ -108,6 +116,7 @@ export function chatText(raw: unknown): { text: string } | { error: string } {
 }
 
 export interface ChatOptions {
+  goals?: GoalDeps;
   /** The project's paths: its home holds the roster. */
   paths: Paths;
   /** The project's environment: it names the installation home, whose store and settings hold the sessions. */
@@ -418,6 +427,20 @@ export class Chat {
     return { id, roster, paseo: false };
   }
 
+  private message(body: Record<string, unknown>, name: string) {
+    if (body.goal === undefined) return chatText(body.text);
+    const goal = goalAction(body.goal);
+    if (
+      !goal ||
+      name !== 'lead' ||
+      !this.options.goals ||
+      typeof body.text !== 'string' ||
+      body.text.length > MAX_OUTCOME
+    )
+      return { error: 'Invalid goal request.' };
+    return { goal, text: body.text };
+  }
+
   /** POST /api/chat/challenge: a one-use challenge for this text to the role's session. */
   issueChallenge(raw: unknown): ApiResult {
     const fail = (result: ApiResult) => {
@@ -434,7 +457,7 @@ export class Chat {
       return fail(refused(400, 'Expected a JSON object.'));
     const body = raw as Record<string, unknown>;
     const name = typeof body.role === 'string' ? body.role.toLowerCase() : '';
-    const checked = chatText(body.text);
+    const checked = this.message(body, name);
     if ('error' in checked) return fail(refused(400, checked.error));
     const recipient = this.recipient(name);
     if ('status' in recipient) return fail(recipient);
@@ -442,6 +465,16 @@ export class Chat {
       return fail(
         refused(409, 'The roster session changed. Review the recipient again.'),
       );
+    let preview: unknown;
+    if ('goal' in checked) {
+      const result = goalRequest(
+        this.options.goals!,
+        checked.goal,
+        checked.text,
+      );
+      if (result.status !== 200) return fail(result);
+      preview = result.body.preview;
+    }
     const loaded = this.loadKeys();
     if (!loaded.fetched || loaded.error)
       return fail(refused(503, 'Owner passkey list could not be loaded.'));
@@ -454,6 +487,7 @@ export class Chat {
     const payload: ChatChallengePayload = {
       v: 1,
       purpose: 'owner-chat-message',
+      ...('goal' in checked ? { goal: checked.goal } : {}),
       repository: this.options.repository,
       role: name,
       session: recipient.id,
@@ -474,6 +508,7 @@ export class Chat {
     return {
       status: 200,
       body: {
+        ...(preview !== undefined ? { preview } : {}),
         nonce: payload.nonce,
         challenge: encodeBase64Url(chatChallengeBytes(payload)),
         rpId: this.rpId,
@@ -509,9 +544,11 @@ export class Chat {
     if (this.now() >= pending.expiresAtMs)
       return fail(refused(410, 'Challenge expired.'));
     const name = typeof body.role === 'string' ? body.role.toLowerCase() : '';
-    const checked = chatText(body.text);
+    const checked = this.message(body, name);
     if (
       'error' in checked ||
+      JSON.stringify('goal' in checked ? checked.goal : null) !==
+        JSON.stringify(pending.payload.goal ?? null) ||
       name !== pending.payload.role ||
       checked.text !== pending.payload.text
     )
@@ -556,16 +593,61 @@ export class Chat {
       return fail(refused(410, 'Challenge expired.'));
     const notes: string[] = [];
     const send = this.options.send ?? sendToRole;
-    const result = send(
-      {
-        run: recipient.paseo ? this.paseo.run : this.options.run,
-        roster: recipient.roster,
-        env: this.options.env,
-        out: (line) => notes.push(line.replace(/^crewmill send: /, '')),
-      },
-      name,
-      pending.payload.text,
-    );
+    const action = pending.payload.goal;
+    const deliver = (message: string) => {
+      // GitHub reads and issue creation can outlast the signed lead seat.
+      if (
+        action &&
+        (this.now() >= pending.expiresAtMs ||
+          this.roster()?.lead !== recipient.id)
+      )
+        return { code: 1 };
+      const result = send(
+        {
+          run: recipient.paseo ? this.paseo.run : this.options.run,
+          roster: recipient.roster,
+          env: this.options.env,
+          out: (line) => notes.push(line.replace(/^crewmill send: /, '')),
+        },
+        name,
+        message,
+      );
+      if (result.code !== 0) return result;
+      const text = deskTag(name, this.options.env) + message;
+      if (recipient.paseo) {
+        this.paseo.remember(
+          recipient.id,
+          text,
+          recipient.latest,
+          stamp(new Date(this.now())),
+          chatVersion(nonce),
+        );
+      } else {
+        const sent = this.own(recipient.id);
+        sent.push(text);
+        // A text no turn takes (its session archived first) is let go in time.
+        if (sent.length > SENT_KEPT) sent.shift();
+        try {
+          this.sessions().log(
+            recipient.id,
+            `the owner's message from the dashboard, confirmed with the ${verified.key.device} passkey`,
+          );
+        } catch {
+          // The message is in the inbox; its log line is for people only.
+        }
+      }
+      return result;
+    };
+    if (action) {
+      const result = goalRequest(
+        this.options.goals!,
+        action,
+        pending.payload.text,
+        deliver,
+      );
+      return result.status === 200 ? result : fail(result);
+    }
+    const result = deliver(pending.payload.text);
     if (result.code !== 0)
       return fail(
         refused(
@@ -573,29 +655,6 @@ export class Chat {
           `Delivery to the ${name} could not be confirmed. Check the conversation.`,
         ),
       );
-    const text = deskTag(name, this.options.env) + pending.payload.text;
-    if (recipient.paseo) {
-      this.paseo.remember(
-        recipient.id,
-        text,
-        recipient.latest,
-        stamp(new Date(this.now())),
-        chatVersion(nonce),
-      );
-    } else {
-      const sent = this.own(recipient.id);
-      sent.push(text);
-      // A text no turn takes (its session archived first) is let go in time.
-      if (sent.length > SENT_KEPT) sent.shift();
-      try {
-        this.sessions().log(
-          recipient.id,
-          `the owner's message from the dashboard, confirmed with the ${verified.key.device} passkey`,
-        );
-      } catch {
-        // The message is in the inbox; its log line is for people only.
-      }
-    }
     return {
       status: 200,
       body: {

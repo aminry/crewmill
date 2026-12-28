@@ -8,6 +8,7 @@
  * text, never as HTML or Markdown.
  */
 import type { SessionEvent } from '../../runtime/standalone/session-feed.ts';
+import type { GoalQuery } from './goals.ts';
 import type { ApiResult } from './answers.ts';
 
 /** How long a message the dashboard sends may be, in characters. */
@@ -57,6 +58,7 @@ export interface ChatView {
 export interface ChatRoutes {
   /** The configured tailnet HTTPS origin; without one, nothing can be sent. */
   origin?: string;
+  goals?(query: GoalQuery): Promise<ApiResult>;
   view(role: string, session?: string): Promise<ChatView>;
   issueChallenge(body: unknown): Promise<ApiResult>;
   submit(body: unknown): Promise<ApiResult>;

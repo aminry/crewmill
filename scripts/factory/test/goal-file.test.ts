@@ -5,6 +5,7 @@
 // close-tasks closes the goal once its last task closes. GitHub is a fake
 // behind the real GitHub Issues task store, so every call is the one the
 // commands make against GitHub.
+import { goals, goalRequest } from '../dashboard/src/goals.ts';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { candidates } from '../claims.ts';
@@ -432,6 +433,158 @@ const approve = (gh: World) => {
   expect(approveGoal(a.deps, GOAL, null)).toBe(0);
   return a;
 };
+
+describe('the dashboard goal reader and revision path', () => {
+  function dashboard() {
+    const gh = github();
+    const deps = { ...approving(gh).deps, askState: () => 'open' };
+    const read = () => goals(deps, { goal: GOAL, pull: String(PULL) });
+    const action = {
+      kind: 'revise',
+      goal: GOAL,
+      pull: PULL,
+      head: HEAD,
+    } as const;
+    return { gh, deps, read, action, pull: gh.world.pulls.get(PULL)! };
+  }
+
+  test('uses the CLI check at the full head and rejects a fork even by number', () => {
+    const { read, pull } = dashboard();
+    expect(read().body).toMatchObject({
+      choices: [PULL],
+      design: {
+        head: HEAD,
+        check: checkPlan(PLAN, { roles: ROLES }),
+        estimate: { tasks: 3 },
+      },
+      ask: { slug: approvalAskSlug(GOAL, HEAD), state: 'open' },
+    });
+    pull.from = 'outsider/shop';
+    expect(read()).toMatchObject({ status: 409, body: { choices: [] } });
+  });
+
+  test('direct revision checks reject forks, a different author and a merged design', () => {
+    const { deps, action, pull, read } = dashboard();
+    const task = checkPlan(PLAN, { roles: ROLES }).tasks[1]!;
+    const text = JSON.stringify([{ ...task, line: undefined }]);
+    const sent: string[] = [];
+    const revise = () =>
+      goalRequest(deps, action, text, (message) => {
+        sent.push(message);
+        return { code: 0 };
+      });
+    pull.from = 'outsider/shop';
+    expect(revise().status).toBe(409);
+    pull.from = REPO;
+    pull.author = 'outsider';
+    expect(revise().status).toBe(409);
+    pull.author = LOGIN;
+    pull.state = 'closed';
+    pull.merged_at = '2026-12-25T09:00:00Z';
+    expect(read().status).toBe(200);
+    expect(revise().status).toBe(409);
+    expect(sent).toEqual([]);
+  });
+
+  test('escaped private data reaches neither the preview nor delivery', () => {
+    const { deps, action } = dashboard();
+    const task = checkPlan(PLAN, { roles: ROLES }).tasks[1]!;
+    const text = JSON.stringify([
+      { ...task, title: 'MASKED', line: undefined },
+    ]).replace('MASKED', '\\u0067hp_' + 'z'.repeat(24));
+    const expected = {
+      status: 400,
+      body: { error: 'The goal request includes private data.' },
+    };
+    expect(goalRequest(deps, action, text)).toEqual(expected);
+    expect(
+      goalRequest(deps, action, text, () => {
+        throw new Error('Unexpected delivery');
+      }),
+    ).toEqual(expected);
+  });
+
+  test('rechecks the proposed graph and the head before notifying the lead', () => {
+    const { deps, action, pull } = dashboard();
+    const base = checkPlan(PLAN, { roles: ROLES });
+    const draft = base.tasks.map(
+      ({ key, title, role, size, acceptance, depends }) => ({
+        key,
+        title,
+        role,
+        size,
+        acceptance,
+        depends,
+      }),
+    );
+    draft[1]!.depends = ['settings-page'];
+    const sent: string[] = [];
+    const send = (text: string) => {
+      sent.push(text);
+      return { code: 0 };
+    };
+    expect(goalRequest(deps, action, JSON.stringify(draft), send).status).toBe(
+      400,
+    );
+    draft[1]!.depends = [];
+    draft[1]!.title = 'Read every setting';
+    const text = JSON.stringify(draft);
+    expect(goalRequest(deps, action, text).status).toBe(200);
+    pull.head = NEXT_HEAD;
+    pull.plans.set(NEXT_HEAD, PLAN);
+    expect(goalRequest(deps, action, text, send).status).toBe(409);
+    expect(sent).toEqual([]);
+    expect(
+      goalRequest(deps, { ...action, head: NEXT_HEAD }, text, send).status,
+    ).toBe(200);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain(NEXT_HEAD);
+    const diff = JSON.parse(sent[0]!.split('\n').at(-1)!);
+    expect(diff.before.tasks[1].title).toBe(base.tasks[1]!.title);
+    expect(diff.after.tasks).toEqual(draft);
+    expect(sent[0]).toContain(draft[1]!.title);
+  });
+
+  test('only requests the missing head-specific ask and leaves approval to the Inbox', () => {
+    const { gh, deps, action, read } = dashboard();
+    const request = { ...action, kind: 'request-approval' } as const;
+    const sent: string[] = [];
+    const send = (text: string) => {
+      sent.push(text);
+      return { code: 0 };
+    };
+    expect(goalRequest(deps, request, 'Request approval', send).status).toBe(
+      409,
+    );
+    expect(
+      goalRequest(
+        { ...deps, askState: () => null },
+        request,
+        'Request approval',
+        send,
+      ).status,
+    ).toBe(200);
+    expect(sent).toEqual([expect.stringContaining(HEAD)]);
+    expect(read().body).toMatchObject({ approved: false });
+    expect(goalComments(gh)).toHaveLength(0);
+  });
+
+  test('recovers the first issue between creation and attachment, then the filed record', () => {
+    const { gh, read } = dashboard();
+    approve(gh);
+    gh.world.loseCreate = true;
+    expect(filing(gh).file()).toBe(1);
+    expect(read().body).toMatchObject({
+      approved: true,
+      issues: [{ id: '42', key: 'read-model' }],
+      records: { filed: null },
+    });
+    expect(filing(gh).file()).toBe(0);
+    expect(read().body).toMatchObject({
+      records: { filed: { head: HEAD, issues: ['43', '42', '44'] } },
+    });
+  });
+});
 
 describe('the records', () => {
   test('an approval, a filed record and a task marker read back exactly', () => {
