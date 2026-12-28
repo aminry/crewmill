@@ -188,21 +188,6 @@ export function nightlyAdmission({
     )
       return;
   }
-  const decision = fixes?.(dispatches, schedules);
-  if (decision?.hold) {
-    withHeavyRuns(root, (heavy) => heavy.fixes(decision.hold));
-    state.fixesDay = day;
-    save(root, state);
-    return;
-  }
-  if (
-    !decision?.due &&
-    (state.fixesDay === day || (fixRunAt(root) ?? 0) >= day + DUE_DELAY)
-  ) {
-    state.fixesDay = day;
-    save(root, state);
-    return;
-  }
   const branches = dispatches && releaseBranchRuns(run, project);
   const hold =
     releaseWindowHold(root, now) ??
@@ -245,6 +230,24 @@ export function nightlyAdmission({
     }
     save(root, state);
     return;
+  }
+  // Preempt queued runs for release priority above, even on a credited day.
+  const decision = fixes?.(dispatches, schedules);
+  if (decision?.awaiting) return;
+  if (decision?.hold) {
+    withHeavyRuns(root, (heavy) => heavy.fixes(decision.hold));
+    state.fixesDay = day;
+    save(root, state);
+    return;
+  }
+  if ((fixRunAt(root) ?? 0) >= day + DUE_DELAY && !decision?.due) {
+    state.fixesDay = day;
+    save(root, state);
+    return;
+  }
+  if (state.fixesDay !== undefined) {
+    delete state.fixesDay;
+    save(root, state);
   }
   if (!dispatches || !schedules || state.skipped?.day === day) return;
   const nightlies = [...dispatches, ...schedules].filter(
@@ -301,7 +304,7 @@ export function nightlyAdmission({
       }
       return false;
     }
-    heavy.dispatched('nightly', at);
+    heavy.reserved('nightly', at);
     return true;
   });
   if (!admitted) {
@@ -339,6 +342,8 @@ export function nightlyAdmission({
     ],
     { timeoutMs: 20_000 },
   );
+  if (sent.code === 0 && decision?.due)
+    withHeavyRuns(root, (heavy) => heavy.confirmed('nightly', at));
   out(
     sent.code === 0
       ? 'Dispatched the nightly on the current base.'
@@ -354,8 +359,11 @@ export function nightlyPriorityLines(
   const state = read(root, now.getTime());
   if (!state) return legacy;
   const last =
-    Math.max(state.latestPassed ?? 0, state.skipped?.at ?? 0) ||
-    state.firstObserved;
+    Math.max(
+      state.latestPassed ?? 0,
+      state.skipped?.at ?? 0,
+      state.fixesDay === undefined ? 0 : state.fixesDay + DUE_DELAY,
+    ) || state.firstObserved;
   // With no usable timestamp, only the product probe knows how long the
   // dispatcher or API has been unavailable.
   if (last === undefined) return legacy;
@@ -365,7 +373,7 @@ export function nightlyPriorityLines(
     const id = Number(/^ACTION nightly-red run:(\d+) /u.exec(line)?.[1]);
     return !isId(id) || !state.cancelled?.includes(id);
   });
-  if (age >= WINDOW && state.fixesDay !== nightlyDay(now.getTime()))
+  if (age >= WINDOW)
     lines.push(
       `INCIDENT nightly-overdue workflow:ci stale ${Math.floor(age / 60_000)} no passing nightly or recorded release substitute in 30 hours`,
     );

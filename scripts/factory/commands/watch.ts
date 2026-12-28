@@ -861,7 +861,7 @@ export default {
                 now.getTime(),
                 realRunner,
                 { ...ciProject, owner: PRODUCT.owner },
-                MAIN_SAFETY.holdForFixes !== false,
+                Boolean(MAIN_HEALTH) && MAIN_SAFETY.holdForFixes !== false,
                 baseDispatches,
               ),
             personCancelled: (id) =>

@@ -6,7 +6,7 @@ import {
   nightlyAdmission,
   nightlyPriorityLines,
 } from '../nightly-admission.ts';
-import { withHeavyRuns } from '../heavy-runs.ts';
+import { pendingFixes, withHeavyRuns } from '../heavy-runs.ts';
 import type { CIRun } from '../release-ci.ts';
 import type { Runner } from '../runner.ts';
 
@@ -405,4 +405,102 @@ test("once today's nightly runs, a later safety net neither defers it again nor 
     true,
   );
   expect(h.commands('workflow')).toEqual([]);
+});
+
+test('a red just before admission waits for health and rechecks at the next tick', () => {
+  const h = harness();
+  h.tick(() => ({ awaiting: 210 }));
+  expect(h.commands('workflow')).toEqual([]);
+  h.now.setUTCMinutes(10);
+  h.tick(() => ({
+    hold: { id: 210, pulls: [91], until: first.getTime() + 3600000 },
+  }));
+  expect(h.commands('workflow')).toEqual([]);
+  expect(pendingFixes(h.root)?.id).toBe(210);
+});
+
+test('the evidence wait expires on the health deadline and the regular nightly is dispatched', () => {
+  const h = harness();
+  h.tick(() => ({ awaiting: 210 }));
+  expect(h.commands('workflow')).toEqual([]);
+  h.now.setUTCMinutes(35);
+  h.tick(() => ({}));
+  expect(h.commands('workflow')).toHaveLength(1);
+});
+test('a refusal after a hold retries in 30 minutes and no longer suppresses overdue', () => {
+  const h = harness();
+  const at = first.getTime();
+  writeFileSync(
+    join(h.root, 'nightly-admission.json'),
+    JSON.stringify({ firstObserved: at - 48 * 3600000 }),
+  );
+  const hold = { id: 201, pulls: [10], until: at + 60000 };
+  h.tick(() => ({ hold }));
+  const read = h.run.getMockImplementation()!;
+  h.run.mockImplementation((cmd, args, opts) =>
+    args[0] === 'workflow'
+      ? { code: 1, stdout: '', stderr: 'refused' }
+      : read(cmd, args, opts),
+  );
+  const released = () => ({ due: Boolean(pendingFixes(h.root)) });
+  h.now.setUTCMinutes(10);
+  h.tick(released);
+  expect(h.commands('workflow')).toHaveLength(1);
+  expect(pendingFixes(h.root)).toEqual(hold);
+  expect(nightlyPriorityLines(h.root, h.now, [])[0]).toContain(
+    'nightly-overdue',
+  );
+  h.now.setUTCMinutes(39);
+  h.tick(released);
+  expect(h.commands('workflow')).toHaveLength(1);
+  h.now.setUTCMinutes(40);
+  h.run.mockImplementation(read);
+  h.tick(released);
+  expect(h.commands('workflow')).toHaveLength(2);
+  expect(pendingFixes(h.root)).toBeUndefined();
+});
+
+test('a queued nightly after a hold still yields to a release freeze', () => {
+  const h = harness();
+  h.tick(() => ({
+    hold: { id: 201, until: first.getTime() + 3600000, pulls: [10] },
+  }));
+  h.now.setUTCMinutes(10);
+  h.tick(() => ({ due: true }));
+  expect(h.commands('workflow')).toHaveLength(1);
+  h.schedules.push({
+    ...nightly,
+    status: 'queued',
+    created_at: h.now.toISOString(),
+  });
+  h.freeze.mockReturnValue(true);
+  h.tick(() => ({}));
+  expect(h.commands('run')).toHaveLength(1);
+  expect(h.commands('workflow')).toHaveLength(1);
+});
+test('a held night counts across 03:00 and the following nightly start window', () => {
+  const h = harness();
+  writeFileSync(
+    join(h.root, 'nightly-admission.json'),
+    JSON.stringify({ firstObserved: first.getTime() - 48 * 3600000 }),
+  );
+  h.tick(() => ({
+    hold: { id: 201, until: first.getTime() + 3600000, pulls: [10] },
+  }));
+  for (const minute of [1434, 1435, 1440]) {
+    expect(
+      nightlyPriorityLines(
+        h.root,
+        new Date(first.getTime() + minute * 60000),
+        [],
+      ),
+    ).toEqual([]);
+  }
+  expect(
+    nightlyPriorityLines(
+      h.root,
+      new Date(first.getTime() + 30 * 3600000),
+      [],
+    )[0],
+  ).toContain('nightly-overdue');
 });

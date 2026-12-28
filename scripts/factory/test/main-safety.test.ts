@@ -14,7 +14,7 @@ import {
   mainSafetyLine,
   mainSafetyTick,
 } from '../main-safety.ts';
-import { withHeavyRuns } from '../heavy-runs.ts';
+import { pendingFixes, withHeavyRuns } from '../heavy-runs.ts';
 import { PRODUCT, PROJECT } from '../project.ts';
 import type { MainSafetySettings } from '../project-types.ts';
 import { notifyRoutes } from '../watch-notify.ts';
@@ -553,6 +553,44 @@ describe('main CI safety net', () => {
     expect(mainSafetyLine(h.paths.root, new Date(start))).toContain('#91');
     h.runs.shift();
     h.advance(4, { fixes: () => ({ due: true }) });
+    expect(h.github.startFull).toHaveBeenCalledOnce();
+  });
+
+  test('expiry without a landing survives a refused dispatch, even 95 minutes later', () => {
+    const h = harness();
+    h.github.startFull = vi.fn(() => false);
+    const hold = { id: 201, until: start + 60000, pulls: [93] };
+    h.tick(() => null, { fixes: () => ({ hold }) });
+    const options = {
+      fixes: () => ({ due: Boolean(pendingFixes(h.paths.root)) }),
+    };
+    h.advance(35, options);
+    expect(h.github.startFull).toHaveBeenCalledTimes(1);
+    expect(pendingFixes(h.paths.root)).toEqual(hold);
+    h.advance(60, options);
+    expect(h.github.startFull).toHaveBeenCalledTimes(2);
+    h.github.startFull = vi.fn(() => true);
+    h.advance(35, options);
+    expect(h.github.startFull).toHaveBeenCalledOnce();
+    expect(pendingFixes(h.paths.root)).toBeUndefined();
+  });
+  test('one unreadable tick during a wait does not by itself rerun the same SHA', () => {
+    const h = harness();
+    const hold = { id: 201, until: start + 3600000, pulls: [93] };
+    h.tick(() => null, { fixes: () => ({ hold }) });
+    h.advance(4, { fixes: () => ({}) });
+    expect(h.github.startFull).not.toHaveBeenCalled();
+    h.advance(4, { fixes: () => ({ hold }) });
+    expect(mainSafetyLine(h.paths.root, new Date(start + 8 * 60000))).toContain(
+      '#93',
+    );
+  });
+  test('a just-finished failure waits for evidence even when the normal landing cadence is due', () => {
+    const h = harness();
+    for (let i = 2; i <= 6; i++) h.add(i);
+    h.tick(() => null, { fixes: () => ({ awaiting: 210 }) });
+    expect(h.github.startFull).not.toHaveBeenCalled();
+    h.advance(31, { fixes: () => ({}) });
     expect(h.github.startFull).toHaveBeenCalledOnce();
   });
 

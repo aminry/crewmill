@@ -2318,8 +2318,10 @@ A red, cancelled or running release run counts nothing, an unreadable list or jo
 A due safety net waits while a release window is open (above), a release run (with a merge-freeze probe configured) or a nightly (`Nightly full CI`, dispatched or scheduled) is active on the configured CI workflow; a replay does not wait for a nightly.
 It also waits while a run of that workflow on the base, from a push or a dispatch, is queued or in progress for the commit it would test, so it never starts a second full run of the same commit.
 A project whose CI workflow on the base branch declares no `workflow_dispatch` trigger with the `mainSafetyNet` input and every input of `product.ci.fullRunInputs` has no safety net: its push CI is taken to run the whole suite, and the job makes no GitHub call.
-When every failed test of the latest red full run on the base has a pending fix, both automatic dispatchers wait up to 12 hours from completion for the fixes to land.
+When every failed test of the latest red full run on the base has a pending fix, the safety net and the factory-managed nightly wait up to 12 hours from completion for the fixes to land.
+A nightly run by a project hook without a merge-freeze probe follows that hook’s own admission rules.
 The safety net continues attribution and reverts during the wait.
+The dispatchers give the health poll up to 30 minutes after a new full attempt finishes to publish its verdict.
 The factory reads closing directives on same-repository pull requests targeting the base and matches their issues to failing specs, including issues linked by trusted authors from the standing main health issue.
 A closed fix without a merge, incomplete evidence or an uncovered failure lets dispatch proceed.
 A held nightly counts for its day and the next full run consumes the wait.

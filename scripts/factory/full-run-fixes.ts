@@ -1,8 +1,8 @@
 import { existsSync } from 'node:fs';
 import { issuesClosedBy, maskedProse } from '../train/fixed-issues.ts';
-import { pendingFixes, type FixHold } from './heavy-runs.ts';
+import { pendingFixes, withHeavyRuns, type FixHold } from './heavy-runs.ts';
 import { issuesForTest, testKey, type RunRecord } from './main-health.ts';
-import { byStart, offFile, readHealth } from './main-health-state.ts';
+import { offFile, readHealth } from './main-health-state.ts';
 import {
   isNightly,
   isRelease,
@@ -13,6 +13,7 @@ import {
 } from './release-ci.ts';
 import { json, type Runner } from './runner.ts';
 
+const EVIDENCE_WAIT = 30 * 60_000;
 const LIMIT = 12 * 60 * 60_000;
 type Project = CIProject & { owner: string };
 interface Authored {
@@ -54,41 +55,55 @@ function pendingPulls(
     ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(entry.author_association);
   const issue = (id: number) => api<Issue>(run, repo, `issues/${id}`);
   const ids = new Set(issues);
-  if ([...ids].some((id) => !Number.isSafeInteger(id) || id <= 0)) return [];
+  if ([...ids].some((id) => !Number.isSafeInteger(id) || id <= 0)) return null;
   if (standing) {
-    if (!Number.isSafeInteger(standing) || standing < 1) return [];
+    if (!Number.isSafeInteger(standing) || standing < 1) return null;
     const tracker = issue(standing);
     const comments = tracker.comments
       ? api<Authored[]>(run, repo, `issues/${standing}/comments?per_page=100`)
       : [];
-    if (comments.length !== tracker.comments) return [];
+    if (comments.length !== tracker.comments) return null;
     for (const entry of [tracker, ...comments].filter(trusted)) {
       for (const match of maskedProse(entry.body ?? '').matchAll(
         /(?:^|\s|\[|\()#([1-9]\d*)\b/g,
       )) {
         const number = Number(match[1]);
-        if (!Number.isSafeInteger(number)) return [];
+        if (!Number.isSafeInteger(number)) return null;
         ids.add(number);
       }
     }
   }
   ids.delete(standing ?? 0);
-  if (!ids.size || ids.size > 30) return [];
-  const candidates = [...ids]
-    .map(issue)
-    .filter((item) => !item.pull_request && trusted(item))
-    .map((item) => ({
-      number: item.number,
-      title: item.title,
-      body: item.body ?? '',
-      labels: [],
-    }));
-  const targets = red.tests.map((test) => issuesForTest(test, candidates));
-  if (targets.some((group) => !group.length)) return [];
-  const pending = new Set<number>();
+  if (ids.size > 30) return null;
+  const candidates = new Map<number, Issue>();
+  const add = (id: number) => {
+    if (candidates.has(id)) return;
+    if (!Number.isSafeInteger(id) || id <= 0 || candidates.size >= 30)
+      throw new Error('Invalid or incomplete fix list');
+    const item = issue(id);
+    if (item.number !== id) throw new Error('Wrong issue');
+    if (!item.pull_request && trusted(item)) candidates.set(id, item);
+  };
+  for (const id of ids) add(id);
+  const targets = () =>
+    red.tests.map((test) =>
+      issuesForTest(
+        test,
+        [...candidates.values()].map((item) => ({
+          number: item.number,
+          title: item.title,
+          body: item.body ?? '',
+          labels: [],
+        })),
+      ),
+    );
+  const pending = new Map<number, number[]>();
   const covered = new Set<number>();
   const complete = () =>
-    targets.every((group) => group.some((id) => covered.has(id)));
+    targets().every((group) => group.some((id) => covered.has(id)));
+  const started = Date.parse(red.created);
+  if (!Number.isFinite(started) || started > Date.parse(red.updated))
+    return null;
   // Read recently merged fixes too: a landing can close its issue between ticks.
   for (const state of ['open', 'closed']) {
     for (let page = 1; page <= 5; page++) {
@@ -97,45 +112,50 @@ function pendingPulls(
         repo,
         `pulls?base=${encodeURIComponent(base)}&state=${state}&sort=updated&direction=desc&per_page=100&page=${page}`,
       );
-      if (!Array.isArray(pulls)) return [];
+      if (!Array.isArray(pulls)) return null;
       for (const pull of pulls) {
-        const open = pull.state === 'open';
-        if (
-          !open &&
-          !(
-            pull.merged_at &&
-            Date.parse(pull.merged_at) >= Date.parse(red.updated)
-          )
-        )
-          continue;
+        if (pull.state !== state) return null;
         if (!trusted(pull) || pull.head.repo?.full_name !== repo) continue;
-        for (const fixed of issuesClosedBy(pull.body ?? '', repo)) {
-          if (!targets.some((group) => group.includes(fixed))) continue;
-          covered.add(fixed);
-          if (open) {
-            if (!Number.isSafeInteger(pull.number) || pull.number < 1)
-              return [];
-            pending.add(pull.number);
-          }
+        const fixed = issuesClosedBy(pull.body ?? '', repo);
+        if (!fixed.length) continue;
+        if (state === 'open') {
+          if (!Number.isSafeInteger(pull.number) || pull.number < 1)
+            return null;
+          pending.set(pull.number, fixed);
+        } else {
+          // The tested SHA predates any fix merged while CI was running.
+          // Health lists only open issues. Recover the closed ones from
+          // trusted merged fixes when health never got to see them open.
+          if (!pull.merged_at || !(Date.parse(pull.merged_at) >= started))
+            continue;
+          for (const id of fixed) if (id !== standing) add(id);
         }
+        for (const id of fixed) covered.add(id);
       }
       if (
         pulls.length < 100 ||
-        (state === 'closed' &&
-          Date.parse(pulls.at(-1)!.updated_at) < Date.parse(red.updated))
+        (state === 'closed' && Date.parse(pulls.at(-1)!.updated_at) < started)
       )
         break;
-      if (page === 5) return [];
+      if (page === 5) return null;
     }
-    if (!pending.size) return [];
-    if (complete()) return [...pending].sort((a, b) => a - b);
+    if (complete()) {
+      const matches = new Set(targets().flat());
+      const pulls = [...pending]
+        .filter(([, fixed]) => fixed.some((id) => matches.has(id)))
+        .map(([id]) => id)
+        .sort((a, b) => a - b);
+      return { pulls, issues: [...matches] };
+    }
   }
-  return [];
+  return null;
 }
 
 export interface FixDecision {
   hold?: FixHold;
   due?: boolean;
+  // A completed attempt may appear before the health tick has read its jobs.
+  awaiting?: number;
 }
 
 export function fullRunFixes(
@@ -147,49 +167,73 @@ export function fullRunFixes(
   dispatches: CIRun[] | null | (() => CIRun[] | null),
   schedules?: CIRun[] | null,
 ): FixDecision {
-  const previous = pendingFixes(root);
-  const release = { due: Boolean(previous) };
+  if (!enabled || existsSync(offFile(root))) return {};
   try {
+    const previous = pendingFixes(root);
     const state = readHealth(root);
-    const red = state?.records
-      .filter(
-        (item) => item.verdict !== 'skip' && item.conclusion !== 'cancelled',
-      )
-      .sort(byStart)
-      .at(-1);
-    if (!state || !red) return release;
-    if (red.verdict !== 'red') return {};
-    const until = Date.parse(red.updated) + LIMIT;
-    // The safety tick pays for the two workflow lists only during the
-    // possible hold. Admission already read both lists for the nightly.
-    if (!previous && (!enabled || until <= at || existsSync(offFile(root))))
-      return {};
     if (typeof dispatches === 'function') {
       dispatches = dispatches();
       schedules = mainCIRuns(run, project, 'schedule');
     }
-    if (!dispatches || !schedules) return release;
-    const runs = [...dispatches, ...schedules].filter(
-      (item) => isNightly(item) || isSafetyNet(item) || isRelease(item),
+    if (!dispatches || !schedules) return {};
+    const records = new Map(
+      state?.records.map((record) => [record.id, record]),
     );
-    const replaced = (id: number) =>
-      runs.some((item) => item.id > id && item.conclusion !== 'cancelled');
-    if (previous && replaced(previous.id)) release.due = false;
-    if (!enabled || existsSync(offFile(root))) return release;
-    // A manual or release dispatch consumes a wait even before health has
-    // judged it. A cancelled run supplies no verdict and leaves the clock alone.
-    if (replaced(red.id)) return {};
-
-    const observed = runs.find((item) => item.id === red.id);
+    const latest = [...dispatches, ...schedules]
+      .filter(
+        (item) =>
+          (isNightly(item) || isSafetyNet(item) || isRelease(item)) &&
+          item.conclusion !== 'cancelled',
+      )
+      .sort((a, b) => b.id - a.id)
+      .find((item) => {
+        const record = records.get(item.id);
+        return !(
+          record?.verdict === 'skip' &&
+          (item.run_attempt ?? 1) === (record.attempt ?? 1)
+        );
+      });
+    // A verdict already read from a newer full run wins over an older
+    // Actions listing. In particular do not reinstate an old red after green.
     if (
-      !observed ||
-      observed.head_sha !== red.sha ||
-      observed.status !== 'completed' ||
-      observed.conclusion !== red.conclusion ||
-      observed.updated_at !== red.updated ||
-      (observed.run_attempt ?? 1) !== (red.attempt ?? 1)
+      latest &&
+      state?.records.some(
+        (record) =>
+          record.id > latest.id &&
+          record.verdict !== 'skip' &&
+          record.conclusion !== 'cancelled',
+      )
     )
-      return release;
+      return {};
+    if (!latest) return {};
+    // A human dispatch, release, or previously unconfirmed automatic run can
+    // consume an existing wait. Credit it even if the nightly polls much later.
+    if (previous && latest.id > previous.id) {
+      const created = Date.parse(latest.created_at);
+      if (Number.isFinite(created) && created <= at)
+        withHeavyRuns(root, (heavy) => heavy.observed(previous.id, created));
+    }
+    if (latest.status !== 'completed') return {};
+    const red = records.get(latest.id);
+    const finished = Date.parse(latest.updated_at);
+    if (!Number.isFinite(finished) || finished > at) return {};
+    // Both automatic dispatchers can see completion before the health poll.
+    // Use the workflow attempt's finish time, never the time of our first read.
+    if (!red || (latest.run_attempt ?? 1) > (red.attempt ?? 1)) {
+      return at < finished + EVIDENCE_WAIT ? { awaiting: latest.id } : {};
+    }
+    if (
+      !state ||
+      red.verdict !== 'red' ||
+      latest.head_sha !== red.sha ||
+      latest.conclusion !== red.conclusion ||
+      latest.updated_at !== red.updated ||
+      (latest.run_attempt ?? 1) !== (red.attempt ?? 1)
+    )
+      return {};
+    const until = finished + LIMIT;
+    const held = previous?.id === red.id && previous.until === until;
+    if (held && until <= at) return { due: true };
     if (
       !Number.isFinite(until) ||
       until <= at ||
@@ -202,30 +246,31 @@ export function fullRunFixes(
       !red.tests.length ||
       red.tests.some((test) => !test.file || test.file.startsWith('<'))
     )
-      return release;
+      return {};
     const keys = new Set(red.tests.map(testKey));
     const issues = state.failing
       .filter((test) => keys.has(testKey(test)))
       .flatMap((test) => test.issues);
-    if (previous?.id === red.id) issues.push(...(previous.issues ?? []));
-    const pulls = pendingPulls(
+    if (held) issues.push(...(previous.issues ?? []));
+    const coverage = pendingPulls(
       run,
       project,
       red,
       issues,
       state.standing?.number,
     );
-    if (!pulls.length) return release;
+    if (!coverage) return {};
+    if (!coverage.pulls.length) return held ? { due: true } : {};
+
     return {
       hold: {
         id: red.id,
         until,
-        pulls,
-        issues: [...new Set(issues)],
+        ...coverage,
       },
     };
   } catch {
-    return release;
+    return {};
   }
 }
 

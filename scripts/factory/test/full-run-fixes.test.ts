@@ -2,7 +2,7 @@ import { writeFileSync } from 'node:fs';
 import { test, expect, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { fullRunFixes, personCancelled } from '../full-run-fixes.ts';
-import { withHeavyRuns } from '../heavy-runs.ts';
+import { fixRunAt, withHeavyRuns } from '../heavy-runs.ts';
 import { stateFile } from '../main-health-state.ts';
 import { mainSafetyLine } from '../main-safety.ts';
 import type { Runner } from '../runner.ts';
@@ -66,7 +66,7 @@ function setup() {
     const path = args[1]!;
     const number = Number(path.split('/').at(-1));
     const response = path.includes('/pulls?')
-      ? pulls
+      ? pulls.filter((pull) => path.includes('state=' + pull.state + '&'))
       : path.includes('/comments?')
         ? [comment]
         : {
@@ -167,12 +167,15 @@ test('skips cancellation as a verdict and uses the original red completion after
       .hold?.until,
   ).toBe(Date.parse(end) + 12 * 3600000);
 });
-test('a new attempt or a later green releases the hold before dispatch', () => {
+test('an unjudged attempt waits from completion, then returns to normal cadence and a green clears it', () => {
   const h = setup();
   withHeavyRuns(h.root, (heavy) => heavy.fixes(h.decide().hold));
   expect(h.decide(now, true, [{ ...red, run_attempt: 2 }])).toEqual({
-    due: true,
+    awaiting: red.id,
   });
+  expect(
+    h.decide(Date.parse(end) + 30 * 60_000, true, [{ ...red, run_attempt: 2 }]),
+  ).toEqual({});
   h.state.records.push({
     ...h.record,
     verdict: 'green',
@@ -180,7 +183,25 @@ test('a new attempt or a later green releases the hold before dispatch', () => {
     created: new Date(now).toISOString(),
   });
   expect(h.decide()).toEqual({});
+  expect(
+    h.decide(now, true, [{ ...red, id: 202, conclusion: 'success' }, red]),
+  ).toEqual({});
 });
+test('a listed manual dispatch replaces the held run without a second dispatch even after a client timeout', () => {
+  const h = setup();
+  withHeavyRuns(h.root, (heavy) => heavy.fixes(h.decide().hold));
+  const manual = {
+    ...red,
+    id: 214,
+    created_at: new Date(now).toISOString(),
+    status: 'in_progress',
+    conclusion: null,
+    display_title: 'Full CI',
+  };
+  expect(h.decide(now, true, [manual, red])).toEqual({});
+  expect(fixRunAt(h.root)).toBe(now);
+});
+
 test('only a named cancellation in a job annotation earns a cooldown', () => {
   const run: Runner = (_, args) => ({
     code: 0,
@@ -199,4 +220,123 @@ test('only a named cancellation in a job annotation earns a cooldown', () => {
       201,
     ),
   ).toBe(false);
+});
+
+test.each(['red', 'green'])(
+  'a finished red 210 waits for health still judging 201 %s, bounded by completion across restarts',
+  (verdict) => {
+    const h = setup();
+    h.record.verdict = verdict;
+    const latest = {
+      ...red,
+      id: 210,
+      created_at: new Date(now - 50000).toISOString(),
+      updated_at: new Date(now - 10000).toISOString(),
+    };
+    const runs = [latest, red];
+    const deadline = Date.parse(latest.updated_at) + 30 * 60_000;
+    expect(h.decide(now, true, runs)).toEqual({ awaiting: 210 });
+    expect(h.decide(deadline - 1, true, runs)).toEqual({ awaiting: 210 });
+    expect(h.decide(deadline, true, runs)).toEqual({});
+    h.state.records.push({
+      ...h.record,
+      id: 210,
+      created: latest.created_at,
+      updated: latest.updated_at,
+      verdict: 'red',
+    });
+    expect(h.decide(now, true, runs).hold?.id).toBe(210);
+    h.state.records.at(-1)!.verdict = 'green';
+    expect(h.decide(now, true, runs)).toEqual({});
+  },
+);
+test('a skipped duplicate nightly and a cancellation leave the previous red in force', () => {
+  const h = setup();
+  const duplicate = {
+    ...red,
+    id: 210,
+    event: 'schedule',
+    conclusion: 'success',
+  };
+  h.state.records.push({
+    ...h.record,
+    verdict: 'skip',
+    id: 210,
+    conclusion: 'success',
+  });
+  expect(h.decide(now, true, [duplicate, red]).hold?.id).toBe(red.id);
+  expect(
+    h.decide(now, true, [
+      { ...duplicate, id: 211, conclusion: 'cancelled' },
+      duplicate,
+      red,
+    ]).hold?.id,
+  ).toBe(red.id);
+});
+test('a refused read, disabled waits and closed unmerged fixes release an existing hold at ordinary cadence', () => {
+  const h = setup();
+  withHeavyRuns(h.root, (heavy) => heavy.fixes(h.decide().hold));
+  expect(h.decide(now, false)).toEqual({});
+  h.pulls[0]!.state = 'closed';
+  expect(h.decide()).toEqual({});
+  h.pulls[0]!.state = 'open';
+  h.run.mockReturnValueOnce({ code: 1, stdout: '', stderr: 'timeout' });
+  expect(h.decide()).toEqual({});
+  expect(h.decide().hold?.pulls).toHaveLength(3);
+});
+test('a landing during CI covers its spec even if health first saw the already closed issue', () => {
+  const h = setup();
+  h.state.failing[0]!.issues = [];
+  h.land(0);
+  h.pulls[0]!.merged_at = new Date(Date.parse(end) - 60000).toISOString();
+  expect(h.decide().hold?.pulls).toEqual([101, 102]);
+  expect(
+    h.run.mock.calls.some(([, args]) => args[1]?.includes('state=closed')),
+  ).toBe(true);
+  h.pulls[0]!.merged_at = new Date(
+    Date.parse(red.created_at) - 1,
+  ).toISOString();
+  expect(h.decide()).toEqual({});
+});
+test('one landed fix and two open need a complete closed list even if the listing times out', () => {
+  const h = setup();
+  withHeavyRuns(h.root, (heavy) => heavy.fixes(h.decide().hold));
+  h.land(0);
+  const read = h.run.getMockImplementation()!;
+  h.run.mockImplementation((cmd, args, opts) =>
+    args[1]?.includes('state=closed')
+      ? { code: 1, stderr: 'timeout', stdout: '' }
+      : read(cmd, args, opts),
+  );
+  expect(h.decide()).toEqual({});
+});
+
+test('a full page of closed pulls reaches the next page only as far back as the tested SHA', () => {
+  const h = setup();
+  h.land(0);
+  const read = h.run.getMockImplementation()!;
+  let last = red.created_at;
+  h.run.mockImplementation((cmd, args, opts) => {
+    const path = args[1]!;
+    if (path.includes('state=closed') && path.includes('&page=1')) {
+      const records = Array.from({ length: 100 }, (_, i) => ({
+        ...h.pulls[0],
+        number: 500 + i,
+        body: 'unrelated',
+        updated_at: last,
+      }));
+      return { code: 0, stdout: JSON.stringify(records), stderr: '' };
+    }
+    return read(cmd, args, opts);
+  });
+  expect(h.decide().hold?.pulls).toEqual([101, 102]);
+  expect(h.run.mock.calls.some(([, args]) => args[1]?.endsWith('page=2'))).toBe(
+    true,
+  );
+  last = new Date(Date.parse(red.created_at) - 1).toISOString();
+  h.run.mockClear();
+  expect(h.decide()).toEqual({});
+  expect(h.run.mock.calls.some(([, args]) => args[1]?.endsWith('page=2'))).toBe(
+    false,
+  );
 });

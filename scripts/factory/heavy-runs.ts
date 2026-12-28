@@ -110,10 +110,16 @@ export function fixRunAt(root: string) {
 
 export interface HeavyRuns {
   fixes(hold: FixHold | undefined): void;
+  /** A newer full run on the base has appeared in Actions. */
+  observed(red: number, created: number): void;
   /** Why a run of this kind must wait for the other's dispatch or wait, or null. */
   hold(kind: HeavyKind, now: number): string | null;
   /** Record that this kind was dispatched now. */
   dispatched(kind: HeavyKind, now: number): void;
+  /** Consume a pending replacement only after GitHub accepts the reserved dispatch. */
+  confirmed(kind: HeavyKind, now: number): void;
+  /** A reservation covers listing lag even when a dispatch times out. */
+  reserved(kind: HeavyKind, now: number): void;
   /** Record that a due run of this kind is waiting on a hold now. */
   waiting(kind: HeavyKind, now: number): void;
 }
@@ -149,10 +155,21 @@ export function withHeavyRuns<T>(
           return null;
         },
         dispatched(kind, now) {
-          if (ledger.fixHold) {
+          heavy.reserved(kind, now);
+          heavy.confirmed(kind, now);
+        },
+        confirmed(kind, now) {
+          if (ledger.dispatched[kind] === now && ledger.fixHold)
+            heavy.observed(ledger.fixHold.id, now);
+        },
+        observed(red, now) {
+          if (ledger.fixHold?.id === red) {
+            changed = true;
             ledger.fixRunAt = now;
             delete ledger.fixHold;
           }
+        },
+        reserved(kind, now) {
           ledger.dispatched[kind] = now;
           delete ledger.waiting[kind];
           changed = true;

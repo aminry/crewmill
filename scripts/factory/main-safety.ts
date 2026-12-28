@@ -512,7 +512,10 @@ export function mainSafetyTick(deps: Deps): void {
           (hasLanding && at - Date.parse(latest.created_at) >= dueMs) ||
           fellOffHistory ||
           landingCount >= settings.dueLandings));
-    if (fixes.hold || (deps.fixes && !fixes.due && pendingFixes(paths.root)))
+    if (
+      fixes.hold ||
+      (deps.fixes && !fixes.awaiting && !fixes.due && pendingFixes(paths.root))
+    )
       withHeavyRuns(paths.root, (heavy) => heavy.fixes(fixes.hold));
     const active = runs.filter((run) => run.status !== 'completed');
     const superseded = (older: Run, newer: Run) =>
@@ -543,6 +546,7 @@ export function mainSafetyTick(deps: Deps): void {
           (between(history, run.head_sha)?.length ?? 0) > 1,
       );
     if (
+      !fixes.awaiting &&
       !fixes.hold &&
       due &&
       (active.length === 0 || replaceAtDeadline) &&
@@ -559,15 +563,20 @@ export function mainSafetyTick(deps: Deps): void {
         const why = outside ?? heavy.hold('safety-net', at);
         if (why) heavy.waiting('safety-net', at);
         else {
-          heavy.dispatched('safety-net', at);
+          heavy.reserved('safety-net', at);
         }
         return why;
       });
       if (!hold) {
         state.dispatchAt = at;
         save();
+        const confirmed = github.startFull();
+        if (confirmed && fixes.due)
+          withHeavyRuns(paths.root, (heavy) =>
+            heavy.confirmed('safety-net', at),
+          );
         deps.out(
-          github.startFull()
+          confirmed
             ? 'Dispatched full main CI safety net.'
             : 'Full main CI dispatch was not confirmed.',
         );
