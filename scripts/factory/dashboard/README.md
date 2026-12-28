@@ -44,6 +44,19 @@ While the first snapshot loads, the page shows a loading message and receives th
 Each project reads its own files in a worker and groups changes over 100 ms.
 Doctor and watch give the local listener two seconds to answer `GET /healthz` with HTTP 204, including while those readers are busy.
 
+The dashboard publishes a dated issue list in `tasks` on the views response and stream.
+With several projects, `taskProjects` contains the available snapshots and the project switcher lists all enabled projects, including those still loading or unavailable.
+Use the project ID and subject together as a key.
+Check `generatedAt` and `stale` before using an old list after a reader failure.
+The list includes historical completions so a date filter can widen the default day without another read.
+Spend uses the task report's 90-day window and includes known costs only.
+A missing spend has no known result, and a shared pull request can appear on several issues.
+
+Read one history with `GET /api/issue?project=<id>&subject=issue:<n>`, using the card's project.
+The response combines issue events and linked pull request timelines in time order.
+A gap indicates missing log evidence.
+Use the pull request link's project and subject with `/api/task` for the full pull request view.
+
 It listens on two ports, both on `127.0.0.1` only:
 
 - **8796**, for this Mac: open `http://127.0.0.1:8796/`. (the first choice, is another dashboard's on the owner's Mac.)

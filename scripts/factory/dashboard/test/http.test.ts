@@ -193,6 +193,7 @@ describe('the page and the API', () => {
       'now',
       'stale',
       'status',
+      'tasks',
       'timeZone',
       'truth',
       'version',
@@ -208,6 +209,8 @@ describe('the page and the API', () => {
       'Staging',
       'Production',
     ]);
+    expect(views.tasks.generatedAt).toBe(views.generatedAt);
+    expect(views.tasks.rows).toEqual(expect.any(Array));
     expect(views.needs).toBe(3);
     const state = JSON.parse((await call('/api/state')).body);
     expect(state.v).toBe(1);
