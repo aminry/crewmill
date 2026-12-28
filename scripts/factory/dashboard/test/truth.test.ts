@@ -477,7 +477,7 @@ describe('reading the truth', () => {
       getJson,
       Date.parse('2026-12-01T18:45:00Z'),
       {
-        paths: factoryPaths({ FACTORY_HOME: testTempDir('gate-') }),
+        paths: gatePaths,
         invoke: gateReader('failed'),
       },
     );
@@ -570,8 +570,11 @@ describe('reading the truth', () => {
   });
 });
 
-function gateReader(state: string): RunWatchHook {
-  return (id, _args, input) => {
+const gatePaths = factoryPaths({ FACTORY_HOME: testTempDir('gate-') });
+
+function gateReader(state: string, selected = 2): RunWatchHook {
+  return (id, args, input) => {
+    expect(args[0]).toBe(gatePaths.root);
     expect(id).toBe('actions');
     expect(JSON.parse(input!)).toEqual({ seen: [], running: [] });
     return {
@@ -579,8 +582,12 @@ function gateReader(state: string): RunWatchHook {
       stdout: JSON.stringify({
         calls: 2,
         observations: [
-          { subject: 'gate:1', state: 'failed', fields: {} },
-          { subject: 'gate:2', state, fields: {} },
+          {
+            subject: selected === 2 ? 'gate:1' : 'gate:2',
+            state: state === 'blocked-budget' ? 'failed' : 'blocked-budget',
+            fields: {},
+          },
+          { subject: `gate:${selected}`, state, fields: {} },
         ],
       }),
     };
@@ -627,7 +634,7 @@ describe('the staging gate the check expects', () => {
       },
       async () => ({ build }),
       Date.parse('2026-12-08T04:00:00Z'),
-      { paths: factoryPaths({ FACTORY_HOME: testTempDir('gate-') }), invoke },
+      { paths: gatePaths, invoke },
     );
     return truth.stagingGate;
   };
@@ -678,6 +685,28 @@ describe('the staging gate the check expects', () => {
     ).rejects.toThrow(ListUnavailable);
   });
 
+  test.each(['passed', 'running'])(
+    'defers a completed failure reported as %s',
+    async (state) => {
+      await expect(failure(gateReader(state))).rejects.toThrow(ListUnavailable);
+    },
+  );
+
+  test('defers conflicting observations of the selected dispatch', async () => {
+    await expect(
+      failure(() => ({
+        code: 0,
+        stdout: JSON.stringify({
+          calls: 2,
+          observations: [
+            { subject: 'gate:2', state: 'blocked-budget', fields: {} },
+            { subject: 'gate:2', state: 'failed', fields: {} },
+          ],
+        }),
+      })),
+    ).rejects.toThrow(ListUnavailable);
+  });
+
   test('is found among dispatches only, however many landing runs came after it', async () => {
     const landing = Array.from({ length: 40 }, (_, i) => ({
       ...dispatch(100 + i, 'success', '03'),
@@ -717,7 +746,14 @@ describe('the staging gate the check expects', () => {
     expect(await expected(runs, { 2: 'success' })).toMatchObject({
       conclusion: 'success',
     });
-    expect(await expected(runs, { 2: 'skipped' })).toMatchObject({
+    expect(
+      await expected(
+        runs,
+        { 2: 'skipped' },
+        undefined,
+        gateReader('failed', 1),
+      ),
+    ).toMatchObject({
       conclusion: 'failure',
     });
   });

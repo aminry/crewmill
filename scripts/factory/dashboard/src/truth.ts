@@ -557,9 +557,10 @@ export async function gatherTruth(
         env: process.env,
         run: realRunner,
       });
-      const observed = result.observations.find(
+      const matches = result.observations.filter(
         (entry) => entry.subject === `gate:${item.databaseId}`,
       );
+      const observed = matches.length === 1 ? matches[0] : undefined;
       if (observed?.state === 'blocked-budget') conclusion = 'blocked-budget';
       else if (observed?.state !== 'failed')
         throw new ListUnavailable(
