@@ -59,10 +59,16 @@ def measure(root, device, deadline):
 
 if __name__ == "__main__":
     device = os.lstat(sys.argv[1]).st_dev
-    limit = time.monotonic() + float(sys.argv[2])/1000 if len(sys.argv)>2 else float('inf')
-    for folder in json.load(sys.stdin):
+    limit = (time.monotonic() + float(sys.argv[2]) / 1000
+             if len(sys.argv) > 2 else float('inf'))
+    folders = json.load(sys.stdin)
+    for index, folder in enumerate(folders):
         try:
-            print(measure(folder, device, limit))
+            until = limit
+            if len(sys.argv) > 3 and sys.argv[3] == 'rotate':
+                now = time.monotonic()
+                until = now + (limit - now) / (len(folders) - index)
+            print(measure(folder, device, until))
         except TimeoutError:
             print('deferred')
         except OSError:

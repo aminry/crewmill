@@ -1,3 +1,6 @@
+import { commitRemoval } from './session-removal.ts';
+import { scratchSignature } from './scratch-signature.ts';
+import { checkoutHold, historyProof } from './sweep-checkout.ts';
 import { reservedSession, markedSession } from './scratch-root.ts';
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -13,10 +16,11 @@ import {
 export interface FolderReading {
   path: string;
   newest: number;
+  signature?: string;
   keep?: string;
 }
 export type Removal =
-  | { path: string; newest: number }
+  | { path: string; newest: number; session?: string; signature?: string }
   | { path: string; repository: string; expected: ExpectedWorktree };
 
 function root(home: string, name: string) {
@@ -96,10 +100,19 @@ export function inspectFolders(
   active: string[],
   run: Runner = realRunner,
   only?: string,
+  session?: string,
 ) {
   const scratch = root(home, 'scratch');
   const trees = root(home, 'worktrees');
-  const scratchFolders = only ? [only] : folders(scratch);
+  if (session && !/^(session|review|s)-[0-9a-zA-Z_-]+$/.test(session))
+    throw Error('invalid scratch name');
+  const scratchFolders = only
+    ? [only]
+    : session
+      ? lstatSync(join(scratch, session), { throwIfNoEntry: false })
+        ? [join(scratch, session)]
+        : []
+      : folders(scratch);
   if (!scratchFolders.length) return { scratch: [], worktrees: folders(trees) };
   const ps = run('ps', ['-axww', '-o', 'command=']);
   const open = openPaths(run);
@@ -114,6 +127,29 @@ export function inspectFolders(
       return hold('a running command names it');
     // Keep the existing nested checkout check even for a session whose
     // supervisor is between turns and therefore absent from the process list.
+    if (session) {
+      if (session !== basename(path)) return hold('another session');
+      if (!lstatSync(join(path, '.factory-session'), { throwIfNoEntry: false }))
+        return hold('missing session marker');
+      if (!markedSession(path)) return hold('reserved for a session');
+      const until = Date.now() + 30_000;
+      const before = scratchSignature(path, until);
+      const proof = historyProof(run, until);
+      const tree = walk(
+        { lstat: lstatSync },
+        scratch,
+        path,
+        Infinity,
+        (folder) =>
+          checkoutHold(folder, run, undefined, proof, until) ?? undefined,
+        true,
+        until,
+      );
+      if ('keep' in tree) return hold(tree.keep);
+      if (before !== scratchSignature(path, until))
+        return hold('folder changed during inspection');
+      return { path, newest: tree.newest, signature: before };
+    }
     const tree = walk({ lstat: lstatSync }, scratch, path, Infinity);
     if ('keep' in tree) return hold(tree.keep);
     // The installation's existing two-pass logic still protects review
@@ -140,6 +176,8 @@ export function removeFolder(
   item: Removal,
   active: string[],
   run: Runner = realRunner,
+  finish: (path: string, commit: () => void) => void = (_path, commit) =>
+    commit(),
 ) {
   const { path } = item;
   // Only direct children qualify. Check the roots and child again on
@@ -155,10 +193,37 @@ export function removeFolder(
   if (dirname(path) === join(home, 'scratch')) {
     if (!found) throw Error('missing scratch path');
     if (!('newest' in item)) throw Error('missing scratch reading');
-    const entry = inspectFolders(home, active, run, path).scratch[0];
-    if (!entry || entry.keep || entry.newest !== item.newest)
+    if (
+      item.session &&
+      !/^(session|review|s)-[a-zA-Z0-9_-]+$/.test(item.session)
+    )
+      throw Error('invalid scratch name');
+    const entry = inspectFolders(home, active, run, path, item.session)
+      .scratch[0];
+    if (
+      !entry ||
+      entry.keep ||
+      entry.newest !== item.newest ||
+      (item.session && (!item.signature || entry.signature !== item.signature))
+    )
       throw Error('scratch changed or in use');
-    rmSync(path, { recursive: true });
+    finish(path, () => {
+      const final = lstatSync(path);
+      if (
+        found.dev !== final.dev ||
+        found.ino !== final.ino ||
+        !final.isDirectory() ||
+        final.uid !== process.getuid?.()
+      )
+        throw Error('scratch replaced');
+      if (item.session && !markedSession(path))
+        throw Error('invalid session marker');
+      if (item.session) {
+        if (scratchSignature(path, Date.now() + 5000) !== item.signature)
+          throw Error('scratch changed while finishing');
+        commitRemoval(dirname(path), item.session, final.dev + ':' + final.ino);
+      } else rmSync(path, { recursive: true });
+    });
   } else {
     if (
       !('repository' in item) ||

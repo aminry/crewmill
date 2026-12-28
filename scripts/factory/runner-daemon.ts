@@ -7,7 +7,7 @@ import {
 import { sessionName } from './scratch-root.ts';
 import { prepareSession } from './session-scratch.ts';
 import { Worker } from 'node:worker_threads';
-import { takeLock } from './lock.ts';
+import { takeLock, withLock } from './lock.ts';
 import { chmodSync } from 'node:fs';
 import { createServer, createConnection } from 'node:net';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -70,7 +70,7 @@ export type Request = { version: number } & (
   | { op: 'signal'; turn: Key; signal: 'SIGTERM' | 'SIGKILL' }
   | { op: 'leaders' | 'work'; session: string }
   | { op: 'git'; cwd: string; args: string[]; token?: string }
-  | { op: 'scratch'; active?: string[] }
+  | { op: 'scratch'; active?: string[]; session?: string }
   | { op: 'remove'; item: Removal; active?: string[] }
   | { op: 'relay-reset' }
 );
@@ -216,6 +216,7 @@ export function handler(
       })
     );
   }
+  const turnLock = join(home, 'scratch-turn.lock');
   function activePaths(foldersOnly = false) {
     const active: string[] = [];
     host.poll([]);
@@ -414,7 +415,9 @@ export function handler(
   function handle(r: Request): unknown {
     // Older runners ignore extra item fields. Require a distinct wire
     // version so they cannot execute an unchecked worktree removal.
-    if (r.op === 'remove' && 'repository' in r.item) {
+    if (r.op === 'remove' && 'session' in r.item && r.item.session) {
+      if (r.version !== 3) throw Error('session removal requires version 3');
+    } else if (r.op === 'remove' && 'repository' in r.item) {
       if (r.version !== 2) throw Error('worktree removal requires version 2');
     } else if (r.version !== 1) throw Error('runner requires version 1');
     const { blocks, bavail } = statfsSync(home);
@@ -482,8 +485,21 @@ export function handler(
         const active = runJob ? owners() : (r.active ?? owners());
         if (runJob) return runJob(home, { ...r, active });
         return r.op === 'scratch'
-          ? inspectFolders(home, active)
-          : removeFolder(home, r.item, active);
+          ? inspectFolders(home, active, undefined, undefined, r.session)
+          : removeFolder(home, r.item, active, undefined, (path, commit) =>
+              withLock(turnLock, () => {
+                if (
+                  owners().some(
+                    (one) =>
+                      one === home ||
+                      one === path ||
+                      one.startsWith(path + sep),
+                  )
+                )
+                  throw Error('scratch in use');
+                commit();
+              }),
+            );
       }
       case 'git':
         check(r.cwd);
@@ -705,7 +721,12 @@ export function handler(
         throw Error('unknown operation');
     }
   }
-  return handle;
+  // The worker may spend seconds on Git. Order only its final ownership
+  // check and rename with the daemon publishing a new turn.
+  return (request: Request) =>
+    request.op === 'start'
+      ? withLock(turnLock, () => handle(request))
+      : handle(request);
 }
 
 /** Quote a word for sh. */

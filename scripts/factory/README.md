@@ -2657,7 +2657,21 @@ If the private path is unsafe or unavailable the launcher logs a reason and pass
 Commands that coordinate across sessions resolve the installation root from the marked private child.
 
 Live sessions keep their folders between turns.
-The existing sweep can still reclaim a review after its verdict and archive, subject to all the ordinary checks for work in progress.
+The archive job lists a folder after all its sessions are archived and the review has a verdict or the issue and each associated pull request have finished.
+The next pass checks the same contents, current task and live sessions again before removing anything.
+The hourly sweep retries interrupted removals and rediscovers marked folders missing from the launch history.
+When session history has expired, the folder must remain unchanged for a full day between checks after live work has been ruled out.
+Standing roles keep their files for seven days after last use and longer while their sessions are active.
+A handover, an open file, an active turn or workspace, incomplete host evidence or unverified Git work keeps the folder.
+The installation checks its copy and every recorded runner before removal.
+The sweep extends the daily checkout guard by verifying local tips against branch and pull request history, including for sparse shallow clones.
+
+Run `crewmill status` to see what is waiting and why.
+The sweep measures up to 16 entries at low priority per pass, rotating past slow entries.
+Status shows the sampled count, the age of the oldest reading and each session folder's dated reading.
+A Mac reports private bytes and other hosts report apparent size.
+The status command reads cached values only.
+The `scratch-sweep.off` file in the project home pauses session removal.
 
 `crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root that are outside private sessions.
 A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.

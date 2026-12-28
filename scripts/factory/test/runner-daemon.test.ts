@@ -180,6 +180,30 @@ it('adopts a live turn and refuses stale starts', async () => {
     const { scratch } = again({ version: 1, op: 'scratch' }) as ReturnType<
       typeof inspectFolders
     >;
+    // The worker saw a quiet path before the turn started. Give the real
+    // handler that old snapshot. The final locked read must override it.
+    const observed = inspectFolders(
+      home,
+      [],
+      undefined,
+      scratchPath,
+      basename(scratchPath),
+    ).scratch[0]!;
+    expect(observed.keep).toBeUndefined();
+    expect(() =>
+      again({
+        version: 3,
+        op: 'remove',
+        item: {
+          path: scratchPath,
+          newest: observed.newest,
+          signature: observed.signature,
+          session: basename(scratchPath),
+        },
+        active: [],
+      }),
+    ).toThrow('scratch in use');
+    expect(existsSync(scratchPath)).toBe(true);
     expect(scratch.find((entry) => entry.path === scratchPath)?.keep).toBe(
       'a turn is running',
     );
@@ -492,6 +516,64 @@ it('reports nested checkouts and the newest change deep in scratch without follo
       newest: statSync(file).mtimeMs,
     }),
   ]);
+});
+
+it('holds a managed runner folder through ownership, checkout and final launch checks', () => {
+  const home = realpathSync(testTempDir('owned-'));
+  const session = 'session-test';
+  const path = join(home, 'scratch', session);
+  const marker = join(path, '.factory-session');
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  const evidence = () => ({
+    code: 0,
+    stdout: 'n' + process.cwd() + '\n',
+    stderr: '',
+  });
+  const entry = (name?: string) =>
+    inspectFolders(home, [], evidence, path, name).scratch[0]!;
+  expect(entry('session-other').keep).toBe('another session');
+  expect(entry(session).keep).toBe('missing session marker');
+  symlinkSync(join(home, 'missing'), marker);
+  expect(entry().keep).toBe('reserved for a session');
+  expect(entry(session).keep).toBe('reserved for a session');
+  rmSync(marker);
+  writeFileSync(marker, session);
+  expect(entry().keep).toBe('reserved for a session');
+  const old = entry(session);
+  const data = join(path, 'work');
+  writeFileSync(data, 'new');
+  expect(() => removeFolder(home, { ...old, session }, [], evidence)).toThrow(
+    'scratch changed',
+  );
+  expect(readFileSync(data, 'utf8')).toBe('new');
+  const item = { ...entry(session), session };
+  expect(item.keep).toBeUndefined();
+  expect(() =>
+    removeFolder(home, { ...item, session: '../unsafe' }, [], evidence),
+  ).toThrow('invalid scratch name');
+  expect(() =>
+    removeFolder(home, item, [], evidence, () => {
+      throw Error('scratch in use');
+    }),
+  ).toThrow('scratch in use');
+  expect(existsSync(path)).toBe(true);
+  mkdirSync(join(path, '.git'));
+  expect(entry(session).keep).toContain('configuration');
+  rmSync(join(path, '.git'), { recursive: true });
+  expect(() =>
+    removeFolder(
+      home,
+      { ...entry(session), session },
+      [],
+      evidence,
+      (_folder, commit) => {
+        renameSync(path, path + '.old');
+        mkdirSync(path, { mode: 0o700 });
+        commit();
+      },
+    ),
+  ).toThrow('replaced');
+  expect(existsSync(path)).toBe(true);
 });
 
 it('rechecks a scratch reading before removing just the chosen folder', () => {

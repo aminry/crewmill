@@ -144,7 +144,10 @@ export interface TurnHost {
   /** Git in a clone or worktree there. */
   git(cwd: string, args: readonly string[], token?: string): RunResult;
   /** A remote runner reports evidence. The installation applies its retention policy. */
-  scratchEntries?(skip?: (reason: string) => void): {
+  scratchEntries?(
+    skip?: (reason: string) => void,
+    session?: string,
+  ): {
     scratch: FolderReading[];
     worktrees: string[];
   };

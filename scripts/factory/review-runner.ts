@@ -1,3 +1,4 @@
+import { startRecorded } from './scratch-owners.ts';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -649,7 +650,8 @@ function startReview(
   const launchAgent = (): StartOutcome => {
     let agent: string | undefined;
     try {
-      agent = reviewRuntime(deps).start(
+      agent = startRecorded(
+        deps.paths.root,
         reviewSessionSpec({
           review,
           role,
@@ -660,6 +662,8 @@ function startReview(
           home: deps.paths.root,
           prompt,
         }),
+        (one) => reviewRuntime(deps).start(one),
+        deps.out,
       ).id;
     } catch (error) {
       if (!(error instanceof RuntimeError)) throw error;

@@ -258,17 +258,209 @@ export class CommitProof {
   }
 }
 
+// Sessions can write repository configuration. Read literal settings before
+// entering the checkout, even for a status check, and use a clean cwd for Git.
+function sessionSettings(folder: string, run: Runner, until: number) {
+  const dir = join(folder, '.git');
+  const stat = (file: string) =>
+    lstatSync(join(dir, file), { throwIfNoEntry: false });
+  if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory())
+    return 'linked worktree';
+  if (
+    [
+      'commondir',
+      'modules',
+      'worktrees',
+      'rebase-apply',
+      'rebase-merge',
+      'MERGE_HEAD',
+      'CHERRY_PICK_HEAD',
+      'REVERT_HEAD',
+      'index.lock',
+      'BISECT_LOG',
+      'sequencer',
+      'refs/bisect',
+      'info/grafts',
+      'objects/info/alternates',
+      'objects/info/http-alternates',
+    ].some((file) => stat(file)) ||
+    lstatSync(join(folder, '.gitmodules'), { throwIfNoEntry: false })
+  )
+    return 'unsupported checkout layout';
+  const config = stat('config');
+  if (!config?.isFile() || config.nlink !== 1 || config.size > 65536)
+    return 'untrusted repository configuration';
+
+  // Read literal values only. Git must not discover the checkout while
+  // reading its configuration or contacting the publishing server.
+  const git = (...args: string[]) => {
+    const reply = run('git', args, {
+      cwd: '/',
+      timeoutMs: Math.min(15000, Math.max(1, until - Date.now())),
+      env: {
+        PATH: process.env.PATH,
+        LC_ALL: 'C',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_ALLOW_PROTOCOL: 'https',
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_OPTIONAL_LOCKS: '0',
+        GIT_NO_LAZY_FETCH: '1',
+      },
+    });
+    return !reply.signal && reply.code === 0 ? reply.stdout.trim() : null;
+  };
+  const read = (file: string) =>
+    git(
+      'config',
+      '--no-includes',
+      '--file',
+      join(dir, file),
+      '--null',
+      '--list',
+    );
+  const layout = stat('config.worktree');
+  if (layout) {
+    if (!layout.isFile() || layout.nlink !== 1 || layout.size > 4096)
+      return 'untrusted worktree configuration';
+    const raw = read('config.worktree');
+    if (
+      !raw?.endsWith('\0') ||
+      raw
+        .slice(0, -1)
+        .split('\0')
+        .some(
+          (line) => !/^core\.sparsecheckout(cone)?\n(true|false)$/.test(line),
+        )
+    )
+      return 'untrusted worktree configuration';
+  }
+  const settings = read('config');
+  if (!settings?.endsWith('\0')) return 'untrusted repository configuration';
+  let origin = '';
+  for (const line of settings.slice(0, -1).split('\0')) {
+    const [key, value, ...extra] = line.split('\n');
+    if (!key || value === undefined || extra.length)
+      return 'untrusted repository configuration';
+    if (key === 'remote.origin.url') {
+      if (
+        origin ||
+        !/^(https:\/\/github\.com\/|git@github\.com:)[\w.-]+\/[\w.-]+$/.test(
+          value,
+        )
+      )
+        return 'unverified GitHub origin';
+      origin = value.replace('git@github.com:', 'https://github.com/');
+    } else if (
+      !/^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|sparsecheckout|sparsecheckoutcone)|extensions\.(worktreeconfig|objectformat)|remote\.origin\.(fetch|tagopt|promisor|partialclonefilter)|branch\.[^\n]+\.(remote|merge)|user\.(name|email)|commit\.gpgsign)$/.test(
+        key,
+      ) ||
+      (key === 'core.bare' && value !== 'false')
+    )
+      return 'untrusted repository configuration';
+  }
+  if (!origin) return 'unverified GitHub origin';
+  return { origin, readRemote: git };
+}
+
+export type HistoryCheck = (
+  repository: string,
+  commit: string,
+  heads: readonly string[],
+) => boolean;
+
+// The compare API reports the merge base even for a shallow client. An
+// object lookup by ID alone cannot distinguish a dangling or fork-only object.
+// Compare only to a head advertised in the immediately preceding inspection.
+export function historyProof(run: Runner, until: number): HistoryCheck {
+  const known = new Map<string, Set<string>>();
+  let left = 8;
+  return (repository, commit, heads) => {
+    if (!validRepository(repository) || !sha.test(commit)) return false;
+    const key = repository + ':' + commit;
+    for (const head of heads) {
+      if (!sha.test(head)) return false;
+      if (known.get(key)?.has(head)) return true;
+    }
+    for (const head of new Set(heads)) {
+      if (left-- <= 0 || Date.now() >= until) return false;
+      const result = run(
+        'gh',
+        [
+          'api',
+          'repos/' +
+            repository +
+            '/compare/' +
+            commit +
+            '...' +
+            head +
+            '?per_page=1',
+        ],
+        { timeoutMs: Math.min(8000, Math.max(1, until - Date.now())) },
+      );
+      if (result.code || result.signal || result.stderr) continue;
+      try {
+        const data = JSON.parse(result.stdout);
+        if (
+          data.base_commit?.sha === commit &&
+          data.merge_base_commit?.sha === commit &&
+          ['identical', 'ahead'].includes(data.status) &&
+          data.behind_by === 0
+        ) {
+          known.set(key, new Set([head]));
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
+}
+
+// Session callers use the daily checkout guard with a stronger publication
+// requirement. In particular a cached tracking ref never certifies a commit.
+export function checkoutHold(
+  folder: string,
+  run: Runner,
+  projects?: ReadonlySet<string>,
+  published?: HistoryCheck,
+  until = Date.now() + 60000,
+) {
+  try {
+    return (
+      checkoutProblem(
+        run,
+        folder,
+        folder,
+        projects ?? new Set(),
+        undefined,
+        until,
+        { published, projects },
+      ) ?? null
+    );
+  } catch {
+    return 'checkout proof unavailable';
+  }
+}
+
 export function checkoutProblem(
   run: Runner,
   directory: string,
   root: string,
   projects: ReadonlySet<string>,
-  proof: CommitProof,
+  proof: CommitProof | undefined,
   until: number,
+  seat?: {
+    projects: ReadonlySet<string> | undefined;
+    published: HistoryCheck | undefined;
+  },
 ) {
+  const settings = seat && sessionSettings(directory, run, until);
+  if (typeof settings === 'string') return settings;
   const metadata = join(directory, '.git');
   if (!lstatSync(metadata).isDirectory())
-    return 'linked or unreadable checkout';
+    return seat ? 'linked worktree' : 'linked or unreadable checkout';
   for (const path of [
     'worktrees',
     'modules',
@@ -324,6 +516,16 @@ export function checkoutProblem(
       throw new Error('git inspection failed');
     return result.stdout;
   };
+  if (seat) {
+    // A deleted index entry can still expose an executable child in HEAD.
+    for (const listing of [
+      git('ls-files', '--stage', '-z'),
+      git('ls-tree', '-r', '-z', 'HEAD'),
+    ]) {
+      if (listing.split('\0').some((line) => line.startsWith('160000 ')))
+        return 'contains a gitlink';
+    }
+  }
   if (
     git('rev-parse', '--show-toplevel', '--git-common-dir') !==
       directory + '\n.git\n' ||
@@ -332,20 +534,95 @@ export function checkoutProblem(
       2 ||
     git('ls-files', '-v', '-z')
       .split('\0')
-      .some((line) => line && !line.startsWith('H ')) ||
+      .some((line) => {
+        if (!line || line.startsWith('H ')) return false;
+        if (!seat || !line.startsWith('S ')) return true;
+        // Only a missing path in an actual sparse checkout can be skipped.
+        const file = line.slice(2);
+        return (
+          !file ||
+          file.startsWith('/') ||
+          file.split('/').includes('..') ||
+          git('config', '--bool', 'core.sparseCheckout').trim() !== 'true' ||
+          !!lstatSync(join(directory, file), { throwIfNoEntry: false })
+        );
+      }) ||
     git(
       'status',
       '--porcelain=v1',
       '-z',
       '--untracked-files=all',
       '--ignored',
-      '--ignore-submodules=none',
+      seat ? '--ignore-submodules=all' : '--ignore-submodules=none',
     )
   )
-    return 'checkout has unsaved files, stash or uncertain state';
+    return seat
+      ? 'dirty or untracked files, stash or uncertain state'
+      : 'checkout has unsaved files, stash or uncertain state';
 
   const origin = git('remote', 'get-url', 'origin').trim();
   const repo = githubRepo(origin);
+  if (seat && settings) {
+    if (!repo || (seat.projects && !seat.projects.has(repo)))
+      return 'unknown checkout origin';
+    // Include all branches, detached HEADs and reflog-only work. Start
+    // with the refs actually advertised, not those stored when cloned.
+    const advertised = settings.readRemote(
+      'ls-remote',
+      '--refs',
+      settings.origin,
+      'refs/heads/*',
+      'refs/pull/*/head',
+    );
+    if (!advertised) return 'cannot verify published commits';
+    const heads = new Set<string>();
+    for (const line of advertised.split('\n')) {
+      const [oid, ref, ...rest] = line.split('\t');
+      if (
+        !oid ||
+        !sha.test(oid) ||
+        !ref ||
+        rest.length ||
+        !/^refs\/(heads\/.+|pull\/[1-9][0-9]*\/head)$/.test(ref)
+      )
+        return 'cannot verify published commits';
+      heads.add(oid);
+    }
+    const lines = git(
+      'rev-list',
+      '--parents',
+      '--all',
+      '--reflog',
+      'HEAD',
+      '--',
+    )
+      .trim()
+      .split('\n');
+    const parents = new Set<string>();
+    const commits: string[] = [];
+    for (const line of lines) {
+      const [oid, ...ancestors] = line.split(' ');
+      if (!oid || !sha.test(oid) || !ancestors.every((one) => sha.test(one)))
+        return 'invalid commit';
+      commits.push(oid);
+      for (const parent of ancestors) parents.add(parent);
+    }
+    const tips = commits.filter((oid) => !parents.has(oid));
+    if (!tips.length || tips.length > BATCH)
+      return 'uncertain checkout history';
+    const local = commits.filter((oid) => heads.has(oid)).slice(0, BATCH);
+    for (const tip of tips) {
+      if (heads.has(tip)) continue;
+      if (
+        local.length &&
+        git('rev-list', '--max-count=1', tip, '--not', ...local, '--') === ''
+      )
+        continue;
+      if (!seat.published?.(repo, tip, [...heads])) return 'unpushed commit';
+    }
+    return;
+  }
+  if (!proof) return 'missing commit evidence';
   if (
     !(repo && projects.has(repo)) &&
     !(projects.has(origin) && origin.startsWith('/'))

@@ -1,3 +1,4 @@
+import { startRecorded } from './scratch-owners.ts';
 import { sessionSpec } from './session-scratch.ts';
 // `crewmill seat launch lead --model <route>`: start a project's first lead
 // session through the agent runtime and seat it on the roster, which replaces
@@ -338,7 +339,8 @@ export function launchLead(
     const retry = new Date(Date.parse(at) + LEAD_LAUNCH_GRACE_MS).toISOString();
     let started: string | undefined;
     try {
-      started = runtime.start(
+      started = startRecorded(
+        deps.paths.root,
         sessionSpec(
           {
             role,
@@ -365,6 +367,8 @@ export function launchLead(
           undefined,
           out,
         ),
+        (one) => runtime.start(one),
+        out,
       ).id;
     } catch (error) {
       out(

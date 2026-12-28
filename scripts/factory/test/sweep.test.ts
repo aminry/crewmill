@@ -1,3 +1,19 @@
+import { TASK_LABEL } from '../task-runner.ts';
+import { checkoutHold, historyProof } from '../sweep-checkout.ts';
+import {
+  collectFinished,
+  verifyAndRemove,
+  builderComplete,
+  inspectHosts,
+  insideRunner,
+  retired,
+  removeScratch,
+} from '../retire-scratch.ts';
+import { recoverOwners, owners, startRecorded } from '../scratch-owners.ts';
+import { withLock } from '../lock.ts';
+import { emptyState, type SubjectState } from '../fold.ts';
+import { retirementGuard } from '../sweep.ts';
+import { scratchStatus, measureScratch } from '../scratch-report.ts';
 import {
   privateScratch,
   sessionFolder,
@@ -36,7 +52,7 @@ import {
 } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { factoryPaths } from '../log.ts';
 import { realRunner, type Runner, type RunResult } from '../runner.ts';
@@ -160,32 +176,48 @@ function setup() {
   };
   const pass = (mode: SweepDeps['mode'] = 'on', change = {}) => {
     out.length = 0;
-    return sweep({
-      paths: factoryPaths({ FACTORY_HOME: home }),
-      run,
-      now: () => new Date(world.now),
-      mode,
-      checkoutLimit: 32,
-      root,
-      home: join(base, 'user-home'),
-      repo: join(base, 'repo'),
-      program,
-      roster: () => ({ g6: GATE }) as never,
-      agentsDir,
-      cwd: base,
-      uid: process.getuid!(),
-      lstat: (path) => lstatSync(path),
-      out: (line) => out.push(line),
-      ...change,
-    });
+    return sweep(inputs(mode, change));
   };
+  const inputs = (
+    mode: SweepDeps['mode'] = 'on',
+    change: Partial<SweepDeps> = {},
+  ): SweepDeps => ({
+    paths: factoryPaths({ FACTORY_HOME: home }),
+    run,
+    now: () => new Date(world.now),
+    mode,
+    checkoutLimit: 32,
+    root,
+    home: join(base, 'user-home'),
+    repo: join(base, 'repo'),
+    program,
+    roster: () => ({ g6: GATE }) as never,
+    agentsDir,
+    cwd: base,
+    uid: process.getuid!(),
+    lstat: (path) => lstatSync(path),
+    out: (line) => out.push(line),
+    ...change,
+  });
   /** The dry day, then the pass that deletes. */
   const twice = () => {
     const first = pass();
     world.now += 24 * HOUR;
     return [first, pass()];
   };
-  return { base, root, home, program, world, out, folder, pass, twice, run };
+  return {
+    base,
+    root,
+    home,
+    program,
+    world,
+    out,
+    folder,
+    pass,
+    twice,
+    run,
+    inputs,
+  };
 }
 
 /** Every path under a folder with its type, size, mtime and bytes, to show nothing moved. */
@@ -2531,4 +2563,863 @@ test('the longest short name, the test tree and the runner socket fit the macOS 
       ),
     ).toBeLessThan(104);
   }
+});
+test('a real clean checkout with a local commit, stash or untracked file stays', () => {
+  const t = setup();
+  const path = t.folder('repo');
+  const git = (...args: string[]) => {
+    const result = realRunner('git', ['-C', path, ...args]);
+    expect(result.code).toBe(0);
+    return result.stdout.trim();
+  };
+  git('init', '-q');
+  git('config', 'user.name', 'Tester');
+  git('config', 'user.email', 'test@example.invalid');
+  git('config', 'commit.gpgsign', 'false');
+  git('remote', 'add', 'origin', 'https://github.com/example/example.git');
+  git('add', 'a');
+  git('commit', '-qm', 'published');
+  const linked = join(t.root, 'linked');
+  git('worktree', 'add', '--detach', linked, 'HEAD');
+  expect(checkoutHold(linked, realRunner)).toBe('linked worktree');
+  git('worktree', 'remove', linked);
+  const bare = t.folder('session-bare', { HEAD: 'ref: refs/heads/main' });
+  mkdirSync(join(bare, 'objects'));
+  mkdirSync(join(bare, 'refs'));
+  expect(retirementGuard(t.inputs(), () => null)('session-bare')).toBe(
+    'possible bare repository',
+  );
+  const published = git('rev-parse', 'HEAD');
+  const run: Runner = (command, args, opts) =>
+    args.includes('ls-remote')
+      ? { code: 0, stdout: published + '\trefs/heads/main\n', stderr: '' }
+      : realRunner(command, args, opts);
+  expect(checkoutHold(path, run)).toBeNull();
+  git('sparse-checkout', 'init', '--cone');
+  expect(checkoutHold(path, run)).toBeNull();
+  const subtree = join(path, '.git', 'config.worktree');
+  const initial = readFileSync(subtree, 'utf8');
+  writeFileSync(subtree, initial + '\n[core]\nworktree = /\n');
+  expect(checkoutHold(path, run)).toContain('untrusted worktree');
+  writeFileSync(subtree, initial);
+  const trusted = readFileSync(join(path, '.git', 'config'), 'utf8');
+  rmSync(join(path, '.git', 'config'));
+  symlinkSync(join(t.home, 'absent'), join(path, '.git', 'config'));
+  expect(checkoutHold(path, run)).toContain('untrusted');
+  rmSync(join(path, '.git', 'config'));
+  writeFileSync(join(path, '.git', 'config'), trusted);
+  git('remote', 'set-url', 'origin', 'https://example.invalid/archive.git');
+  expect(checkoutHold(path, run)).toContain('origin');
+  git('remote', 'set-url', 'origin', 'https://github.com/example/example.git');
+  for (const key of [
+    'core.worktree',
+    'core.sshCommand',
+    'credential.helper',
+    'filter.local.clean',
+    'remote.origin.uploadpack',
+    'include.path',
+  ]) {
+    const config = join(path, '.git', 'config');
+    const clean = readFileSync(config, 'utf8');
+    git('config', key, 'unsafe');
+    const attempted: string[] = [];
+    expect(
+      checkoutHold(path, (command, args, opts) => {
+        attempted.push(args[0]!);
+        return run(command, args, opts);
+      }),
+    ).toContain('untrusted');
+    expect(attempted).toEqual(['config', 'config']);
+    writeFileSync(config, clean);
+  }
+  git('commit', '--allow-empty', '-qm', 'local');
+  expect(checkoutHold(path, run)).toBe('unpushed commit');
+  writeFileSync(join(path, 'extra'), 'save');
+  expect(checkoutHold(path, run)).toContain('untracked');
+  git('stash', 'push', '-u');
+  expect(checkoutHold(path, run)).toContain('stash');
+});
+
+function scratchCase() {
+  const t = setup();
+  const spec: SessionSpec = {
+    workspace: 'own',
+    entry: { provider: 'claude' },
+    env: { FACTORY_SCRATCH: t.root },
+    prompt: 'work',
+    role: 'builder',
+    labels: { team: 'one' },
+  };
+  const launch = (id: string, more: Partial<SessionSpec> = {}) =>
+    startRecorded(
+      t.home,
+      privateSpec({ ...spec, ...more }, '1', (line) => t.out.push(line)),
+      () => ({ id }),
+      (line) => t.out.push(line),
+    );
+  launch('first');
+  const row = owners(t.home)[0]!;
+  const path = join(t.root, row.name);
+  return { ...t, launch, row, path, spec, marker: join(path, SESSION_MARKER) };
+}
+test('an earlier slot can still have an open pull request after takeover', () => {
+  const t = scratchCase();
+  t.launch('second', { role: 'replacement' });
+  const row = owners(t.home)[0]!;
+  expect(row.roles).toEqual(['builder', 'replacement']);
+  const state = emptyState();
+  const task = {
+    kind: 'issue',
+    id: '1',
+    state: 'open',
+    fields: {},
+  } as SubjectState;
+  state.subjects['issue:1'] = task;
+  expect(builderComplete(row, state)).toBe(false);
+  task.state = 'closed';
+  const pr = {
+    kind: 'pr',
+    id: '2',
+    role: 'builder',
+    fields: { owner: 'first' },
+    state: 'open',
+  } as unknown as SubjectState;
+  state.subjects['pr:2'] = pr;
+  expect(builderComplete(row, state)).toBe(false);
+  pr.state = 'landed';
+  expect(builderComplete(row, state)).toBe(true);
+  pr.state = 'closed';
+  expect(builderComplete(row, state)).toBe(true);
+});
+
+test('every runner and the installation must agree before any removal', () => {
+  const t = scratchCase();
+  const row = { ...t.row, hosts: ['alpha', 'beta'] };
+  const removed: string[] = [];
+  let busy = true;
+  let workdir = '';
+  const evidence = {
+    owned: (path: string) =>
+      insideRunner(workdir, path) ? 'live workspace' : null,
+    connect: (name: string) => ({
+      scratch: '/runner/scratch',
+      scratchEntries: () => ({
+        scratch: [
+          {
+            path: join('/runner/scratch', row.name),
+            newest: 1,
+            signature: 'a'.repeat(64),
+            ...(name === 'beta' && busy ? { keep: 'busy' } : {}),
+          },
+        ],
+        worktrees: [],
+      }),
+      remove: () => {
+        removed.push(name);
+      },
+    }),
+  } as unknown as Parameters<typeof inspectHosts>[1];
+  function check() {
+    const actions = inspectHosts(row, evidence);
+    if (typeof actions === 'string') return actions;
+    for (const act of actions) act();
+    return null;
+  }
+  expect(removeScratch(row, () => null, check)).toBe('busy');
+  expect(removed).toEqual([]);
+  busy = false;
+  workdir = join('/runner/scratch', row.name, 'sub');
+  expect(removeScratch(row, () => null, check)).toBe('live workspace');
+  workdir = '';
+  expect(removeScratch(row, () => 'local evidence missing', check)).toBe(
+    'local evidence missing',
+  );
+  expect(removed).toEqual([]);
+  expect(removeScratch(row, () => null, check)).toBeNull();
+  expect(removed).toEqual(['alpha', 'beta']);
+  expect(existsSync(t.path)).toBe(false);
+});
+
+test('a working session or an incomplete list holds cleanup on archive retry', () => {
+  const t = scratchCase();
+  const deps = t.inputs();
+  deps.runtime = {
+    list: () => [{ id: 'first', status: 'closed' }],
+    inspect: () => {
+      throw Error('daemon unavailable');
+    },
+  } as unknown as SweepDeps['runtime'];
+  collectFinished(deps, 'builder', () => true);
+  expect(owners(t.home)[0]!.waiting).toContain('inspection');
+  expect(existsSync(t.path)).toBe(true);
+  deps.runtime = {
+    list: ({ includeArchived }: { includeArchived?: boolean }) =>
+      includeArchived
+        ? [{ id: 'first', status: 'closed', archivedAt: 'now' }]
+        : [{ id: LIVE, status: 'idle' }],
+  } as SweepDeps['runtime'];
+  t.world.spoiled.ps = { code: 1 };
+  collectFinished(deps, 'builder', () => true);
+  expect(owners(t.home)[0]!.waiting).toContain('process');
+  expect(existsSync(t.path)).toBe(true);
+});
+
+test('a gitlink cannot run a nested filter through status on the installation', () => {
+  const t = setup();
+  const path = t.folder('parent');
+  const git = (...args: string[]) => {
+    const result = realRunner('git', ['-C', path, ...args]);
+    expect(result.code).toBe(0);
+    return result.stdout.trim();
+  };
+  git('init', '-q');
+  git('config', 'user.name', 'Tester');
+  git('config', 'user.email', 'test@example.invalid');
+  git('config', 'commit.gpgsign', 'false');
+  git('remote', 'add', 'origin', 'https://github.com/example/example.git');
+  git('add', 'a');
+  git('commit', '-qm', 'public');
+  const nested = join(path, 'child');
+  mkdirSync(nested);
+  const gitIn = (...args: string[]) => git('-C', nested, ...args);
+  gitIn('init', '-q');
+  gitIn('config', 'user.name', 'Tester');
+  gitIn('config', 'user.email', 'test@example.invalid');
+  gitIn('config', 'commit.gpgsign', 'false');
+  writeFileSync(join(nested, 'data'), 'clean');
+  gitIn('add', 'data');
+  gitIn('commit', '-qm', 'child');
+  git(
+    'update-index',
+    '--add',
+    '--cacheinfo',
+    '160000,' + gitIn('rev-parse', 'HEAD') + ',child',
+  );
+  writeFileSync(join(nested, '.gitattributes'), 'data filter=private\n');
+  gitIn('config', 'filter.private.clean', 'touch ran-filter && cat');
+  writeFileSync(join(nested, 'data'), 'changed input for the child filter');
+  expect(existsSync(join(path, '.gitmodules'))).toBe(false);
+  expect(existsSync(join(path, '.git', 'modules'))).toBe(false);
+  expect(checkoutHold(path, realRunner)).toBe('contains a gitlink');
+  expect(existsSync(join(nested, 'ran-filter'))).toBe(false);
+  // HEAD alone also retains a gitlink after its staged removal.
+  git('commit', '-qm', 'embedded checkout');
+  git('update-index', '--force-remove', 'child');
+  expect(checkoutHold(path, realRunner)).toBe('contains a gitlink');
+  expect(existsSync(join(nested, 'ran-filter'))).toBe(false);
+});
+
+function archivedCase() {
+  const t = scratchCase();
+  const deps = t.inputs();
+  deps.runtime = {
+    list: ({ includeArchived }: { includeArchived?: boolean }) => [
+      { id: LIVE, status: 'idle', cwd: t.program },
+      ...(includeArchived
+        ? owners(t.home).flatMap((row) =>
+            row.sessions.map((id) => ({
+              id,
+              status: 'closed',
+              archivedAt: 'now',
+            })),
+          )
+        : []),
+    ],
+  } as SweepDeps['runtime'];
+  return { ...t, deps };
+}
+
+test('crash after local removal with an unrelated live session resumes both kinds of cleanup', () => {
+  const t = archivedCase();
+  rmSync(t.path, { recursive: true });
+  expect(verifyAndRemove(t.deps, t.row, () => true)).toBeNull();
+  const owned = { ...t.row, hosts: ['distant'] };
+  const remotePath = join('/runner/scratch', owned.name);
+  let live = true;
+  let present = true;
+  const hosts = () =>
+    ({
+      owned: () => (live ? 'workspace in use' : null),
+      connect: () => ({
+        scratch: '/runner/scratch',
+        scratchEntries: () => ({
+          scratch: present
+            ? [{ path: remotePath, newest: 1, signature: 'a'.repeat(64) }]
+            : [],
+          worktrees: [],
+        }),
+        remove: () => {
+          present = false;
+        },
+      }),
+    }) as unknown as ReturnType<
+      typeof import('../retire-scratch.ts').hostEvidence
+    >;
+  expect(verifyAndRemove(t.deps, owned, () => true, hosts)).toBe(
+    'workspace in use',
+  );
+  expect(present).toBe(true);
+  live = false;
+  expect(verifyAndRemove(t.deps, owned, () => true, hosts)).toBeNull();
+  expect(present).toBe(false);
+  expect(verifyAndRemove(t.deps, owned, () => true, hosts)).toBeNull();
+  collectFinished(t.deps, 'builder', () => true);
+  expect(owners(t.home)[0]?.waiting).toBe('listed for recheck');
+  collectFinished(t.deps, 'builder', () => true);
+  expect(owners(t.home)).toEqual([]);
+});
+
+test('one busy retirement cannot block the next task', () => {
+  const t = archivedCase();
+  t.launch('second', { labels: { team: 'other' } });
+  const [busy, ready] = owners(t.home);
+  collectFinished(t.deps, 'builder', () => true);
+  withLock(join(t.home, busy!.name + '.retire.lock'), () => {
+    collectFinished(t.deps, 'builder', () => true);
+    expect(existsSync(join(t.root, busy!.name))).toBe(true);
+    expect(existsSync(join(t.root, ready!.name))).toBe(false);
+  });
+});
+
+test('rechecks a stable listing after a replacement and retries open files without waiting on another task', () => {
+  const t = archivedCase();
+  const other = privateSpec(t.spec, '2', () => {});
+  startRecorded(
+    t.home,
+    other,
+    () => ({ id: 'peer' }),
+    () => {},
+  );
+  const first = t.path,
+    second = other.env!.FACTORY_SCRATCH!;
+  const pass = () => collectFinished(t.deps, 'builder', () => true);
+  pass();
+  expect(existsSync(first)).toBe(true);
+  expect(existsSync(second)).toBe(true);
+  t.launch('replacement', { role: 'new-builder' });
+  expect(owners(t.home).find((row) => row.issue === '1')?.sessions).toEqual([
+    'first',
+    'replacement',
+  ]);
+  pass();
+  expect(existsSync(first)).toBe(true);
+  expect(existsSync(second)).toBe(false);
+  const note = join(first, 'notes');
+  writeFileSync(note, 'keep');
+  t.world.open.push(note);
+  pass();
+  expect(owners(t.home)[0]!.waiting).toContain('process');
+  expect(readFileSync(note, 'utf8')).toBe('keep');
+  t.world.open.length = 0;
+  pass();
+  expect(existsSync(first)).toBe(true);
+  pass();
+  expect(existsSync(first)).toBe(false);
+});
+
+test('a replacement, an invalid marker and a busy launch path keep the original work', () => {
+  const t = scratchCase();
+  chmodSync(t.path, 0o755);
+  expect(removeScratch(t.row, () => null)).toBe('ownership changed');
+  chmodSync(t.path, 0o700);
+  rmSync(t.marker);
+  symlinkSync(join(t.base, 'missing'), t.marker);
+  expect(installationScratch(t.path)).toBe(t.path);
+  expect(removeScratch(t.row, () => null)).toBe('ownership changed');
+  rmSync(t.marker);
+  rmSync(t.path, { recursive: true });
+  t.launch('new');
+  const existing = owners(t.home)[0]!;
+  withLock(join(t.root, '.' + existing.name + '.retire.lock'), () => {
+    const fallback = privateSpec(t.spec, '1', () => {});
+    expect(fallback.env!.FACTORY_SCRATCH).toBe(t.root);
+  });
+  expect(
+    removeScratch(existing, () => {
+      renameSync(t.path, t.path + '-old');
+      mkdirSync(t.path, { mode: 0o700 });
+      return null;
+    }),
+  ).toBe('folder changed');
+  expect(existsSync(t.path)).toBe(true);
+});
+
+test('status reads a dated measurement from the sweep while inside a private session', () => {
+  const t = scratchCase();
+  const previous = process.env.FACTORY_SCRATCH;
+  const now = new Date(t.world.now);
+  try {
+    process.env.FACTORY_SCRATCH = t.path;
+    expect(scratchStatus(t.home).join(' ')).toContain(
+      'awaiting first measurement',
+    );
+    writeFileSync(join(t.path, 'notes'), Buffer.alloc(1024 * 1024, 42));
+    for (let i = 0; i < 3; i++) measureScratch(t.home, t.root, now, 1);
+    const status = scratchStatus(t.home, new Date(t.world.now + 120000)).join(
+      ' ',
+    );
+    expect(status).toContain('2 min ago');
+    expect(status).toContain(t.row.name);
+    expect(status).toContain('1.0 MiB');
+    rmSync(join(t.root, MARKER));
+    measureScratch(t.home, t.root);
+    expect(scratchStatus(t.home, now).join(' ')).toContain('1.0 MiB');
+  } finally {
+    if (previous === undefined) delete process.env.FACTORY_SCRATCH;
+    else process.env.FACTORY_SCRATCH = previous;
+  }
+});
+
+test.each(['full', 'review'])(
+  'checks the history of a %s clone after main and a pull move',
+  (kind) => {
+    const t = setup();
+    const source = t.folder('published');
+    const path = join(t.root, 'source');
+    const git = (cwd: string, ...args: string[]) => {
+      const result = realRunner('git', ['-C', cwd, ...args]);
+      expect(result.code, result.stderr).toBe(0);
+      return result.stdout.trim();
+    };
+    git(source, 'init', '-qb', 'main');
+    git(source, 'config', 'user.name', 'Example');
+    git(source, 'config', 'user.email', 'author@example.invalid');
+    git(source, 'config', 'commit.gpgsign', 'false');
+    git(source, 'config', 'uploadpack.allowFilter', 'true');
+    mkdirSync(join(source, 'src'));
+    writeFileSync(join(source, 'src', 'tracked'), 'initial');
+    git(source, 'add', '.');
+    git(source, 'commit', '-qm', 'published');
+    const before = git(source, 'rev-parse', 'HEAD');
+    const url = 'https://github.com/example/example.git';
+    const args =
+      kind === 'review'
+        ? [
+            '--filter=blob:none',
+            '--sparse',
+            '--depth=1',
+            '--single-branch',
+            '--no-tags',
+          ]
+        : [];
+    git(t.root, 'clone', ...args, 'file://' + source, path);
+    if (kind === 'review') {
+      expect(git(path, 'rev-parse', '--is-shallow-repository')).toBe('true');
+      expect(existsSync(join(path, 'src', 'tracked'))).toBe(false);
+    }
+    git(path, 'remote', 'set-url', 'origin', url);
+    git(source, 'commit', '--allow-empty', '-qm', 'next');
+    const tip = git(source, 'rev-parse', 'HEAD');
+    const run: Runner = (cmd, args, options) => {
+      if (args.includes('ls-remote'))
+        return realRunner('git', [
+          'ls-remote',
+          '--refs',
+          'file://' + source,
+          'refs/heads/*',
+          'refs/pull/*/head',
+        ]);
+      if (cmd === 'gh') {
+        expect(args[1]).toContain('/compare/' + before + '...' + tip);
+        const common = git(source, 'merge-base', before, tip);
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            base_commit: { sha: before },
+            merge_base_commit: { sha: common },
+            status: 'ahead',
+            behind_by: 0,
+          }),
+          stderr: '',
+        };
+      }
+      return realRunner(cmd, args, options);
+    };
+    const inspect = () =>
+      checkoutHold(
+        path,
+        run,
+        new Set(['example/example']),
+        historyProof(run, Date.now() + 10000),
+      );
+    expect(inspect()).toBeNull();
+    git(source, 'branch', '-m', 'published-pr');
+    git(source, 'push', '.', tip + ':refs/pull/23/head');
+    git(source, 'switch', '--orphan', 'main');
+    git(source, 'commit', '--allow-empty', '-qm', 'other');
+    git(source, 'branch', '-D', 'published-pr');
+    const pulls: Runner = (cmd, argv, opts) =>
+      cmd === 'gh' && !argv[1]?.includes('...' + tip)
+        ? { code: 1, stdout: '', stderr: 'incomparable' }
+        : run(cmd, argv, opts);
+    expect(
+      checkoutHold(
+        path,
+        pulls,
+        undefined,
+        historyProof(pulls, Date.now() + 10000),
+      ),
+    ).toBeNull();
+    expect(checkoutHold(path, run, undefined, () => false)).toBe(
+      'unpushed commit',
+    );
+  },
+);
+
+test('an old issue without history ages out only with two quiet readings and no live owner', () => {
+  const t = archivedCase();
+  const state = emptyState();
+  const pass = () =>
+    collectFinished(t.deps, 'builder', (row) => builderComplete(row, state));
+  pass();
+  expect(existsSync(t.path)).toBe(true);
+  t.world.now += 23 * HOUR;
+  pass();
+  expect(owners(t.home)[0]!.waiting).toContain('quiet');
+  t.world.now += HOUR;
+  t.deps.runtime = {
+    list: () => [
+      { id: 'resumed', status: 'running', labels: { [TASK_LABEL]: '1' } },
+    ],
+  } as unknown as SweepDeps['runtime'];
+  pass();
+  expect(existsSync(t.path)).toBe(true);
+  t.deps.runtime = { list: () => [] } as unknown as SweepDeps['runtime'];
+  pass();
+  expect(existsSync(t.path)).toBe(true);
+  t.world.now += 24 * HOUR;
+  pass();
+  expect(existsSync(t.path)).toBe(false);
+});
+
+test('a live standing role holds its work beyond a week and a quiet retired role releases it', () => {
+  const t = archivedCase();
+  const seat = privateSpec({ ...t.spec, role: 'lead' }, undefined, () => {});
+  startRecorded(
+    t.home,
+    seat,
+    () => ({ id: 'operator' }),
+    () => {},
+  );
+  const path = seat.env!.FACTORY_SCRATCH!;
+  const pass = () => collectFinished(t.deps, 'standing', () => true);
+  pass();
+  expect(owners(t.home).find((one) => one.role === 'lead')!.waiting).toContain(
+    'seven days',
+  );
+  t.world.now += 8 * 24 * HOUR;
+  const original = t.deps.runtime;
+  t.deps.runtime = {
+    list: () => [{ id: 'operator', status: 'idle', labels: { role: 'lead' } }],
+  } as unknown as SweepDeps['runtime'];
+  pass();
+  expect(existsSync(path)).toBe(true);
+  t.deps.runtime = original;
+  pass();
+  expect(existsSync(path)).toBe(true);
+  pass();
+  expect(existsSync(path)).toBe(false);
+  expect(existsSync(t.path)).toBe(true);
+});
+
+test('a process using an alias, an active handover, a revived task or an edit during the final check prevents removal', () => {
+  const t = archivedCase();
+  const alias = join(t.base, 'alias');
+  symlinkSync(t.path, alias);
+  expect(
+    retired(t.row, [
+      { id: 'first', status: 'closed', archivedAt: 'now' },
+      { id: 'neighbor', status: 'idle', cwd: alias },
+    ]),
+  ).toBe(false);
+  const note = join(t.program, 'handover', 'builder.md');
+  writeFileSync(note, 'Still need ' + t.row.name);
+  expect(verifyAndRemove(t.deps, t.row, () => true)).toContain('handover');
+  rmSync(note);
+  let count = 0;
+  expect(verifyAndRemove(t.deps, t.row, () => ++count < 2)).toContain(
+    'reopened',
+  );
+  const keep = join(t.path, 'late');
+  const changed = verifyAndRemove(
+    t.deps,
+    t.row,
+    () => true,
+    undefined,
+    () => {
+      writeFileSync(keep, 'keep');
+      return null;
+    },
+  );
+  expect(changed).toContain('changed');
+  expect(readFileSync(keep, 'utf8')).toBe('keep');
+});
+
+test('archival evidence must cover every replacement, and the first pass only lists', () => {
+  const t = archivedCase();
+  t.launch('replacement');
+  const row = owners(t.home)[0]!;
+  const earlier = { id: 'first', status: 'closed', archivedAt: 'now' };
+  const replacement = {
+    id: 'replacement',
+    status: 'closed',
+    archivedAt: 'now',
+  };
+  expect(retired(row, [earlier])).toBe(false);
+  expect(retired(row, [earlier, replacement])).toBe(true);
+  expect(
+    retired(row, [
+      earlier,
+      replacement,
+      { id: 'another', status: 'idle', cwd: join(t.path, 'session') },
+    ]),
+  ).toBe(false);
+  collectFinished(t.deps, 'builder', () => true);
+  expect(existsSync(t.path)).toBe(true);
+  collectFinished(t.deps, 'builder', () => true);
+  expect(existsSync(t.path)).toBe(false);
+});
+
+test('a stopped deletion never resumes at a new launch path', () => {
+  const t = archivedCase();
+  const quarantine = join(
+    t.root,
+    '.retired-' + t.row.name + '-' + t.row.inode.replace(':', '-'),
+  );
+  renameSync(t.path, quarantine);
+  rmSync(join(quarantine, SESSION_MARKER));
+  expect(verifyAndRemove(t.deps, t.row, () => true)).toBeNull();
+  expect(existsSync(quarantine)).toBe(false);
+  t.launch('resumed');
+  expect(installationScratch(t.path)).toBe(t.root);
+  expect(verifyAndRemove(t.deps, t.row, () => true)).toBe('ownership changed');
+  expect(existsSync(t.path)).toBe(true);
+});
+
+test('a lost reply leaves no launch gate and a missing history file is rebuilt from project markers', () => {
+  const t = scratchCase();
+  const seat = privateSpec(
+    { ...t.spec, labels: { team: 'one' } },
+    '7',
+    () => {},
+  );
+  const path = seat.env!.FACTORY_SCRATCH!;
+  let starts = 0;
+  expect(() =>
+    startRecorded(
+      t.home,
+      seat,
+      () => {
+        starts++;
+        throw Error('lost reply');
+      },
+      () => {},
+    ),
+  ).toThrow('lost reply');
+  expect(starts).toBe(1);
+  expect(owners(t.home).find((row) => row.issue === '7')?.fallback).toBe(true);
+  const newcomer = privateSpec(t.spec, '7', () => {});
+  expect(newcomer.env!.FACTORY_SCRATCH).toBe(path);
+  startRecorded(
+    t.home,
+    newcomer,
+    () => ({ id: 'recognized' }),
+    () => {},
+  );
+  expect(owners(t.home).find((row) => row.issue === '7')?.sessions).toEqual([
+    'recognized',
+  ]);
+  const file = join(t.home, 'session-scratch', basename(path) + '.json');
+  rmSync(file);
+  const foreign = privateSpec(
+    { ...t.spec, labels: { team: 'other' } },
+    '7',
+    () => {},
+  );
+  recoverOwners(t.home, t.root, 'one', () => {});
+  const rows = owners(t.home);
+  expect(rows.map((row) => row.name)).toContain(basename(path));
+  expect(rows.map((row) => row.name)).not.toContain(
+    basename(foreign.env!.FACTORY_SCRATCH!),
+  );
+  expect(rows.find((row) => row.issue === '7')!.fallback).toBe(true);
+  expect(existsSync(foreign.env!.FACTORY_SCRATCH!)).toBe(true);
+});
+test('a runner replacement after the listing and a second unavailable runner keep both halves', () => {
+  const t = scratchCase();
+  const row = { ...t.row, hosts: ['first-host', 'second-host'] };
+  const removed: string[] = [];
+  const host = {
+    owned: () => null,
+    connect: (name: string) => ({
+      scratch: '/runner/scratch',
+      scratchEntries: () => ({
+        scratch: [
+          {
+            path: join('/runner/scratch', row.name),
+            newest: 1,
+            ...(name === 'second-host' ? {} : { signature: 'a'.repeat(64) }),
+          },
+        ],
+        worktrees: [],
+      }),
+      remove: () => removed.push(name),
+    }),
+  } as unknown as Parameters<typeof inspectHosts>[1];
+  expect(inspectHosts(row, host)).toContain('identity');
+  expect(removed).toEqual([]);
+  expect(existsSync(t.path)).toBe(true);
+});
+
+test('concurrent archive passes share one listing and never act twice on the same candidate', () => {
+  const t = archivedCase();
+  const pass = () => collectFinished(t.deps, 'builder', () => true);
+  let started = false;
+  const before = t.deps.run;
+  t.deps.run = (command, args, opts) => {
+    if (command === 'ps' && !started) {
+      started = true;
+      pass();
+    }
+    return before(command, args, opts);
+  };
+  pass();
+  expect(started).toBe(true);
+  expect(existsSync(t.path)).toBe(true);
+  pass();
+  pass();
+  expect(existsSync(t.path)).toBe(false);
+  expect(
+    t.out.filter((line) => line.includes('removed after recheck')),
+  ).toHaveLength(1);
+});
+
+test('a broken record holds only its own session while the other archive advances', () => {
+  const t = archivedCase();
+  const second = privateSpec(t.spec, '2', () => {});
+  startRecorded(
+    t.home,
+    second,
+    () => ({ id: 'second' }),
+    () => {},
+  );
+  // Archive evidence comes from the runtime, independently of the broken index.
+  t.deps.runtime = {
+    list: ({ includeArchived }: { includeArchived?: boolean }) =>
+      includeArchived
+        ? ['first', 'second'].map((id) => ({
+            id,
+            status: 'closed',
+            archivedAt: 'now',
+          }))
+        : [{ id: LIVE, status: 'idle', cwd: t.program }],
+  } as SweepDeps['runtime'];
+  writeFileSync(join(t.home, 'session-scratch', t.row.name + '.json'), '{');
+  collectFinished(t.deps, 'builder', () => true);
+  collectFinished(t.deps, 'builder', () => true);
+  expect(t.out.join(' ')).toContain('unreadable history');
+  expect(existsSync(t.path)).toBe(true);
+  expect(existsSync(second.env!.FACTORY_SCRATCH!)).toBe(false);
+});
+
+test('a new start during the last archive check never sees a removed folder', () => {
+  const t = archivedCase();
+  const pass = () => collectFinished(t.deps, 'builder', () => true);
+  pass();
+  let starts = 0;
+  const before = t.deps.run;
+  let runCount = 0;
+  t.deps.run = (cmd, args, opts) => {
+    if (cmd === 'ps' && ++runCount === 2) {
+      withLock(join(t.home, 'session-scratch.lock'), () => {}, {
+        timeoutMs: 1,
+      });
+      t.launch('late-start');
+      starts++;
+    }
+    return before(cmd, args, opts);
+  };
+  pass();
+  expect(starts).toBe(1);
+  expect(owners(t.home)[0]?.sessions).toContain('late-start');
+  expect(existsSync(t.path)).toBe(true);
+});
+test('an abandoned archive lock survives a pause without excluding the next launch', () => {
+  const t = archivedCase();
+  const lock = join(t.home, t.row.name + '.retire.lock');
+  mkdirSync(lock, { mode: 0o700 });
+  writeFileSync(
+    join(lock, 'owner'),
+    JSON.stringify({ pid: 2147483646, start: 'gone' }),
+  );
+  writeFileSync(join(t.home, 'scratch-sweep.off'), 'hold');
+  collectFinished(t.deps, 'builder', () => true);
+  expect(existsSync(t.path)).toBe(true);
+  t.launch('resumed');
+  expect(owners(t.home)[0]?.sessions).toEqual(['first', 'resumed']);
+  expect(owners(t.home)[0]?.name).toBe(t.row.name);
+  rmSync(join(t.home, 'scratch-sweep.off'));
+  collectFinished(t.deps, 'builder', () => true);
+  expect(existsSync(t.path)).toBe(true);
+  collectFinished(t.deps, 'builder', () => true);
+  expect(existsSync(t.path)).toBe(false);
+});
+
+test('an interrupted launch cannot delete a task while its nested checkout still has private work', () => {
+  const t = archivedCase();
+  const dir = join(t.path, 'review');
+  mkdirSync(dir);
+  const git = (...args: string[]) => {
+    const reply = realRunner('git', ['-C', dir, ...args]);
+    expect(reply.code, reply.stderr).toBe(0);
+    return reply.stdout.trim();
+  };
+  git('init', '-q');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'author@example.invalid');
+  git('config', 'commit.gpgsign', 'false');
+  git('remote', 'add', 'origin', 'https://github.com/' + PRODUCT_REPO + '.git');
+  writeFileSync(join(dir, 'file'), 'saved');
+  git('add', '.');
+  git('commit', '-qm', 'published');
+  const published = git('rev-parse', 'HEAD');
+  git('commit', '--allow-empty', '-qm', 'personal');
+  const original = t.deps.run;
+  const calls: string[] = [];
+  t.deps.run = (command, args, options) => {
+    if (command === 'git' && args.includes('ls-remote')) {
+      calls.push('refs');
+      return { code: 0, stdout: published + '\trefs/heads/main\n', stderr: '' };
+    }
+    if (command === 'git' && args[1] !== t.deps.repo)
+      return realRunner(command, args, options);
+    if (command === 'gh') return { code: 1, stdout: '', stderr: 'uncertain' };
+    return original(command, args, options);
+  };
+  const pass = () => collectFinished(t.deps, 'builder', () => true);
+  pass();
+  pass();
+  expect(calls.length).toBeGreaterThan(0);
+  expect(existsSync(dir)).toBe(true);
+  expect(owners(t.home)[0]?.waiting).toContain('unpushed');
+  const saved = process.env.FACTORY_SCRATCH;
+  try {
+    process.env.FACTORY_SCRATCH = t.path;
+    expect(scratchStatus(t.home).join(' ')).toContain(
+      t.row.name + ' builder #1: unpushed commit',
+    );
+  } finally {
+    if (saved === undefined) delete process.env.FACTORY_SCRATCH;
+    else process.env.FACTORY_SCRATCH = saved;
+  }
+  const live = git('rev-parse', 'HEAD');
+  const inspect = t.deps.run;
+  t.deps.run = (cmd, args, opts) =>
+    args.includes('ls-remote')
+      ? { code: 0, stdout: live + '\trefs/heads/main\n', stderr: '' }
+      : inspect(cmd, args, opts);
+  pass();
+  expect(existsSync(dir)).toBe(true);
+  pass();
+  expect(existsSync(dir)).toBe(false);
 });

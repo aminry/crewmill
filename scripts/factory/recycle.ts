@@ -1,3 +1,4 @@
+import { startRecorded } from './scratch-owners.ts';
 import { sessionSpec as privateSpec } from './session-scratch.ts';
 import { gitEnvironment } from './project-bootstrap.ts';
 import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
@@ -2508,8 +2509,11 @@ function launch(
 ): string | false | null {
   let started;
   try {
-    started = runtimeOf(deps).start(
+    started = startRecorded(
+      deps.paths.root,
       privateSpec(spec, spec.labels?.[TASK_LABEL], deps.out),
+      (one) => runtimeOf(deps).start(one),
+      deps.out,
     );
   } catch (error) {
     if (!(error instanceof RuntimeError)) throw error;

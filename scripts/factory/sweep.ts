@@ -197,7 +197,7 @@ function handoverText(folder: string, optional = false) {
   return text;
 }
 
-function gather(deps: SweepDeps): Evidence | string {
+function gather(deps: SweepDeps, retiring = false): Evidence | string {
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
@@ -211,7 +211,7 @@ function gather(deps: SweepDeps): Evidence | string {
     return 'the session list could not be read';
   }
   // An empty list is a wrong answer here: this job runs among live sessions.
-  if (!agents.length) return 'the session list could not be read';
+  if (!agents.length && !retiring) return 'the session list could not be read';
   const roster = deps.roster();
   if (!roster) return 'the roster could not be read';
   const running = agents.filter((one) => one.status !== 'closed');
@@ -276,6 +276,7 @@ function judge(
   inspect?: (directory: string) => string | undefined,
   notes = false,
   until = Date.now() + 60_000,
+  retiring = false,
 ): Tree {
   if (evidence.ids.some((id) => name.toLowerCase().includes(id)))
     return { keep: 'a live session’s ID is in its name' };
@@ -289,7 +290,7 @@ function judge(
     return { keep: 'holds a registered git worktree' };
   if (names(evidence.handovers, name))
     return { keep: 'a current handover names it' };
-  const cutoff = deps.now().getTime() - UNCHANGED_MS;
+  const cutoff = retiring ? Infinity : deps.now().getTime() - UNCHANGED_MS;
   if (root !== deps.root && inspect) {
     if (!abandonedProject(path, deps.uid, cutoff))
       return { keep: 'contract run active or its ownership unproved' };
@@ -314,7 +315,7 @@ function judge(
   const tree = walk(deps, root, path, cutoff, inspect, notes, until);
   // Inspect nested checkouts before deciding. Only the archived review
   // evidence that already allows loose notes also releases its marker.
-  if ('keep' in tree) return tree;
+  if (retiring || 'keep' in tree) return tree;
   try {
     if (
       root === deps.root &&
@@ -373,6 +374,45 @@ function free(deps: SweepDeps, root: string): number | null {
   const row = result.stdout.trim().split('\n').at(-1)?.split(/\s+/);
   const blocks = Number(row?.[3]);
   return result.code === 0 && Number.isFinite(blocks) ? blocks * 1024 : null;
+}
+
+export function checkoutProjects(deps: SweepDeps) {
+  const projects = new Set(
+    [
+      FACTORY.repo,
+      PRODUCT_REPO,
+      ...(deps.projects ?? []).map((one) => one.repo),
+    ].map((repo) => repo.toLowerCase()),
+  );
+  for (const repo of [deps.repo, ...(deps.protectedRepos ?? [])])
+    projects.add(repo);
+
+  return projects;
+}
+export function retirementGuard(
+  deps: SweepDeps,
+  checkout: (path: string) => string | null,
+) {
+  const fault = rootFault(deps.root, rootCheck(deps));
+  const evidence = fault ?? gather(deps, true);
+  return (name: string) => {
+    if (typeof evidence === 'string') return evidence;
+    const path = join(deps.root, name);
+    const reason = beforeDelete(deps, path, deps.root, true);
+    if (reason) return reason;
+    const tree = judge(
+      deps,
+      evidence,
+      { root: deps.root, path, name },
+      (dir) => checkout(dir) ?? undefined,
+      true,
+      Date.now() + 60_000,
+      true,
+    );
+    return 'keep' in tree
+      ? tree.keep
+      : beforeDelete(deps, path, deps.root, true);
+  };
 }
 
 export function sweep(deps: SweepDeps): SweepResult {
@@ -459,16 +499,7 @@ export function sweep(deps: SweepDeps): SweepResult {
     join(deps.paths.root, 'scratch-sweep-commits.json'),
     now.getTime(),
   );
-  const projects = new Set(
-    [
-      FACTORY.repo,
-      PRODUCT_REPO,
-      ...(deps.projects ?? []).map((one) => one.repo),
-    ].map((repo) => repo.toLowerCase()),
-  );
-  for (const repo of [deps.repo, ...(deps.protectedRepos ?? [])])
-    projects.add(repo);
-
+  const projects = checkoutProjects(deps);
   const readReviews = () =>
     sweepReviews(
       new Set([deps.paths.root, ...(deps.projects ?? []).map((p) => p.home)]),

@@ -8,6 +8,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { withLock } from './lock.ts';
 import { join } from 'node:path';
 import {
   markedSession,
@@ -68,7 +69,22 @@ export function privateScratch(
   const path = join(root, name);
   try {
     const marker = JSON.stringify({ ...owner, name });
-    prepareSession(path, marker);
+    // A refusal must not even change the parent directory's timestamp.
+    // Only an existing, valid child could be on a removal list. An empty
+    // directory has no marker and cannot pass the final ownership check.
+    const found = lstatSync(path, { throwIfNoEntry: false });
+    if (
+      found?.isDirectory() &&
+      (found.mode & 0o777) === 0o700 &&
+      markedSession(path) &&
+      readFileSync(join(path, SESSION_MARKER), 'utf8') === marker
+    )
+      withLock(
+        join(root, '.' + name + '.retire.lock'),
+        () => prepareSession(path, marker),
+        { timeoutMs: 0 },
+      );
+    else prepareSession(path, marker);
     return path;
   } catch (error) {
     const reason =

@@ -463,8 +463,12 @@ export function sshHost(
         stderr: answer.stderr,
       };
     },
-    scratchEntries(skip) {
-      const reply = call({ version: 1, op: 'scratch' });
+    scratchEntries(skip, session) {
+      const reply = call({
+        version: 1,
+        op: 'scratch',
+        ...(session ? { session } : {}),
+      });
       if (
         !object(reply) ||
         !Array.isArray(reply.scratch) ||
@@ -484,6 +488,10 @@ export function sshHost(
           scratch.push({
             path: entry.path as string,
             newest: entry.newest,
+            ...(typeof entry.signature === 'string' &&
+            /^[a-f0-9]{64}$/.test(entry.signature)
+              ? { signature: entry.signature }
+              : {}),
             keep: entry.keep as string | undefined,
           });
         } else skip?.('unsafe scratch entry');
@@ -503,7 +511,7 @@ export function sshHost(
       )
         throw Error('unsafe removal path');
       const reply = call({
-        version: 'repository' in item ? 2 : 1,
+        version: 'repository' in item ? 2 : item.session ? 3 : 1,
         op: 'remove',
         item,
       });

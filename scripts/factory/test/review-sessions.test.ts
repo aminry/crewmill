@@ -1,5 +1,7 @@
 import { lstatSync } from 'node:fs';
 import { reviewName, markedSession } from '../scratch-root.ts';
+import { collectReviews } from '../retire-scratch.ts';
+import { sweepInputs } from '../commands/sweep.ts';
 import {
   chmodSync,
   existsSync,
@@ -7223,6 +7225,23 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     expect(s.runtime.workspace.list()).toEqual([]);
     expect(existsSync(folder)).toBe(true);
     expect(f.launches).toEqual([]);
+    mkdirSync(join(f.paths.root, 'handover'), { recursive: true });
+    const cleanup = await sweepInputs(f.paths, f.scratch, 'on', f.paths.root);
+    const retire = () =>
+      collectReviews({
+        ...cleanup,
+        runtime: s.runtime,
+        roster: () => ({}) as ReturnType<typeof cleanup.roster>,
+        run: (command) => ({
+          code: 0,
+          stdout: command === 'lsof' ? 'p1\nn' + cleanup.cwd + '\n' : '',
+          stderr: '',
+        }),
+      });
+    await retire();
+    expect(existsSync(folder)).toBe(true);
+    await retire();
+    expect(existsSync(folder)).toBe(false);
   });
 
   test('with the supervisor not running, the review job says so and starts no review, until one runs again', async () => {

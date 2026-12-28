@@ -70,6 +70,10 @@ export default {
         steps,
       }),
     );
+    const { retireScratch } = await import('../retire-scratch.ts');
+    const { programDirectory } = await import('../product.ts');
+    const program = programDirectory();
+    if (program) await retireScratch(paths, program, 'review');
     return 0;
   },
 } satisfies Command;
