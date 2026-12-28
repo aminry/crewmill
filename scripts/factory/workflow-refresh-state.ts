@@ -45,29 +45,22 @@ export interface RefreshWork {
 }
 
 /**
- * A pull request the refresh reopened, checked until its head ends with a
- * successful Pre-queue checks job (issue 505): `at` the reopen, `checked` the
- * last look (the batch takes the longest unchecked first), `rerun` the one
- * rerun the factory asked and whether GitHub refused it.
+ * Keep real reopen and rerun times for matching GitHub runs. Subtract only
+ * completed pauses from elapsed time, counting a current pause on release.
  */
 export interface PrequeueVerify {
   head: string;
   at: number;
   checked?: number;
-  rerun?: { run: number; job?: number; at: number; failed?: true };
-}
-
-/**
- * A pull request the refresh reopened, checked until its head ends with a
- * successful Pre-queue checks job (issue 505): `at` the reopen, `checked` the
- * last look (the batch takes the longest unchecked first), `rerun` the one
- * rerun the factory asked and whether GitHub refused it.
- */
-export interface PrequeueVerify {
-  head: string;
-  at: number;
-  checked?: number;
-  rerun?: { run: number; job?: number; at: number; failed?: true };
+  pausedAt?: number;
+  pausedMs?: number;
+  rerun?: {
+    run: number;
+    job?: number;
+    at: number;
+    pausedMs?: number;
+    failed?: true;
+  };
 }
 
 interface RefreshState {
@@ -94,11 +87,14 @@ function validVerify(verify: unknown): boolean {
       isSha(row.head) &&
       isTime(row.at) &&
       (row.checked === undefined || isTime(row.checked)) &&
+      (row.pausedAt === undefined || isTime(row.pausedAt)) &&
+      (row.pausedMs === undefined || isTime(row.pausedMs)) &&
       (row.rerun === undefined ||
         (isRecord(row.rerun) &&
           isId(row.rerun.run) &&
           (row.rerun.job === undefined || isId(row.rerun.job)) &&
           (row.rerun.failed === undefined || row.rerun.failed === true) &&
+          (row.rerun.pausedMs === undefined || isTime(row.rerun.pausedMs)) &&
           isTime(row.rerun.at))),
   );
 }

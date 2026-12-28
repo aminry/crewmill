@@ -12,7 +12,7 @@ import type { CompiledReviewPolicy } from './review-policy.ts';
 import { hasPendingQueueCommand, queueRequested } from './queue-command.ts';
 import { openPullsRest, rateProblem, type ListedPull } from './github-reads.ts';
 import { inspectDraftMerge } from './pr-conflict-paths.ts';
-import { PRODUCT } from './project.ts';
+import { FACTORY, PRODUCT } from './project.ts';
 import { checkoutGit } from './project-bootstrap.ts';
 import { json, type Runner } from './runner.ts';
 import {
@@ -781,13 +781,14 @@ function verifyPrequeue(
       delete state.verify![key];
       save();
     };
-    if (now - verify.at > VERIFY_MAX_MS) {
+    const expired = () =>
+      now - verify.at - (verify.pausedMs ?? 0) > VERIFY_MAX_MS;
+    const expire = () => {
       say(
-        `#${number} ${PREQUEUE_JOB} check dropped: 24 hours since the refresh reopened it`,
+        `#${number} ${PREQUEUE_JOB} check dropped: 24 hours of active verification`,
       );
       drop();
-      continue;
-    }
+    };
     verify.checked = now;
     save();
     try {
@@ -800,6 +801,26 @@ function verifyPrequeue(
         pull.head?.sha !== verify.head
       ) {
         drop();
+        continue;
+      }
+      if (
+        pull.draft ||
+        pull.labels?.some(({ name }) => name === FACTORY.holdLabel)
+      ) {
+        if (verify.pausedAt === undefined) {
+          verify.pausedAt = now;
+          save();
+        }
+        continue;
+      }
+      if (verify.pausedAt !== undefined) {
+        verify.pausedMs =
+          (verify.pausedMs ?? 0) + Math.max(0, now - verify.pausedAt);
+        delete verify.pausedAt;
+        save();
+      }
+      if (expired()) {
+        expire();
         continue;
       }
       const since = verify.rerun?.at ?? verify.at;
@@ -815,7 +836,9 @@ function verifyPrequeue(
         drop();
         continue;
       }
-      if (!found && now - since < VERIFY_GRACE_MS) continue;
+      const pausedSince =
+        (verify.pausedMs ?? 0) - (verify.rerun?.pausedMs ?? 0);
+      if (!found && now - since - pausedSince < VERIFY_GRACE_MS) continue;
       const subject = `${PRODUCT.repo}#${number} at ${verify.head}`;
       if (verify.rerun || !found) {
         const message = `ESCALATE: ${subject} has no successful ${PREQUEUE_JOB} after the workflow refresh, so Mergify keeps it waiting, ${
@@ -839,6 +862,7 @@ function verifyPrequeue(
       // Record first: an ambiguous reply must not spend a second rerun.
       verify.rerun = {
         run: found.run,
+        pausedMs: verify.pausedMs,
         ...(single ? { job: found.job.id } : {}),
         at: now,
       };
@@ -868,6 +892,10 @@ function verifyPrequeue(
           `The factory reran ${what} of Draft checks run ${found.run} for ${subject}: after the workflow refresh its ${PREQUEUE_JOB} ended ${found.job.conclusion ?? 'without a result'}, and Mergify requires it. Nothing to do unless it fails again.`,
         );
     } catch {
+      if (verify.pausedAt === undefined && expired()) {
+        expire();
+        continue;
+      }
       say(`#${number} could not check ${PREQUEUE_JOB}; will retry`);
     }
   }

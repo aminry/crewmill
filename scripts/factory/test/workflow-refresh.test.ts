@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { G6_APPROVAL, PRODUCT } from '../project.ts';
+import { FACTORY, G6_APPROVAL, PRODUCT } from '../project.ts';
 import { compiledReviewPolicy } from '../review-policy.ts';
 import { factoryPaths } from '../log.ts';
 import { submitQueueCommand } from '../queue-command.ts';
@@ -1007,6 +1007,114 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
     ]);
     return { ...f, head: f.pulls[0]!.head.sha };
   };
+
+  test.each([
+    ['draft', true, false],
+    ['held', false, true],
+    ['draft and held', true, true],
+  ] as const)(
+    'waits while %s and still sees a job from the wait',
+    (_, draft, held) => {
+      const f = refreshed();
+      const pull = f.pulls[0]!;
+      pull.draft = draft;
+      if (held) pull.labels.push({ name: FACTORY.holdLabel });
+      f.draftRuns.set(f.head, [
+        { id: 50, status: 'completed', run_started_at: later(1) },
+      ]);
+      f.runJobs.set(50, [job(503, 'Pre-queue checks', 'cancelled')]);
+      const notices = [...f.notices];
+      f.at(later(2));
+      f.tick();
+      f.at(later(20));
+      f.tick();
+      expect(f.reruns).toEqual([]);
+      expect(f.notices).toEqual(notices);
+      expect(f.leads).toEqual([]);
+      pull.draft = false;
+      pull.labels = [];
+      f.at(later(21));
+      f.tick();
+      expect(f.reruns).toEqual(['jobs/503/rerun']);
+    },
+  );
+
+  test('a long hold pauses the grace and expiry while another head is checked', () => {
+    const f = refreshed();
+    f.pulls[0]!.labels.push({ name: FACTORY.holdLabel });
+    const state = readRefreshState(f.root);
+    state.verify!['2'] = {
+      head: f.pulls[1]!.head.sha,
+      at: Date.parse(elapsed),
+    };
+    writeRefreshState(f.root, state);
+    f.at(later(2));
+    f.tick();
+    f.at(later(12));
+    f.tick();
+    expect(f.leads).toEqual([expect.stringContaining('#2 at')]);
+    f.at(later(1500));
+    f.tick();
+    f.pulls[0]!.labels = [];
+    f.at(later(1510));
+    f.tick();
+    f.at(later(1517));
+    f.tick();
+    expect(f.leads).toHaveLength(1);
+    f.at(later(1519));
+    f.tick();
+    f.tick();
+    expect(f.leads).toEqual([
+      expect.stringContaining('#2 at'),
+      expect.stringContaining('#1 at'),
+    ]);
+    expect(f.reruns).toEqual([]);
+  });
+
+  test.each(['closed', 'merged', 'pushed'])(
+    'drops a waiting entry when %s',
+    (event) => {
+      const f = refreshed();
+      const pull = f.pulls[0]!;
+      pull.draft = true;
+      f.tick();
+      expect(readRefreshState(f.root).verify?.['1']).toBeDefined();
+      if (event === 'closed') pull.state = 'closed';
+      if (event === 'merged') pull.merged = true;
+      if (event === 'pushed') pull.head.sha = 'f'.repeat(40);
+      f.at(later(5));
+      f.tick();
+      expect(readRefreshState(f.root).verify?.['1']).toBeUndefined();
+    },
+  );
+
+  test('a second pause preserves the remaining grace after a rerun', () => {
+    const f = refreshed();
+    const pull = f.pulls[0]!;
+    pull.draft = true;
+    f.tick();
+    f.at(later(30));
+    pull.draft = false;
+    f.draftRuns.set(f.head, [
+      { id: 50, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(50, [job(503, 'Pre-queue checks', 'cancelled')]);
+    f.tick();
+    expect(f.reruns).toEqual(['jobs/503/rerun']);
+    f.draftRuns.clear();
+    pull.labels.push({ name: FACTORY.holdLabel });
+    f.at(later(32));
+    f.tick();
+    f.at(later(60));
+    f.tick();
+    pull.labels = [];
+    f.at(later(61));
+    f.tick();
+    expect(f.leads).toEqual([]);
+    f.at(later(70));
+    f.tick();
+    expect(f.leads).toEqual([expect.stringContaining('reran it once')]);
+  });
 
   test('a cancelled Pre-queue checks job is rerun alone, once, and a pass ends the check', () => {
     const f = refreshed();
