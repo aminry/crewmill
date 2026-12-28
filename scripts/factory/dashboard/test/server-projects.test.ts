@@ -806,6 +806,9 @@ test('the chat page reads a standalone lead and sends it the owner’s passkey-c
     Host: RP_ID,
     'Tailscale-User-Login': 'owner@example.com',
   };
+  const invalidGoal = await fetch(new URL('api/goals?goal=bad', server.url));
+  expect(invalidGoal.status, server.output()).toBe(400);
+  expect(invalidGoal.headers.get('cache-control')).toBe('no-store');
   const view = await fetch(new URL('api/chat?role=lead', server.url));
   expect(view.status, server.output()).toBe(200);
   const read = (await view.json()) as ChatData;

@@ -143,6 +143,31 @@ The session's log records each message with the device whose passkey confirmed i
 Each project's reads and sends run in a process of its own with that project's settings loaded (`chat-process.ts`), as its answers do.
 On a Paseo installation the panel says the chat lives in the Paseo app, and nothing is sent.
 
+## Goal reads and lead requests
+
+`GET /api/goals` lists the selected project's open goals.
+Use `?goal=41` for the trusted design candidates and `&pull=7` to select one when there are several.
+The project worker reads one design on demand with the same head, author, branch, goal and task checks as the goal command.
+The response includes the check time, design, approval records, head-specific Inbox slug and state, and the issue for each filed task key.
+A recorded issue whose current state could not be joined has a null state.
+Use the existing Inbox answer flow for approval.
+
+On the tailnet listener send `role: "lead"`, `text` and a `goal` object to both chat POST routes, with the nonce and assertion on the second request.
+The challenge covers the action, exact text, project repository and lead session.
+Display the returned `preview` for confirmation before calling the passkey.
+The two design actions also require the goal number as a decimal string, the pull number as an integer and the full lowercase head SHA in that object.
+Every read and write takes the same project query parameter as chat.
+
+| goal.kind          | text                                                                                                                                                                                           |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create`           | The outcome. A retry looks up the open issue by the CLI marker and can notify the lead again.                                                                                                  |
+| `revise`           | The proposed JSON task array in plan order, omitting source line numbers. The server preserves the plan labels, validates the whole block and sends the lead both blocks with the signed head. |
+| `request-approval` | `Request approval` asks the lead to open a missing approval ask for that head.                                                                                                                 |
+
+On a conflict, reload the design and review the new head before signing again.
+After an uncertain response check the goals list and lead conversation before retrying.
+Keep outcomes and revisions in the request body and in memory only.
+
 ## The setup page
 
 `/setup` (with `?project=<id>` in an installation with several projects) shows the project's setup plan: what `crewmill setup <owner/repo> --plan --json` finds, what it still asks and the exact changes it would make.

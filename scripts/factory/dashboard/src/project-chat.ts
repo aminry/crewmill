@@ -2,6 +2,7 @@
 // reads the project's roster and sessions and sends with its settings loaded.
 import { fileURLToPath } from 'node:url';
 import { refusalLogger, type ApiResult } from './answers.ts';
+import type { GoalQuery } from './goals.ts';
 import type { ChatRoutes, ChatView } from './chat-view.ts';
 import {
   ProjectProcess,
@@ -11,7 +12,9 @@ import {
 
 const entry = fileURLToPath(new URL('../chat-process.ts', import.meta.url));
 
-export type ChatRequest = ProjectRequest<'view' | 'challenge' | 'send'>;
+export type ChatRequest = ProjectRequest<
+  'goals' | 'view' | 'challenge' | 'send'
+>;
 export type ChatReply = ProjectReply<ChatView | ApiResult>;
 
 const BUSY: ApiResult = {
@@ -35,6 +38,11 @@ export class ProjectChat implements ChatRoutes {
       [repository, ...(origin ? [origin] : [])],
       env,
     );
+  }
+
+  goals(query: GoalQuery) {
+    if (this.process.busy) return Promise.resolve(BUSY);
+    return this.process.request<ApiResult>('goals', query);
   }
 
   view(role: string) {

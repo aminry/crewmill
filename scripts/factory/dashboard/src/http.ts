@@ -21,6 +21,7 @@ import { Worker } from 'node:worker_threads';
  *                         shown plan with the owner's passkey (tailnet only)
  *   GET /api/push/key     the public key a browser subscribes with
  *   POST /api/push/subscribe, /api/push/unsubscribe   phone alerts on or off
+ *   GET /api/goals?goal=&pull=   the project's open goals or one checked design
  *   GET /api/chat?role=   the conversation with a standalone session's role
  *   POST /api/chat/challenge, /api/chat/send   the owner's message to it,
  *                         confirmed with a passkey (tailnet listener only)
@@ -665,7 +666,11 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     }
     if (chatPost) {
       const chat = project?.chat;
-      if (!project || !chat?.origin) {
+      if (
+        !project ||
+        !chat?.origin ||
+        (requested !== null && requested !== project.id)
+      ) {
         req.resume();
         send(
           res,
@@ -760,6 +765,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       '/api/views',
       '/api/state',
       '/api/stream',
+      '/api/goals',
       '/api/chat',
       '/api/task',
       '/setup',
@@ -906,6 +912,47 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           return;
         }
         void serveTask(project!, n, res, head);
+        return;
+      }
+      case '/api/goals': {
+        if (requested !== null && requested !== project!.id) {
+          send(
+            res,
+            404,
+            'application/json; charset=utf-8',
+            JSON.stringify({ error: 'Unknown project.' }),
+            noStore,
+            head,
+          );
+          return;
+        }
+        const params = new URL(req.url ?? '/', 'http://dashboard.example')
+          .searchParams;
+        const unavailable = () =>
+          send(
+            res,
+            503,
+            'application/json; charset=utf-8',
+            JSON.stringify({ error: 'Goals unavailable.' }),
+            noStore,
+            head,
+          );
+        const chat = project!.chat;
+        if (!chat?.goals) return unavailable();
+        void chat
+          .goals({ goal: params.get('goal'), pull: params.get('pull') })
+          .then(
+            (result) =>
+              send(
+                res,
+                result.status,
+                'application/json; charset=utf-8',
+                JSON.stringify(result.body),
+                noStore,
+                head,
+              ),
+            unavailable,
+          );
         return;
       }
       case '/api/chat':

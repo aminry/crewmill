@@ -10,6 +10,7 @@ import { testTempDir } from '../../../testing/temp-dir.ts';
 import { factoryPaths } from '../../log.ts';
 import { PROJECT } from '../../project.ts';
 import { BEGIN, END } from '../../roster.ts';
+import { taskStore } from '../../task-store/index.ts';
 import { realRunner } from '../../runner.ts';
 import { writeInstallationSettings } from '../../runtime/settings.ts';
 import { createStandaloneRuntime } from '../../runtime/standalone/runtime.ts';
@@ -121,10 +122,12 @@ function chatFor(
   t: Installation,
   clock = { now: NOW },
   send?: ChatOptions['send'],
+  goals?: ChatOptions['goals'],
 ) {
   const logged: string[] = [];
   const chat = new Chat({
     ...(send ? { send } : {}),
+    ...(goals ? { goals } : {}),
     paths: factoryPaths(t.env),
     env: t.env,
     run: realRunner,
@@ -368,6 +371,173 @@ describe('the chat log', () => {
     expect(refused.status).toBe(409);
     expect(refused.json().error).toContain('the chat lives in the Paseo app');
   });
+});
+
+test('only a signed goal to the lead can create an issue and a fresh retry tells the lead again', () => {
+  const t = installation();
+  const issues: object[] = [];
+  const run: ChatOptions['run'] = (_, args) => {
+    const result = (value: unknown) => ({
+      code: 0,
+      stdout: JSON.stringify(value),
+      stderr: '',
+    });
+    if (args[0] === 'issue' && args[1] === 'list') return result(issues);
+    if (args.includes('POST')) {
+      const issue = {
+        number: 41,
+        id: 9041,
+        state: 'open',
+        title: 'Goal: One page',
+        body: args.find((arg) => arg.startsWith('body='))!.slice(5),
+        labels: [{ name: 'goal' }],
+      };
+      issues.push(issue);
+      return result(issue);
+    }
+    throw new Error('Unexpected task request');
+  };
+  const store = taskStore(run, {
+    repo: 'acme/shop',
+    guard: { factoryRepo: undefined, terms: [] },
+  });
+  const messages: string[] = [];
+  const { chat } = chatFor(
+    t,
+    undefined,
+    (_, role, message) => {
+      expect(role).toBe('lead');
+      messages.push(message);
+      return { code: messages.length === 1 ? 1 : 0 };
+    },
+    { store, run, roles: ['backend'], askState: () => null },
+  );
+  const request = { role: 'lead', goal: { kind: 'create' }, text: 'One page' };
+  const sign = () => {
+    const issued = chat.issueChallenge(request);
+    expect(issued.status).toBe(200);
+    const { nonce, challenge } = issued.body as {
+      nonce: string;
+      challenge: string;
+    };
+    return { ...request, nonce, assertion: makeAssertion(key, challenge) };
+  };
+  const altered = sign();
+  expect(chat.submit({ ...altered, goal: undefined }).status).toBe(400);
+  expect(chat.submit(altered).status).toBe(400);
+  expect(issues).toHaveLength(0);
+  expect(chat.submit(sign())).toMatchObject({
+    status: 502,
+    body: { issue: '41' },
+  });
+  expect(chat.submit(sign())).toMatchObject({
+    status: 200,
+    body: { issue: '41' },
+  });
+  expect(issues).toHaveLength(1);
+  expect(messages).toEqual([
+    expect.stringContaining('GOAL: issue #41'),
+    messages[0],
+  ]);
+});
+
+test('the lead receives the signed revision at the checked head exactly once', () => {
+  const t = installation();
+  const original = 'a'.repeat(40);
+  let head = original;
+  const plan = 'docs/plans/page.md';
+  const task = {
+    key: 'page',
+    title: 'One page',
+    role: 'backend',
+    size: 'M',
+    acceptance: ['All settings are visible.'],
+  };
+  const run: ChatOptions['run'] = (_, args) => {
+    const path = args.find((arg) => arg.startsWith('repos/'));
+    const data = (value: unknown) => ({
+      code: 0,
+      stdout: JSON.stringify(value),
+      stderr: '',
+    });
+    if (args[1] === 'user') return data({ login: 'owner' });
+    if (path?.endsWith('/issues/41'))
+      return data({
+        number: 41,
+        id: 8041,
+        title: 'One page',
+        state: 'open',
+        state_reason: null,
+        body: 'Outcome',
+        labels: [{ name: 'goal' }],
+        repository_url: 'https://api.github.com/repos/acme/shop',
+      });
+    if (path?.endsWith('/pulls/7'))
+      return data({
+        state: 'open',
+        body: 'Refs: issue 41',
+        head: { sha: head, repo: { full_name: 'acme/shop' } },
+        user: { login: 'owner' },
+      });
+    if (path?.includes('/files?')) return { code: 0, stdout: plan, stderr: '' };
+    if (path?.includes('/contents/'))
+      return {
+        code: 0,
+        stdout: [
+          '```crewmill-tasks',
+          JSON.stringify({ version: 1, tasks: [task] }),
+          '```',
+        ].join('\n'),
+        stderr: '',
+      };
+    throw new Error('Unexpected task request');
+  };
+  const store = taskStore(run, {
+    repo: 'acme/shop',
+    guard: { factoryRepo: undefined, terms: [] },
+  });
+  const messages: string[] = [];
+  const { chat } = chatFor(
+    t,
+    undefined,
+    (_, role, message) => {
+      expect(role).toBe('lead');
+      messages.push(message);
+      return { code: 0 };
+    },
+    { store, run, roles: ['backend'], askState: () => null },
+  );
+  const request = {
+    role: 'lead',
+    goal: { kind: 'revise', goal: '41', pull: 7, head: original },
+    text: JSON.stringify([{ ...task, title: 'All settings' }]),
+  };
+  const sign = () => {
+    const issued = chat.issueChallenge(request);
+    expect(issued.status).toBe(200);
+    const { nonce, challenge } = issued.body as {
+      nonce: string;
+      challenge: string;
+    };
+    return { ...request, nonce, assertion: makeAssertion(key, challenge) };
+  };
+  const moved = sign();
+  head = 'b'.repeat(40);
+  expect(chat.submit(moved).status).toBe(409);
+  head = original;
+  expect(
+    chat.submit({ ...sign(), goal: { ...request.goal, pull: 8 } }).status,
+  ).toBe(400);
+  expect(chat.submit({ ...sign(), text: request.text + ' ' }).status).toBe(400);
+  expect(messages).toHaveLength(0);
+  const signed = sign();
+  expect(chat.submit(signed).status).toBe(200);
+  expect(chat.submit(signed).status).toBe(400);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toContain(original);
+  const changes = JSON.parse(messages[0]!.split('\n').at(-1)!);
+  expect(changes.before.tasks[0].title).toBe(task.title);
+  expect(changes.after.tasks[0].title).toBe('All settings');
 });
 
 describe('sending from the chat page', () => {
