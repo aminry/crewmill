@@ -19,6 +19,7 @@ import {
 } from 'preact/hooks';
 import {
   Activity,
+  ChartColumn,
   Command,
   GitFork,
   GitPullRequest,
@@ -34,6 +35,7 @@ import {
   Users,
   type LucideIcon,
 } from './icons.ts';
+import { AnalyticsView } from './metrics.tsx';
 import { ActivityView } from './activity.tsx';
 import { AlertsButton } from './alerts.tsx';
 import { Chat } from './chat.tsx';
@@ -52,7 +54,14 @@ import { SetupView } from './setup.tsx';
 import { TimelineBody, useTimeline } from './timeline.tsx';
 
 export type Route =
-  'inbox' | 'control' | 'tasks' | 'agents' | 'plan' | 'activity' | 'setup';
+  | 'inbox'
+  | 'control'
+  | 'tasks'
+  | 'analytics'
+  | 'agents'
+  | 'plan'
+  | 'activity'
+  | 'setup';
 
 const TABS: { id: Route; label: string; icon: LucideIcon }[] = [
   { id: 'inbox', label: 'Inbox', icon: Inbox },
@@ -60,6 +69,7 @@ const TABS: { id: Route; label: string; icon: LucideIcon }[] = [
   { id: 'agents', label: 'Agents', icon: Users },
   { id: 'plan', label: 'Plan', icon: GitFork },
   { id: 'activity', label: 'Activity', icon: Activity },
+  { id: 'analytics', label: 'Analytics', icon: ChartColumn },
   { id: 'setup', label: 'Setup', icon: ListChecks },
 ];
 
@@ -535,6 +545,14 @@ export function App({ boot }: { boot: Boot }) {
     (views.projects?.length || views.status === 'ok')
   )
     body = <AgentsView views={views} />;
+  else if (route === 'analytics')
+    body = (
+      <AnalyticsView
+        views={views}
+        current={config.project}
+        connected={live.connected}
+      />
+    );
   else if (route === 'tasks')
     body = (
       <Tasks

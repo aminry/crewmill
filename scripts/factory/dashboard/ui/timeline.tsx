@@ -109,34 +109,37 @@ export function TimelineBody({
 }
 
 /** Loads a pull request's timeline. */
-export function useTimeline(subject: string | null) {
+export function useTimeline(subject: string | null, project?: string) {
   const [timeline, setTimeline] = useState<TaskTimeline | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
     setTimeline(null);
     setError('');
     if (!subject) return;
-    let stopped = false;
+    const controller = new AbortController();
     void (async () => {
       try {
         const response = await fetch(
-          withProject(`/api/task?subject=${encodeURIComponent(subject)}`),
-          { cache: 'no-store' },
+          project
+            ? `/api/task?subject=${encodeURIComponent(subject)}&project=${encodeURIComponent(project)}`
+            : withProject(`/api/task?subject=${encodeURIComponent(subject)}`),
+          { cache: 'no-store', signal: controller.signal },
         );
         const body = (await response.json()) as TaskTimeline & {
           error?: string;
         };
-        if (stopped) return;
+        if (controller.signal.aborted) return;
         if (!response.ok)
           setError(body.error ?? 'The timeline could not be read.');
         else setTimeline(body);
       } catch {
-        if (!stopped) setError('The timeline could not be read.');
+        if (!controller.signal.aborted)
+          setError('The timeline could not be read.');
       }
     })();
     return () => {
-      stopped = true;
+      controller.abort();
     };
-  }, [subject]);
+  }, [subject, project]);
   return { timeline, error };
 }
