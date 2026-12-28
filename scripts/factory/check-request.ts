@@ -154,6 +154,99 @@ export function unconfirmedChecks(
 interface RequestEvidence {
   askedAt: string;
   suites: RequestSuites | null;
+  runs?: NonNullable<ReturnType<typeof requestRuns>>;
+}
+
+const ACTIVE = new Set([
+  'QUEUED',
+  'IN_PROGRESS',
+  'WAITING',
+  'REQUESTED',
+  'PENDING',
+]);
+
+// A newer light run can supersede a cancellation, but cannot finish an
+// older request. Select the newest active run before judging finished ones.
+function requestRuns(
+  suites: RequestSuites | null,
+  settings: CheckRequestSettings,
+  askedAt: string,
+  retry = false,
+) {
+  const since = Math.floor(Date.parse(askedAt) / 1000) * 1000;
+  if (!suites || !Array.isArray(suites.nodes) || !Number.isFinite(since))
+    return null;
+  const file =
+    settings.kind === 'label' ? 'draft-checks.yml' : settings.workflow;
+  const event =
+    settings.kind === 'label' ? 'pull_request' : 'workflow_dispatch';
+  let latest;
+  let failure;
+  let active;
+  let activeId = 0;
+  let runId = 0;
+  let ambiguous = suites.pageInfo?.hasPreviousPage !== false;
+  let unreadableRun = 0;
+  for (const suite of suites.nodes) {
+    if (!suite) {
+      ambiguous = true;
+      continue;
+    }
+    if (suite.app && suite.app.slug !== 'github-actions') continue;
+    const finished = upper(suite.status) === 'COMPLETED';
+    // A completed suite with no workflow identity cannot be cancelled by
+    // a retry. The collector still accounts for uncertainty in its verdict.
+    const run = suite.workflowRun;
+    if (!run) {
+      if (retry && finished) continue;
+      if (suite.app || retry) ambiguous = true;
+      continue;
+    }
+    if (run.event !== event || Date.parse(run.createdAt) < since) continue;
+    if (
+      run.file?.path &&
+      run.file.path !== '.github/workflows/' + (file ?? '').split('/').at(-1)
+    )
+      continue;
+    if (!Number.isSafeInteger(run.databaseId) || run.databaseId <= 0) {
+      if (retry && finished) continue;
+      ambiguous = true;
+      continue;
+    }
+    if (!run.file?.path || !Number.isFinite(Date.parse(run.createdAt))) {
+      if (retry && finished) continue;
+      unreadableRun = Math.max(unreadableRun, run.databaseId);
+      continue;
+    }
+    if (finished) {
+      if (upper(suite.conclusion) === 'SKIPPED') continue;
+      if (!suite.conclusion) ambiguous = true;
+      if (
+        FAILED.has(upper(suite.conclusion)) &&
+        run.databaseId > (failure?.workflowRun?.databaseId ?? 0)
+      )
+        failure = suite;
+    } else if (ACTIVE.has(upper(suite.status))) {
+      if (run.databaseId > activeId) {
+        active = suite;
+        activeId = run.databaseId;
+      }
+    } else {
+      ambiguous = true;
+    }
+    if (run.databaseId > runId) {
+      latest = suite;
+      runId = run.databaseId;
+    }
+  }
+  return {
+    latest: active ?? latest,
+    failure,
+    activeId,
+    runId: activeId || runId,
+    ambiguous,
+    unreadableRun,
+  };
 }
 
 // A label starts the draft workflow watched by pr-check-notices. A dispatch
@@ -170,52 +263,22 @@ function requestState(
     missing: unconfirmedChecks(checks, settings),
   });
   if (!evidence) return byName(items);
-  const { suites, askedAt } = evidence;
-  const since = Math.floor(Date.parse(askedAt) / 1000) * 1000;
-  if (!Array.isArray(suites?.nodes) || !Number.isFinite(since)) return unknown;
-  const file =
-    settings.kind === 'label' ? 'draft-checks.yml' : settings.workflow;
-  const event =
-    settings.kind === 'label' ? 'pull_request' : 'workflow_dispatch';
-  let latest;
-  let runId = 0;
+  const runs =
+    evidence.runs ?? requestRuns(evidence.suites, settings, evidence.askedAt);
+  if (!runs) return unknown;
   // A cheap check's name alone cannot identify the workflow when we have
   // the suite listing. Only the matching suite can promise a later gate.
   const byJob = byName(
     items.map((item) => ({ ...item, runStatus: undefined })),
   );
-  let ambiguous = suites.pageInfo?.hasPreviousPage !== false;
-  let unreadableRun = 0;
-  for (const suite of suites.nodes) {
-    if (!suite) {
-      ambiguous = true;
-      continue;
-    }
-    if (suite.app && suite.app.slug !== 'github-actions') continue;
-    const run = suite.workflowRun;
-    if (!run) {
-      if (suite.app) ambiguous = true;
-      continue;
-    }
-    if (run.event !== event || Date.parse(run.createdAt) < since) continue;
-    if (
-      run.file?.path &&
-      run.file.path !== '.github/workflows/' + (file ?? '').split('/').at(-1)
-    )
-      continue;
-    if (!Number.isSafeInteger(run.databaseId) || run.databaseId <= 0) {
-      ambiguous = true;
-      continue;
-    }
-    if (!run.file?.path || !Number.isFinite(Date.parse(run.createdAt))) {
-      unreadableRun = Math.max(unreadableRun, run.databaseId);
-      continue;
-    }
-    if (run.databaseId > runId) {
-      latest = suite;
-      runId = run.databaseId;
-    }
-  }
+  // A light success has no evidence that a failed prerequisite recovered.
+  const priorFailure =
+    byJob.requestedChecks === 'absent' && !runs.activeId
+      ? runs.failure
+      : undefined;
+  const latest = priorFailure ?? runs.latest;
+  const runId = priorFailure?.workflowRun?.databaseId ?? runs.runId;
+  const { ambiguous, unreadableRun } = runs;
   if (!latest)
     return (ambiguous || unreadableRun) && byJob.missing.length
       ? unknown
@@ -231,11 +294,7 @@ function requestState(
     !Number.isSafeInteger(latest.databaseId)
   )
     return unknown;
-  if (
-    ['QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'PENDING'].includes(
-      upper(latest.status),
-    )
-  )
+  if (ACTIVE.has(upper(latest.status)))
     return { requestedChecks: 'pending' as const, missing: [], runId };
   if (
     upper(latest.status) !== 'COMPLETED' ||
@@ -405,35 +464,68 @@ export function requestChecks(options: RequestChecksOptions): number {
   const at = options.now();
   const result = recordBatch(
     options.paths,
-    (state) =>
-      // A head asked once is asked again only when a check never ran on it.
-      state.subjects[subject]?.fields.checks_requested_head === head &&
-      !(
-        state.subjects[subject]?.sha === head &&
-        checksWait(state.subjects[subject]!, at.getTime(), settings) ===
-          'missing'
-      )
-        ? { refuse: `checks are already requested for head ${head}` }
-        : {
-            drafts: [
-              {
-                by: options.by,
-                op: 'set',
-                subject,
-                fields: {
-                  checks_requested_head: head,
-                  checks_requested_at: at.toISOString(),
-                },
-              },
-            ],
-            beforeWrite: () =>
-              askChecks(run, settings, {
-                number: pr,
-                head,
-                branch: pull.head.ref,
-                labels: pull.labels,
-              }),
+    (state) => {
+      const prior = state.subjects[subject];
+      if (prior?.fields.checks_requested_head === head) {
+        if (
+          prior.sha !== head ||
+          checksWait(prior, at.getTime(), settings) !== 'missing'
+        )
+          return { refuse: `checks are already requested for head ${head}` };
+        // The fold can lag a running workflow. Recheck under the same lock
+        // as the write, before toggling a label can cancel that workflow.
+        const suites = readSuites(run, repo, head);
+        const askedAt = String(prior.fields.checks_requested_at);
+        const runs = requestRuns(suites, settings, askedAt, true);
+        if (runs?.activeId)
+          return {
+            refuse: `checks are still running on head ${head}: https://github.com/${repo}/actions/runs/${runs.activeId}`,
+          };
+        const unreadable = {
+          refuse: `could not read the workflow runs for head ${head}; push a new commit if the listing stays incomplete`,
+        };
+        if (!runs || runs.ambiguous || runs.unreadableRun) return unreadable;
+        const live = requestState(
+          headChecks(run, repo, head, suites),
+          settings,
+          { askedAt, suites, runs },
+        );
+        if (live.requestedChecks === 'unknown') return unreadable;
+        if (live.requestedChecks === 'failure') {
+          const link =
+            'runId' in live
+              ? `https://github.com/${repo}/actions/runs/${live.runId}`
+              : `https://github.com/${repo}/pull/${pr}/checks`;
+          return {
+            refuse: `live checks on head ${head} are failure results. Rerun the failed jobs or push a fix: ${link}`,
+          };
+        }
+        if (live.requestedChecks === 'pending' || !live.missing.length)
+          return {
+            refuse: `checks on head ${head} are ${live.requestedChecks}; no new request needed`,
+          };
+      }
+      return {
+        drafts: [
+          {
+            by: options.by,
+            op: 'set',
+            subject,
+            fields: {
+              checks_requested_head: head,
+              checks_requested_at: at.toISOString(),
+            },
           },
+        ],
+        beforeWrite: () =>
+          askChecks(run, settings, {
+            number: pr,
+            head,
+            branch: pull.head.ref,
+            labels: pull.labels,
+          }),
+      };
+    },
     { now: () => at },
   );
   if (!result.written) return refuse(result.reason);
