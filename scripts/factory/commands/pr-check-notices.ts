@@ -83,7 +83,15 @@ export default {
         sleepers.clear();
         // Keep the existing live-owner check notices when sleep state is unreadable.
       }
-      const noticed = prCheckNotices({
+      return prCheckNotices({
+        budgetRulings: () =>
+          budgetRulings({
+            run: realRunner,
+            deliveries: join(paths.root, 'pr-check-notices.json'),
+            stateFile: join(paths.root, 'budget-rulings.json'),
+            now: new Date(),
+            out: (line) => process.stdout.write(`${line}\n`),
+          }),
         paths,
         run: realRunner,
         contracts: readContracts(contractHome(paths)),
@@ -139,21 +147,6 @@ export default {
           ).code === 0,
         out: (line) => process.stdout.write(`${line}\n`),
       });
-      // Then the budget rulings of the heads it found green (issue 505, item 4).
-      let ruled: boolean;
-      try {
-        ruled = budgetRulings({
-          run: realRunner,
-          deliveries: join(paths.root, 'pr-check-notices.json'),
-          stateFile: join(paths.root, 'budget-rulings.json'),
-          now: new Date(),
-          out: (line) => process.stdout.write(`${line}\n`),
-        });
-      } catch {
-        ruled = false;
-        process.stdout.write('budget-rulings: the pass failed\n');
-      }
-      return noticed && ruled;
     });
     return ok ? 0 : 1;
   },
