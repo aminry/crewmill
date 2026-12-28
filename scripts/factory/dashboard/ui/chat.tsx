@@ -201,7 +201,11 @@ export function ChatLog({ view }: { view: ChatView }) {
  * kept with the role it was read for, so a newly picked role shows nothing of
  * the one before while it loads, and a send cannot go to the old role.
  */
-export function useChat(role: string, active: boolean) {
+export function useChat(
+  role: string,
+  active: boolean,
+  target?: { project: string; session: string },
+) {
   const [read, setRead] = useState<{ role: string; data: ChatData } | null>(
     null,
   );
@@ -210,13 +214,16 @@ export function useChat(role: string, active: boolean) {
   useEffect(() => {
     if (!active) return;
     let stopped = false;
+    const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function load() {
       if (document.visibilityState === 'visible') {
         try {
           const response = await fetch(
-            withProject(`/api/chat?role=${encodeURIComponent(role)}`),
-            { cache: 'no-store' },
+            target
+              ? '/api/chat?' + new URLSearchParams({ role, ...target })
+              : withProject(`/api/chat?role=${encodeURIComponent(role)}`),
+            { cache: 'no-store', signal: controller.signal },
           );
           const body = (await response.json()) as ChatData & { error?: string };
           if (stopped) return;
@@ -240,9 +247,10 @@ export function useChat(role: string, active: boolean) {
     void load();
     return () => {
       stopped = true;
+      controller.abort();
       clearTimeout(timer);
     };
-  }, [role, active, tick]);
+  }, [role, active, tick, target?.session, target?.project]);
   return {
     data: read?.role === role ? read.data : null,
     error,
@@ -255,11 +263,13 @@ export function useChat(role: string, active: boolean) {
  * which only the tailnet page has; this Mac's page names where to send from.
  */
 export function Chat({
+  initialText = '',
   initialRole = 'lead',
   active,
   send,
   tailnetUrl,
 }: {
+  initialText?: string;
   initialRole?: string;
   active: boolean;
   /** The page can send (the tailnet listener with a configured origin). */
@@ -270,7 +280,7 @@ export function Chat({
   const [role, setRole] = useState(initialRole);
   const { data, error, reload } = useChat(role, active);
   const log = useRef<HTMLDivElement>(null);
-  const [text, setText] = useState('');
+  const [text, setText] = useState(initialText);
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const version = useRef('');
@@ -293,6 +303,10 @@ export function Chat({
     }
     if (!passkeysSupported()) {
       setStatus('This browser does not support passkeys here.');
+      return;
+    }
+    if (initialText && data?.role !== initialRole) {
+      setStatus('The lead is unavailable.');
       return;
     }
     const to = data?.role ?? role;
@@ -340,7 +354,8 @@ export function Chat({
   const roles = data?.roles ?? [];
   return (
     <div class="chat">
-      {roles.length > 1 || (roles.length === 1 && roles[0] !== data?.role) ? (
+      {!initialText &&
+      (roles.length > 1 || (roles.length === 1 && roles[0] !== data?.role)) ? (
         <label class="chat-pick">
           <span>With</span>
           <select

@@ -45,6 +45,20 @@ test('the address picks the view and the panel over it, old names included', () 
   expect(parseLocation('/', '')).toEqual({ route: 'inbox' });
   for (const route of ['inbox', 'control', 'plan', 'activity'])
     expect(parseLocation('/', `#${route}`)).toEqual({ route });
+  expect(parseLocation('/', '#tasks')).toEqual({ route: 'tasks' });
+  expect(parseLocation('/', '#tasks/blog/42')).toEqual({
+    route: 'tasks',
+    issue: { project: 'blog', n: 42 },
+  });
+  expect(parseLocation('/', '#tasks//42')).toEqual({
+    route: 'tasks',
+    issue: { project: '', n: 42 },
+  });
+  expect(parseLocation('/', '#chat/issue-42')).toEqual({
+    route: 'inbox',
+    chat: true,
+    draft: '42',
+  });
   expect(parseLocation('/', '#brief')).toEqual({ route: 'inbox' });
   expect(parseLocation('/', '#landing')).toEqual({ route: 'control' });
   expect(parseLocation('/', '#log')).toEqual({ route: 'activity' });

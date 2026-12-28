@@ -44,8 +44,17 @@ While the first snapshot loads, the page shows a loading message and receives th
 Each project reads its own files in a worker and groups changes over 100 ms.
 Doctor and watch give the local listener two seconds to answer `GET /healthz` with HTTP 204, including while those readers are busy.
 
+Open Control room at `#control` for Delivery or `#tasks` for Tasks.
+Tasks starts in the selected project with open issues and completions in the last 24 hours.
+Select All projects to include other enabled projects, or choose a completion date to see older work.
+A card opens the issue history even before a pull request exists.
+Back and Escape return to the same card if it has moved.
+Output follows the recorded session until reassignment.
+Lead chat starts an editable message with the issue link in the owning project.
+
 The dashboard publishes a dated issue list in `tasks` on the views response and stream.
 With several projects, `taskProjects` contains the available snapshots and the project switcher lists all enabled projects, including those still loading or unavailable.
+Each snapshot’s `version` in that array is local to its worker.
 Use the project ID and subject together as a key.
 Check `generatedAt` and `stale` before using an old list after a reader failure.
 The list includes historical completions so a date filter can widen the default day without another read.

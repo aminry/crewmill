@@ -37,6 +37,8 @@ import { ActivityView } from './activity.tsx';
 import { AlertsButton } from './alerts.tsx';
 import { Chat } from './chat.tsx';
 import { AgentsView } from './agents.tsx';
+import { Dialog } from './dialog.tsx';
+import { Tasks, RoomLinks } from './tasks.tsx';
 import { ControlView } from './control.tsx';
 import type { Boot, PageConfig, ViewData } from './data.ts';
 import { InboxView } from './inbox.tsx';
@@ -48,7 +50,7 @@ import { SetupView } from './setup.tsx';
 import { TimelineBody, useTimeline } from './timeline.tsx';
 
 export type Route =
-  'inbox' | 'control' | 'agents' | 'plan' | 'activity' | 'setup';
+  'inbox' | 'control' | 'tasks' | 'agents' | 'plan' | 'activity' | 'setup';
 
 const TABS: { id: Route; label: string; icon: LucideIcon }[] = [
   { id: 'inbox', label: 'Inbox', icon: Inbox },
@@ -69,8 +71,17 @@ const ALIASES: Record<string, Route> = {
 export function parseLocation(path: string, hash: string) {
   const name = hash.replace(/^#/, '');
   if (path === '/setup') return { route: 'setup' as Route };
+  const issue = /^tasks\/([^/]*)\/([1-9]\d{0,8})$/.exec(name);
+  if (issue)
+    return {
+      route: 'tasks' as const,
+      issue: { project: issue[1]!, n: Number(issue[2]) },
+    };
+  if (name === 'tasks') return { route: 'tasks' as const };
   const pr = /^pr-(\d{1,9})$/.exec(name);
   if (pr) return { route: 'control' as Route, task: `pr:${pr[1]}` };
+  const draft = /^chat\/issue-([1-9]\d{0,8})$/.exec(name);
+  if (draft) return { route: 'inbox' as Route, chat: true, draft: draft[1] };
   if (name === 'chat') return { route: 'inbox' as Route, chat: true };
   if (name.startsWith('ask-')) return { route: 'inbox' as Route, ask: name };
   if (name.startsWith('plan/goal-')) return { route: 'plan' as const };
@@ -240,57 +251,6 @@ function Palette({
   );
 }
 
-/** A `<dialog>` shown as a modal while `open`; Escape and the backdrop close it. */
-function Dialog({
-  open,
-  onClose,
-  class: className,
-  label,
-  children,
-}: {
-  open: boolean;
-  onClose: () => void;
-  class: string;
-  label: string;
-  children: preact.ComponentChildren;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  // A close the page starts (`open` turning false) fires the dialog's own
-  // close event a moment later, after the address may already have opened it
-  // again; that event is the page's, not the owner's, and closes nothing.
-  const closing = useRef(false);
-  useEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    if (!open && dialog.open) {
-      closing.current = true;
-      dialog.close();
-    }
-  }, [open]);
-  return (
-    <dialog
-      ref={ref}
-      class={className}
-      aria-label={label}
-      onClose={() => {
-        if (closing.current) {
-          closing.current = false;
-          return;
-        }
-        // Escape or the backdrop: the owner closed it.
-        onClose();
-      }}
-      onClick={(e) => {
-        // A click on the backdrop lands on the dialog itself.
-        if (e.target === e.currentTarget) e.currentTarget.close();
-      }}
-    >
-      {open ? children : null}
-    </dialog>
-  );
-}
-
 function TimelinePanel({
   subject,
   chat,
@@ -330,13 +290,29 @@ function TimelinePanel({
   );
 }
 
+function issueDraft(views: ViewData, n: string) {
+  const repo = views.tasks?.repository;
+  const link = repo
+    ? 'https://github.com/' + repo + '/issues/' + n
+    : location.origin +
+      location.pathname +
+      location.search +
+      '#tasks/' +
+      encodeURIComponent(views.tasks?.project ?? '') +
+      '/' +
+      n;
+  return link + ' ';
+}
+
 export function App({ boot }: { boot: Boot }) {
   const { config } = boot;
   const live = useLive(boot.views);
   const { views } = live;
   const start = parseLocation(location.pathname, location.hash);
   const [route, setRoute] = useState<Route>(start.route);
+  const [issue, setIssue] = useState(start.issue);
   const [task, setTask] = useState<string | null>(start.task ?? null);
+  const [draftIssue, setDraftIssue] = useState(start.draft);
   const [chatOpen, setChatOpen] = useState(Boolean(start.chat && config.chat));
   const [keysOpen, setKeysOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -350,8 +326,15 @@ export function App({ boot }: { boot: Boot }) {
     const follow = () => {
       const next = parseLocation(location.pathname, location.hash);
       setRoute(next.route);
+      setIssue(next.issue);
       setTask(next.task ?? null);
-      if (next.chat && config.chat) setChatOpen(true);
+      if (next.chat && config.chat) {
+        setDraftIssue(next.draft);
+        setChatOpen(true);
+      } else {
+        setDraftIssue(undefined);
+        setChatOpen(false);
+      }
     };
     addEventListener('hashchange', follow);
     addEventListener('popstate', follow);
@@ -420,11 +403,13 @@ export function App({ boot }: { boot: Boot }) {
       history.pushState(null, '', href);
     else history.pushState(null, '', `#${next}`);
     setRoute(next);
+    setIssue(undefined);
     setTask(null);
     scrollTo(0, 0);
   }
 
   function openTask(subject: string) {
+    setIssue(undefined);
     setTask(subject);
     const n = subject.replace(/^pr:/, '');
     if (location.hash !== `#pr-${n}`) history.pushState(null, '', `#pr-${n}`);
@@ -434,6 +419,13 @@ export function App({ boot }: { boot: Boot }) {
     setTask(null);
     if (location.hash.startsWith('#pr-'))
       history.pushState(null, '', `#${route}`);
+  }
+
+  function closeChat() {
+    setChatOpen(false);
+    setDraftIssue(undefined);
+    if (location.hash.startsWith('#chat/issue-'))
+      history.replaceState(null, '', '#inbox');
   }
 
   function toggleTheme() {
@@ -456,6 +448,16 @@ export function App({ boot }: { boot: Boot }) {
       icon: tab.icon,
       run: () => go(tab.id),
     }));
+    for (const [id, label] of [
+      ['tasks', 'Tasks'],
+      ['control', 'Delivery'],
+    ] as const)
+      list.push({
+        id,
+        label: 'Control room: ' + label,
+        icon: PanelsTopLeft,
+        run: () => go(id),
+      });
     if (config.chat)
       list.push({
         id: 'chat',
@@ -522,6 +524,15 @@ export function App({ boot }: { boot: Boot }) {
     (views.projects?.length || views.status === 'ok')
   )
     body = <AgentsView views={views} />;
+  else if (route === 'tasks')
+    body = (
+      <Tasks
+        views={views}
+        config={config}
+        connected={live.connected}
+        issue={issue}
+      />
+    );
   else if (views.status !== 'ok' || !model)
     body = (
       <div class="empty-view">
@@ -560,7 +571,7 @@ export function App({ boot }: { boot: Boot }) {
             aria-label="Project"
             value={config.project}
             onChange={(e) => {
-              location.href = `${route === 'setup' ? '/setup' : '/'}?project=${encodeURIComponent(e.currentTarget.value)}`;
+              location.href = `${route === 'setup' ? '/setup' : '/'}?project=${encodeURIComponent(e.currentTarget.value)}${route === 'tasks' ? '#tasks' : ''}`;
             }}
           >
             {views.projects!.map((one) => (
@@ -577,7 +588,11 @@ export function App({ boot }: { boot: Boot }) {
             return (
               <a
                 href={hrefOf(tab.id, config)}
-                aria-current={route === tab.id ? 'page' : undefined}
+                aria-current={
+                  (route === 'tasks' ? 'control' : route) === tab.id
+                    ? 'page'
+                    : undefined
+                }
                 onClick={(e) => {
                   if (e.metaKey || e.ctrlKey || e.shiftKey) return;
                   e.preventDefault();
@@ -655,6 +670,7 @@ export function App({ boot }: { boot: Boot }) {
         ref={main}
         class={route === 'inbox' || route === 'setup' ? 'narrow' : ''}
       >
+        {route === 'control' ? <RoomLinks tasks={false} /> : null}
         {body}
       </main>
       <Dialog
@@ -680,12 +696,7 @@ export function App({ boot }: { boot: Boot }) {
         ) : null}
       </Dialog>
       {config.chat ? (
-        <Dialog
-          open={chatOpen}
-          onClose={() => setChatOpen(false)}
-          class="panel"
-          label="Chat"
-        >
+        <Dialog open={chatOpen} onClose={closeChat} class="panel" label="Chat">
           <div class="panel-head">
             <MessagesSquare aria-hidden="true" />
             <h2 tabIndex={-1} autoFocus>
@@ -695,16 +706,22 @@ export function App({ boot }: { boot: Boot }) {
               type="button"
               class="quiet"
               aria-label="Close"
-              onClick={() => setChatOpen(false)}
+              onClick={closeChat}
             >
               <X aria-hidden="true" />
             </button>
           </div>
           <div class="panel-body chat-body">
             <Chat
+              key={draftIssue}
+              initialText={draftIssue ? issueDraft(views, draftIssue) : ''}
               active={chatOpen}
               send={config.chat.send}
-              tailnetUrl={tailnetChat}
+              tailnetUrl={
+                draftIssue && tailnetChat
+                  ? tailnetChat + '/issue-' + draftIssue
+                  : tailnetChat
+              }
             />
           </div>
         </Dialog>
