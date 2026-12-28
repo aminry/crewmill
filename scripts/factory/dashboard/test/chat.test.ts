@@ -115,20 +115,72 @@ function ranTurn(
   });
 }
 
+function paseo(t: Installation) {
+  const items: unknown[] = [
+    { type: 'assistant_message', messageId: 'one', text: 'Ready.' },
+  ];
+  const seat = {
+    id: t.lead,
+    status: 'idle',
+    labels: { team: PROJECT.team, role: 'lead' },
+    updatedAt: new Date(NOW).toISOString(),
+  };
+  const state = {
+    items,
+    seat,
+    history: { agentId: t.lead, items } as unknown,
+    logs: [] as string[],
+    sends: [] as string[][],
+    clock: { now: NOW },
+  };
+  const run: ChatOptions['run'] = (command, args) => {
+    expect(command).toBe('paseo');
+    const result = (value: unknown) => ({
+      code: 0,
+      stdout: JSON.stringify(value),
+      stderr: '',
+    });
+    if (args[0] === 'ls') return result([seat]);
+    if (args[0] === 'logs') {
+      state.logs.push(args[1]!);
+      expect(args.slice(2)).toEqual([
+        '--tail',
+        '301',
+        '--filter',
+        'text',
+        '--json',
+      ]);
+      if (!state.history) return { code: 1, stdout: '', stderr: 'private' };
+      return result(state.history);
+    }
+    if (args[0] === 'send') {
+      state.sends.push(args.slice(1, 3));
+      return result({});
+    }
+    throw Error('Unexpected operation');
+  };
+  return Object.assign(state, {
+    chat: chatFor(t, state.clock, undefined, run).chat,
+    other: chatFor(t, state.clock, undefined, run, 'acme/other').chat,
+  });
+}
+
 const key = makeKey();
 
 function chatFor(
   t: Installation,
   clock = { now: NOW },
   send?: ChatOptions['send'],
+  run: ChatOptions['run'] = realRunner,
+  repository = 'acme/shop',
 ) {
   const logged: string[] = [];
   const chat = new Chat({
     ...(send ? { send } : {}),
     paths: factoryPaths(t.env),
     env: t.env,
-    run: realRunner,
-    repository: 'acme/shop',
+    run,
+    repository,
     origin: ORIGIN,
     loadKeys: () => ({ keys: [key.ownerKey], fetched: true }),
     logRefusal: (entry) => logged.push(entry),
@@ -140,7 +192,7 @@ function chatFor(
 /** The in-process chat as the dashboard's routes, as the chat process answers them. */
 const routes = (chat: Chat): ChatRoutes => ({
   origin: chat.origin,
-  view: async (role) => chat.view(role),
+  view: async (role, session) => chat.view(role, session),
   issueChallenge: async (body) => chat.issueChallenge(body),
   submit: async (body) => chat.submit(body),
   recordRefusal: chat.recordRefusal,
@@ -350,23 +402,154 @@ describe('the chat log', () => {
     expect(html).not.toMatch(/<(img|script|b|i|strong)\b/);
   });
 
-  test('on a Paseo installation the page says the chat lives in the Paseo app, and sends nothing', async () => {
+  test('Paseo refuses unavailable, incompatible and empty histories without leaking diagnostics', async () => {
     const t = installation('paseo');
-    const { chat } = chatFor(t);
-    const ports = await serve(t, chat);
-    const body = (
-      await call(ports.tailnet, '/api/chat?role=lead', { headers: TAILNET })
-    ).json();
-    expect(chatHtml(body, CLOCK)).toContain(
-      'This installation runs its sessions on Paseo, so the chat with the lead lives in the Paseo app.',
+    const p = paseo(t);
+    const ports = await serve(t, p.chat);
+    for (const bad of [
+      null,
+      {},
+      { agentId: t.builder, items: p.items },
+      { agentId: t.lead, items: [] },
+      { agentId: t.lead, items: [{ type: 'tool_call', text: 'private' }] },
+    ]) {
+      p.history = bad;
+      const body = (
+        await call(ports.tailnet, '/api/chat?role=lead', { headers: TAILNET })
+      ).json();
+      expect(chatHtml(body, CLOCK)).toContain('Paseo history is unavailable');
+      expect(body.sendable).toBe(false);
+      expect(JSON.stringify(body)).not.toContain('private');
+      expect(
+        (
+          await postTailnet(ports.tailnet, '/api/chat/challenge', {
+            role: 'lead',
+            text: 'hello',
+          })
+        ).status,
+      ).toBe(409);
+    }
+    expect(p.sends).toEqual([]);
+  });
+
+  test('Paseo exposes only bounded visible text for the seated project and stops task output on a rotation', async () => {
+    const t = installation('paseo');
+    const p = paseo(t);
+    p.items.unshift(
+      ...Array.from({ length: 310 }, (_, i) => ({
+        type: 'assistant_message',
+        messageId: String(i),
+        text: 'old' + i,
+      })),
     );
-    expect(body.sendable).toBe(false);
-    const refused = await postTailnet(ports.tailnet, '/api/chat/challenge', {
-      role: 'lead',
-      text: 'hello',
+    p.items.push(
+      { type: 'tool_call', text: 'private', detail: 'private' },
+      { type: 'reasoning', text: 'private' },
+      { type: 'user_message', text: 'token=private', messageId: 'm' },
+      { type: 'pending_message', text: 'waiting' },
+    );
+    const ports = await serve(t, p.chat);
+    const pinned = await call(
+      ports.tailnet,
+      '/api/chat?role=lead&session=' + t.lead,
+      { headers: TAILNET },
+    );
+    expect(pinned.json().sendable).toBe(false);
+    const view = p.chat.view('lead', t.lead);
+    expect(view.events.length).toBeLessThanOrEqual(300);
+    expect(view.events.length).toBeGreaterThan(290);
+    expect(view.earlier).toBe(true);
+    expect(view.waiting[0]?.text).toBe('waiting');
+    expect(view.events.at(-1)).toMatchObject({
+      kind: 'ended',
+      outcome: 'completed',
     });
-    expect(refused.status).toBe(409);
-    expect(refused.json().error).toContain('the chat lives in the Paseo app');
+    expect(JSON.stringify(view)).not.toMatch(/private|old0"/);
+    expect(p.chat.view('lead').version).toBe(view.version);
+    p.seat.status = 'running';
+    const running = p.chat.view('lead');
+    expect(running.events.some((e) => e.kind === 'ended')).toBe(false);
+    expect(running.version).not.toBe(view.version);
+    t.roster(t.builder);
+    expect(p.chat.view('lead', t.lead).events).toEqual([]);
+    expect(
+      p.chat.issueChallenge({
+        role: 'lead',
+        session: t.lead,
+        text: 'old draft',
+      }).status,
+    ).toBe(409);
+    expect(p.logs).toEqual([t.lead, t.lead, t.lead, t.lead]);
+  });
+
+  test('Paseo signs the seated lead once, tracks pending delivery, and refuses changes and invalid proofs', async () => {
+    const t = installation('paseo');
+    const p = paseo(t);
+    const ports = await serve(t, p.chat);
+    const { signed, sent } = await sendSigned(
+      ports.tailnet,
+      'lead',
+      'exact words',
+    );
+    expect(sent.status).toBe(200);
+    expect(p.sends).toEqual([[t.lead, 'exact words']]);
+    expect(p.chat.view('lead').waiting).toMatchObject([
+      { own: true, text: 'exact words' },
+    ]);
+    p.items.push({
+      type: 'assistant_message',
+      messageId: 'new',
+      text: 'reply',
+    });
+    const after = p.chat.view('lead');
+    expect(after.waiting).toEqual([]);
+    expect(after.events).toContainEqual(
+      expect.objectContaining({
+        kind: 'message',
+        own: true,
+        text: 'exact words',
+      }),
+    );
+    expect(p.chat.submit(signed).status).toBe(400);
+    const draft = { role: 'lead', text: 'again' };
+    function request() {
+      const issued = p.chat.issueChallenge(draft);
+      expect(issued.status).toBe(200);
+      const { nonce, challenge } = issued.body as {
+        nonce: string;
+        challenge: string;
+      };
+      return { ...draft, nonce, assertion: makeAssertion(key, challenge) };
+    }
+    expect(p.chat.submit({ ...request(), assertion: null }).status).toBe(400);
+    expect(
+      p.chat.submit({
+        ...request(),
+        assertion: makeAssertion(makeKey('other', 'other'), 'bad'),
+      }).status,
+    ).toBe(403);
+    expect(p.chat.submit({ ...request(), text: 'changed' }).status).toBe(400);
+    expect(p.chat.submit({ ...request(), session: t.builder }).status).toBe(
+      409,
+    );
+    expect(p.chat.submit({ ...request(), role: 'platform' }).status).toBe(400);
+    const expired = request();
+    p.clock.now += 180000;
+    expect(p.chat.submit(expired).status).toBe(410);
+    const cross = request();
+    expect(p.other.submit(cross).status).toBe(400);
+    const down = request();
+    p.history = null;
+    expect(p.chat.submit(down).status).toBe(409);
+    p.history = { agentId: t.lead, items: p.items };
+    const moved = request();
+    t.roster(t.builder);
+    expect(p.chat.submit(moved).status).toBe(409);
+    t.roster(t.lead);
+    p.seat.labels.team = 'foreign';
+    expect(p.chat.view('lead').events).toEqual([]);
+    expect(p.chat.issueChallenge(draft).status).toBe(409);
+    expect(p.sends).toEqual([[t.lead, 'exact words']]);
   });
 });
 

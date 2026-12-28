@@ -128,8 +128,15 @@ The Passkeys panel manages the installation's shared keys.
 
 ## Chat
 
-On an installation set to the standalone runtime, the chat panel (**Lead chat** in the bar) shows the conversation with a role's roster session, as `crewmill chat` shows it in a terminal: the messages each turn took, the session's replies and tool calls, how the last turn ended, and the messages still waiting in its inbox, newest last.
-A picker chooses the role (the lead by default) among the roster's seats that have a standalone session.
+The chat panel (**Lead chat** in the bar) shows the selected project's current roster session, with the lead selected initially.
+On standalone it shows the messages each turn took, replies, tool names, the last outcome and the inbox.
+On Paseo it checks the session's team and role and reads the recent text timeline.
+Some CLI versions omit prompts and turn boundaries, so the page marks this limit and shows the latest outcome from session status.
+It remembers up to 50 dashboard sends per session until they leave the history window or the process restarts.
+A waiting message has been accepted by the runtime and awaits confirmation in history.
+If Paseo or its text history is unavailable the page explains why delivery is disabled.
+Use `/api/chat?role=platform&session=<current-id>` to read a task's output.
+The read stops returning output as soon as that role's roster ID changes.
 Every text is shown as plain text, never as HTML or Markdown.
 The panel reads the session again every 3 seconds while it is open, and keeps the latest 300 entries of it.
 Only the record's last turn says how it ended, so a turn that ended before the page first looked shows no outcome line.
@@ -138,10 +145,9 @@ Both listeners show the conversation; only the tailnet page sends.
 A message is confirmed with an owner passkey over a challenge the server builds from the project's repository, the role, the session the roster names, the exact text and the configured origin, valid for 2 minutes and used once, and verified against the owner keys freshly read from factory `origin/main`, as answers are.
 It then goes through `crewmill send`'s own path (`sendToRole`), so it reaches the session by the same delivery rules as a line typed in `crewmill chat`.
 A roster that names another session by the time the passkey answers gets nothing, and the owner sends again.
-The session's log records each message with the device whose passkey confirmed it.
+The standalone session's log records each message with the device whose passkey confirmed it.
 
 Each project's reads and sends run in a process of its own with that project's settings loaded (`chat-process.ts`), as its answers do.
-On a Paseo installation the panel says the chat lives in the Paseo app, and nothing is sent.
 
 ## The setup page
 
@@ -212,7 +218,7 @@ FACTORY_DATA=/tmp/dash-data node --disable-warning=ExperimentalWarning --experim
   `src/bundle.ts` bundles it in memory with esbuild's WebAssembly build when the server starts (under a second), and the server serves it at `/assets/app.js` and `/assets/app.css` under a digest of both, so a new release is never served from a stale cache.
   A release ships the sources only, and `project-cli.ts check-runtime` builds the bundle on an installation's production dependencies before `update.sh` publishes the release.
 - `ui/live.ts` keeps the views current from the stream, falls back to polling while it is down, and keeps relative times current; new items rise in.
-- `src/chat.ts` reads a project's standalone sessions and sends the owner's confirmed messages, in the project's chat process; `ui/chat.tsx` shows the conversation.
+- `src/chat.ts` reads a project's roster sessions and sends the owner's confirmed messages, in the project's chat process; `ui/chat.tsx` shows the conversation.
 - `src/access.ts` decides who may read; G6 reviews every change under `scripts/factory/` (`G6_PATHS`).
 
 ## The truth test

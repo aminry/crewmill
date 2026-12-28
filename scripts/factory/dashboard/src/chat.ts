@@ -1,5 +1,5 @@
 /**
- * The dashboard's chat with a standalone session (issue 262): the
+ * The dashboard's chat with a roster session: the
  * conversation with a role as `crewmill chat` shows it, and the owner's
  * messages to it, each confirmed with an owner passkey.
  *
@@ -28,7 +28,8 @@ import {
   type LoadedOwnerKeys,
 } from '../../passkey.ts';
 import { readRoster, type Role, type Roster } from '../../product.ts';
-import { ROLE_LABEL } from '../../project.ts';
+import { PaseoChat, chatVersion, displayText } from './paseo-chat.ts';
+import { PROJECT, ROLE_LABEL } from '../../project.ts';
 import type { Runner } from '../../runner.ts';
 import { configuredRuntimeKind } from '../../runtime/settings.ts';
 import {
@@ -41,7 +42,13 @@ import {
 } from '../../runtime/standalone/store.ts';
 import { stamp } from '../../schema.ts';
 import { rosterPath } from '../../seat-state.ts';
-import { commandRole, deskTag, sendToRole, type SendDeps } from '../../send.ts';
+import {
+  commandRole,
+  recipientProblem,
+  deskTag,
+  sendToRole,
+  type SendDeps,
+} from '../../send.ts';
 import {
   CHALLENGE_TTL_MS,
   MAX_CHALLENGES,
@@ -128,6 +135,7 @@ interface Followed {
 }
 
 interface Pending {
+  paseo: boolean;
   payload: ChatChallengePayload;
   expiresAtMs: number;
 }
@@ -147,12 +155,22 @@ export class Chat {
   private readonly loadKeys: () => LoadedOwnerKeys;
   private readonly followed = new Map<string, Followed>();
   /** The texts this dashboard sent, as sent, that no turn has taken yet. */
-  private readonly sent: string[] = [];
+  private readonly sent = new Map<string, string[]>();
+  private readonly paseo: PaseoChat;
+
+  private own(id: string) {
+    const known = this.sent.get(id);
+    if (known) return known;
+    const sent: string[] = [];
+    this.sent.set(id, sent);
+    return sent;
+  }
   private readonly challenges = new Map<string, Pending>();
   private store?: SessionStore;
 
   constructor(options: ChatOptions) {
     this.options = options;
+    this.paseo = new PaseoChat(options.run);
     if (options.origin !== undefined) {
       const parsed = parseHttpsOrigin(options.origin);
       if (!parsed)
@@ -188,13 +206,12 @@ export class Chat {
     return configuredRuntimeKind({ root: this.home, env: this.options.env });
   }
 
-  /** The roster's roles with a standalone session, by their command names, the lead first. */
-  private roles(roster: Roster | null): string[] {
+  /** The roster's roles with a session, by their command names, the lead first. */
+  private roles(roster: Roster | null, paseo = false): string[] {
     if (!roster) return [];
-    const store = this.sessions();
     const names = Object.entries(roster).flatMap(([role, id]) => {
       const name = chatRoleName(role as Role);
-      return name && id && store.exists(id) ? [name] : [];
+      return name && id && (paseo || this.sessions().exists(id)) ? [name] : [];
     });
     return [...new Set(names)].sort(
       (a, b) => Number(b === 'lead') - Number(a === 'lead'),
@@ -202,7 +219,7 @@ export class Chat {
   }
 
   /** The conversation with `role`'s roster session, read on from the last look. */
-  view(requested: string): ChatView {
+  view(requested: string, expected?: string): ChatView {
     const name = requested.toLowerCase() || 'lead';
     const base = {
       role: name,
@@ -222,11 +239,62 @@ export class Chat {
         version: 'settings',
       };
     }
-    if (runtime !== 'standalone') return { ...base, runtime, version: runtime };
     const roster = this.roster();
-    const roles = this.roles(roster);
     const role = commandRole(name);
     const id = role && chatRoleName(role) ? roster?.[role] : undefined;
+    const current = new Set<string>(
+      Object.values(roster ?? {}).filter((id): id is string => !!id),
+    );
+    this.paseo.forgetExcept(current);
+    for (const map of [this.sent, this.followed])
+      for (const key of map.keys()) if (!current.has(key)) map.delete(key);
+    if (expected !== undefined && (!id || expected !== id))
+      return {
+        ...base,
+        runtime,
+        problem: 'The roster session changed. Output stopped.',
+        version: 'changed',
+      };
+    if (runtime === 'paseo') {
+      const roles = this.roles(roster, true);
+      const unavailable = {
+        ...base,
+        roles,
+        runtime,
+        problem:
+          'Paseo history is unavailable. Check the connection and CLI version.',
+        version: 'unavailable:' + roles.join(','),
+      };
+      if (!id || !role)
+        return {
+          ...unavailable,
+          problem: 'No Paseo session on the roster for this role.',
+        };
+      try {
+        const seats = this.paseo.seats(PROJECT.team);
+        const seat = seats.find((one) => one.id === id);
+        if (
+          !seat ||
+          !['idle', 'running', 'error'].includes(seat.status) ||
+          seat.labels?.team !== PROJECT.team ||
+          recipientProblem(seats, id, role, undefined, this.options.env)
+        )
+          return unavailable;
+        const conversation = this.paseo.read(seat, CHAT_EVENTS);
+        const view = {
+          ...conversation,
+          roles,
+          runtime,
+          role: name,
+          limit:
+            'Paseo shows the latest 300 text entries. Some prompts and turn boundaries may be missing. A new reply clears waiting dashboard sends.',
+        };
+        return { ...view, version: chatVersion(view) };
+      } catch {
+        return unavailable;
+      }
+    }
+    const roles = this.roles(roster);
     const store = this.sessions();
     if (!id || !store.exists(id)) {
       for (const one of this.followed.keys()) this.followed.delete(one);
@@ -240,32 +308,45 @@ export class Chat {
         version: `none:${roles.join(',')}`,
       };
     }
-    // Only the sessions the roster names now are followed.
-    const current = new Set(Object.values(roster ?? {}));
-    for (const one of this.followed.keys())
-      if (!current.has(one)) this.followed.delete(one);
     let followed = this.followed.get(id);
     if (!followed) {
       followed = {
-        feed: createSessionFeed({ store, id, sent: this.sent }),
+        feed: createSessionFeed({
+          store,
+          id,
+          sent: this.own(id),
+          historyTurns: CHAT_EVENTS,
+        }),
         events: [],
-        earlier: false,
+        earlier: store.turnNumbers(id).length > CHAT_EVENTS,
         count: 0,
       };
       this.followed.set(id, followed);
     }
     const fresh = followed.feed.poll();
     followed.count += fresh.length;
-    followed.events.push(...fresh);
+    for (const event of fresh.slice(-CHAT_EVENTS)) {
+      if (event.kind === 'tool')
+        followed.events.push({ kind: 'tool', name: displayText(event.name) });
+      else if ('text' in event)
+        followed.events.push({ ...event, text: displayText(event.text) });
+      else if ('why' in event)
+        followed.events.push({ ...event, why: displayText(event.why) });
+      else if (event.kind === 'ended' && event.error)
+        followed.events.push({ ...event, error: displayText(event.error) });
+      else followed.events.push(event);
+    }
+    if (fresh.length > CHAT_EVENTS) followed.earlier = true;
     if (followed.events.length > CHAT_EVENTS) {
       followed.events.splice(0, followed.events.length - CHAT_EVENTS);
       followed.earlier = true;
     }
     const record = store.read(id);
-    const waiting = store.inbox(id).map(({ message }) => ({
-      text: message.text,
+    const inbox = store.inbox(id);
+    const waiting = inbox.slice(-CHAT_EVENTS).map(({ message }) => ({
+      text: displayText(message.text),
       at: message.at,
-      own: this.sent.includes(message.text),
+      own: this.own(id).includes(message.text),
     }));
     return {
       runtime,
@@ -279,14 +360,18 @@ export class Chat {
         ...(record.turn ? { turn: record.turn.n } : {}),
       },
       events: followed.events,
-      earlier: followed.earlier,
+      eventIds: followed.events.map(
+        (_, index) =>
+          id + ':' + (followed.count - followed.events.length + index),
+      ),
+      earlier: followed.earlier || inbox.length > CHAT_EVENTS,
       waiting,
       version: [
         id,
         followed.count,
         record.turn?.n ?? '',
-        waiting.length,
-        waiting.filter((one) => one.own).length,
+        chatVersion(waiting),
+        record.status,
         roles.join(','),
       ].join(':'),
     };
@@ -297,21 +382,34 @@ export class Chat {
    * that names it, or why none. A send is given that same roster, so the
    * session checked is the session sent to.
    */
-  private recipient(name: string): { id: string; roster: Roster } | ApiResult {
-    try {
-      if (this.runtime() !== 'standalone')
-        return refused(
-          409,
-          'This installation runs on Paseo; the chat lives in the Paseo app.',
-        );
-    } catch {
-      return refused(503, "The installation's settings cannot be read.");
-    }
+  private recipient(
+    name: string,
+  ): { id: string; roster: Roster; latest?: string } | ApiResult {
     const role = commandRole(name);
     if (!role || !chatRoleName(role)) return refused(400, 'Unknown role.');
     const roster = this.roster();
     const id = roster?.[role];
-    if (!roster || !id || !this.sessions().exists(id))
+    let runtime: string;
+    try {
+      runtime = this.runtime();
+    } catch {
+      return refused(503, "The installation's settings cannot be read.");
+    }
+    if (runtime === 'paseo' && roster && id) {
+      const view = this.view(name, id);
+      if (view.runtime === 'paseo') {
+        if (view.problem || !view.latest)
+          return refused(409, view.problem ?? 'Paseo history unavailable.');
+        return { id, roster, latest: view.latest };
+      }
+      return refused(503, "The installation's settings cannot be read.");
+    }
+    if (
+      runtime !== 'standalone' ||
+      !roster ||
+      !id ||
+      !this.sessions().exists(id)
+    )
       return refused(409, `The roster names no standalone ${name} session.`);
     return { id, roster };
   }
@@ -336,6 +434,10 @@ export class Chat {
     if ('error' in checked) return fail(refused(400, checked.error));
     const recipient = this.recipient(name);
     if ('status' in recipient) return fail(recipient);
+    if (body.session !== undefined && body.session !== recipient.id)
+      return fail(
+        refused(409, 'The roster session changed. Review the recipient again.'),
+      );
     const loaded = this.loadKeys();
     if (!loaded.fetched || loaded.error)
       return fail(refused(503, 'Owner passkey list could not be loaded.'));
@@ -360,7 +462,11 @@ export class Chat {
       if (item.expiresAtMs <= nowMs) this.challenges.delete(key);
     while (this.challenges.size >= MAX_CHALLENGES)
       this.challenges.delete(this.challenges.keys().next().value!);
-    this.challenges.set(payload.nonce, { payload, expiresAtMs });
+    this.challenges.set(payload.nonce, {
+      payload,
+      expiresAtMs,
+      paseo: Boolean(recipient.latest),
+    });
     return {
       status: 200,
       body: {
@@ -396,7 +502,7 @@ export class Chat {
       return fail(refused(400, 'Challenge is unknown or already used.'));
     // One use: gone before any check, so a replay always fails.
     this.challenges.delete(nonce);
-    if (this.now() > pending.expiresAtMs)
+    if (this.now() >= pending.expiresAtMs)
       return fail(refused(410, 'Challenge expired.'));
     const name = typeof body.role === 'string' ? body.role.toLowerCase() : '';
     const checked = chatText(body.text);
@@ -425,15 +531,28 @@ export class Chat {
     if (!verified.ok) return fail(refused(403, verified.reason));
     const recipient = this.recipient(name);
     if ('status' in recipient) return fail(recipient);
+    if (body.session !== undefined && body.session !== recipient.id)
+      return fail(refused(409, 'The roster session changed.'));
     // The owner signed a message to one session: a roster that moved since
     // names another, which the owner did not sign for.
-    if (recipient.id !== pending.payload.session)
+    if (
+      Boolean(recipient.latest) !== pending.paseo ||
+      recipient.id !== pending.payload.session
+    )
       return fail(
         refused(
           409,
           `The ${name} session changed after the challenge; send it again.`,
         ),
       );
+    // The CLI reads can span both a seat rotation and the challenge deadline.
+    if (
+      recipient.latest &&
+      this.roster()?.[commandRole(name)!] !== recipient.id
+    )
+      return fail(refused(409, 'The roster session changed.'));
+    if (this.now() >= pending.expiresAtMs)
+      return fail(refused(410, 'Challenge expired.'));
     const notes: string[] = [];
     const send = this.options.send ?? sendToRole;
     const result = send(
@@ -450,23 +569,39 @@ export class Chat {
       return fail(
         refused(
           502,
-          notes.join(' ').slice(0, 300) || `Not sent to the ${name}.`,
+          `Delivery to the ${name} could not be confirmed. Check the conversation.`,
         ),
       );
-    this.sent.push(deskTag(name, this.options.env) + pending.payload.text);
-    // A text no turn takes (its session archived first) is let go in time.
-    if (this.sent.length > SENT_KEPT) this.sent.shift();
-    try {
-      this.sessions().log(
+    const text = deskTag(name, this.options.env) + pending.payload.text;
+    if (recipient.latest) {
+      this.paseo.remember(
         recipient.id,
-        `the owner's message from the dashboard, confirmed with the ${verified.key.device} passkey`,
+        text,
+        recipient.latest,
+        stamp(new Date(this.now())),
+        chatVersion(nonce),
       );
-    } catch {
-      // The message is in the inbox; its log line is for people only.
+    } else {
+      const sent = this.own(recipient.id);
+      sent.push(text);
+      // A text no turn takes (its session archived first) is let go in time.
+      if (sent.length > SENT_KEPT) sent.shift();
+      try {
+        this.sessions().log(
+          recipient.id,
+          `the owner's message from the dashboard, confirmed with the ${verified.key.device} passkey`,
+        );
+      } catch {
+        // The message is in the inbox; its log line is for people only.
+      }
     }
     return {
       status: 200,
-      body: { ok: true, role: name, delivery: notes.join(' ') },
+      body: {
+        ok: true,
+        role: name,
+        delivery: recipient.latest ? 'Accepted by Paseo.' : notes.join(' '),
+      },
     };
   }
 }

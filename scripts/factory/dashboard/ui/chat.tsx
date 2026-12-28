@@ -79,7 +79,15 @@ function Bubble({
   );
 }
 
-function Event({ event, role }: { event: SessionEvent; role: string }) {
+function Event({
+  event,
+  role,
+  paseo,
+}: {
+  event: SessionEvent;
+  role: string;
+  paseo?: boolean;
+}) {
   switch (event.kind) {
     case 'turn':
       return (
@@ -109,11 +117,11 @@ function Event({ event, role }: { event: SessionEvent; role: string }) {
         <li
           class={`chat-ended${event.outcome === 'completed' ? '' : ' wrong'}`}
         >
-          Turn {event.n} {event.outcome}
+          {paseo ? 'Latest turn' : 'Turn ' + event.n} {event.outcome}
           {event.error ? `: ${oneLine(event.error, TOOL_CHARS)}` : ''}
           {event.costUsd ? ` · $${event.costUsd.toFixed(2)}` : ''}
           {' · '}
-          <Time iso={event.at} />
+          {event.at ? <Time iso={event.at} /> : null}
         </li>
       );
     case 'held':
@@ -135,14 +143,6 @@ function Event({ event, role }: { event: SessionEvent; role: string }) {
 
 /** The conversation itself: what the log shows for one read. */
 export function ChatLog({ view }: { view: ChatView }) {
-  if (view.runtime !== 'standalone')
-    return (
-      <p class="chat-empty">
-        This installation runs its sessions on{' '}
-        {view.runtime === 'paseo' ? 'Paseo' : view.runtime}, so the chat with
-        the {view.role} lives in the Paseo app.
-      </p>
-    );
   if (view.problem) return <p class="chat-empty">{view.problem}</p>;
   const role = view.role;
   const empty =
@@ -156,14 +156,20 @@ export function ChatLog({ view }: { view: ChatView }) {
     );
   return (
     <ol class="chat-list">
-      {view.earlier ? (
+      {view.limit ? <li class="chat-state">{view.limit}</li> : null}
+      {view.earlier && view.runtime === 'standalone' ? (
         <li class="chat-state">
           Earlier turns are left out here; <code>crewmill chat</code> shows them
           all.
         </li>
       ) : null}
-      {view.events.map((event) => (
-        <Event event={event} role={role} />
+      {view.events.map((event, index) => (
+        <Event
+          key={event.key ?? view.eventIds?.[index]}
+          event={event}
+          role={role}
+          paseo={view.runtime === 'paseo'}
+        />
       ))}
       {view.waiting.map((message) => (
         <Bubble
@@ -171,9 +177,16 @@ export function ChatLog({ view }: { view: ChatView }) {
           who={message.own ? 'You' : `To ${role}`}
           text={message.text}
           at={message.at}
-          extra=" · not read yet"
+          extra={
+            view.runtime === 'paseo'
+              ? ' · awaiting confirmation'
+              : ' · not read yet'
+          }
         />
       ))}
+      {view.runtime === 'paseo' && view.session?.status === 'running' ? (
+        <li class="chat-working">{role} is working…</li>
+      ) : null}
       {view.session?.turn ? (
         <li class="chat-working">
           {role} is working on turn {view.session.turn}…
@@ -288,6 +301,7 @@ export function Chat({
     try {
       const ch = await postJson<Challenge>(withProject('/api/chat/challenge'), {
         role: to,
+        session: data?.session?.id,
         text,
       });
       if (!ch.ok) {
