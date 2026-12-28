@@ -20,6 +20,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { sweepReport, sweepLines } from '../sweep-report.ts';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import type { Roster } from '../product.ts';
@@ -2482,6 +2483,41 @@ describe('the quick lane for merged or closed pull requests (issue 4904)', () =>
     ]);
   });
 
+  test('a daily inventory includes unchanged quick holds, and only hourly passes set quickOnly', () => {
+    const f = makeFixture();
+    armed(f);
+    const dirty = mergedGroup(f, 'quick-report', 'wks_dirty_quick');
+    writeFileSync(join(dirty.path, 'local-notes.txt'), 'unsaved');
+    const reason = 'has uncommitted or untracked changes';
+    const hourly = vi.fn();
+    const report = sweepReport('workspace', (line) => f.logs.push(line));
+    const deps = f.deps({
+      quickOnly: hourly,
+      quickKept: report.quickKept,
+      out: report.out,
+    });
+    f.advance(QUICK_EVERY_MS + 60_000);
+    workspaceSweep(f.deps({ quickOnly: hourly }));
+    expect(hourly).toHaveBeenCalledTimes(1);
+    expect(f.logs.join('\n')).toContain('in the quick lane: ' + reason);
+    f.logs.length = 0;
+    f.advance(PASS_EVERY_MS);
+    const result = workspaceSweep(deps);
+    expect(result).toBe('swept');
+    expect(hourly).toHaveBeenCalledTimes(1);
+    expect(f.logs.join('\n')).not.toContain('in the quick lane: ' + reason);
+    const monday = Date.parse('2026-12-07T00:00:00Z');
+    report.workspaceResult(
+      result,
+      f.factoryHome,
+      f.scratchRoot,
+      new Date(monday),
+    );
+    expect(
+      sweepLines(f.factoryHome, new Date(monday + 7 * 86400000))[0],
+    ).toContain('1 ' + reason);
+  });
+
   test('waiting lists every finished workspace once, with the lane reasons', () => {
     const f = makeFixture();
     armed(f, { lastPass: iso(BASE_TIME - PASS_EVERY_MS - 1000) });
@@ -3532,6 +3568,15 @@ test('the Paseo command passes the installation and enabled checkouts to the reg
     expect(await cli.run([])).toBe(0);
     expect(run).toHaveBeenCalledTimes(1);
     const deps = run.mock.calls[0]![0];
+    const rows = JSON.parse(
+      readFileSync(join(f.factoryHome, 'workspace-passes.json'), 'utf8'),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      at: expect.any(Number),
+      worktrees: 0,
+      archived: 0,
+    });
     expect(deps.repo).toBe(f.productCheckout);
     expect(deps.keepFolders).toEqual(
       expect.arrayContaining([

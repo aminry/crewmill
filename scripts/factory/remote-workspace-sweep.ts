@@ -11,6 +11,7 @@ import type { WorkspaceStore } from './runtime/standalone/workspaces.ts';
 import { UNCHANGED_MS } from './sweep.ts';
 
 export interface RemoteCandidate {
+  kind: 'folder' | 'worktree';
   key: string;
   print: string;
   remove: () => void | string;
@@ -21,7 +22,7 @@ export function remoteCandidates(
   sessions: SessionStore,
   workspaces: WorkspaceStore,
   now: Date,
-  out: (line: string) => void,
+  out: (line: string, keepReason?: string) => void,
   connect?: (name: string) => Call,
   handovers: () => string = () => {
     throw Error('handover source missing');
@@ -29,6 +30,7 @@ export function remoteCandidates(
   retained?: (
     host: ReturnType<typeof sshHost>,
     paths: string[],
+    reported: Set<string>,
   ) => RemoteCandidate[],
 ) {
   const all: RemoteCandidate[] = [];
@@ -42,9 +44,11 @@ export function remoteCandidates(
         connect?.(name) ?? sshCall(home, config),
       );
       const folders = host.scratchEntries((reason) =>
-        out('kept an entry on ' + name + ': ' + reason),
+        out('kept an entry on ' + name + ': ' + reason, reason),
       );
-      if (retained) candidates.push(...retained(host, folders.worktrees));
+      const reported = new Set<string>();
+      if (retained)
+        candidates.push(...retained(host, folders.worktrees, reported));
       function owners() {
         // A renamed runner or a second SSH alias can still own this path.
         const records = workspaces
@@ -85,9 +89,11 @@ export function remoteCandidates(
       ]) {
         const { path } = item;
         const key = JSON.stringify([name, path]);
-        const keep = (reason: string) => out('kept ' + key + ': ' + reason);
+        const keep = (reason: string) =>
+          out('kept ' + key + ': ' + reason, reason);
         if (owned(path)) {
-          keep('named by a workspace or session');
+          // The recorded pass has already reported this same runner worktree.
+          if (!reported.has(path)) keep('named by a workspace or session');
           continue;
         }
         if (item.newest !== undefined) {
@@ -105,6 +111,7 @@ export function remoteCandidates(
           }
           candidates.push({
             key,
+            kind: 'folder',
             print: String(item.newest),
             remove() {
               if (owners()(path) || names(handovers(), basename(path)))
@@ -140,6 +147,7 @@ export function remoteCandidates(
               throw Error('invalid head');
             candidates.push({
               key,
+              kind: 'worktree',
               print: JSON.stringify([repository, expected]),
               remove() {
                 if (
@@ -159,7 +167,10 @@ export function remoteCandidates(
       }
       all.push(...candidates);
     } catch {
-      out('kept folders on ' + name + ': runner or records unavailable');
+      out(
+        'kept folders on ' + name + ': runner or records unavailable',
+        'runner or records unavailable',
+      );
     }
   }
   return all;

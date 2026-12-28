@@ -283,6 +283,7 @@ function fixture() {
 }
 
 import { workspaceChecks } from '../workspace-sweep.ts';
+import { sweepReport, sweepLines } from '../sweep-report.ts';
 
 test('doctor saves only untracked leftovers at an exact merged head and rechecks the preview', async () => {
   const f = fixture();
@@ -868,6 +869,27 @@ test('a runner worktree kept after archive still obeys local.worktreeKeep on ret
   }
 });
 
+test('recorded and orphan runner holds pass their specific reason exactly once', () => {
+  const f = runnerFixture();
+  const recorded = f.make('recorded-dirty');
+  const orphan = f.make('orphan-dirty');
+  for (const one of [recorded, orphan]) {
+    writeFileSync(join(one.cwd, 'local-change'), 'keep this');
+    f.oldRuntime.archive(one.session, { keepWorkspace: true });
+  }
+  rmSync(join(f.install, 'workspaces', orphan.id + '.json'));
+  const root = testTempDir('holds-report-');
+  const report = sweepReport('workspace', () => {});
+  expect(f.pass({ out: report.out })).toBe('dry');
+  const monday = Date.parse('2026-12-07T00:00:00Z');
+  report.finish(root, root, new Date(monday), 2 ** 30);
+  const weekly = sweepLines(root, new Date(monday + 7 * 86400000))[0];
+  expect(weekly).toContain('2 uncommitted changes');
+  expect(weekly).not.toMatch(
+    /named by a workspace or session|protected|dirty-worktree/,
+  );
+});
+
 test('the daily pass retries failed and retained runner archives after the last user, including a lost reply', () => {
   const f = runnerFixture();
   const { make, host, runner, oldRuntime: runtime } = f;
@@ -1011,6 +1033,7 @@ test('the daily pass lists first, rechecks records and handovers, then removes o
   f.session({ host: 'build-1', cwd: stopped, status: 'archived' });
   writeFileSync(handover, 'Keep ' + named);
   const removed: string[] = [];
+  const report = sweepReport('workspace', () => {});
   const pass = () =>
     f.pass({
       program,
@@ -1037,8 +1060,9 @@ test('the daily pass lists first, rechecks records and handovers, then removes o
         }
         return dispatch(req);
       },
-      out: (line) => {
+      out: (line, why, kind) => {
         f.logs.push(line);
+        report.out(line, why, kind);
         // A task resumes after listing and before the first removal.
         if (
           line.includes('listed ') &&
@@ -1072,6 +1096,16 @@ test('the daily pass lists first, rechecks records and handovers, then removes o
   const later = make('later');
   expect(pass()).toBe('swept');
   expect(removed.sort()).toEqual([local, stale, stopped].sort());
+  const root = testTempDir('runner-report-');
+  const monday = Date.parse('2026-12-07T00:00:00Z');
+  report.finish(root, root, new Date(monday), 2 ** 30);
+  const row = JSON.parse(
+    readFileSync(join(root, 'workspace-passes.json'), 'utf8'),
+  )[0];
+  expect(row.folders).toBe(3);
+  expect(row.worktrees).toBe(0);
+  expect(row.kept['runner or records unavailable']).toBe(2);
+  expect(row.kept['unsafe worktree entry']).toBeGreaterThan(0);
   for (const path of [
     later,
     named,
