@@ -321,7 +321,14 @@ export function removeFolder(
       throw Error('invalid private project');
     const repository = item.repository;
     const git = (cwd: string, args: string[]) =>
-      workspaceGit(home, cwd, args, undefined, containers, run);
+      workspaceGit(
+        home,
+        cwd,
+        args,
+        undefined,
+        containers,
+        containers ? run : realRunner,
+      );
     if (containers) {
       const data = readRegistration(home, path);
       if (data && data.project !== basename(repository))

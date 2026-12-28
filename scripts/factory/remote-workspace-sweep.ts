@@ -183,7 +183,11 @@ export function remoteCandidates(
                   host.remove({ path, repository, expected, ...proof }) ===
                   'dirty'
                 )
-                  throw Error('worktree changed or not confirmed upstream');
+                  throw Error(
+                    report
+                      ? 'worktree changed or not confirmed upstream'
+                      : 'worktree became dirty',
+                  );
               },
             });
           } catch {

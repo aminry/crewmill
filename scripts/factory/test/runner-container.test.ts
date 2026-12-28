@@ -682,7 +682,6 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
     { mode: 0o700 },
   );
   vi.stubEnv('PATH', bin + ':' + process.env.PATH);
-  vi.spyOn(process, 'getuid').mockReturnValue(501);
   const guest = () => handler(home, 100, 50, undefined, policy);
   const turn = { session: 'mine', n: 1 };
   const folder = join(home, 'sessions', 'mine', 'turns', '1');
