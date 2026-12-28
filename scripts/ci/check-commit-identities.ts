@@ -14,7 +14,7 @@
 // a failing commit and field without echoing the address. It imports only Node
 // built-ins, so it runs before any package is installed.
 import { execFileSync } from 'node:child_process';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import process from 'node:process';
 
 const NOREPLY =
@@ -140,7 +140,9 @@ function checkPush(remote: string) {
   return findings;
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === import.meta.filename) {
+// Before Node 22.18 the entry module has no import.meta.main. An importer
+// using node -e can supply arbitrary data as argv[1], including a non-path.
+if (import.meta.main ?? process.argv[1] === import.meta.filename) {
   const [base, head] = process.argv.slice(2);
   if (!base || !head) {
     console.error(
