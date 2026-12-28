@@ -2776,8 +2776,18 @@ test('defers reporting a cancelled Factory CI run while fleet-watchdog is waitin
 function sizeFixture() {
   const base = fixture();
   const notifyLead = vi.fn(() => true);
-  const deps = { ...base.deps, notifyLead, sizeSetting: { lines: 100 } };
   const product = base.events[0]!;
+  // A stable green draft still has a live-target check after issue 659.
+  // Keep the clean collector result here so only a due size delivery needs
+  // to read the pull request again. A base move must invalidate it.
+  const fields = { mergeable: 'MERGEABLE', mergeBaseTip: product.baseTip };
+  const deps = {
+    ...base.deps,
+    notifyLead,
+    sizeSetting: { lines: 100 },
+    collected: (number: number) =>
+      number === product.number ? { sha: product.head, fields } : undefined,
+  };
   const cache = (lines: number, patch: Record<string, unknown> = {}) => {
     const entry = {
       result: { tier: 1 },
