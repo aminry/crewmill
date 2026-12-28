@@ -1,4 +1,5 @@
 import {
+  constants,
   cpSync,
   existsSync,
   lstatSync,
@@ -33,8 +34,13 @@ export function validClones(value: unknown): value is ReviewClone[] {
     value.every(
       (one) =>
         one &&
+        Object.getPrototypeOf(one) === Object.prototype &&
         typeof one.identity === 'string' &&
+        one.identity.length > 0 &&
+        one.identity.length <= 8192 &&
+        !/[\p{Cc}]/u.test(one.identity) &&
         typeof one.repository === 'string' &&
+        one.repository.length <= 256 &&
         validRepository(one.repository) &&
         oid(one.head) &&
         Array.isArray(one.commits) &&
@@ -64,19 +70,24 @@ export function inspectReview(
     const git = (...args: string[]) => {
       const time = until - Date.now();
       if (time <= 0) throw Error('checkout time exhausted');
-      const result = realRunner('git', ['-C', temp, ...args], {
-        timeoutMs: Math.min(time, 5000),
-        env: {
-          PATH: process.env.PATH,
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: '/dev/null',
-          GIT_OPTIONAL_LOCKS: '0',
-          GIT_NO_LAZY_FETCH: '1',
-          GIT_NO_REPLACE_OBJECTS: '1',
-          GIT_DIR: temp,
-          GIT_WORK_TREE: directory,
+      const result = realRunner(
+        'git',
+        ['-C', temp, '-c', 'core.untrackedCache=false', ...args],
+        {
+          timeoutMs: Math.min(time, 5000),
+          env: {
+            PATH: process.env.PATH,
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_OPTIONAL_LOCKS: '0',
+            GIT_NO_LAZY_FETCH: '1',
+            GIT_NO_REPLACE_OBJECTS: '1',
+            GIT_TERMINAL_PROMPT: '0',
+            GIT_DIR: temp,
+            GIT_WORK_TREE: directory,
+          },
         },
-      });
+      );
       if (
         result.code ||
         result.signal ||
@@ -86,6 +97,7 @@ export function inspectReview(
         throw Error('git inspection failed');
       return result.stdout;
     };
+    let bytes = 0;
     for (const name of [
       'HEAD',
       'index',
@@ -99,8 +111,12 @@ export function inspectReview(
       if (!existsSync(file)) continue;
       cpSync(file, join(temp, name === 'config' ? 'origin-data' : name), {
         recursive: true,
+        mode: constants.COPYFILE_FICLONE,
         filter(path) {
           const stat = lstatSync(path);
+          bytes += stat.size;
+          if (bytes > 128 * 1024 * 1024)
+            throw Error('metadata exceeds copy limit');
           if (Date.now() >= until || !(stat.isDirectory() || stat.isFile()))
             throw Error('unsafe git metadata');
           return true;

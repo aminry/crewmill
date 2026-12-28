@@ -242,7 +242,6 @@ export function remoteCandidates(
             keep('git could not inspect the worktree');
           }
         }
-        out('listed ' + key + ' for removal');
       }
       all.push(...candidates);
     } catch {
@@ -252,21 +251,23 @@ export function remoteCandidates(
       );
     }
   }
-  if (!proof) return all.filter((candidate) => !candidate.clones);
   for (const candidate of all)
     for (const { repository, commits } of candidate.clones ?? [])
-      for (const oid of commits) proof.check(repository, oid);
-  proof.resolve();
+      for (const oid of commits) proof?.check(repository, oid);
+  proof?.resolve();
   return all.filter((candidate) => {
     if (
       candidate.clones?.some(({ repository, commits }) =>
-        commits.some((oid) => !proof.check(repository, oid)),
+        commits.some((oid) => !proof?.check(repository, oid)),
       )
     ) {
-      const reason = 'checkout commit unpublished or unconfirmed';
+      const reason = proof
+        ? 'checkout commit unpublished or unconfirmed'
+        : 'checkout proof unavailable';
       out('kept ' + candidate.key + ': ' + reason, reason);
       return false;
     }
+    out('listed ' + candidate.key + ' for removal');
     return true;
   });
 }

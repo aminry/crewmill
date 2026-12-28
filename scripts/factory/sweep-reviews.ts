@@ -37,7 +37,12 @@ export function sweepReviews(
           : undefined;
       const raw = (value as Partial<ReviewRequest> | null)?.id;
       const id = typeof raw === 'string' && UUID.test(raw) ? raw : undefined;
-      if (!current && id && live.has(id)) return;
+      if (!current && id && live.has(id)) {
+        // Compaction can duplicate a row. A lost agent in either copy
+        // precludes disposal even when the live row has a verdict.
+        if (item?.ended === 'agent-lost') local.set(id, null);
+        return;
+      }
       if (!item) {
         if (
           value &&
@@ -67,6 +72,7 @@ export function sweepReviews(
             prior.head !== item.head ||
             prior.status !== item.status ||
             prior.agent !== item.agent ||
+            prior.ended !== item.ended ||
             prior.archivedAt !== item.archivedAt ||
             prior.verdict?.word !== item.verdict?.word ||
             prior.requestedAt !== item.requestedAt))

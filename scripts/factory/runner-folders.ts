@@ -267,6 +267,9 @@ export function inspectFolders(
   if (!scratchFolders.length) return { scratch: [], worktrees: folders(trees) };
   const ps = run('ps', ['-axww', '-o', 'command=']);
   const open = openPaths(run);
+  // Scratch shares the runner queue with starts. Bound the whole batch,
+  // including traversal of the remaining folders after a slow clone.
+  const until = Date.now() + 8000;
   function inspect(path: string): FolderReading {
     const hold = (keep: string) => ({ path, newest: 0, keep });
     if (inUse(home, active, path)) return hold('a turn is running');
@@ -278,7 +281,7 @@ export function inspectFolders(
       return hold('a running command names it');
     const review = REVIEW_FOLDER.test(basename(path));
     const clones: ReviewClone[] = [];
-    const until = Date.now() + 15000;
+    if (Date.now() >= until) return hold('scratch listing time exhausted');
     const tree = walk(
       { lstat: lstatSync },
       scratch,
@@ -286,7 +289,7 @@ export function inspectFolders(
       Infinity,
       review ? (dir) => inspectReview(home, dir, clones, until) : undefined,
       review,
-      review ? until : Infinity,
+      until,
       review,
     );
     if ('keep' in tree) return hold(tree.keep);

@@ -531,7 +531,18 @@ export function sshHost(
             path: entry.path as string,
             newest: entry.newest,
             ...(entry.notes ? { notes: true } : {}),
-            ...(entry.clones ? { clones: entry.clones } : {}),
+            ...(entry.clones
+              ? {
+                  clones: entry.clones.map(
+                    ({ identity, repository, head, commits }) => ({
+                      identity,
+                      repository,
+                      head,
+                      commits,
+                    }),
+                  ),
+                }
+              : {}),
             ...(entry.reserved === true ? { reserved: true } : {}),
             keep: entry.keep as string | undefined,
           });
