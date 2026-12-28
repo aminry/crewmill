@@ -15,6 +15,7 @@ import { productQueueEngine } from './merge-queue/index.ts';
 import { cachedSizes } from './collectors/review-tier.ts';
 import {
   sizeNotices,
+  validSize,
   type SizeReceipts,
   type SizeSettings,
 } from './pull-size.ts';
@@ -1110,7 +1111,9 @@ export function prCheckNotices(deps: Deps): boolean {
     return true;
   }
   const setting = deps.sizeSetting ?? PROJECT_CONFIG.review.largePullRequest;
-  const sizes = setting ? cachedSizes(dirname(deps.stateFile), setting) : {};
+  const sizes = setting
+    ? cachedSizes(deps.paths?.root ?? dirname(deps.stateFile), setting)
+    : {};
   const deliveries = readDeliveries(deps.stateFile);
   const save = () => writePrivate(deps.stateFile, JSON.stringify(deliveries));
   const pendingFleetCancels = pendingFleetWatchdogRuns(
@@ -1338,28 +1341,56 @@ export function prCheckNotices(deps: Deps): boolean {
           deliveries[subject] = { ...check, ...patch };
           save();
         };
+        const readPull = () => api<LatestPull>(`pulls/${pull.number}`);
+        const matches = (latest: LatestPull) =>
+          latest.number === pull.number &&
+          latest.state === 'open' &&
+          latest.head?.sha === head &&
+          latest.head.ref === pull.headRefName &&
+          latest.head.repo?.full_name === config.repo &&
+          checkOwner(deps, config.repo, latest.head.ref, latest) === owner;
         const cached = sizes[pull.number];
         if (
           setting &&
           config.repo === PRODUCT.repo &&
           cached?.head === head &&
           cached.result &&
-          cached.size
+          validSize(cached.size)
         ) {
           const sizeReceipts = delivered?.sizeReceipts ?? {};
           check.sizeReceipts = sizeReceipts;
-          sizeNotices(
-            subject,
-            cached.size,
-            setting.lines,
-            sizeReceipts,
-            (recipient, message) =>
-              recipient === 'lead'
-                ? deps.notifyLead?.(message) === true
-                : deps.notify(owner, message, asleep ? true : undefined) ===
-                  true,
-            () => remember({ ...delivered, sizeReceipts }),
-          );
+          // Only a due notice needs a fresh ownership check. A delivery
+          // failure must leave the usual check and conflict pass running.
+          try {
+            let current: boolean | undefined;
+            sizeNotices(
+              subject,
+              cached.size,
+              setting.lines,
+              sizeReceipts,
+              (recipient, message) => {
+                current ??= matches(readPull());
+                if (!current) return false;
+                const sent =
+                  recipient === 'lead'
+                    ? deps.notifyLead?.(message)
+                    : deps.notify(owner, message, asleep ? true : undefined);
+                if (sent === false) {
+                  ok = false;
+                  deps.out(
+                    `pr-check-notices: ${subject}: size notice to ${recipient} failed`,
+                  );
+                }
+                return sent === true;
+              },
+              () => remember({ ...delivered, sizeReceipts }),
+            );
+          } catch (error) {
+            ok = false;
+            deps.out(
+              `pr-check-notices: ${subject}: size notice: ${failureReason(error)}`,
+            );
+          }
         }
         const checkReviews =
           asleep &&
@@ -1444,14 +1475,6 @@ export function prCheckNotices(deps: Deps): boolean {
             continue;
           // The workflow query is for the observed SHA. Re-read the PR before
           // sending, since a push, closure, or owner change may have intervened.
-          const readPull = () => api<LatestPull>(`pulls/${pull.number}`);
-          const matches = (latest: LatestPull) =>
-            latest.number === pull.number &&
-            latest.state === 'open' &&
-            latest.head?.sha === head &&
-            latest.head.ref === pull.headRefName &&
-            latest.head.repo?.full_name === config.repo &&
-            checkOwner(deps, config.repo, latest.head.ref, latest) === owner;
           const latest = readPull();
           if (!matches(latest)) continue;
 

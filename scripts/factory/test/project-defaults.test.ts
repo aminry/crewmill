@@ -787,4 +787,5 @@ test('large pull request notices require an explicit positive line count', () =>
     exclude: ['vendor', 'src/schema.ts'],
   });
   expect(() => load(configured.replace('lines: 400', 'lines: 0'))).toThrow();
+  expect(() => load(configured.replace('vendor', '../vendor'))).toThrow();
 });

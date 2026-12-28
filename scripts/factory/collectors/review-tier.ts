@@ -62,7 +62,10 @@ function readCache(root: string, policyKey: string): TierCache {
     if (
       cache.v === 1 &&
       cache.rule === REVIEW_TIER_RULE &&
-      cache.policy === policyKey
+      cache.policy === policyKey &&
+      cache.prs !== null &&
+      typeof cache.prs === 'object' &&
+      !Array.isArray(cache.prs)
     )
       return cache;
   } catch {
@@ -175,6 +178,7 @@ export function reviewTierCollector(
               // head's files, so no tier is kept, and the next pass reads the
               // head it sees then. Any other failure leaves no tier for this
               // head and the earlier one stays.
+              delete entry.size;
               if (error instanceof HeadMoved) entry.moved = true;
             }
             cache.prs[number] = entry;

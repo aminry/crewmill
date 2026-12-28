@@ -2557,28 +2557,41 @@ test('defers reporting a cancelled Factory CI run while fleet-watchdog is waitin
   expect(notices).toEqual([greenMessage(incidents[0]!)]);
 });
 
-test('large PR notices survive pushes and shrinkage and retry only the missing recipient', () => {
-  const { deps, events, notices, tick } = fixture();
-  const product = events[0]!;
-  const notifyLead = vi.fn(() => true).mockReturnValueOnce(false);
-  const sizeSetting = { lines: 100 };
-  const check = (lines: number) => {
+function sizeFixture() {
+  const base = fixture();
+  const notifyLead = vi.fn(() => true);
+  const deps = { ...base.deps, notifyLead, sizeSetting: { lines: 100 } };
+  const product = base.events[0]!;
+  const cache = (lines: number, patch: Record<string, unknown> = {}) => {
+    const entry = {
+      result: { tier: 1 },
+      size: { lines, tests: 50, largest: ['src/app.ts (90)'] },
+    };
     writeFileSync(
       join(dirname(deps.stateFile), 'review-tier-cache.json'),
       JSON.stringify({
         v: 1,
         rule: REVIEW_TIER_RULE,
         policy: JSON.stringify([REVIEW_POLICY.fingerprint, []]),
-        prs: {
-          [product.number]: {
-            head: product.head,
-            result: { tier: 1 },
-            size: { lines, tests: 50, largest: ['src/app.ts (90)'] },
-          },
-        },
+        prs: Object.fromEntries(
+          base.events.map((event) => [
+            event.number,
+            { ...entry, head: event.head, ...(event === product ? patch : {}) },
+          ]),
+        ),
       }),
     );
-    expect(prCheckNotices({ ...deps, notifyLead, sizeSetting })).toBe(true);
+  };
+  return { ...base, deps, notifyLead, product, cache };
+}
+
+test('large PR notices survive pushes and shrinkage and retry only the missing recipient', () => {
+  const { deps, product, notices, tick, notifyLead, cache, output } =
+    sizeFixture();
+  notifyLead.mockReturnValueOnce(false);
+  const check = (lines: number, ok = true) => {
+    cache(lines);
+    expect(prCheckNotices(deps)).toBe(ok);
   };
   check(99);
   expect(notices).toEqual([
@@ -2586,6 +2599,11 @@ test('large PR notices survive pushes and shrinkage and retry only the missing r
     greenMessage(incidents[1]!),
   ]);
   notices.length = 0;
+  check(100, false);
+  expect(output).toContain(
+    `pr-check-notices: ${PRODUCT.repo}#3816: size notice to lead failed`,
+  );
+  expect(notifyLead).toHaveBeenCalledTimes(1);
   check(100);
   check(100);
   expect(notices).toEqual([
@@ -2611,4 +2629,75 @@ test('large PR notices survive pushes and shrinkage and retry only the missing r
   ).toHaveLength(2);
   expect(tick()).toBe(true);
   expect(notifyLead).toHaveBeenCalledTimes(3);
+});
+
+test('an unconfigured project ignores a fresh large head and a factory PR never uses product sizes', () => {
+  const { deps, cache, notifyLead, notices } = sizeFixture();
+  cache(300);
+  expect(prCheckNotices({ ...deps, sizeSetting: undefined })).toBe(true);
+  expect(notices).toEqual(incidents.map(greenMessage));
+  expect(notifyLead).not.toHaveBeenCalled();
+  expect(prCheckNotices(deps)).toBe(true);
+  expect(notices.slice(2).map(([owner]) => owner)).toEqual([productOwner]);
+  expect(notifyLead).toHaveBeenCalledTimes(1);
+});
+
+test('stale, incomplete or unsafe size facts cannot reach either recipient', () => {
+  const { deps, cache, notifyLead, notices, product } = sizeFixture();
+  for (const patch of [
+    { head: nextHead },
+    { result: undefined },
+    { size: { lines: 100, tests: -1, largest: [] } },
+    { size: { lines: '100', tests: 0, largest: [] } },
+    { size: { lines: 100, tests: 0, largest: ['bad\nmessage (1)'] } },
+    { size: { lines: 100, tests: 0, largest: null } },
+  ]) {
+    cache(100, patch);
+    expect(prCheckNotices(deps)).toBe(true);
+  }
+  cache(100);
+  product.latestHead = nextHead;
+  expect(prCheckNotices(deps)).toBe(true);
+  product.latestHead = product.head;
+  product.latestOwner = factoryOwner;
+  expect(prCheckNotices(deps)).toBe(true);
+  expect(notices).toEqual(incidents.map(greenMessage));
+  expect(notifyLead).not.toHaveBeenCalled();
+});
+
+test.each([false, 'absent'] as const)(
+  'builder delivery %s retries only the builder',
+  (result) => {
+    const { deps, cache, notifyLead, notices, output, run } = sizeFixture();
+    cache(100);
+    deps.notify.mockReturnValueOnce(result);
+    expect(prCheckNotices(deps)).toBe(result === 'absent');
+    expect(
+      output.some((line) => line.includes('size notice to builder failed')),
+    ).toBe(result === false);
+    expect(notices).toEqual(incidents.map(greenMessage));
+    expect(prCheckNotices(deps)).toBe(true);
+    run.mockClear();
+    expect(prCheckNotices(deps)).toBe(true);
+    expect(
+      run.mock.calls.some(([, args]) => args[1]?.endsWith('/pulls/3816')),
+    ).toBe(false);
+    expect(notifyLead).toHaveBeenCalledTimes(1);
+    expect(
+      notices.filter(([, line]) => line.includes('Propose a split')),
+    ).toHaveLength(1);
+  },
+);
+
+test('a thrown size send leaves both check deliveries running', () => {
+  const { deps, cache, output, notices } = sizeFixture();
+  cache(200);
+  deps.notify.mockImplementationOnce(() => {
+    throw new Error('transport unavailable');
+  });
+  expect(prCheckNotices(deps)).toBe(false);
+  expect(output).toContain(
+    `pr-check-notices: ${PRODUCT.repo}#3816: size notice: transport unavailable`,
+  );
+  expect(notices).toEqual(incidents.map(greenMessage));
 });

@@ -10,6 +10,30 @@ export interface PullSize {
   largest: string[];
 }
 
+const safeName = (name: string) =>
+  /^[a-zA-Z0-9_./@-]{1,120}$/.test(name) && !name.includes('..');
+
+export function validSize(size: PullSize | undefined): size is PullSize {
+  return (
+    !!size &&
+    Number.isSafeInteger(size.lines) &&
+    size.lines >= 0 &&
+    Number.isSafeInteger(size.tests) &&
+    size.tests >= 0 &&
+    Array.isArray(size.largest) &&
+    size.largest.length <= 3 &&
+    size.largest.every((item) => {
+      if (typeof item !== 'string' || item.length > 139) return false;
+      const match = /^(.+) \(([1-9]\d{0,15})\)$/.exec(item);
+      return (
+        !!match &&
+        Number.isSafeInteger(Number(match[2])) &&
+        (match[1] === '[path omitted]' || safeName(match[1]!))
+      );
+    })
+  );
+}
+
 const GENERATED = /(?:^|\/)(?:__generated__|generated)\/|\.generated\./i;
 const LOCK_FILE =
   /(?:^|\/)(?:[^/]+\.lock|pnpm-lock\.yaml|bun\.lockb|npm-shrinkwrap\.json|[^/]+-lock\.json|[^/]+\.lock\.json)$/i;
@@ -42,10 +66,7 @@ export function measurePull(
     .sort((a, b) => b.changed - a.changed)
     .slice(0, 3)
     .map(({ filename, changed }) => {
-      const name =
-        /^[a-zA-Z0-9_./@-]{1,120}$/.test(filename) && !filename.includes('..')
-          ? filename
-          : '[path omitted]';
+      const name = safeName(filename) ? filename : '[path omitted]';
       return `${name} (${changed})`;
     });
   return { lines, tests, largest };
