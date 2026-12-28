@@ -117,7 +117,12 @@ function setup(
   options: Partial<
     Pick<
       ConstructorParameters<typeof Relay>[0],
-      'timeoutMs' | 'graceMs' | 'perSession' | 'total' | 'programs'
+      | 'responses'
+      | 'timeoutMs'
+      | 'graceMs'
+      | 'perSession'
+      | 'total'
+      | 'programs'
     >
   > = {},
 ) {
@@ -2291,4 +2296,117 @@ test('only a busy upgrade gets the deferred notice', () => {
   for (const code of [1, 69, 255, null]) {
     expect(upgradeMessage('build', code)).toMatch(/failed.*crewmill doctor/);
   }
+});
+
+test('only a live Codex turn may spend its durable Responses quota on the assigned model', async () => {
+  const calls: string[] = [];
+  const t = setup({
+    responses: {
+      key: 'fixture',
+      requestsPerTurn: 1,
+      transport: async (url, options) => {
+        expect(url).toBe('https://api.openai.com/v1/responses');
+        expect(options?.redirect).toBe('error');
+        expect(options?.headers).toMatchObject({
+          authorization: 'Bearer fixture',
+        });
+        calls.push(String(options?.body));
+        return new Response('data: ok\n\n');
+      },
+    },
+  });
+  const { id, token } = t.session('b1', {
+    entry: { provider: 'codex', model: 'example' },
+  });
+  const other = t.session('b1');
+  const relay = t.make();
+  await relay.serve([hostConfig('b1'), hostConfig('b2')]);
+  const body = { model: 'example', input: [], stream: true };
+  const grant = {
+    responses: 1,
+    token,
+    session: id,
+    turn: 1,
+    path: '/v1/responses',
+    body,
+  };
+  const send = (fields: object = {}, host = 'b1') =>
+    rawRequest(relaySocket(t.home, host), { ...grant, ...fields });
+  expect(await send({}, 'b2')).toEqual({ status: 403 });
+  expect(await send({ session: other.id })).toEqual({ status: 403 });
+  expect(await send({ turn: 2 })).toEqual({ status: 403 });
+  expect(await send({ path: 'https://example.org/v1/responses' })).toEqual({
+    status: 403,
+  });
+  expect(await send({ body: { ...body, model: 'other' } })).toEqual({
+    status: 403,
+  });
+  expect(await send({ body: { ...body, tools: [{ type: 'mcp' }] } })).toEqual({
+    status: 403,
+  });
+  expect(await send({ path: 'probe', body: undefined })).toEqual({
+    status: 204,
+  });
+  expect(await send()).toEqual({ status: 200 });
+  await relay.drain();
+  const restarted = t.make();
+  await restarted.serve([hostConfig('b1')]);
+  expect(await send()).toEqual({ status: 429 });
+  const record = t.store.read(id);
+  record.turn!.exitedAt = new Date().toISOString();
+  t.store.update(id, () => record);
+  expect(await send({ path: 'probe', body: undefined })).toEqual({
+    status: 403,
+  });
+  expect(calls).toHaveLength(1);
+});
+
+test('the guest bridge probes the relay before exec and streams a split event to the scripted CLI', async () => {
+  const t = setup({
+    responses: {
+      key: 'synthetic',
+      requestsPerTurn: 1,
+      transport: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(Buffer.from('data: fi'));
+              controller.enqueue(Buffer.from('xture\n\n'));
+              controller.close();
+            },
+          }),
+        ),
+    },
+  });
+  const { id, token } = t.session('b1', {
+    entry: { provider: 'codex', model: 'example' },
+  });
+  const relay = t.make();
+  await relay.serve([hostConfig('b1')]);
+  const script = join(t.root, 'codex');
+  writeFileSync(
+    script,
+    `#!/usr/bin/env node
+const {OPENAI_API_KEY,OPENAI_BASE_URL,CREWMILL_RELAY_TOKEN}=process.env;
+if(OPENAI_API_KEY!==CREWMILL_RELAY_TOKEN)process.exit(2);
+fetch(OPENAI_BASE_URL+'/responses',{method:'POST',headers:{authorization:'Bearer '+OPENAI_API_KEY},body:JSON.stringify({model:'example',input:[],stream:true})}).then(async response=>console.log(response.status,await response.text()));
+`,
+    { mode: 0o700 },
+  );
+  const invoke = (turn: string) =>
+    promisify(execFile)(
+      process.execPath,
+      [join(process.cwd(), 'scripts/factory/container-codex.ts'), turn, 'exec'],
+      {
+        timeout: 10000,
+        env: {
+          PATH: t.root + ':' + process.env.PATH,
+          CREWMILL_RELAY_SOCKET: relaySocket(t.home, 'b1'),
+          CREWMILL_SESSION_ID: id,
+          CREWMILL_RELAY_TOKEN: token,
+        },
+      },
+    );
+  await expect(invoke('2')).rejects.toMatchObject({ code: 1 });
+  expect((await invoke('1')).stdout).toContain('200 data: fixture');
 });
