@@ -248,6 +248,7 @@ interface Delivery {
   workflow?: {
     runId: number;
     attempt: number;
+    early?: boolean;
     failedJobs: string[];
     pending: string[];
   };
@@ -774,6 +775,7 @@ function checkResult(
   const recoverGreen =
     previous === 'red' &&
     last &&
+    !last.early &&
     runs.some(
       (run) =>
         run.id === last.runId &&
@@ -1672,19 +1674,6 @@ export function prCheckNotices(deps: Deps): boolean {
             }
           }
 
-          if (askAgain) {
-            const sent = deps.notify(
-              owner,
-              `${label} for ${subject} at ${head}. Requested checks did not finish. Run crewmill-task request-checks pr:${pull.number} to ask again.`,
-            );
-            if (sent === true) remember({ unfinished });
-            else if (sent === false) {
-              ok = false;
-              deps.out(`pr-check-notices: ${subject}: delivery failed`);
-            }
-            continue;
-          }
-
           const reportCancellationRetry = (
             request: NonNullable<Delivery['retry']>,
           ) => {
@@ -1713,6 +1702,33 @@ export function prCheckNotices(deps: Deps): boolean {
           )
             continue;
 
+          if (askAgain) {
+            // GitHub may still list the cancelled attempt while the factory's
+            // rerun is starting. Give that retry its existing grace period.
+            if (
+              retry &&
+              Date.now() < retry.waitUntil &&
+              workflowRuns.runs.some(
+                (run) =>
+                  run.id === retry.runId &&
+                  run.run_attempt === (retry.attempt ?? 1) &&
+                  run.conclusion === 'cancelled',
+              )
+            )
+              continue;
+            const sent = deps.notify(
+              owner,
+              `${label} for ${subject} at ${head}. Requested checks did not finish. Run crewmill-task request-checks pr:${pull.number} to ask again.`,
+              asleep ? true : undefined,
+            );
+            if (sent === true) remember({ unfinished });
+            else if (sent === false) {
+              ok = false;
+              deps.out(`pr-check-notices: ${subject}: delivery failed`);
+            }
+            continue;
+          }
+
           const base = latest.base;
           const workflow =
             byChecks || !notice
@@ -1720,6 +1736,7 @@ export function prCheckNotices(deps: Deps): boolean {
               : {
                   runId: notice.runId,
                   attempt: notice.attempt,
+                  early: notice.early,
                   failedJobs: notice.failedJobs,
                   pending: workflowRuns.runs
                     .filter(
