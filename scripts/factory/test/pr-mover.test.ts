@@ -829,6 +829,77 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
         });
       });
 
+      test('a separate recovery starts its own wait after a failed attempt', () => {
+        const { t, r } = failed('gone');
+        r.result = false;
+        t.pass();
+        expect(record(5)!.actions.at(-1)).toMatchObject({
+          kind: 'handoff',
+          result: 'error',
+        });
+        clock += 2 * wait;
+        recordEvent(paths, () => ({
+          by: 'collector:recycle',
+          op: 'set',
+          subject: 'pr:5',
+          fields: {
+            pr_recovery: {
+              repo: PRODUCT_REPO,
+              number: 5,
+              head: HEAD,
+              owner: OWNER,
+              notice: { kind: cause },
+            },
+          },
+        }));
+        expect(t.pass().join()).not.toContain('pr-unrouted');
+        expect(
+          record(5)!
+            .actions.filter((one) => one.kind === 'handoff')
+            .map((one) => one.result),
+        ).toEqual(['error', 'done']);
+        clock += wait;
+        expect(t.pass()).toContain(unrouted('not-taken', cause));
+        expect(r.log).toEqual(['recover']);
+      });
+
+      test('an unfinished unowned attempt is settled in place', () => {
+        const { t, r } = failed('gone');
+        recordEvent(paths, () => ({
+          by: 'collector:recycle',
+          op: 'set',
+          subject: 'pr:5',
+          fields: { owner: null },
+        }));
+        t.pass();
+        expect(r.log).toEqual(['recover']);
+        const file = readMoverFile(paths).file;
+        delete file.prs['5']!.actions.at(-1)!.result;
+        writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
+        recordEvent(paths, () => ({
+          by: 'collector:recycle',
+          op: 'set',
+          subject: 'pr:5',
+          fields: {
+            pr_recovery: {
+              repo: PRODUCT_REPO,
+              number: 5,
+              head: HEAD,
+              owner: null,
+              notice: { kind: cause },
+            },
+          },
+        }));
+        clock += ASK_RETRY_MS;
+        t.pass();
+        expect(
+          record(5)!
+            .actions.filter((one) => one.kind === 'handoff')
+            .map((one) => one.result),
+        ).toEqual(['done']);
+        expect(r.log).toEqual(['recover']);
+      });
+
       test.each([false, true])(
         'adoption cannot transfer this head twice (crash %s)',
         (crash) => {

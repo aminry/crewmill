@@ -1096,6 +1096,46 @@ describe('actionable notices for an ownerless pull request', () => {
     expect(readRecovery({ ...recovery, handoff: undefined })).toBeUndefined();
   });
 
+  test.each(['comments', 'queue receipt'])(
+    'unreadable %s during mover recovery keeps the claim for retry',
+    (source) => {
+      const t = setup({ ownerStatus: 'closed' });
+      Object.assign(t.pull, { draft: false });
+      let unreadable = true;
+      const run: Runner = (command, args, options) =>
+        unreadable &&
+        source === 'comments' &&
+        args.some((arg) => arg.includes(`issues/${PR}/comments`))
+          ? { code: 1, stdout: '', stderr: 'read failed' }
+          : t.run(command, args, options);
+      const file = join(t.paths.root, 'queue-commands.json');
+      if (source === 'queue receipt') writeFileSync(file, '{bad');
+      const retry = () =>
+        recoverPull(
+          t.paths,
+          run,
+          () => new Date(NOW),
+          () => true,
+        )({
+          repo: PRODUCT.repo,
+          number: PR,
+          head: HEAD,
+          notice: { kind: 'dequeue' },
+          moverDequeue: true,
+        });
+      expect(retry()).toBe(false);
+      expect(
+        current(t.paths).subjects[`issue:${ISSUE}`]!.fields.claimed_by,
+      ).toBe(CLAIM);
+      unreadable = false;
+      if (source === 'queue receipt') writeFileSync(file, '[]');
+      expect(retry()).toBe(true);
+      expect(
+        current(t.paths).subjects[`issue:${ISSUE}`]!.fields.claimed_by,
+      ).toBeUndefined();
+    },
+  );
+
   test('only the mover can wait out the announcement window, without a live-owner exemption', () => {
     const t = setup({ ownerStatus: 'closed' });
     Object.assign(t.pull, { draft: false });

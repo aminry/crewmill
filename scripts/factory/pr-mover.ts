@@ -1367,7 +1367,11 @@ function pass(deps: MoverDeps): string[] {
         !mine('handoff').some((one) => one.result === 'done')
       ) {
         const attempt = mine('handoff').at(-1);
-        if (attempt && attempt.owner === receipt.owner) {
+        if (
+          attempt &&
+          attempt.result === undefined &&
+          (attempt.owner ?? null) === receipt.owner
+        ) {
           attempt.result = 'done';
           save();
         } else {

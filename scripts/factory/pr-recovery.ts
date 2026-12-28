@@ -199,18 +199,23 @@ function requeueInFlight(
   });
 }
 
-/** Rebuild the admission proof both before warning and before releasing the claim. */
+/**
+ * Rebuild the admission proof before warning and again before releasing the claim.
+ * An unreadable source (undefined) leaves the claim for a retry.
+ * Missing or disproved admission (null) refuses this hand-off.
+ */
 export function moverDrop(
   paths: Paths,
   run: Runner,
   target: RecoveryTarget,
   now: Date,
 ) {
-  if (target.repo !== PRODUCT.repo || target.notice.kind !== 'dequeue') return;
+  if (target.repo !== PRODUCT.repo || target.notice.kind !== 'dequeue')
+    return null;
   const comments = issueComments(run, target.number);
   if (!comments) return;
   const latest = latestEntry(comments);
-  if (latest && latest.state !== 'dequeued') return;
+  if (latest && latest.state !== 'dequeued') return null;
   const receipt = admittedDrop(paths, target.number, target.head);
   if (receipt) {
     const left = Date.parse(receipt.at);
@@ -222,11 +227,13 @@ export function moverDrop(
       left > now.getTime() ||
       requeueInFlight(paths, target, comments, since)
     )
-      return;
+      return null;
     return { since, reason: receipt.reason, comments };
   }
-  if (!latest || !verifiedProductDequeue(paths, run, target, now, comments))
-    return;
+  if (!latest) return null;
+  const verified = verifiedProductDequeue(paths, run, target, now, comments);
+  if (verified === undefined) return;
+  if (!verified) return null;
   return {
     since: Date.parse(latest.queued_at ?? ''),
     reason: latest.dequeue_reason?.code,
@@ -551,7 +558,9 @@ export function recoverPull(
     if (liveOwner(live)) return null;
     if (target.moverDequeue) {
       try {
-        if (!moverDrop(paths, run, target, now())) return null;
+        const proof = moverDrop(paths, run, target, now());
+        if (proof === undefined) return false;
+        if (proof === null) return null;
       } catch {
         return false;
       }
