@@ -9,6 +9,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { realRunner, type Runner } from './runner.ts';
+import { readCopy } from './runtime/standalone/shared-files.ts';
 import { writeWhole } from './runtime/standalone/store.ts';
 import {
   REMOTE_SESSION_VARIABLES,
@@ -21,6 +22,7 @@ export interface ContainerPolicy {
 
 export function containerPolicy(home: string): ContainerPolicy | undefined {
   if (
+    lstatSync(join(home, 'private'), { throwIfNoEntry: false }) ||
     lstatSync(join(home, 'containers.json'), { throwIfNoEntry: false }) ||
     process.env.RUNNER_CONTAINERS !== undefined
   )
@@ -41,11 +43,15 @@ function identity(home: string, session: string) {
 
 function podman(args: string[], run: Runner = realRunner) {
   const result = run('podman', args, { timeoutMs: 30000 });
-  if (result.code !== 0) throw Error('podman ' + args[0] + ' failed');
+  if (result.code !== 0 || result.signal)
+    throw Error('podman ' + args[0] + ' failed');
   return result.stdout.trim();
 }
 
 interface RecordData {
+  session: string;
+  branch: string;
+  base: string;
   name: string;
   image: string;
   cwd: string;
@@ -60,11 +66,23 @@ function recordPath(home: string, session: string) {
   return join(home, 'sessions', session, 'container.json');
 }
 
+function sessions(home: string) {
+  const path = join(home, 'sessions');
+  if (!existsSync(path)) return [];
+  return readdirSync(path, { withFileTypes: true })
+    .filter((one) => one.isDirectory() && /^[a-zA-Z0-9_-]+$/.test(one.name))
+    .map((one) => one.name);
+}
+
 function record(home: string, session: string) {
   const path = recordPath(home, session);
   if (!lstatSync(path, { throwIfNoEntry: false })) return;
   const data: RecordData = JSON.parse(readFileSync(path, 'utf8'));
-  if (data.name !== identity(home, session) || !/^[a-f0-9]{64}$/.test(data.id))
+  if (
+    data.name !== identity(home, session) ||
+    data.session !== session ||
+    !/^[a-f0-9]{64}$/.test(data.id)
+  )
     throw Error('invalid container identity');
   return data;
 }
@@ -90,37 +108,31 @@ export function prepareContainer(
     launch.variables.CREWMILL_SESSION_ID !== launch.session
   )
     throw Error('container requires a Codex session and relay token');
-  if (
-    !process.getuid?.() ||
-    podman(
-      ['info', '--format', '{{.Host.OS}} {{.Host.Security.Rootless}}'],
-      run,
-    ) !== 'linux true'
-  )
-    throw Error('rootless Podman required');
-  if (!/^sha256:[a-f0-9]{64}$/.test(policy.image))
-    throw Error('invalid container image digest');
+  requireRootless(policy, run);
   if (
     dirname(launch.cwd) !== join(home, 'worktrees') ||
     /[:,]/.test(home + launch.cwd)
   )
     throw Error('container requires a private worktree');
-  const owners = join(home, 'sessions');
-  for (const other of readdirSync(owners)) {
+  for (const other of sessions(home)) {
     if (other !== launch.session && record(home, other)?.cwd === launch.cwd)
       throw Error('container workspace already assigned');
   }
-  const repo = join(home, 'private', basename(launch.cwd), 'checkout');
-  const gitdir = join(repo, '.git');
+  const workspace = registration(home, launch.cwd);
   if (
-    !lstatSync(join(launch.cwd, '.git')).isFile() ||
-    readFileSync(join(launch.cwd, '.git'), 'utf8').trim() !==
-      'gitdir: ' + join(gitdir, 'worktrees', basename(launch.cwd)) ||
-    !lstatSync(gitdir).isDirectory()
+    !workspace ||
+    workspace.cwd !== launch.cwd ||
+    !lstatSync(launch.cwd).isDirectory()
   )
-    throw Error('missing private git metadata');
+    throw Error('missing private checkout');
   let data = record(home, launch.session);
-  if (data && (data.cwd !== launch.cwd || data.image !== policy.image))
+  if (
+    data &&
+    (data.cwd !== launch.cwd ||
+      data.image !== policy.image ||
+      data.branch !== workspace.branch ||
+      data.base !== workspace.base)
+  )
     throw Error('container workspace or image changed');
   if (data?.active != null) throw Error('container turn still active');
   const engine = (...args: string[]) => podman(args, run);
@@ -157,14 +169,15 @@ export function prepareContainer(
       '--workdir',
       launch.cwd,
       ...mount(launch.cwd),
-      ...mount(gitdir),
       ...mount(relay, relay, true),
       ...mount(exchange, join(home, 'shared')),
       '--entrypoint=/bin/sleep',
       policy.image,
       'infinity',
     ];
-    const existing = run('podman', ['container', 'exists', name]);
+    const existing = run('podman', ['container', 'exists', name], {
+      timeoutMs: 30000,
+    });
     if (existing.code === 0) {
       // A crash between create and the record write can leave a stopped
       // object. Require our ownership label before reclaiming its name.
@@ -196,6 +209,9 @@ export function prepareContainer(
     data = {
       id,
       name,
+      session: launch.session,
+      branch: workspace.branch,
+      base: workspace.base,
       cwd: launch.cwd,
       image: policy.image,
       active: null,
@@ -209,7 +225,9 @@ export function prepareContainer(
   for (const file of files) {
     const guest = exchangePath(home, exchange, file);
     mkdirSync(dirname(guest), { recursive: true, mode: 0o700 });
-    if (existsSync(file)) writeWhole(guest, readFileSync(file));
+    const copy = readCopy(file);
+    if (copy.kind === 'file') writeWhole(guest, copy.data);
+    else if (copy.kind !== 'absent') throw Error('invalid exchange input');
   }
   data.files = files;
   data.active = launch.n;
@@ -271,21 +289,43 @@ export function stopContainer(
   if (!data || data.active !== n) return;
   podman(['stop', '--time', '1', data.id], run);
   const exchange = join(dirname(recordPath(home, session)), 'exchange');
+  // A malformed guest copy must not poison settlement or unrelated cleanups.
+  // Leave the installation copy intact and retain the exchange for inspection.
   for (const path of data.files) {
-    const source = exchangePath(home, exchange, path);
-    let at = exchange;
-    for (const part of source.slice(exchange.length + 1).split('/')) {
-      at = join(at, part);
-      if (lstatSync(at, { throwIfNoEntry: false })?.isSymbolicLink())
-        throw Error('linked exchange path');
+    try {
+      const source = exchangePath(home, exchange, path);
+      let at = exchange;
+      for (const part of source.slice(exchange.length + 1).split('/')) {
+        at = join(at, part);
+        if (lstatSync(at, { throwIfNoEntry: false })?.isSymbolicLink())
+          throw Error('linked exchange');
+      }
+      const copy = readCopy(source);
+      if (copy.kind === 'absent') rmSync(path, { force: true });
+      else if (copy.kind === 'file') writeWhole(path, copy.data);
+      else throw Error('invalid copy');
+    } catch {
+      console.error('runner retained a refused container exchange file');
     }
-    const info = lstatSync(source, { throwIfNoEntry: false });
-    if (!info) rmSync(path, { force: true });
-    else if (info.isFile()) writeWhole(path, readFileSync(source));
-    else throw Error('invalid exchange file');
   }
   data.active = null;
   writeWhole(recordPath(home, session), JSON.stringify(data));
+}
+
+export function checkIdle(home: string, cwd: string) {
+  for (const session of sessions(home)) {
+    const data = record(home, session);
+    if (data?.cwd === cwd && data.active !== null)
+      throw Error('container in use');
+  }
+}
+
+export function stopForInspection(home: string, cwd: string, run: Runner) {
+  checkIdle(home, cwd);
+  for (const one of sessions(home)) {
+    const data = record(home, one);
+    if (data?.cwd === cwd) podman(['stop', '--time', '10', data.id], run);
+  }
 }
 
 export function retireContainers(
@@ -293,13 +333,97 @@ export function retireContainers(
   cwd: string,
   run: Runner = realRunner,
 ) {
-  const sessions = join(home, 'sessions');
-  if (!existsSync(sessions)) return;
-  for (const session of readdirSync(sessions)) {
+  checkIdle(home, cwd);
+  for (const session of sessions(home)) {
     const data = record(home, session);
     if (data?.cwd !== cwd) continue;
-    if (data.active !== null) throw Error('container in use');
+
     podman(['rm', '--ignore', data.id], run);
+    rmSync(join(dirname(recordPath(home, session)), 'exchange'), {
+      recursive: true,
+      force: true,
+    });
     rmSync(recordPath(home, session));
   }
+}
+
+// The guest can replace every file under cwd. Registration is host-only.
+export function registrationPath(home: string, cwd: string) {
+  const parent = join(home, 'private');
+  const path = join(parent, basename(cwd) + '.json');
+  for (const one of [parent, path])
+    if (lstatSync(one, { throwIfNoEntry: false })?.isSymbolicLink())
+      throw Error('linked private checkout');
+  return path;
+}
+
+export function registration(home: string, cwd: string) {
+  const path = registrationPath(home, cwd);
+  if (!existsSync(path)) return;
+  const data: { project: string; branch: string; base: string; cwd: string } =
+    JSON.parse(readFileSync(path, 'utf8'));
+  if (
+    data.cwd !== cwd ||
+    !onlyChild(home, cwd) ||
+    !/^[a-zA-Z0-9_-]+$/.test(data.project) ||
+    !/^refs\/heads\/[a-zA-Z0-9_./-]+$/.test(data.branch) ||
+    !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(data.base)
+  )
+    throw Error('invalid private registration');
+  return data;
+}
+
+function onlyChild(home: string, cwd: string) {
+  return dirname(cwd) === join(home, 'worktrees') && !/[,:\r\n]/.test(cwd);
+}
+
+// No host Git reads a checkout once its configuration or hooks have been
+// writable by a guest, including during the installation's sweeps.
+export function inspectGit(
+  policy: ContainerPolicy,
+  cwd: string,
+  words: string[],
+  run: Runner,
+) {
+  requireRootless(policy, run);
+  return run(
+    'podman',
+    [
+      'run',
+      '--rm',
+      '--pull=never',
+      '--network=none',
+      '--cap-drop=all',
+      '--security-opt=no-new-privileges',
+      '--userns=keep-id',
+      '--user',
+      process.getuid!() + ':' + process.getgid!(),
+      '--pids-limit=64',
+      '--memory=512m',
+      '--cpus=1',
+      '--http-proxy=false',
+      '--read-only',
+      '--volume',
+      cwd + ':' + cwd + ':ro',
+      '--entrypoint=/usr/bin/git',
+      policy.image,
+      '-C',
+      cwd,
+      ...words,
+    ],
+    { timeoutMs: 30000 },
+  );
+}
+
+function requireRootless(policy: ContainerPolicy, run: Runner) {
+  if (
+    !process.getuid?.() ||
+    podman(
+      ['info', '--format', '{{.Host.OS}} {{.Host.Security.Rootless}}'],
+      run,
+    ) !== 'linux true'
+  )
+    throw Error('rootless Podman required');
+  if (!/^sha256:[a-f0-9]{64}$/.test(policy.image))
+    throw Error('invalid container image digest');
 }

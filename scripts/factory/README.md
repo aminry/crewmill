@@ -1722,7 +1722,11 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
   A `containers.json` entry in the runner home or a set `RUNNER_CONTAINERS` refuses startup pending a verified image digest and a working session proxy.
   This backend has no real provider proof yet.
   Its rehearsal supplies an image ID directly to the request handler on an isolated machine.
-  Each session keeps a stopped container between turns and a linked checkout with its own private common Git directory.
+  Each session keeps a stopped container between turns and a separate checkout with its own Git history.
+  The runner lists the branch and base it registered outside the guest mounts.
+  A throwaway container with a read-only checkout and no network runs the Git checks before retirement.
+  Branch publication comes from the installation relay.
+  A guest that lies about being clean can lose its own unpushed edits when the published head matches, so push frequently.
   The relay forwards into `forward/relay.sock` so reconnecting can replace the socket without exposing the runner home.
   The image must supply Codex and the relay clients on its own PATH, and a writable `/opt/worker` for the unprivileged runner UID.
   Retiring a worktree also requires its head to match its branch on origin.

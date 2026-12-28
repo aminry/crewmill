@@ -1,25 +1,69 @@
+import { writeInstallationSettings } from '../runtime/settings.ts';
+import { createSessionStore } from '../runtime/standalone/store.ts';
+import { createWorkspaceStore } from '../runtime/standalone/workspaces.ts';
+import { remoteCandidates } from '../remote-workspace-sweep.ts';
+import { publication, reportedHead } from '../worktree-evidence.ts';
+vi.mock('node:fs', async (load) => {
+  const fs = await load<typeof import('node:fs')>();
+  return { ...fs, rmSync: vi.fn(fs.rmSync) };
+});
+import { createHash } from 'node:crypto';
+import { relayForward } from '../relay/link.ts';
 import {
   prepareContainer,
   stopContainer,
   retireContainers,
 } from '../runner-container.ts';
 import type { TurnLaunch } from '../runtime/standalone/turn-host.ts';
-import { it, expect, vi } from 'vitest';
-import { realpathSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { it, expect, vi, afterEach } from 'vitest';
+import {
+  lstatSync,
+  realpathSync,
+  mkdirSync,
+  writeFileSync,
+  symlinkSync,
+  rmSync,
+  renameSync,
+  readFileSync,
+  truncateSync,
+  existsSync,
+} from 'node:fs';
+import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { handler } from '../runner-daemon.ts';
+import { background, handler, relayClients } from '../runner-daemon.ts';
 import { workspaceGit, removeFolder } from '../runner-folders.ts';
 import { worktreeIdentity } from '../worktree-evidence.ts';
 import type { Runner } from '../runner.ts';
 
+const policy = { image: 'sha256:' + 'a'.repeat(64) };
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 it('refuses container configuration before the native runner can take a turn', () => {
-  const home = testTempDir('container-refusal-');
+  const home = realpathSync(testTempDir('container-refusal-'));
   const native = handler(home);
   expect(native({ op: 'hello', version: 1 })).toMatchObject({
     version: 1,
   });
+  vi.stubEnv('RUNNER_CONTAINERS', '1');
+  expect(() => handler(home)).toThrow(/real provider/);
+  vi.unstubAllEnvs();
+  const guest = handler(home, undefined, undefined, undefined, policy);
+  expect(guest({ op: 'relay-reset', version: 1 })).toEqual({
+    path: join(home, 'forward', 'relay.sock'),
+  });
+  for (const client of relayClients(home, 'default', policy))
+    expect(readFileSync(client, 'utf8')).toContain(
+      join(home, 'forward', 'relay.sock'),
+    );
+  expect(relayForward(home, join(home, 'forward', 'relay.sock'))).toBe(
+    join(home, 'forward', 'relay.sock'),
+  );
+  expect(() =>
+    relayForward(home, join(home, 'sessions', 'relay.sock')),
+  ).toThrow('invalid relay socket path');
   writeFileSync(join(home, 'containers.json'), '{}');
   expect(() =>
     native({ op: 'start', version: 1, launch: {} as never }),
@@ -30,6 +74,7 @@ it('refuses container configuration before the native runner can take a turn', (
 });
 
 it('keeps private Git histories apart and holds dirty and unpublished checkouts', () => {
+  vi.spyOn(process, 'getuid').mockReturnValue(process.getuid!());
   const home = realpathSync(testTempDir('private-git-'));
   const repo = join(home, 'checkouts', 'factory');
   mkdirSync(repo, { recursive: true });
@@ -53,6 +98,7 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   const upstream = join(home, 'upstream.git');
   git(home, 'init', '--bare', upstream);
   git(repo, 'remote', 'add', 'origin', upstream);
+  mkdirSync(join(home, 'product'));
   git(repo, 'push', '-q', 'origin', 'HEAD:main');
   const tree = (name: string) => join(home, 'worktrees', name);
   for (const branch of ['one', 'two']) {
@@ -69,9 +115,10 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
         'refs/remotes/origin/main',
       ],
       undefined,
-      true,
+      policy,
     );
     expect(result.code, result.stderr).toBe(0);
+    expect(lstatSync(join(tree(branch), '.git')).isDirectory()).toBe(true);
     expect(git(tree(branch), 'remote', 'get-url', 'origin')).toBe(
       'crewmill::factory',
     );
@@ -79,35 +126,104 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
       tree(branch === 'one' ? 'two' : 'one'),
     );
   }
+  mkdirSync(join(home, 'private', 'broken'));
+  writeFileSync(join(home, 'private', 'broken', 'project'), 'factory');
   const path = tree('one');
-  const run: Runner = () => ({
-    code: 0,
-    stdout: 'n' + process.cwd() + '\n',
-    stderr: '',
-  });
-  const retire = () => {
+  let refuse = false;
+  const run: Runner = (cmd, words) => {
+    const ok = (stdout: string, code = 0) => ({ code, stdout, stderr: '' });
+    if (cmd === 'lsof') return ok('n' + process.cwd() + '\n');
+    if (cmd === 'git') {
+      if (words[0] === 'check-ref-format') return ok('');
+      expect(words[1]).toBe(
+        words[2] === 'ls-remote' ? join(home, 'product') : repo,
+      );
+      if (words[2] === 'ls-remote')
+        return ok(
+          git(repo, 'ls-remote', '--refs', upstream, words.at(-1)!) + '\n',
+        );
+      return ok(git(repo, ...words.slice(2)) + '\n');
+    }
+    expect(cmd).toBe('podman');
+    if (words[0] === 'info') return ok('linux true');
+    if (words[0] === 'rm') return ok('', refuse ? 1 : 0);
+    if (words[0] === 'stop') return ok('');
+    expect(words).not.toContain('--env');
+    expect(words).not.toContain('--env-file');
+    expect(words).toEqual(
+      expect.arrayContaining([
+        '--read-only',
+        '--network=none',
+        '--cap-drop=all',
+        '--entrypoint=/usr/bin/git',
+      ]),
+    );
+    const dir = words[words.indexOf('-C') + 1]!;
+    const args = words.slice(words.indexOf('-C') + 2);
+    if (
+      args[0] === 'symbolic-ref' &&
+      git(dir, 'branch', '--show-current') === ''
+    )
+      return ok('', 1);
+    expect(words.filter((x) => x.endsWith(':ro') || x.endsWith(':rw'))).toEqual(
+      [dir + ':' + dir + ':ro'],
+    );
+    // Simulate only the fixed inspection commands on fixture-owned repositories.
+    return ok(git(dir, ...args) + '\n'.repeat(args.includes('status') ? 0 : 1));
+  };
+  const reported = () => git(path, 'rev-parse', 'HEAD');
+  const retire = (earlier = reported()) => {
     const listing = workspaceGit(
       home,
       repo,
       ['worktree', 'list', '--porcelain'],
       undefined,
-      true,
+      policy,
+      run,
     );
     expect(listing.code).toBe(0);
+    expect(listing.stdout).not.toContain('broken');
+    expect(listing.stdout.match(/worktree .*?worktrees\/two/g)).toHaveLength(1);
     const expected = worktreeIdentity(listing.stdout, repo, path);
     expect(expected).toMatchObject({ branch: 'refs/heads/one' });
+    let proof;
+    try {
+      proof = publication(home, repo, expected, earlier, run);
+    } catch {
+      return { removed: false, dirty: true };
+    }
     return removeFolder(
       home,
-      { path, repository: repo, expected },
+      { path, repository: repo, expected, ...proof },
       [],
       run,
-      true,
+      policy,
     );
   };
+  const marker = join(home, 'private', 'two.json');
+  renameSync(marker, marker + '.saved');
+  writeFileSync(marker, 'broken');
+
+  const siblings = workspaceGit(
+    home,
+    repo,
+    ['worktree', 'list', '--porcelain'],
+    undefined,
+    policy,
+    run,
+  );
+  expect(worktreeIdentity(siblings.stdout, repo, path)).toMatchObject({
+    branch: 'refs/heads/one',
+  });
+  expect(worktreeIdentity(siblings.stdout, repo, tree('two'))).toBe('missing');
+  rmSync(marker);
+  renameSync(marker + '.saved', marker);
   writeFileSync(join(path, 'edit'), 'work');
   expect(retire()).toEqual({ removed: false, dirty: true });
   git(path, 'add', 'edit');
   commit(path);
+  expect(retire()).toEqual({ removed: false, dirty: true });
+  git(path, 'fetch', '--quiet', path, 'HEAD:refs/remotes/origin/one');
   expect(retire()).toEqual({ removed: false, dirty: true });
   git(
     path,
@@ -118,7 +234,191 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
     'origin',
     'HEAD:one',
   );
-  expect(retire()).toEqual({ removed: true });
+  const install = join(home, 'installation');
+  const product = join(install, 'product');
+  mkdirSync(product, { recursive: true });
+  git(product, 'init', '-q');
+  git(product, 'remote', 'add', 'origin', upstream);
+  const env = { ...process.env, CREWMILL_HOME: install };
+  writeInstallationSettings(
+    install,
+    {
+      runtime: 'standalone',
+      hosts: [
+        {
+          name: 'proof',
+          ssh: 'builder@proof.example',
+          maxTurns: 2,
+          roles: ['builder'],
+          providers: ['codex'],
+        },
+      ],
+    },
+    env,
+  );
+  const sessions = createSessionStore({ home: install, env });
+  const workspaces = createWorkspaceStore({ home: install, run, env });
+  let response: string | undefined;
+  const sweep = () =>
+    remoteCandidates(
+      install,
+      sessions,
+      workspaces,
+      new Date(),
+      () => {},
+      () => (request) => {
+        switch (request.op) {
+          case 'hello':
+            return { version: 1, home, containers: true };
+          case 'scratch':
+            return { scratch: [], worktrees: [path] };
+          case 'git':
+            if (
+              request.args.join(' ') === 'rev-parse HEAD' &&
+              response !== undefined
+            )
+              return { code: 0, stdout: response, stderr: '' };
+            return workspaceGit(
+              home,
+              request.cwd,
+              request.args,
+              undefined,
+              policy,
+              run,
+            );
+          case 'remove':
+            return removeFolder(home, request.item, [], run, policy);
+          default:
+            throw Error('unexpected runner call');
+        }
+      },
+      () => '',
+    );
+  const first = reported();
+  const firstPass = sweep()[0]!;
+  expect(JSON.parse(firstPass.print)[2]).toEqual({ guestReportedHead: first });
+  for (response of ['', 'not-a-commit\n', 'a'.repeat(39) + '\n'])
+    expect(sweep()).toHaveLength(0);
+  response = undefined;
+  expect(first).not.toBe(git(repo, 'rev-parse', 'HEAD'));
+  expect(retire('not-hex')).toEqual({ removed: false, dirty: true });
+  commit(path);
+  expect(sweep()).toHaveLength(0);
+  expect(() => firstPass.remove()).toThrow(/changed|confirmed/);
+  expect(retire(first)).toEqual({ removed: false, dirty: true });
+  git(
+    path,
+    '-c',
+    'remote.origin.pushurl=' + upstream,
+    'push',
+    '-q',
+    'origin',
+    'HEAD:one',
+  );
+  const published = sweep()[0]!;
+  expect(published.print).not.toEqual(firstPass.print);
+  expect(JSON.parse(published.print)[1].head).toBe(
+    git(repo, 'rev-parse', 'HEAD'),
+  );
+  expect(JSON.parse(published.print)[2]).toEqual({
+    guestReportedHead: reported(),
+  });
+  git(path, 'checkout', '-q', '--detach');
+  const detached = {
+    path,
+    repository: repo,
+    expected: {
+      head: git(repo, 'rev-parse', 'HEAD'),
+      branch: 'refs/heads/one',
+    },
+    guestReportedHead: reported(),
+    publishedHead: reported(),
+  };
+  expect(removeFolder(home, detached, [], run, policy)).toEqual({
+    removed: false,
+    dirty: true,
+  });
+  git(path, 'checkout', '-q', '-b', 'wrong');
+  expect(removeFolder(home, detached, [], run, policy)).toEqual({
+    removed: false,
+    dirty: true,
+  });
+  git(path, 'checkout', '-q', 'one');
+  const foreign = join(home, 'checkouts', 'other');
+  mkdirSync(foreign);
+  expect(() =>
+    removeFolder(
+      home,
+      { repository: foreign, path, expected: 'missing' },
+      [],
+      run,
+      policy,
+    ),
+  ).toThrow(/foreign private checkout/);
+  const metadata = join(home, 'private', 'one.json');
+  renameSync(metadata, metadata + '.saved');
+  symlinkSync(metadata + '.saved', metadata);
+  expect(() =>
+    removeFolder(
+      home,
+      { repository: repo, path, expected: 'missing' },
+      [],
+      run,
+      policy,
+    ),
+  ).toThrow(/linked private checkout/);
+  rmSync(metadata);
+  renameSync(metadata + '.saved', metadata);
+  const attached = join(home, 'sessions', 'one', 'container.json');
+  const name = createHash('sha256')
+    .update(JSON.stringify([home, 'one']))
+    .digest('hex');
+  mkdirSync(dirname(attached), { recursive: true });
+  writeFileSync(
+    attached,
+    JSON.stringify({
+      name: 'cm-' + name,
+      session: 'one',
+      id: 'f'.repeat(64),
+      cwd: path,
+      active: null,
+      files: [],
+      image: policy.image,
+    }),
+  );
+  refuse = true;
+  expect(() => retire()).toThrow(/podman rm failed/);
+  expect(existsSync(path)).toBe(true);
+  expect(existsSync(attached)).toBe(true);
+  expect(existsSync(metadata)).toBe(true);
+  refuse = false;
+  const realRemove = vi.mocked(rmSync).getMockImplementation()!;
+  const remove = vi.mocked(rmSync);
+  let interrupt = path;
+  remove.mockImplementation((name, opts) => {
+    if (name === interrupt) throw Error('interrupted deletion');
+    return realRemove(name, opts);
+  });
+  const retry = () =>
+    removeFolder(
+      home,
+      { repository: repo, path, expected: 'missing' },
+      [],
+      run,
+      policy,
+    );
+  expect(() => retire()).toThrow(/interrupted deletion/);
+  expect(existsSync(attached)).toBe(false);
+  expect(existsSync(path)).toBe(true);
+  expect(existsSync(metadata)).toBe(true);
+  interrupt = metadata;
+  expect(() => published.remove()).toThrow(/interrupted deletion/);
+  expect(existsSync(path)).toBe(false);
+  expect(existsSync(metadata)).toBe(true);
+  remove.mockImplementation(realRemove);
+  expect(retry()).toEqual({ removed: true });
+  expect(existsSync(metadata)).toBe(false);
+  expect(retry()).toEqual({ removed: true });
   expect(existsSync(path)).toBe(false);
   expect(existsSync(tree('two'))).toBe(true);
 });
@@ -126,14 +426,20 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
 it('adopts a recorded turn, fences other sessions and resumes with a new grant', () => {
   const home = realpathSync(testTempDir('podman-'));
   const cwd = join(home, 'worktrees', 'one');
-  const common = join(home, 'private', 'one', 'checkout', '.git');
+  const common = join(home, 'private');
   const session = 'one';
   mkdirSync(common, { recursive: true });
   mkdirSync(cwd, { recursive: true });
   mkdirSync(join(home, 'sessions', session), { recursive: true });
+  const filePath = join(common, 'one.json');
   writeFileSync(
-    join(cwd, '.git'),
-    'gitdir: ' + join(common, 'worktrees', 'one'),
+    filePath,
+    JSON.stringify({
+      project: 'factory',
+      cwd,
+      branch: 'refs/heads/one',
+      base: 'a'.repeat(40),
+    }),
   );
   const digest = 'a'.repeat(64);
   const image = 'sha256:' + digest;
@@ -175,7 +481,74 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
   const uid = vi.spyOn(process, 'getuid').mockReturnValue(501);
   try {
     const start = () => prepareContainer(home, { image }, turn(1), run);
-    const first = start();
+    mkdirSync(join(home, 'sessions', 'not.a.session'));
+    writeFileSync(join(home, 'sessions', 'unrelated.txt'), 'ignore');
+    const dot = filePath;
+    renameSync(dot, dot + '.saved');
+    expect(start).toThrow(/missing private checkout/);
+    symlinkSync(dot + '.saved', dot);
+    expect(start).toThrow(/linked private checkout/);
+    rmSync(dot);
+    renameSync(dot + '.saved', dot);
+    const collision: Runner = (cmd, words) =>
+      words[1] === 'exists' || words[1] === 'inspect'
+        ? { code: 0, stdout: 'someone else', stderr: '' }
+        : run(cmd, words);
+    expect(() => prepareContainer(home, { image }, turn(1), collision)).toThrow(
+      /foreign container/,
+    );
+    expect(calls.some((a) => a[0] === 'rm')).toBe(false);
+    expect(() =>
+      prepareContainer(
+        home,
+        { image },
+        { ...turn(1), shared: [{ path: join(home, 'outside'), data: null }] },
+        run,
+      ),
+    ).toThrow(/exchange path/);
+    calls.length = 0;
+    const invalids: Partial<TurnLaunch>[] = [
+      { provider: 'gemini' },
+      { variables: {} },
+      {
+        variables: {
+          CREWMILL_SESSION_ID: 'another',
+          CREWMILL_RELAY_TOKEN: 'fixture',
+        },
+      },
+    ];
+    for (const invalid of invalids) {
+      expect(() =>
+        prepareContainer(home, { image }, { ...turn(1), ...invalid }, run),
+      ).toThrow(/requires a Codex/);
+    }
+    expect(() =>
+      prepareContainer(home, { image: 'tag' }, turn(1), run),
+    ).toThrow(/digest/);
+    expect(() =>
+      prepareContainer(home, { image }, turn(1), () => ({
+        code: 0,
+        stdout: 'linux false',
+        stderr: '',
+      })),
+    ).toThrow(/rootless/);
+    for (const dir of [home, cwd + ':ro', cwd + ',ro']) {
+      expect(() =>
+        prepareContainer(home, { image }, { ...turn(1), cwd: dir }, run),
+      ).toThrow(/private worktree/);
+    }
+    const shared = join(home, 'shared', 'notes');
+    mkdirSync(dirname(shared), { recursive: true });
+    writeFileSync(shared, 'from installation');
+    const file = join(home, 'sessions', session, 'exchange', 'notes');
+    const first = prepareContainer(
+      home,
+      { image },
+      { ...turn(1), shared: [{ path: shared, data: null }] },
+      run,
+    );
+    expect(readFileSync(file, 'utf8')).toBe('from installation');
+    writeFileSync(file, 'from guest');
     expect(first.command).toBe('podman');
     expect(first.args).toContain(id);
     expect(first.env.CREWMILL_RELAY_TOKEN).toBe('grant-1');
@@ -196,13 +569,21 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
       create.filter((x) => x.endsWith(':rw') || x.endsWith(':ro')),
     ).toEqual([
       cwd + ':' + cwd + ':rw',
-      common + ':' + common + ':rw',
       home + '/forward:' + home + '/forward:ro',
       home + '/sessions/one/exchange:' + home + '/shared:rw',
     ]);
+    const secondSession = {
+      ...turn(1),
+      session: 'second',
+      variables: { ...turn(1).variables, CREWMILL_SESSION_ID: 'second' },
+    };
+    expect(() => prepareContainer(home, { image }, secondSession, run)).toThrow(
+      /already assigned/,
+    );
     expect(() => start()).toThrow(/still active/);
     expect(() => retireContainers(home, cwd, run)).toThrow(/in use/);
     stopContainer(home, session, 1, run);
+    expect(readFileSync(shared, 'utf8')).toBe('from guest');
     expect(() =>
       prepareContainer(
         home,
@@ -211,16 +592,204 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
         run,
       ),
     ).toThrow(/image changed/);
-    const second = prepareContainer(home, { image }, turn(2), run);
+    const second = prepareContainer(
+      home,
+      { image },
+      { ...turn(2), shared: [{ path: shared, data: null }] },
+      run,
+    );
+    rmSync(file);
+    symlinkSync(join(home, 'sessions', session, 'container.json'), file);
     expect(second.env.CREWMILL_RELAY_TOKEN).toBe('grant-2');
     expect(second.args).toContain(id);
     stopContainer(home, session, 1, run);
+    const warn = vi.spyOn(console, 'error').mockImplementation(() => {});
     stopContainer(home, session, 2, run);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(readFileSync(shared, 'utf8')).toBe('from guest');
+    for (const n of [3, 4]) {
+      prepareContainer(
+        home,
+        { image },
+        { ...turn(n), shared: [{ path: shared, data: null }] },
+        run,
+      );
+      if (n === 3) truncateSync(file, 1024 * 1024 + 1);
+      else {
+        rmSync(file);
+        mkdirSync(file);
+      }
+      stopContainer(home, session, n, run);
+      expect(readFileSync(shared, 'utf8')).toBe('from guest');
+    }
+    expect(warn).toHaveBeenCalledTimes(3);
     retireContainers(home, cwd, run);
     expect(calls.filter((a) => a[0] === 'create')).toHaveLength(1);
-    expect(calls.filter((a) => a[0] === 'stop')).toHaveLength(2);
+    expect(calls.filter((a) => a[0] === 'stop')).toHaveLength(4);
     expect(calls.at(-1)).toEqual(['rm', '--ignore', id]);
   } finally {
     uid.mockRestore();
   }
+});
+
+it('carries the handler policy into a separate Git worker', async () => {
+  const home = realpathSync(testTempDir('runner-worker-'));
+  const handle = handler(home, 99, 50, background, policy);
+  await expect(
+    handle({
+      version: 1,
+      op: 'git',
+      cwd: join(home, 'scratch', 'outside'),
+      args: ['rev-parse', 'HEAD'],
+    }),
+  ).rejects.toThrow(/trusted checkout/);
+});
+
+it('settles the guest on terminal poll and forced stop, leaving the TERM grace intact', async () => {
+  const home = realpathSync(testTempDir('container-state-'));
+  const cwd = join(home, 'worktrees', 'one');
+  const meta = join(home, 'private');
+  const bin = join(home, 'bin');
+  for (const dir of [cwd, meta, bin]) mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(meta, 'one.json'),
+    JSON.stringify({
+      project: 'factory',
+      cwd,
+      branch: 'refs/heads/one',
+      base: 'a'.repeat(40),
+    }),
+  );
+  const pidLog = join(home, 'events');
+  const engine = join(bin, 'podman');
+  writeFileSync(
+    engine,
+    [
+      '#!/bin/sh',
+      'echo "$1" >> "' + pidLog + '"',
+      'case "$1" in',
+      ' info) echo "linux true";;',
+      ' container) if [ "$2" = exists ]; then exit 1; fi; echo "' +
+        'e'.repeat(64) +
+        ' ' +
+        'a'.repeat(64) +
+        ' ' +
+        cwd +
+        '";;',
+      ' exec) trap "" TERM; while :; do sleep 1; done;;',
+      'esac',
+    ].join('\n'),
+    { mode: 0o700 },
+  );
+  vi.stubEnv('PATH', bin + ':' + process.env.PATH);
+  vi.spyOn(process, 'getuid').mockReturnValue(501);
+  const guest = () => handler(home, 100, 50, undefined, policy);
+  const turn = { session: 'mine', n: 1 };
+  const folder = join(home, 'sessions', 'mine', 'turns', '1');
+  const stdin = join(folder, 'prompt');
+  const launch = {
+    ...turn,
+    folder,
+    cwd,
+    stdin,
+    files: [{ path: stdin, text: 'fixture' }],
+    provider: 'codex',
+    command: 'codex',
+    args: ['exec', '-o', join(folder, 'last-message.txt'), '-'],
+    variables: {
+      CREWMILL_SESSION_ID: turn.session,
+      CREWMILL_RELAY_TOKEN: 'fixture',
+    },
+    turnVariables: {},
+  };
+  const start = { version: 1, op: 'start', launch } as const;
+  const signals = () => readFileSync(pidLog, 'utf8').split('\n');
+  const stop = (signal: 'SIGTERM' | 'SIGKILL') =>
+    guest()({ version: 1, op: 'signal', turn, signal });
+  const result = guest()(start) as { pid: number };
+  try {
+    await vi.waitFor(() => expect(signals()).toContain('exec'));
+    expect(guest()(start)).toMatchObject({ pid: result.pid, running: true });
+    expect(signals().filter((x) => x === 'exec')).toHaveLength(1);
+    stop('SIGTERM');
+    expect(signals()).not.toContain('stop');
+  } finally {
+    stop('SIGKILL');
+  }
+  expect(signals().filter((x) => x === 'stop')).toHaveLength(1);
+  const poll = () =>
+    guest()({ version: 1, op: 'poll', turn, output: 0, stderr: 0 });
+  await vi.waitFor(() => expect(poll()).toMatchObject({ running: false }));
+  expect(signals().filter((x) => x === 'stop')).toHaveLength(1);
+  const second = join(home, 'sessions', 'mine', 'turns', '2');
+  writeFileSync(
+    engine,
+    readFileSync(engine, 'utf8').replace(/ exec\).*;;/, ' exec) exit 0;;'),
+  );
+  const prompt = join(second, 'prompt');
+  const next = {
+    ...launch,
+    n: 2,
+    folder: second,
+    stdin: prompt,
+    files: [{ path: prompt, text: 'fixture' }],
+    args: ['exec', '-o', join(second, 'last-message.txt'), '-'],
+  };
+  guest()({ ...start, launch: next });
+  await vi.waitFor(() =>
+    expect(
+      guest()({
+        version: 1,
+        op: 'poll',
+        turn: { ...turn, n: 2 },
+        output: 0,
+        stderr: 0,
+      }),
+    ).toMatchObject({ running: false }),
+  );
+  expect(signals().filter((x) => x === 'stop')).toHaveLength(2);
+  const third = join(home, 'sessions', 'mine', 'turns', '3');
+  const input = join(third, 'prompt');
+  writeFileSync(
+    engine,
+    readFileSync(engine, 'utf8').replace(
+      'case "$1" in',
+      'case "$1" in\n start|stop) exit 1;;',
+    ),
+  );
+  expect(() =>
+    guest()({
+      ...start,
+      launch: {
+        ...next,
+        n: 3,
+        folder: third,
+        stdin: input,
+        files: [{ path: input, text: 'fixture' }],
+      },
+    }),
+  ).toThrow(/stop failed/);
+  expect(existsSync(join(third, 'pid'))).toBe(false);
+  expect(existsSync(join(home, 'sessions', 'mine', 'pending'))).toBe(false);
+});
+
+it('validates an uninterrupted full guest object ID before referring to upstream', () => {
+  const home = realpathSync(testTempDir('head-'));
+  const record = { branch: 'refs/heads/one', head: 'a'.repeat(40) };
+  const run = vi.fn();
+  for (const stdout of [
+    '',
+    'HEAD\n',
+    'c'.repeat(39) + '\n',
+    'd'.repeat(40) + '\ntrailer',
+    'e'.repeat(41) + '\n',
+  ]) {
+    expect(() => reportedHead({ code: 0, stdout, stderr: '' })).toThrow();
+    expect(() => publication(home, 'factory', record, stdout, run)).toThrow();
+  }
+  expect(run).not.toHaveBeenCalled();
+  const stdout = 'b'.repeat(40) + '\n';
+  expect(() => reportedHead({ code: 124, stdout, stderr: '' })).toThrow();
+  expect(() => reportedHead({ code: 0, stdout, stderr: 'late' })).toThrow();
+  expect(reportedHead({ code: 0, stdout, stderr: '' })).toBe('b'.repeat(40));
 });

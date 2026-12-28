@@ -94,6 +94,15 @@ export interface SshLinkOptions {
 }
 
 /** Hosts' connections over the system's ssh, with the installation's own pins. */
+export function relayForward(home: string, path: unknown) {
+  if (
+    path !== join(home, 'relay.sock') &&
+    path !== join(home, 'forward', 'relay.sock')
+  )
+    throw Error('invalid relay socket path');
+  return path;
+}
+
 export function sshLink(options: SshLinkOptions): OpenLink {
   const { home } = options;
   const env = options.env ?? process.env;
@@ -191,11 +200,7 @@ export function sshLink(options: SshLinkOptions): OpenLink {
       const reset = (await call({ version: 1, op: 'relay-reset' })) as {
         path?: unknown;
       };
-      const remote =
-        reset?.path === join(remoteHome, 'forward', 'relay.sock')
-          ? reset.path
-          : join(remoteHome, 'relay.sock');
-      if (reset?.path !== remote) throw Error('invalid relay socket path');
+      const remote = relayForward(remoteHome, reset?.path);
       const forward = await ssh(
         [...base, '-O', 'forward', '-R', `${remote}:${local}`, '--', host.ssh],
         dir,

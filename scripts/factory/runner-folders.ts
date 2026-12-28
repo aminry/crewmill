@@ -1,6 +1,13 @@
-import { containerPolicy, retireContainers } from './runner-container.ts';
 import {
-  readFileSync,
+  containerPolicy,
+  retireContainers,
+  registration as readRegistration,
+  registrationPath,
+  inspectGit,
+  checkIdle,
+  stopForInspection,
+} from './runner-container.ts';
+import {
   writeFileSync,
   existsSync,
   lstatSync,
@@ -25,7 +32,13 @@ export interface FolderReading {
 }
 export type Removal =
   | { path: string; newest: number }
-  | { path: string; repository: string; expected: ExpectedWorktree };
+  | {
+      path: string;
+      repository: string;
+      expected: ExpectedWorktree;
+      guestReportedHead?: string;
+      publishedHead?: string;
+    };
 
 function root(home: string, name: string) {
   const path = join(home, name);
@@ -41,7 +54,8 @@ export function workspaceGit(
   cwd: string,
   args: string[],
   token?: string,
-  containers = !!containerPolicy(home),
+  containers = containerPolicy(home),
+  runner: Runner = realRunner,
 ) {
   const env = {
     ...process.env,
@@ -51,8 +65,45 @@ export function workspaceGit(
       : join(home, 'relay.sock'),
     CREWMILL_RELAY_TOKEN: token,
   };
+  if (containers) {
+    if (resolve(cwd) !== cwd || /[,:\r\n]/.test(cwd))
+      throw Error('unsafe Git path');
+    if (dirname(cwd) === root(home, 'worktrees')) {
+      const data = readRegistration(home, cwd);
+      if (!data) throw Error('unregistered private checkout');
+      const main = join(home, 'checkouts', data.project);
+      if (args.join(' ') === 'worktree list --porcelain')
+        return {
+          code: 0,
+          stdout: 'worktree ' + main + '\n\n' + registeredTree(data),
+          stderr: '',
+        };
+      if (
+        args.join(' ') === 'rev-parse --path-format=absolute --git-common-dir'
+      )
+        return { code: 0, stdout: join(main, '.git') + '\n', stderr: '' };
+      if (
+        ![cleanupStatus().join(' '), 'rev-parse HEAD'].includes(args.join(' '))
+      )
+        throw Error('unsupported private Git inspection');
+      const checked = inspectGit(containers, cwd, args, runner);
+      if (
+        checked.stderr ||
+        checked.signal ||
+        typeof checked.stdout !== 'string'
+      )
+        throw Error('private checkout inspection failed');
+      return checked;
+    }
+    if (
+      dirname(cwd) !== root(home, 'checkouts') ||
+      resolve(cwd) !== cwd ||
+      !/^[a-zA-Z0-9_-]+$/.test(basename(cwd))
+    )
+      throw Error('outside trusted checkout');
+  }
   const run = (args: string[]) =>
-    realRunner('git', ['-C', cwd, ...args], { env, timeoutMs: 120000 });
+    runner('git', ['-C', cwd, ...args], { env, timeoutMs: 120000 });
   if (token) {
     const project = basename(cwd);
     if (
@@ -90,63 +141,89 @@ export function workspaceGit(
       const source = args[2] === '-b' ? args.at(-1)! : 'refs/heads/' + branch;
       if (
         !/^[a-zA-Z0-9_-]+$/.test(project) ||
+        /[,:\r\n]/.test(path) ||
         resolve(path) !== path ||
         dirname(path) !== join(home, 'worktrees') ||
         existsSync(path) ||
         !/^refs\/(heads|remotes\/origin)\//.test(source)
       )
         throw Error('invalid private checkout');
-      const parent = join(rootDir, basename(path));
-      const checkout = join(parent, 'checkout');
-      for (const one of [parent, checkout, join(checkout, '.git')])
-        if (lstatSync(one, { throwIfNoEntry: false })?.isSymbolicLink())
-          throw Error('linked private checkout');
-      mkdirSync(parent, { recursive: true, mode: 0o700 });
+      const file = registrationPath(home, path);
+      if (existsSync(file)) throw Error('private checkout already registered');
       if (
-        existsSync(join(parent, 'project')) &&
-        readFileSync(join(parent, 'project'), 'utf8') !== project
+        lstatSync(path, { throwIfNoEntry: false }) ||
+        !/^[A-Za-z0-9_./-]+$/.test(branch)
       )
-        throw Error('different private project');
-      writeFileSync(join(parent, 'project'), project);
-      const init = run(['init', '-q', checkout]);
-      if (init.code) return init;
-      const git = (words: string[]) =>
-        realRunner('git', ['-C', checkout, ...words], {
-          env,
-          timeoutMs: 120000,
-        });
-      const fetch = git(['fetch', '--no-tags', cwd, source + ':' + source]);
-      if (fetch.code) return fetch;
-      const remotes = git(['remote']);
-      if (remotes.code) return remotes;
-      if (!remotes.stdout.split('\n').includes('origin')) {
-        const add = git(['remote', 'add', 'origin', 'crewmill::' + project]);
-        if (add.code) return add;
-      }
-      return git(args);
-    }
-    if (args.join(' ') === 'worktree list --porcelain' && existsSync(rootDir)) {
-      const listing = run(args);
-      for (const slug of readdirSync(rootDir)) {
-        const parent = join(rootDir, slug);
-        if (
-          !existsSync(join(parent, 'project')) ||
-          readFileSync(join(parent, 'project'), 'utf8') !== project
-        )
-          continue;
-        const one = realRunner(
-          'git',
-          ['-C', join(parent, 'checkout'), ...args],
-          { env },
+        throw Error('unsafe private branch or path');
+      const base = run(['rev-parse', '--verify', source + '^{commit}']);
+      if (base.code) return base;
+      mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+      // Init a fresh directory exactly once. After registration no host
+      // command opens its Git config, even when creation is retried.
+      mkdirSync(path, { mode: 0o700 });
+      let saved = false;
+      try {
+        const git = (...words: string[]) =>
+          realRunner('git', ['-C', path, ...words], { env, timeoutMs: 120000 });
+        for (const words of [
+          ['init', '-q'],
+          ['fetch', '--no-tags', cwd, source],
+          ['remote', 'add', 'origin', 'crewmill::' + project],
+          ['checkout', '-q', '--no-track', '-B', branch, 'FETCH_HEAD'],
+        ]) {
+          const answer = git(...words);
+          if (answer.code) return answer;
+        }
+        writeFileSync(
+          file,
+          JSON.stringify({
+            project,
+            cwd: path,
+            branch: 'refs/heads/' + branch,
+            base: base.stdout.trim(),
+          }),
+          { flag: 'wx', mode: 0o600 },
         );
-        if (one.code) return one;
-        const linked = one.stdout.indexOf('\n\n');
-        if (linked >= 0) listing.stdout += one.stdout.slice(linked + 2);
+        saved = true;
+        return { code: 0, stdout: '', stderr: '' };
+      } finally {
+        if (!saved) rmSync(path, { recursive: true, force: true });
+      }
+    }
+    if (args.join(' ') === 'worktree list --porcelain') {
+      const listing = run(args);
+      if (!existsSync(rootDir) || listing.code) return listing;
+      for (const name of readdirSync(rootDir)) {
+        if (!name.endsWith('.json')) continue;
+        try {
+          const path = join(root(home, 'worktrees'), name.slice(0, -5));
+          const data = readRegistration(home, path);
+          if (data?.project === project && lstatSync(path).isDirectory())
+            listing.stdout += '\n' + registeredTree(data);
+        } catch {
+          continue;
+        }
       }
       return listing;
     }
   }
+  if (containers && !['fetch', 'check-ref-format'].includes(args[0] ?? ''))
+    throw Error('unsupported checkout command');
   return run(args);
+}
+
+function registeredTree(
+  data: NonNullable<ReturnType<typeof readRegistration>>,
+) {
+  return (
+    'worktree ' +
+    data.cwd +
+    '\nHEAD ' +
+    data.base +
+    '\nbranch ' +
+    data.branch +
+    '\n\n'
+  );
 }
 
 function inUse(home: string, active: string[], path: string) {
@@ -210,7 +287,7 @@ export function removeFolder(
   item: Removal,
   active: string[],
   run: Runner = realRunner,
-  containers = !!containerPolicy(home),
+  containers = containerPolicy(home),
 ) {
   const { path } = item;
   // Only direct children qualify. Check the roots and child again on
@@ -240,24 +317,83 @@ export function removeFolder(
     )
       throw Error('invalid repository');
     if (inUse(home, active, path)) throw Error('worktree in use');
-    const repository = containers
-      ? join(home, 'private', basename(path), 'checkout')
-      : item.repository;
-    if (
-      containers &&
-      readFileSync(join(dirname(repository), 'project'), 'utf8') !==
-        basename(item.repository)
-    )
-      throw Error('foreign private checkout');
+    if (containers && !/^[a-zA-Z0-9_-]+$/.test(basename(item.repository)))
+      throw Error('invalid private project');
+    const repository = item.repository;
+    const git = (cwd: string, args: string[]) =>
+      workspaceGit(home, cwd, args, undefined, containers, run);
+    if (containers) {
+      const data = readRegistration(home, path);
+      if (data && data.project !== basename(repository))
+        throw Error('foreign private checkout');
+      const unregister = () => {
+        retireContainers(home, path, run);
+        rmSync(path, { recursive: true, force: true });
+        rmSync(registrationPath(home, path), { force: true });
+        return { removed: true };
+      };
+      if (!found && item.expected === 'missing') {
+        checkIdle(home, path);
+        return unregister();
+      }
+      if (
+        !found ||
+        !data ||
+        !item.expected ||
+        item.expected === 'missing' ||
+        item.expected.branch !== data.branch ||
+        item.expected.head !== data.base
+      )
+        throw Error('worktree changed');
+      checkIdle(home, path);
+      const open = openPaths(run);
+      if (!open || open(path)) throw Error('worktree open or unreadable');
+      // Even a stopped turn can have left a container running during an
+      // interrupted cancellation. Fence it before inspecting guest files.
+      stopForInspection(home, path, run);
+      const status = git(path, cleanupStatus());
+      const head = inspectGit(
+        containers,
+        path,
+        ['rev-parse', '--verify', 'HEAD'],
+        run,
+      );
+      const branch = inspectGit(
+        containers,
+        path,
+        ['symbolic-ref', '-q', 'HEAD'],
+        run,
+      );
+      if (
+        status.code !== 0 ||
+        head.code !== 0 ||
+        branch.code !== 0 ||
+        status.stdout !== '' ||
+        status.stderr !== '' ||
+        head.stderr !== '' ||
+        branch.stderr !== '' ||
+        status.signal ||
+        head.signal ||
+        branch.signal ||
+        branch.stdout !== data.branch + '\n' ||
+        !/^(?:[0-9a-f]{40}|[0-9a-f]{64})\n$/.test(head.stdout) ||
+        !item.guestReportedHead ||
+        !item.publishedHead
+      )
+        return { removed: false, dirty: true };
+      const observed = head.stdout.trim();
+      if (
+        item.guestReportedHead !== observed ||
+        item.publishedHead !== observed
+      )
+        return { removed: false, dirty: true };
+      return unregister();
+    }
     const registration = () => {
-      const listing = workspaceGit(home, repository, [
-        'worktree',
-        'list',
-        '--porcelain',
-      ]);
+      const listing = git(item.repository, ['worktree', 'list', '--porcelain']);
       if (listing.code) throw Error('unknown repository');
       return {
-        current: worktreeIdentity(listing.stdout, repository, path),
+        current: worktreeIdentity(listing.stdout, item.repository, path),
         listing,
       };
     };
@@ -268,7 +404,7 @@ export function removeFolder(
       // A previous remove may have committed but its reply was lost.
       // Verify the clone and forget only this registration, if still there.
       if (listing.stdout.split('\n').includes('worktree ' + path)) {
-        const forgotten = workspaceGit(home, repository, [
+        const forgotten = git(item.repository, [
           ...cleanupGit,
           'worktree',
           'remove',
@@ -286,7 +422,7 @@ export function removeFolder(
       throw Error('foreign worktree');
     if (!lstatSync(join(path, '.git')).isFile())
       throw Error('not a linked git worktree');
-    const common = workspaceGit(home, path, [
+    const common = git(path, [
       'rev-parse',
       '--path-format=absolute',
       '--git-common-dir',
@@ -306,22 +442,12 @@ export function removeFolder(
       current.head !== item.expected.head
     )
       throw Error('worktree changed');
-    const status = workspaceGit(home, path, cleanupStatus());
+    const status = git(path, cleanupStatus());
     if (status.code) throw Error('worktree unreadable');
     if (status.stdout) return { removed: false, dirty: true };
     const open = openPaths(run);
     if (!open || open(path)) throw Error('worktree open or unreadable');
-    if (containers) {
-      const pushed = workspaceGit(home, path, [
-        'rev-parse',
-        '--verify',
-        'refs/remotes/origin/' + current.branch?.slice('refs/heads/'.length),
-      ]);
-      if (pushed.code || pushed.stdout.trim() !== current.head)
-        return { removed: false, dirty: true };
-      retireContainers(home, path);
-    }
-    const removed = workspaceGit(home, repository, [
+    const removed = git(item.repository, [
       ...cleanupGit,
       'worktree',
       'remove',
@@ -329,8 +455,6 @@ export function removeFolder(
       path,
     ]);
     if (removed.code) throw Error('git refused worktree removal');
-    if (containers)
-      rmSync(dirname(repository), { recursive: true, force: true });
   }
   return { removed: true };
 }

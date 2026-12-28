@@ -251,7 +251,8 @@ export function sshHost(
   Required<Pick<TurnHost, 'scratchEntries' | 'remove'>> & {
     paths(): HostPaths;
   } {
-  let hello: { home: string; release?: string } | undefined;
+  let hello:
+    { home: string; release?: string; containers?: boolean } | undefined;
   const absolute = (value: unknown): value is string =>
     typeof value === 'string' &&
     /^\/[\w./ -]+$/.test(value) &&
@@ -260,9 +261,11 @@ export function sshHost(
     if (!hello) {
       const answer = call({ version: 1, op: 'hello' }) as {
         release?: string;
+        containers?: boolean;
       };
       hello = {
         home: checkedRunnerHome(answer),
+        containers: answer.containers === true,
         ...(absolute(answer.release) ? { release: answer.release } : {}),
       };
     }
@@ -283,6 +286,9 @@ export function sshHost(
   return {
     name,
     sessionFolder,
+    get containers() {
+      return greet().containers;
+    },
     get scratch() {
       return join(home(), 'scratch');
     },

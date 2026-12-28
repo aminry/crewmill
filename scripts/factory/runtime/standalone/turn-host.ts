@@ -148,6 +148,7 @@ export interface TurnHost {
     worktrees: string[];
   };
   /** Revalidate the installation's choice on the runner before deleting. */
+  readonly containers?: boolean;
   remove?(item: Removal): void | 'dirty';
 }
 

@@ -6,6 +6,8 @@
 // lost. A workspace record is `<home>/workspaces/<id>.json`.
 import {
   cleanupStatus,
+  publication,
+  reportedHead,
   cleanupGit,
   worktreeIdentity,
   type ExpectedWorktree,
@@ -398,16 +400,29 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
             expected.branch !== 'refs/heads/' + record.branch
           )
             throw Error('runner branch changed');
+          const proof =
+            remote.containers && expected !== 'missing'
+              ? publication(
+                  home,
+                  repository,
+                  expected,
+                  expected.guestReportedHead ??
+                    reportedHead(remote.git(record.cwd, ['rev-parse', 'HEAD'])),
+                )
+              : undefined;
           const outcome = remote.remove({
             expected,
             path: record.cwd,
             repository,
+            ...proof,
           });
           if (outcome !== 'dirty') {
             save({ ...record, archivedAt: now().toISOString() });
             return { removed: true };
           }
-          why = 'is dirty; commit or discard the changes and archive again';
+          why = remote.containers
+            ? 'was held after the clean, branch or publication check; inspect it before archiving again'
+            : 'is dirty; commit or discard the changes and archive again';
         } catch {
           why = 'is in use or could not be removed';
         }
