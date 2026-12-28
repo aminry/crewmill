@@ -1,4 +1,4 @@
-import { scratchSettings } from '../commands/sweep.ts';
+import sweepCommand, { scratchSettings } from '../commands/sweep.ts';
 import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 import { sweepReport, sweepLines } from '../sweep-report.ts';
 import { randomUUID } from 'node:crypto';
@@ -49,6 +49,64 @@ vi.mock('node:child_process', async (importOriginal) => {
       return commands.spawnSync(...args);
     },
   };
+});
+
+test('the dry command reports project age and records only completed passes', async () => {
+  const t = setup();
+  const root = join(t.base, 'installation');
+  const checkout = join(root, 'product');
+  projectFixture(checkout);
+  writeFileSync(
+    join(root, 'projects.json'),
+    JSON.stringify({
+      version: 1,
+      projects: [{ id: 'shop', home: '.', repo: PRODUCT_REPO, enabled: true }],
+    }),
+  );
+  t.folder('shop-export-young');
+  const listed = t.folder('ordinary');
+  t.world.open.push(realpathSync(process.cwd()));
+  const history = join(t.home, 'scratch-passes.json');
+  const product = await import('../product.ts');
+  const runner = await import('../runner.ts');
+  vi.stubEnv('FACTORY_HOME', t.home);
+  vi.stubEnv('FACTORY_INSTALLATION_HOME', root);
+  vi.stubEnv('FACTORY_PROGRAM_DIR', t.program);
+  vi.stubEnv('FACTORY_SCRATCH', t.root);
+  vi.stubEnv('FACTORY_SWEEP', 'dry');
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(t.world.now);
+    vi.spyOn(runner, 'realRunner').mockImplementation(t.run);
+    vi.spyOn(product, 'readRoster').mockReturnValue({ g6: GATE } as never);
+    const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    expect(await sweepCommand.run([])).toBe(0);
+    const reason = 'changed within project minimum age';
+    expect(output.mock.calls.flat().join('')).toContain('kept 1: ' + reason);
+    const recorded = readFileSync(history, 'utf8');
+    expect(JSON.parse(recorded)).toMatchObject([{ kept: { [reason]: 1 } }]);
+    // A completed rotation that detects reuse still belongs in the report.
+    t.world.open.push(join(listed, 'a'));
+    vi.setSystemTime(t.world.now + 24 * HOUR);
+    expect(await sweepCommand.run([])).toBe(0);
+    const held = readFileSync(history, 'utf8');
+    expect(JSON.parse(held)).toMatchObject([
+      { kept: { [reason]: 1 } },
+      { kept: { 'used again': 1 } },
+    ]);
+    // A settings hold occurs before the pass can start.
+    renameSync(checkout, join(root, 'unavailable'));
+    vi.setSystemTime(t.world.now + 48 * HOUR);
+    expect(await sweepCommand.run([])).toBe(0);
+    expect(output.mock.calls.flat().join('')).toContain(
+      'held: cannot read previous scratch rules',
+    );
+    expect(readFileSync(history, 'utf8')).toBe(held);
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  }
 });
 
 test('loads the single project scratch rule from the example', async () => {

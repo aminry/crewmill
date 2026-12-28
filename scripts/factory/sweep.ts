@@ -98,6 +98,8 @@ export interface SweepDeps {
   /** lstat, for the device each entry is on. */
   lstat: (path: string) => Stats;
   out: (line: string) => void;
+  /** Only a completed rotation slice contributes to the disk and retention history. */
+  onComplete?: () => void;
 }
 
 export type SweepResult =
@@ -836,6 +838,7 @@ export function sweep(deps: SweepDeps): SweepResult {
     for (const one of found)
       kept.set(one.path, held.length ? 'sweep held' : 'dry pass');
     report();
+    deps.onComplete?.();
     return held.length ? 'held' : 'dry';
   }
 
@@ -952,6 +955,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       before === null || after === null ? '' : `, ${gib(after - before)} freed`
     }`,
   );
+  deps.onComplete?.();
   return 'swept';
 }
 

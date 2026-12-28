@@ -106,6 +106,7 @@ export default {
       uid: process.getuid!(),
       lstat: (path) => lstatSync(path),
       out: report.out,
+      onComplete: () => report.finish(paths.root, scratch, new Date()),
     };
     // Read-only: the old agent folders in /private/tmp, for a person to decide on.
     if (rest[0] === 'legacy-list')
@@ -116,8 +117,6 @@ export default {
     if (mode === 'off') return 0;
     const settings = await scratchSettings(installation, registry);
     const result = sweep({ ...deps, ...settings });
-    if (result === 'swept' || result === 'dry' || result === 'held')
-      report.finish(paths.root, scratch, new Date());
     return result === 'refused' ? 1 : 0;
   },
 } satisfies Command;
