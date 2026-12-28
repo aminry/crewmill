@@ -1222,6 +1222,7 @@ function retainedWorktrees(
   deps: WorkspaceSweepDeps,
   host: ReturnType<typeof sshHost>,
   paths: string[],
+  reported: Set<string>,
 ): RemoteCandidate[] {
   function snapshot(): Ownership {
     const fresh = readOwnership(deps, host);
@@ -1296,6 +1297,7 @@ function retainedWorktrees(
     const { anchor } = group;
     if (hostOf(anchor) !== host.name || anchor.isolation !== 'worktree')
       continue;
+    reported.add(anchor.cwd);
     const key = JSON.stringify([host.name, anchor.cwd, anchor.id]);
     try {
       const reading = inspect(initial, group, paths);
@@ -1305,6 +1307,7 @@ function retainedWorktrees(
       }
       candidates.push({
         key,
+        kind: 'worktree',
         print: reading.print,
         remove() {
           const folders = host.scratchEntries();
@@ -1432,7 +1435,7 @@ export function standaloneWorkspaceSweep(
     deps.out,
     deps.remoteCall,
     () => installationHandovers(deps),
-    (host, paths) => retainedWorktrees(deps, host, paths),
+    (host, paths, reported) => retainedWorktrees(deps, host, paths, reported),
   );
   const prior = fresh ? strings(state.remote) : {};
   const would = (one: Candidate) =>
@@ -1564,7 +1567,7 @@ export function standaloneWorkspaceSweep(
       try {
         const reason = one.remove();
         if (!reason) {
-          deps.out('removed ' + one.key);
+          deps.out('removed ' + one.key, undefined, one.kind);
           continue;
         }
         deps.out('kept ' + one.key + ': ' + reason, reason);

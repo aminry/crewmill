@@ -208,7 +208,11 @@ export interface WorkspaceSweepDeps {
   cwd: string;
   uid: number;
   lstat: (path: string) => Stats;
-  out: (line: string, keepReason?: string) => void;
+  out: (
+    line: string,
+    keepReason?: string,
+    runnerRemoval?: 'folder' | 'worktree',
+  ) => void;
   quickOnly?: () => void;
   /** The full quick inventory for a daily report, even when the log says only what changed. */
   quickKept?: (reasons: Iterable<string>) => void;

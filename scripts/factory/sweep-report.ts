@@ -100,7 +100,21 @@ export function sweepReport(source: Source, out: (line: string) => void) {
   function keep(reason: string) {
     const why = clean(
       waitingReason(
-        reason.replace(/^shares its worktree with [^:\r\n]+: /, ''),
+        reason
+          .replace(/^shares its worktree with [^:\r\n]+: /, '')
+          .replace(/^used by live session .+$/, 'used by a live session')
+          .replace(
+            /^left to session .+, which took its task over$/,
+            'task taken over by another session',
+          )
+          .replace(
+            /^a turn of session .+ is still stopping$/,
+            'session turn still stopping',
+          )
+          .replace(
+            /^has \d+ uncommitted changes?\b/,
+            'has uncommitted changes',
+          ),
       ),
     );
     pass.kept[why] = (pass.kept[why] ?? 0) + 1;
@@ -114,7 +128,11 @@ export function sweepReport(source: Source, out: (line: string) => void) {
     quickOnly() {
       pass.quickOnly = true;
     },
-    out(line: string, keepReason?: string) {
+    out(
+      line: string,
+      keepReason?: string,
+      runnerRemoval?: 'folder' | 'worktree',
+    ) {
       out(line);
       if (/^deleted "/.test(line)) pass.folders++;
       const waiting = /^(?:held:|dry:) (\d+) /.exec(line);
@@ -124,7 +142,10 @@ export function sweepReport(source: Source, out: (line: string) => void) {
       }
       if (/^removed (?:worktree |standalone )/.test(line)) pass.worktrees++;
       // Runner records use a JSON tuple. The closing tally counts local worktrees only.
-      if (line.startsWith('removed [')) remoteRemoved++;
+      if (line.startsWith('removed [')) {
+        if (runnerRemoval === 'folder') pass.folders++;
+        else remoteRemoved++;
+      }
       if (/^archived workspace /.test(line)) archivedLines++;
       const summary =
         /^(?:quick|swept): (?:removed (\d+) worktrees, )?archived (\d+)/.exec(
@@ -161,6 +182,7 @@ export function sweepReport(source: Source, out: (line: string) => void) {
     ) {
       if (result === 'refused') {
         if (
+          pass.folders ||
           pass.worktrees ||
           remoteRemoved ||
           pass.archived ||

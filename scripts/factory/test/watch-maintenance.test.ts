@@ -132,6 +132,37 @@ test('runner removals add to the local tally and kept tuples give only their exp
   expect(weekly).not.toContain('secret');
 });
 
+test('two-part runner worktree and scratch keys keep their actual kind', () => {
+  const root = testTempDir('runner-types-');
+  const report = sweepReport('workspace', () => {});
+  report.out('removed ["build-1","/scratch/stale"]', undefined, 'folder');
+  report.out('removed ["build-1","/worktrees/orphan"]', undefined, 'worktree');
+  report.out('swept: removed 1 worktrees, archived 0 workspace records');
+  report.finish(root, root, day(0), 2 ** 30);
+  expect(sweepLines(root, day(7))[0]).toContain(
+    'removed 1 folders and 2 worktrees',
+  );
+});
+
+test('different live sessions and change counts share one weekly reason per cause', () => {
+  const root = testTempDir('causes-');
+  const report = sweepReport('workspace', () => {});
+  for (let i = 1; i <= 4; i++) {
+    for (const why of [
+      'used by live session sid' + i,
+      'a turn of session sid' + i + ' is still stopping',
+      'has ' + i + ' uncommitted ' + (i === 1 ? 'change' : 'changes'),
+    ])
+      report.out('kept workspace abc (label): ' + why, why);
+  }
+  report.finish(root, root, day(0), 2 ** 30);
+  const line = sweepLines(root, day(7))[0]!;
+  expect(line).toContain(
+    '4 used by a live session, 4 session turn still stopping, 4 has uncommitted changes',
+  );
+  expect(line).not.toMatch(/sid[0-9]/);
+});
+
 test('weekly reasons group workspaces by cause before ranking and retain a finished daily pass on a quick refusal', () => {
   const root = testTempDir('grouped-');
   const report = sweepReport('workspace', () => {});
