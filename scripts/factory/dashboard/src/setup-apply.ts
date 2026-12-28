@@ -12,6 +12,7 @@
  * step only, so a plan that changed in between is refused there (exit 3).
  * One apply runs at a time; its outcome and output stay on the page.
  */
+import { stepData } from './setup-render.ts';
 import { spawn } from 'node:child_process';
 import { readingOf, type PlanRun, type StepDraft } from './setup-plan.ts';
 import { DIGEST, STALE_PLAN, STEP_ID } from '../../setup/approval.ts';
@@ -198,7 +199,14 @@ export class SetupApply {
       }
       return {
         status: 200,
-        body: { repository: this.options.repository, plan: reading.plan },
+        body: {
+          repository: this.options.repository,
+          plan: reading.plan,
+          step: stepData(shown, reading.plan, {
+            interactive: true,
+            status: this.status(),
+          }),
+        },
       };
     } finally {
       this.previewing = false;

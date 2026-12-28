@@ -11,6 +11,7 @@
  * shown as text.
  */
 import './setup.css';
+import { SetupWizard } from './setup-wizard.tsx';
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { Fingerprint, RefreshCw } from './icons.ts';
@@ -319,7 +320,13 @@ function ApplyBlock({
               Apply
             </button>
             <p class="muted">
-              Makes exactly the {plural(step.changes ?? 0, 'change')} above
+              {step.changes === 0 ? (
+                'Saves the answers and verifies this step'
+              ) : (
+                <>
+                  Makes exactly the {plural(step.changes ?? 0, 'change')} above
+                </>
+              )}{' '}
               (plan <span class="mono">{apply.offer.digest}</span>), with your
               passkey.
             </p>
@@ -350,11 +357,13 @@ function ApplyBlock({
   );
 }
 
-function StepCard({
+export function StepCard({
   step,
   index,
+  editor,
   ...apply
 }: {
+  editor?: ComponentChildren;
   step: SetupStepData;
   index: number;
   canApply: boolean;
@@ -384,20 +393,26 @@ function StepCard({
         ) : (
           <Empty>Nothing to report.</Empty>
         )}
-        {step.questions.length ? (
+        {editor ??
+          (step.questions.length ? (
+            <>
+              <h4 class="kicker">Questions</h4>
+              <ul class="setup-questions">
+                {step.questions.map((item) => (
+                  <Question key={item.id} item={item} />
+                ))}
+              </ul>
+            </>
+          ) : null)}
+        {!editor && (
           <>
-            <h4 class="kicker">Questions</h4>
-            <ul class="setup-questions">
-              {step.questions.map((item) => (
-                <Question key={item.id} item={item} />
-              ))}
-            </ul>
+            {' '}
+            <h4 class="kicker">Changes</h4>
+            <Changes step={step} />
+            <ApprovalNote step={step} />
+            <ApplyBlock step={step} {...apply} />
           </>
-        ) : null}
-        <h4 class="kicker">Changes</h4>
-        <Changes step={step} />
-        <ApprovalNote step={step} />
-        <ApplyBlock step={step} {...apply} />
+        )}
       </div>
     </li>
   );
@@ -488,6 +503,7 @@ export function SetupBody({
   refusal = '',
   applying = false,
   notes = {},
+  clearNote = () => {},
   onRefresh = () => {},
   onApply = () => {},
 }: {
@@ -502,9 +518,11 @@ export function SetupBody({
   /** An Apply is on its way (the passkey, the challenge or the start). */
   applying?: boolean;
   notes?: Record<string, ApplyNote>;
+  clearNote?: (id: string) => void;
   onRefresh?: () => void;
   onApply?: (step: string, digest: string) => void;
 }) {
+  const [wizard, setWizard] = useState(false);
   const view = payload?.view;
   const busy = following(payload);
   const label =
@@ -537,7 +555,33 @@ export function SetupBody({
             {refusal}
           </Status>
         ) : null}
-        {view ? (
+        {interactive &&
+        view?.apply === 'tailnet' &&
+        view.read?.ok &&
+        view.read.steps.length ? (
+          wizard ? (
+            <SetupWizard
+              key={view.repo}
+              repo={view.repo}
+              read={view.read}
+              busy={busy || refreshing || applying}
+              notes={notes}
+              clearNote={clearNote}
+              onApply={onApply}
+              onRefresh={onRefresh}
+              close={() => setWizard(false)}
+            />
+          ) : (
+            <button
+              class="primary setup-start"
+              disabled={busy || refreshing || applying}
+              onClick={() => setWizard(true)}
+            >
+              Start setup
+            </button>
+          )
+        ) : null}
+        {view && (!wizard || !view.read?.ok) ? (
           <Plan
             view={view}
             canApply={interactive && view.apply === 'tailnet'}
@@ -644,6 +688,7 @@ export function SetupView({ interactive }: { interactive: boolean }) {
   async function applyStep(step: string, digest: string) {
     if (applying) return;
     setApplying(true);
+    let submitted = false;
     try {
       const challenge = await postJson<Challenge & { reload?: boolean }>(
         withProject('/api/setup/apply/challenge'),
@@ -664,6 +709,7 @@ export function SetupView({ interactive }: { interactive: boolean }) {
         refuse(step, 'The passkey was not used, so nothing was applied.');
         return;
       }
+      submitted = true;
       const applied: Posted<{ reload?: boolean }> = await postJson(
         withProject('/api/setup/apply'),
         { step, digest, nonce: challenge.data.nonce, assertion },
@@ -681,10 +727,13 @@ export function SetupView({ interactive }: { interactive: boolean }) {
         setPayload((before) => before && { ...before, state: 'applying' });
       await poll();
     } catch {
-      refuse(
-        step,
-        'Could not reach the dashboard, so nothing was applied. Try again once it is back.',
-      );
+      if (submitted) {
+        if (alive.current)
+          setPayload((before) => before && { ...before, state: 'applying' });
+        await poll();
+      } else {
+        refuse(step, 'Could not reach the dashboard. Reconnect and try again.');
+      }
     } finally {
       if (alive.current) setApplying(false);
     }
@@ -748,6 +797,13 @@ export function SetupView({ interactive }: { interactive: boolean }) {
       refusal={refusal}
       applying={applying}
       notes={notes}
+      clearNote={(id) =>
+        setNotes((previous) => {
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        })
+      }
       onRefresh={() => void refresh()}
       onApply={(step, digest) => void applyStep(step, digest)}
     />

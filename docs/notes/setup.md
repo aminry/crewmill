@@ -50,6 +50,11 @@ A step whose plan holds no such change keeps the owner's words: once the owner h
 ## When the owner applies from the dashboard
 
 The owner can apply a step from the dashboard's setup page on the tailnet with a passkey, without the lead.
+Choose Start setup to confirm the detected repository, installation and checkout, then work through the questions in step order.
+Refresh step after a provider sign-in or a hidden terminal prompt.
+Back keeps the edits on that page, and Select none explicitly clears a checklist.
+Preview reads the step again with the displayed answers, and only Apply saves them after verification.
+On returning, check setup's recorded answers and supply any run-only answer again.
 Apply signs the step's plan digest as the page shows it and runs the step alone (`--only <step> --owner-passkey -`), so the record in `setup-state.json` carries the signed passkey and `by: owner:<device>` in place of words.
 A page whose plan has changed since it loaded is refused with a prompt to reload, and so is a run whose step plans something else by the time it runs.
 

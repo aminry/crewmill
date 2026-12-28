@@ -328,6 +328,9 @@ describe('jobs setup step previews', () => {
       expect.objectContaining({
         id: 'jobs',
         kind: 'list',
+        options: expect.arrayContaining([
+          expect.objectContaining({ value: 'backup' }),
+        ]),
         suggestion: ['dashboard', 'cost', 'backup'],
         open: true,
       }),
