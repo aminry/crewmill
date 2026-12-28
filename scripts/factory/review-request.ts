@@ -33,7 +33,7 @@ import { batchRollups, rateProblem } from './github-reads.ts';
 import {
   checksWait,
   requestedChecksOf,
-  missingRequired,
+  checkRequestFacts,
 } from './check-request.ts';
 import { DEFAULT_MAX_REVIEWS_PER_ROLE } from './project-operations.ts';
 import {
@@ -1223,7 +1223,10 @@ export const REVIEW_REQUEST_FAILED =
 function liveReviewChecks(run: Runner, number: number) {
   try {
     if (rateProblem(run)) return null;
-    return batchRollups(run, [number], { singlePage: true }).get(number);
+    return batchRollups(run, [number], {
+      singlePage: true,
+      includeRequestSuites: true,
+    }).get(number);
   } catch {
     // A failed refresh leaves the collected decision in force.
     return null;
@@ -1518,29 +1521,38 @@ export function requestReview(args: string[], deps: RequestDeps): number {
           if (live?.head && live.head !== head)
             return 'crewmill review: the requested head has moved';
           if (live?.head === head) {
-            const missing = missingRequired(live.items, checkRequest);
+            const askedAt = subject.fields.checks_requested_at;
+            const evidence =
+              typeof askedAt === 'string'
+                ? { askedAt, suites: live.requestSuites ?? null }
+                : undefined;
+            const facts = checkRequestFacts(live.items, checkRequest, evidence);
             const fields = {
               ...subject.fields,
-              requestedChecks: requestedChecksOf(live.items, checkRequest),
-              requiredChecksMissing: missing,
+              requestedChecks: facts.requestedChecks,
+              requiredChecksMissing: facts.requiredChecksMissing ?? null,
             };
             wait = checksWait({ ...subject, fields }, now, checkRequest);
+            const jobs = evidence
+              ? live.items.map((item) => ({ ...item, runStatus: undefined }))
+              : live.items;
             const blocked = new Map<string, string>();
             for (const name of checkRequest.checks) {
-              const result = requestedChecksOf(live.items, {
+              const result = requestedChecksOf(jobs, {
                 ...checkRequest,
                 checks: [name],
               });
               if (result !== 'success') blocked.set(name, result);
             }
-            for (const name of missing)
+            for (const name of facts.requiredChecksMissing ?? [])
               if (!blocked.has(name)) blocked.set(name, 'absent');
-            detail =
-              ' (' +
-              [...blocked]
-                .map(([name, result]) => name + ': ' + result)
-                .join(', ') +
-              ')';
+            if (blocked.size)
+              detail =
+                ' (' +
+                [...blocked]
+                  .map(([name, result]) => name + ': ' + result)
+                  .join(', ') +
+                ')';
           } else {
             const github = state.collectors.github;
             const at = github?.ok ? github.ts : subject.updated;
