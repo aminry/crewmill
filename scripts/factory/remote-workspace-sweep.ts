@@ -1,3 +1,5 @@
+import type { CommitProof } from './sweep-checkout.ts';
+import type { ReviewClone } from './runner-review.ts';
 import { sessionReservations } from './scratch-root.ts';
 import { publication, reportedHead } from './worktree-evidence.ts';
 // The installation owns the records and retention policy. A runner reports
@@ -16,6 +18,7 @@ export interface RemoteCandidate {
   kind: 'folder' | 'worktree';
   key: string;
   print: string;
+  clones?: ReviewClone[];
   remove: () => void | string;
 }
 
@@ -34,7 +37,12 @@ export function remoteCandidates(
     paths: string[],
     reported: Set<string>,
   ) => RemoteCandidate[],
-  reviewReady?: (folder: string) => boolean,
+  reviewReady?: (
+    folder: string,
+    clones?: ReviewClone[],
+    notes?: boolean,
+  ) => boolean,
+  proof?: CommitProof,
 ) {
   const all: RemoteCandidate[] = [];
   for (const config of readInstallationSettings(home).hosts) {
@@ -98,6 +106,8 @@ export function remoteCandidates(
           path,
           reserved: undefined,
           newest: undefined,
+          notes: undefined,
+          clones: undefined,
           keep: undefined,
         })),
       ]) {
@@ -121,7 +131,10 @@ export function remoteCandidates(
           }
           const folder = basename(path);
           const hold = (state: ReturnType<typeof owners>) => {
-            if (folder.startsWith('review-') && !reviewReady?.(folder))
+            if (
+              folder.startsWith('review-') &&
+              !reviewReady?.(folder, item.clones, item.notes)
+            )
               return 'review archive or verdict unavailable';
             if (item.reserved) return state.reservation(folder, item.newest);
           };
@@ -137,7 +150,10 @@ export function remoteCandidates(
           candidates.push({
             key,
             kind: 'folder',
-            print: String(item.newest),
+            clones: item.clones,
+            print: item.clones
+              ? JSON.stringify([item.newest, item.clones, item.notes])
+              : String(item.newest),
             remove() {
               const fresh = owners();
               if (fresh.held(path) || names(handovers(), basename(path)))
@@ -147,6 +163,8 @@ export function remoteCandidates(
               host.remove({
                 path,
                 newest: item.newest,
+                ...(item.notes ? { notes: true } : {}),
+                ...(item.clones ? { clones: item.clones } : {}),
                 ...(item.reserved ? { reserved: true } : {}),
               });
             },
@@ -222,9 +240,11 @@ export function remoteCandidates(
             });
           } catch {
             keep('git could not inspect the worktree');
+            continue;
           }
         }
-        out('listed ' + key + ' for removal');
+        // Retained worktrees already reported their archive listing.
+        if (!item.clones) out('listed ' + key + ' for removal');
       }
       all.push(...candidates);
     } catch {
@@ -234,5 +254,23 @@ export function remoteCandidates(
       );
     }
   }
-  return all;
+  for (const candidate of all)
+    for (const { repository, commits } of candidate.clones ?? [])
+      for (const oid of commits) proof?.check(repository, oid);
+  proof?.resolve();
+  return all.filter((candidate) => {
+    if (
+      candidate.clones?.some(({ repository, commits }) =>
+        commits.some((oid) => !proof?.check(repository, oid)),
+      )
+    ) {
+      const reason = proof
+        ? 'checkout commit unpublished or unconfirmed'
+        : 'checkout proof unavailable';
+      out('kept ' + candidate.key + ': ' + reason, reason);
+      return false;
+    }
+    if (candidate.clones) out('listed ' + candidate.key + ' for removal');
+    return true;
+  });
 }

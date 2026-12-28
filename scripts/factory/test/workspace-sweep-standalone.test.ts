@@ -20,11 +20,14 @@ import {
   rmSync,
   chmodSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
+import { sshHost } from '../runtime/standalone/ssh.ts';
+import * as execution from '../runner.ts';
 import type { Call } from '../runtime/standalone/ssh.ts';
 import { handler } from '../runner-daemon.ts';
 import { inspectFolders, removeFolder } from '../runner-folders.ts';
@@ -1159,6 +1162,12 @@ test('the daily pass retries failed and retained runner archives after the last 
       },
     });
   pass();
+  expect(listings).toBe(1);
+  expect(
+    f.logs.filter(
+      (line) => line.startsWith('listed ') && line.includes(race.id),
+    ),
+  ).toEqual([expect.stringContaining('for archive')]);
   expect(existsSync(failed.cwd)).toBe(true);
   expect(f.record(lost.id).archivedAt).toBeUndefined();
   pass();
@@ -1355,6 +1364,9 @@ function checkRunnerSweep(withVerdict: boolean) {
   const lost = make('review-' + id.slice(0, -1) + '5');
   const corrupt = make('review-' + id.slice(0, -1) + '6');
   const foreign = make('review-' + id.slice(0, -1) + '7');
+  const lostWithVerdict = make('review-' + randomUUID());
+  const conflicting = make('review-' + randomUUID());
+  const lostArchive = make('review-' + randomUUID());
   const review = {
     id,
     repo: PRODUCT_REPO,
@@ -1379,9 +1391,25 @@ function checkRunnerSweep(withVerdict: boolean) {
         ended: 'agent-lost',
         verdict: undefined,
       },
+      {
+        ...review,
+        id: basename(lostWithVerdict).slice(7),
+        ended: 'agent-lost',
+      },
+      { ...review, id: basename(conflicting).slice(7), ended: 'agent-lost' },
+      { ...review, id: basename(conflicting).slice(7) },
+      { ...review, id: basename(lostArchive).slice(7) },
       { id: basename(corrupt).slice(7) },
       { ...review, id: basename(foreign).slice(7), repo: 'external/unknown' },
     ]),
+  );
+  writeFileSync(
+    join(f.install, 'review-sessions-archive.jsonl'),
+    JSON.stringify({
+      ...review,
+      id: basename(lostArchive).slice(7),
+      ended: 'agent-lost',
+    }) + '\n',
   );
   const stale = make('orphaned');
   const named = make('handed-over');
@@ -1488,6 +1516,9 @@ function checkRunnerSweep(withVerdict: boolean) {
       (line) => line.includes(cloned) && line.includes('holds a git checkout'),
     ),
   ).toBe(true);
+  expect(existsSync(lostWithVerdict)).toBe(true);
+  expect(existsSync(conflicting)).toBe(true);
+  expect(existsSync(lostArchive)).toBe(true);
   for (const folder of [cloned, lost, corrupt, foreign])
     expect(existsSync(folder)).toBe(true);
   const root = testTempDir('runner-report-');
@@ -2375,4 +2406,249 @@ test('archiving and the two retained sweep passes use the installation runner fo
     lookups.filter((one) => one === 'refs/heads/container-later').length,
   ).toBeGreaterThanOrEqual(3);
   expect(existsSync(held.cwd)).toBe(false);
+});
+
+test('runner review clones require clean isolated reads, upstream proof and a matching final reading', () => {
+  const f = runnerFixture();
+  const id = randomUUID();
+  const folder = join(f.runner, 'scratch', 'review-' + id);
+  const code = join(folder, 'code');
+  mkdirSync(folder, { recursive: true });
+  git(f.repo, 'clone', '-q', '--no-local', f.repo, code);
+  git(code, 'config', 'user.name', 'Test');
+  git(code, 'config', 'user.email', 'test@example.com');
+  git(
+    code,
+    'remote',
+    'set-url',
+    'origin',
+    'https://github.com/' + PRODUCT_REPO + '.git',
+  );
+  const published = git(code, 'rev-parse', 'HEAD');
+  const trap = join(f.base, 'executed');
+  git(code, 'config', 'core.fsmonitor', 'touch ' + trap);
+  git(code, 'config', 'filter.test.clean', 'touch ' + trap);
+  writeFileSync(join(code, '.git', 'info', 'attributes'), '* filter=test\n');
+  const read = () =>
+    inspectFolders(f.runner, [], () => ({
+      code: 0,
+      stdout: 'n' + process.cwd() + '\n',
+      stderr: '',
+    })).scratch[0]!;
+  writeFileSync(join(code, '.git', 'index.lock'), '');
+  expect(read().keep).toContain('unfinished');
+  rmSync(join(code, '.git', 'index.lock'));
+  const clean = read();
+  expect(clean.clones?.[0]?.head, clean.keep).toBe(published);
+  expect(existsSync(trap)).toBe(false);
+  git(code, 'config', '--unset', 'core.fsmonitor');
+  git(code, 'config', '--unset', 'filter.test.clean');
+  const metadata = join(code, '.git');
+  const include = join(f.base, 'include');
+  writeFileSync(
+    include,
+    '[remote "origin"]\nurl = https://github.com/extra/extra.git\n',
+  );
+  git(code, 'config', 'include.path', include);
+  expect(read().clones).toEqual(clean.clones);
+  git(code, 'config', '--unset', 'include.path');
+  for (const name of ['index', 'objects']) {
+    const path = join(metadata, name);
+    renameSync(path, path + '-real');
+    symlinkSync(path + '-real', path);
+    expect(read().keep).toBeTruthy();
+    rmSync(path);
+    renameSync(path + '-real', path);
+  }
+  git(
+    code,
+    'update-index',
+    '--add',
+    '--cacheinfo',
+    '160000,' + published + ',sub',
+  );
+  expect(read().keep).toContain('submodule');
+  git(code, 'reset', '--hard', published);
+  const large = join(metadata, 'logs', 'large');
+  writeFileSync(large, '');
+  truncateSync(large, 128 * 1024 * 1024 + 1);
+  expect(read().keep).toBeTruthy();
+  rmSync(large);
+  const host = sshHost(f.host, f.sessions, (req) =>
+    req.op === 'scratch'
+      ? {
+          worktrees: [],
+          scratch: [
+            { ...clean, notes: 'yes' },
+            { ...clean, clones: [{}] },
+            { ...clean, clones: [{ ...clean.clones![0], identity: 'bad\n' }] },
+            {
+              ...clean,
+              clones: [{ ...clean.clones![0], identity: 'a'.repeat(8193) }],
+            },
+            { ...clean, clones: [{ ...clean.clones![0], extra: 'omit' }] },
+          ],
+        }
+      : f.call(req),
+  );
+  const skipped: string[] = [];
+  const entries = host.scratchEntries((reason) => skipped.push(reason));
+  expect(skipped).toHaveLength(4);
+  expect(entries.scratch.map((one) => one.clones)).toEqual([clean.clones]);
+  const dispatch = handler(f.runner);
+  for (const version of [1, 2])
+    expect(() => dispatch({ version, op: 'remove', item: clean })).toThrow(
+      'version 3',
+    );
+  expect(existsSync(folder)).toBe(true);
+  writeFileSync(join(code, 'new'), 'new');
+  expect(read().keep).toContain('unsaved');
+  rmSync(join(code, 'new'));
+  writeFileSync(join(code, 'README.md'), 'modified');
+  expect(read().keep).toContain('unsaved');
+  git(code, 'stash', 'push', '-q');
+  expect(read().keep).toContain('stash');
+  git(code, 'stash', 'drop', '-q');
+  git(code, 'commit', '--allow-empty', '-qm', 'local');
+  const current = read();
+  expect(current.clones?.[0]?.head).not.toBe(published);
+  expect(() =>
+    removeFolder(f.runner, { ...clean, newest: current.newest }, [], () => ({
+      code: 0,
+      stdout: 'n' + process.cwd() + '\n',
+      stderr: '',
+    })),
+  ).toThrow('scratch changed');
+  const review = {
+    id,
+    repo: PRODUCT_REPO,
+    number: 1,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: published,
+    status: 'finished',
+    requestedAt: new Date().toISOString(),
+    attempts: 1,
+    archivedAt: new Date().toISOString(),
+    verdict: { word: 'APPROVE', id: 1 },
+  };
+  const record = (verified: boolean) =>
+    writeFileSync(
+      join(f.install, 'review-sessions.json'),
+      JSON.stringify([
+        { ...review, verdict: verified ? review.verdict : undefined },
+      ]),
+    );
+  record(true);
+  const quota = { remaining: 5000, limit: 5000 };
+  const program = join(f.base, 'program');
+  mkdirSync(join(program, HANDOVER_DIR), { recursive: true });
+  let incompatible = true;
+  const versions: number[] = [];
+  const pass = () =>
+    f.pass({
+      program,
+      runtime: f.runtime,
+      remoteCall: () => (req) => {
+        if (req.op !== 'remove') return f.call(req);
+        versions.push(req.version);
+        if (incompatible) throw Error('runner requires version 1');
+        return dispatch(req);
+      },
+      run: (cmd, args, opts) => {
+        if (cmd !== 'gh') return f.deps().run(cmd, args, opts);
+        const reply = args.includes('rate_limit')
+          ? { resources: { core: quota, graphql: quota } }
+          : { data: { r0: { object: { oid: published } } } };
+        return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+      },
+    });
+  pass();
+  expect(f.logs.join('\n')).toContain('unpublished or unconfirmed');
+  expect(
+    f.logs.some((line) => line.includes(folder) && line.startsWith('listed ')),
+  ).toBe(false);
+  expect(existsSync(folder)).toBe(true);
+  git(code, 'reset', '--hard', published);
+  expect(read().clones?.[0]?.commits).toContain(current.clones![0]!.head);
+  git(code, 'reflog', 'expire', '--expire=now', '--all');
+  git(
+    code,
+    'remote',
+    'set-url',
+    'origin',
+    'https://github.com/extra/unknown.git',
+  );
+  expect(read().clones?.[0]?.repository).toBe('extra/unknown');
+  pass();
+  pass();
+  expect(existsSync(folder)).toBe(true);
+  expect(versions).toEqual([]);
+  git(
+    code,
+    'remote',
+    'set-url',
+    'origin',
+    'https://github.com/' + PRODUCT_REPO + '.git',
+  );
+  record(false);
+  writeFileSync(join(folder, 'notes'), 'review notes');
+  const notes = read();
+  expect(notes.notes).toBe(true);
+  expect(() =>
+    removeFolder(f.runner, { ...notes, notes: undefined }, [], () => ({
+      code: 0,
+      stdout: 'n' + process.cwd() + '\n',
+      stderr: '',
+    })),
+  ).toThrow('scratch changed');
+  pass();
+  pass();
+  expect(versions).toEqual([]);
+  expect(existsSync(folder)).toBe(true);
+  record(true);
+  pass();
+  pass();
+  expect(versions).toEqual([3]);
+  expect(existsSync(folder)).toBe(true);
+  incompatible = false;
+  pass();
+  expect(existsSync(folder)).toBe(true);
+  // Exercise the actual daemon version fence and final read with idle process evidence.
+  const run = execution.realRunner;
+  using stub = vi
+    .spyOn(execution, 'realRunner')
+    .mockImplementation((cmd, args, opts) =>
+      cmd === 'ps' || cmd === 'lsof'
+        ? { code: 0, stdout: 'n' + process.cwd() + '\n', stderr: '' }
+        : run(cmd, args, opts),
+    );
+  pass();
+  expect(stub).toHaveBeenCalledWith('lsof', expect.any(Array));
+  expect(versions).toEqual([3, 3]);
+  expect(existsSync(folder), f.logs.join('\n')).toBe(false);
+});
+
+test('a slow scratch traversal leaves the remaining reviews on the runner', () => {
+  const home = testTempDir('review-budget-');
+  for (let i = 0; i < 2; i++)
+    mkdirSync(join(home, 'scratch', 'review-' + randomUUID()), {
+      recursive: true,
+    });
+  const now = Date.now();
+  using clock = vi
+    .spyOn(Date, 'now')
+    .mockReturnValueOnce(now)
+    .mockReturnValueOnce(now)
+    .mockReturnValue(now + 16000);
+  const folders = inspectFolders(home, [], () => ({
+    code: 0,
+    stdout: 'n' + process.cwd() + '\n',
+    stderr: '',
+  }));
+  expect(clock).toHaveBeenCalled();
+  expect(folders.scratch.map((one) => one.keep)).toEqual([
+    'folder exceeds time limit',
+    'scratch listing time exhausted',
+  ]);
 });

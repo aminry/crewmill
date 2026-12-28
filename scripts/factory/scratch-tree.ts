@@ -126,7 +126,7 @@ export function walk(
   }
   if (checkout && loose && !disposableNotes)
     return { keep: 'files outside a checkout' };
-  return { newest, size };
+  return { newest, size, ...(checkout && loose ? { loose: true } : {}) };
 }
 
 /** Whether `text` names the folder, not a longer name that starts like it. */
