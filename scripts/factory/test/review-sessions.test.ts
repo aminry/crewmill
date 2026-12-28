@@ -7156,6 +7156,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
           team: TASK_PROJECT.team,
           role: REVIEW_ROLES.g5.label,
           [REVIEW_LABEL]: row!.id,
+          scratch: reviewName(row!.id),
         },
       }),
     ]);
