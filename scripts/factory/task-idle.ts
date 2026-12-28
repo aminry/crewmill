@@ -494,6 +494,13 @@ export function openTaskPulls(run: Runner) {
       }
       return result;
     },
+    // A successful listing excludes fork heads and closed pulls. Preserve
+    // the distinction between absence and an unreadable page for recovery.
+    sameRepoBranch: (repo: string, number: number) => {
+      const pulls = readRepo(repo);
+      if (!pulls) return null;
+      return pulls.find((pull) => pull.number === number)?.branch;
+    },
     ownedBy: (session: string): OpenPull[] | null => {
       const result: OpenPull[] = [];
       for (const repo of repos()) {

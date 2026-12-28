@@ -97,12 +97,14 @@ export function trackRequest(home: string, session: string, pid: number) {
 export function terminateRequests(home: string, session: string) {
   update(home, (requests) => {
     for (const owner of Object.values(requests)) {
-      if (
-        owner.session !== session ||
-        !owner.start ||
-        processStart(owner.pid) !== owner.start
-      )
+      if (owner.session !== session) continue;
+      const start = processStart(owner.pid);
+      if (!owner.start || !start) {
+        if (processAlive(owner.pid))
+          throw Error('cannot confirm relay child start time');
         continue;
+      }
+      if (start !== owner.start) continue;
       try {
         process.kill(-owner.pid, 'SIGKILL');
       } catch (error) {

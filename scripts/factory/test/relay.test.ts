@@ -490,6 +490,29 @@ test('a slow pre-push hook can run until the same overall deadline as a pack', a
   );
 });
 
+test('a forced stop during the upstream receive reports an unknown push outcome', async () => {
+  const { push, upstream, t, id } = await pushingFixture(20000);
+  standIn(
+    join(upstream, 'hooks/pre-receive'),
+    '#!/bin/sh\ntouch receiving\nsleep 20\n',
+  );
+  const pending = expect(push()).rejects.toThrow(
+    'read the remote ref before pushing again',
+  );
+  await vi.waitFor(
+    () => expect(existsSync(join(upstream, 'receiving'))).toBe(true),
+    { timeout: 10000 },
+  );
+  t.store.update(id, (current) => ({
+    ...current,
+    status: 'archived',
+    archivedAt: new Date().toISOString(),
+  }));
+  terminateRequests(t.home, id);
+  await pending;
+  expect(t.log().join('\n')).toContain('outcome unknown: forced stop');
+});
+
 test('overall timeout during the upstream push reports the uncertainty and the safe next read', async () => {
   const { push, upstream } = await pushingFixture(6500);
   standIn(
@@ -1562,6 +1585,12 @@ describe('the command relay', () => {
         status: 'archived',
         archivedAt: new Date().toISOString(),
       }));
+      const late = await t.client('b1', token, 'crewmill-task', [
+        'note',
+        'pr:4',
+        'too late',
+      ]);
+      expect(late.code).toBe(EXIT_REFUSED);
       terminateRequests(t.home, id);
       expect((await running).code).toBe(EXIT_UNKNOWN);
       expect(

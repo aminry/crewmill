@@ -13424,11 +13424,31 @@ describe('the soft cost limit', () => {
       sends(calls).filter((call) => call[2] === LEAD);
     const prompt = (calls: string[][]) => runs(calls)[0]!.at(-1)!;
 
-    test.each(['free', 'offline'] as const)(
-      'resumes a hard stop on its runner or fetches its branch when the runner is %s',
-      (work) => {
+    test.each([
+      ['free', 'assigned'],
+      ['offline', 'missing'],
+      ['offline', 'stale'],
+      ['offline', 'fork'],
+      ['offline', 'closed'],
+      ['offline', 'unread'],
+    ] as const)(
+      'resumes a hard stop when the runner is %s and the old branch or pull is %s',
+      (work, source) => {
+        const adopted = 'backend-a/adopted';
         const t = setup({
-          events: [ready(4099), openPull()],
+          events: [ready(4099), openPull(adopted)],
+          pulls:
+            source === 'closed'
+              ? []
+              : [
+                  {
+                    number: 4010,
+                    branch: adopted,
+                    owner: OLD,
+                    ownerRole: 'backend-a',
+                    fork: source === 'fork',
+                  },
+                ],
           cooldowns: only,
           costs: {
             ...book([]),
@@ -13437,6 +13457,13 @@ describe('the soft cost limit', () => {
         });
         appendLines(t.deps.paths, t.lines);
         const inner = createPaseoRuntime(t.deps.run);
+        if (source === 'unread') {
+          const run = t.deps.run;
+          t.deps.run = (command, args, ...rest) =>
+            command === 'gh' && args[1]?.includes('/pulls?')
+              ? { code: 1, stdout: '', stderr: 'unavailable' }
+              : run(command, args, ...rest);
+        }
         const branch = 'backend-a/issue-4099-20261210-0200';
         const cwd = '/runner/worktrees/assigned';
         const host = 'build';
@@ -13459,10 +13486,41 @@ describe('the soft cost limit', () => {
           join(t.home, 'runtime-roles.json'),
           JSON.stringify({ version: 1, maxTurns: 6, roles: {} }),
         );
-        const create = vi.fn<typeof inner.workspace.create>(() => ({
-          id: NEW_WORKSPACE,
-          cwd: work === 'offline' ? t.newTree : cwd,
-        }));
+        const git = (...args: string[]) =>
+          execFileSync('git', args, {
+            cwd: t.newTree,
+            encoding: 'utf8',
+          }).trim();
+        if (source === 'missing' || source === 'stale') {
+          git('init', '-q');
+          const commit = (message: string) =>
+            git(
+              '-c',
+              'user.name=Test',
+              '-c',
+              'user.email=test@example.org',
+              'commit',
+              '--allow-empty',
+              '-qm',
+              message,
+            );
+          commit('old');
+          if (source === 'stale') git('branch', 'origin/' + branch);
+          commit('adopted');
+          git('branch', 'origin/' + adopted);
+        }
+        const create = vi.fn<typeof inner.workspace.create>((spec) => {
+          if (
+            (source === 'missing' || source === 'stale') &&
+            spec.isolation === 'worktree'
+          ) {
+            expect(git('rev-parse', spec.base)).toBe(git('rev-parse', 'HEAD'));
+          }
+          return {
+            id: NEW_WORKSPACE,
+            cwd: work === 'offline' ? t.newTree : cwd,
+          };
+        });
         const start = vi.fn<typeof inner.start>(() => ({ id: NEW }));
         const old = {
           id: OLD,
@@ -13497,6 +13555,11 @@ describe('the soft cost limit', () => {
           },
         };
         recycle(t.deps, t.state);
+        if (source === 'unread') {
+          expect(create).not.toHaveBeenCalled();
+          expect(start).not.toHaveBeenCalled();
+          return;
+        }
         expect(create, t.out.join('\n')).toHaveBeenCalledTimes(1);
         if (work === 'free') {
           expect(create.mock.calls[0]![0]).toMatchObject({
@@ -13508,8 +13571,10 @@ describe('the soft cost limit', () => {
         } else {
           expect(create.mock.calls[0]![0]).toMatchObject({
             isolation: 'worktree',
-            branch,
-            base: 'origin/' + branch,
+            branch: source === 'closed' || source === 'fork' ? branch : adopted,
+            base:
+              'origin/' +
+              (source === 'closed' || source === 'fork' ? branch : adopted),
           });
           expect(start.mock.calls[0]?.[0].prompt, t.out.join('\n')).toContain(
             'Unpushed commits',

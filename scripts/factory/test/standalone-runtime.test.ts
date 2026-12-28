@@ -2179,7 +2179,7 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     ).toBeUndefined();
   });
 
-  test('places a worktree on its runner and settles it after the last user, keeping dirty changes', () => {
+  test('places a worktree on its runner and settles it after the last user, keeping dirty changes', async () => {
     const t = setup();
     writeInstallationSettings(
       t.home,
@@ -2376,7 +2376,25 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       },
     }));
     expect(() => runtime.archive(forced)).toThrow('runner or relay');
-    runtime.archive(forced, { force: true, keepWorkspace: true });
+    const child = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+    const exited = once(child, 'exit');
+    try {
+      const finish = trackRequest(t.home, forced, child.pid!);
+      const ledger = join(t.home, 'relay', 'in-flight.json');
+      const saved = readFileSync(ledger);
+      writeFileSync(ledger, '{');
+      const stop = () =>
+        runtime.archive(forced, { force: true, keepWorkspace: true });
+      expect(stop).toThrow(RuntimeError);
+      expect(t.store.read(forced).status).toBe('archived');
+      writeFileSync(ledger, saved);
+      stop();
+      await vi.waitFor(() => expect(child.signalCode).toBe('SIGKILL'));
+      finish();
+    } finally {
+      child.kill();
+      await exited;
+    }
     expect(t.store.read(forced)).toMatchObject({
       status: 'archived',
       turn: { n: 1 },

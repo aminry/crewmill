@@ -711,6 +711,9 @@ export class Relay {
   private track(child: ReturnType<typeof spawn>, session: string) {
     try {
       const end = trackRequest(this.home, session, child.pid!);
+      // The archive can race admission between the token check and the
+      // ledger write. Once listed, either this check or the archive stops it.
+      if (this.archivedDuring(session)) throw Error('session archived');
       child.once('exit', () => {
         try {
           end();
@@ -746,6 +749,7 @@ export class Relay {
       } catch {
         continue;
       }
+      if (record.status === 'archived') continue;
       const hash = record.turn?.relayTokenHash;
       // A turn whose CLI has ended (only its output is still to come) or
       // that was sent SIGKILL acts no more: a process of it that outlived

@@ -450,6 +450,13 @@ function pushedBranch(
   // Two different live heads are ambiguous. Leave the claim in place.
   if (heads.size > 1) return;
   for (const head of heads) return head;
+  return workspaceBranch(runtime, agent);
+}
+
+function workspaceBranch(
+  runtime: AgentRuntime,
+  agent: Pick<RuntimeSession, 'host' | 'cwd' | 'workspaceId'>,
+) {
   const workspaces = runtime.workspace.list();
   const previous = workspaces.find(
     (one) =>
@@ -2266,6 +2273,9 @@ function archiveOnce(
       : runtime.workspace.archive(id),
   );
   if (answer.code === 0) return answer;
+  // The archived record revokes access before the relay has finished
+  // cancelling. Its presence cannot confirm a failed forced stop.
+  if (runtime.kind === 'standalone' && flags.includes('--force')) return answer;
   const said = errorTail(answer);
   for (let check = 0; check < ARCHIVE_RECHECKS; check += 1) {
     deps.pause?.(ARCHIVE_RECHECK_MS);
@@ -5487,6 +5497,24 @@ function stopOverdueTasks(
         inspected.CreatedAt !== startedAt
       )
         continue;
+      if (inspected.Archived && onStandalone(deps) && deps.mode !== 'dry') {
+        if (
+          archiveSession(deps, id, slot, {
+            flags: ['--force'],
+            keepWorkspace: true,
+            defer: false,
+          }).code !== 0
+        ) {
+          results.push(
+            fail(
+              deps,
+              slot + ': could not finish cancelling relay requests',
+              false,
+            ),
+          );
+          continue;
+        }
+      }
       if (!inspected.Archived) {
         if (!agent) continue;
         const landing = factoryLandingFor(deps.paths, id, state);
@@ -6572,10 +6600,18 @@ function runTasks(
       continue;
     }
     const host = destination?.slot.name ?? LOCAL_HOST;
-    const pushed =
-      predecessor && host !== previousHost
-        ? pushedBranch(runtime, predecessor, state, slot, issue, now)
-        : undefined;
+    let pushed: string | undefined;
+    if (resume && predecessor && host !== previousHost) {
+      // A hard stop has already released the claim. Follow the exact pull
+      // the successor will adopt, even when it predates this workspace.
+      const [kind, number] = resume.pull.split(':');
+      const branch = readPulls.sameRepoBranch(
+        kind === 'pr' ? PRODUCT.repo : FACTORY.repo,
+        Number(number),
+      );
+      if (branch !== null)
+        pushed = branch ?? workspaceBranch(runtime, predecessor);
+    }
     if (predecessor && host !== previousHost && !pushed) {
       deps.out(`waiting: ${slot}: cannot recover the last pushed branch`);
       continue;
@@ -8308,8 +8344,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
           accountDown(agent.provider, role, accounts, now, usage))
         : null;
     const oldHost = hostOf(agent);
+    const expiredHost = lostHost && resumeWaitOver(agent, now);
+    const mayMove =
+      reset && expiredHost && builderWork(deps, agent) === 'offline';
     const affinity =
-      reset && slot ? builderHosts(deps, now, oldHost) : undefined;
+      reset && slot
+        ? builderHosts(deps, now, mayMove ? undefined : oldHost)
+        : undefined;
     let stuck: { route: Route & { entry: Entry }; reset: Date } | undefined;
     if (reset) {
       const { provider, model } = providerModel(agent.provider);
@@ -8902,8 +8943,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       }
     }
     const work = builderWork(deps, agent);
-    const relocate =
-      !!lostHost && work === 'offline' && resumeWaitOver(agent, now);
+    const relocate = !!expiredHost && work === 'offline';
     if (
       lostHost &&
       fresh?.find((one) => one.id === agent.id)?.held !== agent.held

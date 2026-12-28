@@ -626,7 +626,13 @@ export function createStandaloneRuntime(
         else delete next.keepWorkspace;
         return next;
       });
-      if (firstArchive && forceStop) terminateRequests(options.home, id);
+      if (archiveOptions.force && hostOf(record) !== LOCAL_HOST) {
+        try {
+          terminateRequests(options.home, id);
+        } catch (error) {
+          refuse('cannot cancel relay requests: ' + (error as Error).message);
+        }
+      }
       if (firstArchive)
         sessions.log(
           id,

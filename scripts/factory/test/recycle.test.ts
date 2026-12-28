@@ -6176,6 +6176,7 @@ describe('the capacity router (issue 3403)', () => {
         ['offline', 121, true, 'adopted/topic', false],
         ['offline', 121, true, 'foreign/topic', true],
         ['offline', 121, true, undefined, false],
+        ['offline', 122, true, undefined, false],
       ] as const)(
         'an unreachable builder with work reply %s after %i minutes moves only with its pushed branch',
         (work, age, move, adopted, foreign) => {
@@ -6201,6 +6202,10 @@ describe('the capacity router (issue 3403)', () => {
               : {},
           );
 
+          if (age === 122) {
+            t.deps.routes = { ...ONE_ENTRY, 'backend-a': [SONNET, CODEX] };
+            t.deps.limit = (id) => (id === OLD ? hours(3) : null);
+          }
           const inner = runtimeFor(t.deps.run, { root: t.paths.root });
           mkdirSync(join(t.program, 'wt-new'), { recursive: true });
           const create = vi.fn<typeof inner.workspace.create>(() => ({
