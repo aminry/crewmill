@@ -9,7 +9,7 @@ import {
   realpathSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { factoryPaths } from '../log.ts';
@@ -731,6 +731,7 @@ describe('crewmill seat launch', () => {
           role: 'lead',
           launchPath: 'reviewed',
           phase: '2',
+          scratch: `seat:${basename(own)}`,
         },
         env: {
           FACTORY_AGENT_ROLE: 'lead',
@@ -1303,6 +1304,8 @@ describe('crewmill setup --only lead, end to end', () => {
       'launchPath=reviewed',
       '--label',
       'phase=2',
+      '--label',
+      `scratch=seat:${basename(own)}`,
       '--env',
       'FACTORY_AGENT_ROLE=lead',
       '--env',
