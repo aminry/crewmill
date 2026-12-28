@@ -36,6 +36,7 @@ export interface PlanQuestion {
   suggestion?: PlanAnswer;
   reason?: string;
   secret?: true;
+  remember?: false;
   open: boolean;
 }
 

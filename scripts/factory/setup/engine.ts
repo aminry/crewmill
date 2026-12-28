@@ -702,6 +702,7 @@ function planJson(
         : {}),
       ...(question.reason ? { reason: question.reason } : {}),
       ...(question.secret ? { secret: true } : {}),
+      ...(question.remember === false ? { remember: false } : {}),
       open: settled.open.includes(question),
     })),
     changes,

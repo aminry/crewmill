@@ -1,3 +1,4 @@
+import { expectPlanSchema } from './setup-plan-schema.ts';
 import { issueTemplate } from '../setup/steps/first-work.ts';
 import {
   existsSync,
@@ -1601,6 +1602,43 @@ test('only lead requests approval and inbox faults preserve verified setup', asy
   expect(await runSetup(h.deps, options({ yes: true }))).toBe(0);
   expect(h.err.join()).toContain('owner inbox');
   expect(loadSetupState(home).completed).toContain('files');
+});
+
+test('the JSON plan carries every list choice and marks a run-only answer', async () => {
+  const home = testTempDir('setup-choice-plan-');
+  const step = fileStep(join(home, 'sample.txt'), 'body');
+  const h = harness(
+    [
+      {
+        ...step,
+        questions: () => [
+          {
+            id: 'accounts',
+            kind: 'list',
+            prompt: 'Accounts',
+            listChoices: ['first', 'second'],
+          },
+          {
+            id: 'enable',
+            kind: 'boolean',
+            prompt: 'Enable?',
+            remember: false,
+            suggestion: false,
+          },
+        ],
+      },
+    ],
+    { home },
+  );
+  expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+  const plan = JSON.parse(h.out.join('\n'));
+  expectPlanSchema(plan);
+  expect(plan.steps[0].questions[0].listChoices).toEqual(['first', 'second']);
+  expect(plan.steps[0].questions[1]).toMatchObject({
+    remember: false,
+    open: true,
+    suggestion: false,
+  });
 });
 
 test.each([true, false])(

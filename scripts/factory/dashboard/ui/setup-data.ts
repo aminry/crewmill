@@ -84,6 +84,8 @@ export interface SetupQuestionData {
   open: boolean;
   /** A secret is answered only at a hidden prompt in the owner's terminal. */
   secret: boolean;
+  /** Ask again on a new run, even after the last run verified successfully. */
+  runOnly: boolean;
   options: { value: string; label: string }[];
   /** The recorded answer of an answered question: a string as it is, other data as JSON. */
   answer: string | null;

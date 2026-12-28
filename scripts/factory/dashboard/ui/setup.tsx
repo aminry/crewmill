@@ -503,6 +503,7 @@ export function SetupBody({
   refusal = '',
   applying = false,
   notes = {},
+  clearNote = () => {},
   onRefresh = () => {},
   onApply = () => {},
 }: {
@@ -517,6 +518,7 @@ export function SetupBody({
   /** An Apply is on its way (the passkey, the challenge or the start). */
   applying?: boolean;
   notes?: Record<string, ApplyNote>;
+  clearNote?: (id: string) => void;
   onRefresh?: () => void;
   onApply?: (step: string, digest: string) => void;
 }) {
@@ -564,6 +566,7 @@ export function SetupBody({
               read={view.read}
               busy={busy || refreshing || applying}
               notes={notes}
+              clearNote={clearNote}
               onApply={onApply}
               onRefresh={onRefresh}
               close={() => setWizard(false)}
@@ -794,6 +797,13 @@ export function SetupView({ interactive }: { interactive: boolean }) {
       refusal={refusal}
       applying={applying}
       notes={notes}
+      clearNote={(id) =>
+        setNotes((previous) => {
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        })
+      }
       onRefresh={() => void refresh()}
       onApply={(step, digest) => void applyStep(step, digest)}
     />

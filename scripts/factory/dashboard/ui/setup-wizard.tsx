@@ -35,6 +35,7 @@ function Field({
   value,
   change,
   invalid,
+  disabled,
   repo,
   step,
 }: {
@@ -42,12 +43,13 @@ function Field({
   value: Answer | undefined;
   change: (next: Answer) => void;
   invalid: boolean;
+  disabled: boolean;
   repo: string;
   step: string;
 }) {
   const selected = Array.isArray(value) ? value : [];
   return (
-    <fieldset class="setup-field" aria-invalid={invalid}>
+    <fieldset disabled={disabled} class="setup-field" aria-invalid={invalid}>
       <legend>{q.prompt}</legend>
       {q.id === 'repo' ? (
         <strong>{repo}</strong>
@@ -152,6 +154,7 @@ export function SetupWizard({
   repo,
   busy,
   notes,
+  clearNote,
   onApply,
   onRefresh,
   close,
@@ -160,6 +163,7 @@ export function SetupWizard({
   repo: string;
   busy: boolean;
   notes: Record<string, ApplyNote>;
+  clearNote: (id: string) => void;
   onApply: (id: string, digest: string) => void;
   onRefresh: () => void;
   close: () => void;
@@ -183,8 +187,8 @@ export function SetupWizard({
   const step = shown ?? current;
   const applied = (s: SetupStepData) =>
     s.apply?.result?.outcome === 'applied' &&
-    s.changes !== null &&
-    !s.questions.some((q) => q.open);
+    // A run-only answer reopens after verification, including a dry verify.
+    !s.questions.some((q) => q.open && (q.secret || !q.runOnly));
   const verified = steps.filter(applied);
   // A previous Apply may still be displayed while editing a new draft.
   const submitted = useRef<{
@@ -253,6 +257,7 @@ export function SetupWizard({
         return;
       }
       // Only user edits survive Back. Re-evaluate suggestions after detection.
+      clearNote(step.id);
       show({ step: data.step, read });
     } catch {
       fail({ error: 'Dashboard unavailable. Reconnect and preview again.' });
@@ -356,10 +361,13 @@ export function SetupWizard({
                         q={q}
                         repo={repo}
                         step={step.id}
+                        disabled={locked}
                         invalid={error?.field === q.id}
                         value={drafts[step.id]?.[q.id] ?? initial(q)}
                         change={(value) => {
                           fail(null);
+                          // An earlier answer may hide the follow-ups from this read.
+                          if (shown && !q.open) show(null);
                           save({
                             ...drafts,
                             [step.id]: { ...drafts[step.id], [q.id]: value },

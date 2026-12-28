@@ -1343,17 +1343,34 @@ async function applyPages() {
   // preview parser and use the same owner passkey as the Apply checks.
   const wizardPlan = structuredClone(SETUP_PLAN);
   const labels = wizardPlan.steps.find((s) => s.id === step)!;
+  // Verify with the task runner still dry. Setup forgets this answer and
+  // asks again immediately after a successful answer-only Apply.
+  labels.id = 'verify';
+  labels.title = 'Verify setup';
+  labels.changes = [];
+  labels.previews = [];
+  labels.approval = null;
   wizardPlan.steps = [labels];
   labels.questions[0]!.listChoices = ['type:task', 'blocked'];
   labels.questions.push(
     { id: 'host', kind: 'text', prompt: 'Host name', open: true },
-    { id: 'enabled', kind: 'boolean', prompt: 'Enable jobs?', open: true },
+    {
+      id: 'taskRunner',
+      kind: 'boolean',
+      prompt: 'Enable jobs?',
+      open: true,
+      remember: false,
+      suggestion: false,
+    },
     {
       id: 'provider',
       kind: 'choice',
       prompt: 'Provider',
       open: true,
-      options: [{ value: 'local', label: 'Local CLI' }],
+      options: [
+        { value: 'local', label: 'Local CLI' },
+        { value: 'custom', label: 'Custom' },
+      ],
     },
     { id: 'token', kind: 'text', prompt: 'Token', open: true, secret: true },
   );
@@ -1374,7 +1391,13 @@ async function applyPages() {
                   ...labels,
                   questions: labels.questions
                     .filter((q) => !terminalComplete || !q.secret)
-                    .map((q) => ({ ...q, open: q.open && !wizardVerified })),
+                    .map((q) => ({
+                      ...q,
+                      open: q.open && (!wizardVerified || q.remember === false),
+                    })),
+                  changes: null,
+                  previews: null,
+                  digest: null,
                 },
               ],
             }),
@@ -1385,9 +1408,40 @@ async function applyPages() {
     const apply = new SetupApply({
       preview: async (draft) => {
         const answers = draft?.answers;
+        if (answers?.provider === 'custom') {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              ...wizardPlan,
+              answers,
+              steps: [
+                {
+                  ...labels,
+                  changes: null,
+                  previews: null,
+                  digest: null,
+                  questions: [
+                    ...labels.questions
+                      .filter((q) => !q.secret)
+                      .map((q) => ({ ...q, open: false })),
+                    {
+                      id: 'provider.name',
+                      kind: 'text',
+                      prompt: 'Custom name',
+                      open: true,
+                      suggestion: 'custom-name',
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: '',
+          };
+        }
         if (
+          Object.hasOwn(answers ?? {}, 'provider.name') ||
           answers?.host !== 'runner' ||
-          answers.enabled !== false ||
+          answers.taskRunner !== false ||
           answers.provider !== 'local' ||
           JSON.stringify(answers['github.labels']) !== '[]' ||
           Object.hasOwn(answers, 'token')
@@ -1645,6 +1699,40 @@ async function applyPages() {
             .getByRole('alert')
             .filter({ hasText: /Connect|unavailable|offline/i })
             .waitFor({ timeout: 5000 });
+          await card.getByLabel('Provider').selectOption('custom');
+          // Hold detection at the request boundary until the form is locked.
+          let release!: () => void;
+          const gate = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          await page.route(
+            '**/api/setup/preview*',
+            async (route) => {
+              await gate;
+              await route.continue();
+            },
+            { times: 1 },
+          );
+          try {
+            await click('Preview');
+            await card
+              .locator('fieldset:disabled')
+              .first()
+              .waitFor({ timeout: 3000 });
+            if (
+              !(await card.getByLabel('Provider').isDisabled()) ||
+              !(await card
+                .getByRole('button', { name: 'Select none' })
+                .isDisabled())
+            )
+              throw new Error('Editing during detection');
+          } finally {
+            release();
+          }
+          await card.getByLabel('Custom name').waitFor({ timeout: 5000 });
+          await card.getByLabel('Provider').selectOption('local');
+          if (await card.getByLabel('Custom name').count())
+            throw new Error('Editing the provider left its hidden question');
           await click('Preview');
           await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
           await card.locator('h2').press('Escape');
@@ -1679,6 +1767,39 @@ async function applyPages() {
               .waitFor({ timeout: 4000 });
             await click('Back');
             await click('Preview');
+            await apply.waitFor();
+            if (await card.locator('.setup-apply-status').count())
+              throw new Error('Cancellation leaked into new preview');
+            // A refused challenge may require a reload without starting a run.
+            await page.evaluate(() => {
+              const live = window.fetch;
+              window.fetch = async (input, init) => {
+                if (String(input).includes('/api/setup/apply/challenge')) {
+                  window.fetch = live;
+                  return new Response(
+                    JSON.stringify({
+                      reload: true,
+                      error: 'Detection changed',
+                    }),
+                    {
+                      status: 409,
+                      headers: { 'Content-Type': 'application/json' },
+                    },
+                  );
+                }
+                return live(input, init);
+              };
+            });
+            await apply.click();
+            await card.locator('.setup-reload').waitFor({ timeout: 4000 });
+            await click('Back');
+            await click('Preview');
+            await apply.waitFor();
+            if (
+              (await card.locator('.setup-apply-status').count()) ||
+              (await card.getByRole('button', { name: 'Review again' }).count())
+            )
+              throw new Error('A stale challenge survived a fresh preview');
             nextFailure = {
               code: 3,
               stdout: '',
@@ -1700,17 +1821,43 @@ async function applyPages() {
               .waitFor({ timeout: 7000 });
             await click('Preview');
           }
+          // Lose only the response, after dispatch through the signed listener.
+          await page.evaluate(() => {
+            const live = window.fetch;
+            window.fetch = async (input, init) => {
+              const response = await live(input, init);
+              if (
+                new URL(response.url).pathname === '/api/setup/apply' &&
+                response.status === 202
+              ) {
+                window.fetch = live;
+                document.body.dataset.droppedApply = 'yes';
+                throw new TypeError('Response lost after submission');
+              }
+              return response;
+            };
+          });
           await apply.click({ timeout: 5000 });
+          await page
+            .locator('body[data-dropped-apply=yes]')
+            .waitFor({ timeout: 4000 });
           await card
             .locator('[data-outcome="applied"]')
             .waitFor({ timeout: 7000 })
             .catch(() => {
               throw new Error('Apply did not verify');
             });
+          if (await card.locator('.setup-apply-status').count())
+            throw new Error('Submission was reported as refused');
+          if ((await card.getByLabel('Enable jobs?').inputValue()) !== 'false')
+            throw new Error('Run-only yes carried forward');
           await card
             .getByRole('button', { name: 'Finish', exact: true })
             .click({ timeout: 8000 });
           await card.getByRole('link').waitFor({ timeout: 3000 });
+          await card
+            .getByText('1 of 1 steps verified', { exact: true })
+            .waitFor({ timeout: 3000 });
           if (!(await page.locator('.wizard-project').count()))
             throw new Error('Missing project link');
         });

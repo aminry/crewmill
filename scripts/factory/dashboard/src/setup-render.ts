@@ -71,6 +71,7 @@ function question(
     kind: item.kind,
     open: item.open,
     secret: item.secret === true,
+    runOnly: item.remember === false,
     options: (
       item.options ??
       item.listChoices?.map((value) => ({ value, label: value })) ??
