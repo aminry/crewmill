@@ -352,3 +352,37 @@ test('a matching head on a held card remains blocked until the hold is removed',
   subjects['issue:1']!.fields!.blocked_label = false;
   expect(lane()).toBe('Landing');
 });
+
+test('a resolved issue list leaves plan prerequisites and remote waits independent', () => {
+  const { subjects, snapshot } = replay();
+  const fields = subjects['issue:1']!.fields!;
+  fields.waiting_for_issues = [];
+  fields.depends_on = ['design'];
+  const first = () => snapshot().rows.find((row) => row.n === 1)!;
+  expect(first()).toMatchObject({
+    lane: 'Stuck',
+    reason: 'Waiting for task:design',
+  });
+  subjects['task:design'] = { kind: 'task', id: 'design', state: 'next' };
+  expect(first().lane).toBe('Stuck');
+  subjects['task:design'].state = 'done';
+  expect(first().lane).toBe('Planning');
+  fields.waiting_for_issues = ['other/repo#2'];
+  expect(first()).toMatchObject({
+    lane: 'Stuck',
+    reason: 'Waiting for other/repo#2',
+  });
+  fields.waiting_for_issues = [];
+  expect(first().lane).toBe('Planning');
+});
+
+test('a landing closes a plan row by issue number before the backlog observation arrives', () => {
+  const { subjects, snapshot } = replay();
+  delete subjects['issue:1'];
+  subjects['task:t']!.since = at(5);
+  expect(snapshot().rows.find((row) => row.n === 1)).toMatchObject({
+    lane: 'Done',
+    reason: 'Landed',
+    since: at(3),
+  });
+});

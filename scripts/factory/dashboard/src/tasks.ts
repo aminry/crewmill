@@ -51,7 +51,8 @@ function currentPull(issue: Subject, pulls: Subject[]) {
     (p) =>
       p.state !== 'closed' &&
       p.state !== 'landed' &&
-      (!issue.since ||
+      (issue.kind !== 'issue' ||
+        !issue.since ||
         !p.updated ||
         Date.parse(p.updated) >= Date.parse(issue.since)),
   );
@@ -59,6 +60,7 @@ function currentPull(issue: Subject, pulls: Subject[]) {
 
 type Position = Pick<IssueCard, 'lane' | 'reason' | 'since'>;
 function position(
+  n: number,
   issue: Subject,
   plan: Subject | undefined,
   pulls: Subject[],
@@ -78,9 +80,11 @@ function position(
     (p) =>
       p.state === 'landed' &&
       [...list(p.fields?.closes), ...list(p.fields?.fixedIssues)].some(
-        (ref) => numberOf(ref) === Number(issue.id),
+        (ref) => numberOf(ref) === n,
       ) &&
-      (!since ||
+      // A plan update is not an issue reopening.
+      (issue.kind !== 'issue' ||
+        !since ||
         Date.parse(str(p.fields?.landed_at) ?? p.since ?? '') >=
           Date.parse(since)),
   );
@@ -104,21 +108,28 @@ function position(
   const pr = currentPull(issue, pulls);
   const fields = pr?.fields ?? {};
   const labels = [...list(f.labels), ...list(fields.labels)];
-  // A resolved list supersedes the dependency declarations. References
-  // outside this fold can still appear in the authoritative wait list.
+  // The collector resolves issue dependencies only. A plan task can
+  // block dispatch before anyone has filed its issue.
+  const pendingTask = list(f.depends_on).find(
+    (key) =>
+      typeof key === 'string' && subjects['task:' + key]?.state !== 'done',
+  );
+  if (pendingTask)
+    return {
+      lane: 'Stuck',
+      reason: 'Waiting for task:' + String(pendingTask),
+      since: issue.updated,
+    };
   const prerequisites = Array.isArray(f.waiting_for_issues)
     ? f.waiting_for_issues
-    : [
-        ...list(f.issue_dependencies),
-        ...list(f.depends_on).map(
-          (key) => subjects['task:' + String(key)]?.fields?.issue,
-        ),
-      ];
+    : list(f.issue_dependencies);
   const waits = Array.isArray(f.waiting_on) ? f.waiting_on : [f.waiting_on];
   const dependency = [...prerequisites, ...waits].find((id) => {
     if (typeof id === 'string' && /^(?:factory-)?pr:[1-9]\d*$/.test(id)) {
       return !['landed', 'closed'].includes(subjects[id]?.state ?? '');
     }
+    if (typeof id === 'string' && /^[\w.-]+\/[\w.-]+#[1-9]\d*$/.test(id))
+      return true;
     if (!numberOf(id)) return false;
     const prerequisite = subjects['issue:' + numberOf(id)];
     return prerequisite?.state !== 'closed' && !landed.has(numberOf(id));
@@ -128,7 +139,7 @@ function position(
       lane: 'Stuck',
       reason:
         'Waiting for ' +
-        (String(dependency).includes(':')
+        (/[#:]/.test(String(dependency))
           ? String(dependency)
           : '#' + numberOf(dependency)),
       since: issue.updated,
@@ -346,7 +357,7 @@ export function taskSnapshot(
     rows.push({
       ...taskLink(project, repository, 'issue', n),
       title: issue.title ?? plan?.title ?? 'Issue ' + n,
-      ...position(issue, plan, prs, claim, subjects, landed),
+      ...position(n, issue, plan, prs, claim, subjects, landed),
       role: role ?? agent?.role ?? str(f.task_role),
       session: agent?.id,
       model: agent?.model ?? undefined,
