@@ -814,6 +814,19 @@ test('the chat page reads a standalone lead and sends it the owner’s passkey-c
   );
   expect(read.sendable).toBe(false);
 
+  const output = async (session: string) => {
+    const response = await fetch(
+      new URL(
+        'api/chat?role=lead&session=' + encodeURIComponent(session),
+        server.url,
+      ),
+    );
+    expect(response.status).toBe(200);
+    return (await response.json()) as ChatData;
+  };
+  expect((await output(lead)).events).toEqual(read.events);
+  expect((await output('reassigned')).events).toEqual([]);
+
   const text = 'Hello from the dashboard.';
   const challenge = await post(server.tailnet, 'api/chat/challenge', {
     role: 'lead',
