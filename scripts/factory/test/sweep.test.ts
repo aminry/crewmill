@@ -86,6 +86,42 @@ function runFactory(args: string[]) {
   );
 }
 
+test('a deferred early workspace size is logged without adding a protected item to the weekly counts', () => {
+  const t = setup();
+  const lines: string[] = [];
+  const report = sweepReport('workspace', (line) => lines.push(line));
+  const now = new Date();
+  const clock = vi.spyOn(Date, 'now');
+  try {
+    let elapsed = 0;
+    clock.mockImplementation(() => elapsed);
+    pressurePass(
+      t.home,
+      'workspace',
+      { mode: 'dry', now: () => now, out: report.out },
+      ({ out, kept }) => {
+        const tree = t.folder('locked');
+        kept!.set(tree, 'worktree locked');
+        out!(
+          'kept worktree ' + JSON.stringify(tree) + ': worktree locked',
+          'worktree locked',
+        );
+        elapsed = 169999.9999999;
+        return 'dry';
+      },
+      9,
+    );
+  } finally {
+    clock.mockRestore();
+  }
+  expect(lines.join(' ')).toContain('kept sizes incomplete');
+  report.workspaceResult('dry', t.home, t.root, now);
+  const saved = JSON.parse(
+    readFileSync(join(t.home, 'workspace-passes.json'), 'utf8'),
+  );
+  expect(saved.at(-1).kept).toEqual({ 'worktree locked': 1 });
+});
+
 test('an early workspace report forwards the keep reason and removal kind to the weekly log', () => {
   const t = setup();
   const out = vi.fn();
