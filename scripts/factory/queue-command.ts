@@ -249,6 +249,12 @@ interface AutomaticRequest {
   supersedeQueueBefore?: number;
 }
 
+// The red hook has already checked the member and head. It needs the
+// command lock for its reservation and the ordinary acknowledgement receipt.
+interface CheckedRetry {
+  reserveCheckedHead: () => boolean;
+}
+
 export function submitQueueCommand(
   deps: QueueDeps,
   number: number,
@@ -262,7 +268,7 @@ export function submitQueueCommand(
   head: string,
   command: Command,
   reason: string | undefined,
-  automatic: AutomaticRequest,
+  automatic: AutomaticRequest | CheckedRetry,
 ): number | null;
 /** Callers that already checked the pull request supply the head they verified. */
 export function submitQueueCommand(
@@ -271,7 +277,7 @@ export function submitQueueCommand(
   head: string,
   command: Command,
   reason?: string,
-  automatic?: AutomaticRequest,
+  automatic?: AutomaticRequest | CheckedRetry,
 ): number | null {
   if (!positiveId(number) || !SHA.test(head))
     throw new Error('invalid pull request number or head');
@@ -286,7 +292,15 @@ export function submitQueueCommand(
     const file = join(paths.root, 'queue-commands.json');
     const rows = existsSync(file) ? readRequests(file) : [];
     let auto: Request['automatic'];
-    if (automatic) {
+    if (automatic && 'reserveCheckedHead' in automatic) {
+      if (
+        command !== 'queue' ||
+        reason ||
+        rows.some((row) => row.number === number && row.head === head) ||
+        !automatic.reserveCheckedHead()
+      )
+        return null;
+    } else if (automatic) {
       const blocking = rows.some(
         (row) =>
           row.number === number &&
