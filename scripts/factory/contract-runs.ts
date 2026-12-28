@@ -798,11 +798,7 @@ export const QUEUE_BRANCH = /^mergify\/merge-queue\//;
  */
 export const QUEUE_AUTHOR = 'app/mergify';
 
-/**
- * A merge-queue draft, by its branch, author and draft state, never by its
- * name alone. Factory CI's twin is isQueueDraft in
- * scripts/ci/contract-projects.ts, from the REST API; keep the two in step.
- */
+/** Require the queue bot, its branch and a draft in the same repository. */
 export const isQueueDraft = (pull: OpenPull) =>
   pull.isCrossRepository === false &&
   QUEUE_BRANCH.test(pull.headRefName) &&
@@ -965,10 +961,7 @@ export function pairRefs(
       return `${prefix}${target.repo}#`;
     },
   );
-  const pairs = contractPairs(
-    aliased,
-    targets.map(({ repo }) => ({ repo, key: '' })),
-  );
+  const pairs = contractPairs(aliased, targets);
   return Object.fromEntries(
     targets.map(({ context, repo }) => {
       const number = pairs.get(repo);
