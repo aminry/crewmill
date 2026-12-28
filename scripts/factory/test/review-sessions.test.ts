@@ -213,6 +213,12 @@ function fixture() {
   const heads = new Map<number, string>();
   const controls = {
     /** The project's check request; the example project's (none) when unset. */
+    automatic: false,
+    moreChecks: false,
+    liveHead: HEAD,
+    liveChecks: [] as object[],
+    liveReads: 0,
+    rateLow: false,
     checkRequest: undefined as CheckRequestSettings | null | undefined,
     lostLaunch: false,
     lostComment: false,
@@ -279,6 +285,29 @@ function fixture() {
   };
   const run: Runner = (cmd, args, options) => {
     if (cmd === 'gh') {
+      if (args[1] === 'rate_limit')
+        return okay({
+          resources: {
+            graphql: { limit: 100, remaining: controls.rateLow ? 30 : 90 },
+          },
+        });
+      if (args[1] === 'graphql') {
+        controls.liveReads++;
+        if (!controls.liveChecks.length)
+          return { code: 1, stdout: '', stderr: 'offline' };
+        const commit = {
+          oid: controls.liveHead,
+          statusCheckRollup: {
+            contexts: {
+              nodes: controls.liveChecks,
+              pageInfo: { hasNextPage: controls.moreChecks },
+            },
+          },
+        };
+        return okay({
+          data: { repository: { p4130: { commits: { nodes: [{ commit }] } } } },
+        });
+      }
       const path = args.find((arg) => arg.startsWith('repos/')) ?? '';
       seenPaths.push(path);
       const pr = /\/pulls\/(\d+)$/.exec(path)?.[1];
@@ -548,6 +577,7 @@ function fixture() {
       },
       lead: controls.lead,
       ...(controls.session ? { session: controls.session } : {}),
+      automatic: controls.automatic,
       checkRequest: controls.checkRequest,
       ...(lockOptions ? { lockOptions } : {}),
     });
@@ -6549,6 +6579,83 @@ test("under a check request a builder asks a review only once the head's request
   collected({ requestedChecks: 'success' });
   expect(ask()).toBe(0);
   expect(readReviews(f.paths)).toMatchObject([{ head: HEAD, reviewer: 'g5' }]);
+});
+
+test('a manual review refreshes stale checks once for all gates on the exact head', () => {
+  const f = fixture();
+  const c = f.controls;
+  c.checkRequest = {
+    kind: 'label',
+    label: 'run-heavy',
+    checks: ['Heavy suite', 'Build'],
+  };
+  const collect = (requestedChecks: string) =>
+    record(f.paths, () => ({
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:4130',
+      state: 'draft',
+      sha: HEAD,
+      fields: { foreign_head: false, requestedChecks },
+    }));
+  const ask = () => f.request([PRODUCT_REPO + '#4130', '--head', HEAD]);
+  collect('pending');
+  record(f.paths, () => ({
+    by: 'lead:88f005b3',
+    op: 'set',
+    subject: 'pr:4130',
+    fields: {
+      checks_requested_head: HEAD,
+      checks_requested_at: f.now().toISOString(),
+    },
+  }));
+  c.automatic = true;
+  expect(ask()).toBe(1);
+  expect(c.liveReads).toBe(0);
+  c.automatic = false;
+  c.rateLow = true;
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('collected at');
+  expect(c.liveReads).toBe(0);
+  c.rateLow = false;
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('collected at');
+  const cancelled = {
+    name: 'Heavy suite',
+    databaseId: 1,
+    conclusion: 'CANCELLED',
+  };
+  const build = { name: 'Build', conclusion: 'SUCCESS' };
+  c.liveChecks = [{ name: 'Heavy suite', status: 'IN_PROGRESS' }, build];
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('Heavy suite: pending');
+  c.liveChecks = [
+    { name: 'Heavy suite', databaseId: 2, conclusion: 'FAILURE' },
+    cancelled,
+  ];
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('Heavy suite: failure');
+  expect(f.warnings.at(-1)).toContain('Build: absent');
+  c.liveChecks = [
+    { name: 'Heavy suite', databaseId: 2, conclusion: 'SUCCESS' },
+    cancelled,
+    build,
+  ];
+  c.liveHead = 'b'.repeat(40);
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('head has moved');
+  expect(readReviews(f.paths)).toEqual([]);
+  c.liveHead = HEAD;
+  c.moreChecks = true;
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('collected at');
+  expect(c.liveReads).toBe(5);
+  c.moreChecks = false;
+  expect(ask()).toBe(0);
+  expect(c.liveReads).toBe(6);
+  collect('success');
+  expect(f.ask(PRODUCT_REPO, 4130, 'g6')).toBe(0);
+  expect(c.liveReads).toBe(6);
 });
 
 for (const gate of ['g5', 'g6'] as const)

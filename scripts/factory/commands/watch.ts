@@ -761,6 +761,7 @@ export default {
                     out: (line) => out.push(line),
                     err: (line) => err.push(line),
                     // The queue is on whenever this pass runs.
+                    automatic: true,
                     legacy: () => 1,
                   },
                 );

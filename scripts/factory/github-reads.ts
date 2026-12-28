@@ -506,7 +506,11 @@ function carryOf(
 export function batchRollups(
   run: Runner,
   numbers: number[],
-  { includeContexts = true, includeRequestSuites = false } = {},
+  {
+    includeContexts = true,
+    includeRequestSuites = false,
+    singlePage = false,
+  } = {},
 ): Map<number, PullChecks | null> {
   const result = new Map<number, PullChecks | null>();
   const unique = [...new Set(numbers)];
@@ -566,6 +570,17 @@ export function batchRollups(
               }
             : null,
         );
+        continue;
+      }
+      // An interactive review has a single read budget. A partial page
+      // could hide a newer failure, so leave the collected refusal in place.
+      if (
+        singlePage &&
+        (contexts.pageInfo?.hasNextPage !== false ||
+          !Array.isArray(contexts.nodes) ||
+          contexts.nodes.includes(null))
+      ) {
+        result.set(number, null);
         continue;
       }
       const items: RollupItem[] = [];
