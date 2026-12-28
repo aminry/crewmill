@@ -51,11 +51,12 @@ export function sessionHosts(
   now: Date,
   role: 'builder' | 'review' = 'review',
   preferred?: string,
+  includeLocalOnly = false,
 ) {
   if (runtime.kind !== 'standalone') return;
   const settings = readInstallationSettings(home);
   const { hosts } = settings;
-  if (!hosts.length) return;
+  if (!hosts.length && !includeLocalOnly) return;
   const slots = hostSlots(home, sessions, settings);
   const providers = currentProviders(runtime, home, now);
   const eligible = hosts.filter((host) => host.roles.includes(role));

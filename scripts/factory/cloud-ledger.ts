@@ -31,6 +31,14 @@ export interface Rental {
   limits: CloudLimits;
   closed?: number;
   failure?: string;
+  host?: {
+    provider: string;
+    pool: string;
+    instance?: string;
+    ready?: boolean;
+    idleSince?: number;
+    draining?: string;
+  };
 }
 
 interface Ledger {
@@ -92,6 +100,15 @@ function read(db: DatabaseSync): Ledger {
       !nonempty(rental.id) ||
       ids.has(rental.id) ||
       !nonempty(rental.demand) ||
+      (rental.host !== undefined &&
+        (!nonempty(rental.host?.pool) ||
+          !nonempty(rental.host.provider) ||
+          (rental.host.ready !== undefined &&
+            (rental.host.ready !== true || !nonempty(rental.host.instance))) ||
+          (rental.host.idleSince !== undefined &&
+            integer(rental.host.idleSince) < rental.start) ||
+          (rental.host.draining !== undefined &&
+            !nonempty(rental.host.draining)))) ||
       (rental.failure !== undefined && !nonempty(rental.failure)) ||
       validate(rental.limits, rental.start) ||
       rental.expiry !== rental.start + rental.limits.lifetimeMs ||
@@ -114,6 +131,21 @@ function snapshot(root: string) {
   } finally {
     db.close();
   }
+}
+
+export function saveHost(
+  root: string,
+  id: string,
+  host: NonNullable<Rental['host']>,
+) {
+  update(root, (ledger) => {
+    const rental = ledger.rentals.find(
+      (r) => r.id === id && r.closed === undefined,
+    );
+    if (!rental?.host || rental.host.draining)
+      throw new Error('Inactive cloud host');
+    rental.host = host;
+  });
 }
 
 export function cloudRentals(root: string) {
@@ -292,6 +324,7 @@ export function reserveCloud(
   limits: CloudLimits,
   inventory: Inventory,
   now: number,
+  host?: Pick<NonNullable<Rental['host']>, 'provider' | 'pool'>,
 ) {
   if (!nonempty(demand)) throw new Error('Missing cloud demand');
   const month = monthStart(now);
@@ -305,6 +338,7 @@ export function reserveCloud(
     const request: Rental = {
       id: randomUUID(),
       demand,
+      ...(host ? { host } : {}),
       start: now,
       expiry: now + limits.lifetimeMs,
       limits,

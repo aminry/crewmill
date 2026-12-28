@@ -188,6 +188,7 @@ import type { RunResult, Runner } from './runner.ts';
 import { ROLE_NAMES, sendToRole } from './send.ts';
 import { orphanProcesses } from './orphan-processes.ts';
 import { BUILDER_RESUME_WAIT_MS } from './runtime/standalone/remote-limits.ts';
+import { cloudController, type CloudPool } from './cloud-controller.ts';
 import { sessionHosts } from './review-hosts.ts';
 import { sessionWork } from './session-work.ts';
 import { eventProblem, isRetiredRole, stamp } from './schema.ts';
@@ -485,6 +486,7 @@ function builderHosts(deps: Deps, now: Date, preferred?: string) {
     now,
     'builder',
     preferred,
+    !!deps.controller,
   );
 }
 
@@ -538,6 +540,9 @@ export interface Inspected {
 }
 
 export interface Deps {
+  /** Only scripted installations supply a pool. */
+  cloud?: CloudPool;
+  controller?: ReturnType<typeof cloudController>;
   retryBuilders?: boolean;
   held?: HeldBuilder[];
   deferredByContract?: HeldBuilder[];
@@ -6775,8 +6780,7 @@ function runTasks(
       (!!predecessor.released ||
         (resumeWaitOver(predecessor, now) && work === 'offline'));
     const hosts = builderHosts(deps, now, move ? undefined : previousHost);
-    const route = startEntry(deps, slot, router, deps.now(), inactiveRoles, {
-      accepts: hosts?.accepts,
+    const offer = {
       builder: {
         issue,
         state,
@@ -6784,17 +6788,41 @@ function runTasks(
         liveProviders: withoutSession(liveProviders, lateBySlot.get(slot)),
       },
       second: pick.second,
+    };
+    const route = startEntry(deps, slot, router, deps.now(), inactiveRoles, {
+      ...offer,
+      accepts: hosts?.accepts,
     });
-    if (!route) continue;
-    const { entry } = route;
-    const destination = hosts?.place(entry.provider);
+    const destination = route && hosts?.place(route.entry.provider);
     if (
+      !route ||
       (hosts && !destination) ||
       (!hosts && !move && previousHost && previousHost !== LOCAL_HOST)
     ) {
-      deps.out(`waiting: ${slot}: no eligible builder host has room`);
+      if (route)
+        deps.out(`waiting: ${slot}: no eligible builder host has room`);
+      if (hosts && deps.controller && (move || !previousHost)) {
+        // Repeat account, margin and outcome checks without the fixed-slot filter.
+        const candidate =
+          route ??
+          startEntry(deps, slot, router, deps.now(), inactiveRoles, {
+            ...offer,
+            logRoute: false,
+          });
+        if (candidate?.room && !hosts.accepts(candidate.entry)) {
+          try {
+            deps.controller.request(
+              JSON.stringify([projectIdOf(deps), issue, slot]),
+              candidate.entry.provider,
+            );
+          } catch {
+            deps.out('Cloud admission unavailable');
+          }
+        }
+      }
       continue;
     }
+    const { entry } = route;
     const host = destination?.slot.name ?? LOCAL_HOST;
     let pushed: string | undefined;
     if (!resume && runtime.kind === 'standalone') {
@@ -7982,6 +8010,20 @@ function recycleLocked(deps: Deps, state: FactoryState): Result {
           return 'idle';
         deps.held = builderWaits(home, deps.paths.root);
         deps.deferredByContract = [];
+        if (deps.cloud && runtimeOf(deps).kind === 'standalone') {
+          try {
+            deps.controller = cloudController(
+              home,
+              deps.cloud,
+              () => deps.now().getTime(),
+              deps.out,
+            );
+            deps.controller.tick();
+          } catch {
+            delete deps.controller;
+            deps.out('Cloud reconciliation unavailable, holding creates');
+          }
+        }
         return recyclePass(deps, state);
       },
       { timeoutMs: 0 },

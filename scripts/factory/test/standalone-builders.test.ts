@@ -1,3 +1,4 @@
+import type { RuntimeSession } from '../runtime/runtime.ts';
 // The task runner's builder sessions on the standalone runtime (step D5 of
 // docs/plans/easy-setup-and-runtimes.md): the recycle job starts, caps,
 // refuses duplicates of and recycles builder sessions through a real
@@ -15,6 +16,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
+import { scriptedCloud } from './scripted-cloud.ts';
 import { BUILDERS } from '../builders.ts';
 import type { Entry, Routes } from '../capacity.ts';
 import { heldWorkspaces } from '../workspace-holds.ts';
@@ -289,6 +291,62 @@ function claimAs(t: Setup, slot: string, id: string, issue: string) {
 }
 
 describe('the task runner on the standalone runtime', () => {
+  test.each([false, true])(
+    'charges overflow only when fixed builder slots are full (full=%s)',
+    (full) => {
+      const t = setup({
+        issues: [{ id: 4100 }],
+        cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+      });
+      const cloud = scriptedCloud(Date.parse(NOW));
+      t.deps.cloud = cloud.pool;
+      writeFileSync(
+        join(t.home, 'installation-settings.json'),
+        JSON.stringify({
+          version: 1,
+          runtime: 'standalone',
+          hosts: [
+            {
+              name: 'fixed',
+              ssh: 'fixed',
+              maxTurns: 1,
+              roles: ['builder'],
+              providers: ['claude'],
+            },
+          ],
+        }),
+      );
+      writeFileSync(
+        join(t.home, 'runtime-roles.json'),
+        JSON.stringify({ version: 1, maxTurns: 1 }),
+      );
+      if (full) {
+        const list = t.runtime.list.bind(t.runtime);
+        t.runtime.list = (options) => {
+          const sessions = list(options);
+          if (options) return sessions;
+          return [
+            ...sessions,
+            ...['local', 'fixed'].map(
+              (host) =>
+                ({
+                  id: 'other-' + host,
+                  status: 'running' as const,
+                  host,
+                  labels: { team: 'elsewhere' },
+                }) as RuntimeSession,
+            ),
+          ];
+        };
+      }
+      recycle(t.deps, t.state);
+      expect(cloud.resources.filter((x) => x.kind === 'machine')).toHaveLength(
+        full ? 1 : 0,
+      );
+      expect(slotSessions(t.runtime, 'backend-a')).toHaveLength(full ? 0 : 1);
+    },
+  );
+
   test('starts a builder for a ready issue in an installation with no session and no Paseo project', () => {
     const t = setup({
       issues: [{ id: 4100 }],
