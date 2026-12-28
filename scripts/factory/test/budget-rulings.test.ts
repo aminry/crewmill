@@ -296,6 +296,29 @@ test('a head with no passed Pre-queue job yet, or a failed one, is read again on
   expect(posts).toHaveLength(1);
 });
 
+test.each([404, 500])(
+  'HTTP %i reading an expected Draft workflow fails and retries',
+  (status) => {
+    green([5, sha('a')]);
+    ready(5, sha('a'), [note(LINE)]);
+    const output: string[] = [];
+    expect(
+      budgetRulings({
+        run: () => ({ code: 1, stdout: '', stderr: `gh: HTTP ${status}` }),
+        deliveries: join(root, 'pr-check-notices.json'),
+        stateFile: join(root, 'budget-rulings.json'),
+        now: new Date(NOW),
+        out: (line) => output.push(line),
+      }),
+    ).toBe(false);
+    expect(output).toEqual([
+      `budget-rulings: ${repo}#5: could not read the draft-checks.yml runs`,
+    ]);
+    expect(pass(RULING_RECHECK_MS / 60_000 + 1)).toBe(true);
+    expect(posts).toHaveLength(1);
+  },
+);
+
 test('a failed read or post waits the recheck time too, and the post is tried again', () => {
   green([5, sha('a')]);
   ready(5, sha('a'), [note(LINE)]);
