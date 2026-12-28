@@ -701,7 +701,10 @@ export class Relay {
           .status === 'archived'
       );
     } catch {
-      return true;
+      // An unreadable record is not evidence of a forced stop. In particular
+      // the receive hook already told Git it refused an unreadable owner. A
+      // second side-band packet would corrupt that finished response.
+      return false;
     }
   }
 
