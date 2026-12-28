@@ -36,13 +36,29 @@ import {
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { describe, expect, test, vi } from 'vitest';
+import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { factoryPaths } from '../log.ts';
 import { realRunner, type Runner, type RunResult } from '../runner.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import { legacyList, legacyPass, sweep, type SweepDeps } from '../sweep.ts';
 import { saveSeatState } from '../seat-state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+
+const fixture = vi.hoisted(() => ({ skipSizes: false }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const commands = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...commands,
+    spawnSync(...args: Parameters<typeof commands.spawnSync>) {
+      if (
+        fixture.skipSizes &&
+        args[1]?.includes(join(import.meta.dirname, '../sweep-size.py'))
+      )
+        return { status: null, stdout: '' };
+      return commands.spawnSync(...args);
+    },
+  };
+});
 
 const HOUR = 60 * 60_000;
 const LIVE = 'aaaaaaaa-1111-2222-3333-444444444444';
@@ -331,6 +347,12 @@ describe('checkout evidence in the marked root', () => {
 
   test('the installed slice prioritizes listed work and finishes a thousand checkouts in eleven ticks', () => {
     const t = rotation();
+    // Size reporting walks the same retained folders on every tick. Exercise
+    // its unavailable result here and the real helper in the size tests.
+    fixture.skipSizes = true;
+    onTestFinished(() => {
+      fixture.skipSizes = false;
+    });
     const before = t.world.now;
     for (let i = 70; i < 1000; i++) {
       const folder = t.folder('copy-' + i, {});
