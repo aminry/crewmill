@@ -129,7 +129,9 @@ function paseo(t: Installation) {
     items,
     seat,
     history: { agentId: t.lead, items } as unknown,
+    lists: [] as string[][],
     logs: [] as string[],
+    failSend: false,
     sends: [] as string[][],
     clock: { now: NOW },
   };
@@ -140,7 +142,12 @@ function paseo(t: Installation) {
       stdout: JSON.stringify(value),
       stderr: '',
     });
-    if (args[0] === 'ls') return result([seat]);
+    if (args[0] === 'ls') {
+      state.lists.push(args);
+      if (args.includes('--label'))
+        expect(args[args.indexOf('--label') + 1]).toBe('team=' + PROJECT.team);
+      return result([seat]);
+    }
     if (args[0] === 'logs') {
       state.logs.push(args[1]!);
       expect(args.slice(2)).toEqual([
@@ -155,6 +162,8 @@ function paseo(t: Installation) {
     }
     if (args[0] === 'send') {
       state.sends.push(args.slice(1, 3));
+      if (state.failSend)
+        return { code: 1, stdout: '', stderr: 'private diagnostic' };
       return result({});
     }
     throw Error('Unexpected operation');
@@ -400,6 +409,123 @@ describe('the chat log', () => {
     );
     expect(html).toContain('&lt;i>no CLI&lt;/i>');
     expect(html).not.toMatch(/<(img|script|b|i|strong)\b/);
+  });
+
+  test('standalone omits tool arguments and filters replies, taken messages and the inbox', () => {
+    const t = installation();
+    t.store.enqueue(t.lead, 'password=private', 'queue');
+    ranTurn(t.store, t.lead, 2, ['api_key=private']);
+    const file = join(t.store.turnPath(t.lead, 2), 'output.jsonl');
+    writeFileSync(
+      file,
+      readFileSync(file, 'utf8') +
+        line({
+          type: 'assistant',
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                name: 'Read',
+                input: { file_path: '/private' },
+              },
+            ],
+          },
+        }),
+    );
+    t.store.enqueue(t.lead, 'token=private', 'queue');
+    const view = chatFor(t).chat.view('lead');
+    expect(view.events).toContainEqual({ kind: 'tool', name: 'Read' });
+    expect(view.events).toContainEqual(
+      expect.objectContaining({ kind: 'message', text: 'password=[hidden]' }),
+    );
+    expect(view.events).toContainEqual({
+      kind: 'text',
+      text: 'api_key=[hidden]',
+    });
+    expect(view.waiting[0]?.text).toBe('token=[hidden]');
+    expect(JSON.stringify(view)).not.toContain('private');
+  });
+
+  test('neither quote style leaks a value cut off at the display limit', () => {
+    const p = paseo(installation('paseo'));
+    for (const quote of ['"', "'"]) {
+      p.items[0] = {
+        type: 'assistant_message',
+        messageId: 'long',
+        text:
+          'x'.repeat(7970) +
+          ' password=' +
+          quote +
+          'first private second third fourth' +
+          quote,
+      };
+      const view = p.chat.view('lead');
+      expect(view.events[0]).toMatchObject({
+        kind: 'text',
+        text: 'x'.repeat(7970) + ' password=[hidden]',
+      });
+    }
+  });
+
+  test('Paseo filters team listings and refuses inactive or wrong-role seats before logs', () => {
+    const p = paseo(installation('paseo'));
+    expect(p.chat.view('lead').session).toBeDefined();
+    for (const [status, role] of [
+      ['closed', 'lead'],
+      ['archived', 'lead'],
+      ['idle', 'platform'],
+    ] as const) {
+      p.seat.status = status;
+      p.seat.labels.role = role;
+      expect(p.chat.view('lead').events).toEqual([]);
+      expect(
+        p.chat.issueChallenge({ role: 'lead', text: 'hello' }).status,
+      ).toBe(409);
+    }
+    expect(p.lists[0]).toContain('--label');
+    expect(p.lists[0]).toContain('team=' + PROJECT.team);
+    expect(p.logs).toHaveLength(1);
+    expect(p.sends).toEqual([]);
+  });
+
+  test('Paseo shows the initial prompt read-only until a reply exists', async () => {
+    const t = installation('paseo');
+    const p = paseo(t);
+    p.items[0] = {
+      type: 'user_message',
+      messageId: 'first',
+      text: 'Start here',
+    };
+    const ports = await serve(t, p.chat);
+    const read = async () =>
+      (
+        await call(ports.tailnet, '/api/chat?role=lead', { headers: TAILNET })
+      ).json();
+    const view = await read();
+    expect(view.sendable).toBe(false);
+    expect(chatHtml(view, CLOCK)).toContain('Start here');
+    expect(p.chat.issueChallenge({ role: 'lead', text: 'more' }).status).toBe(
+      409,
+    );
+    p.items.push({
+      type: 'assistant_message',
+      messageId: 'reply',
+      text: 'Ready.',
+    });
+    expect((await read()).sendable).toBe(true);
+    expect(p.sends).toEqual([]);
+  });
+
+  test('a failed Paseo send withholds diagnostics and adds no waiting message', async () => {
+    const t = installation('paseo');
+    const p = paseo(t);
+    p.failSend = true;
+    const ports = await serve(t, p.chat);
+    const { sent } = await sendSigned(ports.tailnet, 'lead', 'check');
+    expect(sent.status).toBe(502);
+    expect(sent.text).not.toContain('private diagnostic');
+    expect(p.sends).toEqual([[t.lead, 'check']]);
+    expect(p.chat.view('lead').waiting).toEqual([]);
   });
 
   test('Paseo refuses unavailable, incompatible and empty histories without leaking diagnostics', async () => {

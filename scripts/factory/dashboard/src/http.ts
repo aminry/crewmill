@@ -1220,6 +1220,8 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           Boolean(chat.origin) &&
           session === undefined &&
           !view.problem &&
+          (view.runtime === 'standalone' ||
+            (view.runtime === 'paseo' && Boolean(view.latest))) &&
           Boolean(view.session) &&
           view.session?.status !== 'archived',
       });

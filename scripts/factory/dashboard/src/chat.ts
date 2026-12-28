@@ -286,8 +286,9 @@ export class Chat {
           roles,
           runtime,
           role: name,
-          limit:
-            'Paseo shows the latest 300 text entries. Some prompts and turn boundaries may be missing. A new reply clears waiting dashboard sends.',
+          limit: !conversation.latest
+            ? 'Paseo has no reply yet. Sending is disabled until the first reply.'
+            : 'Paseo shows the latest 300 text entries. Some prompts and turn boundaries may be missing. A new reply clears waiting dashboard sends.',
         };
         return { ...view, version: chatVersion(view) };
       } catch {
@@ -384,7 +385,10 @@ export class Chat {
    */
   private recipient(
     name: string,
-  ): { id: string; roster: Roster; latest?: string } | ApiResult {
+  ):
+    | { id: string; roster: Roster; paseo: true; latest: string }
+    | { id: string; roster: Roster; paseo: false }
+    | ApiResult {
     const role = commandRole(name);
     if (!role || !chatRoleName(role)) return refused(400, 'Unknown role.');
     const roster = this.roster();
@@ -400,7 +404,7 @@ export class Chat {
       if (view.runtime === 'paseo') {
         if (view.problem || !view.latest)
           return refused(409, view.problem ?? 'Paseo history unavailable.');
-        return { id, roster, latest: view.latest };
+        return { id, roster, paseo: true, latest: view.latest };
       }
       return refused(503, "The installation's settings cannot be read.");
     }
@@ -411,7 +415,7 @@ export class Chat {
       !this.sessions().exists(id)
     )
       return refused(409, `The roster names no standalone ${name} session.`);
-    return { id, roster };
+    return { id, roster, paseo: false };
   }
 
   /** POST /api/chat/challenge: a one-use challenge for this text to the role's session. */
@@ -465,7 +469,7 @@ export class Chat {
     this.challenges.set(payload.nonce, {
       payload,
       expiresAtMs,
-      paseo: Boolean(recipient.latest),
+      paseo: recipient.paseo,
     });
     return {
       status: 200,
@@ -536,7 +540,7 @@ export class Chat {
     // The owner signed a message to one session: a roster that moved since
     // names another, which the owner did not sign for.
     if (
-      Boolean(recipient.latest) !== pending.paseo ||
+      recipient.paseo !== pending.paseo ||
       recipient.id !== pending.payload.session
     )
       return fail(
@@ -546,10 +550,7 @@ export class Chat {
         ),
       );
     // The CLI reads can span both a seat rotation and the challenge deadline.
-    if (
-      recipient.latest &&
-      this.roster()?.[commandRole(name)!] !== recipient.id
-    )
+    if (recipient.paseo && this.roster()?.[commandRole(name)!] !== recipient.id)
       return fail(refused(409, 'The roster session changed.'));
     if (this.now() >= pending.expiresAtMs)
       return fail(refused(410, 'Challenge expired.'));
@@ -557,7 +558,7 @@ export class Chat {
     const send = this.options.send ?? sendToRole;
     const result = send(
       {
-        run: this.options.run,
+        run: recipient.paseo ? this.paseo.run : this.options.run,
         roster: recipient.roster,
         env: this.options.env,
         out: (line) => notes.push(line.replace(/^crewmill send: /, '')),
@@ -573,7 +574,7 @@ export class Chat {
         ),
       );
     const text = deskTag(name, this.options.env) + pending.payload.text;
-    if (recipient.latest) {
+    if (recipient.paseo) {
       this.paseo.remember(
         recipient.id,
         text,
@@ -600,7 +601,7 @@ export class Chat {
       body: {
         ok: true,
         role: name,
-        delivery: recipient.latest ? 'Accepted by Paseo.' : notes.join(' '),
+        delivery: recipient.paseo ? 'Accepted by Paseo.' : notes.join(' '),
       },
     };
   }

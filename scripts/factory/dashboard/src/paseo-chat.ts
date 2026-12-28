@@ -23,7 +23,7 @@ export function displayText(text: string) {
     )
     .slice(0, 8000)
     .replace(
-      /(bearer\s+|[\w-]{0,64}(?:token|secret|password|api[_-]?key)["']?\s*[:=]\s*)("[^"\n]*"|'[^'\n]*'|[^\s]+)/gi,
+      /(bearer\s+|[\w-]{0,64}(?:token|secret|password|api[_-]?key)["']?\s*[:=]\s*)("[^"\n]*(?:"|$)|'[^'\n]*(?:'|$)|[^\s]+)/gi,
       '$1[hidden]',
     );
 }
@@ -33,7 +33,7 @@ export function chatVersion(value: unknown) {
 }
 
 export class PaseoChat {
-  private readonly run: Runner;
+  readonly run: Runner;
   private readonly sent = new Map<string, Sent[]>();
 
   constructor(run: Runner) {
