@@ -190,6 +190,21 @@ describe('the session retention pass', () => {
     expect(sessionRetention(t.deps())).toEqual({ due: [], deleted: [] });
   });
 
+  test('a released runner checkout without a workspace never blocks later deletions', () => {
+    const t = setup();
+    const released = t.session();
+    t.store.update(released, (one) => ({
+      ...one,
+      released: { at: one.archivedAt!, reason: 'lost', acceptedLoss: true },
+    }));
+    const next = t.session();
+    expect(sessionRetention(t.deps())).toEqual({
+      due: [next],
+      deleted: [next],
+    });
+    expect(t.kept(released)).toBe(true);
+  });
+
   test('a session that a review row, a claim, a hand-off, an open pull request or a roster seat names is kept', () => {
     const t = setup();
     const reviewed = t.session({ role: 'reviewer' });

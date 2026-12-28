@@ -591,6 +591,7 @@ function liveUser(evidence: Ownership, group: Group): { keep: string } | null {
       group.anchor.isolation === 'worktree' &&
       inside(one.cwd, group.anchor.cwd);
     if (!inRecord && !inFolder) continue;
+    if (one.released) return { keep: 'kept for released session ' + one.id };
     // A stopping member is checked below. Also guard a CLI working in
     // this folder through a record outside the group.
     if (

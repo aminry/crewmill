@@ -1,3 +1,4 @@
+import { input as statusInput } from './status-fixture.ts';
 import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -587,6 +588,27 @@ describe('live sessions', () => {
     team = PROJECT.team,
   ) => ({ id, name: role, status, cwd, labels: { team, role } });
   const HOME = '/fixture/alex';
+
+  test('an idle runner alert goes through the listing and collector to status', () => {
+    const id = '12345678-1111-4222-8333-444444444444';
+    const agent = {
+      ...session(id, 'backend-a', 'idle', HOME),
+      host: 'build',
+      unreachable: true,
+    };
+    pass([paseo], (_, args) => ({
+      code: 0,
+      stdout: args[0] === 'schedule' ? '[]' : JSON.stringify([agent]),
+      stderr: '',
+    }));
+    const state = current(paths);
+    expect(
+      state.subjects['agent:backend-a']?.fields.session_details,
+    ).toMatchObject([{ id, host: 'build', unreachable: true }]);
+    expect(statusLines(statusInput({ state }))).toContain(
+      `  backend-a ${id} (idle, held by unreachable host) on build`,
+    );
+  });
 
   test('invalid listing metadata cannot drop the session IDs or expose rejected values', () => {
     const id = '12345678-1111-4222-8333-444444444444';
