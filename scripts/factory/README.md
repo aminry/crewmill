@@ -904,7 +904,11 @@ After a reopen it checks that the head ends with a successful `Pre-queue checks`
 Once every Draft checks run on the head has ended, it reruns only what that needs, once per head: the job alone (`actions/jobs/<id>/rerun`) when every other job of its run passed or was skipped, otherwise the run's failed and cancelled jobs (`rerun-failed-jobs`), and tells the owner.
 A run started by a label other than the project's `noTask` label has only `Pre-queue checks (ignored label)`, and a run whose every job skipped (the refresh's own `closed` run) ran nothing, so neither counts.
 A second miss, a rerun GitHub refused, or no run with the job 10 minutes after the reopen, sends the lead one `ESCALATE:` line (kept until delivered); a new head or a closed pull request ends the check.
-It checks at most 5 pull requests a tick, never-checked and longest-unchecked first, and drops one with a log line 24 hours after its reopen.
+While the pull request is a draft or carries the configured hold label, it pauses both the 10-minute grace period and the 24-hour limit.
+Once ready and unheld, it counts jobs that ran during the wait.
+A newly observed pause starts at the previous check or the reopen if this is the first check, so a collector outage during a hold can leave time for verification after release.
+It checks up to 5 active entries per tick, reading up to 10 pulls to allow for drafts and holds, never-checked and longest-unchecked first.
+It logs and drops an entry after 24 hours of active verification.
 
 ## Task issues (`crewmill close-tasks`)
 
