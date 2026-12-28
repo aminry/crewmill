@@ -67,6 +67,7 @@ function isSafeFilterLabel(label: string): boolean {
 }
 
 interface RestIssue {
+  author_association?: unknown;
   id?: number;
   number: number;
   title?: string;
@@ -185,6 +186,9 @@ function toTask(
     ...(item.comments !== undefined ? { commentCount: item.comments } : {}),
     ...(item.closed_at !== undefined ? { closedAt: item.closed_at } : {}),
     ...(item.updated_at !== undefined ? { updatedAt: item.updated_at } : {}),
+    ...(typeof item.author_association === 'string'
+      ? { authorAssociation: item.author_association }
+      : {}),
     ...(typeof item.user?.login === 'string'
       ? { authorLogin: item.user.login }
       : {}),
@@ -932,6 +936,7 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
             id: comment.id as number,
             body: comment.body,
             isOwner: comment.author_association === 'OWNER',
+            authorAssociation: comment.author_association,
             ...(typeof comment.user?.login === 'string'
               ? { authorLogin: comment.user.login }
               : {}),

@@ -11,6 +11,7 @@ import {
   type CIRun,
   type CIProject,
 } from './release-ci.ts';
+import { taskStore, type Task } from './task-store/index.ts';
 import { json, type Runner } from './runner.ts';
 
 const EVIDENCE_WAIT = 30 * 60_000;
@@ -20,12 +21,6 @@ interface Authored {
   user: { login: string };
   author_association: string;
   body: string | null;
-}
-interface Issue extends Authored {
-  number: number;
-  title: string;
-  pull_request?: unknown;
-  comments: number;
 }
 interface Pull extends Authored {
   number: number;
@@ -50,20 +45,26 @@ function pendingPulls(
   standing?: number,
 ) {
   const { repo, base, owner } = project;
-  const trusted = (entry: Authored) =>
-    entry.user.login === owner ||
-    ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(entry.author_association);
-  const issue = (id: number) => api<Issue>(run, repo, `issues/${id}`);
+  const trusted = (login?: string, association?: string) =>
+    login === owner ||
+    ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(association ?? '');
+  const store = taskStore(run, { repo });
+  const issue = (id: number) => {
+    const task = store.get(String(id));
+    if (!task) throw new Error('Incomplete issue evidence');
+    return task;
+  };
   const ids = new Set(issues);
   if ([...ids].some((id) => !Number.isSafeInteger(id) || id <= 0)) return null;
   if (standing) {
     if (!Number.isSafeInteger(standing) || standing < 1) return null;
     const tracker = issue(standing);
-    const comments = tracker.comments
-      ? api<Authored[]>(run, repo, `issues/${standing}/comments?per_page=100`)
+    const comments = tracker.commentCount
+      ? store.comments(tracker.id, { perPage: 100 })
       : [];
-    if (comments.length !== tracker.comments) return null;
-    for (const entry of [tracker, ...comments].filter(trusted)) {
+    if (comments.length !== tracker.commentCount) return null;
+    for (const entry of [tracker, ...comments]) {
+      if (!trusted(entry.authorLogin, entry.authorAssociation)) continue;
       for (const match of maskedProse(entry.body ?? '').matchAll(
         /(?:^|\s|\[|\()#([1-9]\d*)\b/g,
       )) {
@@ -75,14 +76,14 @@ function pendingPulls(
   }
   ids.delete(standing ?? 0);
   if (ids.size > 30) return null;
-  const candidates = new Map<number, Issue>();
+  const candidates = new Map<number, Task>();
   const add = (id: number) => {
     if (candidates.has(id)) return;
     if (!Number.isSafeInteger(id) || id <= 0 || candidates.size >= 30)
       throw new Error('Invalid or incomplete fix list');
     const item = issue(id);
-    if (item.number !== id) throw new Error('Wrong issue');
-    if (!item.pull_request && trusted(item)) candidates.set(id, item);
+    if (trusted(item.authorLogin, item.authorAssociation))
+      candidates.set(id, item);
   };
   for (const id of ids) add(id);
   const targets = () =>
@@ -90,7 +91,7 @@ function pendingPulls(
       issuesForTest(
         test,
         [...candidates.values()].map((item) => ({
-          number: item.number,
+          number: Number(item.id),
           title: item.title,
           body: item.body ?? '',
           labels: [],
@@ -115,7 +116,11 @@ function pendingPulls(
       if (!Array.isArray(pulls)) return null;
       for (const pull of pulls) {
         if (pull.state !== state) return null;
-        if (!trusted(pull) || pull.head.repo?.full_name !== repo) continue;
+        if (
+          !trusted(pull.user.login, pull.author_association) ||
+          pull.head.repo?.full_name !== repo
+        )
+          continue;
         const fixed = issuesClosedBy(pull.body ?? '', repo);
         if (!fixed.length) continue;
         if (state === 'open') {

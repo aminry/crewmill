@@ -61,7 +61,7 @@ function setup() {
     body: `Fixes: issue ${i + 1}`,
     head: { repo: { full_name: project.repo } },
   }));
-  const comment = { ...owner, body: 'See #3' };
+  const comment = { ...owner, id: 72, body: 'See #3' };
   const run = vi.fn<Runner>((_, args) => {
     const path = args[1]!;
     const number = Number(path.split('/').at(-1));
@@ -74,6 +74,8 @@ function setup() {
             number,
             title: tests[number - 1]?.file ?? 'Main full CI red',
             comments: 1,
+            labels: [],
+            state: 'open',
             body: '',
           };
     return { code: 0, stdout: JSON.stringify(response), stderr: '' };
@@ -311,6 +313,15 @@ test('one landed fix and two open need a complete closed list even if the listin
   expect(h.decide()).toEqual({});
 });
 
+test('a trusted repository member can supply the link through TaskStore and a missing author cannot', () => {
+  const h = setup();
+  h.state.failing[2]!.issues = [];
+  h.comment.user = { login: 'maintainer' };
+  h.comment.author_association = 'MEMBER';
+  expect(h.decide().hold?.pulls).toContain(102);
+  h.comment.author_association = 'NONE';
+  expect(h.decide().hold).toBeUndefined();
+});
 test('a full page of closed pulls reaches the next page only as far back as the tested SHA', () => {
   const h = setup();
   h.land(0);
