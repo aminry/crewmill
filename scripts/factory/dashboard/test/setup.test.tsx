@@ -324,6 +324,60 @@ describe('Apply on the setup view', () => {
     ...over,
   });
 
+  test('offers answer-only drafts, never open or unsigned steps', () => {
+    const plan = structuredClone(SETUP_PLAN);
+    const noChanges = plan.steps[0]!;
+    noChanges.digest = DIGEST;
+    const waiting = plan.steps[1]!;
+    waiting.digest = DIGEST;
+    const plain = { ...noChanges, id: 'unchanged', digest: null };
+    plan.steps.push(plain);
+    const status = statusOf(ok(JSON.stringify(plan)));
+    const payload = setupPayloadData(status, clock, {
+      status: idle,
+      interactive: true,
+    });
+    const read = payload.view.read;
+    if (!read?.ok) throw new Error('Missing plan');
+    const offer = (id: string) =>
+      read.steps.find((s) => s.id === id)!.apply!.offer;
+    expect(offer(noChanges.id)).toEqual({ digest: DIGEST });
+    expect(offer(waiting.id)).toBeNull();
+    expect(offer(plain.id)).toBeNull();
+    expect(draw(payload, { interactive: true })).toContain(
+      'Saves the answers and verifies this step',
+    );
+  });
+
+  test('the wizard requires both the signed listener and an interactive page', () => {
+    const status = statusOf(ok());
+    const view = (interactive: boolean) =>
+      setupPayloadData(status, clock, { status: idle, interactive });
+    expect(draw(view(true), { interactive: true })).toContain('Start setup');
+    expect(draw(view(false), { interactive: true })).not.toContain(
+      'Start setup',
+    );
+    expect(draw(view(true), { interactive: false })).not.toContain(
+      'Start setup',
+    );
+  });
+
+  test('account checklists are schema-valid and every option is printable', () => {
+    const plan = structuredClone(SETUP_PLAN);
+    const list = plan.steps[2]!.questions[0]!;
+    list.listChoices = ['first', 'other\raccount'];
+    expectPlanSchema(plan);
+    const read = setupPayloadData(statusOf(ok(JSON.stringify(plan))), clock)
+      .view.read;
+    if (!read?.ok) throw new Error('Missing plan');
+    const escaped = printable('other\raccount');
+    expect(escaped).not.toContain('\r');
+    expect(read.steps[2]!.questions[0]!.options).toEqual([
+      { value: 'first', label: 'first' },
+      { value: escaped, label: escaped },
+    ]);
+  });
+
   test('the tailnet page offers Apply for a step with changes; this Mac’s page only says where it is', () => {
     const tailnet = page(statusOf(ok()), { status: idle, interactive: true });
     expect(tailnet).toMatch(

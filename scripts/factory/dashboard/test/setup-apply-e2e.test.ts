@@ -19,6 +19,7 @@ import { readRoster } from '../../product.ts';
 import { rosterPath } from '../../seat-state.ts';
 import { loadSetupState } from '../../setup/state-file.ts';
 import { createDashboard, type Dashboard } from '../src/http.ts';
+import { planCommand, readSetupPlan } from '../src/setup-plan.ts';
 import { projectSetup } from '../src/setup-apply.ts';
 import { Store } from '../src/store.ts';
 import { writeFixture } from '../fixture.ts';
@@ -142,6 +143,28 @@ describe('Apply from the setup page to a real setup run', () => {
         const before = readFileSync(join(home, 'setup-state.json'), 'utf8');
         const preview = await tailnetCall(tailnet, '/api/setup/preview', draft);
         expect(preview.status).toBe(200);
+        const rendered = JSON.parse(preview.body).step;
+        expect(rendered.questions).toContainEqual(
+          expect.objectContaining({ id: 'lead.model', answer: 'opus' }),
+        );
+        expect(rendered.previews).toEqual(
+          JSON.parse(preview.body).plan.steps[0].previews,
+        );
+        expect(rendered.apply.offer.digest).toBe(
+          JSON.parse(preview.body).plan.steps[0].digest,
+        );
+        // Read the same scratch installation through the terminal command
+        // before any owner signature can update its state.
+        const terminal = await planCommand({
+          script: join(factory, 'scripts', 'factory', 'factory.ts'),
+          repo: PRODUCT_REPO,
+          env,
+          cwd: process.env.FACTORY_PRODUCT_DIR,
+        })(draft);
+        expect(terminal.code).toBe(0);
+        const cli = readSetupPlan(terminal.stdout).steps[0]!;
+        expect(rendered.previews).toEqual(cli.previews);
+        expect(rendered.apply.offer.digest).toBe(cli.digest);
         signedDigest = JSON.parse(preview.body).plan.steps[0].digest;
         expect(signedDigest).toMatch(/^[0-9a-f]{16}$/);
         expect(signedDigest).not.toBe(digest);

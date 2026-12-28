@@ -312,6 +312,37 @@ describe('verify setup step', () => {
     expect(switchedOn(w)).toBe(false);
   });
 
+  test('a verified dry run reopens only the run-only paid session question', async () => {
+    const w = world();
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({ answers: { [TASK_RUNNER_QUESTION]: false } }),
+      ),
+    ).toBe(0);
+    expect(loadSetupState(w.home).completed).toContain('verify');
+    expect(loadSetupState(w.home).answers).not.toHaveProperty(
+      TASK_RUNNER_QUESTION,
+    );
+    w.out.length = 0;
+    expect(await runSetup(w.deps, setupOptions({ planJson: true }))).toBe(0);
+    const plan = JSON.parse(w.out.join('\n'));
+    expect(plan.steps[0]).toMatchObject({
+      id: 'verify',
+      changes: null,
+      digest: null,
+      questions: [
+        {
+          id: TASK_RUNNER_QUESTION,
+          open: true,
+          remember: false,
+          suggestion: false,
+        },
+      ],
+    });
+    expect(switchedOn(w)).toBe(false);
+  });
+
   test('a yes switches it on, and is not kept for a later run', async () => {
     const w = world();
     expect(

@@ -156,7 +156,7 @@ try {
     await variantPages(name);
   if (wanted('analytics')) await analyticsPages();
   if (wanted(SETUP)) await setupPages();
-  if (wanted(APPLY)) await applyPages();
+  if (wanted(APPLY) || wanted('wizard')) await applyPages();
   if (wanted('tasks')) await taskPages();
   if (wanted('live')) await live();
   if (wanted(CONTROLS)) await controls();
@@ -1591,17 +1591,158 @@ async function applyPages() {
     ),
     'setup: stopped at github-settings: labels failed; fix it and run crewmill setup again',
   ].join('\n');
+  // A one-step scratch plan. Return the typed answers through the actual
+  // preview parser and use the same owner passkey as the Apply checks.
+  const wizardPlan = structuredClone(SETUP_PLAN);
+  const labels = wizardPlan.steps.find((s) => s.id === step)!;
+  // Verify with the task runner still dry. Setup forgets this answer and
+  // asks again immediately after a successful answer-only Apply.
+  labels.id = 'verify';
+  labels.title = 'Verify setup';
+  labels.changes = [];
+  labels.previews = [];
+  labels.approval = null;
+  wizardPlan.steps = [labels];
+  labels.questions[0]!.open = true;
+  labels.questions[0]!.listChoices = ['type:task', 'blocked'];
+  labels.questions.push(
+    { id: 'host', kind: 'text', prompt: 'Host name', open: true },
+    {
+      id: 'taskRunner',
+      kind: 'boolean',
+      prompt: 'Enable jobs?',
+      open: true,
+      remember: false,
+      suggestion: false,
+    },
+    { id: 'token', kind: 'text', prompt: 'Token', open: true, secret: true },
+    {
+      id: 'provider',
+      kind: 'choice',
+      prompt: 'Provider',
+      open: true,
+      options: [
+        { value: 'local', label: 'Local CLI' },
+        { value: 'custom', label: 'Custom' },
+      ],
+    },
+  );
+  // A settled field shared by both provider presets follows the routing
+  // choice, before the custom-only name. The owner can edit both in one run.
+  labels.questions.push({
+    id: 'region',
+    kind: 'text',
+    prompt: 'Region',
+    open: false,
+  });
+  const savedName = {
+    id: 'provider.name',
+    kind: 'text',
+    prompt: 'Custom name',
+    open: false,
+  } as const;
+  let terminalComplete = false;
+  let wizardVerified = false;
+  let nextFailure: ApplyRunResult | undefined;
   const project = (id: string, result: ApplyRunResult | 'held' | 'slow') => {
-    const setup = setupPlans();
+    // Each retry must have its own started timestamp, even on the same digest.
+    let applyTime = NOW;
+    const setup = id.startsWith('wizard')
+      ? new SetupPlans({
+          repo: 'example/shop',
+          now: () => NOW,
+          run: async () => ({
+            code: 0,
+            stdout: JSON.stringify({
+              ...wizardPlan,
+              answers: {
+                ...wizardPlan.answers,
+                provider: 'custom',
+                region: 'saved-region',
+                [savedName.id]: 'stored-name',
+              },
+              steps: [
+                {
+                  ...labels,
+                  questions: labels.questions
+                    .concat(savedName)
+                    .filter((q) => !terminalComplete || !q.secret)
+                    .map((q) => ({
+                      ...q,
+                      open:
+                        q.open &&
+                        q.id !== 'provider' &&
+                        (!wizardVerified || q.remember === false),
+                    })),
+                  changes: null,
+                  previews: null,
+                  digest: null,
+                },
+              ],
+            }),
+            stderr: '',
+          }),
+        })
+      : setupPlans();
     const apply = new SetupApply({
+      preview: async (draft) => {
+        const answers = draft?.answers;
+        // Detect with the saved region when a provider edit omitted it.
+        // The custom route can need another question before it settles.
+        const custom = answers?.provider === 'custom';
+        const needsName = custom && answers.region !== 'second-region';
+        if (
+          Object.hasOwn(answers ?? {}, 'provider.name') ||
+          answers?.host !== 'runner' ||
+          answers.taskRunner !== false ||
+          (!custom && answers.provider !== 'local') ||
+          JSON.stringify(answers['github.labels']) !== '[]' ||
+          Object.hasOwn(answers, 'token')
+        )
+          return {
+            code: 2,
+            stdout: '',
+            stderr: 'setup: question host (github-settings): invalid',
+          };
+        const settled = labels.questions
+          .filter((q) => !q.secret)
+          .map((q) => ({ ...q, open: false }));
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ...wizardPlan,
+            answers: { region: 'saved-region', ...answers },
+            steps: [
+              {
+                ...labels,
+                questions: needsName
+                  ? [
+                      ...settled,
+                      { ...savedName, open: true, suggestion: 'custom-name' },
+                    ]
+                  : settled,
+                ...(needsName
+                  ? { changes: null, previews: null, digest: null }
+                  : {}),
+              },
+            ],
+          }),
+          stderr: '',
+        };
+      },
       origin: ORIGIN,
       repository: 'example/shop',
       plan: () => {
         const last = setup.status().last;
         return last?.ok ? last.plan : null;
       },
-      run: () =>
-        result === 'held'
+      run: () => {
+        if (id.startsWith('wizard') && nextFailure) {
+          const failure = nextFailure;
+          nextFailure = undefined;
+          return Promise.resolve(failure);
+        }
+        return result === 'held'
           ? new Promise<ApplyRunResult>(() => {})
           : result === 'slow'
             ? new Promise<ApplyRunResult>((done) =>
@@ -1615,11 +1756,18 @@ async function applyPages() {
                   400,
                 ),
               )
-            : Promise.resolve(result),
-      ended: () => void setup.refresh(),
+            : Promise.resolve(result);
+      },
+      ended: (outcome) => {
+        if (id.startsWith('wizard')) {
+          applyTime += 1000;
+          wizardVerified = outcome.outcome === 'applied';
+        }
+        void setup.refresh();
+      },
       loadKeys: () => ({ keys: [key.ownerKey], fetched: true }),
       logRefusal: () => {},
-      now: () => NOW,
+      now: () => applyTime,
     });
     return {
       id,
@@ -1648,6 +1796,9 @@ async function applyPages() {
       stderr: `setup: step ${step} now plans fedcba9876543210, not the ${digest} the owner approved: reload the setup page and approve the new preview`,
     }),
   ];
+  const wizards = SIZES.flatMap(([, , size]) =>
+    THEMES.map((theme) => project('wizard-' + size + '-' + theme, 'slow')),
+  );
   const changed = project('changed', 'slow');
   for (const one of [...shots, changed]) await one.setup.refresh();
   // Each outcome as the owner's passkey yes leaves it.
@@ -1667,7 +1818,7 @@ async function applyPages() {
     string,
     { dashboard: Dashboard; local: number; tailnet: number }
   >();
-  for (const { id, setup, apply, store } of [...shots, changed]) {
+  for (const { id, setup, apply, store } of [...shots, changed, ...wizards]) {
     const dashboard = createDashboard({
       projects: [{ id: '', store, setup, setupApply: apply }],
       access: {
@@ -1720,27 +1871,327 @@ async function applyPages() {
         let state = 'ready';
         const where = () => `${APPLY} ${state} ${size} ${theme}`;
         watch(page, where);
-        for (const id of [...shots.map((one) => one.id), 'local']) {
-          state = id;
-          if (id === 'local')
-            await page.goto(
-              `http://127.0.0.1:${dashboards.get('failed')!.local}/setup`,
-            );
-          else await open(page, id);
-          await page.evaluate(() => document.fonts.ready);
+        if (wanted(APPLY))
+          for (const id of [...shots.map((one) => one.id), 'local']) {
+            state = id;
+            if (id === 'local')
+              await page.goto(
+                `http://127.0.0.1:${dashboards.get('failed')!.local}/setup`,
+              );
+            else await open(page, id);
+            await page.evaluate(() => document.fonts.ready);
+            await page
+              .locator('#setup-view:not([data-state="loading"])')
+              .waitFor({ timeout: 5000 })
+              .catch(() => report(`NO PLAN ${where()}: the page never loaded`));
+            for (const { kind, detail } of await layoutProblems(page, 'main'))
+              report(`${kind} ${where()}: ${detail}`);
+            const covered = await tabsCover(page);
+            if (covered) report(`COVERED ${where()}: ${covered}`);
+            await fullShot(page, `${APPLY}-${id}-${size}-${theme}.png`);
+          }
+        await runStep('WIZARD', size + ' ' + theme, async () => {
+          await standInPasskey(context, (challenge) =>
+            makeAssertion(key, challenge),
+          );
+          terminalComplete = false;
+          wizardVerified = false;
+          nextFailure = undefined;
+          const wizard = wizards.find(
+            (w) => w.id === 'wizard-' + size + '-' + theme,
+          )!;
+          await wizard.setup.refresh();
+          await open(page, wizard.id);
+          const click = (name: string) =>
+            page
+              .getByRole('button', { name, exact: true })
+              .click({ timeout: 5000 })
+              .catch(() => {
+                throw new Error('Could not press ' + name);
+              });
           await page
-            .locator('#setup-view:not([data-state="loading"])')
-            .waitFor({ timeout: 5000 })
-            .catch(() => report(`NO PLAN ${where()}: the page never loaded`));
-          for (const { kind, detail } of await layoutProblems(page, 'main'))
-            report(`${kind} ${where()}: ${detail}`);
-          const covered = await tabsCover(page);
-          if (covered) report(`COVERED ${where()}: ${covered}`);
-          await fullShot(page, `${APPLY}-${id}-${size}-${theme}.png`);
-        }
+            .locator('#setup-view[data-state="ok"]')
+            .waitFor({ timeout: 4000 });
+          await click('Start setup');
+          await page
+            .getByRole('button', { name: 'Next', exact: true })
+            .press('Enter');
+          const card = page.locator('.wizard');
+          await card
+            .locator('code')
+            .filter({ hasText: '--only' })
+            .waitFor({ timeout: 3000 })
+            .catch(() => {
+              throw new Error('Missing terminal prompt');
+            });
+          if ((await card.locator('input').count()) !== 5)
+            throw new Error('Secret in browser');
+          const host = card.getByLabel('Host name');
+          const region = card.getByLabel('Region', { exact: true });
+          const customName = card.getByLabel('Custom name');
+          if ((await customName.inputValue()) !== 'stored-name')
+            throw new Error('Missing stored provider answer');
+          await click('Select none');
+          await host.fill('runner');
+          await card.getByLabel('Enable jobs?').selectOption('false');
+          await customName.fill('edited-name');
+          await card.getByLabel('Provider').selectOption('local');
+          await customName.waitFor({ state: 'detached', timeout: 3000 });
+          for (const problem of await layoutProblems(page, '.wizard'))
+            report('WIZARD fields ' + size + ' ' + problem.detail);
+          await fullShot(page, 'wizard-' + size + '-' + theme + '.png');
+          await click('Back');
+          await click('Next');
+          terminalComplete = true;
+          await click('Refresh step');
+          await card
+            .locator('code')
+            .filter({ hasText: '--only' })
+            .waitFor({ state: 'detached', timeout: 5000 });
+          await page.waitForFunction(
+            () =>
+              document
+                .querySelector('#setup-view')
+                ?.getAttribute('data-state') === 'ok',
+          );
+          // A disconnected preview can be retried with the same edits.
+          await page.evaluate(() => {
+            const live = window.fetch;
+            window.fetch = (input, init) => {
+              if (String(input).includes('/api/setup/preview')) {
+                window.fetch = live;
+                return Promise.reject(new TypeError('Offline'));
+              }
+              return live(input, init);
+            };
+          });
+          await click('Preview');
+          await card
+            .getByRole('alert')
+            .filter({ hasText: /Connect|unavailable|offline/i })
+            .waitFor({ timeout: 5000 });
+          // Detection refuses local drafts with the saved or edited custom name.
+          await click('Preview');
+          await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
+          await click('Back');
+          // A ready detection can settle an untouched saved field. Editing it
+          // still requires a fresh offer for both edits before the first Apply.
+          await region.waitFor({ timeout: 3000 }).catch(() => {
+            throw new Error('Back hid the second saved field');
+          });
+          if ((await region.inputValue()) !== 'saved-region')
+            throw new Error('Second saved answer lost');
+          await region.fill('');
+          await page.keyboard.type('first-region');
+          if (
+            !(await region.evaluate(
+              (input) => input === document.activeElement,
+            ))
+          )
+            throw new Error('Editing a saved field moved focus');
+          const pairRequest = page.waitForRequest(
+            (r) => r.url().includes('/api/setup/preview'),
+            { timeout: 5000 },
+          );
+          await click('Preview');
+          const pair = (await pairRequest).postDataJSON().answers;
+          if (
+            pair.provider !== 'local' ||
+            pair.region !== 'first-region' ||
+            Object.hasOwn(pair, 'provider.name')
+          )
+            throw new Error('Saved choices did not preview together');
+          await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
+          await card.locator('h2').press('Escape');
+          if ((await region.inputValue()) !== 'first-region')
+            throw new Error('Escape lost the second edit');
+          await card.getByLabel('Provider').selectOption('custom');
+          // Hold detection at the request boundary until the form is locked.
+          let release!: () => void;
+          const gate = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          await page.route(
+            '**/api/setup/preview*',
+            async (route) => {
+              await gate;
+              await route.continue();
+            },
+            { times: 1 },
+          );
+          try {
+            await click('Preview');
+            await card
+              .locator('fieldset:disabled')
+              .first()
+              .waitFor({ timeout: 3000 });
+            if (
+              !(await card.getByLabel('Provider').isDisabled()) ||
+              !(await card
+                .getByRole('button', { name: 'Select none' })
+                .isDisabled())
+            )
+              throw new Error('Editing during detection');
+          } finally {
+            release();
+          }
+          await customName.waitFor({ timeout: 5000 });
+          await customName.fill('old-branch');
+          await region.fill('');
+          await page.keyboard.type('second-region');
+          if (
+            (await region.inputValue()) !== 'second-region' ||
+            (await customName.count())
+          )
+            throw new Error(
+              'Editing a partial detection lost the edited field or kept the following field',
+            );
+          await click('Preview');
+          await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
+          await click('Back');
+          await card.getByLabel('Provider').selectOption('local');
+          if (await card.getByLabel('Custom name').count())
+            throw new Error('Editing the provider left its hidden question');
+          await click('Preview');
+          await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
+          await card.locator('h2').press('Escape');
+          if ((await host.inputValue()) !== 'runner')
+            throw new Error('Back lost draft');
+          await click('Preview');
+          await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
+          for (const problem of await layoutProblems(page, '.wizard'))
+            report('WIZARD ' + size + ' ' + problem.detail);
+          const apply = card.locator('button.setup-apply');
+          await apply.waitFor({ timeout: 4000 });
+          if (theme === 'light') {
+            await page.evaluate(() => {
+              const credentials = navigator.credentials;
+              const get = credentials.get;
+              Object.defineProperty(credentials, 'get', {
+                configurable: true,
+                value: async () => {
+                  Object.defineProperty(credentials, 'get', {
+                    configurable: true,
+                    value: get,
+                  });
+                  throw new DOMException('Cancelled', 'NotAllowedError');
+                },
+              });
+            });
+            await apply.click();
+            await card
+              .locator('.setup-apply-status')
+              .waitFor({ timeout: 4000 });
+            await click('Back');
+            await click('Preview');
+            await apply.waitFor();
+            if (await card.locator('.setup-apply-status').count())
+              throw new Error('Cancellation leaked into new preview');
+            // A refused challenge may require a reload without starting a run.
+            await page.evaluate(() => {
+              const live = window.fetch;
+              window.fetch = async (input, init) => {
+                if (String(input).includes('/api/setup/apply/challenge')) {
+                  window.fetch = live;
+                  return new Response(
+                    JSON.stringify({
+                      reload: true,
+                      error: 'Detection changed',
+                    }),
+                    {
+                      status: 409,
+                      headers: { 'Content-Type': 'application/json' },
+                    },
+                  );
+                }
+                return live(input, init);
+              };
+            });
+            await apply.click();
+            await card.locator('.setup-reload').waitFor({ timeout: 4000 });
+            await click('Back');
+            await click('Preview');
+            await apply.waitFor();
+            if (
+              (await card.locator('.setup-apply-status').count()) ||
+              (await card.getByRole('button', { name: 'Review again' }).count())
+            )
+              throw new Error('A stale challenge survived a fresh preview');
+            nextFailure = {
+              code: 3,
+              stdout: '',
+              stderr: 'setup: step changed',
+            };
+            await apply.click();
+            await card
+              .locator('[data-outcome="stale"]')
+              .waitFor({ timeout: 7000 });
+            await click('Preview');
+            nextFailure = {
+              code: 1,
+              stdout: '',
+              stderr: 'setup: verification failed',
+            };
+            await apply.click();
+            await card
+              .locator('[data-outcome="failed"]')
+              .waitFor({ timeout: 7000 });
+            await click('Preview');
+          }
+          // Lose only the response, after dispatch through the signed listener.
+          await page.evaluate(() => {
+            const live = window.fetch;
+            window.fetch = async (input, init) => {
+              const response = await live(input, init);
+              if (
+                new URL(response.url).pathname === '/api/setup/apply' &&
+                response.status === 202
+              ) {
+                window.fetch = live;
+                document.body.dataset.droppedApply = 'yes';
+                throw new TypeError('Response lost after submission');
+              }
+              return response;
+            };
+          });
+          await apply.click({ timeout: 5000 });
+          await page
+            .locator('body[data-dropped-apply=yes]')
+            .waitFor({ timeout: 4000 });
+          await card
+            .locator('[data-outcome="applied"]')
+            .waitFor({ timeout: 7000 })
+            .catch(() => {
+              throw new Error('Apply did not verify');
+            });
+          if (await card.locator('.setup-apply-status').count())
+            throw new Error('Submission was reported as refused');
+          // The read after verification has no recorded host. A retained
+          // draft would still display the typed host from the failed attempts.
+          await page.waitForFunction(
+            () =>
+              document.querySelector<HTMLInputElement>(
+                '.wizard input[type=text]',
+              )?.value === '',
+            null,
+            { timeout: 3000 },
+          );
+          if ((await card.getByLabel('Enable jobs?').inputValue()) !== 'false')
+            throw new Error('Run-only yes carried forward');
+          await card
+            .getByRole('button', { name: 'Finish', exact: true })
+            .click({ timeout: 8000 });
+          await card.getByRole('link').waitFor({ timeout: 3000 });
+          await card
+            .getByText('1 of 1 steps verified', { exact: true })
+            .waitFor({ timeout: 3000 });
+          if (!(await page.locator('.wizard-project').count()))
+            throw new Error('Missing project link');
+        });
         await context.close();
       }
 
+    if (!wanted(APPLY)) return;
     const context = await tailnet({ viewport: { width: 1440, height: 900 } });
     await standInPasskey(context, (challenge) => makeAssertion(key, challenge));
     const page = await context.newPage();

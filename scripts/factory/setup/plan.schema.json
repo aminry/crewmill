@@ -179,6 +179,10 @@
             }
           }
         },
+        "listChoices": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "suggestion": {
           "description": "The suggested answer; never given for a secret.",
           "$ref": "#/$defs/answer"
@@ -190,6 +194,10 @@
         "secret": {
           "description": "A key or token: answered only at a hidden prompt in the owner's terminal, never in an answers file.",
           "const": true
+        },
+        "remember": {
+          "description": "False when the answer is used for this run only and verification can ask it again.",
+          "const": false
         },
         "open": {
           "description": "Whether the question still needs an answer.",
