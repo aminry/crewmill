@@ -1,6 +1,7 @@
 import { retireReviewSession, retiredReviewLines } from '../retired-reviews.ts';
 import * as retirement from '../retired-reviews.ts';
 import command from '../commands/retire-review.ts';
+import releaseBuilder from '../commands/release-builder.ts';
 import { rosterPath } from '../seat-state.ts';
 import { SESSION_ID_VARIABLES } from '../runtime/runtime.ts';
 
@@ -826,6 +827,43 @@ test('only the explicitly selected idle session of a proven retired repository i
   expect(storedReviews(paths)).toEqual([
     { ...original, archivedAt: expect.any(String) },
   ]);
+});
+
+test('release-builder checks the current lead before accessing a runner', async () => {
+  const paths = pathsOf();
+  const lead = '50000000-0000-4000-8000-000000000000';
+  const id = '60000000-0000-4000-8000-000000000000';
+  writeFileSync(
+    rosterPath(paths.root),
+    `## Roster
+
+| Role | Agent ID |
+| --- | --- |
+| Lead | ${lead} |
+`,
+  );
+  try {
+    vi.stubEnv('FACTORY_HOME', paths.root);
+    vi.stubEnv('FACTORY_INSTALLATION_HOME', paths.root);
+    for (const key of SESSION_ID_VARIABLES) vi.stubEnv(key, undefined);
+    const args = [id, '--reason', 'removed', '--accept-loss'];
+    expect(await releaseBuilder.run([id])).toBe(2);
+    await expect(releaseBuilder.run(args)).rejects.toThrow(
+      'only the current lead',
+    );
+    vi.stubEnv('PASEO_AGENT_ID', lead);
+    vi.stubEnv('FACTORY_AGENT_ROLE', 'builder');
+    await expect(releaseBuilder.run(args)).rejects.toThrow(
+      'only the current lead',
+    );
+    vi.stubEnv('PASEO_AGENT_ID', id);
+    vi.stubEnv('FACTORY_AGENT_ROLE', 'lead');
+    await expect(releaseBuilder.run(args)).rejects.toThrow(
+      'only the current lead',
+    );
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 test('retire-review requires one full session ID and the owner shell or current lead', async () => {

@@ -46,6 +46,8 @@ import {
   relayTokenHash,
 } from '../relay/protocol.ts';
 import { Relay, relaySocket } from '../relay/server.ts';
+import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
+import { realRunner } from '../runner.ts';
 import type { RemoteHost } from '../runtime/settings.ts';
 import { masterUp, sshCall, sshTarget } from '../runtime/standalone/ssh.ts';
 import {
@@ -331,6 +333,59 @@ test('the helper retries an explicit drain after its header and stops on refusal
   } finally {
     server.close();
   }
+});
+
+test('a returning runner cannot push or run tasks for a released builder while the successor can', async () => {
+  const { t, git, remote, upstream, local } = await gitFixture();
+  const workspaceId = 'ws-123456789abc';
+  const cwd = '/srv/runner/worktrees/x';
+  mkdirSync(join(t.home, 'workspaces'));
+  writeFileSync(
+    join(t.home, 'workspaces', workspaceId + '.json'),
+    JSON.stringify({
+      version: 1,
+      id: workspaceId,
+      isolation: 'worktree',
+      cwd,
+      branch: 'topic',
+      host: 'b1',
+      createdAt: new Date().toISOString(),
+    }),
+  );
+  const old = t.session('b1', { workspaceId });
+  await git(old.token, 'clone', 'crewmill::factory', remote);
+  t.store.update(old.id, (one) => {
+    const idle = { ...one };
+    delete idle.turn;
+    return { ...idle, status: 'idle' };
+  });
+  const runtime = createStandaloneRuntime({
+    home: t.home,
+    env: t.env,
+    run: realRunner,
+  });
+  runtime.checkBuilder!(old.id, '1', () => true);
+  runtime.releaseBuilder!(
+    old.id,
+    'removed',
+    true,
+    () => undefined,
+    () => {},
+  );
+  expect(() => runtime.workspace.archive(workspaceId)).toThrow(old.id);
+  const task = (token: string) =>
+    t.client('b1', token, 'crewmill-task', ['show', 'pr:4']);
+  expect((await task(old.token)).code).toBe(EXIT_REFUSED);
+  const push = (token: string) =>
+    git(token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic');
+  await expect(push(old.token)).rejects.toThrow();
+  expect(local(upstream, 'branch', '--list', 'topic')).toBe('');
+  const fresh = t.session('b1', { workspaceId });
+  expect((await task(fresh.token)).code).toBe(0);
+  await push(fresh.token);
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
 });
 
 test('a turn ending between receive-pack advertisement and the update revokes the push', async () => {

@@ -2179,6 +2179,138 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     ).toBeUndefined();
   });
 
+  test('an idle runner outage needs the lead to release one session and keeps its checkout', () => {
+    let at = Date.now();
+    const t = setup();
+    const settings = (listed: boolean) =>
+      writeInstallationSettings(
+        t.home,
+        { runtime: 'standalone', hosts: listed ? [buildHost] : [] },
+        t.env,
+      );
+    settings(true);
+    let offline = false;
+    const head = 'a'.repeat(40);
+    let dirty = false;
+    const runtime = createStandaloneRuntime({
+      home: t.home,
+      run: realRunner,
+      env: t.env,
+      now: () => new Date(at),
+      remoteCall: () => (request) => {
+        if (offline) throw new RunnerOffline('offline');
+        if (request.op === 'work') return { work: null };
+        if (request.op === 'git')
+          return {
+            code: 0,
+            stdout:
+              '# branch.oid ' +
+              head +
+              '\n# branch.head topic\n' +
+              (dirty ? '? changed\n' : ''),
+            stderr: '',
+          };
+        throw Error(request.op);
+      },
+    });
+    const spec = {
+      role: 'backend-a',
+      labels: { task: '1', team: 'example' },
+      entry,
+      host: buildHost.name,
+      workspace: '/runner/work',
+      prompt: 'work',
+    };
+    const id = runtime.start(spec).id!;
+    t.store.claim(id, 1);
+    t.store.update(id, (record) => ({ ...record, status: 'idle', turns: 1 }));
+    const messages: string[] = [];
+    const check = () =>
+      runtime.checkBuilder!(id, '1', (message) => !!messages.push(message));
+    const release = (accept = false) =>
+      runtime.releaseBuilder!(
+        id,
+        'runner gone',
+        accept,
+        () => head,
+        () => {},
+      );
+    check();
+    offline = true;
+    check();
+    at += 7199999;
+    check();
+    expect(messages).toEqual([]);
+    at++;
+    check();
+    check();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain(id);
+    expect(runtime.list()[0]?.unreachable).toBe(true);
+    offline = false;
+    expect(() => release()).toThrow('runner answered');
+    check();
+    expect(runtime.list()[0]?.unreachable).toBeUndefined();
+    settings(false);
+    check();
+    expect(messages).toHaveLength(2);
+    expect(() =>
+      runtime.releaseBuilder!(
+        id,
+        'lost',
+        false,
+        () => undefined,
+        () => {},
+      ),
+    ).toThrow('accept-loss');
+    settings(true);
+    dirty = true;
+    check();
+    settings(false);
+    check();
+    expect(() => release()).toThrow('accept-loss');
+    release(true);
+    settings(true);
+    expect(runtime.send(id, 'another turn').delivered).toBe(false);
+    expect(runtime.list()).toEqual([]);
+    expect(t.store.read(id).released?.reason).toBe('runner gone');
+    const next = runtime.start(spec).id!;
+    expect(runtime.send(next, 'continue').delivered).toBe(true);
+    t.store.claim(next, 1);
+    t.store.update(next, (record) => ({ ...record, status: 'idle', turns: 1 }));
+    expect(() =>
+      runtime.releaseBuilder!(
+        next,
+        'lost',
+        false,
+        () => head,
+        () => {},
+      ),
+    ).toThrow();
+    dirty = false;
+    const sample = () => runtime.checkBuilder!(next, '1', () => true);
+    sample();
+    offline = true;
+    sample();
+    at += 7200000;
+    sample();
+    runtime.releaseBuilder!(
+      next,
+      'lost',
+      false,
+      () => head,
+      () => {},
+    );
+    expect(t.store.read(next).released).toMatchObject({
+      branch: 'topic',
+      head,
+      acceptedLoss: false,
+    });
+    offline = false;
+    expect(t.store.claim(id, 2)).toEqual([]);
+    expect(runtime.resume(id, 'work').delivered).toBe(false);
+  });
+
   test('places a worktree on its runner and settles it after the last user, keeping dirty changes', async () => {
     const t = setup();
     writeInstallationSettings(

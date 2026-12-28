@@ -45,6 +45,7 @@ export function sessionsIn(
       (other) =>
         hostOf(other) === hostOf(workspace) &&
         (other.status !== 'archived' ||
+          !!other.released ||
           sessions.activeTurn(other) !== undefined) &&
         (other.workspaceId === workspace.id ||
           // A local record's folder is not its own: only its sessions use it.
@@ -157,6 +158,12 @@ export function settleLeftWorkspace(
     .filter(
       (one) => one.workspaceId === id && hostOf(one) === hostOf(workspace),
     );
+  const released = own.find((one) => one.released);
+  if (released)
+    return {
+      archived: false,
+      reason: 'kept for released session ' + released.id,
+    };
   const busy = own.find(
     (one) =>
       one.status !== 'archived' || sessions.activeTurn(one) !== undefined,

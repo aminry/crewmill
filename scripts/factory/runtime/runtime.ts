@@ -149,7 +149,28 @@ export function callerSessionId(env: NodeJS.ProcessEnv): string | undefined {
  */
 export const WORKSPACE_ID = /^(?:wks_[0-9a-f]+|ws-[0-9a-f]{12})$/;
 
+export interface BuilderContact {
+  turns: number;
+  unreachable?: boolean;
+  at?: string;
+  missingSince?: string;
+  notified?: boolean;
+  branch?: string;
+  head?: string;
+  dirty?: boolean;
+}
+
+export interface BuilderRelease {
+  at: string;
+  reason: string;
+  acceptedLoss: boolean;
+  branch?: string;
+  head?: string;
+}
+
 export interface RuntimeSession {
+  unreachable?: boolean;
+  released?: BuilderRelease;
   held?: string;
   heldAt?: string;
   id: string;
@@ -438,6 +459,19 @@ export interface AgentRuntime {
    * does not answer.
    */
   paths?(host: string): HostPaths;
+  /** Sample a remote builder between turns and alert the lead once per outage. */
+  checkBuilder?(
+    id: string,
+    task: string,
+    notify: (message: string) => boolean,
+  ): void;
+  releaseBuilder?(
+    id: string,
+    reason: string,
+    acceptLoss: boolean,
+    upstream: (branch: string) => string | undefined,
+    report: (message: string) => void,
+  ): void;
   /** A runner may be unavailable even after its last turn was declared lost. */
   remoteWork?(id: string): 'free' | 'busy' | 'unread' | 'offline';
   start(spec: SessionSpec): StartedSession;
