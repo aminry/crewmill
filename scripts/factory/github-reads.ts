@@ -179,6 +179,8 @@ export interface PullChecks {
   baseTip?: string;
   requestSuites?: RequestSuites | null;
   items: RollupItem[];
+  /** Before collapsing reruns for the current CI verdict. */
+  attempts?: RollupItem[];
   head?: string;
   mergeable?: string | null;
   gatePassed?: true;
@@ -657,6 +659,7 @@ export function batchRollups(
           : undefined;
       result.set(number, {
         items: latestWorkflowChecks(items),
+        attempts: items,
         requestSuites: commit.requestSuites,
         ...(commit.oid ? { head: commit.oid } : {}),
         ...(pull?.mergeable ? { mergeable: pull.mergeable } : {}),

@@ -583,6 +583,32 @@ test("keeps a shared head's fork status out of same-repository CI", () => {
   );
 });
 
+test('preserves completed attempts on the observed head while CI uses the latest job', () => {
+  const checks = ['FAILURE', 'SUCCESS'].map((conclusion, index) => ({
+    conclusion,
+    status: 'COMPLETED',
+    name: 'test',
+    app: 'github-actions',
+    workflowName: 'Checks',
+    workflowId: 123,
+    workflowRunId: 456,
+    databaseId: 100 + index,
+    completedAt: '2026-12-01T10:0' + index + ':00Z',
+  }));
+  const fake = fakeGitHub([{ number: 1, head: sha('a'), checks }]);
+  pass(fake.run);
+  expect(current(paths).subjects['pr:1'].fields).toMatchObject({
+    ci: 'success',
+    ciChecks: {
+      head: sha('a'),
+      jobs: [
+        { result: 'FAILURE', id: 100 },
+        { result: 'SUCCESS', id: 101 },
+      ],
+    },
+  });
+});
+
 test('GitHub restores an open pull over an inherited landing and offers it for takeover', () => {
   const pull = { number: 3722, head: sha('a'), branch: 'platform/issue-24' };
   const fake = fakeGitHub([pull]);

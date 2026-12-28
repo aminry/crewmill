@@ -1,0 +1,255 @@
+import { expect, test } from 'vitest';
+import { emptyState, foldLines } from '../../fold.ts';
+import { completedChecks } from '../../collectors/github.ts';
+import type { ReviewRequest } from '../../review-request.ts';
+import {
+  analytics,
+  analyticsSnapshot,
+  analyticsWindow,
+} from '../src/analytics.ts';
+
+const now = new Date('2026-12-28T14:00:00Z');
+const window = analyticsWindow(now);
+const hour = 3600000;
+const at = (hours: number) =>
+  new Date(Date.parse(window.from) + hours * hour).toISOString();
+const repo = 'org/one';
+const a = 'aaaaaaaa-1111-4111-8111-111111111111';
+const b = 'bbbbbbbb-1111-4111-8111-111111111111';
+function input() {
+  const state = emptyState();
+  function land(
+    number: number,
+    time: number,
+    fields: Record<string, unknown> = {},
+  ) {
+    foldLines(state, [
+      JSON.stringify({
+        v: 1,
+        ts: at(time).replace('.000', ''),
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:' + number,
+        state: 'landed',
+        fields: { ...fields, landed_at: at(time) },
+      }),
+    ]);
+  }
+  const claims = [
+    { issue: '5', by: 'backend-a:aaaaaaaa', at: at(-4) },
+    { issue: '5', by: 'backend-b:bbbbbbbb', at: at(-1) },
+  ];
+  const cost = {
+    slot: 'backend-a',
+    provider: 'claude',
+    issue: '5',
+    model: 'A',
+    cost: 4,
+    at: at(1),
+  };
+  const book = {
+    finished: { [a]: cost, [b]: { ...cost, model: 'B', cost: 2 } },
+  };
+  const reviews: ReviewRequest[] = [];
+  const events: { text: string }[] = [];
+  return {
+    project: 'one',
+    repo,
+    now,
+    state,
+    book,
+    claims,
+    reviews,
+    events,
+    land,
+  };
+}
+function review(id: string, agent: string, round: number): ReviewRequest {
+  return {
+    id,
+    agent,
+    round,
+    repo,
+    number: 1,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: 'a'.repeat(40),
+    requestedAt: at(-2),
+    status: 'finished',
+    attempts: 1,
+    cost: { amount: 1, model: 'm', created: at(-2), at: at(-1) },
+  };
+}
+
+test('a resumed builder and repeated review agent count once each across the live and archived records', () => {
+  const data = input();
+  data.land(1, 0, { owner: a.slice(0, 8) });
+  data.land(2, 168);
+  data.land(3, 1);
+  data.reviews.push(
+    review('first', 'one', 1),
+    review('copy', 'one', 1),
+    review('replacement', 'two', 1),
+    review('next', 'three', 2),
+    { ...review('other', 'four', 1), repo: 'org/another' },
+  );
+  const snapshot = analyticsSnapshot(data);
+  const report = analytics([snapshot], window);
+  expect(window).toEqual({
+    from: '2026-12-21T00:00:00.000Z',
+    until: '2026-12-28T00:00:00.000Z',
+  });
+  expect(report.landings).toMatchObject([
+    {
+      project: 'one',
+      repo,
+      kind: 'pr',
+      number: 1,
+      model: 'mixed',
+      leadMs: 4 * hour,
+      usd: 9,
+      rounds: 2,
+    },
+    { number: 3, model: 'unknown', leadMs: null, usd: null, rounds: 0 },
+  ]);
+  expect(report.rounds).toEqual({ count: 2, total: 2, value: 1 });
+  expect(report.usd).toEqual({ count: 1, total: 2, value: 9 });
+  expect(report.models.map((r) => r.model)).toEqual(['mixed', 'unknown']);
+  expect(analytics([snapshot], { ...window, model: 'mixed' }).landed).toBe(1);
+  expect(analytics([], window)).toMatchObject({
+    leadMs: { value: null },
+    rounds: { value: null },
+    usd: { value: null },
+    retry: { value: null },
+  });
+});
+
+test('shared sessions, incomplete prices and truncated review history affect only covered measures', () => {
+  const data = input();
+  data.land(1, 2, { owner: a });
+  data.land(2, 3, { closes: [5] });
+  expect(analyticsSnapshot(data).landings.map((row) => row.usd)).toEqual([
+    null,
+    null,
+  ]);
+  const single = input();
+  single.land(1, 2, { owner: a });
+  single.reviews.push({ ...review('one', 'reviewer', 1), cost: undefined });
+  expect(analyticsSnapshot(single).landings[0]).toMatchObject({
+    leadMs: 6 * hour,
+    rounds: 1,
+    usd: null,
+  });
+  single.reviews.length = 0;
+  Object.assign(single.book.finished[a]!, { unpricedRequests: 1 });
+  expect(analyticsSnapshot(single).landings[0]!.usd).toBeNull();
+  expect(
+    analyticsSnapshot({ ...single, reviewsFrom: at(0) }).landings[0]!.rounds,
+  ).toBeNull();
+});
+
+test('check cohorts use the first completion and follow reruns past the window through the snapshot', () => {
+  const data = input();
+  function observe(
+    head: string,
+    time: number,
+    result: string,
+    run: number,
+    workflow = 'build',
+  ) {
+    const ciChecks = completedChecks(head, [
+      {
+        name: 'test',
+        workflowName: workflow,
+        workflowRunId: run,
+        completedAt: at(time),
+        conclusion: result,
+        databaseId: run + 100,
+      },
+    ]);
+    data.events.push({
+      text: JSON.stringify({
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:7',
+        ts: at(time),
+        fields: { ciChecks },
+      }),
+    });
+  }
+  observe('old', -1, 'FAILURE', 1);
+  observe('old', 1, 'SUCCESS', 2);
+  observe('a', 0, 'FAILURE', 3);
+  observe('a', 1, 'FAILURE', 4);
+  observe('a', 169, 'SUCCESS', 5);
+  observe('a', 169, 'SUCCESS', 5);
+  observe('b', 1, 'FAILURE', 6);
+  observe('c', 2, 'SUCCESS', 7);
+  observe('b', 3, 'SUCCESS', 8, 'another');
+  observe('b', 183, 'SUCCESS', 9);
+  observe('d', 168, 'SUCCESS', 10);
+  const result = analytics([analyticsSnapshot(data)], window);
+  expect(result.retry).toMatchObject({ count: 1, total: 4, value: 0.25 });
+  expect(result.checks[0]).toMatchObject({
+    project: 'one',
+    repo,
+    number: 7,
+    first: { url: 'https://github.com/org/one/actions/runs/3/job/103' },
+    retry: { url: 'https://github.com/org/one/actions/runs/5/job/105' },
+  });
+});
+
+test('the combined median uses all landings, with project-scoped drill downs for equal PR numbers', () => {
+  const first = input();
+  first.land(1, 0, { owner: a });
+  const second = input();
+  second.land(1, 6, { owner: a });
+  const one = analyticsSnapshot(first);
+  const two = analyticsSnapshot({ ...second, project: 'two', repo: 'org/two' });
+  const row = two.landings[0]!;
+  two.landings.push(
+    { ...row, number: 2, leadMs: 12 * hour },
+    { ...row, number: 3, leadMs: 14 * hour },
+  );
+  const combined = analytics([one, two], window);
+  expect(combined.leadMs.value).toBe(11 * hour);
+  expect(combined.projects).toHaveLength(2);
+  expect(combined.models[0]).toMatchObject({
+    landed: 4,
+    leadMs: { count: 4, value: 11 * hour },
+  });
+  expect(
+    analytics([one, two], { ...window, project: 'one' }).leadMs.value,
+  ).toBe(4 * hour);
+});
+
+test('a retained claim supplies lead time when its cost expired and ambiguous references supply no builder', () => {
+  const data = input();
+  data.land(1, 2, { owner: 'dddddddd' });
+  data.claims.push({ issue: '9', by: 'backend-a:dddddddd', at: at(-6) });
+  data.book.finished[b]!.issue = '6';
+  data.land(2, 2, { closes: [5, 6] });
+  const snapshot = analyticsSnapshot(data);
+  expect(snapshot.landings).toMatchObject([
+    { leadMs: 8 * hour, usd: null, model: 'unknown' },
+    { leadMs: null, usd: null, model: 'unknown' },
+  ]);
+});
+
+test('a requested gate with no session contributes a round and zero dollars', () => {
+  const data = input();
+  data.land(1, 2, { owner: a });
+  data.reviews.push({
+    ...review('failed', 'unused', 1),
+    agent: undefined,
+    cost: undefined,
+    unstarted: 'start-failed',
+    status: 'failed',
+  });
+  const snapshot = analyticsSnapshot(data);
+  expect(analytics([snapshot, snapshot], window)).toMatchObject({
+    landed: 1,
+    rounds: { value: 1 },
+    usd: { value: 6 },
+  });
+});

@@ -615,6 +615,34 @@ const FAILED_STATES = new Set([
   'ERROR',
 ]);
 
+export function completedChecks(head: string, items: RollupItem[]) {
+  const jobs = items.flatMap(
+    ({
+      name,
+      workflowName,
+      workflowRunId,
+      completedAt,
+      conclusion,
+      databaseId,
+      workflowId,
+    }) =>
+      name && workflowName && workflowRunId && completedAt && conclusion
+        ? [
+            {
+              job: name,
+              workflow: workflowName,
+              run: workflowRunId,
+              at: completedAt,
+              result: conclusion,
+              id: databaseId,
+              workflowId,
+            },
+          ]
+        : [],
+  );
+  return { head, jobs };
+}
+
 /** The checks' overall state: any failure, else anything unfinished, else success. */
 export function ciOf(rollup: RollupItem[] | null): Facts['ci'] {
   if (!rollup?.length) return undefined;
@@ -1694,6 +1722,16 @@ function collectGithub(
             ? (matching?.mergeable ?? 'UNKNOWN')
             : (subject?.fields.mergeable ?? 'UNKNOWN'),
         github_open: true,
+        // Preserve observed completions before a rerun replaces the rollup.
+        // Keep the head with the jobs: a fields-only event can omit sha.
+        ...(matching
+          ? {
+              ciChecks: completedChecks(
+                pull.headRefOid,
+                matching.attempts ?? matching.items,
+              ),
+            }
+          : {}),
         merged: null,
         landed_at: null,
         not_a_pr: null,

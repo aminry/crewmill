@@ -118,7 +118,8 @@ export function coveredFrom(book: Pick<CostBook, 'finished'>): string | null {
 }
 
 const minute = (iso: string) => `${iso.slice(0, 16).replace('T', ' ')}`;
-const short = (id: string) => id.replace(/-/g, '').slice(0, 8).toLowerCase();
+export const shortSession = (id: string) =>
+  id.replace(/-/g, '').slice(0, 8).toLowerCase();
 function isTime(value: unknown): value is string {
   return typeof value === 'string' && Number.isFinite(Date.parse(value));
 }
@@ -148,7 +149,7 @@ export function claimsFromLog(lines: readonly { text: string }[]): Claim[] {
 }
 
 /** The pull request subjects of the product repository, by number. */
-function productPulls(state: FactoryState): Map<number, SubjectState> {
+export function productPulls(state: FactoryState): Map<number, SubjectState> {
   const pulls = new Map<number, SubjectState>();
   for (const [key, subject] of Object.entries(state.subjects)) {
     const number = /^pr:([1-9]\d*)$/.exec(key)?.[1];
@@ -161,20 +162,20 @@ const listed = (list: unknown, issue: string) =>
   Array.isArray(list) && list.map(String).includes(issue);
 
 /** When a pull request landed, or undefined when it has not. */
-function landedAt(pull: SubjectState | undefined): string | undefined {
+export function landedAt(pull: SubjectState | undefined): string | undefined {
   if (pull?.state !== 'landed') return undefined;
   const at = isTime(pull.fields.landed_at) ? pull.fields.landed_at : pull.since;
   return isTime(at) ? at : undefined;
 }
 
 /** The first claim of the issue by one of the sessions, or null. */
-function firstClaim(
+export function firstClaim(
   issue: string | null,
   sessions: readonly string[],
   claims: readonly Claim[],
 ): string | null {
   if (!issue) return null;
-  const ids = new Set(sessions.map(short));
+  const ids = new Set(sessions.map(shortSession));
   return (
     claims
       .filter(
@@ -272,7 +273,7 @@ function coveredMs(intervals: [number, number][]): number {
 }
 
 /** A review row's round: its recorded verdict number, else its place among its gate's started sessions. */
-function roundOf(row: ReviewRequest, started: readonly ReviewRequest[]) {
+export function roundOf(row: ReviewRequest, started: readonly ReviewRequest[]) {
   if (typeof row.round === 'number' && row.round >= 1) return row.round;
   const same = started
     .filter(
@@ -301,11 +302,11 @@ function taskRow(
   let builder = 0;
   for (const [id, one] of sessions) {
     if (one.cost === null || !Number.isFinite(one.cost))
-      missing.push(`builder session ${short(id)} has no cost recorded`);
+      missing.push(`builder session ${shortSession(id)} has no cost recorded`);
     else builder += one.cost;
     if (one.unpricedRequests)
       missing.push(
-        `builder session ${short(id)} has ${one.unpricedRequests} unpriced request${one.unpricedRequests === 1 ? '' : 's'}`,
+        `builder session ${shortSession(id)} has ${one.unpricedRequests} unpriced request${one.unpricedRequests === 1 ? '' : 's'}`,
       );
   }
   const numbers = new Set(pulls);
@@ -406,6 +407,44 @@ function taskRow(
   };
 }
 
+/** Finished sessions grouped by task, with the earliest linked start. */
+export function taskGroups(
+  book: Pick<CostBook, 'finished'>,
+  claims: readonly Claim[],
+) {
+  const groups = new Map<
+    string,
+    {
+      issue: string | null;
+      sessions: string[];
+      costs: [string, TaskCost][];
+      /** When it started: its first session's start or claim, whichever is earlier. */
+      start: number;
+    }
+  >();
+  for (const [id, one] of Object.entries(book.finished)) {
+    const key = one.issue ? `issue:${one.issue}` : `session:${id}`;
+    const group = groups.get(key) ?? {
+      issue: one.issue,
+      sessions: [],
+      costs: [],
+      start: Infinity,
+    };
+    group.sessions.push(id);
+    group.costs.push([id, one]);
+    group.start = Math.min(
+      group.start,
+      Date.parse(one.at) - (one.elapsedMs ?? 0),
+    );
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    const claimed = firstClaim(group.issue, group.sessions, claims);
+    if (claimed) group.start = Math.min(group.start, Date.parse(claimed));
+  }
+  return groups;
+}
+
 /** Each task that finished in the `days` before `now`, most known dollars first. */
 export function taskCosts(inputs: {
   book: Pick<CostBook, 'finished'>;
@@ -449,39 +488,10 @@ export function taskCosts(inputs: {
   }
   const until = now.getTime();
   const from = until - days * DAY_MS;
-  const groups = new Map<
-    string,
-    {
-      issue: string | null;
-      sessions: string[];
-      costs: [string, TaskCost][];
-      /** When it started: its first session's start or claim, whichever is earlier. */
-      start: number;
-    }
-  >();
-  for (const [id, one] of Object.entries(book.finished)) {
-    const key = one.issue ? `issue:${one.issue}` : `session:${id}`;
-    const group = groups.get(key) ?? {
-      issue: one.issue,
-      sessions: [],
-      costs: [],
-      start: Infinity,
-    };
-    group.sessions.push(id);
-    group.costs.push([id, one]);
-    group.start = Math.min(
-      group.start,
-      Date.parse(one.at) - (one.elapsedMs ?? 0),
-    );
-    groups.set(key, group);
-  }
-  for (const group of groups.values()) {
-    const claimed = firstClaim(group.issue, group.sessions, claims);
-    if (claimed) group.start = Math.min(group.start, Date.parse(claimed));
-  }
+  const groups = taskGroups(book, claims);
   const pulls = assignPulls(groups, state);
   const covered = coveredFrom(book);
-  const recorded = new Set(Object.keys(book.finished).map(short));
+  const recorded = new Set(Object.keys(book.finished).map(shortSession));
   const products = [...productPulls(state).values()];
   /**
    * A claim of the issue, before the task's first known session and before
@@ -571,7 +581,7 @@ const percent = (part: number, whole: number) =>
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 const taskName = (task: TaskRow) =>
-  task.issue ? `#${task.issue}` : `session ${short(task.sessions[0]!)}`;
+  task.issue ? `#${task.issue}` : `session ${shortSession(task.sessions[0]!)}`;
 
 const reviewCell = (task: TaskRow) => {
   if (!task.reviews.length) return task.pulls.length ? 'none' : '-';
