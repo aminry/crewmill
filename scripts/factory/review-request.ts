@@ -1529,11 +1529,6 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     // still ask, and is told what the head waits on. It comes after the round
     // cap: a refusal past the limit is final and needs no collected state.
     const checksRefusal = (): string | undefined => {
-      // A round that policy already forbids stays refused for that reason,
-      // even while GitHub computes the merge. Check every eligible gate before
-      // it can enter either the session queue or the legacy path.
-      const merge = mergeRefusal(pull);
-      if (merge) return `crewmill review: ${merge}`;
       const checkRequest =
         deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
       if (checkRequest && repo === PRODUCT_REPO) {
@@ -1623,13 +1618,15 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         ? `${refusal} The lead's grant of a ${gate.toUpperCase()} round at ${head} is for the pull request's owner session, which this session is not.`
         : refusal;
     };
+    const merge = mergeRefusal(pull);
+    const mergeWait = merge ? `crewmill review: ${merge}` : undefined;
     if (!enabled) {
       const refusal = gateCapped(reviewer!);
       if (refusal) {
         deps.err(refusal);
         return 1;
       }
-      const waiting = checksRefusal();
+      const waiting = checksRefusal() ?? mergeWait;
       if (waiting) {
         deps.err(waiting);
         return 1;
@@ -1688,13 +1685,13 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         return 1;
       }
     }
+    const priorApproval = reviewer ? carried.get(reviewer) : undefined;
     // The gate named is asked unless its approval is carried to this head,
     // which `--again` overrides, as does a lost re-review asked again; the
     // others only while they owe.
     if (reviewer) {
-      const from = carried.get(reviewer);
       if (
-        from !== undefined &&
+        priorApproval !== undefined &&
         reason === undefined &&
         lostRereviewReason(
           readAllReviews(deps.paths, { pulls: { repo, from: number } }),
@@ -1710,16 +1707,32 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         // Name the plain form first: it asks only the gates that still owe,
         // which is the next step when another gate owes.
         deps.err(
-          `crewmill review: ${reviewer.toUpperCase()} approval is already carried to ${head} from ${from}, so a review would be paid for twice. Check \`crewmill status\` or the Review gates check. To ask only the gates that still owe a verdict on this head, run \`crewmill review '${repo}#${number}' --head ${head}\` without --as; to ask ${reviewer.toUpperCase()} anyway, repeat the command with --again '<why the carried approval is not enough>'.`,
+          `crewmill review: ${reviewer.toUpperCase()} approval is already carried to ${head} from ${priorApproval}, so a review would be paid for twice. Check \`crewmill status\` or the Review gates check. To ask only the gates that still owe a verdict on this head, run \`crewmill review '${repo}#${number}' --head ${head}\` without --as; to ask ${reviewer.toUpperCase()} anyway, repeat the command with --again '<why the carried approval is not enough>'.`,
         );
         return 1;
       }
+    }
+
+    // Report a final policy refusal once. A wait for another gate is a status
+    // for the remaining gates only, never a second refusal of a capped gate.
+    if (toAsk.length && mergeWait) {
+      for (const reason of capped.values()) deps.err(reason);
+      if (capped.size) {
+        const gates = toAsk.map((gate) => gate.toUpperCase()).join(', ');
+        const detail = `crewmill review: ${gates}: ${merge}`;
+        if (pull.mergeable === false) deps.err(detail);
+        else deps.out(detail);
+      } else deps.err(mergeWait);
+      return 1;
+    }
+
+    if (reviewer) {
       const row = enqueueReview(
         deps.paths,
         review(reviewer, reason),
         deps.now(),
         true,
-        from !== undefined,
+        priorApproval !== undefined,
         deps.lockOptions,
       );
       if (!row) return noPrevious(deps);

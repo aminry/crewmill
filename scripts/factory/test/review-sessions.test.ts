@@ -3437,6 +3437,88 @@ describe("the lead's grant of an extra round (issue 264)", () => {
     return { f, grant, g5At, out, err, rows };
   };
 
+  test.each([
+    [true, 'clean'],
+    [null, 'unknown'],
+    [false, 'conflict'],
+  ] as const)(
+    'only the eligible G6 gate sees the %s merge answer beside capped G5',
+    (mergeable, label) => {
+      const { f, rows } = capped();
+      f.controls.changed = ['scripts/factory/send.ts'];
+      f.controls.session = OWNER;
+      f.controls.selfCheck = (head) => filledSelfCheck(head);
+      f.controls.mergeable = mergeable;
+      f.warnings.length = 0;
+      f.printed.length = 0;
+      const request = () => f.request([`${FACTORY.repo}#42`, '--head', THIRD]);
+      expect(request()).toBe(1);
+      const cap = expect.stringContaining('G5 asked for changes again');
+      const messages = [...f.warnings, ...f.printed];
+      expect(f.warnings.filter((text) => text.includes('grant-round'))).toEqual(
+        [cap],
+      );
+      expect(
+        messages.filter(
+          (text) =>
+            text.includes('mergeability') || text.includes('Merge the base'),
+        ),
+      ).toEqual(
+        label === 'clean'
+          ? []
+          : [
+              expect.stringContaining(
+                label === 'unknown'
+                  ? 'G6: GitHub has not determined mergeability'
+                  : 'G6: This head conflicts with the base',
+              ),
+            ],
+      );
+      expect(rows(THIRD).map((row) => row.reviewer)).toEqual(
+        mergeable === true ? ['g6'] : [],
+      );
+      if (mergeable === null) {
+        expect(f.warnings).toEqual([cap]);
+        f.controls.mergeable = true;
+        expect(request()).toBe(1);
+        expect(rows(THIRD).map((row) => row.reviewer)).toEqual(['g6']);
+      }
+    },
+  );
+
+  test('a waiting review spends no grant and an identical retry on a clean head spends just one', () => {
+    const { f, rows, grant, g5At } = capped();
+    expect(grant(g5At(THIRD))).toBe(0);
+    f.controls.session = OWNER;
+    const ask = () => f.ask(FACTORY.repo, 42, 'g5', false, THIRD);
+    f.controls.mergeable = null;
+    expect(ask()).toBe(1);
+    expect(rows(THIRD)).toEqual([]);
+    expect(readRoundGrants(f.paths)[0]?.spent).toBeUndefined();
+    f.controls.mergeable = true;
+    expect(ask()).toBe(0);
+    expect(rows(THIRD)).toHaveLength(1);
+    expect(readRoundGrants(f.paths)[0]?.spent).toBeDefined();
+  });
+
+  test.each([false, null])(
+    'the missing Self-check is reported before mergeability %s',
+    (mergeable) => {
+      const { f, rows } = capped();
+      f.controls.changed = ['scripts/factory/send.ts'];
+      f.controls.mergeable = mergeable;
+      f.controls.selfCheck = () => '';
+      f.warnings.length = 0;
+      f.printed.length = 0;
+      expect(f.request([`${FACTORY.repo}#42`, '--head', THIRD])).toBe(1);
+      expect(f.warnings).toEqual([
+        expect.stringContaining('self-check for this head'),
+      ]);
+      expect(f.printed).toEqual([]);
+      expect(rows(THIRD)).toEqual([]);
+    },
+  );
+
   test('an already capped gate reports the round limit even while mergeability is pending', () => {
     const { f, rows } = capped();
     f.controls.mergeable = null;
