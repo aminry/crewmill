@@ -51,7 +51,7 @@ vi.mock('node:child_process', async (importOriginal) => {
   };
 });
 
-test('the dry command reports project age and records only completed passes', async () => {
+test.each(['dry', 'on'])('sweep %s reports completed passes', async (mode) => {
   const t = setup();
   const root = join(t.base, 'installation');
   const checkout = join(root, 'product');
@@ -73,7 +73,7 @@ test('the dry command reports project age and records only completed passes', as
   vi.stubEnv('FACTORY_INSTALLATION_HOME', root);
   vi.stubEnv('FACTORY_PROGRAM_DIR', t.program);
   vi.stubEnv('FACTORY_SCRATCH', t.root);
-  vi.stubEnv('FACTORY_SWEEP', 'dry');
+  vi.stubEnv('FACTORY_SWEEP', mode);
   vi.useFakeTimers({ toFake: ['Date'] });
   try {
     vi.setSystemTime(t.world.now);
@@ -85,6 +85,17 @@ test('the dry command reports project age and records only completed passes', as
     expect(output.mock.calls.flat().join('')).toContain('kept 1: ' + reason);
     const recorded = readFileSync(history, 'utf8');
     expect(JSON.parse(recorded)).toMatchObject([{ kept: { [reason]: 1 } }]);
+    if (mode === 'on') {
+      expect(existsSync(listed)).toBe(true);
+      vi.setSystemTime(t.world.now + 24 * HOUR);
+      expect(await sweepCommand.run([])).toBe(0);
+      expect(existsSync(listed)).toBe(false);
+      expect(JSON.parse(readFileSync(history, 'utf8'))).toMatchObject([
+        { folders: 0 },
+        { folders: 1 },
+      ]);
+      return;
+    }
     // A completed rotation that detects reuse still belongs in the report.
     t.world.open.push(join(listed, 'a'));
     vi.setSystemTime(t.world.now + 24 * HOUR);
