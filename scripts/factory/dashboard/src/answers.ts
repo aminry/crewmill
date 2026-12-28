@@ -341,14 +341,28 @@ export class Answers implements AnswerRoutes {
         'Owner passkeys could not be verified from origin/main.',
       );
 
-    if (
-      /^goal-\d+-[a-f0-9]{12}$/.test(ask) &&
-      !this.currentGoal?.(ask, pending.payload.question)
-    )
-      return fail(
-        409,
-        'Design changed or unavailable. Reload the goal and review its head.',
+    // Only an authenticated owner can start project reads. Keep them outside
+    // the log lock, then bind the answer to the still-open instance inside it.
+    if (/^goal-\d+-[a-f0-9]{12}$/.test(ask)) {
+      const verified = verifyPasskeyAssertion(
+        assertion,
+        pending.payload,
+        loaded.keys,
+        {
+          expectedOrigin: this.origin,
+          expectedRpId: this.rpId,
+        },
       );
+      if (!verified.ok) return fail(403, verified.reason);
+      const current = this.currentGoal?.(ask, pending.payload.question);
+      if (this.now() > pending.expiresAtMs)
+        return fail(410, 'Challenge expired.');
+      if (!current)
+        return fail(
+          409,
+          'Design changed or unavailable. Reload the goal and review its head.',
+        );
+    }
     let refusalStatus = 403;
     let verifiedDevice = '';
     let resolved: SubjectState | undefined;

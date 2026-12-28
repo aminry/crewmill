@@ -860,6 +860,12 @@ test('the lead receives the signed revision at the checked head exactly once', (
     original.slice(0, 8) +
     ', and file its 1 task?';
   expect(currentGoalAsk(deps, slug, question)).toBe(true);
+  expect(
+    currentGoalAsk(deps, slug, question.replace('1 task?', '2 tasks?')),
+  ).toBe(false);
+  expect(
+    currentGoalAsk(deps, slug, question.replace('as planned', 'as discussed')),
+  ).toBe(false);
   const moved = sign();
   head = 'b'.repeat(40);
   expect(chat.submit(moved).status).toBe(409);

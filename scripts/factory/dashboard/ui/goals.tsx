@@ -6,6 +6,7 @@ import type { IssueHistory, ViewData, PageConfig } from './data.ts';
 import { AskCardView } from './inbox.tsx';
 import {
   withProject,
+  projectQuery,
   postJson,
   requestAssertion,
   refreshViews,
@@ -737,7 +738,10 @@ export function GoalsPage({
           <a
             href={
               config.tailnetOrigin
-                ? config.tailnetOrigin + location.search + '#plan/goals'
+                ? config.tailnetOrigin +
+                  '/' +
+                  projectQuery(config) +
+                  '#plan/goals'
                 : undefined
             }
           >

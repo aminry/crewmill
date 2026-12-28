@@ -311,7 +311,7 @@ export function goalRequest(
 /** Check the lead's standard approval question again after the passkey prompt. */
 export function currentGoalAsk(deps: GoalDeps, slug: string, question: string) {
   const match =
-    /^Approve goal #(\d+) .* in pull request #(\d+) at ([a-f0-9]{8}), and file its \d+ tasks?\?$/.exec(
+    /^Approve goal #(\d+) ".*" as planned in pull request #(\d+) at ([a-f0-9]{8}), and file its (\d+) tasks?\?$/.exec(
       question,
     );
   if (!match || !issueNumber(match[1]) || !issueNumber(match[2])) return false;
@@ -326,6 +326,7 @@ export function currentGoalAsk(deps: GoalDeps, slug: string, question: string) {
     );
     return (
       !designProblem(design, goal) &&
+      design.check?.tasks.length === Number(match[4]) &&
       design.head.startsWith(match[3]!) &&
       approvalAskSlug(goal, design.head) === slug
     );

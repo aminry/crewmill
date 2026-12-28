@@ -1,3 +1,4 @@
+import { projectQuery } from './api.ts';
 /**
  * The dashboard's shell: the bar with the views, the project, the command
  * palette, the theme, phone alerts, passkeys and the lead chat; the open view;
@@ -83,11 +84,6 @@ export function parseLocation(path: string, hash: string) {
       : ('inbox' as Route),
   };
 }
-
-const projectQuery = (config: PageConfig) =>
-  config.project === undefined
-    ? ''
-    : `?project=${encodeURIComponent(config.project)}`;
 
 /** A view's address on this page. */
 export const hrefOf = (route: Route, config: PageConfig) =>
