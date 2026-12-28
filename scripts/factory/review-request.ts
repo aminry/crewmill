@@ -30,7 +30,12 @@ import {
   TASK_PROJECT,
 } from './project.ts';
 import type { CheckRequestSettings } from './project-types.ts';
-import { checksWait } from './check-request.ts';
+import { batchRollups, rateProblem } from './github-reads.ts';
+import {
+  checksWait,
+  requestedChecksOf,
+  checkRequestFacts,
+} from './check-request.ts';
 import { DEFAULT_MAX_REVIEWS_PER_ROLE } from './project-operations.ts';
 import {
   checklistText,
@@ -1306,7 +1311,22 @@ export const REVIEW_QUEUE_BUSY =
 export const REVIEW_REQUEST_FAILED =
   'crewmill review: could not read the pull request or record the request';
 
+function liveReviewChecks(run: Runner, number: number) {
+  try {
+    if (rateProblem(run)) return null;
+    return batchRollups(run, [number], {
+      singlePage: true,
+      includeRequestSuites: true,
+    }).get(number);
+  } catch {
+    // A failed refresh leaves the collected decision in force.
+    return null;
+  }
+}
+
 interface RequestDeps {
+  /** The watch retries with the next collection. */
+  automatic?: boolean;
   paths: Paths;
   run: Runner;
   now: () => Date;
@@ -1577,12 +1597,61 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       const checkRequest =
         deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
       if (checkRequest && repo === PRODUCT_REPO) {
-        const subject = current(deps.paths).subjects[`pr:${number}`];
-        const wait = !subject
-          ? 'unseen'
-          : subject.sha !== head
+        const state = current(deps.paths);
+        const subject = state.subjects[`pr:${number}`];
+        const now = deps.now().getTime();
+        let wait =
+          !subject || subject.sha !== head
             ? 'unseen'
-            : checksWait(subject, deps.now().getTime(), checkRequest);
+            : checksWait(subject, now, checkRequest);
+        let detail = '';
+        if (
+          subject &&
+          !deps.automatic &&
+          (wait === 'failed' || wait === 'running' || wait === 'missing')
+        ) {
+          const live = liveReviewChecks(deps.run, number);
+          if (live?.head && live.head !== head)
+            return 'crewmill review: the requested head has moved';
+          if (live?.head === head) {
+            const askedAt = subject.fields.checks_requested_at;
+            const evidence =
+              typeof askedAt === 'string'
+                ? { askedAt, suites: live.requestSuites ?? null }
+                : undefined;
+            const facts = checkRequestFacts(live.items, checkRequest, evidence);
+            const fields = {
+              ...subject.fields,
+              requestedChecks: facts.requestedChecks,
+              requiredChecksMissing: facts.requiredChecksMissing ?? null,
+            };
+            wait = checksWait({ ...subject, fields }, now, checkRequest);
+            const jobs = evidence
+              ? live.items.map((item) => ({ ...item, runStatus: undefined }))
+              : live.items;
+            const blocked = new Map<string, string>();
+            for (const name of checkRequest.checks) {
+              const result = requestedChecksOf(jobs, {
+                ...checkRequest,
+                checks: [name],
+              });
+              if (result !== 'success') blocked.set(name, result);
+            }
+            for (const name of facts.requiredChecksMissing ?? [])
+              if (!blocked.has(name)) blocked.set(name, 'absent');
+            if (blocked.size)
+              detail =
+                ' (' +
+                [...blocked]
+                  .map(([name, result]) => name + ': ' + result)
+                  .join(', ') +
+                ')';
+          } else {
+            const github = state.collectors.github;
+            const at = github?.ok ? github.ts : subject.updated;
+            detail = ` (live checks unavailable, based on facts collected at ${at})`;
+          }
+        }
         const why =
           wait === 'unseen'
             ? `the factory has not collected ${head} yet; ask again in a few minutes`
@@ -1597,9 +1666,11 @@ export function requestReview(args: string[], deps: RequestDeps): number {
                     : wait === 'missing'
                       ? `required checks missing on head ${head}: rerun them, or run crewmill-task request-checks pr:${number} again`
                       : null;
-        if (why && !deps.lead) return `crewmill review: ${why}`;
+        if (why && !deps.lead) return `crewmill review: ${why}${detail}`;
         if (why)
-          deps.err(`crewmill review: asking as the lead, although ${why}`);
+          deps.err(
+            `crewmill review: asking as the lead, although ${why}${detail}`,
+          );
       }
       return undefined;
     };
