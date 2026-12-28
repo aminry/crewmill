@@ -376,6 +376,7 @@ export interface RoutingSettings {
  * what the factory reads, whatever the file left out.
  */
 export interface ProjectFile {
+  scratchSweep?: { patterns: string[]; minAgeHours: number };
   version: 1;
   /** How the project is run; it picks the default review policy. Absent: `custom`. */
   preset?: Preset;
@@ -632,6 +633,7 @@ export interface ProjectFile {
     maxCpuLoadPct?: number;
     maxMemoryUsedPct?: number;
     minFreeDiskPct?: number;
+    sweepFreeDiskPct?: number;
     maxBuilderSessions: number;
     /** @deprecated Use the headroom-based admission policy. */
     maxBuilderSessionsWithoutAccount?: { account: string; limit: number };
@@ -700,6 +702,7 @@ export interface ProjectFile {
     repairs?: WatchRepairMode;
   };
   ops: {
+    runtimeSchedules?: Record<string, number>;
     scheduled: ScheduledHook[];
     watchProbes: WatchProbe[];
     operatorCommands?: Record<string, string>;

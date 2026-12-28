@@ -322,7 +322,15 @@ describe('Paseo argument lists match today’s CLI calls', () => {
         return ok([{ projectId: 'prj_abc123', path: inside }]);
       }
       if (args[0] === 'schedule') {
-        return ok([{ status: 'active', target: `agent:${SESSION_ID}` }]);
+        return ok([
+          {
+            id: 'hourly',
+            name: 'checks',
+            lastRunAt: '2026-12-01T00:00:00Z',
+            status: 'active',
+            target: `agent:${SESSION_ID}`,
+          },
+        ]);
       }
       return { code: 1, stdout: '', stderr: 'unexpected' };
     };
@@ -395,7 +403,13 @@ describe('Paseo argument lists match today’s CLI calls', () => {
 
     expect(rt.projects()).toEqual([{ projectId: 'prj_abc123', path: inside }]);
     expect(rt.schedules()).toEqual([
-      { status: 'active', target: `agent:${SESSION_ID}` },
+      {
+        id: 'hourly',
+        name: 'checks',
+        lastRunAt: '2026-12-01T00:00:00Z',
+        status: 'active',
+        target: `agent:${SESSION_ID}`,
+      },
     ]);
 
     expect(recorded).toEqual([

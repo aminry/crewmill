@@ -25,7 +25,11 @@ import {
 const cli = join(import.meta.dirname, '..', 'factory.ts');
 
 /** A project whose push, hardware and own probes, `gh` and `launchctl` note each call. */
-function factory(freeTenths?: number, production = false) {
+function factory(
+  freeTenths?: number,
+  production = false,
+  runtimeSchedules?: Record<string, number>,
+) {
   const home = testTempDir('watch-only-probes-');
   const preload: string[] = [];
   if (freeTenths !== undefined) {
@@ -42,7 +46,11 @@ fs.statfsSync = () => ({ bavail: ${freeTenths}, blocks: 1000 });
   const config = parse(defaultProjectYaml()) as {
     factoryJobPrefix: string;
     product: { health?: Record<string, string> };
-    ops: { scheduled: unknown[]; watchProbes: unknown[] };
+    ops: {
+      runtimeSchedules?: Record<string, number>;
+      scheduled: unknown[];
+      watchProbes: unknown[];
+    };
   };
   const logs = {
     push: join(home, 'push-calls'),
@@ -53,6 +61,7 @@ fs.statfsSync = () => ({ bavail: ${freeTenths}, blocks: 1000 });
   };
   const ghMode = join(home, 'gh-mode');
   config.ops = {
+    ...(runtimeSchedules ? { runtimeSchedules } : {}),
     scheduled: [],
     watchProbes: [
       {
@@ -98,6 +107,14 @@ console.log(JSON.stringify({ reachability: [], externalAnswered: true, staging: 
   writeFileSync(join(agents, `${config.factoryJobPrefix}collect.plist`), '');
   const bin = join(home, 'bin');
   mkdirSync(bin);
+  standIn(
+    join(bin, 'paseo'),
+    `#!${process.execPath}
+if (process.argv.slice(2).join(' ') !== 'schedule ls --all --json') process.exit(1);
+if (require('node:fs').existsSync(${JSON.stringify(join(home, 'missing-runtime'))})) process.exit(2);
+console.log(JSON.stringify([{name:'checks', status:'completed',lastRunAt:'2025-01-01T00:00:00Z'}]));
+`,
+  );
   // The REST limit is under the alert share; any other read is refused.
   const reset = Math.floor(Date.parse('2026-12-25T14:05:00Z') / 1000);
   standIn(
@@ -131,6 +148,7 @@ process.exit(1);
       Object.entries(logs).map(([name, file]) => [name, read(file)]),
     ) as Record<keyof typeof logs, string[]>;
   return {
+    home,
     healthUrls: Object.values(config.product.health ?? {}).map(
       (url) => `https://${new URL(url).hostname}/api/health`,
     ),
@@ -162,6 +180,70 @@ process.exit(1);
     },
   };
 }
+
+test('the notifying watch retains the disk receipt while waiting and clears it only on recovery', () => {
+  const f = factory(90, true);
+  const sent = join(f.home, 'watch-notified.json');
+  const key = 'disk-low factory:disk floor-5%';
+  const before = { [key]: new Date().toISOString() };
+  writeFileSync(sent, JSON.stringify(before));
+  const watch = () => f.watch('--all', '--only', 'disk-low', '--notify');
+  const pending = watch();
+  expect(pending.status, pending.stderr).toBe(0);
+  expect(existsSync(join(f.home, 'disk-low-since'))).toBe(true);
+  expect(JSON.parse(readFileSync(sent, 'utf8'))).toEqual(before);
+  writeFileSync(
+    join(f.home, 'disk.mjs'),
+    "import fs from 'node:fs';fs.statfsSync=()=>({bavail:110,blocks:1000});",
+  );
+  const healthy = watch();
+  expect(healthy.status, healthy.stderr).toBe(0);
+  expect(existsSync(join(f.home, 'disk-low-since'))).toBe(false);
+  expect(JSON.parse(readFileSync(sent, 'utf8'))).not.toHaveProperty(key);
+});
+
+test('a reviewed schedule reaches the runtime through the watch command', () => {
+  const f = factory(undefined, false, { checks: 120 });
+  const result = f.watch('--push', '--only', 'schedule-missing');
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain('schedule:checks stale');
+  expect(result.stdout).toContain('2025-01-01T00:00:00.000Z');
+  expect(result.calls.launchctl).toEqual([]);
+});
+
+test('a failed schedule list and a corrupt sweep leave other probes and prior send marks intact', () => {
+  const f = factory(undefined, false, { checks: 120 });
+  const receipts = join(f.home, 'watch-notified.json');
+  const state = join(f.home, 'watch-schedules.json');
+  const sent = {
+    'schedule-missing schedule:checks stale': new Date().toISOString(),
+    'disk-falling factory:disk falling': new Date().toISOString(),
+    'sweep-week factory:sweeps 1': new Date().toISOString(),
+  };
+  writeFileSync(receipts, JSON.stringify(sent));
+  writeFileSync(state, '[]');
+  writeFileSync(join(f.home, 'missing-runtime'), '');
+  writeFileSync(join(f.home, 'scratch-passes.json'), '[null]');
+  const result = f.watch(
+    '--push',
+    '--only',
+    'schedule-missing,disk-falling,sweep-week,job-failing',
+    '--notify',
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stderr).toContain('could not check runtime schedules');
+  expect(result.stderr).toContain('could not read sweep reports');
+  const history = f.watch('--push', '--only', 'watch-history-unreadable');
+  expect(history.stdout).toContain('watch-history-unreadable factory:sweeps');
+  expect(history.stdout).not.toContain('factory:schedules');
+  writeFileSync(state, '{');
+  expect(
+    f.watch('--push', '--only', 'watch-history-unreadable').stdout,
+  ).toContain('watch-history-unreadable factory:schedules');
+  expect(result.calls.launchctl.length).toBeGreaterThan(0);
+  expect(readFileSync(state, 'utf8')).toEqual('{');
+  expect(JSON.parse(readFileSync(receipts, 'utf8'))).toMatchObject(sent);
+});
 
 const QUOTA_LINE = 'ACTION quota-low quota:github-rest resets-1405Z 10';
 

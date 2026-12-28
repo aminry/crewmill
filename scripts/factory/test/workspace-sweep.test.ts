@@ -1,3 +1,4 @@
+import { pressurePass } from '../disk-sweep.ts';
 import {
   changeWorktreeLock,
   DAY,
@@ -20,6 +21,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { sweepReport, sweepLines } from '../sweep-report.ts';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import type { Roster } from '../product.ts';
@@ -480,6 +482,60 @@ describe('helpers', () => {
       },
     ]);
   });
+});
+
+test('an early daily inspection keeps the original dry day and does not stop or archive anything', () => {
+  const f = makeFixture();
+  const worktree = addPaseoWorktree(f, 'dry-day');
+  addFinished(f, 'wks_first', worktree.path);
+  const second = addPaseoWorktree(f, 'dry-server');
+  addFinished(f, 'wks_server', second.path);
+  strayServer(f, second.path);
+  expect(workspaceSweep(f.deps())).toBe('dry');
+  const first = readState(f);
+  expect(first.listedWorkspaces).toHaveProperty('wks_first');
+  expect(Object.keys(first.listedStops as object)).toHaveLength(2);
+  f.advance(3600000);
+  expect(workspaceSweep(f.deps({ early: true }))).toBe('dry');
+  expect(readState(f).armed).not.toBe(true);
+  expect(readState(f).listedAt).toBe(first.listedAt);
+  expect(readState(f).listedWorkspaces).toEqual(first.listedWorkspaces);
+  expect(readState(f).listedStops).toEqual(first.listedStops);
+  expect(f.archivedCalls).toEqual([]);
+  expect(f.killCalls).toEqual([]);
+  expect(f.removeCalls).toEqual([]);
+  expect(existsSync(worktree.path)).toBe(true);
+  f.advance(PASS_EVERY_MS - 3600000);
+  expect(workspaceSweep(f.deps())).toBe('swept');
+  expect(readState(f).armed).toBe(true);
+  expect(f.archivedCalls).toEqual([['workspace', 'archive', 'wks_first']]);
+  expect(f.killCalls).toEqual([
+    ['-TERM', '7001'],
+    ['-TERM', '7002'],
+  ]);
+});
+
+test('disk pressure advances the full workspace pass once within the hourly and daily waits', () => {
+  const f = makeFixture();
+  const tick = (free: number) => {
+    const deps = f.deps();
+    return pressurePass(
+      f.factoryHome,
+      'workspace',
+      deps,
+      (options) => workspaceSweep({ ...deps, ...options }),
+      free,
+    );
+  };
+  expect(tick(50)).toBe('dry');
+  f.advance(PASS_EVERY_MS);
+  expect(tick(50)).toBe('swept');
+  f.advance(10 * 60000);
+  expect(tick(12)).toBe('waiting');
+  expect(tick(11)).toBe('swept');
+  expect(tick(9)).toBe('waiting');
+  f.advance(4 * 3600000);
+  expect(tick(9)).toBe('swept');
 });
 
 describe('pass lifecycle, stop file and fail-closed evidence', () => {
@@ -2425,6 +2481,37 @@ describe('the quick lane for merged or closed pull requests (issue 4904)', () =>
     ]);
   });
 
+  test('the next ordinary daily summary counts quick and pressure work exactly once', () => {
+    const f = makeFixture();
+    f.setArchiveRemoves('last');
+    const tree = addPaseoWorktree(f, 'summary-pressure');
+    addFinished(f, 'wks_early', tree.path);
+    armed(f, {
+      lastPass: iso(BASE_TIME - PASS_EVERY_MS),
+      quick: {
+        at: iso(BASE_TIME),
+        workspaces: {},
+        stops: {},
+        tally: { archived: 3, stopped: 2 },
+      },
+    });
+    expect(workspaceSweep(f.deps({ early: true }))).toBe('swept');
+    f.advance(4 * 3600000);
+    expect(workspaceSweep(f.deps({ early: true }))).toBe('swept');
+    expect(f.archivedCalls).toEqual([['workspace', 'archive', 'wks_early']]);
+    expect(f.told).toEqual([]);
+    f.advance(PASS_EVERY_MS);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.told).toEqual([
+      expect.stringContaining(
+        'archived 4 workspaces, removed 0 worktrees, stopped 2 processes',
+      ),
+    ]);
+    f.advance(PASS_EVERY_MS);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.told).toHaveLength(1);
+  });
+
   test('quick-lane counts told in a refused daily summary are not told again', () => {
     const f = makeFixture();
     armed(f, { lastPass: iso(BASE_TIME - PASS_EVERY_MS - 1000) });
@@ -2480,6 +2567,41 @@ describe('the quick lane for merged or closed pull requests (issue 4904)', () =>
       'workspace-sweep: archived 2 workspaces, removed 0 worktrees, stopped 1 processes (stopped early; see workspace-sweep.log)',
       'workspace-sweep: archived 0 workspaces, removed 1 worktrees (see workspace-sweep.log)',
     ]);
+  });
+
+  test('a daily inventory includes unchanged quick holds, and only hourly passes set quickOnly', () => {
+    const f = makeFixture();
+    armed(f);
+    const dirty = mergedGroup(f, 'quick-report', 'wks_dirty_quick');
+    writeFileSync(join(dirty.path, 'local-notes.txt'), 'unsaved');
+    const reason = 'has uncommitted or untracked changes';
+    const hourly = vi.fn();
+    const report = sweepReport('workspace', (line) => f.logs.push(line));
+    const deps = f.deps({
+      quickOnly: hourly,
+      quickKept: report.quickKept,
+      out: report.out,
+    });
+    f.advance(QUICK_EVERY_MS + 60_000);
+    workspaceSweep(f.deps({ quickOnly: hourly }));
+    expect(hourly).toHaveBeenCalledTimes(1);
+    expect(f.logs.join('\n')).toContain('in the quick lane: ' + reason);
+    f.logs.length = 0;
+    f.advance(PASS_EVERY_MS);
+    const result = workspaceSweep(deps);
+    expect(result).toBe('swept');
+    expect(hourly).toHaveBeenCalledTimes(1);
+    expect(f.logs.join('\n')).not.toContain('in the quick lane: ' + reason);
+    const monday = Date.parse('2026-12-07T00:00:00Z');
+    report.workspaceResult(
+      result,
+      f.factoryHome,
+      f.scratchRoot,
+      new Date(monday),
+    );
+    expect(
+      sweepLines(f.factoryHome, new Date(monday + 7 * 86400000))[0],
+    ).toContain('1 ' + reason);
   });
 
   test('waiting lists every finished workspace once, with the lane reasons', () => {
@@ -3532,6 +3654,15 @@ test('the Paseo command passes the installation and enabled checkouts to the reg
     expect(await cli.run([])).toBe(0);
     expect(run).toHaveBeenCalledTimes(1);
     const deps = run.mock.calls[0]![0];
+    const rows = JSON.parse(
+      readFileSync(join(f.factoryHome, 'workspace-passes.json'), 'utf8'),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      at: expect.any(Number),
+      worktrees: 0,
+      archived: 0,
+    });
     expect(deps.repo).toBe(f.productCheckout);
     expect(deps.keepFolders).toEqual(
       expect.arrayContaining([

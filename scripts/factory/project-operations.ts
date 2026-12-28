@@ -30,12 +30,14 @@ export const hostDefaults = {
   maxCpuLoadPct: 150,
   maxMemoryUsedPct: 99,
   minFreeDiskPct: 5,
+  sweepFreeDiskPct: 12,
 };
 
 const taskKeys = [
   'maxCpuLoadPct',
   'maxMemoryUsedPct',
   'minFreeDiskPct',
+  'sweepFreeDiskPct',
   'maxBuilderSessions',
   'maxSecondSessions',
   'startsPerTick',

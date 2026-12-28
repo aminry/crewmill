@@ -1,5 +1,10 @@
+import sweepCommand, { scratchSettings } from '../commands/sweep.ts';
+import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
+import { pressurePass, afterSweeps, diskStatus } from '../disk-sweep.ts';
+import { sweepReport, sweepLines } from '../sweep-report.ts';
 import { randomUUID } from 'node:crypto';
-import { processStart } from '../lock.ts';
+import { RuntimeError } from '../runtime/runtime.ts';
+import { takeLock, processStart } from '../lock.ts';
 import { PRODUCT_REPO } from '../project.ts';
 import { CommitProof } from '../sweep-checkout.ts';
 // Real folders in a temporary root; only paseo, lsof, ps, git and df answer
@@ -48,6 +53,214 @@ vi.mock('node:child_process', async (importOriginal) => {
   };
 });
 
+test.each(['dry', 'on'])('sweep %s reports completed passes', async (mode) => {
+  const t = setup();
+  const root = join(t.base, 'installation');
+  const checkout = join(root, 'product');
+  projectFixture(checkout);
+  writeFileSync(
+    join(root, 'projects.json'),
+    JSON.stringify({
+      version: 1,
+      projects: [{ id: 'shop', home: '.', repo: PRODUCT_REPO, enabled: true }],
+    }),
+  );
+  t.folder('shop-export-young');
+  const listed = t.folder('ordinary');
+  t.world.open.push(realpathSync(process.cwd()));
+  const history = join(t.home, 'scratch-passes.json');
+  const product = await import('../product.ts');
+  const runner = await import('../runner.ts');
+  vi.stubEnv('FACTORY_HOME', t.home);
+  vi.stubEnv('FACTORY_INSTALLATION_HOME', root);
+  vi.stubEnv('FACTORY_PROGRAM_DIR', t.program);
+  vi.stubEnv('FACTORY_SCRATCH', t.root);
+  vi.stubEnv('FACTORY_SWEEP', mode);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(t.world.now);
+    vi.spyOn(runner, 'realRunner').mockImplementation(t.run);
+    vi.spyOn(product, 'readRoster').mockReturnValue({ g6: GATE } as never);
+    const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    // Exercise the pressure wrapper and ordinary entry with the same rules.
+    const host = await import('../host-readings.ts');
+    vi.spyOn(host, 'freeDiskPercent').mockReturnValue(mode === 'dry' ? 3 : 50);
+    expect(await sweepCommand.run([])).toBe(0);
+    if (mode === 'dry')
+      expect(output.mock.calls.flat().join('')).toContain(
+        'early scratch sweep',
+      );
+    const reason = 'changed within project minimum age';
+    expect(output.mock.calls.flat().join('')).toContain('kept 1: ' + reason);
+    const recorded = readFileSync(history, 'utf8');
+    expect(JSON.parse(recorded)).toMatchObject([{ kept: { [reason]: 1 } }]);
+    if (mode === 'on') {
+      expect(existsSync(listed)).toBe(true);
+      vi.setSystemTime(t.world.now + 24 * HOUR);
+      expect(await sweepCommand.run([])).toBe(0);
+      expect(existsSync(listed)).toBe(false);
+      expect(JSON.parse(readFileSync(history, 'utf8'))).toMatchObject([
+        { folders: 0 },
+        { folders: 1 },
+      ]);
+      return;
+    }
+    // A completed rotation that detects reuse still belongs in the report.
+    t.world.open.push(join(listed, 'a'));
+    vi.setSystemTime(t.world.now + 24 * HOUR);
+    expect(await sweepCommand.run([])).toBe(0);
+    const held = readFileSync(history, 'utf8');
+    expect(JSON.parse(held)).toMatchObject([
+      { kept: { [reason]: 1 } },
+      { kept: { 'used again': 1 } },
+    ]);
+    // A settings hold occurs before the pass can start.
+    renameSync(checkout, join(root, 'unavailable'));
+    vi.setSystemTime(t.world.now + 48 * HOUR);
+    expect(await sweepCommand.run([])).toBe(0);
+    expect(output.mock.calls.flat().join('')).toContain(
+      'held: cannot read previous scratch rules',
+    );
+    expect(readFileSync(history, 'utf8')).toBe(held);
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  }
+});
+
+test('loads the single project scratch rule from the example', async () => {
+  expect((await scratchSettings('', null)).scratchSweep).toEqual([
+    { repo: PRODUCT_REPO, patterns: ['shop-export-*'], minAgeHours: 72 },
+  ]);
+});
+
+test('an unreadable project holds a previously declared rule, but a registry without rules still sweeps', async () => {
+  const t = setup();
+  const root = join(t.base, 'installation');
+  const shop = { id: 'shop', home: '.', repo: 'acme/shop', enabled: true };
+  const blog = { id: 'blog', home: 'blog', repo: 'acme/blog', enabled: true };
+  const registry = { version: 1 as const, projects: [shop, blog] };
+  const plain = defaultProjectYaml().replace(
+    /scratchSweep:[\s\S]*?minAgeHours: 72\n/,
+    '',
+  );
+  projectFixture(join(root, 'product'), plain);
+  const ordinary = t.folder('ordinary');
+  const partial = await scratchSettings(root, registry);
+  expect(partial.scratchSweep).toEqual([]);
+  expect(partial.unavailable).toEqual(['acme/blog']);
+  const pass = async () => t.pass('on', await scratchSettings(root, registry));
+  expect(await pass()).toBe('dry');
+  t.world.now += 24 * HOUR;
+  expect(await pass()).toBe('swept');
+  expect(existsSync(ordinary)).toBe(false);
+  const checkout = join(root, 'blog', 'product');
+  projectFixture(
+    checkout,
+    defaultProjectYaml()
+      .replace('repo: acme/shop', 'repo: acme/blog')
+      .replace('prefix: shop', 'prefix: blog')
+      .replace('shop-export-*', 'blog-export-*'),
+  );
+  const folder = t.folder('blog-export-output');
+  t.world.now += 24 * HOUR;
+  expect(await pass()).toBe('swept');
+  expect(
+    JSON.parse(readFileSync(join(t.home, 'scratch-sweep.json'), 'utf8'))
+      .ruleOwners,
+  ).toEqual(['acme/blog']);
+  renameSync(checkout, join(root, 'missing'));
+  t.world.now += 24 * HOUR;
+  expect(await pass()).toBe('held');
+  expect(t.out.join('\n')).toContain('acme/blog');
+  expect(existsSync(folder)).toBe(true);
+  t.world.now += 72 * HOUR;
+  expect(await pass()).toBe('held');
+  expect(existsSync(folder)).toBe(true);
+  renameSync(join(root, 'missing'), checkout);
+  expect(await pass()).toBe('swept');
+  expect(existsSync(folder)).toBe(true);
+});
+
+test('a rule change between passes waits for runtime evidence before saving owners', () => {
+  const t = setup();
+  t.folder('shop-export-one');
+  expect(t.pass()).toBe('dry');
+  const file = join(t.home, 'scratch-sweep.json');
+  const before = readFileSync(file, 'utf8');
+  const pass = () =>
+    t.pass('on', {
+      scratchSweep: [
+        { repo: PRODUCT_REPO, patterns: ['shop-export-*'], minAgeHours: 72 },
+      ],
+    });
+  t.world.fails = 'ps';
+  expect(pass()).toBe('refused');
+  expect(readFileSync(file, 'utf8')).toBe(before);
+  t.world.fails = '';
+  expect(pass()).toBe('waiting');
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
+    ...JSON.parse(before),
+    ruleOwners: [PRODUCT_REPO],
+  });
+});
+
+test('loads enabled scratch rules and refuses unreadable or mismatched registered settings', async () => {
+  const root = testTempDir('scratch-config-');
+  const shop = { id: 'shop', home: '.', repo: 'acme/shop', enabled: true };
+  const blog = { id: 'blog', home: 'blog', repo: 'acme/blog', enabled: true };
+  const registry = { version: 1 as const, projects: [shop, blog] };
+  projectFixture(join(root, 'product'));
+  await expect(scratchSettings(root, registry)).rejects.toThrow();
+  projectFixture(
+    join(root, 'blog', 'product'),
+    defaultProjectYaml()
+      .replace('repo: acme/shop', 'repo: acme/blog')
+      .replace('prefix: shop', 'prefix: blog')
+      .replace('shop-export-*', 'blog-export-*'),
+  );
+  expect(
+    (await scratchSettings(root, registry)).scratchSweep.map(
+      (rule) => rule.repo,
+    ),
+  ).toEqual(['acme/shop', 'acme/blog']);
+  blog.enabled = false;
+  expect(
+    (await scratchSettings(root, registry)).scratchSweep.map(
+      (rule) => rule.repo,
+    ),
+  ).toEqual(['acme/shop']);
+  blog.repo = 'acme/wrong';
+  await expect(scratchSettings(root, registry)).rejects.toThrow(
+    /repository mismatch/,
+  );
+});
+
+test.each([true, false])(
+  'refuses collisions with another registered task prefix (enabled %s)',
+  async (enabled) => {
+    const root = testTempDir('scratch-collision-');
+    projectFixture(join(root, 'product'));
+    projectFixture(
+      join(root, 'blog', 'product'),
+      defaultProjectYaml()
+        .replace('repo: acme/shop', 'repo: acme/blog')
+        .replace('prefix: shop', 'prefix: shop-export')
+        .replace('shop-export-*', 'shop-export-build-*'),
+    );
+    await expect(
+      scratchSettings(root, {
+        version: 1,
+        projects: [
+          { id: 'shop', home: '.', repo: 'acme/shop', enabled: true },
+          { id: 'blog', home: 'blog', repo: 'acme/blog', enabled },
+        ],
+      }),
+    ).rejects.toThrow(/overlapping project prefixes/);
+  },
+);
+
 const HOUR = 60 * 60_000;
 const LIVE = 'aaaaaaaa-1111-2222-3333-444444444444';
 const SESSION = 'bbbbbbbb-1111-2222-3333-444444444444';
@@ -82,6 +295,262 @@ function runFactory(args: string[]) {
     },
   );
 }
+
+test('a deferred early workspace size is logged without adding a protected item to the weekly counts', () => {
+  const t = setup();
+  const lines: string[] = [];
+  const report = sweepReport('workspace', (line) => lines.push(line));
+  const now = new Date();
+  const clock = vi.spyOn(Date, 'now');
+  try {
+    let elapsed = 0;
+    clock.mockImplementation(() => elapsed);
+    pressurePass(
+      t.home,
+      'workspace',
+      { mode: 'dry', now: () => now, out: report.out },
+      ({ out, kept }) => {
+        const tree = t.folder('locked');
+        kept!.set(tree, 'worktree locked');
+        out!(
+          'kept worktree ' + JSON.stringify(tree) + ': worktree locked',
+          'worktree locked',
+        );
+        elapsed = 169999.9999999;
+        return 'dry';
+      },
+      9,
+    );
+  } finally {
+    clock.mockRestore();
+  }
+  expect(lines.join(' ')).toContain('kept sizes incomplete');
+  report.workspaceResult('dry', t.home, t.root, now);
+  const saved = JSON.parse(
+    readFileSync(join(t.home, 'workspace-passes.json'), 'utf8'),
+  );
+  expect(saved.at(-1).kept).toEqual({ 'worktree locked': 1 });
+});
+
+test('an early workspace report forwards the keep reason and removal kind to the weekly log', () => {
+  const t = setup();
+  const out = vi.fn();
+  pressurePass(
+    t.home,
+    'workspace',
+    { mode: 'dry', now: () => new Date(), out },
+    (options) => {
+      options.out!('kept record', 'worktree locked');
+      options.out!('removed record', undefined, 'worktree');
+      return 'dry';
+    },
+    9,
+  );
+  expect(out).toHaveBeenCalledWith('kept record', 'worktree locked');
+  expect(out).toHaveBeenCalledWith('removed record', undefined, 'worktree');
+});
+
+test('an early pass carries the listing through the dry day and waits four hours between attempts', () => {
+  const t = setup();
+  const folder = t.folder('old-folder');
+  const attempts: number[] = [];
+  const tick = (free: number) => {
+    const options = {
+      mode: 'on',
+      now: () => new Date(t.world.now),
+      out: (line: string) => t.out.push(line),
+    };
+    return pressurePass(
+      t.home,
+      'scratch',
+      options,
+      (overrides) => {
+        if (overrides.early) attempts.push(t.world.now);
+        return t.pass('on', overrides);
+      },
+      free,
+    );
+  };
+  expect(tick(50)).toBe('dry');
+  t.world.now += HOUR;
+  expect(tick(12)).toBe('waiting');
+  expect(tick(11.9)).toBe('dry');
+  expect(existsSync(folder)).toBe(true);
+  expect(diskStatus(t.home, 11.9)).toContain(
+    new Date(t.world.now).toISOString(),
+  );
+  expect(tick(3)).toBe('waiting');
+  expect(attempts).toHaveLength(1);
+  t.world.now += 4 * HOUR;
+  expect(tick(3)).toBe('dry');
+  expect(attempts).toHaveLength(2);
+  expect(existsSync(folder)).toBe(true);
+});
+
+test('the lead gets only persistent pressure after both passes with the largest kept folder and reason', () => {
+  const t = setup();
+  const now = new Date(t.world.now);
+  const deps = { mode: 'on', now: () => now, out: () => {} };
+  expect(afterSweeps(t.home, 4, now)).toEqual([]);
+  pressurePass(t.home, 'scratch', deps, () => 'dry', 4);
+  expect(afterSweeps(t.home, 4, now)).toEqual([]);
+  pressurePass(
+    t.home,
+    'workspace',
+    deps,
+    ({ kept }) => {
+      kept!.set(t.folder('locked-tree'), 'worktree locked');
+      return 'dry';
+    },
+    4,
+  );
+  expect(afterSweeps(t.home, 11, now)).toEqual([]);
+  const lines = afterSweeps(t.home, 4, now);
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain('change in free space');
+  expect(lines[0]).toContain('locked-tree');
+  expect(lines[0]).toContain('worktree locked');
+  expect(afterSweeps(t.home, null, now)).toEqual([]);
+});
+
+test('an absent sweep cannot mask a shortage, and a new incident gets a fresh wait', () => {
+  const t = setup();
+  const at = (minutes: number) => new Date(t.world.now + minutes * 60000);
+  expect(afterSweeps(t.home, 4, at(0))).toEqual([]);
+  expect(afterSweeps(t.home, 4, at(74))).toEqual([]);
+  expect(afterSweeps(t.home, 4, at(75))[0]).toContain('no recent pass');
+  expect(afterSweeps(t.home, 11, at(76))).toEqual([]);
+  expect(afterSweeps(t.home, 4, at(77))).toEqual([]);
+});
+
+test('a busy pressure lock still runs the normal job and a cooldown tick never takes that lock', () => {
+  const t = setup();
+  const deps = {
+    mode: 'on',
+    now: () => new Date(t.world.now),
+    out: (line: string) => t.out.push(line),
+  };
+  const tick = (kind: 'workspace' | 'scratch') =>
+    pressurePass(
+      t.home,
+      kind,
+      deps,
+      (options) => (options.early ? 'early' : 'ordinary'),
+      7,
+    );
+  expect(tick('scratch')).toBe('early');
+  const release = takeLock(join(t.home, 'early-sweep.lock'));
+  try {
+    t.out.length = 0;
+    expect(tick('scratch')).toBe('ordinary');
+    expect(t.out).toEqual([]);
+    expect(tick('workspace')).toBe('ordinary');
+    expect(t.out.join(' ')).toContain('early-sweep.lock busy');
+  } finally {
+    release();
+  }
+  expect(tick('workspace')).toBe('early');
+});
+
+test('an unwritable reservation leaves the normal tick available exactly once', () => {
+  const t = setup();
+  const out = (line: string) => t.out.push(line);
+  mkdirSync(join(t.home, 'early-scratch.json.tmp'));
+  const pass = vi.fn(() => 'dry');
+  expect(
+    pressurePass(
+      t.home,
+      'scratch',
+      { mode: 'on', now: () => new Date(), out },
+      pass,
+      7,
+    ),
+  ).toBe('dry');
+  expect(pass.mock.calls).toEqual([[{}]]);
+  expect(t.out.join(' ')).toContain('could not reserve');
+});
+
+test.each(['success', 'exception'])(
+  'an unwritable final report preserves the sweep outcome on %s',
+  (scenario) => {
+    const t = setup();
+    const options = {
+      mode: 'on',
+      now: () => new Date(),
+      out: (line: string) => t.out.push(line),
+    };
+    const original = new Error('sweep failed');
+    const run = () =>
+      pressurePass(
+        t.home,
+        'scratch',
+        options,
+        () => {
+          mkdirSync(join(t.home, 'early-scratch.json.tmp'));
+          if (scenario === 'exception') throw original;
+          return 'swept';
+        },
+        4,
+      );
+    if (scenario === 'exception') expect(run).toThrow(original);
+    else expect(run()).toBe('swept');
+    expect(t.out.join(' ')).toContain(
+      'could not save the early scratch report',
+    );
+    expect(diskStatus(t.home, 4)).toContain('started');
+  },
+);
+
+test.each(['waiting', 'refused', 'daemon down'])(
+  'retries %s next hour',
+  (reason) => {
+    const t = setup();
+    const deps = {
+      mode: 'on',
+      now: () => new Date(t.world.now),
+      out: () => {},
+    };
+    const tick = () =>
+      pressurePass(
+        t.home,
+        'scratch',
+        deps,
+        ({ early }) => {
+          if (!early) return 'normal';
+          if (reason === 'daemon down')
+            throw new RuntimeError('daemon down', {
+              daemonDown: { runtime: 'paseo', code: 'DAEMON_NOT_RUNNING' },
+            });
+          return reason;
+        },
+        8,
+      );
+    if (reason === 'daemon down') expect(tick).toThrow('daemon down');
+    else expect(tick()).toBe(reason);
+    t.world.now += HOUR;
+    expect(
+      pressurePass(
+        t.home,
+        'scratch',
+        deps,
+        ({ early }) => (early ? 'dry' : 'normal'),
+        8,
+      ),
+    ).toBe('dry');
+  },
+);
+
+test('a healthy project cannot clear the wait on another filesystem', () => {
+  const t = setup();
+  const a = t.folder('project-a');
+  const b = t.folder('project-b');
+  const now = new Date(t.world.now);
+  expect(afterSweeps(t.home, 4, now, a)).toEqual([]);
+  expect(afterSweeps(t.home, 50, now, b)).toEqual([]);
+  expect(
+    afterSweeps(t.home, 4, new Date(t.world.now + 2 * HOUR), a),
+  ).toHaveLength(1);
+});
 
 function setup() {
   const base = realpathSync(testTempDir('sweep-'));
@@ -259,6 +728,123 @@ describe('checkout evidence in the marked root', () => {
     expect(t.pass()).toBe('swept');
     expect(existsSync(clean)).toBe(false);
     for (const path of [dirty, untracked, stash, local, linked, later])
+      expect(existsSync(path)).toBe(true);
+  });
+
+  test.each(['file', 'notes'])(
+    'keeps a write to %s during final rev-list',
+    (file) => {
+      const t = clones();
+      const parent = t.folder('shop-export-race');
+      const dir = join(parent, 'code');
+      git(t.source, 'clone', '-q', '--no-local', t.source, dir);
+      const notes = join(parent, 'a');
+      const path = file === 'file' ? join(dir, 'file') : notes;
+      let final = false;
+      let edited = false;
+      const run: Runner = (cmd, args, opts) => {
+        if (
+          final &&
+          cmd === 'git' &&
+          args[1] === dir &&
+          args.includes('rev-list')
+        ) {
+          writeFileSync(path, 'unsaved edit');
+          edited = true;
+        }
+        return t.run(cmd, args, opts);
+      };
+      const pass = () =>
+        t.installed('on', {
+          run,
+          scratchSweep: [
+            { repo: t.source, patterns: ['shop-export-*'], minAgeHours: 24 },
+          ],
+        });
+      expect(pass()).toBe('dry');
+      t.world.now += 24 * HOUR;
+      t.world.onDf = () => {
+        final = true;
+      };
+      expect(pass()).toBe('swept');
+      expect(edited).toBe(true);
+      expect(readFileSync(path, 'utf8')).toBe('unsaved edit');
+    },
+  );
+
+  test('increasing a declared age waits for a new listing without holding the sweep', () => {
+    const t = setup();
+    const path = t.folder('shop-export-archive');
+    expect(t.pass()).toBe('dry');
+    const pass = () =>
+      t.pass('on', {
+        scratchSweep: [
+          { repo: PRODUCT_REPO, patterns: ['shop-export-*'], minAgeHours: 120 },
+        ],
+      });
+    t.world.now += 24 * HOUR;
+    expect(pass()).toBe('swept');
+    expect(existsSync(path)).toBe(true);
+    expect(t.out.join('\n')).not.toContain('used again');
+    for (let day = 0; day < 3; day++) {
+      t.world.now += 24 * HOUR;
+      expect(pass()).toBe('swept');
+      expect(existsSync(path)).toBe(true);
+    }
+    expect(t.out.join('\n')).toContain('would delete ' + JSON.stringify(path));
+    t.world.now += 24 * HOUR;
+    expect(pass()).toBe('swept');
+    expect(existsSync(path)).toBe(false);
+  });
+
+  test('only declared temporary folders can discard loose files beside saved clones after their minimum age', () => {
+    const t = clones();
+    const make = (name: string) => {
+      const path = t.folder(name);
+      git(t.source, 'clone', '-q', '--no-local', t.source, join(path, 'code'));
+      return path;
+    };
+    const old = make('shop-export-old');
+    const busy = make('shop-export-busy');
+    const local = make('shop-export-local');
+    git(join(local, 'code'), 'commit', '--allow-empty', '-qm', 'local');
+    const other = make('shop-other-old');
+    const young = make('shop-export-young');
+    const foreign = make('shop-export-foreign');
+    const unrelated = join(t.base, 'other-repo');
+    git(t.source, 'clone', '-q', '--no-local', t.source, unrelated);
+    git(join(foreign, 'code'), 'remote', 'set-url', 'origin', unrelated);
+    const inspected: string[] = [];
+    const modified = t.world.now;
+    t.world.open.push(join(busy, 'a'));
+    const pass = () =>
+      t.installed('on', {
+        projects: [{ home: t.home, repo: unrelated }],
+        run: (cmd: string, args: string[], options: Parameters<Runner>[2]) => {
+          if (cmd === 'git' && args[0] === '-C') inspected.push(args[1]!);
+          return t.run(cmd, args, options);
+        },
+        lstat: (path: string) => {
+          const stat = lstatSync(path);
+          if (path === young) stat.mtimeMs = modified + 12 * HOUR;
+          return stat;
+        },
+        scratchSweep: [
+          { repo: t.source, patterns: ['shop-export-*'], minAgeHours: 24 },
+          { repo: t.source, patterns: ['shop-export-*'], minAgeHours: 72 },
+        ],
+      });
+    t.world.now += 48 * HOUR;
+    expect(pass()).toBe('dry');
+    expect(t.out.join('\n')).toContain('would delete ' + JSON.stringify(old));
+    expect(t.out.join('\n')).toContain('changed within project minimum age');
+    expect(inspected).not.toContain(join(young, 'code'));
+    expect(t.out.join('\n')).toContain('unknown checkout origin');
+    expect(existsSync(old)).toBe(true);
+    t.world.now += 24 * HOUR;
+    expect(pass()).toBe('swept');
+    expect(existsSync(old)).toBe(false);
+    for (const path of [busy, local, other, young, foreign])
       expect(existsSync(path)).toBe(true);
   });
 
@@ -1339,6 +1925,14 @@ describe('the scratch sweep', () => {
     expect(t.pass()).toBe('swept');
     expect(old.filter((path) => existsSync(path))).toEqual([]);
     expect(t.out.at(-1)).toMatch(/^swept: 4 folders; free .* freed$/);
+    const report = sweepReport('scratch', () => {});
+    t.out.forEach((line) => report.out(line));
+    const at = new Date(t.world.now);
+    report.finish(t.home, t.base, at);
+    const week = new Date(at.getTime() + 7 * 86400000);
+    expect(sweepLines(t.home, week)[0]).toMatch(
+      /removed 4 folders .*free [0-9.]+ GiB to [0-9.]+ GiB/,
+    );
   });
 
   test('a file and a link are never touched, nor what a link points to; a name decides nothing inside the root', () => {

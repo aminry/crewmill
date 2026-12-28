@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
+import { sweepReport } from '../sweep-report.ts';
 import type { WorkspaceSweepDeps } from '../workspace-sweep.ts';
 import { homedir } from 'node:os';
 import { commandPaths, type Command } from '../command-registry.ts';
@@ -129,6 +130,9 @@ export default {
       );
       return 2;
     }
+    const report = sweepReport('workspace', (line) =>
+      process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+    );
     const deps: WorkspaceSweepDeps = {
       program,
       paths,
@@ -146,8 +150,9 @@ export default {
       cwd: realpathSync(process.cwd()),
       uid: process.getuid!(),
       lstat: (path) => lstatSync(path),
-      out: (line) =>
-        process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+      out: report.out,
+      quickOnly: report.quickOnly,
+      quickKept: report.quickKept,
       tell: (message) =>
         sendToRole(
           {
@@ -222,9 +227,16 @@ export default {
       );
     }
     try {
+      const { pressurePass } = await import('../disk-sweep.ts');
       const result = withLock(
         join(paths.root, 'workspace-sweep.lock'),
-        () => workspaceSweep(deps),
+        () => {
+          const pass = pressurePass(paths.root, 'workspace', deps, (options) =>
+            workspaceSweep({ ...deps, ...options }),
+          );
+          report.workspaceResult(pass, paths.root, scratch, new Date());
+          return pass;
+        },
         { timeoutMs: 1_000 },
       );
       return result === 'refused' ? 1 : 0;

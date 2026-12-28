@@ -35,6 +35,60 @@ import {
   writeProjectYaml,
 } from './project-fixture.ts';
 
+test.each([
+  '*',
+  'shop-*',
+  'shop-*/nested',
+  'review-test-*',
+  'contract-local-*',
+  'other-build-*',
+])('refuses unsafe scratch pattern %s', (pattern) => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  if (pattern.startsWith('review-')) config.task.prefix = 'review';
+  if (pattern.startsWith('contract-')) config.task.prefix = 'contract';
+  config.scratchSweep = { patterns: [pattern], minAgeHours: 48 };
+  expect(() => checkProjectData(config, 'main', 'reject')).toThrow(
+    /scratchSweep/,
+  );
+});
+
+test.each([23, 24.5])('rejects invalid scratch age %s', (minAgeHours) => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  config.scratchSweep = { patterns: ['shop-export-*'], minAgeHours };
+  expect(() => checkProjectData(config, 'main', 'reject')).toThrow(
+    /minAgeHours/,
+  );
+});
+
+test('rejects a wildcard over a whole multi-part task prefix', () => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  config.task.prefix = 'shop-build';
+  config.scratchSweep = { patterns: ['shop-build-*'], minAgeHours: 48 };
+  expect(() => checkProjectData(config, 'main', 'reject')).toThrow(
+    /scratchSweep.patterns/,
+  );
+});
+
+test('a runtime schedule expectation must have a positive interval in minutes', () => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  config.ops.runtimeSchedules = { check: 120 };
+  expect(() => checkProjectData(config, 'main', 'reject')).not.toThrow();
+  for (const key of ['white space', 'first\nnext', 'name\n', 'line|two']) {
+    config.ops.runtimeSchedules = { [key]: 60 };
+    expect(() => checkProjectData(config, 'main', 'reject')).toThrow();
+  }
+  for (const minutes of [0.5, 525601]) {
+    config.ops.runtimeSchedules = { check: minutes };
+    expect(() => checkProjectData(config, 'main', 'reject')).toThrow(
+      /runtimeSchedules/,
+    );
+  }
+  config.ops.runtimeSchedules = { check: 0 };
+  expect(() => checkProjectData(config, 'main', 'reject')).toThrow(
+    /runtimeSchedules/,
+  );
+});
+
 const cliPath = resolve(import.meta.dirname, '../project-cli.ts');
 
 function shellSettings(checkout: string) {
