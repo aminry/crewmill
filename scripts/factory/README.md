@@ -302,6 +302,10 @@ When upgrading from a head-only merge-failure receipt, the current exact owner r
 
 In a project with `checks.request` ([Requested checks](../../docs/guides/project-file.md#requested-checks)), run `crewmill-task request-checks pr:<number>` from the session that owns the pull request (its owner marker), whatever its role, once per review round, after the local checks.
 It refuses uncommitted work, a local `HEAD` that is not the pull request's head, a pull request this session does not own, and a head it already asked for, unless a check never ran on that head past the grace.
+Before asking again it reads the head's workflow runs and checks live.
+It links a queued or running request and refuses to replace it.
+It also refuses when the listing is incomplete, when it cannot read the checks or when the checks have already passed or failed.
+If the listing stays incomplete, push a new commit to request checks on a fresh head.
 Otherwise it asks for checks on the exact head, records the head and time on the pull request, and waits up to the grace for the checks to appear.
 A queued or running draft workflow started by the label, or the workflow named in a dispatch, confirms the request even before its first job appears.
 The command prints the run link and exits 0 while it runs.
