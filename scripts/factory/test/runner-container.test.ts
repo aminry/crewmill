@@ -80,7 +80,6 @@ it('refuses container configuration before the native runner can take a turn', (
 });
 
 it('keeps private Git histories apart and holds dirty and unpublished checkouts', () => {
-  vi.spyOn(process, 'getuid').mockReturnValue(process.getuid!());
   const home = realpathSync(testTempDir('private-git-'));
   const repo = join(home, 'checkouts', 'factory');
   mkdirSync(repo, { recursive: true });
@@ -491,7 +490,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
       turnVariables: { OTHER: 'outside' },
     };
   };
-  const uid = vi.spyOn(process, 'getuid').mockReturnValue(501);
+  const warn = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
     const start = () => prepareContainer(home, { image }, turn(1), run);
     mkdirSync(join(home, 'sessions', 'not.a.session'));
@@ -644,7 +643,6 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     expect(second.env.CREWMILL_RELAY_TOKEN).toBe('grant-2');
     expect(second.args).toContain(id);
     stopContainer(home, session, 1, run);
-    const warn = vi.spyOn(console, 'error').mockImplementation(() => {});
     stopContainer(home, session, 2, run);
     expect(warn).toHaveBeenCalledOnce();
     expect(readFileSync(shared, 'utf8')).toBe('from guest');
@@ -669,7 +667,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     expect(calls.filter((a) => a[0] === 'stop')).toHaveLength(4);
     expect(calls.at(-1)).toEqual(['rm', '--ignore', id]);
   } finally {
-    uid.mockRestore();
+    warn.mockRestore();
   }
 });
 
@@ -863,6 +861,11 @@ it('cleans up read-only guest directories without following a sibling link', () 
   writeFileSync(join(deep, 'object'), 'object');
   chmodSync(deep, 0);
   chmodSync(tree, 0o500);
+  const uid = process.getuid!();
+  const foreign = vi.spyOn(process, 'getuid').mockReturnValue(uid + 1);
+  expect(() => removeGuestDirectory(tree)).toThrow(/foreign guest directory/);
+  expect(lstatSync(tree).mode & 0o777).toBe(0o500);
+  foreign.mockRestore();
   removeGuestDirectory(tree);
   expect(existsSync(tree)).toBe(false);
   expect(lstatSync(peer).mode).toEqual(before);
