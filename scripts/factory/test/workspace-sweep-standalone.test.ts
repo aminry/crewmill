@@ -14,6 +14,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  renameSync,
   readFileSync,
   realpathSync,
   rmSync,
