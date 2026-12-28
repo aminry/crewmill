@@ -154,6 +154,7 @@ test('a request moves from queued through failure and green to a missing gate us
       ...checkRequestFacts(items, settings, {
         askedAt: asked.checks_requested_at,
         suites: {
+          pageInfo: { hasPreviousPage: false },
           nodes: [
             {
               databaseId: 20,

@@ -196,7 +196,7 @@ function fakeGitHub(
               ? {
                   requestSuites:
                     pull.requestSuites === undefined
-                      ? { nodes: [] }
+                      ? { nodes: [], pageInfo: { hasPreviousPage: false } }
                       : pull.requestSuites,
                 }
               : {}),
@@ -4357,15 +4357,6 @@ test('a requested gate job created late counts as running while its run is pendi
       },
     })).written,
   ).toBe(true);
-  // Every job that exists finished; the gate has no check run yet while
-  // its run is pending, well past the grace.
-  clock += 10 * 60_000;
-  pull.updatedAt = '2026-12-01T10:10:00Z';
-  expect(pass()).toBe(true);
-  expect(subject().fields.ci).toBe('success');
-  expect(subject().fields.requestedChecks).toBe('pending');
-  expect(wait()).toBe('running');
-  // No job named in settings exists yet, and the text workflow is unrelated.
   const suite = (
     status: string,
     conclusion: string | null = null,
@@ -4381,6 +4372,16 @@ test('a requested gate job created late counts as running while its run is pendi
       file: { path: '.github/workflows/' + file },
     },
   });
+  pull.requestSuites = { nodes: [suite('IN_PROGRESS')] };
+  // Every job that exists finished; the gate has no check run yet while
+  // its run is pending, well past the grace.
+  clock += 10 * 60_000;
+  pull.updatedAt = '2026-12-01T10:10:00Z';
+  expect(pass()).toBe(true);
+  expect(subject().fields.ci).toBe('success');
+  expect(subject().fields.requestedChecks).toBe('pending');
+  expect(wait()).toBe('running');
+  // No job named in settings exists yet, and the text workflow is unrelated.
   pull.checks = [];
   fake.calls.length = 0;
   pull.requestSuites = { nodes: [suite('QUEUED')] };
@@ -4434,9 +4435,11 @@ test('a requested gate job created late counts as running while its run is pendi
       },
     })).written,
   ).toBe(true);
+  pull.requestSuites = { nodes: [suite('IN_PROGRESS')] };
   clock += 10 * 60_000;
   expect(pass()).toBe(true);
   expect(wait()).toBe('running');
+  pull.requestSuites = { nodes: [suite('COMPLETED', 'SUCCESS')] };
   pull.checks = labelRun('COMPLETED');
   expect(pass()).toBe(true);
   expect(subject().fields.requestedChecks).toBe('absent');

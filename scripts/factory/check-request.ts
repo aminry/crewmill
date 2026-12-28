@@ -179,44 +179,52 @@ function requestState(
     settings.kind === 'label' ? 'pull_request' : 'workflow_dispatch';
   let latest;
   let runId = 0;
-  const identified = new Set<number>();
+  // A cheap check's name alone cannot identify the workflow when we have
+  // the suite listing. Only the matching suite can promise a later gate.
+  const byJob = byName(
+    items.map((item) => ({ ...item, runStatus: undefined })),
+  );
+  let ambiguous = suites.pageInfo?.hasPreviousPage !== false;
+  let unreadableRun = 0;
   for (const suite of suites.nodes) {
-    if (!suite) return unknown;
-    if (suite.app && suite.app.slug !== 'github-actions') {
-      identified.add(suite.databaseId);
+    if (!suite) {
+      ambiguous = true;
       continue;
     }
+    if (suite.app && suite.app.slug !== 'github-actions') continue;
     const run = suite.workflowRun;
-    if (suite.app && !run) return unknown;
-    if (run) identified.add(suite.databaseId);
-    if (!run || run.event !== event || Date.parse(run.createdAt) < since)
+    if (!run) {
+      if (suite.app) ambiguous = true;
       continue;
+    }
+    if (run.event !== event || Date.parse(run.createdAt) < since) continue;
     if (
-      !run.file?.path ||
-      !Number.isFinite(Date.parse(run.createdAt)) ||
-      !Number.isSafeInteger(run.databaseId)
+      run.file?.path &&
+      run.file.path !== '.github/workflows/' + (file ?? '').split('/').at(-1)
     )
-      return unknown;
-    if (run.file.path !== '.github/workflows/' + (file ?? '').split('/').at(-1))
       continue;
+    if (!Number.isSafeInteger(run.databaseId) || run.databaseId <= 0) {
+      ambiguous = true;
+      continue;
+    }
+    if (!run.file?.path || !Number.isFinite(Date.parse(run.createdAt))) {
+      unreadableRun = Math.max(unreadableRun, run.databaseId);
+      continue;
+    }
     if (run.databaseId > runId) {
       latest = suite;
       runId = run.databaseId;
     }
   }
-  // Only a matching workflow can promise a later gate. Keep the named
-  // job fallback for suites without Actions metadata.
-  const byJob = byName(
-    items.map((item) =>
-      item.suiteId && identified.has(item.suiteId)
-        ? { ...item, runStatus: undefined }
-        : item,
-    ),
-  );
   if (!latest)
-    return suites.pageInfo?.hasPreviousPage && byJob.missing.length
+    return (ambiguous || unreadableRun) && byJob.missing.length
       ? unknown
       : byJob;
+  if (
+    unreadableRun > runId &&
+    (byJob.missing.length || byJob.requestedChecks !== 'success')
+  )
+    return unknown;
   const jobs = items.filter((item) => item.suiteId === latest.databaseId);
   if (
     typeof latest.status !== 'string' ||
@@ -234,9 +242,21 @@ function requestState(
     typeof latest.conclusion !== 'string'
   )
     return unknown;
-  const failed = jobs.find((job) => FAILED.has(outcomeOf(job)));
-  if (failed || FAILED.has(upper(latest.conclusion)))
+  // Rerunning failed jobs reuses the suite. Only this attempt's outcome
+  // decides red, and only the newest copy of each job can explain it.
+  if (FAILED.has(upper(latest.conclusion))) {
+    const newest = new Map<string, CheckItem>();
+    for (const job of jobs) {
+      if (typeof job.name !== 'string' || !job.name) continue;
+      const prior = newest.get(job.name);
+      if (!prior || (job.databaseId ?? 0) > (prior.databaseId ?? 0))
+        newest.set(job.name, job);
+    }
+    const failed = [...newest.values()].find((job) =>
+      FAILED.has(outcomeOf(job)),
+    );
     return { requestedChecks: 'failure' as const, missing: [], runId, failed };
+  }
   // A successful suite that skipped a gate is missing it even when an
   // unrelated workflow is still running a cheap job.
   return byJob;
@@ -440,12 +460,17 @@ export function requestChecks(options: RequestChecksOptions): number {
         return 0;
       }
       const job = 'failed' in result ? result.failed : undefined;
-      const id = Number.isSafeInteger(job?.databaseId)
-        ? job?.databaseId
-        : undefined;
+      const id =
+        job?.databaseId &&
+        Number.isSafeInteger(job.databaseId) &&
+        job.databaseId > 0
+          ? job.databaseId
+          : undefined;
+      const name =
+        typeof job?.name === 'string' ? printable(job.name) : 'workflow';
       const note = id ? firstError(run, repo, id) : '';
       options.err(
-        `Requested checks failed on head ${head}: ${printable(job?.name ?? 'workflow')} ${link}${id ? '/job/' + id : ''}${note ? ' ' + note : ''}`,
+        `Requested checks failed on head ${head}: ${name || 'workflow'} ${link}${id ? '/job/' + id : ''}${note ? ' ' + note : ''}`,
       );
       return 1;
     }
@@ -590,9 +615,6 @@ function headChecks(
     !Array.isArray(statuses?.statuses)
   )
     return null;
-  const runStatus = new Map(
-    suites.nodes.map((suite) => [suite?.databaseId, suite?.status]),
-  );
   return [
     ...runs.check_runs.map((one) => ({
       databaseId: one.id,
@@ -600,7 +622,6 @@ function headChecks(
       name: one.name,
       status: one.status,
       conclusion: one.conclusion,
-      runStatus: runStatus.get(one.check_suite?.id),
     })),
     ...statuses.statuses.map((one) => ({
       context: one.context,
@@ -615,10 +636,29 @@ function readSuites(
   head: string,
 ): RequestSuites | null {
   const [owner, name] = repo.split('/');
-  const query = `query {repository(owner:"${owner}",name:"${name}") { object(oid:"${head}") { ... on Commit { ${REQUEST_SUITES} } } }}`;
-  const reply = run('gh', ['api', 'graphql', '-f', 'query=' + query], {
-    timeoutMs: 10000,
-  });
+  const query = `query($owner:String!, $name:String!, $head:GitObjectID!) {
+    repository(owner:$owner,name:$name) {
+      object(oid:$head) { ... on Commit { ${REQUEST_SUITES} } }
+    }
+  }`;
+  const reply = run(
+    'gh',
+    [
+      'api',
+      'graphql',
+      '-f',
+      'query=' + query,
+      '-f',
+      'owner=' + owner,
+      '-f',
+      'name=' + name,
+      '-f',
+      'head=' + head,
+    ],
+    {
+      timeoutMs: 10000,
+    },
+  );
   if (reply.code !== 0) return null;
   try {
     const response = JSON.parse(reply.stdout);
@@ -650,7 +690,8 @@ function firstError(run: Runner, repo: string, id: number) {
       reply.stdout,
     );
     return printable(
-      list.find((entry) => entry.annotation_level === 'failure')?.message ?? '',
+      list.find((entry) => entry?.annotation_level === 'failure')?.message ??
+        '',
     );
   } catch {
     return '';
