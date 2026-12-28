@@ -7,6 +7,11 @@ vi.mock('node:os', async (original) => ({
 import { remoteCandidates } from '../remote-workspace-sweep.ts';
 import { createWorkspaceStore } from '../runtime/standalone/workspaces.ts';
 import { handler } from '../runner-daemon.ts';
+import {
+  RunnerOffline,
+  RunnerRefusal,
+  runnerReply,
+} from '../runtime/standalone/ssh.ts';
 import type { Call as RemoteCall } from '../runtime/standalone/ssh.ts';
 // The standalone runtime core (docs/plans/easy-setup-and-runtimes.md, "The
 // standalone runtime"): session records, the inbox, the supervisor's turns in
@@ -50,6 +55,8 @@ import {
   roleConfig,
   ROLES_FILE,
 } from '../runtime/standalone/roles.ts';
+import { sessionHosts } from '../review-hosts.ts';
+import { relayBusy, trackRequest } from '../relay/in-flight.ts';
 import { writeInstallationSettings } from '../runtime/settings.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import {
@@ -1515,6 +1522,60 @@ describe('standalone workspaces', () => {
     return { repo, git };
   }
 
+  test('a local move retries from the pushed head and preserves a held branch and unpushed commits', () => {
+    const t = setup();
+    const { repo, git } = repository(t.root);
+    const upstream = join(t.root, 'upstream.git');
+    git('clone', '--bare', '-q', repo, upstream);
+    git('remote', 'add', 'origin', upstream);
+    git('push', '-q', 'origin', 'HEAD:refs/heads/saved');
+    const runtime = t.runtime();
+    const open = () =>
+      runtime.workspace.create({
+        isolation: 'worktree',
+        path: repo,
+        base: 'origin/saved',
+        branch: 'saved',
+        slug: 'retry',
+      });
+    const first = open();
+    expect(() => open()).toThrow();
+    runtime.workspace.archive(first.id!);
+    git(
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.net',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'later',
+    );
+    git('push', '-q', 'origin', 'HEAD:refs/heads/saved');
+    const next = open();
+    expect(git('-C', next.cwd!, 'rev-parse', 'HEAD')).toBe(
+      git('rev-parse', 'HEAD'),
+    );
+    git(
+      '-C',
+      next.cwd!,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.net',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'private',
+    );
+    const unpublished = git('rev-parse', 'saved');
+    runtime.workspace.archive(next.id!);
+    expect(() => open()).toThrow();
+    expect(git('rev-parse', 'saved')).toBe(unpublished);
+  });
+
   test('a clean worktree survives a claimed start until the archived CLI exits', async () => {
     const t = setup();
     const { repo, git } = repository(t.root);
@@ -2067,7 +2128,58 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     providers: ['claude'],
   };
 
-  test('places a worktree on its runner and settles it after the last user, keeping dirty changes', () => {
+  test('builders share turn slots with reviews and stay on their previous runner when another has more room', () => {
+    const t = setup();
+    const builder = { ...buildHost, roles: ['builder' as const] };
+    writeInstallationSettings(
+      t.home,
+      {
+        runtime: 'standalone',
+        hosts: [
+          buildHost,
+          { ...builder, name: 'a', maxTurns: 4 },
+          { ...builder, name: 'b' },
+        ],
+      },
+      t.env,
+    );
+    writeFileSync(
+      join(t.home, 'runtime-roles.json'),
+      JSON.stringify({ version: 1, maxTurns: 1, roles: {} }),
+    );
+    const runtime = createStandaloneRuntime({
+      home: t.home,
+      run: realRunner,
+      env: t.env,
+      remoteCall: () => () => ({
+        version: 1,
+        home: '/srv/build',
+        release: '/srv/build/release',
+      }),
+    });
+    const running = (host: string) => ({ status: 'running', host });
+    const choose = (
+      preferred?: string,
+      others: ReturnType<typeof running>[] = [],
+    ) =>
+      sessionHosts(
+        runtime,
+        [running('local'), running('b'), ...others],
+        t.home,
+        new Date(),
+        'builder',
+        preferred,
+      )?.place('claude')?.slot.name;
+    expect(choose()).toBe('a');
+    expect(choose('b')).toBe('b');
+    expect(choose('b', [running('b')])).toBeUndefined();
+    expect(choose(buildHost.name)).toBeUndefined();
+    expect(
+      choose(undefined, [running('b'), ...Array(4).fill(running('a'))]),
+    ).toBeUndefined();
+  });
+
+  test('places a worktree on its runner and settles it after the last user, keeping dirty changes', async () => {
     const t = setup();
     writeInstallationSettings(
       t.home,
@@ -2099,12 +2211,18 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       'first',
     );
     git('remote', 'add', 'origin', 'crewmill::factory');
+    let work: unknown = null;
     const runtime = createStandaloneRuntime({
       home: t.home,
       run: realRunner,
       env: t.env,
       remoteCall: () => (request) => {
-        if (offline) throw Error('offline');
+        if (offline) throw new RunnerOffline('offline');
+        if (request.op === 'work') {
+          if (work instanceof Error) throw work;
+          if (work === 'bad-json') return runnerReply('{');
+          return { work };
+        }
         if (request.op === 'remove' && drop) {
           invoke(request);
           throw Error('lost response');
@@ -2114,9 +2232,14 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
           expect(request.cwd).toBe(repo);
           expect(request.args[2]).toBe('origin');
           // The relay test exercises the real remote helper. Supply its upstream locally here.
+          const moving = request.args[3]?.endsWith(':refs/heads/saved');
           return invoke({
             ...request,
-            args: ['fetch', repo, request.args[3]!],
+            args: [
+              'fetch',
+              repo,
+              moving ? 'refs/heads/main:refs/heads/saved' : request.args[3]!,
+            ],
           });
         }
         return invoke(request);
@@ -2131,6 +2254,40 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       slug: 'work',
     };
     const ws = runtime.workspace.create(spec);
+    const retry = () =>
+      runtime.workspace.create({
+        ...spec,
+        slug: 'retry',
+        branch: 'saved',
+        base: 'origin/saved',
+      });
+    const opened = retry();
+    expect(() => retry()).toThrow();
+    runtime.workspace.archive(opened.id!);
+    const retryAgain = retry();
+    expect(retryAgain.cwd).toBe(opened.cwd);
+    git(
+      '-C',
+      retryAgain.cwd!,
+      '-c',
+      'user.email=t@example.org',
+      '-c',
+      'user.name=t',
+      'commit',
+      '--allow-empty',
+      '-m',
+      'only on this runner',
+    );
+    const localHead = spawnSync('git', ['-C', repo, 'rev-parse', 'saved'], {
+      encoding: 'utf8',
+    });
+    expect(localHead.status).toBe(0);
+    runtime.workspace.archive(retryAgain.id!);
+    expect(() => retry()).toThrow();
+    const after = spawnSync('git', ['-C', repo, 'rev-parse', 'saved'], {
+      encoding: 'utf8',
+    });
+    expect(after.stdout).toBe(localHead.stdout);
     const cwd = join(home, 'worktrees', 'work');
     expect(runtime.workspace.list()).toEqual([
       expect.objectContaining({ cwd, host: buildHost.name }),
@@ -2158,6 +2315,16 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
         prompt: 'review',
       }),
     ).toThrow('another host');
+    const successor = runtime.workspace.create({
+      isolation: 'local',
+      path: cwd,
+      host: buildHost.name,
+    });
+    expect(successor).toMatchObject({
+      cwd,
+      host: buildHost.name,
+      branch: 'topic',
+    });
     const local = runtime.start({
       role: 'reviewer',
       entry,
@@ -2165,6 +2332,99 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       prompt: 'local review',
     }).id!;
     expect(t.store.read(local)).not.toHaveProperty('host');
+    const builder = runtime.start({
+      role: 'backend-a',
+      labels: { task: '1' },
+      entry,
+      host: buildHost.name,
+      workspace: successor.id!,
+      prompt: 'work',
+    }).id!;
+    work = { pid: 42, what: 'a test' };
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    for (const refusal of [
+      new RunnerRefusal('refused'),
+      'bad-json',
+      new Error('invalid reply'),
+    ]) {
+      work = refusal;
+      expect(runtime.remoteWork?.(builder)).toBe('unread');
+    }
+    work = 'unread';
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    work = null;
+    offline = true;
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    offline = false;
+    const forced = runtime.start({
+      role: 'backend-a',
+      labels: { task: '1' },
+      host: buildHost.name,
+      entry,
+      workspace: successor.id!,
+      prompt: 'stop this builder',
+    }).id!;
+    t.store.update(forced, (one) => ({
+      ...one,
+      turns: 1,
+      status: 'running',
+      turn: {
+        n: 1,
+        pid: 42,
+        startedAt: one.createdAt,
+        deadline: one.createdAt,
+      },
+    }));
+    expect(() => runtime.archive(forced)).toThrow('runner or relay');
+    const child = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+    const exited = once(child, 'exit');
+    try {
+      const finish = trackRequest(t.home, forced, child.pid!);
+      const ledger = join(t.home, 'relay', 'in-flight.json');
+      const saved = readFileSync(ledger);
+      writeFileSync(ledger, '{');
+      const stop = () =>
+        runtime.archive(forced, { force: true, keepWorkspace: true });
+      expect(stop).toThrow(RuntimeError);
+      expect(t.store.read(forced).status).toBe('archived');
+      writeFileSync(ledger, saved);
+      stop();
+      await vi.waitFor(() => expect(child.signalCode).toBe('SIGKILL'));
+      finish();
+    } finally {
+      child.kill();
+      await exited;
+    }
+    expect(t.store.read(forced)).toMatchObject({
+      status: 'archived',
+      turn: { n: 1 },
+      keepWorkspace: true,
+    });
+    t.store.update(forced, (one) => ({ ...one, turn: undefined }));
+    runtime.archive(forced);
+    const finished = trackRequest(t.home, builder, process.pid);
+    expect(relayBusy(t.home, builder)).toBe(true);
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    finished();
+    expect(runtime.remoteWork?.(builder)).toBe('free');
+    const lostAt = new Date(Date.now() - 3 * 3600000).toISOString();
+    t.store.update(builder, (current) => ({
+      ...current,
+      held: 'host-unreachable',
+      status: 'failed',
+      lastTurn: { n: 1, outcome: 'lost', endedAt: lostAt, costUsd: 0 },
+    }));
+    offline = true;
+    expect(runtime.list().find((one) => one.id === builder)).toMatchObject({
+      held: 'host-unreachable',
+      heldAt: lostAt,
+      host: buildHost.name,
+    });
+    const end = trackRequest(t.home, builder, process.pid);
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    end();
+    runtime.archive(builder);
+    offline = false;
     runtime.archive(first);
     expect(existsSync(cwd)).toBe(true);
     writeFileSync(join(cwd, 'dirty'), 'changed');

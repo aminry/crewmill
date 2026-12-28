@@ -20,7 +20,7 @@ import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { STEP_LIMIT, untimedSteps, type PassSteps } from './pass-watchdog.ts';
 import { ensureRoot, sharedRoot, type Paths } from './log.ts';
 import { Router } from './router.ts';
-import { reviewHosts, type ReviewDestination } from './review-hosts.ts';
+import { sessionHosts, type SessionDestination } from './review-hosts.ts';
 import { currentProviders } from './runtime-providers.ts';
 import { current, record, type Draft } from './state.ts';
 import { readUsageHistory } from './usage.ts';
@@ -466,7 +466,7 @@ function startReview(
   entry: Entry,
   edit: EditReview,
   capGuard?: ReviewCapGuard,
-  placement?: ReviewDestination,
+  placement?: SessionDestination,
 ): StartOutcome {
   // A proof plan gets no review of its own in one-review mode (review-cap.ts):
   // a request left from before is retired without a session.
@@ -1343,7 +1343,7 @@ export function tickReviews(deps: Deps) {
 
       const noRoom: Reviewer[] = [];
       const noHost: Reviewer[] = [];
-      let placement: ReturnType<typeof reviewHosts>;
+      let placement: ReturnType<typeof sessionHosts>;
       // The roles whose queued reviews wait on a full set of slots, so the
       // queued-review notice reads the wait as this pass saw it.
       const full: Reviewer[] = [];
@@ -1381,7 +1381,7 @@ export function tickReviews(deps: Deps) {
           continue;
         }
         const label = REVIEW_ROLES[reviewer].label;
-        placement ??= reviewHosts(
+        placement ??= sessionHosts(
           runtime,
           liveListed,
           sharedRoot(deps.paths),
@@ -1432,7 +1432,7 @@ export function tickReviews(deps: Deps) {
             // Each launch takes its own route: the one before it moved the
             // role's choice and its account's share of headroom.
             let route = pickRole();
-            let destination: ReviewDestination | undefined;
+            let destination: SessionDestination | undefined;
             // A failed greeting removes at least one host for this pass.
             // Reroute this same head while another account can still run it.
             while (placement && route?.entry && route.room) {

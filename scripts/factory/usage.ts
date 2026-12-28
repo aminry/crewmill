@@ -26,6 +26,7 @@ type Window = '5-hour' | 'weekly';
 export interface Reading {
   account: Account;
   window: Window;
+  host?: string;
   usedPct: number;
   resetsAt: string;
   observedAt: string;
@@ -53,7 +54,8 @@ function timestamp(value: unknown): string | null {
 }
 
 function parseReading(value: unknown): Reading | null {
-  const { account, window, usedPct, resetsAt, observedAt } = asRecord(value);
+  const { account, window, usedPct, resetsAt, observedAt, host } =
+    asRecord(value);
   const reset = timestamp(resetsAt);
   const observed = timestamp(observedAt);
   const known = USAGE_ACCOUNTS.find((name) => name === account);
@@ -74,6 +76,9 @@ function parseReading(value: unknown): Reading | null {
   return {
     account: known,
     window,
+    ...(typeof host === 'string' && /^[a-zA-Z0-9_-]+$/.test(host)
+      ? { host }
+      : {}),
     usedPct,
     resetsAt: reset,
     observedAt: observed,
@@ -203,7 +208,7 @@ export function usageText(
     .sort((a, b) => a.window.localeCompare(b.window))
     .map(
       (one) =>
-        `${one.window} ${percentText(one.usedPct)}% used, resets ${one.resetsAt} (read ${one.observedAt})`,
+        `${one.window} ${percentText(one.usedPct)}% used, resets ${one.resetsAt} (read ${one.observedAt}${one.host ? ' on ' + one.host : ''})`,
     )
     .join(' | ');
 }

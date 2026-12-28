@@ -55,3 +55,6 @@ export function formatBytes(bytes: number): string {
   if (bytes >= 1024 && bytes % 1024 === 0) return `${bytes / 1024} KiB`;
   return `${bytes} bytes`;
 }
+
+/** The desk waits this long for a stopped builder to resume. */
+export const BUILDER_RESUME_WAIT_MS = 2 * 3_600_000;

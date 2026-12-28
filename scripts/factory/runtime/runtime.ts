@@ -150,6 +150,8 @@ export function callerSessionId(env: NodeJS.ProcessEnv): string | undefined {
 export const WORKSPACE_ID = /^(?:wks_[0-9a-f]+|ws-[0-9a-f]{12})$/;
 
 export interface RuntimeSession {
+  held?: string;
+  heldAt?: string;
   id: string;
   name?: string;
   provider?: string;
@@ -214,6 +216,7 @@ export interface SessionLogs {
 }
 
 export interface RuntimeWorkspace {
+  branch?: string;
   id?: string;
   cwd?: string;
   project?: string;
@@ -249,6 +252,7 @@ export type UsageWindowName = '5-hour' | 'weekly';
 
 /** One normalized quota window reading from the runtime. */
 export interface AccountUsage {
+  host?: string;
   account: UsageAccountName;
   window: UsageWindowName;
   usedPct: number;
@@ -434,6 +438,8 @@ export interface AgentRuntime {
    * does not answer.
    */
   paths?(host: string): HostPaths;
+  /** A runner may be unavailable even after its last turn was declared lost. */
+  remoteWork?(id: string): 'free' | 'busy' | 'unread' | 'offline';
   start(spec: SessionSpec): StartedSession;
   list(scope?: ListScope): RuntimeSession[];
   send(
