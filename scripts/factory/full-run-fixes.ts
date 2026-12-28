@@ -42,6 +42,8 @@ function pendingPulls(
   project: Project,
   red: RunRecord,
   issues: number[],
+  uncovered: RunRecord['tests'],
+  wasHeld: boolean,
   standing?: number,
 ) {
   const { repo, base, owner } = project;
@@ -51,7 +53,10 @@ function pendingPulls(
   const store = taskStore(run, { repo });
   const issue = (id: number) => {
     const task = store.get(String(id));
-    if (!task) throw new Error('Incomplete issue evidence');
+    // TaskStore deliberately excludes pulls. Both draft evidence in the
+    // tracker and trusted comments can name a pull in the same #N namespace.
+    if (!task && store.inspect(String(id)).kind !== 'pull_request')
+      throw new Error('Incomplete issue evidence');
     return task;
   };
   const ids = new Set(issues);
@@ -59,8 +64,9 @@ function pendingPulls(
   if (standing) {
     if (!Number.isSafeInteger(standing) || standing < 1) return null;
     const tracker = issue(standing);
+    if (!tracker) return null;
     const comments = tracker.commentCount
-      ? store.comments(tracker.id, { perPage: 100 })
+      ? store.comments(tracker.id, { all: true })
       : [];
     if (comments.length !== tracker.commentCount) return null;
     for (const entry of [tracker, ...comments]) {
@@ -75,37 +81,65 @@ function pendingPulls(
     }
   }
   ids.delete(standing ?? 0);
-  if (ids.size > 30) return null;
-  const candidates = new Map<number, Task>();
-  const add = (id: number) => {
-    if (candidates.has(id)) return;
-    if (!Number.isSafeInteger(id) || id <= 0 || candidates.size >= 30)
-      throw new Error('Invalid or incomplete fix list');
-    const item = issue(id);
-    if (trusted(item.authorLogin, item.authorAssociation))
-      candidates.set(id, item);
-  };
-  for (const id of ids) add(id);
-  const targets = () =>
-    red.tests.map((test) =>
-      issuesForTest(
-        test,
-        [...candidates.values()].map((item) => ({
-          number: Number(item.id),
-          title: item.title,
-          body: item.body ?? '',
-          labels: [],
-        })),
-      ),
-    );
+  // Intersect trusted links with actual closing directives before reading
+  // issue text. Queue references and unrelated fixes do not cost issue reads.
   const pending = new Map<number, number[]>();
-  const covered = new Set<number>();
-  const complete = () =>
-    targets().every((group) => group.some((id) => covered.has(id)));
+  const missing = new Set(red.tests);
+  const matches = new Set<number>();
+  const checked = new Set<number>();
+  const match = (task: Task) => {
+    if (!trusted(task.authorLogin, task.authorAssociation)) return;
+    const number = Number(task.id);
+    const candidate = {
+      number,
+      title: task.title,
+      body: task.body ?? '',
+      labels: [],
+    };
+    for (const test of missing) {
+      if (!issuesForTest(test, [candidate]).length) continue;
+      matches.add(number);
+      missing.delete(test);
+    }
+  };
+  const check = (id: number) => {
+    if (checked.has(id)) return;
+    if (!Number.isSafeInteger(id) || id <= 0)
+      throw new Error('Invalid issue link');
+    checked.add(id);
+    const item = issue(id);
+    if (item) match(item);
+  };
+  const result = () => ({
+    pulls: [...pending]
+      .filter(([, fixed]) => fixed.some((id) => matches.has(id)))
+      .map(([id]) => id)
+      .sort((a, b) => a - b),
+    issues: [...matches],
+  });
   const started = Date.parse(red.created);
   if (!Number.isFinite(started) || started > Date.parse(red.updated))
     return null;
-  // Read recently merged fixes too: a landing can close its issue between ticks.
+  // A landing may have closed an issue before health ever saw it open.
+  // Only when a test has no linked issue, index the recently closed tasks in
+  // bulk and keep just those naming an uncovered failure. No per-merge reads.
+  let closed: Map<number, Task> | undefined;
+  const recover = (id: number) => {
+    closed ??= new Map(
+      store
+        .list({
+          state: 'closed',
+          sort: 'updated',
+          direction: 'desc',
+          since: red.created,
+          maxPages: 5,
+        })
+        .map((item) => [Number(item.id), item]),
+    );
+    const item = closed.get(id);
+    if (item) match(item);
+  };
+
   for (const state of ['open', 'closed']) {
     for (let page = 1; page <= 5; page++) {
       const pulls = api<Pull[]>(
@@ -124,18 +158,21 @@ function pendingPulls(
         const fixed = issuesClosedBy(pull.body ?? '', repo);
         if (!fixed.length) continue;
         if (state === 'open') {
-          if (!Number.isSafeInteger(pull.number) || pull.number < 1)
+          if (!Number.isSafeInteger(pull.number) || pull.number <= 0)
             return null;
           pending.set(pull.number, fixed);
-        } else {
-          // The tested SHA predates any fix merged while CI was running.
-          // Health lists only open issues. Recover the closed ones from
-          // trusted merged fixes when health never got to see them open.
-          if (!pull.merged_at || !(Date.parse(pull.merged_at) >= started))
-            continue;
-          for (const id of fixed) if (id !== standing) add(id);
+        } else if (!pull.merged_at || !(Date.parse(pull.merged_at) >= started))
+          continue;
+        for (const id of fixed) {
+          if (id === standing) continue;
+          if (ids.has(id)) check(id);
+          else if (
+            state === 'closed' &&
+            uncovered.some((test) => missing.has(test))
+          )
+            recover(id);
+          if (!missing.size) return result();
         }
-        for (const id of fixed) covered.add(id);
       }
       if (
         pulls.length < 100 ||
@@ -144,14 +181,9 @@ function pendingPulls(
         break;
       if (page === 5) return null;
     }
-    if (complete()) {
-      const matches = new Set(targets().flat());
-      const pulls = [...pending]
-        .filter(([, fixed]) => fixed.some((id) => matches.has(id)))
-        .map(([id]) => id)
-        .sort((a, b) => a - b);
-      return { pulls, issues: [...matches] };
-    }
+    // A first decision needs a pending pull. After a wait, a complete
+    // closed list can instead prove that every remaining fix landed.
+    if (!pending.size && !wasHeld) return null;
   }
   return null;
 }
@@ -195,6 +227,7 @@ export function fullRunFixes(
         const record = records.get(item.id);
         return !(
           record?.verdict === 'skip' &&
+          !record.unread &&
           (item.run_attempt ?? 1) === (record.attempt ?? 1)
         );
       });
@@ -205,7 +238,7 @@ export function fullRunFixes(
       state?.records.some(
         (record) =>
           record.id > latest.id &&
-          record.verdict !== 'skip' &&
+          (record.verdict !== 'skip' || record.unread) &&
           record.conclusion !== 'cancelled',
       )
     )
@@ -224,7 +257,7 @@ export function fullRunFixes(
     if (!Number.isFinite(finished) || finished > at) return {};
     // Both automatic dispatchers can see completion before the health poll.
     // Use the workflow attempt's finish time, never the time of our first read.
-    if (!red || (latest.run_attempt ?? 1) > (red.attempt ?? 1)) {
+    if (!red || red.unread || (latest.run_attempt ?? 1) > (red.attempt ?? 1)) {
       return at < finished + EVIDENCE_WAIT ? { awaiting: latest.id } : {};
     }
     if (
@@ -244,7 +277,6 @@ export function fullRunFixes(
       until <= at ||
       until > at + LIMIT ||
       !red.whole ||
-      red.unread ||
       red.reportUnreadable ||
       red.unreadJobs?.length ||
       red.checks.length ||
@@ -253,6 +285,9 @@ export function fullRunFixes(
     )
       return {};
     const keys = new Set(red.tests.map(testKey));
+    const linked = new Set(
+      state.failing.filter((item) => item.issues.length).map(testKey),
+    );
     const issues = state.failing
       .filter((test) => keys.has(testKey(test)))
       .flatMap((test) => test.issues);
@@ -262,6 +297,12 @@ export function fullRunFixes(
       project,
       red,
       issues,
+      // A recorded wait already matched every spec to its issue. A landing
+      // can remove an open link from health, but the recorded IDs survive.
+      held && previous.issues?.length
+        ? []
+        : red.tests.filter((test) => !linked.has(testKey(test))),
+      held,
       state.standing?.number,
     );
     if (!coverage) return {};

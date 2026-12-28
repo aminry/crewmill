@@ -245,7 +245,7 @@ export function nightlyAdmission({
     save(root, state);
     return;
   }
-  if (state.fixesDay !== undefined) {
+  if (state.fixesDay === day) {
     delete state.fixesDay;
     save(root, state);
   }

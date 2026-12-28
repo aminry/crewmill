@@ -37,6 +37,7 @@ function setup() {
     title: 'shows a page',
   }));
   const record = {
+    unread: false,
     id: red.id,
     sha: red.head_sha,
     verdict: 'red',
@@ -63,21 +64,31 @@ function setup() {
   }));
   const comment = { ...owner, id: 72, body: 'See #3' };
   const run = vi.fn<Runner>((_, args) => {
-    const path = args[1]!;
+    const path = args.at(-1)!;
     const number = Number(path.split('/').at(-1));
-    const response = path.includes('/pulls?')
-      ? pulls.filter((pull) => path.includes('state=' + pull.state + '&'))
-      : path.includes('/comments?')
-        ? [comment]
-        : {
-            ...owner,
-            number,
-            title: tests[number - 1]?.file ?? 'Main full CI red',
-            comments: 1,
-            labels: [],
-            state: 'open',
-            body: '',
-          };
+    const response = path.includes('/issues?')
+      ? tests.map((test, i) => ({
+          ...owner,
+          number: i + 1,
+          title: test.file,
+          state: 'closed',
+          labels: [],
+          body: '',
+        }))
+      : path.includes('/pulls?')
+        ? pulls.filter((pull) => path.includes('state=' + pull.state + '&'))
+        : path.includes('/comments?')
+          ? [[comment]]
+          : {
+              ...owner,
+              number,
+              ...(number >= 100 ? { pull_request: {} } : {}),
+              title: tests[number - 1]?.file ?? 'Main full CI red',
+              comments: 1,
+              labels: [],
+              state: 'open',
+              body: number === 10 ? 'draft #106 of #105' : '',
+            };
     return { code: 0, stdout: JSON.stringify(response), stderr: '' };
   });
   const decide = (at = now, enabled = true, runs = [red]) => {
@@ -351,3 +362,94 @@ test('a full page of closed pulls reaches the next page only as far back as the 
     false,
   );
 });
+
+test('draft references and a trusted comment naming a pull do not erase coverage, but unreadable issue evidence does', () => {
+  const h = setup();
+  h.comment.body = 'See #3 and pending PR #100';
+  h.pulls[0]!.body = 'Closes #106\nFixes: issue 1';
+  expect(h.decide().hold?.pulls).toEqual([100, 101, 102]);
+  expect(
+    h.run.mock.calls.filter(([, args]) => args[1]?.endsWith('/106')),
+  ).toHaveLength(2);
+  const read = h.run.getMockImplementation()!;
+  h.run.mockImplementation((cmd, args, opts) =>
+    args[1]?.endsWith('/1')
+      ? { code: 1, stdout: '', stderr: 'timeout' }
+      : read(cmd, args, opts),
+  );
+  expect(h.decide()).toEqual({});
+});
+
+test('unrelated landings never consume the issue budget when one of three fixes has landed', () => {
+  const h = setup();
+  withHeavyRuns(h.root, (heavy) => heavy.fixes(h.decide().hold));
+  h.land(0);
+  h.state.failing[0]!.issues = [];
+  const template = h.pulls[0]!;
+  const unrelated = Array.from({ length: 45 }, (_, i) => ({
+    ...template,
+    number: 800 + i,
+    body: 'Fixes: issue ' + (500 + i),
+  }));
+  h.pulls.unshift(...unrelated);
+  h.run.mockClear();
+  expect(h.decide().hold?.pulls).toEqual([101, 102]);
+  expect(
+    h.run.mock.calls.filter(([, args]) => args[1]?.includes('state=closed')),
+  ).toHaveLength(1);
+  expect(h.run.mock.calls.some(([, args]) => args[1]?.match(/\/5\d\d$/))).toBe(
+    false,
+  );
+});
+
+test('closed issue recovery after forty unrelated merges reads one task list and stops at coverage', () => {
+  const h = setup();
+  h.land(0);
+  h.state.failing[0]!.issues = [];
+  const landed = h.pulls[0]!;
+  h.pulls.unshift(
+    ...Array.from({ length: 40 }, (_, i) => ({
+      ...landed,
+      number: 800 + i,
+      body: 'Closes #' + (500 + i),
+    })),
+  );
+  const read = h.run.getMockImplementation()!;
+  h.run.mockImplementation((cmd, args, opts) => {
+    const response = read(cmd, args, opts);
+    if (args[1]?.includes('state=closed') && args[1]?.includes('/pulls?')) {
+      const page = JSON.parse(response.stdout);
+      page.push(
+        ...Array.from({ length: 100 - page.length }, () => ({ state: 'open' })),
+      );
+      return { ...response, stdout: JSON.stringify(page) };
+    }
+    return response;
+  });
+  expect(h.decide().hold?.pulls).toEqual([101, 102]);
+  expect(
+    h.run.mock.calls.filter(([, args]) => args[1]?.includes('/issues?')),
+  ).toHaveLength(1);
+  expect(h.run.mock.calls.some(([, args]) => args[1]?.endsWith('page=2'))).toBe(
+    false,
+  );
+});
+
+test.each(['red', 'skip'])(
+  'an unread %s verdict waits for evidence through the same deadline as a missing attempt',
+  (verdict) => {
+    const h = setup();
+    const next = { ...red, id: 209 };
+    h.state.records.push({ ...h.record, id: 209, verdict, unread: true });
+    expect(h.decide(now, true, [next, red])).toEqual({ awaiting: 209 });
+    const deadline = Date.parse(end) + 30 * 60000;
+    expect(h.decide(deadline - 1, true, [next, red])).toEqual({
+      awaiting: 209,
+    });
+    expect(h.decide(deadline, true, [next, red])).toEqual({});
+    h.state.records.at(-1)!.unread = false;
+    expect(h.decide(now, true, [next, red]).hold?.id).toBe(
+      verdict === 'red' ? 209 : red.id,
+    );
+  },
+);

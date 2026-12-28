@@ -496,6 +496,18 @@ test('a held night counts across 03:00 and the following nightly start window', 
       ),
     ).toEqual([]);
   }
+  h.now.setTime(first.getTime() + 24 * 3600000);
+  h.tick(() => ({}));
+  expect(h.commands('workflow')).toHaveLength(1);
+  expect(nightlyPriorityLines(h.root, h.now, [])).toEqual([]);
+  h.schedules.push({
+    ...nightly,
+    created_at: h.now.toISOString(),
+    status: 'in_progress',
+  });
+  h.now.setUTCMinutes(20);
+  h.tick(() => ({}));
+  expect(nightlyPriorityLines(h.root, h.now, [])).toEqual([]);
   expect(
     nightlyPriorityLines(
       h.root,
