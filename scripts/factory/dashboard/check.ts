@@ -1351,6 +1351,7 @@ async function applyPages() {
   labels.previews = [];
   labels.approval = null;
   wizardPlan.steps = [labels];
+  labels.questions[0]!.open = true;
   labels.questions[0]!.listChoices = ['type:task', 'blocked'];
   labels.questions.push(
     { id: 'host', kind: 'text', prompt: 'Host name', open: true },
@@ -1362,6 +1363,7 @@ async function applyPages() {
       remember: false,
       suggestion: false,
     },
+    { id: 'token', kind: 'text', prompt: 'Token', open: true, secret: true },
     {
       id: 'provider',
       kind: 'choice',
@@ -1372,12 +1374,19 @@ async function applyPages() {
         { value: 'custom', label: 'Custom' },
       ],
     },
-    { id: 'token', kind: 'text', prompt: 'Token', open: true, secret: true },
   );
+  const savedName = {
+    id: 'provider.name',
+    kind: 'text',
+    prompt: 'Custom name',
+    open: false,
+  } as const;
   let terminalComplete = false;
   let wizardVerified = false;
   let nextFailure: ApplyRunResult | undefined;
   const project = (id: string, result: ApplyRunResult | 'held' | 'slow') => {
+    // Each retry must have its own started timestamp, even on the same digest.
+    let applyTime = NOW;
     const setup = id.startsWith('wizard')
       ? new SetupPlans({
           repo: 'example/shop',
@@ -1386,14 +1395,23 @@ async function applyPages() {
             code: 0,
             stdout: JSON.stringify({
               ...wizardPlan,
+              answers: {
+                ...wizardPlan.answers,
+                provider: 'custom',
+                [savedName.id]: 'stored-name',
+              },
               steps: [
                 {
                   ...labels,
                   questions: labels.questions
+                    .concat(savedName)
                     .filter((q) => !terminalComplete || !q.secret)
                     .map((q) => ({
                       ...q,
-                      open: q.open && (!wizardVerified || q.remember === false),
+                      open:
+                        q.open &&
+                        q.id !== 'provider' &&
+                        (!wizardVerified || q.remember === false),
                     })),
                   changes: null,
                   previews: null,
@@ -1425,9 +1443,7 @@ async function applyPages() {
                       .filter((q) => !q.secret)
                       .map((q) => ({ ...q, open: false })),
                     {
-                      id: 'provider.name',
-                      kind: 'text',
-                      prompt: 'Custom name',
+                      ...savedName,
                       open: true,
                       suggestion: 'custom-name',
                     },
@@ -1497,13 +1513,15 @@ async function applyPages() {
             : Promise.resolve(result);
       },
       ended: (outcome) => {
-        if (id.startsWith('wizard'))
+        if (id.startsWith('wizard')) {
+          applyTime += 1000;
           wizardVerified = outcome.outcome === 'applied';
+        }
         void setup.refresh();
       },
       loadKeys: () => ({ keys: [key.ownerKey], fetched: true }),
       logRefusal: () => {},
-      now: () => NOW,
+      now: () => applyTime,
     });
     return {
       id,
@@ -1660,12 +1678,18 @@ async function applyPages() {
             .catch(() => {
               throw new Error('Missing terminal prompt');
             });
-          if ((await card.locator('input').count()) !== 3)
+          if ((await card.locator('input').count()) !== 4)
             throw new Error('Secret in browser');
-          await card.locator('input[type=text]').fill('runner');
-          await card.getByLabel('Enable jobs?').selectOption('false');
-          await card.getByLabel('Provider').selectOption('local');
+          const host = card.getByLabel('Host name');
+          const customName = card.getByLabel('Custom name');
+          if ((await customName.inputValue()) !== 'stored-name')
+            throw new Error('Missing stored provider answer');
           await click('Select none');
+          await host.fill('runner');
+          await card.getByLabel('Enable jobs?').selectOption('false');
+          await customName.fill('edited-name');
+          await card.getByLabel('Provider').selectOption('local');
+          await customName.waitFor({ state: 'detached', timeout: 3000 });
           for (const problem of await layoutProblems(page, '.wizard'))
             report('WIZARD fields ' + size + ' ' + problem.detail);
           await fullShot(page, 'wizard-' + size + '-' + theme + '.png');
@@ -1699,6 +1723,10 @@ async function applyPages() {
             .getByRole('alert')
             .filter({ hasText: /Connect|unavailable|offline/i })
             .waitFor({ timeout: 5000 });
+          // Detection refuses local drafts with the saved or edited custom name.
+          await click('Preview');
+          await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
+          await click('Back');
           await card.getByLabel('Provider').selectOption('custom');
           // Hold detection at the request boundary until the form is locked.
           let release!: () => void;
@@ -1729,16 +1757,14 @@ async function applyPages() {
           } finally {
             release();
           }
-          await card.getByLabel('Custom name').waitFor({ timeout: 5000 });
+          await customName.waitFor({ timeout: 5000 });
           await card.getByLabel('Provider').selectOption('local');
           if (await card.getByLabel('Custom name').count())
             throw new Error('Editing the provider left its hidden question');
           await click('Preview');
           await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
           await card.locator('h2').press('Escape');
-          if (
-            (await card.locator('input[type=text]').inputValue()) !== 'runner'
-          )
+          if ((await host.inputValue()) !== 'runner')
             throw new Error('Back lost draft');
           await click('Preview');
           await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
@@ -1849,6 +1875,16 @@ async function applyPages() {
             });
           if (await card.locator('.setup-apply-status').count())
             throw new Error('Submission was reported as refused');
+          // The read after verification has no recorded host. A retained
+          // draft would still display the typed host from the failed attempts.
+          await page.waitForFunction(
+            () =>
+              document.querySelector<HTMLInputElement>(
+                '.wizard input[type=text]',
+              )?.value === '',
+            null,
+            { timeout: 3000 },
+          );
           if ((await card.getByLabel('Enable jobs?').inputValue()) !== 'false')
             throw new Error('Run-only yes carried forward');
           await card

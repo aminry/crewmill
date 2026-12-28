@@ -185,6 +185,16 @@ export function SetupWizard({
       ? preview.step
       : undefined;
   const step = shown ?? current;
+  // The first read, like a partial preview, can contain saved conditional
+  // answers. After a settled edit, only detection knows which fields follow.
+  const detected = step?.questions ?? [];
+  const gate =
+    !step || shown
+      ? -1
+      : detected.findIndex(
+          (q) => !q.open && drafts[step.id]?.[q.id] !== undefined,
+        );
+  const questions = gate < 0 ? detected : detected.slice(0, gate + 1);
   const applied = (s: SetupStepData) =>
     s.apply?.result?.outcome === 'applied' &&
     // A run-only answer reopens after verification, including a dry verify.
@@ -230,7 +240,7 @@ export function SetupWizard({
     fail(null);
     try {
       const answers: Draft = {};
-      for (const q of step.questions) {
+      for (const q of questions) {
         if (q.secret || q.id === 'repo') continue;
         const value = drafts[step.id]?.[q.id] ?? initial(q);
         if (value !== undefined)
@@ -267,7 +277,7 @@ export function SetupWizard({
   }
   const ready =
     shown && shown.changes !== null && !shown.questions.some((q) => q.open);
-  const terminal = step?.questions.some((q) => q.secret && q.open);
+  const terminal = questions.some((q) => q.secret && q.open);
   const confirmed = !!current && applied(current) && !shown;
   function refresh() {
     show(null);
@@ -355,7 +365,7 @@ export function SetupWizard({
               editor={
                 ready ? undefined : (
                   <>
-                    {step.questions.map((q) => (
+                    {questions.map((q, position) => (
                       <Field
                         key={q.id}
                         q={q}
@@ -366,12 +376,14 @@ export function SetupWizard({
                         value={drafts[step.id]?.[q.id] ?? initial(q)}
                         change={(value) => {
                           fail(null);
-                          // An earlier answer may hide the follow-ups from this read.
-                          if (shown && !q.open) show(null);
-                          save({
-                            ...drafts,
-                            [step.id]: { ...drafts[step.id], [q.id]: value },
-                          });
+                          const edits = { ...drafts[step.id], [q.id]: value };
+                          if (!q.open) {
+                            show(null);
+                            // Discard explicit edits from the previous branch too.
+                            for (const later of questions.slice(position + 1))
+                              delete edits[later.id];
+                          }
+                          save({ ...drafts, [step.id]: edits });
                         }}
                       />
                     ))}
