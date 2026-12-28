@@ -44,6 +44,9 @@ interface World {
   dirty: string;
   owner: string;
   labels: string[];
+  suites?: unknown;
+  annotation?: string;
+  annotationError?: boolean;
   checkRuns: {
     id: number;
     name: string;
@@ -51,7 +54,6 @@ interface World {
     conclusion: string | null;
     check_suite?: { id: number };
   }[];
-  checkSuites: { id: number; status: string }[];
 }
 
 function fixture(world: Partial<World> = {}) {
@@ -73,7 +75,6 @@ function fixture(world: Partial<World> = {}) {
       { id: 2, name: 'Heavy suite', status: 'queued', conclusion: null },
       { id: 3, name: 'Browser suite', status: 'queued', conclusion: null },
     ],
-    checkSuites: [],
     ...world,
   };
   const calls: string[][] = [];
@@ -97,10 +98,33 @@ function fixture(world: Partial<World> = {}) {
           repo: { full_name: PRODUCT.repo },
         },
       });
+    if (path.endsWith('/annotations?per_page=100'))
+      return state.annotationError
+        ? { code: 1, stdout: '', stderr: 'HTTP 502' }
+        : ok([
+            null,
+            { annotation_level: 'warning', message: 'ignore' },
+            { annotation_level: 'failure', message: state.annotation },
+          ]);
+    if (args.includes('graphql'))
+      return ok({
+        data: {
+          repository: {
+            object: {
+              requestSuites:
+                state.suites === null
+                  ? null
+                  : {
+                      pageInfo: { hasPreviousPage: false },
+                      nodes: [],
+                      ...(state.suites as object),
+                    },
+            },
+          },
+        },
+      });
     if (path.includes('/check-runs'))
       return ok({ check_runs: state.checkRuns });
-    if (path.includes('/check-suites'))
-      return ok({ check_suites: state.checkSuites });
     if (path.includes('/status')) return ok({ statuses: [] });
     if (args.includes('DELETE')) {
       state.labels = state.labels.filter((one) => !path.endsWith(`/${one}`));
@@ -249,6 +273,10 @@ test("the pull request's owner requests checks whatever its role, and no one els
               },
             ],
           });
+        if (args.includes('graphql'))
+          return ok({
+            data: { repository: { object: { requestSuites: { nodes: [] } } } },
+          });
         if (args.some((one) => one.includes('/status')))
           return ok({ statuses: [] });
         if (args.includes('POST')) return ok({});
@@ -359,7 +387,7 @@ test('a gate job not created yet while its run is pending confirms the request b
         check_suite: { id: 10 },
       },
     ],
-    checkSuites: [{ id: 10, status: 'in_progress' }],
+    suites: { nodes: [suite('IN_PROGRESS')] },
   });
   expect(pending.ask()).toBe(0);
   expect(pending.err).toEqual([]);
@@ -370,7 +398,7 @@ test('a gate job not created yet while its run is pending confirms the request b
       status: 'completed',
       conclusion: 'success',
     })),
-    checkSuites: [{ id: 10, status: 'completed' }],
+    suites: { nodes: [suite('COMPLETED', 'SUCCESS')] },
   });
   expect(completed.ask()).toBe(1);
   expect(completed.err.at(-1)).toContain(
@@ -389,10 +417,12 @@ test('a gate job not created yet while its run is pending confirms the request b
         check_suite: { id: 11 },
       },
     ],
-    checkSuites: [
-      { id: 10, status: 'completed' },
-      { id: 11, status: 'in_progress' },
-    ],
+    suites: {
+      nodes: [
+        suite('COMPLETED', 'SUCCESS'),
+        { ...suite('IN_PROGRESS', null, 'preview.yml'), databaseId: 11 },
+      ],
+    },
   });
   expect(unrelated.ask()).toBe(1);
   expect(unrelated.err.at(-1)).toContain(
@@ -401,7 +431,7 @@ test('a gate job not created yet while its run is pending confirms the request b
   // With no cheap check named, a pending run does not stand in for the gates.
   const unnamed = fixture({
     checkRuns: pending.state.checkRuns,
-    checkSuites: pending.state.checkSuites,
+    suites: { nodes: [suite('IN_PROGRESS', null, 'preview.yml')] },
   });
   expect(unnamed.ask({ ...label, alsoRequired: [] })).toBe(1);
   expect(unnamed.err.at(-1)).toContain(
@@ -660,6 +690,13 @@ test('a head whose checks never ran is asked again, and one still running is not
       fields: { foreign_head: false, requestedChecks },
     }));
   // The collector sees the requested runs running: no second request.
+  for (const verdict of ['unknown', 'failure']) {
+    collected(verdict);
+    world.calls.length = 0;
+    expect(world.ask()).toBe(1);
+    expect(world.err.at(-1)).toContain('already requested');
+    expect(writes(world.calls)).toEqual([]);
+  }
   collected('pending');
   world.calls.length = 0;
   expect(world.ask()).toBe(1);
@@ -704,4 +741,260 @@ test('only the owning builder records a requested head', () => {
   expect(write('frontend-d:88f005b3').written).toBe(true);
   // The owner's session in another role, such as a project lead's.
   expect(write('platform:88f005b3').written).toBe(true);
+});
+
+const suite = (
+  status: string,
+  conclusion: string | null = null,
+  file = 'draft-checks.yml',
+) => ({
+  databaseId: 10,
+  status,
+  conclusion,
+  workflowRun: {
+    databaseId: 42,
+    createdAt: '2026-12-23T08:00:01Z',
+    event: 'pull_request',
+    file: { path: '.github/workflows/' + file },
+  },
+});
+
+test.each(['QUEUED', 'IN_PROGRESS'])(
+  'a %s request before even the cheap job exists',
+  (status) => {
+    const world = fixture({
+      checkRuns: [],
+      suites: { nodes: [suite(status)] },
+    });
+    expect(world.ask()).toBe(0);
+    expect(world.out.at(-1)).toContain('/actions/runs/42');
+  },
+);
+test('only a new run of the requested workflow explains a missing gate', () => {
+  const old = suite('IN_PROGRESS');
+  old.workflowRun.createdAt = '2026-12-23T07:59:59Z';
+  const world = fixture({
+    checkRuns: [],
+    suites: {
+      nodes: [
+        old,
+        suite('IN_PROGRESS', null, 'text.yml'),
+        suite('COMPLETED', 'CANCELLED'),
+      ],
+    },
+  });
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain('required checks missing');
+});
+test('a failed prerequisite explains skipped gates with one printable diagnostic', () => {
+  const world = fixture({
+    checkRuns: [
+      {
+        id: 91,
+        name: 'Compile',
+        status: 'completed',
+        conclusion: 'failure',
+        check_suite: { id: 10 },
+      },
+      {
+        id: 92,
+        name: 'Heavy suite',
+        status: 'completed',
+        conclusion: 'skipped',
+        check_suite: { id: 10 },
+      },
+    ],
+    suites: { nodes: [suite('COMPLETED', 'FAILURE')] },
+    annotation: 'bad\n\x1b[31mfile\u202e' + 'x'.repeat(900),
+  });
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain('Compile');
+  expect(world.err.at(-1)).toContain('/actions/runs/42/job/91');
+  expect(world.err.at(-1)).toContain('bad');
+  expect(world.err.at(-1)).not.toMatch(/[\p{C}\p{Zl}\p{Zp}]/u);
+  expect(world.err.at(-1)!.length).toBeLessThan(600);
+  expect(world.err.join('')).not.toContain('missing');
+});
+test('a request whose suite could not be read stays unknown', () => {
+  const world = fixture({ checkRuns: [], suites: null });
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain('could not read');
+});
+
+test('a dispatch watches only the workflow file and event it asked for', () => {
+  const run = suite('IN_PROGRESS', null, 'heavy.yml');
+  run.workflowRun.event = 'workflow_dispatch';
+  const world = fixture({ checkRuns: [], suites: { nodes: [run] } });
+  expect(world.ask(dispatch)).toBe(0);
+  expect(world.out.at(-1)).toContain('/actions/runs/42');
+});
+
+test('a run finished without its gate still names the missing checks', () => {
+  const world = fixture({
+    checkRuns: [],
+    suites: { nodes: [suite('COMPLETED', 'SUCCESS')] },
+  });
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain('required checks missing');
+});
+
+test('an app using the cheap check name cannot promise the requested job', () => {
+  const world = fixture({
+    checkRuns: [
+      {
+        id: 22,
+        name: 'Draft checks',
+        check_suite: { id: 10 },
+        status: 'in_progress',
+        conclusion: null,
+      },
+    ],
+    suites: {
+      nodes: [
+        {
+          databaseId: 10,
+          status: 'IN_PROGRESS',
+          workflowRun: null,
+          app: { slug: 'other-app' },
+        },
+      ],
+    },
+  });
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain('required checks missing');
+});
+
+const compileJob = (
+  id: number,
+  conclusion: string,
+  suiteId = 10,
+  name = 'Compile',
+) => ({
+  id,
+  name,
+  conclusion,
+  status: 'completed',
+  check_suite: { id: suiteId },
+});
+
+test('a restricted app without an identity cannot keep a named cheap check pending', () => {
+  const world = fixture({
+    checkRuns: [{ ...compileJob(5, 'success', 10, 'Draft checks') }],
+    suites: {
+      nodes: [
+        { databaseId: 10, status: 'IN_PROGRESS', app: null, workflowRun: null },
+      ],
+    },
+  });
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain('required checks missing');
+});
+
+test.each([true, undefined])(
+  'an incomplete suite page (%s) leaves missing checks unknown',
+  (hasPreviousPage) => {
+    const world = fixture({
+      checkRuns: [],
+      suites: {
+        nodes: [],
+        pageInfo:
+          hasPreviousPage === undefined ? undefined : { hasPreviousPage },
+      },
+    });
+    expect(world.ask()).toBe(1);
+    expect(world.err.at(-1)).toContain('unknown');
+  },
+);
+
+test.each([
+  [dispatch, 'heavy.yml', 'pull_request'],
+  [dispatch, 'heavy.yml', 'push'],
+  [label, 'draft-checks.yml', 'workflow_dispatch'],
+] as const)(
+  'another event on the requested file is unrelated (%s %s %s)',
+  (settings, file, event) => {
+    const other = suite('IN_PROGRESS', null, file);
+    other.workflowRun.event = event;
+    const world = fixture({ checkRuns: [], suites: { nodes: [other] } });
+    expect(world.ask(settings)).toBe(1);
+    expect(world.err.at(-1)).toContain('required checks missing');
+  },
+);
+
+test('a known active request survives unrelated empty and older dynamic workflows', () => {
+  const other = suite('IN_PROGRESS');
+  const empty = {
+    app: { slug: 'github-actions' },
+    databaseId: 8,
+    workflowRun: null,
+  };
+  const dynamic = {
+    ...other,
+    workflowRun: { ...other.workflowRun, databaseId: 41, file: null },
+  };
+  const world = fixture({
+    checkRuns: [],
+    suites: { nodes: [empty, dynamic, suite('QUEUED')] },
+  });
+  expect(world.ask()).toBe(0);
+  expect(world.out.at(-1)).toContain('/actions/runs/42');
+  dynamic.workflowRun.databaseId = 43;
+  const uncertain = fixture({
+    checkRuns: [],
+    suites: { nodes: [dynamic, suite('QUEUED')] },
+  });
+  expect(uncertain.ask()).toBe(1);
+  expect(uncertain.err.at(-1)).toContain('unknown');
+});
+
+test.each(['SUCCESS', 'CANCELLED'])(
+  'a %s rerun supersedes the failed job of its previous attempt',
+  (conclusion) => {
+    const world = fixture({
+      checkRuns: [compileJob(90, 'failure'), compileJob(91, 'success')],
+      suites: { nodes: [suite('COMPLETED', conclusion)] },
+    });
+    expect(world.ask()).toBe(1);
+    expect(world.err.at(-1)).toContain('required checks missing');
+    expect(world.calls.flat().some((arg) => arg.includes('/annotations'))).toBe(
+      false,
+    );
+  },
+);
+
+test('only the latest failed job of the matched suite can supply diagnostics', () => {
+  const world = fixture({
+    checkRuns: [
+      compileJob(95, 'failure', 11, 'Unrelated'),
+      compileJob(90, 'failure'),
+      compileJob(91, 'success'),
+      compileJob(92, 'failure', 10, 'Test'),
+    ],
+    suites: {
+      nodes: [
+        suite('COMPLETED', 'FAILURE'),
+        { ...suite('COMPLETED', 'FAILURE', 'text.yml'), databaseId: 11 },
+      ],
+    },
+    annotationError: true,
+  });
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain('Test');
+  expect(world.err.at(-1)).toContain('/actions/runs/42/job/92');
+  expect(
+    world.calls.flat().filter((path) => path.includes('/annotations')),
+  ).toEqual([`repos/${PRODUCT.repo}/check-runs/92/annotations?per_page=100`]);
+});
+
+test('a malformed job cannot supply a job path or annotation read', () => {
+  const world = fixture({
+    checkRuns: [{ ...compileJob(-1, 'failure'), name: 42 as never }],
+    suites: { nodes: [suite('COMPLETED', 'FAILURE')] },
+  });
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toContain('workflow https://');
+  expect(world.err.at(-1)).not.toContain('/job/');
+  expect(world.calls.flat().some((arg) => arg.includes('/annotations'))).toBe(
+    false,
+  );
 });

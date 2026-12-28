@@ -238,6 +238,21 @@ test('the requested run green sends one green notice, and the head reads green',
   expect(green(fresh())).toBe(true);
 });
 
+test('a failed prerequisite and skipped gates send one red notice on repeated reads', () => {
+  const { runs, notices, tick } = fixture();
+  runs.push({
+    ...requested(101, 'failure'),
+    jobs: [
+      job('Draft inputs', 'failure'),
+      job('Heavy suite', 'skipped'),
+      job('Draft checks', 'skipped'),
+    ],
+  });
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('red', 101, ' Failed in Draft inputs.')]);
+});
+
 test('the requested run red sends a red notice', () => {
   const { runs, notices, tick, green, fresh } = fixture();
   runs.push(cheap(100));

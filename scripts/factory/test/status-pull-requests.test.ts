@@ -412,6 +412,10 @@ describe('crewmill status', () => {
     expect(report()).toContain('#4128 2 h ago (checks not requested)');
     pull.fields.checks_requested_head = head;
     pull.fields.checks_requested_at = '2026-12-01T00:00:00.000Z';
+    pull.fields.requestedChecks = 'unknown';
+    expect(report()).toContain('(requested checks unknown)');
+    pull.fields.requestedChecks = 'failure';
+    expect(report()).toContain('(requested checks failed)');
     pull.fields.requestedChecks = 'pending';
     expect(report()).toContain('(requested checks not passed)');
     // A required check the request left unrun is a stall: blocked or red.
