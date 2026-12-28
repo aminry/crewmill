@@ -100,6 +100,7 @@ function fixture(
     base: { sha: 'b'.repeat(40), ref: 'main', repo: { full_name: repo } },
     head: { sha: head, ref: branch, repo: { full_name: repo } },
   };
+  const openPulls = [pull];
   const run = vi.fn<Runner>((command, args) => {
     expect(command).toBe('gh');
     const path = args[1]!;
@@ -110,13 +111,18 @@ function fixture(
         ? answer([])
         : { stdout: '', stderr: `unexpected call ${path}`, code: 1 };
     const at = path.slice(`repos/${repo}/`.length);
-    if (at.startsWith('pulls?state=open&')) return answer([pull]);
-    if (at === `pulls/${number}`) return answer(pull);
-    if (at.startsWith(`commits/${head}/check-runs?`)) {
+    if (at.startsWith('pulls?state=open&')) return answer(openPulls);
+    const current = openPulls.find((pr) => at === `pulls/${pr.number}`);
+    if (current) return answer(current);
+    const commit = openPulls.find((pr) =>
+      at.startsWith(`commits/${pr.head.sha}/check-runs?`),
+    );
+    if (commit) {
       const query = new URLSearchParams(at.split('?')[1]);
       const app = query.get('app_id');
       const listed = github.checkRuns.filter(
         (one) =>
+          one.head_sha === commit.head.sha &&
           one.name === query.get('check_name') &&
           (app === null || String(one.app.id) === app),
       );
@@ -181,7 +187,7 @@ function fixture(
       { number, headRefOid: head, headRefName: branch },
       checkRequest,
     );
-  return { github, green, output, reads, tick, told };
+  return { github, green, output, reads, tick, told, openPulls };
 }
 
 describe("the example project's file, whose repository has no Draft workflow", () => {
@@ -470,6 +476,37 @@ describe('a starter project file, whose pull requests land in its own repository
     expect(project.FACTORY.requiredChecks.map(({ name }) => name)).toEqual([
       'CI result',
     ]);
+  });
+
+  test('inspecting a green draft for conflicts keeps the next PR on required checks', () => {
+    const { github, reads, tick, told, openPulls } = fixture(notices, project);
+    github.checkRuns = [checkRun(500, 'CI result')];
+    expect(tick()).toBe(true);
+    expect(told).toHaveLength(1);
+    reads.length = 0;
+    const first = openPulls[0]!;
+    const second = {
+      ...first,
+      number: number + 1,
+      head: { ...first.head, sha: 'a'.repeat(40), ref: 'platform-b/issue-8' },
+    };
+    openPulls.push(second);
+    github.checkRuns.push({
+      ...checkRun(501, 'CI result', 'failure'),
+      head_sha: second.head.sha,
+    });
+    expect(tick()).toBe(true);
+    expect(reads).toContain(`repos/${repo}/pulls/${number}`);
+    expect(reads.some((path) => path.includes('/actions/workflows/'))).toBe(
+      false,
+    );
+    expect(reads.filter((path) => path.includes('/check-runs?'))).toEqual([
+      expect.stringContaining(`commits/${second.head.sha}/check-runs?`),
+    ]);
+    expect(told).toHaveLength(2);
+    expect(told[1]).toBe(
+      `Required checks red for ${repo}#${second.number} at ${second.head.sha}. Failed in CI result (failure). https://github.com/${repo}/runs/501`,
+    );
   });
 
   test('its head is told green from its CI result, once, and red from a failed one', () => {

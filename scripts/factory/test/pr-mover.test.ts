@@ -90,6 +90,7 @@ function seed(...pulls: Pull[]) {
           labels: pull.labels ?? [],
           draft: pull.draft ?? true,
           foreign_head: false,
+          mergeable: 'MERGEABLE',
           branch: `platform/issue-${pull.number}`,
           owner: OWNER,
           owner_role: 'platform',
@@ -221,7 +222,7 @@ function world() {
     },
     ...(w.route ? { route: w.route } : {}),
   });
-  const t = Object.assign(w, { pulls, pass: () => prMoverPass(deps()) });
+  const t = Object.assign(w, { pulls, deps, pass: () => prMoverPass(deps()) });
   return t;
 }
 
@@ -323,6 +324,52 @@ describe('the state of a pull request, from the facts', () => {
 });
 
 describe('review-owed: a settled draft with a complete Self-check', () => {
+  test.each(['CONFLICTING'])(
+    'waits for a fresh collector result on %s',
+    (mergeable) => {
+      const t = world();
+      t.bodies.set(5, complete(['g5']));
+      seed({ number: 5, fields: { mergeable } });
+      settle(t);
+      t.pass();
+      expect(t.asks).toEqual([]);
+      seed({ number: 5, fields: { mergeable: 'MERGEABLE' } });
+      t.pass();
+      expect(t.asks).toEqual(['5 a']);
+    },
+  );
+
+  test('a settled draft waits ten minutes for an unknown answer and asks once without changing the verdict', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    seed({ number: 5, fields: { mergeable: 'UNKNOWN' } });
+    // The normal settle period is already time spent awaiting the batch.
+    t.pass();
+    clock += 9 * MINUTE;
+    t.pass();
+    expect(t.asks).toEqual([]);
+    clock += MINUTE;
+    t.pass();
+    t.pass();
+    expect(t.asks).toEqual(['5 a']);
+    expect(
+      t.out.filter((line) => line.includes('could not confirm mergeability')),
+    ).toHaveLength(1);
+    expect(current(paths).subjects['pr:5']!.fields.mergeable).toBe('UNKNOWN');
+  });
+
+  test('a failed collector after green holds even a previously clean draft', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    seed({ number: 5 });
+    settle(t);
+    const state = current(paths);
+    state.collectors.github!.ok = false;
+    expect(prMoverPass({ ...t.deps(), state })).toEqual([]);
+    expect(t.asks).toEqual([]);
+    expect(t.reads).toEqual([]);
+  });
+
   test('is asked once, as its owner would, and is then in review', () => {
     const t = world();
     t.bodies.set(5, complete(['g5']));
@@ -2871,7 +2918,7 @@ describe('through the real watch tick on the example project', () => {
           subject: `pr:${number}`,
           state: fields.draft === false ? 'review' : 'draft',
           sha: head,
-          fields,
+          fields: { mergeable: 'MERGEABLE', ...fields },
         }),
         { now: () => new Date(at - 30 * MINUTE) },
       );
@@ -2892,6 +2939,7 @@ describe('through the real watch tick on the example project', () => {
       replies[`repos/${repo}/pulls/${number}`] = {
         number,
         state: 'open',
+        mergeable: true,
         draft: fields.draft,
         body,
         labels: [],

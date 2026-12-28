@@ -2,7 +2,7 @@ import { measurePull } from '../pull-size.ts';
 import { REVIEW_POLICY } from '../project.ts';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { collect, type Collector, type Observation } from '../collect.ts';
 import {
   REVIEW_TIER_RULE,
@@ -96,7 +96,11 @@ function seed(
           subject: `pr:${number}`,
           state: state ?? 'review',
           sha: head,
-          fields: { labels: labels ?? [], foreign_head: foreign ?? false },
+          fields: {
+            mergeable: 'MERGEABLE',
+            labels: labels ?? [],
+            foreign_head: foreign ?? false,
+          },
         }),
       ),
     }),
@@ -326,6 +330,101 @@ test('a pull request in a train is not read, and keeps its cache', () => {
   seed({ number: 5, head: sha('a'), state: 'review' });
   pass([collector]);
   expect(reads).toHaveLength(1);
+});
+
+test.each([
+  ['CONFLICTING', 'Merge the base first'],
+  ['UNKNOWN', ''],
+  ['MERGEABLE', ''],
+])(
+  'automatic requests use the collected %s state for both watch lines',
+  (mergeable, message) => {
+    seed({ number: 5, head: sha('a') });
+    const state = current(paths);
+    state.subjects['pr:5']!.fields.mergeable = mergeable;
+    const errors: string[] = [];
+    const read = vi.fn(() => ({ head: sha('a'), body: '', branch: 'b' }));
+    queueOverdueReviews(
+      paths,
+      state,
+      [
+        `ACTION review-ready pr:5 g5:${sha('a')} 12`,
+        `ACTION review-waiting pr:5 g5:${sha('a')} 121`,
+      ],
+      new Date(clock),
+      (text) => errors.push(text),
+      {
+        read,
+        green: () => true,
+        write: () => true,
+        samePatch: () => true,
+        baseMergesOnly: () => false,
+      },
+    );
+    expect(readReviews(paths)).toHaveLength(mergeable === 'MERGEABLE' ? 1 : 0);
+    if (message) {
+      expect(errors.join(' ')).toContain(message);
+      expect(read).not.toHaveBeenCalled();
+    }
+  },
+);
+
+test.each(['UNKNOWN', undefined])(
+  'a watch waits at most ten minutes on %s, then queues the eligible gates with one information line',
+  (mergeable) => {
+    seed({ number: 5, head: sha('a') });
+    const state = current(paths);
+    state.subjects['pr:5']!.fields.mergeable = mergeable;
+    const output: string[] = [];
+    const run = (minutes: number) =>
+      queueOverdueReviews(
+        paths,
+        state,
+        ['g5', 'g6'].map(
+          (gate) => `ACTION review-waiting pr:5 ${gate}:${sha('a')} 121`,
+        ),
+        new Date(clock + minutes * 60000),
+        (line) => output.push(line),
+      );
+    run(0);
+    run(9);
+    expect(readReviews(paths)).toEqual([]);
+    expect(output).toEqual([]);
+    run(10);
+    run(11);
+    expect(readReviews(paths).map((r) => r.reviewer)).toEqual(['g5', 'g6']);
+    expect(output).toEqual([
+      expect.stringContaining('could not confirm mergeability'),
+    ]);
+    expect(state.subjects['pr:5']!.fields.mergeable).toBe(mergeable);
+  },
+);
+
+test('a skipped collector at the rate floor cannot reuse a clean observation', () => {
+  seed({ number: 5, head: sha('a') });
+  const state = current(paths);
+  state.collectors.github!.ok = false;
+  const out: string[] = [];
+  queueOverdueReviews(
+    paths,
+    state,
+    [`ACTION review-waiting pr:5 g5:${sha('a')} 121`],
+    new Date(clock),
+    (text) => out.push(text),
+  );
+  expect(readReviews(paths)).toEqual([]);
+  expect(out).toEqual([]);
+  queueOverdueReviews(
+    paths,
+    state,
+    [`ACTION review-waiting pr:5 g5:${sha('a')} 131`],
+    new Date(clock + 10 * 60_000),
+    (text) => out.push(text),
+  );
+  expect(readReviews(paths)).toHaveLength(1);
+  expect(out).toEqual([
+    expect.stringContaining('could not confirm mergeability'),
+  ]);
 });
 
 test('an overdue review takes the ledger tier with no read, and one already asked is left alone', () => {

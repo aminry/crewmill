@@ -58,9 +58,10 @@ export default {
         root: sharedRoot(paths),
         env: process.env,
       });
+      let state: FactoryState | undefined;
+      let unreadable = false;
       try {
         const agents = runtime.list() as PaseoAgent[];
-        let state: FactoryState | undefined;
         const now = new Date();
         for (const agent of agents) {
           if (agent.status !== 'closed' || !owners.has(agent.id)) continue;
@@ -90,6 +91,17 @@ export default {
         owners,
         sleepers,
         reviews: () => readReviews(paths),
+        collected: (number) => {
+          if (unreadable) return undefined;
+          try {
+            state ??= current(paths);
+            if (state.collectors.github?.ok === false) return undefined;
+            return state.subjects[`pr:${number}`];
+          } catch {
+            unreadable = true;
+            return undefined;
+          }
+        },
         notify: (owner, message, reload) => {
           const freshRoster = readRoster();
           const role = [...BUILDER_ROLES].find(
