@@ -154,6 +154,7 @@ export interface BuilderContact {
   unreachable?: boolean;
   at?: string;
   missingSince?: string;
+  failure?: 'connection' | 'master' | 'timeout' | 'daemon' | 'removed';
   notified?: boolean;
   branch?: string;
   head?: string;
@@ -469,6 +470,7 @@ export interface AgentRuntime {
     id: string,
     reason: string,
     acceptLoss: boolean,
+    base: string,
     upstream: (branch: string) => string | undefined,
     report: (message: string) => void,
   ): void;

@@ -68,6 +68,10 @@ export function workspaceUsers(
   const holders: SessionRecord[] = [];
   const heirs: SessionRecord[] = [];
   for (const user of sessionsIn(sessions, workspace, except)) {
+    if (user.released) {
+      holders.push(user);
+      continue;
+    }
     let local = false;
     if (user.workspaceId && user.workspaceId !== workspace.id)
       try {
@@ -152,13 +156,17 @@ export function settleLeftWorkspace(
   expected?: ExpectedWorktree,
 ): { archived: boolean; reason?: string } {
   const workspace = workspaces.read(id);
-  const own = sessions
+  const sameHost = sessions
     .ids()
     .map((one) => sessions.read(one))
-    .filter(
-      (one) => one.workspaceId === id && hostOf(one) === hostOf(workspace),
-    );
-  const released = own.find((one) => one.released);
+    .filter((one) => hostOf(one) === hostOf(workspace));
+  const own = sameHost.filter((one) => one.workspaceId === id);
+  const released = sameHost.find(
+    (one) =>
+      one.released &&
+      (one.workspaceId === id ||
+        (workspace.isolation === 'worktree' && inside(one.cwd, workspace))),
+  );
   if (released)
     return {
       archived: false,

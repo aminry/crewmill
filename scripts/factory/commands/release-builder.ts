@@ -61,6 +61,7 @@ export default {
         id,
         reason,
         !!accept,
+        PRODUCT.base,
         (branch) => {
           const result = realRunner('gh', [
             'api',
@@ -76,7 +77,7 @@ export default {
         },
         out,
       );
-    releaseArchivedClaim(
+    const result = releaseArchivedClaim(
       {
         paths,
         program: programDirectory() ?? paths.root,
@@ -88,6 +89,16 @@ export default {
       id,
       issue,
     );
+    if (!result.written && result.refused)
+      throw Error(
+        'Archived ' +
+          id +
+          ' but could not release the claim on issue #' +
+          issue +
+          ': ' +
+          result.reason +
+          '. Retry the same command.',
+      );
     out(
       `Released ${id} on issue #${issue}: ${builder.released?.reason ?? reason}`,
     );

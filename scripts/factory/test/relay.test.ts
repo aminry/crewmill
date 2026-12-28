@@ -369,6 +369,7 @@ test('a returning runner cannot push or run tasks for a released builder while t
     old.id,
     'removed',
     true,
+    'main',
     () => undefined,
     () => {},
   );

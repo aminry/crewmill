@@ -9,6 +9,7 @@ import { createWorkspaceStore } from '../runtime/standalone/workspaces.ts';
 import { handler } from '../runner-daemon.ts';
 import {
   RunnerOffline,
+  RunnerCallFailed,
   RunnerRefusal,
   runnerReply,
 } from '../runtime/standalone/ssh.ts';
@@ -2192,33 +2193,62 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     let offline = false;
     const head = 'a'.repeat(40);
     let dirty = false;
+    let busy = false;
+    let failure: RunnerCallFailed | RunnerOffline | undefined;
+    let checkedOut = 'topic';
+    const probeArgs: string[][] = [];
+    let overlap: (() => void) | undefined;
     const runtime = createStandaloneRuntime({
       home: t.home,
       run: realRunner,
       env: t.env,
       now: () => new Date(at),
       remoteCall: () => (request) => {
+        const nested = overlap;
+        overlap = undefined;
+        nested?.();
+        if (failure) throw failure;
         if (offline) throw new RunnerOffline('offline');
-        if (request.op === 'work') return { work: null };
-        if (request.op === 'git')
+        if (request.op === 'work') return { work: busy ? 'busy' : null };
+        if (request.op === 'git') {
+          probeArgs.push(request.args);
           return {
             code: 0,
             stdout:
               '# branch.oid ' +
               head +
-              '\n# branch.head topic\n' +
+              '\n# branch.head ' +
+              checkedOut +
+              '\n' +
               (dirty ? '? changed\n' : ''),
             stderr: '',
           };
+        }
         throw Error(request.op);
       },
     });
+    const workspace = 'ws-aaaaaaaaaaaa';
+    mkdirSync(join(t.home, 'workspaces'));
+    const assigned = (branch: string) =>
+      writeFileSync(
+        join(t.home, 'workspaces', workspace + '.json'),
+        JSON.stringify({
+          version: 1,
+          id: workspace,
+          isolation: 'worktree',
+          branch,
+          host: buildHost.name,
+          cwd: '/runner/work',
+          createdAt: new Date(at).toISOString(),
+        }),
+      );
+    assigned('topic');
     const spec = {
       role: 'backend-a',
       labels: { task: '1', team: 'example' },
       entry,
       host: buildHost.name,
-      workspace: '/runner/work',
+      workspace,
       prompt: 'work',
     };
     const id = runtime.start(spec).id!;
@@ -2227,38 +2257,92 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     const messages: string[] = [];
     const check = () =>
       runtime.checkBuilder!(id, '1', (message) => !!messages.push(message));
+    const reports: string[] = [];
     const release = (accept = false) =>
       runtime.releaseBuilder!(
         id,
         'runner gone',
         accept,
+        'main',
         () => head,
-        () => {},
+        (line) => reports.push(line),
       );
+    const live = trackRequest(t.home, id, process.pid);
+    settings(false);
     check();
+    expect(messages).toEqual([]);
+    live();
+    settings(true);
+    busy = true;
+    check();
+    expect(t.store.read(id).contact?.missingSince).toBeUndefined();
+    busy = false;
+    check();
+    expect(probeArgs[0]?.slice(0, 4)).toEqual([
+      '--no-optional-locks',
+      '-c',
+      'core.fsmonitor=false',
+      'status',
+    ]);
     offline = true;
     check();
     at += 7199999;
     check();
     expect(messages).toEqual([]);
     at++;
+    overlap = check;
     check();
     check();
     expect(messages).toHaveLength(1);
     expect(messages[0]).toContain(id);
+    expect(messages[0]).toContain('255');
+    expect(() =>
+      runtime.releaseBuilder!(
+        id,
+        'not pushed',
+        false,
+        'main',
+        () => 'b'.repeat(40),
+        (line) => reports.push(line),
+      ),
+    ).toThrow('accept-loss');
+    expect(reports).toContain('Final check: SSH connection failed (exit 255)');
+    const done = trackRequest(t.home, id, process.pid);
+    expect(() => release(true)).toThrow('no unreachable');
+    done();
+    const file = join(t.home, 'relay', 'in-flight.json');
+    const saved = readFileSync(file);
+    writeFileSync(file, '{');
+    try {
+      expect(() => release(true)).toThrow();
+    } finally {
+      writeFileSync(file, saved);
+    }
+    offline = false;
+    busy = true;
+    expect(() => release(true)).toThrow('runner answered');
+    busy = false;
+    expect(runtime.list()[0]?.unreachable).toBeUndefined();
+    offline = true;
+    check();
+    at += 7200000;
+    check();
     expect(runtime.list()[0]?.unreachable).toBe(true);
     offline = false;
     expect(() => release()).toThrow('runner answered');
+    expect(runtime.list()[0]?.unreachable).toBeUndefined();
     check();
     expect(runtime.list()[0]?.unreachable).toBeUndefined();
     settings(false);
     check();
-    expect(messages).toHaveLength(2);
+    expect(messages).toHaveLength(3);
+    expect(messages[2]).toContain('removed from settings');
     expect(() =>
       runtime.releaseBuilder!(
         id,
         'lost',
         false,
+        'main',
         () => undefined,
         () => {},
       ),
@@ -2270,10 +2354,14 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     check();
     expect(() => release()).toThrow('accept-loss');
     release(true);
+    expect(reports).toContain('Final check: runner removed from settings');
     settings(true);
     expect(runtime.send(id, 'another turn').delivered).toBe(false);
     expect(runtime.list()).toEqual([]);
     expect(t.store.read(id).released?.reason).toBe('runner gone');
+    expect(readFileSync(t.store.logPath(id), 'utf8')).toContain(
+      'released by lead: runner gone',
+    );
     const next = runtime.start(spec).id!;
     expect(runtime.send(next, 'continue').delivered).toBe(true);
     t.store.claim(next, 1);
@@ -2283,6 +2371,7 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
         next,
         'lost',
         false,
+        'main',
         () => head,
         () => {},
       ),
@@ -2298,6 +2387,7 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       next,
       'lost',
       false,
+      'main',
       () => head,
       () => {},
     );
@@ -2307,6 +2397,127 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       acceptedLoss: false,
     });
     offline = false;
+    const fresh = () => {
+      const subject = runtime.start(spec).id!;
+      t.store.claim(subject, 1);
+      t.store.update(subject, (record) => ({
+        ...record,
+        turns: 1,
+        status: 'idle',
+      }));
+      return subject;
+    };
+    for (const condition of ['timeout', 'daemon'] as const) {
+      const subject = fresh();
+      const alert = vi.fn(() => true);
+      const inspect = () => runtime.checkBuilder!(subject, '1', alert);
+      failure = new RunnerCallFailed(condition);
+      inspect();
+      at += 7200000;
+      inspect();
+      const detail =
+        condition === 'daemon' ? 'daemon is unavailable' : 'timed out';
+      expect(alert.mock.calls[0]).toEqual([expect.stringContaining(detail)]);
+      const output = vi.fn();
+      expect(() =>
+        runtime.releaseBuilder!(
+          subject,
+          'offline',
+          true,
+          'main',
+          () => head,
+          output,
+        ),
+      ).toThrow(detail);
+      expect(output).toHaveBeenCalledWith(expect.stringContaining(detail));
+      expect(t.store.read(subject).status).toBe('idle');
+      failure = undefined;
+      inspect();
+      expect(t.store.read(subject).contact?.notified).toBeUndefined();
+    }
+    for (const [expected, checkout, pushed] of [
+      ['topic', 'topic', 'b'.repeat(40)],
+      ['topic', 'main', head],
+      ['topic', 'elsewhere', head],
+      ['main', 'main', head],
+    ] as const) {
+      assigned(expected);
+      checkedOut = checkout;
+      const subject = fresh();
+      const inspect = () => runtime.checkBuilder!(subject, '1', () => true);
+      inspect();
+      expect(t.store.read(subject).contact?.dirty).toBe(false);
+      offline = true;
+      inspect();
+      at += 7200000;
+      inspect();
+      const upstream = vi.fn(() => pushed);
+      const decide = (accept: boolean) =>
+        runtime.releaseBuilder!(
+          subject,
+          'runner lost',
+          accept,
+          'main',
+          upstream,
+          () => {},
+        );
+      expect(() => decide(false)).toThrow('accept-loss');
+      decide(true);
+      const released = t.store.read(subject).released!;
+      expect(released.acceptedLoss).toBe(true);
+      if (expected === 'main') {
+        expect(upstream).not.toHaveBeenCalled();
+        expect(released.branch).toBeUndefined();
+      } else {
+        expect(upstream).toHaveBeenCalledWith('topic');
+        expect(released.branch).toBe('topic');
+      }
+      offline = false;
+    }
+    const unknown = fresh();
+    t.store.update(unknown, (record) => ({
+      ...record,
+      workspaceId: undefined,
+    }));
+    settings(false);
+    runtime.checkBuilder!(unknown, '1', () => true);
+    const allow = (yes: boolean) =>
+      runtime.releaseBuilder!(
+        unknown,
+        'missing checkout',
+        yes,
+        'main',
+        () => head,
+        () => {},
+      );
+    expect(() => allow(false)).toThrow('accept-loss');
+    allow(true);
+    expect(t.store.read(unknown).released?.acceptedLoss).toBe(true);
+    settings(true);
+    assigned('topic');
+    checkedOut = 'topic';
+    const missing = fresh();
+    const master = vi.fn(() => true);
+    runtime.checkBuilder!(missing, '1', master);
+    failure = new RunnerOffline('no relay', 'master');
+    runtime.checkBuilder!(missing, '1', master);
+    at += 7200000;
+    runtime.checkBuilder!(missing, '1', master);
+    expect(master.mock.calls).toHaveLength(1);
+    expect(master.mock.calls[0]).toEqual([
+      expect.stringContaining('no SSH master'),
+    ]);
+    const lines: string[] = [];
+    runtime.releaseBuilder!(
+      missing,
+      'master gone',
+      false,
+      'main',
+      () => head,
+      (line) => lines.push(line),
+    );
+    expect(lines).toContain('Final check: no SSH master connection');
+    failure = undefined;
     expect(t.store.claim(id, 2)).toEqual([]);
     expect(runtime.resume(id, 'work').delivered).toBe(false);
   });
