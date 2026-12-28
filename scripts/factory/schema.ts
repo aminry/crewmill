@@ -288,6 +288,7 @@ export const COLLECTOR_FIELDS = new Set([
   'failing_since',
   'failed_jobs',
   'ci_activity',
+  'ciChecks',
   'limit_reset',
   // The Paseo collector's hour mark of a session's last activity (claims.ts).
   'active_at',
