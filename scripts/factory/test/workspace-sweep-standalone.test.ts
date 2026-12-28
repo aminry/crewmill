@@ -1117,7 +1117,7 @@ test.each([
     const at = (hours: number) =>
       new Date(BASE_TIME - hours * 3600000).toISOString();
     if (kind !== 'missing') {
-      f.at(kind === 'loose' ? Date.now() : BASE_TIME - day);
+      f.at(BASE_TIME - day);
       place();
       tick();
       expect(f.logs.join(' ')).toContain('reserved for a live session');
@@ -1133,8 +1133,13 @@ test.each([
             archivedAt: at(kind === 'loose' ? 120 : 1),
           })),
         );
-      f.at(kind === 'loose' ? Date.now() + 3600000 : BASE_TIME);
-      if (kind === 'loose') writeFileSync(join(path, 'work'), 'late');
+      f.at(BASE_TIME);
+      if (kind === 'loose') {
+        const note = join(path, 'work');
+        writeFileSync(note, 'late');
+        const written = new Date(BASE_TIME - 3600000);
+        utimesSync(note, written, written);
+      }
       tick();
       expect(f.logs.join(' ')).toContain(
         kind === 'loose'
