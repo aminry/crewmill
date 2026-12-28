@@ -25,6 +25,7 @@ export interface Owner {
   name: string;
   root: string;
   inode: string;
+  generation?: string;
   project: string;
   role: string;
   roles: string[];
@@ -53,6 +54,7 @@ export function readOwner(home: string, name: string): Owner | undefined {
     !isAbsolute(row.root) ||
     normalize(row.root) !== row.root ||
     !/^\d+:\d+$/.test(row.inode) ||
+    (row.generation !== undefined && !/^[a-f0-9-]{36}$/.test(row.generation)) ||
     !fields(row.sessions) ||
     !fields(row.roles) ||
     !fields(row.hosts) ||
@@ -103,13 +105,14 @@ export function saveOwner(home: string, row: Owner) {
 }
 export function fromMarker(path: string): Owner {
   if (!markedSession(path)) throw Error('invalid marker');
-  const { project, kind, task, name } = JSON.parse(
+  const { project, kind, task, name, generation } = JSON.parse(
     readFileSync(join(path, SESSION_MARKER), 'utf8'),
   );
   const info = lstatSync(path);
   return {
     name,
     root: dirname(path),
+    generation,
     project,
     inode: info.dev + ':' + info.ino,
     role: kind === 'seat' ? task : kind,
@@ -168,7 +171,9 @@ export function startRecorded(
               : fromMarker(path);
           const old = readOwner(home, marker.name);
           const row =
-            old?.inode === marker.inode && old.root === marker.root
+            old?.inode === marker.inode &&
+            old.generation === marker.generation &&
+            old.root === marker.root
               ? old
               : { ...marker, role: spec.role, roles: [] };
           if (row.project !== project && row.project !== spec.labels?.team)

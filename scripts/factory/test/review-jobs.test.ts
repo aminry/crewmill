@@ -389,6 +389,8 @@ test('the review tick starts a queued review, waits out a brief idle and logs a 
   expect(tick()).toEqual([
     expect.stringContaining(`review started: g5 ${FACTORY.repo}#42 at ${HEAD}`),
   ]);
+  const keptLog = join(home, 'scratch-review.log');
+  expect(readFileSync(keptLog, 'utf8')).toContain('work is still open');
   expect(system.read().launches).toHaveLength(1);
   expect(review()).toMatchObject({ status: 'active', agent: AGENT });
 

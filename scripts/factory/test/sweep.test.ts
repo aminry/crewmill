@@ -3192,7 +3192,15 @@ test('a stopped deletion never resumes at a new launch path', () => {
   expect(existsSync(quarantine)).toBe(false);
   t.launch('resumed');
   expect(installationScratch(t.path)).toBe(t.root);
+  const replacement = owners(t.home)[0]!;
+  expect(replacement.generation).toBeTruthy();
+  expect(replacement.generation).not.toBe(t.row.generation);
+  // Force immediate inode reuse even on filesystems that allocate a new one.
+  expect(
+    verifyAndRemove(t.deps, { ...t.row, inode: replacement.inode }, () => true),
+  ).toBe('ownership changed');
   expect(verifyAndRemove(t.deps, t.row, () => true)).toBe('ownership changed');
+  expect(replacement.sessions).toEqual(['resumed']);
   expect(existsSync(t.path)).toBe(true);
 });
 

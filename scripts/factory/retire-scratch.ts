@@ -1,3 +1,4 @@
+import { writePrivate } from './seat-state.ts';
 import { scratchSignature } from './scratch-signature.ts';
 import { TASK_PROJECT } from './project.ts';
 import { TASK_LABEL } from './task-runner.ts';
@@ -98,7 +99,8 @@ export function removeScratch(
     stat &&
     (stat.uid !== process.getuid!() ||
       row.inode !== stat.dev + ':' + stat.ino ||
-      !markedSession(path))
+      !markedSession(path) ||
+      row.generation !== fromMarker(path).generation)
   )
     return 'ownership changed';
   if (stat) {
@@ -115,7 +117,8 @@ export function removeScratch(
   withLock(
     join(row.root, '.' + row.name + '.retire.lock'),
     () => {
-      if (guard(row.name)) throw Error('folder in use');
+      if (guard(row.name) || fromMarker(path).generation !== row.generation)
+        throw Error('folder in use');
       commitRemoval(row.root, row.name, row.inode);
     },
     { timeoutMs: 0 },
@@ -433,6 +436,7 @@ function removeScratchEvidence(
   )
     return 'ownership changed';
   const marker = fromMarker(path);
+  if (marker.generation !== row.generation) return 'ownership changed';
   if (
     marker.project !== row.project ||
     marker.issue !== row.issue ||
@@ -627,6 +631,10 @@ export async function retireScratch(
         return;
     }
     const deps = await sweepInputs(paths, root, 'on', program);
+    // Archive commands have a line-oriented protocol for seat events.
+    // Keep the last maintenance pass separate and bounded, including refusals.
+    const messages: string[] = [];
+    deps.out = (line) => messages.push(new Date().toISOString() + ' ' + line);
     if (
       rootFault(root, {
         uid: deps.uid,
@@ -637,22 +645,30 @@ export async function retireScratch(
     )
       return;
     if (existsSync(join(paths.root, 'scratch-sweep.off'))) return;
-    recoverOwners(
-      paths.root,
-      root,
-      process.env.FACTORY_PROJECT_ID || TASK_PROJECT.team,
-      deps.out,
-    );
-    const rows = owners(paths.root, deps.out);
-    if (rows.some((row) => row.review)) {
-      await collectReviews(deps);
-    }
-    if (!kind) collectFinished(deps, 'standing', () => true);
-    if (!kind && rows.some((row) => row.issue)) {
-      const { current } = await import('./state.ts');
-      collectFinished(deps, 'builder', (row) =>
-        builderComplete(row, current(paths)),
+    try {
+      recoverOwners(
+        paths.root,
+        root,
+        process.env.FACTORY_PROJECT_ID || TASK_PROJECT.team,
+        deps.out,
       );
+      const rows = owners(paths.root, deps.out);
+      if (rows.some((row) => row.review)) {
+        await collectReviews(deps);
+      }
+      if (!kind) collectFinished(deps, 'standing', () => true);
+      if (!kind && rows.some((row) => row.issue)) {
+        const { current } = await import('./state.ts');
+        collectFinished(deps, 'builder', (row) =>
+          builderComplete(row, current(paths)),
+        );
+      }
+    } finally {
+      if (messages.length)
+        writePrivate(
+          join(paths.root, 'scratch-' + (kind ?? 'archive') + '.log'),
+          messages.join('\n') + '\n',
+        );
     }
   } catch {
     process.stderr.write(

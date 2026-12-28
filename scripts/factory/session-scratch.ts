@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   accessSync,
   constants,
@@ -31,6 +32,22 @@ export function sessionFolder(owner: ScratchOwner) {
     : 's-' + scratchKey(owner.project, owner.kind, owner.task);
 }
 
+// A released inode may be reused immediately, particularly on Linux. Give
+// each newly created ownership marker a fresh identity. Existing installations
+// can still reopen their original marker and runners keep their text marker.
+function sameMarker(path: string, expected: string) {
+  if (!markedSession(path)) return false;
+  const saved = readFileSync(join(path, SESSION_MARKER), 'utf8');
+  if (saved === expected) return true;
+  if (!expected.startsWith('{')) return false;
+  const { generation, ...owner } = JSON.parse(saved);
+  return (
+    typeof generation === 'string' &&
+    /^[a-f0-9-]{36}$/.test(generation) &&
+    JSON.stringify(owner) === expected
+  );
+}
+
 // The marker is the only ownership record. A second attempt can complete an
 // interrupted mkdir, but cannot claim an existing folder that contains work.
 export function prepareSession(path: string, expected: string) {
@@ -49,10 +66,12 @@ export function prepareSession(path: string, expected: string) {
   const saved = lstatSync(marker, { throwIfNoEntry: false });
   if (!saved) {
     if (readdirSync(path).length) throw Error('nonempty unmarked folder');
-    writeFileSync(marker, expected, { flag: 'wx', mode: 0o600 });
+    const value = expected.startsWith('{')
+      ? JSON.stringify({ ...JSON.parse(expected), generation: randomUUID() })
+      : expected;
+    writeFileSync(marker, value, { flag: 'wx', mode: 0o600 });
   }
-  if (!markedSession(path) || readFileSync(marker, 'utf8') !== expected)
-    throw Error('unowned scratch');
+  if (!sameMarker(path, expected)) throw Error('unowned scratch');
   accessSync(path, constants.R_OK | constants.W_OK | constants.X_OK);
   const now = new Date();
   utimesSync(marker, now, now);
@@ -76,8 +95,7 @@ export function privateScratch(
     if (
       found?.isDirectory() &&
       (found.mode & 0o777) === 0o700 &&
-      markedSession(path) &&
-      readFileSync(join(path, SESSION_MARKER), 'utf8') === marker
+      sameMarker(path, marker)
     )
       withLock(
         join(root, '.' + name + '.retire.lock'),
