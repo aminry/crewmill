@@ -240,6 +240,60 @@ describe('a pull request that left the queue with no failed job', () => {
 describe('a drop for failed checks', () => {
   const checks = status({ code: 'CHECKS_FAILED', label: 'checks failed' });
 
+  test('a warning before a later real checks drop leaves the owner notice due', () => {
+    writeFileSync(
+      join(paths.root, 'queue-requeue.json'),
+      JSON.stringify({
+        requeued: {
+          [`${PR}:${'a'.repeat(40)}`]: {
+            draft: 3105,
+            runId: 105,
+            at: Date.parse('2026-12-08T21:20:00Z'),
+            posted: false,
+            held: {
+              phase: 'warned',
+              queuedAt: '2026-12-08T21:13:41.046890+00:00',
+            },
+          },
+        },
+      }),
+    );
+    comments[PR] = [checks];
+    pass('2026-12-08T21:50:00Z');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]![0]).toBe('platform');
+  });
+
+  test('ignores only the exact queue entry reserved for runner recovery', () => {
+    const head = 'a'.repeat(40);
+    writeFileSync(
+      join(paths.root, 'queue-requeue.json'),
+      JSON.stringify({
+        requeued: {
+          [`${PR}:${head}`]: {
+            draft: 3105,
+            runId: 105,
+            at: Date.parse('2026-12-08T21:24:00Z'),
+            posted: false,
+            held: {
+              phase: 'dequeue',
+              queuedAt: '2026-12-08T21:13:41.046890+00:00',
+            },
+          },
+        },
+      }),
+    );
+    pass('2026-12-08T21:27:00Z');
+    expect(notices).toEqual([]);
+    comments[PR] = [
+      checks,
+      status({ queued: '2026-12-08T21:28:00Z', left: '2026-12-08T21:29:00Z' }),
+    ];
+    pass('2026-12-08T21:40:00Z');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]![0]).toBe('platform');
+  });
+
   test('is left to the red report of this queue entry', () => {
     comments[PR] = [checks, redReport('2026-12-08T21:26:00Z')];
     pass('2026-12-08T21:27:00Z');
