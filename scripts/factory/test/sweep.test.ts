@@ -775,6 +775,15 @@ describe('checkout evidence in the marked root', () => {
   test('increasing a declared age waits for a new listing without holding the sweep', () => {
     const t = setup();
     const path = t.folder('shop-export-archive');
+    // A Linux file time can lag Date.now(). Start from the files themselves, so
+    // the pass at 120 hours is always 1 ms short of the declared age.
+    const newest = Math.max(
+      ...[path, join(path, 'a')].flatMap((one) => {
+        const { mtimeMs, ctimeMs } = lstatSync(one);
+        return [mtimeMs, ctimeMs];
+      }),
+    );
+    t.world.now = Math.floor(newest) + 48 * HOUR - 1;
     expect(t.pass()).toBe('dry');
     const pass = () =>
       t.pass('on', {

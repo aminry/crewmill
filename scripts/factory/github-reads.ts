@@ -44,6 +44,7 @@ export interface ListedPull {
 
 export interface RollupItem {
   databaseId?: number;
+  suiteId?: number;
   app?: string;
   status?: string;
   conclusion?: string;
@@ -95,6 +96,7 @@ interface GraphqlContextNode {
   startedAt?: string | null;
   completedAt?: string | null;
   checkSuite?: {
+    databaseId?: number | null;
     status?: string | null;
     app?: { slug?: string | null } | null;
     workflowRun?: {
@@ -126,6 +128,7 @@ interface GateConnection<T> {
 }
 
 interface GraphqlCommit {
+  requestSuites?: RequestSuites | null;
   oid?: string | null;
   statusCheckRollup?: { contexts?: GraphqlContexts | null } | null;
   checkSuites?: GateConnection<{
@@ -146,7 +149,30 @@ interface GraphqlPullRollup {
   } | null;
 }
 
+// A suite exists even while every job is waiting on needs:.
+export const REQUEST_SUITES = `requestSuites: checkSuites(last: 50) {
+  pageInfo { hasPreviousPage }
+  nodes { databaseId status conclusion app { slug } workflowRun { databaseId createdAt event file { path } } }
+}`;
+
+export interface RequestSuites {
+  pageInfo?: { hasPreviousPage: boolean };
+  nodes: ({
+    databaseId: number;
+    status: string;
+    conclusion: string | null;
+    app?: { slug: string } | null;
+    workflowRun: {
+      databaseId: number;
+      createdAt: string;
+      event: string;
+      file: { path: string } | null;
+    } | null;
+  } | null)[];
+}
+
 export interface PullChecks {
+  requestSuites?: RequestSuites | null;
   items: RollupItem[];
   head?: string;
   mergeable?: string | null;
@@ -192,7 +218,7 @@ interface GraphqlCursorResponse {
 }
 
 const ROLLUP_CONTEXT_FIELDS =
-  'pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun { databaseId name status conclusion detailsUrl startedAt completedAt checkSuite { status app { slug } workflowRun { databaseId workflow { databaseId name } } } } ... on StatusContext { context state targetUrl } }';
+  'pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun { databaseId name status conclusion detailsUrl startedAt completedAt checkSuite { databaseId status app { slug } workflowRun { databaseId workflow { databaseId name } } } } ... on StatusContext { context state targetUrl } }';
 
 const GATE_RUN_FIELDS = 'databaseId externalId conclusion status summary';
 const CARRY_FIELDS = PRODUCT.reviewGates.carryName
@@ -299,6 +325,7 @@ function normalizeRollupNode(node: GraphqlContextNode): RollupItem {
   }
   const item: RollupItem = {};
   if (Number.isSafeInteger(node.databaseId)) item.databaseId = node.databaseId!;
+  if (node.checkSuite?.databaseId) item.suiteId = node.checkSuite.databaseId;
   if (node.checkSuite?.app?.slug) item.app = node.checkSuite.app.slug;
   if (node.name) item.name = node.name;
   if (node.status) item.status = node.status;
@@ -479,7 +506,7 @@ function carryOf(
 export function batchRollups(
   run: Runner,
   numbers: number[],
-  { includeContexts = true } = {},
+  { includeContexts = true, includeRequestSuites = false } = {},
 ): Map<number, PullChecks | null> {
   const result = new Map<number, PullChecks | null>();
   const unique = [...new Set(numbers)];
@@ -494,7 +521,7 @@ export function batchRollups(
     const fields = chunk
       .map(
         (number) =>
-          `p${number}: pullRequest(number: ${number}) { mergeable closingIssuesReferences(first: 25) { totalCount nodes { number } } commits(last: 1) { nodes { commit { oid ${GATE_FIELDS} statusCheckRollup { ${contextFields} } } } } }`,
+          `p${number}: pullRequest(number: ${number}) { mergeable closingIssuesReferences(first: 25) { totalCount nodes { number } } commits(last: 1) { nodes { commit { oid ${GATE_FIELDS} ${includeRequestSuites ? REQUEST_SUITES : ''} statusCheckRollup { ${contextFields} } } } } }`,
       )
       .join(' ');
     const query = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`;
@@ -530,6 +557,7 @@ export function batchRollups(
             latestGateOf(commit, number) === null
             ? {
                 items: [],
+                requestSuites: commit.requestSuites,
                 head: commit.oid,
                 gateMissing: true,
                 ...(pull?.mergeable ? { mergeable: pull.mergeable } : {}),
@@ -572,6 +600,7 @@ export function batchRollups(
           : undefined;
       result.set(number, {
         items: latestWorkflowChecks(items),
+        requestSuites: commit.requestSuites,
         ...(commit.oid ? { head: commit.oid } : {}),
         ...(pull?.mergeable ? { mergeable: pull.mergeable } : {}),
         ...(gatePassed ? { gatePassed } : {}),
