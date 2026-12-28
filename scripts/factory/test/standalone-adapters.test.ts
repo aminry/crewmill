@@ -1,5 +1,5 @@
 import * as keyStore from '../runtime/standalone/gemini-key.ts';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { recordedLimits } from '../limit-resume.ts';
 import { chmodSync, symlinkSync } from 'node:fs';
 import {
@@ -629,11 +629,11 @@ describe('the Antigravity adapter', () => {
   });
 });
 
-// Stand-ins for `codex` and `agy`. Each records its calls (arguments, the
+// Stand-ins for `codex`, `agy` and `gemini`. Each records its calls (arguments, the
 // standard input, folder, environment) in $FAKE_CALLS, keeps the sessions it
 // has started in $FAKE_STATE, and acts on words in the prompt:
 //   SLEEP  starts a tool in a process group of its own and waits (its pid in
-//          $FAKE_STATE/tool); on SIGTERM it ends the tool, and agy writes its
+//          $FAKE_STATE/tool); on SIGTERM it reaps the tool, and agy writes its
 //          `interrupted` result with the turn's usage, as the real CLI does
 //   SLOW   answers after 1.5 s
 //   LIMIT  fails as an account at its usage limit
@@ -652,8 +652,19 @@ const record = (prompt) => fs.appendFileSync(process.env.FAKE_CALLS, JSON.string
     GEMINI_CLI_IN_SHELL: process.env.GEMINI_CLI_IN_SHELL } }) + '\\n');
 const tool = (onStop) => {
   const child = spawn('sleep', ['300'], { stdio: 'ignore', detached: true });
+  let stopping = false;
+  child.once('exit', (code, signal) => {
+    fs.writeFileSync(process.env.FAKE_STATE + '/tool-exit', child.pid + ' ' + (signal ?? code));
+    if (!stopping) process.exit(2);
+    onStop();
+    process.exit(1);
+  });
+  process.on('SIGTERM', () => {
+    if (stopping) return;
+    stopping = true;
+    child.kill('SIGTERM');
+  });
   fs.writeFileSync(process.env.FAKE_STATE + '/tool', String(child.pid));
-  process.on('SIGTERM', () => { try { process.kill(child.pid, 'SIGTERM'); } catch {} onStop(); process.exit(1); });
   setInterval(() => {}, 1000);
 };
 `;
@@ -2620,7 +2631,27 @@ describe('the supervisor with the Gemini CLI', () => {
       () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
     );
     expect(alive(turn.pid)).toBe(false);
-    expect(alive(tool)).toBe(false);
+    try {
+      expect(alive(tool)).toBe(false);
+    } catch (error) {
+      const state = spawnSync(
+        'ps',
+        ['-o', 'pid,ppid,pgid,stat,comm', '-p', String(tool)],
+        {
+          encoding: 'utf8',
+        },
+      );
+      console.error(
+        `Tool ${tool} still visible after interrupt`,
+        state.stdout,
+        state.stderr,
+        state.error,
+      );
+      throw error;
+    }
+    expect(readFileSync(join(t.state, 'tool-exit'), 'utf8')).toBe(
+      `${tool} SIGTERM`,
+    );
     const record = t.store.read(id);
     expect(record).toMatchObject({
       status: 'idle',
