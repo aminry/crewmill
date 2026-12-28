@@ -893,7 +893,9 @@ export function queueOverdueReviews(
       !capped
     ) {
       const refusal = collectedMergeRefusal(
-        subject.sha === head ? subject.fields.mergeable : undefined,
+        subject.sha === head && state.collectors.github?.ok !== false
+          ? subject.fields.mergeable
+          : undefined,
       );
       if (refusal) {
         err(

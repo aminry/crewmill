@@ -222,7 +222,7 @@ function world() {
     },
     ...(w.route ? { route: w.route } : {}),
   });
-  const t = Object.assign(w, { pulls, pass: () => prMoverPass(deps()) });
+  const t = Object.assign(w, { pulls, deps, pass: () => prMoverPass(deps()) });
   return t;
 }
 
@@ -338,6 +338,18 @@ describe('review-owed: a settled draft with a complete Self-check', () => {
       expect(t.asks).toEqual(['5 a']);
     },
   );
+
+  test('a failed collector after green holds even a previously clean draft', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    seed({ number: 5 });
+    settle(t);
+    const state = current(paths);
+    state.collectors.github!.ok = false;
+    expect(prMoverPass({ ...t.deps(), state })).toEqual([]);
+    expect(t.asks).toEqual([]);
+    expect(t.reads).toEqual([]);
+  });
 
   test('is asked once, as its owner would, and is then in review', () => {
     const t = world();

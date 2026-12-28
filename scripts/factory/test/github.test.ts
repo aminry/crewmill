@@ -172,7 +172,7 @@ function fakeGitHub(
       },
       base: {
         ref: pull.base ?? 'main',
-        sha: pull.baseTip,
+        sha: sha('b'), // GitHub can keep the original base tip in the list.
         repo: { full_name: PRODUCT.repo, private: pull.privateBase ?? false },
       },
       labels: (pull.labels ?? []).map((name) => ({ name })),
@@ -181,6 +181,7 @@ function fakeGitHub(
   };
   const toGraphqlRollup = (pull: FakePull, query: string) => ({
     mergeable: pull.mergeable ?? 'MERGEABLE',
+    baseRef: { target: { oid: pull.baseTip ?? sha('b') } },
     ...(pull.closing
       ? {
           closingIssuesReferences: {
@@ -313,6 +314,15 @@ function fakeGitHub(
     if (args[0] === 'api') {
       const path = args[1] ?? '';
       calls.push(`gh api ${path}`);
+      const ref = `repos/${PRODUCT_REPO}/git/ref/heads/`;
+      if (path.startsWith(ref)) {
+        const pull = pulls.find(
+          (item) => (item.base ?? 'main') === path.slice(ref.length),
+        );
+        if (!pull || pull.baseTip === 'unreadable')
+          return { code: 1, stdout: '', stderr: 'HTTP 503' };
+        return ok({ object: { sha: pull.baseTip ?? sha('b') } });
+      }
       const annotated = /\/check-runs\/(\d+)\/annotations/.exec(path);
       if (annotated)
         return ok([
@@ -929,7 +939,7 @@ describe('the issues an open pull request closes (issue 4131)', () => {
 });
 
 describe('the GitHub collector', () => {
-  test('a pass with nothing new makes two calls and writes no event (G5 changes 1 and 2)', () => {
+  test('a quiet pass checks the live target once and writes no event (G5 changes 1 and 2)', () => {
     const fake = fakeGitHub([
       {
         number: 1378,
@@ -958,8 +968,9 @@ describe('the GitHub collector', () => {
     expect(fake.calls).toEqual([
       'gh api rate_limit',
       `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
     ]);
-    expect(report).toMatchObject({ ok: true, events: 0, calls: 2 });
+    expect(report).toMatchObject({ ok: true, events: 0, calls: 3 });
     expect(linesIn()).toBe(before);
     expect(current(paths).subjects['pr:1378'].state).toBe('ready');
     expect(statSync(join(paths.root, 'github-cache.json')).mode & 0o777).toBe(
@@ -1018,12 +1029,13 @@ describe('the GitHub collector', () => {
       'f7efeec0-2bec-461d-9e29-e17bea5c51c5': 'frontend-b',
     });
 
-    // Once marked, a quiet pass reads nothing again.
+    // Once marked, a quiet pass only validates the saved base.
     fake.calls.length = 0;
     pass(fake.run);
     expect(fake.calls).toEqual([
       'gh api rate_limit',
       `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
     ]);
   });
 
@@ -1055,6 +1067,7 @@ describe('the GitHub collector', () => {
     expect(fake.calls).toEqual([
       'gh api rate_limit',
       `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
       'gh api graphql [2]',
       `gh api repos/${PRODUCT_REPO}/issues/2/comments?per_page=100&page=1`,
     ]);
@@ -1094,6 +1107,7 @@ describe('the GitHub collector', () => {
     expect(fake.calls).toEqual([
       'gh api rate_limit',
       `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
       'gh api graphql [1,240]',
     ]);
     const state = current(paths);
@@ -1105,12 +1119,13 @@ describe('the GitHub collector', () => {
 
     // Finished now: a further pass reads only the red train's checks again
     // (a rerun of a failed job moves no updatedAt), nothing of the finished
-    // pull requests.
+    // pull requests beyond the shared base read.
     fake.calls.length = 0;
     pass(fake.run);
     expect(fake.calls).toEqual([
       'gh api rate_limit',
       `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
       'gh api graphql [240]',
     ]);
 
@@ -1123,6 +1138,7 @@ describe('the GitHub collector', () => {
     expect(fake.calls).toEqual([
       'gh api rate_limit',
       `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
     ]);
   });
 
@@ -1227,16 +1243,76 @@ describe('the GitHub collector', () => {
     pass(fake.run);
     fake.calls.length = 0;
     pass(fake.run);
-    expect(fake.calls).toHaveLength(2);
+    expect(fake.calls).toEqual([
+      'gh api rate_limit',
+      `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
+    ]);
     expect(current(paths).subjects['pr:1'].fields.mergeable).toBe('MERGEABLE');
     fake.calls.length = 0;
     pull.baseTip = sha('c');
     pull.mergeable = 'CONFLICTING';
     pass(fake.run);
-    expect(fake.calls.slice(2)).toEqual(['gh api graphql [1]']);
+    expect(fake.calls).toEqual([
+      'gh api rate_limit',
+      `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
+      'gh api graphql [1]',
+    ]);
     expect(current(paths).subjects['pr:1'].fields.mergeable).toBe(
       'CONFLICTING',
     );
+  });
+
+  test('two distinct bases require exactly two tip reads on a quiet pass', () => {
+    const fake = fakeGitHub([
+      { number: 1, head: sha('a') },
+      { number: 2, head: sha('c'), base: 'stable/v1' },
+    ]);
+    pass(fake.run);
+    expect(fake.calls.filter((call) => call.includes('/git/ref/'))).toEqual([]);
+    fake.calls.length = 0;
+    pass(fake.run);
+    expect(fake.calls).toEqual([
+      'gh api rate_limit',
+      `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/stable/v1`,
+    ]);
+  });
+
+  test('a failed live ref clears both saved answers on the same base until the next batch', () => {
+    const pulls = [
+      { number: 1, head: sha('a'), baseTip: sha('b'), mergeable: 'MERGEABLE' },
+      {
+        number: 2,
+        head: sha('c'),
+        baseTip: sha('b'),
+        mergeable: 'CONFLICTING',
+      },
+    ];
+    const fake = fakeGitHub(pulls);
+    pass(fake.run);
+    fake.calls.length = 0;
+    pulls[0].baseTip = 'unreadable';
+    pass(fake.run);
+    expect(fake.calls).toEqual([
+      'gh api rate_limit',
+      `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
+    ]);
+    for (const n of [1, 2])
+      expect(current(paths).subjects[`pr:${n}`].fields.mergeable).toBe(
+        'UNKNOWN',
+      );
+    pulls[0].baseTip = sha('b');
+    fake.calls.length = 0;
+    pass(fake.run);
+    expect(fake.calls).toEqual([
+      'gh api rate_limit',
+      `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      'gh api graphql [1,2]',
+    ]);
   });
 
   test('a draft retries unknown mergeability in the same checks batch', () => {
@@ -1555,6 +1631,7 @@ describe('the GitHub collector', () => {
       expect(fake.calls).toEqual([
         'gh api rate_limit',
         `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+        `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
         'gh api graphql [1609]',
       ]);
       expect(current(paths).subjects['train:284'].state).toBe('open');
@@ -1569,6 +1646,7 @@ describe('the GitHub collector', () => {
       expect(fake.calls).toEqual([
         'gh api rate_limit',
         `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+        `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
       ]);
     },
   );
@@ -1734,12 +1812,13 @@ describe('a pr subject that is not a pull request', () => {
       state: 'closed',
       fields: { merged: false, not_a_pr: true },
     });
-    // Closed is terminal: the next pass asks about nobody.
+    // Closed is terminal. Only the still-open pull needs its base tip.
     fake.calls.length = 0;
     pass(fake.run);
     expect(fake.calls).toEqual([
       'gh api rate_limit',
       `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      `gh api repos/${PRODUCT_REPO}/git/ref/heads/main`,
     ]);
   });
 
@@ -3284,6 +3363,7 @@ test.each(['MERGEABLE', 'CONFLICTING'])(
       { number: 4192, head, missingRollup: true, gateRuns: [], mergeable },
     ]);
     expect(batchRollups(fake.run, [4192]).get(4192)).toEqual({
+      baseTip: sha('b'),
       head,
       items: [],
       mergeable,

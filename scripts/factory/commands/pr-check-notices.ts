@@ -59,6 +59,7 @@ export default {
         env: process.env,
       });
       let state: FactoryState | undefined;
+      let unreadable = false;
       try {
         const agents = runtime.list() as PaseoAgent[];
         const now = new Date();
@@ -91,8 +92,15 @@ export default {
         sleepers,
         reviews: () => readReviews(paths),
         collected: (number) => {
-          state ??= current(paths);
-          return state.subjects[`pr:${number}`];
+          if (unreadable) return undefined;
+          try {
+            state ??= current(paths);
+            if (state.collectors.github?.ok === false) return undefined;
+            return state.subjects[`pr:${number}`];
+          } catch {
+            unreadable = true;
+            return undefined;
+          }
         },
         notify: (owner, message, reload) => {
           const freshRoster = readRoster();

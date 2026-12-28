@@ -34,7 +34,6 @@ export interface ListedPull {
   headRefOid: string;
   headRefName: string;
   baseRefName?: string;
-  baseRefOid?: string;
   foreignHead: boolean;
   privateFork: boolean;
   isDraft: boolean;
@@ -76,7 +75,6 @@ export interface RestPullItem {
   head: { sha: string; ref: string; repo?: { full_name?: string } | null };
   base?: {
     ref?: string;
-    sha?: string;
     repo?: { full_name?: string; private?: boolean };
   };
   labels?: { name: string }[];
@@ -141,6 +139,7 @@ interface GraphqlCommit {
 }
 
 interface GraphqlPullRollup {
+  baseRef?: { target?: { oid?: string } | null } | null;
   mergeable?: string | null;
   closingIssuesReferences?: {
     totalCount?: number;
@@ -152,6 +151,7 @@ interface GraphqlPullRollup {
 }
 
 export interface PullChecks {
+  baseTip?: string;
   items: RollupItem[];
   head?: string;
   mergeable?: string | null;
@@ -214,6 +214,40 @@ export const restPullState = (pull: {
     ? 'MERGED'
     : (pull.state ?? '').toUpperCase();
 
+export function baseRefPath(branch: string) {
+  if (
+    !/^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$/.test(branch) ||
+    branch.split('/').some((part) => !part || part === '.' || part === '..')
+  )
+    return null;
+  return `git/ref/heads/${branch.split('/').map(encodeURIComponent).join('/')}`;
+}
+
+/** A pull list can retain its old base SHA. Share one live read per target
+ * within a pass, including a failed read. Each new pass gets its own cache. */
+export function liveBaseTips(run: Runner, repo = REPO) {
+  const tips = new Map<string, string | null>();
+  return (branch: string) => {
+    if (tips.has(branch)) return tips.get(branch)!;
+    const path = baseRefPath(branch);
+    let tip: string | null = null;
+    if (path) {
+      try {
+        const value = json<{ object?: { sha?: unknown } }>(run, 'gh', [
+          'api',
+          `repos/${repo}/${path}`,
+        ]).object?.sha;
+        if (typeof value === 'string' && /^[a-f0-9]{40}$/.test(value))
+          tip = value;
+      } catch {
+        // No stale verdict can stand in for an unavailable ref.
+      }
+    }
+    tips.set(branch, tip);
+    return tip;
+  };
+}
+
 export function assertPullNumber(number: number) {
   if (!Number.isInteger(number) || number <= 0)
     throw new Error(`invalid pull request number: ${String(number)}`);
@@ -239,7 +273,6 @@ export function openPullsRest(run: Runner, repo = REPO): ListedPull[] {
         headRefOid: item.head.sha,
         headRefName: item.head.ref,
         baseRefName: item.base?.ref,
-        baseRefOid: item.base?.sha,
         foreignHead: item.head.repo?.full_name !== repo,
         privateFork:
           item.base?.repo?.private === true &&
@@ -500,7 +533,7 @@ export function batchRollups(
     const fields = chunk
       .map(
         (number) =>
-          `p${number}: pullRequest(number: ${number}) { mergeable closingIssuesReferences(first: 25) { totalCount nodes { number } } commits(last: 1) { nodes { commit { oid ${GATE_FIELDS} statusCheckRollup { ${contextFields} } } } } }`,
+          `p${number}: pullRequest(number: ${number}) { mergeable baseRef { target { oid } } closingIssuesReferences(first: 25) { totalCount nodes { number } } commits(last: 1) { nodes { commit { oid ${GATE_FIELDS} statusCheckRollup { ${contextFields} } } } } }`,
       )
       .join(' ');
     const query = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`;
@@ -539,6 +572,9 @@ export function batchRollups(
                 head: commit.oid,
                 gateMissing: true,
                 ...(pull?.mergeable ? { mergeable: pull.mergeable } : {}),
+                ...(pull?.baseRef?.target?.oid
+                  ? { baseTip: pull.baseRef.target.oid }
+                  : {}),
                 ...carryOf(commit, number),
                 ...closingOf(pull),
               }
@@ -580,6 +616,9 @@ export function batchRollups(
         items: latestWorkflowChecks(items),
         ...(commit.oid ? { head: commit.oid } : {}),
         ...(pull?.mergeable ? { mergeable: pull.mergeable } : {}),
+        ...(pull?.baseRef?.target?.oid
+          ? { baseTip: pull.baseRef.target.oid }
+          : {}),
         ...(gatePassed ? { gatePassed } : {}),
         ...(latestGate === null ? { gateMissing: true } : {}),
         ...(reviewFree ? { reviewFree } : {}),

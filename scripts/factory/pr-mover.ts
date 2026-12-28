@@ -1070,7 +1070,11 @@ function pass(deps: MoverDeps): string[] {
 
     /** Build step 1 on a settled draft: ask its owed review, or say what blocks it. */
     const act = () => {
-      const refusal = collectedMergeRefusal(subject.fields.mergeable);
+      const refusal = collectedMergeRefusal(
+        deps.state.collectors.github?.ok === false
+          ? undefined
+          : subject.fields.mergeable,
+      );
       if (refusal) {
         deps.out(`pr-mover: ${PRODUCT_REPO}#${number} at ${head}: ${refusal}`);
         return;

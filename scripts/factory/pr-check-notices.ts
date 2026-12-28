@@ -3,6 +3,8 @@ import { basename, dirname, join } from 'node:path';
 import {
   issueCommentsRest,
   openPullsRest,
+  liveBaseTips,
+  baseRefPath,
   rateProblem,
 } from './github-reads.ts';
 import {
@@ -1220,6 +1222,7 @@ export function prCheckNotices(deps: Deps): boolean {
   for (const config of watchedRepositories()) {
     const api: Api = (path) =>
       json(read, 'gh', ['api', `repos/${config.repo}/${path}`]);
+    const baseTip = liveBaseTips(read, config.repo);
     const requested = requestedOn(config, settings);
     // The checks read in place of the workflow's runs: known at once, or
     // learnt from the first head's read and kept for the rest of the pass.
@@ -1344,28 +1347,33 @@ export function prCheckNotices(deps: Deps): boolean {
         const targetBranch = pull.baseRefName ?? '';
         const listPaths =
           config.repo === PRODUCT.repo && targetBranch === PRODUCT.base;
+        const refPath = baseRefPath(targetBranch);
         const checkConflict =
           pull.isDraft &&
-          /^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$/.test(targetBranch) &&
+          refPath !== null &&
           !pull.labels.some(({ name }) => name === FACTORY.holdLabel) &&
           !conflictHeads?.includes(head);
-        // A clean rollup is useful only for the exact pair still listed.
-        const observed =
-          checkConflict && config.repo === PRODUCT.repo
-            ? deps.collected?.(pull.number)
-            : undefined;
-        const clean =
-          observed?.sha === head &&
-          observed.fields.mergeable === 'MERGEABLE' &&
-          pull.baseRefOid !== undefined &&
-          observed.fields.mergeBaseTip === pull.baseRefOid;
-        const inspectConflict = checkConflict && !clean;
         const checksDone =
           previous === 'green' && !asleep && !retry?.cancelNoticePending;
-        if (checksDone && !inspectConflict) continue;
-
         let failure: string | undefined;
         try {
+          // A clean batch is useful only for the same head and live base.
+          // Failure to fold the ledger falls back to the live PR read.
+          let observed;
+          if (checkConflict && config.repo === PRODUCT.repo) {
+            try {
+              observed = deps.collected?.(pull.number);
+            } catch {
+              // An unavailable ledger can never suppress a live read.
+            }
+          }
+          const clean =
+            observed?.sha === head &&
+            observed.fields.mergeable === 'MERGEABLE' &&
+            typeof observed.fields.mergeBaseTip === 'string' &&
+            observed.fields.mergeBaseTip === baseTip(targetBranch);
+          const inspectConflict = checkConflict && !clean;
+          if (checksDone && !inspectConflict) continue;
           const sharedBranch = (branchCounts.get(pull.headRefName) ?? 0) > 1;
           const heads = checksDone
             ? {
@@ -1445,9 +1453,7 @@ export function prCheckNotices(deps: Deps): boolean {
             if (conflictsWithBase(latest, config.repo, targetBranch)) {
               // The PR payload can retain an older base SHA after the target moves.
               const readBaseTip = () =>
-                api<{ object?: { sha?: string } }>(
-                  `git/ref/heads/${targetBranch.split('/').map(encodeURIComponent).join('/')}`,
-                ).object?.sha;
+                api<{ object?: { sha?: string } }>(refPath!).object?.sha;
               const baseSha = readBaseTip();
               if (typeof baseSha !== 'string' || !SHA.test(baseSha)) continue;
               const files = listPaths

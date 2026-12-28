@@ -56,6 +56,7 @@ import {
 import {
   assertPullNumber,
   batchRollups,
+  liveBaseTips,
   issueCommentsRest,
   openPullsRest,
   rateProblem,
@@ -1252,6 +1253,8 @@ function collectGithub(
   // then fetch all needed check rollups in one batched GraphQL query.
   const changed = new Set<number>();
   const refreshChecks = new Set<number>();
+  const baseTip = liveBaseTips(run);
+  const unavailable = new Set<number>();
   for (const pull of pulls) {
     const cached = cache.prs[pull.number];
     const prior = state.subjects[`pr:${pull.number}`];
@@ -1267,9 +1270,7 @@ function collectGithub(
       changed.add(pull.number);
     else if (
       pull.privateFork ||
-      // The base can move without changing the draft's head or updatedAt.
       prior?.fields.mergeable === 'UNKNOWN' ||
-      (pull.baseRefOid && prior?.fields.mergeBaseTip !== pull.baseRefOid) ||
       cached.facts.ci === 'pending' ||
       cached.facts.ci === 'failure' ||
       // A required check a label event left unrun may run later without
@@ -1293,6 +1294,29 @@ function collectGithub(
       (trainOf(pull.headRefName, pull.number) && cached.facts.ci !== 'success')
     )
       refreshChecks.add(pull.number);
+  }
+  // The batch reads the live target with the head. Only a cached result
+  // needs a separate tip check: a push to the base need not move updatedAt.
+  for (const pull of pulls) {
+    if (
+      changed.has(pull.number) ||
+      refreshChecks.has(pull.number) ||
+      trainOf(pull.headRefName, pull.number)
+    )
+      continue;
+    const saved = state.subjects[`pr:${pull.number}`];
+    if (
+      !saved ||
+      saved.sha !== pull.headRefOid ||
+      !saved.fields.mergeBaseTip ||
+      !pull.baseRefName
+    ) {
+      refreshChecks.add(pull.number);
+      continue;
+    }
+    const tip = baseTip(pull.baseRefName);
+    if (!tip) unavailable.add(pull.number);
+    else if (tip !== saved.fields.mergeBaseTip) refreshChecks.add(pull.number);
   }
   const checks = batchRollups(run, [...changed, ...refreshChecks]);
 
@@ -1637,6 +1661,8 @@ function collectGithub(
       observed.reviewPaths,
       policy,
     );
+    const refreshed = checks.has(pull.number);
+    const matching = check?.head === pull.headRefOid ? check : null;
     const observation: Observation = {
       subject: `pr:${pull.number}`,
       title: pull.title,
@@ -1644,14 +1670,14 @@ function collectGithub(
       fields: {
         labels,
         draft: pull.isDraft,
-        mergeBaseTip: pull.baseRefOid ?? null,
-        mergeable: checks.has(pull.number)
-          ? check?.head === pull.headRefOid
-            ? (check.mergeable ?? 'UNKNOWN')
-            : 'UNKNOWN'
-          : subject?.sha === pull.headRefOid
-            ? (subject.fields.mergeable ?? 'UNKNOWN')
-            : 'UNKNOWN',
+        mergeBaseTip: refreshed
+          ? (matching?.baseTip ?? null)
+          : (subject?.fields.mergeBaseTip ?? null),
+        mergeable: unavailable.has(pull.number)
+          ? 'UNKNOWN'
+          : refreshed
+            ? (matching?.mergeable ?? 'UNKNOWN')
+            : (subject?.fields.mergeable ?? 'UNKNOWN'),
         github_open: true,
         merged: null,
         landed_at: null,

@@ -367,6 +367,22 @@ test.each([
   },
 );
 
+test('a skipped collector at the rate floor cannot reuse a clean observation', () => {
+  seed({ number: 5, head: sha('a') });
+  const state = current(paths);
+  state.collectors.github!.ok = false;
+  const out: string[] = [];
+  queueOverdueReviews(
+    paths,
+    state,
+    [`ACTION review-waiting pr:5 g5:${sha('a')} 121`],
+    new Date(clock),
+    (text) => out.push(text),
+  );
+  expect(readReviews(paths)).toEqual([]);
+  expect(out.join(' ')).toContain('mergeability');
+});
+
 test('an overdue review takes the ledger tier with no read, and one already asked is left alone', () => {
   seed(
     { number: 5, head: sha('a') },
