@@ -2513,7 +2513,7 @@ test('the longest short name, the test tree and the runner socket fit the macOS 
     expect(
       Buffer.byteLength(
         join(
-          '/Users/operator/.cache/crewmill',
+          '/'.padEnd(31, 'x'),
           folder,
           'factory-run-ABCDEF',
           'pending-AB1234',
