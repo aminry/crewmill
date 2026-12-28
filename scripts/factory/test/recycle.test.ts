@@ -20,7 +20,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { emptyState, foldLines } from '../fold.ts';
 import { factoryPaths, sharedRoot, type Paths } from '../log.ts';
@@ -631,6 +631,7 @@ describe('who is due', () => {
       '--label',
       '--label',
       '--label',
+      '--label',
       '--env',
       '--env',
       '--env',
@@ -638,6 +639,7 @@ describe('who is due', () => {
     ]);
     // The scratch root the session is told to use, made with its marker.
     const own = sessionFolder(run, t.deps.scratch);
+    expect(run).toContain(`scratch=seat:${basename(own)}`);
     expect(run).toContain(`FACTORY_SCRATCH=${own}`);
     expect(run).toContain(`TMPDIR=${own}`);
     expect(existsSync(join(own, MARKER))).toBe(false);
@@ -2074,6 +2076,8 @@ describe('a standing role that has handed over', () => {
         `role=${label}`,
         '--label',
         'phase=2',
+        '--label',
+        `scratch=seat:${basename(sessionFolder(run!, t.deps.scratch))}`,
         '--env',
         `FACTORY_AGENT_ROLE=${role}`,
         '--env',
@@ -4459,6 +4463,9 @@ describe('the capacity router (issue 3403)', () => {
       `role=${role}`,
       '--label',
       'phase=2',
+      ...(scratch && scratch !== '/scratch'
+        ? ['--label', `scratch=seat:${basename(scratch)}`]
+        : []),
       '--env',
       `FACTORY_AGENT_ROLE=${seat?.role ?? role}`,
       ...(scratch ? ['--env', `FACTORY_SCRATCH=${scratch}`] : []),
@@ -4920,6 +4927,8 @@ describe('the capacity router (issue 3403)', () => {
         'phase=2',
         '--label',
         'task=790',
+        '--label',
+        `scratch=${basename(sessionFolder(run!, t.deps.scratch))}`,
         '--env',
         'FACTORY_AGENT_ROLE=backend-a',
         '--env',
