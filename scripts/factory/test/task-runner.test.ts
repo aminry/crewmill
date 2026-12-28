@@ -64,6 +64,7 @@ import {
   pullHeads,
 } from '../recycle.ts';
 import { KEY, ROW } from '../roster.ts';
+import { RuntimeError } from '../runtime/runtime.ts';
 import { createPaseoRuntime } from '../runtime/paseo.ts';
 import { writeInstallationSettings } from '../runtime/settings.ts';
 import type { RunResult, Runner } from '../runner.ts';
@@ -13163,6 +13164,48 @@ describe('the soft cost limit', () => {
     expect(warnings()).toHaveLength(1);
   });
 
+  test('a hard stop keeps the claim until the archived session finishes cancelling requests', () => {
+    const t = setup({
+      active: { [OLD]: WORKED },
+      events: [claimed],
+      sessions: [
+        {
+          id: OLD,
+          role: 'backend-a',
+          task: '4099',
+          status: 'running',
+          created: '2026-12-10T02:00:00Z',
+        },
+      ],
+      cooldowns: only,
+    });
+    appendLines(t.deps.paths, t.lines);
+    const inner = createPaseoRuntime(t.deps.run);
+    const archive = vi.fn<typeof inner.archive>((id, options) => {
+      inner.archive(id, options);
+      if (archive.mock.calls.length === 1)
+        throw new RuntimeError('relay ledger locked');
+    });
+    t.deps.runtime = { ...inner, kind: 'standalone', archive };
+    const pass = (time: string) => {
+      t.deps.now = () => new Date(time);
+      return recycle(t.deps, current(t.deps.paths));
+    };
+    const owner = () =>
+      current(t.deps.paths).subjects['issue:4099']?.fields.claimed_by;
+    pass(NOW);
+    expect(pass('2026-12-10T10:10:00Z')).toBe('failed');
+    expect(inner.inspect(OLD).archived).toBe(true);
+    expect(owner()).toBe('backend-a:' + OLD.slice(0, 8));
+    pass('2026-12-10T10:11:00Z');
+    expect(archive).toHaveBeenCalledTimes(2);
+    expect(archive).toHaveBeenNthCalledWith(2, OLD, {
+      force: true,
+      keepWorkspace: true,
+    });
+    expect(owner()).toBeUndefined();
+  });
+
   test('a hard stop whose archive fails fails the pass at once and leaves nothing pending', () => {
     const t = setup({
       active: { [OLD]: WORKED },
@@ -13426,6 +13469,8 @@ describe('the soft cost limit', () => {
 
     test.each([
       ['free', 'assigned'],
+      ['busy', 'assigned'],
+      ['unread', 'assigned'],
       ['offline', 'missing'],
       ['offline', 'stale'],
       ['offline', 'fork'],
@@ -13555,7 +13600,7 @@ describe('the soft cost limit', () => {
           },
         };
         recycle(t.deps, t.state);
-        if (source === 'unread') {
+        if (source === 'unread' || work === 'busy' || work === 'unread') {
           expect(create).not.toHaveBeenCalled();
           expect(start).not.toHaveBeenCalled();
           return;

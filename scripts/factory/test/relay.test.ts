@@ -1,3 +1,4 @@
+import * as ledger from '../relay/in-flight.ts';
 import {
   terminateRequests,
   relayBusy,
@@ -1562,6 +1563,39 @@ describe('the command relay', () => {
       'a'.repeat(40),
     ]);
     expect(forged.code).toBe(EXIT_REFUSED);
+  });
+
+  test('archiving after token validation but before registration stops the admitted child', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { id, token } = t.session('b1');
+    const kill = vi.spyOn(process, 'kill');
+    const trackRequestOriginal = ledger.trackRequest;
+    const register = vi
+      .spyOn(ledger, 'trackRequest')
+      .mockImplementationOnce((home, session, pid) => {
+        t.store.update(id, (record) => ({
+          ...record,
+          status: 'archived',
+          archivedAt: new Date().toISOString(),
+        }));
+        return trackRequestOriginal(home, session, pid);
+      });
+    try {
+      const result = await t.client('b1', token, 'crewmill-task', [
+        'note',
+        'pr:4',
+        'racing archive',
+      ]);
+      expect(register).toHaveBeenCalledOnce();
+      expect(kill).toHaveBeenCalledWith(-register.mock.calls[0]![2], 'SIGKILL');
+      expect(result.code).toBe(EXIT_UNKNOWN);
+      await vi.waitFor(() => expect(relayBusy(t.home, id)).toBe(false));
+    } finally {
+      register.mockRestore();
+      kill.mockRestore();
+    }
   });
 
   test('a forced stop cancels an in-flight command and logs an unknown outcome', async () => {

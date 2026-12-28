@@ -6574,10 +6574,17 @@ function runTasks(
     )
       continue;
     const previousHost = predecessor && hostOf(predecessor);
+    // An archived predecessor can still be stopping in the same worktree.
+    const work =
+      predecessor && previousHost !== LOCAL_HOST
+        ? (runtime.remoteWork?.(predecessor.id) ?? 'unread')
+        : 'free';
+    if (work === 'busy' || work === 'unread') {
+      deps.out(`waiting: ${slot}: ${workReason(work)}`);
+      continue;
+    }
     const move =
-      !!predecessor &&
-      resumeWaitOver(predecessor, now) &&
-      runtime.remoteWork?.(predecessor.id) === 'offline';
+      !!predecessor && resumeWaitOver(predecessor, now) && work === 'offline';
     const hosts = builderHosts(deps, now, move ? undefined : previousHost);
     const route = startEntry(deps, slot, router, deps.now(), inactiveRoles, {
       accepts: hosts?.accepts,
