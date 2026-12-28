@@ -1160,6 +1160,7 @@ The factory verifies the head, holds and Review gates both before removal and be
 It records each command in `queue-requeue.json` before posting, waits for the matching queue entry to leave, and checks for a new entry after posting.
 A successful retry logs one line and the factory skips its own drop in both notice passes.
 If it cannot confirm recovery within five minutes it tells the owner or the lead.
+If you set `mergify-landed.off` after removal, check the pull request yourself because the switch pauses both re-entry and warnings until you remove it.
 Only runner loss can spend a second retry at the same head within 24 hours.
 A third loss goes to the lead once, and `mergify-landed.off` stops recovery.
 

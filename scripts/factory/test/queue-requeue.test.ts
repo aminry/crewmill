@@ -17,6 +17,8 @@ import { OPS_HOOKS, PRODUCT, PRODUCT_CONFIG_COMMIT } from '../project.ts';
 import { PRODUCT_DIR } from '../project-bootstrap.ts';
 import {
   applyStackedRequeues,
+  draftReserved,
+  runnerLossDrops,
   areaRequeueHeadMarker,
   areaRequeueMarker,
   classifyDraftRunFailures,
@@ -434,6 +436,7 @@ function harness(world: World) {
 }
 
 function heldWorld() {
+  let beforeRead: ((path: string) => void) | undefined;
   const world = stackedWorld();
   const draft = world.drafts[0]!;
   draft.state = 'open';
@@ -458,6 +461,8 @@ function heldWorld() {
       args.some((arg) => arg.includes('pulls?state=closed'))
     )
       return ok([]);
+    if (!args.includes('POST'))
+      beforeRead?.(args.find((arg) => arg.startsWith('repos/')) ?? '');
     return h.run(cmd, args);
   };
   h.state.subjects[`train:q${DRAFT}`] = {
@@ -486,6 +491,15 @@ function heldWorld() {
     left.body = left.body.replace(CREATED_AT, queuedAt);
     world.comments[INNOCENT]!.push(left);
   };
+  const holdDecision = () => {
+    h.state.subjects['ask:hold'] = {
+      ...h.state.subjects[`pr:${INNOCENT}`]!,
+      kind: 'ask',
+      id: 'hold',
+      state: 'open',
+      links: [`pr:${INNOCENT}`],
+    };
+  };
   const next = (min: number) => {
     const previous = draft.number;
     draft.number++;
@@ -503,7 +517,19 @@ function heldWorld() {
       h.state.subjects[`train:q${previous}`]!;
     delete h.state.subjects[`train:q${previous}`];
   };
-  return { ...h, world, pass, drop, notify, draft, next };
+  return {
+    ...h,
+    world,
+    pass,
+    drop,
+    notify,
+    draft,
+    next,
+    holdDecision,
+    intercept: (hook: (path: string) => void) => {
+      beforeRead = hook;
+    },
+  };
 }
 
 describe('runner loss before Mergify releases a draft', () => {
@@ -567,6 +593,134 @@ describe('runner loss before Mergify releases a draft', () => {
       expect(h.posts).toEqual([]);
     },
   );
+  test('a warning returns a later natural removal to both drop reporters', () => {
+    const h = heldWorld();
+    h.world.failPostOn = INNOCENT;
+    h.pass();
+    delete h.world.failPostOn;
+    expect(draftReserved(h.paths.root, INNOCENT, HEAD_200, DRAFT)).toBe(true);
+    h.pass(6);
+    expect(h.notify).toHaveBeenCalledTimes(1);
+    h.drop(10);
+    expect(h.pass(35).requeuedKeys.has(`${DRAFT}:${INNOCENT}`)).toBe(false);
+    expect(draftReserved(h.paths.root, INNOCENT, HEAD_200, DRAFT)).toBe(false);
+    expect(runnerLossDrops(h.paths.root, INNOCENT).has(CREATED_AT)).toBe(false);
+    expect(h.posts).toEqual([]);
+  });
+  test('keeps the earlier drop reserved when the second removal fails', () => {
+    const h = heldWorld();
+    h.pass();
+    h.drop();
+    h.pass(1);
+    h.next(3);
+    h.world.failPostOn = INNOCENT;
+    h.pass(3);
+    const keys = h.pass(9).requeuedKeys;
+    expect(keys.has(`${DRAFT}:${INNOCENT}`)).toBe(true);
+    expect(keys.has(`${DRAFT + 1}:${INNOCENT}`)).toBe(false);
+    expect(draftReserved(h.paths.root, INNOCENT, HEAD_200, DRAFT)).toBe(true);
+    expect(runnerLossDrops(h.paths.root, INNOCENT)).toEqual(
+      new Set([CREATED_AT]),
+    );
+  });
+  test.each(['decision', 'off', 'hold'] as const)(
+    'a %s between commands stops re-entry',
+    (mode) => {
+      const h = heldWorld();
+      h.pass();
+      h.drop();
+      if (mode === 'decision') h.holdDecision();
+      if (mode === 'off')
+        writeFileSync(join(h.paths.root, 'mergify-landed.off'), '');
+      if (mode === 'hold')
+        h.world.pulls[INNOCENT]!.labels.push({ name: 'hold' });
+      h.pass(1);
+      expect(h.posts).toHaveLength(1);
+    },
+  );
+  test.each([
+    'drop',
+    'readmission',
+    'attempt',
+    'new run',
+    'pending',
+    'head',
+    'off',
+    'decision',
+  ] as const)('revalidates %s before removing the member', (mode) => {
+    const h = heldWorld();
+    let reads = 0;
+    h.intercept((path) => {
+      if (!path.includes('/actions/runs?head_sha=') || ++reads !== 2) return;
+      switch (mode) {
+        case 'drop':
+          h.world.comments[INNOCENT]!.push(mergifyComment('dequeued'));
+          break;
+        case 'readmission':
+          h.world.comments[INNOCENT]!.push({
+            ...mergifyComment('queued'),
+            body: mergifyComment('queued').body.replace(CREATED_AT, CLOSED_AT),
+          });
+          break;
+        case 'attempt':
+          h.world.runs[MERGE_200]![0]!.run_attempt++;
+          break;
+        case 'new run':
+          h.world.runs[MERGE_200]![0]!.id++;
+          h.world.jobs[RUN_ID + 1] = h.world.jobs[RUN_ID]!;
+          break;
+        case 'pending':
+          writeFileSync(
+            join(h.paths.root, 'queue-commands.json'),
+            JSON.stringify([
+              {
+                number: INNOCENT,
+                head: HEAD_200,
+                at: NOW.getTime(),
+                command: 'queue',
+                id: 12345,
+              },
+            ]),
+          );
+          break;
+        case 'head':
+          h.world.pulls[INNOCENT]!.head.sha = HEAD_100;
+          break;
+        case 'off':
+          writeFileSync(join(h.paths.root, 'mergify-landed.off'), '');
+          break;
+        case 'decision':
+          h.holdDecision();
+          break;
+      }
+    });
+    h.pass();
+    expect(reads).toBe(2);
+    expect(h.posts).toEqual([]);
+  });
+  test.each(['entry', 'hold', 'off'] as const)(
+    'revalidates %s under the queue lock',
+    (mode) => {
+      const h = heldWorld();
+      h.pass();
+      h.drop();
+      let reads = 0;
+      h.intercept((path) => {
+        if (path !== `repos/${REPO}/pulls/${INNOCENT}` || ++reads !== 2) return;
+        if (mode === 'entry')
+          h.world.comments[INNOCENT]!.push(mergifyComment('queued'));
+        if (mode === 'hold')
+          h.world.pulls[INNOCENT]!.labels.push({
+            name: PRODUCT.labels.blocked,
+          });
+        if (mode === 'off')
+          writeFileSync(join(h.paths.root, 'mergify-landed.off'), '');
+      });
+      h.pass(1);
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(h.posts).toHaveLength(1);
+    },
+  );
   test('a missing dequeue receipt leaves a durable warning and no duplicate', () => {
     const h = heldWorld();
     h.world.failPostOn = INNOCENT;
@@ -620,6 +774,18 @@ describe('runner loss before Mergify releases a draft', () => {
     expect(
       h.notify.mock.calls.filter(([role]) => role === 'lead'),
     ).toHaveLength(1);
+  });
+  test('a later reservation check leaves a decision-held pull queued', () => {
+    const h = heldWorld();
+    h.state.subjects['ask:stop'] = {
+      ...h.state.subjects[`pr:${INNOCENT}`]!,
+      kind: 'ask',
+      id: 'stop',
+      state: 'open',
+      links: [`pr:${INNOCENT}`],
+    };
+    h.pass();
+    expect(h.posts).toEqual([]);
   });
   test('a newer head between commands gets no admission and a warning', () => {
     const h = heldWorld();

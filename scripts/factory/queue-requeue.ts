@@ -941,12 +941,19 @@ function saveState(file: string, state: RequeueState) {
 
 // Match the exact queue entry. A later removal on the same head still belongs
 // to the ordinary drop reporter.
-export function runnerLossDrops(root: string, member: number, cut?: string) {
+export function runnerLossDrops(
+  root: string,
+  member: number,
+  head?: string,
+  cut?: string,
+) {
   return new Set(
     Object.entries(readState(statePath(root), cut).requeued)
-      .filter(([key]) => key.startsWith(member + ':'))
+      .filter(([key]) =>
+        head ? key === `${member}:${head}` : key.startsWith(member + ':'),
+      )
       .flatMap(([, record]) => [
-        record.held?.queuedAt,
+        record.held?.phase === 'warned' ? undefined : record.held?.queuedAt,
         record.held?.previous?.queuedAt,
       ])
       .filter((at): at is string => typeof at === 'string'),
@@ -965,7 +972,8 @@ export function draftReserved(
     `${member}:${head}`
   ];
   return (
-    reservation?.draft === draft || reservation?.held?.previous?.draft === draft
+    (reservation?.draft === draft && reservation.held?.phase !== 'warned') ||
+    reservation?.held?.previous?.draft === draft
   );
 }
 
@@ -1711,6 +1719,7 @@ export function planStackedRequeues(
           runnerLossDrops(
             paths.root,
             candidate.member,
+            candidate.head,
             state.boundary?.recorded,
           ),
         ),
@@ -2029,7 +2038,7 @@ function resumeHeld(
 
 function markHeld(keys: Set<string>, key: string, record: RequeueRecord) {
   const member = key.split(':')[0];
-  keys.add(`${record.draft}:${member}`);
+  if (record.held?.phase !== 'warned') keys.add(`${record.draft}:${member}`);
   if (record.held?.previous)
     keys.add(`${record.held.previous.draft}:${member}`);
 }
@@ -2046,9 +2055,10 @@ function recoverHeldDrafts(
   const now = deps.now.getTime();
   for (const [key, record] of Object.entries(saved.requeued)) {
     if (!record.held) continue;
-    markHeld(keys, key, record);
     if (record.held.phase === 'queue' || record.held.phase === 'dequeue')
       resumeHeld(deps, saved, key, record, say);
+    // The timeout may have returned this very entry to ordinary reporting.
+    markHeld(keys, key, saved.requeued[key]!);
   }
 
   let inspected = 0;
