@@ -13,6 +13,7 @@
  * One apply runs at a time; its outcome and output stay on the page.
  */
 import { spawn } from 'node:child_process';
+import { readingOf, type PlanRun, type StepDraft } from './setup-plan.ts';
 import { DIGEST, STALE_PLAN, STEP_ID } from '../../setup/approval.ts';
 import {
   challengeTime,
@@ -65,6 +66,7 @@ export interface ApplyRequest {
   step: string;
   digest: string;
   proof: SetupPasskeyProof;
+  answers?: StepDraft['answers'];
 }
 
 export type ApplyRun = (request: ApplyRequest) => Promise<ApplyRunResult>;
@@ -103,6 +105,7 @@ export interface SetupApplyOptions {
   /** The latest plan read, or null when none is shown. */
   plan: () => ShownPlan | null;
   run: ApplyRun;
+  preview?: PlanRun;
   /** Called once an apply ends, to read the plan again and update the page. */
   ended?: (outcome: ApplyOutcome) => void;
   loadKeys?: () => LoadedOwnerKeys;
@@ -128,6 +131,76 @@ export class SetupApply {
   private readonly now: () => number;
   private readonly ttlMs: number;
   private readonly challenges = new Map<string, Pending>();
+  // Each page sends only the digest it saw. Keep the corresponding answers
+  // here, never in the shared plan or the outcome returned by status().
+  private readonly drafts = new Map<string, StepDraft>();
+  private previewing = false;
+
+  async preview(raw: unknown): Promise<ApiResult> {
+    const run = this.options.preview;
+    if (!run) return { status: 404, body: { error: 'Preview unavailable.' } };
+    if (this.previewing || this.running)
+      return {
+        status: 409,
+        body: { error: 'Setup is busy. Refresh the step.' },
+      };
+    const { step, answers, repository } = (raw ?? {}) as Record<
+      string,
+      unknown
+    >;
+    if (
+      typeof repository !== 'string' ||
+      repository.toLowerCase() !== this.options.repository.toLowerCase() ||
+      typeof step !== 'string' ||
+      !STEP_ID.test(step) ||
+      !answers ||
+      typeof answers !== 'object' ||
+      Array.isArray(answers) ||
+      Object.hasOwn(answers, 'repo')
+    )
+      return {
+        status: 400,
+        body: { error: 'Expected a project repository, step and answers.' },
+      };
+    const draft = { step, answers: answers as StepDraft['answers'] };
+    this.previewing = true;
+    try {
+      const result = await run(draft);
+      if (result.code === 2) {
+        const field = /setup: question ([A-Za-z][A-Za-z0-9_.-]*):/.exec(
+          result.stderr,
+        )?.[1];
+        return {
+          status: 422,
+          body: {
+            error:
+              'Check the answers for this step. Use the terminal for secrets.',
+            field,
+          },
+        };
+      }
+      if (this.running || result.code === STALE_PLAN)
+        return { status: 409, body: { error: RELOAD, reload: true } };
+      const reading = readingOf(result, this.now());
+      if (!reading.ok)
+        return { status: 503, body: { error: 'Could not read this step.' } };
+      const shown = reading.plan.steps[0];
+      if (!shown || shown.id !== step || reading.plan.steps.length !== 1)
+        return { status: 409, body: { error: RELOAD } };
+      if (shown.digest) {
+        while (this.drafts.size >= MAX_CHALLENGES)
+          this.drafts.delete(this.drafts.keys().next().value!);
+        this.drafts.set(shown.digest, draft);
+      }
+      return {
+        status: 200,
+        body: { repository: this.options.repository, plan: reading.plan },
+      };
+    } finally {
+      this.previewing = false;
+    }
+  }
+
   private running: ApplyStatus['running'] = null;
   private readonly results: Record<string, ApplyOutcome> = {};
   private done: Promise<void> = Promise.resolve();
@@ -167,6 +240,7 @@ export class SetupApply {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw))
       return 'Expected a JSON object.';
     const body = raw as Record<string, unknown>;
+    if (body.answers !== undefined) return 'Preview the answers first.';
     const { step, digest } = body;
     if (typeof step !== 'string' || !STEP_ID.test(step)) return 'Invalid step.';
     if (typeof digest !== 'string' || !DIGEST.test(digest))
@@ -176,6 +250,7 @@ export class SetupApply {
 
   /** Why the latest plan does not show this step with this digest, or undefined. */
   private stale(step: string, digest: string) {
+    if (this.drafts.get(digest)?.step === step) return;
     const shown = this.options.plan()?.steps.find((one) => one.id === step);
     return shown?.digest === digest ? undefined : RELOAD;
   }
@@ -295,8 +370,15 @@ export class SetupApply {
     const device = checked.key.device;
     const running = { step, digest, device, started: nowMs };
     this.running = running;
+    const draft = this.drafts.get(digest);
+    this.drafts.clear();
     this.done = this.options
-      .run({ step, digest, proof })
+      .run({
+        step,
+        digest,
+        proof,
+        ...(draft ? { answers: draft.answers } : {}),
+      })
       .then(
         (result) => outcomeOf(result),
         (error: unknown) => ({
@@ -383,7 +465,7 @@ export interface ApplyCommandOptions {
 /** Runs the setup apply in the project's environment, the passkey yes on standard input. */
 export function applyCommand(options: ApplyCommandOptions): ApplyRun {
   const timeoutMs = options.timeoutMs ?? APPLY_TIMEOUT_MS;
-  return ({ step, digest, proof }) =>
+  return ({ step, digest, proof, answers }) =>
     new Promise((resolve) => {
       const child = spawn(
         process.execPath,
@@ -392,6 +474,7 @@ export function applyCommand(options: ApplyCommandOptions): ApplyRun {
           '--experimental-strip-types',
           options.script,
           ...applyArgs(options.repo, step, digest),
+          ...(answers ? ['--answers', '-'] : []),
         ],
         {
           cwd: options.cwd,
@@ -441,7 +524,7 @@ export function applyCommand(options: ApplyCommandOptions): ApplyRun {
       child.stdin.on('error', () => {
         // A run that exits before reading its input says why on stderr.
       });
-      child.stdin.end(JSON.stringify(proof));
+      child.stdin.end(JSON.stringify(answers ? { proof, answers } : proof));
     });
 }
 
@@ -481,6 +564,7 @@ export function projectSetup(options: ProjectSetupOptions): {
       const last = setup.status().last;
       return last?.ok ? last.plan : null;
     },
+    preview: planCommand({ script, repo, env, cwd }),
     run: applyCommand({ script, repo, env, cwd }),
     ended: () => void setup.refresh(),
     now,

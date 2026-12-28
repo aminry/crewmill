@@ -4,6 +4,7 @@
 // read-only runner, and apply makes a change only through `perform`, which
 // takes nothing the step's plan did not return.
 
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Runner } from '../runner.ts';
@@ -28,7 +29,7 @@ import {
 import { checkoutRepo, resolveProductCheckout } from './product-checkout.ts';
 import { realHomeGuard } from './home-guard.ts';
 import type { SetupPasskeyProof } from './passkey-approval.ts';
-import type { OwnerKey } from '../passkey.ts';
+import { canonicalJson, type OwnerKey } from '../passkey.ts';
 import { validRepo } from './github-read.ts';
 import type { SetupState } from './state-file.ts';
 import { printable } from '../printable.ts';
@@ -121,6 +122,8 @@ export interface SetupOptions {
    * records it whoever started the run.
    */
   ownerPasskey?: SetupPasskeyProof;
+  /** A single dashboard step. Validate its draft before exposing it to detection. */
+  draft?: Answers;
 }
 
 export { STALE_PLAN } from './approval.ts';
@@ -269,7 +272,44 @@ class Answering {
   }
 
   private fromCommandLine(id: string) {
-    return Object.hasOwn(this.options.answers, id);
+    return (
+      Object.hasOwn(this.options.answers, id) ||
+      (this.options.draft !== undefined &&
+        Object.hasOwn(this.options.draft, id))
+    );
+  }
+
+  async withDraft(
+    step: SetupStep,
+    detected: Detected,
+    draft: Answers,
+    detect: () => Promise<Detected>,
+  ) {
+    const pending = new Set(Object.keys(draft));
+    // A choice can reveal further questions. Never give an unknown or
+    // secret field to a probe, even for the first detection.
+    while (pending.size) {
+      const before = pending.size;
+      for (const q of step.questions(detected, this.all())) {
+        if (!pending.has(q.id) || q.id === 'repo' || q.secret) continue;
+        const value = draft[q.id]!;
+        const problem = refusal(q, value);
+        if (problem)
+          throw new SetupStop(
+            `setup: question ${q.id}: invalid answer`,
+            this.options.ownerPasskey ? STALE_PLAN : 2,
+          );
+        this.answers[q.id] = value;
+        pending.delete(q.id);
+      }
+      if (pending.size === before)
+        throw new SetupStop(
+          'setup: unknown or secret question for this step',
+          this.options.ownerPasskey ? STALE_PLAN : 2,
+        );
+      detected = await detect();
+    }
+    return detected;
   }
 
   async settle(
@@ -828,9 +868,10 @@ function holdsSignedPlan(
   step: SetupStep,
   changes: readonly Change[],
   passkey: CheckedPasskey,
+  draftDigest?: string,
 ): boolean {
   if (step.id !== passkey.step) return false;
-  const digest = changes.length ? planDigest(changes) : null;
+  const digest = draftDigest ?? (changes.length ? planDigest(changes) : null);
   if (digest !== passkey.digest)
     throw new SetupStop(
       `setup: step ${step.id} now plans ${digest ?? 'no changes'}, not the ${passkey.digest} the owner approved: reload the setup page and approve the new preview`,
@@ -1052,7 +1093,34 @@ async function setupRun(
     await import('./state-file.ts');
   const steps = selectSteps(deps.steps, options.only);
   checkGivenApprovals(deps, options, steps);
+  const draft = options.draft;
+  if (
+    draft &&
+    (steps.length !== 1 ||
+      !options.only ||
+      !validRepo(options.answers.repo) ||
+      (!options.planJson &&
+        (!options.ownerPasskey || !options.yes || options.dryRun)))
+  )
+    throw new SetupStop(
+      'setup: a dashboard draft needs a repository and one preview or signed apply',
+      2,
+    );
+  const checkout = draft ? resolveProductCheckout(deps) : undefined;
+  if (
+    checkout &&
+    existsSync(checkout) &&
+    checkoutRepo(checkout).repo?.toLowerCase() !==
+      String(options.answers.repo).toLowerCase()
+  )
+    throw new SetupStop(
+      'setup: the checkout does not match the selected repository',
+      STALE_PLAN,
+    );
   const state = loadSetupState(deps.home);
+  // Keep the original snapshot as well as the effective answers, since a
+  // typed value can mask a concurrent change to the same saved field.
+  const prior = draft ? canonicalJson(state) : undefined;
   const scope = resumeScope(
     deps,
     state.answers,
@@ -1073,7 +1141,10 @@ async function setupRun(
     : undefined;
   const changesNothing = options.dryRun || options.planJson;
   const guard = await realHomeGuard(deps.env);
+  // A stale signed run must not even persist cleanup of old answers.
+  let maySave = !draft;
   const answering: Answering = new Answering(deps, options, state, () => {
+    if (!maySave) return;
     if (validRepo(scope.repo) && !answering.secretIds.has('repo'))
       state.answers.repo = scope.repo;
     if (!changesNothing)
@@ -1104,11 +1175,17 @@ async function setupRun(
           deps,
           `${step.id} detect`,
           publicAnswers(answering),
-          changesNothing,
+          changesNothing || !!draft,
         ),
       );
     let detected = io.detecting ? await io.detecting(detect) : await detect();
-    let settled = await answering.settle(step, detected, !changesNothing);
+    if (draft)
+      detected = await answering.withDraft(step, detected, draft, detect);
+    let settled = await answering.settle(
+      step,
+      detected,
+      !changesNothing && !draft,
+    );
     // A step detects with the answers it has (a path, a repository), so once
     // a person answers one of its questions it detects again before it plans.
     for (let round = 0; settled.asked > 0; round++) {
@@ -1122,11 +1199,57 @@ async function setupRun(
       : step.plan(detected, answering.all());
     if (changes) refuseSecrets(step, changes, answering);
     const approval = planApproval(step, changes, deps.caller);
-    if (options.planJson) {
-      plans.push(
-        planJson(step, detected, settled, changes, deps.userHome, approval),
+    let draftDigest: string | undefined;
+    if (options.planJson || draft) {
+      const preview = planJson(
+        step,
+        detected,
+        settled,
+        changes,
+        deps.userHome,
+        approval,
       );
-      continue;
+      if (draft) {
+        if (
+          Object.keys(draft).some(
+            (id) => !settled.questions.some((q) => q.id === id && !q.secret),
+          )
+        )
+          throw new SetupStop(
+            'setup: the questions changed, refresh the step',
+            STALE_PLAN,
+          );
+        if (changes) {
+          // Include inherited answers too: a concurrent edit can change what
+          // is saved even when the list of changes is identical.
+          draftDigest = createHash('sha256')
+            .update(
+              canonicalJson({
+                purpose: 'setup-answers-v1',
+                home: deps.home,
+                checkout,
+                prior,
+                draft,
+                answers: publicAnswers(answering),
+                // The detection facts may contain probe-specific timestamps.
+                // Sign the visible lines and the complete planned effects.
+                preview: { ...preview, detected: { lines: detected.lines } },
+              }),
+            )
+            .digest('hex')
+            .slice(0, 16);
+          preview.digest = draftDigest;
+          if (approval) approval.digest = draftDigest;
+        } else if (passkey)
+          throw new SetupStop(
+            'setup: refresh unanswered questions',
+            STALE_PLAN,
+          );
+      }
+      if (options.planJson) {
+        plans.push(preview);
+        continue;
+      }
     }
     await showDetection(io, step.id, detected);
     if (!changes) {
@@ -1179,8 +1302,16 @@ async function setupRun(
     if (request && deps.caller.kind === 'lead' && approval?.required)
       await publish(deps, request, false);
     if (options.dryRun) continue;
-    const signed = passkey ? holdsSignedPlan(step, changes, passkey) : false;
+    const signed = passkey
+      ? holdsSignedPlan(step, changes, passkey, draftDigest)
+      : false;
     if (signed) usedApprovals.add(step.id);
+    let answerApproval: OwnerApproval | undefined;
+    if (draft && signed && passkey) {
+      maySave = true;
+      if (!changes.length)
+        answerApproval = recordPasskeyApproval(deps, state, passkey, answering);
+    }
     if (changes.length > 0) {
       // Before asking for --yes or a confirmation, which would not help.
       if (!signed && approval)
@@ -1280,6 +1411,16 @@ async function setupRun(
     ) {
       state.answers.jobs = options.answers.jobs;
       delete state.installationJobs;
+    }
+    if (answerApproval) answerApproval.appliedAt = io.now().toISOString();
+    if (draft) {
+      for (const q of settled.questions) {
+        if (q.remember === false) delete state.answers[q.id];
+        if (q.remember !== false && !q.secret && Object.hasOwn(draft, q.id)) {
+          state.answers[q.id] = draft[q.id]!;
+          if (q.id === 'jobs') delete state.installationJobs;
+        }
+      }
     }
     if (!state.completed.includes(step.id)) state.completed.push(step.id);
     answering.save();

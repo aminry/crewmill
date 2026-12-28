@@ -635,11 +635,39 @@ export async function setupCommand(
   if (first) return rerun(first);
   const { runSetup } = await import('./engine.ts');
   let answers: Answers;
+  let draft: Answers | undefined;
   let ownerPasskey: SetupPasskeyProof | undefined;
   try {
-    answers = parsed.answersFile ? loadAnswersFile(parsed.answersFile) : {};
-    if (parsed.ownerPasskeyFile !== undefined)
-      ownerPasskey = await loadOwnerPasskey(parsed.ownerPasskeyFile);
+    if (parsed.answersFile === '-') {
+      const invalid = new Error('setup: invalid dashboard input');
+      let input;
+      try {
+        input = JSON.parse(readFileSync(0, 'utf8'));
+      } catch {
+        throw invalid;
+      }
+      if (
+        !input ||
+        typeof input.answers !== 'object' ||
+        !input.answers ||
+        Array.isArray(input.answers) ||
+        Object.entries(input.answers).some(
+          ([id, value]) =>
+            !QUESTION_ID.test(id) || id === 'repo' || !isAnswerValue(value),
+        )
+      )
+        throw invalid;
+      if (parsed.ownerPasskeyFile === '-') {
+        const { readSetupPasskeyProof } = await import('./passkey-approval.ts');
+        ownerPasskey = readSetupPasskeyProof(input.proof);
+      } else if (!parsed.planJson || parsed.ownerPasskeyFile) throw invalid;
+      draft = input.answers;
+      answers = {};
+    } else {
+      answers = parsed.answersFile ? loadAnswersFile(parsed.answersFile) : {};
+      if (parsed.ownerPasskeyFile !== undefined)
+        ownerPasskey = await loadOwnerPasskey(parsed.ownerPasskeyFile);
+    }
   } catch (error) {
     process.stderr.write(`${(error as Error).message}\n`);
     return 2;
@@ -666,6 +694,7 @@ export async function setupCommand(
   }
   return runSetup(deps, {
     ...options,
+    ...(draft ? { draft } : {}),
     ...(ownerPasskey ? { ownerPasskey } : {}),
     answers: repo === undefined ? answers : { ...answers, repo },
   });

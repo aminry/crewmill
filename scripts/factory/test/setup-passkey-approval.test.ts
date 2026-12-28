@@ -200,6 +200,103 @@ const apply = (
 describe('a passkey yes from the dashboard', () => {
   const key = makeKey('iphone', 'cred-setup-1');
 
+  test('signed answer-only steps recheck inherited and typed answers before writing', async () => {
+    const step: SetupStep = {
+      ...settingsStep({ label: true }),
+      id: 'jobs',
+      questions: () => [
+        { id: 'jobs', kind: 'list', prompt: 'Jobs' },
+        { id: 'once', kind: 'boolean', prompt: 'Start?', remember: false },
+      ],
+    };
+    const h = harness([step], [key.ownerKey]);
+    const path = join(h.home, 'setup-state.json');
+    const seed = (model: string, jobs: string[] = []) =>
+      writeFileSync(
+        path,
+        JSON.stringify({
+          version: 1,
+          answers: { repo: REPO, model, jobs },
+          completed: [],
+          approvals: [],
+        }),
+      );
+    seed('first');
+    const draft = { jobs: [], once: false };
+    const original = readFileSync(path, 'utf8');
+    expect(
+      await runSetup(h.deps, {
+        only: 'jobs',
+        dryRun: false,
+        planJson: true,
+        yes: false,
+        answers: { repo: REPO },
+        draft,
+      }),
+    ).toBe(0);
+    const preview = JSON.parse(h.out.join('\n'));
+    const digest = preview.steps[0].digest;
+    expect(digest).toMatch(/^[0-9a-f]{16}$/);
+    expect(preview.steps[0].changes).toEqual([]);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+    const signed = apply('jobs', digest, proof(key, { step: 'jobs', digest }), {
+      draft,
+    });
+    expect(
+      await runSetup(h.deps, { ...signed, draft: { ...draft, once: true } }),
+    ).toBe(STALE_PLAN);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+    seed('first', ['another-job']);
+    const masked = readFileSync(path, 'utf8');
+    expect(await runSetup(h.deps, signed)).toBe(STALE_PLAN);
+    expect(readFileSync(path, 'utf8')).toBe(masked);
+    seed('concurrent');
+    const concurrent = readFileSync(path, 'utf8');
+    expect(await runSetup(h.deps, signed)).toBe(STALE_PLAN);
+    expect(readFileSync(path, 'utf8')).toBe(concurrent);
+    seed('first');
+    expect(await runSetup(h.deps, signed)).toBe(0);
+    const state = loadSetupState(h.home);
+    expect(state.answers).toEqual({ repo: REPO, model: 'first', jobs: [] });
+    expect(state.approvals).toHaveLength(1);
+    expect(await runSetup(h.deps, signed)).toBe(2);
+  });
+
+  test('a repository switch keeps installation jobs and rejects secrets before detection sees them', async () => {
+    const step: SetupStep = {
+      ...settingsStep({ label: true }),
+      questions: () => [
+        { id: 'token', kind: 'text', secret: true, prompt: 'Hidden' },
+      ],
+    };
+    const h = harness([step], [key.ownerKey]);
+    const path = join(h.home, 'setup-state.json');
+    const original = JSON.stringify({
+      version: 1,
+      answers: { repo: 'Other/Shop', jobs: [], model: 'private' },
+      completed: [],
+      approvals: [],
+    });
+    writeFileSync(path, original);
+    const options = {
+      only: 'settings',
+      dryRun: false,
+      planJson: true,
+      yes: false,
+      answers: { repo: REPO },
+      draft: {},
+    };
+    expect(await runSetup(h.deps, options)).toBe(0);
+    const preview = JSON.parse(h.out.join('\n'));
+    expect(preview.answers).toEqual({ repo: REPO, jobs: [] });
+    expect(preview.steps[0].digest).toBeNull();
+    expect(
+      await runSetup(h.deps, { ...options, draft: { token: 'hidden-value' } }),
+    ).toBe(2);
+    expect([...h.out, ...h.err].join('')).not.toContain('hidden-value');
+    expect(readFileSync(path, 'utf8')).toBe(original);
+  });
+
   test('applies the step it signed and records the yes with its passkey, from any caller', async () => {
     for (const caller of [OWNER, BUILDER]) {
       const made = { label: false };
