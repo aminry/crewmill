@@ -29,7 +29,8 @@ import {
   formatBytes,
   REMOTE_TURN_LIMITS,
 } from '../runtime/standalone/remote-limits.ts';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { spawn, spawnSync } from 'node:child_process';
 import { createServer, type AddressInfo } from 'node:net';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -194,26 +195,33 @@ test("strict SSH uses only installation pins, only over the relay's master, and 
   writeFileSync(
     bin,
     `#!/bin/sh
-node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -- "$@"
+printf '%s\\n' "$@" > argv
+printf '{"result":null}\\n'
 `,
     { mode: 0o700 },
   );
-  const masters: ChildProcess[] = [];
-  /**
-   * The relay's master for a host: a socket at its control path
-   * (relay/link.ts), which is relative to the hosts folder, as ssh's is.
-   */
+  // Only the relay needs a different cwd, so the control socket names
+  // stay short. Have one process bind each path and acknowledge listen.
+  const master = spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+    process.on('message',path=>{
+      require('node:net').createServer().listen(path,()=>process.send(path));
+    });
+  `,
+    ],
+    { cwd: dir, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] },
+  );
+  const exited = once(master, 'exit').then(([code, signal]) => {
+    throw Error('test SSH master exited before listen: ' + (signal ?? code));
+  });
   const up = async (h: string, c: typeof config) => {
-    const { dir: at, control } = sshTarget(h, c);
-    if (masterUp(at, control)) return;
-    const master = spawn(
-      process.execPath,
-      ['-e', "require('net').createServer().listen(process.argv[1])", control],
-      { cwd: at, stdio: 'ignore' },
-    );
-    masters.push(master);
-    while (!masterUp(at, control))
-      await new Promise((done) => setTimeout(done, 20));
+    const { control } = sshTarget(h, c);
+    const ready = once(master, 'message');
+    master.send(control);
+    expect((await Promise.race([ready, exited]))[0]).toBe(control);
   };
   const before = process.env.PATH;
   const config = {
@@ -226,7 +234,10 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
   try {
     process.env.PATH = home + ':' + before;
     const call = sshCall(home, config);
-    const args = () => call({ version: 1, op: 'hello' }) as string[];
+    const args = (run = call) => {
+      run({ version: 1, op: 'hello' });
+      return readFileSync(join(dir, 'argv'), 'utf8').trimEnd().split('\n');
+    };
     expect(args).toThrow();
     writeFileSync(pin, 'original');
     // With no master the relay holds, no call reaches ssh at all.
@@ -266,12 +277,9 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
     expect(statSync(dir).mode & 0o777).toBe(0o700);
     const pathFor = async (name: string, ssh: string) => {
       await up(home, { ...config, name, ssh });
-      return (
-        sshCall(home, { ...config, name, ssh })({
-          version: 1,
-          op: 'hello',
-        }) as string[]
-      ).find((a) => a.startsWith('ControlPath='));
+      return args(sshCall(home, { ...config, name, ssh })).find((a) =>
+        a.startsWith('ControlPath='),
+      );
     };
     expect(await pathFor('a', 'bc')).not.toBe(await pathFor('ab', 'c'));
     writeFileSync(bin, '#!/bin/sh\nexit 255\n');
@@ -286,7 +294,8 @@ node -e 'process.stdout.write(JSON.stringify({result:process.argv.slice(1)}))' -
     );
   } finally {
     process.env.PATH = before;
-    for (const master of masters) master.kill();
+    master.kill();
+    await exited.catch(() => {});
   }
 });
 
