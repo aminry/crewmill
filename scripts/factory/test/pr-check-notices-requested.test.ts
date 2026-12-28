@@ -3,7 +3,7 @@
 // (the heavy jobs) report through one gate job is green on a head only when
 // the requested checks passed on it. A run that failed on its own is told at
 // once, even while a newer run of the head is pending (issue 73).
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -78,6 +78,9 @@ function fixture(settings: CheckRequestSettings | null = label) {
   const notices: string[] = [];
   /** The live owner sessions, and what a delivery to the owner returns. */
   const owners = new Set([owner]);
+  const sleepers = new Map<string, { role: string; issue: string | null }>();
+  const reloads: (boolean | undefined)[] = [];
+  const listing = { omitted: 0 };
   const delivery: { result: boolean | 'absent' } = { result: true };
   const run = vi.fn<Runner>((command, args) => {
     expect(command).toBe('gh');
@@ -130,7 +133,10 @@ function fixture(settings: CheckRequestSettings | null = label) {
               ? [{ number }]
               : [],
         }));
-      return answer({ workflow_runs: listed, total_count: listed.length });
+      return answer({
+        workflow_runs: listed,
+        total_count: listed.length + listing.omitted,
+      });
     }
     const jobs =
       /^actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs\?per_page=100$/.exec(at);
@@ -152,7 +158,9 @@ function fixture(settings: CheckRequestSettings | null = label) {
       run,
       stateFile,
       owners,
-      notify: (to, text) => {
+      sleepers,
+      notify: (to, text, reload) => {
+        reloads.push(reload);
         expect(to).toBe(owner);
         if (delivery.result === true) notices.push(text);
         return delivery.result;
@@ -191,6 +199,9 @@ function fixture(settings: CheckRequestSettings | null = label) {
     runs,
     notices,
     owners,
+    sleepers,
+    reloads,
+    listing,
     delivery,
     tick,
     green,
@@ -198,6 +209,7 @@ function fixture(settings: CheckRequestSettings | null = label) {
     runsQueries,
     fresh,
     recorded,
+    stateFile,
   };
 }
 
@@ -236,6 +248,167 @@ test('the requested run green sends one green notice, and the head reads green',
   // A later label change's cheap run on the same head leaves it green.
   runs.push(cheap(102));
   expect(green(fresh())).toBe(true);
+});
+
+const cancelled = (id: number): Run => ({
+  id,
+  conclusion: 'cancelled',
+  jobs: [],
+});
+const skipped = (id: number): Run => ({ id, conclusion: 'skipped', jobs: [] });
+
+function storeCancellation(stateFile: string) {
+  writeFileSync(
+    stateFile,
+    JSON.stringify({
+      [subject]: {
+        owner,
+        head,
+        result: 'red',
+        unrequested: ['102/1'],
+        workflow: { runId: 101, attempt: 1, failedJobs: [], pending: [] },
+      },
+    }),
+  );
+}
+
+test.each([false, true])(
+  'a light success supersedes a cancellation and exposes the full green (stored red %s)',
+  (stored) => {
+    const { runs, tick, notices, green, stateFile, jobReads } = fixture();
+    runs.push(requested(100), cancelled(101), cheap(102), skipped(103));
+    if (stored) storeCancellation(stateFile);
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([notice('green', 100)]);
+    expect(green()).toBe(true);
+    expect(jobReads(101)).toBe(0);
+  },
+);
+
+test.each(['missing', 'rerun', 'pending'])(
+  'a stored red still holds an older green when the replacement history is %s',
+  (reason) => {
+    const { runs, tick, notices, stateFile } = fixture();
+    runs.push(requested(100), cheap(102));
+    if (reason !== 'missing')
+      runs.push({ ...cancelled(101), attempt: reason === 'rerun' ? 2 : 1 });
+    if (reason === 'pending') runs.push(pendingRun(103));
+    storeCancellation(stateFile);
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([]);
+  },
+);
+
+test('an early required failure remains red when a light successor cancels that attempt', () => {
+  const { runs, tick, notices, stateFile } = fixture();
+  const active = pendingRun(101, 'in_progress');
+  active.jobs.push(job('Heavy suite', 'failure'));
+  runs.push(requested(100), active);
+  expect(tick()).toBe(true);
+  expect(notices[0]).toContain('Failed in Heavy suite.');
+  Object.assign(active, cancelled(101), { status: 'completed' });
+  runs.push(cheap(102));
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(1);
+  expect(JSON.parse(readFileSync(stateFile, 'utf8'))[subject].result).toBe(
+    'red',
+  );
+});
+
+test.each([true, false])(
+  'a reminder reloads only a sleeping owner (asleep %s)',
+  (asleep) => {
+    const { sleepers, runs, tick, reloads } = fixture();
+    if (asleep) {
+      sleepers.set(owner, { role: 'backend-a', issue: '61' });
+    }
+    runs.push(cancelled(100), cheap(101));
+    expect(tick()).toBe(true);
+    expect(reloads).toEqual([asleep ? true : undefined]);
+  },
+);
+
+test('a truncated listing can hide a full result and withholds the reminder', () => {
+  const { runs, tick, notices, listing } = fixture();
+  listing.omitted = 1;
+  runs.push(cancelled(100), cheap(101));
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+});
+
+test('a pending retry notice comes first and the same cancelled attempt waits for the retry to start', () => {
+  const { runs, tick, notices, stateFile } = fixture();
+  const saveRetry = (waitUntil: number, cancelNoticePending: boolean) =>
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        [subject]: {
+          owner,
+          head,
+          retry: { runId: 100, attempt: 1, waitUntil, cancelNoticePending },
+        },
+      }),
+    );
+  runs.push(cancelled(100), cheap(101));
+  saveRetry(Date.now() + 60000, true);
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    expect.stringContaining('reran cancelled Draft checks'),
+  ]);
+  saveRetry(0, false);
+  expect(tick()).toBe(true);
+  expect(notices[1]).toContain('request-checks');
+});
+
+test('a recovered cancellation receipt never exposes an older failure', () => {
+  const { runs, tick, notices } = fixture();
+  runs.push(requested(100, 'failure'), cancelled(101));
+  expect(tick()).toBe(true);
+  runs.push(cheap(102));
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    notice('red', 101, ' GitHub gave no recognized failed job.'),
+  ]);
+});
+
+test('a light success after cancellation without a full result tells the owner how to ask again', () => {
+  const { runs, tick, notices, green } = fixture();
+  runs.push(cancelled(100), cheap(101));
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    expect.stringContaining(
+      'Requested checks did not finish. Run crewmill-task request-checks pr:61',
+    ),
+  ]);
+  expect(green()).toBe(false);
+  runs.push(requested(102));
+  expect(tick()).toBe(true);
+  expect(notices[1]).toBe(notice('green', 102));
+});
+
+test('only skipped runs after a cancellation leave it decisive', () => {
+  const { runs, tick, notices } = fixture();
+  runs.push(requested(100), cancelled(101), skipped(102));
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    notice('red', 101, ' GitHub gave no recognized failed job.'),
+  ]);
+});
+
+test('a newer failure still beats the full green behind a cancellation', () => {
+  const { runs, tick, notices, green } = fixture();
+  runs.push(
+    requested(100),
+    cancelled(101),
+    requested(102, 'failure'),
+    cheap(103),
+  );
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('red', 102, ' Failed in Draft checks.')]);
+  expect(green()).toBe(false);
 });
 
 test('a failed prerequisite and skipped gates send one red notice on repeated reads', () => {

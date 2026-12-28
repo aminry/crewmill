@@ -695,6 +695,18 @@ describe('reruns a cancelled-only head only when GitHub ended it', () => {
     expect(t.notices[0]?.[1]).toContain('reran cancelled Draft checks');
   });
 
+  test('a skipped run after a time limit leaves the cancellation visible for retry', () => {
+    const t = setup({ 71: [AT_LIMIT_NOTE] }, [longJob(71)]);
+    t.product.olderRuns = [
+      { id: t.product.runId + 1, conclusion: 'skipped', run_attempt: 1 },
+    ];
+    expect(t.tick()).toBe(true);
+    expect(posts(t)).toEqual([
+      `repos/${t.product.repo}/actions/runs/${t.product.runId}/rerun`,
+    ]);
+    expect(t.notices[0]?.[1]).toContain('reran cancelled Draft checks');
+  });
+
   test('a time-limit note beside a cancel note, or not at failure level, is not trusted', () => {
     // A step can print an annotation; it cannot remove GitHub's cancel note.
     declinedRed(
