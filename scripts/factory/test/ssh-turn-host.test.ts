@@ -20,6 +20,7 @@ import {
   SHARED_FILE_LIMIT,
 } from '../runtime/standalone/shared-files.ts';
 import {
+  checkRunnerExit,
   masterUp,
   sshCall,
   sshHost,
@@ -276,7 +277,11 @@ echo '{"result":[]}'
     };
     expect(await pathFor('a', 'bc')).not.toBe(await pathFor('ab', 'c'));
     standIn(bin, '#!/bin/sh\nexit 255\n');
-    expect(args).toThrow(/connection failed/);
+    expect(args).toThrow(/connection failed.*255/);
+    standIn(bin, '#!/bin/sh\nexit 1\n');
+    expect(args).toThrow(/daemon is unavailable/);
+    expect(() => checkRunnerExit(null)).toThrow('timed out');
+    expect(() => checkRunnerExit(255)).toThrow(/255/);
     const other = join(home, 'other');
     writeFileSync(other, 'pin');
     const link = join(home, 'link');

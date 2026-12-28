@@ -132,6 +132,7 @@ crewmill project each -- <command>...
 crewmill queue <pr> [--reason <text>]  (post a standalone Mergify command)
 crewmill recycle [--dry]          replace a handed-over standing seat; run the builder slots' tasks (FACTORY_RECYCLE=off|dry|on)
 crewmill refresh-workflows --write
+crewmill release-builder <session-id> --reason <text> [--accept-loss]  the lead only: release an idle builder on an unreachable host
 crewmill release-freeze off
 crewmill requeue <pr> [--reason <text>]  (post a standalone Mergify command)
 crewmill reset-end <gate>-<recipe> --reason <why>   (the lead only: end an unfinished reset as failed)
@@ -1688,6 +1689,22 @@ Why these numbers:
   The first answer that the CLI ended sets the grace to the longer of 15 minutes and two seconds per remaining 64 KiB chunk of the larger backlog, since both streams drain together.
   At the 512 MiB cap this allows 8,192 polls with room for a slow tick, even if the host gains turns, and a runner sending one byte a tick still times out.
 - A runner answers a SIGKILL'd turn ended at its next poll, a second later; a minute leaves room for a slow link without holding the session for long.
+
+### Releasing an idle builder
+
+Recycle checks idle remote builders and tells the lead once per outage after two hours without an answer, immediately for a host removed from settings.
+The seat stays occupied until the runner answers or the lead runs `crewmill release-builder <session-id> --reason "<reason>"`.
+The lead sees whether settings dropped the host, the relay has no SSH master, SSH lost its connection, a call timed out or the runner daemon failed to answer over a live connection.
+A timed-out call or a reachable host with a failed daemon blocks release even with loss acceptance.
+The lead receives a diagnostic after two hours of failed calls.
+A subsequent loss of SSH starts its own two-hour wait and sends a separate release notice when the wait expires.
+Removing the host from settings sends that release notice immediately.
+The command checks the runner again, reports the checkout and pushed head, compares the checkout against the recorded task branch and requires `--accept-loss` if the last observed checkout was dirty, ahead of the pushed branch or unknown.
+A checkout on the repository base or a different branch cannot prove that the builder pushed its work.
+Recovery only uses the assigned task branch.
+The archived record keeps the reason and fences the old session even if the runner comes back.
+The installation preserves the old checkout on that host.
+A replacement can fetch the pushed branch on a different runner.
 
 ### The relay (`relay/`)
 

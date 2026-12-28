@@ -133,6 +133,8 @@ export interface SessionRecord {
   tokens?: Record<string, Record<string, ModelTotals>>;
   /** The account's quota at the last turn that read it. */
   quota?: QuotaSeen;
+  contact?: import('../runtime.ts').BuilderContact;
+  released?: import('../runtime.ts').BuilderRelease;
   status: SessionStatus;
   /** Why the session failed or how its archive went. */
   reason?: string;
@@ -442,6 +444,8 @@ export function createSessionStore(options: SessionStoreOptions) {
         () => {
           const record = store.read(id);
           const active = store.activeTurn(record);
+          if (record.released)
+            throw Error('keep the released session and its workspace');
           if (record.status !== 'archived' || active !== undefined)
             throw new RuntimeError(
               `session ${id} is ${active !== undefined ? `running turn ${active}` : record.status}; only an archived session whose turn has ended is deleted`,

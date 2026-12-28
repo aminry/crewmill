@@ -67,6 +67,7 @@
 //   crewmill queue <pr> [--reason <text>]  (post a standalone Mergify command)
 //   crewmill recycle [--dry]          replace a handed-over standing seat; run the builder slots' tasks (FACTORY_RECYCLE=off|dry|on)
 //   crewmill refresh-workflows --write
+//   crewmill release-builder <session-id> --reason <text> [--accept-loss]  the lead only: release an idle builder on an unreachable host
 //   crewmill release-freeze off
 //   crewmill requeue <pr> [--reason <text>]  (post a standalone Mergify command)
 //   crewmill reset-end <gate>-<recipe> --reason <why>   (the lead only: end an unfinished reset as failed)
