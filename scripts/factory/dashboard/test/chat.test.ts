@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
 import { testTempDir } from '../../../testing/temp-dir.ts';
 import { factoryPaths } from '../../log.ts';
+import { createChatFeed } from '../../chat.ts';
 import { PROJECT } from '../../project.ts';
 import { BEGIN, END } from '../../roster.ts';
 import { taskStore } from '../../task-store/index.ts';
@@ -343,6 +344,18 @@ describe('the chat log', () => {
     // The local page reads the conversation and sends nothing.
     expect(body.sendable).toBe(false);
     const html = chatHtml(body, CLOCK);
+    const entries = createChatFeed({
+      store: t.store,
+      id: t.lead,
+      name: 'lead',
+      sent: [],
+    }).poll();
+    const replies = entries
+      .filter((entry) => entry.kind === 'text')
+      .flatMap((entry) => entry.lines);
+    expect(replies).toHaveLength(4);
+    for (const reply of replies)
+      expect(html).toContain(reply.replace(/^lead: /, ''));
     const shown = [
       'Turn 1',
       'You are the lead.',
@@ -1195,6 +1208,32 @@ describe('sending from the chat page', () => {
 });
 
 describe('the chat view on the page', () => {
+  test('links only explicit references in a known repository and escapes markup', () => {
+    const message = {
+      role: 'lead',
+      events: [
+        {
+          kind: 'text',
+          text: 'Issue #42, PR:43, Actions run 44. #45 <script> https://github.com/elsewhere/repo/issues/46 https://github.com/example/repo/actions/runs/47',
+        },
+      ],
+      waiting: [],
+    };
+    const html = chatHtml(message, CLOCK, 'example/repo');
+    expect(html.match(/<a /g)).toHaveLength(4);
+    for (const path of [
+      'issues/42',
+      'pull/43',
+      'actions/runs/44',
+      'actions/runs/47',
+    ])
+      expect(html).toContain(
+        'href="https://github.com/example/repo/' + path + '"',
+      );
+    expect(html).toContain('#45 &lt;script>');
+    expect(chatHtml(message, CLOCK)).not.toContain('<a ');
+    expect(chatHtml(message, CLOCK, '../repo')).not.toContain('<a ');
+  });
   test('the tailnet page has the box to send with a passkey; the local page says where to send from', async () => {
     const t = installation();
     const { chat } = chatFor(t);

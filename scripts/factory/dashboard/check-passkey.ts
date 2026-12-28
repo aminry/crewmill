@@ -48,6 +48,7 @@ import { sharedScratchRoot } from '../scratch.ts';
 import { current, writeSnapshot } from '../state.ts';
 import { Answers } from './src/answers.ts';
 import { bundleUi } from './src/bundle.ts';
+import { fixtureChat, CHAT_VIEW } from './test/fixtures/chat.ts';
 import { createDashboard } from './src/http.ts';
 import { OwnerDevices } from './src/owner-devices.ts';
 import { Store } from './src/store.ts';
@@ -322,9 +323,7 @@ try {
     logPath: paths.log,
     timeZone: 'UTC',
   });
-  const dashboard = createDashboard({
-    store,
-    answers,
+  const options = {
     ownerDevices,
     access: {
       ownerLogin: OWNER_LOGIN,
@@ -333,7 +332,8 @@ try {
     },
     publicDir: join(here, 'public'),
     bundle: await bundleUi(),
-  });
+  };
+  const dashboard = createDashboard({ ...options, store, answers });
   const ports = await dashboard.listen({ local: 0, tailnet: 0 });
   tailnetPort = ports.tailnet;
 
@@ -931,6 +931,97 @@ try {
     console.log(
       'PASS 7: remove the initial device with a real assertion from the added device',
     );
+    // Give the composer two isolated projects on the test origin.
+    const chatDashboard = createDashboard({
+      ...options,
+      projects: [
+        {
+          id: 'one',
+          store: new Store({
+            statePath: paths.state,
+            logPath: paths.log,
+            timeZone: 'UTC',
+          }),
+          chat: { ...fixtureChat(), origin },
+        },
+        {
+          id: 'two',
+          store: new Store({
+            statePath: join(scratch, 'other-state.json'),
+            logPath: join(scratch, 'other-events.jsonl'),
+            timeZone: 'UTC',
+          }),
+          chat: { ...fixtureChat(), origin },
+        },
+      ],
+    });
+    try {
+      tailnetPort = (await chatDashboard.listen({ local: 0, tailnet: 0 }))
+        .tailnet;
+      // The isolated HTTPS listener and the registered virtual credential
+      // exercise the actual composer. A rotated lead must get a new review.
+      await page.goto(origin + '/?project=one');
+      let lead = CHAT_VIEW.session!.id;
+      let challenges = 0;
+      await page.route('**/api/chat?*', (route) =>
+        route.fulfill({
+          json: {
+            ...CHAT_VIEW,
+            sendable: true,
+            session: { ...CHAT_VIEW.session, id: lead },
+            version: lead,
+          },
+        }),
+      );
+      await page.route('**/api/chat/challenge*', (route) => {
+        challenges++;
+        return route.fulfill({
+          status: 409,
+          json: { error: 'Recipient changed' },
+        });
+      });
+      await page
+        .getByRole('button', { name: 'Lead chat', exact: true })
+        .click();
+      const form = page.locator('.chat-form');
+      const draft = form.locator('textarea');
+      await draft.fill('Scratch draft');
+      lead = 'replacement';
+      await form.locator('button').click();
+      const review = page
+        .locator('.chat-panel')
+        .getByRole('button', { name: /Review draft/ });
+      await review.waitFor({ timeout: 6500 });
+      await draft.press('Control+Enter');
+      assert(
+        challenges === 1 &&
+          (await form.locator('button').isDisabled()) &&
+          (await draft.inputValue()) === 'Scratch draft',
+        'Roster change needs review and preserves draft',
+      );
+      await review.click();
+      assert(
+        await form.locator('button').isEnabled(),
+        'Review enables a separate send',
+      );
+      if (
+        await page.locator('.chat-panel').evaluate((el) => el.matches(':modal'))
+      )
+        await page.locator('.chat-panel [aria-label="Close"]').click();
+      await page.getByLabel('Project', { exact: true }).selectOption('two');
+      await page.waitForURL('**/?project=two');
+      await page
+        .getByRole('button', { name: 'Lead chat', exact: true })
+        .click();
+      await draft.waitFor();
+      assert(
+        (await draft.inputValue()) === '' && challenges === 1,
+        'Project switch cannot carry the draft to another lead',
+      );
+    } finally {
+      tailnetPort = ports.tailnet;
+      await chatDashboard.close();
+    }
     assert(pageErrors.length === 0, `the page threw: ${pageErrors.join('; ')}`);
   } finally {
     await browser.close();

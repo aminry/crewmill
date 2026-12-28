@@ -2187,3 +2187,46 @@ dialog::backdrop {
     display: inline-flex;
   }
 }
+
+.chat-panel {
+  position: fixed;
+  inset: 0 0 auto auto;
+  width: 100vw;
+  height: 100dvh;
+}
+.chat-body {
+  display: flex;
+  padding: 12px 16px max(12px, env(safe-area-inset-bottom));
+  min-height: 0;
+}
+.chat-body .chat {
+  width: 100%;
+  min-height: 0;
+}
+.chat-body .chat-log {
+  min-height: 80px;
+}
+.chat-meta {
+  color: var(--muted);
+  font: 600 13px/1.4 var(--ui);
+  overflow-wrap: anywhere;
+}
+.chat-panel :is(button, select) {
+  min-height: 44px;
+  min-width: 44px;
+}
+@media (min-width: 1200px) {
+  .chat-panel {
+    width: 400px;
+    top: var(--bar-h);
+    height: calc(100dvh - var(--bar-h));
+    z-index: 15;
+    box-shadow: none;
+  }
+  body:has(.chat-panel[open]) {
+    padding-right: 400px;
+  }
+  body:has(.chat-panel[open]) .bar {
+    margin-right: -400px;
+  }
+}

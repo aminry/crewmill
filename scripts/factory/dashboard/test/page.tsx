@@ -83,11 +83,15 @@ export function inboxOf(page: string): string {
 }
 
 /** A chat view's markup, as the chat panel renders what `/api/chat` answers. */
-export function chatHtml(answer: object, clock: Clock): string {
+export function chatHtml(
+  answer: object,
+  clock: Clock,
+  repository?: string,
+): string {
   const view = answer as ChatView;
   return renderToString(
     <ClockContext.Provider value={clock}>
-      <ChatLog view={view} />
+      <ChatLog view={view} repository={repository} />
     </ClockContext.Provider>,
   );
 }
