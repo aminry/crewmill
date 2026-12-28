@@ -572,6 +572,16 @@ A delta whose diff could not be read keeps the whole PR's tier.
   `test/fixtures/review-tier-replay.json` holds the facts (not code) of the 584 PRs merged 2026-12-07 to 2026-12-16, so `review-tier.test.ts` checks the shares against the 58% deep, 14% standard and 27% light of #4878 within three points.
   A change to what counts as an assertion, a skip or a limit line needs the replay run again and the fixture rewritten; a change to a threshold or to how the facts combine only needs the test's shares checked.
 
+Set `review.largePullRequest: { lines: 600, exclude: [vendor, src/schema.ts] }` in the project file to enable size notices for open product pull requests, including drafts.
+The check watcher tells the builder and lead when additions plus deletions reach the limit, then again when the count doubles since their last notice.
+The builder gets a request to propose a split or explain why the change belongs together.
+The notice is advisory.
+The review tier collector uses the same GitHub pull request file list for the current head, so merging the base adds no unrelated lines.
+It reports test lines separately and ranks the three largest non-test files.
+It skips lockfiles, files under `generated` and `__generated__`, names containing `.generated.`, and the listed repository-relative files and directories.
+Use `exclude` for other generated paths.
+GitHub lists at most 3,000 files per pull request.
+
 Bump `REVIEW_TIER_RULE` in `collectors/review-tier.ts` when a rule changes, so each open head is read again once.
 The cache is also keyed by the review policy, so a change to it, `declarationPaths` included, reads each open head again once with no bump.
 

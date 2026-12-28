@@ -1,3 +1,5 @@
+import { measurePull } from '../pull-size.ts';
+import { REVIEW_POLICY } from '../project.ts';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, test } from 'vitest';
@@ -22,11 +24,7 @@ import {
   requestTier,
   withReviews,
 } from '../review-request.ts';
-import {
-  guardedPathOf,
-  HeadMoved,
-  readFilesTier,
-} from '../review-tier-read.ts';
+import { guardedPathOf, HeadMoved } from '../review-tier-read.ts';
 import { readStoredTier, type TierResult } from '../review-tier.ts';
 import { readyPulls } from '../ready-pulls.ts';
 import { kindLines, onlyKinds } from '../watch-notify.ts';
@@ -287,10 +285,14 @@ test('files read while the head moved are not kept under the head the state name
   let liveHead = sha('b');
   api = (path) =>
     path.includes('/files?') ? big : { head: { sha: liveHead } };
-  const collector = reviewTierCollector(readFilesTier);
+  const collector = reviewTierCollector(undefined, undefined, { lines: 100 });
   // The state names the older head; the files endpoint already answers for the newer one.
   const [moved] = pass([collector]);
   expect(tierOf(5)).toBeUndefined();
+  expect(
+    JSON.parse(readFileSync(join(paths.root, 'review-tier-cache.json'), 'utf8'))
+      .prs[5],
+  ).not.toHaveProperty('size');
   // Not a failure of the source, and not penalised: it is read again at once.
   expect(moved?.ok).toBe(true);
   liveHead = sha('a');
@@ -1184,4 +1186,75 @@ test('guardedPathOf and reviewTierCollector follow explicit review.policy and in
   expect(tierOf(54)?.tier).toBe(1);
   pass([reviewTierCollector(undefined, freezeWithFloor)]);
   expect(tierOf(54)?.tier).toBe(3);
+});
+
+test('size uses only the existing PR file list, even after merging the base', () => {
+  const setting = { lines: 100, exclude: ['vendor', 'src/skip.ts'] };
+  const collector = reviewTierCollector(undefined, undefined, setting);
+  const calls: string[] = [];
+  let head = sha('a');
+  api = (path) => {
+    calls.push(path);
+    if (!path.includes('/files?'))
+      return { head: { sha: head }, base: { ref: PRODUCT.base } };
+    return [
+      'src/app.ts',
+      'test/a.ts',
+      'vendor/a.ts',
+      'src/skip.ts',
+      'pnpm-lock.yaml',
+      'package-lock.json',
+      'yarn.lock',
+      'src/a.generated.ts',
+      'generated/a.ts',
+      'src/b.ts',
+      'unsafe\nmessage',
+    ].map((filename, i) => ({
+      filename,
+      additions: i === 0 ? 90 : 10,
+      deletions: 10,
+      patch: '',
+    }));
+  };
+  for (head of [sha('a'), sha('b')]) {
+    seed({ number: 5, head });
+    pass([collector]);
+    pass([collector]);
+    const cache = JSON.parse(
+      readFileSync(join(paths.root, 'review-tier-cache.json'), 'utf8'),
+    );
+    expect(cache.prs[5].size).toEqual({
+      lines: 140,
+      tests: 20,
+      largest: ['src/app.ts (100)', 'src/b.ts (20)', '[path omitted] (20)'],
+    });
+  }
+  expect(calls).toHaveLength(4);
+  expect(calls.filter((path) => path.includes('/files?'))).toHaveLength(2);
+});
+
+test('without size notices the cache keeps the tier policy key alone', () => {
+  seed({ number: 5, head: sha('a') });
+  api = (path) =>
+    path.includes('/files?')
+      ? [{ filename: 'src/main.ts', additions: 9999, deletions: 1, patch: '' }]
+      : { head: { sha: sha('a') }, base: { ref: PRODUCT.base } };
+  pass([reviewTierCollector()]);
+  const cache = JSON.parse(
+    readFileSync(join(paths.root, 'review-tier-cache.json'), 'utf8'),
+  );
+  expect(cache.policy).toBe(REVIEW_POLICY.fingerprint);
+  expect(cache.prs[5].result).toBeDefined();
+  expect(cache.prs[5]).not.toHaveProperty('size');
+});
+
+test('size notices omit traversal and long paths', () => {
+  const files = ['../file', 'a'.repeat(121), 'a'.repeat(120)].map(
+    (filename) => ({ filename, additions: 1, deletions: 0 }),
+  );
+  expect(measurePull(files).largest).toEqual([
+    '[path omitted] (1)',
+    '[path omitted] (1)',
+    `${files[2]!.filename} (1)`,
+  ]);
 });

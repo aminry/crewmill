@@ -572,6 +572,7 @@ export interface ProjectFile {
     };
     exempt: RegexSpec[];
     scriptReadMarkdown: string[];
+    largePullRequest?: { lines: number; exclude?: string[] };
     /** Per-role review session limits (default 6 per role; optional g5 and g6 overrides). */
     sessions?: Partial<ReviewSessionSettings>;
     /** Per-path review gate policy and per-gate round limit. */
