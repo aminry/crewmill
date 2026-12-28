@@ -81,7 +81,50 @@ export interface AgentRow {
   cost: number | null;
 }
 
+export interface TaskLink {
+  project: string;
+  repository: string;
+  subject: string;
+  n: number;
+}
+
+export interface IssueCard extends TaskLink {
+  title: string;
+  lane: 'Done' | 'Stuck' | 'Landing' | 'In review' | 'Working' | 'Planning';
+  since?: string;
+  reason: string;
+  role?: string;
+  session?: string;
+  model?: string;
+  sharedPr?: number;
+  spend?: { total: number; incomplete: boolean };
+  pulls: TaskLink[];
+}
+
+export interface TaskSnapshot {
+  project: string;
+  repository: string;
+  generatedAt?: string;
+  stale: boolean;
+  rows: IssueCard[];
+}
+
+export interface IssueHistory extends TaskLink {
+  gap: boolean;
+  pulls: TaskLink[];
+  entries: (TimelineEntry & {
+    link: TaskLink;
+    gate?: string;
+    round?: number;
+    head?: string;
+    run?: number;
+    train?: string;
+  })[];
+}
+
 export interface ViewData {
+  tasks?: TaskSnapshot;
+  taskProjects?: TaskSnapshot[];
   hostSlots?: string[];
   agents?: AgentRow[];
   /** Bumped whenever the data changes; a message with the same changes nothing. */

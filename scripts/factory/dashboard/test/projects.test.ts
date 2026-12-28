@@ -144,6 +144,60 @@ describe('the page of an installation with several projects', () => {
     );
   });
 
+  test('issue histories and snapshots use the owning project even for equal numbers', async () => {
+    const shop = project('shop', 'tonight');
+    const blog = project('blog', 'alpha');
+    for (const { dir, entry } of [shop, blog]) {
+      const path = join(dir, 'state.json');
+      const state = JSON.parse(readFileSync(path, 'utf8'));
+      state.subjects['issue:17'] = {
+        kind: 'issue',
+        id: '17',
+        title: entry.id,
+        state: 'open',
+        fields: { backlog: true },
+      };
+      writeFileSync(path, JSON.stringify(state));
+      appendFileSync(
+        join(dir, 'events.jsonl'),
+        JSON.stringify({
+          v: 1,
+          ts: new Date(NOW).toISOString(),
+          op: 'set',
+          subject: 'issue:17',
+          fields: { claimed_by: entry.id + ':12345678' },
+        }) + '\n',
+      );
+    }
+    const { local } = await serve([shop.entry, blog.entry]);
+    const snapshot: ViewData = JSON.parse(
+      (await call(local, '/api/views?project=blog')).body,
+    );
+    expect(
+      snapshot.taskProjects?.map(
+        (tasks) => tasks.rows.find((row) => row.n === 17)?.project,
+      ),
+    ).toEqual(['shop', 'blog']);
+    const path = '/api/issue?subject=issue:17&project=';
+    for (const id of ['shop', 'blog']) {
+      const result = await call(local, path + id);
+      expect(result.status).toBe(200);
+      expect(JSON.parse(result.body)).toMatchObject({
+        project: id,
+        entries: [
+          {
+            title: 'Claimed by ' + id,
+            link: { project: id, subject: 'issue:17' },
+          },
+        ],
+      });
+    }
+    expect((await call(local, path + 'absent')).status).toBe(404);
+    expect(
+      (await call(local, '/api/issue?project=shop&subject=pr:17')).status,
+    ).toBe(400);
+  });
+
   test('is the project named, with its own views', async () => {
     const shop = project('shop', 'tonight');
     const blog = project('blog', 'alpha');
