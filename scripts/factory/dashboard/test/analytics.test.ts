@@ -248,6 +248,22 @@ test('a retained claim supplies lead time when its cost expired and ambiguous re
   ]);
 });
 
+test('with expired costs an owner claim covers only an uninterrupted attempt', () => {
+  const data = input();
+  data.land(1, -5, { closes: [9] });
+  data.land(2, 2, { owner: 'dddddddd' });
+  data.claims.push(
+    { issue: '9', by: 'backend-a:cccccccc', at: at(-6) },
+    { issue: '9', by: 'backend-b:dddddddd', at: at(-1) },
+  );
+  expect(analyticsSnapshot(data).landings[1]!.leadMs).toBe(3 * hour);
+  data.claims.push({ issue: '9', by: 'backend-a:eeeeeeee', at: at(-3) });
+  expect(analyticsSnapshot(data).landings[1]).toMatchObject({
+    claim: null,
+    leadMs: null,
+  });
+});
+
 test('a requested gate with no session contributes a round and zero dollars', () => {
   const data = input();
   data.land(1, 2, { owner: a });

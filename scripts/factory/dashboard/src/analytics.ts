@@ -306,12 +306,27 @@ export function analyticsSnapshot(inputs: Inputs): AnalyticsSnapshot {
           !recorded.has(c.by.split(':')[1] ?? '') &&
           Date.parse(c.at) < Date.parse(known ?? ''),
       );
-      const claim = partial
-        ? null
-        : (known ??
-          (!ids.length && orphanIssues.size === 1
-            ? firstClaim(matches[0]!.issue, [String(owner)], matches)
-            : null));
+      let claim = partial ? null : known;
+      if (!ids.length && orphanIssues.size === 1) {
+        const orphan = matches[0]!.issue;
+        const last = previousLanding(
+          state,
+          pulls.values(),
+          orphan,
+          Date.parse(at),
+        );
+        const attempt = claims.filter(
+          (c) =>
+            c.issue === orphan &&
+            Date.parse(c.at) > last &&
+            Date.parse(c.at) <= Date.parse(at),
+        );
+        claim = firstClaim(orphan, [String(owner)], attempt);
+        // An earlier builder may have handed the issue to the final owner.
+        // Without session records we cannot date the start of that work.
+        if (attempt.some((c) => Date.parse(c.at) < Date.parse(claim ?? '')))
+          claim = null;
+      }
       const missing = linked.some(
         (c) => !recorded.has(c.by.split(':')[1] ?? ''),
       );
