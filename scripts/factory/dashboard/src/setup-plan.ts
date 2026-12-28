@@ -32,6 +32,7 @@ export interface PlanQuestion {
   prompt: string;
   kind: 'choice' | 'text' | 'boolean' | 'list';
   options?: { value: string; label: string }[];
+  listChoices?: string[];
   suggestion?: PlanAnswer;
   reason?: string;
   secret?: true;

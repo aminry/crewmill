@@ -71,7 +71,11 @@ function question(
     kind: item.kind,
     open: item.open,
     secret: item.secret === true,
-    options: (item.options ?? []).map((option) => ({
+    options: (
+      item.options ??
+      item.listChoices?.map((value) => ({ value, label: value })) ??
+      []
+    ).map((option) => ({
       value: text(option.value),
       label: text(option.label),
     })),
@@ -108,14 +112,14 @@ function stepApply(step: PlanStep, apply: ApplyView): SetupStepApply {
         }
       : null,
     offer:
-      !mine && step.digest && step.changes?.length
+      !mine && step.digest && step.changes !== null
         ? { digest: text(step.digest) }
         : null,
     result: result && !mine ? applyResult(result) : null,
   };
 }
 
-function stepData(
+export function stepData(
   step: PlanStep,
   plan: SetupPlan,
   apply: ApplyView | undefined,

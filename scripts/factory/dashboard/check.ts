@@ -154,7 +154,7 @@ try {
   for (const name of [...VARIANTS, SEVERAL].filter(wanted))
     await variantPages(name);
   if (wanted(SETUP)) await setupPages();
-  if (wanted(APPLY)) await applyPages();
+  if (wanted(APPLY) || wanted('wizard')) await applyPages();
   if (wanted('live')) await live();
   if (wanted(CONTROLS)) await controls();
   if (wanted(SEVERAL)) await liveProjects();
@@ -1339,17 +1339,94 @@ async function applyPages() {
     ),
     'setup: stopped at github-settings: labels failed; fix it and run crewmill setup again',
   ].join('\n');
+  // A one-step scratch plan. Return the typed answers through the actual
+  // preview parser and use the same owner passkey as the Apply checks.
+  const wizardPlan = structuredClone(SETUP_PLAN);
+  const labels = wizardPlan.steps.find((s) => s.id === step)!;
+  wizardPlan.steps = [labels];
+  labels.questions[0]!.listChoices = ['type:task', 'blocked'];
+  labels.questions.push(
+    { id: 'host', kind: 'text', prompt: 'Host name', open: true },
+    { id: 'enabled', kind: 'boolean', prompt: 'Enable jobs?', open: true },
+    {
+      id: 'provider',
+      kind: 'choice',
+      prompt: 'Provider',
+      open: true,
+      options: [{ value: 'local', label: 'Local CLI' }],
+    },
+    { id: 'token', kind: 'text', prompt: 'Token', open: true, secret: true },
+  );
+  let terminalComplete = false;
+  let wizardVerified = false;
+  let nextFailure: ApplyRunResult | undefined;
   const project = (id: string, result: ApplyRunResult | 'held' | 'slow') => {
-    const setup = setupPlans();
+    const setup = id.startsWith('wizard')
+      ? new SetupPlans({
+          repo: 'example/shop',
+          now: () => NOW,
+          run: async () => ({
+            code: 0,
+            stdout: JSON.stringify({
+              ...wizardPlan,
+              steps: [
+                {
+                  ...labels,
+                  questions: labels.questions
+                    .filter((q) => !terminalComplete || !q.secret)
+                    .map((q) => ({ ...q, open: q.open && !wizardVerified })),
+                },
+              ],
+            }),
+            stderr: '',
+          }),
+        })
+      : setupPlans();
     const apply = new SetupApply({
+      preview: async (draft) => {
+        const answers = draft?.answers;
+        if (
+          answers?.host !== 'runner' ||
+          answers.enabled !== false ||
+          answers.provider !== 'local' ||
+          JSON.stringify(answers['github.labels']) !== '[]' ||
+          Object.hasOwn(answers, 'token')
+        )
+          return {
+            code: 2,
+            stdout: '',
+            stderr: 'setup: question host (github-settings): invalid',
+          };
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ...wizardPlan,
+            answers,
+            steps: [
+              {
+                ...labels,
+                questions: labels.questions
+                  .filter((q) => !q.secret)
+                  .map((q) => ({ ...q, open: false })),
+              },
+            ],
+          }),
+          stderr: '',
+        };
+      },
       origin: ORIGIN,
       repository: 'example/shop',
       plan: () => {
         const last = setup.status().last;
         return last?.ok ? last.plan : null;
       },
-      run: () =>
-        result === 'held'
+      run: () => {
+        if (id.startsWith('wizard') && nextFailure) {
+          const failure = nextFailure;
+          nextFailure = undefined;
+          return Promise.resolve(failure);
+        }
+        return result === 'held'
           ? new Promise<ApplyRunResult>(() => {})
           : result === 'slow'
             ? new Promise<ApplyRunResult>((done) =>
@@ -1363,8 +1440,13 @@ async function applyPages() {
                   400,
                 ),
               )
-            : Promise.resolve(result),
-      ended: () => void setup.refresh(),
+            : Promise.resolve(result);
+      },
+      ended: (outcome) => {
+        if (id.startsWith('wizard'))
+          wizardVerified = outcome.outcome === 'applied';
+        void setup.refresh();
+      },
       loadKeys: () => ({ keys: [key.ownerKey], fetched: true }),
       logRefusal: () => {},
       now: () => NOW,
@@ -1396,6 +1478,9 @@ async function applyPages() {
       stderr: `setup: step ${step} now plans fedcba9876543210, not the ${digest} the owner approved: reload the setup page and approve the new preview`,
     }),
   ];
+  const wizards = SIZES.flatMap(([, , size]) =>
+    THEMES.map((theme) => project('wizard-' + size + '-' + theme, 'slow')),
+  );
   const changed = project('changed', 'slow');
   for (const one of [...shots, changed]) await one.setup.refresh();
   // Each outcome as the owner's passkey yes leaves it.
@@ -1415,7 +1500,7 @@ async function applyPages() {
     string,
     { dashboard: Dashboard; local: number; tailnet: number }
   >();
-  for (const { id, setup, apply, store } of [...shots, changed]) {
+  for (const { id, setup, apply, store } of [...shots, changed, ...wizards]) {
     const dashboard = createDashboard({
       projects: [{ id: '', store, setup, setupApply: apply }],
       access: {
@@ -1468,27 +1553,171 @@ async function applyPages() {
         let state = 'ready';
         const where = () => `${APPLY} ${state} ${size} ${theme}`;
         watch(page, where);
-        for (const id of [...shots.map((one) => one.id), 'local']) {
-          state = id;
-          if (id === 'local')
-            await page.goto(
-              `http://127.0.0.1:${dashboards.get('failed')!.local}/setup`,
-            );
-          else await open(page, id);
-          await page.evaluate(() => document.fonts.ready);
+        if (wanted(APPLY))
+          for (const id of [...shots.map((one) => one.id), 'local']) {
+            state = id;
+            if (id === 'local')
+              await page.goto(
+                `http://127.0.0.1:${dashboards.get('failed')!.local}/setup`,
+              );
+            else await open(page, id);
+            await page.evaluate(() => document.fonts.ready);
+            await page
+              .locator('#setup-view:not([data-state="loading"])')
+              .waitFor({ timeout: 5000 })
+              .catch(() => report(`NO PLAN ${where()}: the page never loaded`));
+            for (const { kind, detail } of await layoutProblems(page, 'main'))
+              report(`${kind} ${where()}: ${detail}`);
+            const covered = await tabsCover(page);
+            if (covered) report(`COVERED ${where()}: ${covered}`);
+            await fullShot(page, `${APPLY}-${id}-${size}-${theme}.png`);
+          }
+        await runStep('WIZARD', size + ' ' + theme, async () => {
+          await standInPasskey(context, (challenge) =>
+            makeAssertion(key, challenge),
+          );
+          terminalComplete = false;
+          wizardVerified = false;
+          nextFailure = undefined;
+          const wizard = wizards.find(
+            (w) => w.id === 'wizard-' + size + '-' + theme,
+          )!;
+          await wizard.setup.refresh();
+          await open(page, wizard.id);
+          const click = (name: string) =>
+            page
+              .getByRole('button', { name, exact: true })
+              .click({ timeout: 5000 })
+              .catch(() => {
+                throw new Error('Could not press ' + name);
+              });
           await page
-            .locator('#setup-view:not([data-state="loading"])')
-            .waitFor({ timeout: 5000 })
-            .catch(() => report(`NO PLAN ${where()}: the page never loaded`));
-          for (const { kind, detail } of await layoutProblems(page, 'main'))
-            report(`${kind} ${where()}: ${detail}`);
-          const covered = await tabsCover(page);
-          if (covered) report(`COVERED ${where()}: ${covered}`);
-          await fullShot(page, `${APPLY}-${id}-${size}-${theme}.png`);
-        }
+            .locator('#setup-view[data-state="ok"]')
+            .waitFor({ timeout: 4000 });
+          await click('Start setup');
+          await page
+            .getByRole('button', { name: 'Next', exact: true })
+            .press('Enter');
+          const card = page.locator('.wizard');
+          await card
+            .locator('code')
+            .filter({ hasText: '--only' })
+            .waitFor({ timeout: 3000 })
+            .catch(() => {
+              throw new Error('Missing terminal prompt');
+            });
+          if ((await card.locator('input').count()) !== 3)
+            throw new Error('Secret in browser');
+          await card.locator('input[type=text]').fill('runner');
+          await card.getByLabel('Enable jobs?').selectOption('false');
+          await card.getByLabel('Provider').selectOption('local');
+          await click('Select none');
+          for (const problem of await layoutProblems(page, '.wizard'))
+            report('WIZARD fields ' + size + ' ' + problem.detail);
+          await fullShot(page, 'wizard-' + size + '-' + theme + '.png');
+          await click('Back');
+          await click('Next');
+          terminalComplete = true;
+          await click('Refresh step');
+          await card
+            .locator('code')
+            .filter({ hasText: '--only' })
+            .waitFor({ state: 'detached', timeout: 5000 });
+          await page.waitForFunction(
+            () =>
+              document
+                .querySelector('#setup-view')
+                ?.getAttribute('data-state') === 'ok',
+          );
+          // A disconnected preview can be retried with the same edits.
+          await page.evaluate(() => {
+            const live = window.fetch;
+            window.fetch = (input, init) => {
+              if (String(input).includes('/api/setup/preview')) {
+                window.fetch = live;
+                return Promise.reject(new TypeError('Offline'));
+              }
+              return live(input, init);
+            };
+          });
+          await click('Preview');
+          await card
+            .getByRole('alert')
+            .filter({ hasText: /Connect|unavailable|offline/i })
+            .waitFor({ timeout: 5000 });
+          await click('Preview');
+          await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
+          await card.locator('h2').press('Escape');
+          if (
+            (await card.locator('input[type=text]').inputValue()) !== 'runner'
+          )
+            throw new Error('Back lost draft');
+          await click('Preview');
+          await card.locator('button.setup-apply').waitFor({ timeout: 5000 });
+          for (const problem of await layoutProblems(page, '.wizard'))
+            report('WIZARD ' + size + ' ' + problem.detail);
+          const apply = card.locator('button.setup-apply');
+          await apply.waitFor({ timeout: 4000 });
+          if (theme === 'light') {
+            await page.evaluate(() => {
+              const credentials = navigator.credentials;
+              const get = credentials.get;
+              Object.defineProperty(credentials, 'get', {
+                configurable: true,
+                value: async () => {
+                  Object.defineProperty(credentials, 'get', {
+                    configurable: true,
+                    value: get,
+                  });
+                  throw new DOMException('Cancelled', 'NotAllowedError');
+                },
+              });
+            });
+            await apply.click();
+            await card
+              .locator('.setup-apply-status')
+              .waitFor({ timeout: 4000 });
+            await click('Back');
+            await click('Preview');
+            nextFailure = {
+              code: 3,
+              stdout: '',
+              stderr: 'setup: step changed',
+            };
+            await apply.click();
+            await card
+              .locator('[data-outcome="stale"]')
+              .waitFor({ timeout: 7000 });
+            await click('Preview');
+            nextFailure = {
+              code: 1,
+              stdout: '',
+              stderr: 'setup: verification failed',
+            };
+            await apply.click();
+            await card
+              .locator('[data-outcome="failed"]')
+              .waitFor({ timeout: 7000 });
+            await click('Preview');
+          }
+          await apply.click({ timeout: 5000 });
+          await card
+            .locator('[data-outcome="applied"]')
+            .waitFor({ timeout: 7000 })
+            .catch(() => {
+              throw new Error('Apply did not verify');
+            });
+          await card
+            .getByRole('button', { name: 'Finish', exact: true })
+            .click({ timeout: 8000 });
+          await card.getByRole('link').waitFor({ timeout: 3000 });
+          if (!(await page.locator('.wizard-project').count()))
+            throw new Error('Missing project link');
+        });
         await context.close();
       }
 
+    if (!wanted(APPLY)) return;
     const context = await tailnet({ viewport: { width: 1440, height: 900 } });
     await standInPasskey(context, (challenge) => makeAssertion(key, challenge));
     const page = await context.newPage();

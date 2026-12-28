@@ -696,6 +696,7 @@ function planJson(
       prompt: question.prompt,
       kind: question.kind,
       ...(question.options ? { options: question.options } : {}),
+      ...(question.listChoices ? { listChoices: question.listChoices } : {}),
       ...(question.suggestion !== undefined && !question.secret
         ? { suggestion: question.suggestion }
         : {}),

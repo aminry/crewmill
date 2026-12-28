@@ -367,3 +367,125 @@
     padding: 10px 12px;
   }
 }
+
+/* Guided setup shares the plan's step card and passkey controls. */
+.setup-start {
+  min-height: 44px;
+  margin-bottom: 18px;
+}
+.wizard {
+  display: grid;
+  grid-template-columns: minmax(180px, 30%) minmax(0, 1fr);
+  gap: 24px;
+  overflow-wrap: anywhere;
+  align-items: start;
+}
+.wizard h2 {
+  font: 650 19px/1.4 var(--display);
+  margin: 8px 0 16px;
+  scroll-margin-top: 88px;
+}
+.wizard-rail {
+  position: sticky;
+  top: 76px;
+  max-height: calc(100dvh - 100px);
+  overflow: auto;
+  border-left: 2px solid var(--line);
+}
+.wizard button,
+.wizard select,
+.wizard textarea,
+.wizard input:not([type='checkbox']),
+.wizard a,
+.wizard label {
+  min-height: 44px;
+}
+.wizard button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+}
+.wizard-rail button {
+  display: block;
+  width: 100%;
+  font-size: 13px;
+  color: var(--muted);
+}
+.wizard-rail [aria-current],
+.wizard button[aria-pressed='true'],
+.wizard-rail button:enabled:hover {
+  color: var(--accent);
+  background: var(--wash);
+}
+.wizard-rail [aria-current] {
+  box-shadow: inset 3px 0 var(--accent);
+  font-weight: 650;
+}
+.setup-field {
+  margin: 16px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+}
+.setup-field legend {
+  font-weight: 600;
+  max-width: 100%;
+}
+.setup-field label {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.setup-field input[type='checkbox'] {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  accent-color: var(--accent);
+}
+.setup-field select,
+.setup-field textarea,
+.setup-field input[type='text'] {
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--paper);
+  font: 16px/1.4 var(--ui);
+}
+.setup-field p {
+  margin: 8px 0 0;
+}
+.wizard [role='alert'] {
+  color: var(--red);
+}
+.wizard-actions {
+  position: sticky;
+  bottom: var(--tabs-h);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 10px 0;
+  margin-top: 14px;
+  background: var(--paper);
+  border-top: 1px solid var(--line);
+  z-index: 1;
+}
+.wizard a {
+  display: block;
+  padding: 12px;
+  color: var(--accent);
+}
+@media (max-width: 960px) {
+  .wizard {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wizard-rail {
+    display: none;
+  }
+}
