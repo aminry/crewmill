@@ -6737,11 +6737,13 @@ test('a newer requested workflow controls review even with older passing jobs', 
 
 test('a live read reports and clears missing required jobs', () => {
   const { f, c, collect, ask } = reviewWithChecks();
+  f.advance(3);
   c.checkRequest = { ...c.checkRequest!, alsoRequired: ['Prepare'] };
   collect('absent');
   c.liveChecks = passedJobs;
   expect(ask()).toBe(1);
   expect(f.warnings.at(-1)).toContain('Prepare: absent');
+  expect(f.warnings.at(-1)).toContain('required checks missing');
   collect('success', ['Prepare']);
   c.liveChecks = [...passedJobs, { name: 'Prepare', conclusion: 'SUCCESS' }];
   expect(ask()).toBe(0);
