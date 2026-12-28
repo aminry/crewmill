@@ -339,6 +339,20 @@ test.each([true, false])(
   },
 );
 
+test('a stopped session keeps a clean worktree with a local commit past the resume window', () => {
+  const f = fixture();
+  const ws = f.worktree('unpublished');
+  git(ws.cwd, 'commit', '--allow-empty', '-qm', 'progress');
+  f.archived(ws, { keepWorkspace: true });
+  f.backdate(ws.cwd);
+  f.pass();
+  f.at(BASE_TIME + DAY);
+  f.pass();
+  expect(f.logs.join('\n')).toContain('HEAD could not be confirmed on origin');
+  expect(existsSync(ws.cwd)).toBe(true);
+  expect(f.removes).toEqual([]);
+});
+
 test('standalone under pressure keeps the first listing through the dry day and reports removals once the ordinary pass resumes', () => {
   const f = fixture();
   const ws = f.worktree('pressure');
@@ -1458,6 +1472,8 @@ describe('the workspace sweep on the standalone runtime', () => {
       { id: own.id, cwd: own.cwd },
       { keepWorkspace: true },
     );
+    // The resumed builder published the commit before stopping.
+    git(ws.cwd, 'push', '-q', 'origin', 'HEAD:refs/heads/resumed');
     f.backdate(ws.cwd);
     expect(f.pass()).toBe('dry');
     expect(f.logs.join('\n')).toContain(`would remove worktree "${ws.cwd}"`);

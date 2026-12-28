@@ -1130,7 +1130,7 @@ export interface PendingOwnerClear {
   scope: 'all' | 'pulls';
   /** Present and non-empty when `scope === 'pulls'`. */
   refs?: string[];
-  /** Issues that must keep their markers (e.g. a second left-behind stop). */
+  /** Issues that must keep their markers (e.g. a left-behind task with no new commit). */
   skipIssues?: string[];
   /** ISO timestamp when the pending record was first recorded. */
   at: string;
@@ -1432,7 +1432,7 @@ export function clearArchivedOwnerPulls(
         held.add(ref);
         addHeld(preLinked);
         deps.out(
-          `kept owner markers on ${ref}: issue #${preSkipped} was already resumed once and waits for the lead`,
+          `kept owner markers on ${ref}: issue #${preSkipped} cannot resume automatically and waits for the lead`,
         );
         continue;
       }
@@ -1520,7 +1520,7 @@ export function clearArchivedOwnerPulls(
             held.add(ref);
             addHeld(checkIssues);
             return {
-              skip: `issue #${skippedIssue} was already resumed once and waits for the lead`,
+              skip: `issue #${skippedIssue} cannot resume automatically and waits for the lead`,
             };
           }
           const decisionHold = pullHeldByDecision(

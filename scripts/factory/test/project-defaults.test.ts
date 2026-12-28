@@ -336,6 +336,15 @@ test('a section the file states keeps every value it states, and the rest of it 
   expect(labels.flaky).toBe('flaky');
 });
 
+test('a project may disable resumes or allow up to five', () => {
+  const project = (limit: number) =>
+    load(SOLO + `task:\n  maxResumes: ${limit}\n`);
+  for (const limit of [0, 1, 5])
+    expect(project(limit).task.maxResumes).toBe(limit);
+  for (const limit of [-1, 1.5, 6])
+    expect(() => project(limit)).toThrow('task.maxResumes');
+});
+
 test('a field the schema does not know still fails with its path', () => {
   for (const [yaml, path] of [
     [SOLO + 'presets: solo\n', 'project contains an unknown field'],

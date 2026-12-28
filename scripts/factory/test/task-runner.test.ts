@@ -11694,7 +11694,7 @@ console.log(JSON.stringify(prompts));`,
         'Your task is issue #4100. Claim it first with `crewmill-task claim 4100`. If it says another session has already claimed the issue, end your session. For any other refusal, report the reason to the lead and wait. Do not claim another issue.',
         `Read AGENTS.md at the root of your checkout, then docs/agents/README.md. Read the issue next. For factory operations, see ${new URL('../../../docs/notes/README.md', import.meta.url).pathname}.`,
         'Keep /p/handover/platform.md current for this task at each milestone (push, review verdict, queue change): if you stop at a usage limit, a fresh session continues your task from it.',
-        "Work to the issue's completion criteria and take the time to finish properly. There is no token limit to plan around. The factory checks in after three hours with your elapsed time. At eight hours it asks for a final handover and stops the session after a short grace period.",
+        "Work to the issue's completion criteria and take the time to finish properly. There is no token limit to plan around. The factory checks in after three hours with your elapsed time. After seven and a half hours of active work or 23 hours in all, save your work. At eight active hours or 24 hours in all, push first, then finish your handover within ten minutes.",
         'Build it, open its pull request, and answer the review verdicts, queue failures and landing notice that come to you as messages. ' +
           'Open builder drafts with `crewmill-task pr-open <branch> --title <title>` (add `--repo factory` for a factory PR). ' +
           'Edit descriptions with `crewmill-task pr-edit <pr:N|factory-pr:N>`. Both read your description from $FACTORY_SCRATCH/pr-body-$PASEO_AGENT_ID.md outside the worktree. Both commands stamp the owner markers from your Paseo session.',
@@ -12989,6 +12989,62 @@ describe('the soft cost limit', () => {
         }
       ).active?.[OLD]?.ms;
 
+    test.each([
+      ['active', WORKED - 30 * 60_000, '2026-12-10T02:30:00Z'],
+      ['wall', 0, '2026-12-09T11:00:00Z'],
+    ] as const)(
+      'warns once at the %s deadline across passes',
+      (_, ms, created) => {
+        const t = setup({
+          events: [claimed],
+          sessions: [session('idle', created)],
+          active: { [OLD]: ms },
+          cooldowns: only,
+        });
+        appendLines(t.deps.paths, t.lines);
+        for (const iso of [NOW, '2026-12-10T10:05:00Z']) {
+          t.deps.now = () => new Date(iso);
+          recycle(t.deps, current(t.deps.paths));
+        }
+        const messages = sends(t.calls).filter((call) =>
+          call[3]?.startsWith('TASK WARNING:'),
+        );
+        expect(messages.map((call) => call[2])).toEqual([OLD]);
+        expect(messages[0]?.[3]).toContain('Commit and push');
+        expect(warnings(t)).toEqual([]);
+      },
+    );
+
+    test.each(['queued', 'landed'])(
+      'skips the advance notice when the pull request is %s',
+      (state) => {
+        const t = setup({
+          events: [
+            claimed,
+            {
+              subject: 'pr:4200',
+              state,
+              by: 'collector:slots',
+              fields: {
+                refs: ['issue:4099'],
+                owner: OLD,
+                fixedIssues: [4099],
+                landed_at: NOW,
+              },
+            },
+          ],
+          sessions: [session('idle')],
+          active: { [OLD]: WORKED - 30 * 60_000 },
+          cooldowns: only,
+        });
+        appendLines(t.deps.paths, t.lines);
+        recycle(t.deps, current(t.deps.paths));
+        expect(
+          sends(t.calls).filter((call) => call[3]?.startsWith('TASK WARNING:')),
+        ).toEqual([]);
+      },
+    );
+
     test('a session that waited most of its eight hours is not stopped', () => {
       const t = setup({
         events: [claimed],
@@ -13101,6 +13157,69 @@ describe('the soft cost limit', () => {
       expect(warnings(t)[0]?.[3]).toContain('in all');
     });
   });
+
+  test.each(['pushed', 'unpushed', 'dirty', 'unknown'])(
+    'saves the %s worktree after grace and keeps it',
+    (status) => {
+      const t = setup({
+        active: { [OLD]: WORKED },
+        events: [claimed],
+        sessions: [
+          {
+            id: OLD,
+            role: 'backend-a',
+            task: '4099',
+            status: 'running',
+            created: '2026-12-10T02:00:00Z',
+          },
+        ],
+        cooldowns: only,
+      });
+      const cwd = join(t.program, 'wt-old');
+      const git = (...args: string[]) =>
+        execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+      if (status !== 'unknown') {
+        git('init', '-q', '-b', 'topic');
+        git(
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.org',
+          'commit',
+          '--allow-empty',
+          '-qm',
+          'work',
+        );
+        if (status === 'dirty') writeFileSync(join(cwd, 'local'), 'save me');
+      }
+      appendLines(t.deps.paths, t.lines);
+      recycle(t.deps, current(t.deps.paths));
+      const message = sends(t.calls).find((call) =>
+        call[3]?.startsWith('TASK HARD STOP:'),
+      )![3]!;
+      expect(message).toContain('Commit and push');
+      if (status !== 'unknown') expect(message).toContain('topic');
+      if (status === 'pushed')
+        git('update-ref', 'refs/remotes/origin/topic', 'HEAD');
+      t.deps.now = () => new Date('2026-12-10T10:10:00Z');
+      recycle(t.deps, current(t.deps.paths));
+      const work = kept(t.home).hardStops?.[OLD]?.work;
+      if (status === 'unknown') expect(work).toEqual({});
+      else
+        expect(work).toEqual({
+          branch: 'topic',
+          head: git('rev-parse', 'HEAD'),
+          clean: status !== 'dirty',
+          pushed: status === 'pushed',
+        });
+      expect(existsSync(cwd)).toBe(true);
+      expect(
+        sends(t.calls).find(
+          (call) => call[2] === LEAD && call[3]?.includes('hard stop'),
+        )?.[3],
+      ).toContain('Worktree');
+    },
+  );
 
   test('the eight-hour stop asks for a handover once, then archives and releases once after grace', () => {
     const t = setup({
@@ -13726,6 +13845,54 @@ describe('the soft cost limit', () => {
       expect(runs(t.calls)).toHaveLength(1);
       expect(toLead(t.calls)).toEqual([]);
     });
+
+    test.each([
+      [2, 'b', true],
+      [1, 'b', false],
+      [2, 'a', false],
+    ] as const)(
+      'limit %i and current head %s decide the second resume',
+      (limit, head, starts) => {
+        const savedLimit = TASK_PROJECT.maxResumes;
+        TASK_PROJECT.maxResumes = limit;
+        try {
+          const first = 'bbbbbbbb-1111-4222-8333-444444444444';
+          const t = setup({
+            events: [ready(4099), openPull()],
+            cooldowns: only,
+            costs: {
+              ...book([]),
+              hardStops: {
+                [first]: stopped({
+                  resumedAt: '2026-12-10T01:59:00Z',
+                  resumedBy: OLD,
+                  work: { head: 'a'.repeat(40) },
+                }),
+                [OLD]: stopped({
+                  work: {
+                    head: head.repeat(40),
+                    clean: false,
+                    pushed: false,
+                    branch: 'topic',
+                  },
+                }),
+              },
+            },
+          });
+          appendLines(t.deps.paths, t.lines);
+          recycle(t.deps, current(t.deps.paths));
+          expect(runs(t.calls)).toHaveLength(starts ? 1 : 0);
+          if (starts)
+            expect(prompt(t.calls)).toContain('dirty, unpublished commits');
+          else
+            expect(toLead(t.calls)[0]?.[3]).toContain(
+              limit === 1 ? 'resume limit' : 'no new commit',
+            );
+        } finally {
+          TASK_PROJECT.maxResumes = savedLimit;
+        }
+      },
+    );
 
     test('a second hard stop on the same issue goes to the desk and is not resumed again', () => {
       const t = setup({
