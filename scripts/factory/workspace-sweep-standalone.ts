@@ -1,3 +1,4 @@
+import { CommitProof } from './sweep-checkout.ts';
 import { sweepReviews } from './sweep-reviews.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';
 // crewmill workspace-sweep on the standalone runtime (issue 199).
@@ -1493,7 +1494,7 @@ export function standaloneWorkspaceSweep(
     deps.remoteCall,
     () => installationHandovers(deps),
     (host, paths, reported) => retainedWorktrees(deps, host, paths, reported),
-    (folder) => {
+    (folder, clones, notes) => {
       const root = homeOf(deps);
       const registry = readRegistry(root);
       if (!registry && existsSync(registryPath(root)))
@@ -1510,8 +1511,13 @@ export function standaloneWorkspaceSweep(
         ),
       );
       const state = sweepReviews(homes, projects, deps.out)(folder);
-      return state === 'verified' || state === 'ordinary';
+      if (state !== 'verified' && (notes || state !== 'ordinary')) return false;
+      for (const { repository } of clones ?? []) {
+        if (!projects.has(repository)) return false;
+      }
+      return true;
     },
+    new CommitProof(deps.run),
   );
   const prior = fresh ? strings(state.remote) : {};
   const would = (one: Candidate) => {

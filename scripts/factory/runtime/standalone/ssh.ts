@@ -1,3 +1,4 @@
+import { validClones } from '../../runner-review.ts';
 import { installationName } from '../../installation.ts';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -520,6 +521,8 @@ export function sshHost(
           child(entry.path, 'scratch') &&
           typeof entry.newest === 'number' &&
           Number.isFinite(entry.newest) &&
+          (entry.notes === undefined || entry.notes === true) &&
+          (entry.clones === undefined || validClones(entry.clones)) &&
           (entry.reserved === undefined ||
             typeof entry.reserved === 'boolean') &&
           (entry.keep === undefined || typeof entry.keep === 'string')
@@ -527,6 +530,19 @@ export function sshHost(
           scratch.push({
             path: entry.path as string,
             newest: entry.newest,
+            ...(entry.notes ? { notes: true } : {}),
+            ...(entry.clones
+              ? {
+                  clones: entry.clones.map(
+                    ({ identity, repository, head, commits }) => ({
+                      identity,
+                      repository,
+                      head,
+                      commits,
+                    }),
+                  ),
+                }
+              : {}),
             ...(entry.reserved === true ? { reserved: true } : {}),
             keep: entry.keep as string | undefined,
           });
@@ -547,7 +563,7 @@ export function sshHost(
       )
         throw Error('unsafe removal path');
       const reply = call({
-        version: 'repository' in item ? 2 : 1,
+        version: 'repository' in item ? 2 : item.clones ? 3 : 1,
         op: 'remove',
         item,
       });

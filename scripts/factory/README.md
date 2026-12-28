@@ -2895,7 +2895,12 @@ For a recorded runner worktree, the pass checks the roster, recycle holds and se
 It waits until the records and archived sessions are at least 48 hours old and lists a clean worktree twice with the same branch and commit before retrying archive.
 The runner checks the expected branch and commit or the expected absence again at removal, along with active turns, open files and changes.
 It queues removal with worktree creation and disables the repository's filesystem monitor for cleanup.
-Worktree removal alone requires request version 2.
+Worktree removal requires request version 2.
+Review clone removal requires version 3.
+The runner reads a review clone through a private Git directory that excludes the checkout's configuration and hooks.
+The installation checks each reported commit against GitHub, including local tracking refs, and requires an archived review with a verdict or ordinary completion.
+An agent-lost review stays.
+The runner repeats the clean check and compares the clone identity, HEAD and commit list at removal.
 During a rolling upgrade, a version mismatch keeps the worktree for a later pass.
 Dirty work stays on the runner until committed or discarded.
 If removal succeeded but its reply was lost, two matching listings of the missing folder let the runtime settle the workspace and its archived sessions.

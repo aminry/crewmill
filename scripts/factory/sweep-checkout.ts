@@ -1,3 +1,8 @@
+import {
+  githubRepo,
+  metadataProblem,
+  checkoutChanges,
+} from './checkout-state.ts';
 import { createHash } from 'node:crypto';
 import { writePrivate } from './seat-state.ts';
 import {
@@ -31,16 +36,6 @@ interface Confirmation {
 // ledger should cost a remote lookup, never delete or invalidate a listing.
 function checksum(entries: Confirmation[]) {
   return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
-}
-
-function githubRepo(url: string) {
-  const match =
-    /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(
-      url,
-    );
-  return match && validRepository(match[1]!)
-    ? match[1]!.toLowerCase()
-    : undefined;
 }
 
 // One quota read and at most one GraphQL request per pass. Only an exact
@@ -269,24 +264,8 @@ export function checkoutProblem(
   const metadata = join(directory, '.git');
   if (!lstatSync(metadata).isDirectory())
     return 'linked or unreadable checkout';
-  for (const path of [
-    'worktrees',
-    'modules',
-    'rebase-apply',
-    'rebase-merge',
-    'MERGE_HEAD',
-    'CHERRY_PICK_HEAD',
-    'REVERT_HEAD',
-    'index.lock',
-    'BISECT_LOG',
-    'sequencer',
-    'refs/bisect',
-    'info/grafts',
-    'objects/info/alternates',
-  ])
-    if (existsSync(join(metadata, path)))
-      return 'linked worktree or unfinished git operation';
-
+  const problem = metadataProblem(metadata);
+  if (problem) return problem;
   const env = {
     ...gitEnvironment(),
     GIT_OPTIONAL_LOCKS: '0',
@@ -327,20 +306,7 @@ export function checkoutProblem(
   if (
     git('rev-parse', '--show-toplevel', '--git-common-dir') !==
       directory + '\n.git\n' ||
-    git('for-each-ref', 'refs/stash', 'refs/replace') ||
-    git('worktree', 'list', '--porcelain', '-z').split('worktree ').length !==
-      2 ||
-    git('ls-files', '-v', '-z')
-      .split('\0')
-      .some((line) => line && !line.startsWith('H ')) ||
-    git(
-      'status',
-      '--porcelain=v1',
-      '-z',
-      '--untracked-files=all',
-      '--ignored',
-      '--ignore-submodules=none',
-    )
+    checkoutChanges(git)
   )
     return 'checkout has unsaved files, stash or uncertain state';
 
