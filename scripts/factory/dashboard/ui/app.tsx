@@ -290,7 +290,11 @@ function TimelinePanel({
   );
 }
 
-function issueDraft(views: ViewData, n: string) {
+export function issueDraft(
+  views: Pick<ViewData, 'tasks'>,
+  n: string,
+  project?: string,
+) {
   const repo = views.tasks?.repository;
   const link = repo
     ? 'https://github.com/' + repo + '/issues/' + n
@@ -298,7 +302,7 @@ function issueDraft(views: ViewData, n: string) {
       location.pathname +
       location.search +
       '#tasks/' +
-      encodeURIComponent(views.tasks?.project ?? '') +
+      encodeURIComponent(views.tasks?.project ?? project ?? '') +
       '/' +
       n;
   return link + ' ';
@@ -714,7 +718,9 @@ export function App({ boot }: { boot: Boot }) {
           <div class="panel-body chat-body">
             <Chat
               key={draftIssue}
-              initialText={draftIssue ? issueDraft(views, draftIssue) : ''}
+              initialText={
+                draftIssue ? issueDraft(views, draftIssue, config.project) : ''
+              }
               active={chatOpen}
               send={config.chat.send}
               tailnetUrl={

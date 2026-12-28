@@ -198,62 +198,63 @@ export function ChatLog({ view }: { view: ChatView }) {
 
 /**
  * Reads a role's conversation every few seconds while `active`. The data is
- * kept with the role it was read for, so a newly picked role shows nothing of
- * the one before while it loads, and a send cannot go to the old role.
+ * keyed by the request address, including the project and pinned session.
+ * Changing any one of them immediately hides the previous read.
  */
 export function useChat(
   role: string,
   active: boolean,
   target?: { project: string; session: string },
 ) {
-  const [read, setRead] = useState<{ role: string; data: ChatData } | null>(
+  const url = target
+    ? '/api/chat?' + new URLSearchParams({ role, ...target })
+    : withProject('/api/chat?role=' + encodeURIComponent(role));
+  const [read, setRead] = useState<{ url: string; data: ChatData } | null>(
     null,
   );
-  const [error, setError] = useState('');
+  const [error, setFailure] = useState<{ url: string; message: string }>();
   const [tick, setTick] = useState(0);
   useEffect(() => {
     if (!active) return;
-    let stopped = false;
+    const setError = (message: string) =>
+      setFailure(message ? { url, message } : undefined);
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function load() {
       if (document.visibilityState === 'visible') {
         try {
-          const response = await fetch(
-            target
-              ? '/api/chat?' + new URLSearchParams({ role, ...target })
-              : withProject(`/api/chat?role=${encodeURIComponent(role)}`),
-            { cache: 'no-store', signal: controller.signal },
-          );
+          const response = await fetch(url, {
+            cache: 'no-store',
+            signal: controller.signal,
+          });
           const body = (await response.json()) as ChatData & { error?: string };
-          if (stopped) return;
+          if (controller.signal.aborted) return;
           if (!response.ok)
             setError(body.error ?? 'The conversation could not be read.');
           else {
             setError('');
             setRead((before) =>
-              before?.role === role && before.data.version === body.version
+              before?.url === url && before.data.version === body.version
                 ? before
-                : { role, data: body },
+                : { url, data: body },
             );
           }
         } catch {
-          if (!stopped)
+          if (!controller.signal.aborted)
             setError('The conversation could not be read. Trying again.');
         }
       }
-      if (!stopped) timer = setTimeout(load, CHAT_POLL_MS);
+      if (!controller.signal.aborted) timer = setTimeout(load, CHAT_POLL_MS);
     }
     void load();
     return () => {
-      stopped = true;
       controller.abort();
       clearTimeout(timer);
     };
-  }, [role, active, tick, target?.session, target?.project]);
+  }, [url, active, tick]);
   return {
-    data: read?.role === role ? read.data : null,
-    error,
+    data: read?.url === url ? read.data : null,
+    error: error?.url === url ? error.message : '',
     reload: () => setTick((n) => n + 1),
   };
 }

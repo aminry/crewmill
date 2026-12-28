@@ -1,6 +1,6 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { renderShell, scriptJson } from '../src/shell.ts';
-import { hrefOf, parseLocation } from '../ui/app.tsx';
+import { hrefOf, issueDraft, parseLocation } from '../ui/app.tsx';
 import type { Boot, PageConfig } from '../ui/data.ts';
 
 const HOSTILE = '</script><script>alert(1)</script><!-- & \u2028\u2029 \'"';
@@ -73,7 +73,17 @@ test('the address picks the view and the panel over it, old names included', () 
   });
   expect(parseLocation('/setup', '')).toEqual({ route: 'setup' });
   // Setup is a path, not a hash; anything unknown is the Inbox.
-  for (const hash of ['#setup', '#nope', '#pr-', '#pr-1x'])
+  for (const hash of [
+    '#setup',
+    '#nope',
+    '#pr-',
+    '#pr-1x',
+    '#tasks/blog/0',
+    '#tasks/a/b/1',
+    '#tasks/blog/42x',
+    '#chat/issue-0',
+    '#chat/issue-1x',
+  ])
     expect(parseLocation('/', hash)).toEqual({ route: 'inbox' });
 });
 
@@ -90,4 +100,16 @@ test('a view’s address keeps the project', () => {
   const several = { ...one, project: 'a b&c' };
   expect(hrefOf('plan', several)).toBe('/?project=a%20b%26c#plan');
   expect(hrefOf('setup', several)).toBe('/setup?project=a%20b%26c');
+});
+
+test('a lead draft includes the selected project before the first snapshot', () => {
+  const page = new URL('https://dashboard.example/?project=blog#chat/issue-42');
+  vi.stubGlobal('location', page);
+  try {
+    expect(issueDraft({}, '42', 'blog')).toBe(
+      'https://dashboard.example/?project=blog#tasks/blog/42 ',
+    );
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
