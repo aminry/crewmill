@@ -1,9 +1,17 @@
+import { readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { productNames } from '../../repository-identity.ts';
+import { readArchiveSlice, reviewArchiveFiles } from '../../review-archive.ts';
 // A worker publishes samples. Range and model changes, including All projects,
 // always reduce the original samples so small projects get their actual weight.
 import { namesIssue } from '../../claims.ts';
 import type { FactoryState, SubjectState } from '../../fold.ts';
 import { readTail, type Paths } from '../../log.ts';
-import { readAllReviews, type ReviewRequest } from '../../review-request.ts';
+import {
+  parseReviewRow,
+  storedReviews,
+  type ReviewRequest,
+} from '../../review-request.ts';
 import {
   claimsFromLog,
   coveredFrom,
@@ -16,7 +24,11 @@ import {
   shortSession,
   type Claim,
 } from '../../task-cost-report.ts';
-import { readTaskCosts, type CostBook } from '../../task-runner.ts';
+import {
+  parseCostBook,
+  taskCostsPath,
+  type CostBook,
+} from '../../task-runner.ts';
 import { validRepository } from './timeline.ts';
 import type { completedChecks } from '../../collectors/github.ts';
 
@@ -43,7 +55,9 @@ interface Check extends Target {
   first: Job;
   retry: Job | null;
 }
+type Source = 'repository' | 'reviews' | 'costs' | 'events';
 export interface AnalyticsSnapshot {
+  unavailable: Source[];
   project: string;
   repo: string;
   asOf: string;
@@ -65,6 +79,7 @@ interface Inputs {
   events: readonly { text: string }[];
   /** Earliest instant with complete review records, if history was truncated. */
   reviewsFrom?: string;
+  unavailable?: Source[];
 }
 
 function checkHistory({ events, repo, project, now }: Inputs) {
@@ -310,8 +325,9 @@ export function analyticsSnapshot(inputs: Inputs): AnalyticsSnapshot {
             ? 'mixed'
             : [...models][0]!;
       const complete =
-        !inputs.reviewsFrom ||
-        (!!claim && Date.parse(claim) >= Date.parse(inputs.reviewsFrom));
+        !inputs.unavailable?.includes('reviews') &&
+        (!inputs.reviewsFrom ||
+          (!!claim && Date.parse(claim) >= Date.parse(inputs.reviewsFrom)));
       const rounds = new Set<string>();
       const agentRounds = new Map<string, number>();
       for (const request of own) {
@@ -328,6 +344,7 @@ export function analyticsSnapshot(inputs: Inputs): AnalyticsSnapshot {
       const prices = new Map<string, number>();
       let priced =
         complete &&
+        !inputs.unavailable?.includes('events') &&
         !!sessions.length &&
         !missing &&
         (!costsFrom || (!!claim && Date.parse(claim) >= Date.parse(costsFrom)));
@@ -365,11 +382,51 @@ export function analyticsSnapshot(inputs: Inputs): AnalyticsSnapshot {
     project,
     repo,
     asOf: now.toISOString(),
+    unavailable: inputs.unavailable ?? [],
     reviewsFrom: inputs.reviewsFrom ?? null,
     costsFrom,
     landings,
     ...checkHistory(inputs),
   };
+}
+
+// Workers share process configuration. Resolve names exclusively against this
+// snapshot, including the dates when two repositories reused the same slug.
+function projectReviews(
+  paths: Paths,
+  matches: ReturnType<typeof productNames>,
+  repo: string,
+) {
+  const rows = new Map<string, ReviewRequest>();
+  function include(row: ReviewRequest) {
+    if (matches(row.repo, row.requestedAt) && !rows.has(row.id))
+      rows.set(row.id, { ...row, repo });
+  }
+  // Read live first so moving a row into a monthly archive cannot lose it.
+  const live = storedReviews(paths);
+  for (const row of live) include(row);
+  const files = reviewArchiveFiles(paths.root);
+  if (
+    !live.length &&
+    !files.length &&
+    !existsSync(join(paths.root, 'review-sessions.json'))
+  )
+    throw new Error('Missing project review history');
+  for (const file of files) {
+    const slice = readArchiveSlice(file, 0, () => {
+      throw new Error('Invalid archived review');
+    });
+    if (slice.bytes !== slice.size)
+      throw new Error('Incomplete review archive');
+    for (const value of slice.values) {
+      const row = parseReviewRow(value);
+      if (!row) throw new Error('Invalid archived review');
+      include(row);
+    }
+  }
+  return [...rows.values()].sort(
+    (a, b) => Date.parse(a.requestedAt) - Date.parse(b.requestedAt),
+  );
 }
 
 export function readAnalytics(
@@ -379,14 +436,77 @@ export function readAnalytics(
   repo: string,
   now: Date,
 ) {
-  const lines = readTail(paths, 0).lines;
-  const book = readTaskCosts(paths.root);
+  const history =
+    state.repositoryHistory ?? (state.boundary ? [state.boundary] : []);
+  const unavailable: Source[] = [];
+  const active = history.at(-1)?.slug;
+  if (
+    !validRepository(repo) ||
+    (state.boundary?.cut !== undefined &&
+      !Number.isFinite(Date.parse(state.boundary.cut))) ||
+    [active, state.repository, state.boundary?.slug].some(
+      (name) =>
+        name !== undefined &&
+        (typeof name !== 'string' || name.toLowerCase() !== repo.toLowerCase()),
+    )
+  ) {
+    return analyticsSnapshot({
+      project,
+      repo,
+      now,
+      state: { ...state, subjects: {} },
+      unavailable: ['repository'],
+      events: [],
+      book: { finished: {} },
+      claims: [],
+      reviews: [],
+    });
+  }
+  // A damaged source invalidates only the measures that need it.
+  function source<T>(name: Source, read: () => T, empty: T): T {
+    try {
+      return read();
+    } catch {
+      unavailable.push(name);
+      return empty;
+    }
+  }
+  const lines = source(
+    'events',
+    () => {
+      const log = readTail(paths, 0);
+      if (!log.id) throw new Error('Missing project log');
+      for (const { text } of log.lines) {
+        if (!text.includes('"claimed_at"') && !text.includes('"ciChecks"'))
+          continue;
+        if (!JSON.parse(text)) throw new Error('Invalid project history');
+      }
+      return log.lines;
+    },
+    [],
+  );
+  const book = source<Inputs['book']>(
+    'costs',
+    () => {
+      const parsed = parseCostBook(
+        JSON.parse(readFileSync(taskCostsPath(paths.root), 'utf8')),
+      );
+      if (!parsed) throw new Error('Invalid cost record');
+      return parsed;
+    },
+    { finished: {} },
+  );
+  const reviews = source(
+    'reviews',
+    () => projectReviews(paths, productNames(repo, history), repo),
+    [],
+  );
   const { line, cut } = state.boundary ?? {};
   let events = lines;
-  if (line && cut) {
+  if (cut) {
     const boundary = Date.parse(cut);
     events = lines.filter(({ text }, index) => {
-      if (index + 1 >= line) return true;
+      if (line && index + 1 >= line) return true;
       if (!text.includes('"claimed_at"') && !text.includes('"ciChecks"'))
         return false;
       try {
@@ -396,7 +516,9 @@ export function readAnalytics(
       }
     });
     book.finished = Object.fromEntries(
-      Object.entries(book.finished).filter(([, cost]) => cost.at > cut),
+      Object.entries(book.finished).filter(
+        ([, cost]) => Date.parse(cost.at) > boundary,
+      ),
     );
   }
   return analyticsSnapshot({
@@ -407,6 +529,7 @@ export function readAnalytics(
     events,
     book,
     claims: claimsFromLog(events),
-    reviews: readAllReviews(paths),
+    reviews,
+    unavailable,
   });
 }

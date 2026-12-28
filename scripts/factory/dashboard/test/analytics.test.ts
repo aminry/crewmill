@@ -1,5 +1,11 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createDashboard } from '../src/http.ts';
+import { Store } from '../src/store.ts';
+import { bundle } from './bundle.ts';
+import { PRODUCT_REPO } from '../../project.ts';
+import { REVIEW_ARCHIVE } from '../../review-archive.ts';
+import type { FactoryState } from '../../fold.ts';
 import { factoryPaths } from '../../log.ts';
 import { COST_KEEP } from '../../task-runner.ts';
 import { testTempDir } from '../../../testing/temp-dir.ts';
@@ -284,7 +290,8 @@ test('the cut retires old sessions and retains post-cut claims and checks before
   data.land(1, 2, { owner: b });
   const cut = at(-2);
   data.state.boundary = { id: 2, slug: repo, cut, line: 5 };
-  data.book.finished[a]!.at = cut;
+  data.book.finished[a]!.at = cut.replace('.000Z', 'Z');
+  writeFileSync(join(paths.root, 'review-sessions.json'), '[]');
   writeFileSync(
     join(paths.root, 'task-costs.json'),
     JSON.stringify({ ...data.book, told: {} }),
@@ -402,5 +409,140 @@ test('the latest snapshot wins and builder and review cutoffs apply independentl
     usd: null,
     rounds: 0,
     leadMs: 6 * hour,
+  });
+});
+
+test('two project readers on one server scope current and retired gates to the supplied repository and cut', async () => {
+  const secondRepo = 'org/second';
+  const ids = Array.from(
+    { length: 8 },
+    (_, n) => 'cccccccc-1111-4111-8111-11111111111' + n,
+  );
+  function register(id: string, repository: string, withArchive: boolean) {
+    const paths = factoryPaths({
+      FACTORY_HOME: testTempDir('analytics-worker-'),
+    });
+    const data = input();
+    data.land(1, 2, { owner: a });
+    data.state.repository = repository;
+    const cut = at(-5);
+    data.state.boundary = { id: 20, slug: repository, cut, line: 1 };
+    data.state.repositoryHistory = [
+      { id: 10, slug: repository },
+      data.state.boundary,
+    ];
+    writeFileSync(paths.state, JSON.stringify(data.state));
+    writeFileSync(
+      paths.log,
+      JSON.stringify({
+        ts: at(0),
+        subject: 'issue:5',
+        fields: { claimed_at: at(-4), claimed_by: 'backend-a:aaaaaaaa' },
+      }) + '\n',
+    );
+    writeFileSync(
+      join(paths.root, 'task-costs.json'),
+      JSON.stringify({ ...data.book, told: {} }),
+    );
+    const row = (i: number, round: number, when: number) => ({
+      ...review(ids[i]!, ids[i + 4]!, round),
+      repo: repository,
+      requestedAt: at(when),
+    });
+    const live = row(0, 1, -2);
+    const archived = row(1, 2, -3);
+    writeFileSync(
+      join(paths.root, 'review-sessions.json'),
+      JSON.stringify([live, row(2, 3, -6)]),
+    );
+    const history = [
+      { ...live, archivedAt: at(0) },
+      row(3, 4, -5),
+      { ...archived, repo: 'org/elsewhere', id: b },
+    ];
+    if (withArchive) history.push({ ...archived, archivedAt: at(0) });
+    writeFileSync(
+      join(paths.root, REVIEW_ARCHIVE),
+      history.map((r) => JSON.stringify(r)).join('\n') + '\n',
+    );
+    const store = new Store({
+      project: id,
+      repository,
+      statePath: paths.state,
+      logPath: paths.log,
+      timeZone: 'UTC',
+      now: () => now.getTime(),
+    });
+    return { id, store, paths };
+  }
+  expect(PRODUCT_REPO).not.toBe(secondRepo);
+  const projects = [
+    register('one', PRODUCT_REPO, false),
+    register('two', secondRepo, true),
+  ];
+  const server = createDashboard({
+    projects,
+    background: true,
+    access: { localPort: 0 },
+    publicDir: join(import.meta.dirname, '../public'),
+    bundle,
+  });
+  try {
+    await server.listen({ local: 0, tailnet: 0 });
+    await expect
+      .poll(() => projects.map((p) => p.store.snapshot.status), {
+        timeout: 10000,
+      })
+      .toEqual(['ok', 'ok']);
+    const snapshots = projects.map(({ store, id, paths }) => {
+      if (store.snapshot.status !== 'ok')
+        throw new Error('Project reader unavailable');
+      return readAnalytics(
+        paths,
+        store.snapshot.state as FactoryState,
+        id,
+        store.options.repository!,
+        now,
+      );
+    });
+    expect(snapshots.map((s) => s.unavailable)).toEqual([[], []]);
+    expect(analytics(snapshots, window).landings).toMatchObject([
+      { project: 'one', repo: PRODUCT_REPO, rounds: 1, usd: 7 },
+      { project: 'two', repo: secondRepo, rounds: 2, usd: 8 },
+    ]);
+  } finally {
+    await server.close();
+  }
+});
+
+test('damaged or unscoped sources leave unavailable values instead of pricing a builder alone', () => {
+  const data = input();
+  data.land(1, 2, { owner: a });
+  const paths = factoryPaths({
+    FACTORY_HOME: testTempDir('analytics-damage-'),
+  });
+  writeFileSync(paths.log, '');
+  writeFileSync(
+    join(paths.root, 'task-costs.json'),
+    JSON.stringify({ ...data.book, told: {} }),
+  );
+
+  const read = () => readAnalytics(paths, data.state, data.project, repo, now);
+  expect(read().unavailable).toContain('reviews');
+  writeFileSync(join(paths.root, 'review-sessions.json'), '[');
+  expect(read().landings[0]).toMatchObject({ rounds: null, usd: null });
+  expect(read().unavailable).toContain('reviews');
+  writeFileSync(join(paths.root, 'review-sessions.json'), '[]');
+  writeFileSync(join(paths.root, REVIEW_ARCHIVE), 'bad line\n');
+  expect(read().landings[0]).toMatchObject({ rounds: null, usd: null });
+  writeFileSync(join(paths.root, 'task-costs.json'), '{}');
+  expect(read().unavailable).toContain('costs');
+  writeFileSync(paths.log, 'bad "claimed_at"\n');
+  expect(read().unavailable).toContain('events');
+  data.state.repository = 'org/other';
+  expect(read()).toMatchObject({
+    unavailable: ['repository'],
+    landings: [],
+    checks: [],
   });
 });

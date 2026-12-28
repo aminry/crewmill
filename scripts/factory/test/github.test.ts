@@ -1308,6 +1308,7 @@ describe('the GitHub collector', () => {
       expect(fields()).toMatchObject(verdict);
       expect(COLLECTOR_FIELDS.has('mergeable')).toBe(true);
       expect(COLLECTOR_FIELDS.has('mergeBaseTip')).toBe(true);
+      expect(COLLECTOR_FIELDS.has('ciChecks')).toBe(true);
       const opposite = mergeable === 'MERGEABLE' ? 'CONFLICTING' : 'MERGEABLE';
       record(paths, () => ({
         by: 'lead:88f005b3',

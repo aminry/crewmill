@@ -87,10 +87,19 @@ export function analytics(
     .sort((a, b) => b.landed - a.landed || a.model.localeCompare(b.model));
   return {
     projects: selected.map(
-      ({ project, repo, asOf, reviewsFrom, costsFrom, checksFrom }) => ({
+      ({
         project,
         repo,
         asOf,
+        reviewsFrom,
+        costsFrom,
+        checksFrom,
+        unavailable,
+      }) => ({
+        project,
+        repo,
+        asOf,
+        unavailable,
         reviewsFrom,
         costsFrom,
         checksFrom,
