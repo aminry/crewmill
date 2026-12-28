@@ -1574,6 +1574,21 @@ Claude Code reports all three; a Codex, Antigravity or Gemini CLI turn records i
 - A reported dollar total a float hair (`COST_NOISE_USD`) under the last one is the same total, not a restart, for the cost and the token totals.
 - A failed turn the provider refused (`status: rejected`, whatever window it names, a per-model one included, as the same refusal's wording binds the account on Paseo) records `lastTurn.limit` with the provider's reset time; `limitOf` and `recordedLimits` read it, or the reset the turn's error names in the wording they read on Paseo, and routing rules the account out until then.
 
+### Cloud builders in a scripted installation
+
+The standalone task runner accepts a scripted pool through its recycle dependencies for the [elastic host rehearsal](../../docs/plans/elastic-hosts.md).
+Normal installations have zero monthly allowance and zero machines.
+A full local runner and full eligible remote runners can trigger a reservation for an otherwise eligible builder.
+The next pass checks the pool by request token and publishes a verified slot through the host registry.
+The ordinary builder path decides again whether to dispatch.
+A session that can resume, work in progress or undelivered output keeps the slot occupied.
+After ten idle minutes the controller fences placement before deleting the resources.
+Read `crewmill status` for the estimate, reserved spend, available allowance and unresolved cleanup.
+Keep the same installation and pool tags across restarts.
+An uncertain create needs a definitive token result and an inventory clear of machines, disks and addresses before the allowance returns.
+The provider-side expiry sweep must run independently of the installation.
+The owner approves a live adapter, account and limits separately.
+
 ### Remote hosts (`hosts` in `installation-settings.json`)
 
 An installation may list remote hosts, other machines the standalone runtime is to run builder and review sessions on, beside its own host, `local`, which is always there ([the remote runtime plan](../../docs/plans/remote-runtime.md#hosts)).
