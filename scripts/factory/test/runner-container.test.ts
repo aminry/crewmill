@@ -11,6 +11,8 @@ import { createHash } from 'node:crypto';
 import { relayForward } from '../relay/link.ts';
 import {
   prepareContainer,
+  hostLeaders,
+  removeGuestDirectory,
   stopContainer,
   retireContainers,
 } from '../runner-container.ts';
@@ -26,6 +28,7 @@ import {
   renameSync,
   readFileSync,
   truncateSync,
+  chmodSync,
   existsSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -64,6 +67,9 @@ it('refuses container configuration before the native runner can take a turn', (
   expect(() =>
     relayForward(home, join(home, 'sessions', 'relay.sock')),
   ).toThrow('invalid relay socket path');
+  mkdirSync(join(home, 'private'));
+  expect(() => handler(home)).toThrow(/verified image digest/);
+  rmSync(join(home, 'private'), { recursive: true });
   writeFileSync(join(home, 'containers.json'), '{}');
   expect(() =>
     native({ op: 'start', version: 1, launch: {} as never }),
@@ -130,8 +136,11 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   writeFileSync(join(home, 'private', 'broken', 'project'), 'factory');
   const path = tree('one');
   let refuse = false;
+  const order: string[] = [];
   const run: Runner = (cmd, words) => {
     const ok = (stdout: string, code = 0) => ({ code, stdout, stderr: '' });
+    if (cmd === 'lsof' || cmd === 'podman')
+      order.push(cmd === 'lsof' ? cmd : words[0]!);
     if (cmd === 'lsof') return ok('n' + process.cwd() + '\n');
     if (cmd === 'git') {
       if (words[0] === 'check-ref-format') return ok('');
@@ -386,9 +395,13 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
       image: policy.image,
     }),
   );
+  order.length = 0;
   refuse = true;
   expect(() => retire()).toThrow(/podman rm failed/);
   expect(existsSync(path)).toBe(true);
+  expect(order.slice(0, 2)).toEqual(['stop', 'lsof']);
+  expect(order.indexOf('run')).toBeGreaterThan(order.indexOf('stop'));
+  expect(order.indexOf('rm')).toBeGreaterThan(order.indexOf('run'));
   expect(existsSync(attached)).toBe(true);
   expect(existsSync(metadata)).toBe(true);
   refuse = false;
@@ -424,7 +437,7 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
 });
 
 it('adopts a recorded turn, fences other sessions and resumes with a new grant', () => {
-  const home = realpathSync(testTempDir('podman-'));
+  const home = join(realpathSync(testTempDir('podman-')), 'runner with spaces');
   const cwd = join(home, 'worktrees', 'one');
   const common = join(home, 'private');
   const session = 'one';
@@ -453,7 +466,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
       words[0] === 'info'
         ? 'linux true'
         : words[1] === 'inspect'
-          ? [id, digest, cwd].join(' ')
+          ? [id, digest, cwd].join('\n')
           : '';
     return { code, stdout, stderr: '' };
   };
@@ -490,6 +503,29 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     expect(start).toThrow(/linked private checkout/);
     rmSync(dot);
     renameSync(dot + '.saved', dot);
+    expect(() =>
+      prepareContainer(
+        home,
+        { image },
+        {
+          ...turn(1),
+          session: 'test.dot',
+          variables: { ...turn(1).variables, CREWMILL_SESSION_ID: 'test.dot' },
+        },
+        run,
+      ),
+    ).toThrow(/invalid container session/);
+    const late: Runner = (command, words, options) => {
+      if (words[1] === 'exists') {
+        expect(options?.timeoutMs).toBe(30000);
+        return { code: 1, signal: 'SIGKILL', stdout: '', stderr: '' };
+      }
+      return run(command, words, options);
+    };
+    expect(() => prepareContainer(home, { image }, turn(1), late)).toThrow(
+      /cannot reconcile container/,
+    );
+    expect(calls.some((words) => words[0] === 'create')).toBe(false);
     const collision: Runner = (cmd, words) =>
       words[1] === 'exists' || words[1] === 'inspect'
         ? { code: 0, stdout: 'someone else', stderr: '' }
@@ -592,6 +628,10 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
         run,
       ),
     ).toThrow(/image changed/);
+    const locked = join(dirname(file), 'locked');
+    mkdirSync(locked);
+    writeFileSync(join(locked, 'artifact'), 'data');
+    chmodSync(locked, 0);
     const second = prepareContainer(
       home,
       { image },
@@ -600,6 +640,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     );
     rmSync(file);
     symlinkSync(join(home, 'sessions', session, 'container.json'), file);
+    expect(existsSync(locked)).toBe(false);
     expect(second.env.CREWMILL_RELAY_TOKEN).toBe('grant-2');
     expect(second.args).toContain(id);
     stopContainer(home, session, 1, run);
@@ -671,9 +712,9 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
       ' info) echo "linux true";;',
       ' container) if [ "$2" = exists ]; then exit 1; fi; echo "' +
         'e'.repeat(64) +
-        ' ' +
+        '\n' +
         'a'.repeat(64) +
-        ' ' +
+        '\n' +
         cwd +
         '";;',
       ' exec) trap "" TERM; while :; do sleep 1; done;;',
@@ -791,4 +832,39 @@ it('validates an uninterrupted full guest object ID before referring to upstream
   expect(() => reportedHead({ code: 124, stdout, stderr: '' })).toThrow();
   expect(() => reportedHead({ code: 0, stdout, stderr: 'late' })).toThrow();
   expect(reportedHead({ code: 0, stdout, stderr: '' })).toBe('b'.repeat(40));
+});
+
+it('ignores a matching leader in a guest PID namespace or one that vanished', () => {
+  const marker = '/sessions/one/';
+  const candidates = vi.fn(() => [100, 101, 102]);
+  const namespace = (id: string) => {
+    if (id === '102') throw Error('exited');
+    return id === '101' ? 'pid:[2]' : 'pid:[1]';
+  };
+  expect(hostLeaders(marker, candidates, namespace)).toEqual([100]);
+  expect(candidates).toHaveBeenCalledWith(marker);
+  expect(() =>
+    hostLeaders(marker, candidates, () => {
+      throw Error('unreadable host namespace');
+    }),
+  ).toThrow('unreadable host namespace');
+});
+it('cleans up read-only guest directories without following a sibling link', () => {
+  const home = realpathSync(testTempDir('guest-permissions-'));
+  const tree = join(home, 'tree');
+  const peer = join(home, 'peer');
+  mkdirSync(tree);
+  mkdirSync(peer, { mode: 0o700 });
+  const before = lstatSync(peer).mode;
+  writeFileSync(join(peer, 'data'), 'retained');
+  symlinkSync(peer, join(tree, 'link'));
+  const deep = join(tree, 'cache');
+  mkdirSync(deep);
+  writeFileSync(join(deep, 'object'), 'object');
+  chmodSync(deep, 0);
+  chmodSync(tree, 0o500);
+  removeGuestDirectory(tree);
+  expect(existsSync(tree)).toBe(false);
+  expect(lstatSync(peer).mode).toEqual(before);
+  expect(readFileSync(join(peer, 'data'), 'utf8')).toBe('retained');
 });

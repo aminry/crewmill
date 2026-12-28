@@ -3,6 +3,7 @@ import {
   type ContainerPolicy,
   prepareContainer,
   stopContainer,
+  hostLeaders,
 } from './runner-container.ts';
 import {
   workspaceGit,
@@ -285,6 +286,8 @@ export function handler(
   if (containers)
     mkdirSync(dirname(relaySocket), { recursive: true, mode: 0o700 });
   const host = createLocalTurnHost({
+    groupLeaders:
+      containers && process.platform === 'linux' ? hostLeaders : undefined,
     wrapTurn: containers
       ? (launch) => prepareContainer(home, containers, launch)
       : undefined,

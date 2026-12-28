@@ -408,6 +408,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
                   expected,
                   expected.guestReportedHead ??
                     reportedHead(remote.git(record.cwd, ['rev-parse', 'HEAD'])),
+                  'run' in options ? options.run : undefined,
                 )
               : undefined;
           const outcome = remote.remove({

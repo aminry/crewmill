@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
+  readlinkSync,
   existsSync,
   readFileSync,
   mkdirSync,
@@ -12,6 +14,7 @@ import { realRunner, type Runner } from './runner.ts';
 import { readCopy } from './runtime/standalone/shared-files.ts';
 import { writeWhole } from './runtime/standalone/store.ts';
 import {
+  groupLeadersNaming,
   REMOTE_SESSION_VARIABLES,
   type TurnLaunch,
 } from './runtime/standalone/turn-host.ts';
@@ -61,7 +64,7 @@ interface RecordData {
 }
 
 function recordPath(home: string, session: string) {
-  if (!/^[a-zA-Z0-9_.-]+$/.test(session) || session === '.' || session === '..')
+  if (!/^[a-zA-Z0-9_-]+$/.test(session))
     throw Error('invalid container session');
   return join(home, 'sessions', session, 'container.json');
 }
@@ -178,6 +181,7 @@ export function prepareContainer(
     const existing = run('podman', ['container', 'exists', name], {
       timeoutMs: 30000,
     });
+    if (existing.signal) throw Error('cannot reconcile container');
     if (existing.code === 0) {
       // A crash between create and the record write can leave a stopped
       // object. Require our ownership label before reclaiming its name.
@@ -196,9 +200,9 @@ export function prepareContainer(
       'container',
       'inspect',
       '--format',
-      '{{.Id}} {{.Image}} {{.Config.WorkingDir}}',
+      '{{.Id}}\n{{.Image}}\n{{.Config.WorkingDir}}',
       name,
-    ).split(' ');
+    ).split('\n');
     if (
       !id ||
       !/^[a-f0-9]{64}$/.test(id) ||
@@ -220,7 +224,7 @@ export function prepareContainer(
   }
   const files = (launch.shared ?? []).map((f) => f.path);
   // Only the declared copies enter the session. Clear the previous set while stopped.
-  rmSync(exchange, { recursive: true, force: true });
+  removeGuestDirectory(exchange);
   mkdirSync(exchange, { mode: 0o700 });
   for (const file of files) {
     const guest = exchangePath(home, exchange, file);
@@ -339,10 +343,7 @@ export function retireContainers(
     if (data?.cwd !== cwd) continue;
 
     podman(['rm', '--ignore', data.id], run);
-    rmSync(join(dirname(recordPath(home, session)), 'exchange'), {
-      recursive: true,
-      force: true,
-    });
+    removeGuestDirectory(join(dirname(recordPath(home, session)), 'exchange'));
     rmSync(recordPath(home, session));
   }
 }
@@ -426,4 +427,36 @@ function requireRootless(policy: ContainerPolicy, run: Runner) {
     throw Error('rootless Podman required');
   if (!/^sha256:[a-f0-9]{64}$/.test(policy.image))
     throw Error('invalid container image digest');
+}
+
+// Only stopped checkouts and exchange trees qualify. A build can leave
+// directories without search or write permission. Never chmod a link target.
+export function removeGuestDirectory(path: string) {
+  const pending = [path];
+  while (pending.length) {
+    const dir = pending.pop()!;
+    const info = lstatSync(dir, { throwIfNoEntry: false });
+    if (!info?.isDirectory()) continue;
+    if (info.uid !== process.getuid?.()) throw Error('foreign guest directory');
+    if ((info.mode & 0o700) !== 0o700) chmodSync(dir, 0o700);
+    for (const child of readdirSync(dir, { withFileTypes: true }))
+      if (child.isDirectory()) pending.push(join(dir, child.name));
+  }
+  rmSync(path, { recursive: true, force: true });
+}
+
+// Host ps can also see leaders created by a guest inside its PID namespace.
+export function hostLeaders(
+  marker: string,
+  list = groupLeadersNaming,
+  namespace = (pid: string) => readlinkSync('/proc/' + pid + '/ns/pid'),
+) {
+  const owner = namespace('self');
+  return list(marker).filter((pid) => {
+    try {
+      return namespace(String(pid)) === owner;
+    } catch {
+      return false;
+    }
+  });
 }

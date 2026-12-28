@@ -1320,6 +1320,7 @@ function retainedWorktrees(
         repository,
         expected,
         reportedHead(host.git(anchor.cwd, ['rev-parse', 'HEAD'])),
+        deps.run,
       );
       return {
         print: owners.print([...identity, entry.head, { guestReportedHead }]),
