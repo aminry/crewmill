@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { refuseRealFactoryHome } from './log.ts';
 
 // All amounts are integer millionths of one approved currency.
 export interface CloudLimits {
@@ -46,16 +47,19 @@ function file(root: string) {
 // BEGIN IMMEDIATE covers the read, admission decision and durable reservation.
 // Never hold this transaction over a provider call.
 function update<T>(root: string, change: (ledger: Ledger) => T): T {
+  refuseRealFactoryHome(file(root));
   const db = new DatabaseSync(file(root));
   try {
-    db.exec(`PRAGMA busy_timeout=5000;
- BEGIN IMMEDIATE;
- CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL) STRICT;`);
-    const ledger = read(db) ?? {
-      limits: disabledCloud,
-      rentals: [],
-      checked: 0,
-    };
+    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE;');
+    if (!db.prepare('SELECT 1 FROM sqlite_schema').get()) {
+      db.exec(
+        'CREATE TABLE ledger (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL) STRICT;',
+      );
+      db.prepare('INSERT INTO ledger VALUES(1,?)').run(
+        JSON.stringify({ limits: disabledCloud, rentals: [], checked: 0 }),
+      );
+    }
+    const ledger = read(db);
     const result = change(ledger);
     db.prepare('INSERT OR REPLACE INTO ledger VALUES(1,?)').run(
       JSON.stringify(ledger),
@@ -67,15 +71,28 @@ function update<T>(root: string, change: (ledger: Ledger) => T): T {
   }
 }
 
-function read(db: DatabaseSync): Ledger | undefined {
+function read(db: DatabaseSync): Ledger {
   const row = db.prepare('SELECT data FROM ledger WHERE id=1').get();
-  if (!row) return undefined;
+  if (!row) throw new Error('Missing ledger');
   const ledger: Ledger = JSON.parse(String(row.data));
   if (!Array.isArray(ledger.rentals)) throw new Error('Invalid cloud ledger');
-  integer(ledger.checked);
+  monthStart(ledger.checked);
   integer(ledger.limits.monthly);
+  integer(ledger.limits.machines);
+  if (
+    ledger.limits.monthly &&
+    (!ledger.limits.machines ||
+      !('currency' in ledger.limits) ||
+      !currencyCode(ledger.limits.currency))
+  )
+    throw new Error('Invalid cloud allowance');
+  const ids = new Set<string>();
   for (const rental of ledger.rentals) {
     if (
+      !nonempty(rental.id) ||
+      ids.has(rental.id) ||
+      !nonempty(rental.demand) ||
+      (rental.failure !== undefined && !nonempty(rental.failure)) ||
       validate(rental.limits, rental.start) ||
       rental.expiry !== rental.start + rental.limits.lifetimeMs ||
       rental.start > ledger.checked ||
@@ -84,18 +101,42 @@ function read(db: DatabaseSync): Ledger | undefined {
           rental.closed > ledger.checked))
     )
       throw new Error('Invalid cloud rental');
+    ids.add(rental.id);
   }
   return ledger;
 }
 
-export function cloudRentals(root: string) {
-  if (!existsSync(file(root))) return [];
+function snapshot(root: string) {
   const db = new DatabaseSync(file(root), { readOnly: true });
   try {
-    return read(db)?.rentals.filter((r) => r.closed === undefined) ?? [];
+    db.exec('PRAGMA busy_timeout=5000;');
+    return read(db);
   } finally {
     db.close();
   }
+}
+
+export function cloudRentals(root: string) {
+  if (!existsSync(file(root))) return [];
+  return snapshot(root).rentals.filter((r) => r.closed === undefined);
+}
+
+function nonempty(value: unknown) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function currencyCode(value: unknown) {
+  return typeof value === 'string' && /^[A-Z]{3}$/.test(value);
+}
+
+function cleanupReason(reason: string) {
+  return (
+    Array.from(reason.slice(0, 240), (c) =>
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(c) ? ' ' : c,
+    )
+      .join('')
+      .trim() || 'cleanup failed'
+  );
 }
 
 function integer(value: number) {
@@ -107,8 +148,7 @@ function integer(value: number) {
 function validate(limits: CloudLimits, now: number) {
   const { currency, monthly, machines, lifetimeMs, cleanupMs, rates } = limits;
   if (!monthly || !machines) return 'cloud disabled';
-  if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency) || !rates)
-    return 'missing currency or prices';
+  if (!currencyCode(currency) || !rates) return 'missing currency or prices';
   const { compute, disk, address, extras, unitMs, validUntil } = rates;
   if (
     ![
@@ -184,6 +224,25 @@ export interface Inventory {
   requests: string[];
 }
 
+function commitmentEnd(rentals: Rental[], initial: number) {
+  return rentals.reduce(
+    (end, r) =>
+      r.closed === undefined
+        ? Math.max(end, r.expiry + r.limits.cleanupMs)
+        : end,
+    initial,
+  );
+}
+
+function blocker(active: Rental[], inventory: Inventory, now: number) {
+  if (inventory.requests.some((id) => !active.some((r) => r.id === id)))
+    return 'untracked cloud resources';
+  if (active.some((r) => r.failure || now >= r.expiry + r.limits.cleanupMs))
+    return 'cleanup unresolved';
+  if (active.some((r) => now >= r.expiry))
+    return 'expired machine pending cleanup';
+}
+
 function refusal(
   ledger: Ledger,
   now: number,
@@ -205,20 +264,13 @@ function refusal(
   )
     return 'missing expiry protection';
   const active = ledger.rentals.filter((r) => r.closed === undefined);
-  if (inventory.requests.some((id) => !active.some((r) => r.id === id)))
-    return 'untracked cloud resources';
-  if (active.some((r) => r.failure || now >= r.expiry + r.limits.cleanupMs))
-    return 'cleanup unresolved';
-  if (active.some((r) => now >= r.expiry))
-    return 'expired machine pending cleanup';
+  const blocked = blocker(active, inventory, now);
+  if (blocked) return blocked;
   if (active.some((r) => r.demand === request.demand))
     return 'allocation pending';
   if (active.length >= limits.machines) return 'machine limit';
-  for (
-    let month = monthStart(now);
-    month < request.expiry + limits.cleanupMs;
-    month = nextMonth(month)
-  ) {
+  const end = commitmentEnd(active, request.expiry + limits.cleanupMs);
+  for (let month = monthStart(now); month < end; month = nextMonth(month)) {
     if (
       ledger.rentals.some(
         (r) =>
@@ -241,12 +293,14 @@ export function reserveCloud(
   inventory: Inventory,
   now: number,
 ) {
+  if (!nonempty(demand)) throw new Error('Missing cloud demand');
+  const month = monthStart(now);
   return update(root, (ledger) => {
     if (now < ledger.checked) throw new Error('Cloud clock moved backwards');
     ledger.checked = integer(now);
     // Keep the current month's settled costs and all outstanding liabilities.
     ledger.rentals = ledger.rentals.filter(
-      (r) => r.closed === undefined || r.closed > monthStart(now),
+      (r) => r.closed === undefined || r.closed > month,
     );
     const request: Rental = {
       id: randomUUID(),
@@ -257,12 +311,13 @@ export function reserveCloud(
     };
     const wait = refusal(ledger, now, inventory, request);
     ledger.wait = wait;
-    if (
+    if (wait === 'cloud disabled') ledger.limits = disabledCloud;
+    else if (
       !validate(limits, now) &&
       !ledger.rentals.some(
         (r) =>
           r.limits.currency !== limits.currency &&
-          (r.closed === undefined || r.closed > monthStart(now)),
+          (r.closed === undefined || r.closed > month),
       )
     )
       ledger.limits = limits;
@@ -284,6 +339,7 @@ export function reconcileCloud(
   createSettled: boolean,
   failure?: string,
 ) {
+  if (!existsSync(file(root))) throw new Error('Unknown cloud request');
   update(root, (ledger) => {
     const rental = ledger.rentals.find((r) => r.id === id);
     if (!rental) throw new Error('Unknown cloud request');
@@ -291,15 +347,22 @@ export function reconcileCloud(
     if (integer(now) < ledger.checked)
       throw new Error('Cloud clock moved backwards');
     ledger.checked = now;
-    rental.failure = failure ?? rental.failure;
+    if (failure !== undefined) {
+      rental.failure = cleanupReason(failure);
+      if (ledger.limits.monthly) ledger.wait = 'cleanup unresolved';
+    }
     if (
-      createSettled &&
+      failure === undefined &&
+      createSettled === true &&
       inventory.observedAt === now &&
       now > rental.start &&
       !inventory.requests.includes(id)
     ) {
       rental.closed = now;
-      ledger.wait = undefined;
+      const active = ledger.rentals.filter((r) => r.closed === undefined);
+      ledger.wait = !ledger.limits.monthly
+        ? 'cloud disabled'
+        : blocker(active, inventory, now);
     }
   });
 }
@@ -307,39 +370,34 @@ export function reconcileCloud(
 export function cloudStatus(root: string, now: Date): string[] {
   if (!existsSync(file(root))) return [];
   try {
-    const db = new DatabaseSync(file(root), { readOnly: true });
-    try {
-      const ledger = read(db);
-      if (!ledger) throw new Error('Missing ledger');
-      const at = Math.max(now.getTime(), ledger.checked);
-      const month = monthStart(at);
-      const lines: string[] = [];
-      const money = (value: number) => (value / 1e6).toFixed(6);
-      for (
-        let start = month;
-        start <= month + 31 * 86400000;
-        start = nextMonth(start)
-      ) {
-        const { accrued, reserved, remaining } = balance(ledger, start, at);
-        if (start !== month && !reserved) continue;
-        const currency =
-          'currency' in ledger.limits ? ledger.limits.currency : '';
-        lines.push(
-          `Cloud ${new Date(start).toISOString().slice(0, 7)} UTC ${currency} estimated ${money(accrued)}, reserved ${money(reserved)}, remaining ${money(remaining)}`,
-        );
-        if (remaining < 0) lines.push('Cloud allowance exceeded');
-      }
-      for (const r of ledger.rentals) {
-        if (r.closed !== undefined) continue;
-        lines.push(
-          `  ${r.id} expires ${new Date(r.expiry).toISOString()}${at >= r.expiry ? ' expired, cleanup pending' : ''}${r.failure ? ' cleanup: ' + r.failure : ''}`,
-        );
-      }
-      if (ledger.wait) lines.push('Cloud waiting: ' + ledger.wait);
-      return lines;
-    } finally {
-      db.close();
+    const ledger = snapshot(root);
+    const at = Math.max(now.getTime(), ledger.checked);
+    const month = monthStart(at);
+    const lines: string[] = [];
+    const money = (value: number) => (value / 1e6).toFixed(6);
+    const end = commitmentEnd(ledger.rentals, at);
+    for (
+      let start = month;
+      start === month || start < end;
+      start = nextMonth(start)
+    ) {
+      const { accrued, reserved, remaining } = balance(ledger, start, at);
+      if (start !== month && !reserved) continue;
+      const currency =
+        'currency' in ledger.limits ? ledger.limits.currency : '';
+      lines.push(
+        `Cloud ${new Date(start).toISOString().slice(0, 7)} UTC ${currency} estimated ${money(accrued)}, reserved ${money(reserved)}, remaining ${money(remaining)}`,
+      );
+      if (remaining < 0) lines.push('Cloud allowance exceeded');
     }
+    for (const r of ledger.rentals) {
+      if (r.closed !== undefined) continue;
+      lines.push(
+        `  ${r.id} expires ${new Date(r.expiry).toISOString()}${at >= r.expiry ? ' expired, cleanup pending' : ''}${r.failure ? ' cleanup: ' + cleanupReason(r.failure) : ''}`,
+      );
+    }
+    if (ledger.wait) lines.push('Cloud waiting: ' + cleanupReason(ledger.wait));
+    return lines;
   } catch {
     return ['Cloud ledger unreadable, check spending and cleanup'];
   }
