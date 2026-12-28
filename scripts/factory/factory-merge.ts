@@ -75,7 +75,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { rateProblem } from './github-reads.ts';
 import type { Paths } from './log.ts';
-import { defaultScratchRoot, ensureScratchRoot } from './scratch.ts';
+import { sharedScratchRoot, ensureScratchRoot } from './scratch.ts';
 import {
   gateDispatchArgs,
   gateDispatchDue,
@@ -3157,9 +3157,7 @@ export function factoryMerge(deps: MergeDeps): {
               head,
               base,
               earlierBase,
-              deps.scratch ??
-                process.env.FACTORY_SCRATCH ??
-                defaultScratchRoot(),
+              sharedScratchRoot(deps.scratch ?? process.env.FACTORY_SCRATCH),
             ),
         },
       );
@@ -3599,7 +3597,9 @@ export function factoryMerge(deps: MergeDeps): {
         const updateBranch = activeEngine.updateBranch;
         if (!updateBranch) continue;
         const update = updateBranch({
-          scratch: deps.scratch ?? process.env.FACTORY_SCRATCH,
+          scratch: sharedScratchRoot(
+            deps.scratch ?? process.env.FACTORY_SCRATCH,
+          ),
           base,
           branch,
           head,

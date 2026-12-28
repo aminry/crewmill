@@ -38,7 +38,12 @@ import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { background, handler, relayClients } from '../runner-daemon.ts';
-import { workspaceGit, removeFolder } from '../runner-folders.ts';
+import { SESSION_MARKER } from '../scratch-root.ts';
+import {
+  inspectFolders,
+  workspaceGit,
+  removeFolder,
+} from '../runner-folders.ts';
 import { worktreeIdentity } from '../worktree-evidence.ts';
 import type { Runner } from '../runner.ts';
 
@@ -80,6 +85,36 @@ it('refuses container configuration before the native runner can take a turn', (
   expect(() => handler(home)).toThrow(
     /verified image digest.*working session proxy.*real provider/,
   );
+});
+
+it('keeps the guest checkout and exchange outside the private scratch listing', () => {
+  const home = realpathSync(testTempDir('container-paths-'));
+  const name = 's-0123456789abcd';
+  const path = join(home, 'scratch', name);
+  const checkout = join(home, 'worktrees', name);
+  const exchange = join(home, 'sessions', name, 'exchange');
+  for (const folder of [path, checkout, exchange]) {
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    writeFileSync(join(folder, SESSION_MARKER), name);
+  }
+  const quiet = () => ({
+    code: 0,
+    stdout: 'n' + process.cwd() + '\n',
+    stderr: '',
+  });
+  const listing = inspectFolders(home, [], quiet);
+  expect(listing.worktrees).toEqual([checkout]);
+  expect(listing.scratch).toEqual([
+    expect.objectContaining({ path, reserved: true }),
+  ]);
+  expect(() =>
+    removeFolder(home, { path, newest: listing.scratch[0]!.newest }, [], quiet),
+  ).toThrow('scratch changed or in use');
+  expect(lstatSync(path).isDirectory()).toBe(true);
+  for (const other of [checkout, exchange])
+    expect(() =>
+      removeFolder(home, { ...listing.scratch[0]!, path: other }, [], quiet),
+    ).toThrow();
 });
 
 it('keeps private Git histories apart and holds dirty and unpublished checkouts', () => {
@@ -604,6 +639,8 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
         image,
       ]),
     );
+    expect(create).toContain(join(home, 'scratch') + ':rw,size=256m,mode=1777');
+    expect(first.args).toContain('FACTORY_SCRATCH=' + join(home, 'scratch'));
     expect(create.filter((x) => x.startsWith(home + ':'))).toHaveLength(0);
     expect(
       create.filter((x) => x.endsWith(':rw') || x.endsWith(':ro')),

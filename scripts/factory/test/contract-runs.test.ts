@@ -1226,6 +1226,17 @@ describe('a pass', () => {
             ?.state,
         ).toBe('passed');
         expect(contractDue(scratch)).toBe(kind === 'held');
+        const session = join(scratch, 'session-test');
+        mkdirSync(session, { mode: 0o700 });
+        mkdirSync(join(session, '.git'));
+        writeFileSync(join(session, '.factory-session'), 'session-test');
+        expect(contractDue(session)).toBe(kind === 'held');
+        rmSync(join(session, '.factory-session'));
+        symlinkSync(
+          join(scratch, 'missing'),
+          join(session, '.factory-session'),
+        );
+        expect(contractDue(session)).toBe(false);
       } finally {
         release?.();
       }

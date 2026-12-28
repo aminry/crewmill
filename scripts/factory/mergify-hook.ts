@@ -31,7 +31,7 @@ import {
 import { OPS_HOOKS, PRODUCT, PRODUCT_CONFIG_COMMIT } from './project.ts';
 import { PRODUCT_DIR } from './project-bootstrap.ts';
 import { opsHookFailure, runOpsHook, startOpsHook } from './ops-hook.ts';
-import { defaultScratchRoot } from './scratch.ts';
+import { sharedScratchRoot } from './scratch.ts';
 import { record } from './state.ts';
 import { hookRecord, isRecord } from './watch-hook.ts';
 import { ownerRolesOf } from './watch-notify.ts';
@@ -105,7 +105,7 @@ function withWatchInput(
   run: (stdin?: number) => ReturnType<typeof runOpsHook>,
 ) {
   if (input === undefined) return run();
-  const root = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+  const root = sharedScratchRoot();
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const dir = mkdtempSync(join(root, 'mergify-watch-'));
   const path = join(dir, 'stdin');

@@ -1,3 +1,4 @@
+import { sessionName } from '../../scratch-root.ts';
 // The turn-host seam (docs/plans/remote-runtime.md, "The turn-host seam"):
 // every spawn, signal, process listing and git call the standalone supervisor
 // makes goes through one `TurnHost`, so the same supervisor can run a
@@ -24,11 +25,12 @@ import {
 } from 'node:fs';
 import { geminiWorkspaceRefusal } from './gemini.ts';
 import { geminiCredentials } from './gemini-key.ts';
-import { isAbsolute, join, resolve, delimiter } from 'node:path';
+import { basename, isAbsolute, join, resolve, delimiter } from 'node:path';
 import { processStart } from '../../lock.ts';
 import { realRunner, type RunResult, type Runner } from '../../runner.ts';
 import {
   LOCAL_HOST,
+  REVIEW_FOLDER,
   SESSION_ID_VARIABLES,
   type SharedFile,
 } from '../runtime.ts';
@@ -224,7 +226,17 @@ export function launchVariables(
   // The installation's scratch root means nothing there: a session gets the
   // host's own, whether or not its spec named one, or none.
   delete kept.FACTORY_SCRATCH;
-  if (host.scratch) kept.FACTORY_SCRATCH = host.scratch;
+  if (host.scratch) {
+    const folder = basename(variables.FACTORY_SCRATCH ?? '');
+    const seat =
+      sessionName(folder) && variables.TMPDIR === variables.FACTORY_SCRATCH;
+    const review =
+      REVIEW_FOLDER.test(folder) &&
+      variables.FACTORY_SCRATCH === join(host.scratch, folder);
+    kept.FACTORY_SCRATCH =
+      seat || review ? join(host.scratch, folder) : host.scratch;
+    if (seat) kept.TMPDIR = kept.FACTORY_SCRATCH;
+  }
   return kept;
 }
 

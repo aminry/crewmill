@@ -630,7 +630,7 @@ function startReview(
           entry,
           title,
           workspace,
-          scratch,
+          scratch: cwd,
           home: deps.paths.root,
           prompt,
         }),

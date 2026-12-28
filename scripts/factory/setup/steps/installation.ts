@@ -1,3 +1,4 @@
+import { installationScratch } from '../../scratch-root.ts';
 // The `installation` setup step (docs/plans/easy-setup-and-runtimes.md, "The
 // steps", step 4): the installation's home, the factory app, the product
 // checkout, the commands and the collect job, which the top-level `install.sh`
@@ -220,7 +221,9 @@ export async function inspectInstallation(
       : `${PROJECT_FILE_PATH} is not on ${repository.defaultBranch} yet`;
   }
   const scratch = resolve(
-    context.env.FACTORY_SCRATCH || join(userHome, FACTORY_SCRATCH),
+    installationScratch(
+      context.env.FACTORY_SCRATCH || join(userHome, FACTORY_SCRATCH),
+    ),
   );
   // The collect job's label carries the project's job prefix, which the jobs
   // step reads from the product checkout once there is one.

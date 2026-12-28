@@ -1,7 +1,12 @@
+import {
+  reservedSession,
+  markedSession,
+  sessionReservations,
+} from './scratch-root.ts';
 // crewmill sweep (the lead, 2026-12-04, after the factory Mac's disk reached
 // 99%; the owner, 2026-12-06: only what our agents provably made): in daily rotations,
 // delete unused scratch folders in the factory scratch root (scratch.ts,
-// `FACTORY_SCRATCH`), and nowhere else. The root must carry its marker file; a
+// the shared parent of a session's `FACTORY_SCRATCH`), and nowhere else. The root must carry its marker file; a
 // folder goes only when it is a real folder of this user directly in the
 // root, nothing in it changed for 24 hours, the first four hex of no live
 // session's ID are in its name, no process has it open or names it, no live
@@ -40,6 +45,7 @@ import { sharedRoot, type Paths } from './log.ts';
 import {
   runtimeDaemonDown,
   runtimeFor,
+  type RuntimeSession,
   type AgentRuntime,
 } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
@@ -129,6 +135,7 @@ interface State {
 }
 
 interface Evidence {
+  reservation: ReturnType<typeof sessionReservations>;
   /** 4 hex of every live session: agent IDs and provider session IDs. */
   ids: string[];
   /** Where every live session works. */
@@ -212,19 +219,32 @@ function gather(deps: SweepDeps): Evidence | string {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
   });
-  let agents: { id: string; status: string; cwd?: string }[];
+  let agents: RuntimeSession[];
+  let reservation: Evidence['reservation'];
   try {
-    agents = runtime.list({ global: true });
+    agents = runtime.list({
+      global: true,
+      includeArchived: true,
+      requireReadable: true,
+    });
+    reservation = sessionReservations(
+      agents.map((one) =>
+        one.status !== 'closed' || one.released
+          ? { ...one, archivedAt: null }
+          : one,
+      ),
+      deps.now().getTime(),
+    );
   } catch (error) {
     // A daemon that is not running skips the tick (factory-main.ts).
     if (runtimeDaemonDown(error)) throw error;
     return 'the session list could not be read';
   }
-  // An empty list is a wrong answer here: this job runs among live sessions.
-  if (!agents.length) return 'the session list could not be read';
+  // Archived history alone cannot establish that live sessions are visible.
+  const running = agents.filter((one) => one.status !== 'closed');
+  if (!running.length) return 'the session list could not be read';
   const roster = deps.roster();
   if (!roster) return 'the roster could not be read';
-  const running = agents.filter((one) => one.status !== 'closed');
   const live = new Set<string>([
     ...running.map((one) => one.id),
     ...(Object.values(roster).filter(Boolean) as string[]),
@@ -267,6 +287,7 @@ function gather(deps: SweepDeps): Evidence | string {
     return 'the handovers could not be read';
   }
   return {
+    reservation,
     ids,
     workdirs: running.flatMap((one) => (one.cwd ? forms(one.cwd) : [])),
     open,
@@ -325,7 +346,7 @@ function judge(
   }
   const age =
     minAgeHours === undefined ? UNCHANGED_MS : minAgeHours * 3_600_000;
-  return walk(
+  const tree = walk(
     deps,
     root,
     path,
@@ -335,6 +356,17 @@ function judge(
     until,
     minAgeHours !== undefined,
   );
+  if ('keep' in tree) return tree;
+  try {
+    if (root === deps.root && reservedSession(path)) {
+      if (!markedSession(path)) return { keep: 'reserved for a session' };
+      const keep = evidence.reservation(name, tree.newest);
+      if (keep) return { keep };
+    }
+  } catch {
+    return { keep: 'session marker unreadable' };
+  }
+  return tree;
 }
 
 interface Folder {

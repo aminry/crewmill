@@ -520,11 +520,14 @@ export function sshHost(
           child(entry.path, 'scratch') &&
           typeof entry.newest === 'number' &&
           Number.isFinite(entry.newest) &&
+          (entry.reserved === undefined ||
+            typeof entry.reserved === 'boolean') &&
           (entry.keep === undefined || typeof entry.keep === 'string')
         ) {
           scratch.push({
             path: entry.path as string,
             newest: entry.newest,
+            ...(entry.reserved === true ? { reserved: true } : {}),
             keep: entry.keep as string | undefined,
           });
         } else skip?.('unsafe scratch entry');

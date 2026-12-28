@@ -1,3 +1,4 @@
+import { prepareSession } from '../session-scratch.ts';
 import { chmodSync, rmSync, appendFileSync } from 'node:fs';
 import { serve, privateHome } from '../runner-daemon.ts';
 import {
@@ -12,7 +13,7 @@ import {
 import { it, expect, vi } from 'vitest';
 import { mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createConnection, createServer, type Socket } from 'node:net';
@@ -82,6 +83,11 @@ it('adopts a live turn and refuses stale starts', async () => {
     turnVariables: {},
     provider: Object.keys(STANDALONE_ADAPTERS)[0]!,
   };
+  const scratchPath = join(home, 'scratch', 'session-current');
+  Object.assign(launch.variables, {
+    FACTORY_SCRATCH: scratchPath,
+    TMPDIR: scratchPath,
+  });
   const request = { version: 1, op: 'start', launch } as const;
   const boot = () =>
     spawn(
@@ -115,11 +121,50 @@ it('adopts a live turn and refuses stale starts', async () => {
     }
     throw Error('daemon unavailable');
   }
+  const raw = handler(home, 100);
+  function refuse(path: string) {
+    const variables = { FACTORY_SCRATCH: path, TMPDIR: path };
+    return () => raw({ ...request, launch: { ...launch, variables } });
+  }
+  expect(refuse(join(home, 'outside'))).toThrow('invalid session scratch');
+  mkdirSync(scratchPath, { mode: 0o700 });
+  chmodSync(scratchPath, 0o755);
+  expect(() => prepareSession(scratchPath, basename(scratchPath))).toThrow(
+    'unsafe scratch permissions',
+  );
+  chmodSync(scratchPath, 0o700);
+  writeFileSync(join(scratchPath, '.factory-session'), 'wrong');
+  expect(() => prepareSession(scratchPath, basename(scratchPath))).toThrow(
+    'unowned scratch',
+  );
+  const variables: Record<string, string> = {
+    FACTORY_SCRATCH: scratchPath,
+    TMPDIR: scratchPath,
+  };
+  const failedSeat = { ...launch, variables, cwd: scratchPath, stdin: home };
+  // Stop after resolving the environment, before spawning a child.
+  expect(() => raw({ ...request, launch: failedSeat })).toThrow(
+    'invalid stdin',
+  );
+  expect(variables.FACTORY_SCRATCH).toBe(join(home, 'scratch'));
+  expect(variables.TMPDIR).toBeUndefined();
+  expect(failedSeat.cwd).toBe(join(home, 'scratch'));
+  expect(readFileSync(join(scratchPath, '.factory-session'), 'utf8')).toBe(
+    'wrong',
+  );
+  // A crash after mkdir leaves a private empty directory. The next
+  // turn claims that directory without replacing it.
+  rmSync(join(scratchPath, '.factory-session'));
+  expect(Buffer.byteLength(join(home, 'runner.sock'))).toBeLessThan(104);
   const first = await start();
   try {
     expect(statSync(home).mode & 0o777).toBe(0o700);
     expect(statSync(join(home, 'runner.sock')).mode & 0o777).toBe(0o600);
     expect(first.pid).toBeGreaterThan(0);
+    expect(statSync(scratchPath).mode & 0o777).toBe(0o700);
+    expect(readFileSync(join(scratchPath, '.factory-session'), 'utf8')).toBe(
+      'session-current',
+    );
     expect(handler(home, 100)({ version: 1, op: 'idle-for-upgrade' })).toBe(
       false,
     );
@@ -135,6 +180,9 @@ it('adopts a live turn and refuses stale starts', async () => {
     const { scratch } = again({ version: 1, op: 'scratch' }) as ReturnType<
       typeof inspectFolders
     >;
+    expect(scratch.find((entry) => entry.path === scratchPath)?.keep).toBe(
+      'a turn is running',
+    );
     expect(scratch.find((entry) => entry.path === busy)?.keep).toBe(
       'a turn is running',
     );
@@ -388,6 +436,29 @@ it('a retry finishes an interrupted clone but refuses a different remote', () =>
   expect(resume).toThrow('unexpected checkout origin');
 });
 
+it('retains quiet runner sessions with and without a nested checkout', () => {
+  const home = realpathSync(testTempDir('session-runner-'));
+  const scratch = join(home, 'scratch');
+  const session = join(scratch, 'session-live');
+  mkdirSync(join(session, 'source', '.git'), { recursive: true });
+  writeFileSync(join(session, '.factory-session'), 'session-live');
+  const quiet = () => ({
+    code: 0,
+    stdout: 'n' + process.cwd() + '\n',
+    stderr: '',
+  });
+  const proof = () => inspectFolders(home, [], quiet, session).scratch[0]!;
+  expect(proof().keep).toBe('holds a git checkout');
+  expect(() =>
+    removeFolder(home, { path: session, newest: 0 }, [], quiet),
+  ).toThrow('scratch changed or in use');
+  rmSync(join(session, 'source'), { recursive: true });
+  expect(proof().keep).toBe('reserved for a session');
+  expect(() =>
+    removeFolder(home, { path: session, newest: 0 }, [], quiet),
+  ).toThrow('scratch changed or in use');
+  expect(existsSync(session)).toBe(true);
+});
 it('reports nested checkouts and the newest change deep in scratch without following links', () => {
   const home = realpathSync(testTempDir('inspect-'));
   const scratch = join(home, 'scratch');

@@ -1,3 +1,5 @@
+import { sweepReviews } from './sweep-reviews.ts';
+import { FACTORY, PRODUCT_REPO } from './project.ts';
 // crewmill workspace-sweep on the standalone runtime (issue 199).
 //
 // The standalone runtime removes a builder's worktree with `git worktree
@@ -1491,6 +1493,25 @@ export function standaloneWorkspaceSweep(
     deps.remoteCall,
     () => installationHandovers(deps),
     (host, paths, reported) => retainedWorktrees(deps, host, paths, reported),
+    (folder) => {
+      const root = homeOf(deps);
+      const registry = readRegistry(root);
+      if (!registry && existsSync(registryPath(root)))
+        throw Error('registry unavailable');
+      const entries = registry?.projects ?? [];
+      const homes = new Set([
+        root,
+        deps.paths.root,
+        ...entries.map((entry) => projectHome(root, entry)),
+      ]);
+      const projects = new Set(
+        [FACTORY.repo, PRODUCT_REPO, ...entries.map((entry) => entry.repo)].map(
+          (repo) => repo.toLowerCase(),
+        ),
+      );
+      const state = sweepReviews(homes, projects, deps.out)(folder);
+      return state === 'verified' || state === 'ordinary';
+    },
   );
   const prior = fresh ? strings(state.remote) : {};
   const would = (one: Candidate) => {

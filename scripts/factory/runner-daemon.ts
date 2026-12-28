@@ -11,11 +11,13 @@ import {
   removeFolder,
   type Removal,
 } from './runner-folders.ts';
+import { sessionName } from './scratch-root.ts';
+import { prepareSession } from './session-scratch.ts';
 import { Worker } from 'node:worker_threads';
 import { takeLock } from './lock.ts';
 import { chmodSync } from 'node:fs';
 import { createServer, createConnection } from 'node:net';
-import { dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   readdirSync,
@@ -257,7 +259,8 @@ export function handler(
                 'launch',
               );
               check(launch);
-              const { cwd } = JSON.parse(readFileSync(launch, 'utf8'));
+              const { cwd, scratch } = JSON.parse(readFileSync(launch, 'utf8'));
+              if (typeof scratch === 'string') active.push(scratch);
               active.push(
                 typeof cwd === 'string' && resolve(cwd) === cwd ? cwd : home,
               );
@@ -565,8 +568,37 @@ export function handler(
             error: 'runner filesystem reached diskStopPct',
           };
         if (l.folder !== dir) throw Error('invalid folder');
-        if (l.cwd !== home) check(l.cwd);
         const scratch = join(home, 'scratch');
+        const seat =
+          l.variables.TMPDIR === l.variables.FACTORY_SCRATCH
+            ? l.variables.FACTORY_SCRATCH
+            : undefined;
+        if (seat) {
+          if (
+            dirname(seat) !== scratch ||
+            !sessionName(basename(seat)) ||
+            join(scratch, basename(seat)) !== seat
+          )
+            throw Error('invalid session scratch');
+          try {
+            check(scratch);
+            mkdirSync(scratch, { recursive: true, mode: 0o700 });
+            check(scratch);
+            prepareSession(seat, basename(seat));
+          } catch (error) {
+            process.stderr.write(
+              'runner scratch ' +
+                JSON.stringify(seat) +
+                ' unavailable (' +
+                (error as Error).message.split('\n')[0] +
+                '), using the shared root\n',
+            );
+            l.variables.FACTORY_SCRATCH = scratch;
+            delete l.variables.TMPDIR;
+            if (l.cwd === seat) l.cwd = scratch;
+          }
+        }
+        if (l.cwd !== home) check(l.cwd);
         if (
           dirname(l.cwd) === scratch &&
           REVIEW_FOLDER.test(l.cwd.slice(scratch.length + 1))

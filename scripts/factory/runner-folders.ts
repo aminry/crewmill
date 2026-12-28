@@ -1,3 +1,4 @@
+import { reservedSession, markedSession } from './scratch-root.ts';
 import {
   containerPolicy,
   retireContainers,
@@ -30,9 +31,10 @@ export interface FolderReading {
   path: string;
   newest: number;
   keep?: string;
+  reserved?: boolean;
 }
 export type Removal =
-  | { path: string; newest: number }
+  | { path: string; newest: number; reserved?: boolean }
   | {
       path: string;
       repository: string;
@@ -270,8 +272,18 @@ export function inspectFolders(
     if (open(path)) return hold('a process has it open');
     if (names(ps.stdout, basename(path)))
       return hold('a running command names it');
+    // Keep the existing nested checkout check even for a session whose
+    // supervisor is between turns and therefore absent from the process list.
     const tree = walk({ lstat: lstatSync }, scratch, path, Infinity);
-    return 'keep' in tree ? hold(tree.keep) : { path, newest: tree.newest };
+    if ('keep' in tree) return hold(tree.keep);
+    // The installation has the session history. A runner cannot release a
+    // marker with missing or inconsistent ownership information by itself.
+    if (reservedSession(path)) {
+      if (!markedSession(path) || !/^s-[a-zA-Z0-9_-]{14}$/.test(basename(path)))
+        return hold('reserved for a session');
+      return { path, newest: tree.newest, reserved: true };
+    }
+    return { path, newest: tree.newest };
   }
   function folders(dir: string) {
     return existsSync(dir)
@@ -306,7 +318,12 @@ export function removeFolder(
     if (!found) throw Error('missing scratch path');
     if (!('newest' in item)) throw Error('missing scratch reading');
     const entry = inspectFolders(home, active, run, path).scratch[0];
-    if (!entry || entry.keep || entry.newest !== item.newest)
+    if (
+      !entry ||
+      entry.keep ||
+      entry.newest !== item.newest ||
+      !!entry.reserved !== !!item.reserved
+    )
       throw Error('scratch changed or in use');
     rmSync(path, { recursive: true });
   } else {

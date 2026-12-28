@@ -1,3 +1,4 @@
+import { installationScratch } from '../scratch-root.ts';
 import type { Command } from '../command-registry.ts';
 
 export default {
@@ -9,7 +10,9 @@ export default {
     const { realRunner } = await import('../runner.ts');
     return factoryInit(rest, {
       run: realRunner,
-      scratch: process.env.FACTORY_SCRATCH || initScratchRoot(),
+      scratch: installationScratch(
+        process.env.FACTORY_SCRATCH || initScratchRoot(),
+      ),
       out: (line) => process.stdout.write(`${line}\n`),
       err: (line) => process.stderr.write(`${line}\n`),
     });

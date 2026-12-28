@@ -1,3 +1,4 @@
+import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import { appendLines } from '../log.ts';
 import {
   enqueueReview,
@@ -806,6 +807,7 @@ const pass = (
   options: {
     write?: boolean;
     now?: string;
+    scratch?: string;
     notifyDesk?: (message: string) => boolean;
     project?: Project;
     contractTargets?: () => ContractTarget[];
@@ -815,7 +817,7 @@ const pass = (
     paths,
     run,
     write: options.write ?? true,
-    scratch: join(paths.root, 'scratch'),
+    scratch: options.scratch ?? join(paths.root, 'scratch'),
     notify: (owner, message) => {
       world.notices.push({ owner, message });
       return world.notifyResult ?? true;
@@ -2513,7 +2515,11 @@ describe('a pass', () => {
       { user: { login: REVIEWER }, body: g6(PR71.approved) },
     ];
     switchOn();
-    const { lines, merged } = pass();
+    const privateFolder = join(paths.root, 'scratch', 'session-merge');
+    mkdirSync(privateFolder, { recursive: true, mode: 0o700 });
+    writeFileSync(join(paths.root, 'scratch', MARKER), MARKER_TEXT);
+    writeFileSync(join(privateFolder, '.factory-session'), 'session-merge');
+    const { lines, merged } = pass({ scratch: privateFolder });
     expect(merged).toBe(71);
     expect(lines[0]).toContain(
       '#71 at df84c95d: merged (G5 and G6 approved, G5 carried from 576a7d3',

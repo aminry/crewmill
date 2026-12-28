@@ -11,6 +11,7 @@ import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  installationScratch,
   MARKER,
   MARKER_TEXT,
   rootFault,
@@ -36,6 +37,15 @@ export function scratchRoots(home: string) {
 
 export const defaultScratchRoot = (home = homedir()) =>
   join(home, FACTORY_PATHS.scratch);
+
+// Commands that coordinate across seats need the installation, while
+// session files (for example a PR body) stay in their inherited child.
+export function sharedScratchRoot(
+  configured = process.env.FACTORY_SCRATCH,
+  fallback = defaultScratchRoot(),
+) {
+  return installationScratch(configured || fallback);
+}
 
 /**
  * Make the root when it is not there, with its marker (mode 0700). An existing

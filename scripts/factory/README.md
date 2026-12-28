@@ -2746,6 +2746,24 @@ On macOS it reads private bytes with getattrlist (ATTR_CMNEXT_PRIVATESIZE), excl
 Elsewhere it labels apparent bytes, and an unavailable measurement is marked explicitly.
 The measurements are for diagnosis only.
 
+### Session scratch
+
+Builders and standing roles receive a private folder for `FACTORY_SCRATCH` and `TMPDIR`.
+Reviewers use their existing `review-<id>` workspace for `FACTORY_SCRATCH`.
+Reviewers inherit the usual temporary directory because UUID paths can exceed Unix socket limits.
+A runner opens a matching folder under its own scratch root.
+The folder name comes from the project and task, so a replacement on that task can reopen it immediately.
+The ownership marker records the task and each start refreshes its timestamp.
+If the private path is unsafe or unavailable the launcher logs a reason and passes the usual shared scratch root to the session.
+Commands that coordinate across sessions resolve the installation root from the marked private child.
+
+Live sessions keep their folders between turns.
+The local and runner sweeps wait a day after the last task archive or the latest write anywhere inside, whichever comes later.
+Standing roles need seven quiet days.
+Missing history also needs seven quiet days and a successful session listing with no live owner.
+An unreadable listing keeps the folder.
+After that the usual listing and removal checks apply.
+
 `crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root.
 A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.
 An enabled project's optional [`scratchSweep`](../../docs/reference/project-file-defaults.md#scratchsweep) declares when loose files beside checkouts are disposable and can extend the minimum age for a matching folder.

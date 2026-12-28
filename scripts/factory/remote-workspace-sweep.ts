@@ -1,3 +1,4 @@
+import { sessionReservations } from './scratch-root.ts';
 import { publication, reportedHead } from './worktree-evidence.ts';
 // The installation owns the records and retention policy. A runner reports
 // observations only. Its paths are never opened on the installation.
@@ -33,6 +34,7 @@ export function remoteCandidates(
     paths: string[],
     reported: Set<string>,
   ) => RemoteCandidate[],
+  reviewReady?: (folder: string) => boolean,
 ) {
   const all: RemoteCandidate[] = [];
   for (const config of readInstallationSettings(home).hosts) {
@@ -55,28 +57,37 @@ export function remoteCandidates(
         const records = workspaces
           .list()
           .filter((one) => hostOf(one) !== LOCAL_HOST);
-        const live = sessions
-          .ids()
-          .map((id) => sessions.read(id))
-          .filter(
-            (one) =>
-              hostOf(one) !== LOCAL_HOST &&
-              (one.status !== 'archived' ||
-                !!one.released ||
-                sessions.activeTurn(one) !== undefined),
-          );
-        return (path: string) =>
-          records.some(
-            (one) => one.cwd === path || one.cwd.startsWith(path + '/'),
-          ) ||
-          live.some(
-            (one) =>
-              one.cwd === path ||
-              one.cwd.startsWith(path + '/') ||
-              basename(path)
-                .toLowerCase()
-                .includes(one.id.slice(0, 4).toLowerCase()),
-          );
+        const history = sessions.ids().map((id) => sessions.read(id));
+        const reservation = sessionReservations(
+          history.map((one) =>
+            one.released || sessions.activeTurn(one)
+              ? { ...one, archivedAt: null }
+              : one,
+          ),
+          now.getTime(),
+        );
+        const live = history.filter(
+          (one) =>
+            hostOf(one) !== LOCAL_HOST &&
+            (one.status !== 'archived' ||
+              !!one.released ||
+              sessions.activeTurn(one) !== undefined),
+        );
+        return {
+          reservation,
+          held: (path: string) =>
+            records.some(
+              (one) => one.cwd === path || one.cwd.startsWith(path + '/'),
+            ) ||
+            live.some(
+              (one) =>
+                one.cwd === path ||
+                one.cwd.startsWith(path + '/') ||
+                basename(path)
+                  .toLowerCase()
+                  .includes(one.id.slice(0, 4).toLowerCase()),
+            ),
+        };
       }
       const owned = owners();
       const notes = folders.scratch.length ? handovers() : '';
@@ -85,6 +96,7 @@ export function remoteCandidates(
         ...folders.scratch,
         ...folders.worktrees.map((path) => ({
           path,
+          reserved: undefined,
           newest: undefined,
           keep: undefined,
         })),
@@ -93,7 +105,7 @@ export function remoteCandidates(
         const key = JSON.stringify([name, path]);
         const keep = (reason: string) =>
           out('kept ' + key + ': ' + reason, reason);
-        if (owned(path)) {
+        if (owned.held(path)) {
           // The recorded pass has already reported this same runner worktree.
           if (!reported.has(path)) keep('named by a workspace or session');
           continue;
@@ -107,6 +119,17 @@ export function remoteCandidates(
             keep(JSON.stringify(item.keep));
             continue;
           }
+          const folder = basename(path);
+          const hold = (state: ReturnType<typeof owners>) => {
+            if (folder.startsWith('review-') && !reviewReady?.(folder))
+              return 'review archive or verdict unavailable';
+            if (item.reserved) return state.reservation(folder, item.newest);
+          };
+          const reason = hold(owned);
+          if (reason) {
+            keep(reason);
+            continue;
+          }
           if (item.newest >= now.getTime() - UNCHANGED_MS) {
             keep('changed in the last 24 h');
             continue;
@@ -116,9 +139,16 @@ export function remoteCandidates(
             kind: 'folder',
             print: String(item.newest),
             remove() {
-              if (owners()(path) || names(handovers(), basename(path)))
+              const fresh = owners();
+              if (fresh.held(path) || names(handovers(), basename(path)))
                 throw Error('now owned');
-              host.remove({ path, newest: item.newest });
+              const reasonNow = hold(fresh);
+              if (reasonNow) throw Error(reasonNow);
+              host.remove({
+                path,
+                newest: item.newest,
+                ...(item.reserved ? { reserved: true } : {}),
+              });
             },
           });
         } else {
@@ -167,7 +197,7 @@ export function remoteCandidates(
               ),
               remove() {
                 if (
-                  owners()(path) ||
+                  owners().held(path) ||
                   (!report && git('rev-parse', 'HEAD') !== expected.head)
                 )
                   throw Error('now owned or changed');

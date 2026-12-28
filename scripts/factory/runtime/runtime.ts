@@ -114,6 +114,7 @@ export interface ListScope {
   global?: boolean;
   /** Include archived sessions. */
   includeArchived?: boolean;
+  requireReadable?: boolean;
   /** Filter to a single `key=value` label. */
   label?: string;
   /**

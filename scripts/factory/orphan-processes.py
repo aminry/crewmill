@@ -1,8 +1,10 @@
 """Read only kernel argument boundaries. Never forward argv, environment or errors."""
 import ctypes
+import base64
 import hashlib
 import json
 import os
+import stat
 import re
 import subprocess
 import signal
@@ -113,6 +115,49 @@ def disk_bytes(pid):
         return None
 
 
+def owns_scratch(root, value):
+    if not root or not value:
+        return False
+    root = os.fsencode(root)
+    if value == root:
+        return True
+    name = os.path.basename(value)
+    review = re.fullmatch(rb'review-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', name)
+    if (not os.path.isabs(root) or os.path.normpath(value) != value or
+            os.path.dirname(value) != root or
+            (not review and not re.fullmatch(rb'(?:session|s)-[a-zA-Z0-9_-]+', name))):
+        return False
+    try:
+        folder = os.lstat(value)
+        if (not stat.S_ISDIR(folder.st_mode) or folder.st_mode & 0o077 or
+                folder.st_uid != os.getuid()):
+            return False
+        if review:
+            # UUID review workspaces have no session marker.
+            return stat.S_IMODE(folder.st_mode) == 0o700
+        marker = os.path.join(value, b'.factory-session')
+        entry = os.lstat(marker)
+        if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.getuid()
+                or entry.st_nlink != 1 or entry.st_size > 2048):
+            return False
+        with open(marker, 'rb') as stream:
+            content = stream.read(2049)
+        if content == name:
+            return True
+        row = json.loads(content)
+        if not isinstance(row, dict) or row.get('name') != os.fsdecode(name):
+            return False
+        if not all(isinstance(row.get(k), str) and row[k] for k in ('project', 'task', 'kind')):
+            return False
+        if row['kind'] not in ('issue', 'seat'):
+            return False
+        key = [row['project'], row['kind'], row['task']]
+        text = json.dumps(key, separators=(',', ':'), ensure_ascii=False).encode()
+        return name == b's-' + base64.urlsafe_b64encode(hashlib.sha256(text).digest())[:14]
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def sample(pid, age, cpu, scratch, variable, project):
     start = identity(pid)
     if not start:
@@ -131,7 +176,7 @@ def sample(pid, age, cpu, scratch, variable, project):
     if any(v.startswith((b"PASEO_AGENT_ID=", b"CREWMILL_SESSION_ID="))
            and not v.startswith(variable.encode() + b"=") for v in env):
         return None
-    if (not scratch or value(b"FACTORY_SCRATCH") != os.fsencode(scratch)
+    if (not owns_scratch(scratch, value(b"FACTORY_SCRATCH"))
             or value(b"FACTORY_PROJECT_ID") != os.fsencode(project)
             or not value(b"FACTORY_AGENT_ROLE") or not args
             or any(v.startswith((b"TERM_PROGRAM=", b"SSH_TTY=", b"INVOCATION_ID=",

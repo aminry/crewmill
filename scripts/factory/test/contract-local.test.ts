@@ -199,6 +199,9 @@ function world(): World {
   const bin = join(base, 'bin');
   for (const folder of [home, tmp, bin]) mkdirSync(folder);
   writeFileSync(join(bin, 'pnpm'), PNPM_STAND_IN, { mode: 0o755 });
+  const child = join(scratch, 'session-builder');
+  mkdirSync(child, { mode: 0o700 });
+  writeFileSync(join(child, '.factory-session'), 'session-builder');
   return { base, factory, project, installation, scratch, home, tmp, bin };
 }
 
@@ -218,7 +221,7 @@ const cliEnv = (w: World): NodeJS.ProcessEnv => ({
   VITEST: '1',
   FACTORY_HOME: w.installation,
   FACTORY_PRODUCT_DIR: join(w.installation, 'projects/crewmill/product'),
-  FACTORY_SCRATCH: w.scratch,
+  FACTORY_SCRATCH: join(w.scratch, 'session-builder'),
 });
 
 function contractLocal(w: World, ...args: string[]) {
@@ -280,6 +283,9 @@ describe('crewmill contract local', { timeout: 90_000 }, () => {
     const w = world();
     const factorySha = git(w.factory, 'rev-parse', 'HEAD');
     const ran = contractLocal(w);
+    expect(readdirSync(join(w.scratch, 'session-builder'))).toEqual([
+      '.factory-session',
+    ]);
     expect(ran.stderr).toBe('');
     expect(ran.code).toBe(0);
     const [folder] = runFolders(w.scratch);

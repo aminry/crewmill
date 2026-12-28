@@ -1,3 +1,14 @@
+import {
+  privateScratch,
+  sessionFolder,
+  sessionSpec as privateSpec,
+} from '../session-scratch.ts';
+import {
+  installationScratch,
+  markedSession,
+  SESSION_MARKER,
+} from '../scratch-root.ts';
+import type { SessionSpec } from '../runtime/runtime.ts';
 import sweepCommand, { scratchSettings } from '../commands/sweep.ts';
 import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 import { pressurePass, afterSweeps, diskStatus } from '../disk-sweep.ts';
@@ -729,6 +740,68 @@ describe('checkout evidence in the marked root', () => {
     expect(existsSync(clean)).toBe(false);
     for (const path of [dirty, untracked, stash, local, linked, later])
       expect(existsSync(path)).toBe(true);
+  });
+
+  test('a quiet marked task with a published clone needs a valid marker and no loose files', () => {
+    const t = clones();
+    const folders = ['clean', 'loose', 'invalid'].map((task) => {
+      const name = sessionFolder({ kind: 'issue', project: 'one', task });
+      const folder = t.folder(name, {
+        [SESSION_MARKER]: task === 'invalid' ? 'wrong' : name,
+      });
+      chmodSync(folder, 0o700);
+      git(
+        t.source,
+        'clone',
+        '-q',
+        '--no-local',
+        t.source,
+        join(folder, 'code'),
+      );
+      if (task === 'loose') writeFileSync(join(folder, 'draft'), 'unsaved');
+      return folder;
+    });
+    t.world.now += 8 * 24 * HOUR;
+    t.pass();
+    expect(folders.map(existsSync)).toEqual([true, true, true]);
+    t.world.now += 25 * HOUR;
+    t.pass();
+    expect(folders.map(existsSync), t.out.join(' ')).toEqual([
+      false,
+      true,
+      true,
+    ]);
+  });
+
+  test('the daily checkout proof sees nested session clones and keeps a quiet live owner', () => {
+    const t = clones();
+    const folder = t.folder('session-work', {
+      '.factory-session': 'session-work',
+    });
+    const nested = join(folder, 'source');
+    git(t.source, 'clone', '-q', '--no-local', t.source, nested);
+    const inspected: string[] = [];
+    const run: Runner = (cmd, args, options) => {
+      if (cmd === 'git' && args[1] === nested && args.includes('status'))
+        inspected.push(nested);
+      return t.run(cmd, args, options);
+    };
+    t.pass(run);
+    expect(inspected).toEqual([nested]);
+    expect(t.out.join('\n')).toContain('files outside a checkout');
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(inspected).toEqual([nested, nested]);
+    expect(existsSync(nested)).toBe(true);
+
+    // The name still protects the folder between turns if a tool moves the marker.
+    rmSync(join(folder, '.factory-session'));
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(t.out.join('\n')).toContain('reserved for a session');
+    t.world.now += 24 * HOUR;
+    t.pass(run);
+    expect(existsSync(nested)).toBe(true);
   });
 
   test.each(['file', 'notes'])(
@@ -1759,6 +1832,42 @@ describe('checkout evidence in the marked root', () => {
     expect(existsSync(dir)).toBe(true);
   });
 
+  test.each(['missing', 'corrupt', 'agent-lost', 'verified'])(
+    'a clean review clone needs archive evidence (%s)',
+    (kind) => {
+      const t = clones();
+      const id = randomUUID();
+      const dir = t.folder('review-' + id);
+      git(t.source, 'clone', '-q', '--no-local', t.source, join(dir, 'source'));
+      const row = {
+        id,
+        repo: PRODUCT_REPO,
+        number: 5,
+        reviewer: 'g5',
+        proofPlan: false,
+        head: git(t.source, 'rev-parse', 'HEAD'),
+        status: 'finished',
+        requestedAt: '2026-11-02T00:00:00Z',
+        attempts: 1,
+        archivedAt: '2026-11-03T00:00:00Z',
+        ...(kind === 'verified'
+          ? { verdict: { word: 'APPROVE', id: 42 } }
+          : { ended: 'agent-lost' }),
+      };
+      if (kind !== 'missing')
+        writeFileSync(
+          join(t.home, 'review-sessions.json'),
+          kind === 'corrupt' ? '{' : JSON.stringify([row]),
+        );
+      t.world.now += 8 * 24 * HOUR;
+      t.pass();
+      expect(existsSync(dir)).toBe(true);
+      t.world.now += 25 * HOUR;
+      t.pass();
+      expect(existsSync(dir), t.out.join(' ')).toBe(kind !== 'verified');
+    },
+  );
+
   test('only an archived review with a verdict can leave scratch notes beside a clean checkout', () => {
     const t = clones();
     const id = '12345678-1234-4234-8234-123456789012';
@@ -1820,6 +1929,154 @@ describe('checkout evidence in the marked root', () => {
   });
 });
 
+describe('age of a session reservation in the daily sweep', () => {
+  function session(kind: 'issue' | 'seat' = 'issue') {
+    const t = setup();
+    const name = sessionFolder({
+      project: 'one',
+      kind,
+      task: kind === 'issue' ? '123' : 'lead',
+    });
+    const folder = t.folder(name, { [SESSION_MARKER]: name });
+    chmodSync(folder, 0o700);
+    const label = (kind === 'seat' ? 'seat:' : '') + name;
+    const now = t.world.now;
+    const record = (id: string, age?: number) => ({
+      id,
+      status: age === undefined ? 'idle' : 'closed',
+      labels: { scratch: label },
+      archivedAt:
+        age === undefined ? null : new Date(now - age * HOUR).toISOString(),
+    });
+    let list = [record(GONE, 200)];
+    const pass = (mode: SweepDeps['mode'] = 'on', options = {}) =>
+      t.pass(mode, {
+        runtime: { list: () => [{ id: LIVE, status: 'idle' }, ...list] },
+        ...options,
+      });
+    const remains = () => existsSync(folder);
+    return {
+      ...t,
+      name,
+      path: folder,
+      record,
+      pass,
+      remains,
+      set: (...items: typeof list) => {
+        list = items;
+      },
+    };
+  }
+
+  test.each(['issue', 'seat'] as const)(
+    'holds every live owner and every recent archive for a %s',
+    (kind) => {
+      const t = session(kind);
+      const duration = kind === 'seat' ? 168 : 24;
+      t.world.now += 8 * 24 * HOUR;
+      const at = (hours: number) => t.world.now - hours * HOUR;
+      const old = t.record(GONE, 200);
+      const agent = { ...t.record('second'), status: 'idle' };
+      t.set(old, agent);
+      t.pass();
+      expect(t.out.join(' ')).toContain('reserved for a live session');
+      t.world.now += 25 * HOUR;
+      t.set(old, {
+        ...agent,
+        status: 'closed',
+        archivedAt: new Date(at(duration - 1)).toISOString(),
+      });
+      t.pass();
+      expect(t.out.join(' ')).toContain(
+        kind === 'seat' ? 'standing session' : 'session archived',
+      );
+      expect(t.remains()).toBe(true);
+      t.world.now += 25 * HOUR;
+      t.pass();
+      expect(t.remains()).toBe(true);
+      t.world.now += 25 * HOUR;
+      t.pass();
+      expect(t.remains(), t.out.join(' ')).toBe(false);
+    },
+  );
+  test.each(['issue', 'seat'] as const)(
+    'a newer loose note restarts the %s clock',
+    (kind) => {
+      const t = session(kind);
+      const dir = join(t.path, 'notes');
+      mkdirSync(dir);
+      const file = join(dir, 'draft');
+      writeFileSync(file, 'newer than the marker');
+      t.world.now = Date.now() + HOUR;
+      t.pass();
+      expect(t.out.join(' ')).toContain('changed in the last 24 h');
+      t.world.now += 25 * HOUR;
+      t.pass();
+      if (kind === 'seat') {
+        expect(t.out.join(' ')).toContain('standing session');
+        t.world.now += 6 * 24 * HOUR;
+        t.pass();
+      }
+      expect(readFileSync(file, 'utf8')).toBe('newer than the marker');
+      t.world.now += 25 * HOUR;
+      t.pass();
+      expect(t.remains(), t.out.join(' ')).toBe(false);
+    },
+  );
+  test('archive-only and malformed histories refuse the pass and a released owner keeps its folder', () => {
+    const t = session();
+    const old = t.record(GONE, 200);
+    const live = { id: LIVE, status: 'idle' };
+    t.world.now += 8 * 24 * HOUR;
+    t.pass();
+    t.world.now += 25 * HOUR;
+    const pass = (...rows: unknown[]) =>
+      t.pass('on', { runtime: { list: () => rows } });
+    expect(pass(old)).toBe('refused');
+    expect(pass(live, { ...old, labels: { scratch: 42 } })).toBe('refused');
+    for (const owner of [
+      { ...old, released: {} },
+      { ...old, status: 'idle' },
+    ]) {
+      pass(live, owner);
+      expect(t.remains()).toBe(true);
+      expect(t.out.join(' ')).toContain('reserved for a live session');
+      t.world.now += 25 * HOUR;
+    }
+  });
+
+  test('missing history needs a week, and an unreadable listing never grants access', () => {
+    const t = session();
+    t.set();
+    t.pass();
+    expect(t.out.join(' ')).toContain('session history missing');
+    t.world.now += 6 * 24 * HOUR;
+    t.pass();
+    expect(t.remains()).toBe(true);
+    t.world.now += 25 * HOUR;
+    expect(
+      t.pass('on', {
+        runtime: {
+          list() {
+            throw Error('offline');
+          },
+        },
+      }),
+    ).toBe('refused');
+    expect(t.remains()).toBe(true);
+    t.pass();
+    expect(t.remains(), t.out.join(' ')).toBe(false);
+  });
+  test('a relaunch after the listing prevents deletion even if the workspace is elsewhere', () => {
+    const t = session();
+    t.pass();
+    t.world.now += 25 * HOUR;
+    t.world.onDf = () => t.set(t.record('successor'));
+    t.pass();
+    expect(t.remains()).toBe(true);
+    expect(t.out.join(' ')).toContain('reserved for a live session');
+  });
+});
 describe('the scratch sweep', () => {
   test.runIf(process.platform === 'darwin')(
     'APFS clones contribute shared blocks to neither folder',
@@ -2940,4 +3197,126 @@ describe('crewmill sweep arguments', () => {
       'usage: crewmill sweep [legacy-list | legacy-pass --delete]',
     );
   });
+});
+
+test('daily sweep reserves session children with broken links and handles ordinary scratch normally', () => {
+  const t = setup();
+  const path = privateScratch(
+    t.root,
+    { project: 'one', kind: 'issue', task: '2' },
+    (line) => {
+      throw Error(line);
+    },
+  );
+  expect(path).not.toBe(t.root);
+  const marker = join(path, '.factory-session');
+  rmSync(marker);
+  symlinkSync(join(t.home, 'gone'), marker);
+  const old = t.folder('ordinary');
+  t.twice();
+  expect(existsSync(path)).toBe(true);
+  expect(existsSync(old)).toBe(false);
+});
+
+test('a task can be reopened across seats and workspaces without a response or a record', () => {
+  const t = setup();
+  const parent = t.root;
+  const warn: string[] = [];
+  const spec: SessionSpec = {
+    workspace: 'same',
+    role: 'backend-a',
+    labels: { team: 'one' },
+    env: { FACTORY_SCRATCH: parent },
+    entry: { provider: 'claude' },
+    prompt: 'run',
+  };
+  const spawn = (issue: string, more: Partial<SessionSpec> = {}) =>
+    privateSpec({ ...spec, ...more }, issue, (line) => warn.push(line)).env!;
+  const first = spawn('1');
+  const path = first.FACTORY_SCRATCH!;
+  expect(path).toBe(
+    join(parent, sessionFolder({ kind: 'issue', project: 'one', task: '1' })),
+  );
+  expect(first.TMPDIR).toBe(path);
+  expect(installationScratch(path)).toBe(parent);
+  expect(markedSession(path)).toBe(true);
+  expect(lstatSync(path).mode & 0o777).toBe(0o700);
+  const marker = join(path, SESSION_MARKER);
+  expect(JSON.parse(readFileSync(marker, 'utf8'))).toMatchObject({
+    project: 'one',
+    task: '1',
+    kind: 'issue',
+  });
+  const past = new Date(100);
+  utimesSync(marker, past, past);
+  writeFileSync(join(path, 'keep'), 'private');
+  expect(
+    spawn('1', { role: 'frontend-b', workspace: 'different' }).FACTORY_SCRATCH,
+  ).toBe(path);
+  expect(lstatSync(marker).mtimeMs).toBeGreaterThan(100);
+  expect(readFileSync(join(path, 'keep'), 'utf8')).toBe('private');
+  expect(spawn('2').FACTORY_SCRATCH).not.toBe(path);
+  expect(spawn('1', { labels: { team: 'two' } }).FACTORY_SCRATCH).not.toBe(
+    path,
+  );
+  expect(warn).toEqual([]);
+  rmSync(path, { recursive: true });
+  mkdirSync(path, { mode: 0o700 });
+  expect(spawn('1').FACTORY_SCRATCH).toBe(path);
+  expect(markedSession(path)).toBe(true);
+  rmSync(path, { recursive: true });
+  expect(spawn('1').FACTORY_SCRATCH).toBe(path);
+  expect(markedSession(path)).toBe(true);
+});
+
+test.each([
+  'mode',
+  'foreign marker',
+  'broken marker',
+  'outside link',
+  'unwritable',
+  'nonempty',
+])(
+  'a %s problem uses the shared root and leaves the problem untouched',
+  (kind) => {
+    const t = setup();
+    const task = { kind: 'issue' as const, project: 'seat', task: '77' };
+    const folder = join(t.root, sessionFolder(task));
+    const meta = join(folder, SESSION_MARKER);
+    const target = t.folder('other', { notes: 'keep' });
+    if (kind === 'outside link') symlinkSync(target, folder);
+    else {
+      mkdirSync(folder, { mode: 0o700 });
+      if (kind === 'mode') chmodSync(folder, 0o755);
+      if (kind === 'unwritable') chmodSync(folder, 0o500);
+      if (kind === 'foreign marker') writeFileSync(meta, 'other');
+      if (kind === 'broken marker') symlinkSync(join(t.home, 'gone'), meta);
+      if (kind === 'nonempty') writeFileSync(join(folder, 'notes'), 'leave');
+    }
+    const old = snapshot(t.root);
+    const out: string[] = [];
+    expect(privateScratch(t.root, task, (line) => out.push(line))).toBe(t.root);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toContain(folder);
+    expect(snapshot(t.root)).toEqual(old);
+  },
+);
+
+test('the longest short name, the test tree and the runner socket fit the macOS address', () => {
+  for (const folder of [
+    sessionFolder({ kind: 'seat', project: 'one', task: 'lead' }),
+    sessionFolder({ kind: 'issue', project: 'one', task: '4100' }),
+  ]) {
+    expect(
+      Buffer.byteLength(
+        join(
+          '/'.padEnd(31, 'x'),
+          folder,
+          'factory-run-ABCDEF',
+          'pending-AB1234',
+          'runner.sock',
+        ),
+      ),
+    ).toBeLessThan(104);
+  }
 });
