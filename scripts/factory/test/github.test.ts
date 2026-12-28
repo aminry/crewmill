@@ -583,6 +583,64 @@ test("keeps a shared head's fork status out of same-repository CI", () => {
   );
 });
 
+test('preserves completed attempts on the observed head while CI uses the latest job', () => {
+  const checks = ['FAILURE', 'SUCCESS'].map((conclusion, index) => ({
+    conclusion,
+    status: 'COMPLETED',
+    name: 'test',
+    app: 'github-actions',
+    workflowName: 'Checks',
+    workflowId: 123,
+    workflowRunId: 456,
+    databaseId: 100 + index,
+    completedAt: '2026-12-01T10:0' + index + ':00Z',
+  }));
+  const fake = fakeGitHub([{ number: 1, head: sha('a'), checks }]);
+  pass(fake.run);
+  expect(current(paths).subjects['pr:1'].fields).toMatchObject({
+    ci: 'success',
+    ciChecks: {
+      head: sha('a'),
+      jobs: [
+        { result: 'FAILURE', id: 100 },
+        { result: 'SUCCESS', id: 101 },
+      ],
+    },
+  });
+});
+
+test('invalid check metadata cannot suppress the PR observation or pollute retry history', () => {
+  const valid = {
+    name: 'test',
+    app: 'github-actions',
+    workflowName: 'Build',
+    workflowRunId: 7,
+    completedAt: '2026-12-01T10:00:00Z',
+    conclusion: 'SUCCESS',
+    status: 'COMPLETED',
+  };
+  const checks = [
+    { ...valid, name: 'z' },
+    { ...valid, name: 'a' },
+    { ...valid, name: 'x'.repeat(501) },
+    { ...valid, workflowName: 'x'.repeat(501) },
+    { ...valid, name: PRODUCT.reviewGates.name },
+    { ...valid, app: 'other' },
+    { ...valid, completedAt: 'invalid' },
+    { ...valid, workflowRunId: 0 },
+    { ...valid, workflowRunId: 1.25 },
+    { ...valid, workflowName: undefined },
+    { ...valid, conclusion: 'SKIPPED' },
+  ];
+  const fake = fakeGitHub([{ number: 1, head: sha('c'), checks }]);
+  expect(pass(fake.run)[0]?.ok).toBe(true);
+  const subject = current(paths).subjects['pr:1'];
+  expect(subject.sha).toBe(sha('c'));
+  expect(subject.fields.ciChecks).toMatchObject({
+    jobs: [{ job: 'a' }, { job: 'z' }],
+  });
+});
+
 test('GitHub restores an open pull over an inherited landing and offers it for takeover', () => {
   const pull = { number: 3722, head: sha('a'), branch: 'platform/issue-24' };
   const fake = fakeGitHub([pull]);
@@ -1250,6 +1308,7 @@ describe('the GitHub collector', () => {
       expect(fields()).toMatchObject(verdict);
       expect(COLLECTOR_FIELDS.has('mergeable')).toBe(true);
       expect(COLLECTOR_FIELDS.has('mergeBaseTip')).toBe(true);
+      expect(COLLECTOR_FIELDS.has('ciChecks')).toBe(true);
       const opposite = mergeable === 'MERGEABLE' ? 'CONFLICTING' : 'MERGEABLE';
       record(paths, () => ({
         by: 'lead:88f005b3',
@@ -1387,6 +1446,8 @@ describe('the GitHub collector', () => {
     const fake = fakeGitHub([pull]);
     pass(fake.run);
     expect(current(paths).subjects['pr:1'].fields.ci).toBe('pending');
+
+    expect(current(paths).subjects['pr:1'].fields.ciChecks).toBeUndefined();
 
     pull.gateHead = pull.head;
     pass(fake.run);
