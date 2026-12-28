@@ -10,6 +10,7 @@ import {
   SESSION_MARKER,
 } from '../scratch-root.ts';
 import type { SessionSpec } from '../runtime/runtime.ts';
+import { sweepReport, sweepLines } from '../sweep-report.ts';
 import { randomUUID } from 'node:crypto';
 import { processStart } from '../lock.ts';
 import { PRODUCT_REPO } from '../project.ts';
@@ -1401,6 +1402,14 @@ describe('the scratch sweep', () => {
     expect(t.pass()).toBe('swept');
     expect(old.filter((path) => existsSync(path))).toEqual([]);
     expect(t.out.at(-1)).toMatch(/^swept: 4 folders; free .* freed$/);
+    const report = sweepReport('scratch', () => {});
+    t.out.forEach((line) => report.out(line));
+    const at = new Date(t.world.now);
+    report.finish(t.home, t.base, at);
+    const week = new Date(at.getTime() + 7 * 86400000);
+    expect(sweepLines(t.home, week)[0]).toMatch(
+      /removed 4 folders .*free [0-9.]+ GiB to [0-9.]+ GiB/,
+    );
   });
 
   test('a file and a link are never touched, nor what a link points to; a name decides nothing inside the root', () => {

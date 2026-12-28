@@ -1078,6 +1078,11 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
         if (!isRecord(item)) return [];
         return [
           {
+            ...(typeof item.id === 'string' ? { id: item.id } : {}),
+            ...(typeof item.name === 'string' ? { name: item.name } : {}),
+            ...(typeof item.lastRunAt === 'string' || item.lastRunAt === null
+              ? { lastRunAt: item.lastRunAt }
+              : {}),
             ...(typeof item.status === 'string' ? { status: item.status } : {}),
             ...(typeof item.target === 'string' ? { target: item.target } : {}),
           },

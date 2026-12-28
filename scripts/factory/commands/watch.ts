@@ -301,6 +301,51 @@ export default {
     };
     // The probes --all and --push add after the product's, each run only
     // when the pass keeps its kind.
+    const { scheduleLines } = await import('../watch-schedules.ts');
+    const { sweepLines } = await import('../sweep-report.ts');
+    let sweepsUnread = false;
+    const sweepAlerts = () => {
+      try {
+        return sweepLines(paths.root, now);
+      } catch {
+        sweepsUnread = true;
+        process.stderr.write('watch: could not read sweep reports\n');
+        return [
+          'ACTION watch-history-unreadable factory:sweeps unreadable 0 could not read sweep history',
+        ];
+      }
+    };
+    let scheduleUnread = false;
+    let runtimeFailed = false;
+    const schedules = () => {
+      try {
+        return scheduleLines(
+          paths.root,
+          now,
+          OPS_HOOKS.runtimeSchedules ?? {},
+          () => {
+            try {
+              return runtimeFor(realRunner, {
+                root: sharedRoot(paths),
+                env: process.env,
+              }).schedules();
+            } catch (error) {
+              runtimeFailed = true;
+              throw error;
+            }
+          },
+          notify,
+        );
+      } catch {
+        scheduleUnread = true;
+        process.stderr.write('watch: could not check runtime schedules\n');
+        return runtimeFailed
+          ? []
+          : [
+              'ACTION watch-history-unreadable factory:schedules unreadable 0 could not read schedule history',
+            ];
+      }
+    };
     const { diskWarning } = await import('../host-pressure.ts');
     const { freeDiskPercent } = await import('../host-readings.ts');
     let diskUnread = false;
@@ -312,6 +357,14 @@ export default {
       return [
         ...(wanted('queue-draft-no-ci') ? queueAlerts() : []),
         ...diskWarning(free),
+        ...(wanted('schedule-missing') || wanted('watch-history-unreadable')
+          ? schedules()
+          : []),
+        ...(wanted('disk-falling') ||
+        wanted('sweep-week') ||
+        wanted('watch-history-unreadable')
+          ? sweepAlerts()
+          : []),
         ...(wanted('scratch-root-refused') ? scratch() : []),
         ...(wanted('backup-checkout-skipped') ? backupCheckouts() : []),
         // Only the factory's own project home keeps contract test times.
@@ -413,6 +466,11 @@ export default {
     const preserveKinds = new Set<string>();
     // A listing that failed for another reason keeps the outage's send marks.
     if (runtimeProbeIncomplete) preserveKinds.add(RUNTIME_DOWN_KIND);
+    if (sweepsUnread) {
+      preserveKinds.add('disk-falling');
+      preserveKinds.add('sweep-week');
+    }
+    if (scheduleUnread) preserveKinds.add('schedule-missing');
     if (diskUnread) preserveKinds.add('disk-low');
     if (hostProbeIncomplete) preserveKinds.add(HOST_UNANSWERED_KIND);
     if (

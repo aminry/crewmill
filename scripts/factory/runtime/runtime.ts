@@ -230,6 +230,9 @@ export interface RuntimeProject {
 }
 
 export interface RuntimeSchedule {
+  id?: string;
+  name?: string;
+  lastRunAt?: string | null;
   status?: string;
   target?: string;
 }
