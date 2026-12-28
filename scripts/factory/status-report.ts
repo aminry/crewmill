@@ -1,3 +1,4 @@
+import { cloudStatus } from './cloud-ledger.ts';
 import { builderWaitLine } from './contract-priority.ts';
 import { signalWarnings } from './main-health-state.ts';
 import {
@@ -147,6 +148,7 @@ export function reportStatus(
     roundGrants: reviews ? roundGrantLines(paths, now) : undefined,
   });
   return lines.concat(
+    cloudStatus(sharedRoot(paths), now),
     retiredReviewLines(
       paths,
       () => runtimeFor(realRunner, { root: sharedRoot(paths) }).list(),
