@@ -1002,6 +1002,56 @@ describe('requeueStackedDrafts end-to-end', () => {
     },
   );
 
+  test.each([
+    {
+      command: 'queue',
+      automatic: { owner: '11111111-2222-3333-4444-555555555555' },
+    },
+    { command: 'requeue' },
+    { command: 'queue' },
+  ] as const)(
+    'the red hook preserves a pending receipt for the same head (%j)',
+    (request) => {
+      const h = harness(stackedWorld());
+      const file = join(h.paths.root, 'queue-commands.json');
+      const receipt = JSON.stringify([
+        {
+          ...request,
+          number: INNOCENT,
+          head: HEAD_200,
+          id: 777,
+          at: Date.parse(LEFT_AT) + 1000,
+        },
+      ]);
+      writeFileSync(file, receipt);
+      expect(queueKnownFlake({ ...h, now: NOW }, INNOCENT, HEAD_200)).toBe(
+        false,
+      );
+      expect(h.calls).toEqual([]);
+      expect(readFileSync(file, 'utf8')).toBe(receipt);
+      expect(existsSync(join(h.paths.root, 'queue-requeue.json'))).toBe(false);
+    },
+  );
+
+  test('the red hook observes an open decision on a linked issue without spending the retry', () => {
+    const h = harness(stackedWorld());
+    const subject = h.state.subjects[`pr:${INNOCENT}`]!;
+    subject.fields.closes = [42];
+    h.state.subjects['ask:hold'] = {
+      ...subject,
+      kind: 'ask',
+      id: 'hold',
+      state: 'open',
+      links: ['issue:42'],
+    };
+    expect(queueKnownFlake({ ...h, now: NOW }, INNOCENT, HEAD_200)).toBe(false);
+    expect(h.calls).toEqual([]);
+    expect(existsSync(join(h.paths.root, 'queue-requeue.json'))).toBe(false);
+    delete h.state.subjects['ask:hold'];
+    expect(queueKnownFlake({ ...h, now: NOW }, INNOCENT, HEAD_200)).toBe(true);
+    expect(h.posts).toHaveLength(1);
+  });
+
   test('the red hook keeps its exact acknowledgement receipt with only a comment post', () => {
     const h = harness(stackedWorld());
     const run: Runner = (cmd, args) => {
@@ -2258,6 +2308,35 @@ describe('formatRequeueComment and pure decision helpers', () => {
         () => true,
       );
       expect(result.kind).toBe('not-test-only');
+    },
+  );
+
+  test.each([true, false, null] as const)(
+    'a failed run with a cancelled producer and matching failed roll-up needs positive timeout evidence (%s)',
+    (limit) => {
+      const world = stackedWorld();
+      const producer = world.jobs[RUN_ID]![0]!;
+      producer.conclusion = 'cancelled';
+      producer.started_at = CREATED_AT;
+      producer.completed_at = CLOSED_AT;
+      producer.steps = [];
+      const hitLimit = vi.fn(() => limit);
+      const result = classifyDraftRunFailures(
+        { id: RUN_ID, status: 'completed', conclusion: 'failure' },
+        world.jobs[RUN_ID]!,
+        () => {
+          throw new Error('should not read logs');
+        },
+        hitLimit,
+      );
+      expect(hitLimit).toHaveBeenCalledExactlyOnceWith(producer.id);
+      if (limit)
+        expect(result).toMatchObject({
+          kind: 'lost',
+          jobs: [producer.name],
+          losses: [{ name: producer.name, reason: 'hit its time limit' }],
+        });
+      else expect(result.kind).toBe('not-test-only');
     },
   );
 

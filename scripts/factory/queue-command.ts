@@ -293,7 +293,12 @@ export function submitQueueCommand(
     const rows = existsSync(file) ? readRequests(file) : [];
     let auto: Request['automatic'];
     if (automatic && 'reserveCheckedHead' in automatic) {
-      if (command !== 'queue' || reason || !automatic.reserveCheckedHead())
+      if (
+        command !== 'queue' ||
+        reason ||
+        rows.some((row) => row.number === number && row.head === head) ||
+        !automatic.reserveCheckedHead()
+      )
         return null;
     } else if (automatic) {
       const blocking = rows.some(

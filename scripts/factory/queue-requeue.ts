@@ -48,6 +48,7 @@ import {
   pullHeldByDecision,
   pullLinkedIssues,
 } from './task-idle.ts';
+import { issuesNamedBy } from './task-runner.ts';
 import { ownerRolesOf } from './watch-notify.ts';
 
 const REPO = PRODUCT.repo;
@@ -380,18 +381,6 @@ export function classifyDraftRunFailures(
         reason: `runner lost in ${job.name}`,
         jobs: [job.name],
       };
-    const reports = ROLL_UPS[job.name]!;
-    const propagated =
-      ownFailed.some((failure) => reports.test(failure.name)) ||
-      producers.some((name) => reports.test(name)) ||
-      (runInfo.conclusion === 'cancelled' &&
-        cancelledNames.some((name) => reports.test(name)));
-    if (!propagated)
-      return {
-        kind: 'not-test-only',
-        reason: `check job ${job.name} failed without a matching failed test job`,
-        jobs: [job.name],
-      };
   }
 
   let failedTests = false;
@@ -428,6 +417,22 @@ export function classifyDraftRunFailures(
         jobs: [job.name],
       };
     if (limit) reportLoss(job, 'hit its time limit');
+  }
+  // A cancelled producer may explain a failed roll-up in a failed run
+  // only once its timeout annotation has been verified.
+  for (const job of rollUpFailed) {
+    const reports = ROLL_UPS[job.name]!;
+    const propagated =
+      ownFailed.some((failure) => reports.test(failure.name)) ||
+      producers.some((name) => reports.test(name)) ||
+      (runInfo.conclusion === 'cancelled' &&
+        cancelledNames.some((name) => reports.test(name)));
+    if (!propagated)
+      return {
+        kind: 'not-test-only',
+        reason: `check job ${job.name} failed without a matching failed test job`,
+        jobs: [job.name],
+      };
   }
   if (losses.length) {
     if (failedTests)
@@ -952,9 +957,11 @@ export function queueKnownFlake(
     submitQueueCommand({ paths, run }, member, head, 'queue', undefined, {
       reserveCheckedHead: () => {
         const saved = readState(file, state.boundary?.recorded);
+        const subject = state.subjects[`pr:${member}`];
+        const issues = new Set(subject ? issuesNamedBy(subject) : []);
         if (
           saved.requeued[key] ||
-          pullHeldByDecision(REPO, member, new Set(), state)
+          pullHeldByDecision(REPO, member, issues, state)
         )
           return false;
         // No draft/run identifiers in this hook's queue event.
