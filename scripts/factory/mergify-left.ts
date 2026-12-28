@@ -9,6 +9,7 @@
 // A drop for failed checks is the red report's to tell; one it has not told after
 // CHECKS_WAIT_MIN is told here. A drop more than an hour old is no news.
 // Dry unless `--write`; `mergify-landed.off` stops every write.
+import { runnerLossDrops } from './queue-requeue.ts';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -217,7 +218,9 @@ export function mergifyLeft(deps: LeftDeps): {
     if (!Number.isFinite(left)) continue;
     const at = new Date(left).toISOString();
     const age = now.getTime() - left;
+    const factoryDrops = runnerLossDrops(paths.root, pull.number);
     if (
+      factoryDrops.has(String(entry.queued_at)) ||
       state[pull.number]?.left === at ||
       age > ANNOUNCE_WITHIN_MIN * 60_000 ||
       redReported(comments, Date.parse(String(entry.queued_at)))
@@ -230,7 +233,7 @@ export function mergifyLeft(deps: LeftDeps): {
       continue;
     told++;
     const message = `Mergify dropped ${label} from the merge queue at ${at.slice(11, 16)}Z: ${reason.text}. It is not queued. Mergify's comment on the pull request says what to do; a new head needs approval before the queue command.`;
-    const repeated = repeatedlyDequeued(comments);
+    const repeated = repeatedlyDequeued(comments, factoryDrops);
     if (!write) {
       const recipients = pull.owners.length ? [...pull.owners] : ['lead'];
       if (repeated && !recipients.includes('lead')) recipients.push('lead');

@@ -1151,6 +1151,18 @@ The factory posts the reason, reserves the queue command on disk before sending 
 A pass reads each pending flaky issue once, however many pull requests are waiting for it.
 `mergify-landed.off` stops its writes too.
 
+While Mergify still holds an open red draft, `crewmill landed --write` can retry a draft checking exactly one pull request, including one stacked on earlier drafts.
+Only a completed run whose root failures all lost their runners qualifies.
+Any test failure, timeout, missing verdict or unreadable job leaves Mergify in charge.
+Removing a member restarts checks for its batch partners, so drafts checking several members wait for the usual failure resolution.
+A bare dequeue preserves the head and its reviews, but rejoining gives the member a new place within its priority.
+The factory verifies the head, holds and Review gates both before removal and before admission.
+It records each command in `queue-requeue.json` before posting, waits for the matching queue entry to leave, and checks for a new entry after posting.
+A successful retry logs one line and the factory skips its own drop in both notice passes.
+If it cannot confirm recovery within five minutes it tells the owner or the lead.
+Only runner loss can spend a second retry at the same head within 24 hours.
+A third loss goes to the lead once, and `mergify-landed.off` stops recovery.
+
 When a project declares `ops.testAreas`, `crewmill landed` also checks recently closed stacked queue drafts (`scripts/factory/queue-requeue.ts`, `requeue:` lines).
 If a stacked draft (two or more bot-merged member pull requests on its first-parent spine) failed only on test failures with readable job logs and no check-level failure, timeout or lost runner, every failing test maps through `ops.testAreas` to areas touched by another member of the draft, and a dequeued checked member touches none of those areas, has no unmapped changed path outside declared `ignorePaths` and has green Review gates on the tested head with no later draft checking it, the factory posts one explanatory comment (naming the failing tests, areas, mapped member and run, with `<!-- factory-area-requeue #D -->` and `<!-- factory-area-requeue-head <sha> -->` markers) and submits `@mergifyio requeue` once for that head.
 Every failed step in a failed non-roll-up job must start with a prefix declared in `mainHealth.testSteps`, including when that job has just one failed step, and `mainHealth.checkSteps` failures always prevent requeue.

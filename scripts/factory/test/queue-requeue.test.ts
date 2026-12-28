@@ -433,6 +433,289 @@ function harness(world: World) {
   return { paths, run, posts, calls, state: emptyState(paths) };
 }
 
+function heldWorld() {
+  const world = stackedWorld();
+  const draft = world.drafts[0]!;
+  draft.state = 'open';
+  draft.closed_at = null;
+  world.pulls[INNOCENT]!.labels = [{ name: 'queued' }];
+  world.comments[INNOCENT] = [mergifyComment('queued')];
+  world.runs[MERGE_200]![0]!.conclusion = 'failure';
+  world.jobs[RUN_ID] = [
+    {
+      id: 7001,
+      name: 'Web',
+      status: 'completed',
+      conclusion: 'failure',
+      steps: [{ name: 'Tests', status: 'in_progress', conclusion: null }],
+    },
+  ];
+  const h = harness(world);
+  const run: Runner = (cmd, args) => {
+    if (args.includes(`repos/${REPO}/pulls/${draft.number}`)) return ok(draft);
+    if (
+      args.includes(`repos/${REPO}/pulls?state=closed`) ||
+      args.some((arg) => arg.includes('pulls?state=closed'))
+    )
+      return ok([]);
+    return h.run(cmd, args);
+  };
+  h.state.subjects[`train:q${DRAFT}`] = {
+    ...h.state.subjects[`pr:${INNOCENT}`]!,
+    state: 'red',
+    fields: { checking: [INNOCENT], head: MERGE_200 },
+  };
+  const notify = vi.fn<(role: string, message: string) => boolean>(() => true);
+  const pass = (min = 0) =>
+    requeueStackedDrafts({
+      ...h,
+      run,
+      notify,
+      now: new Date(NOW.getTime() + min * 60000),
+      write: true,
+      allowLostJobs: true,
+    });
+  let queuedAt = CREATED_AT;
+  const drop = (min = 0) => {
+    world.pulls[INNOCENT]!.labels = [{ name: 'dequeued' }];
+    const left = mergifyComment(
+      'dequeued',
+      new Date(NOW.getTime() + min * 60000 + 1000).toISOString(),
+      'MANUAL',
+    );
+    left.body = left.body.replace(CREATED_AT, queuedAt);
+    world.comments[INNOCENT]!.push(left);
+  };
+  const next = (min: number) => {
+    const previous = draft.number;
+    draft.number++;
+    draft.created_at = new Date(NOW.getTime() + min * 60000).toISOString();
+    world.pulls[INNOCENT]!.labels = [{ name: 'queued' }];
+    const status = mergifyComment('queued');
+    queuedAt = draft.created_at;
+    status.body = status.body.replace(CREATED_AT, queuedAt);
+    world.comments[INNOCENT]!.push(status);
+    world.commits[draft.number] = world.commits[previous]!;
+    const ci = world.runs[MERGE_200]![0]!;
+    ci.id++;
+    world.jobs[ci.id] = world.jobs[RUN_ID]!;
+    h.state.subjects[`train:q${draft.number}`] =
+      h.state.subjects[`train:q${previous}`]!;
+    delete h.state.subjects[`train:q${previous}`];
+  };
+  return { ...h, world, pass, drop, notify, draft, next };
+}
+
+describe('runner loss before Mergify releases a draft', () => {
+  test('resumes each recorded step once on a stacked single-member draft', () => {
+    const h = heldWorld();
+    h.pass();
+    h.pass();
+    expect(h.posts.map((p) => p.body)).toEqual(['@mergifyio dequeue']);
+    h.drop();
+    expect(h.pass(1).requeuedKeys.has(`${DRAFT}:${INNOCENT}`)).toBe(true);
+    h.pass(2);
+    expect(h.posts.map((p) => p.body)).toEqual([
+      '@mergifyio dequeue',
+      '@mergifyio requeue',
+    ]);
+    expect(h.notify).not.toHaveBeenCalled();
+  });
+  test('a receipt lost after the queue write is confirmed without a second post', () => {
+    const h = heldWorld();
+    h.pass();
+    h.drop();
+    h.pass(1);
+    const file = join(h.paths.root, 'queue-requeue.json');
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    const row = saved.requeued[`${INNOCENT}:${HEAD_200}`];
+    expect(row.held.phase).toBe('queue');
+    row.posted = false;
+    writeFileSync(file, JSON.stringify(saved));
+    h.pass(2);
+    h.next(3);
+    h.world.runs[MERGE_200]![0]!.conclusion = 'success';
+    h.pass(8);
+    expect(h.posts).toHaveLength(2);
+    expect(h.notify).not.toHaveBeenCalled();
+    expect(
+      JSON.parse(readFileSync(file, 'utf8')).requeued[`${INNOCENT}:${HEAD_200}`]
+        .held.phase,
+    ).toBe('confirmed');
+  });
+  test.each(['known flake', 'area', 'timeout'])(
+    'a prior %s reservation prevents removal',
+    (cause) => {
+      const h = heldWorld();
+      writeFileSync(
+        join(h.paths.root, 'queue-requeue.json'),
+        JSON.stringify({
+          requeued: {
+            [`${INNOCENT}:${HEAD_200}`]: {
+              draft: cause === 'known flake' ? 0 : DRAFT - 1,
+              runId: cause === 'known flake' ? 0 : RUN_ID - 1,
+              at: Date.parse(CREATED_AT) - 60000,
+              posted: true,
+              knownFlake: cause === 'known flake',
+              lost: cause === 'timeout',
+              limits: cause === 'timeout' ? ['Web'] : [],
+            },
+          },
+        }),
+      );
+      h.pass();
+      expect(h.posts).toEqual([]);
+    },
+  );
+  test('a missing dequeue receipt leaves a durable warning and no duplicate', () => {
+    const h = heldWorld();
+    h.world.failPostOn = INNOCENT;
+    h.pass();
+    delete h.world.failPostOn;
+    h.pass(1);
+    h.pass(10);
+    h.pass(11);
+    expect(h.posts).toEqual([]);
+    expect(h.notify).toHaveBeenCalledTimes(1);
+  });
+  test('an open draft released just before removal is left to Mergify', () => {
+    const h = heldWorld();
+    let reads = 0;
+    Object.defineProperty(h.draft, 'state', {
+      enumerable: true,
+      get: () => (++reads === 1 ? 'open' : 'closed'),
+    });
+    h.pass();
+    expect(reads).toBe(2);
+    expect(h.posts).toEqual([]);
+  });
+  test('the oldest retry leaves the budget after one day', () => {
+    const h = heldWorld();
+    h.pass();
+    h.drop();
+    h.pass(1);
+    h.next(3);
+    h.pass(3);
+    h.drop(3);
+    h.pass(4);
+    h.next(1442);
+    h.pass(1442);
+    expect(h.posts).toHaveLength(5);
+    expect(h.notify).not.toHaveBeenCalled();
+  });
+  test('the third runner loss on this head tells the lead once', () => {
+    const h = heldWorld();
+    h.pass();
+    h.drop();
+    h.pass(1);
+    h.next(3);
+    h.pass(3);
+    expect(h.posts).toHaveLength(3);
+    h.drop(3);
+    h.pass(4);
+    h.next(6);
+    h.pass(6);
+    h.pass(7);
+    expect(h.posts).toHaveLength(4);
+    expect(
+      h.notify.mock.calls.filter(([role]) => role === 'lead'),
+    ).toHaveLength(1);
+  });
+  test('a newer head between commands gets no admission and a warning', () => {
+    const h = heldWorld();
+    h.pass();
+    h.drop();
+    h.world.pulls[INNOCENT]!.head.sha = HEAD_100;
+    h.pass(6);
+    h.pass(7);
+    expect(h.posts).toHaveLength(1);
+    expect(h.notify).toHaveBeenCalledTimes(1);
+  });
+  test.each([
+    'test',
+    'timeout',
+    'unreadable',
+    'moved',
+    'hold',
+    'closed',
+    'unapproved',
+    'batch',
+    'released',
+    'off',
+    'no verdict',
+  ] as const)('leaves %s alone', (mode) => {
+    const h = heldWorld();
+    const pull = h.world.pulls[INNOCENT]!;
+    const jobs = h.world.jobs[RUN_ID]!;
+    switch (mode) {
+      case 'test':
+        jobs.push({
+          id: 7003,
+          name: 'Backend',
+          status: 'completed',
+          conclusion: 'failure',
+          steps: [{ name: 'Test', status: 'completed', conclusion: 'failure' }],
+        });
+        break;
+      case 'timeout':
+        jobs.push({
+          id: 7003,
+          name: 'Backend',
+          status: 'completed',
+          conclusion: 'timed_out',
+          steps: [],
+        });
+        break;
+      case 'unreadable':
+        delete h.world.jobs[RUN_ID];
+        break;
+      case 'moved':
+        pull.head.sha = HEAD_100;
+        break;
+      case 'hold':
+        pull.labels.push({ name: 'hold' });
+        break;
+      case 'closed':
+        pull.state = 'closed';
+        break;
+      case 'unapproved':
+        h.world.gateGreen[HEAD_200] = false;
+        break;
+      case 'batch':
+        h.draft.title = `merge queue: checking #${INNOCENT} + #${GUILTY} on ${BASE}`;
+        break;
+      case 'released':
+        h.draft.state = 'closed';
+        break;
+      case 'off':
+        writeFileSync(join(h.paths.root, 'mergify-landed.off'), '');
+        break;
+      case 'no verdict':
+        jobs.push({
+          id: 7003,
+          name: 'train-watch',
+          status: 'completed',
+          conclusion: 'failure',
+          steps: [],
+        });
+        break;
+    }
+    h.pass();
+    expect(h.posts).toEqual([]);
+  });
+  test('tells the owner once after an unconfirmed queue write', () => {
+    const h = heldWorld();
+    h.pass();
+    h.drop();
+    h.world.failPostOn = INNOCENT;
+    h.pass(1);
+    h.pass(8);
+    h.pass(9);
+    expect(h.posts).toHaveLength(1);
+    expect(h.notify).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('failingTests Vitest project prefix support', () => {
   test('parses Vitest lines with a workspace project prefix alongside standard lines', () => {
     const log = [
