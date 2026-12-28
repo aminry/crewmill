@@ -290,8 +290,18 @@ class Answering {
     // secret field to a probe, even for the first detection.
     while (pending.size) {
       const before = pending.size;
-      for (const q of step.questions(detected, this.all())) {
-        if (!pending.has(q.id) || q.id === 'repo' || q.secret) continue;
+      // Validators close over the answers used to build each question.
+      // Rebuild the list after every edit, including edits that hide a field.
+      for (;;) {
+        const q = step
+          .questions(detected, this.all())
+          .find(
+            (question) =>
+              pending.has(question.id) &&
+              question.id !== 'repo' &&
+              !question.secret,
+          );
+        if (!q) break;
         const value = draft[q.id]!;
         const problem = refusal(q, value);
         if (problem)

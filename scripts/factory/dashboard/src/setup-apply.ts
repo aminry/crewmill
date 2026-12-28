@@ -135,6 +135,7 @@ export class SetupApply {
   // here, never in the shared plan or the outcome returned by status().
   private readonly drafts = new Map<string, StepDraft>();
   private previewing = false;
+  private applyEpoch = 0;
 
   async preview(raw: unknown): Promise<ApiResult> {
     const run = this.options.preview;
@@ -163,13 +164,18 @@ export class SetupApply {
         body: { error: 'Expected a project repository, step and answers.' },
       };
     const draft = { step, answers: answers as StepDraft['answers'] };
+    const epoch = this.applyEpoch;
     this.previewing = true;
     try {
       const result = await run(draft);
+      // An apply may have started and finished during the child process.
+      if (epoch !== this.applyEpoch || result.code === STALE_PLAN)
+        return { status: 409, body: { error: RELOAD, reload: true } };
       if (result.code === 2) {
-        const field = /setup: question ([A-Za-z][A-Za-z0-9_.-]*):/.exec(
-          result.stderr,
-        )?.[1];
+        const field =
+          /setup: question ([A-Za-z][A-Za-z0-9_.-]*)(?: \([a-z][a-z0-9-]*\))?:/.exec(
+            result.stderr,
+          )?.[1];
         return {
           status: 422,
           body: {
@@ -179,8 +185,6 @@ export class SetupApply {
           },
         };
       }
-      if (this.running || result.code === STALE_PLAN)
-        return { status: 409, body: { error: RELOAD, reload: true } };
       const reading = readingOf(result, this.now());
       if (!reading.ok)
         return { status: 503, body: { error: 'Could not read this step.' } };
@@ -371,13 +375,14 @@ export class SetupApply {
     const running = { step, digest, device, started: nowMs };
     this.running = running;
     const draft = this.drafts.get(digest);
+    this.applyEpoch++;
     this.drafts.clear();
     this.done = this.options
       .run({
         step,
         digest,
         proof,
-        ...(draft ? { answers: draft.answers } : {}),
+        ...(draft?.step === step ? { answers: draft.answers } : {}),
       })
       .then(
         (result) => outcomeOf(result),

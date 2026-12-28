@@ -2,6 +2,8 @@
 // the setup command's approve path for that step only.
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { MAX_CHALLENGES } from '../src/answers.ts';
+import { SETUP_PLAN } from './fixtures/setup-plan.ts';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../../testing/temp-dir.ts';
 import type { LoadedOwnerKeys } from '../../passkey.ts';
@@ -13,6 +15,7 @@ import {
   outcomeOf,
   SetupApply,
   type ApplyOutcome,
+  type SetupApplyOptions,
   type ApplyRequest,
   type ApplyRunResult,
   type ShownPlan,
@@ -32,6 +35,7 @@ const loaded = (keys = [key.ownerKey]): LoadedOwnerKeys => ({
 
 function harness(
   options: {
+    preview?: NonNullable<SetupApplyOptions['preview']>;
     plan?: ShownPlan | null;
     result?: ApplyRunResult | (() => Promise<ApplyRunResult>);
   } = {},
@@ -53,6 +57,7 @@ function harness(
     origin: ORIGIN,
     repository: REPO,
     plan: () => plan,
+    ...(options.preview ? { preview: options.preview } : {}),
     run: async (request) => {
       runs.push(request);
       const result = options.result ?? {
@@ -91,6 +96,87 @@ function answer(
     ...body,
   };
 }
+
+const draft = { repository: REPO, step: 'github-settings', answers: {} };
+function previewResult(digest: string) {
+  const step = SETUP_PLAN.steps.find((item) => item.id === draft.step)!;
+  return {
+    code: 0,
+    stderr: '',
+    stdout: JSON.stringify({ ...SETUP_PLAN, steps: [{ ...step, digest }] }),
+  };
+}
+
+describe('preview and signed answers', () => {
+  test('the challenge and submit take answers only through a preview', () => {
+    const { apply, runs } = harness();
+    const body = { step: 'settings', digest: DIGEST };
+    expect(apply.issueChallenge({ ...body, answers: {} })).toMatchObject({
+      status: 400,
+      body: { error: 'Preview the answers first.' },
+    });
+    const challenge = apply.issueChallenge(body);
+    expect(apply.submit(answer(challenge.body, { answers: {} }))).toMatchObject(
+      { status: 400, body: { error: 'Preview the answers first.' } },
+    );
+    expect(runs).toHaveLength(0);
+  });
+
+  test('a preview spanning a whole apply is dropped and cannot issue a challenge', async () => {
+    let release!: (value: ReturnType<typeof previewResult>) => void;
+    const gate = new Promise<ReturnType<typeof previewResult>>((resolve) => {
+      release = resolve;
+    });
+    const { apply } = harness({ preview: () => gate });
+    const pending = apply.preview(draft);
+    expect((await apply.preview(draft)).status).toBe(409);
+    const challenge = apply.issueChallenge({
+      step: 'settings',
+      digest: DIGEST,
+    });
+    expect(apply.submit(answer(challenge.body)).status).toBe(202);
+    expect((await apply.preview(draft)).status).toBe(409);
+    await apply.settled();
+    release(previewResult(OTHER));
+    expect((await pending).status).toBe(409);
+    expect(
+      apply.issueChallenge({ step: draft.step, digest: OTHER }).status,
+    ).toBe(409);
+  });
+
+  test('the oldest draft expires at capacity and applying clears all drafts', async () => {
+    const id = (n: number) => n.toString(16).padStart(16, '0');
+    const target = (n: number) => ({ step: draft.step, digest: id(n) });
+    let count = 0;
+    const { apply } = harness({
+      preview: async () => previewResult(id(++count)),
+    });
+    for (let i = 0; i <= MAX_CHALLENGES; i++)
+      expect((await apply.preview(draft)).status).toBe(200);
+    expect(apply.issueChallenge(target(1)).status).toBe(409);
+    expect(apply.issueChallenge(target(2)).status).toBe(200);
+    const latest = target(MAX_CHALLENGES + 1);
+    const challenge = apply.issueChallenge(latest);
+    expect(apply.submit(answer(challenge.body, latest)).status).toBe(202);
+    await apply.settled();
+    expect(apply.issueChallenge(target(2)).status).toBe(409);
+    expect(apply.issueChallenge(latest).status).toBe(409);
+  });
+
+  test('a validation error with a step names the field', async () => {
+    const { apply } = harness({
+      preview: async () => ({
+        code: 2,
+        stdout: '',
+        stderr: 'setup: question runtime.kind (runtime): invalid',
+      }),
+    });
+    expect(await apply.preview(draft)).toMatchObject({
+      status: 422,
+      body: { field: 'runtime.kind' },
+    });
+  });
+});
 
 describe('Apply with the owner passkey', () => {
   test('a valid passkey on the current digest runs the approve path for that step only', async () => {
