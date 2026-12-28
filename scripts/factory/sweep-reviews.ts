@@ -134,12 +134,12 @@ export function sweepReviews(
     const row = byFolder.get(name);
     if (!row) return 'unavailable';
     if (!retired(row)) return 'live';
+    if (row.ended === 'agent-lost') return 'unavailable';
     if (
       row.verdict &&
       ['APPROVE', 'CHANGES', 'WITHDRAWN'].includes(row.verdict.word)
     )
       return 'verified';
-    if (row.ended === 'agent-lost') return 'unavailable';
     if (!row.agent) return 'ordinary';
     const later = latest.get(pullKey(row));
     if (

@@ -1,3 +1,5 @@
+import { REVIEW_FOLDER } from './runtime/runtime.ts';
+import { inspectReview, type ReviewClone } from './runner-review.ts';
 import { reservedSession, markedSession } from './scratch-root.ts';
 import {
   containerPolicy,
@@ -32,9 +34,11 @@ export interface FolderReading {
   newest: number;
   keep?: string;
   reserved?: boolean;
+  notes?: boolean;
+  clones?: ReviewClone[];
 }
 export type Removal =
-  | { path: string; newest: number; reserved?: boolean }
+  | Omit<FolderReading, 'keep'>
   | {
       path: string;
       repository: string;
@@ -272,9 +276,19 @@ export function inspectFolders(
     if (open(path)) return hold('a process has it open');
     if (names(ps.stdout, basename(path)))
       return hold('a running command names it');
-    // Keep the existing nested checkout check even for a session whose
-    // supervisor is between turns and therefore absent from the process list.
-    const tree = walk({ lstat: lstatSync }, scratch, path, Infinity);
+    const review = REVIEW_FOLDER.test(basename(path));
+    const clones: ReviewClone[] = [];
+    const until = Date.now() + 15000;
+    const tree = walk(
+      { lstat: lstatSync },
+      scratch,
+      path,
+      Infinity,
+      review ? (dir) => inspectReview(home, dir, clones, until) : undefined,
+      review,
+      review ? until : Infinity,
+      review,
+    );
     if ('keep' in tree) return hold(tree.keep);
     // The installation has the session history. A runner cannot release a
     // marker with missing or inconsistent ownership information by itself.
@@ -283,7 +297,13 @@ export function inspectFolders(
         return hold('reserved for a session');
       return { path, newest: tree.newest, reserved: true };
     }
-    return { path, newest: tree.newest };
+    return {
+      path,
+      newest: tree.newest,
+      ...(clones.length
+        ? { clones, ...('loose' in tree ? { notes: true } : {}) }
+        : {}),
+    };
   }
   function folders(dir: string) {
     return existsSync(dir)
@@ -322,6 +342,8 @@ export function removeFolder(
       !entry ||
       entry.keep ||
       entry.newest !== item.newest ||
+      !!entry.notes !== !!item.notes ||
+      JSON.stringify(entry.clones) !== JSON.stringify(item.clones) ||
       !!entry.reserved !== !!item.reserved
     )
       throw Error('scratch changed or in use');

@@ -442,6 +442,9 @@ export function handler(
     // version so they cannot execute an unchecked worktree removal.
     if (r.op === 'remove' && 'repository' in r.item) {
       if (r.version !== 2) throw Error('worktree removal requires version 2');
+    } else if (r.op === 'remove' && 'clones' in r.item && r.item.clones) {
+      if (r.version !== 3)
+        throw Error('review clone removal requires version 3');
     } else if (r.version !== 1) throw Error('runner requires version 1');
     const { blocks, bavail } = statfsSync(home);
     const usedPct = 100 * (1 - bavail / blocks);

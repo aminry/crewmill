@@ -2376,3 +2376,99 @@ test('archiving and the two retained sweep passes use the installation runner fo
   ).toBeGreaterThanOrEqual(3);
   expect(existsSync(held.cwd)).toBe(false);
 });
+
+test('runner review clones require clean isolated reads, upstream proof and a matching final reading', () => {
+  const f = runnerFixture();
+  const id = randomUUID();
+  const folder = join(f.runner, 'scratch', 'review-' + id);
+  const code = join(folder, 'code');
+  mkdirSync(folder, { recursive: true });
+  git(f.repo, 'clone', '-q', '--no-local', f.repo, code);
+  git(
+    code,
+    'remote',
+    'set-url',
+    'origin',
+    'https://github.com/' + PRODUCT_REPO + '.git',
+  );
+  const published = git(code, 'rev-parse', 'HEAD');
+  const trap = join(f.base, 'executed');
+  git(code, 'config', 'core.fsmonitor', 'touch ' + trap);
+  git(code, 'config', 'filter.test.clean', 'touch ' + trap);
+  writeFileSync(join(code, '.git', 'info', 'attributes'), '* filter=test\n');
+  const read = () =>
+    inspectFolders(f.runner, [], () => ({
+      code: 0,
+      stdout: 'n' + process.cwd() + '\n',
+      stderr: '',
+    })).scratch[0]!;
+  writeFileSync(join(code, '.git', 'index.lock'), '');
+  expect(read().keep).toContain('unfinished');
+  rmSync(join(code, '.git', 'index.lock'));
+  const clean = read();
+  expect(clean.clones?.[0]?.head, clean.keep).toBe(published);
+  expect(existsSync(trap)).toBe(false);
+  git(code, 'config', '--unset', 'core.fsmonitor');
+  git(code, 'config', '--unset', 'filter.test.clean');
+  writeFileSync(join(code, 'new'), 'new');
+  expect(read().keep).toContain('unsaved');
+  rmSync(join(code, 'new'));
+  writeFileSync(join(code, 'README.md'), 'modified');
+  expect(read().keep).toContain('unsaved');
+  git(code, 'stash', 'push', '-q');
+  expect(read().keep).toContain('stash');
+  git(code, 'stash', 'drop', '-q');
+  git(code, 'commit', '--allow-empty', '-qm', 'local');
+  const current = read();
+  expect(current.clones?.[0]?.head).not.toBe(published);
+  expect(() =>
+    removeFolder(f.runner, { ...clean, newest: current.newest }, [], () => ({
+      code: 0,
+      stdout: 'n' + process.cwd() + '\n',
+      stderr: '',
+    })),
+  ).toThrow('scratch changed');
+  writeFileSync(
+    join(f.install, 'review-sessions.json'),
+    JSON.stringify([
+      {
+        id,
+        repo: PRODUCT_REPO,
+        number: 1,
+        reviewer: 'g5',
+        proofPlan: false,
+        head: published,
+        status: 'finished',
+        requestedAt: new Date().toISOString(),
+        attempts: 1,
+        archivedAt: new Date().toISOString(),
+        verdict: { word: 'APPROVE', id: 1 },
+      },
+    ]),
+  );
+  const quota = { remaining: 5000, limit: 5000 };
+  const program = join(f.base, 'program');
+  mkdirSync(join(program, HANDOVER_DIR), { recursive: true });
+  const pass = () =>
+    f.pass({
+      program,
+      runtime: f.runtime,
+      run: (cmd, args, opts) => {
+        if (cmd !== 'gh') return f.deps().run(cmd, args, opts);
+        const reply = args.includes('rate_limit')
+          ? { resources: { core: quota, graphql: quota } }
+          : { data: { r0: { object: { oid: published } } } };
+        return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+      },
+    });
+  pass();
+  expect(f.logs.join('\n')).toContain('unpublished or unconfirmed');
+  expect(existsSync(folder)).toBe(true);
+  git(code, 'reset', '--hard', published);
+  expect(read().clones?.[0]?.commits).toContain(current.clones![0]!.head);
+  git(code, 'reflog', 'expire', '--expire=now', '--all');
+  pass();
+  expect(existsSync(folder)).toBe(true);
+  pass();
+  expect(existsSync(folder), f.logs.join('\n')).toBe(false);
+});

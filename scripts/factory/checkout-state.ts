@@ -1,0 +1,53 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { validRepository } from './scratch-git.ts';
+
+export function githubRepo(url: string) {
+  const match =
+    /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(
+      url,
+    );
+  return match && validRepository(match[1]!)
+    ? match[1]!.toLowerCase()
+    : undefined;
+}
+
+export function metadataProblem(metadata: string) {
+  for (const path of [
+    'worktrees',
+    'modules',
+    'rebase-apply',
+    'rebase-merge',
+    'MERGE_HEAD',
+    'CHERRY_PICK_HEAD',
+    'REVERT_HEAD',
+    'index.lock',
+    'BISECT_LOG',
+    'sequencer',
+    'refs/bisect',
+    'info/grafts',
+    'objects/info/alternates',
+  ])
+    if (existsSync(join(metadata, path)))
+      return 'linked worktree or unfinished git operation';
+}
+
+export function checkoutChanges(git: (...args: string[]) => string) {
+  if (
+    git('for-each-ref', 'refs/stash', 'refs/replace') ||
+    git('worktree', 'list', '--porcelain', '-z').split('worktree ').length !==
+      2 ||
+    git('ls-files', '-v', '-z')
+      .split('\0')
+      .some((line) => line && !line.startsWith('H ')) ||
+    git(
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--untracked-files=all',
+      '--ignored',
+      '--ignore-submodules=none',
+    )
+  )
+    return 'checkout has unsaved files, stash or uncertain state';
+}
