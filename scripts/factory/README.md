@@ -132,6 +132,7 @@ crewmill project each -- <command>...
 crewmill queue <pr> [--reason <text>]  (post a standalone Mergify command)
 crewmill recycle [--dry]          replace a handed-over standing seat; run the builder slots' tasks (FACTORY_RECYCLE=off|dry|on)
 crewmill refresh-workflows --write
+crewmill release-builder <session-id> --reason <text> [--accept-loss]  the lead only: release an idle builder on an unreachable host
 crewmill release-freeze off
 crewmill requeue <pr> [--reason <text>]  (post a standalone Mergify command)
 crewmill reset-end <gate>-<recipe> --reason <why>   (the lead only: end an unfinished reset as failed)
@@ -571,6 +572,16 @@ A delta whose diff could not be read keeps the whole PR's tier.
 - `crewmill review-tier replay <first UTC day> <last UTC day> [--write <file>]` runs the rules over the PRs merged into main in those days, from the product checkout's history and one `gh pr list` read, and prints the shares.
   `test/fixtures/review-tier-replay.json` holds the facts (not code) of the 584 PRs merged 2026-12-07 to 2026-12-16, so `review-tier.test.ts` checks the shares against the 58% deep, 14% standard and 27% light of #4878 within three points.
   A change to what counts as an assertion, a skip or a limit line needs the replay run again and the fixture rewritten; a change to a threshold or to how the facts combine only needs the test's shares checked.
+
+Set `review.largePullRequest: { lines: 600, exclude: [vendor, src/schema.ts] }` in the project file to enable size notices for open product pull requests, including drafts.
+The check watcher tells the builder and lead when additions plus deletions reach the limit, then again when the count doubles since their last notice.
+The builder gets a request to propose a split or explain why the change belongs together.
+The notice is advisory.
+The review tier collector uses the same GitHub pull request file list for the current head, so merging the base adds no unrelated lines.
+It reports test lines separately and ranks the three largest non-test files.
+It skips lockfiles, files under `generated` and `__generated__`, names containing `.generated.`, and the listed repository-relative files and directories.
+Use `exclude` for other generated paths.
+GitHub lists at most 3,000 files per pull request.
 
 Bump `REVIEW_TIER_RULE` in `collectors/review-tier.ts` when a rule changes, so each open head is read again once.
 The cache is also keyed by the review policy, so a change to it, `declarationPaths` included, reads each open head again once with no bump.
@@ -1679,6 +1690,22 @@ Why these numbers:
   At the 512 MiB cap this allows 8,192 polls with room for a slow tick, even if the host gains turns, and a runner sending one byte a tick still times out.
 - A runner answers a SIGKILL'd turn ended at its next poll, a second later; a minute leaves room for a slow link without holding the session for long.
 
+### Releasing an idle builder
+
+Recycle checks idle remote builders and tells the lead once per outage after two hours without an answer, immediately for a host removed from settings.
+The seat stays occupied until the runner answers or the lead runs `crewmill release-builder <session-id> --reason "<reason>"`.
+The lead sees whether settings dropped the host, the relay has no SSH master, SSH lost its connection, a call timed out or the runner daemon failed to answer over a live connection.
+A timed-out call or a reachable host with a failed daemon blocks release even with loss acceptance.
+The lead receives a diagnostic after two hours of failed calls.
+A subsequent loss of SSH starts its own two-hour wait and sends a separate release notice when the wait expires.
+Removing the host from settings sends that release notice immediately.
+The command checks the runner again, reports the checkout and pushed head, compares the checkout against the recorded task branch and requires `--accept-loss` if the last observed checkout was dirty, ahead of the pushed branch or unknown.
+A checkout on the repository base or a different branch cannot prove that the builder pushed its work.
+Recovery only uses the assigned task branch.
+The archived record keeps the reason and fences the old session even if the runner comes back.
+The installation preserves the old checkout on that host.
+A replacement can fetch the pushed branch on a different runner.
+
 ### The relay (`relay/`)
 
 A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay clients, which send each request back to the installation's relay, which runs it there for the session and returns its output and exit code ([the remote runtime plan](../../docs/plans/remote-runtime.md#commands-gh-and-git-the-relay)).
@@ -2179,6 +2206,11 @@ An ask the pass recorded but never finished (it stopped mid-ask) is settled by t
 Build step 3 routes a fix that waits on its owner to a seat, with a deadline (rule 3), on a ready pull request or a draft of a builder's branch.
 The fix is a `CHANGES` verdict on the head, or rule 1's stale head: a Self-check complete but for a `Head:` line that names another head whose change since is more than base merges, which the factory may not replace.
 A live builder owner has 30 minutes from the verdict (15 for a priority pull request), or 10 minutes from the `review-self-check` line for a stale head, then gets `pr-deadline` with a time another 30 (or 15) minutes on.
+Build step 3 also routes a draft with failed checks and a ready pull request dropped from the queue for a fix on its current head.
+For either failure it uses the draft-red limit (60 minutes, 20 for priority) before warning an idle builder, then the same time to fix it.
+A running turn, a hold, a recorded decision, a new head or a rerun cancels the warning.
+The pass checks the current head again before a transfer, leaving failures on a red base and known flaky failures with their existing handlers.
+A gone builder's failed draft goes straight to recovery.
 When that time passes with no push and a builder seat with no session (first or second) can take the linked issue, the factory hands the fix over: it tells the owner session at once to stop pushing to the branch, then records a recovery marked `handoff` and `takeover` from that exact owner, which releases the owner's claim on the issue.
 Such a seat counts as free only when the task runner could start it now, by the one check both share (`start-room.ts`): no cap reached with the sessions Paseo lists now, the owner included (the builder cap, the project's, the installation's with the room it keeps for reviews; the second-session limit never applies, since the seat has no session), and a valid issue number.
 Both the wave list and main health's pause let a takeover through as work already under way.
@@ -2220,7 +2252,7 @@ No action is left:
 
 The line names the state, its age in minutes and what was tried, as `<kind>:<result>` with a count past one (`ask:error(2),ask:lost`).
 A pull request a recorded decision or lead hand-off holds is not reported, a new head starts the clock again, and a `hold` label is the `held` state, which has no limit.
-A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', a `CHANGES` fix (`changes`) and a stale `Head:` line are build step 3's, which tells the lead itself (`pr-unrouted`) when no seat takes one, and the pass has no action on `draft-red` but reading its checks again.
+A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', a `CHANGES` fix (`changes`) and a stale `Head:` line are build step 3's, which tells the lead itself (`pr-unrouted`) when no seat takes one, and build step 3 also routes `draft-red` when a builder can fix it.
 Step 3's deadline, hand-off or `pr-unrouted` line on a head holds no other state's report, and a stale `Head:` line on a branch step 3 does not route (one no builder slot names) is reported as any other gap.
 
 #### Measuring the mover
@@ -2583,13 +2615,17 @@ The builder's own `blocked` answer reaches the desk at once.
 The desk reads the handover for the builder's reason.
 The check-in leaves the session running.
 
-At eight hours of active work the recycle job sends a task session one request to save its current state, branch, head and next step, then end its turn.
+Recycle warns a builder once at 7 hours 30 minutes of active work and once at 23 hours in all, skipping warnings while a pull request waits in the merge queue or the task has landed.
+At the limit it asks the builder to commit and push first, update the handover with the next step and end the turn.
 Active work is the time the session runs turns: each recycle pass that finds it running adds the time since the previous pass, at most 15 minutes, to its count in `task-costs.json` (`active`), and time it spends idle or unloaded while its pull request waits for checks or a verdict does not count.
 A session listed for 24 hours in all is stopped the same way whatever its active time.
 The three-hour check-in, the eight-hour floor and the 24-hour ceiling measure wall-clock time from session creation, including idle time spent waiting for review or a merge queue, so no session is stopped before eight hours in all.
 On a later tick, recycle archives the session as soon as it is idle or unloaded, or interrupts and archives it once the ten-minute grace period has elapsed.
 An unloaded session stays unloaded during the grace period.
 The job releases the archived session's claim.
+After grace it records the branch, HEAD, cleanliness and whether the matching origin tracking branch contains HEAD, and passes that snapshot to the next session or the desk.
+It keeps the workspace even when the worktree is dirty, unpublished or unreadable.
+The job never commits or pushes builder work.
 The pull request, queue position, and workspace stay available for a continuation from the handover.
 
 When the archived session's issue is still open and unclaimed and has an open pull request on a branch of the slot (`<slot>/...`), the task is resumed.
@@ -2603,13 +2639,12 @@ On the next tick with the slot empty, the job opens a workspace on the stopped s
 The prompt names the saved copy of the handover in the factory home's `task-handovers/` directory, and tells the session to run `crewmill-task adopt pr:<n>` first, which moves the pull request's owner marker and the issue's claim to it, so review verdicts and queue notices reach it.
 The fresh session's eight hours of active work count from its own start.
 The stop record keeps `resumedAt` and `resumedBy`.
-A stop is resumed only within 48 hours of its archive, and only once per issue.
+A stop is eligible for 48 hours after archive.
+Each issue gets up to `task.maxResumes` fresh sessions (default 2, range 0 to 5), counting hard stops and sessions left behind together.
 The desk hears nothing of a resumed stop.
 If the fresh session has not started two hours after the archive, or its worktree is gone or outside the reviewed roots, the desk gets the notice below as for any other stop, with the reason.
 
-Otherwise, and when a resumed task reaches its second hard stop, the job sends the desk one `BLOCKED` notice with the elapsed time and the last status line of its current handover.
-A second hard stop says so and is never resumed again.
-The two kinds of stop count together: a task resumed once after either is not resumed after another, and the notice for a session left behind says that it closed holding no claim and names the pull request it left open.
+When the limit is reached, or a resumed session has no new commit since the previous stop or progress cannot be verified, the job sends the desk one `BLOCKED` notice with the reason, elapsed time and last status line of the current handover.
 The notice points to a private copy of the current handover in the factory home's `task-handovers/` directory when one was available.
 The ordinary archive rules above still apply before the hard stop, and a factory landing keeps its revert window.
 Dry mode reports the hard-stop actions without sending messages, archiving or releasing claims.
@@ -2788,8 +2823,9 @@ On an installation set to `standalone`, the same job runs a pass of its own (`wo
 It cleans up what archiving a session left: a worktree kept with uncommitted changes, a hard-stopped task's worktree archived with `keepWorkspace` that no session took over, and a record whose folder is gone.
 A worktree record is judged together with the local records inside its folder (a replacement's, or a resumed task's), as the runtime settles them together; any other local record is judged alone, and only its record is archived, never its folder.
 A group is kept while any live session works in it, by its record or from a folder inside the worktree (a successor that took the task over), while a turn of its sessions is still stopping, when one of its sessions is the lead's or on the roster or labelled `purpose=owner-brainstorm`, and for 48 hours after the newest of its records' creation and its sessions' activity and archive, the window in which a hard-stopped task is resumed in its worktree.
+A standalone workspace kept at archive stays after the 48-hour wait if the sweep cannot verify its HEAD on an origin tracking branch.
 A worktree goes only when it is in the runtime's `worktrees/` folder, this user's own real folder, registered in its repository, not locked or prunable, open in no process, clean (`git status --porcelain=v1 --untracked-files=all`) and unchanged for 48 hours in it and its gitdir.
-It is removed by the runtime's own archive: its sessions drop `keepWorkspace`, the last one archived settles the workspace as its own archive would have (`git worktree remove`, never `--force`), and every session record of the group's workspaces has its `workspaceKept` cleared; the branch keeps its commits, so a worktree whose changes are committed is removed whether or not they were pushed.
+It is removed by the runtime's own archive: its sessions drop `keepWorkspace`, the last one archived settles the workspace as its own archive would have (`git worktree remove`, never `--force`), and every session record of the group's workspaces has its `workspaceKept` cleared.
 A record whose folder is gone is archived the same way, after git forgets the worktree (`git worktree prune`).
 The first pass is dry, a later armed pass acts only on a group listed by the previous pass with the same fingerprint (its records, its sessions' states, and the worktree's `HEAD`, branch and newest change) after gathering every record again, a listed group used again before arming holds the sweep until a person removes `workspace-sweep-standalone.json`, and an unreadable record, roster, worktree list or `lsof` refuses the pass, as on Paseo.
 

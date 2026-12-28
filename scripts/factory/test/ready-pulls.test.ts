@@ -3,7 +3,7 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, test } from 'vitest';
-import { draftChecksGreen } from '../pr-check-notices.ts';
+import { draftChecksGreen, currentDraftNotice } from '../pr-check-notices.ts';
 import { PRODUCT } from '../project.ts';
 import { readyPulls } from '../ready-pulls.ts';
 import type { Runner } from '../runner.ts';
@@ -54,6 +54,16 @@ function draftRun(conclusion: string, number = 5) {
     jobs: [{ name: 'Draft checks', status: 'completed', conclusion }],
   };
 }
+
+test('a fresh red distinguishes an incomplete listing and keeps the actual workflow conclusion', () => {
+  draftRun('timed_out');
+  expect(currentDraftNotice(run, pull)).toMatchObject({
+    complete: true,
+    workflow: { id: 7, conclusion: 'timed_out' },
+  });
+  Object.assign(answers['/actions/workflows/']!, { total_count: 11 });
+  expect(currentDraftNotice(run, pull)?.complete).toBe(false);
+});
 
 const record = (entry: Record<string, unknown>) =>
   writeFileSync(file, JSON.stringify({ [`${PRODUCT.repo}#5`]: entry }));

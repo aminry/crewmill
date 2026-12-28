@@ -1096,6 +1096,162 @@ describe('actionable notices for an ownerless pull request', () => {
     expect(readRecovery({ ...recovery, handoff: undefined })).toBeUndefined();
   });
 
+  test.each(['comments', 'queue receipt'])(
+    'unreadable %s during mover recovery keeps the claim for retry',
+    (source) => {
+      const t = setup({ ownerStatus: 'closed' });
+      Object.assign(t.pull, { draft: false });
+      let unreadable = true;
+      const run: Runner = (command, args, options) =>
+        unreadable &&
+        source === 'comments' &&
+        args.some((arg) => arg.includes(`issues/${PR}/comments`))
+          ? { code: 1, stdout: '', stderr: 'read failed' }
+          : t.run(command, args, options);
+      const file = join(t.paths.root, 'queue-commands.json');
+      if (source === 'queue receipt') writeFileSync(file, '{bad');
+      const retry = () =>
+        recoverPull(
+          t.paths,
+          run,
+          () => new Date(NOW),
+          () => true,
+        )({
+          repo: PRODUCT.repo,
+          number: PR,
+          head: HEAD,
+          notice: { kind: 'dequeue' },
+          moverDequeue: true,
+        });
+      expect(retry()).toBe(false);
+      expect(
+        current(t.paths).subjects[`issue:${ISSUE}`]!.fields.claimed_by,
+      ).toBe(CLAIM);
+      unreadable = false;
+      if (source === 'queue receipt') writeFileSync(file, '[]');
+      expect(retry()).toBe(true);
+      expect(
+        current(t.paths).subjects[`issue:${ISSUE}`]!.fields.claimed_by,
+      ).toBeUndefined();
+    },
+  );
+
+  test('only the mover can wait out the announcement window, without a live-owner exemption', () => {
+    const t = setup({ ownerStatus: 'closed' });
+    Object.assign(t.pull, { draft: false });
+    const call = (mover: boolean) =>
+      recoverPull(
+        t.paths,
+        t.run,
+        () => new Date(Date.parse(NOW) + 3 * 3600000),
+        () => true,
+      )({
+        repo: PRODUCT.repo,
+        number: PR,
+        head: HEAD,
+        notice: { kind: 'dequeue' },
+        ...(mover ? { moverDequeue: true as const } : {}),
+      });
+    expect(call(false)).toBeNull();
+    expect(call(true)).toBe(true);
+    const recovery = readRecovery(
+      current(t.paths).subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
+    );
+    expect(recovery?.notice.kind).toBe('dequeue');
+    expect(recovery?.handoff).toBeUndefined();
+    expect(recovery?.takeover).toBeUndefined();
+  });
+
+  test('a mover verifies the current queue entry again instead of trusting a receipt flag', () => {
+    const t = setup({ ownerStatus: 'closed' });
+    Object.assign(t.pull, { draft: false });
+    const target = {
+      repo: PRODUCT.repo,
+      number: PR,
+      head: HEAD,
+      notice: { kind: 'dequeue' as const },
+      moverDequeue: true as const,
+    };
+    const book = join(t.paths.root, 'factory-merge.json');
+    const receipt = (head: string, adopted = false) =>
+      writeFileSync(
+        book,
+        JSON.stringify({
+          queue: {
+            [PRODUCT.repo]: {
+              [PR]: {
+                head,
+                at: '2026-12-20T05:01:00Z',
+                adopted,
+                dequeued: { at: NOW, reason: 'Failed checks' },
+              },
+            },
+          },
+        }),
+      );
+    const call = () =>
+      recoverPull(
+        t.paths,
+        t.run,
+        () => new Date(NOW),
+        () => true,
+      )(target);
+    // No collector proof on the replacement head.
+    appendLines(t.paths, [
+      JSON.stringify({
+        v: 1,
+        ts: NOW,
+        op: 'set',
+        subject: `pr:${PR}`,
+        by: 'collector:github',
+        sha: 'c'.repeat(40),
+        fields: { labels: [] },
+      }),
+    ]);
+    receipt(HEAD, true);
+    expect(call()).toBeNull();
+    receipt('b'.repeat(40));
+    expect(call()).toBeNull();
+    expect(current(t.paths).subjects[`issue:${ISSUE}`]!.fields.claimed_by).toBe(
+      CLAIM,
+    );
+  });
+
+  test('a mover drop must still be ready and dequeued at the recovery read', () => {
+    const t = setup({ ownerStatus: 'idle' });
+    const target = {
+      repo: PRODUCT.repo,
+      number: PR,
+      head: HEAD,
+      notice: { kind: 'dequeue' as const },
+      moverDequeue: true as const,
+      handoff: true as const,
+      takeover: { owner: OWNER },
+    };
+    Object.assign(t.pull, { draft: true });
+    expect(t.recover(target)).toBeNull();
+    Object.assign(t.pull, { draft: false, labels: [] });
+    expect(t.recover(target)).toBeNull();
+    Object.assign(t.pull, { labels: [{ name: 'dequeued' }] });
+    expect(t.recover(target)).toBe(true);
+  });
+
+  test('a gone builder leaves its red draft to the next seat only while it is a draft', () => {
+    const t = setup({ ownerStatus: 'closed' });
+    Object.assign(t.pull, { draft: true, labels: [] });
+    expect(t.notice({ kind: 'draft-red' })).toBe(true);
+    const state = current(t.paths);
+    const recovery = readRecovery(
+      state.subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
+    )!;
+    expect(recoveryMessage(recovery)).toContain('Draft checks failed');
+    const start = () =>
+      recoveryStartable(state, String(ISSUE), recovery, t.run, new Date(NOW));
+    expect(start()).toBe('ready');
+    Object.assign(t.pull, { draft: false });
+    expect(start()).toBe('stale');
+  });
+
   test('a stale Self-check head is a recovery of its own, and its message names the head it states', () => {
     const t = setup({ ownerStatus: 'closed' });
     const stated = 'b'.repeat(40);

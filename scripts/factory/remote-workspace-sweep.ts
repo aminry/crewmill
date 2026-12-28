@@ -62,6 +62,7 @@ export function remoteCandidates(
             (one) =>
               hostOf(one) !== LOCAL_HOST &&
               (one.status !== 'archived' ||
+                !!one.released ||
                 sessions.activeTurn(one) !== undefined),
           );
         return (path: string) =>

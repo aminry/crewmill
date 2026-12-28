@@ -25,6 +25,7 @@ export type RecoveryNotice =
       foldIns?: true;
     }
   | { kind: 'checks-missing' | 'checks-not-requested' }
+  | { kind: 'draft-red' }
   | { kind: 'conflict' }
   /**
    * A draft's Self-check names another head than this one, and the change
@@ -120,6 +121,8 @@ export function recoveryMessage(recovery: PullRecovery): string {
     case 'checks-missing':
     case 'checks-not-requested':
       return `Checks were ${notice.kind === 'checks-missing' ? 'missing after a request' : 'never requested'} on ${url} at ${head}. Check the current runs and use crewmill-task request-checks pr:${number} if still needed.`;
+    case 'draft-red':
+      return `Draft checks failed on ${url} at ${head}. Inspect the failed jobs, fix the failure and push.`;
     case 'conflict':
       return `${url} was approved at ${head} and now conflicts with ${PRODUCT.base}. Merge ${PRODUCT.base} into its branch, resolve the conflicts without other changes, push, then ask the re-review the review gates need with crewmill review '${repo}#${number}' --head <your new head>; the factory queues it once approved.`;
     case 'self-check':
@@ -155,6 +158,7 @@ export function readRecovery(value: unknown): PullRecovery | undefined {
       (notice.foldIns === undefined || notice.foldIns === true)) ||
     ((notice?.kind === 'checks-missing' ||
       notice?.kind === 'checks-not-requested' ||
+      notice?.kind === 'draft-red' ||
       notice?.kind === 'conflict') &&
       Object.keys(notice).length === 1) ||
     (notice?.kind === 'self-check' &&

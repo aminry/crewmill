@@ -1146,7 +1146,7 @@ export function statusLines(input: StatusInput): string[] {
     for (const session of details) {
       if (typeof session?.id === 'string' && typeof session.status === 'string')
         sessionsByHost.push(
-          `${agent.id} ${session.id} (${session.status}) on ${typeof session.host === 'string' ? session.host : 'local'}`,
+          `${agent.id} ${session.id} (${session.status}${session.unreachable ? ', held by unreachable host' : ''}) on ${typeof session.host === 'string' ? session.host : 'local'}`,
         );
     }
   }

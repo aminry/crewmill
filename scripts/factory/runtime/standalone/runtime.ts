@@ -3,6 +3,7 @@
 // side writes session records, workspaces and inbox messages in the
 // installation home, and the supervisor (supervisor.ts, the `agents` launchd
 // agent) runs the turns, with one adapter per provider CLI (adapters.ts).
+import { builderRelease } from './builder-release.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
@@ -105,6 +106,12 @@ function sessionView(
     ...(record.title ? { name: record.title } : {}),
     provider: providerName(record),
     cost: record.costUsd,
+    ...(record.contact?.unreachable &&
+    status === 'idle' &&
+    record.contact.turns === record.turns
+      ? { unreachable: true }
+      : {}),
+    ...(record.released ? { released: record.released } : {}),
     status,
     cwd: record.cwd,
     workspaceId: record.workspaceId ?? null,
@@ -388,6 +395,15 @@ export function createStandaloneRuntime(
   return {
     kind: 'standalone',
 
+    ...builderRelease({
+      sessions,
+      workspaces,
+      statusOf,
+      now,
+      home: options.home,
+      remoteCall: options.remoteCall,
+      env,
+    }),
     remoteWork,
     paths(host: string): HostPaths {
       if (host === LOCAL_HOST) return LOCAL_PATHS;
@@ -577,6 +593,7 @@ export function createStandaloneRuntime(
       archiveOptions: { force?: boolean; keepWorkspace?: boolean } = {},
     ): void {
       const record = session(id);
+      if (record.released) return;
       // Guard task sessions as well as a replacement carrying a team
       // label while its claim is being transferred. The workspace sweeper
       // archives its own bookkeeping records without a builder turn.

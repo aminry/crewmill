@@ -755,6 +755,7 @@ export interface SlotPrompt {
   adoptPull?: string;
   /** For `hard-stop`: the stopped session closed holding no claim and was archived, not stopped at its eight-hour limit. */
   leftBehind?: boolean;
+  stopSummary?: string;
   /** For a fresh session: an open pull request that names the issue and no live session owns, `pr:N` (the product's) or `factory-pr:N`; the session adopts it. */
   unownedPull?: string;
   /** An open pull request that names the issue and a session of another builder role owns, `pr:N` (issue 505): the session adopts it, or asks the lead to hand it over, instead of opening a second. */
@@ -891,7 +892,7 @@ export function slotPrompt(options: SlotPrompt): string {
     requestChecks +
     "Before you ask for a final review, run `crewmill review '<owner/repo>#<pr>' --checklist`, check your diff against every item and record the result in the pull request body. Then ask once with `crewmill review '<owner/repo>#<pr>' --head <sha>`, which asks every gate the change needs, and wait for each of them to answer before you push a fix.";
   const resources =
-    "Work to the issue's completion criteria and take the time to finish properly. There is no token limit to plan around. The factory checks in after three hours with your elapsed time. At eight hours it asks for a final handover and stops the session after a short grace period.";
+    "Work to the issue's completion criteria and take the time to finish properly. There is no token limit to plan around. The factory checks in after three hours with your elapsed time. After seven and a half hours of active work or 23 hours in all, save your work. At eight active hours or 24 hours in all, push first, then finish your handover within ten minutes.";
   const wait =
     'After pushing, wait for the factory notice with the check result for your current head, including while the PR is a draft. Do not poll GitHub or ask the lead for the result. ' +
     'Once your pull request is approved and green, take your own landing step as the rules say (mark a draft ready; queue it where its repository has a merge queue), then end your turn and wait for the message that comes to you (the landing, a queue failure, or why GitHub refused the merge): do not watch logs, poll GitHub or check the merge yourself.';
@@ -984,9 +985,9 @@ export function slotPrompt(options: SlotPrompt): string {
     readHandover,
     ...(predecessor === 'hard-stop'
       ? [
-          options.leftBehind
-            ? "This is the task's second session, and the factory resumes a task only once: if this session also ends with the pull request open and no claim (closing without its claim, or at the eight-hour stop), the lead is told and the task is not resumed again. Keep your claim until the pull request lands, or hand the task back."
-            : "This is the task's second session, and the factory resumes a task only once: if this session also reaches the eight-hour stop, the lead is told and the task is not resumed again. Count your time from now, and finish or hand the task back before then.",
+          options.stopSummary ??
+            'Check the previous session’s worktree before continuing.',
+          'Keep your claim until the pull request lands, or hand the task back. Commit and push progress before the next stop. A resume without a new commit goes to the lead.',
         ]
       : []),
     keep,
@@ -1076,6 +1077,13 @@ export interface BackstopPool {
   orgUnreadable?: true;
 }
 
+export interface StopWork {
+  branch?: string;
+  head?: string;
+  clean?: boolean;
+  pushed?: boolean;
+}
+
 export interface TaskHardStop extends TaskBackstop {
   /**
    * `left`: the session closed holding no claim and recycle archived it with
@@ -1094,6 +1102,8 @@ export interface TaskHardStop extends TaskBackstop {
   resumedBy?: string;
   /** Why the task is not resumed (the worktree is gone, say); the desk is told. */
   resumeSkipped?: string;
+  work?: StopWork;
+  resumes?: number;
 }
 
 export interface TaskDigestItem {
@@ -1126,6 +1136,8 @@ export interface CostBook {
 export interface TaskActive {
   ms: number;
   seenAt: string;
+  activeWarnedAt?: string;
+  wallWarnedAt?: string;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -1237,6 +1249,18 @@ export function parseCostBook(body: unknown): CostBook | null {
         (notice.kind === 'left') !== (notice.pull !== undefined) ||
         (notice.clearedAt !== undefined &&
           (notice.kind !== 'left' || !time(notice.clearedAt))) ||
+        (notice.resumes !== undefined && !count(notice.resumes)) ||
+        (notice.work !== undefined &&
+          (!isRecord(notice.work) ||
+            (notice.work.head !== undefined &&
+              (typeof notice.work.head !== 'string' ||
+                !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(notice.work.head))) ||
+            (notice.work.branch !== undefined &&
+              typeof notice.work.branch !== 'string') ||
+            (notice.work.clean !== undefined &&
+              typeof notice.work.clean !== 'boolean') ||
+            (notice.work.pushed !== undefined &&
+              typeof notice.work.pushed !== 'boolean'))) ||
         (notice.resumedAt !== undefined && !time(notice.resumedAt)) ||
         (notice.resumedBy !== undefined &&
           (typeof notice.resumedBy !== 'string' ||
@@ -1259,6 +1283,8 @@ export function parseCostBook(body: unknown): CostBook | null {
         !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ||
         !isRecord(one) ||
         !count(one.ms) ||
+        (one.activeWarnedAt !== undefined && !time(one.activeWarnedAt)) ||
+        (one.wallWarnedAt !== undefined && !time(one.wallWarnedAt)) ||
         !time(one.seenAt)
       )
         return null;

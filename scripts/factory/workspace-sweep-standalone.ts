@@ -123,6 +123,16 @@ const COMMIT_SHA = /^[0-9a-f]{40}$/;
  * a read from refreshing the index, and no configured `core.fsmonitor`
  * command of the repository's choosing runs.
  */
+const originEvidence = (head: string) => [
+  '--no-replace-objects',
+  'for-each-ref',
+  '--format=%(objectname)',
+  '--contains',
+  head,
+  '--',
+  'refs/remotes/origin',
+];
+
 const gitIn = (path: string, ...args: string[]) => [
   ...cleanupGit,
   '-C',
@@ -583,6 +593,7 @@ function liveUser(evidence: Ownership, group: Group): { keep: string } | null {
       group.anchor.isolation === 'worktree' &&
       inside(one.cwd, group.anchor.cwd);
     if (!inRecord && !inFolder) continue;
+    if (one.released) return { keep: 'kept for released session ' + one.id };
     // A stopping member is checked below. Also guard a CLI working in
     // this folder through a record outside the group.
     if (
@@ -781,6 +792,19 @@ function judgeGroup(
   const head = entry.head!;
   const dirty = dirtyState(deps, entry.path, head);
   if (typeof dirty === 'string') return { keep: dirty, finished: true };
+  // A hard stop keeps the checkout for a successor. Expiry of the resume
+  // window does not mean the builder managed to publish the last commit.
+  if (owners.own.some((session) => session.keepWorkspace)) {
+    const published = deps.run(
+      'git',
+      gitIn(entry.path, ...originEvidence(head)),
+    );
+    if (published.code !== 0 || published.signal || !published.stdout.trim())
+      return {
+        keep: 'the kept workspace HEAD could not be confirmed on origin',
+        finished: true,
+      };
+  }
   const release = dirty ? released[anchor.id] : undefined;
   const changes = dirty
     ? `${dirty.count} uncommitted ${dirty.count === 1 ? 'change' : 'changes'}`
@@ -1301,6 +1325,16 @@ function retainedWorktrees(
         print: owners.print([...identity, entry.head, { guestReportedHead }]),
         expected: { ...expected, guestReportedHead },
       };
+    }
+    if (owners.own.some((session) => session.keepWorkspace)) {
+      const published = host.git(anchor.cwd, [
+        ...cleanupGit,
+        ...originEvidence(entry.head),
+      ]);
+      if (published.code !== 0 || published.signal || !published.stdout.trim())
+        return {
+          keep: 'the kept workspace HEAD could not be confirmed on origin',
+        };
     }
     return { print: owners.print([...identity, entry.head]), expected };
   }

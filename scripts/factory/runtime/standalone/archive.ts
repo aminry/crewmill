@@ -45,6 +45,7 @@ export function sessionsIn(
       (other) =>
         hostOf(other) === hostOf(workspace) &&
         (other.status !== 'archived' ||
+          !!other.released ||
           sessions.activeTurn(other) !== undefined) &&
         (other.workspaceId === workspace.id ||
           // A local record's folder is not its own: only its sessions use it.
@@ -67,6 +68,10 @@ export function workspaceUsers(
   const holders: SessionRecord[] = [];
   const heirs: SessionRecord[] = [];
   for (const user of sessionsIn(sessions, workspace, except)) {
+    if (user.released) {
+      holders.push(user);
+      continue;
+    }
     let local = false;
     if (user.workspaceId && user.workspaceId !== workspace.id)
       try {
@@ -151,12 +156,22 @@ export function settleLeftWorkspace(
   expected?: ExpectedWorktree,
 ): { archived: boolean; reason?: string } {
   const workspace = workspaces.read(id);
-  const own = sessions
+  const sameHost = sessions
     .ids()
     .map((one) => sessions.read(one))
-    .filter(
-      (one) => one.workspaceId === id && hostOf(one) === hostOf(workspace),
-    );
+    .filter((one) => hostOf(one) === hostOf(workspace));
+  const own = sameHost.filter((one) => one.workspaceId === id);
+  const released = sameHost.find(
+    (one) =>
+      one.released &&
+      (one.workspaceId === id ||
+        (workspace.isolation === 'worktree' && inside(one.cwd, workspace))),
+  );
+  if (released)
+    return {
+      archived: false,
+      reason: 'kept for released session ' + released.id,
+    };
   const busy = own.find(
     (one) =>
       one.status !== 'archived' || sessions.activeTurn(one) !== undefined,
