@@ -1,3 +1,4 @@
+import { projectQuery } from './api.ts';
 /**
  * The dashboard's shell: the bar with the views, the project, the command
  * palette, the theme, phone alerts, passkeys and the lead chat; the open view;
@@ -39,18 +40,28 @@ import { ActivityView } from './activity.tsx';
 import { AlertsButton } from './alerts.tsx';
 import { Chat } from './chat.tsx';
 import { AgentsView } from './agents.tsx';
+import { Dialog } from './dialog.tsx';
+import { Tasks, RoomLinks } from './tasks.tsx';
 import { ControlView } from './control.tsx';
 import type { Boot, PageConfig, ViewData } from './data.ts';
 import { InboxView } from './inbox.tsx';
 import { useLive } from './live.ts';
-import { Dialog, ClockContext, PageHead } from './parts.tsx';
+import { ClockContext, PageHead } from './parts.tsx';
 import { PasskeysPanel } from './passkeys.tsx';
+import { GoalsPage } from './goals.tsx';
 import { PlanView } from './plan.tsx';
 import { SetupView } from './setup.tsx';
 import { TimelineBody, useTimeline } from './timeline.tsx';
 
 export type Route =
-  'analytics' | 'inbox' | 'control' | 'agents' | 'plan' | 'activity' | 'setup';
+  | 'inbox'
+  | 'control'
+  | 'tasks'
+  | 'analytics'
+  | 'agents'
+  | 'plan'
+  | 'activity'
+  | 'setup';
 
 const TABS: { id: Route; label: string; icon: LucideIcon }[] = [
   { id: 'inbox', label: 'Inbox', icon: Inbox },
@@ -72,11 +83,21 @@ const ALIASES: Record<string, Route> = {
 export function parseLocation(path: string, hash: string) {
   const name = hash.replace(/^#/, '');
   if (path === '/setup') return { route: 'setup' as Route };
+  const issue = /^tasks\/([^/]*)\/([1-9]\d{0,8})$/.exec(name);
+  if (issue)
+    return {
+      route: 'tasks' as const,
+      issue: { project: issue[1]!, n: Number(issue[2]) },
+    };
+  if (name === 'tasks') return { route: 'tasks' as const };
   const pr = /^pr-(\d{1,9})$/.exec(name);
   if (pr) return { route: 'control' as Route, task: `pr:${pr[1]}` };
+  const draft = /^chat\/issue-([1-9]\d{0,8})$/.exec(name);
+  if (draft) return { route: 'inbox' as Route, chat: true, draft: draft[1] };
   if (name === 'chat') return { route: 'inbox' as Route, chat: true };
   if (name.startsWith('ask-')) return { route: 'inbox' as Route, ask: name };
-  if (name.startsWith('plan/goal-')) return { route: 'plan' as const };
+  if (name === 'plan/goals' || name.startsWith('plan/goal-'))
+    return { route: 'plan' as const };
   const route = (ALIASES[name] ?? name) as Route;
   return {
     route: TABS.some((tab) => tab.id === route && route !== 'setup')
@@ -84,11 +105,6 @@ export function parseLocation(path: string, hash: string) {
       : ('inbox' as Route),
   };
 }
-
-const projectQuery = (config: PageConfig) =>
-  config.project === undefined
-    ? ''
-    : `?project=${encodeURIComponent(config.project)}`;
 
 /** A view's address on this page. */
 export const hrefOf = (route: Route, config: PageConfig) =>
@@ -282,13 +298,33 @@ function TimelinePanel({
   );
 }
 
+export function issueDraft(
+  views: Pick<ViewData, 'tasks'>,
+  n: string,
+  project?: string,
+) {
+  const repo = views.tasks?.repository;
+  const link = repo
+    ? 'https://github.com/' + repo + '/issues/' + n
+    : location.origin +
+      location.pathname +
+      location.search +
+      '#tasks/' +
+      encodeURIComponent(views.tasks?.project ?? project ?? '') +
+      '/' +
+      n;
+  return link + ' ';
+}
+
 export function App({ boot }: { boot: Boot }) {
   const { config } = boot;
   const live = useLive(boot.views);
   const { views } = live;
   const start = parseLocation(location.pathname, location.hash);
   const [route, setRoute] = useState<Route>(start.route);
+  const [issue, setIssue] = useState(start.issue);
   const [task, setTask] = useState<string | null>(start.task ?? null);
+  const [draftIssue, setDraftIssue] = useState(start.draft);
   const [chatOpen, setChatOpen] = useState(Boolean(start.chat && config.chat));
   const [keysOpen, setKeysOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -302,8 +338,15 @@ export function App({ boot }: { boot: Boot }) {
     const follow = () => {
       const next = parseLocation(location.pathname, location.hash);
       setRoute(next.route);
+      setIssue(next.issue);
       setTask(next.task ?? null);
-      if (next.chat && config.chat) setChatOpen(true);
+      if (next.chat && config.chat) {
+        setDraftIssue(next.draft);
+        setChatOpen(true);
+      } else {
+        setDraftIssue(undefined);
+        setChatOpen(false);
+      }
     };
     addEventListener('hashchange', follow);
     addEventListener('popstate', follow);
@@ -372,11 +415,13 @@ export function App({ boot }: { boot: Boot }) {
       history.pushState(null, '', href);
     else history.pushState(null, '', `#${next}`);
     setRoute(next);
+    setIssue(undefined);
     setTask(null);
     scrollTo(0, 0);
   }
 
   function openTask(subject: string) {
+    setIssue(undefined);
     setTask(subject);
     const n = subject.replace(/^pr:/, '');
     if (location.hash !== `#pr-${n}`) history.pushState(null, '', `#pr-${n}`);
@@ -386,6 +431,13 @@ export function App({ boot }: { boot: Boot }) {
     setTask(null);
     if (location.hash.startsWith('#pr-'))
       history.pushState(null, '', `#${route}`);
+  }
+
+  function closeChat() {
+    setChatOpen(false);
+    setDraftIssue(undefined);
+    if (location.hash.startsWith('#chat/issue-'))
+      history.replaceState(null, '', '#inbox');
   }
 
   function toggleTheme() {
@@ -408,6 +460,16 @@ export function App({ boot }: { boot: Boot }) {
       icon: tab.icon,
       run: () => go(tab.id),
     }));
+    for (const [id, label] of [
+      ['tasks', 'Tasks'],
+      ['control', 'Delivery'],
+    ] as const)
+      list.push({
+        id,
+        label: 'Control room: ' + label,
+        icon: PanelsTopLeft,
+        run: () => go(id),
+      });
     if (config.chat)
       list.push({
         id: 'chat',
@@ -428,6 +490,15 @@ export function App({ boot }: { boot: Boot }) {
         icon: KeyRound,
         run: () => setKeysOpen(true),
       });
+    list.push({
+      icon: GitFork,
+      id: 'goals',
+      label: 'Goals',
+      hint: 'Plan',
+      run: () => {
+        location.hash = 'plan/goals';
+      },
+    });
     for (const ask of views.asks)
       list.push({
         id: `ask-${ask.slug}`,
@@ -482,6 +553,15 @@ export function App({ boot }: { boot: Boot }) {
         connected={live.connected}
       />
     );
+  else if (route === 'tasks')
+    body = (
+      <Tasks
+        views={views}
+        config={config}
+        connected={live.connected}
+        issue={issue}
+      />
+    );
   else if (views.status !== 'ok' || !model)
     body = (
       <div class="empty-view">
@@ -503,7 +583,8 @@ export function App({ boot }: { boot: Boot }) {
     );
   else if (route === 'control')
     body = <ControlView views={views} open={openTask} />;
-  else if (route === 'plan') body = <PlanView views={views} />;
+  else if (route === 'plan')
+    body = <PlanTabs config={config} views={views} open={openTask} />;
   else if (route === 'activity')
     body = <ActivityView views={views} open={openTask} />;
   else body = <InboxView views={views} setup={config.setup} />;
@@ -520,7 +601,7 @@ export function App({ boot }: { boot: Boot }) {
             aria-label="Project"
             value={config.project}
             onChange={(e) => {
-              location.href = `${route === 'setup' ? '/setup' : '/'}?project=${encodeURIComponent(e.currentTarget.value)}`;
+              location.href = `${route === 'setup' ? '/setup' : '/'}?project=${encodeURIComponent(e.currentTarget.value)}${route === 'tasks' ? '#tasks' : ''}`;
             }}
           >
             {views.projects!.map((one) => (
@@ -537,7 +618,11 @@ export function App({ boot }: { boot: Boot }) {
             return (
               <a
                 href={hrefOf(tab.id, config)}
-                aria-current={route === tab.id ? 'page' : undefined}
+                aria-current={
+                  (route === 'tasks' ? 'control' : route) === tab.id
+                    ? 'page'
+                    : undefined
+                }
                 onClick={(e) => {
                   if (e.metaKey || e.ctrlKey || e.shiftKey) return;
                   e.preventDefault();
@@ -615,6 +700,7 @@ export function App({ boot }: { boot: Boot }) {
         ref={main}
         class={route === 'inbox' || route === 'setup' ? 'narrow' : ''}
       >
+        {route === 'control' ? <RoomLinks tasks={false} /> : null}
         {body}
       </main>
       <Dialog
@@ -640,12 +726,7 @@ export function App({ boot }: { boot: Boot }) {
         ) : null}
       </Dialog>
       {config.chat ? (
-        <Dialog
-          open={chatOpen}
-          onClose={() => setChatOpen(false)}
-          class="panel"
-          label="Chat"
-        >
+        <Dialog open={chatOpen} onClose={closeChat} class="panel" label="Chat">
           <div class="panel-head">
             <MessagesSquare aria-hidden="true" />
             <h2 tabIndex={-1} autoFocus>
@@ -655,16 +736,24 @@ export function App({ boot }: { boot: Boot }) {
               type="button"
               class="quiet"
               aria-label="Close"
-              onClick={() => setChatOpen(false)}
+              onClick={closeChat}
             >
               <X aria-hidden="true" />
             </button>
           </div>
           <div class="panel-body chat-body">
             <Chat
+              key={draftIssue}
+              initialText={
+                draftIssue ? issueDraft(views, draftIssue, config.project) : ''
+              }
               active={chatOpen}
               send={config.chat.send}
-              tailnetUrl={tailnetChat}
+              tailnetUrl={
+                draftIssue && tailnetChat
+                  ? tailnetChat + '/issue-' + draftIssue
+                  : tailnetChat
+              }
             />
           </div>
         </Dialog>
@@ -680,5 +769,43 @@ export function App({ boot }: { boot: Boot }) {
         </Dialog>
       ) : null}
     </ClockContext.Provider>
+  );
+}
+
+function PlanTabs({
+  views,
+  open,
+  config,
+}: {
+  config: PageConfig;
+  views: ViewData;
+  open: (subject: string) => void;
+}) {
+  const [goals, setGoals] = useState(location.hash === '#plan/goals');
+  useEffect(() => {
+    const sync = () => setGoals(location.hash === '#plan/goals');
+    window.addEventListener('hashchange', sync);
+    return () => window.removeEventListener('hashchange', sync);
+  }, []);
+  return (
+    <>
+      <nav class="goal-toolbar" aria-label="Plan sections">
+        <a
+          aria-current={!goals ? 'page' : undefined}
+          href="#plan"
+          onClick={() => setGoals(false)}
+        >
+          Waves and epics
+        </a>
+        <a aria-current={goals ? 'page' : undefined} href="#plan/goals">
+          Goals
+        </a>
+      </nav>
+      {goals ? (
+        <GoalsPage config={config} views={views} open={open} />
+      ) : (
+        <PlanView views={views} />
+      )}
+    </>
   );
 }

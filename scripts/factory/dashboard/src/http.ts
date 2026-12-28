@@ -360,8 +360,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             analyticsProjects: projects.flatMap(
               ({ store }) => store.views?.analytics ?? [],
             ),
-            taskProjects: projects.flatMap(
-              ({ store }) => store.views?.tasks ?? [],
+            taskProjects: projects.flatMap(({ store }) =>
+              store.views?.tasks
+                ? [{ ...store.views.tasks, version: store.version }]
+                : [],
             ),
             projects: projects.map((one) => ({
               id: one.id,

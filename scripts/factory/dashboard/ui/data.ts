@@ -128,7 +128,8 @@ export interface ViewData {
   };
   analyticsProjects?: NonNullable<ViewData['analytics']>[];
   tasks?: TaskSnapshot;
-  taskProjects?: TaskSnapshot[];
+  /** The other worker can advance its log without moving a card. */
+  taskProjects?: (TaskSnapshot & { version: number })[];
   hostSlots?: string[];
   agents?: AgentRow[];
   /** Bumped whenever the data changes; a message with the same changes nothing. */

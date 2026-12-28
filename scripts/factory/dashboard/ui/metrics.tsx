@@ -2,7 +2,8 @@ import { useMemo, useState } from 'preact/hooks';
 import type { ViewData } from './data.ts';
 import type { Landing } from '../src/analytics.ts';
 import { analytics, analyticsWindow } from './analytics.ts';
-import { Dialog, PageHead } from './parts.tsx';
+import { Dialog } from './dialog.tsx';
+import { PageHead } from './parts.tsx';
 import { TimelineBody, useTimeline } from './timeline.tsx';
 
 type Report = ReturnType<typeof analytics>;

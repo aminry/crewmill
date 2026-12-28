@@ -631,7 +631,7 @@ export function ControlView({
   );
   return (
     <div class="view-control">
-      <PageHead title="Control room">
+      <PageHead title="Delivery">
         {next ? (
           <span class="aside">
             Next landing <At iso={next.eta} /> · <Until iso={next.eta} />

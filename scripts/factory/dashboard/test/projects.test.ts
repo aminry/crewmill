@@ -178,6 +178,11 @@ describe('the page of an installation with several projects', () => {
         (tasks) => tasks.rows.find((row) => row.n === 17)?.project,
       ),
     ).toEqual(['shop', 'blog']);
+    expect(
+      snapshot.taskProjects?.every((project) =>
+        Number.isInteger(project.version),
+      ),
+    ).toBe(true);
     const path = '/api/issue?subject=issue:17&project=';
     for (const id of ['shop', 'blog']) {
       const result = await call(local, path + id);

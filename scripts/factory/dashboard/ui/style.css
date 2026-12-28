@@ -2137,3 +2137,231 @@ dialog::backdrop {
     overflow-wrap: anywhere;
   }
 }
+
+/* Plan and the checked design */
+.goal-toolbar,
+.goal-request {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block: 12px;
+}
+.goal-toolbar a,
+.goals-page button,
+.goals-page a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  font: inherit;
+}
+.goal-toolbar a[aria-current],
+.goals-page button[aria-pressed='true'] {
+  background: var(--wash);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.goals-page {
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.goals-page .sheet {
+  padding: clamp(12px, 2vw, 28px);
+}
+.goals-page button,
+.goals-page fieldset,
+.goals-page :is(input, textarea, select) {
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+}
+.goals-page button:hover:not(:disabled),
+.goals-page .related,
+.goals-page .related-node {
+  border-color: var(--accent);
+  background: var(--wash);
+}
+.goals-page button:disabled {
+  opacity: 0.6;
+}
+.goals-page :focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+.goals-page label {
+  display: block;
+  font-weight: 500;
+  margin-block: 10px;
+}
+.goals-page :is(input:not([type='checkbox']), textarea, select) {
+  font: inherit;
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  padding: 9px;
+  border-radius: 8px;
+}
+.goals-page input[type='checkbox'] {
+  width: 20px;
+  height: 20px;
+  vertical-align: middle;
+  margin: 12px;
+}
+.goals-page pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 12px;
+  background: var(--bg);
+  max-height: 42vh;
+  overflow: auto;
+}
+.goal-request details,
+.goal-request p {
+  width: 100%;
+}
+.goal-work {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(270px, 29%);
+  gap: 20px;
+  align-items: start;
+}
+.goal-work aside {
+  position: sticky;
+  top: calc(var(--bar-h) + 8px);
+  max-height: 72vh;
+  overflow: auto;
+  padding: 6px;
+}
+.goal-work fieldset {
+  border-radius: var(--radius-sm);
+  min-width: 0;
+}
+.goal-map {
+  display: flex;
+  gap: 24px;
+  overflow: auto;
+  padding: 6px;
+}
+.goal-map section {
+  flex: 1 0 190px;
+}
+.goal-node {
+  position: relative;
+  margin-bottom: 12px;
+}
+.goal-node button:first-child,
+.goals-page .goal-row {
+  flex-direction: column;
+  align-items: start;
+  width: 100%;
+  text-align: left;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.goal-node small {
+  font: 12px/1.6 var(--mono);
+  color: var(--muted);
+}
+
+@container (max-width:900px) {
+  .goal-work {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .goal-work aside {
+    position: static;
+    max-height: none;
+  }
+  .goals-page {
+    padding-bottom: calc(var(--tabs-h) + env(safe-area-inset-bottom) + 16px);
+  }
+}
+.goals-page summary {
+  min-height: 44px;
+  padding: 10px 4px;
+  cursor: pointer;
+}
+.goals-page small {
+  overflow-wrap: anywhere;
+}
+.goals-page .related,
+.goals-page .related-node {
+  box-shadow: inset 4px 0 var(--accent);
+}
+.goals-page .goal-map {
+  overscroll-behavior-inline: contain;
+}
+.goals-page code {
+  white-space: normal;
+  word-break: break-all;
+}
+.goal-map section {
+  min-width: 0;
+}
+@container (max-width: 700px) {
+  .goals-page .goal-map {
+    flex-direction: column;
+    gap: 0;
+  }
+  .goals-page .goal-map section {
+    flex: auto;
+  }
+  .goals-page .goal-map section + section {
+    margin-left: 12px;
+    border-left: 2px solid var(--accent);
+    padding-left: 12px;
+  }
+  .goals-page .goal-toolbar {
+    position: sticky;
+    top: var(--bar-h, 56px);
+    background: var(--bg);
+    z-index: 1;
+  }
+}
+.goals-page .goal-map {
+  position: relative;
+}
+.goal-edges {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.25;
+}
+.goal-edges .highlight {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+.goals-page .goal-toolbar button,
+.goals-page button,
+.goals-page label {
+  min-height: 44px;
+}
+.goals-page pre {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.goals-page .goal-return {
+  display: none;
+}
+@media (max-width: 1100px) {
+  .goals-page .goal-work aside.editing {
+    position: fixed;
+    inset: var(--bar-h, 56px) 0 var(--tabs-h, 64px);
+    background: var(--bg);
+    max-height: none;
+    padding: 14px 14px calc(16px + env(safe-area-inset-bottom));
+    z-index: 4;
+    overflow: auto;
+  }
+  .goals-page .goal-work aside.editing .goal-return {
+    display: inline-flex;
+  }
+}
