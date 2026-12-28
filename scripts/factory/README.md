@@ -906,7 +906,9 @@ A run started by a label other than the project's `noTask` label has only `Pre-q
 A second miss, a rerun GitHub refused, or no run with the job 10 minutes after the reopen, sends the lead one `ESCALATE:` line (kept until delivered); a new head or a closed pull request ends the check.
 While the pull request is a draft or carries the configured hold label, it pauses both the 10-minute grace period and the 24-hour limit.
 Once ready and unheld, it counts jobs that ran during the wait.
-It checks at most 5 pull requests a tick, never-checked and longest-unchecked first, and logs and drops an entry after 24 hours of active verification.
+A newly observed pause starts at the previous check or the reopen if this is the first check, so a collector outage during a hold can leave time for verification after release.
+It checks up to 5 active entries per tick, reading up to 10 pulls to allow for drafts and holds, never-checked and longest-unchecked first.
+It logs and drops an entry after 24 hours of active verification.
 
 ## Task issues (`crewmill close-tasks`)
 

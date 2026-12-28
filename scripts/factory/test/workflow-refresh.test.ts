@@ -1039,9 +1039,77 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
     },
   );
 
+  test('five newly held pulls leave room for a ready head in the same tick', () => {
+    const f = refreshed();
+    const state = readRefreshState(f.root);
+    const first = f.pulls[0]!;
+    for (let number = 1; number <= 6; number++) {
+      const pull = { ...first, number, labels: [{ name: FACTORY.holdLabel }] };
+      if (number === 6) pull.labels = [];
+      f.pulls[number - 1] = pull;
+      state.verify![String(number)] = {
+        head: first.head.sha,
+        at: Date.parse(elapsed),
+      };
+    }
+    writeRefreshState(f.root, state);
+    f.at(later(11));
+    f.tick();
+    expect(f.leads).toEqual([expect.stringContaining('#6 at')]);
+    expect(Object.keys(readRefreshState(f.root).verify!)).toEqual([
+      '1',
+      '2',
+      '3',
+      '4',
+      '5',
+    ]);
+  });
+
+  test('a backlog of paused pulls rotates within the read budget', () => {
+    const f = refreshed();
+    const state = readRefreshState(f.root);
+    const first = f.pulls[0]!;
+    const at = Date.parse(elapsed);
+    for (let number = 1; number <= 12; number++) {
+      const waiting = number <= 11;
+      f.pulls[number - 1] = { ...first, number, draft: waiting };
+      state.verify![String(number)] = {
+        head: first.head.sha,
+        at,
+        checked: at,
+        ...(waiting ? { pausedAt: at } : {}),
+      };
+    }
+    writeRefreshState(f.root, state);
+    f.pullReads.clear();
+    f.at(later(11));
+    f.tick();
+    expect([...f.pullReads.keys()]).toEqual([1, 2, 3, 4, 5, 12]);
+    expect(f.leads).toEqual([expect.stringContaining('#12 at')]);
+    f.pullReads.clear();
+    f.at(later(12));
+    f.tick();
+    expect([...f.pullReads.keys()]).toEqual([6, 7, 8, 9, 10]);
+  });
+
+  test('a hold first seen after a collector gap preserves the last active age', () => {
+    const f = refreshed();
+    f.at(later(1));
+    f.tick();
+    f.pulls[0]!.labels.push({ name: FACTORY.holdLabel });
+    f.at(later(1500));
+    f.tick();
+    f.pulls[0]!.labels = [];
+    f.at(later(1501));
+    f.tick();
+    expect(f.leads).toEqual([]);
+    f.at(later(1511));
+    f.tick();
+    expect(f.leads).toEqual([expect.stringContaining('#1 at')]);
+  });
+
   test('a long hold pauses the grace and expiry while another head is checked', () => {
     const f = refreshed();
-    f.pulls[0]!.labels.push({ name: FACTORY.holdLabel });
     const state = readRefreshState(f.root);
     state.verify!['2'] = {
       head: f.pulls[1]!.head.sha,
@@ -1050,12 +1118,21 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
     writeRefreshState(f.root, state);
     f.at(later(2));
     f.tick();
+    f.pulls[0]!.labels.push({ name: FACTORY.holdLabel });
+    f.at(later(3));
+    f.tick();
     f.at(later(12));
     f.tick();
     expect(f.leads).toEqual([expect.stringContaining('#2 at')]);
+    const held = f.pulls.shift()!;
     f.at(later(1500));
     f.tick();
-    f.pulls[0]!.labels = [];
+    expect(f.lines).toContainEqual(
+      expect.stringContaining('#1 could not check Pre-queue checks'),
+    );
+    expect(readRefreshState(f.root).verify?.['1']).toBeDefined();
+    f.pulls.unshift(held);
+    held.labels = [];
     f.at(later(1510));
     f.tick();
     f.at(later(1517));
@@ -1102,8 +1179,10 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
     f.tick();
     expect(f.reruns).toEqual(['jobs/503/rerun']);
     f.draftRuns.clear();
-    pull.labels.push({ name: FACTORY.holdLabel });
     f.at(later(32));
+    f.tick();
+    pull.labels.push({ name: FACTORY.holdLabel });
+    f.at(later(33));
     f.tick();
     f.at(later(60));
     f.tick();

@@ -678,6 +678,8 @@ const VERIFY_GRACE_MS = 10 * 60_000;
 /** GitHub's clock may run behind ours by this much. */
 const CLOCK_SLACK_MS = 60_000;
 const VERIFY_BATCH = 5;
+// Allow one extra batch of pull reads for waits, even on their first look.
+const VERIFY_READ_LIMIT = 2 * VERIFY_BATCH;
 /** How long a reopened pull request is checked before it is dropped. */
 const VERIFY_MAX_MS = 24 * 60 * 60_000;
 
@@ -768,14 +770,20 @@ function verifyPrequeue(
   const say = (line: string) => deps.out(`workflow-refresh: ${line}`);
   // Never checked first, then the longest unchecked, so entries that stay put
   // cannot block the rest.
-  const due = Object.entries(state.verify ?? {})
-    .sort(
-      ([, a], [, b]) =>
-        Number(a.checked !== undefined) - Number(b.checked !== undefined) ||
-        (a.checked ?? a.at) - (b.checked ?? b.at),
-    )
-    .slice(0, VERIFY_BATCH);
+  const due = Object.entries(state.verify ?? {}).sort(
+    ([, a], [, b]) =>
+      Number(a.checked !== undefined) - Number(b.checked !== undefined) ||
+      (a.checked ?? a.at) - (b.checked ?? b.at),
+  );
+  let active = 0;
+  let waiting = 0;
   for (const [key, verify] of due) {
+    if (active === VERIFY_BATCH || active + waiting === VERIFY_READ_LIMIT)
+      break;
+    // Leave the remaining reads for potentially active entries. Skipped
+    // pauses keep their place at the front of the next tick.
+    if (verify.pausedAt !== undefined && waiting >= VERIFY_BATCH) continue;
+    active++;
     const number = Number(key);
     const drop = () => {
       delete state.verify![key];
@@ -789,6 +797,7 @@ function verifyPrequeue(
       );
       drop();
     };
+    const previous = verify.checked ?? verify.at;
     verify.checked = now;
     save();
     try {
@@ -807,8 +816,12 @@ function verifyPrequeue(
         pull.draft ||
         pull.labels?.some(({ name }) => name === FACTORY.holdLabel)
       ) {
+        active--;
+        waiting++;
         if (verify.pausedAt === undefined) {
-          verify.pausedAt = now;
+          // A hold can span a gap in collector ticks. Only charge time
+          // through the last observation on which the pull was eligible.
+          verify.pausedAt = Math.max(previous, verify.rerun?.at ?? verify.at);
           save();
         }
         continue;
