@@ -34,6 +34,7 @@ export interface ListedPull {
   headRefOid: string;
   headRefName: string;
   baseRefName?: string;
+  baseRefOid?: string;
   foreignHead: boolean;
   privateFork: boolean;
   isDraft: boolean;
@@ -73,7 +74,11 @@ export interface RestPullItem {
   draft?: boolean;
   updated_at: string;
   head: { sha: string; ref: string; repo?: { full_name?: string } | null };
-  base?: { ref?: string; repo?: { full_name?: string; private?: boolean } };
+  base?: {
+    ref?: string;
+    sha?: string;
+    repo?: { full_name?: string; private?: boolean };
+  };
   labels?: { name: string }[];
   body?: string | null;
 }
@@ -234,6 +239,7 @@ export function openPullsRest(run: Runner, repo = REPO): ListedPull[] {
         headRefOid: item.head.sha,
         headRefName: item.head.ref,
         baseRefName: item.base?.ref,
+        baseRefOid: item.base?.sha,
         foreignHead: item.head.repo?.full_name !== repo,
         privateFork:
           item.base?.repo?.private === true &&

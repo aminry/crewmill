@@ -119,6 +119,9 @@ import type { CompiledReviewPolicy } from './review-policy.ts';
 import {
   missingId,
   pendingFinalReviews,
+  collectedMergeRefusal,
+  MERGE_CONFLICT,
+  MERGE_PENDING,
   REVIEW_QUEUE_BUSY,
   REVIEW_REQUEST_FAILED,
   type ReadyPulls,
@@ -1051,7 +1054,10 @@ function pass(deps: MoverDeps): string[] {
             : 'done'
           : answer.err.some(
                 (line) =>
-                  line === REVIEW_QUEUE_BUSY || line === REVIEW_REQUEST_FAILED,
+                  line === REVIEW_QUEUE_BUSY ||
+                  line === REVIEW_REQUEST_FAILED ||
+                  line === `crewmill review: ${MERGE_CONFLICT}` ||
+                  line === `crewmill review: ${MERGE_PENDING}`,
               )
             ? 'error'
             : 'refused';
@@ -1064,6 +1070,11 @@ function pass(deps: MoverDeps): string[] {
 
     /** Build step 1 on a settled draft: ask its owed review, or say what blocks it. */
     const act = () => {
+      const refusal = collectedMergeRefusal(subject.fields.mergeable);
+      if (refusal) {
+        deps.out(`pr-mover: ${PRODUCT_REPO}#${number} at ${head}: ${refusal}`);
+        return;
+      }
       if (!green()) return;
       const asked = lastAsk();
       // An ask with no result was cut off by a stopped pass (this one holds

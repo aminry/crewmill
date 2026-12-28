@@ -90,6 +90,7 @@ function seed(...pulls: Pull[]) {
           labels: pull.labels ?? [],
           draft: pull.draft ?? true,
           foreign_head: false,
+          mergeable: 'MERGEABLE',
           branch: `platform/issue-${pull.number}`,
           owner: OWNER,
           owner_role: 'platform',
@@ -323,6 +324,21 @@ describe('the state of a pull request, from the facts', () => {
 });
 
 describe('review-owed: a settled draft with a complete Self-check', () => {
+  test.each(['CONFLICTING', 'UNKNOWN'])(
+    'waits for a fresh collector result on %s',
+    (mergeable) => {
+      const t = world();
+      t.bodies.set(5, complete(['g5']));
+      seed({ number: 5, fields: { mergeable } });
+      settle(t);
+      t.pass();
+      expect(t.asks).toEqual([]);
+      seed({ number: 5, fields: { mergeable: 'MERGEABLE' } });
+      t.pass();
+      expect(t.asks).toEqual(['5 a']);
+    },
+  );
+
   test('is asked once, as its owner would, and is then in review', () => {
     const t = world();
     t.bodies.set(5, complete(['g5']));
@@ -2616,7 +2632,7 @@ describe('through the real watch tick on the example project', () => {
           subject: `pr:${number}`,
           state: fields.draft === false ? 'review' : 'draft',
           sha: head,
-          fields,
+          fields: { mergeable: 'MERGEABLE', ...fields },
         }),
         { now: () => new Date(at - 30 * MINUTE) },
       );
@@ -2637,6 +2653,7 @@ describe('through the real watch tick on the example project', () => {
       replies[`repos/${repo}/pulls/${number}`] = {
         number,
         state: 'open',
+        mergeable: true,
         draft: fields.draft,
         body,
         labels: [],

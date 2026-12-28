@@ -222,6 +222,7 @@ function fixture() {
     archiveDown: false,
     sendDown: false,
     closed: false,
+    mergeable: true as boolean | null,
     diff: DIFF,
     proof: PROOF,
     selfCheck: (head: string) => filledSelfCheck(head),
@@ -290,6 +291,7 @@ function fixture() {
         const source = controls.headSource();
         const repo = path.split('/').slice(1, 3).join('/');
         return okay({
+          mergeable: controls.mergeable,
           state: controls.closed ? 'closed' : 'open',
           head: {
             sha: heads.get(Number(pr)) ?? HEAD,
@@ -2591,6 +2593,20 @@ test.each(['DAEMON_NOT_RUNNING', 'DAEMON_UNREACHABLE'] as const)(
   },
 );
 
+test('a base conflict leaves a running review on its head', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  f.tick();
+  const id = session(f, 'g5');
+  f.controls.mergeable = false;
+  f.advance(2);
+  f.tick();
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'active', head: HEAD },
+  ]);
+  expect(session(f, 'g5')).toBe(id);
+});
+
 test('a session the runtime answers for again keeps its review', () => {
   const f = fixture();
   expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
@@ -3420,6 +3436,54 @@ describe("the lead's grant of an extra round (issue 264)", () => {
       readReviews(f.paths).filter((row) => row.head === head);
     return { f, grant, g5At, out, err, rows };
   };
+
+  test('an unknown state resolved by the second read uses that answer and head', () => {
+    const { f, grant, g5At, err } = capped();
+    f.controls.mergeable = null;
+    f.controls.reads.length = 0;
+    f.controls.duringPullRead = () => {
+      if (f.controls.reads.length === 2) f.controls.mergeable = false;
+    };
+    expect(grant(g5At(THIRD))).toBe(1);
+    expect(err.join(' ')).toContain('Merge the base first');
+    expect(readRoundGrants(f.paths)).toEqual([]);
+    f.controls.reads.length = 0;
+    f.controls.mergeable = null;
+    f.controls.duringPullRead = () => {
+      if (f.controls.reads.length === 2) {
+        f.controls.mergeable = true;
+        f.heads.set(42, HEAD);
+      }
+    };
+    expect(grant(g5At(THIRD))).toBe(1);
+    expect(err.join(' ')).toContain('exact head');
+    expect(readRoundGrants(f.paths)).toEqual([]);
+  });
+
+  test.each([
+    [false, 'Merge the base first', 1],
+    [null, 'not determined mergeability', 2],
+  ] as const)(
+    'mergeable %s blocks grants and requests before spending a round',
+    (mergeable, message, reads) => {
+      const { f, grant, g5At, err } = capped();
+      f.controls.mergeable = mergeable;
+      f.controls.reads.length = 0;
+      expect(grant(g5At(THIRD))).toBe(1);
+      expect(err.join(' ')).toContain(message);
+      expect(f.controls.reads).toHaveLength(reads);
+      expect(readRoundGrants(f.paths)).toEqual([]);
+      f.controls.mergeable = true;
+      expect(grant(g5At(THIRD))).toBe(0);
+      f.controls.session = OWNER;
+      f.controls.mergeable = mergeable;
+      f.controls.reads.length = 0;
+      expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
+      expect(f.warnings.at(-1)).toContain(message);
+      expect(f.controls.reads).toHaveLength(reads);
+      expect(readRoundGrants(f.paths)[0]?.spent).toBeUndefined();
+    },
+  );
 
   test('a pending repository change cannot create a hidden request or round grant', () => {
     const { f, grant, g5At, err } = capped();
@@ -5660,7 +5724,8 @@ test('compacted rows keep full history across cost snapshots, review cost summar
       op: 'set',
       subject: 'pr:42',
       state: 'open',
-      fields: { foreign_head: false, labels: [] },
+      sha: NEXT,
+      fields: { mergeable: 'MERGEABLE', foreign_head: false, labels: [] },
     }),
   ]);
   queueOverdueReviews(
@@ -5966,7 +6031,8 @@ test('the archive rotates by month, and crewmill review and a watch pass read on
         op: 'set',
         subject: 'pr:50',
         state: 'open',
-        fields: { foreign_head: false, labels: [] },
+        sha: HEAD,
+        fields: { mergeable: 'MERGEABLE', foreign_head: false, labels: [] },
       }),
     ]);
     const errors: string[] = [];

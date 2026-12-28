@@ -27,7 +27,8 @@ import {
   writeRoundGrants,
 } from './review-grants.ts';
 import {
-  getReviewPull,
+  mergeRefusal,
+  reviewCandidate,
   otherProjectPull,
   OTHER_PROJECT_PULL,
   reviewsEnabled,
@@ -111,7 +112,7 @@ export function grantRound(
       );
       return 1;
     }
-    const pull = getReviewPull(deps.run, { repo, number });
+    const pull = reviewCandidate(deps.run, repo, number);
     if (pull.state !== 'open') {
       deps.err(`${PREFIX}: ${repo}#${number} is not open`);
       return 1;
@@ -126,6 +127,11 @@ export function grantRound(
       deps.err(
         `${PREFIX}: ${repo}#${number} is not reviewed here: ${OTHER_PROJECT_PULL}`,
       );
+      return 1;
+    }
+    const refusal = mergeRefusal(pull);
+    if (refusal) {
+      deps.err(`${PREFIX}: ${refusal}`);
       return 1;
     }
     // Only an owner marker on a branch of the repository itself names the

@@ -43,6 +43,7 @@ import {
   contractNotices,
   type Contracts,
 } from './contract-notices.ts';
+import type { SubjectState } from './fold.ts';
 import type { Paths } from './log.ts';
 import { requiredChecksResult, type NamedCheck } from './pr-required-checks.ts';
 
@@ -201,12 +202,13 @@ interface LatestPull {
   };
 }
 
-function conflictsWithDefaultBranch(pull: LatestPull) {
+function conflictsWithBase(pull: LatestPull, repo: string, base: string) {
   return (
     pull.draft === true &&
     pull.mergeable === false &&
-    pull.base?.ref === PRODUCT.base &&
-    pull.base.repo?.full_name === PRODUCT.repo
+    !pull.labels?.some(({ name }) => name === FACTORY.holdLabel) &&
+    pull.base?.ref === base &&
+    pull.base.repo?.full_name === repo
   );
 }
 
@@ -264,6 +266,9 @@ interface Deps {
   owners: ReadonlySet<string>;
   sleepers?: ReadonlyMap<string, { role: string; issue: string | null }>;
   reviews?: () => readonly ReviewActivity[];
+  collected?: (
+    number: number,
+  ) => Pick<SubjectState, 'sha' | 'fields'> | undefined;
   notify: (
     owner: string,
     message: string,
@@ -517,8 +522,6 @@ function pullWorkflowRuns(
   const dispatches = dispatched ? read('workflow_dispatch') : undefined;
   return {
     complete: pulls.complete && (dispatches?.complete ?? true),
-    // GitHub creates no pull request run for a head that conflicts with its
-    // base, whatever was dispatched on it.
     noRuns: pulls.none && pulls.runs.length === 0,
     runs: [...pulls.runs, ...(dispatches?.runs ?? [])]
       .filter(
@@ -1338,28 +1341,45 @@ export function prCheckNotices(deps: Deps): boolean {
             ? pull.baseRefName === FACTORY.base
             : isLandingBase(pull.baseRefName)) &&
           Date.now() - (check.reviewCheckedAt ?? 0) >= REVIEW_RECHECK_MS;
-        if (previous === 'green' && !asleep && !retry?.cancelNoticePending)
-          continue;
+        const targetBranch = pull.baseRefName ?? '';
+        const listPaths =
+          config.repo === PRODUCT.repo && targetBranch === PRODUCT.base;
+        const checkConflict =
+          pull.isDraft &&
+          /^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$/.test(targetBranch) &&
+          !pull.labels.some(({ name }) => name === FACTORY.holdLabel) &&
+          !conflictHeads?.includes(head);
+        // A clean rollup is useful only for the exact pair still listed.
+        const observed =
+          checkConflict && config.repo === PRODUCT.repo
+            ? deps.collected?.(pull.number)
+            : undefined;
+        const clean =
+          observed?.sha === head &&
+          observed.fields.mergeable === 'MERGEABLE' &&
+          pull.baseRefOid !== undefined &&
+          observed.fields.mergeBaseTip === pull.baseRefOid;
+        const inspectConflict = checkConflict && !clean;
+        const checksDone =
+          previous === 'green' && !asleep && !retry?.cancelNoticePending;
+        if (checksDone && !inspectConflict) continue;
 
         let failure: string | undefined;
         try {
           const sharedBranch = (branchCounts.get(pull.headRefName) ?? 0) > 1;
-          const heads = headRuns(
-            api,
-            config,
-            pull,
-            sharedBranch,
-            inPlace,
-            requested,
-          );
+          const heads = checksDone
+            ? {
+                runs: { complete: true, noRuns: false, runs: [] },
+                checks: null,
+              }
+            : headRuns(api, config, pull, sharedBranch, inPlace, requested);
           inPlace = heads.checks ?? null;
           const told =
             checkReviews && previous === 'green' ? undefined : previous;
           const unrequested = new Set(check.unrequested);
           const byChecks =
             heads.checks && checksNotice(api, config, pull, heads.checks, told);
-          // A head read by its checks has no workflow runs: nothing is
-          // retried, and only a head with no run of any check conflicts.
+          // A head read by its checks has no workflow runs to retry.
           const workflowRuns = heads.runs ?? {
             complete: true,
             noRuns: byChecks!.noRuns,
@@ -1399,16 +1419,10 @@ export function prCheckNotices(deps: Deps): boolean {
             check.unrequested = listed.length ? listed : undefined;
             remember({});
           }
-          const checkConflict =
-            config.repo === PRODUCT.repo &&
-            pull.isDraft &&
-            pull.baseRefName === PRODUCT.base &&
-            workflowRuns.noRuns &&
-            !conflictHeads?.includes(head);
-          if (!notice && !checkConflict && !retry?.cancelNoticePending)
+          if (!notice && !inspectConflict && !retry?.cancelNoticePending)
             continue;
-          // The workflow query is for the observed SHA. Re-read the PR before
-          // sending, since a push, closure, or owner change may have intervened.
+          // Check the live head and owner after reading CI and again after
+          // inspecting paths. A push or a base update can arrive during either.
           const readPull = () => api<LatestPull>(`pulls/${pull.number}`);
           const matches = (latest: LatestPull) =>
             latest.number === pull.number &&
@@ -1417,8 +1431,64 @@ export function prCheckNotices(deps: Deps): boolean {
             latest.head.ref === pull.headRefName &&
             latest.head.repo?.full_name === config.repo &&
             checkOwner(deps, config.repo, latest.head.ref, latest) === owner;
-          const latest = readPull();
+          let latest = readPull();
           if (!matches(latest)) continue;
+          if (inspectConflict) {
+            if (latest.mergeable == null) {
+              latest = readPull();
+              if (!matches(latest)) continue;
+              if (latest.mergeable == null)
+                deps.out(
+                  `pr-check-notices: ${subject}: mergeability unknown, retry next pass`,
+                );
+            }
+            if (conflictsWithBase(latest, config.repo, targetBranch)) {
+              // The PR payload can retain an older base SHA after the target moves.
+              const readBaseTip = () =>
+                api<{ object?: { sha?: string } }>(
+                  `git/ref/heads/${targetBranch.split('/').map(encodeURIComponent).join('/')}`,
+                ).object?.sha;
+              const baseSha = readBaseTip();
+              if (typeof baseSha !== 'string' || !SHA.test(baseSha)) continue;
+              const files = listPaths
+                ? (deps.conflictPaths ?? draftConflictPaths)(
+                    deps.run,
+                    pull.number,
+                    baseSha,
+                    head,
+                  )
+                : [];
+              const fresh = readPull();
+              if (
+                !matches(fresh) ||
+                !conflictsWithBase(fresh, config.repo, targetBranch) ||
+                readBaseTip() !== baseSha
+              )
+                continue;
+              const paths = files.length
+                ? ` Conflicting files include ${files.join(', ')}.`
+                : listPaths
+                  ? ' Could not list the conflicting files.'
+                  : '';
+              const reason =
+                workflowRuns.noRuns && listPaths
+                  ? `GitHub has no ${byChecks ? 'run of the required checks' : `${label} run`} for this head because it conflicts with ${PRODUCT.base}`
+                  : `This head conflicts with ${targetBranch}`;
+              const sent = deps.notify(
+                owner,
+                `pr-conflict for ${subject} at ${head}. ${reason}.${paths} Merge ${targetBranch}, resolve the conflicts, and push. If the conflicts touch bundle caps or shard weights, re-measure the affected values before pushing.`,
+              );
+              if (sent === true) {
+                check.conflictHeads = [...(conflictHeads ?? []), head];
+                remember({});
+              } else if (sent === false) {
+                ok = false;
+                deps.out(`pr-check-notices: ${subject}: delivery failed`);
+              }
+              // A red result is a separate fact, with its own receipt.
+              if (notice?.result !== 'red') continue;
+            }
+          }
 
           const reportCancellationRetry = (
             request: NonNullable<Delivery['retry']>,
@@ -1503,43 +1573,7 @@ export function prCheckNotices(deps: Deps): boolean {
             remember({});
             if (previous === 'green') continue;
           }
-          if (!notice) {
-            if (!checkConflict || !conflictsWithDefaultBranch(latest)) continue;
-            // The PR payload can retain an older base SHA after the target moves.
-            const readBaseTip = () =>
-              api<{ object?: { sha?: string } }>(
-                `git/ref/heads/${PRODUCT.base.split('/').map(encodeURIComponent).join('/')}`,
-              ).object?.sha;
-            const baseSha = readBaseTip();
-            if (typeof baseSha !== 'string' || !SHA.test(baseSha)) continue;
-            const files = (deps.conflictPaths ?? draftConflictPaths)(
-              deps.run,
-              pull.number,
-              baseSha,
-              head,
-            );
-            const fresh = readPull();
-            if (
-              !matches(fresh) ||
-              !conflictsWithDefaultBranch(fresh) ||
-              readBaseTip() !== baseSha
-            )
-              continue;
-            const paths = files.length
-              ? ` Conflicting files include ${files.join(', ')}.`
-              : ' Could not list the conflicting files.';
-            const sent = deps.notify(
-              owner,
-              `pr-conflict for ${subject} at ${head}. GitHub has no ${byChecks ? 'run of the required checks' : `${label} run`} for this head because it conflicts with ${PRODUCT.base}.${paths} Merge ${PRODUCT.base}, resolve the conflicts, and push. If the conflicts touch bundle caps or shard weights, re-measure the affected values before pushing.`,
-            );
-            if (sent === true) {
-              remember({ conflictHeads: [...(conflictHeads ?? []), head] });
-            } else if (sent === false) {
-              ok = false;
-              deps.out(`pr-check-notices: ${subject}: delivery failed`);
-            }
-            continue;
-          }
+          if (!notice) continue;
 
           // The pending run named in a red told early, back for its retry.
           const toldAlready = notice.result === previous;

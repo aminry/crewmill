@@ -1,6 +1,6 @@
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { collect, type Collector, type Observation } from '../collect.ts';
 import {
   REVIEW_TIER_RULE,
@@ -98,7 +98,11 @@ function seed(
           subject: `pr:${number}`,
           state: state ?? 'review',
           sha: head,
-          fields: { labels: labels ?? [], foreign_head: foreign ?? false },
+          fields: {
+            mergeable: 'MERGEABLE',
+            labels: labels ?? [],
+            foreign_head: foreign ?? false,
+          },
         }),
       ),
     }),
@@ -325,6 +329,43 @@ test('a pull request in a train is not read, and keeps its cache', () => {
   pass([collector]);
   expect(reads).toHaveLength(1);
 });
+
+test.each([
+  ['CONFLICTING', 'Merge the base first'],
+  ['UNKNOWN', 'not determined mergeability'],
+  ['MERGEABLE', ''],
+])(
+  'automatic requests use the collected %s state for both watch lines',
+  (mergeable, message) => {
+    seed({ number: 5, head: sha('a') });
+    const state = current(paths);
+    state.subjects['pr:5']!.fields.mergeable = mergeable;
+    const errors: string[] = [];
+    const read = vi.fn(() => ({ head: sha('a'), body: '', branch: 'b' }));
+    queueOverdueReviews(
+      paths,
+      state,
+      [
+        `ACTION review-ready pr:5 g5:${sha('a')} 12`,
+        `ACTION review-waiting pr:5 g5:${sha('a')} 121`,
+      ],
+      new Date(clock),
+      (text) => errors.push(text),
+      {
+        read,
+        green: () => true,
+        write: () => true,
+        samePatch: () => true,
+        baseMergesOnly: () => false,
+      },
+    );
+    expect(readReviews(paths)).toHaveLength(mergeable === 'MERGEABLE' ? 1 : 0);
+    if (message) {
+      expect(errors.join(' ')).toContain(message);
+      expect(read).not.toHaveBeenCalled();
+    }
+  },
+);
 
 test('an overdue review takes the ledger tier with no read, and one already asked is left alone', () => {
   seed(

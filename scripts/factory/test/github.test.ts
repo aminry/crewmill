@@ -106,6 +106,7 @@ interface FakePull {
     summary: string;
   }[];
   mergeable?: string;
+  baseTip?: string;
   /** The issues GitHub closes when the pull request lands. */
   closing?: number[];
   gateTruncated?: boolean;
@@ -171,6 +172,7 @@ function fakeGitHub(
       },
       base: {
         ref: pull.base ?? 'main',
+        sha: pull.baseTip,
         repo: { full_name: PRODUCT.repo, private: pull.privateBase ?? false },
       },
       labels: (pull.labels ?? []).map((name) => ({ name })),
@@ -178,7 +180,7 @@ function fakeGitHub(
     };
   };
   const toGraphqlRollup = (pull: FakePull, query: string) => ({
-    mergeable: pull.mergeable,
+    mergeable: pull.mergeable ?? 'MERGEABLE',
     ...(pull.closing
       ? {
           closingIssuesReferences: {
@@ -1210,6 +1212,55 @@ describe('the GitHub collector', () => {
     expect(
       [1, 2, 3, 4].map((n) => state.subjects[`pr:${n}`].fields.ci),
     ).toEqual(['pending', 'failure', 'failure', 'success']);
+  });
+
+  test('a base push refreshes the same draft in the batch even after CI passed', () => {
+    const pull: FakePull = {
+      number: 1,
+      draft: true,
+      head: sha('a'),
+      baseTip: sha('b'),
+      checks: [job('checks')],
+      mergeable: 'MERGEABLE',
+    };
+    const fake = fakeGitHub([pull]);
+    pass(fake.run);
+    fake.calls.length = 0;
+    pass(fake.run);
+    expect(fake.calls).toHaveLength(2);
+    expect(current(paths).subjects['pr:1'].fields.mergeable).toBe('MERGEABLE');
+    fake.calls.length = 0;
+    pull.baseTip = sha('c');
+    pull.mergeable = 'CONFLICTING';
+    pass(fake.run);
+    expect(fake.calls.slice(2)).toEqual(['gh api graphql [1]']);
+    expect(current(paths).subjects['pr:1'].fields.mergeable).toBe(
+      'CONFLICTING',
+    );
+  });
+
+  test('a draft retries unknown mergeability in the same checks batch', () => {
+    const pull: FakePull = {
+      number: 1,
+      draft: true,
+      head: sha('a'),
+      checks: [job('checks')],
+      mergeable: 'UNKNOWN',
+    };
+    const fake = fakeGitHub([pull]);
+    pass(fake.run);
+    expect(current(paths).subjects['pr:1'].fields.mergeable).toBe('UNKNOWN');
+    fake.calls.length = 0;
+    pull.mergeable = 'CONFLICTING';
+    pass(fake.run);
+    expect(fake.calls).toEqual([
+      'gh api rate_limit',
+      `gh api repos/${PRODUCT_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      'gh api graphql [1]',
+    ]);
+    expect(current(paths).subjects['pr:1'].fields.mergeable).toBe(
+      'CONFLICTING',
+    );
   });
 
   test('a rollup on a different head cannot supply the listed PR verdict', () => {

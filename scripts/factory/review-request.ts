@@ -258,6 +258,7 @@ export function finalReviewHeads(
 }
 
 export interface ReviewPull {
+  mergeable?: boolean | null;
   state?: string;
   labels?: { name?: string }[];
   body?: string | null;
@@ -883,6 +884,24 @@ export function queueOverdueReviews(
         ),
         limit,
       ) !== undefined;
+    // Consult the head-bound rollup before reading or editing the Self-check.
+    if (
+      rows &&
+      subject?.fields.foreign_head === false &&
+      allowed &&
+      !asked &&
+      !capped
+    ) {
+      const refusal = collectedMergeRefusal(
+        subject.sha === head ? subject.fields.mergeable : undefined,
+      );
+      if (refusal) {
+        err(
+          `crewmill watch: ${PRODUCT_REPO}#${number} at ${head}: ${refusal}\n`,
+        );
+        return false;
+      }
+    }
     // Under a check request a review is asked only once the head's
     // requested checks passed (check-request.ts): before that it is spent.
     const checksPassed =
@@ -1209,6 +1228,31 @@ export function getReviewPull(
   ]);
 }
 
+export const MERGE_CONFLICT =
+  'This head conflicts with the base. Merge the base first, resolve the conflicts and push.';
+export const MERGE_PENDING =
+  'GitHub has not determined mergeability yet. Wait and try again.';
+
+export function reviewCandidate(run: Runner, repo: string, number: number) {
+  const target = { repo, number };
+  const pull = getReviewPull(run, target);
+  // GitHub computes mergeability asynchronously. Validate the entire second
+  // snapshot, including its owner and head, before using it.
+  return pull.state === 'open' && pull.mergeable == null
+    ? getReviewPull(run, target)
+    : pull;
+}
+
+export function collectedMergeRefusal(mergeable: unknown) {
+  if (mergeable === 'MERGEABLE') return null;
+  return mergeable === 'CONFLICTING' ? MERGE_CONFLICT : MERGE_PENDING;
+}
+
+export function mergeRefusal(pull: ReviewPull) {
+  if (pull.mergeable === true) return null;
+  return pull.mergeable === false ? MERGE_CONFLICT : MERGE_PENDING;
+}
+
 /** What a request that failed for a passing reason says: asking again may work. */
 export const REVIEW_QUEUE_BUSY =
   'crewmill review: the review queue is busy; run the same command again';
@@ -1326,7 +1370,9 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       );
       return 2;
     }
-    const pull = getReviewPull(deps.run, { repo, number });
+    const pull = checklist
+      ? getReviewPull(deps.run, { repo, number })
+      : reviewCandidate(deps.run, repo, number);
     const head = pull.head?.sha;
     if (!reviewableHead(repo, pull)) {
       deps.err(
@@ -1350,6 +1396,11 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       deps.err(
         `crewmill review: ${repo}#${number} is not reviewed here: ${OTHER_PROJECT_PULL}`,
       );
+      return 1;
+    }
+    const refusal = mergeRefusal(pull);
+    if (!checklist && refusal) {
+      deps.err(`crewmill review: ${refusal}`);
       return 1;
     }
     // Read once, and only for a request that makes a new row.

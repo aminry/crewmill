@@ -1254,6 +1254,7 @@ function collectGithub(
   const refreshChecks = new Set<number>();
   for (const pull of pulls) {
     const cached = cache.prs[pull.number];
+    const prior = state.subjects[`pr:${pull.number}`];
     if (
       !cached ||
       cached.facts.members_error !== undefined ||
@@ -1266,6 +1267,9 @@ function collectGithub(
       changed.add(pull.number);
     else if (
       pull.privateFork ||
+      // The base can move without changing the draft's head or updatedAt.
+      prior?.fields.mergeable === 'UNKNOWN' ||
+      (pull.baseRefOid && prior?.fields.mergeBaseTip !== pull.baseRefOid) ||
       cached.facts.ci === 'pending' ||
       cached.facts.ci === 'failure' ||
       // A required check a label event left unrun may run later without
@@ -1640,6 +1644,14 @@ function collectGithub(
       fields: {
         labels,
         draft: pull.isDraft,
+        mergeBaseTip: pull.baseRefOid ?? null,
+        mergeable: checks.has(pull.number)
+          ? check?.head === pull.headRefOid
+            ? (check.mergeable ?? 'UNKNOWN')
+            : 'UNKNOWN'
+          : subject?.sha === pull.headRefOid
+            ? (subject.fields.mergeable ?? 'UNKNOWN')
+            : 'UNKNOWN',
         github_open: true,
         merged: null,
         landed_at: null,
