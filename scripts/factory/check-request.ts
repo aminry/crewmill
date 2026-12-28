@@ -6,6 +6,7 @@
 // on CI, and no review is queued for it. A project without the setting runs
 // every check on every push, as before.
 import type { SubjectState } from './fold.ts';
+import { REQUEST_SUITES, type RequestSuites } from './github-reads.ts';
 import type { Paths } from './log.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import { readOwnerPull } from './pr-owner-markers.ts';
@@ -31,6 +32,7 @@ export const CHECKS_POLL_MS = 15_000;
 /** One check of a head, as GitHub's rollup or its check-runs and statuses give it. */
 export interface CheckItem {
   databaseId?: number;
+  suiteId?: number;
   name?: string;
   context?: string;
   status?: string;
@@ -44,7 +46,8 @@ export interface CheckItem {
   runStatus?: string;
 }
 
-export type RequestedChecks = 'success' | 'failure' | 'pending' | 'absent';
+export type RequestedChecks =
+  'success' | 'failure' | 'pending' | 'absent' | 'unknown';
 
 /** Conclusions that mean the check did not run on this head. */
 const NOT_RUN = new Set(['SKIPPED', 'CANCELLED', 'STALE']);
@@ -148,15 +151,130 @@ export function unconfirmedChecks(
   ];
 }
 
-/** The facts the GitHub collector keeps for a head's requested checks. */
+interface RequestEvidence {
+  askedAt: string;
+  suites: RequestSuites | null;
+}
+
+// A label starts the draft workflow watched by pr-check-notices. A dispatch
+// names its own file. Look at suites as even the first job may be waiting.
+function requestState(
+  items: readonly CheckItem[] | null,
+  settings: CheckRequestSettings,
+  evidence?: RequestEvidence,
+) {
+  const unknown = { requestedChecks: 'unknown' as const, missing: [] };
+  if (!items) return unknown;
+  const byName = (checks: readonly CheckItem[]) => ({
+    requestedChecks: requestedChecksOf(checks, settings),
+    missing: unconfirmedChecks(checks, settings),
+  });
+  if (!evidence) return byName(items);
+  const { suites, askedAt } = evidence;
+  const since = Math.floor(Date.parse(askedAt) / 1000) * 1000;
+  if (!Array.isArray(suites?.nodes) || !Number.isFinite(since)) return unknown;
+  const file =
+    settings.kind === 'label' ? 'draft-checks.yml' : settings.workflow;
+  const event =
+    settings.kind === 'label' ? 'pull_request' : 'workflow_dispatch';
+  let latest;
+  let runId = 0;
+  // A cheap check's name alone cannot identify the workflow when we have
+  // the suite listing. Only the matching suite can promise a later gate.
+  const byJob = byName(
+    items.map((item) => ({ ...item, runStatus: undefined })),
+  );
+  let ambiguous = suites.pageInfo?.hasPreviousPage !== false;
+  let unreadableRun = 0;
+  for (const suite of suites.nodes) {
+    if (!suite) {
+      ambiguous = true;
+      continue;
+    }
+    if (suite.app && suite.app.slug !== 'github-actions') continue;
+    const run = suite.workflowRun;
+    if (!run) {
+      if (suite.app) ambiguous = true;
+      continue;
+    }
+    if (run.event !== event || Date.parse(run.createdAt) < since) continue;
+    if (
+      run.file?.path &&
+      run.file.path !== '.github/workflows/' + (file ?? '').split('/').at(-1)
+    )
+      continue;
+    if (!Number.isSafeInteger(run.databaseId) || run.databaseId <= 0) {
+      ambiguous = true;
+      continue;
+    }
+    if (!run.file?.path || !Number.isFinite(Date.parse(run.createdAt))) {
+      unreadableRun = Math.max(unreadableRun, run.databaseId);
+      continue;
+    }
+    if (run.databaseId > runId) {
+      latest = suite;
+      runId = run.databaseId;
+    }
+  }
+  if (!latest)
+    return (ambiguous || unreadableRun) && byJob.missing.length
+      ? unknown
+      : byJob;
+  if (
+    unreadableRun > runId &&
+    (byJob.missing.length || byJob.requestedChecks !== 'success')
+  )
+    return unknown;
+  const jobs = items.filter((item) => item.suiteId === latest.databaseId);
+  if (
+    typeof latest.status !== 'string' ||
+    !Number.isSafeInteger(latest.databaseId)
+  )
+    return unknown;
+  if (
+    ['QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'PENDING'].includes(
+      upper(latest.status),
+    )
+  )
+    return { requestedChecks: 'pending' as const, missing: [], runId };
+  if (
+    upper(latest.status) !== 'COMPLETED' ||
+    typeof latest.conclusion !== 'string'
+  )
+    return unknown;
+  // Rerunning failed jobs reuses the suite. Only this attempt's outcome
+  // decides red, and only the newest copy of each job can explain it.
+  if (FAILED.has(upper(latest.conclusion))) {
+    const newest = new Map<string, CheckItem>();
+    for (const job of jobs) {
+      if (typeof job.name !== 'string' || !job.name) continue;
+      const prior = newest.get(job.name);
+      if (!prior || (job.databaseId ?? 0) > (prior.databaseId ?? 0))
+        newest.set(job.name, job);
+    }
+    const failed = [...newest.values()].find((job) =>
+      FAILED.has(outcomeOf(job)),
+    );
+    return { requestedChecks: 'failure' as const, missing: [], runId, failed };
+  }
+  // A successful suite that skipped a gate is missing it even when an
+  // unrelated workflow is still running a cheap job.
+  return byJob;
+}
+
+/** Keep only the verdict and missing names in the fold. */
 export function checkRequestFacts(
   items: readonly CheckItem[] | null,
   settings: CheckRequestSettings | null = CHECK_REQUEST,
+  evidence?: RequestEvidence,
 ): { requestedChecks?: RequestedChecks; requiredChecksMissing?: string[] } {
-  if (!settings || !items) return {};
-  const missing = missingRequired(items, settings);
+  if (!settings || (!items && !evidence)) return {};
+  const result = requestState(items, settings, evidence);
+  const missing = result.missing.filter((name) =>
+    settings.alsoRequired?.includes(name),
+  );
   return {
-    requestedChecks: requestedChecksOf(items, settings),
+    requestedChecks: result.requestedChecks,
     ...(missing.length ? { requiredChecksMissing: missing } : {}),
   };
 }
@@ -169,13 +287,15 @@ export function checkRequestFacts(
  *   pass them with no new request);
  * - `missing`: asked, and past the grace some `alsoRequired` check never ran,
  *   a stall rather than a wait;
- * - `running`: asked, and the requested checks have not passed yet.
+ * - `unknown`: GitHub did not give a readable run.
+ * - `failed`: the red notice owns this head.
+ * - `running`: asked, and still waiting for the run or its checks.
  */
 export function checksWait(
   subject: SubjectState,
   now: number,
   settings: CheckRequestSettings | null = CHECK_REQUEST,
-): 'not-requested' | 'missing' | 'running' | null {
+): 'not-requested' | 'missing' | 'running' | 'failed' | 'unknown' | null {
   if (!settings || subject.kind !== 'pr') return null;
   const { fields } = subject;
   if (
@@ -194,6 +314,7 @@ export function checksWait(
     return fields.requestedChecks === 'success' && !missingRequired
       ? null
       : 'not-requested';
+  if (fields.requestedChecks === 'unknown') return 'unknown';
   const askedAt =
     typeof fields.checks_requested_at === 'string'
       ? Date.parse(fields.checks_requested_at)
@@ -205,6 +326,7 @@ export function checksWait(
     return Number.isFinite(askedAt) && now - askedAt < grace
       ? 'running'
       : 'missing';
+  if (fields.requestedChecks === 'failure') return 'failed';
   return fields.requestedChecks === 'success' ? null : 'running';
 }
 
@@ -316,25 +438,49 @@ export function requestChecks(options: RequestChecksOptions): number {
   );
   if (!result.written) return refuse(result.reason);
   options.out(`Requested checks for ${repo}#${pr} at ${head}`);
-  // Both the cheap-stage checks and the requested ones must have a run on
-  // the head: a label event has left either cancelled or never created. A
-  // requested gate job created late, once its upstream jobs finish, counts
-  // while its run is pending.
+  // Wait out the grace only while the request lacks confirmation. A suite
+  // can confirm or explain the request before its gates exist.
   const deadline =
     at.getTime() + (settings.graceSeconds ?? CHECKS_GRACE_SECONDS) * 1000;
-  let missing: string[] | null = null;
+  let missing: string[] | null;
   for (;;) {
     const wait = Math.min(CHECKS_POLL_MS, deadline - options.now().getTime());
     if (wait > 0) options.sleep(wait);
-    const items = headChecks(run, repo, head);
-    if (items) missing = unconfirmedChecks(items, settings);
+    const suites = readSuites(run, repo, head);
+    const items = headChecks(run, repo, head, suites);
+    const result = requestState(items, settings, {
+      askedAt: at.toISOString(),
+      suites,
+    });
+    missing = result.requestedChecks === 'unknown' ? null : result.missing;
+    if ('runId' in result) {
+      const link = `https://github.com/${repo}/actions/runs/${result.runId}`;
+      if (result.requestedChecks === 'pending') {
+        options.out(`Requested checks running on head ${head}: ${link}`);
+        return 0;
+      }
+      const job = 'failed' in result ? result.failed : undefined;
+      const id =
+        job?.databaseId &&
+        Number.isSafeInteger(job.databaseId) &&
+        job.databaseId > 0
+          ? job.databaseId
+          : undefined;
+      const name =
+        typeof job?.name === 'string' ? printable(job.name) : 'workflow';
+      const note = id ? firstError(run, repo, id) : '';
+      options.err(
+        `Requested checks failed on head ${head}: ${name || 'workflow'} ${link}${id ? '/job/' + id : ''}${note ? ' ' + note : ''}`,
+      );
+      return 1;
+    }
     if (missing && !missing.length) return 0;
     if (options.now().getTime() >= deadline) break;
   }
   options.err(
     missing
       ? `required checks missing on head ${head}: ${missing.join(', ')}. The factory reports this pull request as stalled until they run: rerun their jobs, or run crewmill-task request-checks pr:${pr} again.`
-      : `could not read the checks of head ${head}: the request stands, and the factory reports a check that never runs.`,
+      : `could not read the checks of head ${head}: the request stands, and the run is unknown.`,
   );
   return 1;
 }
@@ -440,6 +586,7 @@ function headChecks(
   run: Runner,
   repo: string,
   head: string,
+  suites: RequestSuites | null,
 ): CheckItem[] | null {
   const read = <T>(path: string): T | null => {
     const reply = run('gh', ['api', path], { timeoutMs: 10_000 });
@@ -459,27 +606,94 @@ function headChecks(
       check_suite?: { id?: number } | null;
     }[];
   }>(`repos/${repo}/commits/${head}/check-runs?per_page=100`);
-  const suites = read<{ check_suites?: { id?: number; status?: string }[] }>(
-    `repos/${repo}/commits/${head}/check-suites?per_page=100`,
-  );
   const statuses = read<{ statuses?: { context?: string; state?: string }[] }>(
     `repos/${repo}/commits/${head}/status?per_page=100`,
   );
-  if (!runs || !suites || !statuses) return null;
-  const runStatus = new Map(
-    (suites.check_suites ?? []).map((suite) => [suite.id, suite.status]),
-  );
+  if (
+    !Array.isArray(runs?.check_runs) ||
+    !Array.isArray(suites?.nodes) ||
+    !Array.isArray(statuses?.statuses)
+  )
+    return null;
   return [
-    ...(runs.check_runs ?? []).map((one) => ({
+    ...runs.check_runs.map((one) => ({
       databaseId: one.id,
+      suiteId: one.check_suite?.id,
       name: one.name,
       status: one.status,
       conclusion: one.conclusion,
-      runStatus: runStatus.get(one.check_suite?.id),
     })),
-    ...(statuses.statuses ?? []).map((one) => ({
+    ...statuses.statuses.map((one) => ({
       context: one.context,
       state: one.state,
     })),
   ];
+}
+
+function readSuites(
+  run: Runner,
+  repo: string,
+  head: string,
+): RequestSuites | null {
+  const [owner, name] = repo.split('/');
+  const query = `query($owner:String!, $name:String!, $head:GitObjectID!) {
+    repository(owner:$owner,name:$name) {
+      object(oid:$head) { ... on Commit { ${REQUEST_SUITES} } }
+    }
+  }`;
+  const reply = run(
+    'gh',
+    [
+      'api',
+      'graphql',
+      '-f',
+      'query=' + query,
+      '-f',
+      'owner=' + owner,
+      '-f',
+      'name=' + name,
+      '-f',
+      'head=' + head,
+    ],
+    {
+      timeoutMs: 10000,
+    },
+  );
+  if (reply.code !== 0) return null;
+  try {
+    const response = JSON.parse(reply.stdout);
+    return response.errors?.length
+      ? null
+      : (response.data?.repository?.object?.requestSuites ?? null);
+  } catch {
+    return null;
+  }
+}
+
+function printable(value: string) {
+  return value
+    .slice(0, 300)
+    .replace(/[\p{C}\p{Zl}\p{Zp}]/gu, ' ')
+    .replace(/ +/g, ' ')
+    .trim();
+}
+
+function firstError(run: Runner, repo: string, id: number) {
+  const reply = run(
+    'gh',
+    ['api', `repos/${repo}/check-runs/${id}/annotations?per_page=100`],
+    { timeoutMs: 10000 },
+  );
+  if (reply.code !== 0) return '';
+  try {
+    const list: { annotation_level: string; message: string }[] = JSON.parse(
+      reply.stdout,
+    );
+    return printable(
+      list.find((entry) => entry?.annotation_level === 'failure')?.message ??
+        '',
+    );
+  } catch {
+    return '';
+  }
 }
