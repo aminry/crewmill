@@ -1,5 +1,5 @@
 import type { Paths } from './log.ts';
-import { submitQueueCommand } from './queue-command.ts';
+import { queueKnownFlake } from './queue-requeue.ts';
 import {
   namedByTitle,
   QueueRuleError,
@@ -648,13 +648,11 @@ export async function readRedReport(
             throw new Error('invalid automatic queue request');
           let posted = false;
           try {
-            submitQueueCommand(
-              { paths, run: realRunner },
+            posted = queueKnownFlake(
+              { paths, run: realRunner, now, state },
               member,
               head,
-              'queue',
             );
-            posted = true;
           } catch {
             // The product has reserved its retry before asking us to post.
           }
