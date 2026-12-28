@@ -937,6 +937,23 @@ describe('actionable notices for an ownerless pull request', () => {
       label: 'run-heavy',
       checks: ['Heavy suite'],
     };
+    for (const verdict of ['pending', 'failure', 'unknown']) {
+      pr.fields.requestedChecks = verdict;
+      expect(
+        recoverObservedPulls(
+          t.paths,
+          state,
+          t.sessions,
+          t.recover,
+          new Date(NOW),
+          settings,
+        ),
+      ).toBe(false);
+      expect(
+        current(t.paths).subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
+      ).toBeUndefined();
+    }
+    pr.fields.requestedChecks = 'absent';
     expect(
       recoverObservedPulls(
         t.paths,

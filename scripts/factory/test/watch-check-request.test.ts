@@ -2,7 +2,7 @@
 // its owner's next step, not a review to ask, and a required check a request
 // left unrun is a stall said to the owner.
 import { expect, test } from 'vitest';
-import { CHECKS_NUDGE_MS } from '../check-request.ts';
+import { checkRequestFacts, CHECKS_NUDGE_MS } from '../check-request.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { PRODUCT } from '../project.ts';
 import type { CheckRequestSettings } from '../project-types.ts';
@@ -141,4 +141,50 @@ test('a draft head with no request is not nudged while its builder works', () =>
     ),
   ).toEqual([]);
   expect(lines({ draft: true, headAt: ago(60) }, null)).toEqual([]);
+});
+
+test('a request moves from queued through failure and green to a missing gate using collected facts alone', () => {
+  const observe = (
+    status: string,
+    conclusion: string | null,
+    items: { name: string; conclusion: string }[] = [],
+  ) =>
+    lines({
+      ...asked,
+      ...checkRequestFacts(items, settings, {
+        askedAt: asked.checks_requested_at,
+        suites: {
+          nodes: [
+            {
+              databaseId: 20,
+              status,
+              conclusion,
+              workflowRun: {
+                databaseId: 40,
+                event: 'pull_request',
+                createdAt: ago(19),
+                file: { path: '.github/workflows/draft-checks.yml' },
+              },
+            },
+          ],
+        },
+      }),
+    });
+  expect(observe('QUEUED', null)).toEqual([]);
+  expect(
+    observe('COMPLETED', 'FAILURE', [
+      { name: 'Compile', conclusion: 'FAILURE' },
+      { name: 'Heavy suite', conclusion: 'SKIPPED' },
+    ]),
+  ).toEqual([]);
+  expect(
+    observe('COMPLETED', 'SUCCESS', [
+      { name: 'Draft checks', conclusion: 'SUCCESS' },
+      { name: 'Heavy suite', conclusion: 'SUCCESS' },
+    ]),
+  ).toEqual([`ACTION review-ready pr:2001 g5:${head} 40`]);
+  expect(observe('COMPLETED', 'SUCCESS')).toEqual([
+    `ACTION checks-missing pr:2001 ${head} 20`,
+  ]);
+  expect(lines({ ...asked, requestedChecks: 'unknown' })).toEqual([]);
 });

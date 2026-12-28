@@ -6539,6 +6539,12 @@ test("under a check request a builder asks a review only once the head's request
   collected({ requestedChecks: 'pending' });
   expect(ask()).toBe(1);
   expect(f.warnings.at(-1)).toContain('requested checks have not passed');
+  collected({ requestedChecks: 'unknown' });
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('are unknown');
+  collected({ requestedChecks: 'failure' });
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('requested checks failed');
   expect(readReviews(f.paths)).toEqual([]);
   collected({ requestedChecks: 'success' });
   expect(ask()).toBe(0);
