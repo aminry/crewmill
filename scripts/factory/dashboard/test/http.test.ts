@@ -9,6 +9,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  watch,
   writeFileSync,
 } from 'node:fs';
 import { get, request } from 'node:http';
@@ -22,6 +23,11 @@ import { NOW } from './fixtures/tonight.ts';
 import type { Variant } from './fixtures/variants.ts';
 import { testTempDir } from '../../../testing/temp-dir.ts';
 import { bundle } from './bundle.ts';
+
+vi.mock('node:fs', async (load) => {
+  const fs = await load<typeof import('node:fs')>();
+  return { ...fs, watch: vi.fn(fs.watch) };
+});
 
 const here = import.meta.dirname;
 let dir: string;
@@ -529,6 +535,9 @@ test('only a changed project is woken and a reader exit recovers on the next pol
       }),
     };
   });
+  // A host can deliver fixture creation events for both homes well after
+  // listen(). Drive the registered callbacks with just the changes under test.
+  const watches = vi.mocked(watch).mockClear();
   const one = join(dir, 'one');
   dashboard = createDashboard({
     projects,
@@ -544,15 +553,24 @@ test('only a changed project is woken and a reader exit recovers on the next pol
   });
   expect(announce).not.toHaveBeenCalled();
   ports = await dashboard.listen({ local: 0, tailnet: 0 });
+  expect(watches.mock.calls.map(([path]) => path)).toEqual([
+    one,
+    join(dir, 'two'),
+  ]);
+  for (const result of watches.mock.results) {
+    if (result.type === 'return') result.value.close();
+  }
+  const notify = watches.mock.calls[0]![1];
   await until(() => projects.every((p) => p.store.model), 10000);
   expect(announce).toHaveBeenCalledTimes(1);
   const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
   const posts = vi.spyOn(Worker.prototype, 'postMessage');
   try {
     writeFileSync(join(one, 'unrelated'), 'noise');
-    await new Promise((done) => setTimeout(done, 200));
+    notify('rename', 'unrelated');
     expect(posts).not.toHaveBeenCalled();
     appendFileSync(join(one, 'events.jsonl'), event(123, 'Only one'));
+    notify('change', 'events.jsonl');
     await until(() => projects[0]!.store.version > 2, 10000);
     expect(new Set(posts.mock.contexts).size).toBe(1);
     expect(projects[1]!.store.version).toBe(2);
