@@ -1686,6 +1686,9 @@ Recycle checks idle remote builders and tells the lead once per outage after two
 The seat stays occupied until the runner answers or the lead runs `crewmill release-builder <session-id> --reason "<reason>"`.
 The lead sees whether settings dropped the host, the relay has no SSH master, SSH lost its connection, a call timed out or the runner daemon failed to answer over a live connection.
 A timed-out call or a reachable host with a failed daemon blocks release even with loss acceptance.
+The lead receives a diagnostic after two hours of failed calls.
+A subsequent loss of SSH starts its own two-hour wait and sends a separate release notice when the wait expires.
+Removing the host from settings sends that release notice immediately.
 The command checks the runner again, reports the checkout and pushed head, compares the checkout against the recorded task branch and requires `--accept-loss` if the last observed checkout was dirty, ahead of the pushed branch or unknown.
 A checkout on the repository base or a different branch cannot prove that the builder pushed its work.
 Recovery only uses the assigned task branch.

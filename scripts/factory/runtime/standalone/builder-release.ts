@@ -104,6 +104,58 @@ export function builderRelease(
     );
   }
 
+  function disconnected(failure: BuilderContact['failure']) {
+    return failure === 'master' || failure === 'connection';
+  }
+
+  function eligible(contact: BuilderContact) {
+    return (
+      contact.failure === 'removed' ||
+      (disconnected(contact.failure) &&
+        !!contact.missingSince &&
+        now().getTime() - Date.parse(contact.missingSince) >=
+          BUILDER_RESUME_WAIT_MS)
+    );
+  }
+
+  // Keep the checkout sample but start a new wait and delivery whenever
+  // calls over an intact connection give way to a transport outage or vice versa.
+  function failureSample(
+    record: SessionRecord,
+    result: keyof typeof failures,
+  ): BuilderContact {
+    const previous =
+      record.contact?.turns === record.turns ? record.contact : undefined;
+    const at = now().toISOString();
+    const previousCall =
+      previous?.failure === 'daemon' || previous?.failure === 'timeout';
+    const call = result === 'daemon' || result === 'timeout';
+    const sameOutage = previousCall === call;
+    const contact: BuilderContact = {
+      ...previous,
+      turns: record.turns,
+      failure: result,
+      notified: sameOutage ? previous?.notified : undefined,
+      unreachable: undefined,
+      missingSince: undefined,
+      callFailedSince: undefined,
+    };
+    if (call)
+      contact.callFailedSince = previousCall
+        ? (previous?.callFailedSince ?? at)
+        : at;
+    if (disconnected(result)) {
+      // Only a successful sample immediately preceding the disconnect can
+      // supply a last-contact time. An earlier failed call cannot.
+      const start = previous?.failure ? at : (previous?.at ?? at);
+      contact.missingSince = disconnected(previous?.failure)
+        ? (previous?.missingSince ?? start)
+        : start;
+    }
+    if (eligible(contact)) contact.unreachable = true;
+    return contact;
+  }
+
   return {
     checkBuilder(id, task, notify) {
       const before = sessions.read(id);
@@ -118,28 +170,22 @@ export function builderRelease(
           record.contact?.notified !== before.contact?.notified
         )
           return record;
-        const previous =
-          record.contact?.turns === record.turns ? record.contact : undefined;
         const at = now().toISOString();
         if (typeof result === 'object') return { ...record, contact: result };
         if (result === 'answered')
           return { ...record, contact: { at, turns: record.turns } };
-        const contact = {
-          ...previous,
-          failure: result,
-          turns: record.turns,
-          missingSince: previous?.missingSince ?? previous?.at ?? at,
-        };
-        if (
-          result === 'removed' ||
-          Date.parse(at) - Date.parse(contact.missingSince) >=
-            BUILDER_RESUME_WAIT_MS
-        ) {
-          contact.unreachable = true;
-          if (!contact.notified)
-            contact.notified = notify(
-              `Idle builder ${id} on issue #${task} held by unreachable host ${hostOf(record)} (${failures[result]}). Last contact ${contact.at ?? record.lastTurn?.endedAt ?? 'unknown'}. To release: crewmill release-builder ${id} --reason "<reason>"`,
-            );
+        const contact = failureSample(record, result);
+        const stalled =
+          contact.callFailedSince &&
+          Date.parse(at) - Date.parse(contact.callFailedSince) >=
+            BUILDER_RESUME_WAIT_MS;
+        if (!contact.notified && (contact.unreachable || stalled)) {
+          const action = contact.unreachable
+            ? `To release: crewmill release-builder ${id} --reason "<reason>"`
+            : 'Check the runner daemon and connection. Release is blocked.';
+          contact.notified = notify(
+            `Idle builder ${id} on issue #${task} on host ${hostOf(record)} (${failures[result]}). Last contact ${contact.at ?? record.lastTurn?.endedAt ?? 'unknown'}. ${action}`,
+          );
         }
         return { ...record, contact };
       });
@@ -149,9 +195,16 @@ export function builderRelease(
       const before = sessions.read(id);
       if (
         !idle(before) ||
-        !before.contact?.unreachable ||
+        !before.contact ||
         before.contact.turns !== before.turns
       )
+        throw Error('no unreachable idle builder');
+      const failure = before.contact.failure;
+      if (failure === 'daemon' || failure === 'timeout') {
+        report('Last check: ' + failures[failure]);
+        throw Error(failures[failure]);
+      }
+      if (!before.contact.unreachable || !eligible(before.contact))
         throw Error('no unreachable idle builder');
       let branch: string | undefined;
       if (before.workspaceId) {
@@ -196,8 +249,15 @@ export function builderRelease(
         throw Error('the runner answered');
       }
       report('Final check: ' + failures[answer]);
-      if (answer === 'daemon' || answer === 'timeout')
+      if (answer === 'daemon' || answer === 'timeout') {
+        // A release attempt can itself be the first evidence SSH returned.
+        sessions.update(id, (record) =>
+          record.updatedAt === before.updatedAt && idle(record)
+            ? { ...record, contact: failureSample(record, answer) }
+            : record,
+        );
         throw Error(failures[answer]);
+      }
       if (!clean && !acceptLoss)
         throw Error('use --accept-loss to accept possible loss of work');
       const next = sessions.update(id, (record) => {
@@ -205,6 +265,7 @@ export function builderRelease(
           !idle(record) ||
           record.turns !== before.turns ||
           !record.contact?.unreachable ||
+          !eligible(record.contact) ||
           record.contact.failure !== before.contact?.failure ||
           record.updatedAt !== before.updatedAt
         )

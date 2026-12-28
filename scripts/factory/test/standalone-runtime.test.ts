@@ -2409,7 +2409,7 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     };
     for (const condition of ['timeout', 'daemon'] as const) {
       const subject = fresh();
-      const alert = vi.fn(() => true);
+      const alert = vi.fn<(message: string) => boolean>(() => true);
       const inspect = () => runtime.checkBuilder!(subject, '1', alert);
       failure = new RunnerCallFailed(condition);
       inspect();
@@ -2418,6 +2418,12 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       const detail =
         condition === 'daemon' ? 'daemon is unavailable' : 'timed out';
       expect(alert.mock.calls[0]).toEqual([expect.stringContaining(detail)]);
+      expect(alert.mock.calls[0]![0]).toContain('Release is blocked');
+      expect(alert.mock.calls[0]![0]).not.toContain('release-builder');
+      expect(t.store.read(subject).contact?.missingSince).toBeUndefined();
+      expect(
+        runtime.list().find((one) => one.id === subject)?.unreachable,
+      ).toBeUndefined();
       const output = vi.fn();
       expect(() =>
         runtime.releaseBuilder!(
@@ -2431,6 +2437,45 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       ).toThrow(detail);
       expect(output).toHaveBeenCalledWith(expect.stringContaining(detail));
       expect(t.store.read(subject).status).toBe('idle');
+      const lost = condition === 'daemon' ? 'master' : 'connection';
+      failure = new RunnerOffline('SSH offline', lost);
+      // An immediate disconnect during a manual retry cannot spend the daemon wait.
+      const decide = () =>
+        runtime.releaseBuilder!(
+          subject,
+          'offline',
+          true,
+          'main',
+          () => head,
+          output,
+        );
+      expect(decide).toThrow(detail);
+      inspect();
+      at += 7199999;
+      inspect();
+      expect(alert).toHaveBeenCalledTimes(1);
+      expect(decide).toThrow('no unreachable');
+      expect(t.store.read(subject).status).toBe('idle');
+      at++;
+      inspect();
+      inspect();
+      expect(alert).toHaveBeenCalledTimes(2);
+      expect(alert.mock.calls[1]).toEqual([
+        expect.stringContaining('crewmill release-builder ' + subject),
+      ]);
+      expect(t.store.read(subject).contact?.unreachable).toBe(true);
+      // The final check can also see the daemon answer SSH before recycle does.
+      failure = new RunnerCallFailed(condition);
+      expect(decide).toThrow(detail);
+      expect(t.store.read(subject).contact?.unreachable).toBeUndefined();
+      expect(t.store.read(subject).contact?.missingSince).toBeUndefined();
+      settings(false);
+      inspect();
+      expect(alert).toHaveBeenCalledTimes(3);
+      expect(alert.mock.calls[2]).toEqual([
+        expect.stringContaining('removed from settings'),
+      ]);
+      settings(true);
       failure = undefined;
       inspect();
       expect(t.store.read(subject).contact?.notified).toBeUndefined();

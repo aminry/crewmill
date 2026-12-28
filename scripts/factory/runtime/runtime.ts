@@ -153,7 +153,9 @@ export interface BuilderContact {
   turns: number;
   unreachable?: boolean;
   at?: string;
+  /** Only a lost SSH connection or a missing master starts this clock. */
   missingSince?: string;
+  callFailedSince?: string;
   failure?: 'connection' | 'master' | 'timeout' | 'daemon' | 'removed';
   notified?: boolean;
   branch?: string;
