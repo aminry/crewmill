@@ -227,7 +227,16 @@ test("reports everything the doctor reported before steps, plus the state step's
     `    event log ${join(home, 'events.jsonl')}: present`,
     `    product checkout ${checkout}: present`,
     '  verify:',
-    ...today.map((line) => `    ${line}`),
+    ...today.flatMap((line) =>
+      line
+        .toLowerCase()
+        .startsWith('runner exposure ' + PRODUCT.repo.toLowerCase() + ':')
+        ? [
+            `    commit identity ${PRODUCT.repo}: WARNING public repository without commitIdentity set`,
+            `    ${line}`,
+          ]
+        : [`    ${line}`],
+    ),
     '  state: ok',
     'doctor: ok (1 step)',
   ]);

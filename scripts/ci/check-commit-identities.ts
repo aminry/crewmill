@@ -14,7 +14,7 @@
 // a failing commit and field without echoing the address. It imports only Node
 // built-ins, so it runs before any package is installed.
 import { execFileSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import process from 'node:process';
 
 const NOREPLY =
@@ -65,12 +65,13 @@ function git(cwd: string, args: string[]) {
   return execFileSync('git', ['--no-replace-objects', ...args], {
     cwd,
     encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 64 * 1024 * 1024,
   });
 }
 
 export function checkRange(base: string, head: string, cwd = process.cwd()) {
-  const range = `${base}..${head}`;
+  const range = base ? `${base}..${head}` : head;
   const expected = Number(
     git(cwd, ['rev-list', '--count', '--end-of-options', range]).trim(),
   );
@@ -84,6 +85,44 @@ export function checkRange(base: string, head: string, cwd = process.cwd()) {
   return identityFindings(log, expected);
 }
 
+function knownCommit(ref: string) {
+  try {
+    return git(process.cwd(), [
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      '--end-of-options',
+      ref + '^{commit}',
+    ]).trim();
+  } catch {
+    return undefined;
+  }
+}
+
+// Git supplies one line per update before it sends the pack. A new branch
+// has a zero remote tip. Never exclude all local branches: they can contain
+// the very commit this push would expose.
+function checkPush(remote: string) {
+  const findings = [];
+  const tracking = 'refs/remotes/' + remote + '/';
+  const base = knownCommit(tracking + 'HEAD') ?? knownCommit(tracking + 'main');
+  for (const line of readFileSync(0, 'utf8').split('\n')) {
+    if (!line) continue;
+    const [, local, , old] = line.split(' ');
+    if (
+      !local ||
+      !old ||
+      ![local, old].every((id) => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))
+    )
+      throw new Error('Invalid push update');
+    if (/^0+$/.test(local)) continue;
+    const head = knownCommit(local);
+    if (!head) throw new Error('Unknown push tip');
+    findings.push(...checkRange(knownCommit(old) ?? base ?? '', head));
+  }
+  return findings;
+}
+
 if (process.argv[1] && realpathSync(process.argv[1]) === import.meta.filename) {
   const [base, head] = process.argv.slice(2);
   if (!base || !head) {
@@ -92,12 +131,23 @@ if (process.argv[1] && realpathSync(process.argv[1]) === import.meta.filename) {
     );
     process.exit(2);
   }
-  const findings = checkRange(base, head);
+  const push = base === '--pre-push';
+  let findings: string[];
+  try {
+    findings = push ? checkPush(head) : checkRange(base, head);
+  } catch {
+    console.error(
+      'Cannot verify commit identities. Fetch the base branch and retry.',
+    );
+    process.exit(1);
+  }
   if (findings.length) {
     console.error(
       [
         ...findings,
-        'Set user.email to your GitHub noreply address in this clone and rewrite these commits (docs/notes/going-public.md).',
+        push
+          ? 'Push refused. Check commitIdentity and rewrite each flagged commit with git commit --amend --no-edit --reset-author (rebase for earlier commits).'
+          : 'Set user.email to your GitHub noreply address in this clone and rewrite these commits (docs/notes/going-public.md).',
       ].join('\n'),
     );
     process.exitCode = 1;

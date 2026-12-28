@@ -1,3 +1,4 @@
+import { commitEnvironment } from './commit-identity.ts';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -31,6 +32,7 @@ import {
   PRODUCT,
   REVIEW_ROLES,
   REVIEW_SESSION_LIMITS,
+  COMMIT_IDENTITY,
   TASK_PROJECT,
 } from './project.ts';
 import type { ReviewSessionSettings } from './project-types.ts';
@@ -283,6 +285,7 @@ export function reviewSessionSpec({
       [REVIEW_LABEL]: review.id,
     },
     env: {
+      ...commitEnvironment(COMMIT_IDENTITY),
       FACTORY_AGENT_ROLE: review.reviewer,
       FACTORY_SCRATCH: scratch,
       FACTORY_HOME: home,

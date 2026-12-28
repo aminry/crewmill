@@ -75,14 +75,14 @@ With the lead, on each installation, after the scratch rehearsal:
 
 1. Copy the installation's operating settings for this project to the public name: they are kept per repository (`operations-<owner>%2F<name>.json` in the installation folder), and nothing reads the copy until the switch, so this is safe in advance.
    Check with `crewmill config show` once the installation runs the public release.
-2. Set each clone that every seat commits from to the public identity before its first public commit:
-
-   ```sh
-   git -C <clone> config user.name 'Amin Roudaki'
-   git -C <clone> config user.email '6414758+aminry@users.noreply.github.com'
-   ```
-
-   Do this in every Crewmill seat's worktree or clone and in each installation's product clone for this repository, so a real address never lands in a public commit.
+2. Set `commitIdentity` in this project's installation settings before starting seats on the public repository.
+   Put `{"commitIdentity":{"name":"<public name>","email":"<GitHub noreply address>"}}` with the owner's public details in a private patch file outside the checkout.
+   Run `crewmill config apply --file <patch> --reason 'Use the public commit identity'` for the project and check `crewmill config show`.
+   Each new session gets the author and committer name and email, even in fresh clones.
+   Restart existing seats through the lead to pick up the setting.
+   The session's Git pre-push hook checks new commits against the same address rule as CI and names any commit to rewrite before retrying.
+   Run `crewmill doctor` to check for a public project missing the setting.
+   Applying `{"commitIdentity":null}` restores the machine defaults for new sessions.
 
 ## Push and set up the public repository
 

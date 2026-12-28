@@ -1,3 +1,4 @@
+import { commitEnvironment } from '../../commit-identity.ts';
 import { sessionName } from '../../scratch-root.ts';
 // The turn-host seam (docs/plans/remote-runtime.md, "The turn-host seam"):
 // every spawn, signal, process listing and git call the standalone supervisor
@@ -192,6 +193,15 @@ function hostEnvironment(
   variables: Record<string, string>,
 ): NodeJS.ProcessEnv {
   const env = adapter.turnEnv(base, variables);
+  // A runner has its own release path. Never accept a hooks path from the wire.
+  if (variables.GIT_AUTHOR_NAME && variables.GIT_AUTHOR_EMAIL)
+    Object.assign(
+      env,
+      commitEnvironment({
+        name: variables.GIT_AUTHOR_NAME,
+        email: variables.GIT_AUTHOR_EMAIL,
+      }),
+    );
   for (const name of FOREIGN_SESSION) delete env[name];
   delete env.GEMINI_API_KEY;
   return env;
@@ -199,7 +209,7 @@ function hostEnvironment(
 
 /**
  * The only session variables a turn on a remote host gets: its identity, its
- * relay token, its role and its scratch root (always the host's own, when
+ * relay token, configured Git author, its role and its scratch root (always the host's own, when
  * the host has one, and never the installation's). The host
  * builds the rest of the turn's environment from its own user's, so the
  * supervisor's environment (provider keys, a token exported to its job) and
@@ -210,6 +220,8 @@ export const REMOTE_SESSION_VARIABLES = [
   'CREWMILL_SESSION_ID',
   'CREWMILL_RUNTIME',
   'CREWMILL_RELAY_TOKEN',
+  'GIT_AUTHOR_NAME',
+  'GIT_AUTHOR_EMAIL',
   'FACTORY_AGENT_ROLE',
   'FACTORY_SCRATCH',
 ] as const;

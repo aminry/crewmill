@@ -86,6 +86,26 @@ function fixture(callerEnv = process.env, projectYaml = baseProjectYaml()) {
   };
 }
 
+test('commit identity is local to operating settings and clears with null', () => {
+  const f = fixture();
+  const identity = {
+    name: 'Example Seat',
+    email: 'seat@users.noreply.github.com',
+  };
+  const show = () =>
+    JSON.parse(f.run(['config', 'show']).stdout).commitIdentity;
+  expect(show()).toBeNull();
+  expect(
+    f.apply({
+      commitIdentity: { ...identity, email: 'private@example.invalid' },
+    }).status,
+  ).toBe(2);
+  expect(f.apply({ commitIdentity: identity }).status).toBe(0);
+  expect(show()).toEqual(identity);
+  expect(f.apply({ commitIdentity: null }).status).toBe(0);
+  expect(show()).toBeNull();
+});
+
 function writeOperations(home: string, current: Record<string, unknown>) {
   writeFileSync(
     operationsPath(home, 'acme/shop'),

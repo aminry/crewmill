@@ -22,6 +22,7 @@ import {
 import {
   createLocalTurnHost,
   launchVariables,
+  turnEnvironment,
   LOCAL_HOST,
   REMOTE_SESSION_VARIABLES,
   type TurnHost,
@@ -188,7 +189,12 @@ describe('the turn-host seam', () => {
       entry: { provider: 'claude' },
       workspace: t.work,
       prompt: 'hello',
-      env: specEnv(t),
+      env: {
+        ...specEnv(t),
+        GIT_AUTHOR_NAME: 'Seat',
+        GIT_AUTHOR_EMAIL: 'seat@users.noreply.github.com',
+        GIT_CONFIG_VALUE_0: '/installation/bin/hooks',
+      },
     }).id!;
     const remote = recordingHost();
     new Supervisor({
@@ -206,12 +212,25 @@ describe('the turn-host seam', () => {
       // holds only its hash.
       CREWMILL_RELAY_TOKEN: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
       FACTORY_AGENT_ROLE: 'builder',
+      GIT_AUTHOR_NAME: 'Seat',
+      GIT_AUTHOR_EMAIL: 'seat@users.noreply.github.com',
       // The host's scratch root, not the installation's.
       FACTORY_SCRATCH: `${RUNNER}/scratch`,
     });
     expect(Object.keys(launch!.variables).sort()).toEqual(
       [...REMOTE_SESSION_VARIABLES].sort(),
     );
+    const env = turnEnvironment(
+      STANDALONE_ADAPTERS.claude,
+      {},
+      {
+        id,
+        env: launch!.variables,
+      },
+    );
+    expect(env.GIT_COMMITTER_NAME).toBe('Seat');
+    expect(env.GIT_COMMITTER_EMAIL).toBe(launch!.variables.GIT_AUTHOR_EMAIL);
+    expect(env.GIT_CONFIG_VALUE_0).toMatch(/\/ci\/git-hooks$/);
     expect(launch!.variables.CREWMILL_RELAY_TOKEN).not.toBe('relay-token-1');
     expect(t.store.read(id).turn?.relayTokenHash).toBe(
       relayTokenHash(launch!.variables.CREWMILL_RELAY_TOKEN!),

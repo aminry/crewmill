@@ -1,3 +1,4 @@
+import { commitEnvironment, hookDirectory } from './commit-identity.ts';
 import { createHash, verify, createPublicKey } from 'node:crypto';
 import {
   chmodSync,
@@ -213,6 +214,16 @@ export function prepareContainer(
       '--workdir',
       launch.cwd,
       ...mount(launch.cwd),
+      ...(launch.variables.GIT_AUTHOR_EMAIL
+        ? [
+            ...mount(hookDirectory, '/opt/identity/git-hooks', true),
+            ...mount(
+              join(hookDirectory, '../check-commit-identities.ts'),
+              '/opt/identity/check-commit-identities.ts',
+              true,
+            ),
+          ]
+        : []),
       ...mount(relay, relay, true),
       ...mount(exchange, join(home, 'shared')),
       '--entrypoint=/bin/sleep',
@@ -296,6 +307,14 @@ export function prepareContainer(
     )
       variables[key] = launch.variables[key]!;
   }
+  if (variables.GIT_AUTHOR_NAME && variables.GIT_AUTHOR_EMAIL)
+    Object.assign(
+      variables,
+      commitEnvironment(
+        { name: variables.GIT_AUTHOR_NAME, email: variables.GIT_AUTHOR_EMAIL },
+        '/opt/identity/git-hooks',
+      ),
+    );
   // Pass the token by name only. Neither the command line nor the
   // long-lived container configuration can contain the turn's secret.
   const args = ['exec', '-i', '--env', 'CREWMILL_RELAY_TOKEN'];
