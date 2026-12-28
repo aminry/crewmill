@@ -950,25 +950,11 @@ export function queueKnownFlake(
   if (existsSync(join(paths.root, 'mergify-landed.off'))) return false;
   return (
     submitQueueCommand({ paths, run }, member, head, 'queue', undefined, {
-      notifyOwner: false,
-      supersedeQueueBefore: now.getTime(),
-      reserve: (pull) => {
+      reserveCheckedHead: () => {
         const saved = readState(file, state.boundary?.recorded);
         if (
           saved.requeued[key] ||
-          (pull.labels ?? []).some(({ name }) => HOLD_LABELS.has(name)) ||
-          isHeldPull(REPO, pull.labels) ||
-          pullHeldByDecision(
-            REPO,
-            member,
-            pullLinkedIssues(
-              REPO,
-              pull.body ?? '',
-              pull.head?.ref ?? '',
-              state,
-            ),
-            state,
-          )
+          pullHeldByDecision(REPO, member, new Set(), state)
         )
           return false;
         // No draft/run identifiers in this hook's queue event.

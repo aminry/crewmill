@@ -1002,6 +1002,36 @@ describe('requeueStackedDrafts end-to-end', () => {
     },
   );
 
+  test('the red hook keeps its exact acknowledgement receipt with only a comment post', () => {
+    const h = harness(stackedWorld());
+    const run: Runner = (cmd, args) => {
+      if (!args.includes('POST'))
+        throw new Error('only the verified hook command is expected');
+      return h.run(cmd, args);
+    };
+    expect(queueKnownFlake({ ...h, now: NOW, run }, INNOCENT, HEAD_200)).toBe(
+      true,
+    );
+    expect(h.posts).toEqual([{ pr: INNOCENT, body: '@mergifyio queue' }]);
+    expect(
+      JSON.parse(
+        readFileSync(join(h.paths.root, 'queue-commands.json'), 'utf8'),
+      ),
+    ).toEqual([
+      {
+        number: INNOCENT,
+        head: HEAD_200,
+        command: 'queue',
+        id: 8000,
+        at: NOW.getTime(),
+      },
+    ]);
+    expect(queueKnownFlake({ ...h, now: NOW, run }, INNOCENT, HEAD_200)).toBe(
+      false,
+    );
+    expect(h.posts).toHaveLength(1);
+  });
+
   test('a durable flake reservation blocks a later lost draft even after acknowledgement and restart', () => {
     const world = stackedWorld();
     const h = harness(world);
