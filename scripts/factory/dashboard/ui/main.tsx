@@ -8,6 +8,7 @@ import { App, savedTheme } from './app.tsx';
 import { setProject } from './api.ts';
 import type { Boot } from './data.ts';
 import './style.css';
+import './tasks.css';
 
 const boot = JSON.parse(document.getElementById('boot')!.textContent!) as Boot;
 setProject(boot.config.project);
