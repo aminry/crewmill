@@ -46,7 +46,7 @@ import { queueRequested } from './queue-command.ts';
 import { CHECK_REQUEST } from './project.ts';
 import { currentHeadReviews, gatesApproved } from './review-facts.ts';
 import { pendingFoldIns } from './fold-in-hold.ts';
-import { draftReserved } from './queue-requeue.ts';
+import { draftReserved, runnerLossDrops } from './queue-requeue.ts';
 import { readTestedMembers } from './mergify-hook.ts';
 import { QueueRuleError } from './queue-members.ts';
 import { writePrivate } from './seat-state.ts';
@@ -272,7 +272,16 @@ function verifiedProductDequeue(
   )
     return false;
   try {
-    if (requeueInFlight(paths, target, comments, left)) return false;
+    if (
+      runnerLossDrops(
+        paths.root,
+        target.number,
+        target.head,
+        current(paths).boundary?.recorded,
+      ).has(String(entry.queued_at)) ||
+      requeueInFlight(paths, target, comments, left)
+    )
+      return false;
   } catch {
     return;
   }

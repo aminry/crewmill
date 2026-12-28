@@ -10,12 +10,19 @@ import type { Role } from './product.ts';
 
 export type QueueNotify = (role: string, message: string) => boolean | 'absent';
 
-export function repeatedlyDequeued(comments: IssueComment[]): boolean {
+export function repeatedlyDequeued(
+  comments: IssueComment[],
+  factoryDrops?: ReadonlySet<string>,
+): boolean {
   const drops = new Set<number>();
   for (const comment of comments) {
     if (comment.author !== MERGE_BOT) continue;
     const entry = queueEntryOf(comment.body);
-    if (entry?.state !== 'dequeued') continue;
+    if (
+      entry?.state !== 'dequeued' ||
+      factoryDrops?.has(String(entry.queued_at))
+    )
+      continue;
     const left = Date.parse(String(entry.left_at));
     if (Number.isFinite(left)) drops.add(left);
   }

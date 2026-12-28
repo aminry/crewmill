@@ -247,6 +247,8 @@ interface AutomaticRequest {
   notifyOwner?: boolean;
   /** Allow an automatic requeue to supersede an older pre-dequeue `queue` row. */
   supersedeQueueBefore?: number;
+  /** Recovery has its own durable failure notice. Never resend an ambiguous write. */
+  once?: boolean;
 }
 
 // The red hook has already checked the member and head. It needs the
@@ -308,7 +310,7 @@ export function submitQueueCommand(
           !(
             command === 'requeue' &&
             automatic.supersedeQueueBefore !== undefined &&
-            row.command === 'queue' &&
+            (row.command === 'queue' || automatic.once) &&
             row.at < automatic.supersedeQueueBefore
           ),
       );
@@ -316,7 +318,8 @@ export function submitQueueCommand(
       const pull = readQueuePull(run, number);
       if (eligibleHead(pull, number) !== head || !automatic.reserve(pull))
         return null;
-      if (automatic.notifyOwner !== false) {
+      if (automatic.once) auto = { owner: null };
+      else if (automatic.notifyOwner !== false) {
         const owner = ownerOf(pull.body);
         auto = { owner: owner && SESSION.test(owner) ? owner : null };
       }

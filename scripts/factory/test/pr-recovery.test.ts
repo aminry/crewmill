@@ -342,6 +342,38 @@ describe('actionable notices for an ownerless pull request', () => {
     },
   );
 
+  test.each([
+    ['dequeue', HEAD, '2026-12-20T05:00:00Z', true],
+    ['queue', HEAD, '2026-12-20T05:00:00Z', true],
+    ['confirmed', HEAD, '2026-12-20T05:00:00Z', true],
+    ['warned', HEAD, '2026-12-20T05:00:00Z', false],
+    ['dequeue', 'b'.repeat(40), '2026-12-20T05:00:00Z', false],
+    ['dequeue', HEAD, '2026-12-20T04:00:00Z', false],
+  ] as const)(
+    'held recovery %s on %s at %s scopes the release of a closed owner claim',
+    (phase, head, queuedAt, blocked) => {
+      const t = setup({ ownerStatus: 'closed' });
+      writeFileSync(
+        join(t.paths.root, 'queue-requeue.json'),
+        JSON.stringify({
+          requeued: {
+            [`${PR}:${head}`]: {
+              draft: DRAFT,
+              runId: 99,
+              at: Date.parse('2026-12-20T05:42:00Z'),
+              posted: false,
+              held: { phase, queuedAt },
+            },
+          },
+        }),
+      );
+      expect(t.notice({ kind: 'dequeue' })).toBe(blocked ? null : true);
+      const issue = current(t.paths).subjects[`issue:${ISSUE}`]!;
+      expect(issue.fields.claimed_by).toBe(blocked ? CLAIM : undefined);
+      expect(Boolean(issue.fields.pr_recovery)).toBe(!blocked);
+    },
+  );
+
   test('a pending new queue command on the dequeued head preserves the claim', () => {
     const t = setup({ ownerStatus: 'closed' });
     writeFileSync(

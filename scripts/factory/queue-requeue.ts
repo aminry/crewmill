@@ -1,8 +1,8 @@
 import { expired } from './repository-boundary.ts';
-// One reservation per pull request and head covers both lost jobs and
-// stacked test failures attributed to another member's areas.
+// All retry causes share a reservation per pull request and head.
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { withLock } from './lock.ts';
 import {
   hitItsLimit,
   isNoVerdict,
@@ -132,9 +132,10 @@ export interface SpineVerification {
 export function verifyMergifySpine(
   draft: ClosedDraft,
   commits: readonly SpineCommit[],
+  expectedState: 'open' | 'closed' = 'closed',
 ): SpineVerification {
   if (
-    (draft.state !== undefined && draft.state !== 'closed') ||
+    (draft.state !== undefined && draft.state !== expectedState) ||
     draft.merged_at !== null ||
     !queueEngine.isDraft({
       branch: draft.head?.ref,
@@ -830,7 +831,15 @@ interface PendingNotice {
   jobs: string[];
 }
 
+interface HeldRetry {
+  queuedAt: string;
+  phase: 'dequeue' | 'queue' | 'confirmed' | 'warned';
+  previous?: { draft: number; at: number; queuedAt?: string };
+}
+
 interface RequeueRecord {
+  held?: HeldRetry;
+  runnerOnly?: boolean;
   knownFlake?: boolean;
   draft: number;
   runId: number;
@@ -887,6 +896,12 @@ function readState(file: string, cut?: string): RequeueState {
               }
             : undefined;
         requeued[key] = {
+          ...(entry.held &&
+          Number.isFinite(Date.parse(entry.held.queuedAt)) &&
+          ['dequeue', 'queue', 'confirmed', 'warned'].includes(entry.held.phase)
+            ? { held: entry.held }
+            : {}),
+          runnerOnly: entry.runnerOnly === true,
           ...(entry.knownFlake === true ? { knownFlake: true } : {}),
           draft: entry.draft,
           runId: entry.runId,
@@ -924,6 +939,27 @@ function saveState(file: string, state: RequeueState) {
   );
 }
 
+// Match the exact queue entry. A later removal on the same head still belongs
+// to the ordinary drop reporter.
+export function runnerLossDrops(
+  root: string,
+  member: number,
+  head?: string,
+  cut?: string,
+) {
+  return new Set(
+    Object.entries(readState(statePath(root), cut).requeued)
+      .filter(([key]) =>
+        head ? key === `${member}:${head}` : key.startsWith(member + ':'),
+      )
+      .flatMap(([, record]) => [
+        record.held?.phase === 'warned' ? undefined : record.held?.queuedAt,
+        record.held?.previous?.queuedAt,
+      ])
+      .filter((at): at is string => typeof at === 'string'),
+  );
+}
+
 export function draftReserved(
   root: string,
   member: number,
@@ -935,7 +971,10 @@ export function draftReserved(
   const reservation = readState(statePath(root), cut).requeued[
     `${member}:${head}`
   ];
-  return reservation?.draft === draft;
+  return (
+    (reservation?.draft === draft && reservation.held?.phase !== 'warned') ||
+    reservation?.held?.previous?.draft === draft
+  );
 }
 
 /** The red hook supplies only a member and head. Reserve under the same
@@ -1232,6 +1271,7 @@ export interface PlannedRequeue {
 }
 
 export interface StackedRequeuePlan {
+  heldSince?: number;
   repeats?: { key: string; runId: number; limits: string[] }[];
   actions: PlannedRequeue[];
   doneDrafts: number[];
@@ -1244,7 +1284,7 @@ export interface StackedRequeuePlan {
 export interface StackedRequeueResult {
   lines: string[];
   failed: boolean;
-  /** `${draft}:${member}` keys actually requeued in this pass. */
+  /** Draft and member pairs whose dequeue is already handled by the factory. */
   requeuedKeys: Set<string>;
 }
 
@@ -1513,6 +1553,7 @@ export function planStackedRequeues(
           prior.lost &&
           !prior.secondRun &&
           created >= Math.floor(prior.at / 1000) * 1000 &&
+          prior.held?.previous?.draft !== draft.number &&
           prior.draft !== draft.number
         )
           previousLosses.push(key);
@@ -1673,7 +1714,15 @@ export function planStackedRequeues(
         areas: decision?.failingAreas ?? [],
         mappedMembers: decision?.mappedMembers ?? [],
         comment,
-        repeated: repeatedlyDequeued(candidate.comments),
+        repeated: repeatedlyDequeued(
+          candidate.comments,
+          runnerLossDrops(
+            paths.root,
+            candidate.member,
+            candidate.head,
+            state.boundary?.recorded,
+          ),
+        ),
         jobs: failure.jobs,
         ...(failure.kind === 'lost' ? { losses: failure.losses } : {}),
       });
@@ -1683,6 +1732,7 @@ export function planStackedRequeues(
 
   return {
     actions,
+    heldSince: deps.allowLostJobs ? since : undefined,
     repeats,
     doneDrafts,
     leftDraftClosedAt,
@@ -1705,7 +1755,7 @@ function deliverPendingNotices(
   for (const [key, entry] of Object.entries(saved.requeued)) {
     const pending = entry.pendingNotice;
     if (!pending) continue;
-    if (nowMs - entry.at > ANNOUNCE_WITHIN_MIN * 60_000) {
+    if (!entry.held && nowMs - entry.at > ANNOUNCE_WITHIN_MIN * 60_000) {
       delete entry.pendingNotice;
       dirty = true;
       continue;
@@ -1753,6 +1803,372 @@ function requeueReason(action: PlannedRequeue) {
   return `areas: ${action.areas.join(', ')}; mapped: ${numbered(action.mappedMembers)}`;
 }
 
+// A second slot is available only for two proven runner losses. Keeping the
+// earlier timestamp makes the window slide without resetting it on each tick.
+const DAY_MS = 24 * 60 * 60_000;
+const RECEIPT_WAIT_MS = 5 * 60_000;
+
+function runnerLoss(sha: string, deps: StackedRequeueDeps) {
+  const ci = readDraftRun(deps.run, sha);
+  // The closed-draft classifier also accepts limits, cancellations and missing
+  // verdicts. None may justify removing a member that Mergify still holds.
+  if (
+    !ci?.jobs ||
+    ci.runInfo?.conclusion !== 'failure' ||
+    ci.jobs.some(
+      (job) =>
+        !job ||
+        job.status !== 'completed' ||
+        !job.name ||
+        !positiveId(job.id) ||
+        !['success', 'skipped', 'failure'].includes(job.conclusion ?? ''),
+    )
+  )
+    return null;
+  const failure = classifyDraftRunFailures(
+    ci.runInfo,
+    ci.jobs,
+    () => ({ code: 1, stdout: '' }),
+    (id) => hitItsLimit(deps.run, REPO, id),
+    deps.stepConfig ?? MAIN_HEALTH ?? undefined,
+  );
+  return failure.kind === 'lost' &&
+    failure.losses.length &&
+    failure.losses.every((loss) => loss.reason === 'runner lost')
+    ? { id: failure.runId, attempt: ci.runInfo?.run_attempt }
+    : null;
+}
+
+function availableRetry(
+  prior: RequeueRecord | undefined,
+  draft: number,
+  now: number,
+) {
+  if (!prior) return true;
+  if (
+    !prior.runnerOnly ||
+    !prior.posted ||
+    prior.pendingNotice ||
+    prior.draft === draft
+  )
+    return false;
+  if (!prior.held) return !prior.secondRun;
+  if (prior.held.phase !== 'confirmed' || prior.held.previous?.draft === draft)
+    return false;
+  return (
+    !prior.secondRun ||
+    (prior.held.previous && now - prior.held.previous.at >= DAY_MS)
+  );
+}
+
+function eligibleForRetry(
+  deps: StackedRequeueDeps,
+  member: number,
+  head: string,
+  queued: boolean,
+) {
+  const pull = readPull(deps.run, member);
+  return (
+    pull?.state === 'open' &&
+    pull.draft === false &&
+    pull.head?.sha === head &&
+    pull.base?.ref === PRODUCT.base &&
+    pull.head.repo?.full_name === REPO &&
+    Array.isArray(pull.labels) &&
+    pull.labels.some((l) => l.name === 'queued') === queued &&
+    !pull.labels.some((l) => HOLD_LABELS.has(l.name) && l.name !== 'queued') &&
+    !isHeldPull(
+      REPO,
+      pull.labels.filter((l) => l.name !== 'queued'),
+    ) &&
+    !pullHeldByDecision(
+      REPO,
+      member,
+      pullLinkedIssues(REPO, pull.body ?? '', pull.head.ref ?? '', deps.state),
+      deps.state,
+    ) &&
+    reviewGatesGreen(deps.run, head)
+  );
+}
+
+function liveDraft(run: Runner, number: number, sha: string, member: number) {
+  const draft = json<ClosedDraft>(run, 'gh', [
+    'api',
+    `repos/${REPO}/pulls/${number}`,
+  ]);
+  const named = namedByTitle(draft.title ?? '');
+  return draft.number === number &&
+    draft.state === 'open' &&
+    draft.head?.sha === sha &&
+    draft.base?.ref === PRODUCT.base &&
+    queueEngine.isDraft({
+      branch: draft.head.ref,
+      author: draft.user?.login,
+    }) &&
+    named.length === 1 &&
+    named[0] === member
+    ? draft
+    : null;
+}
+
+function currentEntry(run: Runner, member: number) {
+  const comments = issueComments(run, member);
+  if (!comments) return null;
+  for (const comment of [...comments].reverse()) {
+    if (comment.author !== MERGE_BOT) continue;
+    const entry = queueEntryOf(comment.body);
+    if (entry !== undefined) return entry;
+  }
+  return null;
+}
+
+function stillDropped(
+  run: Runner,
+  member: number,
+  queuedAt: string,
+  left: number,
+) {
+  const status = currentEntry(run, member);
+  return (
+    status?.state === 'dequeued' &&
+    status.queued_at === queuedAt &&
+    Date.parse(String(status.left_at)) === left
+  );
+}
+
+function stillQueued(run: Runner, member: number, queuedAt: string) {
+  const status = currentEntry(run, member);
+  return status?.state === 'queued' && status.queued_at === queuedAt;
+}
+
+// Command intent reaches disk first. After an ambiguous write, inspect the
+// queue entry on a later pass. Never infer success from the old queued label.
+function resumeHeld(
+  deps: StackedRequeueDeps,
+  saved: RequeueState,
+  key: string,
+  entry: RequeueRecord,
+  say: (line: string) => void,
+) {
+  const held = entry.held!;
+  const [number, head] = key.split(':') as [string, string];
+  const member = Number(number);
+  const file = statePath(deps.paths.root);
+  const overdue = deps.now.getTime() - entry.at >= RECEIPT_WAIT_MS;
+  try {
+    const status = currentEntry(deps.run, member);
+    if (
+      status?.state === 'queued' &&
+      Date.parse(String(status.queued_at)) > Date.parse(held.queuedAt) &&
+      readPull(deps.run, member)?.head?.sha === head
+    ) {
+      held.phase = 'confirmed';
+      entry.posted = true;
+      saveState(file, saved);
+      return;
+    }
+    const left = Date.parse(String(status?.left_at));
+    if (
+      held.phase === 'dequeue' &&
+      status?.state === 'dequeued' &&
+      status.queued_at === held.queuedAt &&
+      left >= Math.floor(entry.at / 1000) * 1000 &&
+      eligibleForRetry(deps, member, head, false)
+    ) {
+      const id = submitQueueCommand(
+        { paths: deps.paths, run: deps.run },
+        member,
+        head,
+        'requeue',
+        undefined,
+        {
+          once: true,
+          notifyOwner: false,
+          supersedeQueueBefore: left,
+          reserve: () => {
+            const latest = readState(file, deps.state.boundary?.recorded);
+            Object.assign(saved.requeued, latest.requeued);
+            const fresh = saved.requeued[key];
+            if (
+              fresh?.draft !== entry.draft ||
+              fresh.held?.phase !== 'dequeue' ||
+              existsSync(join(deps.paths.root, 'mergify-landed.off')) ||
+              !eligibleForRetry(deps, member, head, false) ||
+              !stillDropped(deps.run, member, held.queuedAt, left)
+            )
+              return false;
+            fresh.held.phase = 'queue';
+            fresh.at = deps.now.getTime();
+            saveState(file, saved);
+            return true;
+          },
+        },
+      );
+      if (id !== null) {
+        saved.requeued[key]!.posted = true;
+        saveState(file, saved);
+        say(
+          `requeued #${member} at ${head.slice(0, 12)} after runner loss on queue draft #${entry.draft}`,
+        );
+        return;
+      }
+    }
+    if (!overdue) return;
+  } catch {
+    // The next pass can confirm a lost receipt, but must never post again.
+    if (!overdue) return;
+  }
+  const fresh = saved.requeued[key];
+  if (
+    !fresh?.held ||
+    fresh.draft !== entry.draft ||
+    fresh.held.phase === 'confirmed' ||
+    fresh.held.phase === 'warned'
+  )
+    return;
+  fresh.held.phase = 'warned';
+  fresh.at = deps.now.getTime();
+  fresh.pendingNotice = {
+    repeated: false,
+    receipts: [],
+    jobs: ['runner loss'],
+  };
+  saveState(file, saved);
+}
+
+function markHeld(keys: Set<string>, key: string, record: RequeueRecord) {
+  const member = key.split(':')[0];
+  if (record.held?.phase !== 'warned') keys.add(`${record.draft}:${member}`);
+  if (record.held?.previous)
+    keys.add(`${record.held.previous.draft}:${member}`);
+}
+
+function recoverHeldDrafts(
+  deps: StackedRequeueDeps,
+  saved: RequeueState,
+  since: number,
+  keys: Set<string>,
+  say: (line: string) => void,
+) {
+  const { paths, run, state } = deps;
+  const file = statePath(paths.root);
+  const now = deps.now.getTime();
+  for (const [key, record] of Object.entries(saved.requeued)) {
+    if (!record.held) continue;
+    if (record.held.phase === 'queue' || record.held.phase === 'dequeue')
+      resumeHeld(deps, saved, key, record, say);
+    // The timeout may have returned this very entry to ordinary reporting.
+    markHeld(keys, key, saved.requeued[key]!);
+  }
+
+  let inspected = 0;
+  for (const [subject, train] of Object.entries(state.subjects)) {
+    const draft = Number(/^train:q([1-9]\d*)$/.exec(subject)?.[1]);
+    const checking = train.fields.checking;
+    const sha = train.fields.head;
+    if (
+      !positiveId(draft) ||
+      train.state !== 'red' ||
+      !Array.isArray(checking) ||
+      checking.length !== 1 ||
+      typeof sha !== 'string' ||
+      !SHA.test(sha)
+    )
+      continue;
+    const member = Number(checking[0]);
+    if (!positiveId(member) || inOtherQueueDraft(state, member, draft))
+      continue;
+    if (inspected++ >= REPORTS_PER_PASS) break;
+    try {
+      const live = liveDraft(run, draft, sha, member);
+      if (!live || !(Date.parse(live.created_at ?? '') >= since)) continue;
+      const commits = readDraftCommits(run, draft);
+      if (!commits) continue;
+      const spine = verifyMergifySpine(live, commits, 'open');
+      if (!spine.ok && spine.reason !== 'not-stacked') continue;
+      const tip = spine.members.at(-1);
+      if (tip?.number !== member) continue;
+      const head = tip.headSha;
+      const key = `${member}:${head}`;
+      const prior = saved.requeued[key];
+      if (!availableRetry(prior, draft, now)) continue;
+      const failure = runnerLoss(sha, deps);
+      if (
+        !failure ||
+        failure.id === prior?.runId ||
+        failure.id === prior?.secondRun
+      )
+        continue;
+      if (!eligibleForRetry(deps, member, head, true)) continue;
+      const status = currentEntry(run, member);
+      const queuedAt = status?.queued_at;
+      if (
+        status?.state !== 'queued' ||
+        !queuedAt ||
+        !(Date.parse(queuedAt) <= Date.parse(live.created_at!)) ||
+        (prior && Date.parse(queuedAt) <= prior.at)
+      )
+        continue;
+      const previous = prior?.held?.previous;
+      if (previous && now - previous.at < DAY_MS && now - prior.at < DAY_MS) {
+        prior.secondRun = failure.id;
+        prior.pendingNotice = { repeated: true, receipts: [], jobs: [] };
+        saveState(file, saved);
+        continue;
+      }
+      withLock(join(paths.root, 'queue-commands.lock'), () => {
+        const latest = readState(file, state.boundary?.recorded);
+        Object.assign(saved.requeued, latest.requeued);
+        const latestRun = runnerLoss(sha, deps);
+        if (
+          latestRun?.id !== failure.id ||
+          latestRun.attempt !== failure.attempt ||
+          saved.requeued[key]?.draft !== prior?.draft ||
+          saved.requeued[key]?.at !== prior?.at ||
+          hasPendingQueueCommand(paths.root, member, head, {
+            since: Date.parse(queuedAt),
+          }) ||
+          !eligibleForRetry(deps, member, head, true) ||
+          !stillQueued(run, member, queuedAt) ||
+          !liveDraft(run, draft, sha, member) ||
+          existsSync(join(paths.root, 'mergify-landed.off'))
+        )
+          return;
+        saved.requeued[key] = {
+          draft,
+          runId: failure.id,
+          at: now,
+          posted: false,
+          lost: true,
+          runnerOnly: true,
+          held: {
+            phase: 'dequeue',
+            queuedAt,
+            ...(prior && now - prior.at < DAY_MS
+              ? {
+                  previous: {
+                    draft: prior.draft,
+                    at: prior.at,
+                    queuedAt: prior.held?.queuedAt,
+                  },
+                }
+              : {}),
+          },
+        };
+        saveState(file, saved);
+        keys.add(`${draft}:${member}`);
+        const receipt = productQueueEngine(run).dequeue(
+          { repo: REPO, number: member, head },
+          'runner lost',
+        );
+        if (!receipt.ok) throw new Error('missing dequeue receipt');
+      });
+    } catch {
+      say(`could not verify recovery of queue draft #${draft}`);
+    }
+  }
+}
+
 /**
  * Execute a previously planned stacked-draft requeue pass. Reserves each
  * `(member, head)` durably on disk inside `queue-commands.lock` before posting
@@ -1777,7 +2193,20 @@ export function applyStackedRequeues(
     }
   }
 
-  if (plan.skipped) return { lines, failed, requeuedKeys };
+  // Keep the hook from reporting a reserved member even when a rate limit
+  // or an unreadable closed-draft list prevents new commands on this pass.
+  if (plan.skipped) {
+    if (write) {
+      const saved = readState(
+        statePath(deps.paths.root),
+        deps.state.boundary?.recorded,
+      );
+      for (const [key, entry] of Object.entries(saved.requeued)) {
+        if (entry.held) markHeld(requeuedKeys, key, entry);
+      }
+    }
+    return { lines, failed, requeuedKeys };
+  }
 
   if (!write) {
     for (const action of plan.actions)
@@ -1791,6 +2220,10 @@ export function applyStackedRequeues(
   const file = statePath(deps.paths.root);
   const saved = readState(file, deps.state.boundary?.recorded);
   const nowMs = deps.now.getTime();
+  if (plan.heldSince !== undefined) {
+    recoverHeldDrafts(deps, saved, plan.heldSince, requeuedKeys, say);
+    if (deliverPendingNotices(file, saved, deps, say)) failed = true;
+  }
   const incompleteDrafts = new Set<number>();
   const leftClosedAt = [...plan.leftDraftClosedAt];
 
@@ -1884,6 +2317,9 @@ export function applyStackedRequeues(
         runId: action.runId,
         at: nowMs,
         posted: true,
+        runnerOnly: action.losses?.every(
+          (loss) => loss.reason === 'runner lost',
+        ),
         ...(action.losses
           ? { lost: true, limits: timedJobs(action.losses) }
           : {}),
