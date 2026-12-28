@@ -42,8 +42,10 @@ process.on('message', ({ id, operation, body }: ChatRequest) => {
     if (projectStillEnabled(installation, repository, paths)) {
       if (operation === 'goals')
         reply.result = goals(projectGoals, body as GoalQuery);
-      if (operation === 'view')
-        reply.result = chat.view(typeof body === 'string' ? body : '');
+      if (operation === 'view') {
+        const { role, session } = body as { role: string; session?: string };
+        reply.result = chat.view(role, session);
+      }
       if (operation === 'challenge') reply.result = chat.issueChallenge(body);
       if (operation === 'send') reply.result = chat.submit(body);
     }

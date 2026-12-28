@@ -22,7 +22,7 @@ import { Worker } from 'node:worker_threads';
  *   GET /api/push/key     the public key a browser subscribes with
  *   POST /api/push/subscribe, /api/push/unsubscribe   phone alerts on or off
  *   GET /api/goals?goal=&pull=   the project's open goals or one checked design
- *   GET /api/chat?role=   the conversation with a standalone session's role
+ *   GET /api/chat?role=   the roster conversation, optionally pinned by session
  *   POST /api/chat/challenge, /api/chat/send   the owner's message to it,
  *                         confirmed with a passkey (tailnet listener only)
  *   GET /sw.js, /manifest.webmanifest, /assets/*, /fonts/*   static files
@@ -64,7 +64,7 @@ export interface DashboardProject {
   store: Store;
   /** Passkey-authenticated owner answers for this project's asks. */
   answers?: AnswerRoutes;
-  /** The chat page over the project's standalone sessions. */
+  /** The chat page over the project's roster sessions. */
   chat?: ChatRoutes;
   /** The project's setup plan, for the setup page; without it there is no page. */
   setup?: SetupPlans;
@@ -541,11 +541,13 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     const head = req.method === 'HEAD';
     let pathname: string;
     let requested: string | null;
+    let requestedSession: string | null;
     let requestedRole: string | null;
     try {
       const url = new URL(req.url ?? '/', 'http://dashboard.example');
       pathname = url.pathname;
       requested = url.searchParams.get('project');
+      requestedSession = url.searchParams.get('session');
       requestedRole = url.searchParams.get('role');
     } catch {
       send(res, 400, 'text/plain; charset=utf-8', 'Bad request.\n');
@@ -620,7 +622,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         ? projects[0]!
         : projects.find(({ id }) => id === requested);
     if (applyPost) {
-      if (!project?.setupApply) {
+      if (
+        !project?.setupApply ||
+        (requested !== null && requested !== project.id)
+      ) {
         req.resume();
         send(res, 404, 'text/plain; charset=utf-8', 'Not found.\n', {
           'Cache-Control': 'no-store',
@@ -960,6 +965,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             project!,
             project!.chat,
             requestedRole ?? '',
+            requestedSession ?? undefined,
             res,
             head,
           );
@@ -1124,9 +1130,11 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       'Owner passkey state could not be verified. Check the `crewmill doctor` report.',
     failure: 'owner passkey state could not be verified',
     answer: async (path, body) =>
-      path === '/api/setup/apply/challenge'
-        ? apply.issueChallenge(body)
-        : apply.submit(body),
+      path === '/api/setup/preview'
+        ? apply.preview(body)
+        : path === '/api/setup/apply/challenge'
+          ? apply.issueChallenge(body)
+          : apply.submit(body),
   });
 
   const chatTarget = (chat: ChatRoutes, origin: string): PasskeyTarget => ({
@@ -1245,6 +1253,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     project: DashboardProject,
     chat: ChatRoutes,
     role: string,
+    session: string | undefined,
     res: ServerResponse,
     head: boolean,
   ) {
@@ -1252,14 +1261,17 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     let body: string;
     let status = 200;
     try {
-      const view = await chat.view(role.slice(0, 64));
+      const view = await chat.view(role.slice(0, 64), session);
       body = JSON.stringify({
         ...view,
         // A message goes only where the tailnet page can confirm it.
         sendable:
           listener === 'tailnet' &&
           Boolean(chat.origin) &&
-          view.runtime === 'standalone' &&
+          session === undefined &&
+          !view.problem &&
+          (view.runtime === 'standalone' ||
+            (view.runtime === 'paseo' && Boolean(view.latest))) &&
           Boolean(view.session) &&
           view.session?.status !== 'archived',
       });
@@ -1369,6 +1381,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
 const POST_ROUTES = new Set(['/api/push/subscribe', '/api/push/unsubscribe']);
 const ASK_POST_ROUTES = new Set(['/api/ask/challenge', '/api/ask/answer']);
 const APPLY_POST_ROUTES = new Set([
+  '/api/setup/preview',
   '/api/setup/apply/challenge',
   '/api/setup/apply',
 ]);

@@ -1,6 +1,6 @@
 /**
  * The chat's conversation, as the project's chat process reads it
- * (`chat.ts`). The page (`ui/chat.tsx`) shows a standalone session's turns
+ * (`chat.ts`). The page (`ui/chat.tsx`) shows a session's turns
  * the way `crewmill chat` shows them in a terminal, newest last.
  *
  * Every text in a conversation is a model's, the owner's or another
@@ -33,15 +33,18 @@ export interface ChatSession {
 }
 
 export interface ChatView {
-  /** The installation's agent runtime; the page holds the chat only on `standalone`. */
+  /** The installation's agent runtime. */
   runtime: string;
-  /** The roles with a standalone session in the roster, by their command names. */
+  /** The roles with a session in the roster, by their command names. */
   roles: string[];
   /** The role shown, by its command name. */
   role: string;
   session?: ChatSession;
   /** What happened in the session, oldest first, the last `CHAT_EVENTS` of it. */
-  events: SessionEvent[];
+  events: (SessionEvent & { key?: string })[];
+  eventIds?: string[];
+  limit?: string;
+  latest?: string;
   /** Whether events before the first shown were left out. */
   earlier: boolean;
   waiting: WaitingMessage[];
@@ -56,7 +59,7 @@ export interface ChatRoutes {
   /** The configured tailnet HTTPS origin; without one, nothing can be sent. */
   origin?: string;
   goals?(query: GoalQuery): Promise<ApiResult>;
-  view(role: string): Promise<ChatView>;
+  view(role: string, session?: string): Promise<ChatView>;
   issueChallenge(body: unknown): Promise<ApiResult>;
   submit(body: unknown): Promise<ApiResult>;
   recordRefusal(route: string, status: number, reason: string): void;

@@ -45,9 +45,9 @@ export class ProjectChat implements ChatRoutes {
     return this.process.request<ApiResult>('goals', query);
   }
 
-  view(role: string) {
+  view(role: string, session?: string) {
     if (this.process.busy) return Promise.reject(new Error('busy'));
-    return this.process.request<ChatView>('view', role);
+    return this.process.request<ChatView>('view', { role, session });
   }
 
   issueChallenge(body: unknown) {

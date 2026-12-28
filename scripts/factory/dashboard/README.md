@@ -128,8 +128,15 @@ The Passkeys panel manages the installation's shared keys.
 
 ## Chat
 
-On an installation set to the standalone runtime, the chat panel (**Lead chat** in the bar) shows the conversation with a role's roster session, as `crewmill chat` shows it in a terminal: the messages each turn took, the session's replies and tool calls, how the last turn ended, and the messages still waiting in its inbox, newest last.
-A picker chooses the role (the lead by default) among the roster's seats that have a standalone session.
+The chat panel (**Lead chat** in the bar) shows the selected project's current roster session, with the lead selected initially.
+On standalone it shows the messages each turn took, replies, tool names, the last outcome and the inbox.
+On Paseo it checks the session's team and role and reads the recent text timeline.
+Some CLI versions omit prompts and turn boundaries, so the page marks this limit and shows the latest outcome from session status.
+It remembers up to 50 dashboard sends per session until they leave the history window or the process restarts.
+A waiting message has been accepted by the runtime and awaits confirmation in history.
+If Paseo or its text history is unavailable the page explains why delivery is disabled.
+Use `/api/chat?role=platform&session=<current-id>` to read a task's output.
+The read stops returning output as soon as that role's roster ID changes.
 Every text is shown as plain text, never as HTML or Markdown.
 The panel reads the session again every 3 seconds while it is open, and keeps the latest 300 entries of it.
 Only the record's last turn says how it ended, so a turn that ended before the page first looked shows no outcome line.
@@ -138,10 +145,9 @@ Both listeners show the conversation; only the tailnet page sends.
 A message is confirmed with an owner passkey over a challenge the server builds from the project's repository, the role, the session the roster names, the exact text and the configured origin, valid for 2 minutes and used once, and verified against the owner keys freshly read from factory `origin/main`, as answers are.
 It then goes through `crewmill send`'s own path (`sendToRole`), so it reaches the session by the same delivery rules as a line typed in `crewmill chat`.
 A roster that names another session by the time the passkey answers gets nothing, and the owner sends again.
-The session's log records each message with the device whose passkey confirmed it.
+The standalone session's log records each message with the device whose passkey confirmed it.
 
 Each project's reads and sends run in a process of its own with that project's settings loaded (`chat-process.ts`), as its answers do.
-On a Paseo installation the panel says the chat lives in the Paseo app, and nothing is sent.
 
 ## Goal reads and lead requests
 
@@ -153,6 +159,7 @@ A recorded issue whose current state could not be joined has a null state.
 Use the existing Inbox answer flow for approval.
 
 On the tailnet listener send `role: "lead"`, `text` and a `goal` object to both chat POST routes, with the nonce and assertion on the second request.
+Use the current roster lead on either runtime and include the session ID from chat to pin the recipient before preview.
 The challenge covers the action, exact text, project repository and lead session.
 Display the returned `preview` for confirmation before calling the passkey.
 The two design actions also require the goal number as a decimal string, the pull number as an integer and the full lowercase head SHA in that object.
@@ -182,6 +189,22 @@ A read takes up to a minute and stops after three, and the page says how old the
 A read that fails (the command exits non-zero, prints no plan, or prints one that does not follow `setup/plan.schema.json`) shows why and no steps, never the plan of an earlier read.
 Every string of the plan is shown as text: HTML-escaped, with each character a terminal or the browser's bidirectional layout acts on written as a `\u` escape (`printable.ts`), since names and file contents come from the repository.
 `install.sh` gives the job the tools the plan checks (those of the collect job, and Homebrew and the provider CLIs where they are installed), so it sees what a terminal does.
+
+### Preview answers for one step
+
+On the authenticated listener, POST `{repository, step, answers}` as JSON to `/api/setup/preview` with the same project selector as Apply.
+The repository must match the selected project, which supplies the installation home and checkout.
+Send only the current step's answers keyed by question ID, using JSON strings for text and choices, booleans for switches and string arrays for lists.
+An omitted answer resumes a saved choice when available, while `[]` explicitly selects no jobs.
+For a secret, use the terminal's hidden prompt and refresh.
+A rejected answer returns 422 with the question ID in `field` when known.
+
+The reply holds `repository` and a one-step `plan` with the same shape as Refresh.
+Request another preview after each edit and discard later step previews.
+Use the step's digest for both Apply requests, even when only saving answers.
+The project process holds drafts in memory and sends them to setup on standard input.
+Under the home lock setup checks the signed digest against the submitted and inherited answers, target and fresh plan before recording the approval.
+After verification it saves remembered answers and asks run-only questions again on the next run.
 
 ### Apply a step with the owner's passkey
 
@@ -237,7 +260,7 @@ FACTORY_DATA=/tmp/dash-data node --disable-warning=ExperimentalWarning --experim
   `src/bundle.ts` bundles it in memory with esbuild's WebAssembly build when the server starts (under a second), and the server serves it at `/assets/app.js` and `/assets/app.css` under a digest of both, so a new release is never served from a stale cache.
   A release ships the sources only, and `project-cli.ts check-runtime` builds the bundle on an installation's production dependencies before `update.sh` publishes the release.
 - `ui/live.ts` keeps the views current from the stream, falls back to polling while it is down, and keeps relative times current; new items rise in.
-- `src/chat.ts` reads a project's standalone sessions and sends the owner's confirmed messages, in the project's chat process; `ui/chat.tsx` shows the conversation.
+- `src/chat.ts` reads a project's roster sessions and sends the owner's confirmed messages, in the project's chat process; `ui/chat.tsx` shows the conversation.
 - `src/access.ts` decides who may read; G6 reviews every change under `scripts/factory/` (`G6_PATHS`).
 
 ## The truth test

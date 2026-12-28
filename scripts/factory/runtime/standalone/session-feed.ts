@@ -49,6 +49,8 @@ export interface SessionFeedOptions {
    * taken off the list.
    */
   sent: string[];
+  /** Restrict dashboard reads to the most recent turn folders. The terminal follows all. */
+  historyTurns?: number;
 }
 
 interface TurnView {
@@ -131,7 +133,13 @@ export function createSessionFeed(options: SessionFeedOptions) {
     poll(): SessionEvent[] {
       const record = store.read(id);
       const events: SessionEvent[] = [];
-      for (const n of store.turnNumbers(id)) {
+      const numbers = store.turnNumbers(id);
+      const recent = options.historyTurns
+        ? numbers.slice(-options.historyTurns)
+        : numbers;
+      if (options.historyTurns && recent.length)
+        for (const n of turns.keys()) if (n < recent[0]!) turns.delete(n);
+      for (const n of recent) {
         let view = turns.get(n);
         if (!view) {
           view = { opened: false, offset: 0, partial: '', ended: false };
