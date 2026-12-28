@@ -121,6 +121,16 @@ const COMMIT_SHA = /^[0-9a-f]{40}$/;
  * a read from refreshing the index, and no configured `core.fsmonitor`
  * command of the repository's choosing runs.
  */
+const originEvidence = (head: string) => [
+  '--no-replace-objects',
+  'for-each-ref',
+  '--format=%(objectname)',
+  '--contains',
+  head,
+  '--',
+  'refs/remotes/origin',
+];
+
 const gitIn = (path: string, ...args: string[]) => [
   ...cleanupGit,
   '-C',
@@ -782,15 +792,10 @@ function judgeGroup(
   // A hard stop keeps the checkout for a successor. Expiry of the resume
   // window does not mean the builder managed to publish the last commit.
   if (owners.own.some((session) => session.keepWorkspace)) {
-    const published = deps.run('git', [
-      '-C',
-      entry.path,
-      'for-each-ref',
-      '--format=%(objectname)',
-      '--contains',
-      head,
-      'refs/remotes/origin',
-    ]);
+    const published = deps.run(
+      'git',
+      gitIn(entry.path, ...originEvidence(head)),
+    );
     if (published.code !== 0 || published.signal || !published.stdout.trim())
       return {
         keep: 'the kept workspace HEAD could not be confirmed on origin',
@@ -1305,6 +1310,16 @@ function retainedWorktrees(
     const status = host.git(anchor.cwd, cleanupStatus());
     if (status.code) return { keep: 'git status unavailable' };
     if (status.stdout) return { keep: 'uncommitted changes' };
+    if (owners.own.some((session) => session.keepWorkspace)) {
+      const published = host.git(anchor.cwd, [
+        ...cleanupGit,
+        ...originEvidence(entry.head),
+      ]);
+      if (published.code !== 0 || published.signal || !published.stdout.trim())
+        return {
+          keep: 'the kept workspace HEAD could not be confirmed on origin',
+        };
+    }
     return {
       print: owners.print([...identity, entry.head]),
       expected: { head: entry.head, branch: entry.branch },

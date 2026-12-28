@@ -13015,9 +13015,15 @@ describe('the soft cost limit', () => {
       },
     );
 
-    test.each(['queued', 'landed'])(
-      'skips the advance notice when the pull request is %s',
-      (state) => {
+    test.each([
+      ['queued', true, 0],
+      ['landed', true, 0],
+      ['review', true, 0],
+      ['landed', false, 1],
+      ['closed', false, 1],
+    ] as const)(
+      'advance notice for a %s pull request with a queue label (current task: %s)',
+      (state, own, count) => {
         const t = setup({
           events: [
             claimed,
@@ -13026,9 +13032,11 @@ describe('the soft cost limit', () => {
               state,
               by: 'collector:slots',
               fields: {
-                refs: ['issue:4099'],
+                refs: [own ? 'issue:4099' : 'issue:4100'],
+                owner_role: 'backend-a',
+                labels: ['queued'],
                 owner: OLD,
-                fixedIssues: [4099],
+                fixedIssues: [own ? 4099 : 4100],
                 landed_at: NOW,
               },
             },
@@ -13041,7 +13049,7 @@ describe('the soft cost limit', () => {
         recycle(t.deps, current(t.deps.paths));
         expect(
           sends(t.calls).filter((call) => call[3]?.startsWith('TASK WARNING:')),
-        ).toEqual([]);
+        ).toHaveLength(count);
       },
     );
 
@@ -13158,7 +13166,7 @@ describe('the soft cost limit', () => {
     });
   });
 
-  test.each(['pushed', 'unpushed', 'dirty', 'unknown'])(
+  test.each(['pushed', 'unpushed', 'dirty', 'unknown', 'prefix'])(
     'saves the %s worktree after grace and keeps it',
     (status) => {
       const t = setup({
@@ -13190,6 +13198,8 @@ describe('the soft cost limit', () => {
           '-qm',
           'work',
         );
+        if (status === 'prefix')
+          git('update-ref', 'refs/remotes/origin/topic/other', 'HEAD');
         if (status === 'dirty') writeFileSync(join(cwd, 'local'), 'save me');
       }
       appendLines(t.deps.paths, t.lines);
@@ -13300,6 +13310,7 @@ describe('the soft cost limit', () => {
     });
     appendLines(t.deps.paths, t.lines);
     const inner = createPaseoRuntime(t.deps.run);
+    const old = inner.list().find((one) => one.id === OLD)!;
     const archive = vi.fn<typeof inner.archive>((id, options) => {
       inner.archive(id, options);
       if (archive.mock.calls.length === 1)
@@ -13315,8 +13326,36 @@ describe('the soft cost limit', () => {
     pass(NOW);
     expect(pass('2026-12-10T10:10:00Z')).toBe('failed');
     expect(inner.inspect(OLD).archived).toBe(true);
+    const cwd = join(t.program, 'wt-old');
+    execFileSync('git', ['init', '-q', '-b', 'reconciled'], { cwd });
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.org',
+        'commit',
+        '--allow-empty',
+        '-qm',
+        'saved',
+      ],
+      { cwd },
+    );
+    const archived = [old];
+    t.deps.runtime = {
+      ...inner,
+      kind: 'standalone',
+      archive,
+      list: (scope) => (scope?.includeArchived ? archived : []),
+    };
     expect(owner()).toBe('backend-a:' + OLD.slice(0, 8));
     pass('2026-12-10T10:11:00Z');
+    expect(kept(t.home).hardStops?.[OLD]?.work).toMatchObject({
+      branch: 'reconciled',
+      clean: true,
+      pushed: false,
+    });
     expect(archive).toHaveBeenCalledTimes(2);
     expect(archive).toHaveBeenNthCalledWith(2, OLD, {
       force: true,
@@ -13930,6 +13969,9 @@ describe('the soft cost limit', () => {
       expect(runs(t.calls)).toEqual([]);
       expect(toLead(t.calls)).toHaveLength(1);
       expect(toLead(t.calls)[0]![3]).toContain('second hard stop');
+      expect(toLead(t.calls)[0]![3]).toContain(
+        'commit progress could not be verified',
+      );
       expect(toLead(t.calls)[0]![3]).toContain('not resumed again');
       expect(kept(t.home).hardStops?.[NEW]?.resumedAt).toBeUndefined();
     });
@@ -15221,7 +15263,50 @@ describe('the soft cost limit', () => {
       },
     });
 
+  test('round-trips progress and the two advance notice times', () => {
+    const record = JSON.parse(
+      hardStopRecord({
+        resumes: 1,
+        work: {
+          branch: 'topic',
+          head: 'a'.repeat(40),
+          clean: false,
+          pushed: true,
+        },
+      }),
+    );
+    record.active = {
+      [NEW]: { ms: 1, seenAt: NOW, activeWarnedAt: NOW, wallWarnedAt: NOW },
+    };
+    expect(parseCostBook(JSON.parse(JSON.stringify(record)))).toEqual(record);
+  });
+
   test.each([
+    ['negative resumes', hardStopRecord({ resumes: -1 })],
+    [
+      'a worktree with an invalid commit',
+      hardStopRecord({ work: { head: 'HEAD' } }),
+    ],
+    [
+      'a worktree with a numeric branch',
+      hardStopRecord({ work: { branch: 42 } }),
+    ],
+    [
+      'a worktree with invalid cleanliness',
+      hardStopRecord({ work: { clean: 0 } }),
+    ],
+    [
+      'a worktree with invalid publication',
+      hardStopRecord({ work: { pushed: 'yes' } }),
+    ],
+    ...['activeWarnedAt', 'wallWarnedAt'].map((field) => [
+      'invalid ' + field,
+      JSON.stringify({
+        finished: {},
+        told: {},
+        active: { [OLD]: { ms: 1, seenAt: NOW, [field]: 'never' } },
+      }),
+    ]),
     ['null', 'null'],
     ['an array', '[]'],
     ['finished as null', '{"finished":null,"told":{}}'],

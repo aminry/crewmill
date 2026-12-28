@@ -5270,10 +5270,14 @@ function stoppedWork(deps: Deps, folder: string, host: string): StopWork {
     work.clean = !git('status', '--porcelain', '--untracked-files=normal');
     if (work.branch) {
       const remote = 'refs/remotes/origin/' + work.branch;
-      if (!git('for-each-ref', '--format=%(objectname)', remote)) {
+      if (
+        !git('for-each-ref', '--format=%(refname)', '--', remote)
+          .split('\n')
+          .includes(remote)
+      ) {
         work.pushed = false;
       } else {
-        work.pushed = !git('rev-list', '-1', work.head, '--not', remote);
+        work.pushed = !git('rev-list', '-1', work.head, '--not', remote, '--');
       }
     }
   } catch {
@@ -5516,6 +5520,7 @@ function stopOverdueTasks(
             landing,
           ) ||
           pullsOf(state, slot, issue, agent.id).some((pr) => {
+            if (DONE_PR.has(pr.state ?? '')) return false;
             if (pr.state === 'queued') return true;
             const status = productQueueEngine().status({
               repo: PRODUCT.repo,
@@ -5708,11 +5713,20 @@ function stopOverdueTasks(
         );
         continue;
       }
-      stop.work = stoppedWork(
-        deps,
-        inspected.Cwd,
-        agent ? hostOf(agent) : 'unknown',
-      );
+      // A retry after archive can no longer see the session in the live list.
+      let host = agent ? hostOf(agent) : LOCAL_HOST;
+      if (!agent && onStandalone(deps)) {
+        host = 'unknown';
+        try {
+          const archived = runtimeOf(deps)
+            .list({ includeArchived: true })
+            .find((one) => one.id === id && one.createdAt === startedAt);
+          if (archived) host = hostOf(archived);
+        } catch {
+          // An unavailable runner list must not redirect a remote path here.
+        }
+      }
+      stop.work = stoppedWork(deps, inspected.Cwd, host);
       stop.resumes = resumeCount(book, id, issue);
       stop.lastStatus = saveStoppedHandover(deps, slot, issue, id, startedAt);
       stop.archivedAt = now.toISOString();
