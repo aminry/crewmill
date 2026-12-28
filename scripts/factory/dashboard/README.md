@@ -158,6 +158,22 @@ A read that fails (the command exits non-zero, prints no plan, or prints one tha
 Every string of the plan is shown as text: HTML-escaped, with each character a terminal or the browser's bidirectional layout acts on written as a `\u` escape (`printable.ts`), since names and file contents come from the repository.
 `install.sh` gives the job the tools the plan checks (those of the collect job, and Homebrew and the provider CLIs where they are installed), so it sees what a terminal does.
 
+### Preview answers for one step
+
+On the authenticated listener, POST `{repository, step, answers}` as JSON to `/api/setup/preview` with the same project selector as Apply.
+The repository must match the selected project, which supplies the installation home and checkout.
+Send only the current step's answers keyed by question ID, using JSON strings for text and choices, booleans for switches and string arrays for lists.
+An omitted answer resumes a saved choice when available, while `[]` explicitly selects no jobs.
+For a secret, use the terminal's hidden prompt and refresh.
+A rejected answer returns 422 with the question ID in `field` when known.
+
+The reply holds `repository` and a one-step `plan` with the same shape as Refresh.
+Request another preview after each edit and discard later step previews.
+Use the step's digest for both Apply requests, even when only saving answers.
+The project process holds drafts in memory and sends them to setup on standard input.
+Under the home lock setup checks the signed digest against the submitted and inherited answers, target and fresh plan before recording the approval.
+After verification it saves remembered answers and asks run-only questions again on the next run.
+
 ### Apply a step with the owner's passkey
 
 On the tailnet page each step with changes to make has **Apply**, for exactly the plan the page shows (its `digest`); this Mac's page says where to find it.

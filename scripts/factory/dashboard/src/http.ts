@@ -619,7 +619,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         ? projects[0]!
         : projects.find(({ id }) => id === requested);
     if (applyPost) {
-      if (!project?.setupApply) {
+      if (
+        !project?.setupApply ||
+        (requested !== null && requested !== project.id)
+      ) {
         req.resume();
         send(res, 404, 'text/plain; charset=utf-8', 'Not found.\n', {
           'Cache-Control': 'no-store',
@@ -1079,9 +1082,11 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       'Owner passkey state could not be verified. Check the `crewmill doctor` report.',
     failure: 'owner passkey state could not be verified',
     answer: async (path, body) =>
-      path === '/api/setup/apply/challenge'
-        ? apply.issueChallenge(body)
-        : apply.submit(body),
+      path === '/api/setup/preview'
+        ? apply.preview(body)
+        : path === '/api/setup/apply/challenge'
+          ? apply.issueChallenge(body)
+          : apply.submit(body),
   });
 
   const chatTarget = (chat: ChatRoutes, origin: string): PasskeyTarget => ({
@@ -1324,6 +1329,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
 const POST_ROUTES = new Set(['/api/push/subscribe', '/api/push/unsubscribe']);
 const ASK_POST_ROUTES = new Set(['/api/ask/challenge', '/api/ask/answer']);
 const APPLY_POST_ROUTES = new Set([
+  '/api/setup/preview',
   '/api/setup/apply/challenge',
   '/api/setup/apply',
 ]);
