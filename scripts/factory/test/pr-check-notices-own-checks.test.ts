@@ -134,7 +134,11 @@ function fixture(
           listed.length + (query.get('check_name') === github.overflow ? 1 : 0),
       });
     }
-    if (at === `commits/${head}/status?per_page=100`)
+    if (
+      openPulls.some(
+        (pr) => at === `commits/${pr.head.sha}/status?per_page=100`,
+      )
+    )
       return answer({ statuses: github.statuses });
     if (at.startsWith('actions/workflows/draft-checks.yml/runs?')) {
       if (github.draftError)
@@ -169,16 +173,10 @@ function fixture(
       });
     return { stdout: '', stderr: `unexpected call ${path}`, code: 1 };
   });
+  const rule = vi.fn(() => true);
   const tick = () =>
     notices.prCheckNotices({
-      budgetRulings: () =>
-        budgetRulings({
-          run,
-          deliveries: stateFile,
-          stateFile: join(root, 'budget-rulings.json'),
-          now: new Date(),
-          out: (line) => output.push(line),
-        }),
+      budgetRulings: rule,
       run,
       stateFile,
       owners: new Set([owner]),
@@ -197,7 +195,19 @@ function fixture(
       { number, headRefOid: head, headRefName: branch },
       checkRequest,
     );
-  return { github, green, output, reads, tick, told, openPulls };
+  return {
+    github,
+    green,
+    output,
+    reads,
+    tick,
+    told,
+    openPulls,
+    rule,
+    run,
+    stateFile,
+    root,
+  };
 }
 
 describe("the example project's file, whose repository has no Draft workflow", () => {
@@ -208,9 +218,16 @@ describe("the example project's file, whose repository has no Draft workflow", (
     checks.map((name, i) => checkRun(first + i, name));
 
   test('only the watcher probes a missing workflow and rulings start when it appears', () => {
-    const { github, reads, tick, told, output } = fixture(
-      exampleNotices,
-      exampleProject,
+    const { github, reads, tick, told, output, rule, run, stateFile, root } =
+      fixture(exampleNotices, exampleProject);
+    rule.mockImplementation(() =>
+      budgetRulings({
+        run,
+        deliveries: stateFile,
+        stateFile: join(root, 'budget-rulings.json'),
+        now: new Date(),
+        out: (line) => output.push(line),
+      }),
     );
     github.checkRuns = allGreen();
     const probes = () =>
@@ -228,6 +245,44 @@ describe("the example project's file, whose repository has no Draft workflow", (
     expect(probes()).toHaveLength(5);
     expect(probes().at(-1)).toContain(`event=pull_request&head_sha=${head}`);
     expect(told).toHaveLength(1);
+  });
+
+  test('a conflict-only read after a fallback cannot enable rulings', () => {
+    const { github, reads, tick, openPulls, rule } = fixture(
+      exampleNotices,
+      exampleProject,
+    );
+    github.checkRuns = allGreen();
+    expect(tick()).toBe(true);
+    reads.length = 0;
+    const draft = openPulls[0]!;
+    openPulls.unshift({
+      ...draft,
+      number: number + 1,
+      head: { ...draft.head, sha: 'a'.repeat(40), ref: 'platform-b/issue-8' },
+    });
+    expect(tick()).toBe(true);
+    expect(reads).toContain(`repos/${repo}/pulls/${number}`);
+    expect(
+      reads.filter((path) => path.includes('/actions/workflows/')),
+    ).toHaveLength(1);
+    expect(rule).not.toHaveBeenCalled();
+  });
+
+  test('a failed ruling fails the pass and a thrown error is reported', () => {
+    const { github, tick, rule, output } = fixture(
+      exampleNotices,
+      exampleProject,
+    );
+    github.draftWorkflow = true;
+    rule.mockReturnValueOnce(false).mockImplementationOnce(() => {
+      throw new Error('read failed');
+    });
+    expect(tick()).toBe(false);
+    expect(output).toEqual([]);
+    expect(tick()).toBe(false);
+    expect(output).toEqual(['budget-rulings: the pass failed']);
+    expect(rule).toHaveBeenCalledTimes(2);
   });
 
   test('the example requires more than one check and leaves the factory its own repository', () => {
@@ -512,7 +567,10 @@ describe('a starter project file, whose pull requests land in its own repository
   });
 
   test('inspecting a green draft for conflicts keeps the next PR on required checks', () => {
-    const { github, reads, tick, told, openPulls } = fixture(notices, project);
+    const { github, reads, tick, told, openPulls, rule } = fixture(
+      notices,
+      project,
+    );
     github.checkRuns = [checkRun(500, 'CI result')];
     expect(tick()).toBe(true);
     expect(told).toHaveLength(1);
@@ -529,6 +587,7 @@ describe('a starter project file, whose pull requests land in its own repository
       head_sha: second.head.sha,
     });
     expect(tick()).toBe(true);
+    expect(rule).not.toHaveBeenCalled();
     expect(reads).toContain(`repos/${repo}/pulls/${number}`);
     expect(reads.some((path) => path.includes('/actions/workflows/'))).toBe(
       false,
