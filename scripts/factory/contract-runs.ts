@@ -47,9 +47,12 @@ import {
 } from 'node:fs';
 import { loadavg } from 'node:os';
 import { join } from 'node:path';
+import { memoryHold } from './host-pressure.ts';
+import { hostReadings } from './host-readings.ts';
 import { reserveContract, suiteGate } from './contract-priority.ts';
 import { createHash } from 'node:crypto';
 import {
+  memoryStarvation,
   hostEvidence,
   paceSummary,
   startPace,
@@ -999,6 +1002,8 @@ export interface ContractRunDeps {
   g6?: string;
   /** How long a queue run waits for its turn; QUEUE_TURN_WAIT_MS by default. */
   turnWaitMs?: number;
+  /** Synchronous pressure polling delay, replaced by the queue's clock in tests. */
+  sleep?: (ms: number) => void;
   /** Measures the host's pace while the tests run; startPace by default. */
   pace?: StartPace;
   /**
@@ -1496,11 +1501,12 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     // suite runs only while it fits before it, and before those of the drafts
     // behind it (rerunSlack).
     const deadline = item.kind === 'queue' ? deadlineOf(item) : undefined;
-    const slackOf = (context: string) => {
+    const slackOf = (context: string, firstRunMs?: number) => {
       const last = record.lastStarved?.[context];
       // A length the state does not hold as a number gates nothing, so the
       // turn's wait never becomes NaN, which would wait forever.
-      if (deadline === undefined || !Number.isFinite(last?.ms)) return Infinity;
+      const duration = last && Number.isFinite(last.ms) ? last.ms : firstRunMs;
+      if (deadline === undefined || duration === undefined) return Infinity;
       const behind = items
         .slice(items.indexOf(item) + 1)
         .filter((other) => !other.held && !unread.has(other.head))
@@ -1531,7 +1537,7 @@ export function contractRuns(deps: ContractRunDeps): boolean {
                     .length,
           };
         });
-      return rerunSlack(deps.now().getTime(), last!.ms, [
+      return rerunSlack(deps.now().getTime(), duration, [
         {
           deadline,
           runsOwed: contexts.filter((one) => !record.results[one]).length,
@@ -1543,7 +1549,10 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     const judgeStarved = (context: string) => {
       const count = record.starved?.[context] ?? 0;
       const { result } = record.lastStarved![context]!;
-      const reason = `the contract tests failed while the host starved them, in ${count} run${count === 1 ? '' : 's'}${count > STARVED_RERUNS ? '' : ", with no time left for another before the merge queue's check timeout"}`;
+      const failure =
+        result.reason ??
+        'the contract tests failed while the host starved them';
+      const reason = `${failure}, in ${count} run${count === 1 ? '' : 's'}${count > STARVED_RERUNS ? '' : ", with no time left for another before the merge queue's check timeout"}`;
       finish(context, { ...result, reason, at: at() });
       out(
         `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${context} failed, ${reason}`,
@@ -1657,6 +1666,7 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           const previous =
             starvedLog ?? record.projectReruns?.[target.context]?.log;
           outcome = runOne(
+            () => slackOf(target.context, 5 * 60_000),
             deps,
             item,
             target,
@@ -1909,8 +1919,38 @@ function testWindows(output: string) {
   return windows;
 }
 
+// Share a single wait budget across checkout and test startup. Reserve the
+// last measured duration for a rerun and five minutes per unmeasured suite.
+export function pressureWait(
+  root: string,
+  log: (reason: string) => void,
+  slack: () => number = () => Infinity,
+  now = () => performance.now(),
+) {
+  let remaining = 120_000;
+  let logged = false;
+  return function* (): Generator<number, string | null> {
+    for (;;) {
+      const start = now();
+      const reason = memoryHold(hostReadings(root).pressure);
+      if (!reason) return null;
+      if (!logged) {
+        log(reason);
+        logged = true;
+      }
+      const probe = now() - start;
+      const left = Math.min(remaining - probe, slack());
+      if (!(left > 0)) return 'the suite could not start under ' + reason;
+      const delay = Math.min(5000, left);
+      yield delay;
+      remaining -= Math.max(probe + delay, now() - start);
+    }
+  };
+}
+
 /** Runs one project's suite on one head in a scratch folder of its own. */
 function runOne(
+  slack: () => number,
   deps: ContractRunDeps,
   item: WorkItem,
   target: ContractTarget,
@@ -1956,6 +1996,40 @@ function runOne(
         )
       : [];
   try {
+    const poll = pressureWait(
+      deps.root,
+      (reason) =>
+        deps.out(
+          'contract-runs: waiting up to two minutes for ' +
+            reason +
+            ' to clear',
+        ),
+      slack,
+      () => deps.now().getTime(),
+    );
+    const wait = () => {
+      const steps = poll();
+      let tick = steps.next();
+      while (!tick.done) {
+        if (deps.sleep) deps.sleep(tick.value);
+        else
+          Atomics.wait(
+            new Int32Array(new SharedArrayBuffer(4)),
+            0,
+            0,
+            tick.value,
+          );
+        tick = steps.next();
+      }
+      return tick.value;
+    };
+    const held = (reason: string): Outcome =>
+      finishLog({
+        state: item.kind === 'queue' ? 'failed' : 'waiting',
+        reason,
+      });
+    const blocked = wait();
+    if (blocked) return held(blocked);
     const factory = join(dir, 'factory');
     const product = join(dir, 'product');
     // The factory merge tree: the pull request's head merged into the base.
@@ -2134,6 +2208,7 @@ function runOne(
     let hostStarved = false;
     let host: ContractAttempt['host'];
     const suite = runSuite(step, {
+      wait,
       dir,
       factory,
       product,
@@ -2141,13 +2216,14 @@ function runOne(
       note,
       keepTestTimes,
       pace: deps.pace,
-      observed: (load, stretch, evidence) => {
+      observed: (load, stretch, evidence, deprived) => {
         host = evidence;
-        hostStarved = starved(stretch);
+        hostStarved = deprived;
         load1 = load;
         slowest = stretch?.slowdown ?? null;
       },
     });
+    if (suite.state === 'blocked') return held(suite.reason);
     measured({
       head: item.head,
       context: target.context,
@@ -2265,11 +2341,17 @@ export type SuiteOutcome =
 // signal handlers before it starts another child.
 export function runSuite(
   step: SuiteStep,
-  run: Parameters<typeof suiteSteps>[0],
-): SuiteOutcome {
+  run: Parameters<typeof suiteSteps>[0] & { wait: () => string | null },
+): SuiteOutcome | { state: 'blocked'; reason: string } {
   const steps = suiteSteps(run);
   let next = steps.next();
-  while (!next.done) next = steps.next(step(...next.value));
+  while (!next.done) {
+    if (next.value === 'pressure') {
+      const blocked = run.wait();
+      if (blocked) return { state: 'blocked', reason: blocked };
+      next = steps.next({ code: 0, stdout: '', stderr: '' });
+    } else next = steps.next(step(...next.value));
+  }
   return next.value;
 }
 
@@ -2290,8 +2372,9 @@ export function* suiteSteps(run: {
     load: number,
     stretch: ReturnType<typeof worstTestStretch>,
     evidence: ReturnType<typeof hostEvidence>,
+    hostStarved: boolean,
   ) => void;
-}): Generator<Parameters<SuiteStep>, SuiteOutcome, RunResult> {
+}): Generator<Parameters<SuiteStep> | 'pressure', SuiteOutcome, RunResult> {
   const { dir, factory, product, env } = run;
   for (const folder of ['home', 'tmp'])
     mkdirSync(join(dir, folder), { recursive: true });
@@ -2326,6 +2409,8 @@ export function* suiteSteps(run: {
       ]).code
     )
       return failed('the dependencies cannot be installed');
+  // Both drivers check again here, after the installs and before the sampler.
+  yield 'pressure';
   // The tests bound chains of real processes by the clock: what the host
   // gave them decides whether a failure is the change's.
   const load = loadavg()[0]!;
@@ -2355,14 +2440,18 @@ export function* suiteSteps(run: {
     !!tests.code,
   );
   const evidence = hostEvidence(samples, stretch);
-  run.observed?.(load, stretch, evidence);
   run.note('host readings: ' + JSON.stringify(evidence));
+  const residents = samples.find((sample) => sample.residents)?.residents;
+  if (residents) run.note('top resident memory: ' + JSON.stringify(residents));
+  const memory = memoryStarvation(evidence);
+  const hostStarved = starved(stretch) || !!memory;
+  run.observed?.(load, stretch, evidence, hostStarved);
   const pace = paceSummary(stretch);
   run.note(pace);
+  if (memory) run.note('host memory: ' + memory);
   if (run.keepTestTimes) {
     // A starved run measures the host, not its tests, and runs again.
-    if (starved(stretch))
-      run.note('test times: not kept, the host starved the run');
+    if (hostStarved) run.note('test times: not kept, the host starved the run');
     else run.keepTestTimes(tests.stdout);
   }
   const types = yield [
@@ -2376,11 +2465,13 @@ export function* suiteSteps(run: {
     : undefined;
   const failedTest = test ? { test } : {};
   // A suite that does not typecheck fails wherever it runs.
-  if (tests.code && starved(stretch) && !types.code)
+  if (tests.code && hostStarved && !types.code)
     return {
       state: 'failed',
-      reason: 'the contract tests failed while the host starved them',
-      starved: pace,
+      reason: memory
+        ? 'the contract tests failed under critical memory pressure'
+        : 'the contract tests failed while the host starved them',
+      starved: memory ?? pace,
       ...failedTest,
     };
   if (tests.code)
