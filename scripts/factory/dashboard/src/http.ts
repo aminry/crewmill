@@ -13,6 +13,7 @@ import { Worker } from 'node:worker_threads';
  *   GET /api/views        every view's data as JSON (the 30-second poll)
  *   GET /api/stream       the same, pushed as server-sent events on change
  *   GET /api/state        the raw state.json, as the dashboard read it
+ *   GET /api/issue?subject=issue:N   an issue and its linked attempts
  *   GET /api/task?subject=pr:N   a pull request's timeline from the event log
  *   GET /setup            the page with the setup view open
  *   GET /api/setup        the setup view's data: the project's setup plan
@@ -53,7 +54,12 @@ import type { SetupApply } from './setup-apply.ts';
 import type { SetupPlans } from './setup-plan.ts';
 import { setupPayloadData } from './setup-render.ts';
 import { Store } from './store.ts';
-import { buildTimeline, prNumber, readTaskEvents } from './timeline.ts';
+import {
+  readIssueHistory,
+  buildTimeline,
+  prNumber,
+  readTaskEvents,
+} from './timeline.ts';
 import type { PageConfig, ViewData } from '../ui/data.ts';
 
 /** One project of an installation, as the dashboard serves it. */
@@ -324,7 +330,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       options.tailnetOrigin;
     if (configuredOrigin && !project.store.options.tailnetOrigin)
       project.store.options.tailnetOrigin = configuredOrigin;
-    if (several && project.store.options.project === undefined)
+    if (project.store.options.project === undefined)
       project.store.options.project = project.id;
     const { store } = project;
     if (!options.background) {
@@ -350,6 +356,9 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       // The project switcher: every project with what waits for the owner in it.
       ...(several
         ? {
+            taskProjects: projects.flatMap(
+              ({ store }) => store.views?.tasks ?? [],
+            ),
             projects: projects.map((one) => ({
               id: one.id,
               needs: one.store.views?.needs ?? 0,
@@ -489,6 +498,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     JSON.stringify(
       projects.map(({ store }) => [
         store.views?.needs,
+        store.views?.tasks,
         store.views?.agents,
         store.views?.hostSlots,
         store.views?.status,
@@ -617,7 +627,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     const path = pathname;
     // The project a request is about: the one named, else the registry's first.
     const project =
-      requested === null || !several
+      requested === null || (!several && !projects[0]!.id)
         ? projects[0]!
         : projects.find(({ id }) => id === requested);
     if (applyPost) {
@@ -766,6 +776,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       '/api/state',
       '/api/stream',
       '/api/chat',
+      '/api/issue',
       '/api/task',
       '/setup',
       '/api/setup',
@@ -891,6 +902,25 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         const drop = () => streams.delete(res);
         req.on('close', drop);
         res.on('error', drop);
+        return;
+      }
+      case '/api/issue': {
+        const subject =
+          new URL(req.url ?? '/', 'http://dashboard.example').searchParams.get(
+            'subject',
+          ) ?? '';
+        if (!/^issue:[1-9]\d{0,8}$/.test(subject)) {
+          send(
+            res,
+            400,
+            'application/json; charset=utf-8',
+            JSON.stringify({ error: 'Name an issue as issue:N.' }),
+            noStore,
+            head,
+          );
+          return;
+        }
+        void serveTask(project!, Number(subject.slice(6)), res, head, true);
         return;
       }
       case '/api/task': {
@@ -1159,16 +1189,21 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     n: number,
     res: ServerResponse,
     head: boolean,
+    issue = false,
   ) {
     const noStore = { 'Cache-Control': 'no-store' };
     const store = project.store;
     try {
-      const timeline = buildTimeline(
-        n,
-        await readTaskEvents(store.options.logPath, n),
-        store.state,
-        store.options.repository ?? store.state?.repository,
-      );
+      const row = store.views?.tasks?.rows.find((item) => item.n === n);
+      const timeline = issue
+        ? row &&
+          (await readIssueHistory(store.options.logPath, row, store.state))
+        : buildTimeline(
+            n,
+            await readTaskEvents(store.options.logPath, n),
+            store.state,
+            store.options.repository ?? store.state?.repository,
+          );
       if (!timeline) {
         send(
           res,
@@ -1270,6 +1305,9 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             [
               'state.json',
               'events.jsonl',
+              'task-costs.json',
+              'review-sessions.json',
+              'review-sessions-archive.jsonl',
               'truth-latest.json',
               'collect-schedule',
             ].includes(name)

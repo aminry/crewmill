@@ -5,6 +5,14 @@
  * items 6 and 7). Browsers receive the views' data (`views.ts`), never the
  * log itself.
  */
+import { taskSnapshot } from './tasks.ts';
+import {
+  readTaskRows,
+  MAX_DAYS,
+  type TaskRow,
+} from '../../task-cost-report.ts';
+import type { FactoryState as Fold } from '../../fold.ts';
+import { factoryPaths } from '../../log.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { readCollectSchedule } from '../../collect-schedule.ts';
@@ -77,6 +85,8 @@ function stamp(path: string) {
 
 export class Store {
   readonly options: StoreOptions;
+  private costs?: TaskRow[];
+  private costStamp = '';
   snapshot: Snapshot = { status: 'empty' };
   events: LoggedEvent[] = [];
   model: Model | null = null;
@@ -101,7 +111,16 @@ export class Store {
   accept(update: Pick<Store, 'snapshot' | 'model' | 'views'>) {
     this.snapshot = update.snapshot;
     this.model = update.model;
+    const last = this.views?.tasks;
     this.views = update.views;
+    if (
+      update.snapshot.status !== 'ok' &&
+      last &&
+      !this.views?.tasks &&
+      this.views
+    ) {
+      this.views = { ...this.views, tasks: { ...last, stale: true } };
+    }
     this.viewsJson = '';
     this.version += 1;
   }
@@ -170,7 +189,20 @@ export class Store {
       this.scheduleStamp = scheduleStamp;
       changed = true;
     }
+    const root = dirname(this.options.statePath);
+    const costStamp = [
+      'task-costs.json',
+      'review-sessions.json',
+      'review-sessions-archive.jsonl',
+    ]
+      .map((name) => stamp(join(root, name)))
+      .join(':');
     const stateStamp = stamp(this.options.statePath);
+    if (costStamp !== this.costStamp || stateStamp !== this.stateStamp) {
+      this.costStamp = costStamp;
+      this.costs = undefined;
+      changed = true;
+    }
     if (stateStamp !== this.stateStamp) {
       changed = true;
       this.stateStamp = stateStamp;
@@ -226,7 +258,7 @@ export class Store {
             this.options.repository,
           )
         : null;
-    const views = buildViews(
+    const views: Views = buildViews(
       this.snapshot,
       this.model,
       this.events,
@@ -237,6 +269,38 @@ export class Store {
         project: this.options.project,
       },
     );
+    const state = this.state;
+    if (state) {
+      const repository = this.options.repository ?? state.repository ?? '';
+      const root = dirname(this.options.statePath);
+      if (!this.costs && stamp(join(root, 'task-costs.json')) !== 'none') {
+        try {
+          this.costs = readTaskRows(
+            factoryPaths({ FACTORY_HOME: root }),
+            state as unknown as Fold,
+            new Date(clock.now),
+            MAX_DAYS,
+            repository,
+            [],
+            true,
+          ).tasks;
+        } catch {
+          this.costs = [];
+          // The cost book may be unavailable while the fold is readable.
+        }
+      }
+      views.tasks = taskSnapshot(
+        state,
+        this.options.project ?? '',
+        repository,
+        clock.now,
+        views.agents ?? [],
+        this.costs,
+      );
+      views.tasks.stale ||= views.fresh.late;
+    } else if (this.views?.tasks) {
+      views.tasks = { ...this.views.tasks, stale: true };
+    }
     // The clock alone is no change: the page moves its own on.
     const json = JSON.stringify({ ...views, now: 0 });
     if (json === this.viewsJson) return false;
