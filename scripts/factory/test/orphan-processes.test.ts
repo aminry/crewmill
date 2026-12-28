@@ -326,6 +326,24 @@ with TemporaryDirectory() as temp:
     os.unlink(marker)
     os.symlink('unknown', marker)
     assert not direct()
+    review = 'review-10000000-0000-4000-8000-000000000000'
+    folder = os.path.join(temp, review)
+    os.mkdir(folder, 0o700)
+    env[0] = b'FACTORY_SCRATCH=' + os.fsencode(folder)
+    assert direct() == [row]
+    os.chmod(folder, 0o755)
+    assert not direct()
+    os.chmod(folder, 0o700)
+    for path in (os.path.join(child, review), os.path.join(temp, 'review-0123456789abcd')):
+        os.mkdir(path, 0o700)
+        with open(os.path.join(path, '.factory-session'), 'w') as stream:
+            stream.write(os.path.basename(path))
+        env[0] = b'FACTORY_SCRATCH=' + os.fsencode(path)
+        assert not direct()
+    os.rename(folder, folder + '.old')
+    os.symlink(folder + '.old', folder)
+    env[0] = b'FACTORY_SCRATCH=' + os.fsencode(folder)
+    assert not direct()
     env[0] = previous
 role = env.pop(1)
 assert not read()

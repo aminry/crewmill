@@ -122,15 +122,19 @@ def owns_scratch(root, value):
     if value == root:
         return True
     name = os.path.basename(value)
+    review = re.fullmatch(rb'review-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', name)
     if (not os.path.isabs(root) or os.path.normpath(value) != value or
             os.path.dirname(value) != root or
-            not re.fullmatch(rb'(?:session|review|s)-[a-zA-Z0-9_-]+', name)):
+            (not review and not re.fullmatch(rb'(?:session|s)-[a-zA-Z0-9_-]+', name))):
         return False
     try:
         folder = os.lstat(value)
         if (not stat.S_ISDIR(folder.st_mode) or folder.st_mode & 0o077 or
                 folder.st_uid != os.getuid()):
             return False
+        if review:
+            # UUID review workspaces have no session marker.
+            return stat.S_IMODE(folder.st_mode) == 0o700
         marker = os.path.join(value, b'.factory-session')
         entry = os.lstat(marker)
         if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.getuid()
@@ -145,16 +149,11 @@ def owns_scratch(root, value):
             return False
         if not all(isinstance(row.get(k), str) and row[k] for k in ('project', 'task', 'kind')):
             return False
-        if row['kind'] == 'review':
-            key = ['review', 'id', row['task']]
-            prefix = b'review-'
-        elif row['kind'] in ('issue', 'seat'):
-            key = [row['project'], row['kind'], row['task']]
-            prefix = b's-'
-        else:
+        if row['kind'] not in ('issue', 'seat'):
             return False
+        key = [row['project'], row['kind'], row['task']]
         text = json.dumps(key, separators=(',', ':'), ensure_ascii=False).encode()
-        return name == prefix + base64.urlsafe_b64encode(hashlib.sha256(text).digest())[:14]
+        return name == b's-' + base64.urlsafe_b64encode(hashlib.sha256(text).digest())[:14]
     except (OSError, ValueError, TypeError):
         return False
 
