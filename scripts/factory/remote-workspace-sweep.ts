@@ -240,8 +240,11 @@ export function remoteCandidates(
             });
           } catch {
             keep('git could not inspect the worktree');
+            continue;
           }
         }
+        // Retained worktrees already reported their archive listing.
+        if (!item.clones) out('listed ' + key + ' for removal');
       }
       all.push(...candidates);
     } catch {
@@ -267,7 +270,7 @@ export function remoteCandidates(
       out('kept ' + candidate.key + ': ' + reason, reason);
       return false;
     }
-    out('listed ' + candidate.key + ' for removal');
+    if (candidate.clones) out('listed ' + candidate.key + ' for removal');
     return true;
   });
 }

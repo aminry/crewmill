@@ -1162,6 +1162,12 @@ test('the daily pass retries failed and retained runner archives after the last 
       },
     });
   pass();
+  expect(listings).toBe(1);
+  expect(
+    f.logs.filter(
+      (line) => line.startsWith('listed ') && line.includes(race.id),
+    ),
+  ).toEqual([expect.stringContaining('for archive')]);
   expect(existsSync(failed.cwd)).toBe(true);
   expect(f.record(lost.id).archivedAt).toBeUndefined();
   pass();
