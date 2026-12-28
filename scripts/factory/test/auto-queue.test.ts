@@ -78,6 +78,7 @@ function fixture(draft = false) {
     useMergify: true,
     coreRemaining: 4_900,
     runStarted: '2026-12-12T08:00:00Z',
+    interveningCancellation: false,
     firstRunStarted: undefined as string | undefined,
     carried: false,
     event: 123,
@@ -231,18 +232,23 @@ function fixture(draft = false) {
             latest,
             {
               ...latest,
-              id: runId - 1,
+              id: runId - 2,
               created_at: world.firstRunStarted,
               status: 'completed',
               conclusion: 'success',
             },
           ]
         : [latest];
+      if (world.interveningCancellation)
+        runs.push(
+          { ...latest, id: runId - 1, conclusion: 'cancelled' },
+          { ...latest, id: runId + 1, conclusion: 'skipped' },
+        );
       return ok({ total_count: runs.length, workflow_runs: runs });
     }
     const earlierRun =
       endpoint ===
-      `${repo}/actions/runs/${runId - 1}/attempts/1/jobs?per_page=100`;
+      `${repo}/actions/runs/${runId - 2}/attempts/1/jobs?per_page=100`;
     if (
       earlierRun ||
       endpoint === `${repo}/actions/runs/${runId}/attempts/1/jobs?per_page=100`
@@ -1047,6 +1053,15 @@ describe('automatic initial product queue requests', () => {
       expect(world.pull.draft).toBe(true);
     },
   );
+
+  test('a light success and a cancellation leave the full green eligible for admission', () => {
+    const { world, pass } = fixture(true);
+    world.firstRunStarted = '2026-12-12T07:55:00Z';
+    world.interveningCancellation = true;
+    world.coverage = 'skipped';
+    expect(pass()).toBe(true);
+    expect(world.writes).toEqual(['ready', '@mergifyio queue']);
+  });
 
   test('skipped criterion coverage prevents admission even with green Draft and Pre-queue checks', () => {
     const { world, pass } = fixture(true);

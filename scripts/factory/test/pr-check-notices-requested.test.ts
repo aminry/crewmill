@@ -3,7 +3,7 @@
 // (the heavy jobs) report through one gate job is green on a head only when
 // the requested checks passed on it. A run that failed on its own is told at
 // once, even while a newer run of the head is pending (issue 73).
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -198,6 +198,7 @@ function fixture(settings: CheckRequestSettings | null = label) {
     runsQueries,
     fresh,
     recorded,
+    stateFile,
   };
 }
 
@@ -236,6 +237,88 @@ test('the requested run green sends one green notice, and the head reads green',
   // A later label change's cheap run on the same head leaves it green.
   runs.push(cheap(102));
   expect(green(fresh())).toBe(true);
+});
+
+const cancelled = (id: number): Run => ({
+  id,
+  conclusion: 'cancelled',
+  jobs: [],
+});
+const skipped = (id: number): Run => ({ id, conclusion: 'skipped', jobs: [] });
+
+test.each([false, true])(
+  'a light success supersedes a cancellation and exposes the full green (stored red %s)',
+  (stored) => {
+    const { runs, tick, notices, green, stateFile, jobReads } = fixture();
+    runs.push(requested(100), cancelled(101), cheap(102), skipped(103));
+    if (stored)
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          [subject]: {
+            owner,
+            head,
+            result: 'red',
+            unrequested: ['102/1'],
+            workflow: { runId: 101, attempt: 1, failedJobs: [], pending: [] },
+          },
+        }),
+      );
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([notice('green', 100)]);
+    expect(green()).toBe(true);
+    expect(jobReads(101)).toBe(0);
+  },
+);
+
+test('a recovered cancellation receipt never exposes an older failure', () => {
+  const { runs, tick, notices } = fixture();
+  runs.push(requested(100, 'failure'), cancelled(101));
+  expect(tick()).toBe(true);
+  runs.push(cheap(102));
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    notice('red', 101, ' GitHub gave no recognized failed job.'),
+  ]);
+});
+
+test('a light success after cancellation without a full result tells the owner how to ask again', () => {
+  const { runs, tick, notices, green } = fixture();
+  runs.push(cancelled(100), cheap(101));
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    expect.stringContaining(
+      'Requested checks did not finish. Run crewmill-task request-checks pr:61',
+    ),
+  ]);
+  expect(green()).toBe(false);
+  runs.push(requested(102));
+  expect(tick()).toBe(true);
+  expect(notices[1]).toBe(notice('green', 102));
+});
+
+test('only skipped runs after a cancellation leave it decisive', () => {
+  const { runs, tick, notices } = fixture();
+  runs.push(requested(100), cancelled(101), skipped(102));
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    notice('red', 101, ' GitHub gave no recognized failed job.'),
+  ]);
+});
+
+test('a newer failure still beats the full green behind a cancellation', () => {
+  const { runs, tick, notices, green } = fixture();
+  runs.push(
+    requested(100),
+    cancelled(101),
+    requested(102, 'failure'),
+    cheap(103),
+  );
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('red', 102, ' Failed in Draft checks.')]);
+  expect(green()).toBe(false);
 });
 
 test('a failed prerequisite and skipped gates send one red notice on repeated reads', () => {

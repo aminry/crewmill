@@ -242,6 +242,8 @@ interface Delivery {
    * for the requested checks they list, so their jobs are not read again.
    */
   unrequested?: string[];
+  /** Newest light attempt for which we asked the owner to request checks again. */
+  unfinished?: string;
   /** Last workflow verdict, scoped to this owner and head. Old files only stored result. */
   workflow?: {
     runId: number;
@@ -713,6 +715,26 @@ function runningFailure(
   };
 }
 
+// A light success alone can precede the requested run. Ask again only
+// when every other run was skipped or cancelled and nothing is pending.
+function unfinishedRequest(runs: WorkflowRun[], unrequested: Set<string>) {
+  let light: string | undefined;
+  let cancelled = false;
+  for (const run of runs) {
+    if (run.status !== 'completed') return;
+    if (run.conclusion === 'skipped') continue;
+    if (run.conclusion === 'cancelled') {
+      if (!light) return;
+      cancelled = true;
+      continue;
+    }
+    const key = `${run.id}/${run.run_attempt}`;
+    if (!unrequested.has(key)) return;
+    light ??= key;
+  }
+  return cancelled ? light : undefined;
+}
+
 /**
  * The newest decisive result of a head's runs, newest first. Under a check
  * request, a run green but for the requested checks it lists is passed over
@@ -726,9 +748,10 @@ function runningFailure(
  * A run that has not finished holds every older green, but not an older run
  * that failed on its own (issue 73): that failure is decisive for the exact
  * head and is reported at once, naming the newest pending run, whose green is
- * then reported too since it differs from the red told. An older cancelled
- * run or draft-slot refusal waits for the newer run, which judges the head
- * again. A pending run still gets its own retry decision before delivery.
+ * then reported too since it differs from the red told. A newer non-skipped
+ * run supersedes a cancellation even after it finishes. A draft-slot refusal
+ * waits while the newer run is pending. A pending run still gets its own
+ * retry decision before delivery.
  */
 function checkResult(
   api: Api,
@@ -740,10 +763,33 @@ function checkResult(
   last?: Delivery['workflow'],
   reportRunning = false,
 ): Notice | null {
+  // The listing is scoped to one workflow and head, newest first. Only
+  // retire a stored red when this listing proves its exact attempt was
+  // cancelled and replaced. A missing run or a rerun keeps the boundary.
+  const newest = runs.find((run) => run.conclusion !== 'skipped');
+  const superseded = (run: WorkflowRun) =>
+    run.conclusion === 'cancelled' &&
+    newest !== undefined &&
+    newest.id > run.id;
+  const recoverGreen =
+    previous === 'red' &&
+    last &&
+    runs.some(
+      (run) =>
+        run.id === last.runId &&
+        run.run_attempt === last.attempt &&
+        superseded(run),
+    );
   let pending: WorkflowRun | undefined;
   for (const run of runs) {
-    // A held green or a disappearing run must never expose an older red.
-    if (last && run.id < last.runId) return null;
+    if (superseded(run) || run.conclusion === 'skipped') continue;
+    // Recovery can expose an older green only. Never report an older red.
+    if (
+      last &&
+      run.id < last.runId &&
+      (!recoverGreen || run.conclusion !== 'success')
+    )
+      return null;
     const key = `${run.id}/${run.run_attempt}`;
     if (previous && run.id === last?.runId && run.run_attempt <= last.attempt)
       return null;
@@ -1400,6 +1446,7 @@ export function prCheckNotices(deps: Deps): boolean {
           reviewWake: priorOwner?.reviewWake,
           reviewCheckedAt: priorOwner?.reviewCheckedAt,
           unrequested: priorHead?.unrequested,
+          unfinished: priorOwner?.unfinished,
           workflow: priorOwner?.workflow,
           diagnostic: priorOwner?.diagnostic,
           // A streak of failed checks spans pushes, since its cause may.
@@ -1554,7 +1601,17 @@ export function prCheckNotices(deps: Deps): boolean {
             check.unrequested = listed.length ? listed : undefined;
             remember({});
           }
-          if (!notice && !inspectConflict && !retry?.cancelNoticePending)
+          const unfinished =
+            !notice && requested && workflowRuns.complete
+              ? unfinishedRequest(workflowRuns.runs, unrequested)
+              : undefined;
+          const askAgain = unfinished && unfinished !== check.unfinished;
+          if (
+            !notice &&
+            !askAgain &&
+            !inspectConflict &&
+            !retry?.cancelNoticePending
+          )
             continue;
           // Recheck the head and owner after CI and again after looking up
           // paths. A push or a base update can arrive during either read.
@@ -1613,6 +1670,19 @@ export function prCheckNotices(deps: Deps): boolean {
               // A red result is a separate fact, with its own receipt.
               if (notice?.result !== 'red') continue;
             }
+          }
+
+          if (askAgain) {
+            const sent = deps.notify(
+              owner,
+              `${label} for ${subject} at ${head}. Requested checks did not finish. Run crewmill-task request-checks pr:${pull.number} to ask again.`,
+            );
+            if (sent === true) remember({ unfinished });
+            else if (sent === false) {
+              ok = false;
+              deps.out(`pr-check-notices: ${subject}: delivery failed`);
+            }
+            continue;
           }
 
           const reportCancellationRetry = (
