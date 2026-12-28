@@ -147,6 +147,19 @@ function onHost(
   return runtime;
 }
 
+test('a runner review keeps its UUID workspace without extending temporary socket paths', () => {
+  const folder = '/runner/scratch/review-10000000-0000-4000-8000-000000000000';
+  const host = { name: 'other', scratch: '/runner/scratch' };
+  const variables = launchVariables(host, { FACTORY_SCRATCH: folder });
+  expect(variables.FACTORY_SCRATCH).toBe(folder);
+  expect(variables.TMPDIR).toBeUndefined();
+  expect(
+    launchVariables(host, {
+      FACTORY_SCRATCH: '/other/' + folder.split('/').at(-1),
+    }).FACTORY_SCRATCH,
+  ).toBe(host.scratch);
+});
+
 test('a remote replacement keeps its own scratch name under the runner root', () => {
   const variables = launchVariables(
     { name: 'other', scratch: '/runner/scratch' },

@@ -136,7 +136,6 @@ interface State {
 
 interface Evidence {
   reservation: ReturnType<typeof sessionReservations>;
-
   /** 4 hex of every live session: agent IDs and provider session IDs. */
   ids: string[];
   /** Where every live session works. */
@@ -241,12 +240,11 @@ function gather(deps: SweepDeps): Evidence | string {
     if (runtimeDaemonDown(error)) throw error;
     return 'the session list could not be read';
   }
-  // An empty list is a wrong answer here: this job runs among live sessions.
-
-  const roster = deps.roster();
-  if (!roster) return 'the roster could not be read';
+  // Archived history alone cannot establish that live sessions are visible.
   const running = agents.filter((one) => one.status !== 'closed');
   if (!running.length) return 'the session list could not be read';
+  const roster = deps.roster();
+  if (!roster) return 'the roster could not be read';
   const live = new Set<string>([
     ...running.map((one) => one.id),
     ...(Object.values(roster).filter(Boolean) as string[]),
@@ -290,7 +288,6 @@ function gather(deps: SweepDeps): Evidence | string {
   }
   return {
     reservation,
-
     ids,
     workdirs: running.flatMap((one) => (one.cwd ? forms(one.cwd) : [])),
     open,

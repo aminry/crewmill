@@ -30,6 +30,7 @@ import { processStart } from '../../lock.ts';
 import { realRunner, type RunResult, type Runner } from '../../runner.ts';
 import {
   LOCAL_HOST,
+  REVIEW_FOLDER,
   SESSION_ID_VARIABLES,
   type SharedFile,
 } from '../runtime.ts';
@@ -37,7 +38,6 @@ import type { SharedCopy } from './shared-files.ts';
 import type { ProviderAdapter } from './adapter.ts';
 import { writeWhole, type SessionStore } from './store.ts';
 
-import { REVIEW_FOLDER } from '../runtime.ts';
 export { LOCAL_HOST } from '../runtime.ts';
 
 /** A turn the supervisor's record names: the session, its number, and the CLI's pid on the host. */

@@ -77,4 +77,5 @@ Leave the `.factory-session` ownership marker in place so commands can identify 
 Only the installation scratch root holds `.factory-scratch-root`.
 A session folder cannot serve as another scratch root.
 Keep the PR draft beside your other session files so the task CLI finds it.
-A session's temporary directory also lives there, while the installation's contract reservation remains shared.
+Builders and standing roles also use that path for temporary files.
+Reviews use their existing review workspace for scratch and inherit the usual temporary directory for socket paths.
