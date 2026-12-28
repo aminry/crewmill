@@ -101,4 +101,5 @@ const child = spawn('codex', args, {
     OPENAI_BASE_URL: 'http://127.0.0.1:' + address.port + '/v1',
   },
 });
+process.on('SIGTERM', () => child.kill('SIGTERM'));
 child.once('exit', (code) => process.exit(code ?? 1));

@@ -51,11 +51,7 @@ export function verifiedContainerPolicy(
     throw Error('incompatible or expired container release');
   const policy = { image: manifest.image, release: { publicKey, build } };
   requireRootless(policy, run);
-  if (
-    podman(['image', 'inspect', '--format', '{{.Id}}', policy.image], run) !==
-    policy.image.slice(7)
-  )
-    throw Error('unverified local container image');
+  verifyLocalImage(policy, run);
   return policy;
 }
 
@@ -427,6 +423,14 @@ function onlyChild(home: string, cwd: string) {
 
 // No host Git reads a checkout once its configuration or hooks have been
 // writable by a guest, including during the installation's sweeps.
+function verifyLocalImage(policy: ContainerPolicy, run: Runner) {
+  if (
+    podman(['image', 'inspect', '--format', '{{.Id}}', policy.image], run) !==
+    policy.image.slice(7)
+  )
+    throw Error('unverified local container image');
+}
+
 export function inspectGit(
   policy: ContainerPolicy,
   cwd: string,
@@ -434,6 +438,7 @@ export function inspectGit(
   run: Runner,
 ) {
   requireRootless(policy, run);
+  verifyLocalImage(policy, run);
   return run(
     'podman',
     [

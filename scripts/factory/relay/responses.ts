@@ -13,9 +13,14 @@ export interface ResponsesPolicy {
   transport?: typeof fetch;
 }
 
-function reserve(home: string, hash: string, limit: number) {
-  const dir = join(home, 'response-grants', hash);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+function reserve(folder: string, hash: string, limit: number) {
+  // The store removes this ledger with the session. Never recreate a retired folder.
+  const dir = join(folder, 'response-grant-' + hash);
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
   // Charge before sending, even on a lost reply or relay restart.
   for (let i = 0; i < limit; i++) {
     try {
@@ -29,14 +34,18 @@ function reserve(home: string, hash: string, limit: number) {
 }
 
 export async function responses(
-  home: string,
+  folder: (id: string) => string,
   policy: ResponsesPolicy | undefined,
   request: Record<string, unknown>,
   socket: Socket,
   lookup: (token: string) => SessionRecord | null,
+  acquire: (id: string) => boolean,
+  audit: (status: number) => void,
 ) {
-  const deny = (status: number) =>
-    socket.end(JSON.stringify({ status }) + '\n');
+  const deny = (status: number) => {
+    audit(status);
+    socket.end(JSON.stringify({ status }) + '\n', () => socket.destroy());
+  };
   const { token, session, turn, body, path } = request;
   if (
     request.responses !== 1 ||
@@ -101,6 +110,8 @@ export async function responses(
   // Rebuild the request. No remote tools, external media, project routing,
   // background jobs or guest-specified URLs.
   for (const item of input.input) {
+    if (item.type === 'function_call_output' && typeof item.output !== 'string')
+      return deny(403);
     if (
       item.type === 'message' &&
       typeof item.content !== 'string' &&
@@ -112,7 +123,14 @@ export async function responses(
     )
       return deny(403);
   }
-  if (!reserve(home, record.turn!.relayTokenHash!, policy.requestsPerTurn))
+  if (!acquire(record.id)) return deny(429);
+  if (
+    !reserve(
+      folder(record.id),
+      record.turn!.relayTokenHash!,
+      policy.requestsPerTurn,
+    )
+  )
     return deny(429);
   const abort = new AbortController();
   socket.once('close', () => abort.abort());
@@ -156,7 +174,8 @@ export async function responses(
       if (signal.aborted || socket.destroyed) throw Error('closed');
       if (!socket.write(chunk)) await once(socket, 'drain', { signal });
     }
-    socket.end();
+    socket.end(() => socket.destroy());
+    audit(200);
   } finally {
     clearInterval(timer);
   }

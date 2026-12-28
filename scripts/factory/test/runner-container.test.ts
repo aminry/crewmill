@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { relayForward } from '../relay/link.ts';
 import {
   verifiedContainerPolicy,
+  inspectGit,
   prepareContainer,
   hostLeaders,
   removeGuestDirectory,
@@ -156,6 +157,7 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
     }
     expect(cmd).toBe('podman');
     if (words[0] === 'info') return ok('linux true');
+    if (words[0] === 'image') return ok(policy.image.slice(7));
     if (words[0] === 'rm') return ok('', refuse ? 1 : 0);
     if (words[0] === 'stop') return ok('');
     expect(words).not.toContain('--env');
@@ -751,6 +753,10 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
   const signals = () => readFileSync(pidLog, 'utf8').split('\n');
   const stop = (signal: 'SIGTERM' | 'SIGKILL') =>
     guest()({ version: 1, op: 'signal', turn, signal });
+  expect(handler(home, 100, 50, undefined, policy)(start)).toEqual({
+    error: 'missing signed container release',
+  });
+  expect(signals()).not.toContain('exec');
   const result = guest()(start) as { pid: number };
   try {
     await vi.waitFor(() => expect(signals()).toContain('exec'));
@@ -780,6 +786,22 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
     files: [{ path: prompt, text: 'fixture' }],
     args: ['exec', '-o', join(second, 'last-message.txt'), '-'],
   };
+  const resume = () => prepareContainer(home, approved, next);
+  save({ ...manifest, image: 'sha256:' + 'b'.repeat(64) });
+  const changed = { ...policy, release: approved.release };
+  const inspect: Runner = (_, args) => ({
+    code: 0,
+    stdout: args[0] === 'info' ? 'linux true' : 'b'.repeat(64),
+    stderr: '',
+  });
+  expect(() => prepareContainer(home, changed, next, inspect)).toThrow(
+    /release changed/,
+  );
+  save({ ...manifest, expires: '2000-01-01' });
+  expect(resume).toThrow(/expired/);
+  writeFileSync(join(home, 'containers.json'), '{}');
+  expect(resume).toThrow(/signature/);
+  save(manifest);
   guest()({ ...start, launch: next });
   await vi.waitFor(() =>
     expect(
@@ -923,4 +945,19 @@ it('admits only a signed, current release matching the exact local image and run
     save({ ...manifest, ...change });
     expect(() => verify()).toThrow(/release/);
   }
+});
+
+it('rejects a tag resolving to another image before starting the Git inspector', () => {
+  const seen: string[] = [];
+  expect(() =>
+    inspectGit(policy, '/worktrees/one', ['status'], (_, args) => {
+      seen.push(args[0]!);
+      return {
+        code: 0,
+        stdout: args[0] === 'info' ? 'linux true' : 'b'.repeat(64),
+        stderr: '',
+      };
+    }),
+  ).toThrow(/local container image/);
+  expect(seen).toEqual(['info', 'image']);
 });

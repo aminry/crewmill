@@ -2332,6 +2332,43 @@ test('only a live Codex turn may spend its durable Responses quota on the assign
   };
   const send = (fields: object = {}, host = 'b1') =>
     rawRequest(relaySocket(t.home, host), { ...grant, ...fields });
+  for (const item of [
+    { type: 'item_reference', id: 'external' },
+    {
+      type: 'message',
+      content: [{ type: 'input_image', image_url: 'https://example.org' }],
+    },
+    {
+      type: 'function_call_output',
+      output: [{ type: 'input_file', file_url: 'https://example.org' }],
+    },
+    {
+      type: 'function_call_output',
+      output: [{ type: 'input_image', image_url: 'https://example.org' }],
+    },
+  ]) {
+    expect(await send({ body: { ...body, input: [item] } })).toEqual({
+      status: 403,
+    });
+  }
+  expect(await send({ body: { ...body, stream: false } })).toEqual({
+    status: 403,
+  });
+  const initial = t.store.read(id);
+  for (const turn of [
+    { deadline: '2000-01-01T00:00:00Z' },
+    { stopping: { at: new Date().toISOString(), why: 'interrupted' as const } },
+  ]) {
+    t.store.update(id, () => ({
+      ...initial,
+      turn: { ...initial.turn!, ...turn },
+    }));
+    expect(await send()).toEqual({ status: 403 });
+  }
+  t.store.update(id, () => initial);
+  expect(await send({ token: other.token, session: other.id })).toEqual({
+    status: 403,
+  });
   expect(await send({}, 'b2')).toEqual({ status: 403 });
   expect(await send({ session: other.id })).toEqual({ status: 403 });
   expect(await send({ turn: 2 })).toEqual({ status: 403 });
@@ -2347,7 +2384,20 @@ test('only a live Codex turn may spend its durable Responses quota on the assign
   expect(await send({ path: 'probe', body: undefined })).toEqual({
     status: 204,
   });
-  expect(await send()).toEqual({ status: 200 });
+  expect(
+    await send({
+      body: {
+        ...body,
+        background: true,
+        previous_response_id: 'private',
+        unknown: 'do not log',
+      },
+    }),
+  ).toEqual({ status: 200 });
+  expect(JSON.parse(calls[0]!)).toEqual({ ...body, store: false });
+  expect(t.log().join('\n')).toContain('command=responses args=[] status=200');
+  expect(t.log().join('\n')).not.toContain(token);
+  expect(t.log().join('\n')).not.toContain('do not log');
   await relay.drain();
   const restarted = t.make();
   await restarted.serve([hostConfig('b1')]);
@@ -2358,6 +2408,18 @@ test('only a live Codex turn may spend its durable Responses quota on the assign
   expect(await send({ path: 'probe', body: undefined })).toEqual({
     status: 403,
   });
+  const ledger = join(
+    t.store.folder(id),
+    'response-grant-' + relayTokenHash(token),
+  );
+  expect(existsSync(join(ledger, '0'))).toBe(true);
+  t.store.update(id, (current) => {
+    const archived = { ...current };
+    delete archived.turn;
+    return { ...archived, status: 'archived' };
+  });
+  t.store.remove(id);
+  expect(existsSync(ledger)).toBe(false);
   expect(calls).toHaveLength(1);
 });
 
@@ -2409,4 +2471,74 @@ fetch(OPENAI_BASE_URL+'/responses',{method:'POST',headers:{authorization:'Bearer
     );
   await expect(invoke('2')).rejects.toMatchObject({ code: 1 });
   expect((await invoke('1')).stdout).toContain('200 data: fixture');
+});
+
+test('an unconfigured relay refuses a valid grant', async () => {
+  const t = setup();
+  const relay = t.make();
+  await relay.serve([hostConfig('b1')]);
+  const { id, token } = t.session('b1', {
+    entry: { provider: 'codex', model: 'example' },
+  });
+  expect(
+    await rawRequest(relaySocket(t.home, 'b1'), {
+      responses: 1,
+      token,
+      session: id,
+      turn: 1,
+      path: 'probe',
+    }),
+  ).toEqual({ status: 403 });
+});
+
+test('Responses streams share session and global capacity until the upstream finishes', async () => {
+  let release!: () => void;
+  const hold = new Promise<void>((done) => {
+    release = done;
+  });
+  let sends = 0;
+  const t = setup({
+    perSession: 1,
+    total: 2,
+    responses: {
+      key: 'fixture',
+      requestsPerTurn: 2,
+      transport: async () => {
+        sends++;
+        await hold;
+        return new Response('private upstream refusal', { status: 401 });
+      },
+    },
+  });
+  const relay = t.make();
+  await relay.serve([hostConfig('b1')]);
+  const session = () =>
+    t.session('b1', { entry: { provider: 'codex', model: 'example' } });
+  const a = session(),
+    b = session(),
+    c = session();
+  const send = ({ id, token }: typeof a) =>
+    rawRequest(relaySocket(t.home, 'b1'), {
+      responses: 1,
+      token,
+      session: id,
+      turn: 1,
+      path: '/v1/responses',
+      body: { model: 'example', stream: true, input: [] },
+    });
+  const first = send(a);
+  try {
+    await vi.waitFor(() => expect(sends).toBe(1));
+    expect(await send(a)).toEqual({ status: 429 });
+    const second = send(b);
+    await vi.waitFor(() => expect(sends).toBe(2));
+    expect(await send(c)).toEqual({ status: 429 });
+    release();
+    expect(await first).toEqual({ status: 502 });
+    expect(await second).toEqual({ status: 502 });
+    expect(await send(a)).toEqual({ status: 502 });
+    expect(sends).toBe(3);
+  } finally {
+    release();
+  }
 });

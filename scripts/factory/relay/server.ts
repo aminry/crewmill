@@ -453,13 +453,41 @@ export class Relay {
         raw = undefined;
       }
       if (raw && typeof raw === 'object' && 'responses' in raw) {
+        const started = Date.now();
+        let session: string | undefined;
+        let held: string | undefined;
+        let status = 502;
         const task = responses(
-          this.home,
+          createSessionStore({ home: this.home, env: this.env }).folder,
           this.responses,
           raw as Record<string, unknown>,
           socket,
-          (token) => this.sessionOf(host, token),
-        );
+          (token) => {
+            const record = this.sessionOf(host, token);
+            if (record) session = record.id;
+            return record;
+          },
+          (id) => {
+            const running = this.running.get(id) ?? 0;
+            const total = [...this.running.values()].reduce((a, b) => a + b, 0);
+            if (running >= this.perSession || total >= this.total) return false;
+            this.running.set(id, running + 1);
+            held = id;
+            return true;
+          },
+          (code) => {
+            status = code;
+          },
+        ).finally(() => {
+          if (held) this.finished(held);
+          this.log({
+            host,
+            session,
+            command: 'responses',
+            outcome: 'status=' + status,
+            started,
+          });
+        });
         this.inFlight.add(task);
         void task
           .catch(() => socket.destroy())
