@@ -14,8 +14,8 @@ The owner decided on 2026-12-23 that all development moves to the public reposit
   The hashes stop reading and searching, not a determined guess: anyone can run the same check over a word list, and a two-letter short name falls to that in seconds, so the policy keeps a name out of sight, not secret.
   A repository variable would hide no more, since a fork's pull request can change the workflow that reads it.
   Add a name with `node scripts/ci/project-names.ts --entry <kind> <name>`, which prints its entry and keeps the name nowhere, and say in the pull request only which kind was added.
-- Public CI runs on GitHub-hosted runners, never on an installation's own machines, so a pull request from a fork runs no code where the owner's login is.
-- A project's contract suite does not run in public CI, whose logs anyone can read.
+- CI runs on GitHub-hosted runners, never on an installation's own machines, so a pull request from a fork runs no code where the owner's login is.
+- A project's contract suite does not run in Factory CI, whose logs anyone can read.
 
 ## Prerequisites in the private repository
 
@@ -119,7 +119,6 @@ With the lead, one installation at a time, in one window straight after the publ
 - Switch an installation only once `Factory CI result` passed on the exported commit on the public `main`: until then `update.sh` installs the newest commit whose CI passed, which can be an older release that refuses the current project files.
 - Change this project's `repo` in the installation's `projects.json` to the public repository in the same switch: otherwise the public text guard reads the factory's own name as another project's and refuses every post on the public repository.
 - Give the merge queue app access to the public repository before the first pull request is pushed: Mergify queues only a head whose push it saw, and holds an earlier one at "Waiting to learn when the head commit was pushed" until it is dequeued and queued again.
-- Set the repository variable `FACTORY_CONTRACT_CI` to `off` on the public repository: the contract suites run on the installation, and a hosted run would put a project's names, paths and test output in public logs.
 
 ## Turn on pull requests from forks
 
