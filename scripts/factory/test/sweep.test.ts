@@ -775,8 +775,6 @@ describe('checkout evidence in the marked root', () => {
   test('increasing a declared age waits for a new listing without holding the sweep', () => {
     const t = setup();
     const path = t.folder('shop-export-archive');
-    const { mtimeMs, ctimeMs } = lstatSync(join(path, 'a'));
-    t.world.now = Math.ceil(Math.max(mtimeMs, ctimeMs)) + 48 * HOUR - 1;
     expect(t.pass()).toBe('dry');
     const pass = () =>
       t.pass('on', {
