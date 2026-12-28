@@ -115,6 +115,44 @@ test('weekly counts come from successful pass output, including both workspace l
   expect(sweepLines(root, day(14))).toEqual([]);
 });
 
+test('runner removals add to the local tally and kept tuples give only their explicit reason', () => {
+  const root = testTempDir('remote-');
+  const report = sweepReport('workspace', () => {});
+  report.out('removed ["runner","/work/a","ws-a"]');
+  report.out('removed ["runner","/work/b","ws-b"]');
+  report.out(
+    'kept ["runner","/work/c: secret","ws-c"]: uncommitted changes',
+    'uncommitted changes',
+  );
+  report.out('swept: removed 0 worktrees, archived 0 workspace records');
+  report.finish(root, root, day(0), 2 ** 30);
+  const weekly = sweepLines(root, day(7))[0]!;
+  expect(weekly).toContain('and 2 worktrees, archived 0 workspaces');
+  expect(weekly).toContain('1 uncommitted changes');
+  expect(weekly).not.toContain('secret');
+});
+
+test('weekly reasons group workspaces by cause before ranking and retain a finished daily pass on a quick refusal', () => {
+  const root = testTempDir('grouped-');
+  const report = sweepReport('workspace', () => {});
+  for (let i = 1; i <= 8; i++) {
+    const why =
+      'shares its worktree with ws_' + i + ': HEAD belongs to open PR #' + i;
+    report.out('kept workspace id (name): ' + why, why);
+  }
+  for (const reason of ['dirty', 'in use', 'recent'])
+    for (let i = 0; i < 2; i++)
+      report.out('kept workspace id (name): ' + reason, reason);
+  report.out(
+    'swept: archived 0 workspaces, removed 0 worktrees, stopped 0 processes',
+  );
+  report.workspaceResult('refused', root, root, day(0));
+  const weekly = sweepLines(root, day(7))[0]!;
+  expect(weekly).toContain('8 HEAD belongs to an open PR, 2 dirty, 2 in use');
+  expect(weekly).not.toMatch(/ws_|PR #|shares its worktree/);
+  expect(weekly).toContain('free unread to unread');
+});
+
 test('a stable ID wins over a name and the newest valid same-name run wins over an old completion', () => {
   const root = testTempDir('reused-name-');
   const rows = [
@@ -305,7 +343,8 @@ test('weekly counts survive a late refusal, while held reasons and the daily inv
   expect(weekly).toContain(
     'removed 0 folders and 1 worktrees, archived 2 workspaces',
   );
-  expect(weekly).toContain('1 HEAD belongs to open PR #12');
+  expect(weekly).toContain('1 HEAD belongs to an open PR');
+  expect(weekly).not.toContain('#12');
   expect(weekly).toContain('1 dirty');
   expect(weekly).toContain('1 used by a live session');
   expect(weekly).not.toMatch(/hidden|changed/);

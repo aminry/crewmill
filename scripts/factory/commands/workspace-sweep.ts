@@ -152,6 +152,7 @@ export default {
       lstat: (path) => lstatSync(path),
       out: report.out,
       quickOnly: report.quickOnly,
+      quickKept: report.quickKept,
       tell: (message) =>
         sendToRole(
           {

@@ -1,6 +1,7 @@
 // A bounded, structured copy of the sweeps' output survives text log rotation.
 // Never walk a tree again or infer free space from the kept folders' sizes.
 import { statfsSync } from 'node:fs';
+import { waitingReason } from './workspace-reason.ts';
 import type { WorkspaceSweepResult } from './workspace-sweep.ts';
 import { withLock } from './lock.ts';
 import { readHistory, publishHistory } from './watch-history.ts';
@@ -96,8 +97,20 @@ export function sweepReport(source: Source, out: (line: string) => void) {
     kept: Object.create(null),
     largest: [],
   };
+  function keep(reason: string) {
+    const why = clean(
+      waitingReason(
+        reason.replace(/^shares its worktree with [^:\r\n]+: /, ''),
+      ),
+    );
+    pass.kept[why] = (pass.kept[why] ?? 0) + 1;
+  }
+  let remoteRemoved = 0;
   let archivedLines = 0;
   return {
+    quickKept(reasons: Iterable<string>) {
+      for (const why of reasons) keep(why);
+    },
     quickOnly() {
       pass.quickOnly = true;
     },
@@ -110,6 +123,8 @@ export function sweepReport(source: Source, out: (line: string) => void) {
           Number(waiting[1]);
       }
       if (/^removed (?:worktree |standalone )/.test(line)) pass.worktrees++;
+      // Runner records use a JSON tuple. The closing tally counts local worktrees only.
+      if (line.startsWith('removed [')) remoteRemoved++;
       if (/^archived workspace /.test(line)) archivedLines++;
       const summary =
         /^(?:quick|swept): (?:removed (\d+) worktrees, )?archived (\d+)/.exec(
@@ -124,8 +139,7 @@ export function sweepReport(source: Source, out: (line: string) => void) {
         pass.kept[clean(reason[2]!)] = Number(reason[1]);
       else if (source === 'workspace' && line.startsWith('kept ')) {
         if (line.includes(' in the quick lane: ')) return;
-        const why = keepReason ? clean(keepReason) : workspaceReason(line);
-        pass.kept[why] = (pass.kept[why] ?? 0) + 1;
+        keep(keepReason ?? workspaceReason(line));
       }
       const largest = /^largest kept ("(?:[^"\\]|\\.)*") ([\s\S]+)$/.exec(line);
       if (source === 'scratch' && largest && pass.largest.length < 3) {
@@ -146,7 +160,13 @@ export function sweepReport(source: Source, out: (line: string) => void) {
       now: Date,
     ) {
       if (result === 'refused') {
-        if (pass.worktrees || pass.archived || archivedLines)
+        if (
+          pass.worktrees ||
+          remoteRemoved ||
+          pass.archived ||
+          archivedLines ||
+          Object.keys(pass.kept).length
+        )
           this.finish(root, disk, now, null);
       } else if (result === 'swept' || result === 'dry' || result === 'held')
         this.finish(root, disk, now);
@@ -158,6 +178,7 @@ export function sweepReport(source: Source, out: (line: string) => void) {
       free?: number | null,
       capacity?: number,
     ) {
+      pass.worktrees += remoteRemoved;
       pass.archived = Math.max(pass.archived, archivedLines);
       const measured = free === undefined ? available(disk) : null;
       pass.capacity = capacity ?? measured?.capacity ?? 0;

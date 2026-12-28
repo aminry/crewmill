@@ -36,6 +36,7 @@
 //   - the finished workspaces still waiting, with why, for `crewmill status`.
 //   - on an installation set to `standalone`, a pass of its own over that
 //     runtime's records instead (workspace-sweep-standalone.ts).
+import { waitingReason } from './workspace-reason.ts';
 import {
   DAY,
   lockEnd,
@@ -209,6 +210,8 @@ export interface WorkspaceSweepDeps {
   lstat: (path: string) => Stats;
   out: (line: string, keepReason?: string) => void;
   quickOnly?: () => void;
+  /** The full quick inventory for a daily report, even when the log says only what changed. */
+  quickKept?: (reasons: Iterable<string>) => void;
   /** Sends one summary line to the lead when at least one item was removed. */
   tell: (message: string) => boolean;
 }
@@ -1521,15 +1524,7 @@ interface Judged {
   waiting: Map<string, string>;
 }
 
-/**
- * A reason as `crewmill status` counts it: the same for every workspace kept
- * for the same cause, so a PR number stays in the log line only.
- */
-export function waitingReason(reason: string): string {
-  return reason
-    .replace(/\b(open|merged|closed) PR #\d+/g, 'an $1 PR')
-    .replace(/\ban (merged|closed) PR/g, 'a $1 PR');
-}
+export { waitingReason } from './workspace-reason.ts';
 
 function judgeGroups(
   deps: WorkspaceSweepDeps,
@@ -2227,7 +2222,11 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
  * request. It touches no daily-lane state, acts only once the daily lane has
  * armed, and tells the lead nothing: the daily summary counts what it did.
  */
-function quickPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
+function quickPass(
+  deps: WorkspaceSweepDeps,
+  ctx: Ctx,
+  dailyDue: boolean,
+): WorkspaceSweepResult {
   const { state, now } = ctx;
   const evidence = gather(deps);
   if (typeof evidence === 'string') {
@@ -2302,6 +2301,8 @@ function quickPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
         `kept workspace ${ws.workspaceId} (${wsLabel(ws)}) in the quick lane: ${why}`,
       );
   });
+
+  if (dailyDue) deps.quickKept?.(judged.kept.values());
 
   const age = before ? now.getTime() - Date.parse(before.at) : Number.NaN;
   const fresh =
@@ -2474,7 +2475,7 @@ export function workspaceSweep(deps: WorkspaceSweepDeps): WorkspaceSweepResult {
     if (result === 'refused') return result;
   }
   if (quickDue || dailyDue) {
-    const quick = quickPass(deps, ctx);
+    const quick = quickPass(deps, ctx, dailyDue);
     if (quick === 'refused') return quick;
     if (!dailyDue) result = quick;
   }

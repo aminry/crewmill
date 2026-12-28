@@ -1300,7 +1300,7 @@ function retainedWorktrees(
     try {
       const reading = inspect(initial, group, paths);
       if ('keep' in reading) {
-        deps.out('kept ' + key + ': ' + reading.keep);
+        deps.out('kept ' + key + ': ' + reading.keep, reading.keep);
         continue;
       }
       candidates.push({
@@ -1335,7 +1335,10 @@ function retainedWorktrees(
       });
       deps.out('listed ' + key + ' for archive');
     } catch {
-      deps.out('kept ' + key + ': runner inspection failed');
+      deps.out(
+        'kept ' + key + ': runner inspection failed',
+        'runner inspection failed',
+      );
     }
   }
   return candidates;
@@ -1564,9 +1567,9 @@ export function standaloneWorkspaceSweep(
           deps.out('removed ' + one.key);
           continue;
         }
-        deps.out('kept ' + one.key + ': ' + reason);
+        deps.out('kept ' + one.key + ': ' + reason, reason);
       } catch {
-        deps.out('kept ' + one.key + ' after recheck');
+        deps.out('kept ' + one.key + ' after recheck', 'changed after recheck');
       }
       // An intervening hold or failed inspection breaks the matching pair.
       continue;
