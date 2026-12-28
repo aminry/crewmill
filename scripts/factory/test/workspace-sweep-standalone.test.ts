@@ -2409,6 +2409,8 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
   const code = join(folder, 'code');
   mkdirSync(folder, { recursive: true });
   git(f.repo, 'clone', '-q', '--no-local', f.repo, code);
+  git(code, 'config', 'user.name', 'Test');
+  git(code, 'config', 'user.email', 'test@example.com');
   git(
     code,
     'remote',
