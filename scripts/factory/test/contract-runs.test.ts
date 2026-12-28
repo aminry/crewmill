@@ -4073,7 +4073,12 @@ release();`,
     world.pulls = [queueDraft(), pull({ number: 7, headRefOid: sha('7') })];
     const release = holdOther(TURN_LOCK);
     let seen = false;
+    // Give the first holder check the full turn window, even on a busy host.
+    const timeoutMs = 50;
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
     const pause = vi.spyOn(Atomics, 'wait').mockImplementation(() => {
+      now += timeoutMs + 1;
       if (
         existsSync(join(root, QUEUE_NEXT_LOCK)) &&
         existsSync(join(root, TURN_LOCK))
@@ -4082,11 +4087,12 @@ release();`,
       return 'timed-out';
     });
     try {
-      pass(true, targets, undefined, 'queue', 50);
+      pass(true, targets, undefined, 'queue', timeoutMs);
       expect(seen).toBe(true);
       expect(testRuns()).toHaveLength(0);
     } finally {
       pause.mockRestore();
+      clock.mockRestore();
       release();
     }
     expect(contractDue(scratch)).toBe(false);
