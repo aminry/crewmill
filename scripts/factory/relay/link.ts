@@ -191,7 +191,10 @@ export function sshLink(options: SshLinkOptions): OpenLink {
       const reset = (await call({ version: 1, op: 'relay-reset' })) as {
         path?: unknown;
       };
-      const remote = join(remoteHome, 'relay.sock');
+      const remote =
+        reset?.path === join(remoteHome, 'forward', 'relay.sock')
+          ? reset.path
+          : join(remoteHome, 'relay.sock');
       if (reset?.path !== remote) throw Error('invalid relay socket path');
       const forward = await ssh(
         [...base, '-O', 'forward', '-R', `${remote}:${local}`, '--', host.ssh],
