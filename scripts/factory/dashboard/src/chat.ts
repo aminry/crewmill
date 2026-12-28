@@ -501,12 +501,13 @@ export class Chat {
     };
     const action = pending.payload.goal;
     if (action) {
-      return goalRequest(
+      const result = goalRequest(
         this.options.goals!,
         action,
         pending.payload.text,
         deliver,
       );
+      return result.status === 200 ? result : fail(result);
     }
     const result = deliver(pending.payload.text);
     if (result.code !== 0)

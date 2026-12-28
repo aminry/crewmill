@@ -37,9 +37,10 @@ function checked(
   goal: string,
   pull: number,
   login: string,
+  merged: boolean,
 ) {
   const design = readDesign(deps, deps.store.target, pull, {
-    merged: true,
+    merged,
     login,
   });
   if (design.goal !== goal)
@@ -86,7 +87,7 @@ export function goals(deps: GoalDeps, { goal, pull }: GoalQuery): ApiResult {
     };
   let design: ReturnType<typeof readDesign>;
   try {
-    design = checked(deps, goal, selected, login);
+    design = checked(deps, goal, selected, login, true);
   } catch {
     return {
       status: 409,
@@ -264,7 +265,7 @@ export function goalRequest(
   const login = factoryLogin(run);
   let design: ReturnType<typeof readDesign>;
   try {
-    design = checked(deps, goal, pull, login);
+    design = checked(deps, goal, pull, login, action.kind !== 'revise');
   } catch {
     return conflict;
   }
@@ -288,6 +289,9 @@ export function goalRequest(
     message = `Please open the owner approval ask for ${target} using crewmill goal approve ${goal} --design ${pull}.`;
   } else {
     const diff = revision(design.check, text, roles);
+    // Escapes in the signed JSON can hide sensitive text until the tasks are decoded.
+    if (secretIn(JSON.stringify(diff)))
+      return invalid('The goal request includes private data.');
     if (diff.errors.length)
       return {
         status: 400,

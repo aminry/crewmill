@@ -413,6 +413,10 @@ test('only a signed goal to the lead can create an issue and a fresh retry tells
     { store, run, roles: ['backend'], askState: () => null },
   );
   const request = { role: 'lead', goal: { kind: 'create' }, text: 'One page' };
+  expect(chat.issueChallenge({ ...request, role: 'backend' })).toMatchObject({
+    status: 400,
+    body: { error: 'Invalid goal request.' },
+  });
   const sign = () => {
     const issued = chat.issueChallenge(request);
     expect(issued.status).toBe(200);
@@ -497,7 +501,7 @@ test('the lead receives the signed revision at the checked head exactly once', (
     guard: { factoryRepo: undefined, terms: [] },
   });
   const messages: string[] = [];
-  const { chat } = chatFor(
+  const { chat, logged } = chatFor(
     t,
     undefined,
     (_, role, message) => {
@@ -524,6 +528,8 @@ test('the lead receives the signed revision at the checked head exactly once', (
   const moved = sign();
   head = 'b'.repeat(40);
   expect(chat.submit(moved).status).toBe(409);
+  expect(logged).toEqual([expect.stringContaining('/api/chat/send 409')]);
+  expect(logged[0]).not.toContain(task.title);
   head = original;
   expect(
     chat.submit({ ...sign(), goal: { ...request.goal, pull: 8 } }).status,

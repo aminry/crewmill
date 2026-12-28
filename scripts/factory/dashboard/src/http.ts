@@ -665,21 +665,19 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       return;
     }
     if (chatPost) {
-      const chat = project?.chat;
-      if (
-        !project ||
-        !chat?.origin ||
-        (requested !== null && requested !== project.id)
-      ) {
+      const target =
+        requested === null || requested === project?.id ? project : undefined;
+      const chat = target?.chat;
+      if (!target || !chat?.origin) {
         req.resume();
         send(
           res,
-          project ? 405 : 404,
+          target ? 405 : 404,
           'text/plain; charset=utf-8',
-          project
+          target
             ? 'This project has no chat to send to.\n'
             : 'No such project.\n',
-          project
+          target
             ? { Allow: 'GET, HEAD', 'Cache-Control': 'no-store' }
             : { 'Cache-Control': 'no-store' },
         );

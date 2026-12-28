@@ -463,6 +463,47 @@ describe('the dashboard goal reader and revision path', () => {
     expect(read()).toMatchObject({ status: 409, body: { choices: [] } });
   });
 
+  test('direct revision checks reject forks, a different author and a merged design', () => {
+    const { deps, action, pull, read } = dashboard();
+    const task = checkPlan(PLAN, { roles: ROLES }).tasks[1]!;
+    const text = JSON.stringify([{ ...task, line: undefined }]);
+    const sent: string[] = [];
+    const revise = () =>
+      goalRequest(deps, action, text, (message) => {
+        sent.push(message);
+        return { code: 0 };
+      });
+    pull.from = 'outsider/shop';
+    expect(revise().status).toBe(409);
+    pull.from = REPO;
+    pull.author = 'outsider';
+    expect(revise().status).toBe(409);
+    pull.author = LOGIN;
+    pull.state = 'closed';
+    pull.merged_at = '2026-12-25T09:00:00Z';
+    expect(read().status).toBe(200);
+    expect(revise().status).toBe(409);
+    expect(sent).toEqual([]);
+  });
+
+  test('escaped private data reaches neither the preview nor delivery', () => {
+    const { deps, action } = dashboard();
+    const task = checkPlan(PLAN, { roles: ROLES }).tasks[1]!;
+    const text = JSON.stringify([
+      { ...task, title: 'MASKED', line: undefined },
+    ]).replace('MASKED', '\\u0067hp_' + 'z'.repeat(24));
+    const expected = {
+      status: 400,
+      body: { error: 'The goal request includes private data.' },
+    };
+    expect(goalRequest(deps, action, text)).toEqual(expected);
+    expect(
+      goalRequest(deps, action, text, () => {
+        throw new Error('Unexpected delivery');
+      }),
+    ).toEqual(expected);
+  });
+
   test('rechecks the proposed graph and the head before notifying the lead', () => {
     const { deps, action, pull } = dashboard();
     const base = checkPlan(PLAN, { roles: ROLES });
