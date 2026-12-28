@@ -1,4 +1,4 @@
-import { startWithScratch } from './session-scratch.ts';
+import { sessionSpec } from './session-scratch.ts';
 // `crewmill seat launch lead --model <route>`: start a project's first lead
 // session through the agent runtime and seat it on the roster, which replaces
 // starting a session by hand and running `crewmill seat assign lead`. The
@@ -338,32 +338,33 @@ export function launchLead(
     const retry = new Date(Date.parse(at) + LEAD_LAUNCH_GRACE_MS).toISOString();
     let started: string | undefined;
     try {
-      started = startWithScratch(
-        root,
-        {
-          role,
-          entry,
-          workspace,
-          title: `${TASK_PROJECT.name} lead`,
-          labels: {
-            team: TASK_PROJECT.team,
+      started = runtime.start(
+        sessionSpec(
+          {
             role,
-            launchPath: setupModel ? 'setup' : 'reviewed',
-            phase: '2',
+            entry,
+            workspace,
+            title: `${TASK_PROJECT.name} lead`,
+            labels: {
+              team: TASK_PROJECT.team,
+              role,
+              launchPath: setupModel ? 'setup' : 'reviewed',
+              phase: '2',
+            },
+            env: {
+              FACTORY_AGENT_ROLE: role,
+              ...('root' in made ? { FACTORY_SCRATCH: made.root } : {}),
+              ...(deps.env.FACTORY_PROJECT_ID
+                ? { FACTORY_PROJECT_ID: deps.env.FACTORY_PROJECT_ID }
+                : {}),
+            },
+            prompt: firstLeadPrompt(root),
+            // The owner talks to the lead: its turns never wait behind the others'.
+            interactive: true,
           },
-          env: {
-            FACTORY_AGENT_ROLE: role,
-            ...('root' in made ? { FACTORY_SCRATCH: made.root } : {}),
-            ...(deps.env.FACTORY_PROJECT_ID
-              ? { FACTORY_PROJECT_ID: deps.env.FACTORY_PROJECT_ID }
-              : {}),
-          },
-          prompt: firstLeadPrompt(root),
-          // The owner talks to the lead: its turns never wait behind the others'.
-          interactive: true,
-        },
-        {},
-        (one) => runtime.start(one),
+          undefined,
+          out,
+        ),
       ).id;
     } catch (error) {
       out(

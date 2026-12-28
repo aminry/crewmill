@@ -1,4 +1,3 @@
-import { scratchStatus } from './scratch-report.ts';
 import { builderWaitLine } from './contract-priority.ts';
 import { signalWarnings } from './main-health-state.ts';
 import {
@@ -148,7 +147,6 @@ export function reportStatus(
     roundGrants: reviews ? roundGrantLines(paths, now) : undefined,
   });
   return lines.concat(
-    scratchStatus(paths.root, now),
     retiredReviewLines(
       paths,
       () => runtimeFor(realRunner, { root: sharedRoot(paths) }).list(),

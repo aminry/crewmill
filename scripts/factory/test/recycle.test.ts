@@ -94,7 +94,7 @@ function sessionFolder(args: string[], root: string) {
   const folder = args
     .find((arg) => arg.startsWith('FACTORY_SCRATCH='))!
     .slice('FACTORY_SCRATCH='.length);
-  expect(folder.startsWith(join(root, 'session-'))).toBe(true);
+  expect(folder.startsWith(join(root, 's-'))).toBe(true);
   return folder;
 }
 const instruction =

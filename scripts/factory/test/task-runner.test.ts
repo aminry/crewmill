@@ -69,7 +69,6 @@ import { current, record } from '../state.ts';
 import * as stateModule from '../state.ts';
 import { statusLines } from '../status.ts';
 import { run as drTask } from '../task-main.ts';
-import { owners } from '../session-scratch.ts';
 import {
   clearArchivedOwnerPulls,
   currentHandover,
@@ -989,28 +988,26 @@ describe('starts follow project account capacity', () => {
         weeklyBudget(t.home, 40, 65);
         appendLines(t.deps.paths, t.lines);
         const run = t.deps.run;
-        t.deps.run = (command, args, opts) =>
-          command === 'paseo' && args[0] === 'run'
+        const requested: string[] = [];
+        t.deps.run = (command, args, opts) => {
+          if (command === 'paseo' && args[0] === 'run')
+            requested.push(
+              args.find((one) => one.startsWith('FACTORY_SCRATCH='))!,
+            );
+          return command === 'paseo' && args[0] === 'run'
             ? { code: 1, stdout: '', stderr: 'launch refused' }
             : run(command, args, opts);
+        };
         recycle(t.deps, t.state);
         expect(text(t.out)).toContain('issue 4100: claude/');
-        const refused = owners(t.home).find((row) => row.issue === '4100');
-        expect(refused?.pending).toBeDefined();
-        expect(
-          owners(t.home).filter((row) => row.pending === refused!.pending)
-            .length,
-        ).toBeGreaterThan(1);
+        expect(new Set(requested).size).toBeGreaterThan(1);
         t.deps.run = run;
         t.deps.now = () => new Date(Date.parse(NOW) + 15 * 60000);
         t.out.length = 0;
         recycle(t.deps, current(t.deps.paths));
         expect(text(t.out)).toContain('issue 4100: claude/');
         expect(runs(t.calls)).toHaveLength(1);
-        const retry = owners(t.home).find((row) => row.issue === '4100');
-        expect(retry?.name).toBe(refused!.name);
-        expect(retry?.pending).toBeUndefined();
-        expect(retry?.sessions).toContain(NEW);
+        expect(runs(t.calls)[0]).toContain(requested[0]);
         t.listed.push({
           id: NEW,
           name: 'builder',
@@ -5124,6 +5121,66 @@ describe('the task runner starts nothing', () => {
       expect(text(t.out)).toContain(
         'waiting: frontend-b: it has no session and issue 4102 is ready',
       );
+    },
+  );
+
+  test.each(['lost acknowledgement', 'deleted folder', 'changed permissions'])(
+    'keeps other ready issues starting after %s over successive passes',
+    (problem) => {
+      const t = setup({
+        events: [
+          ready(4100, { train_priority: true }),
+          ready(4101, { task_role: 'frontend', train_priority: true }),
+        ],
+        startsPerTick: 1,
+      });
+      appendLines(t.deps.paths, t.lines);
+      const run = t.deps.run;
+      const starts: { issue: string; folder: string }[] = [];
+      t.deps.run = (cmd, args, opts) => {
+        const response = run(cmd, args, opts);
+        if (cmd !== 'paseo' || args[0] !== 'run') return response;
+        const issue = args.find((one) => one.startsWith('task='))!.slice(5);
+        const folder = args
+          .find((one) => one.startsWith('FACTORY_SCRATCH='))!
+          .slice('FACTORY_SCRATCH='.length);
+        starts.push({ issue, folder });
+        if (starts.length === 1) {
+          if (problem === 'deleted folder') rmSync(folder, { recursive: true });
+          if (problem === 'changed permissions') chmodSync(folder, 0o755);
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        t.listed.push({
+          id: issue === '4100' ? NEW : OLD_WRITER,
+          name: 'builder',
+          status: 'running',
+          labels: {
+            team: PROJECT.team,
+            role: args.find((one) => one.startsWith('role='))!.slice(5),
+            task: issue,
+          },
+          provider: flag(args, '--provider'),
+          createdAt: t.deps.now().toISOString(),
+        });
+        return response;
+      };
+      for (const minutes of [0, 15, 30, 45]) {
+        t.deps.now = () => new Date(Date.parse(NOW) + minutes * 60000);
+        recycle(t.deps, current(t.deps.paths));
+      }
+      expect(starts.map((one) => one.issue)).toContain('4101');
+      const own = starts.filter((one) => one.issue === '4100');
+      expect(own.length).toBeGreaterThan(1);
+      const path = own[0]!.folder;
+      expect(path.startsWith(t.deps.scratch + '/s-')).toBe(true);
+      if (problem === 'changed permissions') {
+        expect(own[1]!.folder).toBe(t.deps.scratch);
+        expect(text(t.out)).toContain('unsafe scratch permissions');
+        expect(statSync(path).mode & 0o777).toBe(0o755);
+      } else {
+        expect(own[1]!.folder).toBe(path);
+        expect(existsSync(join(path, '.factory-session'))).toBe(true);
+      }
     },
   );
 

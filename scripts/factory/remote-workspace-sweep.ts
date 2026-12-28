@@ -30,6 +30,7 @@ export function remoteCandidates(
     host: ReturnType<typeof sshHost>,
     paths: string[],
   ) => RemoteCandidate[],
+  archivedReview?: (folder: string) => boolean,
 ) {
   const all: RemoteCandidate[] = [];
   for (const config of readInstallationSettings(home).hosts) {
@@ -99,6 +100,12 @@ export function remoteCandidates(
             keep(JSON.stringify(item.keep));
             continue;
           }
+          const folder = basename(path);
+          const needsVerdict = /^review-[a-zA-Z0-9_-]{14}$/.test(folder);
+          if (needsVerdict && !archivedReview?.(folder)) {
+            keep('review archive or verdict unavailable');
+            continue;
+          }
           if (item.newest >= now.getTime() - UNCHANGED_MS) {
             keep('changed in the last 24 h');
             continue;
@@ -109,6 +116,8 @@ export function remoteCandidates(
             remove() {
               if (owners()(path) || names(handovers(), basename(path)))
                 throw Error('now owned');
+              if (needsVerdict && !archivedReview?.(folder))
+                throw Error('review evidence changed');
               host.remove({ path, newest: item.newest });
             },
           });

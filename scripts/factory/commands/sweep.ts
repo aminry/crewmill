@@ -110,10 +110,6 @@ export default {
     if (legacyDelete)
       return legacyPass(deps, '/private/tmp') === 'refused' ? 1 : 0;
     const result = sweep(deps);
-    if (mode !== 'off' && result !== 'refused' && result !== 'off') {
-      const { measureScratch } = await import('../scratch-report.ts');
-      measureScratch(paths.root, scratch);
-    }
     return result === 'refused' ? 1 : 0;
   },
 } satisfies Command;

@@ -1,3 +1,4 @@
+import { scratchKey } from '../scratch-root.ts';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -299,6 +300,33 @@ assert not read()
 env.append(b'PASEO_AGENT_ID=' + sys.argv[2].encode())
 row, = read()
 assert row['tool'] == 'find' and 'secret' not in str(row)
+from tempfile import TemporaryDirectory
+with TemporaryDirectory() as temp:
+    previous = env[0]
+    name = 's-${scratchKey('sample', 'issue', '42')}'
+    child = os.path.join(temp, name)
+    os.mkdir(child, 0o700)
+    env[0] = b'FACTORY_SCRATCH=' + os.fsencode(child)
+    def direct():
+        return scan(0, temp, 'PASEO_AGENT_ID', '', None)['rows']
+    assert not direct()
+    marker = os.path.join(child, '.factory-session')
+    import json
+    def mark(task):
+        with open(marker, 'w') as stream:
+            json.dump(dict(name=name, project='sample', kind='issue', task=task), stream)
+    mark('43')
+    assert not direct()
+    mark('42')
+    own, = direct()
+    assert own['tool'] == row['tool'] and 'secret' not in str(own)
+    os.chmod(child, 0o755)
+    assert not direct()
+    os.chmod(child, 0o700)
+    os.unlink(marker)
+    os.symlink('unknown', marker)
+    assert not direct()
+    env[0] = previous
 role = env.pop(1)
 assert not read()
 env.insert(1,role)

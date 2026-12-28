@@ -456,6 +456,7 @@ describe('the watcher’s line for a root recycle would refuse', () => {
     const clean = join(t.base, 'clean-scratch');
     ensureScratchRoot(clean, t.check);
     expect(runWatch(t, ['--all'], { FACTORY_SCRATCH: clean })).toBe('OK\n');
+    expect(sharedScratchRoot('', clean)).toBe(clean);
     const privateSeat = join(clean, 'session-watch');
     mkdirSync(privateSeat, { mode: 0o700 });
     writeFileSync(join(privateSeat, '.factory-session'), 'session-watch');

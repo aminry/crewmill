@@ -44,7 +44,7 @@ export function sharedScratchRoot(
   configured = process.env.FACTORY_SCRATCH,
   fallback = defaultScratchRoot(),
 ) {
-  return installationScratch(configured ?? fallback);
+  return installationScratch(configured || fallback);
 }
 
 /**

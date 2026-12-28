@@ -1,17 +1,27 @@
 // Scratch trust checks are also used before Vitest stages its example
 // checkout. Keep the configured project and its settings out of this import.
+import { createHash } from 'node:crypto';
 import { legacyScratches } from './legacy-installation.ts';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 
+// An 80-bit name fits under the macOS socket budget. Check the full
+// identity on reuse, since a digest alone cannot establish ownership.
+export const scratchKey = (project: string, kind: string, task: string) =>
+  createHash('sha256')
+    .update(JSON.stringify([project, kind, task]))
+    .digest('base64url')
+    .slice(0, 14);
+export const reviewName = (id: string) =>
+  'review-' + scratchKey('review', 'id', id);
 export const SESSION_MARKER = '.factory-session';
 export const sessionName = (name: string) =>
-  /^(session|review)-[a-zA-Z0-9_-]+$/.test(name);
+  /^(session|review|s)-[a-zA-Z0-9_-]+$/.test(name);
 // A marker of the wrong kind still reserves the path. The more restrictive
 // markedSession check is required before giving a session access.
 export function reservedSession(path: string) {
   return (
-    basename(path).startsWith('session-') ||
+    /^(session-|s-[0-9A-Za-z_-]{14}$)/.test(basename(path)) ||
     !!lstatSync(join(path, SESSION_MARKER), { throwIfNoEntry: false })
   );
 }
@@ -29,9 +39,31 @@ export function markedSession(path: string) {
   return (
     !!marker?.isFile() &&
     marker.uid === stat.uid &&
-    marker.size === Buffer.byteLength(basename(path)) &&
-    readFileSync(file, 'utf8') === basename(path)
+    marker.nlink === 1 &&
+    marker.size <= 2048 &&
+    validMarker(path, readFileSync(file, 'utf8'))
   );
+}
+
+export function validMarker(path: string, content: string) {
+  const name = basename(path);
+  if (content === name) return true;
+  try {
+    const row = JSON.parse(content);
+    return (
+      row?.name === name &&
+      typeof row.project === 'string' &&
+      !!row.project &&
+      typeof row.task === 'string' &&
+      !!row.task &&
+      (row.kind === 'review'
+        ? reviewName(row.task) === name
+        : ['issue', 'seat'].includes(row.kind) &&
+          name === 's-' + scratchKey(row.project, row.kind, row.task))
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function installationScratch(path: string) {

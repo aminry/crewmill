@@ -1,3 +1,4 @@
+import { prepareSession } from '../session-scratch.ts';
 import { chmodSync, rmSync, appendFileSync } from 'node:fs';
 import { serve, privateHome } from '../runner-daemon.ts';
 import {
@@ -12,7 +13,7 @@ import {
 import { it, expect, vi } from 'vitest';
 import { mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createConnection, createServer, type Socket } from 'node:net';
@@ -128,17 +129,42 @@ it('adopts a live turn and refuses stale starts', async () => {
   expect(refuse(join(home, 'outside'))).toThrow('invalid session scratch');
   mkdirSync(scratchPath, { mode: 0o700 });
   chmodSync(scratchPath, 0o755);
-  expect(refuse(scratchPath)).toThrow('unsafe scratch permissions');
+  expect(() => prepareSession(scratchPath, basename(scratchPath))).toThrow(
+    'unsafe scratch permissions',
+  );
   chmodSync(scratchPath, 0o700);
   writeFileSync(join(scratchPath, '.factory-session'), 'wrong');
-  expect(refuse(scratchPath)).toThrow('unowned scratch');
-  rmSync(scratchPath, { recursive: true });
+  expect(() => prepareSession(scratchPath, basename(scratchPath))).toThrow(
+    'unowned scratch',
+  );
+  const variables: Record<string, string> = {
+    FACTORY_SCRATCH: scratchPath,
+    TMPDIR: scratchPath,
+  };
+  const failedSeat = { ...launch, variables, cwd: scratchPath, stdin: home };
+  // Stop after resolving the environment, before spawning a child.
+  expect(() => raw({ ...request, launch: failedSeat })).toThrow(
+    'invalid stdin',
+  );
+  expect(variables.FACTORY_SCRATCH).toBe(join(home, 'scratch'));
+  expect(variables.TMPDIR).toBeUndefined();
+  expect(failedSeat.cwd).toBe(join(home, 'scratch'));
+  expect(readFileSync(join(scratchPath, '.factory-session'), 'utf8')).toBe(
+    'wrong',
+  );
+  // A crash after mkdir leaves a private empty directory. The next
+  // turn claims that directory without replacing it.
+  rmSync(join(scratchPath, '.factory-session'));
+  expect(Buffer.byteLength(join(home, 'runner.sock'))).toBeLessThan(104);
   const first = await start();
   try {
     expect(statSync(home).mode & 0o777).toBe(0o700);
     expect(statSync(join(home, 'runner.sock')).mode & 0o777).toBe(0o600);
     expect(first.pid).toBeGreaterThan(0);
     expect(statSync(scratchPath).mode & 0o777).toBe(0o700);
+    expect(readFileSync(join(scratchPath, '.factory-session'), 'utf8')).toBe(
+      'session-current',
+    );
     expect(handler(home, 100)({ version: 1, op: 'idle-for-upgrade' })).toBe(
       false,
     );

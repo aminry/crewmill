@@ -1301,8 +1301,9 @@ describe('the command relay', () => {
 
     // pr-open and pr-edit with no --body-file read the session's own file in
     // its scratch root on the host, which the client sends as any file.
-    const scratch = join(t.root, 'host-scratch');
-    mkdirSync(scratch);
+    const scratch = join(t.root, 'host-scratch', 'session-current');
+    mkdirSync(scratch, { recursive: true, mode: 0o700 });
+    writeFileSync(join(scratch, '.factory-session'), 'session-current');
     const session = randomUUID();
     writeFileSync(join(scratch, `pr-body-${session}.md`), 'From scratch.\n');
     const hostEnv = { FACTORY_SCRATCH: scratch, CREWMILL_SESSION_ID: session };

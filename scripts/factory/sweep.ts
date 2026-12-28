@@ -1,4 +1,4 @@
-import { reservedSession } from './scratch-root.ts';
+import { reservedSession, markedSession } from './scratch-root.ts';
 // crewmill sweep (the lead, 2026-12-04, after the factory Mac's disk reached
 // 99%; the owner, 2026-12-06: only what our agents provably made): in daily rotations,
 // delete unused scratch folders in the factory scratch root (scratch.ts,
@@ -312,11 +312,15 @@ function judge(
     );
   }
   const tree = walk(deps, root, path, cutoff, inspect, notes, until);
-  // Keep the checkout proof and its more specific refusal on a nested
-  // clone. A quiet process list cannot establish that a session has ended.
+  // Inspect nested checkouts before deciding. Only the archived review
+  // evidence that already allows loose notes also releases its marker.
   if ('keep' in tree) return tree;
   try {
-    if (root === deps.root && reservedSession(path))
+    if (
+      root === deps.root &&
+      reservedSession(path) &&
+      !(notes && name.startsWith('review-') && markedSession(path))
+    )
       return { keep: 'reserved for a session' };
   } catch {
     return { keep: 'session marker unreadable' };

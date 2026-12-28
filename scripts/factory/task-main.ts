@@ -132,7 +132,7 @@ import {
 import { taskStore } from './task-store/index.ts';
 import { withLock } from './lock.ts';
 import { join } from 'node:path';
-import { sharedScratchRoot } from './scratch.ts';
+import { defaultScratchRoot } from './scratch.ts';
 import {
   adoptPull,
   anotherProjects,
@@ -892,7 +892,7 @@ export function run(argv: string[], io: Io): number {
       const bodyFile =
         one(parsed, 'body-file') ??
         join(
-          sharedScratchRoot(io.env.FACTORY_SCRATCH),
+          io.env.FACTORY_SCRATCH || defaultScratchRoot(),
           `pr-body-${session}.md`,
         );
       if (

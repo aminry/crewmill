@@ -1,3 +1,5 @@
+import { lstatSync } from 'node:fs';
+import { reviewName, markedSession } from '../scratch-root.ts';
 import {
   chmodSync,
   existsSync,
@@ -113,6 +115,7 @@ import type { Roster } from '../product.ts';
 import { notifyRoutes } from '../watch-notify.ts';
 import {
   dispatchReviews,
+  openWorkspace,
   REWORD_PROMPT,
   tickReviews,
 } from '../review-runner.ts';
@@ -1820,16 +1823,22 @@ test.each(['symlink', 'group-accessible'] as const)(
     expect(
       ensureScratchRoot(f.scratch, { uid: process.getuid!(), home: homedir() }),
     ).toEqual({ root: f.scratch });
-    const folder = join(f.scratch, `review-${readReviews(f.paths)[0]!.id}`);
+    const folder = join(f.scratch, reviewName(readReviews(f.paths)[0]!.id));
     if (problem === 'symlink')
       symlinkSync(testTempDir('foreign-review-folder-'), folder);
     else {
       mkdirSync(folder, { mode: 0o700 });
       chmodSync(folder, 0o750);
     }
-    f.tick();
+    expect(openWorkspace(f, folder, 'unsafe')).toBeUndefined();
     expect(f.workspaces).toEqual([]);
     expect(f.launches).toEqual([]);
+    f.tick();
+    expect(f.workspaces.map((w) => w.cwd)).toEqual([
+      join(f.scratch, 'review-' + readReviews(f.paths)[0]!.id),
+    ]);
+    expect(f.launches).toHaveLength(1);
+    expect(lstatSync(folder).isSymbolicLink()).toBe(problem === 'symlink');
   },
 );
 
@@ -6855,14 +6864,15 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     const [row] = readReviews(f.paths);
     expect(row).toMatchObject({ host: 'r', status: 'active' });
     await s.turn(row!.agent!);
-    const folder = join(runner, 'scratch', `review-${row!.id}`);
+    const folder = join(runner, 'scratch', reviewName(row!.id));
     expect(statSync(folder).mode & 0o777).toBe(0o700);
+    expect(markedSession(folder)).toBe(true);
     expect(readFileSync(join(folder, '.factory-session'), 'utf8')).toBe(
-      'review-' + row!.id,
+      reviewName(row!.id),
     );
     expect(
-      existsSync(join(f.scratch, 'review-' + row!.id, '.factory-session')),
-    ).toBe(true);
+      existsSync(join(f.scratch, reviewName(row!.id), '.factory-session')),
+    ).toBe(false);
     expect(readFileSync(join(folder, 'review.md'), 'utf8')).toBe(
       'Verified the exact head.',
     );
@@ -7100,7 +7110,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
         .provider,
     ).toBe('codex');
     for (const row of rows.filter((r) => r.host)) {
-      const cwd = join(runner, 'scratch', `review-${row.id}`);
+      const cwd = join(runner, 'scratch', reviewName(row.id));
       expect(s.sessions.read(row.agent!)).toMatchObject({
         host: row.host,
         cwd,
@@ -7132,7 +7142,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
       workspace: expect.stringMatching(/^ws-[0-9a-f]{12}$/),
     });
     const agent = row!.agent!;
-    const folder = realpathSync(join(f.scratch, `review-${row!.id}`));
+    const folder = realpathSync(join(f.scratch, reviewName(row!.id)));
     expect(s.runtime.workspace.list()).toEqual([
       expect.objectContaining({ id: row!.workspace, cwd: folder }),
     ]);
@@ -7151,7 +7161,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     ]);
 
     expect(s.sessions.read(agent).env?.TMPDIR).toBe(
-      join(f.scratch, `review-${row!.id}`),
+      join(f.scratch, reviewName(row!.id)),
     );
 
     // The supervisor runs the turn: the review prompt, in the review's
@@ -7176,7 +7186,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     );
     expect(call!.env).toEqual({
       FACTORY_AGENT_ROLE: 'g5',
-      FACTORY_SCRATCH: join(f.scratch, `review-${row!.id}`),
+      FACTORY_SCRATCH: join(f.scratch, reviewName(row!.id)),
       FACTORY_HOME: f.paths.root,
       CREWMILL_RUNTIME: 'standalone',
       CREWMILL_SESSION_ID: agent,
@@ -7304,7 +7314,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     expect(f.verdict(row!.agent!, PRODUCT_REPO, 4705, 'g5')).toBe(0);
     // The scratch sweep took the folder; the scratch root is reached
     // through a link (`/var` on macOS), as the runtime's record is not.
-    rmSync(join(f.scratch, `review-${row!.id}`), { recursive: true });
+    rmSync(join(f.scratch, reviewName(row!.id)), { recursive: true });
     f.tick();
     expect(readReviews(f.paths)).toMatchObject([
       { archivedAt: expect.any(String) },

@@ -1,4 +1,4 @@
-import { adoptScratch, startWithScratch } from './session-scratch.ts';
+import { sessionSpec as privateSpec } from './session-scratch.ts';
 import { gitEnvironment } from './project-bootstrap.ts';
 import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
 
@@ -2508,11 +2508,8 @@ function launch(
 ): string | false | null {
   let started;
   try {
-    started = startWithScratch(
-      deps.paths.root,
-      spec,
-      { issue: spec.labels?.[TASK_LABEL] },
-      (one) => runtimeOf(deps).start(one),
+    started = runtimeOf(deps).start(
+      privateSpec(spec, spec.labels?.[TASK_LABEL], deps.out),
     );
   } catch (error) {
     if (!(error instanceof RuntimeError)) throw error;
@@ -3012,17 +3009,6 @@ function forgetLateStart(
   const list = readLateStarts(deps);
   const ended = list.filter((one) => one.role === role);
   if (!ended.length) return;
-  // Expiry at the end of a pass can bypass the next launch's own
-  // reconciliation. Settle the same workspace on either route, before
-  // dropping the late-start record, so an interrupted write can retry.
-  if (listed)
-    for (const one of ended)
-      adoptScratch(
-        deps.paths.root,
-        one.workspace,
-        lateSession(one, listed)?.id,
-        { role: one.role, issue: one.task },
-      );
   writeLateStarts(
     deps,
     list.filter((one) => one.role !== role),

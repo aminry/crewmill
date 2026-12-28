@@ -1,8 +1,3 @@
-import {
-  adoptScratch,
-  reserveReviewScratch,
-  startWithScratch,
-} from './session-scratch.ts';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -45,6 +40,8 @@ import {
   parseFindings,
 } from './review-findings.ts';
 import { reviewerLogin } from './review-gates-owed.ts';
+import { privateScratch } from './session-scratch.ts';
+import { reviewName } from './scratch-root.ts';
 import { reviewPrompt } from './review-prompt.ts';
 import { fetchedDeltaReader, type OwnDeltaReader } from './review-delta.ts';
 import { decideScope, type ReviewScope } from './review-scope.ts';
@@ -225,7 +222,9 @@ function reviewFolder(
   scratch: string,
 ) {
   if (hostOf(workspace) !== hostOf(review)) return false;
-  const name = `review-${review.id}`;
+  const name = basename(workspace.cwd);
+  if (![reviewName(review.id), `review-${review.id}`].includes(name))
+    return false;
   // A runner's absolute path must never be resolved on the installation.
   return review.host
     ? basename(workspace.cwd) === name
@@ -290,6 +289,9 @@ export function reviewSessionSpec({
     env: {
       FACTORY_AGENT_ROLE: review.reviewer,
       FACTORY_SCRATCH: scratch,
+      ...(basename(scratch) === reviewName(review.id)
+        ? { TMPDIR: scratch }
+        : {}),
       FACTORY_HOME: home,
       ...(process.env.FACTORY_PROJECT_ID
         ? { FACTORY_PROJECT_ID: process.env.FACTORY_PROJECT_ID }
@@ -551,7 +553,8 @@ function startReview(
   const round = earlier.length + 1;
   const host = placement?.slot.name ?? LOCAL_HOST;
   const scratch = placement?.scratch ?? root.root;
-  const cwd = join(scratch, `review-${review.id}`);
+  const name = reviewName(review.id);
+  const preferred = join(scratch, name);
   const title = `${TASK_PROJECT.prefix.toUpperCase()} ${review.reviewer.toUpperCase()} ${reviewTarget(review)}`;
 
   // A cap check can put a review with a workspace back on the queue.
@@ -585,15 +588,24 @@ function startReview(
     delete current.failingSince;
     save();
   });
-  const role = REVIEW_ROLES[review.reviewer].label;
-  reserveReviewScratch(
-    deps.paths.root,
-    root.root,
-    process.env.FACTORY_PROJECT_ID || TASK_PROJECT.team,
-    role,
-    review.id,
-    review.repo + '#' + review.number,
-  );
+  // Local sessions can prepare their own seat here. Remote folders are
+  // opened by the daemon on the machine that will run the review.
+  const privateRoot =
+    host === LOCAL_HOST
+      ? privateScratch(
+          scratch,
+          {
+            project: process.env.FACTORY_PROJECT_ID || TASK_PROJECT.team,
+            kind: 'review',
+            task: review.id,
+          },
+          deps.out,
+        )
+      : preferred;
+  // Never open an unsafe private directory as the working directory.
+  // The original workspace path still has to pass openWorkspace's checks.
+  const cwd =
+    privateRoot === scratch ? join(scratch, 'review-' + review.id) : preferred;
   const workspace =
     review.workspace ?? openWorkspace(deps, cwd, title, undefined, host);
   if (!workspace) throw new Error('The review workspace could not be opened');
@@ -622,6 +634,7 @@ function startReview(
       delete current.startedAt;
       save();
     });
+  const role = REVIEW_ROLES[review.reviewer].label;
   if (
     accountExclusion(
       accountOf(entry.provider, entry.model),
@@ -636,21 +649,17 @@ function startReview(
   const launchAgent = (): StartOutcome => {
     let agent: string | undefined;
     try {
-      agent = startWithScratch(
-        deps.paths.root,
+      agent = reviewRuntime(deps).start(
         reviewSessionSpec({
           review,
           role,
           entry,
           title,
           workspace,
-          scratch,
+          scratch: privateRoot,
           home: deps.paths.root,
           prompt,
         }),
-        { review: review.id, pull: review.repo + '#' + review.number },
-        (one) => reviewRuntime(deps).start(one),
-        root.root,
       ).id;
     } catch (error) {
       if (!(error instanceof RuntimeError)) throw error;
@@ -1072,7 +1081,6 @@ export function tickReviews(deps: Deps) {
                 if (agent) {
                   editReview(review, (current, save) => {
                     if (current.status !== 'starting') return;
-                    adoptScratch(deps.paths.root, review.workspace, agent.id);
                     current.agent = agent.id;
                     current.status = 'active';
                     save();
@@ -1085,10 +1093,6 @@ export function tickReviews(deps: Deps) {
                     return;
                   const known = workspaces(runtime).find((one) =>
                     reviewFolder(one, review, deps.scratch),
-                  );
-                  adoptScratch(
-                    deps.paths.root,
-                    review.workspace ?? known?.workspaceId,
                   );
                   const putBack = editReview(review, (current, save) => {
                     if (current.status !== 'starting') return undefined;

@@ -4,10 +4,11 @@ import {
   removeFolder,
   type Removal,
 } from './runner-folders.ts';
-import { markedSession, sessionName, SESSION_MARKER } from './scratch-root.ts';
+import { sessionName } from './scratch-root.ts';
+import { prepareSession } from './session-scratch.ts';
 import { Worker } from 'node:worker_threads';
 import { takeLock } from './lock.ts';
-import { chmodSync, writeFileSync } from 'node:fs';
+import { chmodSync } from 'node:fs';
 import { createServer, createConnection } from 'node:net';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -537,11 +538,37 @@ export function handler(
             error: 'runner filesystem reached diskStopPct',
           };
         if (l.folder !== dir) throw Error('invalid folder');
-        if (l.cwd !== home) check(l.cwd);
         const scratch = join(home, 'scratch');
-        const freshReview =
-          dirname(l.cwd) === scratch &&
-          !lstatSync(l.cwd, { throwIfNoEntry: false });
+        const seat =
+          l.variables.TMPDIR === l.variables.FACTORY_SCRATCH
+            ? l.variables.FACTORY_SCRATCH
+            : undefined;
+        if (seat) {
+          if (
+            dirname(seat) !== scratch ||
+            !sessionName(basename(seat)) ||
+            join(scratch, basename(seat)) !== seat
+          )
+            throw Error('invalid session scratch');
+          try {
+            check(scratch);
+            mkdirSync(scratch, { recursive: true, mode: 0o700 });
+            check(scratch);
+            prepareSession(seat, basename(seat));
+          } catch (error) {
+            process.stderr.write(
+              'runner scratch ' +
+                JSON.stringify(seat) +
+                ' unavailable (' +
+                (error as Error).message.split('\n')[0] +
+                '), using the shared root\n',
+            );
+            l.variables.FACTORY_SCRATCH = scratch;
+            delete l.variables.TMPDIR;
+            if (l.cwd === seat) l.cwd = scratch;
+          }
+        }
+        if (l.cwd !== home) check(l.cwd);
         if (
           dirname(l.cwd) === scratch &&
           REVIEW_FOLDER.test(l.cwd.slice(scratch.length + 1))
@@ -583,34 +610,6 @@ export function handler(
         check(l.stdin);
         check(dir);
         const shared = sharedCopies(l.shared);
-        const privateFolder =
-          l.variables.TMPDIR === l.variables.FACTORY_SCRATCH
-            ? l.variables.FACTORY_SCRATCH
-            : undefined;
-        if (privateFolder) {
-          if (
-            dirname(privateFolder) !== join(home, 'scratch') ||
-            !sessionName(basename(privateFolder))
-          )
-            throw Error('invalid session scratch');
-          check(privateFolder);
-          const made = mkdirSync(privateFolder, {
-            recursive: true,
-            mode: 0o700,
-          });
-          check(privateFolder);
-          const info = lstatSync(privateFolder);
-          if (info.uid !== process.getuid?.() || info.mode & 0o077)
-            throw Error('unsafe scratch permissions');
-          const marker = join(privateFolder, SESSION_MARKER);
-          if (made || (freshReview && privateFolder === l.cwd))
-            writeFileSync(marker, basename(privateFolder), {
-              mode: 0o600,
-              flag: 'wx',
-            });
-          if (!markedSession(privateFolder)) throw Error('unowned scratch');
-        }
-
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         writeWhole(
           join(dir, 'launch'),

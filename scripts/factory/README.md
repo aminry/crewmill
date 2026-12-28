@@ -2637,15 +2637,13 @@ The measurements are for diagnosis only.
 Builders, leads and reviewers receive a private folder for `FACTORY_SCRATCH` and `TMPDIR`.
 Keep all session files there.
 A runner opens a matching folder under its own scratch root.
-The project home saves the launch reservation before creating the folder and records the project, role, task and session IDs under `session-scratch/`.
-A replacement assigned the same issue or review inherits the folder and its ownership history.
-Existing lead notes and earlier scratch stay in place.
+The folder name comes from the project and task, so a replacement on that task can reopen it immediately.
+The ownership marker records the task and each start refreshes its timestamp.
+If the private path is unsafe or unavailable the launcher logs a reason and passes the usual shared scratch root to the session.
 Commands that coordinate across sessions resolve the installation root from the marked private child.
 
-The hourly sweep measures the installation root at low priority with a four-minute budget.
-`crewmill status` shows the last complete size, its age in minutes and the recorded session folders.
-Until a measurement completes, it reports that the first reading is pending.
-The daily sweep and runner still inspect nested checkouts and retain private folders between turns.
+Live sessions keep their folders between turns.
+The existing sweep can still reclaim a review after its verdict and archive, subject to all the ordinary checks for work in progress.
 
 `crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root that are outside private sessions.
 A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.

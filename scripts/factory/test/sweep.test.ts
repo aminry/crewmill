@@ -1,3 +1,15 @@
+import {
+  privateScratch,
+  sessionFolder,
+  sessionSpec as privateSpec,
+} from '../session-scratch.ts';
+import {
+  installationScratch,
+  markedSession,
+  reviewName,
+  SESSION_MARKER,
+} from '../scratch-root.ts';
+import type { SessionSpec } from '../runtime/runtime.ts';
 import { randomUUID } from 'node:crypto';
 import { processStart } from '../lock.ts';
 import { PRODUCT_REPO } from '../project.ts';
@@ -25,22 +37,6 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
-import {
-  adoptScratch,
-  startWithScratch,
-  owners,
-  saveOwner,
-  reserveReviewScratch,
-} from '../session-scratch.ts';
-import {
-  rootFault,
-  SESSION_MARKER,
-  installationScratch,
-} from '../scratch-root.ts';
-import { RuntimeError, type SessionSpec } from '../runtime/runtime.ts';
-import { homedir } from 'node:os';
-import { withLock } from '../lock.ts';
-import { scratchStatus, measureScratch } from '../scratch-report.ts';
 import { factoryPaths } from '../log.ts';
 import { realRunner, type Runner, type RunResult } from '../runner.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
@@ -1189,65 +1185,84 @@ describe('checkout evidence in the marked root', () => {
     expect(existsSync(dir)).toBe(true);
   });
 
-  test('only an archived review with a verdict can leave scratch notes beside a clean checkout', () => {
-    const t = clones();
-    const id = '12345678-1234-4234-8234-123456789012';
-    const review = t.folder('review-' + id, { 'notes.md': 'experiment' });
-    git(t.source, 'clone', '-q', '--no-local', t.source, join(review, 'code'));
-    const row = {
-      id,
-      repo: PRODUCT_REPO,
-      number: 1,
-      reviewer: 'g5',
-      proofPlan: false,
-      head: git(t.source, 'rev-parse', 'HEAD'),
-      status: 'finished',
-      requestedAt: new Date().toISOString(),
-      attempts: 1,
-      verdict: { word: 'APPROVE', id: 123 },
-    };
-    const archivedAt = new Date().toISOString();
-    const retired = ['stale', 'failed', 'withdrawn'].map((name, i) => {
-      const key = id.slice(0, -1) + String(5 + i);
-      const dir = t.folder('review-' + key);
-      if (name === 'withdrawn')
-        git(t.source, 'clone', '-q', t.source, join(dir, 'code'));
-      return {
-        dir,
-        row: {
-          ...row,
-          id: key,
-          archivedAt,
-          status: name === 'withdrawn' ? 'finished' : name,
-          verdict:
-            name === 'withdrawn' ? { word: 'WITHDRAWN', id: 345 } : undefined,
-        },
+  test.each(['existing', 'compact'])(
+    'only an archived review with a verdict can leave scratch notes beside a clean checkout (%s)',
+    (layout) => {
+      const t = clones();
+      const id = '12345678-1234-4234-8234-123456789012';
+      const name = layout === 'compact' ? reviewName(id) : 'review-' + id;
+      const review = t.folder(name, { 'notes.md': 'experiment' });
+      chmodSync(review, 0o700);
+      writeFileSync(
+        join(review, SESSION_MARKER),
+        layout === 'existing'
+          ? name
+          : JSON.stringify({ name, project: 'one', kind: 'review', task: id }),
+      );
+      expect(markedSession(review)).toBe(true);
+      git(
+        t.source,
+        'clone',
+        '-q',
+        '--no-local',
+        t.source,
+        join(review, 'code'),
+      );
+      const row = {
+        id,
+        repo: PRODUCT_REPO,
+        number: 1,
+        reviewer: 'g5',
+        proofPlan: false,
+        head: git(t.source, 'rev-parse', 'HEAD'),
+        status: 'finished',
+        requestedAt: new Date().toISOString(),
+        attempts: 1,
+        verdict: { word: 'APPROVE', id: 123 },
       };
-    });
-    const file = join(t.home, 'review-sessions.json');
-    writeFileSync(
-      file,
-      JSON.stringify([row, ...retired.map((item) => item.row)]),
-    );
-    t.pass();
-    expect(t.out.join('\n')).not.toContain(
-      'would delete ' + JSON.stringify(review),
-    );
-    writeFileSync(
-      file,
-      JSON.stringify([
-        { ...row, archivedAt: new Date().toISOString() },
-        ...retired.map((item) => item.row),
-      ]),
-    );
-    t.world.now += 24 * HOUR;
-    t.pass();
-    expect(existsSync(review)).toBe(true);
-    t.world.now += 24 * HOUR;
-    t.pass();
-    expect(existsSync(review), t.out.join('\n')).toBe(false);
-    for (const item of retired) expect(existsSync(item.dir)).toBe(false);
-  });
+      const archivedAt = new Date().toISOString();
+      const retired = ['stale', 'failed', 'withdrawn'].map((name, i) => {
+        const key = id.slice(0, -1) + String(5 + i);
+        const dir = t.folder('review-' + key);
+        if (name === 'withdrawn')
+          git(t.source, 'clone', '-q', t.source, join(dir, 'code'));
+        return {
+          dir,
+          row: {
+            ...row,
+            id: key,
+            archivedAt,
+            status: name === 'withdrawn' ? 'finished' : name,
+            verdict:
+              name === 'withdrawn' ? { word: 'WITHDRAWN', id: 345 } : undefined,
+          },
+        };
+      });
+      const file = join(t.home, 'review-sessions.json');
+      writeFileSync(
+        file,
+        JSON.stringify([row, ...retired.map((item) => item.row)]),
+      );
+      t.pass();
+      expect(t.out.join('\n')).not.toContain(
+        'would delete ' + JSON.stringify(review),
+      );
+      writeFileSync(
+        file,
+        JSON.stringify([
+          { ...row, archivedAt: new Date().toISOString() },
+          ...retired.map((item) => item.row),
+        ]),
+      );
+      t.world.now += 24 * HOUR;
+      t.pass();
+      expect(existsSync(review)).toBe(true);
+      t.world.now += 24 * HOUR;
+      t.pass();
+      expect(existsSync(review), t.out.join('\n')).toBe(false);
+      for (const item of retired) expect(existsSync(item.dir)).toBe(false);
+    },
+  );
 });
 
 describe('the scratch sweep', () => {
@@ -2364,203 +2379,125 @@ describe('crewmill sweep arguments', () => {
   });
 });
 
-function scratchCase() {
-  const t = setup();
-  const spec: SessionSpec = {
-    workspace: 'own',
-    entry: { provider: 'claude' },
-    env: { FACTORY_SCRATCH: t.root },
-    prompt: 'work',
-    role: 'builder',
-    labels: { team: 'one' },
-  };
-  const launch = (id: string, more: Partial<SessionSpec> = {}) =>
-    startWithScratch(t.home, { ...spec, ...more }, { issue: '1' }, (actual) => {
-      expect(actual.env?.TMPDIR).toBe(actual.env?.FACTORY_SCRATCH);
-      // A second record operation can run while the daemon starts the session.
-      withLock(join(t.home, 'session-scratch.lock'), () => {}, {
-        timeoutMs: 1,
-      });
-      return { id };
-    });
-  launch('first');
-  const row = owners(t.home)[0]!;
-  const path = join(t.root, row.name);
-  return { ...t, launch, row, path, spec, marker: join(path, SESSION_MARKER) };
-}
-
-test('ownership is scoped to project and issue, and late starts transfer a private workspace only once', () => {
-  const t = scratchCase();
-  t.launch('second', { labels: { team: 'two' } });
-  const bad = join(t.home, 'session-scratch', t.row.name + '.json');
-  const text = readFileSync(bad, 'utf8');
-  for (const [key, value] of Object.entries({
-    root: 'relative',
-    inode: '?',
-    project: null,
-    role: false,
-    sessions: [null],
-    hosts: [{}],
-  })) {
-    writeFileSync(bad, JSON.stringify({ ...t.row, [key]: value }));
-    expect(() => owners(t.home)).toThrow('Invalid scratch ownership');
-  }
-  writeFileSync(bad, text);
-  expect(owners(t.home).map((one) => one.name)).toHaveLength(2);
-  expect(owners(t.home).find((one) => one.project === 'two')!.name).not.toBe(
-    t.row.name,
-  );
-  expect(() =>
-    startWithScratch(t.home, t.spec, { issue: '1' }, () => {
-      throw new RuntimeError('refused', { reason: 'invalid-shape' });
-    }),
-  ).toThrow('refused');
-  expect(
-    owners(t.home).find((one) => one.project === 'one')!.pending,
-  ).toBeUndefined();
-  const folder = join(t.base, 'late');
-  startWithScratch(
-    t.home,
-    { ...t.spec, workspace: { folder } },
-    { issue: '1' },
-    () => ({}),
-  );
-  adoptScratch(t.home, 'other', 'wrong');
-  expect(owners(t.home).find((one) => one.project === 'one')!.pending).toBe(
-    folder,
-  );
-  adoptScratch(t.home, folder, 'late');
-  adoptScratch(t.home, folder, 'duplicate');
-  const late = owners(t.home).find((one) => one.project === 'one')!;
-  expect(late.sessions).toEqual(['first', 'late']);
-  expect(late.pending).toBeUndefined();
-  startWithScratch(t.home, t.spec, { issue: '1' }, () => ({}));
-  adoptScratch(t.home, 'own');
-  expect(
-    owners(t.home).find((one) => one.project === 'one')!.pending,
-  ).toBeUndefined();
-});
-
-test('only a private, marked task folder can pass ownership checks', () => {
-  const t = scratchCase();
-  expect(
-    rootFault(t.path, { uid: process.getuid!(), home: homedir() }),
-  ).toContain('session');
-  expect(installationScratch(t.path)).toBe(t.root);
-  expect(() => t.launch('root', { env: { FACTORY_SCRATCH: t.base } })).toThrow(
-    'Scratch root changed',
-  );
-  chmodSync(t.path, 0o755);
-  expect(() => t.launch('mode')).toThrow('Unsafe');
-  chmodSync(t.path, 0o700);
-  rmSync(t.marker);
-  symlinkSync(join(t.base, 'gone'), t.marker);
-  expect(installationScratch(t.path)).toBe(t.path);
-  expect(() => t.launch('marker')).toThrow('ownership changed');
-  rmSync(t.marker);
-  writeFileSync(t.marker, t.row.name);
-  renameSync(t.path, t.path + '.saved');
-  mkdirSync(t.path, { mode: 0o700 });
-  expect(() => t.launch('inode')).toThrow('Session scratch changed');
-  mkdirSync(join(t.root, 'review-old'), { mode: 0o700 });
-  writeFileSync(join(t.root, 'review-old', 'notes'), 'keep');
-  expect(() =>
-    startWithScratch(t.home, t.spec, { review: 'old' }, () => ({
-      id: 'review',
-    })),
-  ).toThrow('not empty');
-});
-
 test('daily sweep reserves session children with broken links and handles ordinary scratch normally', () => {
-  const t = scratchCase();
-  rmSync(t.marker);
-  symlinkSync(join(t.home, 'gone'), t.marker);
+  const t = setup();
+  const path = privateScratch(
+    t.root,
+    { project: 'one', kind: 'issue', task: '2' },
+    (line) => {
+      throw Error(line);
+    },
+  );
+  expect(path).not.toBe(t.root);
+  const marker = join(path, '.factory-session');
+  rmSync(marker);
+  symlinkSync(join(t.home, 'gone'), marker);
   const old = t.folder('ordinary');
   t.twice();
-  expect(existsSync(t.path)).toBe(true);
+  expect(existsSync(path)).toBe(true);
   expect(existsSync(old)).toBe(false);
-  const prior = process.env.FACTORY_SCRATCH;
-  try {
-    process.env.FACTORY_SCRATCH = join(t.home, 'untrusted');
-    mkdirSync(process.env.FACTORY_SCRATCH);
-    expect(scratchStatus(t.home)[0]).toContain('size unavailable');
-  } finally {
-    if (prior === undefined) delete process.env.FACTORY_SCRATCH;
-    else process.env.FACTORY_SCRATCH = prior;
-  }
 });
 
-test('two starts sharing a local workspace settle only their own named launch', () => {
-  const t = scratchCase();
-  const all = { ...t.spec, workspace: { folder: t.base } };
-  startWithScratch(t.home, all, {}, () => {
-    startWithScratch(t.home, all, {}, () => ({ id: 'inside' }));
-    return { id: 'outside' };
-  });
-  const rows = owners(t.home).filter((one) => !one.issue);
-  expect(rows).toHaveLength(2);
-  expect(rows.every((one) => !one.pending)).toBe(true);
-  expect(rows.map((one) => one.sessions[0]).sort()).toEqual([
-    'inside',
-    'outside',
-  ]);
-});
-
-test('a saved creation intent is recoverable on either side of writing the marker', () => {
-  const t = scratchCase();
-  const saved = { ...t.row, creating: true as const, inode: '', sessions: [] };
-  const disk = join(t.home, 'session-scratch', t.row.name + '.json');
-  // Simulate a stopped process retaining only the first durable publication.
-  expect(readFileSync(disk, 'utf8')).toContain(t.row.name);
-  saveOwner(t.home, saved);
-  rmSync(t.marker);
-  t.launch('recovered');
-  expect(owners(t.home)[0]).toMatchObject({
-    inode: t.row.inode,
-    sessions: ['recovered'],
-  });
-  saveOwner(t.home, saved);
-  t.launch('marked');
-  expect(owners(t.home)[0]).toMatchObject({
-    inode: t.row.inode,
-    sessions: ['marked'],
-  });
-  reserveReviewScratch(t.home, t.root, 'one', 'reviewer', 'abc', 'org/repo#1');
-  expect(owners(t.home).find((row) => row.review === 'abc')?.inode).toMatch(
-    /:/,
+test('a task can be reopened across seats and workspaces without a response or a record', () => {
+  const t = setup();
+  const parent = t.root;
+  const warn: string[] = [];
+  const spec: SessionSpec = {
+    workspace: 'same',
+    role: 'backend-a',
+    labels: { team: 'one' },
+    env: { FACTORY_SCRATCH: parent },
+    entry: { provider: 'claude' },
+    prompt: 'run',
+  };
+  const spawn = (issue: string, more: Partial<SessionSpec> = {}) =>
+    privateSpec({ ...spec, ...more }, issue, (line) => warn.push(line)).env!;
+  const first = spawn('1');
+  const path = first.FACTORY_SCRATCH!;
+  expect(path).toBe(
+    join(parent, sessionFolder({ kind: 'issue', project: 'one', task: '1' })),
   );
+  expect(first.TMPDIR).toBe(path);
+  expect(installationScratch(path)).toBe(parent);
+  expect(markedSession(path)).toBe(true);
+  expect(lstatSync(path).mode & 0o777).toBe(0o700);
+  const marker = join(path, SESSION_MARKER);
+  expect(JSON.parse(readFileSync(marker, 'utf8'))).toMatchObject({
+    project: 'one',
+    task: '1',
+    kind: 'issue',
+  });
+  const past = new Date(100);
+  utimesSync(marker, past, past);
+  writeFileSync(join(path, 'keep'), 'private');
+  expect(
+    spawn('1', { role: 'frontend-b', workspace: 'different' }).FACTORY_SCRATCH,
+  ).toBe(path);
+  expect(lstatSync(marker).mtimeMs).toBeGreaterThan(100);
+  expect(readFileSync(join(path, 'keep'), 'utf8')).toBe('private');
+  expect(spawn('2').FACTORY_SCRATCH).not.toBe(path);
+  expect(spawn('1', { labels: { team: 'two' } }).FACTORY_SCRATCH).not.toBe(
+    path,
+  );
+  expect(warn).toEqual([]);
+  rmSync(path, { recursive: true });
+  mkdirSync(path, { mode: 0o700 });
+  expect(spawn('1').FACTORY_SCRATCH).toBe(path);
+  expect(markedSession(path)).toBe(true);
+  rmSync(path, { recursive: true });
+  expect(spawn('1').FACTORY_SCRATCH).toBe(path);
+  expect(markedSession(path)).toBe(true);
 });
 
-test('status reads a dated measurement from the sweep while inside a private session', () => {
-  const t = scratchCase();
-  writeFileSync(join(t.path, 'payload'), Buffer.alloc(65536, 1));
-  const prior = process.env.FACTORY_SCRATCH;
-  try {
-    process.env.FACTORY_SCRATCH = t.path;
-    expect(scratchStatus(t.home)[0]).toContain('awaiting first measurement');
-    measureScratch(t.home, t.root);
-    const reading = JSON.parse(
-      readFileSync(join(t.home, 'scratch-size.json'), 'utf8'),
-    );
-    expect(reading.root).toBe(t.root);
-    expect(reading.bytes).toBeGreaterThan(0);
-    // A missing tree cannot force status to scan the installation again.
-    process.env.FACTORY_SCRATCH = t.root;
-    renameSync(t.root, t.root + '.moved');
-    const lines = scratchStatus(t.home, new Date(reading.at + 600000));
-    expect(lines[0]).toContain('10 min ago');
-    renameSync(t.root + '.moved', t.root);
-    expect(scratchStatus(t.home, new Date(reading.at + 600000))[0]).toContain(
-      '10 min ago',
-    );
-    expect(scratchStatus(t.home)[1]).toContain(t.row.name);
-    mkdirSync(join(t.root, '.git'));
-    measureScratch(t.home, t.root);
+test.each([
+  'mode',
+  'foreign marker',
+  'broken marker',
+  'outside link',
+  'unwritable',
+  'nonempty',
+])(
+  'a %s problem uses the shared root and leaves the problem untouched',
+  (kind) => {
+    const t = setup();
+    const task = { kind: 'issue' as const, project: 'seat', task: '77' };
+    const folder = join(t.root, sessionFolder(task));
+    const meta = join(folder, SESSION_MARKER);
+    const target = t.folder('other', { notes: 'keep' });
+    if (kind === 'outside link') symlinkSync(target, folder);
+    else {
+      mkdirSync(folder, { mode: 0o700 });
+      if (kind === 'mode') chmodSync(folder, 0o755);
+      if (kind === 'unwritable') chmodSync(folder, 0o500);
+      if (kind === 'foreign marker') writeFileSync(meta, 'other');
+      if (kind === 'broken marker') symlinkSync(join(t.home, 'gone'), meta);
+      if (kind === 'nonempty') writeFileSync(join(folder, 'notes'), 'leave');
+    }
+    const old = snapshot(t.root);
+    const out: string[] = [];
+    expect(privateScratch(t.root, task, (line) => out.push(line))).toBe(t.root);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toContain(folder);
+    expect(snapshot(t.root)).toEqual(old);
+  },
+);
+
+test('the longest short name, the test tree and the runner socket fit the macOS address', () => {
+  const name = reviewName('a0000000-0000-4000-8000-000000000000');
+  for (const folder of [
+    name,
+    sessionFolder({ kind: 'issue', project: 'one', task: '4100' }),
+  ]) {
     expect(
-      JSON.parse(readFileSync(join(t.home, 'scratch-size.json'), 'utf8')),
-    ).toEqual(reading);
-  } finally {
-    if (prior === undefined) delete process.env.FACTORY_SCRATCH;
-    else process.env.FACTORY_SCRATCH = prior;
+      Buffer.byteLength(
+        join(
+          '/Users/operator/.cache/crewmill',
+          folder,
+          'factory-run-ABCDEF',
+          'pending-AB1234',
+          'runner.sock',
+        ),
+      ),
+    ).toBeLessThan(104);
   }
 });

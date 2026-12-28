@@ -1,4 +1,4 @@
-import { reservedSession } from './scratch-root.ts';
+import { reservedSession, markedSession } from './scratch-root.ts';
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { realRunner, type Runner } from './runner.ts';
@@ -116,7 +116,13 @@ export function inspectFolders(
     // supervisor is between turns and therefore absent from the process list.
     const tree = walk({ lstat: lstatSync }, scratch, path, Infinity);
     if ('keep' in tree) return hold(tree.keep);
-    if (reservedSession(path)) return hold('reserved for a session');
+    // The installation's existing two-pass logic still protects review
+    // workspaces. A valid review marker is refreshed on every new turn.
+    if (
+      reservedSession(path) &&
+      !(basename(path).startsWith('review-') && markedSession(path))
+    )
+      return hold('reserved for a session');
     return { path, newest: tree.newest };
   }
   function folders(dir: string) {

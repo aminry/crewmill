@@ -76,5 +76,5 @@ A successor on the same issue receives that folder, even when the builder slot c
 Leave the `.factory-session` ownership marker in place so commands can identify the shared root.
 Only the installation scratch root holds `.factory-scratch-root`.
 A session folder cannot serve as another scratch root.
-Check `crewmill status` for the last measured scratch size, its age and your project's folders.
+Keep the PR draft beside your other session files so the task CLI finds it.
 A session's temporary directory also lives there, while the installation's contract reservation remains shared.

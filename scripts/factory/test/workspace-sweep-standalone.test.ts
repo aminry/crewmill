@@ -1,3 +1,6 @@
+import { basename } from 'node:path';
+import { reviewName, SESSION_MARKER } from '../scratch-root.ts';
+import { PRODUCT_REPO } from '../project.ts';
 // The workspace sweep on an installation set to `standalone` (issue 199): the
 // runtime's kept worktrees (uncommitted changes, a hard-stopped task's) and
 // records whose folders are gone, under the Paseo sweep's two-pass,
@@ -980,6 +983,27 @@ test('the daily pass lists first, rechecks records and handovers, then removes o
     mkdirSync(path, { recursive: true });
     return path;
   };
+  const id = '12345678-1234-4234-8234-123456789012';
+  const archived = make(reviewName(id));
+  const unknown = make(reviewName(id.slice(0, -1) + '3'));
+  for (const path of [archived, unknown]) {
+    chmodSync(path, 0o700);
+    writeFileSync(join(path, SESSION_MARKER), basename(path));
+  }
+  const row = {
+    id,
+    repo: PRODUCT_REPO,
+    number: 1,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: 'a'.repeat(40),
+    status: 'finished',
+    requestedAt: new Date().toISOString(),
+    attempts: 1,
+    archivedAt: new Date().toISOString(),
+    verdict: { word: 'APPROVE', id: 123 },
+  };
+  writeFileSync(join(f.install, 'review-sessions.json'), JSON.stringify([row]));
   const stale = make('orphaned');
   const named = make('handed-over');
   const changed = make('resumed');
@@ -1071,7 +1095,8 @@ test('the daily pass lists first, rechecks records and handovers, then removes o
     ).toBe(true);
   const later = make('later');
   expect(pass()).toBe('swept');
-  expect(removed.sort()).toEqual([local, stale, stopped].sort());
+  expect(removed.sort()).toEqual([local, stale, stopped, archived].sort());
+  expect(existsSync(unknown)).toBe(true);
   for (const path of [
     later,
     named,

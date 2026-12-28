@@ -700,7 +700,7 @@ describe('crewmill seat launch', () => {
     ]);
     const t = launch(runtime);
     const own = calls.starts[0]!.env!.FACTORY_SCRATCH!;
-    expect(own.startsWith(join(t.home, 'scratch', 'session-'))).toBe(true);
+    expect(own.startsWith(join(t.home, 'scratch', 's-'))).toBe(true);
     expect(t.out).toEqual([
       `started lead ${STARTED} on claude/claude-opus-5-6 in wks_0a1b`,
       'assigned lead in the private factory roster',
@@ -1276,7 +1276,7 @@ describe('crewmill setup --only lead, end to end', () => {
     const own = run!
       .find((arg) => arg.startsWith('FACTORY_SCRATCH='))!
       .slice('FACTORY_SCRATCH='.length);
-    expect(own.startsWith(join(home, 'scratch', 'session-'))).toBe(true);
+    expect(own.startsWith(join(home, 'scratch', 's-'))).toBe(true);
     expect(workspace).toEqual(
       paseoWorkspaceCreateArgs(
         workspaceSpec('lead', workspace![5]!, PRODUCT.paseoProjectId),

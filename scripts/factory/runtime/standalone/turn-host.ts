@@ -226,9 +226,10 @@ export function launchVariables(
   delete kept.FACTORY_SCRATCH;
   if (host.scratch) {
     const folder = basename(variables.FACTORY_SCRATCH ?? '');
-    kept.FACTORY_SCRATCH = sessionName(folder)
-      ? join(host.scratch, folder)
-      : host.scratch;
+    kept.FACTORY_SCRATCH =
+      sessionName(folder) && variables.TMPDIR === variables.FACTORY_SCRATCH
+        ? join(host.scratch, folder)
+        : host.scratch;
     if (kept.FACTORY_SCRATCH !== host.scratch)
       kept.TMPDIR = kept.FACTORY_SCRATCH;
   }
