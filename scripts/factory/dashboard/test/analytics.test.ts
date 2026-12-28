@@ -521,6 +521,9 @@ test('two project readers on one server scope current and retired gates to the s
         now,
       );
     });
+    expect(projects.map(({ store }) => store.views?.analytics)).toMatchObject(
+      snapshots,
+    );
     expect(snapshots.map((s) => s.unavailable)).toEqual([[], []]);
     expect(analytics(snapshots, window).landings).toMatchObject([
       { project: 'one', repo: PRODUCT_REPO, rounds: 1, usd: 7 },

@@ -4,6 +4,7 @@
  * each server start; these few are all the page needs.
  */
 export { default as Users } from 'lucide-preact/dist/esm/icons/users.js';
+export { default as ChartColumn } from 'lucide-preact/dist/esm/icons/chart-column.js';
 export type { LucideIcon } from 'lucide-preact';
 export { default as Activity } from 'lucide-preact/dist/esm/icons/activity.js';
 export { default as ArrowUpRight } from 'lucide-preact/dist/esm/icons/arrow-up-right.js';

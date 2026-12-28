@@ -5,6 +5,8 @@
  * items 6 and 7). Browsers receive the views' data (`views.ts`), never the
  * log itself.
  */
+import { readAnalytics } from './analytics.ts';
+import { reviewArchiveFiles } from '../../review-archive.ts';
 import { taskSnapshot } from './tasks.ts';
 import {
   readTaskRows,
@@ -85,6 +87,7 @@ function stamp(path: string) {
 
 export class Store {
   readonly options: StoreOptions;
+  private analytics?: Views['analytics'];
   private costs?: TaskRow[];
   private costStamp = '';
   snapshot: Snapshot = { status: 'empty' };
@@ -112,6 +115,7 @@ export class Store {
     this.snapshot = update.snapshot;
     this.model = update.model;
     const last = this.views?.tasks;
+    const previous = this.views?.analytics;
     this.views = update.views;
     if (
       update.snapshot.status !== 'ok' &&
@@ -121,6 +125,8 @@ export class Store {
     ) {
       this.views = { ...this.views, tasks: { ...last, stale: true } };
     }
+    if (update.snapshot.status !== 'ok' && previous && this.views)
+      this.views = { ...this.views, analytics: { ...previous, stale: true } };
     this.viewsJson = '';
     this.version += 1;
   }
@@ -190,16 +196,15 @@ export class Store {
       changed = true;
     }
     const root = dirname(this.options.statePath);
-    const costStamp = [
-      'task-costs.json',
-      'review-sessions.json',
-      'review-sessions-archive.jsonl',
-    ]
-      .map((name) => stamp(join(root, name)))
+    const costStamp = ['task-costs.json', 'review-sessions.json']
+      .map((name) => join(root, name))
+      .concat(reviewArchiveFiles(root))
+      .map((file) => file + ':' + stamp(file))
       .join(':');
     const stateStamp = stamp(this.options.statePath);
     if (costStamp !== this.costStamp || stateStamp !== this.stateStamp) {
       this.costStamp = costStamp;
+      this.analytics = undefined;
       this.costs = undefined;
       changed = true;
     }
@@ -240,6 +245,7 @@ export class Store {
     const logStamp = stamp(this.options.logPath);
     if (logStamp !== this.logStamp) {
       changed = true;
+      this.analytics = undefined;
       this.logStamp = logStamp;
       if (this.snapshot.status === 'ok') this.readOn();
     }
@@ -289,6 +295,14 @@ export class Store {
           // The cost book may be unavailable while the fold is readable.
         }
       }
+      this.analytics ??= readAnalytics(
+        factoryPaths({ FACTORY_HOME: root }),
+        state as unknown as Fold,
+        this.options.project ?? '',
+        repository,
+        new Date(clock.now),
+      );
+      views.analytics = { ...this.analytics, stale: views.fresh.late };
       views.tasks = taskSnapshot(
         state,
         this.options.project ?? '',
@@ -301,6 +315,8 @@ export class Store {
     } else if (this.views?.tasks) {
       views.tasks = { ...this.views.tasks, stale: true };
     }
+    if (!state && this.views?.analytics)
+      views.analytics = { ...this.views.analytics, stale: true };
     // The clock alone is no change: the page moves its own on.
     const json = JSON.stringify({ ...views, now: 0 });
     if (json === this.viewsJson) return false;

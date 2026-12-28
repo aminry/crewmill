@@ -18,6 +18,7 @@ import {
 } from 'preact/hooks';
 import {
   Activity,
+  ChartColumn,
   Command,
   GitFork,
   GitPullRequest,
@@ -33,6 +34,7 @@ import {
   Users,
   type LucideIcon,
 } from './icons.ts';
+import { AnalyticsView } from './metrics.tsx';
 import { ActivityView } from './activity.tsx';
 import { AlertsButton } from './alerts.tsx';
 import { Chat } from './chat.tsx';
@@ -41,14 +43,14 @@ import { ControlView } from './control.tsx';
 import type { Boot, PageConfig, ViewData } from './data.ts';
 import { InboxView } from './inbox.tsx';
 import { useLive } from './live.ts';
-import { ClockContext, PageHead } from './parts.tsx';
+import { Dialog, ClockContext, PageHead } from './parts.tsx';
 import { PasskeysPanel } from './passkeys.tsx';
 import { PlanView } from './plan.tsx';
 import { SetupView } from './setup.tsx';
 import { TimelineBody, useTimeline } from './timeline.tsx';
 
 export type Route =
-  'inbox' | 'control' | 'agents' | 'plan' | 'activity' | 'setup';
+  'analytics' | 'inbox' | 'control' | 'agents' | 'plan' | 'activity' | 'setup';
 
 const TABS: { id: Route; label: string; icon: LucideIcon }[] = [
   { id: 'inbox', label: 'Inbox', icon: Inbox },
@@ -56,6 +58,7 @@ const TABS: { id: Route; label: string; icon: LucideIcon }[] = [
   { id: 'agents', label: 'Agents', icon: Users },
   { id: 'plan', label: 'Plan', icon: GitFork },
   { id: 'activity', label: 'Activity', icon: Activity },
+  { id: 'analytics', label: 'Analytics', icon: ChartColumn },
   { id: 'setup', label: 'Setup', icon: ListChecks },
 ];
 
@@ -237,57 +240,6 @@ function Palette({
         )}
       </ul>
     </div>
-  );
-}
-
-/** A `<dialog>` shown as a modal while `open`; Escape and the backdrop close it. */
-function Dialog({
-  open,
-  onClose,
-  class: className,
-  label,
-  children,
-}: {
-  open: boolean;
-  onClose: () => void;
-  class: string;
-  label: string;
-  children: preact.ComponentChildren;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  // A close the page starts (`open` turning false) fires the dialog's own
-  // close event a moment later, after the address may already have opened it
-  // again; that event is the page's, not the owner's, and closes nothing.
-  const closing = useRef(false);
-  useEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    if (!open && dialog.open) {
-      closing.current = true;
-      dialog.close();
-    }
-  }, [open]);
-  return (
-    <dialog
-      ref={ref}
-      class={className}
-      aria-label={label}
-      onClose={() => {
-        if (closing.current) {
-          closing.current = false;
-          return;
-        }
-        // Escape or the backdrop: the owner closed it.
-        onClose();
-      }}
-      onClick={(e) => {
-        // A click on the backdrop lands on the dialog itself.
-        if (e.target === e.currentTarget) e.currentTarget.close();
-      }}
-    >
-      {open ? children : null}
-    </dialog>
   );
 }
 
@@ -522,6 +474,14 @@ export function App({ boot }: { boot: Boot }) {
     (views.projects?.length || views.status === 'ok')
   )
     body = <AgentsView views={views} />;
+  else if (route === 'analytics')
+    body = (
+      <AnalyticsView
+        views={views}
+        current={config.project}
+        connected={live.connected}
+      />
+    );
   else if (views.status !== 'ok' || !model)
     body = (
       <div class="empty-view">

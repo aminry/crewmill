@@ -86,6 +86,7 @@ const ROUTES = [
   ['control', 'Control room'],
   ['plan', 'Plan'],
   ['activity', 'Activity'],
+  ['analytics', 'Analytics'],
   ['setup', 'Setup'],
 ] as const;
 type Route = (typeof ROUTES)[number][0];
@@ -153,6 +154,7 @@ const browser = await chromium.launch();
 try {
   for (const name of [...VARIANTS, SEVERAL].filter(wanted))
     await variantPages(name);
+  if (wanted('analytics')) await analyticsPages();
   if (wanted(SETUP)) await setupPages();
   if (wanted(APPLY)) await applyPages();
   if (wanted('live')) await live();
@@ -615,7 +617,12 @@ async function panelShot(
 async function tabsCover(page: Page) {
   return page.evaluate(() => {
     const tabs = document.querySelector<HTMLElement>('nav.tabs');
-    if (!tabs || getComputedStyle(tabs).position !== 'fixed') return null;
+    if (
+      !tabs ||
+      getComputedStyle(tabs).position !== 'fixed' ||
+      tabs.offsetWidth < innerWidth / 2
+    )
+      return null;
     const y = scrollY;
     scrollTo(0, document.documentElement.scrollHeight);
     const top = tabs.getBoundingClientRect().top;
@@ -632,6 +639,136 @@ async function tabsCover(page: Page) {
     if (!last || last.bottom <= top + 0.5) return null;
     return `the tab bar (top ${Math.round(top)}) covers ${last.el.tagName.toLowerCase()}.${last.el.className} "${(last.el.textContent ?? '').trim().slice(0, 40)}" (bottom ${Math.round(last.bottom)})`;
   });
+}
+
+async function analyticsPages() {
+  const store = storeAt(join(scratch, 'metrics'), 'tonight');
+  const dashboard = createDashboard({
+    projects: [
+      { id: 'shop', store },
+      { id: 'blog', store: storeAt(join(scratch, 'metrics-blog'), 'alpha') },
+    ],
+    access: { localPort: 0 },
+    publicDir: join(here, 'public'),
+    bundle,
+  });
+  const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
+  try {
+    for (const [width, height, size] of SIZES)
+      for (const theme of THEMES) {
+        const context = await themed(width, height, theme);
+        const page = await context.newPage();
+        watch(page, () => `analytics ${size} ${theme}`);
+        await page.addInitScript(() => {
+          class Feed extends EventTarget {
+            readyState = 1;
+            constructor() {
+              super();
+              Object.assign(window, { feed: this });
+            }
+            close() {}
+          }
+          Object.assign(window, { EventSource: Feed });
+        });
+        await page.route('**/api/task?*', (route) =>
+          route.fulfill({
+            json: { n: 42, state: 'landed', issues: [], entries: [] },
+            status: 200,
+          }),
+        );
+        await page.goto(`http://127.0.0.1:${local}/?project=shop#analytics`);
+        await opened(page, 'analytics');
+        await page.evaluate(() => {
+          const views = JSON.parse(
+            document.getElementById('boot')!.textContent!,
+          ).views;
+          const at = new Date(views.now - 86400000).toISOString();
+          const snapshot = {
+            project: 'shop',
+            repo: 'example/shop',
+            asOf: at,
+            unavailable: ['reviews'],
+            reviewsFrom: null,
+            costsFrom: null,
+            checksFrom: at,
+            landings: [
+              {
+                project: 'shop',
+                repo: 'example/shop',
+                kind: 'pr',
+                number: 42,
+                model: 'mixed',
+                at,
+                claim: null,
+                leadMs: 60000,
+                rounds: null,
+                usd: 2,
+              },
+            ],
+            checks: [],
+          };
+          const feed = Reflect.get(window, 'feed') as EventTarget;
+          feed.dispatchEvent(
+            new MessageEvent('views', {
+              data: JSON.stringify({
+                ...views,
+                version: views.version + 1,
+                analyticsProjects: [snapshot],
+              }),
+            }),
+          );
+          feed.dispatchEvent(new Event('error'));
+        });
+        const root = page.locator('.view-analytics');
+        await root.getByText(/Disconnected/).waitFor({ timeout: 4000 });
+        await root.locator('select').first().selectOption('');
+        await root.getByText('blog unavailable').waitFor({ timeout: 3000 });
+        const row = root.locator('summary.measure-row').first();
+        if (
+          !(await row.innerText()).includes('$2.00') ||
+          !(await row.innerText()).includes('Unavailable')
+        )
+          throw Error('missing model coverage');
+        await row.press('Enter');
+        const trigger = root.getByRole('button', { name: /View 1 landing/ });
+        await trigger.press('Enter');
+        const timeline = page.locator('dialog[open] .evidence button').first();
+        await timeline.waitFor({ timeout: 3000 });
+        const request = page.waitForRequest(
+          (r) => r.url().includes('/api/task?'),
+          { timeout: 4000 },
+        );
+        await timeline.press('Enter');
+        const url = new URL((await request).url());
+        if (
+          url.searchParams.get('project') !== 'shop' ||
+          url.searchParams.get('subject') !== 'pr:42'
+        )
+          throw Error('wrong timeline');
+        await page
+          .locator('dialog[open] .tl-summary')
+          .waitFor({ timeout: 3000 });
+        await page.keyboard.press('Escape');
+        await page.waitForFunction(
+          () => document.activeElement?.textContent?.includes('View 1 landing'),
+          undefined,
+          { timeout: 3000 },
+        );
+        await page.evaluate(() =>
+          Reflect.get(window, 'feed').dispatchEvent(new Event('open')),
+        );
+        await root
+          .getByText(/Disconnected/)
+          .waitFor({ state: 'hidden', timeout: 3000 });
+        await root.locator('select').first().selectOption('blog');
+        await root
+          .getByText('No landings in this period.')
+          .waitFor({ timeout: 3000 });
+        await context.close();
+      }
+  } finally {
+    await dashboard.close();
+  }
 }
 
 async function live() {

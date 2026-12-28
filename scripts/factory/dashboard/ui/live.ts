@@ -45,6 +45,8 @@ export function useLive(initial: ViewData): Live {
       // The projects can change while this project's own version has not.
       setViews((before) =>
         before.version === next.version &&
+        JSON.stringify(before.analyticsProjects) ===
+          JSON.stringify(next.analyticsProjects) &&
         JSON.stringify(before.projects) === JSON.stringify(next.projects) &&
         before.fresh.text === next.fresh.text
           ? before
