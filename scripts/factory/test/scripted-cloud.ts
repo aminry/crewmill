@@ -83,6 +83,9 @@ export function scriptedCloud(now = Date.UTC(2026, 4, 1)) {
     messages,
     restart,
     tick,
+    advance(ms: number) {
+      now += ms;
+    },
     now: () => now,
     status: () => cloudStatus(root, new Date(now)).join('\n'),
   };

@@ -244,12 +244,17 @@ export function cloudController(
     }
     if (instance !== host.instance) return drain(r, 'instance changed');
     if (r.failure) reconcileCloud(root, r.id, now, inventory(list), true);
-    if (pool.occupied(r.id)) {
+    const busy = pool.occupied(r.id);
+    const checked = clock();
+    if (busy) {
       if (host.idleSince !== undefined)
-        saveHost(root, r.id, { ...host, idleSince: undefined }, now);
+        saveHost(root, r.id, { ...host, idleSince: undefined }, checked);
     } else if (host.idleSince === undefined) {
-      saveHost(root, r.id, { ...host, idleSince: now }, now);
-    } else if (now - host.idleSince >= 10 * minute && pool.fence(r.id, false)) {
+      saveHost(root, r.id, { ...host, idleSince: checked }, checked);
+    } else if (
+      checked - host.idleSince >= 10 * minute &&
+      pool.fence(r.id, false)
+    ) {
       drain(r, 'idle');
     }
   }
@@ -275,13 +280,18 @@ export function cloudController(
           report('Cloud inventory unavailable');
           return;
         }
-        const { list, now } = listing;
+        let { list } = listing;
         const ids = new Set(rentals.map((r) => r.id));
         if (list.resources.some((x) => !ids.has(x.token)))
           report('Cloud untracked resources, check pool ownership');
         let failed = false;
         for (const r of rentals) {
           try {
+            // A previous probe or delete can advance the shared ledger clock.
+            let now = clock();
+            if (now - list.observedAt > minute || now < list.observedAt) {
+              ({ list, now } = inspect());
+            }
             visit(r, list, now);
           } catch {
             try {

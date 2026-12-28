@@ -288,3 +288,41 @@ it('keeps fencing later rentals when an earlier one cannot persist cleanup', () 
   expect(t.resources).toEqual([]);
   expect(cloudRentals(t.root)).toEqual([]);
 });
+
+it.each([1, minute + 1])(
+  'uses current ledger time after another drain takes %i ms',
+  (delay) => {
+    const t = setup();
+    t.pool.limits.machines = 2;
+    const first = t.restart().request('one', 'builder')!;
+    const second = t.restart().request('two', 'builder')!;
+    t.tick();
+    // A healthy inventory must also clear an earlier transient failure on the second machine.
+    t.pool.occupied = (id) => {
+      if (id === second) throw new Error('temporary report loss');
+      return false;
+    };
+    t.tick();
+    expect(
+      cloudRentals(t.root).find((r) => r.id === second)?.failure,
+    ).toBeTruthy();
+    const fence = t.pool.fence;
+    t.pool.fence = (id, force) => {
+      if (id === first && !force) t.advance(delay);
+      return fence(id, force);
+    };
+    t.pool.occupied = (id) => id === second;
+    t.tick(10 * minute);
+    expect(t.hosts).toEqual(new Set([second]));
+    const [remaining] = cloudRentals(t.root);
+    expect(remaining?.failure).toBeUndefined();
+    expect(remaining?.host?.idleSince).toBeUndefined();
+    expect(t.status()).not.toContain('cleanup unresolved');
+    t.pool.occupied = () => false;
+    t.tick();
+    expect(cloudRentals(t.root)[0]?.host?.idleSince).toBe(t.now());
+    t.tick(10 * minute);
+    expect(t.resources).toEqual([]);
+    expect(cloudRentals(t.root)).toEqual([]);
+  },
+);
