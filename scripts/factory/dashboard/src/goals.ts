@@ -307,3 +307,30 @@ export function goalRequest(
     ? ok
     : { status: 502, body: { error: 'Check lead chat before retrying.' } };
 }
+
+/** Check the lead's standard approval question again after the passkey prompt. */
+export function currentGoalAsk(deps: GoalDeps, slug: string, question: string) {
+  const match =
+    /^Approve goal #(\d+) ".*" as planned in pull request #(\d+) at ([a-f0-9]{8}), and file its (\d+) tasks?\?$/.exec(
+      question,
+    );
+  if (!match || !issueNumber(match[1]) || !issueNumber(match[2])) return false;
+  const goal = match[1];
+  try {
+    const design = checked(
+      deps,
+      goal,
+      Number(match[2]),
+      factoryLogin(deps.run),
+      true,
+    );
+    return (
+      !designProblem(design, goal) &&
+      design.check?.tasks.length === Number(match[4]) &&
+      design.head.startsWith(match[3]!) &&
+      approvalAskSlug(goal, design.head) === slug
+    );
+  } catch {
+    return false;
+  }
+}

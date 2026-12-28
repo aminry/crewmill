@@ -1,3 +1,4 @@
+import { projectQuery } from './api.ts';
 /**
  * The dashboard's shell: the bar with the views, the project, the command
  * palette, the theme, phone alerts, passkeys and the lead chat; the open view;
@@ -45,6 +46,7 @@ import { InboxView } from './inbox.tsx';
 import { useLive } from './live.ts';
 import { ClockContext, PageHead } from './parts.tsx';
 import { PasskeysPanel } from './passkeys.tsx';
+import { GoalsPage } from './goals.tsx';
 import { PlanView } from './plan.tsx';
 import { SetupView } from './setup.tsx';
 import { TimelineBody, useTimeline } from './timeline.tsx';
@@ -84,7 +86,8 @@ export function parseLocation(path: string, hash: string) {
   if (draft) return { route: 'inbox' as Route, chat: true, draft: draft[1] };
   if (name === 'chat') return { route: 'inbox' as Route, chat: true };
   if (name.startsWith('ask-')) return { route: 'inbox' as Route, ask: name };
-  if (name.startsWith('plan/goal-')) return { route: 'plan' as const };
+  if (name === 'plan/goals' || name.startsWith('plan/goal-'))
+    return { route: 'plan' as const };
   const route = (ALIASES[name] ?? name) as Route;
   return {
     route: TABS.some((tab) => tab.id === route && route !== 'setup')
@@ -92,11 +95,6 @@ export function parseLocation(path: string, hash: string) {
       : ('inbox' as Route),
   };
 }
-
-const projectQuery = (config: PageConfig) =>
-  config.project === undefined
-    ? ''
-    : `?project=${encodeURIComponent(config.project)}`;
 
 /** A view's address on this page. */
 export const hrefOf = (route: Route, config: PageConfig) =>
@@ -482,6 +480,15 @@ export function App({ boot }: { boot: Boot }) {
         icon: KeyRound,
         run: () => setKeysOpen(true),
       });
+    list.push({
+      icon: GitFork,
+      id: 'goals',
+      label: 'Goals',
+      hint: 'Plan',
+      run: () => {
+        location.hash = 'plan/goals';
+      },
+    });
     for (const ask of views.asks)
       list.push({
         id: `ask-${ask.slug}`,
@@ -558,7 +565,8 @@ export function App({ boot }: { boot: Boot }) {
     );
   else if (route === 'control')
     body = <ControlView views={views} open={openTask} />;
-  else if (route === 'plan') body = <PlanView views={views} />;
+  else if (route === 'plan')
+    body = <PlanTabs config={config} views={views} open={openTask} />;
   else if (route === 'activity')
     body = <ActivityView views={views} open={openTask} />;
   else body = <InboxView views={views} setup={config.setup} />;
@@ -743,5 +751,43 @@ export function App({ boot }: { boot: Boot }) {
         </Dialog>
       ) : null}
     </ClockContext.Provider>
+  );
+}
+
+function PlanTabs({
+  views,
+  open,
+  config,
+}: {
+  config: PageConfig;
+  views: ViewData;
+  open: (subject: string) => void;
+}) {
+  const [goals, setGoals] = useState(location.hash === '#plan/goals');
+  useEffect(() => {
+    const sync = () => setGoals(location.hash === '#plan/goals');
+    window.addEventListener('hashchange', sync);
+    return () => window.removeEventListener('hashchange', sync);
+  }, []);
+  return (
+    <>
+      <nav class="goal-toolbar" aria-label="Plan sections">
+        <a
+          aria-current={!goals ? 'page' : undefined}
+          href="#plan"
+          onClick={() => setGoals(false)}
+        >
+          Waves and epics
+        </a>
+        <a aria-current={goals ? 'page' : undefined} href="#plan/goals">
+          Goals
+        </a>
+      </nav>
+      {goals ? (
+        <GoalsPage config={config} views={views} open={open} />
+      ) : (
+        <PlanView views={views} />
+      )}
+    </>
   );
 }
