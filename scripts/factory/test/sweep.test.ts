@@ -6,7 +6,6 @@ import {
 import {
   installationScratch,
   markedSession,
-  reviewName,
   SESSION_MARKER,
 } from '../scratch-root.ts';
 import type { SessionSpec } from '../runtime/runtime.ts';
@@ -741,6 +740,37 @@ describe('checkout evidence in the marked root', () => {
     expect(existsSync(clean)).toBe(false);
     for (const path of [dirty, untracked, stash, local, linked, later])
       expect(existsSync(path)).toBe(true);
+  });
+
+  test('a quiet marked task with a published clone needs a valid marker and no loose files', () => {
+    const t = clones();
+    const folders = ['clean', 'loose', 'invalid'].map((task) => {
+      const name = sessionFolder({ kind: 'issue', project: 'one', task });
+      const folder = t.folder(name, {
+        [SESSION_MARKER]: task === 'invalid' ? 'wrong' : name,
+      });
+      chmodSync(folder, 0o700);
+      git(
+        t.source,
+        'clone',
+        '-q',
+        '--no-local',
+        t.source,
+        join(folder, 'code'),
+      );
+      if (task === 'loose') writeFileSync(join(folder, 'draft'), 'unsaved');
+      return folder;
+    });
+    t.world.now += 8 * 24 * HOUR;
+    t.pass();
+    expect(folders.map(existsSync)).toEqual([true, true, true]);
+    t.world.now += 25 * HOUR;
+    t.pass();
+    expect(folders.map(existsSync), t.out.join(' ')).toEqual([
+      false,
+      true,
+      true,
+    ]);
   });
 
   test('the daily checkout proof sees nested session clones and keeps a quiet live owner', () => {
@@ -1802,84 +1832,101 @@ describe('checkout evidence in the marked root', () => {
     expect(existsSync(dir)).toBe(true);
   });
 
-  test.each(['existing', 'compact'])(
-    'only an archived review with a verdict can leave scratch notes beside a clean checkout (%s)',
-    (layout) => {
+  test.each(['missing', 'corrupt', 'agent-lost', 'verified'])(
+    'a clean review clone needs archive evidence (%s)',
+    (kind) => {
       const t = clones();
-      const id = '12345678-1234-4234-8234-123456789012';
-      const name = layout === 'compact' ? reviewName(id) : 'review-' + id;
-      const review = t.folder(name, { 'notes.md': 'experiment' });
-      chmodSync(review, 0o700);
-      writeFileSync(
-        join(review, SESSION_MARKER),
-        layout === 'existing'
-          ? name
-          : JSON.stringify({ name, project: 'one', kind: 'review', task: id }),
-      );
-      expect(markedSession(review)).toBe(true);
-      git(
-        t.source,
-        'clone',
-        '-q',
-        '--no-local',
-        t.source,
-        join(review, 'code'),
-      );
+      const id = randomUUID();
+      const dir = t.folder('review-' + id);
+      git(t.source, 'clone', '-q', '--no-local', t.source, join(dir, 'source'));
       const row = {
         id,
         repo: PRODUCT_REPO,
-        number: 1,
+        number: 5,
         reviewer: 'g5',
         proofPlan: false,
         head: git(t.source, 'rev-parse', 'HEAD'),
         status: 'finished',
-        requestedAt: new Date().toISOString(),
+        requestedAt: '2026-11-02T00:00:00Z',
         attempts: 1,
-        verdict: { word: 'APPROVE', id: 123 },
+        archivedAt: '2026-11-03T00:00:00Z',
+        ...(kind === 'verified'
+          ? { verdict: { word: 'APPROVE', id: 42 } }
+          : { ended: 'agent-lost' }),
       };
-      const archivedAt = new Date().toISOString();
-      const retired = ['stale', 'failed', 'withdrawn'].map((name, i) => {
-        const key = id.slice(0, -1) + String(5 + i);
-        const dir = t.folder('review-' + key);
-        if (name === 'withdrawn')
-          git(t.source, 'clone', '-q', t.source, join(dir, 'code'));
-        return {
-          dir,
-          row: {
-            ...row,
-            id: key,
-            archivedAt,
-            status: name === 'withdrawn' ? 'finished' : name,
-            verdict:
-              name === 'withdrawn' ? { word: 'WITHDRAWN', id: 345 } : undefined,
-          },
-        };
-      });
-      const file = join(t.home, 'review-sessions.json');
-      writeFileSync(
-        file,
-        JSON.stringify([row, ...retired.map((item) => item.row)]),
-      );
+      if (kind !== 'missing')
+        writeFileSync(
+          join(t.home, 'review-sessions.json'),
+          kind === 'corrupt' ? '{' : JSON.stringify([row]),
+        );
+      t.world.now += 8 * 24 * HOUR;
       t.pass();
-      expect(t.out.join('\n')).not.toContain(
-        'would delete ' + JSON.stringify(review),
-      );
-      writeFileSync(
-        file,
-        JSON.stringify([
-          { ...row, archivedAt: new Date().toISOString() },
-          ...retired.map((item) => item.row),
-        ]),
-      );
-      t.world.now += 24 * HOUR;
+      expect(existsSync(dir)).toBe(true);
+      t.world.now += 25 * HOUR;
       t.pass();
-      expect(existsSync(review)).toBe(true);
-      t.world.now += 24 * HOUR;
-      t.pass();
-      expect(existsSync(review), t.out.join('\n')).toBe(false);
-      for (const item of retired) expect(existsSync(item.dir)).toBe(false);
+      expect(existsSync(dir), t.out.join(' ')).toBe(kind !== 'verified');
     },
   );
+
+  test('only an archived review with a verdict can leave scratch notes beside a clean checkout', () => {
+    const t = clones();
+    const id = '12345678-1234-4234-8234-123456789012';
+    const review = t.folder('review-' + id, { 'notes.md': 'experiment' });
+    git(t.source, 'clone', '-q', '--no-local', t.source, join(review, 'code'));
+    const row = {
+      id,
+      repo: PRODUCT_REPO,
+      number: 1,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: git(t.source, 'rev-parse', 'HEAD'),
+      status: 'finished',
+      requestedAt: new Date().toISOString(),
+      attempts: 1,
+      verdict: { word: 'APPROVE', id: 123 },
+    };
+    const archivedAt = new Date().toISOString();
+    const retired = ['stale', 'failed', 'withdrawn'].map((name, i) => {
+      const key = id.slice(0, -1) + String(5 + i);
+      const dir = t.folder('review-' + key);
+      if (name === 'withdrawn')
+        git(t.source, 'clone', '-q', t.source, join(dir, 'code'));
+      return {
+        dir,
+        row: {
+          ...row,
+          id: key,
+          archivedAt,
+          status: name === 'withdrawn' ? 'finished' : name,
+          verdict:
+            name === 'withdrawn' ? { word: 'WITHDRAWN', id: 345 } : undefined,
+        },
+      };
+    });
+    const file = join(t.home, 'review-sessions.json');
+    writeFileSync(
+      file,
+      JSON.stringify([row, ...retired.map((item) => item.row)]),
+    );
+    t.pass();
+    expect(t.out.join('\n')).not.toContain(
+      'would delete ' + JSON.stringify(review),
+    );
+    writeFileSync(
+      file,
+      JSON.stringify([
+        { ...row, archivedAt: new Date().toISOString() },
+        ...retired.map((item) => item.row),
+      ]),
+    );
+    t.world.now += 24 * HOUR;
+    t.pass();
+    expect(existsSync(review)).toBe(true);
+    t.world.now += 24 * HOUR;
+    t.pass();
+    expect(existsSync(review), t.out.join('\n')).toBe(false);
+    for (const item of retired) expect(existsSync(item.dir)).toBe(false);
+  });
 });
 
 describe('age of a session reservation in the daily sweep', () => {
@@ -1976,6 +2023,28 @@ describe('age of a session reservation in the daily sweep', () => {
       expect(t.remains(), t.out.join(' ')).toBe(false);
     },
   );
+  test('archive-only and malformed histories refuse the pass and a released owner keeps its folder', () => {
+    const t = session();
+    const old = t.record(GONE, 200);
+    const live = { id: LIVE, status: 'idle' };
+    t.world.now += 8 * 24 * HOUR;
+    t.pass();
+    t.world.now += 25 * HOUR;
+    const pass = (...rows: unknown[]) =>
+      t.pass('on', { runtime: { list: () => rows } });
+    expect(pass(old)).toBe('refused');
+    expect(pass(live, { ...old, labels: { scratch: 42 } })).toBe('refused');
+    for (const owner of [
+      { ...old, released: {} },
+      { ...old, status: 'idle' },
+    ]) {
+      pass(live, owner);
+      expect(t.remains()).toBe(true);
+      expect(t.out.join(' ')).toContain('reserved for a live session');
+      t.world.now += 25 * HOUR;
+    }
+  });
+
   test('missing history needs a week, and an unreadable listing never grants access', () => {
     const t = session();
     t.set();
@@ -3234,9 +3303,8 @@ test.each([
 );
 
 test('the longest short name, the test tree and the runner socket fit the macOS address', () => {
-  const name = reviewName('a0000000-0000-4000-8000-000000000000');
   for (const folder of [
-    name,
+    sessionFolder({ kind: 'seat', project: 'one', task: 'lead' }),
     sessionFolder({ kind: 'issue', project: 'one', task: '4100' }),
   ]) {
     expect(

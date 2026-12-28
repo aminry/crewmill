@@ -279,10 +279,7 @@ export function inspectFolders(
     // The installation has the session history. A runner cannot release a
     // marker with missing or inconsistent ownership information by itself.
     if (reservedSession(path)) {
-      if (
-        !markedSession(path) ||
-        !/^(review|s)-[a-zA-Z0-9_-]{14}$/.test(basename(path))
-      )
+      if (!markedSession(path) || !/^s-[a-zA-Z0-9_-]{14}$/.test(basename(path)))
         return hold('reserved for a session');
       return { path, newest: tree.newest, reserved: true };
     }

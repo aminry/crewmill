@@ -37,6 +37,7 @@ import type { SharedCopy } from './shared-files.ts';
 import type { ProviderAdapter } from './adapter.ts';
 import { writeWhole, type SessionStore } from './store.ts';
 
+import { REVIEW_FOLDER } from '../runtime.ts';
 export { LOCAL_HOST } from '../runtime.ts';
 
 /** A turn the supervisor's record names: the session, its number, and the CLI's pid on the host. */
@@ -227,12 +228,14 @@ export function launchVariables(
   delete kept.FACTORY_SCRATCH;
   if (host.scratch) {
     const folder = basename(variables.FACTORY_SCRATCH ?? '');
+    const seat =
+      sessionName(folder) && variables.TMPDIR === variables.FACTORY_SCRATCH;
+    const review =
+      REVIEW_FOLDER.test(folder) &&
+      variables.FACTORY_SCRATCH === join(host.scratch, folder);
     kept.FACTORY_SCRATCH =
-      sessionName(folder) && variables.TMPDIR === variables.FACTORY_SCRATCH
-        ? join(host.scratch, folder)
-        : host.scratch;
-    if (kept.FACTORY_SCRATCH !== host.scratch)
-      kept.TMPDIR = kept.FACTORY_SCRATCH;
+      seat || review ? join(host.scratch, folder) : host.scratch;
+    if (seat) kept.TMPDIR = kept.FACTORY_SCRATCH;
   }
   return kept;
 }

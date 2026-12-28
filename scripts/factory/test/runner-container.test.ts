@@ -104,6 +104,10 @@ it('keeps the guest checkout and exchange outside the private scratch listing', 
   expect(listing.scratch).toEqual([
     expect.objectContaining({ path, reserved: true }),
   ]);
+  expect(() =>
+    removeFolder(home, { path, newest: listing.scratch[0]!.newest }, [], quiet),
+  ).toThrow('scratch changed or in use');
+  expect(lstatSync(path).isDirectory()).toBe(true);
   for (const other of [checkout, exchange])
     expect(() =>
       removeFolder(home, { ...listing.scratch[0]!, path: other }, [], quiet),

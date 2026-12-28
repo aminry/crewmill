@@ -1,4 +1,3 @@
-import { reviewName } from './scratch-root.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, refuseRealFactoryHome } from './log.ts';
 import {
@@ -117,13 +116,8 @@ function activeWork(deps: SessionDeps, session: RuntimeSession) {
     deps.env.FACTORY_SCRATCH,
     defaultScratchRoot(deps.userHome),
   );
-  const folder = join(scratch, reviewName(review.id));
-  const legacy = join(scratch, `review-${review.id}`);
-  if (
-    ![folder, legacy].includes(resolve(info.cwd)) ||
-    !underRoots(info.cwd, [scratch])
-  )
-    return;
+  const folder = join(scratch, `review-${review.id}`);
+  if (resolve(info.cwd) !== folder || !underRoots(info.cwd, [scratch])) return;
   const pull = getReviewPull(deps.run, review);
   if (pull.state !== 'open' || pull.head?.sha !== review.head) return;
   return { role, cwd: info.cwd, handover: '', target: review.id };

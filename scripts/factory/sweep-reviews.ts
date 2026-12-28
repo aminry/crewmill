@@ -1,4 +1,3 @@
-import { reviewName } from './scratch-root.ts';
 import { readFileSync, lstatSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { parseReviewRow, UUID, type ReviewRequest } from './review-request.ts';
@@ -20,7 +19,6 @@ export function sweepReviews(
   homes: ReadonlySet<string>,
   projects: ReadonlySet<string>,
   out: (s: string) => void,
-  archives?: Map<string, number>,
 ) {
   const byFolder = new Map<string, ReviewRequest | null>();
   const latest = new Map<string, ReviewRequest>();
@@ -116,10 +114,8 @@ export function sweepReviews(
       out('unreadable ' + source + ' archive index');
     }
     for (const [id, row] of local) {
-      // The same evidence covers old UUID workspaces and new compact names.
-      // Duplicate mappings are ambiguous and never authorize a removal.
-      for (const name of ['review-' + id, reviewName(id)])
-        byFolder.set(name, byFolder.has(name) ? null : row);
+      const name = 'review-' + id;
+      byFolder.set(name, byFolder.has(name) ? null : row);
       if (!row) continue;
       const key = pullKey(row);
       const was = latest.get(key);
@@ -138,7 +134,6 @@ export function sweepReviews(
     const row = byFolder.get(name);
     if (!row) return 'unavailable';
     if (!retired(row)) return 'live';
-    archives?.set(name, Date.parse(row.archivedAt!));
     if (
       row.verdict &&
       ['APPROVE', 'CHANGES', 'WITHDRAWN'].includes(row.verdict.word)

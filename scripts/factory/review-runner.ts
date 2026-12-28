@@ -40,8 +40,6 @@ import {
   parseFindings,
 } from './review-findings.ts';
 import { reviewerLogin } from './review-gates-owed.ts';
-import { privateScratch } from './session-scratch.ts';
-import { reviewName } from './scratch-root.ts';
 import { reviewPrompt } from './review-prompt.ts';
 import { fetchedDeltaReader, type OwnDeltaReader } from './review-delta.ts';
 import { decideScope, type ReviewScope } from './review-scope.ts';
@@ -222,9 +220,7 @@ function reviewFolder(
   scratch: string,
 ) {
   if (hostOf(workspace) !== hostOf(review)) return false;
-  const name = basename(workspace.cwd);
-  if (![reviewName(review.id), `review-${review.id}`].includes(name))
-    return false;
+  const name = `review-${review.id}`;
   // A runner's absolute path must never be resolved on the installation.
   return review.host
     ? basename(workspace.cwd) === name
@@ -285,16 +281,10 @@ export function reviewSessionSpec({
       team: TASK_PROJECT.team,
       role,
       [REVIEW_LABEL]: review.id,
-      ...(basename(scratch) === reviewName(review.id)
-        ? { scratch: basename(scratch) }
-        : {}),
     },
     env: {
       FACTORY_AGENT_ROLE: review.reviewer,
       FACTORY_SCRATCH: scratch,
-      ...(basename(scratch) === reviewName(review.id)
-        ? { TMPDIR: scratch }
-        : {}),
       FACTORY_HOME: home,
       ...(process.env.FACTORY_PROJECT_ID
         ? { FACTORY_PROJECT_ID: process.env.FACTORY_PROJECT_ID }
@@ -556,8 +546,7 @@ function startReview(
   const round = earlier.length + 1;
   const host = placement?.slot.name ?? LOCAL_HOST;
   const scratch = placement?.scratch ?? root.root;
-  const name = reviewName(review.id);
-  const preferred = join(scratch, name);
+  const cwd = join(scratch, `review-${review.id}`);
   const title = `${TASK_PROJECT.prefix.toUpperCase()} ${review.reviewer.toUpperCase()} ${reviewTarget(review)}`;
 
   // A cap check can put a review with a workspace back on the queue.
@@ -591,24 +580,6 @@ function startReview(
     delete current.failingSince;
     save();
   });
-  // Local sessions can prepare their own seat here. Remote folders are
-  // opened by the daemon on the machine that will run the review.
-  const privateRoot =
-    host === LOCAL_HOST
-      ? privateScratch(
-          scratch,
-          {
-            project: process.env.FACTORY_PROJECT_ID || TASK_PROJECT.team,
-            kind: 'review',
-            task: review.id,
-          },
-          deps.out,
-        )
-      : preferred;
-  // Never open an unsafe private directory as the working directory.
-  // The original workspace path still has to pass openWorkspace's checks.
-  const cwd =
-    privateRoot === scratch ? join(scratch, 'review-' + review.id) : preferred;
   const workspace =
     review.workspace ?? openWorkspace(deps, cwd, title, undefined, host);
   if (!workspace) throw new Error('The review workspace could not be opened');
@@ -659,7 +630,7 @@ function startReview(
           entry,
           title,
           workspace,
-          scratch: privateRoot,
+          scratch: cwd,
           home: deps.paths.root,
           prompt,
         }),

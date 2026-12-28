@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { reviewName, SESSION_MARKER } from '../scratch-root.ts';
+import { SESSION_MARKER } from '../scratch-root.ts';
 import { PRODUCT_REPO } from '../project.ts';
 // The workspace sweep on an installation set to `standalone` (issue 199): the
 // runtime's kept worktrees (uncommitted changes, a hard-stopped task's) and
@@ -1203,7 +1203,6 @@ test.each([
   'issue',
   'standing',
   'missing',
-  'review',
   'relaunch',
   'unreadable',
   'loose',
@@ -1226,8 +1225,7 @@ test.each([
       runtime: 'standalone',
       hosts: [config],
     });
-    const folder =
-      kind === 'review' ? reviewName(randomUUID()) : 's-0123456789abcd';
+    const folder = 's-0123456789abcd';
     const path = join(scratch, folder);
     mkdirSync(path, { recursive: true, mode: 0o700 });
     writeFileSync(join(path, SESSION_MARKER), folder);
@@ -1350,12 +1348,13 @@ function checkRunnerSweep(withVerdict: boolean) {
     return path;
   };
   const id = '12345678-1234-4234-8234-123456789012';
-  const archived = make(reviewName(id));
-  const unknown = make(reviewName(id.slice(0, -1) + '3'));
-  for (const path of [archived, unknown]) {
-    chmodSync(path, 0o700);
-    writeFileSync(join(path, SESSION_MARKER), basename(path));
-  }
+  const archived = make('review-' + id);
+  const unknown = make('review-' + id.slice(0, -1) + '3');
+  const cloned = make('review-' + id.slice(0, -1) + '4');
+  git(f.repo, 'clone', '-q', '--no-local', f.repo, join(cloned, 'code'));
+  const lost = make('review-' + id.slice(0, -1) + '5');
+  const corrupt = make('review-' + id.slice(0, -1) + '6');
+  const foreign = make('review-' + id.slice(0, -1) + '7');
   const review = {
     id,
     repo: PRODUCT_REPO,
@@ -1371,7 +1370,18 @@ function checkRunnerSweep(withVerdict: boolean) {
   };
   writeFileSync(
     join(f.install, 'review-sessions.json'),
-    JSON.stringify(withVerdict ? [review] : []),
+    JSON.stringify([
+      ...(withVerdict ? [review] : []),
+      { ...review, id: basename(cloned).slice(7) },
+      {
+        ...review,
+        id: basename(lost).slice(7),
+        ended: 'agent-lost',
+        verdict: undefined,
+      },
+      { id: basename(corrupt).slice(7) },
+      { ...review, id: basename(foreign).slice(7), repo: 'external/unknown' },
+    ]),
   );
   const stale = make('orphaned');
   const named = make('handed-over');
@@ -1473,6 +1483,13 @@ function checkRunnerSweep(withVerdict: boolean) {
     expect(existsSync(archived)).toBe(true);
   }
   expect(existsSync(unknown)).toBe(true);
+  expect(
+    f.logs.some(
+      (line) => line.includes(cloned) && line.includes('holds a git checkout'),
+    ),
+  ).toBe(true);
+  for (const folder of [cloned, lost, corrupt, foreign])
+    expect(existsSync(folder)).toBe(true);
   const root = testTempDir('runner-report-');
   const monday = Date.parse('2026-12-07T00:00:00Z');
   report.finish(root, root, new Date(monday), 2 ** 30);
@@ -1497,6 +1514,27 @@ function checkRunnerSweep(withVerdict: boolean) {
   expect(existsSync(stale)).toBe(false);
   expect(pass()).toBe('swept');
   expect(existsSync(later)).toBe(false);
+  if (!withVerdict) {
+    const file = join(f.install, 'review-sessions.json');
+    for (const rows of [
+      '{',
+      JSON.stringify([{ ...review, ended: 'agent-lost', verdict: undefined }]),
+      JSON.stringify([{ ...review, repo: 'external/unknown' }]),
+    ]) {
+      writeFileSync(file, rows);
+      pass();
+      pass();
+      expect(existsSync(archived)).toBe(true);
+    }
+    writeFileSync(
+      file,
+      JSON.stringify([{ ...review, status: 'stale', verdict: undefined }]),
+    );
+    pass();
+    expect(existsSync(archived)).toBe(true);
+    pass();
+    expect(existsSync(archived), f.logs.slice(-8).join(' ')).toBe(false);
+  }
 }
 
 describe('the workspace sweep on the standalone runtime', () => {

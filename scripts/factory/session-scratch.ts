@@ -13,21 +13,18 @@ import {
   markedSession,
   SESSION_MARKER,
   scratchKey,
-  reviewName,
   validMarker,
 } from './scratch-root.ts';
 import type { SessionSpec } from './runtime/runtime.ts';
 
 export interface ScratchOwner {
   project: string;
-  kind: 'issue' | 'seat' | 'review';
+  kind: 'issue' | 'seat';
   task: string;
 }
 
 export function sessionFolder(owner: ScratchOwner) {
-  return owner.kind === 'review'
-    ? reviewName(owner.task)
-    : 's-' + scratchKey(owner.project, owner.kind, owner.task);
+  return 's-' + scratchKey(owner.project, owner.kind, owner.task);
 }
 
 // The marker is the only ownership record. A second attempt can complete an

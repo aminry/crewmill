@@ -34,7 +34,7 @@ export function remoteCandidates(
     paths: string[],
     reported: Set<string>,
   ) => RemoteCandidate[],
-  archivedReview?: (folder: string) => number | undefined,
+  reviewReady?: (folder: string) => boolean,
 ) {
   const all: RemoteCandidate[] = [];
   for (const config of readInstallationSettings(home).hosts) {
@@ -120,16 +120,10 @@ export function remoteCandidates(
             continue;
           }
           const folder = basename(path);
-          const needsVerdict = /^review-[a-zA-Z0-9_-]{14}$/.test(folder);
           const hold = (state: ReturnType<typeof owners>) => {
-            const archive = needsVerdict ? archivedReview?.(folder) : undefined;
-            if (
-              needsVerdict &&
-              (archive === Infinity || (!archive && !item.reserved))
-            )
+            if (folder.startsWith('review-') && !reviewReady?.(folder))
               return 'review archive or verdict unavailable';
-            if (item.reserved)
-              return state.reservation(folder, item.newest, archive);
+            if (item.reserved) return state.reservation(folder, item.newest);
           };
           const reason = hold(owned);
           if (reason) {

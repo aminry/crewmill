@@ -136,7 +136,7 @@ interface State {
 
 interface Evidence {
   reservation: ReturnType<typeof sessionReservations>;
-  archivedReviews: Map<string, number>;
+
   /** 4 hex of every live session: agent IDs and provider session IDs. */
   ids: string[];
   /** Where every live session works. */
@@ -221,22 +221,32 @@ function gather(deps: SweepDeps): Evidence | string {
     root: sharedRoot(deps.paths),
   });
   let agents: RuntimeSession[];
+  let reservation: Evidence['reservation'];
   try {
     agents = runtime.list({
       global: true,
       includeArchived: true,
       requireReadable: true,
     });
+    reservation = sessionReservations(
+      agents.map((one) =>
+        one.status !== 'closed' || one.released
+          ? { ...one, archivedAt: null }
+          : one,
+      ),
+      deps.now().getTime(),
+    );
   } catch (error) {
     // A daemon that is not running skips the tick (factory-main.ts).
     if (runtimeDaemonDown(error)) throw error;
     return 'the session list could not be read';
   }
   // An empty list is a wrong answer here: this job runs among live sessions.
-  if (!agents.length) return 'the session list could not be read';
+
   const roster = deps.roster();
   if (!roster) return 'the roster could not be read';
   const running = agents.filter((one) => one.status !== 'closed');
+  if (!running.length) return 'the session list could not be read';
   const live = new Set<string>([
     ...running.map((one) => one.id),
     ...(Object.values(roster).filter(Boolean) as string[]),
@@ -279,8 +289,8 @@ function gather(deps: SweepDeps): Evidence | string {
     return 'the handovers could not be read';
   }
   return {
-    reservation: sessionReservations(agents, deps.now().getTime()),
-    archivedReviews: new Map(),
+    reservation,
+
     ids,
     workdirs: running.flatMap((one) => (one.cwd ? forms(one.cwd) : [])),
     open,
@@ -353,11 +363,7 @@ function judge(
   try {
     if (root === deps.root && reservedSession(path)) {
       if (!markedSession(path)) return { keep: 'reserved for a session' };
-      const keep = evidence.reservation(
-        name,
-        tree.newest,
-        notes ? evidence.archivedReviews.get(name) : undefined,
-      );
+      const keep = evidence.reservation(name, tree.newest);
       if (keep) return { keep };
     }
   } catch {
@@ -541,15 +547,11 @@ export function sweep(deps: SweepDeps): SweepResult {
   for (const repo of [deps.repo, ...(deps.protectedRepos ?? [])])
     projects.add(repo);
 
-  const shortReview = (name: string) =>
-    /^review-[a-zA-Z0-9_-]{14}$/.test(name) &&
-    markedSession(join(deps.root, name));
-  const readReviews = (ages = evidence.archivedReviews) =>
+  const readReviews = () =>
     sweepReviews(
       new Set([deps.paths.root, ...(deps.projects ?? []).map((p) => p.home)]),
       projects,
       deps.out,
-      ages,
     );
   const reviews = all.some((one) => one.name.startsWith('review-'))
     ? readReviews()
@@ -659,7 +661,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       continue;
     }
     const review = reviews(folder.name);
-    if (review === 'unavailable' && !shortReview(folder.name)) {
+    if (review === 'unavailable') {
       record(folder, { keep: 'review verdict or archive unavailable' });
       continue;
     }
@@ -870,17 +872,11 @@ export function sweep(deps: SweepDeps): SweepResult {
     deps.out(`REFUSED: ${faulted} (${deps.root}); nothing was deleted`);
     return 'refused';
   }
-  const finalReviews = needsReviews
-    ? readReviews(again.archivedReviews)
-    : requests;
+  const finalReviews = needsReviews ? readReviews() : requests;
   let deleted = 0;
   for (const one of due) {
     const review = finalReviews(one.name, retirement);
-    if (
-      review === 'pending' ||
-      review === 'live' ||
-      (review === 'unavailable' && !shortReview(one.name))
-    ) {
+    if (review === 'pending' || review === 'live' || review === 'unavailable') {
       kept.set(one.path, 'review unconfirmed');
       continue;
     }

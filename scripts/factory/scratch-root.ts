@@ -12,11 +12,9 @@ export const scratchKey = (project: string, kind: string, task: string) =>
     .update(JSON.stringify([project, kind, task]))
     .digest('base64url')
     .slice(0, 14);
-export const reviewName = (id: string) =>
-  'review-' + scratchKey('review', 'id', id);
 export const SESSION_MARKER = '.factory-session';
 export const sessionName = (name: string) =>
-  /^(session|review|s)-[a-zA-Z0-9_-]+$/.test(name);
+  /^(session|s)-[a-zA-Z0-9_-]+$/.test(name);
 // A marker of the wrong kind still reserves the path. The more restrictive
 // markedSession check is required before giving a session access.
 export function reservedSession(path: string) {
@@ -56,10 +54,8 @@ export function validMarker(path: string, content: string) {
       !!row.project &&
       typeof row.task === 'string' &&
       !!row.task &&
-      (row.kind === 'review'
-        ? reviewName(row.task) === name
-        : ['issue', 'seat'].includes(row.kind) &&
-          name === 's-' + scratchKey(row.project, row.kind, row.task))
+      ['issue', 'seat'].includes(row.kind) &&
+      name === 's-' + scratchKey(row.project, row.kind, row.task)
     );
   } catch {
     return false;
@@ -250,11 +246,11 @@ export function sessionReservations(
     owner.standing ||= label.startsWith('seat:');
     owners.set(name, owner);
   }
-  return (folder: string, newest: number, archivedReview?: number) => {
+  return (folder: string, newest: number) => {
     const record = owners.get(folder);
     if (record?.latest === Infinity) return 'reserved for a live session';
-    const unknown = !record && !archivedReview;
-    const latest = Math.max(newest, record?.latest ?? 0, archivedReview ?? 0);
+    const unknown = !record;
+    const latest = Math.max(newest, record?.latest ?? 0);
     const days = unknown || record?.standing ? 7 : 1;
     if (!Number.isFinite(latest) || now - latest < days * 86400000)
       return unknown

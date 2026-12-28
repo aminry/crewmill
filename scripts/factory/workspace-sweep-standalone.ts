@@ -1509,10 +1509,8 @@ export function standaloneWorkspaceSweep(
           (repo) => repo.toLowerCase(),
         ),
       );
-      const archived = new Map<string, number>();
-      const state = sweepReviews(homes, projects, deps.out, archived)(folder);
-      if (state === 'live' || state === 'pending') return Infinity;
-      if (state === 'verified') return archived.get(folder);
+      const state = sweepReviews(homes, projects, deps.out)(folder);
+      return state === 'verified' || state === 'ordinary';
     },
   );
   const prior = fresh ? strings(state.remote) : {};

@@ -2728,8 +2728,9 @@ The measurements are for diagnosis only.
 
 ### Session scratch
 
-Builders, leads and reviewers receive a private folder for `FACTORY_SCRATCH` and `TMPDIR`.
-Keep all session files there.
+Builders and standing roles receive a private folder for `FACTORY_SCRATCH` and `TMPDIR`.
+Reviewers use their existing `review-<id>` workspace for `FACTORY_SCRATCH`.
+Reviewers inherit the usual temporary directory because UUID paths can exceed Unix socket limits.
 A runner opens a matching folder under its own scratch root.
 The folder name comes from the project and task, so a replacement on that task can reopen it immediately.
 The ownership marker records the task and each start refreshes its timestamp.
@@ -2737,7 +2738,7 @@ If the private path is unsafe or unavailable the launcher logs a reason and pass
 Commands that coordinate across sessions resolve the installation root from the marked private child.
 
 Live sessions keep their folders between turns.
-The local and runner sweeps wait a day after the last task or review archive or the latest write anywhere inside, whichever comes later.
+The local and runner sweeps wait a day after the last task archive or the latest write anywhere inside, whichever comes later.
 Standing roles need seven quiet days.
 Missing history also needs seven quiet days and a successful session listing with no live owner.
 An unreadable listing keeps the folder.
