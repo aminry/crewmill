@@ -607,6 +607,260 @@ describe('requeueStackedDrafts end-to-end', () => {
     expect(write().failed).toBe(false);
     expect(h.posts).toHaveLength(0);
   });
+  test('requeues every checked member once for mixed losses, excluding a moved head', () => {
+    const world = stackedWorld();
+    world.drafts[0]!.title = `merge queue: checking #${GUILTY} + #${INNOCENT} together on ${BASE} (0000000)`;
+    for (const number of [GUILTY, INNOCENT])
+      world.comments[number] = [
+        mergifyComment(
+          'dequeued',
+          LEFT_AT,
+          'BATCH_MAX_FAILURE_RESOLUTION_ATTEMPTS',
+        ),
+      ];
+    const job = world.jobs[RUN_ID]![0]!;
+    job.runner_name = 'runner-4';
+    job.steps = [
+      { name: 'Run tests', status: 'in_progress', conclusion: null },
+    ];
+    world.jobs[RUN_ID]!.push(
+      {
+        id: 7101,
+        name: 'checks-web',
+        status: 'completed',
+        conclusion: 'timed_out',
+        steps: [],
+      },
+      {
+        id: 7102,
+        name: 'train-watch',
+        status: 'completed',
+        conclusion: 'failure',
+        steps: [],
+      },
+    );
+    const beforePosting = structuredClone(world);
+    const h = harness(world);
+    const pass = () =>
+      requeueStackedDrafts({
+        ...h,
+        now: NOW,
+        write: true,
+        allowLostJobs: true,
+      });
+    expect(pass().requeuedKeys.size).toBe(2);
+    expect(pass().requeuedKeys.size).toBe(0);
+    expect(h.posts).toHaveLength(4);
+    for (const number of [GUILTY, INNOCENT]) {
+      const [comment, command] = h.posts.filter((post) => post.pr === number);
+      expect(comment!.body).toContain('runner-4 (runner lost)');
+      expect(comment!.body).toContain('hit its time limit');
+      expect(comment!.body).toContain('train-watch');
+      expect(command!.body).toBe('@mergifyio requeue');
+    }
+    beforePosting.pulls[GUILTY]!.head.sha = sha('f');
+    const moved = harness(beforePosting);
+    expect([
+      ...requeueStackedDrafts({
+        ...moved,
+        now: NOW,
+        write: true,
+        allowLostJobs: true,
+      }).requeuedKeys,
+    ]).toEqual([`${DRAFT}:${INNOCENT}`]);
+  });
+
+  test.each(['runner lost', 'hit its time limit', 'no verdict'] as const)(
+    'requeues a solo draft once for %s',
+    (reason) => {
+      const world = stackedWorld();
+      world.commits[DRAFT] = [
+        {
+          sha: MERGE_200,
+          author: { login: BOT },
+          commit: { message: `Merge of PR ${INNOCENT}` },
+          parents: [{ sha: MAIN_SHA }, { sha: HEAD_200 }],
+        },
+      ];
+      world.drafts[0]!.title = `merge queue: checking #${INNOCENT} on ${BASE} (0000000)`;
+      world.jobs[RUN_ID] = [
+        {
+          id: 7001,
+          name: reason === 'no verdict' ? 'train-watch' : 'Web',
+          runner_name: '@unsafe',
+          status: 'completed',
+          conclusion: reason === 'hit its time limit' ? 'timed_out' : 'failure',
+          steps:
+            reason === 'runner lost'
+              ? [{ name: 'Tests', status: 'in_progress', conclusion: null }]
+              : [],
+        },
+      ];
+      const h = harness(world);
+      requeueStackedDrafts({
+        ...h,
+        now: NOW,
+        write: true,
+        allowLostJobs: true,
+      });
+      expect(h.posts).toHaveLength(2);
+      expect(h.posts[0]!.body).toContain(reason);
+      expect(h.posts[0]!.body).not.toContain('@unsafe');
+    },
+  );
+
+  test('reports the second timeout once with both runs and never sends a second command', () => {
+    const world = stackedWorld();
+    const job = world.jobs[RUN_ID]![0]!;
+    job.conclusion = 'timed_out';
+    job.steps = [];
+    const h = harness(world);
+    const notify = vi.fn(() => true);
+    const pass = (now: Date) =>
+      requeueStackedDrafts({
+        ...h,
+        notify,
+        now,
+        write: true,
+        allowLostJobs: true,
+      });
+    pass(NOW);
+    const later = sha('c');
+    const at = (min: number) => new Date(NOW.getTime() + min * 60000);
+    world.drafts.push({
+      ...world.drafts[0]!,
+      number: 501,
+      created_at: at(1).toISOString(),
+      closed_at: at(4).toISOString(),
+      updated_at: at(4).toISOString(),
+      head: { ref: PREFIX + 'next', sha: later },
+    });
+    world.commits[501] = world.commits[DRAFT]!.map((commit) =>
+      commit.sha === MERGE_200 ? { ...commit, sha: later } : commit,
+    );
+    world.runs[later] = [{ ...world.runs[MERGE_200]![0]!, id: 90002 }];
+    world.jobs[90002] = world.jobs[RUN_ID]!;
+    world.comments[INNOCENT]!.push(
+      mergifyComment('dequeued', at(5).toISOString()),
+    );
+    pass(at(6));
+    pass(at(7));
+    expect(h.posts).toHaveLength(2);
+    expect(notify).toHaveBeenCalledTimes(2);
+    for (const role of ['frontendA', 'lead'])
+      expect(notify).toHaveBeenCalledWith(
+        role,
+        expect.stringContaining(
+          `${RUN_ID} and https://github.com/${REPO}/actions/runs/90002`,
+        ),
+      );
+    expect(notify).toHaveBeenCalledWith(
+      'lead',
+      expect.stringContaining('hit its time limit twice'),
+    );
+  });
+
+  test.each([
+    'hold',
+    'queued',
+    'closed',
+    'unapproved',
+    'decision',
+    'splitting',
+    'unreadable',
+    'check failure',
+    'mixed test failure',
+    'off',
+    'reserved',
+  ] as const)('leaves the lost draft alone for %s', (block) => {
+    const world = stackedWorld();
+    const job = world.jobs[RUN_ID]![0]!;
+    job.steps = [{ name: 'Tests', status: 'in_progress', conclusion: null }];
+    const pull = world.pulls[INNOCENT]!;
+    const h = harness(world);
+    switch (block) {
+      case 'queued':
+      case 'hold':
+        pull.labels.push({ name: block });
+        break;
+      case 'closed':
+        pull.state = 'closed';
+        break;
+      case 'unapproved':
+        world.gateGreen[HEAD_200] = false;
+        break;
+      case 'decision':
+        h.state.subjects['ask:hold'] = {
+          ...h.state.subjects[`pr:${INNOCENT}`]!,
+          kind: 'ask',
+          id: 'hold',
+          state: 'open',
+          links: [`pr:${INNOCENT}`],
+        };
+        break;
+      case 'splitting':
+        world.drafts[0]!.title = `merge queue: checking #${GUILTY} + #${INNOCENT} together on ${BASE} (0000000)`;
+        world.pulls[GUILTY]!.labels.push({ name: 'queued' });
+        break;
+      case 'unreadable':
+        delete world.jobs[RUN_ID];
+        break;
+      case 'check failure':
+        world.jobs[RUN_ID]!.push({
+          id: 7299,
+          name: 'Build',
+          status: 'completed',
+          conclusion: 'failure',
+          steps: [{ name: 'Lint', status: 'completed', conclusion: 'failure' }],
+        });
+        break;
+      case 'mixed test failure':
+        world.jobs[RUN_ID]!.push({
+          id: 7299,
+          name: 'Test',
+          status: 'completed',
+          conclusion: 'failure',
+          steps: [
+            {
+              name: 'Run Web tests',
+              status: 'completed',
+              conclusion: 'failure',
+            },
+          ],
+        });
+        break;
+      case 'off':
+        writeFileSync(join(h.paths.root, 'mergify-landed.off'), '');
+        break;
+      case 'reserved':
+        writeFileSync(
+          join(h.paths.root, 'queue-requeue.json'),
+          JSON.stringify({
+            requeued: {
+              [`${INNOCENT}:${HEAD_200}`]: {
+                draft: DRAFT,
+                runId: RUN_ID,
+                at: NOW.getTime(),
+                posted: false,
+              },
+            },
+          }),
+        );
+        break;
+    }
+    const pass = () =>
+      requeueStackedDrafts({
+        ...h,
+        stepConfig: TEST_STEP_CONFIG,
+        write: true,
+        now: NOW,
+        readAreas: () => TEST_AREAS,
+      });
+    expect(pass().requeuedKeys.size).toBe(0);
+    expect(pass().requeuedKeys.size).toBe(0);
+    expect(h.posts).toEqual([]);
+  });
+
   test('requeues the innocent member once with one explanatory comment and bare requeue command', () => {
     const world = stackedWorld();
     const h = harness(world);
@@ -880,18 +1134,6 @@ describe('requeueStackedDrafts end-to-end', () => {
           status: 'completed',
           conclusion: 'timed_out',
         });
-      },
-    ],
-    [
-      'lost runner mid-job',
-      (world: World) => {
-        world.jobs[RUN_ID]![0]!.steps = [
-          {
-            name: 'Run local stack browser tests',
-            status: 'in_progress',
-            conclusion: null,
-          },
-        ];
       },
     ],
   ])('does not requeue on %s', (_, mutate) => {
@@ -1634,6 +1876,39 @@ describe('formatRequeueComment and pure decision helpers', () => {
       reason: expect.stringContaining(expectedReason),
     });
   });
+
+  test.each([
+    [true, 'lost'],
+    [false, 'green'],
+    [null, 'not-test-only'],
+  ] as const)(
+    'requires readable timeout evidence for a cancellation (%s)',
+    (atLimit, kind) => {
+      const result = classifyDraftRunFailures(
+        { id: RUN_ID, status: 'completed', conclusion: 'cancelled' },
+        [
+          {
+            id: 7001,
+            name: 'Download',
+            status: 'completed',
+            conclusion: 'cancelled',
+            steps: [],
+            started_at: CREATED_AT,
+            completed_at: CLOSED_AT,
+          },
+        ],
+        () => {
+          throw new Error('should not read logs');
+        },
+        () => atLimit,
+      );
+      expect(result.kind).toBe(kind);
+      if (atLimit)
+        expect(result).toMatchObject({
+          losses: [{ name: 'Download', reason: 'hit its time limit' }],
+        });
+    },
+  );
 
   test('rejects a roll-up job that failed without a matching failed or cancelled producer', () => {
     const result = classifyDraftRunFailures(

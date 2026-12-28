@@ -1,12 +1,6 @@
 import { expired } from './repository-boundary.ts';
-// Requeue a member pull request once when a stacked Mergify queue draft fails
-// only on test areas touched by another member of the draft and untouched by
-// the member itself (issue 470).
-// Every step fails closed: an absent or failed test-areas hook, an unmapped
-// failing test, an unmapped candidate path outside ignorePaths, a check-level
-// failure, an unread job, unreadable member paths, a later draft that already
-// tested the member, or a prior requeue at the same head all leave the pull
-// request dequeued as today.
+// One reservation per pull request and head covers both lost jobs and
+// stacked test failures attributed to another member's areas.
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -49,6 +43,11 @@ import { namedByTitle } from './queue-members.ts';
 import { failingTests } from './red-report.ts';
 import { json, type Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
+import {
+  isHeldPull,
+  pullHeldByDecision,
+  pullLinkedIssues,
+} from './task-idle.ts';
 import { ownerRolesOf } from './watch-notify.ts';
 
 const REPO = PRODUCT.repo;
@@ -80,11 +79,6 @@ const HOLD_LABELS = new Set([
   'do-not-queue',
   PRODUCT.labels.blocked,
   'queued',
-]);
-const RED_CONCLUSIONS = new Set([
-  'timed_out',
-  'startup_failure',
-  'action_required',
 ]);
 
 const positiveId = (value: unknown): value is number =>
@@ -213,6 +207,7 @@ export interface DraftRunInfo {
 }
 
 export interface DraftJob {
+  runner_name?: string | null;
   id: number;
   name: string;
   status?: string;
@@ -227,7 +222,14 @@ export interface FailingTestEntry {
   file: string;
 }
 
+interface LostJob {
+  name: string;
+  runner: string;
+  reason: 'runner lost' | 'hit its time limit' | 'no verdict';
+}
+
 export type DraftRunFailure =
+  | { kind: 'lost'; runId: number; losses: LostJob[]; jobs: string[] }
   | { kind: 'pending' }
   | { kind: 'green' }
   | { kind: 'not-test-only'; reason: string; jobs: string[] }
@@ -257,7 +259,11 @@ export function classifyDraftRunFailures(
   if (!runInfo) return { kind: 'green' };
   if (runInfo.status !== 'completed') return { kind: 'pending' };
   if (runInfo.conclusion === 'success') return { kind: 'green' };
-  if (runInfo.conclusion !== 'failure' && runInfo.conclusion !== 'cancelled')
+  if (
+    runInfo.conclusion !== 'failure' &&
+    runInfo.conclusion !== 'cancelled' &&
+    runInfo.conclusion !== 'timed_out'
+  )
     return {
       kind: 'not-test-only',
       reason: `run ended with ${runInfo.conclusion ?? 'unknown'}`,
@@ -270,52 +276,87 @@ export function classifyDraftRunFailures(
       jobs: [],
     };
 
-  const relevant = jobs.filter((job) => !isNoVerdict(job.name));
-  if (
-    relevant.some(
-      (job) =>
-        (job.status !== undefined && job.status !== 'completed') ||
-        job.conclusion === null,
+  const plain = (value: unknown): value is string =>
+    typeof value === 'string' &&
+    PLAIN_NAME.test(value) &&
+    !/mergify/i.test(value) &&
+    !/[\r\n]/.test(value);
+  // Roll-up patterns match the original producer name before display sanitization.
+  const producers: string[] = [];
+  const losses: LostJob[] = [];
+  const reportLoss = (job: DraftJob, reason: LostJob['reason']) => {
+    producers.push(job.name);
+    losses.push({
+      name: plain(job.name) ? job.name : '(job name withheld: see the run)',
+      runner: plain(job.runner_name) ? job.runner_name : '(runner unknown)',
+      reason,
+    });
+  };
+  const failed: (DraftJob & { steps: NonNullable<DraftJob['steps']> })[] = [];
+  for (const job of jobs) {
+    const reject = (reason: string): DraftRunFailure => ({
+      kind: 'not-test-only',
+      reason,
+      jobs: [job?.name ?? 'unknown'],
+    });
+    if (!job || typeof job.name !== 'string' || !job.name)
+      return reject('job unreadable');
+    if (job.status !== undefined && job.status !== 'completed')
+      return { kind: 'pending' };
+    if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
+    if (
+      !positiveId(job.id) ||
+      !Array.isArray(job.steps) ||
+      job.steps.some(
+        (step) =>
+          !step ||
+          typeof step.name !== 'string' ||
+          typeof step.status !== 'string' ||
+          step.conclusion === undefined,
+      )
     )
-  )
-    return { kind: 'pending' };
-
-  for (const job of relevant) {
-    if (RED_CONCLUSIONS.has(job.conclusion ?? ''))
-      return {
-        kind: 'not-test-only',
-        reason: `job ${job.name} ended with ${job.conclusion}`,
-        jobs: [job.name],
-      };
+      return reject('unreadable job');
+    const failedStep = job.steps.some((step) => step.conclusion === 'failure');
+    if (job.conclusion === 'cancelled') {
+      if (failedStep) return reject('failed step in cancelled job');
+      if (mayHaveHitItsLimit(job.started_at, job.completed_at)) {
+        const limit = hitLimit(job.id);
+        if (limit === null)
+          return reject('timeout status unread for ' + job.name);
+        if (limit) reportLoss(job, 'hit its time limit');
+      }
+      continue;
+    }
+    if (job.conclusion !== 'failure' && job.conclusion !== 'timed_out')
+      return reject('unclassified job');
+    if (
+      job.steps.some(
+        (step) =>
+          step.conclusion === 'failure' &&
+          config?.checkSteps?.includes(step.name),
+      )
+    )
+      return reject('check step failed in ' + job.name);
+    if (
+      job.conclusion === 'failure' &&
+      job.status !== 'completed' &&
+      !failedStep
+    )
+      return reject('incomplete failure record');
+    if (job.conclusion === 'timed_out' && failedStep)
+      return reject('failed step before timeout');
+    if (job.conclusion === 'timed_out') reportLoss(job, 'hit its time limit');
+    else if (isNoVerdict(job.name)) reportLoss(job, 'no verdict');
+    else failed.push({ ...job, steps: job.steps });
   }
-
-  const failed = relevant.filter((job) => job.conclusion === 'failure');
   const ownFailed = failed.filter((job) => !isRollUp(job.name));
   const rollUpFailed = failed.filter((job) => isRollUp(job.name));
-  if (!ownFailed.length) {
-    if (runInfo.conclusion === 'cancelled') return { kind: 'green' };
-    return {
-      kind: 'not-test-only',
-      reason: rollUpFailed.length
-        ? 'only check or roll-up jobs failed'
-        : 'run failed with no failed job',
-      jobs: rollUpFailed.map((job) => job.name),
-    };
-  }
-
-  const checkSteps = config?.checkSteps ?? [];
   const testSteps = config?.testSteps ?? [];
-  const cancelledNames = relevant
+  const cancelledNames = jobs
     .filter((job) => job.conclusion === 'cancelled')
     .map((job) => job.name);
 
   for (const job of rollUpFailed) {
-    if (!Array.isArray(job.steps))
-      return {
-        kind: 'not-test-only',
-        reason: `steps unreadable in ${job.name}`,
-        jobs: [job.name],
-      };
     if (
       lostRunner({
         status: job.status ?? 'completed',
@@ -331,21 +372,10 @@ export function classifyDraftRunFailures(
         reason: `runner lost in ${job.name}`,
         jobs: [job.name],
       };
-    const failedSteps = job.steps.filter(
-      (step) => step.conclusion === 'failure',
-    );
-    if (
-      checkSteps.length &&
-      failedSteps.some((step) => checkSteps.includes(step.name))
-    )
-      return {
-        kind: 'not-test-only',
-        reason: `check step failed in ${job.name}`,
-        jobs: [job.name],
-      };
     const reports = ROLL_UPS[job.name]!;
     const propagated =
       ownFailed.some((failure) => reports.test(failure.name)) ||
+      producers.some((name) => reports.test(name)) ||
       (runInfo.conclusion === 'cancelled' &&
         cancelledNames.some((name) => reports.test(name)));
     if (!propagated)
@@ -356,37 +386,57 @@ export function classifyDraftRunFailures(
       };
   }
 
-  if (ownFailed.length > MAX_LOGS_PER_DRAFT)
-    return {
-      kind: 'not-test-only',
-      reason: `${ownFailed.length} failed jobs exceeds readable cap ${MAX_LOGS_PER_DRAFT}`,
-      jobs: ownFailed.map((job) => job.name),
-    };
-
-  const seenTests = new Set<string>();
-  const tests: FailingTestEntry[] = [];
+  let failedTests = false;
   for (const job of ownFailed) {
-    if (!Array.isArray(job.steps))
-      return {
-        kind: 'not-test-only',
-        reason: `steps unreadable in ${job.name}`,
-        jobs: [job.name],
-      };
+    const steps = job.steps;
     if (
       lostRunner({
         status: job.status ?? 'completed',
-        steps: job.steps.map((step) => ({
-          name: step.name,
+        steps: steps.map((step) => ({
+          ...step,
           status: step.status ?? 'completed',
-          conclusion: step.conclusion,
         })),
       })
-    )
+    ) {
+      if (steps.some((step) => step.conclusion === 'failure'))
+        return {
+          kind: 'not-test-only',
+          reason: 'failed step before runner loss',
+          jobs: [job.name],
+        };
+      reportLoss(job, 'runner lost');
+    } else failedTests = true;
+  }
+  if (losses.length) {
+    if (failedTests)
       return {
         kind: 'not-test-only',
-        reason: `runner lost in ${job.name}`,
-        jobs: [job.name],
+        reason:
+          'mixed failures including a job that ' +
+          (losses.find((loss) => loss.reason === 'hit its time limit')
+            ?.reason ?? losses[0]!.reason),
+        jobs: failed.map((job) => job.name),
       };
+    return {
+      kind: 'lost',
+      runId: runInfo.id,
+      losses,
+      jobs: losses.map((loss) => loss.name),
+    };
+  }
+  if (!ownFailed.length)
+    return runInfo.conclusion === 'cancelled'
+      ? { kind: 'green' }
+      : { kind: 'not-test-only', reason: 'no failed test job', jobs: [] };
+  if (ownFailed.length > MAX_LOGS_PER_DRAFT)
+    return {
+      kind: 'not-test-only',
+      reason: 'too many failed jobs',
+      jobs: ownFailed.map((job) => job.name),
+    };
+  const seenTests = new Set<string>();
+  const tests: FailingTestEntry[] = [];
+  for (const job of ownFailed) {
     const failedSteps = job.steps.filter(
       (step) => step.conclusion === 'failure',
     );
@@ -396,15 +446,7 @@ export function classifyDraftRunFailures(
         reason: `no failed step recorded in ${job.name}`,
         jobs: [job.name],
       };
-    if (
-      checkSteps.length &&
-      failedSteps.some((step) => checkSteps.includes(step.name))
-    )
-      return {
-        kind: 'not-test-only',
-        reason: `check step failed in ${job.name}`,
-        jobs: [job.name],
-      };
+
     // Job logs can include failures from earlier, successful steps. Require
     // reviewed test-step prefixes even when only one step failed.
     if (
@@ -437,30 +479,6 @@ export function classifyDraftRunFailures(
       if (seenTests.has(raw)) continue;
       seenTests.add(raw);
       tests.push({ raw, file: raw.split(' > ', 1)[0]! });
-    }
-  }
-
-  // Only check cancelled jobs for timeouts after confirming every failed own
-  // job produced readable test failures, to avoid annotation calls on rejected
-  // runs while still failing closed if any cancelled job hit its time limit.
-  for (const job of relevant) {
-    if (
-      job.conclusion === 'cancelled' &&
-      mayHaveHitItsLimit(job.started_at, job.completed_at)
-    ) {
-      const timedOut = hitLimit(job.id);
-      if (timedOut === null)
-        return {
-          kind: 'not-test-only',
-          reason: `timeout status unread for ${job.name}`,
-          jobs: [job.name],
-        };
-      if (timedOut)
-        return {
-          kind: 'not-test-only',
-          reason: `job ${job.name} hit its time limit`,
-          jobs: [job.name],
-        };
     }
   }
 
@@ -770,6 +788,15 @@ export function formatRequeueComment({
   ].join('\n');
 }
 
+function timedJobs(losses: LostJob[]) {
+  return losses
+    .filter(
+      (loss) =>
+        loss.reason === 'hit its time limit' && SAFE_JOB.test(loss.name),
+    )
+    .map((loss) => loss.name);
+}
+
 interface PendingNotice {
   receipts: string[];
   repeated: boolean;
@@ -781,6 +808,9 @@ interface RequeueRecord {
   runId: number;
   at: number;
   posted: boolean;
+  lost?: boolean;
+  limits?: string[];
+  secondRun?: number;
   pendingNotice?: PendingNotice;
 }
 
@@ -831,6 +861,13 @@ function readState(file: string, cut?: string): RequeueState {
           runId: entry.runId,
           at: entry.at,
           posted: entry.posted,
+          lost: entry.lost === true,
+          limits: Array.isArray(entry.limits)
+            ? entry.limits.filter(
+                (name) => typeof name === 'string' && SAFE_JOB.test(name),
+              )
+            : [],
+          secondRun: positiveId(entry.secondRun) ? entry.secondRun : undefined,
           ...(validPending ? { pendingNotice: validPending } : {}),
         };
       }
@@ -857,6 +894,7 @@ function saveState(file: string, state: RequeueState) {
 }
 
 interface MemberPull {
+  body?: string;
   number?: number;
   state?: string;
   draft?: boolean;
@@ -1092,6 +1130,7 @@ function alreadyRequeuedByComments(
 }
 
 export interface PlannedRequeue {
+  losses?: LostJob[];
   draft: number;
   draftClosedAt: number;
   dequeuedAt: number;
@@ -1107,6 +1146,7 @@ export interface PlannedRequeue {
 }
 
 export interface StackedRequeuePlan {
+  repeats?: { key: string; runId: number; limits: string[] }[];
   actions: PlannedRequeue[];
   doneDrafts: number[];
   leftDraftClosedAt: number[];
@@ -1128,6 +1168,8 @@ export interface StackedRequeueDeps {
   now: Date;
   write: boolean;
   state: FactoryState;
+  /** Inspect losses even in projects without area attribution. */
+  allowLostJobs?: boolean;
   /** Absent when the project declares no `ops.testAreas` hook. */
   readAreas?: () => TestAreas | null;
   /** Optional fallback if a suppressed dequeue notice's requeue write fails. */
@@ -1140,7 +1182,7 @@ export interface StackedRequeueDeps {
 }
 
 /**
- * Inspect closed stacked queue drafts and decide which dequeued members qualify
+ * Inspect closed queue drafts and decide which dequeued members qualify
  * for a one-time requeue. Purely read-only on GitHub and disk so it can run
  * before `readRedReport` without holding back a guilty member's dequeue report.
  */
@@ -1161,7 +1203,7 @@ export function planStackedRequeues(
     skipped,
   });
 
-  if (!readAreas) return empty();
+  if (!readAreas && !deps.allowLostJobs) return empty();
   const lines: string[] = [];
   const say = (line: string) => lines.push(`requeue: ${line}`);
   const off = existsSync(join(paths.root, 'mergify-landed.off'));
@@ -1215,6 +1257,7 @@ export function planStackedRequeues(
     .sort((a, b) => Date.parse(a.closed_at!) - Date.parse(b.closed_at!));
 
   const actions: PlannedRequeue[] = [];
+  const repeats: NonNullable<StackedRequeuePlan['repeats']> = [];
   const plannedHeads = new Set<string>();
   const doneDrafts: number[] = [];
   const leftDraftClosedAt: number[] = [];
@@ -1225,7 +1268,7 @@ export function planStackedRequeues(
   const loadAreas = () => {
     if (cachedAreas === undefined) {
       try {
-        cachedAreas = readAreas();
+        cachedAreas = readAreas?.() ?? null;
       } catch {
         cachedAreas = null;
       }
@@ -1276,7 +1319,10 @@ export function planStackedRequeues(
       continue;
     }
     const spine = verifyMergifySpine(draft, commits);
-    if (!spine.ok) {
+    if (
+      !spine.ok &&
+      (spine.reason !== 'not-stacked' || spine.members.length !== 1)
+    ) {
       doneDrafts.push(draft.number);
       continue;
     }
@@ -1290,9 +1336,10 @@ export function planStackedRequeues(
     }
 
     // Check candidate eligibility before reading CI runs, logs, or annotations
-    // so queued, merged, superseded, or already-requeued drafts spend no run reads.
+    // so only eligible members and possible repeat losses need run reads.
     let holding: number | null = null;
     let unreadable = false;
+    const previousLosses: string[] = [];
     const candidates: {
       member: number;
       head: string;
@@ -1300,7 +1347,7 @@ export function planStackedRequeues(
       left: number;
     }[] = [];
     const created = Date.parse(draft.created_at ?? '');
-    const checkedLater = (member: number, left: number) =>
+    const checkedLater = (member: number) =>
       closed.some((other) => {
         const at = Date.parse(other.created_at ?? '');
         return (
@@ -1311,7 +1358,7 @@ export function planStackedRequeues(
           }) &&
           Number.isFinite(at) &&
           at > created &&
-          at <= left &&
+          at <= time &&
           namedByTitle(other.title ?? '').includes(member)
         );
       });
@@ -1324,6 +1371,15 @@ export function planStackedRequeues(
       }
       if (pull.state !== 'open') continue;
       if (
+        pullHeldByDecision(
+          REPO,
+          number,
+          pullLinkedIssues(REPO, pull.body ?? '', pull.head?.ref ?? '', state),
+          state,
+        )
+      )
+        continue;
+      if (
         (pull.labels ?? []).some(({ name }) => name === 'queued') ||
         inOtherQueueDraft(state, number, draft.number)
       ) {
@@ -1332,6 +1388,7 @@ export function planStackedRequeues(
       }
       const spineEntry = spine.members.find((one) => one.number === number)!;
       if (
+        isHeldPull(REPO, pull.labels) ||
         pull.draft !== false ||
         pull.base?.ref !== PRODUCT.base ||
         pull.head?.repo?.full_name !== REPO ||
@@ -1353,16 +1410,26 @@ export function planStackedRequeues(
         time - entry.left > ANNOUNCE_WITHIN_MIN * 60_000
       )
         continue;
-      if (checkedLater(number, entry.left)) {
+      if (checkedLater(number)) {
         say(`${label}: #${number} was checked by a later draft`);
         continue;
       }
       const head = spineEntry.headSha;
+      const key = `${number}:${head}`;
       if (
-        saved.requeued[`${number}:${head}`] ||
-        plannedHeads.has(`${number}:${head}`) ||
+        saved.requeued[key] ||
+        plannedHeads.has(key) ||
         alreadyRequeuedByComments(comments, head, entry.left)
       ) {
+        const prior = saved.requeued[key];
+        if (
+          prior?.posted &&
+          prior.lost &&
+          !prior.secondRun &&
+          created >= Math.floor(prior.at / 1000) * 1000 &&
+          prior.draft !== draft.number
+        )
+          previousLosses.push(key);
         say(
           `${label}: #${number} already used its requeue on ${head.slice(0, 12)}`,
         );
@@ -1401,14 +1468,7 @@ export function planStackedRequeues(
       leftDraftClosedAt.push(closedAt);
       continue;
     }
-    if (!candidates.length) {
-      doneDrafts.push(draft.number);
-      continue;
-    }
-
-    const map = loadAreas();
-    if (!map) {
-      say(`${label}: skipped (test-areas hook unavailable or malformed)`);
+    if (!candidates.length && !previousLosses.length) {
       doneDrafts.push(draft.number);
       continue;
     }
@@ -1442,35 +1502,74 @@ export function planStackedRequeues(
       continue;
     }
 
-    const memberInputs: DraftMemberInput[] = spine.members.map((one) => ({
-      number: one.number,
-      head: one.headSha,
-      files: getFiles(one),
-    }));
-    const decisions = decideStackedDraftMembers({
-      map,
-      members: memberInputs,
-      checked: new Set(checked),
-      failure,
-    });
-    const byMember = new Map(decisions.map((item) => [item.member, item]));
+    if (failure.kind === 'lost') {
+      for (const key of previousLosses)
+        repeats.push({
+          key,
+          runId: failure.runId,
+          limits: timedJobs(failure.losses),
+        });
+    } else if (!spine.ok) {
+      doneDrafts.push(draft.number);
+      continue;
+    }
+    if (!candidates.length) {
+      doneDrafts.push(draft.number);
+      continue;
+    }
+    const byMember = new Map<number, MemberDecision>();
+    if (failure.kind === 'tests') {
+      const map = loadAreas();
+      if (!map) {
+        say(`${label}: skipped (test-areas hook unavailable or malformed)`);
+        doneDrafts.push(draft.number);
+        continue;
+      }
 
+      const memberInputs: DraftMemberInput[] = spine.members.map((one) => ({
+        number: one.number,
+        head: one.headSha,
+        files: getFiles(one),
+      }));
+      const decisions = decideStackedDraftMembers({
+        map,
+        members: memberInputs,
+        checked: new Set(checked),
+        failure,
+      });
+      for (const decision of decisions) byMember.set(decision.member, decision);
+    }
     for (const candidate of candidates) {
       const decision = byMember.get(candidate.member);
-      if (!decision || decision.action !== 'requeue') {
+      if (
+        failure.kind === 'tests' &&
+        (!decision || decision.action !== 'requeue')
+      ) {
         say(
           `${label}: #${candidate.member} not requeued (${decision?.reason ?? 'skipped'})`,
         );
         continue;
       }
-      const comment = formatRequeueComment({
-        draft: draft.number,
-        runId: failure.runId,
-        tests: decision.failingTests,
-        areas: decision.failingAreas,
-        mappedMembers: decision.mappedMembers,
-        head: candidate.head,
-      });
+      const comment =
+        failure.kind === 'lost'
+          ? [
+              `Requeuing #${candidate.member} once after queue draft #${draft.number} lost jobs.`,
+              `https://github.com/${REPO}/actions/runs/${failure.runId}`,
+              ...failure.losses.map(
+                (loss) => `- ${loss.name} on ${loss.runner} (${loss.reason})`,
+              ),
+              '',
+              areaRequeueMarker(draft.number),
+              areaRequeueHeadMarker(candidate.head),
+            ].join('\n')
+          : formatRequeueComment({
+              draft: draft.number,
+              runId: failure.runId,
+              tests: decision!.failingTests,
+              areas: decision!.failingAreas,
+              mappedMembers: decision!.mappedMembers,
+              head: candidate.head,
+            });
       plannedHeads.add(`${candidate.member}:${candidate.head}`);
       actions.push({
         draft: draft.number,
@@ -1479,12 +1578,13 @@ export function planStackedRequeues(
         runId: failure.runId,
         member: candidate.member,
         head: candidate.head,
-        tests: decision.failingTests,
-        areas: decision.failingAreas,
-        mappedMembers: decision.mappedMembers,
+        tests: decision?.failingTests ?? [],
+        areas: decision?.failingAreas ?? [],
+        mappedMembers: decision?.mappedMembers ?? [],
         comment,
         repeated: repeatedlyDequeued(candidate.comments),
         jobs: failure.jobs,
+        ...(failure.kind === 'lost' ? { losses: failure.losses } : {}),
       });
     }
     doneDrafts.push(draft.number);
@@ -1492,6 +1592,7 @@ export function planStackedRequeues(
 
   return {
     actions,
+    repeats,
     doneDrafts,
     leftDraftClosedAt,
     lines,
@@ -1530,7 +1631,15 @@ function deliverPendingNotices(
       deps.notify,
       owners,
       pending.repeated,
-      fallback,
+      entry.secondRun
+        ? [
+            `#${member} lost jobs again at the same head. https://github.com/${REPO}/actions/runs/${entry.runId} and https://github.com/${REPO}/actions/runs/${entry.secondRun}.`,
+            ...pending.jobs.map(
+              (name) =>
+                `${name} hit its time limit twice. The change itself may hang.`,
+            ),
+          ].join(' ')
+        : fallback,
       pending.receipts,
     );
     dirty = true;
@@ -1588,6 +1697,26 @@ export function applyStackedRequeues(
   const incompleteDrafts = new Set<number>();
   const leftClosedAt = [...plan.leftDraftClosedAt];
 
+  for (const repeat of plan.repeats ?? []) {
+    const prior = saved.requeued[repeat.key];
+    if (
+      !prior?.posted ||
+      !prior.lost ||
+      prior.secondRun ||
+      prior.runId === repeat.runId
+    )
+      continue;
+    prior.secondRun = repeat.runId;
+    prior.at = nowMs;
+    prior.pendingNotice = {
+      repeated: true,
+      receipts: [],
+      jobs: repeat.limits.filter((name) => prior.limits?.includes(name)),
+    };
+    saveState(file, saved);
+    if (deliverPendingNotices(file, saved, deps, say)) failed = true;
+  }
+
   for (const action of plan.actions) {
     const key = `${action.member}:${action.head}`;
     if (saved.requeued[key]) {
@@ -1610,6 +1739,18 @@ export function applyStackedRequeues(
           reserve: (pull) => {
             if (
               saved.requeued[key] ||
+              isHeldPull(REPO, pull.labels) ||
+              pullHeldByDecision(
+                REPO,
+                action.member,
+                pullLinkedIssues(
+                  REPO,
+                  pull.body ?? '',
+                  pull.head?.ref ?? '',
+                  deps.state,
+                ),
+                deps.state,
+              ) ||
               (pull.labels ?? []).some(({ name }) => HOLD_LABELS.has(name))
             )
               return false;
@@ -1638,6 +1779,9 @@ export function applyStackedRequeues(
         runId: action.runId,
         at: nowMs,
         posted: true,
+        ...(action.losses
+          ? { lost: true, limits: timedJobs(action.losses) }
+          : {}),
       };
       saveState(file, saved);
       requeuedKeys.add(`${action.draft}:${action.member}`);

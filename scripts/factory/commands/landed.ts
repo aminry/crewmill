@@ -82,6 +82,7 @@ export default {
         (message) => notify('lead', message) === true,
       );
       const requeued = requeueStackedDrafts({
+        allowLostJobs: true,
         paths,
         run: realRunner,
         now: new Date(),
