@@ -444,7 +444,8 @@ export function createStandaloneRuntime(
         let record: SessionRecord;
         try {
           record = sessions.read(id);
-        } catch {
+        } catch (error) {
+          if (scope.requireReadable) throw error;
           return [];
         }
         if (record.status === 'archived' && !scope.includeArchived) return [];

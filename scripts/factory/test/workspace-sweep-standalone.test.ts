@@ -18,7 +18,6 @@ import {
   realpathSync,
   rmSync,
   chmodSync,
-  renameSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -287,6 +286,88 @@ function fixture() {
 
 import { workspaceChecks } from '../workspace-sweep.ts';
 import { sweepReport, sweepLines } from '../sweep-report.ts';
+
+test.each([true, false])(
+  'refusal after one removal preserves the dirty notice and summary (early=%s)',
+  (early) => {
+    const f = fixture();
+    const root = join(f.install, 'worktrees');
+    const candidates = ['first', 'second'].map((name) => {
+      const tree = f.worktree(name);
+      f.archived(tree, { keepWorkspace: true });
+      f.backdate(tree.cwd);
+      return tree;
+    });
+    expect(f.pass()).toBe('dry');
+    const dirty = f.worktree('dirty');
+    writeFileSync(join(dirty.cwd, 'unsaved.txt'), 'pending');
+    f.archived(dirty);
+    f.backdate(dirty.cwd);
+    f.after((cmd, args) => {
+      if (cmd === 'git' && args.includes('worktree') && args.includes('remove'))
+        chmodSync(root, 0o777);
+    });
+    try {
+      expect(f.pass({ early })).toBe('refused');
+      expect(f.removes).toHaveLength(1);
+      expect(candidates.filter((tree) => existsSync(tree.cwd))).toHaveLength(1);
+      expect(
+        f.told.filter((message) => message.includes('uncommitted change')),
+      ).toHaveLength(1);
+      expect(
+        f.told.filter((message) =>
+          message.includes('removed 1 standalone worktrees'),
+        ),
+      ).toHaveLength(early ? 0 : 1);
+    } finally {
+      f.after(null);
+      chmodSync(root, 0o700);
+    }
+    expect(existsSync(join(dirty.cwd, 'unsaved.txt'))).toBe(true);
+    const state = JSON.parse(
+      readFileSync(join(f.install, STANDALONE_SWEEP_STATE), 'utf8'),
+    );
+    expect(state.reportedDirty).toHaveProperty(dirty.id);
+    if (early) expect(state.deferredSummary.removed).toBe(1);
+    expect(f.pass()).toBe('swept');
+    expect(
+      f.told.filter((message) => message.includes('uncommitted change')),
+    ).toHaveLength(1);
+    expect(f.told.at(-1)).toContain(
+      early
+        ? 'removed 2 standalone worktrees'
+        : 'removed 1 standalone worktrees',
+    );
+  },
+);
+
+test('standalone under pressure keeps the first listing through the dry day and reports removals once the ordinary pass resumes', () => {
+  const f = fixture();
+  const ws = f.worktree('pressure');
+  f.archived(ws, { keepWorkspace: true });
+  f.backdate(ws.cwd);
+  const state = () =>
+    JSON.parse(readFileSync(join(f.install, STANDALONE_SWEEP_STATE), 'utf8'));
+  expect(f.pass()).toBe('dry');
+  const first = state();
+  expect(first.listed).toHaveProperty(ws.id);
+  f.at(BASE_TIME + 3600000);
+  expect(f.pass({ early: true })).toBe('dry');
+  expect(state().listedAt).toBe(first.listedAt);
+  expect(state().armed).not.toBe(true);
+  expect(existsSync(ws.cwd)).toBe(true);
+  expect(f.removes).toEqual([]);
+  f.at(BASE_TIME + DAY);
+  expect(f.pass({ early: true })).toBe('swept');
+  expect(existsSync(ws.cwd)).toBe(false);
+  expect(f.told).toEqual([]);
+  expect(f.pass()).toBe('swept');
+  expect(f.told).toEqual([
+    expect.stringContaining('removed 1 standalone worktrees'),
+  ]);
+  expect(f.pass()).toBe('swept');
+  expect(f.told).toHaveLength(1);
+});
 
 test('doctor saves only untracked leftovers at an exact merged head and rechecks the preview', async () => {
   const f = fixture();
@@ -978,6 +1059,119 @@ test('the daily pass retries failed and retained runner archives after the last 
   expect(existsSync(inherited.cwd)).toBe(true);
 });
 
+test.each([
+  'issue',
+  'standing',
+  'missing',
+  'review',
+  'relaunch',
+  'unreadable',
+  'loose',
+] as const)(
+  'a runner keeps a %s child during its reservation and refreshes history at removal',
+  (kind) => {
+    const f = fixture();
+    const runner = join(f.base, 'runner');
+    const scratch = join(runner, 'scratch');
+    const program = join(f.base, 'program');
+    mkdirSync(join(program, HANDOVER_DIR), { recursive: true });
+    const config = {
+      name: 'build-1',
+      ssh: 'runner@build-1.example',
+      maxTurns: 2,
+      roles: ['review' as const],
+      providers: ['claude'],
+    };
+    writeInstallationSettings(f.install, {
+      runtime: 'standalone',
+      hosts: [config],
+    });
+    const folder =
+      kind === 'review' ? reviewName(randomUUID()) : 's-0123456789abcd';
+    const path = join(scratch, folder);
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+    writeFileSync(join(path, SESSION_MARKER), folder);
+    const evidence = () => ({
+      code: 0,
+      stdout: 'n' + process.cwd() + '\n',
+      stderr: '',
+    });
+    const dispatch = handler(runner);
+    const label = (kind === 'standing' ? 'seat:' : '') + folder;
+    const place = () =>
+      f.session({ host: config.name, cwd: f.repo, labels: { scratch: label } });
+    const tick = () =>
+      f.pass({
+        program,
+        runtime: f.runtime,
+        remoteCall: () => (request) => {
+          if (request.op === 'scratch')
+            return inspectFolders(runner, [], evidence);
+          if (request.op === 'remove')
+            return removeFolder(runner, request.item, [], evidence);
+          return dispatch(request);
+        },
+      });
+    const day = 24 * 3600000;
+    const at = (hours: number) =>
+      new Date(BASE_TIME - hours * 3600000).toISOString();
+    if (kind !== 'missing') {
+      f.at(kind === 'loose' ? Date.now() : BASE_TIME - day);
+      place();
+      tick();
+      expect(f.logs.join(' ')).toContain('reserved for a live session');
+      expect(existsSync(path)).toBe(true);
+      f.sessions
+        .ids()
+        .map((id) => f.sessions.read(id))
+        .filter((one) => one.labels.scratch === label)
+        .forEach((one) =>
+          f.sessions.update(one.id, (actual) => ({
+            ...actual,
+            status: 'archived',
+            archivedAt: at(kind === 'loose' ? 120 : 1),
+          })),
+        );
+      f.at(kind === 'loose' ? Date.now() + 3600000 : BASE_TIME);
+      if (kind === 'loose') writeFileSync(join(path, 'work'), 'late');
+      tick();
+      expect(f.logs.join(' ')).toContain(
+        kind === 'loose'
+          ? 'last 24 h'
+          : kind === 'standing'
+            ? 'standing session'
+            : 'session archived',
+      );
+    } else {
+      tick();
+      expect(f.logs.join(' ')).toContain('session history missing');
+    }
+    const note = join(path, 'work');
+    writeFileSync(note, 'recent');
+    expect(existsSync(note)).toBe(true);
+    f.at(BASE_TIME + day);
+    tick();
+    if (kind === 'missing' || kind === 'standing') {
+      f.at(BASE_TIME + (kind === 'standing' ? 7 : 6) * day);
+      tick();
+    }
+    expect(existsSync(path)).toBe(true);
+    if (kind === 'relaunch') place();
+    if (kind === 'unreadable') {
+      const id = f.sessions
+        .ids()
+        .find((id) => f.sessions.read(id).labels.scratch === label)!;
+      writeFileSync(join(f.install, 'sessions', id + '.json'), '{');
+    }
+    f.at(
+      BASE_TIME + (kind === 'standing' ? 8 : kind === 'missing' ? 7 : 2) * day,
+    );
+    tick();
+    expect(existsSync(path), f.logs.slice(-9).join(' ')).toBe(
+      kind === 'relaunch' || kind === 'unreadable',
+    );
+  },
+);
 test.each([false, true])(
   'the daily pass lists first, rechecks records and handovers, then removes only unchanged runner folders (archived verdict: %s)',
   checkRunnerSweep,

@@ -285,6 +285,9 @@ export function reviewSessionSpec({
       team: TASK_PROJECT.team,
       role,
       [REVIEW_LABEL]: review.id,
+      ...(basename(scratch) === reviewName(review.id)
+        ? { scratch: basename(scratch) }
+        : {}),
     },
     env: {
       FACTORY_AGENT_ROLE: review.reviewer,

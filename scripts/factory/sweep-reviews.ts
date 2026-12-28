@@ -20,6 +20,7 @@ export function sweepReviews(
   homes: ReadonlySet<string>,
   projects: ReadonlySet<string>,
   out: (s: string) => void,
+  archives?: Map<string, number>,
 ) {
   const byFolder = new Map<string, ReviewRequest | null>();
   const latest = new Map<string, ReviewRequest>();
@@ -137,6 +138,7 @@ export function sweepReviews(
     const row = byFolder.get(name);
     if (!row) return 'unavailable';
     if (!retired(row)) return 'live';
+    archives?.set(name, Date.parse(row.archivedAt!));
     if (
       row.verdict &&
       ['APPROVE', 'CHANGES', 'WITHDRAWN'].includes(row.verdict.word)

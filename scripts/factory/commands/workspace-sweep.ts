@@ -227,10 +227,13 @@ export default {
       );
     }
     try {
+      const { pressurePass } = await import('../disk-sweep.ts');
       const result = withLock(
         join(paths.root, 'workspace-sweep.lock'),
         () => {
-          const pass = workspaceSweep(deps);
+          const pass = pressurePass(paths.root, 'workspace', deps, (options) =>
+            workspaceSweep({ ...deps, ...options }),
+          );
           report.workspaceResult(pass, paths.root, scratch, new Date());
           return pass;
         },

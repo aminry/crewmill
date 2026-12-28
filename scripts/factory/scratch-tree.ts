@@ -1,3 +1,4 @@
+import { markedSession, SESSION_MARKER } from './scratch-root.ts';
 import { lstatSync, readdirSync, type Stats } from 'node:fs';
 import { basename, join } from 'node:path';
 export interface Size {
@@ -75,7 +76,16 @@ export function walk(
           stack.push({ path: join(path, name), inside: tracked });
         }
       } else {
-        if (!inside) loose = true;
+        // The ownership marker counts toward size and age, but is not user work.
+        if (
+          !inside &&
+          !(
+            path === join(top, SESSION_MARKER) &&
+            found.isFile() &&
+            markedSession(top)
+          )
+        )
+          loose = true;
         if (found.nlink < 2) size.own += found.blocks * 512;
         else {
           const key = `${found.dev}:${found.ino}`;

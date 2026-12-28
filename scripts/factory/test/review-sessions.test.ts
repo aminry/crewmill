@@ -7170,7 +7170,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     const [call] = s.readCalls();
     expect(call!.cwd).toBe(folder);
     expect(call!.prompt).toContain(
-      'git clone --filter=blob:none --sparse --depth=1 --single-branch --no-tags',
+      'git clone --filter=blob:none --depth=1 --single-branch --no-tags',
     );
     expect(call!.prompt).toContain(
       `crewmill verdict '${PRODUCT_REPO}#4700' --as g5`,

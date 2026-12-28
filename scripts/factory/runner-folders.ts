@@ -14,9 +14,10 @@ export interface FolderReading {
   path: string;
   newest: number;
   keep?: string;
+  reserved?: boolean;
 }
 export type Removal =
-  | { path: string; newest: number }
+  | { path: string; newest: number; reserved?: boolean }
   | { path: string; repository: string; expected: ExpectedWorktree };
 
 function root(home: string, name: string) {
@@ -116,13 +117,16 @@ export function inspectFolders(
     // supervisor is between turns and therefore absent from the process list.
     const tree = walk({ lstat: lstatSync }, scratch, path, Infinity);
     if ('keep' in tree) return hold(tree.keep);
-    // The installation's existing two-pass logic still protects review
-    // workspaces. A valid review marker is refreshed on every new turn.
-    if (
-      reservedSession(path) &&
-      !(basename(path).startsWith('review-') && markedSession(path))
-    )
-      return hold('reserved for a session');
+    // The installation has the session history. A runner cannot release a
+    // marker with missing or inconsistent ownership information by itself.
+    if (reservedSession(path)) {
+      if (
+        !markedSession(path) ||
+        !/^(review|s)-[a-zA-Z0-9_-]{14}$/.test(basename(path))
+      )
+        return hold('reserved for a session');
+      return { path, newest: tree.newest, reserved: true };
+    }
     return { path, newest: tree.newest };
   }
   function folders(dir: string) {
@@ -156,7 +160,12 @@ export function removeFolder(
     if (!found) throw Error('missing scratch path');
     if (!('newest' in item)) throw Error('missing scratch reading');
     const entry = inspectFolders(home, active, run, path).scratch[0];
-    if (!entry || entry.keep || entry.newest !== item.newest)
+    if (
+      !entry ||
+      entry.keep ||
+      entry.newest !== item.newest ||
+      !!entry.reserved !== !!item.reserved
+    )
       throw Error('scratch changed or in use');
     rmSync(path, { recursive: true });
   } else {

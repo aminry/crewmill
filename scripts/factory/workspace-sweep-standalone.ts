@@ -196,6 +196,7 @@ interface Release {
 }
 
 interface State {
+  deferredSummary?: { archived: number; removed: number };
   lastPass?: string;
   /** Group key (its workspace ID) to fingerprint. */
   listed?: Record<string, string>;
@@ -1382,7 +1383,7 @@ export function standaloneWorkspaceSweep(
   clearReadFolders(deps);
   const now = deps.now();
   const last = typeof state.lastPass === 'string' ? state.lastPass : '';
-  if (last && now.getTime() - Date.parse(last) < PASS_EVERY_MS)
+  if (!deps.early && last && now.getTime() - Date.parse(last) < PASS_EVERY_MS)
     return 'waiting';
   if (existsSync(join(deps.paths.root, 'workspace-sweep.off'))) {
     deps.out('off: workspace-sweep.off is there; nothing was looked at');
@@ -1414,6 +1415,11 @@ export function standaloneWorkspaceSweep(
       .filter((group) => !keepReason(group.anchor.cwd, deps.keepFolders))
       .map((group) => group.key),
   );
+  if (deps.kept)
+    for (const group of groups) {
+      const reason = judged.kept.get(group.key);
+      if (reason && group.anchor.cwd) deps.kept.set(group.anchor.cwd, reason);
+    }
   const age = state.listedAt
     ? now.getTime() - Date.parse(state.listedAt)
     : Number.NaN;
@@ -1424,10 +1430,12 @@ export function standaloneWorkspaceSweep(
     .map(([key]) => `workspace:${key}`);
   const held =
     Array.isArray(state.held) && state.held.length ? state.held : used;
+  const observing =
+    !state.armed && fresh && state.listed !== undefined && age < PASS_EVERY_MS;
   const armed =
     deps.mode === 'on' &&
     (state.armed === true ||
-      (fresh && state.listed !== undefined && !held.length));
+      (fresh && !observing && state.listed !== undefined && !held.length));
 
   const remote = remoteCandidates(
     homeOf(deps),
@@ -1441,7 +1449,8 @@ export function standaloneWorkspaceSweep(
     (folder) => {
       const root = homeOf(deps);
       const registry = readRegistry(root);
-      if (!registry && existsSync(registryPath(root))) return false;
+      if (!registry && existsSync(registryPath(root)))
+        throw Error('registry unavailable');
       const entries = registry?.projects ?? [];
       const homes = new Set([
         root,
@@ -1453,16 +1462,22 @@ export function standaloneWorkspaceSweep(
           (repo) => repo.toLowerCase(),
         ),
       );
-      return sweepReviews(homes, projects, deps.out)(folder) === 'verified';
+      const archived = new Map<string, number>();
+      const state = sweepReviews(homes, projects, deps.out, archived)(folder);
+      if (state === 'live' || state === 'pending') return Infinity;
+      if (state === 'verified') return archived.get(folder);
     },
   );
   const prior = fresh ? strings(state.remote) : {};
-  const would = (one: Candidate) =>
+  const would = (one: Candidate) => {
+    if (one.worktree)
+      deps.kept?.set(one.group.anchor.cwd, 'awaiting another listing');
     deps.out(
       one.worktree
         ? `would remove worktree ${JSON.stringify(one.group.anchor.cwd)} (${one.group.anchor.id}): ${one.reason}`
         : `would archive workspace ${one.group.anchor.id} (${label(one.group.anchor)}): ${one.reason}`,
     );
+  };
   const listing = (candidates: Candidate[]) => ({
     listed: Object.fromEntries(
       candidates.map((one) => [one.group.key, one.fingerprint]),
@@ -1501,9 +1516,21 @@ export function standaloneWorkspaceSweep(
     saveState(deps, {
       reportedDirty,
       released,
-      lastPass: now.toISOString(),
-      ...listing(judged.candidates),
-      remote: Object.fromEntries(remote.map((one) => [one.key, one.print])),
+      deferredSummary: state.deferredSummary,
+      ...(observing
+        ? {
+            lastPass: state.lastPass,
+            listedAt: state.listedAt,
+            listed: state.listed,
+            remote: state.remote,
+          }
+        : {
+            lastPass: now.toISOString(),
+            ...listing(judged.candidates),
+            remote: Object.fromEntries(
+              remote.map((one) => [one.key, one.print]),
+            ),
+          }),
       held,
       waiting: waiting(new Set()),
     });
@@ -1541,9 +1568,19 @@ export function standaloneWorkspaceSweep(
       refused = true;
       break;
     }
-  if (tally.removed || tally.archived)
+  const previous = state.deferredSummary;
+  const removed =
+    tally.removed +
+    (previous && Number.isSafeInteger(previous.removed) ? previous.removed : 0);
+  const archived =
+    tally.archived +
+    (previous && Number.isSafeInteger(previous.archived)
+      ? previous.archived
+      : 0);
+  const deferredSummary = deps.early ? { removed, archived } : undefined;
+  if (!deps.early && (removed || archived))
     deps.tell(
-      `workspace-sweep: removed ${tally.removed} standalone worktrees, archived ${tally.archived} workspace records${refused ? ' (stopped early; see workspace-sweep.log)' : ' (see workspace-sweep.log)'}`,
+      `workspace-sweep: removed ${removed} standalone worktrees, archived ${archived} workspace records${refused ? ' (stopped early; see workspace-sweep.log)' : ' (see workspace-sweep.log)'}`,
     );
   const stillReleased = Object.fromEntries(
     Object.entries(released).filter(
@@ -1552,6 +1589,13 @@ export function standaloneWorkspaceSweep(
         !tally.failed.some(({ group }) => group.key === id),
     ),
   );
+  if (refused && !tally.failed.length && (removed || archived))
+    saveState(deps, {
+      ...state,
+      reportedDirty,
+      released: stillReleased,
+      deferredSummary,
+    });
   if (tally.failed.length) {
     // The releases end now, before a refusal further on can return, so the
     // next tick neither saves them again nor tells the lead again. The sweep
@@ -1562,6 +1606,7 @@ export function standaloneWorkspaceSweep(
       tally.failed.some(({ group }) => group.key === key);
     saveState(deps, {
       ...state,
+      deferredSummary,
       reportedDirty,
       released: stillReleased,
       listed: Object.fromEntries(
@@ -1602,6 +1647,7 @@ export function standaloneWorkspaceSweep(
     `swept: removed ${tally.removed} worktrees, archived ${tally.archived} workspace records`,
   );
   saveState(deps, {
+    deferredSummary,
     reportedDirty,
     released: stillReleased,
     lastPass: now.toISOString(),

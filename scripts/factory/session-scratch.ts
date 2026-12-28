@@ -100,6 +100,12 @@ export function sessionSpec(
   if (folder === root) return spec;
   return {
     ...spec,
+    // Use the runtime's own archived session records. The label survives a
+    // lost reply and is the same on the installation and the runner.
+    labels: {
+      ...spec.labels,
+      scratch: (issue ? '' : 'seat:') + sessionFolder(owner),
+    },
     env: { ...spec.env, FACTORY_SCRATCH: folder, TMPDIR: folder },
     prompt:
       spec.prompt +

@@ -1,4 +1,8 @@
-import { reservedSession, markedSession } from './scratch-root.ts';
+import {
+  reservedSession,
+  markedSession,
+  sessionReservations,
+} from './scratch-root.ts';
 // crewmill sweep (the lead, 2026-12-04, after the factory Mac's disk reached
 // 99%; the owner, 2026-12-06: only what our agents provably made): in daily rotations,
 // delete unused scratch folders in the factory scratch root (scratch.ts,
@@ -20,7 +24,7 @@ import { reservedSession, markedSession } from './scratch-root.ts';
 // (the sweep never touches them): count, size and name groups, for a person's
 // one-time decision.
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { largestKept } from './sweep-size.ts';
 import {
   existsSync,
   lstatSync,
@@ -41,6 +45,7 @@ import { sharedRoot, type Paths } from './log.ts';
 import {
   runtimeDaemonDown,
   runtimeFor,
+  type RuntimeSession,
   type AgentRuntime,
 } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
@@ -66,6 +71,7 @@ import {
 
 import { abandonedProject, LOCAL_RUN_PREFIX } from './contract-directory.ts';
 export interface SweepDeps {
+  early?: boolean;
   projects?: readonly { home: string; repo: string }[];
   paths: Paths;
   run: Runner;
@@ -119,6 +125,8 @@ interface State {
 }
 
 interface Evidence {
+  reservation: ReturnType<typeof sessionReservations>;
+  archivedReviews: Map<string, number>;
   /** 4 hex of every live session: agent IDs and provider session IDs. */
   ids: string[];
   /** Where every live session works. */
@@ -202,9 +210,13 @@ function gather(deps: SweepDeps): Evidence | string {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
   });
-  let agents: { id: string; status: string; cwd?: string }[];
+  let agents: RuntimeSession[];
   try {
-    agents = runtime.list({ global: true });
+    agents = runtime.list({
+      global: true,
+      includeArchived: true,
+      requireReadable: true,
+    });
   } catch (error) {
     // A daemon that is not running skips the tick (factory-main.ts).
     if (runtimeDaemonDown(error)) throw error;
@@ -257,6 +269,8 @@ function gather(deps: SweepDeps): Evidence | string {
     return 'the handovers could not be read';
   }
   return {
+    reservation: sessionReservations(agents, deps.now().getTime()),
+    archivedReviews: new Map(),
     ids,
     workdirs: running.flatMap((one) => (one.cwd ? forms(one.cwd) : [])),
     open,
@@ -312,16 +326,17 @@ function judge(
     );
   }
   const tree = walk(deps, root, path, cutoff, inspect, notes, until);
-  // Inspect nested checkouts before deciding. Only the archived review
-  // evidence that already allows loose notes also releases its marker.
   if ('keep' in tree) return tree;
   try {
-    if (
-      root === deps.root &&
-      reservedSession(path) &&
-      !(notes && name.startsWith('review-') && markedSession(path))
-    )
-      return { keep: 'reserved for a session' };
+    if (root === deps.root && reservedSession(path)) {
+      if (!markedSession(path)) return { keep: 'reserved for a session' };
+      const keep = evidence.reservation(
+        name,
+        tree.newest,
+        notes ? evidence.archivedReviews.get(name) : undefined,
+      );
+      if (keep) return { keep };
+    }
   } catch {
     return { keep: 'session marker unreadable' };
   }
@@ -398,6 +413,7 @@ export function sweep(deps: SweepDeps): SweepResult {
   const continuing = !!state.queue?.length;
   if (continuing && elapsed < 55 * 60_000) return 'waiting';
   if (
+    !deps.early &&
     state.lastPass &&
     now.getTime() - Date.parse(state.lastPass) < PASS_EVERY_MS &&
     !continuing
@@ -469,11 +485,15 @@ export function sweep(deps: SweepDeps): SweepResult {
   for (const repo of [deps.repo, ...(deps.protectedRepos ?? [])])
     projects.add(repo);
 
-  const readReviews = () =>
+  const shortReview = (name: string) =>
+    /^review-[a-zA-Z0-9_-]{14}$/.test(name) &&
+    markedSession(join(deps.root, name));
+  const readReviews = (ages = evidence.archivedReviews) =>
     sweepReviews(
       new Set([deps.paths.root, ...(deps.projects ?? []).map((p) => p.home)]),
       projects,
       deps.out,
+      ages,
     );
   const reviews = all.some((one) => one.name.startsWith('review-'))
     ? readReviews()
@@ -574,7 +594,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       continue;
     }
     const review = reviews(folder.name);
-    if (review === 'unavailable') {
+    if (review === 'unavailable' && !shortReview(folder.name)) {
       record(folder, { keep: 'review verdict or archive unavailable' });
       continue;
     }
@@ -724,43 +744,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       deps.out('kept sizes unavailable: tick time budget spent');
       return;
     }
-    const sizes = spawnSync(
-      'python3',
-      [
-        '-I',
-        join(import.meta.dirname, 'sweep-size.py'),
-        deps.root,
-        String(left),
-      ],
-      {
-        timeout: Math.ceil(left) + 1000,
-        input: JSON.stringify(paths),
-        encoding: 'utf8',
-      },
-    );
-    const rows =
-      sizes.status === 0 && !sizes.signal
-        ? sizes.stdout.trimEnd().split('\n')
-        : [];
-    if (rows.length !== paths.length || rows.includes('deferred'))
-      deps.out(
-        'kept sizes incomplete: largest known only, other sizes unavailable',
-      );
-    const basis = process.platform === 'darwin' ? 'private' : 'apparent only';
-    const ranked = paths.map((path, index) => ({
-      path,
-      bytes:
-        rows.length === paths.length && /^\d+$/.test(rows[index] ?? '')
-          ? Number(rows[index])
-          : NaN,
-    }));
-    for (const { path, bytes } of ranked
-      .sort((a, b) => (b.bytes || 0) - (a.bytes || 0))
-      .slice(0, 10)) {
-      deps.out(
-        `largest kept ${JSON.stringify(path)} ${Number.isFinite(bytes) ? basis + ' ' + bytes + ' bytes' : 'size unavailable'}: ${kept.get(path)}`,
-      );
-    }
+    largestKept(deps.root, kept, paths, left, deps.out);
   };
 
   if (!armed) {
@@ -815,11 +799,17 @@ export function sweep(deps: SweepDeps): SweepResult {
     deps.out(`REFUSED: ${faulted} (${deps.root}); nothing was deleted`);
     return 'refused';
   }
-  const finalReviews = needsReviews ? readReviews() : requests;
+  const finalReviews = needsReviews
+    ? readReviews(again.archivedReviews)
+    : requests;
   let deleted = 0;
   for (const one of due) {
     const review = finalReviews(one.name, retirement);
-    if (review === 'pending' || review === 'live' || review === 'unavailable') {
+    if (
+      review === 'pending' ||
+      review === 'live' ||
+      (review === 'unavailable' && !shortReview(one.name))
+    ) {
       kept.set(one.path, 'review unconfirmed');
       continue;
     }

@@ -904,7 +904,11 @@ After a reopen it checks that the head ends with a successful `Pre-queue checks`
 Once every Draft checks run on the head has ended, it reruns only what that needs, once per head: the job alone (`actions/jobs/<id>/rerun`) when every other job of its run passed or was skipped, otherwise the run's failed and cancelled jobs (`rerun-failed-jobs`), and tells the owner.
 A run started by a label other than the project's `noTask` label has only `Pre-queue checks (ignored label)`, and a run whose every job skipped (the refresh's own `closed` run) ran nothing, so neither counts.
 A second miss, a rerun GitHub refused, or no run with the job 10 minutes after the reopen, sends the lead one `ESCALATE:` line (kept until delivered); a new head or a closed pull request ends the check.
-It checks at most 5 pull requests a tick, never-checked and longest-unchecked first, and drops one with a log line 24 hours after its reopen.
+While the pull request is a draft or carries the configured hold label, it pauses both the 10-minute grace period and the 24-hour limit.
+Once ready and unheld, it counts jobs that ran during the wait.
+A newly observed pause starts at the previous check or the reopen if this is the first check, so a collector outage during a hold can leave time for verification after release.
+It checks up to 5 active entries per tick, reading up to 10 pulls to allow for drafts and holds, never-checked and longest-unchecked first.
+It logs and drops an entry after 24 hours of active verification.
 
 ## Task issues (`crewmill close-tasks`)
 
@@ -2070,7 +2074,12 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `sweep-week` sends the lead one line for the previous Monday through Sunday UTC when there were completed passes, including weeks with zero deletions.
   It gives the totals, the latest keep reasons and measured space at the first pass and the latest one.
   Scratch and workspace commands copy their own output into bounded logs in the factory home (`scratch-passes.json` and `workspace-passes.json`, at most 360 passes each over 15 days).
-- `disk-low` goes to the lead once when measured available space on the checkout filesystem reaches five percentage points above the builder floor or lower.
+- `disk-low` goes to the lead once if measured free space on the checkout filesystem stays at or below five percentage points above the builder floor after the sweeps.
+  Each project watch waits up to 75 minutes for missing reports from the two hourly jobs, then reports any missing pass as well.
+  Recovery on another checkout does not clear this wait.
+  The notice includes the change in available bytes during each pass and the largest measured kept folders and reasons.
+  The filesystem can have other writers during a pass.
+  Private sizes on macOS exclude shared storage, and other hosts report apparent sizes only.
   A reading above that band resets the notice.
 - `scratch-root-refused` goes to the lead, at once and then hourly, while the scratch root is one `recycle` would refuse, so that its new sessions would start without `FACTORY_SCRATCH` (a stray repository at the root did that for seven hours on 2026-12-07).
   The state word is the reason (`holds-a-git-checkout`, for one); fix the folder and the line stops, and `recycle.log` names the sessions that started without it.
@@ -2638,6 +2647,21 @@ They display pricing and timing coverage and exclude the parent from the closure
 A partial pricing estimate uses the available subtotal.
 Shared review and queue overhead is outside these task-session readings.
 
+## Early sweeps
+
+On each hourly tick below `sweepFreeDiskPct` (12 by default), the scratch and workspace jobs each bring their daily pass forward at most once in four hours.
+Set the integer percentage with `crewmill config apply`.
+The effective line is at least one percentage point above the warning, capped at 100.
+Both jobs wait until the next hourly tick to sample space, so they can start up to an hour apart.
+Run `crewmill status` for the current reading, effective lines and last early pass of each job.
+The jobs take turns under `early-sweep.lock` and reserve each attempt before gathering evidence.
+They keep their installed modes, stop files, listing checks, age limits and normal hourly continuations.
+A pressure pass during the first dry day preserves the original listing and its time for the full 24 hours on both runtimes.
+The lead gets the disk report in place of an early workspace removal summary.
+The next ordinary daily summary includes the accumulated early and quick work.
+A busy lock or an unwritable reservation leaves the normal tick available.
+An unreadable runtime, a refusal or a waiting pass lets the next hourly tick retry.
+
 ## Scratch sweep
 
 Each slice logs up to ten largest measured retained scratch folders and why they stayed.
@@ -2657,12 +2681,16 @@ If the private path is unsafe or unavailable the launcher logs a reason and pass
 Commands that coordinate across sessions resolve the installation root from the marked private child.
 
 Live sessions keep their folders between turns.
-The existing sweep can still reclaim a review after its verdict and archive, subject to all the ordinary checks for work in progress.
+The local and runner sweeps wait a day after the last task or review archive or the latest write anywhere inside, whichever comes later.
+Standing roles need seven quiet days.
+Missing history also needs seven quiet days and a successful session listing with no live owner.
+An unreadable listing keeps the folder.
+After that the usual listing and removal checks apply.
 
-`crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root that are outside private sessions.
+`crewmill sweep` (`sweep.ts`) deletes unused direct children of the marked factory scratch root.
 A folder is kept when anything in it changed in the last 24 hours, the first four hex of a live session's ID (agent or provider session) are in its name, a live session works in it, a process has it open or names it, a current handover names it, it holds a checkout with work the factory cannot prove saved, a registered worktree or a mounted volume, or anything in it cannot be read.
 Each hourly tick takes the next slice of the daily listing, admitting at most 96 checkout candidates, one at a time, with due listings first.
-The installed command runs at lower CPU priority.
+The installed command runs at lower CPU and disk priority where supported.
 It reads session, handover and host activity together and refreshes that evidence when a deletion is due.
 Each deletion repeats the local guards including worktree, untracked and ignored files, stash and unpushed refs.
 An unchanged dirty checkout can reuse its previous refusal while a digest over all paths and metadata, including the Git directory, still matches.
@@ -2670,7 +2698,7 @@ That evidence can only prevent deletion.
 A continuation accepts up to five minutes of scheduler jitter.
 A prior listing that is a few seconds short of a full day waits in the tail for another tick.
 Each folder waits a full day from its own listing.
-A tick that reaches the end of the rotation waits for the next daily pass.
+A tick that reaches the end of the rotation waits for the next daily or early pass.
 The sweep first checks the files, stash, linked worktrees and commits against origin tracking branches without fetching.
 It asks GitHub about remaining commits in one batch of at most 96 when both quotas have room above the shared floor.
 A successful answer records the repository node ID and full commit SHA for up to seven days.

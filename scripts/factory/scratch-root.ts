@@ -228,3 +228,39 @@ function realpathOr(path: string): string {
     return path;
   }
 }
+
+// A replacement or resumed turn can share the same child. A quiet process
+// list alone cannot release it. Index one global history per sweep reading.
+export function sessionReservations(
+  records: readonly {
+    labels?: Record<string, string>;
+    archivedAt?: string | null;
+  }[],
+  now: number,
+) {
+  const owners = new Map<string, { latest: number; standing: boolean }>();
+  for (const one of records) {
+    const label = one.labels?.scratch;
+    if (!label) continue;
+    if (typeof label !== 'string') throw Error('invalid session label');
+    const name = label.replace(/^seat:/, '');
+    const owner = owners.get(name) ?? { latest: 0, standing: false };
+    const at = Date.parse(one.archivedAt ?? '');
+    owner.latest = Math.max(owner.latest, Number.isFinite(at) ? at : Infinity);
+    owner.standing ||= label.startsWith('seat:');
+    owners.set(name, owner);
+  }
+  return (folder: string, newest: number, archivedReview?: number) => {
+    const record = owners.get(folder);
+    if (record?.latest === Infinity) return 'reserved for a live session';
+    const unknown = !record && !archivedReview;
+    const latest = Math.max(newest, record?.latest ?? 0, archivedReview ?? 0);
+    const days = unknown || record?.standing ? 7 : 1;
+    if (!Number.isFinite(latest) || now - latest < days * 86400000)
+      return unknown
+        ? 'session history missing, keeping seven quiet days'
+        : days === 7
+          ? 'standing session used in the last seven days'
+          : 'session archived or used in the last 24 h';
+  };
+}
