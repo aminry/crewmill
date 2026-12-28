@@ -625,7 +625,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     const path = pathname;
     // The project a request is about: the one named, else the registry's first.
     const project =
-      requested === null || !several
+      requested === null || (!several && !projects[0]!.id)
         ? projects[0]!
         : projects.find(({ id }) => id === requested);
     if (applyPost) {
@@ -908,7 +908,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           send(
             res,
             400,
-            'application/json',
+            'application/json; charset=utf-8',
             JSON.stringify({ error: 'Name an issue as issue:N.' }),
             noStore,
             head,

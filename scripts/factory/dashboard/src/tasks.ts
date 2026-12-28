@@ -1,4 +1,11 @@
-import { prStation } from './model.ts';
+import {
+  carriedFrom,
+  currentHeadReviews,
+  g5Approved,
+  g6Approved,
+  labelsNeedG6,
+  observedReviewGates,
+} from '../../review-facts.ts';
 import type { FactoryState, Subject } from './types.ts';
 import type {
   AgentRow,
@@ -13,6 +20,10 @@ const str = (value: unknown) =>
   typeof value === 'string' && value ? value : undefined;
 const numberOf = (value: unknown) =>
   Number(/^(?:issue:|pr:)?([1-9]\d{0,8})$/.exec(String(value))?.[1]);
+
+export function excludedPull(fields?: Record<string, unknown>) {
+  return !!fields?.foreign_head || !!fields?.not_a_pr;
+}
 
 export function issueNumbers(fields: Record<string, unknown>) {
   return [
@@ -40,7 +51,9 @@ function currentPull(issue: Subject, pulls: Subject[]) {
     (p) =>
       p.state !== 'closed' &&
       p.state !== 'landed' &&
-      (!issue.since || !p.updated || p.updated >= issue.since),
+      (!issue.since ||
+        !p.updated ||
+        Date.parse(p.updated) >= Date.parse(issue.since)),
   );
 }
 
@@ -51,6 +64,7 @@ function position(
   pulls: Subject[],
   claim: string | undefined,
   subjects: Record<string, Subject>,
+  landed: Set<number>,
 ): Position {
   const f = issue.fields ?? {};
   const since = issue.since;
@@ -63,7 +77,12 @@ function position(
   const landing = pulls.find(
     (p) =>
       p.state === 'landed' &&
-      (!since || (str(p.fields?.landed_at) ?? p.since ?? '') >= since),
+      [...list(p.fields?.closes), ...list(p.fields?.fixedIssues)].some(
+        (ref) => numberOf(ref) === Number(issue.id),
+      ) &&
+      (!since ||
+        Date.parse(str(p.fields?.landed_at) ?? p.since ?? '') >=
+          Date.parse(since)),
   );
   if (landing)
     return {
@@ -73,7 +92,9 @@ function position(
     };
   if (
     plan?.state === 'done' &&
-    (!since || (str(plan.fields?.done_at) ?? plan.since ?? '') >= since)
+    (!since ||
+      Date.parse(str(plan.fields?.done_at) ?? plan.since ?? '') >=
+        Date.parse(since))
   )
     return {
       lane: 'Done',
@@ -83,21 +104,33 @@ function position(
   const pr = currentPull(issue, pulls);
   const fields = pr?.fields ?? {};
   const labels = [...list(f.labels), ...list(fields.labels)];
-  const dependency = [
-    ...list(f.issue_dependencies),
-    ...list(f.waiting_for_issues),
-    ...list(f.depends_on).map(
-      (key) => subjects['task:' + String(key)]?.fields?.issue,
-    ),
-    f.waiting_on,
-  ].find(
-    (id) =>
-      numberOf(id) && subjects['issue:' + numberOf(id)]?.state !== 'closed',
-  );
+  // A resolved list supersedes the dependency declarations. References
+  // outside this fold can still appear in the authoritative wait list.
+  const prerequisites = Array.isArray(f.waiting_for_issues)
+    ? f.waiting_for_issues
+    : [
+        ...list(f.issue_dependencies),
+        ...list(f.depends_on).map(
+          (key) => subjects['task:' + String(key)]?.fields?.issue,
+        ),
+      ];
+  const waits = Array.isArray(f.waiting_on) ? f.waiting_on : [f.waiting_on];
+  const dependency = [...prerequisites, ...waits].find((id) => {
+    if (typeof id === 'string' && /^(?:factory-)?pr:[1-9]\d*$/.test(id)) {
+      return !['landed', 'closed'].includes(subjects[id]?.state ?? '');
+    }
+    if (!numberOf(id)) return false;
+    const prerequisite = subjects['issue:' + numberOf(id)];
+    return prerequisite?.state !== 'closed' && !landed.has(numberOf(id));
+  });
   if (dependency)
     return {
       lane: 'Stuck',
-      reason: 'Waiting for #' + numberOf(dependency),
+      reason:
+        'Waiting for ' +
+        (String(dependency).includes(':')
+          ? String(dependency)
+          : '#' + numberOf(dependency)),
       since: issue.updated,
     };
   if (
@@ -115,25 +148,23 @@ function position(
     };
   if (pr) {
     const at = pr.since;
-    const gates = list(fields.reviewGates);
+    const head = { sha: pr.sha ?? null, fields };
+    // The worker can read another project's fold. Use that project's observed
+    // gates, plus the mandatory label floor, never the server's own policy.
+    const gates = observedReviewGates(fields.reviewGates);
+    const changes =
+      currentHeadReviews(head).some((review) => review.word === 'CHANGES') ||
+      (!!pr.sha && fields.g5Head === pr.sha && fields.g5Verdict === 'CHANGES');
+    const needsG6 =
+      labelsNeedG6(list(fields.labels)) ||
+      fields.reviewGuarded === true ||
+      gates?.includes('g6');
     const approved =
-      gates.length > 0 &&
-      gates.every((gate) =>
-        gate === 'g5'
-          ? fields.g5Verdict === 'APPROVE'
-          : gate === 'g6' && !!pr.sha && fields.g6Head === pr.sha,
-      );
-    const approvedDefault =
-      !Array.isArray(fields.reviewGates) && fields.g5Verdict === 'APPROVE';
-    const latest = list(fields.headReviews).at(-1) as
-      { word?: unknown } | undefined;
-
+      gates !== null &&
+      (!gates.includes('g5') || (!!pr.sha && g5Approved(head))) &&
+      (!needsG6 || g6Approved(head) || !!carriedFrom(head, 'g6'));
     if (
       ['failure', 'failed', 'red'].includes(String(fields.ci)) ||
-      pr.state === 'changes' ||
-      latest?.word === 'CHANGES' ||
-      fields.g5Verdict === 'CHANGES' ||
-      fields.g6Verdict === 'CHANGES' ||
       fields.mergeable === 'CONFLICTING'
     )
       return {
@@ -143,14 +174,15 @@ function position(
           (fields.ci === 'failure' ? 'Checks failed' : 'Changes required'),
         since: at,
       };
+    if (changes || pr.state === 'changes')
+      return { lane: 'In review', reason: 'Changes requested', since: at };
     if (
-      ['checks', 'train'].includes(prStation(pr) ?? '') ||
+      ['queued', 'in-train'].includes(pr.state ?? '') ||
       labels.includes('queued') ||
       fields.train ||
       fields.merged === true ||
-      (pr.state === 'approved' && !gates.length) ||
-      approved ||
-      approvedDefault
+      (approved &&
+        (fields.draft === false || pr.state !== 'draft' || !!gates?.length))
     )
       return {
         lane: 'Landing',
@@ -161,7 +193,8 @@ function position(
       };
     if (
       fields.draft === false ||
-      pr.state === 'review' ||
+      ['review', 'ready', 'checking', 'checked'].includes(pr.state ?? '') ||
+      fields.blockResult === 'PASS' ||
       pr.state === 'approved' ||
       list(fields.headReviews).length
     )
@@ -184,9 +217,11 @@ export function taskSnapshot(
   const subjects = state.subjects ?? {};
   const all = Object.values(subjects);
   const plans = new Map<number, Subject>();
+  const landed = new Set<number>();
   const linked = new Map<number, Set<number>>();
   function connect(issue: number, pr: number) {
-    if (!issue || !pr) return;
+    const pull = subjects['pr:' + pr];
+    if (!issue || !pr || excludedPull(pull?.fields)) return;
     if (!linked.has(issue)) linked.set(issue, new Set());
     linked.get(issue)!.add(pr);
   }
@@ -197,12 +232,22 @@ export function taskSnapshot(
     connect(n, numberOf(item.fields?.pr));
   }
   for (const item of all) {
-    if (
-      item.kind !== 'pr' ||
-      item.fields?.foreign_head ||
-      item.fields?.not_a_pr
-    )
-      continue;
+    if (item.kind !== 'pr' || excludedPull(item.fields)) continue;
+    if (item.state === 'landed') {
+      for (const key of [
+        ...list(item.fields?.closes),
+        ...list(item.fields?.fixedIssues),
+      ]) {
+        const n = numberOf(key);
+        const opened = subjects['issue:' + n]?.since;
+        if (
+          !opened ||
+          Date.parse(str(item.fields?.landed_at) ?? item.since ?? '') >=
+            Date.parse(opened)
+        )
+          landed.add(n);
+      }
+    }
     for (const n of issueNumbers(item.fields ?? {}))
       connect(n, numberOf(item.id));
     for (const ref of list(item.fields?.refs))
@@ -215,6 +260,7 @@ export function taskSnapshot(
     const claimant = str(item.fields?.claimed_by);
     if (
       item.kind !== 'issue' ||
+      item.state === 'closed' ||
       !claimant ||
       !(Date.parse(String(item.fields?.claim_until)) > now)
     )
@@ -224,12 +270,7 @@ export function taskSnapshot(
     claims.set(prefix, [...(claims.get(prefix) ?? []), Number(item.id)]);
   }
   for (const item of all) {
-    if (
-      item.kind !== 'pr' ||
-      item.fields?.foreign_head ||
-      item.fields?.not_a_pr
-    )
-      continue;
+    if (item.kind !== 'pr' || excludedPull(item.fields)) continue;
     const owner = str(item.fields?.owner);
     const matches = owner && claims.get(owner.slice(0, 8));
     if (
@@ -255,7 +296,10 @@ export function taskSnapshot(
   for (const item of all)
     if (
       item.kind === 'issue' &&
-      (item.fields?.backlog || item.fields?.plan_id || item.fields?.claimed_by)
+      (item.fields?.goal ||
+        item.fields?.backlog ||
+        item.fields?.plan_id ||
+        item.fields?.claimed_by)
     )
       ids.add(Number(item.id));
   for (const n of ids) {
@@ -271,7 +315,11 @@ export function taskSnapshot(
     );
     const prs = pulls
       .flatMap((link) => subjects[link.subject] ?? [])
-      .sort((a, b) => (b.updated ?? '').localeCompare(a.updated ?? ''));
+      .sort(
+        (a, b) =>
+          (Date.parse(b.updated ?? '') || 0) -
+          (Date.parse(a.updated ?? '') || 0),
+      );
     const claim =
       issue.state !== 'closed' && Date.parse(String(f.claim_until)) > now
         ? str(f.claimed_by)
@@ -298,7 +346,7 @@ export function taskSnapshot(
     rows.push({
       ...taskLink(project, repository, 'issue', n),
       title: issue.title ?? plan?.title ?? 'Issue ' + n,
-      ...position(issue, plan, prs, claim, subjects),
+      ...position(issue, plan, prs, claim, subjects, landed),
       role: role ?? agent?.role ?? str(f.task_role),
       session: agent?.id,
       model: agent?.model ?? undefined,

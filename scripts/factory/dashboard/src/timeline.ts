@@ -13,7 +13,7 @@ import { createInterface } from 'node:readline';
 import { trainName } from '../../train-name.ts';
 import { isEvent } from './log.ts';
 import type { FactoryEvent, FactoryState } from './types.ts';
-import { issueNumbers, taskLink } from './tasks.ts';
+import { excludedPull, issueNumbers, taskLink } from './tasks.ts';
 import type {
   IssueCard,
   IssueHistory,
@@ -409,6 +409,9 @@ export async function readIssueHistory(
     gap: false,
   };
   const linked = new Set(row.pulls.map((p) => p.n));
+  // Log records are deltas. Once excluded, even later unmarked notes and
+  // links on this number must stay out of the response.
+  const excluded = new Set<number>();
   const events = new Map<number, FactoryEvent[]>();
   const trains: FactoryEvent[] = [];
   let seen = false;
@@ -423,12 +426,18 @@ export async function readIssueHistory(
         const key = /"subject"\s*:\s*"(issue:\d+|pr:\d+|train:[^"]+)"/.exec(
           line,
         )?.[1];
-        if (!key) continue;
+        if (!key) {
+          if (line.includes(subject)) history.gap = true;
+          continue;
+        }
         const number = prNumber(key);
         if (discover) {
           if (
             key !== subject &&
-            (!number || linked.has(number) || !line.includes(String(n)))
+            (!number ||
+              (!line.includes('foreign_head') &&
+                !line.includes('not_a_pr') &&
+                (linked.has(number) || !line.includes(String(n)))))
           )
             continue;
         } else if (
@@ -443,10 +452,18 @@ export async function readIssueHistory(
           history.gap = true;
           continue;
         }
-        if (!event) continue;
+        if (!event) {
+          history.gap = true;
+          continue;
+        }
         const pr = prNumber(event.subject);
         if (pr) {
-          if (event.fields?.foreign_head || event.fields?.not_a_pr) continue;
+          if (
+            excludedPull(event.fields) ||
+            excludedPull(state?.subjects?.['pr:' + pr]?.fields)
+          )
+            excluded.add(pr);
+          if (excluded.has(pr)) continue;
           if (discover) {
             if (issueNumbers(event.fields ?? {}).includes(n)) linked.add(pr);
           } else if (linked.has(pr)) {
@@ -497,12 +514,25 @@ export async function readIssueHistory(
         title: stateWord(issue.state ?? 'open'),
       });
   }
+  history.pulls = history.pulls.filter(
+    (p) =>
+      !excluded.has(p.n) && !excludedPull(state?.subjects?.[p.subject]?.fields),
+  );
   for (const id of linked) {
+    if (excluded.has(id) || excludedPull(state?.subjects?.['pr:' + id]?.fields))
+      continue;
     const link = taskLink(project, repository, 'pr', id);
     if (!row.pulls.some((p) => p.n === id)) history.pulls.push(link);
     const pr = events.get(id) ?? [];
     if (!pr.length) history.gap = true;
-    const carried = new Set(pr.map((event) => String(event.fields?.train)));
+    const carried = new Set(
+      pr.flatMap((event) => {
+        const id = event.fields?.train;
+        return typeof id === 'string' || typeof id === 'number'
+          ? [String(id)]
+          : [];
+      }),
+    );
     const timeline = buildTimeline(
       id,
       {

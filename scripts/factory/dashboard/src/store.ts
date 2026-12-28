@@ -111,7 +111,16 @@ export class Store {
   accept(update: Pick<Store, 'snapshot' | 'model' | 'views'>) {
     this.snapshot = update.snapshot;
     this.model = update.model;
+    const last = this.views?.tasks;
     this.views = update.views;
+    if (
+      update.snapshot.status !== 'ok' &&
+      last &&
+      !this.views?.tasks &&
+      this.views
+    ) {
+      this.views = { ...this.views, tasks: { ...last, stale: true } };
+    }
     this.viewsJson = '';
     this.version += 1;
   }
@@ -272,6 +281,8 @@ export class Store {
             new Date(clock.now),
             MAX_DAYS,
             repository,
+            [],
+            true,
           ).tasks;
         } catch {
           this.costs = [];

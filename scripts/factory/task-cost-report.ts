@@ -410,6 +410,7 @@ function taskRow(
 /** Each task that finished in the `days` before `now`, most known dollars first. */
 export function taskCosts(inputs: {
   repository?: string;
+  currentOnly?: boolean;
   book: Pick<CostBook, 'finished'>;
   reviews: readonly ReviewRequest[];
   state: FactoryState;
@@ -439,6 +440,7 @@ export function taskCosts(inputs: {
           subjects: old ? latest.subjects : state.subjects,
         },
       });
+    if (inputs.currentOnly) return partition(false);
     const before = partition(true);
     const after = partition(false);
     return {
@@ -709,6 +711,7 @@ export function readTaskRows(
   days: number,
   repository: string,
   problems: string[] = [],
+  currentOnly = false,
 ) {
   const book = readTaskCosts(paths.root, (line) =>
     problems.push(
@@ -732,5 +735,14 @@ export function readTaskRows(
   const reviews = readAllReviews(paths, {
     since: new Date(since - DAY_MS),
   });
-  return taskCosts({ book, reviews, state, claims, now, days, repository });
+  return taskCosts({
+    book,
+    reviews,
+    state,
+    claims,
+    now,
+    days,
+    repository,
+    currentOnly,
+  });
 }

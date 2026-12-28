@@ -194,6 +194,10 @@ describe('the page of an installation with several projects', () => {
     }
     expect((await call(local, path + 'absent')).status).toBe(404);
     expect(
+      (await call(local, '/api/issue?project=shop&subject=issue:98765432'))
+        .status,
+    ).toBe(404);
+    expect(
       (await call(local, '/api/issue?project=shop&subject=pr:17')).status,
     ).toBe(400);
   });
@@ -403,6 +407,16 @@ describe('the page of an installation with several projects', () => {
 });
 
 describe('a single project', () => {
+  test('a named single project refuses another project on an issue read', async () => {
+    const shop = project('shop', 'tonight');
+    const { local } = await serve([shop.entry]);
+    expect(
+      (await call(local, '/api/issue?project=absent&subject=issue:1')).status,
+    ).toBe(404);
+    expect(
+      (await call(local, '/api/issue?project=absent&subject=bad')).status,
+    ).toBe(404);
+  });
   test('has no switcher and no project on its page, and ignores ?project=', async () => {
     const one = project('', 'tonight');
     const { local } = await serve([one.entry]);
