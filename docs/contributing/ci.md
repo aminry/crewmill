@@ -161,8 +161,10 @@ Each row names the head, context, private log, start and end in UTC, one-minute 
 The sampler matches stretches of at least ten seconds to individual test clocks from the reporter, including failed tests, and includes the part of each sampling interval inside a test.
 Suite pace supplies the reading when no test spans a full window, when an older reporter omits start times or when the process fails without a timed failure covering a full window.
 The host record gives the stretch endpoints in epoch milliseconds and sample count.
-Every three seconds the sampler also starts `true` and `git --version`, skipping a command while its previous child is still running.
+Separate processes with independent three-second timers start `true` and `git --version`, skipping a command while its previous child is still running.
 Under `processStarts` the run records each command's longest successful spawn-to-exit time (`ms`) and start (`at`, epoch milliseconds), or null without a completed reading.
+The longest timed-out or still pending launch per command appears separately in `unfinishedStarts` as a lower bound in the same units.
+A failed command contributes no successful reading.
 These timings include scheduling and program startup and help compare a slow test with swap and disk activity.
 It summarizes pressure and I/O across testing and separately for sampling intervals overlapping the slowest stretch.
 On macOS it records bytes swapped in and out and the highest interval mean disk service time in milliseconds from block storage counters.
