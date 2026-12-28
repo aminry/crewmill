@@ -1805,7 +1805,17 @@ export function currentDraftNotice(
   run: Runner,
   pull: { number: number; headRefOid: string; headRefName: string },
   settings: CheckRequestSettings | null = CHECK_REQUEST,
-): Notice | null {
+):
+  | (Notice &
+      (
+        | {
+            source: 'workflow';
+            workflow: Pick<WorkflowRun, 'id' | 'conclusion'>;
+            complete: boolean;
+          }
+        | { source: 'checks'; complete: true }
+      ))
+  | null {
   const config = ownChecks();
   try {
     const api: Api = (path) =>
@@ -1829,7 +1839,18 @@ export function currentDraftNotice(
           undefined,
           requested && { ...requested, unrequested: new Set() },
         );
-    return notice;
+    if (!notice) return null;
+    if (read.checks) return { ...notice, source: 'checks', complete: true };
+    const workflow = read.runs.runs.find(
+      (one) => one.id === notice.runId && one.run_attempt === notice.attempt,
+    );
+    if (!workflow) return null;
+    return {
+      ...notice,
+      source: 'workflow',
+      complete: read.runs.complete,
+      workflow,
+    };
   } catch {
     return null;
   }

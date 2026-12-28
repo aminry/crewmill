@@ -86,7 +86,6 @@ import { priorityPull } from './priority-labels.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import {
   CHECK_REQUEST,
-  FACTORY,
   isLandingBase,
   pairedRole,
   PRODUCT,
@@ -1357,6 +1356,30 @@ function pass(deps: MoverDeps): string[] {
       const ownerLive =
         owner !== undefined &&
         listed.some(({ id, status }) => id === owner && !sessionGone(status));
+      const failure = cause === 'draft-red' || cause === 'dequeue';
+      // Recovery is committed under the event lock before the mover saves the
+      // result. Settle the receipt while it is visible, before adoption can
+      // clear pr_recovery. A red queue report may have won the same race.
+      const receipt = pullRecovery(subject);
+      if (
+        failure &&
+        receipt &&
+        !mine('handoff').some((one) => one.result === 'done')
+      ) {
+        const attempt = mine('handoff').at(-1);
+        if (attempt && attempt.owner === receipt.owner) {
+          attempt.result = 'done';
+          save();
+        } else {
+          remember({
+            kind: 'handoff',
+            cause,
+            at,
+            ...(receipt.owner ? { owner: receipt.owner } : {}),
+            result: 'done',
+          });
+        }
+      }
       const handed = mine('handoff')
         .filter(({ result }) => result === 'done')
         .at(-1);
@@ -1365,13 +1388,16 @@ function pass(deps: MoverDeps): string[] {
         if (now - Date.parse(handed.at) >= limit) toLead('not-taken');
         return;
       }
-      if (cause === 'draft-red' || cause === 'dequeue') {
+      if (failure) {
         // Never transfer this head a second time, even after adoption.
         if (
           record.actions.some(
-            (action) => action.kind === 'handoff' && action.result === 'done',
+            (action) =>
+              action.kind === 'handoff' &&
+              (action.result === 'done' ||
+                (action.result === undefined && action.owner !== owner)),
           ) ||
-          pullRecovery(subject)
+          receipt
         )
           return;
         const session = listed.find(({ id }) => id === owner);
@@ -1496,10 +1522,7 @@ function pass(deps: MoverDeps): string[] {
             number: pr,
             head,
             notice: fix.notice,
-            ...(cause === 'dequeue' && !from ? { handoff: true as const } : {}),
-            ...(cause === 'dequeue' && PRODUCT_REPO === FACTORY.repo
-              ? { factoryAdmission: true as const }
-              : {}),
+            ...(cause === 'dequeue' ? { moverDequeue: true as const } : {}),
             ...(from
               ? { handoff: true as const, takeover: { owner: from } }
               : {}),
@@ -1648,7 +1671,8 @@ function pass(deps: MoverDeps): string[] {
         return {
           cause: failure,
           start:
-            record.ownerSince && record.ownerSince > record.since
+            record.ownerSince &&
+            Date.parse(record.ownerSince) > Date.parse(record.since)
               ? record.ownerSince
               : record.since,
           wait: (limit) => limit,

@@ -1,13 +1,17 @@
-import { admittedDrop } from './factory-merge.ts';
 import { readHealth } from './main-health-state.ts';
 import { classify } from './main-revert.ts';
-import { latestEntry } from './mergify-left.ts';
-import { issueComments } from './mergify-landed.ts';
 import { currentDraftNotice } from './pr-check-notices.ts';
-import { verifiedProductDequeue } from './pr-recovery.ts';
+import { moverDrop } from './pr-recovery.ts';
 import { readOwnerPull, readOwnerMarkers } from './pr-owner-markers.ts';
 import { isHeldPull } from './task-idle.ts';
-import { PRODUCT } from './project.ts';
+import { builderBranch } from './claims.ts';
+import { BUILDER_SEATS } from './builders.ts';
+import {
+  PRODUCT,
+  PROJECT,
+  pullOfProject,
+  sharedRepository,
+} from './project.ts';
 import { json, type Runner } from './runner.ts';
 import type { Paths } from './log.ts';
 
@@ -32,6 +36,8 @@ export function needsFix(
       pull.number !== number ||
       pull.state !== 'open' ||
       pull.head?.sha !== head ||
+      !builderBranch(branch) ||
+      !pullOfProject(pull.body ?? '', PROJECT.team, sharedRepository()) ||
       pull.head.ref !== branch ||
       pull.head.repo?.full_name !== PRODUCT.repo ||
       pull.base?.ref !== PRODUCT.base ||
@@ -42,7 +48,13 @@ export function needsFix(
     )
       return false;
     const markers = readOwnerMarkers(pull.body ?? '');
-    if (markers.malformed || markers.owner !== owner) return false;
+    if (
+      markers.malformed ||
+      markers.owner !== owner ||
+      (markers.role !== undefined &&
+        !BUILDER_SEATS.some((seat) => seat.role === markers.role))
+    )
+      return false;
     if (cause === 'draft-red') {
       const notice = currentDraftNotice(run, {
         number,
@@ -50,7 +62,7 @@ export function needsFix(
         headRefName: branch,
       });
       if (
-        !notice ||
+        !notice?.complete ||
         notice.result !== 'red' ||
         notice.early ||
         notice.pendingRun ||
@@ -59,38 +71,42 @@ export function needsFix(
         !notice.runId
       )
         return false;
+      // A required check ID belongs to the Checks API, never to Actions.
+      // Follow only a GitHub Actions job link from the check on this head.
+      const workflow =
+        notice.source === 'checks'
+          ? workflowOfCheck(read, notice.runId, head)
+          : notice.workflow;
+      if (
+        !workflow ||
+        workflow.conclusion !== 'failure' ||
+        !Number.isSafeInteger(workflow.id) ||
+        workflow.id <= 0
+      )
+        return false;
       return (
         classify(read, run, {
-          databaseId: notice.runId,
-          conclusion: 'failure',
+          databaseId: workflow.id,
+          conclusion: workflow.conclusion,
         }) === 'regression'
       );
     }
 
     if (!pull.labels.some((label) => label.name === 'dequeued')) return false;
-    const admission = admittedDrop(paths, number, head);
-    const comments = issueComments(run, number);
-    if (!comments) return false;
-    const entry = latestEntry(comments);
-    const target = {
-      repo: PRODUCT.repo,
-      number,
-      head,
-      notice: { kind: 'dequeue' as const },
-      handoff: true as const,
-    };
-    if (
-      !admission &&
-      !verifiedProductDequeue(paths, run, target, now, comments)
-    )
-      return false;
-    if (entry && entry.state !== 'dequeued') return false;
-    const reason = admission?.reason ?? entry?.dequeue_reason?.code;
-    if (typeof reason !== 'string') return false;
-    const left = Date.parse(admission?.at ?? entry?.left_at ?? '');
-    if (!Number.isFinite(left) || left > now.getTime()) return false;
-    // The queue report can precede the bot's drop. Ignore older entries.
-    const since = Date.parse(entry?.queued_at ?? '') || left;
+    const proof = moverDrop(
+      paths,
+      run,
+      {
+        repo: PRODUCT.repo,
+        number,
+        head,
+        notice: { kind: 'dequeue' },
+        moverDequeue: true,
+      },
+      now,
+    );
+    if (!proof || typeof proof.reason !== 'string') return false;
+    const { comments, reason, since } = proof;
     if (
       comments.some(
         ({ body, at, author }) =>
@@ -103,13 +119,13 @@ export function needsFix(
     )
       return false;
     if (
-      /flak(?:e|y)|base (?:branch )?(?:is )?red|fail(?:ure|ed) on (?:the )?base/i.test(
+      /flak(?:e|y)|base (?:branch )?(?:is )?red|(?:fail(?:ure|ed)|failed checks) on (?:the )?base/i.test(
         reason,
       )
     )
       return false;
     if (
-      !/checks?[ _-]failed|conflict (?:with|against)|CONFLICT_WITH_BASE_BRANCH/i.test(
+      !/failed checks|merge conflict|BATCH_MAX_FAILURE_RESOLUTION_ATTEMPTS|checks?[ _-]failed|conflict (?:with|against)|CONFLICT_WITH_BASE_BRANCH/i.test(
         reason,
       )
     )
@@ -125,4 +141,45 @@ export function needsFix(
   } catch {
     return false;
   }
+}
+
+/** Resolve the workflow for an Actions check without trusting a suggested API path. */
+function workflowOfCheck(
+  read: <T>(path: string) => T,
+  id: number,
+  head: string,
+) {
+  if (!Number.isSafeInteger(id) || id <= 0) return;
+  const check = read<{
+    id: number;
+    head_sha: string;
+    status: string;
+    conclusion: string;
+    app?: { slug: string };
+    details_url?: string;
+  }>(`check-runs/${id}`);
+  if (
+    check.id !== id ||
+    check.head_sha !== head ||
+    check.app?.slug !== 'github-actions' ||
+    check.status !== 'completed' ||
+    check.conclusion !== 'failure'
+  )
+    return;
+  const url = new URL(check.details_url ?? '');
+  const path = url.pathname.match(
+    /^\/([^/]+\/[^/]+)\/actions\/runs\/([1-9]\d*)\/job\/[1-9]\d*$/,
+  );
+  if (url.origin !== 'https://github.com' || !path || path[1] !== PRODUCT.repo)
+    return;
+  const runId = Number(path[2]);
+  if (!Number.isSafeInteger(runId)) return;
+  const run = read<{
+    id: number;
+    head_sha: string;
+    status: string;
+    conclusion: string;
+  }>(`actions/runs/${runId}`);
+  if (run.id === runId && run.head_sha === head && run.status === 'completed')
+    return run;
 }

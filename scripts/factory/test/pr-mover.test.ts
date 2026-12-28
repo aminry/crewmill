@@ -829,6 +829,62 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
         });
       });
 
+      test.each([false, true])(
+        'adoption cannot transfer this head twice (crash %s)',
+        (crash) => {
+          const { t, r } = failed();
+          t.pass();
+          clock += wait;
+          t.pass();
+          clock += wait;
+          t.pass();
+          expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+          if (crash) {
+            const file = readMoverFile(paths).file;
+            delete file.prs['5']!.actions.at(-1)!.result;
+            writeFileSync(
+              join(paths.root, 'pr-mover.json'),
+              JSON.stringify(file),
+            );
+            recordEvent(paths, () => ({
+              by: 'collector:recycle',
+              op: 'set',
+              subject: 'pr:5',
+              fields: {
+                pr_recovery: {
+                  repo: PRODUCT_REPO,
+                  number: 5,
+                  head: HEAD,
+                  owner: OWNER,
+                  notice: { kind: cause },
+                  handoff: true,
+                  takeover: true,
+                },
+              },
+            }));
+            clock += ASK_RETRY_MS;
+            t.pass();
+            expect(record(5)!.actions.at(-1)).toMatchObject({
+              kind: 'handoff',
+              result: 'done',
+            });
+          }
+          recordEvent(paths, () => ({
+            by: 'collector:recycle',
+            op: 'set',
+            subject: 'pr:5',
+            fields: { pr_recovery: null, owner: SEAT },
+          }));
+          r.listing = [listed(SEAT, 'platform')];
+          t.pass();
+          clock += 2 * wait;
+          expect(t.pass().join()).not.toContain('pr-deadline');
+          clock += wait;
+          t.pass();
+          expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+        },
+      );
+
       test('a retry that fails on the same head needs its own warning', () => {
         const { t, r } = failed();
         t.pass();
@@ -847,6 +903,8 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
         const { t, r } = failed('gone');
         t.pass();
         expect(r.log).toEqual(['recover']);
+        expect(r.targets[0]?.handoff).toBeUndefined();
+        expect(r.targets[0]?.factoryAdmission).toBeUndefined();
         expect(r.targets[0]?.notice.kind).toBe(cause);
       });
 
