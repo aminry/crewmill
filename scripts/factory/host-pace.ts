@@ -5,6 +5,7 @@
 // CPU time it asked for, and a test whose children took a second each on a
 // quiet host ran past its 15 or 30 second bound (issue 148).
 //
+// Separate processes append child start and completion times to the same file.
 // `node host-pace.ts <file> <max ms> <parent pid>` appends a line to <file>
 // every 3 seconds: when it measured, and the wall and CPU time one slice of
 // busy work took. The slowdown is the one over the other: 1 on an idle core, 5
@@ -39,6 +40,8 @@ export interface PaceSample {
   wall: number;
   cpu: number;
   counters?: HostCounters;
+  starts?: Partial<Record<'true' | 'git', { at: number; ms: number }>>;
+  stalled?: Partial<Record<'true' | 'git', { at: number; ms: number }>>;
 }
 
 // Only numeric counters and the OS pressure level leave the sampler.
@@ -129,6 +132,11 @@ export function hostEvidence(
   return {
     platform: process.platform,
     samples: samples.length,
+    processStarts: {
+      true: samples[0]?.starts?.true ?? null,
+      git: samples[0]?.starts?.git ?? null,
+    },
+    unfinishedStarts: samples[0]?.stalled,
     from: stretch?.from,
     to: stretch?.to,
     ...summarizeCounters(samples),
@@ -212,9 +220,28 @@ export function measureSlice(now: () => number = Date.now): string {
 }
 
 /** The samples a sampler wrote; a line it was writing as it ended is left out. */
-export function parsePace(text: string): PaceSample[] {
+export function parsePace(text: string, stoppedAt = Date.now()): PaceSample[] {
   const samples: PaceSample[] = [];
+  const pending = new Map<'true' | 'git', number>();
+  const stalled: NonNullable<PaceSample['stalled']> = {};
+  const peaks: NonNullable<PaceSample['starts']> = {};
   for (const line of text.split('\n')) {
+    const start =
+      /^start (true|git) (\d+) (pending|failed|\d+\.\d+)( timeout)?$/.exec(
+        line,
+      );
+    if (start) {
+      const command = start[1] === 'git' ? 'git' : 'true';
+      const at = Number(start[2]);
+      if (start[3] === 'pending') pending.set(command, at);
+      else {
+        pending.delete(command);
+        const ms = Number(start[3]);
+        const readings = start[4] ? stalled : peaks;
+        if (ms > (readings[command]?.ms ?? -1)) readings[command] = { at, ms };
+      }
+      continue;
+    }
     // The CPU line is already durable if a probe hangs or the suite ends.
     const probe = /^counters (\d+) (\{.*\})$/.exec(line);
     if (probe) {
@@ -247,7 +274,15 @@ export function parsePace(text: string): PaceSample[] {
       cpu: Number(match[3]),
     });
   }
-  return samples.sort((a, b) => a.at - b.at);
+  for (const [command, at] of pending) {
+    const ms = Math.max(0, stoppedAt - at);
+    if (ms > (stalled[command]?.ms ?? -1)) stalled[command] = { at, ms };
+  }
+  samples.sort((a, b) => a.at - b.at);
+  if (samples.length && Object.keys(peaks).length) samples[0]!.starts = peaks;
+  if (samples.length && Object.keys(stalled).length)
+    samples[0]!.stalled = stalled;
+  return samples;
 }
 
 /**
@@ -365,10 +400,9 @@ export type StartPace = (file: string, maxMs: number) => StopPace;
 
 const SCRIPT = fileURLToPath(import.meta.url);
 
-export const startPace: StartPace = (file, maxMs) => {
-  let child: ReturnType<typeof spawn> | null = null;
+function launchSampler(file: string, maxMs: number, mode: string) {
   try {
-    child = spawn(
+    const child = spawn(
       process.execPath,
       [
         '--disable-warning=ExperimentalWarning',
@@ -377,18 +411,27 @@ export const startPace: StartPace = (file, maxMs) => {
         file,
         String(maxMs),
         String(process.pid),
+        mode,
       ],
       { stdio: 'ignore' },
     );
     // A sampler that cannot start leaves the run unmeasured, not failed.
     child.on('error', () => undefined);
+    return child;
   } catch {
-    child = null;
+    return null;
   }
+}
+
+export const startPace: StartPace = (file, maxMs) => {
+  const children = ['cpu', 'true', 'git'].map((mode) =>
+    launchSampler(file, maxMs, mode),
+  );
   return () => {
-    child?.kill();
+    const stoppedAt = Date.now();
+    for (const child of children) child?.kill();
     try {
-      return parsePace(readFileSync(file, 'utf8'));
+      return parsePace(readFileSync(file, 'utf8'), stoppedAt);
     } catch {
       return [];
     }
@@ -405,19 +448,62 @@ if (isEntryPoint(import.meta.url)) {
     );
     process.exit(2);
   }
-  const tick = () => {
-    // Orphaned or past its time: nothing reads it any more.
-    if (process.ppid !== parent || Date.now() > end) process.exit(0);
-    const slice = measureSlice();
-    appendFileSync(file, slice);
-    const began = performance.now();
-    const counters = hostCounters(process.platform, readCounter);
-    appendFileSync(
-      file,
-      'counters ' + slice.split(' ')[0] + ' ' + JSON.stringify(counters) + '\n',
-    );
-    const overhead = performance.now() - began;
-    setTimeout(tick, Math.max(0, PACE_INTERVAL_MS - overhead));
-  };
-  tick();
+  const command = process.argv[5];
+  if (command === 'true' || command === 'git') {
+    // A synchronous spawn stall must never delay a CPU tick or the other probe.
+    let child: ReturnType<typeof spawn> | undefined;
+    const stop = () => {
+      child?.kill('SIGKILL');
+      process.exit(0);
+    };
+    process.on('SIGTERM', stop);
+    const probe = () => {
+      if (process.ppid !== parent || Date.now() > end) stop();
+      if (child) return;
+      const at = Date.now();
+      appendFileSync(file, `start ${command} ${at} pending\n`);
+      const began = performance.now();
+      const finish = (result: string) => {
+        child = undefined;
+        appendFileSync(file, `start ${command} ${at} ${result}\n`);
+      };
+      try {
+        child = spawn(command, command === 'git' ? ['--version'] : [], {
+          stdio: 'ignore',
+          timeout: 30_000,
+          killSignal: 'SIGKILL',
+        });
+        child.once('error', () => finish('failed'));
+        child.once('exit', (code) => {
+          const ms = performance.now() - began;
+          if (child?.killed) finish(ms.toFixed(1) + ' timeout');
+          else finish(code === 0 ? ms.toFixed(1) : 'failed');
+        });
+      } catch {
+        finish('failed');
+      }
+    };
+    probe();
+    setInterval(probe, PACE_INTERVAL_MS);
+  } else {
+    const tick = () => {
+      // Orphaned or past its time: nothing reads it any more.
+      if (process.ppid !== parent || Date.now() > end) process.exit(0);
+      const slice = measureSlice();
+      appendFileSync(file, slice);
+      const began = performance.now();
+      const counters = hostCounters(process.platform, readCounter);
+      appendFileSync(
+        file,
+        'counters ' +
+          slice.split(' ')[0] +
+          ' ' +
+          JSON.stringify(counters) +
+          '\n',
+      );
+      const overhead = performance.now() - began;
+      setTimeout(tick, Math.max(0, PACE_INTERVAL_MS - overhead));
+    };
+    tick();
+  }
 }
