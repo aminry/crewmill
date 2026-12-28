@@ -65,6 +65,11 @@ The factory never imports project code.
 It runs the entrypoints the project declares in `ops`, from the reviewed project checkout, passes arguments and reads JSON back.
 The hook runner first checks that the checkout is on the reviewed history that supplied the declaration, that its tracked files are clean and that the entrypoint is a regular tracked file matching the reviewed revision.
 
+- `ops.runtimeSchedules` maps each expected runtime schedule ID or unique name to its interval in minutes.
+  For example, `runtimeSchedules: { checks: 120 }` under `ops` tells the lead when more than four hours have passed since the last run, even if the runtime marked it complete or dropped it.
+  Prefer a stable ID when names can repeat.
+  Remove the entry when you retire the schedule on purpose.
+  The default is an empty map.
 - `ops.scheduled`: hooks that run on the collect tick, the watch tick or a fixed interval.
   They report landings, host state, nightly dispatch, staging resets and the like.
   The factory validates what they return and owns event storage, issue closing and notice routing.

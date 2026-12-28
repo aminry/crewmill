@@ -2,6 +2,7 @@ import {
   chmodSync,
   mkdirSync,
   readdirSync,
+  rmSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -164,16 +165,23 @@ test('reports nonzero exits and monitors the watch separately', () => {
   expect(t.read(2, 'all')).toEqual([]);
 });
 
-test('an hourly job is stale after three intervals without output or a new run', () => {
+test('an hourly job is stale only past two intervals without output or a new run', () => {
   const t = setup();
   expect(t.read(0)).toEqual([]);
-  expect(t.read(179)).toEqual([]);
-  expect(t.read(180)).toEqual([`INCIDENT job-failing job:${cost} stale 180`]);
+  expect(t.read(120)).toEqual([]);
+  expect(t.read(120 + 1 / 60)).toEqual([
+    expect.stringContaining('stale 120 last run observed:'),
+  ]);
+  expect(t.read(121)).toEqual([
+    `INCIDENT job-failing job:${cost} stale 121 last run observed: 2026-12-10T12:00:00.000Z`,
+  ]);
   t.ran();
-  expect(t.read(181)).toEqual([]);
+  expect(t.read(122)).toEqual([]);
   t.wrote(300);
   expect(t.read(361)).toEqual([]);
-  expect(t.read(480)).toEqual([`INCIDENT job-failing job:${cost} stale 180`]);
+  expect(t.read(421)).toEqual([
+    `INCIDENT job-failing job:${cost} stale 121 last run observed: 2026-12-10T17:00:00.000Z`,
+  ]);
 });
 
 test('a quiet successful periodic job and a running service do not alert', () => {
@@ -204,7 +212,9 @@ test('a long quiet run completing successfully refreshes the idle job', () => {
   // launchd counts starts, so the counter need not change on exit.
   t.setCostPid(null);
   expect(t.read(17)).toEqual([]);
-  expect(t.read(27)).toEqual([`INCIDENT job-failing job:${cost} stale 10`]);
+  expect(t.read(27)).toEqual([
+    `INCIDENT job-failing job:${cost} stale 10 last run observed: 2026-12-10T12:17:00.000Z`,
+  ]);
 });
 
 test('a running periodic job reaches the ceiling even with fresh output', () => {
@@ -310,12 +320,22 @@ test('a live periodic run does not hide a previous failed exit', () => {
   expect(t.read(0)).toEqual([`INCIDENT job-failing job:${cost} exit 1`]);
 });
 
+test('a deliberately uninstalled job stays quiet past its deadline', () => {
+  const t = setup();
+  expect(t.read(0)).toEqual([]);
+  rmSync(join(t.root, 'Library', 'LaunchAgents', cost + '.plist'));
+  expect(t.read(121)).toEqual([]);
+});
+
 test('a periodic job that has never run still goes stale', () => {
   const t = setup();
   t.setRuns(0);
   t.setInterval('20');
   expect(t.read(0)).toEqual([]);
-  expect(t.read(10)).toEqual([`INCIDENT job-failing job:${cost} stale 10`]);
+  expect(t.read(3)).toEqual([]);
+  expect(t.read(10)).toEqual([
+    `INCIDENT job-failing job:${cost} stale 10 last run observed: never`,
+  ]);
 });
 
 test('a live KeepAlive PID supersedes its previous nonzero exit', () => {

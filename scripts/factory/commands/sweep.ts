@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import process from 'node:process';
+import { sweepReport } from '../sweep-report.ts';
 import type { SweepDeps } from '../sweep.ts';
 import { homedir } from 'node:os';
 import { commandPaths, type Command } from '../command-registry.ts';
@@ -81,6 +82,9 @@ export default {
     const installation = installationRoot();
     const registry = readRegistry(installation);
     const projects = registry ? registry.projects : [];
+    const report = sweepReport('scratch', (line) =>
+      process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+    );
     const deps: SweepDeps = {
       projects: projects.map((entry) => ({
         repo: entry.repo,
@@ -100,8 +104,7 @@ export default {
       cwd: realpathSync(process.cwd()),
       uid: process.getuid!(),
       lstat: (path) => lstatSync(path),
-      out: (line) =>
-        process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+      out: report.out,
     };
     // Read-only: the old agent folders in /private/tmp, for a person to decide on.
     if (rest[0] === 'legacy-list')
@@ -110,6 +113,8 @@ export default {
     if (legacyDelete)
       return legacyPass(deps, '/private/tmp') === 'refused' ? 1 : 0;
     const result = sweep(deps);
+    if (result === 'swept' || result === 'dry' || result === 'held')
+      report.finish(paths.root, scratch, new Date());
     return result === 'refused' ? 1 : 0;
   },
 } satisfies Command;
