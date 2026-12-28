@@ -10,6 +10,7 @@ import {
 import type { SubjectState } from '../fold.ts';
 import { factoryPaths } from '../log.ts';
 import { PRODUCT } from '../project.ts';
+import { checkNotice } from '../resets/watch.ts';
 import type { CheckRequestSettings } from '../project-types.ts';
 import type { Runner } from '../runner.ts';
 import { current, record } from '../state.ts';
@@ -997,4 +998,92 @@ test('a malformed job cannot supply a job path or annotation read', () => {
   expect(world.calls.flat().some((arg) => arg.includes('/annotations'))).toBe(
     false,
   );
+});
+
+const askedAt = '2026-12-23T08:00:00Z';
+const laterRun = (conclusion: string) => ({
+  ...suite('COMPLETED', conclusion),
+  databaseId: 11,
+  workflowRun: { ...suite('COMPLETED').workflowRun, databaseId: 43 },
+});
+
+test.each(['SKIPPED', 'SUCCESS'])(
+  'a later %s run cannot hide an active request or allow a label change',
+  (conclusion) => {
+    const active = suite('IN_PROGRESS');
+    const suites = {
+      nodes: [laterRun(conclusion), active],
+      pageInfo: { hasPreviousPage: false },
+    };
+    const facts = checkRequestFacts([], label, { askedAt, suites });
+    expect(facts).toEqual({ requestedChecks: 'pending' });
+    const subject = pull({
+      ...facts,
+      checks_requested_head: head,
+      checks_requested_at: askedAt,
+    });
+    const wait = checksWait(subject, at, label);
+    expect(wait).toBe('running');
+    expect(checkNotice(subject, at, wait)).toBeUndefined();
+    const world = fixture({ checkRuns: [] });
+    expect(world.ask()).toBe(1);
+    record(world.paths, () => ({
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:4601',
+      sha: head,
+      fields: { foreign_head: false, requestedChecks: 'absent' },
+    }));
+    world.state.labels = ['run-heavy'];
+    world.calls.length = 0;
+    world.state.suites = suites;
+    expect(world.ask()).toBe(1);
+    expect(world.err.at(-1)).toContain('/actions/runs/42');
+    expect(writes(world.calls)).toEqual([]);
+    world.state.suites = null;
+    expect(world.ask()).toBe(1);
+    expect(world.err.at(-1)).toContain('could not read');
+    expect(writes(world.calls)).toEqual([]);
+    active.status = 'COMPLETED';
+    active.conclusion = 'CANCELLED';
+    world.state.suites = suites;
+    expect(world.ask()).toBe(1);
+    expect(world.err.at(-1)).toContain('required checks missing');
+    expect(writes(world.calls).map((call) => call[3])).toEqual([
+      'DELETE',
+      'POST',
+    ]);
+  },
+);
+
+test.each(['CANCELLED', 'SKIPPED'])(
+  'a lone %s request is missing after grace',
+  (conclusion) => {
+    const suites = {
+      nodes: [suite('COMPLETED', conclusion)],
+      pageInfo: { hasPreviousPage: false },
+    };
+    const facts = checkRequestFacts([], label, { askedAt, suites });
+    expect(
+      checksWait(
+        pull({
+          ...facts,
+          checks_requested_head: head,
+          checks_requested_at: askedAt,
+        }),
+        at,
+        label,
+      ),
+    ).toBe('missing');
+  },
+);
+
+test('a skipped run preserves an earlier workflow failure', () => {
+  const suites = {
+    nodes: [suite('COMPLETED', 'FAILURE'), laterRun('SKIPPED')],
+    pageInfo: { hasPreviousPage: false },
+  };
+  expect(
+    checkRequestFacts([], label, { askedAt, suites }).requestedChecks,
+  ).toBe('failure');
 });

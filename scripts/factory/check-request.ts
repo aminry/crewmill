@@ -156,34 +156,32 @@ interface RequestEvidence {
   suites: RequestSuites | null;
 }
 
-// A label starts the draft workflow watched by pr-check-notices. A dispatch
-// names its own file. Look at suites as even the first job may be waiting.
-function requestState(
-  items: readonly CheckItem[] | null,
+const ACTIVE = new Set([
+  'QUEUED',
+  'IN_PROGRESS',
+  'WAITING',
+  'REQUESTED',
+  'PENDING',
+]);
+
+// A newer light run can supersede a cancellation, but cannot finish an
+// older request. Select the newest active run before judging finished ones.
+function requestRuns(
+  suites: RequestSuites | null,
   settings: CheckRequestSettings,
-  evidence?: RequestEvidence,
+  askedAt: string,
 ) {
-  const unknown = { requestedChecks: 'unknown' as const, missing: [] };
-  if (!items) return unknown;
-  const byName = (checks: readonly CheckItem[]) => ({
-    requestedChecks: requestedChecksOf(checks, settings),
-    missing: unconfirmedChecks(checks, settings),
-  });
-  if (!evidence) return byName(items);
-  const { suites, askedAt } = evidence;
   const since = Math.floor(Date.parse(askedAt) / 1000) * 1000;
-  if (!Array.isArray(suites?.nodes) || !Number.isFinite(since)) return unknown;
+  if (!suites || !Array.isArray(suites.nodes) || !Number.isFinite(since))
+    return null;
   const file =
     settings.kind === 'label' ? 'draft-checks.yml' : settings.workflow;
   const event =
     settings.kind === 'label' ? 'pull_request' : 'workflow_dispatch';
   let latest;
+  let active;
+  let activeId = 0;
   let runId = 0;
-  // A cheap check's name alone cannot identify the workflow when we have
-  // the suite listing. Only the matching suite can promise a later gate.
-  const byJob = byName(
-    items.map((item) => ({ ...item, runStatus: undefined })),
-  );
   let ambiguous = suites.pageInfo?.hasPreviousPage !== false;
   let unreadableRun = 0;
   for (const suite of suites.nodes) {
@@ -211,11 +209,52 @@ function requestState(
       unreadableRun = Math.max(unreadableRun, run.databaseId);
       continue;
     }
+    if (upper(suite.status) === 'COMPLETED') {
+      if (upper(suite.conclusion) === 'SKIPPED') continue;
+      if (!suite.conclusion) ambiguous = true;
+    } else if (ACTIVE.has(upper(suite.status))) {
+      if (run.databaseId > activeId) {
+        active = suite;
+        activeId = run.databaseId;
+      }
+    } else {
+      ambiguous = true;
+    }
     if (run.databaseId > runId) {
       latest = suite;
       runId = run.databaseId;
     }
   }
+  return {
+    latest: active ?? latest,
+    runId: activeId || runId,
+    ambiguous,
+    unreadableRun,
+  };
+}
+
+// A label starts the draft workflow watched by pr-check-notices. A dispatch
+// names its own file. Look at suites as even the first job may be waiting.
+function requestState(
+  items: readonly CheckItem[] | null,
+  settings: CheckRequestSettings,
+  evidence?: RequestEvidence,
+) {
+  const unknown = { requestedChecks: 'unknown' as const, missing: [] };
+  if (!items) return unknown;
+  const byName = (checks: readonly CheckItem[]) => ({
+    requestedChecks: requestedChecksOf(checks, settings),
+    missing: unconfirmedChecks(checks, settings),
+  });
+  if (!evidence) return byName(items);
+  const runs = requestRuns(evidence.suites, settings, evidence.askedAt);
+  if (!runs) return unknown;
+  // A cheap check's name alone cannot identify the workflow when we have
+  // the suite listing. Only the matching suite can promise a later gate.
+  const byJob = byName(
+    items.map((item) => ({ ...item, runStatus: undefined })),
+  );
+  const { latest, runId, ambiguous, unreadableRun } = runs;
   if (!latest)
     return (ambiguous || unreadableRun) && byJob.missing.length
       ? unknown
@@ -231,11 +270,7 @@ function requestState(
     !Number.isSafeInteger(latest.databaseId)
   )
     return unknown;
-  if (
-    ['QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'PENDING'].includes(
-      upper(latest.status),
-    )
-  )
+  if (ACTIVE.has(upper(latest.status)))
     return { requestedChecks: 'pending' as const, missing: [], runId };
   if (
     upper(latest.status) !== 'COMPLETED' ||
@@ -405,35 +440,51 @@ export function requestChecks(options: RequestChecksOptions): number {
   const at = options.now();
   const result = recordBatch(
     options.paths,
-    (state) =>
-      // A head asked once is asked again only when a check never ran on it.
-      state.subjects[subject]?.fields.checks_requested_head === head &&
-      !(
-        state.subjects[subject]?.sha === head &&
-        checksWait(state.subjects[subject]!, at.getTime(), settings) ===
-          'missing'
-      )
-        ? { refuse: `checks are already requested for head ${head}` }
-        : {
-            drafts: [
-              {
-                by: options.by,
-                op: 'set',
-                subject,
-                fields: {
-                  checks_requested_head: head,
-                  checks_requested_at: at.toISOString(),
-                },
-              },
-            ],
-            beforeWrite: () =>
-              askChecks(run, settings, {
-                number: pr,
-                head,
-                branch: pull.head.ref,
-                labels: pull.labels,
-              }),
+    (state) => {
+      const prior = state.subjects[subject];
+      if (prior?.fields.checks_requested_head === head) {
+        if (
+          prior.sha !== head ||
+          checksWait(prior, at.getTime(), settings) !== 'missing'
+        )
+          return { refuse: `checks are already requested for head ${head}` };
+        // The fold can lag a running workflow. Recheck under the same lock
+        // as the write, before toggling a label can cancel that workflow.
+        const runs = requestRuns(
+          readSuites(run, repo, head),
+          settings,
+          String(prior.fields.checks_requested_at),
+        );
+        if (runs?.latest && ACTIVE.has(upper(runs.latest.status)))
+          return {
+            refuse: `checks are still running on head ${head}: https://github.com/${repo}/actions/runs/${runs.runId}`,
+          };
+        if (!runs || runs.ambiguous || runs.unreadableRun)
+          return {
+            refuse: `could not read the workflow runs for head ${head}`,
+          };
+      }
+      return {
+        drafts: [
+          {
+            by: options.by,
+            op: 'set',
+            subject,
+            fields: {
+              checks_requested_head: head,
+              checks_requested_at: at.toISOString(),
+            },
           },
+        ],
+        beforeWrite: () =>
+          askChecks(run, settings, {
+            number: pr,
+            head,
+            branch: pull.head.ref,
+            labels: pull.labels,
+          }),
+      };
+    },
     { now: () => at },
   );
   if (!result.written) return refuse(result.reason);
