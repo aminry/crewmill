@@ -36,6 +36,7 @@ export const MAX_CHALLENGES = 20;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 export interface AnswersOptions {
+  currentGoal?: (slug: string, question: string) => boolean;
   paths: Paths;
   /** Configured tailnet HTTPS origin, e.g. `https://mac.example.ts.net:8445`. */
   origin: string;
@@ -108,7 +109,9 @@ export class Answers implements AnswerRoutes {
   readonly recordRefusal: AnswerRoutes['recordRefusal'];
   private readonly challenges = new Map<string, PendingChallenge>();
 
+  private readonly currentGoal: AnswersOptions['currentGoal'];
   constructor(options: AnswersOptions) {
+    this.currentGoal = options.currentGoal;
     const parsed = parseHttpsOrigin(options.origin);
     if (!parsed)
       throw new Error(
@@ -338,6 +341,14 @@ export class Answers implements AnswerRoutes {
         'Owner passkeys could not be verified from origin/main.',
       );
 
+    if (
+      /^goal-\d+-[a-f0-9]{12}$/.test(ask) &&
+      !this.currentGoal?.(ask, pending.payload.question)
+    )
+      return fail(
+        409,
+        'Design changed or unavailable. Reload the goal and review its head.',
+      );
     let refusalStatus = 403;
     let verifiedDevice = '';
     let resolved: SubjectState | undefined;

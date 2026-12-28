@@ -1,12 +1,10 @@
+import { projectGoals } from './project-goals.ts';
 /** Run the chat page's reads and sends under one project's reviewed configuration. */
 import { Chat } from './src/chat.ts';
 import type { ChatReply, ChatRequest } from './src/project-chat.ts';
 import { factoryPaths } from '../log.ts';
-import { goals, type GoalQuery, type GoalDeps } from './src/goals.ts';
-import { taskStore } from '../task-store/index.ts';
-import { current } from '../state.ts';
-import { medianCost, readTaskCosts } from '../task-runner.ts';
-import { PROJECT_CONFIG, PRODUCT_REPO } from '../project.ts';
+import { goals, type GoalQuery } from './src/goals.ts';
+import { PRODUCT_REPO } from '../project.ts';
 import { projectStillEnabled } from './project-enabled.ts';
 import { realRunner } from '../runner.ts';
 
@@ -18,17 +16,8 @@ if (!process.send || !installation || repository !== PRODUCT_REPO.toLowerCase())
   );
 
 const paths = factoryPaths();
-const projectGoals: GoalDeps = {
-  run: realRunner,
-  store: taskStore(realRunner, { repo: PRODUCT_REPO }),
-  roles: [...new Set(PROJECT_CONFIG.builderSeats.map((seat) => seat.label))],
-  get median() {
-    return medianCost(readTaskCosts(paths.root));
-  },
-  askState: (slug) => current(paths).subjects['ask:' + slug]?.state ?? null,
-};
 const chat = new Chat({
-  goals: projectGoals,
+  goals: projectGoals(paths),
   paths,
   env: process.env,
   run: realRunner,
@@ -41,7 +30,7 @@ process.on('message', ({ id, operation, body }: ChatRequest) => {
   try {
     if (projectStillEnabled(installation, repository, paths)) {
       if (operation === 'goals')
-        reply.result = goals(projectGoals, body as GoalQuery);
+        reply.result = goals(projectGoals(paths), body as GoalQuery);
       if (operation === 'view') {
         const { role, session } = body as { role: string; session?: string };
         reply.result = chat.view(role, session);

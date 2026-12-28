@@ -411,6 +411,110 @@ async function variantPages(name: string) {
                 (details as HTMLDetailsElement).open = true;
             });
           }
+
+          if (route === 'plan' && name === 'tonight') {
+            const tasks = [
+              {
+                key: 'start',
+                title: 'Read the goal',
+                acceptance: ['Ready'],
+                role: 'backend',
+                size: 'S',
+                depends: [],
+              },
+              {
+                key: 'finish',
+                title: 'Finish the work',
+                acceptance: ['Verified'],
+                role: 'backend',
+                size: 'M',
+                depends: ['start'],
+              },
+            ];
+            let head = 'a'.repeat(40);
+            const goal = { id: '41', title: 'Plan a change', state: 'open' };
+            await page.route('**/api/goals*', (route) => {
+              const detail = new URL(route.request().url()).searchParams.has(
+                'goal',
+              );
+              return route.fulfill({
+                json: detail
+                  ? {
+                      goal,
+                      repo: 'example/repo',
+                      roles: ['backend'],
+                      checkedAt: new Date().toISOString(),
+                      choices: [7],
+                      pull: 7,
+                      design: {
+                        head,
+                        problems: [],
+                        check: { tasks, errors: [] },
+                      },
+                      ask: {
+                        slug: 'goal-41-' + head.slice(0, 12),
+                        state: null,
+                      },
+                      issues: [{ id: '52', key: 'start', state: 'open' }],
+                    }
+                  : { goals: [goal] },
+              });
+            });
+            await page.locator('a[href="#plan/goals"]').first().click();
+            await page.locator('.goal-row').focus();
+            await page.keyboard.press('Enter');
+            const nodes = page.locator('.goal-node > button:first-child');
+            await nodes.nth(1).waitFor({ timeout: 4000 });
+            for (const mode of ['List', 'Graph']) {
+              await page
+                .getByRole('button', { name: mode, exact: true })
+                .click();
+              await nodes.first().focus();
+              await page.keyboard.press('Tab');
+              if (
+                !(await nodes
+                  .nth(1)
+                  .evaluate((el) => el === document.activeElement))
+              )
+                await nodes.nth(1).focus();
+              await page.keyboard.press('Enter');
+              const editor = page.locator('.goal-work aside');
+              await editor
+                .getByText('finish', { exact: true })
+                .first()
+                .waitFor({ timeout: 3000 });
+              if (await editor.locator('.goal-return').isVisible()) {
+                await editor.locator('.goal-return').focus();
+                await page.keyboard.press('Escape');
+                await editor
+                  .locator('.goal-return')
+                  .waitFor({ state: 'hidden', timeout: 3000 });
+              }
+              if (
+                !(await nodes.first().innerText()).includes('#52') ||
+                !(await nodes.nth(1).innerText()).includes('start') ||
+                !(await nodes.nth(1).innerText()).includes('Pending')
+              )
+                report('Goal graph differs from list ' + where());
+              for (const { kind, detail } of await layoutProblems(page, 'main'))
+                report(kind + ' goals ' + where() + detail);
+            }
+            head = 'b'.repeat(40);
+            await page
+              .locator('.goals-page')
+              .getByText('Refresh', { exact: true })
+              .click();
+            await page
+              .locator('.goals-page code')
+              .getByText(head)
+              .waitFor({ timeout: 5000 });
+            await page.locator('.goals-page button').first().click();
+            await page
+              .locator('a[href="#plan"]')
+              .filter({ hasText: 'Waves' })
+              .click();
+            await page.unroute('**/api/goals*');
+          }
           if (route === 'plan' && name === 'tonight') {
             const graph = page.locator('main .goal');
             if (

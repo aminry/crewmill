@@ -1,3 +1,4 @@
+import { currentGoalAsk } from '../src/goals.ts';
 // The dashboard's chat page over a standalone session's inbox and turns
 // (issue 262): a fixture installation with a seated lead in a real session
 // store, read and sent to through the dashboard's routes, with the owner's
@@ -852,9 +853,17 @@ test('the lead receives the signed revision at the checked head exactly once', (
     };
     return { ...request, nonce, assertion: makeAssertion(key, challenge) };
   };
+  const deps = { store, run, roles: ['backend'], askState: () => 'open' };
+  const slug = 'goal-41-' + original.slice(0, 12);
+  const question =
+    'Approve goal #41 "One page" as planned in pull request #7 at ' +
+    original.slice(0, 8) +
+    ', and file its 1 task?';
+  expect(currentGoalAsk(deps, slug, question)).toBe(true);
   const moved = sign();
   head = 'b'.repeat(40);
   expect(chat.submit(moved).status).toBe(409);
+  expect(currentGoalAsk(deps, slug, question)).toBe(false);
   expect(logged).toEqual([expect.stringContaining('/api/chat/send 409')]);
   expect(logged[0]).not.toContain(task.title);
   head = original;
