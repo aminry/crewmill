@@ -7,6 +7,7 @@
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { budgetRulings } from '../budget-rulings.ts';
 import * as exampleNotices from '../pr-check-notices.ts';
 import * as exampleProject from '../project.ts';
 import { GITHUB_ACTIONS_APP_ID } from '../project-file.ts';
@@ -65,7 +66,8 @@ function fixture(
   checkRequest: CheckRequestSettings | null = null,
 ) {
   const repo = project.PRODUCT.repo;
-  const stateFile = join(testTempDir('pr-check-own-'), 'notices.json');
+  const root = testTempDir('pr-check-own-');
+  const stateFile = join(root, 'notices.json');
   const told: string[] = [];
   const output: string[] = [];
   const github = {
@@ -169,6 +171,14 @@ function fixture(
   });
   const tick = () =>
     notices.prCheckNotices({
+      budgetRulings: () =>
+        budgetRulings({
+          run,
+          deliveries: stateFile,
+          stateFile: join(root, 'budget-rulings.json'),
+          now: new Date(),
+          out: (line) => output.push(line),
+        }),
       run,
       stateFile,
       owners: new Set([owner]),
@@ -196,6 +206,29 @@ describe("the example project's file, whose repository has no Draft workflow", (
   const subject = `${repo}#${number}`;
   const allGreen = (first = 100) =>
     checks.map((name, i) => checkRun(first + i, name));
+
+  test('only the watcher probes a missing workflow and rulings start when it appears', () => {
+    const { github, reads, tick, told, output } = fixture(
+      exampleNotices,
+      exampleProject,
+    );
+    github.checkRuns = allGreen();
+    const probes = () =>
+      reads.filter((path) =>
+        path.includes('/actions/workflows/draft-checks.yml/runs?'),
+      );
+    for (let pass = 1; pass <= 3; pass++) {
+      expect(tick()).toBe(true);
+      expect(probes()).toHaveLength(pass);
+      expect(output).toEqual([]);
+    }
+    expect(told).toHaveLength(1);
+    github.draftWorkflow = true;
+    expect(tick()).toBe(true);
+    expect(probes()).toHaveLength(5);
+    expect(probes().at(-1)).toContain(`event=pull_request&head_sha=${head}`);
+    expect(told).toHaveLength(1);
+  });
 
   test('the example requires more than one check and leaves the factory its own repository', () => {
     expect(checks.length).toBeGreaterThan(1);

@@ -281,6 +281,8 @@ interface Notice {
 }
 
 interface Deps {
+  /** Read green heads after delivery only if this pass found Draft checks. */
+  budgetRulings?: () => boolean;
   run: Runner;
   paths?: Paths;
   stateFile: string;
@@ -1292,6 +1294,7 @@ export function prCheckNotices(deps: Deps): boolean {
   };
   const settings =
     deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
+  let draftAvailable = false;
   for (const config of watchedRepositories()) {
     const api: Api = (path) =>
       json(read, 'gh', ['api', `repos/${config.repo}/${path}`]);
@@ -1515,6 +1518,10 @@ export function prCheckNotices(deps: Deps): boolean {
           // A conflict-only pass did not probe for a workflow. Its empty run
           // list says nothing about where this repository reads checks.
           if (!checksDone) inPlace = heads.checks ?? null;
+          // A cached green may come from required checks. Probe afresh each
+          // pass so adding the workflow enables rulings even on that head.
+          if (!checksDone && config.workflow === draftWorkflow && heads.runs)
+            draftAvailable = true;
           const told =
             checkReviews && previous === 'green' ? undefined : previous;
           const unrequested = new Set(check.unrequested);
@@ -1934,6 +1941,14 @@ export function prCheckNotices(deps: Deps): boolean {
     deps.out(
       `pr-check-notices: could not record the lead's notice of repeated failures: ${failureReason(error)}`,
     );
+  }
+  if (draftAvailable && deps.budgetRulings) {
+    try {
+      if (!deps.budgetRulings()) ok = false;
+    } catch {
+      deps.out('budget-rulings: the pass failed');
+      ok = false;
+    }
   }
   return ok;
 }

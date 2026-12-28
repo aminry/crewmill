@@ -216,6 +216,8 @@ A read that may pass later (any other failure) grants nothing, is logged once pe
 A fast-lane revert is never workflow-refreshed, and otherwise goes through the same gates as any pull request.
 A project's Pre-queue checks can also settle a budget question its standing rules already answer, and say so with one notice annotation per ruling, titled `budget-ruling`, whose message is `<rule> <budget> <figure> <limit>`.
 `<rule>` is `at-or-below-approved`, `churn-only` or `visual-cap-base-plus-own`, and each other token is at most 80 of `A-Za-z0-9:._/+%-`.
+The watcher reads budget rulings only after it successfully lists `draft-checks.yml` runs in the same pass.
+After a 404 the watcher uses required checks and probes again on the next pass.
 After `pr-check-notices` finds a head's Draft checks green, the same command copies each such line to the one open issue the pull request fixes or refers to (`Fixes:`, a closing keyword or `Refs: issue N`), or else to the pull request itself, once per pull request and line while it is open (`budget-rulings.json`, `budget-rulings.ts`).
 A line counts only from the successful `Pre-queue checks` job of the project's own `draft-checks.yml` run on that head, for a ready pull request whose head keeps the base's copy of that workflow, since the factory posts it under the owner's login.
 The lines are recorded before the post, so a killed pass never posts them twice.
