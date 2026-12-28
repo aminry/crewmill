@@ -82,6 +82,30 @@ It has seats `platform-a` and `platform-b` (rows `Platform A` and `Platform B`, 
 | `workKinds` | `flaky` and `bug` by their labels, anything else `feature`. |
 | `watch` | The factory's own routes and repeat intervals for its watch alerts. |
 
+### `scratchSweep`
+
+Omit this section to keep the standard scratch sweep rules.
+Declare only temporary folders whose loose files can all be discarded, including files beside nested Git checkouts.
+For example, with `task.prefix: shop`:
+
+```yaml
+scratchSweep:
+  patterns: ['shop-export-*', 'shop-preview-*']
+  minAgeHours: 72
+```
+
+Each pattern starts with the task prefix and a hyphen, then one or more lowercase letter or digit groups separated by hyphens, then `-*`.
+The star matches the rest of one direct child's name under `FACTORY_SCRATCH`.
+Factory names such as `review-*` and `contract-local-*` are reserved.
+Set `minAgeHours` to a whole number of at least 24.
+The newest change anywhere inside must be older than that limit.
+A pattern that overlaps another registered project's task prefix stops the sweep, even when that project is disabled.
+Every checkout in a matching folder must belong to the declaring repository.
+The sweep remembers the repositories that declared rules on the last successful read.
+If settings become unreadable for one of them, or another enabled project currently declares rules while a sibling cannot be checked, the sweep stops and logs the reason.
+When a longer minimum age makes an unchanged folder too young, it waits for a fresh listing after that age.
+The sweep still lists first, waits at least a day and checks for activity and unsaved Git work again before deletion.
+
 ### `product`
 
 | Field | Default |
@@ -169,6 +193,7 @@ A seat's `row` defaults to the role's words capitalized (`platform-a`: `Platform
 | `review.roles` | G5 as `reviewer` with the header `### G5 review of #{number} at {head}`, and G6 as `security` with the header `g6-{verdict} {head}` and the verdicts `approved`, `changes` and `withdrawn`. |
 | `review.exempt` | Documentation as the `solo` preset counts it: `docs/` and Markdown, but agent configuration. |
 | `review.scriptReadMarkdown` | `AGENTS.md`, `CLAUDE.md`, `task.rules` and `task.areas`, which every session loads as its rules. |
+| `review.largePullRequest` | Off. Set `lines` to a positive integer and optionally list files or directories under `exclude`. |
 | `review.sessions` | 6 review sessions per role. |
 | `review.policy` | The preset's (see [Presets](#presets)); none for `custom`. |
 
@@ -219,6 +244,7 @@ The project is then its own factory repository, as this one is: its seats open t
 | `task.maxSecondSessions` | Every seat may run a second session. |
 | `task.modelRoutes` | Each role's reviewed default route. |
 | `task.bundleChangedLines` | `600` |
+| `task.maxResumes` | `2` (0 to 5). |
 | `task.verificationIssue` | None. |
 | `task.capabilities` | None. |
 | `task.waveOrder` | None: no wave goes first. |

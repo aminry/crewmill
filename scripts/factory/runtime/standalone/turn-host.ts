@@ -149,6 +149,7 @@ export interface TurnHost {
     worktrees: string[];
   };
   /** Revalidate the installation's choice on the runner before deleting. */
+  readonly containers?: boolean;
   remove?(item: Removal): void | 'dirty';
 }
 
@@ -345,6 +346,11 @@ function exists(pid: number): boolean {
 export const STOP_GRACE_MS = 10_000;
 
 export interface LocalTurnHostOptions {
+  wrapTurn?: (launch: TurnLaunch) => {
+    command: string;
+    args: string[];
+    env: NodeJS.ProcessEnv;
+  };
   /** A local supervisor settles the cwd itself, so wait for its child to
    * be reaped. A remote runner reports CLI liveness to its caller. */
   waitForExit?: boolean;
@@ -427,7 +433,7 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
     },
 
     start(launch) {
-      const env = {
+      let env: NodeJS.ProcessEnv = {
         ...hostEnvironment(adapter(launch.provider), base, launch.variables),
         ...launch.turnVariables,
       };
@@ -538,6 +544,8 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
           const conflict = geminiWorkspaceRefusal(launch.cwd, launch.args);
           if (conflict) return { error: conflict };
         }
+        if (options.wrapTurn)
+          ({ command, args, env } = options.wrapTurn(launch));
         const child = spawn(command, args, {
           cwd: launch.cwd,
           env,

@@ -1,4 +1,5 @@
 import { sessionReservations } from './scratch-root.ts';
+import { publication, reportedHead } from './worktree-evidence.ts';
 // The installation owns the records and retention policy. A runner reports
 // observations only. Its paths are never opened on the installation.
 import { basename, dirname, join } from 'node:path';
@@ -59,7 +60,9 @@ export function remoteCandidates(
         const history = sessions.ids().map((id) => sessions.read(id));
         const reservation = sessionReservations(
           history.map((one) =>
-            sessions.activeTurn(one) ? { ...one, archivedAt: null } : one,
+            one.released || sessions.activeTurn(one)
+              ? { ...one, archivedAt: null }
+              : one,
           ),
           now.getTime(),
         );
@@ -67,6 +70,7 @@ export function remoteCandidates(
           (one) =>
             hostOf(one) !== LOCAL_HOST &&
             (one.status !== 'archived' ||
+              !!one.released ||
               sessions.activeTurn(one) !== undefined),
         );
         return {
@@ -174,23 +178,52 @@ export function remoteCandidates(
               repository,
               path,
             );
-            if (
-              expected === 'missing' ||
-              git('rev-parse', 'HEAD') !== expected.head
-            )
+            if (expected === 'missing') throw Error('invalid head');
+            const report = host.containers
+              ? publication(
+                  home,
+                  repository,
+                  expected,
+                  reportedHead(host.git(path, ['rev-parse', 'HEAD'])),
+                )
+              : undefined;
+            if (!report && git('rev-parse', 'HEAD') !== expected.head)
               throw Error('invalid head');
             candidates.push({
               key,
               kind: 'worktree',
-              print: JSON.stringify([repository, expected]),
+              print: JSON.stringify(
+                report
+                  ? [
+                      repository,
+                      expected,
+                      { guestReportedHead: report.guestReportedHead },
+                    ]
+                  : [repository, expected],
+              ),
               remove() {
                 if (
                   owners().held(path) ||
-                  git('rev-parse', 'HEAD') !== expected.head
+                  (!report && git('rev-parse', 'HEAD') !== expected.head)
                 )
                   throw Error('now owned or changed');
-                if (host.remove({ path, repository, expected }) === 'dirty')
-                  throw Error('worktree became dirty');
+                const proof = report
+                  ? publication(
+                      home,
+                      repository,
+                      expected,
+                      report.guestReportedHead,
+                    )
+                  : undefined;
+                if (
+                  host.remove({ path, repository, expected, ...proof }) ===
+                  'dirty'
+                )
+                  throw Error(
+                    report
+                      ? 'worktree changed or not confirmed upstream'
+                      : 'worktree became dirty',
+                  );
               },
             });
           } catch {

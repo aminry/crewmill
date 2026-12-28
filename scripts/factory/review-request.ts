@@ -1,3 +1,4 @@
+import { sleepSync } from './platform/scheduler.ts';
 import {
   requireVerifiedRepository,
   UnverifiedRepository,
@@ -29,7 +30,12 @@ import {
   TASK_PROJECT,
 } from './project.ts';
 import type { CheckRequestSettings } from './project-types.ts';
-import { checksWait } from './check-request.ts';
+import { batchRollups, rateProblem } from './github-reads.ts';
+import {
+  checksWait,
+  requestedChecksOf,
+  checkRequestFacts,
+} from './check-request.ts';
 import { DEFAULT_MAX_REVIEWS_PER_ROLE } from './project-operations.ts';
 import {
   checklistText,
@@ -258,6 +264,7 @@ export function finalReviewHeads(
 }
 
 export interface ReviewPull {
+  mergeable?: boolean | null;
   state?: string;
   labels?: { name?: string }[];
   body?: string | null;
@@ -762,6 +769,7 @@ type ReadyRecord = Record<
   {
     head: string;
     notGreenAt?: number;
+    mergeUnknownAt?: number;
     told?: Partial<Record<Reviewer, string>>;
   }
 >;
@@ -777,11 +785,16 @@ function readReady(paths: Paths): ReadyRecord {
     for (const [number, entry] of Object.entries(parsed)) {
       if (!/^[1-9]\d{0,9}$/.test(number) || !entry || typeof entry !== 'object')
         continue;
-      const { head, notGreenAt, told } = entry as Record<string, unknown>;
+      const { head, notGreenAt, told, mergeUnknownAt } = entry as Record<
+        string,
+        unknown
+      >;
       if (typeof head !== 'string' || !/^[0-9a-f]{40}$/.test(head)) continue;
       const kept: ReadyRecord[string] = { head };
       if (typeof notGreenAt === 'number' && Number.isFinite(notGreenAt))
         kept.notGreenAt = notGreenAt;
+      if (typeof mergeUnknownAt === 'number' && Number.isFinite(mergeUnknownAt))
+        kept.mergeUnknownAt = mergeUnknownAt;
       if (told && typeof told === 'object')
         for (const gate of ['g5', 'g6'] as const) {
           const line = (told as Record<string, unknown>)[gate];
@@ -837,8 +850,9 @@ export function queueOverdueReviews(
     { body: string; head: string; branch: string } | null
   >();
   const same = new Map<string, boolean>();
-  const before = pulls ? readReady(paths) : {};
+  const before = readReady(paths);
   const ready: ReadyRecord = {};
+  const reported = new Set<string>();
   const notices: string[] = [];
   const kept = lines.filter((line) => {
     const match = WAITING_LINE.exec(line);
@@ -883,6 +897,36 @@ export function queueOverdueReviews(
         ),
         limit,
       ) !== undefined;
+    // Reuse the collected rollup. All gates on a head share the same
+    // deadline and the same informational line.
+    let uncertain = false;
+    if (
+      rows &&
+      subject?.fields.foreign_head === false &&
+      allowed &&
+      !asked &&
+      !capped
+    ) {
+      if (subject.sha !== head) return false;
+      const merge =
+        state.collectors.github?.ok === false
+          ? undefined
+          : subject.fields.mergeable;
+      const entry = (ready[number!] ??= { head: head! });
+      if (entry.head !== head) return false;
+      const prior = before[number!];
+      if (prior?.head === head && prior.mergeUnknownAt !== undefined)
+        entry.mergeUnknownAt ??= prior.mergeUnknownAt;
+      const answer = automaticMerge(merge, entry, now.getTime());
+      if (answer === 'conflict') {
+        err(
+          `crewmill watch: ${PRODUCT_REPO}#${number} at ${head}: ${MERGE_CONFLICT}\n`,
+        );
+        return false;
+      }
+      if (answer === 'wait') return false;
+      uncertain = answer === 'unconfirmed';
+    }
     // Under a check request a review is asked only once the head's
     // requested checks passed (check-request.ts): before that it is spent.
     const checksPassed =
@@ -921,7 +965,7 @@ export function queueOverdueReviews(
           false,
           state,
         );
-        enqueueReview(
+        const queued = enqueueReview(
           paths,
           {
             repo: PRODUCT_REPO,
@@ -934,13 +978,22 @@ export function queueOverdueReviews(
           now,
           false,
         );
+        if (queued && uncertain && !reported.has(number!)) {
+          reported.add(number!);
+          err(
+            `crewmill watch: ${PRODUCT_REPO}#${number} at ${head}: ${MERGE_UNCONFIRMED}\n`,
+          );
+        }
       } catch {
         err('crewmill watch: could not queue an overdue review\n');
       }
     }
     return false;
   });
-  if (pulls && JSON.stringify(ready) !== JSON.stringify(before))
+  if (
+    (pulls || numbers.length) &&
+    JSON.stringify(ready) !== JSON.stringify(before)
+  )
     try {
       writePrivate(readyFile(paths), JSON.stringify(ready) + '\n');
     } catch {
@@ -1209,13 +1262,71 @@ export function getReviewPull(
   ]);
 }
 
+export const MERGE_CONFLICT =
+  'This head conflicts with the base. Merge the base first, resolve the conflicts and push.';
+export const MERGE_UNCONFIRMED =
+  'GitHub could not confirm mergeability. Proceeding without confirmation.';
+export const MERGE_RECHECK_MS = 10 * 60_000;
+
+/** The watch and mover each keep their clock in the record for this head.
+ * A known answer clears the clock. Expiry never changes the collected fact. */
+export function automaticMerge(
+  value: unknown,
+  record: { mergeUnknownAt?: number },
+  now: number,
+) {
+  if (value === 'MERGEABLE' || value === 'CONFLICTING') {
+    delete record.mergeUnknownAt;
+    return value === 'CONFLICTING' ? 'conflict' : 'clean';
+  }
+  record.mergeUnknownAt = Math.min(record.mergeUnknownAt ?? now, now);
+  return now - record.mergeUnknownAt < MERGE_RECHECK_MS
+    ? 'wait'
+    : 'unconfirmed';
+}
+
+export function reviewCandidate(run: Runner, repo: string, number: number) {
+  const target = { repo, number };
+  const pull = getReviewPull(run, target);
+  if (pull.state !== 'open' || typeof pull.mergeable === 'boolean') return pull;
+  // GitHub computes mergeability asynchronously. A failed probe cannot
+  // override the validated PR metadata. Validate the second snapshot when
+  // available, including its owner and head, before using it.
+  sleepSync(800);
+  try {
+    return (
+      getReviewPull(
+        (cmd, args, opts) => run(cmd, args, { ...opts, timeoutMs: 2000 }),
+        target,
+      ) ?? pull
+    );
+  } catch {
+    return pull;
+  }
+}
+
 /** What a request that failed for a passing reason says: asking again may work. */
 export const REVIEW_QUEUE_BUSY =
   'crewmill review: the review queue is busy; run the same command again';
 export const REVIEW_REQUEST_FAILED =
   'crewmill review: could not read the pull request or record the request';
 
+function liveReviewChecks(run: Runner, number: number) {
+  try {
+    if (rateProblem(run)) return null;
+    return batchRollups(run, [number], {
+      singlePage: true,
+      includeRequestSuites: true,
+    }).get(number);
+  } catch {
+    // A failed refresh leaves the collected decision in force.
+    return null;
+  }
+}
+
 interface RequestDeps {
+  /** The watch retries with the next collection. */
+  automatic?: boolean;
   paths: Paths;
   run: Runner;
   now: () => Date;
@@ -1326,7 +1437,9 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       );
       return 2;
     }
-    const pull = getReviewPull(deps.run, { repo, number });
+    const pull = checklist
+      ? getReviewPull(deps.run, { repo, number })
+      : reviewCandidate(deps.run, repo, number);
     const head = pull.head?.sha;
     if (!reviewableHead(repo, pull)) {
       deps.err(
@@ -1484,25 +1597,80 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       const checkRequest =
         deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
       if (checkRequest && repo === PRODUCT_REPO) {
-        const subject = current(deps.paths).subjects[`pr:${number}`];
-        const wait = !subject
-          ? 'unseen'
-          : subject.sha !== head
+        const state = current(deps.paths);
+        const subject = state.subjects[`pr:${number}`];
+        const now = deps.now().getTime();
+        let wait =
+          !subject || subject.sha !== head
             ? 'unseen'
-            : checksWait(subject, deps.now().getTime(), checkRequest);
+            : checksWait(subject, now, checkRequest);
+        let detail = '';
+        if (
+          subject &&
+          !deps.automatic &&
+          (wait === 'failed' || wait === 'running' || wait === 'missing')
+        ) {
+          const live = liveReviewChecks(deps.run, number);
+          if (live?.head && live.head !== head)
+            return 'crewmill review: the requested head has moved';
+          if (live?.head === head) {
+            const askedAt = subject.fields.checks_requested_at;
+            const evidence =
+              typeof askedAt === 'string'
+                ? { askedAt, suites: live.requestSuites ?? null }
+                : undefined;
+            const facts = checkRequestFacts(live.items, checkRequest, evidence);
+            const fields = {
+              ...subject.fields,
+              requestedChecks: facts.requestedChecks,
+              requiredChecksMissing: facts.requiredChecksMissing ?? null,
+            };
+            wait = checksWait({ ...subject, fields }, now, checkRequest);
+            const jobs = evidence
+              ? live.items.map((item) => ({ ...item, runStatus: undefined }))
+              : live.items;
+            const blocked = new Map<string, string>();
+            for (const name of checkRequest.checks) {
+              const result = requestedChecksOf(jobs, {
+                ...checkRequest,
+                checks: [name],
+              });
+              if (result !== 'success') blocked.set(name, result);
+            }
+            for (const name of facts.requiredChecksMissing ?? [])
+              if (!blocked.has(name)) blocked.set(name, 'absent');
+            if (blocked.size)
+              detail =
+                ' (' +
+                [...blocked]
+                  .map(([name, result]) => name + ': ' + result)
+                  .join(', ') +
+                ')';
+          } else {
+            const github = state.collectors.github;
+            const at = github?.ok ? github.ts : subject.updated;
+            detail = ` (live checks unavailable, based on facts collected at ${at})`;
+          }
+        }
         const why =
           wait === 'unseen'
             ? `the factory has not collected ${head} yet; ask again in a few minutes`
             : wait === 'not-requested'
               ? `no checks are requested for ${head}: run crewmill-task request-checks pr:${number} first`
-              : wait === 'running'
-                ? `the requested checks have not passed on ${head} yet; ask again once they have`
-                : wait === 'missing'
-                  ? `required checks missing on head ${head}: rerun them, or run crewmill-task request-checks pr:${number} again`
-                  : null;
-        if (why && !deps.lead) return `crewmill review: ${why}`;
+              : wait === 'unknown'
+                ? `the requested checks on ${head} are unknown; ask again after the next collection`
+                : wait === 'failed'
+                  ? `the requested checks failed on ${head}; ask again once they pass`
+                  : wait === 'running'
+                    ? `the requested checks have not passed on ${head} yet; ask again once they have`
+                    : wait === 'missing'
+                      ? `required checks missing on head ${head}: rerun them, or run crewmill-task request-checks pr:${number} again`
+                      : null;
+        if (why && !deps.lead) return `crewmill review: ${why}${detail}`;
         if (why)
-          deps.err(`crewmill review: asking as the lead, although ${why}`);
+          deps.err(
+            `crewmill review: asking as the lead, although ${why}${detail}`,
+          );
       }
       return undefined;
     };
@@ -1570,6 +1738,17 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         ? `${refusal} The lead's grant of a ${gate.toUpperCase()} round at ${head} is for the pull request's owner session, which this session is not.`
         : refusal;
     };
+    const mergeCheck = (eligible: readonly Reviewer[]): boolean => {
+      if (!eligible.length || pull.mergeable === true) return true;
+      const names = eligible.map((gate) => gate.toUpperCase()).join(', ');
+      const gates = names.length && !reviewer ? `${names}: ` : '';
+      if (pull.mergeable === false) {
+        deps.err(`crewmill review: ${gates}${MERGE_CONFLICT}`);
+        return false;
+      }
+      deps.out(`crewmill review: ${gates}${MERGE_UNCONFIRMED}`);
+      return true;
+    };
     if (!enabled) {
       const refusal = gateCapped(reviewer!);
       if (refusal) {
@@ -1581,6 +1760,7 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         deps.err(waiting);
         return 1;
       }
+      if (!mergeCheck([reviewer!])) return 1;
       return deps.legacy(review(reviewer!));
     }
 
@@ -1635,13 +1815,13 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         return 1;
       }
     }
+    const priorApproval = reviewer ? carried.get(reviewer) : undefined;
     // The gate named is asked unless its approval is carried to this head,
     // which `--again` overrides, as does a lost re-review asked again; the
     // others only while they owe.
     if (reviewer) {
-      const from = carried.get(reviewer);
       if (
-        from !== undefined &&
+        priorApproval !== undefined &&
         reason === undefined &&
         lostRereviewReason(
           readAllReviews(deps.paths, { pulls: { repo, from: number } }),
@@ -1657,16 +1837,25 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         // Name the plain form first: it asks only the gates that still owe,
         // which is the next step when another gate owes.
         deps.err(
-          `crewmill review: ${reviewer.toUpperCase()} approval is already carried to ${head} from ${from}, so a review would be paid for twice. Check \`crewmill status\` or the Review gates check. To ask only the gates that still owe a verdict on this head, run \`crewmill review '${repo}#${number}' --head ${head}\` without --as; to ask ${reviewer.toUpperCase()} anyway, repeat the command with --again '<why the carried approval is not enough>'.`,
+          `crewmill review: ${reviewer.toUpperCase()} approval is already carried to ${head} from ${priorApproval}, so a review would be paid for twice. Check \`crewmill status\` or the Review gates check. To ask only the gates that still owe a verdict on this head, run \`crewmill review '${repo}#${number}' --head ${head}\` without --as; to ask ${reviewer.toUpperCase()} anyway, repeat the command with --again '<why the carried approval is not enough>'.`,
         );
         return 1;
       }
+    }
+
+    // A capped gate keeps its policy refusal. Only outstanding gates
+    // receive the one shared mergeability notice.
+    if (toAsk.length && pull.mergeable === false)
+      for (const refusal of capped.values()) deps.err(refusal);
+    if (!mergeCheck(toAsk)) return 1;
+
+    if (reviewer) {
       const row = enqueueReview(
         deps.paths,
         review(reviewer, reason),
         deps.now(),
         true,
-        from !== undefined,
+        priorApproval !== undefined,
         deps.lockOptions,
       );
       if (!row) return noPrevious(deps);

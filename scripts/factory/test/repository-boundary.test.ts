@@ -1,6 +1,13 @@
 import { retireReviewSession, retiredReviewLines } from '../retired-reviews.ts';
 import * as retirement from '../retired-reviews.ts';
 import command from '../commands/retire-review.ts';
+import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
+import { createSessionStore } from '../runtime/standalone/store.ts';
+import { writeInstallationSettings } from '../runtime/settings.ts';
+import { realRunner } from '../runner.ts';
+import * as idleTasks from '../task-idle.ts';
+import { TASK_LABEL } from '../task-runner.ts';
+import releaseBuilder from '../commands/release-builder.ts';
 import { rosterPath } from '../seat-state.ts';
 import { SESSION_ID_VARIABLES } from '../runtime/runtime.ts';
 
@@ -826,6 +833,128 @@ test('only the explicitly selected idle session of a proven retired repository i
   expect(storedReviews(paths)).toEqual([
     { ...original, archivedAt: expect.any(String) },
   ]);
+});
+
+test('release-builder checks the current lead before accessing a runner', async () => {
+  const paths = pathsOf();
+  const lead = '50000000-0000-4000-8000-000000000000';
+  const id = '60000000-0000-4000-8000-000000000000';
+  writeFileSync(
+    rosterPath(paths.root),
+    `## Roster
+
+| Role | Agent ID |
+| --- | --- |
+| Lead | ${lead} |
+`,
+  );
+  try {
+    vi.stubEnv('FACTORY_HOME', paths.root);
+    vi.stubEnv('FACTORY_INSTALLATION_HOME', paths.root);
+    for (const key of SESSION_ID_VARIABLES) vi.stubEnv(key, undefined);
+    const args = [id, '--reason', 'removed', '--accept-loss'];
+    expect(await releaseBuilder.run([id])).toBe(2);
+    await expect(releaseBuilder.run(args)).rejects.toThrow(
+      'only the current lead',
+    );
+    vi.stubEnv('PASEO_AGENT_ID', lead);
+    vi.stubEnv('FACTORY_AGENT_ROLE', 'builder');
+    await expect(releaseBuilder.run(args)).rejects.toThrow(
+      'only the current lead',
+    );
+    vi.stubEnv('PASEO_AGENT_ID', id);
+    vi.stubEnv('FACTORY_AGENT_ROLE', 'lead');
+    await expect(releaseBuilder.run(args)).rejects.toThrow(
+      'only the current lead',
+    );
+    vi.stubEnv('PASEO_AGENT_ID', lead);
+    writeInstallationSettings(paths.root, { runtime: 'standalone', hosts: [] });
+    const sessions = createSessionStore({ home: paths.root });
+    const runtime = createStandaloneRuntime({
+      home: paths.root,
+      run: realRunner,
+    });
+    // A removed host has no transport. Exercise the real roster, archive and claim log.
+    const at = new Date().toISOString();
+    const labels = {
+      team: TASK_PROJECT.team,
+      role: 'backend-a',
+      [TASK_LABEL]: '8',
+    };
+    sessions.create({
+      version: 1,
+      id,
+      role: 'backend-a',
+      labels,
+      host: 'gone',
+      cwd: '/runner/build',
+      entry: { provider: 'claude' },
+      env: {},
+      provider: { sessionId: id, started: true },
+      turns: 1,
+      status: 'idle',
+      costUsd: 0,
+      createdAt: at,
+      updatedAt: at,
+      lastActivityAt: at,
+    });
+    const holder = 'backend-a:60000000';
+    appendLines(paths, [
+      row(8),
+      JSON.stringify({
+        v: 1,
+        by: holder,
+        ts: fresh,
+        op: 'set',
+        subject: 'issue:8',
+        fields: { claimed_by: holder, claimed_at: fresh },
+      }),
+    ]);
+    expect(current(paths).subjects['issue:8'].fields.claimed_by).toBe(holder);
+    runtime.checkBuilder!(id, '8', () => true);
+    for (const wrong of [{ team: 'other' }, { role: REVIEW_ROLES.g5.label }]) {
+      sessions.update(id, (one) => ({
+        ...one,
+        labels: { ...labels, ...wrong },
+      }));
+      await expect(releaseBuilder.run(args)).rejects.toThrow(
+        'builder of this project',
+      );
+      expect(sessions.read(id).status).toBe('idle');
+    }
+    sessions.update(id, (one) => ({ ...one, labels }));
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const refuse = vi
+      .spyOn(idleTasks, 'releaseArchivedClaim')
+      .mockReturnValueOnce({
+        written: false,
+        refused: true,
+        reason: 'fixture refusal',
+      });
+    try {
+      await expect(releaseBuilder.run(args)).rejects.toThrow('fixture refusal');
+      expect(sessions.read(id).status).toBe('archived');
+      expect(current(paths).subjects['issue:8'].fields.claimed_by).toBe(holder);
+      expect(await releaseBuilder.run(args)).toBe(0);
+      expect(
+        current(paths).subjects['issue:8'].fields.claimed_by,
+      ).toBeUndefined();
+      expect(current(paths).subjects['issue:8'].fields.released_claim).toBe(
+        holder,
+      );
+      expect(await releaseBuilder.run(args)).toBe(0);
+      expect(
+        readFileSync(sessions.logPath(id), 'utf8').match(
+          /released by lead: removed/g,
+        ),
+      ).toHaveLength(1);
+    } finally {
+      stdout.mockRestore();
+      refuse.mockRestore();
+    }
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 test('retire-review requires one full session ID and the owner shell or current lead', async () => {

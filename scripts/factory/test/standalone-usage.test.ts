@@ -564,6 +564,7 @@ describe('the standalone runtime records each turn for the cost report and routi
     await t.turns(id, 1);
     expect(t.runtime.usage()).toEqual([
       {
+        host: 'local',
         account: 'claude',
         window: '5-hour',
         usedPct: 49,
@@ -576,6 +577,7 @@ describe('the standalone runtime records each turn for the cost report and routi
         usedPct: 27,
         resetsAt: WEEK_RESET,
         observedAt: NOW.toISOString(),
+        host: 'local',
       },
     ]);
     // The collect job's poll keeps them, as it keeps Paseo's.
@@ -591,6 +593,15 @@ describe('the standalone runtime records each turn for the cost report and routi
       t.runtime,
     );
     expect(readUsage(root, NOW).map((one) => one.usedPct)).toEqual([49, 27]);
+    expect(readUsage(root, NOW).map((one) => one.host)).toEqual([
+      'local',
+      'local',
+    ]);
+    t.store.update(id, (current) => ({ ...current, host: 'runner-1' }));
+    expect(t.runtime.usage().map((one) => one.host)).toEqual([
+      'runner-1',
+      'runner-1',
+    ]);
     // A reading the record does not hold whole is no reading.
     t.store.update(id, (current) => ({
       ...current,

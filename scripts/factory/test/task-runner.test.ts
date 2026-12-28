@@ -64,6 +64,9 @@ import {
   pullHeads,
 } from '../recycle.ts';
 import { KEY, ROW } from '../roster.ts';
+import { RuntimeError } from '../runtime/runtime.ts';
+import { createPaseoRuntime } from '../runtime/paseo.ts';
+import { writeInstallationSettings } from '../runtime/settings.ts';
 import type { RunResult, Runner } from '../runner.ts';
 import { current, record } from '../state.ts';
 import * as stateModule from '../state.ts';
@@ -1025,6 +1028,91 @@ describe('starts follow project account capacity', () => {
       }
     },
   );
+
+  test('dispatches a new task into a builder runner worktree with its handover mirrored there', () => {
+    const t = setup({ events: [ready(4100)] });
+    const inner = createPaseoRuntime(t.deps.run);
+    writeInstallationSettings(t.home, {
+      runtime: 'standalone',
+      hosts: [
+        {
+          name: 'build',
+          ssh: 'build',
+          roles: ['builder'],
+          providers: ['claude', 'codex'],
+          maxTurns: 12,
+        },
+      ],
+    });
+    writeFileSync(
+      join(t.home, 'runtime-roles.json'),
+      JSON.stringify({ version: 1, maxTurns: 1, roles: {} }),
+    );
+    const create = vi.fn<typeof inner.workspace.create>(() => ({
+      id: NEW_WORKSPACE,
+      cwd: '/runner/worktrees/assigned',
+      host: 'build',
+    }));
+    const start = vi.fn<typeof inner.start>(() => ({ id: NEW }));
+    t.deps.runtime = {
+      ...inner,
+      kind: 'standalone',
+      start,
+      paths: () => ({
+        file: (path) => '/runner/shared' + path,
+        scratch: '/runner/scratch',
+      }),
+      workspace: { ...inner.workspace, create },
+    };
+    recycle(t.deps, t.state);
+    expect(create.mock.calls[0]?.[0], t.out.join('\n')).toMatchObject({
+      host: 'build',
+      isolation: 'worktree',
+      base: 'origin/main',
+    });
+    expect(start.mock.calls[0]?.[0]).toMatchObject({
+      host: 'build',
+      role: 'backend-a',
+      workspace: NEW_WORKSPACE,
+      labels: { task: '4100' },
+      prompt: expect.stringContaining('/runner/shared'),
+    });
+  });
+
+  test('a builder taking a released issue starts from the pushed branch', () => {
+    const branch = 'backend-a/issue-4100';
+    const t = setup({ events: [ready(4100, { released_claim: OLD_WRITER })] });
+    const inner = createPaseoRuntime(t.deps.run);
+    const create = vi.fn<typeof inner.workspace.create>(() => ({
+      id: NEW_WORKSPACE,
+      cwd: t.newTree,
+    }));
+    const old = {
+      id: OLD,
+      status: 'closed',
+      host: 'lost',
+      labels: { team: TASK_PROJECT.team, role: 'backend-a', task: '4100' },
+      released: {
+        branch,
+        head: 'a'.repeat(40),
+        at: NOW,
+        reason: 'lost runner',
+        acceptedLoss: false,
+      },
+    };
+    t.deps.runtime = {
+      ...inner,
+      kind: 'standalone',
+      list: (scope) => (scope?.includeArchived ? [old] : inner.list(scope)),
+      workspace: { ...inner.workspace, create },
+    };
+    recycle(t.deps, t.state);
+    expect(create.mock.calls[0]?.[0], t.out.join('\n')).toMatchObject({
+      isolation: 'worktree',
+      branch,
+      base: 'origin/' + branch,
+    });
+  });
 
   test('active routing launches and charges the selected account, and can defer a start', () => {
     const restore = activeOutcomes({
@@ -11709,7 +11797,7 @@ console.log(JSON.stringify(prompts));`,
         'Your task is issue #4100. Claim it first with `crewmill-task claim 4100`. If it says another session has already claimed the issue, end your session. For any other refusal, report the reason to the lead and wait. Do not claim another issue.',
         `Read AGENTS.md at the root of your checkout, then docs/agents/README.md. Read the issue next. For factory operations, see ${new URL('../../../docs/notes/README.md', import.meta.url).pathname}.`,
         'Keep /p/handover/platform.md current for this task at each milestone (push, review verdict, queue change): if you stop at a usage limit, a fresh session continues your task from it.',
-        "Work to the issue's completion criteria and take the time to finish properly. There is no token limit to plan around. The factory checks in after three hours with your elapsed time. At eight hours it asks for a final handover and stops the session after a short grace period.",
+        "Work to the issue's completion criteria and take the time to finish properly. There is no token limit to plan around. The factory checks in after three hours with your elapsed time. After seven and a half hours of active work or 23 hours in all, save your work. At eight active hours or 24 hours in all, push first, then finish your handover within ten minutes.",
         'Build it, open its pull request, and answer the review verdicts, queue failures and landing notice that come to you as messages. ' +
           'Open builder drafts with `crewmill-task pr-open <branch> --title <title>` (add `--repo factory` for a factory PR). ' +
           'Edit descriptions with `crewmill-task pr-edit <pr:N|factory-pr:N>`. Both read your description from $FACTORY_SCRATCH/pr-body-$PASEO_AGENT_ID.md outside the worktree. Both commands stamp the owner markers from your Paseo session.',
@@ -13004,6 +13092,70 @@ describe('the soft cost limit', () => {
         }
       ).active?.[OLD]?.ms;
 
+    test.each([
+      ['active', WORKED - 30 * 60_000, '2026-12-10T02:30:00Z'],
+      ['wall', 0, '2026-12-09T11:00:00Z'],
+    ] as const)(
+      'warns once at the %s deadline across passes',
+      (_, ms, created) => {
+        const t = setup({
+          events: [claimed],
+          sessions: [session('idle', created)],
+          active: { [OLD]: ms },
+          cooldowns: only,
+        });
+        appendLines(t.deps.paths, t.lines);
+        for (const iso of [NOW, '2026-12-10T10:05:00Z']) {
+          t.deps.now = () => new Date(iso);
+          recycle(t.deps, current(t.deps.paths));
+        }
+        const messages = sends(t.calls).filter((call) =>
+          call[3]?.startsWith('TASK WARNING:'),
+        );
+        expect(messages.map((call) => call[2])).toEqual([OLD]);
+        expect(messages[0]?.[3]).toContain('Commit and push');
+        expect(warnings(t)).toEqual([]);
+      },
+    );
+
+    test.each([
+      ['queued', true, 0],
+      ['landed', true, 0],
+      ['review', true, 0],
+      ['landed', false, 1],
+      ['closed', false, 1],
+    ] as const)(
+      'advance notice for a %s pull request with a queue label (current task: %s)',
+      (state, own, count) => {
+        const t = setup({
+          events: [
+            claimed,
+            {
+              subject: 'pr:4200',
+              state,
+              by: 'collector:slots',
+              fields: {
+                refs: [own ? 'issue:4099' : 'issue:4100'],
+                owner_role: 'backend-a',
+                labels: ['queued'],
+                owner: OLD,
+                fixedIssues: [own ? 4099 : 4100],
+                landed_at: NOW,
+              },
+            },
+          ],
+          sessions: [session('idle')],
+          active: { [OLD]: WORKED - 30 * 60_000 },
+          cooldowns: only,
+        });
+        appendLines(t.deps.paths, t.lines);
+        recycle(t.deps, current(t.deps.paths));
+        expect(
+          sends(t.calls).filter((call) => call[3]?.startsWith('TASK WARNING:')),
+        ).toHaveLength(count);
+      },
+    );
+
     test('a session that waited most of its eight hours is not stopped', () => {
       const t = setup({
         events: [claimed],
@@ -13117,6 +13269,71 @@ describe('the soft cost limit', () => {
     });
   });
 
+  test.each(['pushed', 'unpushed', 'dirty', 'unknown', 'prefix'])(
+    'saves the %s worktree after grace and keeps it',
+    (status) => {
+      const t = setup({
+        active: { [OLD]: WORKED },
+        events: [claimed],
+        sessions: [
+          {
+            id: OLD,
+            role: 'backend-a',
+            task: '4099',
+            status: 'running',
+            created: '2026-12-10T02:00:00Z',
+          },
+        ],
+        cooldowns: only,
+      });
+      const cwd = join(t.program, 'wt-old');
+      const git = (...args: string[]) =>
+        execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+      if (status !== 'unknown') {
+        git('init', '-q', '-b', 'topic');
+        git(
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.org',
+          'commit',
+          '--allow-empty',
+          '-qm',
+          'work',
+        );
+        if (status === 'prefix')
+          git('update-ref', 'refs/remotes/origin/topic/other', 'HEAD');
+        if (status === 'dirty') writeFileSync(join(cwd, 'local'), 'save me');
+      }
+      appendLines(t.deps.paths, t.lines);
+      recycle(t.deps, current(t.deps.paths));
+      const message = sends(t.calls).find((call) =>
+        call[3]?.startsWith('TASK HARD STOP:'),
+      )![3]!;
+      expect(message).toContain('Commit and push');
+      if (status !== 'unknown') expect(message).toContain('topic');
+      if (status === 'pushed')
+        git('update-ref', 'refs/remotes/origin/topic', 'HEAD');
+      t.deps.now = () => new Date('2026-12-10T10:10:00Z');
+      recycle(t.deps, current(t.deps.paths));
+      const work = kept(t.home).hardStops?.[OLD]?.work;
+      if (status === 'unknown') expect(work).toEqual({});
+      else
+        expect(work).toEqual({
+          branch: 'topic',
+          head: git('rev-parse', 'HEAD'),
+          clean: status !== 'dirty',
+          pushed: status === 'pushed',
+        });
+      expect(existsSync(cwd)).toBe(true);
+      expect(
+        sends(t.calls).find(
+          (call) => call[2] === LEAD && call[3]?.includes('hard stop'),
+        )?.[3],
+      ).toContain('Worktree');
+    },
+  );
+
   test('the eight-hour stop asks for a handover once, then archives and releases once after grace', () => {
     const t = setup({
       active: { [OLD]: WORKED },
@@ -13177,6 +13394,77 @@ describe('the soft cost limit', () => {
     expect(archives(t.calls)).toHaveLength(1);
     expect(notices()).toHaveLength(1);
     expect(warnings()).toHaveLength(1);
+  });
+
+  test('a hard stop keeps the claim until the archived session finishes cancelling requests', () => {
+    const t = setup({
+      active: { [OLD]: WORKED },
+      events: [claimed],
+      sessions: [
+        {
+          id: OLD,
+          role: 'backend-a',
+          task: '4099',
+          status: 'running',
+          created: '2026-12-10T02:00:00Z',
+        },
+      ],
+      cooldowns: only,
+    });
+    appendLines(t.deps.paths, t.lines);
+    const inner = createPaseoRuntime(t.deps.run);
+    const old = inner.list().find((one) => one.id === OLD)!;
+    const archive = vi.fn<typeof inner.archive>((id, options) => {
+      inner.archive(id, options);
+      if (archive.mock.calls.length === 1)
+        throw new RuntimeError('relay ledger locked');
+    });
+    t.deps.runtime = { ...inner, kind: 'standalone', archive };
+    const pass = (time: string) => {
+      t.deps.now = () => new Date(time);
+      return recycle(t.deps, current(t.deps.paths));
+    };
+    const owner = () =>
+      current(t.deps.paths).subjects['issue:4099']?.fields.claimed_by;
+    pass(NOW);
+    expect(pass('2026-12-10T10:10:00Z')).toBe('failed');
+    expect(inner.inspect(OLD).archived).toBe(true);
+    const cwd = join(t.program, 'wt-old');
+    execFileSync('git', ['init', '-q', '-b', 'reconciled'], { cwd });
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.org',
+        'commit',
+        '--allow-empty',
+        '-qm',
+        'saved',
+      ],
+      { cwd },
+    );
+    const archived = [old];
+    t.deps.runtime = {
+      ...inner,
+      kind: 'standalone',
+      archive,
+      list: (scope) => (scope?.includeArchived ? archived : []),
+    };
+    expect(owner()).toBe('backend-a:' + OLD.slice(0, 8));
+    pass('2026-12-10T10:11:00Z');
+    expect(kept(t.home).hardStops?.[OLD]?.work).toMatchObject({
+      branch: 'reconciled',
+      clean: true,
+      pushed: false,
+    });
+    expect(archive).toHaveBeenCalledTimes(2);
+    expect(archive).toHaveBeenNthCalledWith(2, OLD, {
+      force: true,
+      keepWorkspace: true,
+    });
+    expect(owner()).toBeUndefined();
   });
 
   test('a hard stop whose archive fails fails the pass at once and leaves nothing pending', () => {
@@ -13440,6 +13728,178 @@ describe('the soft cost limit', () => {
       sends(calls).filter((call) => call[2] === LEAD);
     const prompt = (calls: string[][]) => runs(calls)[0]!.at(-1)!;
 
+    test.each([
+      ['free', 'assigned'],
+      ['busy', 'assigned'],
+      ['unread', 'assigned'],
+      ['released', 'missing'],
+      ['offline', 'missing'],
+      ['offline', 'stale'],
+      ['offline', 'fork'],
+      ['offline', 'closed'],
+      ['offline', 'unread'],
+    ] as const)(
+      'resumes a hard stop when the runner is %s and the old branch or pull is %s',
+      (work, source) => {
+        const adopted = 'backend-a/adopted';
+        const t = setup({
+          events: [ready(4099), openPull(adopted)],
+          pulls:
+            source === 'closed'
+              ? []
+              : [
+                  {
+                    number: 4010,
+                    branch: adopted,
+                    owner: OLD,
+                    ownerRole: 'backend-a',
+                    fork: source === 'fork',
+                  },
+                ],
+          cooldowns: only,
+          costs: {
+            ...book([]),
+            hardStops: { [OLD]: stopped({ deskAt: '2026-12-10T09:56:00Z' }) },
+          },
+        });
+        appendLines(t.deps.paths, t.lines);
+        const inner = createPaseoRuntime(t.deps.run);
+        if (source === 'unread') {
+          const run = t.deps.run;
+          t.deps.run = (command, args, ...rest) =>
+            command === 'gh' && args[1]?.includes('/pulls?')
+              ? { code: 1, stdout: '', stderr: 'unavailable' }
+              : run(command, args, ...rest);
+        }
+        const branch = 'backend-a/issue-4099-20261210-0200';
+        const cwd = '/runner/worktrees/assigned';
+        const host = 'build';
+        writeInstallationSettings(t.home, {
+          runtime: 'standalone',
+          hosts:
+            work === 'offline' || work === 'released'
+              ? []
+              : [
+                  {
+                    name: host,
+                    ssh: 'build',
+                    roles: ['builder'],
+                    providers: ['claude'],
+                    maxTurns: 2,
+                  },
+                ],
+        });
+        writeFileSync(
+          join(t.home, 'runtime-roles.json'),
+          JSON.stringify({ version: 1, maxTurns: 6, roles: {} }),
+        );
+        const git = (...args: string[]) =>
+          execFileSync('git', args, {
+            cwd: t.newTree,
+            encoding: 'utf8',
+          }).trim();
+        if (source === 'missing' || source === 'stale') {
+          git('init', '-q');
+          const commit = (message: string) =>
+            git(
+              '-c',
+              'user.name=Test',
+              '-c',
+              'user.email=test@example.org',
+              'commit',
+              '--allow-empty',
+              '-qm',
+              message,
+            );
+          commit('old');
+          if (source === 'stale') git('branch', 'origin/' + branch);
+          commit('adopted');
+          git('branch', 'origin/' + adopted);
+        }
+        const create = vi.fn<typeof inner.workspace.create>((spec) => {
+          if (
+            (source === 'missing' || source === 'stale') &&
+            spec.isolation === 'worktree'
+          ) {
+            expect(git('rev-parse', spec.base)).toBe(git('rev-parse', 'HEAD'));
+          }
+          return {
+            id: NEW_WORKSPACE,
+            cwd: work === 'offline' || work === 'released' ? t.newTree : cwd,
+          };
+        });
+        const start = vi.fn<typeof inner.start>(() => ({ id: NEW }));
+        const old = {
+          id: OLD,
+          workspaceId: OLD_WORKSPACE,
+          cwd,
+          host,
+          status: 'closed',
+          createdAt: stopped().startedAt,
+          ...(work === 'released'
+            ? {
+                released: {
+                  at: '2026-12-10T09:55:00Z',
+                  reason: 'lost runner',
+                  acceptedLoss: false,
+                  branch,
+                  head: 'a'.repeat(40),
+                },
+              }
+            : {}),
+          held: 'host-unreachable',
+          heldAt: '2026-12-10T06:00:00Z',
+        };
+        t.deps.runtime = {
+          ...inner,
+          kind: 'standalone',
+          start,
+          list: (scope) => (scope?.includeArchived ? [old] : inner.list(scope)),
+          inspect: (id) => ({
+            ...inner.inspect(id),
+            cwd,
+            createdAt: old.createdAt,
+            archived: true,
+          }),
+          remoteWork: () => (work === 'released' ? 'busy' : work),
+          paths: () => ({
+            file: (path) => '/runner/shared' + path,
+            scratch: '/runner/scratch',
+          }),
+          workspace: {
+            ...inner.workspace,
+            create,
+            list: () => [{ id: OLD_WORKSPACE, cwd, host, branch }],
+          },
+        };
+        recycle(t.deps, t.state);
+        if (source === 'unread' || work === 'busy' || work === 'unread') {
+          expect(create).not.toHaveBeenCalled();
+          expect(start).not.toHaveBeenCalled();
+          return;
+        }
+        expect(create, t.out.join('\n')).toHaveBeenCalledTimes(1);
+        if (work === 'free') {
+          expect(create.mock.calls[0]![0]).toMatchObject({
+            isolation: 'local',
+            path: cwd,
+            host,
+          });
+          expect(start.mock.calls[0]![0].host).toBe(host);
+        } else {
+          expect(create.mock.calls[0]![0]).toMatchObject({
+            isolation: 'worktree',
+            branch: source === 'closed' || source === 'fork' ? branch : adopted,
+            base:
+              'origin/' +
+              (source === 'closed' || source === 'fork' ? branch : adopted),
+          });
+          expect(start.mock.calls[0]?.[0].prompt, t.out.join('\n')).toContain(
+            'Unpushed commits',
+          );
+        }
+      },
+    );
     test('a replay of a stop the desk already heard of starts the slot on the next tick with the claim and the saved handover', () => {
       const t = setup({
         events: [ready(4099), openPull()],
@@ -13540,6 +14000,54 @@ describe('the soft cost limit', () => {
       expect(toLead(t.calls)).toEqual([]);
     });
 
+    test.each([
+      [2, 'b', true],
+      [1, 'b', false],
+      [2, 'a', false],
+    ] as const)(
+      'limit %i and current head %s decide the second resume',
+      (limit, head, starts) => {
+        const savedLimit = TASK_PROJECT.maxResumes;
+        TASK_PROJECT.maxResumes = limit;
+        try {
+          const first = 'bbbbbbbb-1111-4222-8333-444444444444';
+          const t = setup({
+            events: [ready(4099), openPull()],
+            cooldowns: only,
+            costs: {
+              ...book([]),
+              hardStops: {
+                [first]: stopped({
+                  resumedAt: '2026-12-10T01:59:00Z',
+                  resumedBy: OLD,
+                  work: { head: 'a'.repeat(40) },
+                }),
+                [OLD]: stopped({
+                  work: {
+                    head: head.repeat(40),
+                    clean: false,
+                    pushed: false,
+                    branch: 'topic',
+                  },
+                }),
+              },
+            },
+          });
+          appendLines(t.deps.paths, t.lines);
+          recycle(t.deps, current(t.deps.paths));
+          expect(runs(t.calls)).toHaveLength(starts ? 1 : 0);
+          if (starts)
+            expect(prompt(t.calls)).toContain('dirty, unpublished commits');
+          else
+            expect(toLead(t.calls)[0]?.[3]).toContain(
+              limit === 1 ? 'resume limit' : 'no new commit',
+            );
+        } finally {
+          TASK_PROJECT.maxResumes = savedLimit;
+        }
+      },
+    );
+
     test('a second hard stop on the same issue goes to the desk and is not resumed again', () => {
       const t = setup({
         active: { [NEW]: WORKED },
@@ -13576,6 +14084,9 @@ describe('the soft cost limit', () => {
       expect(runs(t.calls)).toEqual([]);
       expect(toLead(t.calls)).toHaveLength(1);
       expect(toLead(t.calls)[0]![3]).toContain('second hard stop');
+      expect(toLead(t.calls)[0]![3]).toContain(
+        'commit progress could not be verified',
+      );
       expect(toLead(t.calls)[0]![3]).toContain('not resumed again');
       expect(kept(t.home).hardStops?.[NEW]?.resumedAt).toBeUndefined();
     });
@@ -14867,7 +15378,50 @@ describe('the soft cost limit', () => {
       },
     });
 
+  test('round-trips progress and the two advance notice times', () => {
+    const record = JSON.parse(
+      hardStopRecord({
+        resumes: 1,
+        work: {
+          branch: 'topic',
+          head: 'a'.repeat(40),
+          clean: false,
+          pushed: true,
+        },
+      }),
+    );
+    record.active = {
+      [NEW]: { ms: 1, seenAt: NOW, activeWarnedAt: NOW, wallWarnedAt: NOW },
+    };
+    expect(parseCostBook(JSON.parse(JSON.stringify(record)))).toEqual(record);
+  });
+
   test.each([
+    ['negative resumes', hardStopRecord({ resumes: -1 })],
+    [
+      'a worktree with an invalid commit',
+      hardStopRecord({ work: { head: 'HEAD' } }),
+    ],
+    [
+      'a worktree with a numeric branch',
+      hardStopRecord({ work: { branch: 42 } }),
+    ],
+    [
+      'a worktree with invalid cleanliness',
+      hardStopRecord({ work: { clean: 0 } }),
+    ],
+    [
+      'a worktree with invalid publication',
+      hardStopRecord({ work: { pushed: 'yes' } }),
+    ],
+    ...['activeWarnedAt', 'wallWarnedAt'].map((field) => [
+      'invalid ' + field,
+      JSON.stringify({
+        finished: {},
+        told: {},
+        active: { [OLD]: { ms: 1, seenAt: NOW, [field]: 'never' } },
+      }),
+    ]),
     ['null', 'null'],
     ['an array', '[]'],
     ['finished as null', '{"finished":null,"told":{}}'],

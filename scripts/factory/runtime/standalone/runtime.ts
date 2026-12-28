@@ -3,6 +3,7 @@
 // side writes session records, workspaces and inbox messages in the
 // installation home, and the supervisor (supervisor.ts, the `agents` launchd
 // agent) runs the turns, with one adapter per provider CLI (adapters.ts).
+import { builderRelease } from './builder-release.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
@@ -42,7 +43,9 @@ import { STANDALONE_ADAPTERS } from './adapters.ts';
 import { readClaudeOutput } from './claude.ts';
 import { readRolesFile, roleConfig } from './roles.ts';
 import { sharedFilesRefusal } from './shared-files.ts';
-import { sshCall, sshHost, type Call } from './ssh.ts';
+import { BUILDER_RESUME_WAIT_MS } from './remote-limits.ts';
+import { terminateRequests, relayBusy } from '../../relay/in-flight.ts';
+import { RunnerOffline, sshCall, sshHost, type Call } from './ssh.ts';
 import { createSessionStore, SESSION_ID, type SessionRecord } from './store.ts';
 import { quotaReadings } from './usage.ts';
 import { createWorkspaceStore } from './workspaces.ts';
@@ -103,6 +106,12 @@ function sessionView(
     ...(record.title ? { name: record.title } : {}),
     provider: providerName(record),
     cost: record.costUsd,
+    ...(record.contact?.unreachable &&
+    status === 'idle' &&
+    record.contact.turns === record.turns
+      ? { unreachable: true }
+      : {}),
+    ...(record.released ? { released: record.released } : {}),
     status,
     cwd: record.cwd,
     workspaceId: record.workspaceId ?? null,
@@ -110,6 +119,9 @@ function sessionView(
     createdAt: record.createdAt,
     updatedAt: record.lastActivityAt,
     archivedAt: record.archivedAt ?? null,
+    ...(record.held
+      ? { held: record.held, heldAt: record.lastTurn?.endedAt }
+      : {}),
     ...(record.host ? { host: record.host } : {}),
   };
 }
@@ -230,6 +242,15 @@ export function createStandaloneRuntime(
       what === 'sessions' ||
       spec.isolation === 'worktree' ||
       (spec.isolation === 'local' &&
+        workspaces
+          .list()
+          .some(
+            (one) =>
+              hostOf(one) === host &&
+              one.isolation === 'worktree' &&
+              one.cwd === spec.path,
+          )) ||
+      (spec.isolation === 'local' &&
         REVIEW_FOLDER.test(basename(spec.path ?? '')))
     )
       return;
@@ -343,9 +364,47 @@ export function createStandaloneRuntime(
     }
   };
 
+  const remoteWork: NonNullable<AgentRuntime['remoteWork']> = (id) => {
+    const record = session(id);
+    const host = hostOf(record);
+    if (host === LOCAL_HOST) return 'free';
+    // The builder may have started another turn after the recycle listing.
+    if (sessions.activeTurn(record) !== undefined) return 'busy';
+    try {
+      if (relayBusy(options.home, id)) return 'busy';
+      const config = listedHost(readInstallationSettings(options.home), host);
+      if (!config) return 'offline';
+      const call =
+        options.remoteCall?.(config) ?? sshCall(options.home, config, env);
+      let answer: unknown;
+      try {
+        answer = call({ version: 1, op: 'work', session: id });
+      } catch (error) {
+        if (!(error instanceof RunnerOffline)) return 'unread';
+        return relayBusy(options.home, id) ? 'busy' : 'offline';
+      }
+      if (!answer || typeof answer !== 'object' || !('work' in answer))
+        return 'unread';
+      if (answer.work === null)
+        return relayBusy(options.home, id) ? 'busy' : 'free';
+      return answer.work === 'unread' ? 'unread' : 'busy';
+    } catch {
+      return 'unread';
+    }
+  };
   return {
     kind: 'standalone',
 
+    ...builderRelease({
+      sessions,
+      workspaces,
+      statusOf,
+      now,
+      home: options.home,
+      remoteCall: options.remoteCall,
+      env,
+    }),
+    remoteWork,
     paths(host: string): HostPaths {
       if (host === LOCAL_HOST) return LOCAL_PATHS;
       let config: RemoteHost | undefined;
@@ -534,7 +593,34 @@ export function createStandaloneRuntime(
       id: string,
       archiveOptions: { force?: boolean; keepWorkspace?: boolean } = {},
     ): void {
-      session(id);
+      const record = session(id);
+      if (record.released) return;
+      // Guard task sessions as well as a replacement carrying a team
+      // label while its claim is being transferred. The workspace sweeper
+      // archives its own bookkeeping records without a builder turn.
+      const forceStop =
+        archiveOptions.force &&
+        sessions.activeTurn(record) !== undefined &&
+        hostOf(record) !== LOCAL_HOST &&
+        record.status !== 'archived';
+      if (
+        !forceStop &&
+        hostOf(record) !== LOCAL_HOST &&
+        record.status !== 'archived' &&
+        (record.labels.task || (record.labels.team && !record.labels.review))
+      ) {
+        const work = remoteWork(id);
+        // Only a turn the supervisor already gave up on may leave its runner behind.
+        const expired =
+          record.held === 'host-unreachable' &&
+          record.lastTurn &&
+          now().getTime() - Date.parse(record.lastTurn.endedAt) >=
+            BUILDER_RESUME_WAIT_MS;
+        if (work !== 'free' && !(work === 'offline' && expired))
+          refuse(
+            'the runner or relay has not confirmed that the builder is free',
+          );
+      }
       let firstArchive = false;
       let stopping = false;
       // The supervisor stops a running turn of an archived session, so the
@@ -558,6 +644,13 @@ export function createStandaloneRuntime(
         else delete next.keepWorkspace;
         return next;
       });
+      if (archiveOptions.force && hostOf(record) !== LOCAL_HOST) {
+        try {
+          terminateRequests(options.home, id);
+        } catch (error) {
+          refuse('cannot cancel relay requests: ' + (error as Error).message);
+        }
+      }
       if (firstArchive)
         sessions.log(
           id,

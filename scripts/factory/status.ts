@@ -724,13 +724,14 @@ export function statusLines(input: StatusInput): string[] {
     const kind = kindOf(pull);
     if (kind !== 'review' && kind !== 'draft') return null;
     const wait = checksWait(pull, now.getTime(), checkRequest);
-    return wait === 'not-requested'
-      ? 'checks not requested'
-      : wait === 'running'
-        ? 'requested checks not passed'
-        : wait === 'missing'
-          ? 'required checks missing on head'
-          : null;
+    if (!wait) return null;
+    return {
+      'not-requested': 'checks not requested',
+      running: 'requested checks not passed',
+      failed: 'requested checks failed',
+      unknown: 'requested checks unknown',
+      missing: 'required checks missing on head',
+    }[wait];
   };
 
   // Tasks in progress: live claims and the pull requests that name them.
@@ -1146,7 +1147,7 @@ export function statusLines(input: StatusInput): string[] {
     for (const session of details) {
       if (typeof session?.id === 'string' && typeof session.status === 'string')
         sessionsByHost.push(
-          `${agent.id} ${session.id} (${session.status}) on ${typeof session.host === 'string' ? session.host : 'local'}`,
+          `${agent.id} ${session.id} (${session.status}${session.unreachable ? ', held by unreachable host' : ''}) on ${typeof session.host === 'string' ? session.host : 'local'}`,
         );
     }
   }

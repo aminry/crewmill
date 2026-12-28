@@ -75,6 +75,7 @@ export const slots: Collector = {
 };
 
 interface PaseoAgent {
+  unreachable?: boolean;
   host?: string;
   provider?: string;
   model?: string;
@@ -408,6 +409,7 @@ export const paseo: Collector = {
           recordedReviews.get(id)?.task ?? (issue ? `#${issue}` : null);
         return {
           id,
+          ...(agent.unreachable ? { unreachable: true } : {}),
           ...(agent.host ? { host: sessionText(agent.host) } : {}),
           status: sessionText(agent.status) ?? 'unknown',
           provider: sessionText(provider),

@@ -1734,7 +1734,8 @@ esac
         .replace('repo: acme/shop', 'repo: acme/blog')
         .replace('paseoProject: shop', 'paseoProject: blog')
         .replace(/paseoProjectId: \S+/, `paseoProjectId: ${blogProjectId}`)
-        .replace('prefix: shop', 'prefix: blog'),
+        .replace('prefix: shop', 'prefix: blog')
+        .replace('shop-export-*', 'blog-export-*'),
     );
     mkdirSync(join(blogCheckout, '.superpowers/program/handover'), {
       recursive: true,

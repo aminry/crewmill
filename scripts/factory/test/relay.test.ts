@@ -1,3 +1,9 @@
+import * as ledger from '../relay/in-flight.ts';
+import {
+  terminateRequests,
+  relayBusy,
+  trackRequest,
+} from '../relay/in-flight.ts';
 import { drainRunners, upgradeMessage } from '../relay/upgrade.ts';
 import { readProbeHead } from '../runner-health.ts';
 import { execFile, execFileSync, spawn } from 'node:child_process';
@@ -40,6 +46,8 @@ import {
   relayTokenHash,
 } from '../relay/protocol.ts';
 import { Relay, relaySocket } from '../relay/server.ts';
+import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
+import { realRunner } from '../runner.ts';
 import type { RemoteHost } from '../runtime/settings.ts';
 import { masterUp, sshCall, sshTarget } from '../runtime/standalone/ssh.ts';
 import {
@@ -327,6 +335,60 @@ test('the helper retries an explicit drain after its header and stops on refusal
   }
 });
 
+test('a returning runner cannot push or run tasks for a released builder while the successor can', async () => {
+  const { t, git, remote, upstream, local } = await gitFixture();
+  const workspaceId = 'ws-123456789abc';
+  const cwd = '/srv/runner/worktrees/x';
+  mkdirSync(join(t.home, 'workspaces'));
+  writeFileSync(
+    join(t.home, 'workspaces', workspaceId + '.json'),
+    JSON.stringify({
+      version: 1,
+      id: workspaceId,
+      isolation: 'worktree',
+      cwd,
+      branch: 'topic',
+      host: 'b1',
+      createdAt: new Date().toISOString(),
+    }),
+  );
+  const old = t.session('b1', { workspaceId });
+  await git(old.token, 'clone', 'crewmill::factory', remote);
+  t.store.update(old.id, (one) => {
+    const idle = { ...one };
+    delete idle.turn;
+    return { ...idle, status: 'idle' };
+  });
+  const runtime = createStandaloneRuntime({
+    home: t.home,
+    env: t.env,
+    run: realRunner,
+  });
+  runtime.checkBuilder!(old.id, '1', () => true);
+  runtime.releaseBuilder!(
+    old.id,
+    'removed',
+    true,
+    'main',
+    () => undefined,
+    () => {},
+  );
+  expect(() => runtime.workspace.archive(workspaceId)).toThrow(old.id);
+  const task = (token: string) =>
+    t.client('b1', token, 'crewmill-task', ['show', 'pr:4']);
+  expect((await task(old.token)).code).toBe(EXIT_REFUSED);
+  const push = (token: string) =>
+    git(token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic');
+  await expect(push(old.token)).rejects.toThrow();
+  expect(local(upstream, 'branch', '--list', 'topic')).toBe('');
+  const fresh = t.session('b1', { workspaceId });
+  expect((await task(fresh.token)).code).toBe(0);
+  await push(fresh.token);
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
+});
+
 test('a turn ending between receive-pack advertisement and the update revokes the push', async () => {
   const { t, git, remote, upstream, local } = await gitFixture();
   const workspaceId = 'ws-123456789abc';
@@ -483,6 +545,29 @@ test('a slow pre-push hook can run until the same overall deadline as a pack', a
   expect(local(upstream, 'rev-parse', 'topic')).toBe(
     local(remote, 'rev-parse', 'HEAD'),
   );
+});
+
+test('a forced stop during the upstream receive reports an unknown push outcome', async () => {
+  const { push, upstream, t, id } = await pushingFixture(20000);
+  standIn(
+    join(upstream, 'hooks/pre-receive'),
+    '#!/bin/sh\ntouch receiving\nsleep 20\n',
+  );
+  const pending = expect(push()).rejects.toThrow(
+    'read the remote ref before pushing again',
+  );
+  await vi.waitFor(
+    () => expect(existsSync(join(upstream, 'receiving'))).toBe(true),
+    { timeout: 10000 },
+  );
+  t.store.update(id, (current) => ({
+    ...current,
+    status: 'archived',
+    archivedAt: new Date().toISOString(),
+  }));
+  terminateRequests(t.home, id);
+  await pending;
+  expect(t.log().join('\n')).toContain('outcome unknown: forced stop');
 });
 
 test('overall timeout during the upstream push reports the uncertainty and the safe next read', async () => {
@@ -1537,11 +1622,141 @@ describe('the command relay', () => {
     expect(forged.code).toBe(EXIT_REFUSED);
   });
 
+  test('archiving after token validation but before registration stops the admitted child', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { id, token } = t.session('b1');
+    const kill = vi.spyOn(process, 'kill');
+    const trackRequestOriginal = ledger.trackRequest;
+    const register = vi
+      .spyOn(ledger, 'trackRequest')
+      .mockImplementationOnce((home, session, pid) => {
+        t.store.update(id, (record) => ({
+          ...record,
+          status: 'archived',
+          archivedAt: new Date().toISOString(),
+        }));
+        return trackRequestOriginal(home, session, pid);
+      });
+    try {
+      const result = await t.client('b1', token, 'crewmill-task', [
+        'note',
+        'pr:4',
+        'racing archive',
+      ]);
+      expect(register).toHaveBeenCalledOnce();
+      expect(kill).toHaveBeenCalledWith(-register.mock.calls[0]![2], 'SIGKILL');
+      expect(result.code).toBe(EXIT_UNKNOWN);
+      await vi.waitFor(() => expect(relayBusy(t.home, id)).toBe(false));
+    } finally {
+      register.mockRestore();
+      kill.mockRestore();
+    }
+  });
+
+  test('a forced stop cancels an in-flight command and logs an unknown outcome', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { id, token } = t.session('b1');
+    const started = join(t.root, 'started');
+    const released = join(t.root, 'release');
+    const running = t.client('b1', token, 'crewmill-task', [
+      'note',
+      'pr:4',
+      `wait:${released} start:${started}`,
+    ]);
+    try {
+      await vi.waitFor(() => expect(existsSync(started)).toBe(true), {
+        timeout: 10000,
+      });
+      t.store.update(id, (current) => ({
+        ...current,
+        status: 'archived',
+        archivedAt: new Date().toISOString(),
+      }));
+      const late = await t.client('b1', token, 'crewmill-task', [
+        'note',
+        'pr:4',
+        'too late',
+      ]);
+      expect(late.code).toBe(EXIT_REFUSED);
+      terminateRequests(t.home, id);
+      expect((await running).code).toBe(EXIT_UNKNOWN);
+      expect(
+        t
+          .log()
+          .some(
+            (line) => line.includes(id) && line.includes('outcome unknown'),
+          ),
+      ).toBe(true);
+      expect(
+        t
+          .log()
+          .some((line) => line.includes(id) && /exit=|refused=/.test(line)),
+      ).toBe(false);
+    } finally {
+      writeFileSync(released, '');
+      await running;
+    }
+  });
+
+  test('an unreadable ledger reports outcome unknown', async () => {
+    const t = setup();
+    const relay = t.make();
+    await relay.serve([hostConfig('b1')]);
+    const { token } = t.session('b1');
+    const file = join(t.home, 'relay', 'in-flight.json');
+    writeFileSync(file, 'broken');
+    expect(() => relayBusy(t.home, 'abc')).toThrow('Restore a valid copy');
+    const answer = await t.client('b1', token, 'crewmill-task', ['claim', '1']);
+    expect(answer.code).toBe(EXIT_UNKNOWN);
+    expect(t.log().at(-1)).toContain('outcome unknown');
+    writeFileSync(file, '{}');
+  });
+
+  test('a restarted relay reaps a dead request and observes a surviving request until exit', async () => {
+    const t = setup();
+    const { id } = t.session('b1');
+    mkdirSync(join(t.home, 'relay'), { recursive: true });
+    // This relay died before removing either entry. Neither the restart nor
+    // the recycle pass can rely on the original exit callbacks.
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume()']);
+    const exited = new Promise<void>((resolve) =>
+      child.once('exit', () => resolve()),
+    );
+    try {
+      trackRequest(t.home, id, child.pid!);
+      const ledger = join(t.home, 'relay', 'in-flight.json');
+      const contents = JSON.parse(readFileSync(ledger, 'utf8'));
+      contents.dead = { session: 'dead', pid: 2147483647, start: 'dead child' };
+      contents.reused = {
+        session: 'reused',
+        pid: process.pid,
+        start: 'different start',
+      };
+      writeFileSync(ledger, JSON.stringify(contents));
+      const next = t.make();
+      await next.serve([hostConfig('b1')]);
+      expect(relayBusy(t.home, 'dead')).toBe(false);
+      expect(relayBusy(t.home, 'reused')).toBe(false);
+      expect(relayBusy(t.home, id)).toBe(true);
+      child.stdin.end();
+      await exited;
+      expect(relayBusy(t.home, id)).toBe(false);
+    } finally {
+      child.stdin.end();
+      await exited;
+    }
+  });
+
   test('drains before it restarts: running requests finish, new ones are refused, then the next relay reopens every host', async () => {
     const t = setup();
     const relay = t.make();
     await relay.serve([hostConfig('b1'), hostConfig('b2')]);
-    const { token } = t.session('b1');
+    const { id, token } = t.session('b1');
+
     const release = join(t.root, 'release');
     const done = join(t.root, 'done');
     const started = join(t.root, 'started');
@@ -1552,6 +1767,8 @@ describe('the command relay', () => {
     ]);
     // Wait until the relay runs it.
     while (!existsSync(started)) await pause(20);
+    expect(relayBusy(t.home, id)).toBe(true);
+    expect(relayBusy(t.home, 'another')).toBe(false);
     const order: string[] = [];
     let finishJob!: () => void;
     const pendingUpdate = new Promise<void>((resolve) => {
@@ -1584,6 +1801,7 @@ describe('the command relay', () => {
     expect(order).toEqual(['request']);
     finishJob();
     await drained;
+    expect(relayBusy(t.home, id)).toBe(false);
     expect(finished.code).toBe(0);
     expect(existsSync(done)).toBe(true);
     expect(order).toEqual(['request', 'drained']);

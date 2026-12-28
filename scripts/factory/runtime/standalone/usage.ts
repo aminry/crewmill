@@ -205,6 +205,7 @@ export function quotaReadings(store: SessionStore, now: Date): AccountUsage[] {
         window: window.window,
         usedPct: window.usedPct,
         resetsAt: window.resetsAt,
+        host: record.host ?? 'local',
         observedAt: quota.observedAt,
       });
     }

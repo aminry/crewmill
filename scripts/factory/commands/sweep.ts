@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import process from 'node:process';
+import type { ProjectEntry, Registry } from '../projects.ts';
 import { sweepReport } from '../sweep-report.ts';
 import type { SweepDeps } from '../sweep.ts';
 import { homedir } from 'node:os';
@@ -105,6 +106,7 @@ export default {
       uid: process.getuid!(),
       lstat: (path) => lstatSync(path),
       out: report.out,
+      onComplete: () => report.finish(paths.root, scratch, new Date()),
     };
     // Read-only: the old agent folders in /private/tmp, for a person to decide on.
     if (rest[0] === 'legacy-list')
@@ -112,12 +114,84 @@ export default {
     // The owner's one-time OK (2026-12-06), only with the explicit flag.
     if (legacyDelete)
       return legacyPass(deps, '/private/tmp') === 'refused' ? 1 : 0;
+    if (mode === 'off') return 0;
+    const settings = await scratchSettings(installation, registry);
     const { pressurePass } = await import('../disk-sweep.ts');
     const result = pressurePass(paths.root, 'scratch', deps, (options) =>
-      sweep({ ...deps, ...options }),
+      sweep({ ...deps, ...settings, ...options }),
     );
-    if (result === 'swept' || result === 'dry' || result === 'held')
-      report.finish(paths.root, scratch, new Date());
     return result === 'refused' ? 1 : 0;
   },
 } satisfies Command;
+
+/** Any registered project, even a disabled one, can own existing folders. */
+export async function scratchSettings(
+  installation: string,
+  registry: Registry | null,
+) {
+  const { PROJECT_DEFAULTS } = await import('../project.ts');
+  if (!registry) {
+    const { scratchSweep, product } = PROJECT_DEFAULTS;
+    return {
+      scratchSweep: scratchSweep
+        ? [{ ...scratchSweep, repo: product.repo.toLowerCase() }]
+        : [],
+    };
+  }
+  const { loadProjectFile } = await import('../project-file.ts');
+  const { ownProjectRevision } = await import('../project-bootstrap.ts');
+  const { projectCheckout } = await import('../projects.ts');
+  const read = (entry: ProjectEntry) => {
+    const checkout = projectCheckout(installation, entry);
+    const config = loadProjectFile(checkout, ownProjectRevision(checkout));
+    return { entry, config };
+  };
+  const matches = ({ entry, config }: ReturnType<typeof read>) =>
+    config.product.repo.toLowerCase() === entry.repo.toLowerCase();
+  // Without a declaration the standard sweep needs no sibling settings.
+  // Preserve the identity of failed reads for the last-good check in sweep().
+  const unavailable: string[] = [];
+  const readable = registry.projects
+    .filter((entry) => entry.enabled)
+    .flatMap((entry) => {
+      try {
+        return [read(entry)];
+      } catch {
+        unavailable.push(entry.repo.toLowerCase());
+        return [];
+      }
+    });
+  if (!readable.some(({ config }) => config.scratchSweep)) {
+    for (const project of readable)
+      if (!matches(project)) unavailable.push(project.entry.repo.toLowerCase());
+    return { scratchSweep: [], unavailable };
+  }
+  if (unavailable.length)
+    throw new Error(
+      'scratch sweep: unavailable project settings for ' +
+        unavailable.join(', '),
+    );
+  const all = [
+    ...readable,
+    ...registry.projects.filter((entry) => !entry.enabled).map(read),
+  ];
+  if (!all.every(matches))
+    throw new Error('scratch sweep: project repository mismatch');
+  const scratchSweep = readable.flatMap(({ entry, config }) => {
+    const rule = config.scratchSweep;
+    if (!rule) return [];
+    for (const pattern of rule.patterns) {
+      const literal = pattern.slice(0, -1);
+      for (const other of all) {
+        const prefix = other.config.task.prefix + '-';
+        if (
+          other.entry !== entry &&
+          (literal.startsWith(prefix) || prefix.startsWith(literal))
+        )
+          throw new Error('scratch sweep: overlapping project prefixes');
+      }
+    }
+    return [{ ...rule, repo: entry.repo.toLowerCase() }];
+  });
+  return { scratchSweep };
+}

@@ -1,4 +1,8 @@
 import { sessionSpec as privateSpec } from './session-scratch.ts';
+import {
+  productQueueEngine,
+  queueEntryFromField,
+} from './merge-queue/index.ts';
 import { gitEnvironment } from './project-bootstrap.ts';
 import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
 
@@ -112,6 +116,7 @@ import {
   issueUrgency,
   issueWaits,
   liveClaim,
+  claimedHeads,
   openPullOf,
   resumableIssue,
   otherRolePullOf,
@@ -153,6 +158,7 @@ import {
   runtimeFor,
   WORKSPACE_ID,
   type AgentRuntime,
+  type RuntimeSession,
   type HostPaths,
   type RuntimeKind,
   type SessionSpec,
@@ -181,6 +187,8 @@ import {
 import type { RunResult, Runner } from './runner.ts';
 import { ROLE_NAMES, sendToRole } from './send.ts';
 import { orphanProcesses } from './orphan-processes.ts';
+import { BUILDER_RESUME_WAIT_MS } from './runtime/standalone/remote-limits.ts';
+import { sessionHosts } from './review-hosts.ts';
 import { sessionWork } from './session-work.ts';
 import { eventProblem, isRetiredRole, stamp } from './schema.ts';
 import {
@@ -252,6 +260,7 @@ import {
   type Finish,
   type TaskCost,
   type TaskHardStop,
+  type StopWork,
 } from './task-runner.ts';
 import { dependencyWait } from './dependency-ref.ts';
 import {
@@ -424,7 +433,79 @@ export const AHEAD_SLACK_MS = 2 * 60_000;
 /** The project's Paseo `team` label (builders.ts). */
 const TEAM: string = TASK_PROJECT.team;
 
+const PUSHED_HANDOVER =
+  'Resume from your pushed branch and saved handover. Unpushed commits may still be on the previous host.';
+
+function resumeWaitOver(agent: Pick<PaseoAgent, 'heldAt' | 'held'>, now: Date) {
+  return (
+    agent.held === 'host-unreachable' &&
+    !!agent.heldAt &&
+    now.getTime() - Date.parse(agent.heldAt) >= TASK_RESUME_WAIT_MS
+  );
+}
+
+function pushedBranch(
+  runtime: AgentRuntime,
+  agent: Pick<RuntimeSession, 'id' | 'host' | 'cwd' | 'workspaceId'>,
+  state: FactoryState,
+  role: string,
+  issue: string,
+  now: Date,
+) {
+  const heads = claimedHeads(state, role, agent.id, now, issue);
+  // Two different live heads are ambiguous. Leave the claim in place.
+  if (heads.size > 1) return;
+  for (const head of heads) return head;
+  return workspaceBranch(runtime, agent);
+}
+
+function workspaceBranch(
+  runtime: AgentRuntime,
+  agent: Pick<RuntimeSession, 'host' | 'cwd' | 'workspaceId'>,
+) {
+  const workspaces = runtime.workspace.list();
+  const previous = workspaces.find(
+    (one) =>
+      one.id === agent.workspaceId &&
+      hostOf(one) === hostOf(agent) &&
+      one.cwd === agent.cwd,
+  );
+  return previous?.branch;
+}
+
+function builderHosts(deps: Deps, now: Date, preferred?: string) {
+  const runtime = runtimeOf(deps);
+  if (runtime.kind !== 'standalone') return;
+  // Include sessions outside the scoped team listing. The runner's turn
+  // budget is shared by roles and projects, including pending inbox turns.
+  return sessionHosts(
+    runtime,
+    runtime.list(),
+    sharedRoot(deps.paths),
+    now,
+    'builder',
+    preferred,
+  );
+}
+
+function builderWork(deps: Deps, agent: PaseoAgent) {
+  if (hostOf(agent) === LOCAL_HOST) return sessionWork(deps.run, agent.id);
+  const answer = runtimeOf(deps).remoteWork?.(agent.id) ?? 'unread';
+  return answer === 'free' ? null : answer;
+}
+
+function workReason(work: NonNullable<ReturnType<typeof builderWork>>) {
+  if (typeof work === 'object')
+    return work.what + ' of its own is alive (pid ' + work.pid + ')';
+  if (work === 'busy') return 'the runner or relay reports work in progress';
+  if (work === 'offline') return 'the runner is offline';
+  return 'the process list could not be read';
+}
+
 export interface PaseoAgent {
+  host?: string;
+  held?: string;
+  heldAt?: string;
   id: string;
   name: string;
   status: string;
@@ -842,7 +923,12 @@ export interface SlotTask {
    * request it adopts (`pr:N` or `factory-pr:N`) and the saved handover's path,
    * when one exists.
    */
-  resumed?: { pull: string; savedHandover?: string; left?: boolean };
+  resumed?: {
+    pull: string;
+    savedHandover?: string;
+    summary?: string;
+    left?: boolean;
+  };
   /** The runtime the session runs on, for what its prompt says of it (Paseo when absent). */
   runtime?: RuntimeKind;
 }
@@ -897,6 +983,7 @@ export function promptFor(
       savedHandover: task.resumed?.savedHandover,
       adoptPull: task.resumed?.pull,
       leftBehind: task.resumed?.left,
+      stopSummary: task.resumed?.summary,
       first: wake,
       decisionContext: task.decisionContext,
       bundleContext: task.bundleContext,
@@ -957,6 +1044,7 @@ export function spawnRefusal(
   shared = false,
   /** The list is the runtime's own records (the standalone runtime's): an empty one is the truth. */
   complete = false,
+  host = LOCAL_HOST,
 ): string | null {
   // A list that does not show the session being replaced is not the real list
   // (an empty answer parses as []): never start a session on it.
@@ -984,7 +1072,14 @@ export function spawnRefusal(
     const short = other.id.slice(0, 8);
     if (other.labels?.role === role)
       return `another live ${role} session ${short} exists`;
-    if (!shared && other.cwd && samePath(expand(other.cwd), cwd))
+    if (
+      !shared &&
+      hostOf(other) === host &&
+      other.cwd &&
+      (host === LOCAL_HOST
+        ? samePath(expand(other.cwd), cwd)
+        : other.cwd === cwd)
+    )
       return `another live session ${short} (${other.labels?.role ?? 'no role'}) works in ${cwd}`;
   }
   return null;
@@ -2190,6 +2285,9 @@ function archiveOnce(
       : runtime.workspace.archive(id),
   );
   if (answer.code === 0) return answer;
+  // The archived record revokes access before the relay has finished
+  // cancelling. Its presence cannot confirm a failed forced stop.
+  if (runtime.kind === 'standalone' && flags.includes('--force')) return answer;
   const said = errorTail(answer);
   for (let check = 0; check < ARCHIVE_RECHECKS; check += 1) {
     deps.pause?.(ARCHIVE_RECHECK_MS);
@@ -2542,14 +2640,20 @@ const settle = (results: Result[]): Result =>
  * Open a workspace for a new session inside the team's Paseo project, on the
  * role's worktree (workspaceSpec): its ID, or null when none opened.
  */
-function openWorkspace(deps: Deps, role: string, cwd: string): string | null {
+function openWorkspace(
+  deps: Deps,
+  role: string,
+  cwd: string,
+  host = LOCAL_HOST,
+): string | null {
   const project = workspaceProject(deps);
   // An unresolved project ID opens nothing (recyclePass resolves it first).
   if (!project) return null;
   try {
-    const id = runtimeOf(deps).workspace.create(
-      workspaceSpec(role, cwd, project.id),
-    ).id;
+    const id = runtimeOf(deps).workspace.create({
+      ...workspaceSpec(role, cwd, project.id),
+      ...(host !== LOCAL_HOST ? { host } : {}),
+    }).id;
     return id && WORKSPACE_ID.test(id) ? id : null;
   } catch (error) {
     if (error instanceof RuntimeError) return null;
@@ -2568,15 +2672,19 @@ function openTaskWorkspace(
   slot: string,
   issue: string,
   now: Date,
+  host = LOCAL_HOST,
+  pushed?: string,
 ): string | null {
   const project = workspaceProject(deps);
   if (!project) return null;
   let id: string | undefined;
   let folder: string | undefined;
   try {
-    ({ id, cwd: folder } = runtimeOf(deps).workspace.create(
-      taskWorkspaceSpec(slot, issue, deps.checkout, now, project.id),
-    ));
+    ({ id, cwd: folder } = runtimeOf(deps).workspace.create({
+      ...taskWorkspaceSpec(slot, issue, deps.checkout, now, project.id),
+      ...(host !== LOCAL_HOST ? { host } : {}),
+      ...(pushed ? { base: 'origin/' + pushed, branch: pushed } : {}),
+    }));
   } catch (error) {
     if (error instanceof RuntimeError) return null;
     throw error;
@@ -2586,6 +2694,9 @@ function openTaskWorkspace(
     folder !== undefined && folder !== ''
       ? fullPath(folder)
       : workspaceFolders(deps)?.get(id);
+  // The runner creates the worktree under its own root. Its path has
+  // no meaning on the installation.
+  if (host !== LOCAL_HOST && folder) return id;
   if (path && underRoots(path, deps.roots) && !samePath(path, deps.checkout))
     return id;
   deps.out(
@@ -4260,7 +4371,7 @@ function waitingSession(
     agent.id,
     slot,
   );
-  return why && sessionWork(deps.run, agent.id) === null ? why : null;
+  return why && builderWork(deps, agent) === null ? why : null;
 }
 
 /** A released claim may have been the predecessor's only link to its issue. */
@@ -4489,9 +4600,8 @@ function reconcileTaskSession(
     }
     return stays(verdict.why);
   }
-  const work = sessionWork(deps.run, agent.id);
-  if (work === 'unread') return stays('the process list could not be read');
-  if (work) return stays(`${work.what} of its own is alive (pid ${work.pid})`);
+  const work = builderWork(deps, agent);
+  if (work) return stays(workReason(work));
   // The list again, now: a message since the first read may have woken it.
   const fresh = listSessions(deps);
   if (!fresh) {
@@ -4537,41 +4647,7 @@ function reconcileTaskSession(
     tree = 'unknown';
     try {
       if (!trusted) throw new Error('unverified task checkout');
-      const env = {
-        ...gitEnvironment(),
-        GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_ATTR_NOSYSTEM: '1',
-        GIT_TERMINAL_PROMPT: '0',
-        GIT_NO_LAZY_FETCH: '1',
-      };
-      const git = (...args: string[]) =>
-        execFileSync(
-          'git',
-          [
-            '--no-optional-locks',
-            '--no-replace-objects',
-            '-c',
-            'core.fsmonitor=false',
-            '-c',
-            'core.hooksPath=/dev/null',
-            '-C',
-            cwd,
-            ...args,
-          ],
-          {
-            env,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-            timeout: 5000,
-          },
-        ).trim();
-      const dir = canonicalPath(git('rev-parse', '--absolute-git-dir'));
-      if (
-        !underRoots(dir, deps.roots) ||
-        !samePath(git('rev-parse', '--show-toplevel'), cwd)
-      )
-        throw new Error('unverified git directory');
+      const git = worktreeReader(deps, cwd);
       const branch = git('branch', '--show-current');
       const base = `${slot}/issue-${issue}`;
       protect ||= branch === base || branch.startsWith(base + '-');
@@ -4787,12 +4863,17 @@ function reconcileTaskSession(
         roots: deps.roots,
         folders: [again.cwd, inspected.Cwd, folder],
       });
+  const leftProgress =
+    left && issue !== null && isIssueNumber(issue)
+      ? {
+          issue,
+          work: stoppedWork(deps, inspected.Cwd, hostOf(agent)),
+          resumes: resumeCount(book, agent.id, issue),
+        }
+      : undefined;
   const skipIssues =
-    left &&
-    issue !== null &&
-    isIssueNumber(issue) &&
-    stoppedBefore(book, agent.id, issue)
-      ? new Set([issue])
+    leftProgress && resumeBlock(book, agent.id, leftProgress)
+      ? new Set([leftProgress.issue])
       : undefined;
   if (deps.mode === 'dry') {
     const clearable = SESSION.test(agent.id)
@@ -4955,6 +5036,7 @@ function reconcileTaskSession(
       slot,
       issue,
       kind: 'left',
+      ...leftProgress,
       pull: leftPull,
       ...(cleanup.cleared.has(leftPull) ? { clearedAt: at } : {}),
       startedAt: inspected.CreatedAt,
@@ -5099,12 +5181,14 @@ function saveFinishedTask(
 const TASK_HARD_STOP_GRACE_MS = 10 * 60_000;
 /** The most one recycle pass adds to a running session's active time: about a pass and a half. */
 const ACTIVE_SAMPLE_CAP_MS = 15 * 60_000;
+const ACTIVE_WARNING_MS = TASK_PROJECT.taskHardStopMs - 30 * 60_000;
 /** A task whose session waits this long in all is stopped whatever its active time: three hard stops. */
 const TASK_WALL_CEILING_MS = 24 * 60 * 60_000;
+const WALL_WARNING_MS = TASK_WALL_CEILING_MS - 60 * 60_000;
 /** A stopped task is resumed only within this long of its archive; an older one is the lead's. */
 const TASK_RESUME_WINDOW_MS = 48 * 3_600_000;
 /** How long the desk waits for a stopped task's fresh session to start before it is told of the stop. */
-const TASK_RESUME_WAIT_MS = 2 * 3_600_000;
+const TASK_RESUME_WAIT_MS = BUILDER_RESUME_WAIT_MS;
 
 const savedHandoverPath = (root: string, issue: string, id: string) =>
   join(root, 'task-handovers', `issue-${issue}-${id}.md`);
@@ -5137,11 +5221,119 @@ function saveStoppedHandover(
     ?.slice(0, 500);
 }
 
-/** Whether another session of the same issue was already resumed after a hard stop: this stop is its second. */
-function stoppedBefore(book: CostBook, id: string, issue: string) {
-  return Object.entries(book.hardStops ?? {}).some(
-    ([other, stop]) => other !== id && stop.issue === issue && stop.resumedAt,
-  );
+function worktreeReader(deps: Deps, cwd: string) {
+  const env = {
+    ...gitEnvironment(),
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_NO_LAZY_FETCH: '1',
+  };
+  const git = (...args: string[]) =>
+    execFileSync(
+      'git',
+      [
+        '--no-optional-locks',
+        '--no-replace-objects',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-C',
+        cwd,
+        ...args,
+      ],
+      {
+        env,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000,
+      },
+    ).trim();
+  const dir = canonicalPath(git('rev-parse', '--absolute-git-dir'));
+  if (
+    !underRoots(dir, deps.roots) ||
+    !samePath(git('rev-parse', '--show-toplevel'), cwd)
+  )
+    throw new Error('unverified git directory');
+  return git;
+}
+
+function stoppedWork(deps: Deps, folder: string, host: string): StopWork {
+  const work: StopWork = {};
+  try {
+    if (host !== LOCAL_HOST || !folder) return work;
+    const cwd = canonicalPath(fullPath(folder));
+    if (!underRoots(cwd, deps.roots) || samePath(cwd, deps.checkout))
+      return work;
+    const git = worktreeReader(deps, cwd);
+    work.branch = git('branch', '--show-current') || undefined;
+    work.head = git('rev-parse', '--verify', 'HEAD');
+    work.clean = !git('status', '--porcelain', '--untracked-files=normal');
+    if (work.branch) {
+      const remote = 'refs/remotes/origin/' + work.branch;
+      if (
+        !git('for-each-ref', '--format=%(refname)', '--', remote)
+          .split('\n')
+          .includes(remote)
+      ) {
+        work.pushed = false;
+      } else {
+        work.pushed = !git('rev-list', '-1', work.head, '--not', remote, '--');
+      }
+    }
+  } catch {
+    // Missing evidence stays unknown. Never use it to discard a workspace.
+  }
+  return work;
+}
+
+function workSummary(work?: StopWork) {
+  const clean =
+    work?.clean === undefined
+      ? 'cleanliness unknown'
+      : work.clean
+        ? 'clean'
+        : 'dirty';
+  const pushed =
+    work?.pushed === undefined
+      ? 'push status unknown'
+      : work.pushed
+        ? 'pushed'
+        : 'unpublished commits';
+  return `Worktree ${JSON.stringify(work?.branch ?? '(branch unknown)')} at ${work?.head ?? 'unknown HEAD'}: ${clean}, ${pushed}.`;
+}
+
+function previousResume(book: CostBook, id: string, issue: string) {
+  return Object.entries(book.hardStops ?? {})
+    .filter(
+      ([other, stop]) => other !== id && stop.issue === issue && stop.resumedAt,
+    )
+    .sort(
+      ([, a], [, b]) => Date.parse(b.resumedAt!) - Date.parse(a.resumedAt!),
+    )[0]?.[1];
+}
+
+function resumeCount(book: CostBook, id: string, issue: string) {
+  const previous = previousResume(book, id, issue);
+  return previous ? (previous.resumes ?? 0) + 1 : 0;
+}
+
+function resumeBlock(
+  book: CostBook,
+  id: string,
+  stop: Pick<TaskHardStop, 'issue' | 'resumes' | 'work'>,
+) {
+  const count = stop.resumes ?? resumeCount(book, id, stop.issue);
+  if (count >= TASK_PROJECT.maxResumes)
+    return 'the project resume limit was reached';
+  if (!count) return;
+  const previous = previousResume(book, id, stop.issue);
+  if (!previous?.work?.head || !stop.work?.head)
+    return 'commit progress could not be verified';
+  if (previous.work.head === stop.work.head)
+    return 'no new commit since the last stop';
 }
 
 /**
@@ -5197,7 +5389,7 @@ function leftPullReader(
  * Whether a fresh session should continue a task its session left at the
  * eight-hour hard stop, or left behind when it closed holding no
  * claim with its pull request open (`kind: 'left'`): the stop is
- * archived and recent, was not resumed or refused, is the task's first, and
+ * archived and recent, was not resumed or refused, has budget and progress, and
  * the issue is still open and unclaimed with an open pull request of the
  * slot's own (for a left-behind session, the one it left, still unadopted and
  * not held by a label).
@@ -5217,7 +5409,7 @@ function resumable(
     !stop.resumeSkipped &&
     age >= 0 &&
     age <= TASK_RESUME_WINDOW_MS &&
-    !stoppedBefore(book, id, stop.issue) &&
+    !resumeBlock(book, id, stop) &&
     resumableIssue(state, stop.issue, now) &&
     (stop.kind === 'left'
       ? (() => {
@@ -5268,6 +5460,7 @@ function stopOverdueTasks(
         const seen = active[agent.id];
         const since = seen ? now.getTime() - Date.parse(seen.seenAt) : 0;
         active[agent.id] = {
+          ...seen,
           ms:
             (seen?.ms ?? 0) +
             (agent.status === 'running' && since > 0
@@ -5287,24 +5480,83 @@ function stopOverdueTasks(
         state.subjects['issue:' + issue]?.state === 'closed' ||
         // A missing or unreadable listed creation time is NaN and falls
         // through to inspect, whose CreatedAt decides.
-        wallMs < TASK_PROJECT.taskHardStopMs ||
-        (activeMs < TASK_PROJECT.taskHardStopMs &&
-          wallMs < TASK_WALL_CEILING_MS)
+        wallMs < ACTIVE_WARNING_MS ||
+        (activeMs < ACTIVE_WARNING_MS && wallMs < WALL_WARNING_MS)
       )
         continue;
       const inspected = inspect(deps, agent.id);
       if (!inspected || inspected.Id !== agent.id || inspected.Archived)
         continue;
       const wall = now.getTime() - Date.parse(inspected.CreatedAt);
+      const recipient = {
+        run: deps.run,
+        runtime: runtimeOf(deps),
+        env: process.env,
+        out: deps.out,
+        skipUnloaded: true,
+        roster: { ...roster, [ROLE_NAMES[slot]!]: agent.id },
+      };
+      const sample = active[agent.id];
+      const activeDue =
+        wall >= ACTIVE_WARNING_MS &&
+        activeMs >= ACTIVE_WARNING_MS &&
+        !sample?.activeWarnedAt;
+      const wallDue = wall >= WALL_WARNING_MS && !sample?.wallWarnedAt;
+      const landing = factoryLandingFor(deps.paths, agent.id, state);
       // Never before eight hours of wall time from the inspected creation.
       if (
         !(wall >= TASK_PROJECT.taskHardStopMs) ||
         (activeMs < TASK_PROJECT.taskHardStopMs &&
           !(wall >= TASK_WALL_CEILING_MS))
-      )
+      ) {
+        if (
+          !sample ||
+          (!activeDue && !wallDue) ||
+          deps.mode === 'dry' ||
+          agent.status === 'closed' ||
+          taskLanded(
+            state,
+            slot,
+            issue,
+            agent.id,
+            Date.parse(inspected.CreatedAt),
+            landing,
+          ) ||
+          pullsOf(state, slot, issue, agent.id).some((pr) => {
+            if (DONE_PR.has(pr.state ?? '')) return false;
+            if (pr.state === 'queued') return true;
+            const status = productQueueEngine().status({
+              repo: PRODUCT.repo,
+              number: Number(pr.id),
+              labels: Array.isArray(pr.fields.labels)
+                ? pr.fields.labels.filter(
+                    (label): label is string => typeof label === 'string',
+                  )
+                : [],
+              queueEntry: queueEntryFromField(pr.fields.queueEntry),
+            });
+            return status.kind === 'queued' || status.kind === 'checking';
+          })
+        )
+          continue;
+        const limits = [];
+        if (activeDue)
+          limits.push(`${elapsedTime(activeMs)} of eight active hours`);
+        if (wallDue) limits.push(`${elapsedTime(wall)} of 24 hours in all`);
+        if (
+          sendToRole(
+            recipient,
+            slot,
+            `TASK WARNING: You have used ${limits.join(' and ')} on issue ${issue}. Commit and push your work now, then record the branch, head and next step in your handover.`,
+          ).code === 0
+        ) {
+          if (activeDue) sample.activeWarnedAt = now.toISOString();
+          if (wallDue) sample.wallWarnedAt = now.toISOString();
+          writeCosts(deps, book, now);
+        }
         continue;
+      }
       const elapsedMs = Math.max(activeMs, 0);
-      const landing = factoryLandingFor(deps.paths, agent.id, state);
       if (landing && now.getTime() - landing.at < REVERT_WINDOW_MS) continue;
       handled.add(agent.id);
       const elapsed =
@@ -5326,19 +5578,14 @@ function stopOverdueTasks(
       // Persist the deadline before the best-effort message. A failed send
       // or an unloaded session must not extend the hard limit.
       writeCosts(deps, book, now);
-      if (agent.status !== 'closed')
+      if (agent.status !== 'closed') {
+        const work = stoppedWork(deps, inspected.Cwd, hostOf(agent));
         sendToRole(
-          {
-            run: deps.run,
-            runtime: runtimeOf(deps),
-            env: process.env,
-            out: deps.out,
-            skipUnloaded: true,
-            roster: { ...roster, [ROLE_NAMES[slot]!]: agent.id },
-          },
+          recipient,
           slot,
-          `TASK HARD STOP: You have spent ${elapsed} on issue ${issue}. Update the current section of your handover now with the state, branch, head and next step, then end your turn. The factory will archive this session once it is idle or after ten minutes.`,
+          `TASK HARD STOP: Commit and push your work first. ${workSummary(work)} You have spent ${elapsed} on issue ${issue}. Update the current section of your handover now with the state, branch, head and next step, then end your turn. The factory will archive this session once it is idle or after ten minutes.`,
         );
+      }
     }
   }
 
@@ -5355,7 +5602,7 @@ function stopOverdueTasks(
       // Once the desk was told, an unowned pull request hands the issue back
       // to any seat (G6 on #256): either the lead cleared an uncleared marker
       // by hand, or recycle had already cleared a first stop's markers and
-      // same-slot resume did not start (`stop.clearedAt`, issue 314). Second
+      // same-slot resume did not start (`stop.clearedAt`, issue 314). Blocked
       // stops keep their markers (`skipIssues`), so they still wait for the
       // lead's manual clear.
       if (!open || (open === 'unowned' && stop.deskAt)) {
@@ -5401,6 +5648,24 @@ function stopOverdueTasks(
         inspected.CreatedAt !== startedAt
       )
         continue;
+      if (inspected.Archived && onStandalone(deps) && deps.mode !== 'dry') {
+        if (
+          archiveSession(deps, id, slot, {
+            flags: ['--force'],
+            keepWorkspace: true,
+            defer: false,
+          }).code !== 0
+        ) {
+          results.push(
+            fail(
+              deps,
+              slot + ': could not finish cancelling relay requests',
+              false,
+            ),
+          );
+          continue;
+        }
+      }
       if (!inspected.Archived) {
         if (!agent) continue;
         const landing = factoryLandingFor(deps.paths, id, state);
@@ -5451,6 +5716,21 @@ function stopOverdueTasks(
         );
         continue;
       }
+      // A retry after archive can no longer see the session in the live list.
+      let host = agent ? hostOf(agent) : LOCAL_HOST;
+      if (!agent && onStandalone(deps)) {
+        host = 'unknown';
+        try {
+          const archived = runtimeOf(deps)
+            .list({ includeArchived: true })
+            .find((one) => one.id === id && one.createdAt === startedAt);
+          if (archived) host = hostOf(archived);
+        } catch {
+          // An unavailable runner list must not redirect a remote path here.
+        }
+      }
+      stop.work = stoppedWork(deps, inspected.Cwd, host);
+      stop.resumes = resumeCount(book, id, issue);
       stop.lastStatus = saveStoppedHandover(deps, slot, issue, id, startedAt);
       stop.archivedAt = now.toISOString();
       saveFinishedTask(
@@ -5492,17 +5772,17 @@ function stopOverdueTasks(
     }
     // A task with an open pull request goes on in a fresh session of its slot
     // (runTasks): the desk hears of it only if that does not start in time.
-    const second = stoppedBefore(book, id, issue);
-    // Said generally when either stop was a left-behind one.
+    const block = resumeBlock(book, id, stop);
+    const count = stop.resumes ?? resumeCount(book, id, issue);
     const afterLeft =
-      leftStop ||
-      Object.entries(stops).some(
-        ([other, earlier]) =>
-          other !== id &&
-          earlier.issue === issue &&
-          earlier.resumedAt &&
-          earlier.kind === 'left',
-      );
+      leftStop || previousResume(book, id, issue)?.kind === 'left';
+    const reason = block
+      ? count === 1
+        ? afterLeft
+          ? 'Its task was already resumed once after a stop, and it is not resumed again. '
+          : 'This is its second hard stop: its first was resumed in a fresh session, and it is not resumed again. '
+        : `The task has used ${count} resumes. `
+      : '';
     if (
       now.getTime() - Date.parse(stop.archivedAt!) < TASK_RESUME_WAIT_MS &&
       resumable(current(deps.paths), book, id, stop, now, leftPullOpen)
@@ -5551,14 +5831,14 @@ function stopOverdueTasks(
         (leftStop
           ? `closed holding no claim and was archived after ${elapsed}, leaving its pull request ${stop.pull} open. `
           : `was archived at its task hard stop after ${elapsed}. `) +
-        (second
-          ? afterLeft
-            ? 'Its task was already resumed once after a stop, and it is not resumed again. '
-            : 'This is its second hard stop: its first was resumed in a fresh session, and it is not resumed again. '
+        workSummary(stop.work) +
+        ' ' +
+        (block
+          ? reason + `Reason: ${block}. `
           : stop.resumeSkipped
             ? `It was not resumed: ${stop.resumeSkipped}. `
             : '') +
-        (leftStop && stop.clearedAt && !second
+        (leftStop && stop.clearedAt && !block
           ? 'Its owner markers were already cleared, so another slot can adopt it on the next tick. '
           : '') +
         (existsSync(savedHandover)
@@ -5835,6 +6115,7 @@ function openResumeWorkspace(
   now: Date,
   slot: string,
   resume: TaskResume,
+  host = LOCAL_HOST,
 ): string | null {
   const old = inspect(deps, resume.id);
   // The session the record names, and gone: anything else is not its worktree
@@ -5849,6 +6130,15 @@ function openResumeWorkspace(
       `DOUBT: ${slot}: the stopped session ${resume.id.slice(0, 8)} could not be confirmed as archived: nothing is started`,
     );
     return null;
+  }
+  if (host !== LOCAL_HOST) {
+    const live = listSessions(deps);
+    if (
+      !live ||
+      spawnRefusal(live, slot, old.Cwd, null, fullPath, false, true, host)
+    )
+      return null;
+    return openWorkspace(deps, slot, old.Cwd, host);
   }
   const cwd = fullPath(old.Cwd);
   const why = !existsSync(cwd)
@@ -5953,6 +6243,27 @@ function runTasks(
     if (unread.has(slot)) continue;
     if (deps.mode === 'on') retryTaskDesk(deps, state, roster, slot);
     for (const agent of slotSessions(listed, slot)) {
+      const lead = roster.lead;
+      if (
+        deps.mode === 'on' &&
+        agent.status === 'idle' &&
+        hostOf(agent) !== LOCAL_HOST
+      ) {
+        const runtime = runtimeOf(deps);
+        try {
+          const { issue } = taskOf(state, slot, agent, now);
+          if (issue)
+            runtime.checkBuilder?.(
+              agent.id,
+              issue,
+              (message) => !!lead && runtime.send(lead, message).delivered,
+            );
+        } catch (error) {
+          deps.out(
+            `Could not check builder ${agent.id}: ${(error as Error).message}`,
+          );
+        }
+      }
       if (hardStops.has(agent.id) || wokenSessions.has(agent.id)) continue;
       const result = reconcileTaskSession(
         deps,
@@ -6432,7 +6743,40 @@ function runTasks(
       );
       continue;
     }
+    const runtime = runtimeOf(deps);
+    const predecessor =
+      resume && runtime.kind === 'standalone'
+        ? runtime
+            .list({ includeArchived: true })
+            .find((one) => one.id === resume.id)
+        : undefined;
+    if (resume && runtime.kind === 'standalone' && !predecessor) {
+      deps.out(`waiting: ${slot}: the previous runner could not be identified`);
+      continue;
+    }
+    if (
+      predecessor &&
+      resume &&
+      predecessor.createdAt !== resume.stop.startedAt
+    )
+      continue;
+    const previousHost = predecessor && hostOf(predecessor);
+    // An archived predecessor can still be stopping in the same worktree.
+    const work =
+      predecessor && !predecessor.released && previousHost !== LOCAL_HOST
+        ? (runtime.remoteWork?.(predecessor.id) ?? 'unread')
+        : 'free';
+    if (work === 'busy' || work === 'unread') {
+      deps.out(`waiting: ${slot}: ${workReason(work)}`);
+      continue;
+    }
+    const move =
+      !!predecessor &&
+      (!!predecessor.released ||
+        (resumeWaitOver(predecessor, now) && work === 'offline'));
+    const hosts = builderHosts(deps, now, move ? undefined : previousHost);
     const route = startEntry(deps, slot, router, deps.now(), inactiveRoles, {
+      accepts: hosts?.accepts,
       builder: {
         issue,
         state,
@@ -6443,6 +6787,56 @@ function runTasks(
     });
     if (!route) continue;
     const { entry } = route;
+    const destination = hosts?.place(entry.provider);
+    if (
+      (hosts && !destination) ||
+      (!hosts && !move && previousHost && previousHost !== LOCAL_HOST)
+    ) {
+      deps.out(`waiting: ${slot}: no eligible builder host has room`);
+      continue;
+    }
+    const host = destination?.slot.name ?? LOCAL_HOST;
+    let pushed: string | undefined;
+    if (!resume && runtime.kind === 'standalone') {
+      const holder = state.subjects['issue:' + issue]?.fields.released_claim;
+      if (typeof holder === 'string') {
+        const previous = runtime
+          .list({ includeArchived: true })
+          .find(
+            (one) =>
+              one.labels?.team === TEAM &&
+              one.released &&
+              writer(one.labels.role ?? '', one.id) === holder,
+          );
+        pushed = previous?.released?.branch;
+      }
+    }
+    if (
+      resume &&
+      predecessor &&
+      (host !== previousHost || predecessor.released)
+    ) {
+      // A hard stop has already released the claim. Follow the exact pull
+      // the successor will adopt, even when it predates this workspace.
+      const [kind, number] = resume.pull.split(':');
+      const branch = readPulls.sameRepoBranch(
+        kind === 'pr' ? PRODUCT.repo : FACTORY.repo,
+        Number(number),
+      );
+      if (branch !== null)
+        pushed =
+          branch ??
+          predecessor.released?.branch ??
+          workspaceBranch(runtime, predecessor);
+    }
+    if (
+      predecessor &&
+      (host !== previousHost || predecessor.released) &&
+      !pushed
+    ) {
+      deps.out(`waiting: ${slot}: cannot recover the last pushed branch`);
+      continue;
+    }
     const unreviewed = modeRefusal(routes, providerText(entry), entry.mode);
     if (unreviewed) {
       refuse(`REFUSED: ${slot}: ${unreviewed}`);
@@ -6486,6 +6880,9 @@ function runTasks(
     }
     const task: SlotTask = {
       issue,
+      ...(destination?.paths
+        ? { placement: { host, paths: destination.paths } }
+        : {}),
       ...(recovery && (!resume || recoveryRef(recovery) === resume.pull)
         ? {
             recovery,
@@ -6498,6 +6895,7 @@ function runTasks(
         ? {
             resumed: {
               pull: resume.pull,
+              summary: `This is the task's ${(resume.stop.resumes ?? 0) === 0 ? 'second session' : 'resume number ' + ((resume.stop.resumes ?? 0) + 1)} (resume limit ${TASK_PROJECT.maxResumes}). ${workSummary(resume.stop.work)}`,
               ...(resume.stop.kind === 'left' ? { left: true } : {}),
               ...(saved && existsSync(saved) ? { savedHandover: saved } : {}),
             },
@@ -6528,6 +6926,7 @@ function runTasks(
           ...(context?.file ? { bundleFile: context.file } : {}),
           runtime: runtimeOf(deps).kind,
         },
+        pushed ? [PUSHED_HANDOVER] : [],
       );
     const urgentFastStart =
       allowUrgentFastStart &&
@@ -6615,9 +7014,9 @@ function runTasks(
       slot,
       entry,
       () =>
-        resume
-          ? openResumeWorkspace(deps, book, now, slot, resume)
-          : openTaskWorkspace(deps, slot, issue, now),
+        resume && !pushed
+          ? openResumeWorkspace(deps, book, now, slot, resume, host)
+          : openTaskWorkspace(deps, slot, issue, now, host, pushed),
       (workspace, scratch) => {
         const live = current(deps.paths);
         const found = live.subjects[`issue:${issue}`];
@@ -6821,6 +7220,7 @@ function startEntry(
   {
     builder,
     second = false,
+    accepts,
     logRoute = true,
   }: {
     logRoute?: boolean;
@@ -6831,14 +7231,16 @@ function startEntry(
       liveProviders: ReadonlyMap<string, string>;
     };
     second?: boolean;
+    accepts?: (entry: Entry) => boolean;
   } = {},
 ): (Route & { entry: Entry }) | null {
   let route = builder
     ? router.builderRoute(
         role,
         second ? router.policy.secondSessionMarginPct : 0,
+        accepts,
       )
-    : router.route(role);
+    : router.route(role, 0, undefined, accepts);
   if (second && !(route?.entry && route.room)) {
     deps.out(
       `not started: ${role}: no second session: no account has room to spare${route?.reason ? `: ${route.reason}` : ''}`,
@@ -8136,6 +8538,11 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     const closed = agent.status === 'closed' && REPLACED.includes(role);
     const slotTask = slot ? taskOf(state, role, agent, now) : undefined;
     const issue = slotTask?.issue ?? null;
+    const lostHost =
+      slot &&
+      !!issue &&
+      hostOf(agent) !== LOCAL_HOST &&
+      agent.held === 'host-unreachable';
     // An actionable ownerless PR has a fresh adoption pending. Do not wake
     // or replace its former owner to answer the same notice or move its claim.
     if (slotTask && predecessorRecovery(state, agent, slotTask)) {
@@ -8158,6 +8565,14 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         ? (deps.limit?.(agent.id) ??
           accountDown(agent.provider, role, accounts, now, usage))
         : null;
+    const oldHost = hostOf(agent);
+    const expiredHost = lostHost && resumeWaitOver(agent, now);
+    const mayMove =
+      reset && expiredHost && builderWork(deps, agent) === 'offline';
+    const affinity =
+      reset && slot
+        ? builderHosts(deps, now, mayMove ? undefined : oldHost)
+        : undefined;
     let stuck: { route: Route & { entry: Entry }; reset: Date } | undefined;
     if (reset) {
       const { provider, model } = providerModel(agent.provider);
@@ -8165,6 +8580,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         role,
         reset,
         provider ? accountOf(provider, model) : undefined,
+        undefined,
+        affinity?.accepts,
       );
       if (!('why' in move)) stuck = { route: move.route, reset };
       else if (!closed) {
@@ -8176,7 +8593,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     }
     // A slot's session belongs to the task runner unless it hit a usage
     // limit or was unloaded and now has work that requires its attention.
-    if (slot && !stuck && !closed) continue;
+    if (slot && !stuck && !closed && !lostHost) continue;
     const found = seat
       ? (standingHandover(deps.paths.root, seat) ??
         (stuck || heldWork.length > 0
@@ -8483,7 +8900,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       }
       const unreviewedBefore =
         modeRefusal(routes, agent.provider, inspected.Mode) ??
-        (!underRoots(inspected.Cwd, deps.roots)
+        (hostOf(agent) === LOCAL_HOST && !underRoots(inspected.Cwd, deps.roots)
           ? 'its worktree is outside the reviewed roots'
           : null);
       if (unreviewedBefore) {
@@ -8540,7 +8957,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       }
       const unreviewedFresh =
         modeRefusal(routes, again.provider ?? agent.provider, latest.Mode) ??
-        (!underRoots(latest.Cwd, deps.roots)
+        (hostOf(agent) === LOCAL_HOST && !underRoots(latest.Cwd, deps.roots)
           ? 'its worktree is outside the reviewed roots'
           : null);
       if (unreviewedFresh) {
@@ -8618,7 +9035,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         : judge(agent, inspected, found?.text, state, now);
     const revived =
       !stuck &&
-      (heldWork.length > 0 ||
+      (lostHost ||
+        heldWork.length > 0 ||
         wake.length > 0 ||
         restartRevival !== undefined) &&
       (slot || (baseVerdict !== undefined && !baseVerdict.due));
@@ -8640,13 +9058,15 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
             role,
             id: agent.id,
             due: true,
-            why: restartRevival
-              ? `closed while holding ${heldWork.join(',')} since before the runtime daemon started at ${restartRevival.at}: revived after a daemon restart`
-              : quietRetry
-                ? 'closed without activity for 30 minutes: revived from its handover'
-                : heldWork.length
-                  ? `closed while holding ${heldWork.join(',')}:${wakeNote} revived from its handover`
-                  : `closed with new work:${wakeNote} revived from its handover`,
+            why: lostHost
+              ? 'the runner lost the last turn'
+              : restartRevival
+                ? `closed while holding ${heldWork.join(',')} since before the runtime daemon started at ${restartRevival.at}: revived after a daemon restart`
+                : quietRetry
+                  ? 'closed without activity for 30 minutes: revived from its handover'
+                  : heldWork.length
+                    ? `closed while holding ${heldWork.join(',')}:${wakeNote} revived from its handover`
+                    : `closed with new work:${wakeNote} revived from its handover`,
             claim: openClaimOf(state, role, agent.id, now),
           }
         : baseVerdict!;
@@ -8669,7 +9089,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     }
     const unreviewed =
       modeRefusal(routes, agent.provider, inspected.Mode) ??
-      (!underRoots(inspected.Cwd, deps.roots)
+      (hostOf(agent) === LOCAL_HOST && !underRoots(inspected.Cwd, deps.roots)
         ? 'its worktree is outside the reviewed roots'
         : null);
     if (unreviewed) {
@@ -8703,6 +9123,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
           agent.id,
           fullPath,
           seat !== undefined && samePath(inspected.Cwd, deps.checkout),
+          onStandalone(deps),
+          hostOf(agent),
         )
       : 'the session list could not be read';
     if (duplicate) {
@@ -8723,6 +9145,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     }
     if (
       revived &&
+      !lostHost &&
       fresh?.find((one) => one.id === agent.id)?.status !== 'closed'
     ) {
       clearPendingWake(agent.id);
@@ -8741,22 +9164,30 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         continue;
       }
     }
-    const work = sessionWork(deps.run, agent.id);
-    if (work) {
+    const work = builderWork(deps, agent);
+    const relocate = !!expiredHost && work === 'offline';
+    if (
+      lostHost &&
+      fresh?.find((one) => one.id === agent.id)?.held !== agent.held
+    )
+      continue;
+    if (work && !relocate) {
       deps.out(
-        `not due: ${role} (${agent.id.slice(0, 8)}): ${
-          work === 'unread'
-            ? 'the process list could not be read'
-            : `${work.what} of its own is alive (pid ${work.pid})`
-        }`,
+        `not due: ${role} (${agent.id.slice(0, 8)}): ${workReason(work)}`,
       );
       continue;
     }
     const why = verdict.why;
     deps.out(`due: ${role} (${agent.id.slice(0, 8)}): ${why}`);
+    const hosts = slot
+      ? builderHosts(deps, now, relocate ? undefined : oldHost)
+      : undefined;
     let route =
       stuck?.route ??
-      startEntry(deps, role, router, now, inactiveRoles, { logRoute: false });
+      startEntry(deps, role, router, now, inactiveRoles, {
+        accepts: hosts?.accepts,
+        logRoute: false,
+      });
     if (!route) continue;
     // A slot's successor continues the same task: the claim it takes over, or
     // the issue its predecessor was started for.
@@ -8785,11 +9216,33 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     if (!stuck || (slot && taskIssue))
       deps.out(`route: ${role}: ${providerText(route.entry)}: ${route.reason}`);
     const { entry } = route;
+    const runtime = runtimeOf(deps);
+    const destination = hosts?.place(entry.provider);
+    if (hosts && !destination) {
+      deps.out(
+        `waiting: ${role}: no replacement slot for ${entry.provider} on ${relocate ? 'another host' : oldHost}`,
+      );
+      continue;
+    }
+    const host = slot ? (destination?.slot.name ?? LOCAL_HOST) : oldHost;
+    if (host !== oldHost && !relocate) continue;
+    const pushed =
+      host !== oldHost && taskIssue
+        ? pushedBranch(runtime, agent, state, role, taskIssue, now)
+        : undefined;
+    if (host !== oldHost && (!pushed || !taskIssue)) {
+      deps.out(`waiting: ${role}: cannot recover the previous pushed branch`);
+      continue;
+    }
+    if (pushed) wake.push(PUSHED_HANDOVER);
     const otherRole =
       slot && taskIssue ? otherRolePullOf(state, taskIssue, role) : undefined;
     const task: SlotTask | undefined = slot
       ? {
           issue: taskIssue,
+          ...(destination?.paths
+            ? { placement: { host, paths: destination.paths } }
+            : {}),
           ...(otherRole ? { otherPull: `pr:${otherRole.id}` } : {}),
         }
       : undefined;
@@ -8834,7 +9287,10 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       deps,
       role,
       entry,
-      () => openWorkspace(deps, role, inspected.Cwd),
+      () =>
+        pushed && taskIssue
+          ? openTaskWorkspace(deps, role, taskIssue, now, host, pushed)
+          : openWorkspace(deps, role, inspected.Cwd, host),
       specFor,
       undefined,
       agent.id,
@@ -8922,6 +9378,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       if (archived.code === 0) replacedArchived.add(agent.id);
       replacements.push({
         id: created,
+        host,
         name: inspected.Name,
         status: 'running',
         cwd: inspected.Cwd,

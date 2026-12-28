@@ -31,6 +31,7 @@
 //   connections.
 // - Every request writes one line to `relay.log` in the home, without its output.
 import { timingSafeEqual } from 'node:crypto';
+import { relayBusy, trackRequest } from './in-flight.ts';
 import { spawn } from 'node:child_process';
 import {
   appendFileSync,
@@ -62,6 +63,7 @@ import {
 import { advertiseHead, permitsFetch, permitsHead } from './git-probe.ts';
 import { HostLinks, sshLink, type OpenLink } from './link.ts';
 import {
+  EXIT_UNKNOWN,
   EXIT_TIMED_OUT,
   MAX_FILE_BYTES,
   MAX_FILES,
@@ -270,6 +272,16 @@ function head(path: string, limit: number): Buffer {
   }
 }
 
+function unknownOutcome() {
+  return {
+    exit: EXIT_UNKNOWN,
+    stdout: '',
+    stderr: Buffer.from(
+      'relay: outcome unknown. Verify the result before retrying.\n',
+    ).toString('base64'),
+  };
+}
+
 export class Relay {
   private readonly home: string;
   private readonly env: NodeJS.ProcessEnv;
@@ -357,6 +369,7 @@ export class Relay {
     const dir = join(this.home, 'relay');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
+    relayBusy(this.home);
     const path = relaySocket(this.home, name);
     if (Buffer.byteLength(path) > 103)
       throw Error(
@@ -562,6 +575,22 @@ export class Relay {
           stdio: 'pipe',
         },
       );
+      if (record && child.pid) {
+        try {
+          this.track(child, record.id);
+        } catch {
+          this.log({
+            host,
+            session,
+            command: 'git',
+            args: [service, id],
+            outcome: 'outcome unknown: request tracking failed',
+            started,
+          });
+          socket.destroy();
+          return;
+        }
+      }
       child.stdin.on('error', () => {});
       child.stdout.on('error', () => socket.destroy());
       // Git advertises before the client's pre-push tests and can go quiet
@@ -629,7 +658,9 @@ export class Relay {
       clearTimeout(timer);
       // Once the deadline has fired, let the grace timer reach the whole
       // group even if the receiver exits before the upstream hook.
-      if (killer && sent && updating && !socket.destroyed) {
+      const forced = record && this.archivedDuring(record.id);
+      if (forced) reason = 'outcome unknown: forced stop';
+      if ((killer || forced) && sent && updating && !socket.destroyed) {
         // Fatal side-band packet to send-pack. The hook may have delivered
         // the update before its process group reached the time limit.
         reason = 'push outcome unknown';
@@ -639,6 +670,7 @@ export class Relay {
           (message.length + 4).toString(16).padStart(4, '0') + message + '0000',
         );
       }
+      if (forced && !sent) socket.destroy();
       if (!sent && !socket.destroyed)
         socket.write(
           JSON.stringify({ refused: reason || 'git service failed' }) + '\n',
@@ -648,14 +680,55 @@ export class Relay {
         session,
         command: 'git',
         args: [service, id],
-        outcome:
-          'exit=' + exit + (reason ? ' reason=' + JSON.stringify(reason) : ''),
+        outcome: forced
+          ? 'outcome unknown: forced stop'
+          : 'exit=' +
+            exit +
+            (reason ? ' reason=' + JSON.stringify(reason) : ''),
         started,
       });
       socket.resume();
       socket.end(() => socket.destroy());
     } finally {
       this.finished(session);
+    }
+  }
+
+  private archivedDuring(session: string) {
+    try {
+      return (
+        createSessionStore({ home: this.home, env: this.env }).read(session)
+          .status === 'archived'
+      );
+    } catch {
+      // An unreadable record is not evidence of a forced stop. In particular
+      // the receive hook already told Git it refused an unreadable owner. A
+      // second side-band packet would corrupt that finished response.
+      return false;
+    }
+  }
+
+  private track(child: ReturnType<typeof spawn>, session: string) {
+    try {
+      const end = trackRequest(this.home, session, child.pid!);
+      // The archive can race admission between the token check and the
+      // ledger write. Once listed, either this check or the archive stops it.
+      if (this.archivedDuring(session)) throw Error('session archived');
+      child.once('exit', () => {
+        try {
+          end();
+        } catch {
+          // The next reader reaps the exited child.
+        }
+      });
+    } catch {
+      child.once('error', () => {});
+      try {
+        process.kill(-child.pid!, 'SIGKILL');
+      } catch {
+        // It may already have exited. A reply must not promise no effect.
+      }
+      throw new Error('outcome unknown: cannot record relay request');
     }
   }
 
@@ -676,6 +749,7 @@ export class Relay {
       } catch {
         continue;
       }
+      if (record.status === 'archived') continue;
       const hash = record.turn?.relayTokenHash;
       // A turn whose CLI has ended (only its output is still to come) or
       // that was sent SIGKILL acts no more: a process of it that outlived
@@ -889,12 +963,24 @@ export class Relay {
       }
       const program = this.programs[command];
       const result = await this.execute(
+        record.id,
         [...program, ...argv],
         this.environment(command, record, role),
         checkout,
         request.stdin,
         dir,
       );
+      if (result.exit === EXIT_UNKNOWN || this.archivedDuring(record.id)) {
+        this.log({
+          host,
+          session: record.id,
+          command,
+          args: shown,
+          outcome: 'outcome unknown',
+          started,
+        });
+        return unknownOutcome();
+      }
       this.log({
         host,
         session: record.id,
@@ -926,6 +1012,7 @@ export class Relay {
    * end whether or not the relay or its client is still there.
    */
   private execute(
+    session: string,
     argv: readonly string[],
     env: NodeJS.ProcessEnv,
     cwd: string,
@@ -987,6 +1074,16 @@ export class Relay {
           detached: true,
           stdio: [fds[0]!, fds[1]!, fds[2]!],
         });
+        if (child.pid) {
+          try {
+            this.track(child, session);
+          } catch {
+            settled = true;
+            closeAll();
+            done(unknownOutcome());
+            return;
+          }
+        }
       } catch (error) {
         settled = true;
         closeAll();

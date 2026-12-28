@@ -1,5 +1,8 @@
 # Example project settings, read by the factory from the default branch.
 version: 1
+scratchSweep:
+  patterns: ['shop-export-*']
+  minAgeHours: 72
 landing:
   queue:
     engine: mergify

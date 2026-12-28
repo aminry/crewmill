@@ -4,7 +4,8 @@ import { describe, expect, test, vi } from 'vitest';
 import { parse } from 'yaml';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { FLEET_WATCHDOG_STATE } from '../fleet-watchdog.ts';
-import { FACTORY, FACTORY_CI, PRODUCT } from '../project.ts';
+import { REVIEW_TIER_RULE } from '../review-tier-cache.ts';
+import { FACTORY, FACTORY_CI, PRODUCT, REVIEW_POLICY } from '../project.ts';
 import { prCheckNotices } from '../pr-check-notices.ts';
 import type { Runner } from '../runner.ts';
 
@@ -93,6 +94,7 @@ function fixture() {
     files: [{ filename: 'scripts/factory/test/watch-hook.test.ts' }],
     truncatedFileList: false,
     draft: true,
+    labels: [] as { name: string }[],
     workflowBlob,
     retryAccepted: true,
     headRepo: item.repo,
@@ -148,6 +150,7 @@ function fixture() {
       number: event.number,
       state: 'open',
       draft: event.draft,
+      labels: event.labels,
       mergeable: event.mergeable,
       title: event.title,
       body: body(event.owner),
@@ -165,7 +168,10 @@ function fixture() {
     const repoPath = path.slice(`repos/${event.repo}/`.length);
     if (repoPath.startsWith('pulls?state=open&'))
       return answer(event.open ? [pull] : []);
-    if (repoPath === `git/ref/heads/${PRODUCT.base}`)
+    if (
+      repoPath ===
+      `git/ref/heads/${event.baseRef.split('/').map(encodeURIComponent).join('/')}`
+    )
       return answer({ object: { sha: event.baseTip } });
     if (repoPath === `pulls/${event.number}`)
       return answer({
@@ -1997,14 +2003,225 @@ test('a draft with no Draft checks run gets one conflict notice when its base mo
   );
 });
 
-test('draft conflict detection leaves heads with a Draft checks run to the check notifier', () => {
-  const { deps, events, notices, tick } = fixture();
-  events[0]!.mergeable = false;
-  events[0]!.status = 'in_progress';
+test.each(['green', 'in progress', 'red', 'no run'])(
+  'a conflicting draft with checks %s gets exactly one notice per head across CI changes',
+  (status) => {
+    const { events, notices, tick } = fixture();
+    events[1]!.open = false;
+    const pull = events[0]!;
+    pull.mergeable = false;
+    pull.hasRun = status !== 'no run';
+    if (status === 'in progress') {
+      pull.status = 'in_progress';
+      pull.conclusion = null;
+    }
+    const fail = () => {
+      pull.hasRun = true;
+      pull.status = 'completed';
+      pull.conclusion = 'failure';
+      pull.jobs = [completed('Draft checks', 'failure')];
+    };
+    if (status === 'red') fail();
+    const conflicts = () =>
+      notices.filter(([, line]) => line.startsWith('pr-conflict'));
+    const reds = () =>
+      notices.filter(([, line]) => line.startsWith('Draft checks red'));
+    expect(tick()).toBe(true);
+    expect(conflicts()).toEqual([
+      [productOwner, expect.stringContaining(pull.head)],
+    ]);
+    expect(reds()).toHaveLength(status === 'red' ? 1 : 0);
+    fail();
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(conflicts()).toHaveLength(1);
+    expect(reds()).toEqual([
+      [productOwner, expect.stringContaining(pull.head)],
+    ]);
+    pull.runHead = pull.head = pull.latestHead = nextHead;
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(conflicts()).toHaveLength(2);
+    expect(conflicts()[1]).toEqual([
+      productOwner,
+      expect.stringContaining(nextHead),
+    ]);
+    expect(reds()).toHaveLength(2);
+  },
+);
+
+test('a previous red does not suppress a conflict after the base moves', () => {
+  const { events, notices, tick } = fixture();
   events[1]!.open = false;
+  const pull = events[0]!;
+  pull.conclusion = 'failure';
+  pull.jobs = [completed('Draft checks', 'failure')];
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('Draft checks red')],
+  ]);
+  pull.mergeable = false;
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('Draft checks red')],
+    [productOwner, expect.stringContaining('pr-conflict')],
+  ]);
+});
+
+test('a draft whose owner is gone waits for recovery', () => {
+  const { deps, events, notices, tick } = fixture();
+  events[1]!.open = false;
+  events[0]!.mergeable = false;
+  deps.owners.delete(productOwner);
   expect(tick()).toBe(true);
   expect(notices).toEqual([]);
   expect(deps.conflictPaths).not.toHaveBeenCalled();
+});
+
+test('a push during path lookup prevents both conflict and check delivery for the old head', () => {
+  const { deps, events, notices, tick } = fixture();
+  events[1]!.open = false;
+  const pull = events[0]!;
+  pull.mergeable = false;
+  deps.conflictPaths.mockImplementationOnce(() => {
+    pull.latestHead = nextHead;
+    return [];
+  });
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  pull.latestHead = pull.head;
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('pr-conflict')],
+  ]);
+});
+
+test('a draft gets one conflict notice after its green run, waiting through hold and unknown', () => {
+  const { deps, events, notices, tick } = fixture();
+  const pull = events[0]!;
+  events[1]!.open = false;
+  expect(tick()).toBe(true);
+  expect(notices[0]?.[1]).toContain('green');
+  notices.length = 0;
+  pull.mergeable = null;
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  pull.mergeable = false;
+  pull.labels = [{ name: 'hold' }];
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  expect(deps.conflictPaths).not.toHaveBeenCalled();
+  pull.labels = [];
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('pr-conflict')],
+  ]);
+  expect(deps.conflictPaths).toHaveBeenCalledTimes(1);
+});
+
+test('one bounded retry of unknown mergeability can confirm a draft conflict in this pass', () => {
+  const { events, tick, run, notices } = fixture();
+  const pull = events[0]!;
+  events[1]!.open = false;
+  pull.status = 'in_progress';
+  pull.mergeable = null;
+  const reply = run.getMockImplementation()!;
+  let reads = 0;
+  run.mockImplementation((command, args) => {
+    if (args[1] === `repos/${pull.repo}/pulls/${pull.number}` && ++reads === 2)
+      pull.mergeable = false;
+    return reply(command, args);
+  });
+  expect(tick()).toBe(true);
+  expect(reads).toBe(3); // First read, one retry and the final ownership check.
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('pr-conflict')],
+  ]);
+});
+
+test('a clean collected pair skips the PR read after green until the live base moves', () => {
+  const { events, tick, run, notices, deps } = fixture();
+  events[1]!.open = false;
+  const pull = events[0]!;
+  expect(tick()).toBe(true);
+  run.mockClear();
+  const fields = { mergeable: 'MERGEABLE', mergeBaseTip: pull.baseTip };
+  const collected = () => ({ sha: pull.head, fields });
+  expect(prCheckNotices({ ...deps, collected })).toBe(true);
+  expect(
+    run.mock.calls.filter(([, args]) => args[1]?.includes('/git/ref/heads/')),
+  ).toHaveLength(1);
+  expect(
+    run.mock.calls.some(([, args]) =>
+      args[1]?.endsWith(`/pulls/${pull.number}`),
+    ),
+  ).toBe(false);
+  pull.mergeable = false;
+  pull.baseTip = '1'.repeat(40);
+  expect(prCheckNotices({ ...deps, collected })).toBe(true);
+  expect(notices[1]).toEqual([
+    productOwner,
+    expect.stringContaining('pr-conflict'),
+  ]);
+});
+
+test('a failed ledger fold falls back to a fresh pull read', () => {
+  const { events, notices, deps } = fixture();
+  events[1]!.open = false;
+  events[0]!.mergeable = false;
+  const collected = () => {
+    throw new Error('ledger unavailable');
+  };
+  expect(prCheckNotices({ ...deps, collected })).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('pr-conflict')],
+  ]);
+});
+
+test('a product draft on another base never inspects the default checkout', () => {
+  const { events, notices, tick, deps } = fixture();
+  events[1]!.open = false;
+  const pull = events[0]!;
+  pull.baseRef = 'release/next';
+  pull.mergeable = false;
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [productOwner, expect.stringContaining('Merge release/next')],
+  ]);
+  expect(deps.conflictPaths).not.toHaveBeenCalled();
+});
+
+test.each(['release/../main', 'release/./main', 'release//main'])(
+  'a malformed target %s is never used as a ref path',
+  (base) => {
+    const { events, tick, notices, run } = fixture();
+    events[1]!.open = false;
+    const pull = events[0]!;
+    pull.baseRef = base;
+    pull.hasRun = false;
+    pull.mergeable = false;
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([]);
+    expect(
+      run.mock.calls.some(([, args]) => args[1]?.includes('git/ref/heads')),
+    ).toBe(false);
+  },
+);
+
+test('a factory draft with checks in progress gets a conflict notice', () => {
+  const { events, notices, tick, deps } = fixture();
+  events[0]!.open = false;
+  const pull = events[1]!;
+  pull.status = 'in_progress';
+  pull.baseRef = FACTORY.base;
+  pull.mergeable = false;
+  expect(tick()).toBe(true);
+  expect(deps.conflictPaths).not.toHaveBeenCalled();
+  expect(notices).toEqual([
+    [factoryOwner, expect.stringContaining('pr-conflict')],
+  ]);
 });
 
 test('draft conflict notices retry failed deliveries and follow a new conflicting head', () => {
@@ -2554,4 +2771,159 @@ test('defers reporting a cancelled Factory CI run while fleet-watchdog is waitin
   pendingFleetCancellation(deps.stateFile, factory!.runId);
   expect(tick()).toBe(true);
   expect(notices).toEqual([greenMessage(incidents[0]!)]);
+});
+
+function sizeFixture() {
+  const base = fixture();
+  const notifyLead = vi.fn(() => true);
+  const product = base.events[0]!;
+  // A stable green draft still has a live-target check after issue 659.
+  // Keep the clean collector result here so only a due size delivery needs
+  // to read the pull request again. A base move must invalidate it.
+  const fields = { mergeable: 'MERGEABLE', mergeBaseTip: product.baseTip };
+  const deps = {
+    ...base.deps,
+    notifyLead,
+    sizeSetting: { lines: 100 },
+    collected: (number: number) =>
+      number === product.number ? { sha: product.head, fields } : undefined,
+  };
+  const cache = (lines: number, patch: Record<string, unknown> = {}) => {
+    const entry = {
+      result: { tier: 1 },
+      size: { lines, tests: 50, largest: ['src/app.ts (90)'] },
+    };
+    writeFileSync(
+      join(dirname(deps.stateFile), 'review-tier-cache.json'),
+      JSON.stringify({
+        v: 1,
+        rule: REVIEW_TIER_RULE,
+        policy: JSON.stringify([REVIEW_POLICY.fingerprint, []]),
+        prs: Object.fromEntries(
+          base.events.map((event) => [
+            event.number,
+            { ...entry, head: event.head, ...(event === product ? patch : {}) },
+          ]),
+        ),
+      }),
+    );
+  };
+  return { ...base, deps, notifyLead, product, cache };
+}
+
+test('large PR notices survive pushes and shrinkage and retry only the missing recipient', () => {
+  const { deps, product, notices, tick, notifyLead, cache, output } =
+    sizeFixture();
+  notifyLead.mockReturnValueOnce(false);
+  const check = (lines: number, ok = true) => {
+    cache(lines);
+    expect(prCheckNotices(deps)).toBe(ok);
+  };
+  check(99);
+  expect(notices).toEqual([
+    greenMessage(incidents[0]!),
+    greenMessage(incidents[1]!),
+  ]);
+  notices.length = 0;
+  check(100, false);
+  expect(output).toContain(
+    `pr-check-notices: ${PRODUCT.repo}#3816: size notice to lead failed`,
+  );
+  expect(notifyLead).toHaveBeenCalledTimes(1);
+  check(100);
+  check(100);
+  expect(notices).toEqual([
+    [
+      productOwner,
+      `${PRODUCT.repo}#3816 has 100 changed lines (limit 100) plus 50 test lines. Largest files: src/app.ts (90). Propose a split or explain in one sentence why it should stay whole.`,
+    ],
+  ]);
+  expect(notifyLead).toHaveBeenCalledTimes(2);
+  expect(notifyLead).toHaveBeenCalledWith(
+    `${PRODUCT.repo}#3816 has 100 changed lines (limit 100) plus 50 test lines. Largest files: src/app.ts (90).`,
+  );
+  product.head = product.latestHead = nextHead;
+  check(50);
+  check(101);
+  check(199);
+  expect(notifyLead).toHaveBeenCalledTimes(2);
+  check(200);
+  check(201);
+  expect(notifyLead).toHaveBeenCalledTimes(3);
+  expect(
+    notices.filter(([, text]) => text.includes('Propose a split')),
+  ).toHaveLength(2);
+  expect(tick()).toBe(true);
+  expect(notifyLead).toHaveBeenCalledTimes(3);
+});
+
+test('an unconfigured project ignores a fresh large head and a factory PR never uses product sizes', () => {
+  const { deps, cache, notifyLead, notices } = sizeFixture();
+  cache(300);
+  expect(prCheckNotices({ ...deps, sizeSetting: undefined })).toBe(true);
+  expect(notices).toEqual(incidents.map(greenMessage));
+  expect(notifyLead).not.toHaveBeenCalled();
+  expect(prCheckNotices(deps)).toBe(true);
+  expect(notices.slice(2).map(([owner]) => owner)).toEqual([productOwner]);
+  expect(notifyLead).toHaveBeenCalledTimes(1);
+});
+
+test('stale, incomplete or unsafe size facts cannot reach either recipient', () => {
+  const { deps, cache, notifyLead, notices, product } = sizeFixture();
+  for (const patch of [
+    { head: nextHead },
+    { result: undefined },
+    { size: { lines: 100, tests: -1, largest: [] } },
+    { size: { lines: '100', tests: 0, largest: [] } },
+    { size: { lines: 100, tests: 0, largest: ['bad\nmessage (1)'] } },
+    { size: { lines: 100, tests: 0, largest: null } },
+  ]) {
+    cache(100, patch);
+    expect(prCheckNotices(deps)).toBe(true);
+  }
+  cache(100);
+  product.latestHead = nextHead;
+  expect(prCheckNotices(deps)).toBe(true);
+  product.latestHead = product.head;
+  product.latestOwner = factoryOwner;
+  expect(prCheckNotices(deps)).toBe(true);
+  expect(notices).toEqual(incidents.map(greenMessage));
+  expect(notifyLead).not.toHaveBeenCalled();
+});
+
+test.each([false, 'absent'] as const)(
+  'builder delivery %s retries only the builder',
+  (result) => {
+    const { deps, cache, notifyLead, notices, output, run } = sizeFixture();
+    cache(100);
+    deps.notify.mockReturnValueOnce(result);
+    expect(prCheckNotices(deps)).toBe(result === 'absent');
+    expect(
+      output.some((line) => line.includes('size notice to builder failed')),
+    ).toBe(result === false);
+    expect(notices).toEqual(incidents.map(greenMessage));
+    expect(prCheckNotices(deps)).toBe(true);
+    run.mockClear();
+    expect(prCheckNotices(deps)).toBe(true);
+    expect(
+      run.mock.calls.some(([, args]) => args[1]?.endsWith('/pulls/3816')),
+    ).toBe(false);
+    expect(notifyLead).toHaveBeenCalledTimes(1);
+    expect(
+      notices.filter(([, line]) => line.includes('Propose a split')),
+    ).toHaveLength(1);
+  },
+);
+
+test('a thrown size send leaves both check deliveries running', () => {
+  const { deps, cache, output, notices } = sizeFixture();
+  cache(200);
+  deps.notify.mockImplementationOnce(() => {
+    throw new Error('transport unavailable');
+  });
+  expect(prCheckNotices(deps)).toBe(false);
+  expect(output).toContain(
+    `pr-check-notices: ${PRODUCT.repo}#3816: size notice: transport unavailable`,
+  );
+  expect(notices).toEqual(incidents.map(greenMessage));
 });

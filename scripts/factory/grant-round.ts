@@ -27,7 +27,9 @@ import {
   writeRoundGrants,
 } from './review-grants.ts';
 import {
-  getReviewPull,
+  MERGE_CONFLICT,
+  MERGE_UNCONFIRMED,
+  reviewCandidate,
   otherProjectPull,
   OTHER_PROJECT_PULL,
   reviewsEnabled,
@@ -111,7 +113,7 @@ export function grantRound(
       );
       return 1;
     }
-    const pull = getReviewPull(deps.run, { repo, number });
+    const pull = reviewCandidate(deps.run, repo, number);
     if (pull.state !== 'open') {
       deps.err(`${PREFIX}: ${repo}#${number} is not open`);
       return 1;
@@ -126,6 +128,10 @@ export function grantRound(
       deps.err(
         `${PREFIX}: ${repo}#${number} is not reviewed here: ${OTHER_PROJECT_PULL}`,
       );
+      return 1;
+    }
+    if (pull.mergeable === false) {
+      deps.err(`${PREFIX}: ${MERGE_CONFLICT}`);
       return 1;
     }
     // Only an owner marker on a branch of the repository itself names the
@@ -160,6 +166,8 @@ export function grantRound(
           grantedAt: now.toISOString(),
         });
         writeRoundGrants(deps.paths, grants, now);
+        if (pull.mergeable !== true)
+          deps.out(`${PREFIX}: ${MERGE_UNCONFIRMED}`);
         deps.out(
           `granted: one extra ${GATE} round on ${repo}#${number} at ${head} for ${whom}; tell it to ask again with crewmill review '${repo}#${number}' --head ${head}, which spends the grant`,
         );

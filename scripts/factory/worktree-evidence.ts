@@ -1,3 +1,5 @@
+import { ID, projectCheckout, readRegistry } from './projects.ts';
+import { realRunner } from './runner.ts';
 // What the workspace sweeps read of git worktrees and the processes using
 // them, shared by the Paseo sweep (workspace-sweep.ts) and the standalone
 // runtime's (workspace-sweep-standalone.ts): `git worktree list`, `lsof`, the
@@ -20,7 +22,8 @@ export const cleanupStatus = (
 ];
 
 export type ExpectedWorktree =
-  'missing' | { head: string; branch: string | null };
+  | 'missing'
+  | { head: string; branch: string | null; guestReportedHead?: string };
 
 export function worktreeIdentity(
   listing: string,
@@ -288,4 +291,61 @@ export function walkWorktree(
     return { keep: 'something in it could not be read' };
   }
   return { newest };
+}
+
+/** Guest output can only veto a removal. The installation reads its own
+ * project's remote without using any path, Git setting or grant from the guest. */
+export function reportedHead(result: {
+  code: number;
+  stdout: string;
+  stderr: string;
+}) {
+  if (
+    result.code !== 0 ||
+    result.stderr !== '' ||
+    !/^(?:[0-9a-f]{40}|[0-9a-f]{64})\n$/.test(result.stdout)
+  )
+    throw Error('unreadable guest HEAD');
+  return result.stdout.trim();
+}
+
+export function publication(
+  home: string,
+  repository: string,
+  expected: ExpectedWorktree,
+  guestReportedHead: string,
+  run: Runner = realRunner,
+) {
+  if (
+    expected === 'missing' ||
+    !expected.branch?.startsWith('refs/heads/') ||
+    !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(guestReportedHead)
+  )
+    throw Error('invalid private head');
+  const project = basename(repository);
+  if (!ID.test(project)) throw Error('invalid private project');
+  const registry = readRegistry(home);
+  const registered = registry?.projects.find((one) => one.id === project);
+  const checkout = registered
+    ? projectCheckout(home, registered)
+    : project === 'factory' && !registry
+      ? join(home, 'product')
+      : undefined;
+  if (
+    !checkout ||
+    run('git', ['check-ref-format', expected.branch], { timeoutMs: 5000 }).code
+  )
+    throw Error('invalid private registration');
+  const result = run(
+    'git',
+    ['-C', checkout, 'ls-remote', '--refs', 'origin', expected.branch],
+    { timeoutMs: 30000 },
+  );
+  if (
+    result.code !== 0 ||
+    result.stderr !== '' ||
+    result.stdout !== guestReportedHead + '\t' + expected.branch + '\n'
+  )
+    throw Error('branch head not confirmed upstream');
+  return { guestReportedHead, publishedHead: result.stdout.split('\t')[0]! };
 }

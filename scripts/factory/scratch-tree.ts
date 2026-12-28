@@ -24,7 +24,8 @@ export function merge(into: Size, from: Size) {
   }
 }
 
-export type Tree = { keep: string } | { newest: number; size: Size };
+export type Tree =
+  { keep: string; newest?: number } | { newest: number; size: Size };
 
 /** Walks a folder without following links; stops at the first reason to keep it. */
 export function walk(
@@ -35,9 +36,12 @@ export function walk(
   inspect?: (directory: string) => string | undefined,
   disposableNotes = false,
   until = Infinity,
+  projectAge = false,
 ): Tree {
   const size = emptySize();
   let newest = 0;
+  // Check the entire declared tree's age before spending checkout or remote quota.
+  const deferred: string[] = [];
   let checkout = false;
   let loose = false;
   const stack = [{ path: top, inside: false }];
@@ -50,7 +54,8 @@ export function walk(
       const found = deps.lstat(path);
       if (found.dev !== device) return { keep: 'holds a mounted volume' };
       const changed = Math.max(found.mtimeMs, found.ctimeMs);
-      if (changed >= changedSince) return { keep: 'changed in the last 24 h' };
+      if (!projectAge && changed >= changedSince)
+        return { keep: 'changed in the last 24 h' };
       newest = Math.max(newest, changed);
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
@@ -61,8 +66,14 @@ export function walk(
           if (name.toLowerCase() === '.git') {
             checkout = true;
             if (!inspect) return { keep: 'holds a git checkout' };
-            const keep = inspect(path);
-            if (keep) return { keep };
+            if (projectAge) {
+              if (deferred.length >= 32)
+                return { keep: 'folder exceeds checkout budget' };
+              deferred.push(path);
+            } else {
+              const keep = inspect(path);
+              if (keep) return { keep };
+            }
           }
           // A bare store has no checkout whose files and refs we can prove.
           if (
@@ -100,6 +111,16 @@ export function walk(
         }
       }
     }
+    // A longer age can disqualify an unchanged listing without indicating reuse.
+    // Only a completed traversal can prove its newest timestamp still matches.
+    if (projectAge && newest >= changedSince)
+      return { keep: 'changed within project minimum age', newest };
+    if (inspect)
+      for (const dir of deferred) {
+        if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
+        const keep = inspect(dir);
+        if (keep) return { keep };
+      }
   } catch {
     return { keep: 'something in it could not be read' };
   }

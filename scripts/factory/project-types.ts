@@ -376,6 +376,7 @@ export interface RoutingSettings {
  * what the factory reads, whatever the file left out.
  */
 export interface ProjectFile {
+  scratchSweep?: { patterns: string[]; minAgeHours: number };
   version: 1;
   /** How the project is run; it picks the default review policy. Absent: `custom`. */
   preset?: Preset;
@@ -571,6 +572,7 @@ export interface ProjectFile {
     };
     exempt: RegexSpec[];
     scriptReadMarkdown: string[];
+    largePullRequest?: { lines: number; exclude?: string[] };
     /** Per-role review session limits (default 6 per role; optional g5 and g6 overrides). */
     sessions?: Partial<ReviewSessionSettings>;
     /** Per-path review gate policy and per-gate round limit. */
@@ -649,6 +651,8 @@ export interface ProjectFile {
     modelRoutes?: Record<string, ModelRoute[]>;
     capabilities?: { name: string; label: string; slots: string[] }[];
     bundleChangedLines?: number;
+    /** Maximum fresh sessions after a stop, per issue (default 2). */
+    maxResumes?: number;
     /** The issue that tracks post-landing measurements, or absent for none. */
     verificationIssue?: number;
     desk: string;

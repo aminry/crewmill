@@ -61,6 +61,38 @@ function pins(path: string) {
 }
 
 export class RunnerRefusal extends Error {}
+/** No SSH transport. A daemon refusal or a malformed answer is not a disconnect. */
+export class RunnerOffline extends Error {
+  readonly causeKind: 'master' | 'connection';
+  constructor(
+    message: string,
+    causeKind: 'master' | 'connection' = 'connection',
+  ) {
+    super(message);
+    this.causeKind = causeKind;
+  }
+}
+
+/** A failed call can leave the SSH connection intact. Only SSH's own
+ * connection failure is evidence that the runner host cannot be reached. */
+export class RunnerCallFailed extends Error {
+  readonly causeKind: 'timeout' | 'daemon';
+  constructor(causeKind: 'timeout' | 'daemon') {
+    super(
+      causeKind === 'timeout'
+        ? 'runner call timed out'
+        : 'SSH answered but the runner daemon is unavailable',
+    );
+    this.causeKind = causeKind;
+  }
+}
+
+export function checkRunnerExit(status: number | null) {
+  if (status === 0) return;
+  if (status === 255)
+    throw new RunnerOffline('runner connection failed (SSH exit 255)');
+  throw new RunnerCallFailed(status === null ? 'timeout' : 'daemon');
+}
 
 /**
  * How the installation reaches a host over SSH: the folder its connections
@@ -190,7 +222,10 @@ export function sshCall(
   return (request) => {
     const { dir, control, args } = runnerCallCommand(home, host, env);
     if (!masterUp(dir, control))
-      throw Error('runner connection failed: the relay holds no connection');
+      throw new RunnerOffline(
+        'runner connection failed: the relay holds no connection',
+        'master',
+      );
     const { status, stdout } = spawnSync('ssh', args, {
       cwd: dir,
       input: JSON.stringify(request) + '\n',
@@ -203,7 +238,7 @@ export function sshCall(
           : 10000,
       maxBuffer: 32 * 1024 * 1024,
     });
-    if (status !== 0) throw Error('runner connection failed');
+    checkRunnerExit(status);
     return runnerReply(stdout);
   };
 }
@@ -247,7 +282,8 @@ export function sshHost(
   Required<Pick<TurnHost, 'scratchEntries' | 'remove'>> & {
     paths(): HostPaths;
   } {
-  let hello: { home: string; release?: string } | undefined;
+  let hello:
+    { home: string; release?: string; containers?: boolean } | undefined;
   const absolute = (value: unknown): value is string =>
     typeof value === 'string' &&
     /^\/[\w./ -]+$/.test(value) &&
@@ -256,9 +292,11 @@ export function sshHost(
     if (!hello) {
       const answer = call({ version: 1, op: 'hello' }) as {
         release?: string;
+        containers?: boolean;
       };
       hello = {
         home: checkedRunnerHome(answer),
+        containers: answer.containers === true,
         ...(absolute(answer.release) ? { release: answer.release } : {}),
       };
     }
@@ -279,6 +317,9 @@ export function sshHost(
   return {
     name,
     sessionFolder,
+    get containers() {
+      return greet().containers;
+    },
     get scratch() {
       return join(home(), 'scratch');
     },

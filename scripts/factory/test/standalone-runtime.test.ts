@@ -7,6 +7,12 @@ vi.mock('node:os', async (original) => ({
 import { remoteCandidates } from '../remote-workspace-sweep.ts';
 import { createWorkspaceStore } from '../runtime/standalone/workspaces.ts';
 import { handler } from '../runner-daemon.ts';
+import {
+  RunnerOffline,
+  RunnerCallFailed,
+  RunnerRefusal,
+  runnerReply,
+} from '../runtime/standalone/ssh.ts';
 import type { Call as RemoteCall } from '../runtime/standalone/ssh.ts';
 // The standalone runtime core (docs/plans/easy-setup-and-runtimes.md, "The
 // standalone runtime"): session records, the inbox, the supervisor's turns in
@@ -50,6 +56,8 @@ import {
   roleConfig,
   ROLES_FILE,
 } from '../runtime/standalone/roles.ts';
+import { sessionHosts } from '../review-hosts.ts';
+import { relayBusy, trackRequest } from '../relay/in-flight.ts';
 import { writeInstallationSettings } from '../runtime/settings.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import {
@@ -1515,6 +1523,60 @@ describe('standalone workspaces', () => {
     return { repo, git };
   }
 
+  test('a local move retries from the pushed head and preserves a held branch and unpushed commits', () => {
+    const t = setup();
+    const { repo, git } = repository(t.root);
+    const upstream = join(t.root, 'upstream.git');
+    git('clone', '--bare', '-q', repo, upstream);
+    git('remote', 'add', 'origin', upstream);
+    git('push', '-q', 'origin', 'HEAD:refs/heads/saved');
+    const runtime = t.runtime();
+    const open = () =>
+      runtime.workspace.create({
+        isolation: 'worktree',
+        path: repo,
+        base: 'origin/saved',
+        branch: 'saved',
+        slug: 'retry',
+      });
+    const first = open();
+    expect(() => open()).toThrow();
+    runtime.workspace.archive(first.id!);
+    git(
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.net',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'later',
+    );
+    git('push', '-q', 'origin', 'HEAD:refs/heads/saved');
+    const next = open();
+    expect(git('-C', next.cwd!, 'rev-parse', 'HEAD')).toBe(
+      git('rev-parse', 'HEAD'),
+    );
+    git(
+      '-C',
+      next.cwd!,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.net',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'private',
+    );
+    const unpublished = git('rev-parse', 'saved');
+    runtime.workspace.archive(next.id!);
+    expect(() => open()).toThrow();
+    expect(git('rev-parse', 'saved')).toBe(unpublished);
+  });
+
   test('a clean worktree survives a claimed start until the archived CLI exits', async () => {
     const t = setup();
     const { repo, git } = repository(t.root);
@@ -2067,7 +2129,445 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
     providers: ['claude'],
   };
 
-  test('places a worktree on its runner and settles it after the last user, keeping dirty changes', () => {
+  test('builders share turn slots with reviews and stay on their previous runner when another has more room', () => {
+    const t = setup();
+    const builder = { ...buildHost, roles: ['builder' as const] };
+    writeInstallationSettings(
+      t.home,
+      {
+        runtime: 'standalone',
+        hosts: [
+          buildHost,
+          { ...builder, name: 'a', maxTurns: 4 },
+          { ...builder, name: 'b' },
+        ],
+      },
+      t.env,
+    );
+    writeFileSync(
+      join(t.home, 'runtime-roles.json'),
+      JSON.stringify({ version: 1, maxTurns: 1, roles: {} }),
+    );
+    const runtime = createStandaloneRuntime({
+      home: t.home,
+      run: realRunner,
+      env: t.env,
+      remoteCall: () => () => ({
+        version: 1,
+        home: '/srv/build',
+        release: '/srv/build/release',
+      }),
+    });
+    const running = (host: string) => ({ status: 'running', host });
+    const choose = (
+      preferred?: string,
+      others: ReturnType<typeof running>[] = [],
+    ) =>
+      sessionHosts(
+        runtime,
+        [running('local'), running('b'), ...others],
+        t.home,
+        new Date(),
+        'builder',
+        preferred,
+      )?.place('claude')?.slot.name;
+    expect(choose()).toBe('a');
+    expect(choose('b')).toBe('b');
+    expect(choose('b', [running('b')])).toBeUndefined();
+    expect(choose(buildHost.name)).toBeUndefined();
+    expect(
+      choose(undefined, [running('b'), ...Array(4).fill(running('a'))]),
+    ).toBeUndefined();
+  });
+
+  test('an idle runner outage needs the lead to release one session and keeps its checkout', () => {
+    let at = Date.now();
+    const t = setup();
+    const settings = (listed: boolean) =>
+      writeInstallationSettings(
+        t.home,
+        { runtime: 'standalone', hosts: listed ? [buildHost] : [] },
+        t.env,
+      );
+    settings(true);
+    let offline = false;
+    const head = 'a'.repeat(40);
+    let dirty = false;
+    let busy = false;
+    let failure: RunnerCallFailed | RunnerOffline | undefined;
+    let checkedOut = 'topic';
+    const probeArgs: string[][] = [];
+    let overlap: (() => void) | undefined;
+    const runtime = createStandaloneRuntime({
+      home: t.home,
+      run: realRunner,
+      env: t.env,
+      now: () => new Date(at),
+      remoteCall: () => (request) => {
+        const nested = overlap;
+        overlap = undefined;
+        nested?.();
+        if (failure) throw failure;
+        if (offline) throw new RunnerOffline('offline');
+        if (request.op === 'work') return { work: busy ? 'busy' : null };
+        if (request.op === 'git') {
+          probeArgs.push(request.args);
+          return {
+            code: 0,
+            stdout:
+              '# branch.oid ' +
+              head +
+              '\n# branch.head ' +
+              checkedOut +
+              '\n' +
+              (dirty ? '? changed\n' : ''),
+            stderr: '',
+          };
+        }
+        throw Error(request.op);
+      },
+    });
+    const workspace = 'ws-aaaaaaaaaaaa';
+    mkdirSync(join(t.home, 'workspaces'));
+    const assigned = (branch: string) =>
+      writeFileSync(
+        join(t.home, 'workspaces', workspace + '.json'),
+        JSON.stringify({
+          version: 1,
+          id: workspace,
+          isolation: 'worktree',
+          branch,
+          host: buildHost.name,
+          cwd: '/runner/work',
+          createdAt: new Date(at).toISOString(),
+        }),
+      );
+    assigned('topic');
+    const spec = {
+      role: 'backend-a',
+      labels: { task: '1', team: 'example' },
+      entry,
+      host: buildHost.name,
+      workspace,
+      prompt: 'work',
+    };
+    const id = runtime.start(spec).id!;
+    t.store.claim(id, 1);
+    t.store.update(id, (record) => ({ ...record, status: 'idle', turns: 1 }));
+    const messages: string[] = [];
+    const check = () =>
+      runtime.checkBuilder!(id, '1', (message) => !!messages.push(message));
+    const reports: string[] = [];
+    const release = (accept = false) =>
+      runtime.releaseBuilder!(
+        id,
+        'runner gone',
+        accept,
+        'main',
+        () => head,
+        (line) => reports.push(line),
+      );
+    const live = trackRequest(t.home, id, process.pid);
+    settings(false);
+    check();
+    expect(messages).toEqual([]);
+    live();
+    settings(true);
+    busy = true;
+    check();
+    expect(t.store.read(id).contact?.missingSince).toBeUndefined();
+    busy = false;
+    check();
+    expect(probeArgs[0]?.slice(0, 4)).toEqual([
+      '--no-optional-locks',
+      '-c',
+      'core.fsmonitor=false',
+      'status',
+    ]);
+    offline = true;
+    check();
+    at += 7199999;
+    check();
+    expect(messages).toEqual([]);
+    at++;
+    overlap = check;
+    check();
+    check();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain(id);
+    expect(messages[0]).toContain('255');
+    expect(() =>
+      runtime.releaseBuilder!(
+        id,
+        'not pushed',
+        false,
+        'main',
+        () => 'b'.repeat(40),
+        (line) => reports.push(line),
+      ),
+    ).toThrow('accept-loss');
+    expect(reports).toContain('Final check: SSH connection failed (exit 255)');
+    const done = trackRequest(t.home, id, process.pid);
+    expect(() => release(true)).toThrow('no unreachable');
+    done();
+    const file = join(t.home, 'relay', 'in-flight.json');
+    const saved = readFileSync(file);
+    writeFileSync(file, '{');
+    try {
+      expect(() => release(true)).toThrow();
+    } finally {
+      writeFileSync(file, saved);
+    }
+    offline = false;
+    busy = true;
+    expect(() => release(true)).toThrow('runner answered');
+    busy = false;
+    expect(runtime.list()[0]?.unreachable).toBeUndefined();
+    offline = true;
+    check();
+    at += 7200000;
+    check();
+    expect(runtime.list()[0]?.unreachable).toBe(true);
+    offline = false;
+    expect(() => release()).toThrow('runner answered');
+    expect(runtime.list()[0]?.unreachable).toBeUndefined();
+    check();
+    expect(runtime.list()[0]?.unreachable).toBeUndefined();
+    settings(false);
+    check();
+    expect(messages).toHaveLength(3);
+    expect(messages[2]).toContain('removed from settings');
+    expect(() =>
+      runtime.releaseBuilder!(
+        id,
+        'lost',
+        false,
+        'main',
+        () => undefined,
+        () => {},
+      ),
+    ).toThrow('accept-loss');
+    settings(true);
+    dirty = true;
+    check();
+    settings(false);
+    check();
+    expect(() => release()).toThrow('accept-loss');
+    release(true);
+    expect(reports).toContain('Final check: runner removed from settings');
+    settings(true);
+    expect(runtime.send(id, 'another turn').delivered).toBe(false);
+    expect(runtime.list()).toEqual([]);
+    expect(t.store.read(id).released?.reason).toBe('runner gone');
+    expect(readFileSync(t.store.logPath(id), 'utf8')).toContain(
+      'released by lead: runner gone',
+    );
+    const next = runtime.start(spec).id!;
+    expect(runtime.send(next, 'continue').delivered).toBe(true);
+    t.store.claim(next, 1);
+    t.store.update(next, (record) => ({ ...record, status: 'idle', turns: 1 }));
+    expect(() =>
+      runtime.releaseBuilder!(
+        next,
+        'lost',
+        false,
+        'main',
+        () => head,
+        () => {},
+      ),
+    ).toThrow();
+    dirty = false;
+    const sample = () => runtime.checkBuilder!(next, '1', () => true);
+    sample();
+    offline = true;
+    sample();
+    at += 7200000;
+    sample();
+    runtime.releaseBuilder!(
+      next,
+      'lost',
+      false,
+      'main',
+      () => head,
+      () => {},
+    );
+    expect(t.store.read(next).released).toMatchObject({
+      branch: 'topic',
+      head,
+      acceptedLoss: false,
+    });
+    offline = false;
+    const fresh = () => {
+      const subject = runtime.start(spec).id!;
+      t.store.claim(subject, 1);
+      t.store.update(subject, (record) => ({
+        ...record,
+        turns: 1,
+        status: 'idle',
+      }));
+      return subject;
+    };
+    for (const condition of ['timeout', 'daemon'] as const) {
+      const subject = fresh();
+      const alert = vi.fn<(message: string) => boolean>(() => true);
+      const inspect = () => runtime.checkBuilder!(subject, '1', alert);
+      failure = new RunnerCallFailed(condition);
+      inspect();
+      at += 7200000;
+      inspect();
+      const detail =
+        condition === 'daemon' ? 'daemon is unavailable' : 'timed out';
+      expect(alert.mock.calls[0]).toEqual([expect.stringContaining(detail)]);
+      expect(alert.mock.calls[0]![0]).toContain('Release is blocked');
+      expect(alert.mock.calls[0]![0]).not.toContain('release-builder');
+      expect(t.store.read(subject).contact?.missingSince).toBeUndefined();
+      expect(
+        runtime.list().find((one) => one.id === subject)?.unreachable,
+      ).toBeUndefined();
+      const output = vi.fn();
+      expect(() =>
+        runtime.releaseBuilder!(
+          subject,
+          'offline',
+          true,
+          'main',
+          () => head,
+          output,
+        ),
+      ).toThrow(detail);
+      expect(output).toHaveBeenCalledWith(expect.stringContaining(detail));
+      expect(t.store.read(subject).status).toBe('idle');
+      const lost = condition === 'daemon' ? 'master' : 'connection';
+      failure = new RunnerOffline('SSH offline', lost);
+      // An immediate disconnect during a manual retry cannot spend the daemon wait.
+      const decide = () =>
+        runtime.releaseBuilder!(
+          subject,
+          'offline',
+          true,
+          'main',
+          () => head,
+          output,
+        );
+      expect(decide).toThrow(detail);
+      inspect();
+      at += 7199999;
+      inspect();
+      expect(alert).toHaveBeenCalledTimes(1);
+      expect(decide).toThrow('no unreachable');
+      expect(t.store.read(subject).status).toBe('idle');
+      at++;
+      inspect();
+      inspect();
+      expect(alert).toHaveBeenCalledTimes(2);
+      expect(alert.mock.calls[1]).toEqual([
+        expect.stringContaining('crewmill release-builder ' + subject),
+      ]);
+      expect(t.store.read(subject).contact?.unreachable).toBe(true);
+      // The final check can also see the daemon answer SSH before recycle does.
+      failure = new RunnerCallFailed(condition);
+      expect(decide).toThrow(detail);
+      expect(t.store.read(subject).contact?.unreachable).toBeUndefined();
+      expect(t.store.read(subject).contact?.missingSince).toBeUndefined();
+      settings(false);
+      inspect();
+      expect(alert).toHaveBeenCalledTimes(3);
+      expect(alert.mock.calls[2]).toEqual([
+        expect.stringContaining('removed from settings'),
+      ]);
+      settings(true);
+      failure = undefined;
+      inspect();
+      expect(t.store.read(subject).contact?.notified).toBeUndefined();
+    }
+    for (const [expected, checkout, pushed] of [
+      ['topic', 'topic', 'b'.repeat(40)],
+      ['topic', 'main', head],
+      ['topic', 'elsewhere', head],
+      ['main', 'main', head],
+    ] as const) {
+      assigned(expected);
+      checkedOut = checkout;
+      const subject = fresh();
+      const inspect = () => runtime.checkBuilder!(subject, '1', () => true);
+      inspect();
+      expect(t.store.read(subject).contact?.dirty).toBe(false);
+      offline = true;
+      inspect();
+      at += 7200000;
+      inspect();
+      const upstream = vi.fn(() => pushed);
+      const decide = (accept: boolean) =>
+        runtime.releaseBuilder!(
+          subject,
+          'runner lost',
+          accept,
+          'main',
+          upstream,
+          () => {},
+        );
+      expect(() => decide(false)).toThrow('accept-loss');
+      decide(true);
+      const released = t.store.read(subject).released!;
+      expect(released.acceptedLoss).toBe(true);
+      if (expected === 'main') {
+        expect(upstream).not.toHaveBeenCalled();
+        expect(released.branch).toBeUndefined();
+      } else {
+        expect(upstream).toHaveBeenCalledWith('topic');
+        expect(released.branch).toBe('topic');
+      }
+      offline = false;
+    }
+    const unknown = fresh();
+    t.store.update(unknown, (record) => ({
+      ...record,
+      workspaceId: undefined,
+    }));
+    settings(false);
+    runtime.checkBuilder!(unknown, '1', () => true);
+    const allow = (yes: boolean) =>
+      runtime.releaseBuilder!(
+        unknown,
+        'missing checkout',
+        yes,
+        'main',
+        () => head,
+        () => {},
+      );
+    expect(() => allow(false)).toThrow('accept-loss');
+    allow(true);
+    expect(t.store.read(unknown).released?.acceptedLoss).toBe(true);
+    settings(true);
+    assigned('topic');
+    checkedOut = 'topic';
+    const missing = fresh();
+    const master = vi.fn(() => true);
+    runtime.checkBuilder!(missing, '1', master);
+    failure = new RunnerOffline('no relay', 'master');
+    runtime.checkBuilder!(missing, '1', master);
+    at += 7200000;
+    runtime.checkBuilder!(missing, '1', master);
+    expect(master.mock.calls).toHaveLength(1);
+    expect(master.mock.calls[0]).toEqual([
+      expect.stringContaining('no SSH master'),
+    ]);
+    const lines: string[] = [];
+    runtime.releaseBuilder!(
+      missing,
+      'master gone',
+      false,
+      'main',
+      () => head,
+      (line) => lines.push(line),
+    );
+    expect(lines).toContain('Final check: no SSH master connection');
+    failure = undefined;
+    expect(t.store.claim(id, 2)).toEqual([]);
+    expect(runtime.resume(id, 'work').delivered).toBe(false);
+  });
+
+  test('places a worktree on its runner and settles it after the last user, keeping dirty changes', async () => {
     const t = setup();
     writeInstallationSettings(
       t.home,
@@ -2099,12 +2599,18 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       'first',
     );
     git('remote', 'add', 'origin', 'crewmill::factory');
+    let work: unknown = null;
     const runtime = createStandaloneRuntime({
       home: t.home,
       run: realRunner,
       env: t.env,
       remoteCall: () => (request) => {
-        if (offline) throw Error('offline');
+        if (offline) throw new RunnerOffline('offline');
+        if (request.op === 'work') {
+          if (work instanceof Error) throw work;
+          if (work === 'bad-json') return runnerReply('{');
+          return { work };
+        }
         if (request.op === 'remove' && drop) {
           invoke(request);
           throw Error('lost response');
@@ -2114,9 +2620,14 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
           expect(request.cwd).toBe(repo);
           expect(request.args[2]).toBe('origin');
           // The relay test exercises the real remote helper. Supply its upstream locally here.
+          const moving = request.args[3]?.endsWith(':refs/heads/saved');
           return invoke({
             ...request,
-            args: ['fetch', repo, request.args[3]!],
+            args: [
+              'fetch',
+              repo,
+              moving ? 'refs/heads/main:refs/heads/saved' : request.args[3]!,
+            ],
           });
         }
         return invoke(request);
@@ -2131,6 +2642,40 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       slug: 'work',
     };
     const ws = runtime.workspace.create(spec);
+    const retry = () =>
+      runtime.workspace.create({
+        ...spec,
+        slug: 'retry',
+        branch: 'saved',
+        base: 'origin/saved',
+      });
+    const opened = retry();
+    expect(() => retry()).toThrow();
+    runtime.workspace.archive(opened.id!);
+    const retryAgain = retry();
+    expect(retryAgain.cwd).toBe(opened.cwd);
+    git(
+      '-C',
+      retryAgain.cwd!,
+      '-c',
+      'user.email=t@example.org',
+      '-c',
+      'user.name=t',
+      'commit',
+      '--allow-empty',
+      '-m',
+      'only on this runner',
+    );
+    const localHead = spawnSync('git', ['-C', repo, 'rev-parse', 'saved'], {
+      encoding: 'utf8',
+    });
+    expect(localHead.status).toBe(0);
+    runtime.workspace.archive(retryAgain.id!);
+    expect(() => retry()).toThrow();
+    const after = spawnSync('git', ['-C', repo, 'rev-parse', 'saved'], {
+      encoding: 'utf8',
+    });
+    expect(after.stdout).toBe(localHead.stdout);
     const cwd = join(home, 'worktrees', 'work');
     expect(runtime.workspace.list()).toEqual([
       expect.objectContaining({ cwd, host: buildHost.name }),
@@ -2158,6 +2703,16 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
         prompt: 'review',
       }),
     ).toThrow('another host');
+    const successor = runtime.workspace.create({
+      isolation: 'local',
+      path: cwd,
+      host: buildHost.name,
+    });
+    expect(successor).toMatchObject({
+      cwd,
+      host: buildHost.name,
+      branch: 'topic',
+    });
     const local = runtime.start({
       role: 'reviewer',
       entry,
@@ -2165,6 +2720,99 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       prompt: 'local review',
     }).id!;
     expect(t.store.read(local)).not.toHaveProperty('host');
+    const builder = runtime.start({
+      role: 'backend-a',
+      labels: { task: '1' },
+      entry,
+      host: buildHost.name,
+      workspace: successor.id!,
+      prompt: 'work',
+    }).id!;
+    work = { pid: 42, what: 'a test' };
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    for (const refusal of [
+      new RunnerRefusal('refused'),
+      'bad-json',
+      new Error('invalid reply'),
+    ]) {
+      work = refusal;
+      expect(runtime.remoteWork?.(builder)).toBe('unread');
+    }
+    work = 'unread';
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    work = null;
+    offline = true;
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    offline = false;
+    const forced = runtime.start({
+      role: 'backend-a',
+      labels: { task: '1' },
+      host: buildHost.name,
+      entry,
+      workspace: successor.id!,
+      prompt: 'stop this builder',
+    }).id!;
+    t.store.update(forced, (one) => ({
+      ...one,
+      turns: 1,
+      status: 'running',
+      turn: {
+        n: 1,
+        pid: 42,
+        startedAt: one.createdAt,
+        deadline: one.createdAt,
+      },
+    }));
+    expect(() => runtime.archive(forced)).toThrow('runner or relay');
+    const child = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+    const exited = once(child, 'exit');
+    try {
+      const finish = trackRequest(t.home, forced, child.pid!);
+      const ledger = join(t.home, 'relay', 'in-flight.json');
+      const saved = readFileSync(ledger);
+      writeFileSync(ledger, '{');
+      const stop = () =>
+        runtime.archive(forced, { force: true, keepWorkspace: true });
+      expect(stop).toThrow(RuntimeError);
+      expect(t.store.read(forced).status).toBe('archived');
+      writeFileSync(ledger, saved);
+      stop();
+      await vi.waitFor(() => expect(child.signalCode).toBe('SIGKILL'));
+      finish();
+    } finally {
+      child.kill();
+      await exited;
+    }
+    expect(t.store.read(forced)).toMatchObject({
+      status: 'archived',
+      turn: { n: 1 },
+      keepWorkspace: true,
+    });
+    t.store.update(forced, (one) => ({ ...one, turn: undefined }));
+    runtime.archive(forced);
+    const finished = trackRequest(t.home, builder, process.pid);
+    expect(relayBusy(t.home, builder)).toBe(true);
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    finished();
+    expect(runtime.remoteWork?.(builder)).toBe('free');
+    const lostAt = new Date(Date.now() - 3 * 3600000).toISOString();
+    t.store.update(builder, (current) => ({
+      ...current,
+      held: 'host-unreachable',
+      status: 'failed',
+      lastTurn: { n: 1, outcome: 'lost', endedAt: lostAt, costUsd: 0 },
+    }));
+    offline = true;
+    expect(runtime.list().find((one) => one.id === builder)).toMatchObject({
+      held: 'host-unreachable',
+      heldAt: lostAt,
+      host: buildHost.name,
+    });
+    const end = trackRequest(t.home, builder, process.pid);
+    expect(() => runtime.archive(builder)).toThrow('runner or relay');
+    end();
+    runtime.archive(builder);
+    offline = false;
     runtime.archive(first);
     expect(existsSync(cwd)).toBe(true);
     writeFileSync(join(cwd, 'dirty'), 'changed');

@@ -216,6 +216,14 @@ function fixture() {
   const heads = new Map<number, string>();
   const controls = {
     /** The project's check request; the example project's (none) when unset. */
+    automatic: false,
+    moreChecks: false,
+    liveSuites: [] as object[] | null,
+    malformedPage: undefined as object | undefined,
+    liveHead: HEAD,
+    liveChecks: [] as object[],
+    liveReads: 0,
+    rateLow: false,
     checkRequest: undefined as CheckRequestSettings | null | undefined,
     lostLaunch: false,
     lostComment: false,
@@ -225,6 +233,7 @@ function fixture() {
     archiveDown: false,
     sendDown: false,
     closed: false,
+    mergeable: true as boolean | null,
     diff: DIFF,
     proof: PROOF,
     selfCheck: (head: string) => filledSelfCheck(head),
@@ -282,6 +291,34 @@ function fixture() {
   };
   const run: Runner = (cmd, args, options) => {
     if (cmd === 'gh') {
+      if (args[1] === 'rate_limit')
+        return okay({
+          resources: {
+            graphql: { limit: 100, remaining: controls.rateLow ? 30 : 90 },
+          },
+        });
+      if (args[1] === 'graphql') {
+        controls.liveReads++;
+        expect(args.some((arg) => arg.includes('requestSuites'))).toBe(true);
+        if (!controls.liveChecks.length)
+          return { code: 1, stdout: '', stderr: 'offline' };
+        const commit = {
+          oid: controls.liveHead,
+          requestSuites: {
+            nodes: controls.liveSuites,
+            pageInfo: { hasPreviousPage: false },
+          },
+          statusCheckRollup: {
+            contexts: controls.malformedPage ?? {
+              nodes: controls.liveChecks,
+              pageInfo: { hasNextPage: controls.moreChecks },
+            },
+          },
+        };
+        return okay({
+          data: { repository: { p4130: { commits: { nodes: [{ commit }] } } } },
+        });
+      }
       const path = args.find((arg) => arg.startsWith('repos/')) ?? '';
       seenPaths.push(path);
       const pr = /\/pulls\/(\d+)$/.exec(path)?.[1];
@@ -293,6 +330,7 @@ function fixture() {
         const source = controls.headSource();
         const repo = path.split('/').slice(1, 3).join('/');
         return okay({
+          mergeable: controls.mergeable,
           state: controls.closed ? 'closed' : 'open',
           head: {
             sha: heads.get(Number(pr)) ?? HEAD,
@@ -551,6 +589,7 @@ function fixture() {
       },
       lead: controls.lead,
       ...(controls.session ? { session: controls.session } : {}),
+      automatic: controls.automatic,
       checkRequest: controls.checkRequest,
       ...(lockOptions ? { lockOptions } : {}),
     });
@@ -2600,6 +2639,20 @@ test.each(['DAEMON_NOT_RUNNING', 'DAEMON_UNREACHABLE'] as const)(
   },
 );
 
+test('a base conflict leaves a running review on its head', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  f.tick();
+  const id = session(f, 'g5');
+  f.controls.mergeable = false;
+  f.advance(2);
+  f.tick();
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'active', head: HEAD },
+  ]);
+  expect(session(f, 'g5')).toBe(id);
+});
+
 test('a session the runtime answers for again keeps its review', () => {
   const f = fixture();
   expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
@@ -3429,6 +3482,168 @@ describe("the lead's grant of an extra round (issue 264)", () => {
       readReviews(f.paths).filter((row) => row.head === head);
     return { f, grant, g5At, out, err, rows };
   };
+
+  test.each([
+    [true, 'clean'],
+    [null, 'unknown'],
+    [false, 'conflict'],
+  ] as const)(
+    'capped G5 and eligible G6 on a %s merge result',
+    (mergeable, state) => {
+      const { f, rows } = capped();
+      f.controls.changed = ['scripts/factory/send.ts'];
+      f.controls.session = OWNER;
+      f.controls.mergeable = mergeable;
+      f.warnings.length = 0;
+      f.printed.length = 0;
+      expect(f.request([`${FACTORY.repo}#42`, '--head', THIRD])).toBe(1);
+      const cap = expect.stringContaining('G5 asked for changes again');
+      const conflict = expect.stringContaining(
+        'G6: This head conflicts with the base',
+      );
+      expect(f.warnings).toEqual(mergeable === false ? [cap, conflict] : [cap]);
+      expect(f.printed.filter((line) => line.includes('mergeability'))).toEqual(
+        state === 'unknown'
+          ? [
+              expect.stringContaining(
+                'G6: GitHub could not confirm mergeability',
+              ),
+            ]
+          : [],
+      );
+      expect(rows(THIRD).map((row) => row.reviewer)).toEqual(
+        mergeable === false ? [] : ['g6'],
+      );
+      if (mergeable !== false) expect(f.printed.at(-1)).toContain('queued: G6');
+      expect(readRoundGrants(f.paths)).toEqual([]);
+    },
+  );
+
+  test('an unknown answer allows a grant and the owner spends it once, including on a clean retry', () => {
+    const { f, rows, grant, g5At, out, err } = capped();
+    f.controls.mergeable = null;
+    f.controls.reads.length = 0;
+    expect(grant(g5At(THIRD))).toBe(0);
+    expect(f.controls.reads).toHaveLength(2);
+    expect(err).toEqual([]);
+    expect(
+      out.filter((line) => line.includes('could not confirm mergeability')),
+    ).toHaveLength(1);
+    f.controls.session = OWNER;
+    f.controls.reads.length = 0;
+    f.printed.length = 0;
+    f.warnings.length = 0;
+    const ask = () => f.ask(FACTORY.repo, 42, 'g5', false, THIRD);
+    expect(ask()).toBe(0);
+    expect(f.controls.reads).toHaveLength(2);
+    expect(f.warnings).toEqual([]);
+    expect(
+      f.printed.filter((line) =>
+        line.includes('could not confirm mergeability'),
+      ),
+    ).toHaveLength(1);
+    const spent = readRoundGrants(f.paths)[0]?.spent;
+    expect(spent).toBeDefined();
+    expect(rows(THIRD)).toHaveLength(1);
+    f.controls.mergeable = true;
+    expect(ask()).toBe(0);
+    expect(rows(THIRD)).toHaveLength(1);
+    expect(readRoundGrants(f.paths)[0]?.spent).toEqual(spent);
+  });
+
+  test('a failed second merge read uses the verified first snapshot and queues both gates once', () => {
+    const { f, rows, grant, g5At } = capped();
+    expect(grant(g5At(THIRD))).toBe(0);
+    f.controls.changed = ['scripts/factory/send.ts'];
+    f.controls.session = OWNER;
+    f.controls.mergeable = null;
+    f.controls.reads.length = 0;
+    f.printed.length = 0;
+    f.warnings.length = 0;
+    f.controls.duringPullRead = () => {
+      if (f.controls.reads.length === 2) f.controls.broken.add(42);
+    };
+    expect(f.request([`${FACTORY.repo}#42`, '--head', THIRD])).toBe(0);
+    expect(rows(THIRD).map((row) => row.reviewer)).toEqual(['g5', 'g6']);
+    expect(
+      f.printed.filter((line) =>
+        line.includes('could not confirm mergeability'),
+      ),
+    ).toHaveLength(1);
+    expect(f.warnings).toEqual([]);
+  });
+
+  test.each([false, null])(
+    'the missing Self-check is reported before mergeability %s',
+    (mergeable) => {
+      const { f, rows } = capped();
+      f.controls.changed = ['scripts/factory/send.ts'];
+      f.controls.mergeable = mergeable;
+      f.controls.selfCheck = () => '';
+      f.warnings.length = 0;
+      f.printed.length = 0;
+      expect(f.request([`${FACTORY.repo}#42`, '--head', THIRD])).toBe(1);
+      expect(f.warnings).toEqual([
+        expect.stringContaining('self-check for this head'),
+      ]);
+      expect(f.printed).toEqual([]);
+      expect(rows(THIRD)).toEqual([]);
+    },
+  );
+
+  test('an already capped gate reports the round limit even while mergeability is pending', () => {
+    const { f, rows } = capped();
+    f.controls.mergeable = null;
+    f.controls.session = OWNER;
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
+    expect(f.warnings.at(-1)).toContain('grant-round');
+    expect(rows(THIRD)).toEqual([]);
+  });
+
+  test('an unknown state resolved by the second read uses that answer and head', () => {
+    const { f, grant, g5At, err } = capped();
+    f.controls.mergeable = null;
+    f.controls.reads.length = 0;
+    f.controls.duringPullRead = () => {
+      if (f.controls.reads.length === 2) f.controls.mergeable = false;
+    };
+    expect(grant(g5At(THIRD))).toBe(1);
+    expect(err.join(' ')).toContain('Merge the base first');
+    expect(readRoundGrants(f.paths)).toEqual([]);
+    f.controls.reads.length = 0;
+    f.controls.mergeable = null;
+    f.controls.duringPullRead = () => {
+      if (f.controls.reads.length === 2) {
+        f.controls.mergeable = true;
+        f.heads.set(42, HEAD);
+      }
+    };
+    expect(grant(g5At(THIRD))).toBe(1);
+    expect(err.join(' ')).toContain('exact head');
+    expect(readRoundGrants(f.paths)).toEqual([]);
+  });
+
+  test.each([[false, 'Merge the base first', 1]] as const)(
+    'mergeable %s blocks grants and requests before spending a round',
+    (mergeable, message, reads) => {
+      const { f, grant, g5At, err } = capped();
+      f.controls.mergeable = mergeable;
+      f.controls.reads.length = 0;
+      expect(grant(g5At(THIRD))).toBe(1);
+      expect(err.join(' ')).toContain(message);
+      expect(f.controls.reads).toHaveLength(reads);
+      expect(readRoundGrants(f.paths)).toEqual([]);
+      f.controls.mergeable = true;
+      expect(grant(g5At(THIRD))).toBe(0);
+      f.controls.session = OWNER;
+      f.controls.mergeable = mergeable;
+      f.controls.reads.length = 0;
+      expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
+      expect(f.warnings.at(-1)).toContain(message);
+      expect(f.controls.reads).toHaveLength(reads);
+      expect(readRoundGrants(f.paths)[0]?.spent).toBeUndefined();
+    },
+  );
 
   test('a pending repository change cannot create a hidden request or round grant', () => {
     const { f, grant, g5At, err } = capped();
@@ -5669,7 +5884,8 @@ test('compacted rows keep full history across cost snapshots, review cost summar
       op: 'set',
       subject: 'pr:42',
       state: 'open',
-      fields: { foreign_head: false, labels: [] },
+      sha: NEXT,
+      fields: { mergeable: 'MERGEABLE', foreign_head: false, labels: [] },
     }),
   ]);
   queueOverdueReviews(
@@ -5975,7 +6191,8 @@ test('the archive rotates by month, and crewmill review and a watch pass read on
         op: 'set',
         subject: 'pr:50',
         state: 'open',
-        fields: { foreign_head: false, labels: [] },
+        sha: HEAD,
+        fields: { mergeable: 'MERGEABLE', foreign_head: false, labels: [] },
       }),
     ]);
     const errors: string[] = [];
@@ -6532,9 +6749,11 @@ test("under a check request a builder asks a review only once the head's request
   const ask = () => f.ask(PRODUCT_REPO, 4130, 'g5', false, HEAD);
   expect(ask()).toBe(1);
   expect(f.warnings.at(-1)).toContain(`has not collected ${HEAD} yet`);
+  expect(f.controls.liveReads).toBe(0);
   collected({});
   expect(ask()).toBe(1);
   expect(f.warnings.at(-1)).toContain('no checks are requested for');
+  expect(f.controls.liveReads).toBe(0);
   expect(f.warnings.at(-1)).toContain('crewmill-task request-checks pr:4130');
   record(f.paths, () => ({
     by: 'lead:88f005b3',
@@ -6548,10 +6767,176 @@ test("under a check request a builder asks a review only once the head's request
   collected({ requestedChecks: 'pending' });
   expect(ask()).toBe(1);
   expect(f.warnings.at(-1)).toContain('requested checks have not passed');
+  collected({ requestedChecks: 'unknown' });
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('are unknown');
+  collected({ requestedChecks: 'failure' });
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('requested checks failed');
   expect(readReviews(f.paths)).toEqual([]);
   collected({ requestedChecks: 'success' });
   expect(ask()).toBe(0);
   expect(readReviews(f.paths)).toMatchObject([{ head: HEAD, reviewer: 'g5' }]);
+});
+
+function reviewWithChecks() {
+  const f = fixture();
+  const c = f.controls;
+  c.checkRequest = {
+    kind: 'label',
+    label: 'run-heavy',
+    checks: ['Heavy suite', 'Build'],
+  };
+  const collect = (
+    requestedChecks: string,
+    requiredChecksMissing: string[] = [],
+  ) =>
+    record(f.paths, () => ({
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:4130',
+      state: 'draft',
+      sha: HEAD,
+      fields: { foreign_head: false, requestedChecks, requiredChecksMissing },
+    }));
+  const ask = () => f.request([PRODUCT_REPO + '#4130', '--head', HEAD]);
+  collect('pending');
+  record(f.paths, () => ({
+    by: 'lead:88f005b3',
+    op: 'set',
+    subject: 'pr:4130',
+    fields: {
+      checks_requested_head: HEAD,
+      checks_requested_at: f.now().toISOString(),
+    },
+  }));
+  f.labels.push('needs-g6');
+  return { f, c, collect, ask };
+}
+
+test('a manual review refreshes stale checks once for all gates on the exact head', () => {
+  const { f, c, ask } = reviewWithChecks();
+  c.automatic = true;
+  expect(ask()).toBe(1);
+  expect(c.liveReads).toBe(0);
+  c.automatic = false;
+  c.rateLow = true;
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('collected at');
+  expect(c.liveReads).toBe(0);
+  c.rateLow = false;
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('collected at');
+  const cancelled = {
+    name: 'Heavy suite',
+    databaseId: 1,
+    conclusion: 'CANCELLED',
+  };
+  const build = { name: 'Build', conclusion: 'SUCCESS' };
+  c.liveChecks = [{ name: 'Heavy suite', status: 'IN_PROGRESS' }, build];
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('Heavy suite: pending');
+  c.liveChecks = [
+    { name: 'Heavy suite', databaseId: 2, conclusion: 'FAILURE' },
+    cancelled,
+  ];
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('Heavy suite: failure');
+  expect(f.warnings.at(-1)).toContain('Build: absent');
+  c.liveChecks = [
+    { name: 'Heavy suite', databaseId: 2, conclusion: 'SUCCESS' },
+    cancelled,
+    build,
+  ];
+  c.liveHead = 'b'.repeat(40);
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('head has moved');
+  expect(readReviews(f.paths)).toEqual([]);
+  c.liveHead = HEAD;
+  c.moreChecks = true;
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('collected at');
+  expect(c.liveReads).toBe(5);
+  c.moreChecks = false;
+  expect(ask()).toBe(0);
+  expect(c.liveReads).toBe(6);
+  expect(
+    readReviews(f.paths)
+      .map((row) => row.reviewer)
+      .sort(),
+  ).toEqual(['g5', 'g6']);
+});
+
+test('collected green and unknown checks skip the refresh', () => {
+  const { f, c, collect, ask } = reviewWithChecks();
+  collect('unknown');
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('unknown');
+  collect('success');
+  expect(ask()).toBe(0);
+  expect(c.liveReads).toBe(0);
+});
+
+const passedJobs = [
+  { name: 'Heavy suite', conclusion: 'SUCCESS' },
+  { name: 'Build', conclusion: 'SUCCESS' },
+];
+
+test.each([
+  { nodes: [null], pageInfo: { hasNextPage: false } },
+  { nodes: passedJobs },
+  { nodes: {}, pageInfo: { hasNextPage: false } },
+])('an unreadable check page retains the dated refusal %j', (page) => {
+  const { f, c, ask } = reviewWithChecks();
+  c.liveChecks = passedJobs;
+  c.malformedPage = page;
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('collected at');
+  expect(c.liveReads).toBe(1);
+});
+
+test('a newer requested workflow controls review even with older passing jobs', () => {
+  const { f, c, collect, ask } = reviewWithChecks();
+  collect('failure');
+  c.liveChecks = passedJobs;
+  const suite = {
+    databaseId: 10,
+    workflowRun: {
+      databaseId: 42,
+      createdAt: f.now().toISOString(),
+      event: 'pull_request',
+      file: { path: '.github/workflows/draft-checks.yml' },
+    },
+  };
+  c.liveSuites = [{ ...suite, status: 'IN_PROGRESS' }];
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('have not passed');
+  c.liveSuites = [{ ...suite, status: 'COMPLETED', conclusion: 'FAILURE' }];
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('requested checks failed');
+  expect(f.warnings.at(-1)).not.toContain('()');
+  c.liveSuites = null;
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('unknown');
+  expect(readReviews(f.paths)).toEqual([]);
+  c.liveSuites = [{ ...suite, status: 'COMPLETED', conclusion: 'SUCCESS' }];
+  expect(ask()).toBe(0);
+  expect(c.liveReads).toBe(4);
+});
+
+test('a live read reports and clears missing required jobs', () => {
+  const { f, c, collect, ask } = reviewWithChecks();
+  f.advance(3);
+  c.checkRequest = { ...c.checkRequest!, alsoRequired: ['Prepare'] };
+  collect('absent');
+  c.liveChecks = passedJobs;
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('Prepare: absent');
+  expect(f.warnings.at(-1)).toContain('required checks missing');
+  collect('success', ['Prepare']);
+  c.liveChecks = [...passedJobs, { name: 'Prepare', conclusion: 'SUCCESS' }];
+  expect(ask()).toBe(0);
+  expect(c.liveReads).toBe(2);
 });
 
 for (const gate of ['g5', 'g6'] as const)

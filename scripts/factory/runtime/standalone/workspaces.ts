@@ -6,6 +6,8 @@
 // lost. A workspace record is `<home>/workspaces/<id>.json`.
 import {
   cleanupStatus,
+  publication,
+  reportedHead,
   cleanupGit,
   worktreeIdentity,
   type ExpectedWorktree,
@@ -136,6 +138,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
   const view = (record: WorkspaceRecord): RuntimeWorkspace => ({
     id: record.id,
     cwd: record.cwd,
+    ...(record.branch ? { branch: record.branch } : {}),
     isolation: record.isolation,
     ...(record.title ? { name: record.title } : {}),
     ...(record.host ? { host: record.host } : {}),
@@ -179,6 +182,26 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       // A local workspace on a worktree this runtime made is a record of its
       // own: the worktree goes with the last session working in it (archive.ts).
       if (spec.isolation === 'local' && remote) {
+        const previous = store
+          .list()
+          .find(
+            (one) =>
+              hostOf(one) === target &&
+              one.isolation === 'worktree' &&
+              one.cwd === path &&
+              !one.archivedAt,
+          );
+        if (previous)
+          return save({
+            version: 1,
+            id,
+            isolation: 'local',
+            host: target,
+            cwd: path,
+            ...(previous.branch ? { branch: previous.branch } : {}),
+            ...(title ? { title } : {}),
+            createdAt: now().toISOString(),
+          });
         const scratch = options.remote?.(target)?.scratch;
         if (
           !scratch ||
@@ -210,6 +233,12 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       if (isolation !== 'worktree')
         fail(`unknown workspace isolation ${JSON.stringify(isolation)}`);
       const { branch, base, slug } = spec;
+      const resume = base === 'origin/' + branch;
+      // Fetch into the branch with a non-forced refspec. Git refuses if
+      // another worktree holds it or the upstream lacks any local commit.
+      // This also retries an add whose workspace was later deferred.
+      const head = 'refs/heads/' + branch;
+      const fetchHead = ['fetch', '--no-tags', 'origin', head + ':' + head];
       if (!branch || branch.startsWith('-'))
         fail('a worktree workspace needs a new branch name');
       if (!remote) git(path, ['check-ref-format', '--branch', branch]);
@@ -246,12 +275,14 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
         const grant = issueFetchGrant(home, target, project);
         try {
           run(
-            [
-              'fetch',
-              '--prune',
-              'origin',
-              '+refs/heads/*:refs/remotes/origin/*',
-            ],
+            resume
+              ? fetchHead
+              : [
+                  'fetch',
+                  '--prune',
+                  'origin',
+                  '+refs/heads/*:refs/remotes/origin/*',
+                ],
             grant.token,
           );
         } finally {
@@ -259,15 +290,17 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
         }
         run(['check-ref-format', '--branch', branch]);
         run(['check-ref-format', 'refs/heads/' + ref]);
-        run([
-          'worktree',
-          'add',
-          '-b',
-          branch,
-          '--',
-          cwd,
-          'refs/remotes/origin/' + ref,
-        ]);
+        if (resume) run(['worktree', 'add', '--', cwd, branch]);
+        else
+          run([
+            'worktree',
+            'add',
+            '-b',
+            branch,
+            '--',
+            cwd,
+            'refs/remotes/origin/' + ref,
+          ]);
         return save({
           version: 1,
           id,
@@ -285,8 +318,11 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       mkdirSync(worktrees, { recursive: true, mode: 0o700 });
       // The slug keeps the folder inside worktrees/; git refuses a non-empty one there, as it does a branch name taken.
       const cwd = join(worktrees, slug);
-      // A new branch from the base; git refuses a branch name already taken.
-      git(repository, ['worktree', 'add', '-b', branch, '--', cwd, base]);
+      if (resume) {
+        git(repository, fetchHead);
+        git(repository, ['worktree', 'add', '--', cwd, branch]);
+      } else
+        git(repository, ['worktree', 'add', '-b', branch, '--', cwd, base]);
       return save({
         version: 1,
         id,
@@ -364,16 +400,30 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
             expected.branch !== 'refs/heads/' + record.branch
           )
             throw Error('runner branch changed');
+          const proof =
+            remote.containers && expected !== 'missing'
+              ? publication(
+                  home,
+                  repository,
+                  expected,
+                  expected.guestReportedHead ??
+                    reportedHead(remote.git(record.cwd, ['rev-parse', 'HEAD'])),
+                  'run' in options ? options.run : undefined,
+                )
+              : undefined;
           const outcome = remote.remove({
             expected,
             path: record.cwd,
             repository,
+            ...proof,
           });
           if (outcome !== 'dirty') {
             save({ ...record, archivedAt: now().toISOString() });
             return { removed: true };
           }
-          why = 'is dirty; commit or discard the changes and archive again';
+          why = remote.containers
+            ? 'was held after the clean, branch or publication check; inspect it before archiving again'
+            : 'is dirty; commit or discard the changes and archive again';
         } catch {
           why = 'is in use or could not be removed';
         }

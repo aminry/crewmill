@@ -280,6 +280,7 @@ export function sessionRetention(
     if (
       !Number.isFinite(archivedAt) ||
       one.status !== 'closed' ||
+      !!one.released ||
       (one.backgroundWork?.count ?? 0) > 0
     ) {
       kept.live++;

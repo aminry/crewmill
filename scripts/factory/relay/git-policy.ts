@@ -56,27 +56,17 @@ async function authorizeAndPush() {
     refuse('repository busy', 'repository busy');
   }
   if (branch !== env.CREWMILL_BRANCH) {
-    const { heldIssues, namesIssue } = await import('../claims.ts');
+    const { claimedHeads } = await import('../claims.ts');
     const { current } = await import('../state.ts');
     const { factoryPaths } = await import('../log.ts');
     const state = current(factoryPaths());
-    const writer =
-      role +
-      ':' +
-      env.CREWMILL_SESSION_ID!.replaceAll('-', '').slice(0, 8).toLowerCase();
-    const issues = heldIssues(state, writer, new Date());
-    const allowed = Object.values(state.subjects).some(
-      (pr) =>
-        pr.kind === 'pr' &&
-        pr.state !== 'closed' &&
-        pr.state !== 'landed' &&
-        (!pr.fields.owner || pr.fields.owner === env.CREWMILL_SESSION_ID) &&
-        (!pr.fields.owner_role || pr.fields.owner_role === role) &&
-        pr.fields.branch === branch &&
-        pr.fields.foreign_head === false &&
-        issues.some((issue) => namesIssue(pr, issue.id, issue.fields.plan_id)),
+    const heads = claimedHeads(
+      state,
+      role,
+      env.CREWMILL_SESSION_ID!,
+      new Date(),
     );
-    if (!allowed)
+    if (!heads.has(branch))
       refuse(
         'expected the workspace branch or a claimed same-repository pull request head',
       );

@@ -44,6 +44,7 @@ export interface ListedPull {
 
 export interface RollupItem {
   databaseId?: number;
+  suiteId?: number;
   app?: string;
   status?: string;
   conclusion?: string;
@@ -73,7 +74,10 @@ export interface RestPullItem {
   draft?: boolean;
   updated_at: string;
   head: { sha: string; ref: string; repo?: { full_name?: string } | null };
-  base?: { ref?: string; repo?: { full_name?: string; private?: boolean } };
+  base?: {
+    ref?: string;
+    repo?: { full_name?: string; private?: boolean };
+  };
   labels?: { name: string }[];
   body?: string | null;
 }
@@ -95,6 +99,7 @@ interface GraphqlContextNode {
   startedAt?: string | null;
   completedAt?: string | null;
   checkSuite?: {
+    databaseId?: number | null;
     status?: string | null;
     app?: { slug?: string | null } | null;
     workflowRun?: {
@@ -126,6 +131,7 @@ interface GateConnection<T> {
 }
 
 interface GraphqlCommit {
+  requestSuites?: RequestSuites | null;
   oid?: string | null;
   statusCheckRollup?: { contexts?: GraphqlContexts | null } | null;
   checkSuites?: GateConnection<{
@@ -136,6 +142,7 @@ interface GraphqlCommit {
 }
 
 interface GraphqlPullRollup {
+  baseRef?: { target?: { oid?: string } | null } | null;
   mergeable?: string | null;
   closingIssuesReferences?: {
     totalCount?: number;
@@ -146,7 +153,31 @@ interface GraphqlPullRollup {
   } | null;
 }
 
+// A suite exists even while every job is waiting on needs:.
+export const REQUEST_SUITES = `requestSuites: checkSuites(last: 50) {
+  pageInfo { hasPreviousPage }
+  nodes { databaseId status conclusion app { slug } workflowRun { databaseId createdAt event file { path } } }
+}`;
+
+export interface RequestSuites {
+  pageInfo?: { hasPreviousPage: boolean };
+  nodes: ({
+    databaseId: number;
+    status: string;
+    conclusion: string | null;
+    app?: { slug: string } | null;
+    workflowRun: {
+      databaseId: number;
+      createdAt: string;
+      event: string;
+      file: { path: string } | null;
+    } | null;
+  } | null)[];
+}
+
 export interface PullChecks {
+  baseTip?: string;
+  requestSuites?: RequestSuites | null;
   items: RollupItem[];
   head?: string;
   mergeable?: string | null;
@@ -192,7 +223,7 @@ interface GraphqlCursorResponse {
 }
 
 const ROLLUP_CONTEXT_FIELDS =
-  'pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun { databaseId name status conclusion detailsUrl startedAt completedAt checkSuite { status app { slug } workflowRun { databaseId workflow { databaseId name } } } } ... on StatusContext { context state targetUrl } }';
+  'pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun { databaseId name status conclusion detailsUrl startedAt completedAt checkSuite { databaseId status app { slug } workflowRun { databaseId workflow { databaseId name } } } } ... on StatusContext { context state targetUrl } }';
 
 const GATE_RUN_FIELDS = 'databaseId externalId conclusion status summary';
 const CARRY_FIELDS = PRODUCT.reviewGates.carryName
@@ -208,6 +239,40 @@ export const restPullState = (pull: {
   pull.merged || Boolean(pull.merged_at)
     ? 'MERGED'
     : (pull.state ?? '').toUpperCase();
+
+export function baseRefPath(branch: string) {
+  if (
+    !/^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$/.test(branch) ||
+    branch.split('/').some((part) => !part || part === '.' || part === '..')
+  )
+    return null;
+  return `git/ref/heads/${branch.split('/').map(encodeURIComponent).join('/')}`;
+}
+
+/** A pull list can retain its old base SHA. Share one live read per target
+ * within a pass, including a failed read. Each new pass gets its own cache. */
+export function liveBaseTips(run: Runner, repo = REPO) {
+  const tips = new Map<string, string | null>();
+  return (branch: string) => {
+    if (tips.has(branch)) return tips.get(branch)!;
+    const path = baseRefPath(branch);
+    let tip: string | null = null;
+    if (path) {
+      try {
+        const value = json<{ object?: { sha?: unknown } }>(run, 'gh', [
+          'api',
+          `repos/${repo}/${path}`,
+        ]).object?.sha;
+        if (typeof value === 'string' && /^[a-f0-9]{40}$/.test(value))
+          tip = value;
+      } catch {
+        // No stale verdict can stand in for an unavailable ref.
+      }
+    }
+    tips.set(branch, tip);
+    return tip;
+  };
+}
 
 export function assertPullNumber(number: number) {
   if (!Number.isInteger(number) || number <= 0)
@@ -299,6 +364,7 @@ function normalizeRollupNode(node: GraphqlContextNode): RollupItem {
   }
   const item: RollupItem = {};
   if (Number.isSafeInteger(node.databaseId)) item.databaseId = node.databaseId!;
+  if (node.checkSuite?.databaseId) item.suiteId = node.checkSuite.databaseId;
   if (node.checkSuite?.app?.slug) item.app = node.checkSuite.app.slug;
   if (node.name) item.name = node.name;
   if (node.status) item.status = node.status;
@@ -479,7 +545,11 @@ function carryOf(
 export function batchRollups(
   run: Runner,
   numbers: number[],
-  { includeContexts = true } = {},
+  {
+    includeContexts = true,
+    includeRequestSuites = false,
+    singlePage = false,
+  } = {},
 ): Map<number, PullChecks | null> {
   const result = new Map<number, PullChecks | null>();
   const unique = [...new Set(numbers)];
@@ -494,7 +564,7 @@ export function batchRollups(
     const fields = chunk
       .map(
         (number) =>
-          `p${number}: pullRequest(number: ${number}) { mergeable closingIssuesReferences(first: 25) { totalCount nodes { number } } commits(last: 1) { nodes { commit { oid ${GATE_FIELDS} statusCheckRollup { ${contextFields} } } } } }`,
+          `p${number}: pullRequest(number: ${number}) { mergeable baseRef { target { oid } } closingIssuesReferences(first: 25) { totalCount nodes { number } } commits(last: 1) { nodes { commit { oid ${GATE_FIELDS} ${includeRequestSuites ? REQUEST_SUITES : ''} statusCheckRollup { ${contextFields} } } } } }`,
       )
       .join(' ');
     const query = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`;
@@ -530,14 +600,29 @@ export function batchRollups(
             latestGateOf(commit, number) === null
             ? {
                 items: [],
+                requestSuites: commit.requestSuites,
                 head: commit.oid,
                 gateMissing: true,
                 ...(pull?.mergeable ? { mergeable: pull.mergeable } : {}),
+                ...(pull?.baseRef?.target?.oid
+                  ? { baseTip: pull.baseRef.target.oid }
+                  : {}),
                 ...carryOf(commit, number),
                 ...closingOf(pull),
               }
             : null,
         );
+        continue;
+      }
+      // An interactive review has a single read budget. A partial page
+      // could hide a newer failure, so leave the collected refusal in place.
+      if (
+        singlePage &&
+        (contexts.pageInfo?.hasNextPage !== false ||
+          !Array.isArray(contexts.nodes) ||
+          contexts.nodes.includes(null))
+      ) {
+        result.set(number, null);
         continue;
       }
       const items: RollupItem[] = [];
@@ -572,8 +657,12 @@ export function batchRollups(
           : undefined;
       result.set(number, {
         items: latestWorkflowChecks(items),
+        requestSuites: commit.requestSuites,
         ...(commit.oid ? { head: commit.oid } : {}),
         ...(pull?.mergeable ? { mergeable: pull.mergeable } : {}),
+        ...(pull?.baseRef?.target?.oid
+          ? { baseTip: pull.baseRef.target.oid }
+          : {}),
         ...(gatePassed ? { gatePassed } : {}),
         ...(latestGate === null ? { gateMissing: true } : {}),
         ...(reviewFree ? { reviewFree } : {}),
