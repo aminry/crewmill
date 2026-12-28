@@ -854,15 +854,20 @@ export default {
           const { fullRunFixes, personCancelled } =
             await import('../full-run-fixes.ts');
           const now = new Date();
+          let schedules: ReturnType<typeof mainCIRuns> | undefined;
+          const baseRuns = () => [
+            ...(baseDispatches() ?? []),
+            ...(schedules ??=
+              mainCIRuns(realRunner, ciProject, 'schedule') ?? []),
+          ];
           mainSafetyTick({
             fixes: () =>
               fullRunFixes(
                 paths.root,
                 now.getTime(),
                 realRunner,
-                { ...ciProject, owner: PRODUCT.owner },
-                Boolean(MAIN_HEALTH) && MAIN_SAFETY.holdForFixes !== false,
-                baseDispatches,
+                ciProject,
+                baseRuns(),
               ),
             personCancelled: (id) =>
               personCancelled(realRunner, PRODUCT.repo, id),
@@ -880,10 +885,7 @@ export default {
                   releaseHoldRuns(realRunner, ciProject, baseDispatches()),
               }),
             fullRunHold: (head) => {
-              const runs = [
-                ...(baseDispatches() ?? []),
-                ...(mainCIRuns(realRunner, ciProject, 'schedule') ?? []),
-              ];
+              const runs = baseRuns();
               return (
                 heavyRunHold(runs, 'safety-net') ??
                 headRunHold(

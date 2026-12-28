@@ -14,7 +14,7 @@ import {
   mainSafetyLine,
   mainSafetyTick,
 } from '../main-safety.ts';
-import { pendingFixes, withHeavyRuns } from '../heavy-runs.ts';
+import { fixState, withHeavyRuns } from '../heavy-runs.ts';
 import { PRODUCT, PROJECT } from '../project.ts';
 import type { MainSafetySettings } from '../project-types.ts';
 import { notifyRoutes } from '../watch-notify.ts';
@@ -541,42 +541,64 @@ describe('main CI safety net', () => {
     expect(h.github.startFull).toHaveBeenCalledOnce();
   });
 
-  test('a hold survives cancellation and makes the safety net due on release without a landing', () => {
+  test('a hold survives cancellation and makes the safety net due as the last fix lands', () => {
     const h = harness();
     h.runs.unshift(completed(202, 1, 'cancelled', start - 10000));
+    withHeavyRuns(
+      h.paths.root,
+      (heavy) =>
+        (heavy.record.fixHold = {
+          reason: 'replay',
+          until: start + 3600000,
+          pulls: [91],
+        }),
+    );
     h.tick(() => null, {
       fixes: () => ({
-        hold: { id: 201, until: start + 3600000, pulls: [91] },
+        hold: { reason: 'replay', until: start + 3600000, pulls: [91] },
       }),
     });
     expect(h.github.startFull).not.toHaveBeenCalled();
     expect(mainSafetyLine(h.paths.root, new Date(start))).toContain('#91');
     h.runs.shift();
+    const pending = fixState(h.paths.root).fixHold;
+    withHeavyRuns(
+      h.paths.root,
+      (heavy) =>
+        (heavy.record.fixHold = { ...pending!, landed: true, released: true }),
+    );
     h.advance(4, { fixes: () => ({ due: true }) });
     expect(h.github.startFull).toHaveBeenCalledOnce();
   });
 
-  test('expiry without a landing survives a refused dispatch, even 95 minutes later', () => {
+  test('expiry after a partial landing survives a refused dispatch, even 95 minutes later', () => {
     const h = harness();
     h.github.startFull = vi.fn(() => false);
-    const hold = { id: 201, until: start + 60000, pulls: [93] };
+    const hold = {
+      reason: 'replay',
+      until: start + 60000,
+      pulls: [93],
+      landed: true,
+    };
+    withHeavyRuns(h.paths.root, (heavy) => (heavy.record.fixHold = hold));
     h.tick(() => null, { fixes: () => ({ hold }) });
     const options = {
-      fixes: () => ({ due: Boolean(pendingFixes(h.paths.root)) }),
+      fixes: () => ({ due: Boolean(fixState(h.paths.root).fixHold) }),
     };
     h.advance(35, options);
     expect(h.github.startFull).toHaveBeenCalledTimes(1);
-    expect(pendingFixes(h.paths.root)).toEqual(hold);
+    expect(fixState(h.paths.root).fixHold).toEqual(hold);
     h.advance(60, options);
     expect(h.github.startFull).toHaveBeenCalledTimes(2);
     h.github.startFull = vi.fn(() => true);
     h.advance(35, options);
     expect(h.github.startFull).toHaveBeenCalledOnce();
-    expect(pendingFixes(h.paths.root)).toBeUndefined();
+    expect(fixState(h.paths.root).fixHold).toBeUndefined();
   });
   test('one unreadable tick during a wait does not by itself rerun the same SHA', () => {
     const h = harness();
-    const hold = { id: 201, until: start + 3600000, pulls: [93] };
+    const hold = { reason: 'replay', until: start + 3600000, pulls: [93] };
+    withHeavyRuns(h.paths.root, (heavy) => (heavy.record.fixHold = hold));
     h.tick(() => null, { fixes: () => ({ hold }) });
     h.advance(4, { fixes: () => ({}) });
     expect(h.github.startFull).not.toHaveBeenCalled();
@@ -585,10 +607,10 @@ describe('main CI safety net', () => {
       '#93',
     );
   });
-  test('a just-finished failure waits for evidence even when the normal landing cadence is due', () => {
+  test('a just-finished failure gives the lead time even when the normal landing cadence is due', () => {
     const h = harness();
     for (let i = 2; i <= 6; i++) h.add(i);
-    h.tick(() => null, { fixes: () => ({ awaiting: 210 }) });
+    h.tick(() => null, { fixes: () => ({ pause: start + 30 * 60_000 }) });
     expect(h.github.startFull).not.toHaveBeenCalled();
     h.advance(31, { fixes: () => ({}) });
     expect(h.github.startFull).toHaveBeenCalledOnce();

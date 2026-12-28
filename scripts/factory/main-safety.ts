@@ -2,7 +2,7 @@
 // workflow's concurrency groups are the second guard against overlapping runs.
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { pendingFixes, withHeavyRuns } from './heavy-runs.ts';
+import { fixState, withHeavyRuns } from './heavy-runs.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
 import type { AttributedLanding, SafetyRevertResult } from './main-revert.ts';
@@ -98,12 +98,19 @@ export function mainSafetyLine(root: string, now = new Date()): string {
   // nightly's deferral, so the status line names it (issue 505, release flow).
   const window = releaseWindowHold(root, now);
   const held = window ? `; held: ${window}` : '';
-  const fixes = pendingFixes(root);
+  const { fixHold: fixes, redUntil: pause } = fixState(root);
   const waiting =
-    fixes && fixes.until > now.getTime()
-      ? `; held for fixes ${fixes.pulls.map((id) => '#' + id).join(', ')} until ${new Date(fixes.until).toISOString()}`
+    fixes && !fixes.released && fixes.until > now.getTime()
+      ? `; held for fixes ${fixes.pulls.map((id) => '#' + id).join(', ')} until ${new Date(fixes.until).toISOString()}: ${fixes.reason}`
       : '';
-  return mainSafetyRunLine(root) + held + waiting;
+  return (
+    mainSafetyRunLine(root) +
+    held +
+    waiting +
+    (pause && pause > now.getTime()
+      ? '; red pause until ' + new Date(pause).toISOString()
+      : '')
+  );
 }
 
 function mainSafetyRunLine(root: string): string {
@@ -512,11 +519,6 @@ export function mainSafetyTick(deps: Deps): void {
           (hasLanding && at - Date.parse(latest.created_at) >= dueMs) ||
           fellOffHistory ||
           landingCount >= settings.dueLandings));
-    if (
-      fixes.hold ||
-      (deps.fixes && !fixes.awaiting && !fixes.due && pendingFixes(paths.root))
-    )
-      withHeavyRuns(paths.root, (heavy) => heavy.fixes(fixes.hold));
     const active = runs.filter((run) => run.status !== 'completed');
     const superseded = (older: Run, newer: Run) =>
       older.id < newer.id &&
@@ -546,7 +548,7 @@ export function mainSafetyTick(deps: Deps): void {
           (between(history, run.head_sha)?.length ?? 0) > 1,
       );
     if (
-      !fixes.awaiting &&
+      !fixes.pause &&
       !fixes.hold &&
       due &&
       (active.length === 0 || replaceAtDeadline) &&
@@ -562,16 +564,14 @@ export function mainSafetyTick(deps: Deps): void {
       const hold = withHeavyRuns(paths.root, (heavy) => {
         const why = outside ?? heavy.hold('safety-net', at);
         if (why) heavy.waiting('safety-net', at);
-        else {
-          heavy.reserved('safety-net', at);
-        }
+        else heavy.dispatched('safety-net', at, false);
         return why;
       });
       if (!hold) {
         state.dispatchAt = at;
         save();
         const confirmed = github.startFull();
-        if (confirmed && fixes.due)
+        if (confirmed)
           withHeavyRuns(paths.root, (heavy) =>
             heavy.confirmed('safety-net', at),
           );

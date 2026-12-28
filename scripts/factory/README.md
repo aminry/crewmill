@@ -112,6 +112,7 @@ crewmill jobs list [--json]  every job the factory can install: its label, insta
 crewmill land-as-is <repo>#<pr> --head <sha> [--reason <text>]  (the lead only: queue this exact head with its approval's fold-in items deferred)
 crewmill landed [--write]         process landings from Mergify (dry by default; the tick passes --write)
 crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)
+crewmill main-safety hold --for <pr>[,<pr>...] --reason "..." | release  the lead or owner: wait for fixes for at most 12 hours
 crewmill memory-check [dir]       report memory files that break the role-prefix rule (changes nothing)
 crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]  builder outcomes per model and work type, per project and in total
 crewmill mover-report [--days <1-8>]  the pull request mover's GitHub requests and actions, and the messages delivered to the lead by kind, over the last days (default 7; mover-report.ts)
@@ -2322,16 +2323,16 @@ A red, cancelled or running release run counts nothing, an unreadable list or jo
 A due safety net waits while a release window is open (above), a release run (with a merge-freeze probe configured) or a nightly (`Nightly full CI`, dispatched or scheduled) is active on the configured CI workflow; a replay does not wait for a nightly.
 It also waits while a run of that workflow on the base, from a push or a dispatch, is queued or in progress for the commit it would test, so it never starts a second full run of the same commit.
 A project whose CI workflow on the base branch declares no `workflow_dispatch` trigger with the `mainSafetyNet` input and every input of `product.ci.fullRunInputs` has no safety net: its push CI is taken to run the whole suite, and the job makes no GitHub call.
-When every failed test of the latest red full run on the base has a pending fix, the safety net and the factory-managed nightly wait up to 12 hours from completion for the fixes to land.
-A nightly run by a project hook without a merge-freeze probe follows that hook’s own admission rules.
-The safety net continues attribution and reverts during the wait.
-The dispatchers give the health poll up to 30 minutes after a new full attempt finishes to publish its verdict.
-The factory reads closing directives on same-repository pull requests targeting the base and matches their issues to failing specs, including issues linked by trusted authors from the standing main health issue.
-A closed fix without a merge, incomplete evidence or an uncovered failure lets dispatch proceed.
-A held nightly counts for its day and the next full run consumes the wait.
-Set `mainSafety.holdForFixes` to false to disable this wait.
-After a person's cancellation the safety net waits `dueMinutes` from cancellation unless the pending fixes already call for a replacement.
-A project can set `mainSafety` (`dueMinutes`, `dueLandings`, `holdForFixes`, `revert`) in `.factory/project.yml`, and the lead or owner can override those knobs through `crewmill config apply`.
+The safety net and the factory-managed nightly pause for 30 minutes after a full run on the base finishes red.
+The lead or owner can run `crewmill main-safety hold --for 17,19 --reason "waiting for fixes"` to wait for one to ten open pulls targeting the base, or `crewmill main-safety release` to end that wait early.
+Adding pulls preserves the first deadline, 12 hours after the first command.
+A project-owned nightly hook without a freeze probe keeps its own admission rules.
+An unreadable pull keeps the wait until the next read or expiry.
+Once all named pulls have landed or closed, normal dispatch resumes, immediately if a fix landed.
+A manual or release full run counts as the replacement.
+Attribution and reverts continue throughout, and a held nightly counts for its day.
+After a person's cancellation the safety net waits `dueMinutes` from cancellation.
+A project can set `mainSafety` (`dueMinutes`, `dueLandings`, `revert`) in `.factory/project.yml`, and the lead or owner can override those knobs through `crewmill config apply`.
 A project can also declare `mainSafety.suiteRoots`: for each known suite (`worker`, `web`, `shared`, `program`, `helpers`, `smoke`, `stack`, `browser`, `e2e`), a list of repository-relative folders ending in `/` that its test files must sit under. A declared suite replaces that suite's default roots, and only `.factory/project.yml` sets them, not `config apply`.
 Any other name (lower case letters, digits and `-`, up to 40 characters, at most 30 suites in all) adds a suite of the project's own, such as the same tests replayed in a second environment, with roots checked the same way.
 Its entries in `MAIN_SAFETY_SPECS` and the replay report are read only for files under its roots, it has no browser projects (an entry naming one is refused), and main health counts its failures as unit failures.

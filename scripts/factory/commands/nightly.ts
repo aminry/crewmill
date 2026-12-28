@@ -8,8 +8,7 @@ export default {
     "crewmill nightly                  (the watch job's: dispatch the nightly full run when none has started by 03:05Z; `nightly-dispatch.off` in the factory home stops it)",
   ],
   async run() {
-    const { OPS_HOOKS, PRODUCT, RUNNER_CONFIG, MAIN_SAFETY, MAIN_HEALTH } =
-      await import('../project.ts');
+    const { OPS_HOOKS, PRODUCT, RUNNER_CONFIG } = await import('../project.ts');
     const { opsHookFailure, runOpsHook } = await import('../ops-hook.ts');
     const { readMergeFreeze } = await import('../merge-freeze.ts');
     const { nightlyAdmission } = await import('../nightly-admission.ts');
@@ -67,10 +66,8 @@ export default {
             paths.root,
             now.getTime(),
             realRunner,
-            { ...ciProject, owner: PRODUCT.owner },
-            Boolean(MAIN_HEALTH) && MAIN_SAFETY.holdForFixes !== false,
-            dispatches,
-            schedules,
+            ciProject,
+            dispatches && schedules ? [...dispatches, ...schedules] : null,
           ),
         project: { ...ciProject, pool: RUNNER_CONFIG.nightlyPool },
         freeze: () => freeze(now),

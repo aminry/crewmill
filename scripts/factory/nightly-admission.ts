@@ -21,7 +21,7 @@ import {
   type CIRun,
 } from './release-ci.ts';
 import type { Runner } from './runner.ts';
-import { fixRunAt, withHeavyRuns } from './heavy-runs.ts';
+import { fixState, withHeavyRuns } from './heavy-runs.ts';
 import { isRecord } from './watch-hook.ts';
 
 const HOUR = 3_600_000;
@@ -233,14 +233,12 @@ export function nightlyAdmission({
   }
   // Preempt queued runs for release priority above, even on a credited day.
   const decision = fixes?.(dispatches, schedules);
-  if (decision?.awaiting) return;
-  if (decision?.hold) {
-    withHeavyRuns(root, (heavy) => heavy.fixes(decision.hold));
+  if (decision?.pause || decision?.hold) {
     state.fixesDay = day;
     save(root, state);
     return;
   }
-  if ((fixRunAt(root) ?? 0) >= day + DUE_DELAY && !decision?.due) {
+  if ((fixState(root).fixRunAt ?? 0) >= day + DUE_DELAY && !decision?.due) {
     state.fixesDay = day;
     save(root, state);
     return;
@@ -304,7 +302,7 @@ export function nightlyAdmission({
       }
       return false;
     }
-    heavy.reserved('nightly', at);
+    heavy.dispatched('nightly', at, false);
     return true;
   });
   if (!admitted) {
@@ -342,7 +340,7 @@ export function nightlyAdmission({
     ],
     { timeoutMs: 20_000 },
   );
-  if (sent.code === 0 && decision?.due)
+  if (sent.code === 0)
     withHeavyRuns(root, (heavy) => heavy.confirmed('nightly', at));
   out(
     sent.code === 0

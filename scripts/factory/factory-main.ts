@@ -47,6 +47,7 @@
 //   crewmill land-as-is <repo>#<pr> --head <sha> [--reason <text>]  (the lead only: queue this exact head with its approval's fold-in items deferred)
 //   crewmill landed [--write]         process landings from Mergify (dry by default; the tick passes --write)
 //   crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)
+//   crewmill main-safety hold --for <pr>[,<pr>...] --reason "..." | release  the lead or owner: wait for fixes for at most 12 hours
 //   crewmill memory-check [dir]       report memory files that break the role-prefix rule (changes nothing)
 //   crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]  builder outcomes per model and work type, per project and in total
 //   crewmill mover-report [--days <1-8>]  the pull request mover's GitHub requests and actions, and the messages delivered to the lead by kind, over the last days (default 7; mover-report.ts)

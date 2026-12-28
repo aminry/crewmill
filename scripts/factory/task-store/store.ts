@@ -34,8 +34,6 @@ export interface Task {
   updatedAt?: string | null;
   /** The login that opened the task, when the store reports it. */
   authorLogin?: string;
-  /** Relationship to this repository reported by GitHub, when available. */
-  authorAssociation?: string;
 }
 
 export interface TaskFilter {
@@ -85,8 +83,6 @@ export interface TaskComment {
   /** Whether the comment author is the repository/store owner. */
   isOwner: boolean;
   authorLogin?: string;
-  /** Relationship to this repository reported by GitHub, when available. */
-  authorAssociation?: string;
   createdAt?: string;
   updatedAt?: string;
   url?: string;

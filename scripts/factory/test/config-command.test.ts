@@ -1231,15 +1231,6 @@ test('resetting reviewSessions to null restores project.yml review.sessions defa
   });
 });
 
-test('the mainSafety fix wait can be turned off and reset', () => {
-  const f = fixture();
-  const show = () => JSON.parse(f.run(['config', 'show']).stdout).mainSafety;
-  expect(f.apply({ mainSafety: { holdForFixes: false } }).status).toBe(0);
-  expect(show().holdForFixes).toBe(false);
-  expect(f.apply({ mainSafety: { holdForFixes: null } }).status).toBe(0);
-  expect(show().holdForFixes).toBeUndefined();
-});
-
 test('shows the default mainSafety settings, merges overrides independently, and resets them', () => {
   const f = fixture();
   const show = () => JSON.parse(f.run(['config', 'show']).stdout).mainSafety;
