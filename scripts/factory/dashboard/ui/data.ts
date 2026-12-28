@@ -123,6 +123,10 @@ export interface IssueHistory extends TaskLink {
 }
 
 export interface ViewData {
+  analytics?: import('../src/analytics.ts').AnalyticsSnapshot & {
+    stale?: boolean;
+  };
+  analyticsProjects?: NonNullable<ViewData['analytics']>[];
   tasks?: TaskSnapshot;
   /** The other worker can advance its log without moving a card. */
   taskProjects?: (TaskSnapshot & { version: number })[];

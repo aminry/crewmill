@@ -48,6 +48,7 @@ export function analytics(
   // A reconnect can briefly supply two snapshots of a repository.
   const latest = new Map<string, AnalyticsSnapshot>();
   for (const snapshot of snapshots) {
+    if (snapshot.unavailable.includes('repository')) continue;
     if (filter.project && snapshot.project !== filter.project) continue;
     const key = snapshot.repo.toLowerCase();
     const previous = latest.get(key);

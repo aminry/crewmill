@@ -189,6 +189,7 @@ describe('the page and the API', () => {
     await start();
     const views = JSON.parse((await call('/api/views')).body);
     expect(Object.keys(views).sort()).toEqual([
+      'analytics',
       'asks',
       'fresh',
       'generatedAt',
@@ -215,6 +216,9 @@ describe('the page and the API', () => {
       'Staging',
       'Production',
     ]);
+    expect(views.analytics.asOf).toBe(new Date(NOW).toISOString());
+    expect(views.analytics.landings).toEqual(expect.any(Array));
+    expect(views.analytics.checks).toEqual(expect.any(Array));
     expect(views.tasks.generatedAt).toBe(views.generatedAt);
     expect(views.tasks.rows).toEqual(expect.any(Array));
     expect(views.needs).toBe(3);
