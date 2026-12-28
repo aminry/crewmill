@@ -407,6 +407,26 @@ function taskRow(
   };
 }
 
+/** Exclude claims from earlier landings when an issue was reopened. */
+export function previousLanding(
+  state: FactoryState,
+  products: Iterable<SubjectState>,
+  issue: string,
+  start: number,
+) {
+  let attempt = -Infinity;
+  for (const pull of products) {
+    const at = landedAt(pull);
+    if (
+      at &&
+      Date.parse(at) < start &&
+      namesIssue(pull, issue, state.subjects[`issue:${issue}`]?.fields.plan_id)
+    )
+      attempt = Math.max(attempt, Date.parse(at));
+  }
+  return attempt;
+}
+
 /** Finished sessions grouped by task, with the earliest linked start. */
 export function taskGroups(
   book: Pick<CostBook, 'finished'>,
@@ -500,20 +520,7 @@ export function taskCosts(inputs: {
    * request of the issue landed is an earlier attempt's, not this task's.
    */
   const prunedClaim = (issue: string, start: number, oldest: string) => {
-    let attempt = -Infinity;
-    for (const pull of products) {
-      const at = landedAt(pull);
-      if (
-        at &&
-        Date.parse(at) < start &&
-        namesIssue(
-          pull,
-          issue,
-          state.subjects[`issue:${issue}`]?.fields.plan_id,
-        )
-      )
-        attempt = Math.max(attempt, Date.parse(at));
-    }
+    const attempt = previousLanding(state, products, issue, start);
     return claims.find(
       (claim) =>
         claim.issue === issue &&

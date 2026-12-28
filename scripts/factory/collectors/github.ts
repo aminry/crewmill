@@ -616,8 +616,16 @@ const FAILED_STATES = new Set([
 ]);
 
 export function completedChecks(head: string, items: RollupItem[]) {
-  const jobs = items.flatMap(
-    ({
+  // A bad job must never invalidate the PR observation that carries it.
+  const safe = (value: unknown): value is string =>
+    typeof value === 'string' &&
+    !!value &&
+    !textProblem('fields.ciChecks', value);
+  const positive = (id: unknown): id is number =>
+    typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
+  const jobs = [];
+  for (const item of items) {
+    const {
       name,
       workflowName,
       workflowRunId,
@@ -625,20 +633,38 @@ export function completedChecks(head: string, items: RollupItem[]) {
       conclusion,
       databaseId,
       workflowId,
-    }) =>
-      name && workflowName && workflowRunId && completedAt && conclusion
-        ? [
-            {
-              job: name,
-              workflow: workflowName,
-              run: workflowRunId,
-              at: completedAt,
-              result: conclusion,
-              id: databaseId,
-              workflowId,
-            },
-          ]
-        : [],
+    } = item;
+    if (
+      (item.app !== undefined && item.app !== 'github-actions') ||
+      !safe(name) ||
+      !safe(workflowName) ||
+      !safe(completedAt) ||
+      !safe(conclusion) ||
+      name === PRODUCT.reviewGates.name ||
+      workflowName === PRODUCT.reviewGates.name ||
+      !positive(workflowRunId) ||
+      !Number.isFinite(Date.parse(completedAt)) ||
+      conclusion === 'SKIPPED'
+    )
+      continue;
+    jobs.push({
+      job: name,
+      workflow: workflowName,
+      run: workflowRunId,
+      at: completedAt,
+      result: conclusion,
+      id: positive(databaseId) ? databaseId : undefined,
+      workflowId: positive(workflowId) ? workflowId : undefined,
+    });
+  }
+  jobs.sort(
+    (a, b) =>
+      a.at.localeCompare(b.at) ||
+      a.run - b.run ||
+      (a.id ?? 0) - (b.id ?? 0) ||
+      a.workflow.localeCompare(b.workflow) ||
+      a.job.localeCompare(b.job) ||
+      a.result.localeCompare(b.result),
   );
   return { head, jobs };
 }
@@ -1818,7 +1844,11 @@ function collectGithub(
       observation.subject.startsWith('pr:') &&
       (observation.state === 'closed' || observation.state === 'landed')
     )
-      observation.fields = { ...observation.fields, github_open: null };
+      observation.fields = {
+        ...observation.fields,
+        github_open: null,
+        ciChecks: null,
+      };
   }
   cache.limits = Object.fromEntries(
     Object.entries(cache.limits ?? {}).slice(-LIMITS_KEPT),

@@ -1,3 +1,8 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { factoryPaths } from '../../log.ts';
+import { COST_KEEP } from '../../task-runner.ts';
+import { testTempDir } from '../../../testing/temp-dir.ts';
 import { expect, test } from 'vitest';
 import { emptyState, foldLines } from '../../fold.ts';
 import { completedChecks } from '../../collectors/github.ts';
@@ -6,6 +11,7 @@ import {
   analytics,
   analyticsSnapshot,
   analyticsWindow,
+  readAnalytics,
 } from '../src/analytics.ts';
 
 const now = new Date('2026-12-28T14:00:00Z');
@@ -251,5 +257,150 @@ test('a requested gate with no session contributes a round and zero dollars', ()
     landed: 1,
     rounds: { value: 1 },
     usd: { value: 6 },
+  });
+});
+
+test('only claims since the previous landing can make a reopened task incomplete', () => {
+  const data = input();
+  data.land(1, -5, { closes: [5] });
+  data.land(2, 2, { owner: a });
+  data.claims.unshift({ issue: '5', by: 'backend-a:cccccccc', at: at(-6) });
+  expect(analyticsSnapshot(data).landings[1]).toMatchObject({
+    model: 'mixed',
+    usd: 6,
+    leadMs: 6 * hour,
+  });
+  data.claims.push({ issue: '5', by: 'backend-a:dddddddd', at: at(-4.5) });
+  expect(analyticsSnapshot(data).landings[1]).toMatchObject({
+    model: 'unknown',
+    usd: null,
+    leadMs: null,
+  });
+});
+
+test('the cut retires old sessions and retains post-cut claims and checks before the boundary was written', () => {
+  const data = input();
+  const paths = factoryPaths({ FACTORY_HOME: testTempDir('analytics-') });
+  data.land(1, 2, { owner: b });
+  const cut = at(-2);
+  data.state.boundary = { id: 2, slug: repo, cut, line: 5 };
+  data.book.finished[a]!.at = cut;
+  writeFileSync(
+    join(paths.root, 'task-costs.json'),
+    JSON.stringify({ ...data.book, told: {} }),
+  );
+  const claim = (time: number) =>
+    JSON.stringify({
+      ts: at(time),
+      subject: 'issue:5',
+      fields: { claimed_at: at(time), claimed_by: 'backend-b:bbbbbbbb' },
+    });
+  const check = (time: number) =>
+    JSON.stringify({
+      ts: at(time),
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:1',
+      fields: {
+        ciChecks: completedChecks('head', [
+          {
+            workflowName: 'build',
+            name: 'test',
+            workflowRunId: 1,
+            conclusion: 'FAILURE',
+            completedAt: at(time),
+          },
+        ]),
+      },
+    });
+  writeFileSync(
+    paths.log,
+    [
+      claim(-3),
+      check(-2),
+      claim(-1),
+      check(0),
+      JSON.stringify({ ts: at(1), op: 'repository' }),
+    ].join('\n') + '\n',
+  );
+  const snapshot = readAnalytics(paths, data.state, data.project, repo, now);
+  expect(snapshot.landings[0]).toMatchObject({
+    model: 'B',
+    usd: 2,
+    leadMs: 3 * hour,
+  });
+  expect(snapshot.checks[0]?.first.at).toBe(at(0));
+});
+
+test('rejects unrelated writers, invalid targets and malformed CI identities', () => {
+  const data = input();
+  const job = {
+    job: 'test',
+    workflow: 'build',
+    run: 1,
+    id: 2,
+    at: at(0),
+    result: 'SUCCESS',
+  };
+  const event = {
+    by: 'collector:github',
+    op: 'set',
+    subject: 'pr:1',
+    ts: at(1),
+    fields: { ciChecks: { head: 'a', jobs: [job] } },
+  };
+  const events = [
+    { ...event, by: 'other' },
+    { ...event, op: 'note' },
+    { ...event, ts: 1 },
+    { ...event, fields: { ciChecks: { head: 1, jobs: [job] } } },
+    {
+      ...event,
+      fields: {
+        ciChecks: {
+          head: 'a',
+          jobs: [
+            { ...job, id: -1 },
+            { ...job, id: 0 },
+            { ...job, at: 1 },
+          ],
+        },
+      },
+    },
+  ].map((e) => ({ text: JSON.stringify(e) }));
+  expect(analyticsSnapshot({ ...data, events }).checks).toEqual([]);
+  expect(
+    analyticsSnapshot({
+      ...data,
+      repo: '../org',
+      events: [{ text: JSON.stringify(event) }],
+    }).checks,
+  ).toEqual([]);
+});
+
+test('the latest snapshot wins and builder and review cutoffs apply independently', () => {
+  const data = input();
+  data.land(1, 2, { owner: a });
+  const old = analyticsSnapshot({ ...data, now: new Date(at(3)) });
+  const newer = analyticsSnapshot({ ...data, reviewsFrom: at(0) });
+  expect(analytics([newer, old], window).landings[0]).toMatchObject({
+    usd: null,
+    rounds: null,
+  });
+  const finished = {
+    ...data.book.finished,
+    ...Object.fromEntries(
+      Array.from({ length: COST_KEEP }, (_, i) => [
+        'session-' + i,
+        { ...data.book.finished[a]!, issue: String(100 + i), at: at(5) },
+      ]),
+    ),
+  };
+  const partial = analyticsSnapshot({ ...data, book: { finished } });
+  expect(partial.costsFrom).toBe(at(1));
+  expect(partial.landings[0]).toMatchObject({
+    usd: null,
+    rounds: 0,
+    leadMs: 6 * hour,
   });
 });

@@ -10,6 +10,7 @@ import {
   firstClaim,
   landedAt,
   productPulls,
+  previousLanding,
   roundOf,
   taskGroups,
   shortSession,
@@ -90,7 +91,9 @@ function checkHistory({ events, repo, project, now }: Inputs) {
       event?.by !== 'collector:github' ||
       event.op !== 'set' ||
       !number ||
-      !data?.head ||
+      typeof event.ts !== 'string' ||
+      typeof data?.head !== 'string' ||
+      !data.head ||
       !Array.isArray(data.jobs) ||
       !(seen <= now.getTime())
     )
@@ -106,6 +109,9 @@ function checkHistory({ events, repo, project, now }: Inputs) {
         !item.result ||
         !Number.isSafeInteger(item.run) ||
         item.run < 1 ||
+        (item.id !== undefined &&
+          (!Number.isSafeInteger(item.id) || item.id < 1)) ||
+        typeof item.at !== 'string' ||
         !(Date.parse(item.at) <= now.getTime()) ||
         !validRepository(repo)
       )
@@ -160,7 +166,12 @@ function checkHistory({ events, repo, project, now }: Inputs) {
     }
   }
   for (const check of checks.values())
-    if (check.first.result !== 'FAILURE') check.retry = null;
+    if (
+      !['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE', 'ERROR'].includes(
+        check.first.result,
+      )
+    )
+      check.retry = null;
   return {
     checks: [...checks.values()],
     checksFrom: Number.isFinite(start) ? new Date(start).toISOString() : null,
@@ -183,14 +194,14 @@ function builders(
     const owner = pull.fields.owner;
     if (typeof owner === 'string' && owner) {
       const exact = byId.get(owner);
-      if (exact) return exact.costs;
+      if (exact) return exact;
       if (owner.length < 8) return undefined;
       const matches = new Set(
         [...byId]
           .filter(([id]) => id.startsWith(owner))
           .map(([, group]) => group),
       );
-      return matches.size === 1 ? [...matches][0]?.costs : undefined;
+      return matches.size === 1 ? [...matches][0] : undefined;
     }
     const candidates = tasks.filter(
       ({ issue, start }) =>
@@ -208,7 +219,7 @@ function builders(
       ),
     );
     const matches = closed.length ? closed : candidates;
-    return matches.length === 1 ? matches[0]!.costs : undefined;
+    return matches.length === 1 ? matches[0]! : undefined;
   };
 }
 
@@ -234,7 +245,8 @@ export function analyticsSnapshot(inputs: Inputs): AnalyticsSnapshot {
   for (const [number, pull] of pulls) {
     const at = landedAt(pull);
     if (!at || Date.parse(at) > now.getTime()) continue;
-    const sessions = find(pull, Date.parse(at)) ?? [];
+    const task = find(pull, Date.parse(at));
+    const sessions = task?.costs ?? [];
     const own = byPull.get(number) ?? [];
     const started = own.filter((r) => r.agent && !r.unstarted);
     for (const id of [
@@ -245,14 +257,21 @@ export function analyticsSnapshot(inputs: Inputs): AnalyticsSnapshot {
       numbers.add(number);
       used.set(id, numbers);
     }
-    rows.push({ number, pull, at, sessions, own, started });
+    rows.push({ number, pull, at, sessions, own, started, start: task?.start });
   }
   const landings = rows.map(
-    ({ number, pull, at, sessions, own, started }): Landing => {
+    ({ number, pull, at, sessions, own, started, start }): Landing => {
       const ids = sessions.map(([id]) => id);
       const issue = sessions[0]?.[1].issue ?? null;
+      const previous =
+        issue && start !== undefined
+          ? previousLanding(state, pulls.values(), issue, start)
+          : -Infinity;
       const linked = claims.filter(
-        (c) => c.issue === issue && Date.parse(c.at) <= Date.parse(at),
+        (c) =>
+          c.issue === issue &&
+          Date.parse(c.at) > previous &&
+          Date.parse(c.at) <= Date.parse(at),
       );
       // Claims can outlive the cost record. An exact owner prefix can still
       // supply a lead time when the model and price have been lost.
@@ -266,11 +285,18 @@ export function analyticsSnapshot(inputs: Inputs): AnalyticsSnapshot {
             )
           : [];
       const orphanIssues = new Set(matches.map((c) => c.issue));
-      const claim =
-        firstClaim(issue, ids, linked) ??
-        (!ids.length && orphanIssues.size === 1
-          ? firstClaim(matches[0]!.issue, [String(owner)], matches)
-          : null);
+      const known = firstClaim(issue, ids, linked);
+      const partial = linked.some(
+        (c) =>
+          !recorded.has(c.by.split(':')[1] ?? '') &&
+          Date.parse(c.at) < Date.parse(known ?? ''),
+      );
+      const claim = partial
+        ? null
+        : (known ??
+          (!ids.length && orphanIssues.size === 1
+            ? firstClaim(matches[0]!.issue, [String(owner)], matches)
+            : null));
       const missing = linked.some(
         (c) => !recorded.has(c.by.split(':')[1] ?? ''),
       );
@@ -354,16 +380,32 @@ export function readAnalytics(
   now: Date,
 ) {
   const lines = readTail(paths, 0).lines;
-  const events = state.boundary?.line
-    ? lines.slice(state.boundary.line)
-    : lines;
+  const book = readTaskCosts(paths.root);
+  const { line, cut } = state.boundary ?? {};
+  let events = lines;
+  if (line && cut) {
+    const boundary = Date.parse(cut);
+    events = lines.filter(({ text }, index) => {
+      if (index + 1 >= line) return true;
+      if (!text.includes('"claimed_at"') && !text.includes('"ciChecks"'))
+        return false;
+      try {
+        return Date.parse(JSON.parse(text)?.ts) > boundary;
+      } catch {
+        return false;
+      }
+    });
+    book.finished = Object.fromEntries(
+      Object.entries(book.finished).filter(([, cost]) => cost.at > cut),
+    );
+  }
   return analyticsSnapshot({
     project,
     repo,
     now,
     state,
     events,
-    book: readTaskCosts(paths.root),
+    book,
     claims: claimsFromLog(events),
     reviews: readAllReviews(paths),
   });
