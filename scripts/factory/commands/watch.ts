@@ -111,6 +111,7 @@ export default {
     const { recordLeadMessage } = await import('../lead-messages.ts');
     const { prMoverPass, readMoverFile } = await import('../pr-mover.ts');
     const { recoverPull } = await import('../pr-recovery.ts');
+    const { needsFix } = await import('../pr-failure.ts');
     const { silentSince } = await import('../check-in-diagnosis.ts');
     const { listedSessions } = await import('../task-adopt.ts');
     const { sendToRole } = await import('../send.ts');
@@ -694,6 +695,7 @@ export default {
         const out = (line: string) =>
           process.stdout.write(`${new Date().toISOString()} ${line}\n`);
         return {
+          needsFix: needsFix.bind(null, paths, now),
           recover: recoverPull(
             paths,
             realRunner,

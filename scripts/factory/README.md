@@ -2194,6 +2194,11 @@ An ask the pass recorded but never finished (it stopped mid-ask) is settled by t
 Build step 3 routes a fix that waits on its owner to a seat, with a deadline (rule 3), on a ready pull request or a draft of a builder's branch.
 The fix is a `CHANGES` verdict on the head, or rule 1's stale head: a Self-check complete but for a `Head:` line that names another head whose change since is more than base merges, which the factory may not replace.
 A live builder owner has 30 minutes from the verdict (15 for a priority pull request), or 10 minutes from the `review-self-check` line for a stale head, then gets `pr-deadline` with a time another 30 (or 15) minutes on.
+Build step 3 also routes a draft with failed checks and a ready pull request dropped from the queue for a fix on its current head.
+For either failure it uses the draft-red limit (60 minutes, 20 for priority) before warning an idle builder, then the same time to fix it.
+A running turn, a hold, a recorded decision, a new head or a rerun cancels the warning.
+The pass checks the current head again before a transfer, leaving failures on a red base and known flaky failures with their existing handlers.
+A gone builder's failed draft goes straight to recovery.
 When that time passes with no push and a builder seat with no session (first or second) can take the linked issue, the factory hands the fix over: it tells the owner session at once to stop pushing to the branch, then records a recovery marked `handoff` and `takeover` from that exact owner, which releases the owner's claim on the issue.
 Such a seat counts as free only when the task runner could start it now, by the one check both share (`start-room.ts`): no cap reached with the sessions Paseo lists now, the owner included (the builder cap, the project's, the installation's with the room it keeps for reviews; the second-session limit never applies, since the seat has no session), and a valid issue number.
 Both the wave list and main health's pause let a takeover through as work already under way.
@@ -2235,7 +2240,7 @@ No action is left:
 
 The line names the state, its age in minutes and what was tried, as `<kind>:<result>` with a count past one (`ask:error(2),ask:lost`).
 A pull request a recorded decision or lead hand-off holds is not reported, a new head starts the clock again, and a `hold` label is the `held` state, which has no limit.
-A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', a `CHANGES` fix (`changes`) and a stale `Head:` line are build step 3's, which tells the lead itself (`pr-unrouted`) when no seat takes one, and the pass has no action on `draft-red` but reading its checks again.
+A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', a `CHANGES` fix (`changes`) and a stale `Head:` line are build step 3's, which tells the lead itself (`pr-unrouted`) when no seat takes one, and build step 3 also routes `draft-red` when a builder can fix it.
 Step 3's deadline, hand-off or `pr-unrouted` line on a head holds no other state's report, and a stale `Head:` line on a branch step 3 does not route (one no builder slot names) is reported as any other gap.
 
 #### Measuring the mover

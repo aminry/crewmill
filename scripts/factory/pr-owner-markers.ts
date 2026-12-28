@@ -283,6 +283,7 @@ export function ownerSessions(
 }
 
 export interface OwnerPull {
+  draft?: boolean;
   number: number;
   state: string;
   body: string | null;
