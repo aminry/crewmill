@@ -1560,7 +1560,12 @@ export function standaloneWorkspaceSweep(
     ),
   );
   if (refused && !tally.failed.length && (removed || archived))
-    saveState(deps, { ...state, deferredSummary });
+    saveState(deps, {
+      ...state,
+      reportedDirty,
+      released: stillReleased,
+      deferredSummary,
+    });
   if (tally.failed.length) {
     // The releases end now, before a refusal further on can return, so the
     // next tick neither saves them again nor tells the lead again. The sweep

@@ -189,6 +189,37 @@ test('an unwritable reservation leaves the normal tick available exactly once', 
   expect(t.out.join(' ')).toContain('could not reserve');
 });
 
+test.each(['success', 'exception'])(
+  'an unwritable final report preserves the sweep outcome on %s',
+  (scenario) => {
+    const t = setup();
+    const options = {
+      mode: 'on',
+      now: () => new Date(),
+      out: (line: string) => t.out.push(line),
+    };
+    const original = new Error('sweep failed');
+    const run = () =>
+      pressurePass(
+        t.home,
+        'scratch',
+        options,
+        () => {
+          mkdirSync(join(t.home, 'early-scratch.json.tmp'));
+          if (scenario === 'exception') throw original;
+          return 'swept';
+        },
+        4,
+      );
+    if (scenario === 'exception') expect(run).toThrow(original);
+    else expect(run()).toBe('swept');
+    expect(t.out.join(' ')).toContain(
+      'could not save the early scratch report',
+    );
+    expect(diskStatus(t.home, 4)).toContain('started');
+  },
+);
+
 test.each(['waiting', 'refused', 'daemon down'])(
   'retries %s next hour',
   (reason) => {

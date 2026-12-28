@@ -124,6 +124,15 @@ export function pressurePass<T extends string>(
       );
       return run({});
     }
+    // Keep the reservation if the disk fills during the pass. A reporting
+    // failure must preserve both the sweep result and any original error.
+    const finish = () => {
+      try {
+        save();
+      } catch {
+        deps.out('could not save the early ' + kind + ' report');
+      }
+    };
     const before = available();
     const start = Date.now();
     const out = deps.out;
@@ -141,7 +150,7 @@ export function pressurePass<T extends string>(
       result = run({ early: true, kept, out: report });
     } catch (error) {
       pass.result = runtimeDaemonDown(error) ? 'daemon down' : 'failed';
-      save();
+      finish();
       throw error;
     }
     const after = available();
@@ -166,7 +175,7 @@ export function pressurePass<T extends string>(
         ? 'free space change unavailable'
         : after - before + ' bytes change in free space';
     pass.summary = [pass.summary, change].filter(Boolean).join(', ');
-    save();
+    finish();
     return result;
   } finally {
     unlock();

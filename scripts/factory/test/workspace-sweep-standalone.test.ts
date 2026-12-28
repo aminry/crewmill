@@ -284,6 +284,60 @@ function fixture() {
 
 import { workspaceChecks } from '../workspace-sweep.ts';
 
+test.each([true, false])(
+  'refusal after one removal preserves the dirty notice and summary (early=%s)',
+  (early) => {
+    const f = fixture();
+    const root = join(f.install, 'worktrees');
+    const candidates = ['first', 'second'].map((name) => {
+      const tree = f.worktree(name);
+      f.archived(tree, { keepWorkspace: true });
+      f.backdate(tree.cwd);
+      return tree;
+    });
+    expect(f.pass()).toBe('dry');
+    const dirty = f.worktree('dirty');
+    writeFileSync(join(dirty.cwd, 'unsaved.txt'), 'pending');
+    f.archived(dirty);
+    f.backdate(dirty.cwd);
+    f.after((cmd, args) => {
+      if (cmd === 'git' && args.includes('worktree') && args.includes('remove'))
+        chmodSync(root, 0o777);
+    });
+    try {
+      expect(f.pass({ early })).toBe('refused');
+      expect(f.removes).toHaveLength(1);
+      expect(candidates.filter((tree) => existsSync(tree.cwd))).toHaveLength(1);
+      expect(
+        f.told.filter((message) => message.includes('uncommitted change')),
+      ).toHaveLength(1);
+      expect(
+        f.told.filter((message) =>
+          message.includes('removed 1 standalone worktrees'),
+        ),
+      ).toHaveLength(early ? 0 : 1);
+    } finally {
+      f.after(null);
+      chmodSync(root, 0o700);
+    }
+    expect(existsSync(join(dirty.cwd, 'unsaved.txt'))).toBe(true);
+    const state = JSON.parse(
+      readFileSync(join(f.install, STANDALONE_SWEEP_STATE), 'utf8'),
+    );
+    expect(state.reportedDirty).toHaveProperty(dirty.id);
+    if (early) expect(state.deferredSummary.removed).toBe(1);
+    expect(f.pass()).toBe('swept');
+    expect(
+      f.told.filter((message) => message.includes('uncommitted change')),
+    ).toHaveLength(1);
+    expect(f.told.at(-1)).toContain(
+      early
+        ? 'removed 2 standalone worktrees'
+        : 'removed 1 standalone worktrees',
+    );
+  },
+);
+
 test('standalone under pressure keeps the first listing through the dry day and reports removals once the ordinary pass resumes', () => {
   const f = fixture();
   const ws = f.worktree('pressure');
