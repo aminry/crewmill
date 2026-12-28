@@ -1,3 +1,4 @@
+import { admittedDrop } from './factory-merge.ts';
 // Record actionable ownerless work before acknowledging its notice.
 // The successor stamps the owner markers during adoption.
 import { builderBranch, adoptableState, liveClaim, namedBy } from './claims.ts';
@@ -63,6 +64,8 @@ export interface RecoveryTarget {
   notice: RecoveryNotice;
   /** Only the factory merge pass has a recorded admission of the exact head. */
   factoryAdmission?: true;
+  /** A mover's longer wait, with fresh proof at recovery. Grants no owner privileges. */
+  moverDequeue?: true;
   /** A hand-off from an owner that is not a builder (`PullRecovery.handoff`). */
   handoff?: true;
   /**
@@ -84,12 +87,22 @@ function readTarget(
     number,
     head,
     handoff,
-  }: Pick<RecoveryTarget, 'repo' | 'number' | 'head' | 'handoff'>,
+    notice,
+    moverDequeue,
+  }: Pick<
+    RecoveryTarget,
+    'repo' | 'number' | 'head' | 'handoff' | 'notice' | 'moverDequeue'
+  >,
 ) {
   const pull = readOwnerPull(run, `repos/${repo}/pulls/${number}`);
   if (!pull) return null;
   const body = pull.body ?? '';
   if (
+    (notice.kind === 'draft-red' && pull.draft !== true) ||
+    (notice.kind === 'dequeue' &&
+      moverDequeue &&
+      (!pull.labels?.some((label) => label.name === 'dequeued') ||
+        pull.draft !== false)) ||
     pull.number !== number ||
     pull.state !== 'open' ||
     pull.head?.sha !== head ||
@@ -172,6 +185,62 @@ function readAlerts(
   }
 }
 
+function requeueInFlight(
+  paths: Paths,
+  target: RecoveryTarget,
+  comments: NonNullable<ReturnType<typeof issueComments>>,
+  left: number,
+) {
+  // The stacked-draft pass may already have requeued this exact head while
+  // Mergify's latest bot entry and collector still show the preceding drop.
+  if (areaRequeueReported(comments, left, target.head)) return true;
+  return hasPendingQueueCommand(paths.root, target.number, target.head, {
+    since: left,
+  });
+}
+
+/**
+ * Rebuild the admission proof before warning and again before releasing the claim.
+ * An unreadable source (undefined) leaves the claim for a retry.
+ * Missing or disproved admission (null) refuses this hand-off.
+ */
+export function moverDrop(
+  paths: Paths,
+  run: Runner,
+  target: RecoveryTarget,
+  now: Date,
+) {
+  if (target.repo !== PRODUCT.repo || target.notice.kind !== 'dequeue')
+    return null;
+  const comments = issueComments(run, target.number);
+  if (!comments) return;
+  const latest = latestEntry(comments);
+  if (latest && latest.state !== 'dequeued') return null;
+  const receipt = admittedDrop(paths, target.number, target.head);
+  if (receipt) {
+    const left = Date.parse(receipt.at);
+    const since = Date.parse(receipt.admittedAt);
+    if (
+      !Number.isFinite(since) ||
+      !Number.isFinite(left) ||
+      since > left ||
+      left > now.getTime() ||
+      requeueInFlight(paths, target, comments, since)
+    )
+      return null;
+    return { since, reason: receipt.reason, comments };
+  }
+  if (!latest) return null;
+  const verified = verifiedProductDequeue(paths, run, target, now, comments);
+  if (verified === undefined) return;
+  if (!verified) return null;
+  return {
+    since: Date.parse(latest.queued_at ?? ''),
+    reason: latest.dequeue_reason?.code,
+    comments,
+  };
+}
+
 /**
  * The product's Mergify status has no head SHA. Match its latest dequeue
  * to a collector observation of this exact head before admission and of the
@@ -183,8 +252,8 @@ function verifiedProductDequeue(
   run: Runner,
   target: RecoveryTarget,
   now: Date,
+  comments = issueComments(run, target.number),
 ): boolean | undefined {
-  const comments = issueComments(run, target.number);
   if (!comments) return;
   const entry = latestEntry(comments);
   if (entry?.state !== 'dequeued') return false;
@@ -195,19 +264,14 @@ function verifiedProductDequeue(
     !Number.isFinite(left) ||
     since > left ||
     left > now.getTime() ||
-    now.getTime() - left > ANNOUNCE_WITHIN_MIN * 60_000
+    // A mover deadline can outlast the original announcement window.
+    // It still requires the latest entry and the exact head on both sides.
+    (!target.moverDequeue &&
+      now.getTime() - left > ANNOUNCE_WITHIN_MIN * 60_000)
   )
     return false;
-  // The stacked-draft pass may already have requeued this exact head while
-  // Mergify's latest bot entry and collector still show the preceding drop.
-  if (areaRequeueReported(comments, left, target.head)) return false;
   try {
-    if (
-      hasPendingQueueCommand(paths.root, target.number, target.head, {
-        since: left,
-      })
-    )
-      return false;
+    if (requeueInFlight(paths, target, comments, left)) return false;
   } catch {
     return;
   }
@@ -492,7 +556,15 @@ export function recoverPull(
             labels.role === markers.role,
       );
     if (liveOwner(live)) return null;
-    if (
+    if (target.moverDequeue) {
+      try {
+        const proof = moverDrop(paths, run, target, now());
+        if (proof === undefined) return false;
+        if (proof === null) return null;
+      } catch {
+        return false;
+      }
+    } else if (
       notice.kind === 'dequeue' &&
       !(repo === FACTORY.repo && target.factoryAdmission === true)
     ) {

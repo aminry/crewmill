@@ -751,6 +751,51 @@ function runnerFixture() {
   };
 }
 
+test('the returning runner keeps a release in a local heir, an orphan and its scratch folder', () => {
+  const f = runnerFixture();
+  const parent = f.retain('parent');
+  const heir = f.oldRuntime.workspace.create({
+    isolation: 'local',
+    host: f.host,
+    path: parent.cwd,
+  });
+  const release = {
+    at: new Date(OLD_TIME).toISOString(),
+    reason: 'lost runner',
+    acceptedLoss: true,
+  };
+  const old = f.session({
+    host: f.host,
+    cwd: parent.cwd,
+    workspaceId: heir.id!,
+    status: 'archived',
+    archivedAt: release.at,
+    released: release,
+  });
+  const orphan = f.retain('stranded');
+  f.sessions.update(orphan.session, (one) => ({ ...one, released: release }));
+  rmSync(join(f.install, 'workspaces', orphan.id + '.json'));
+  const scratch = join(f.runner, 'scratch', 'builder-' + old.id.slice(0, 4));
+  mkdirSync(scratch, { recursive: true });
+  utimesSync(scratch, new Date(OLD_TIME), new Date(OLD_TIME));
+  expect(() => f.oldRuntime.workspace.archive(parent.id)).toThrow(old.id);
+  expect(
+    settleLeftWorkspace(
+      f.sessions,
+      createWorkspaceStore({ home: f.install, run: realRunner }),
+      parent.id,
+    ),
+  ).toMatchObject({ archived: false, reason: expect.stringContaining(old.id) });
+  const control = f.retain('sweep-control');
+  const program = join(f.base, 'program');
+  mkdirSync(join(program, HANDOVER_DIR), { recursive: true });
+  for (let n = 0; n < 4; n++) f.pass({ program });
+  expect(existsSync(control.cwd)).toBe(false);
+  for (const path of [scratch, orphan.cwd, parent.cwd])
+    expect(existsSync(path)).toBe(true);
+  expect(f.logs.join('\n')).toContain('kept for released session');
+});
+
 test('local archive and runner orphan inspection and removal leave configured monitors idle', () => {
   const f = runnerFixture();
   const marker = join(f.base, 'marker');

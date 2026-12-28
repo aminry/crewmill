@@ -6240,6 +6240,27 @@ function runTasks(
     if (unread.has(slot)) continue;
     if (deps.mode === 'on') retryTaskDesk(deps, state, roster, slot);
     for (const agent of slotSessions(listed, slot)) {
+      const lead = roster.lead;
+      if (
+        deps.mode === 'on' &&
+        agent.status === 'idle' &&
+        hostOf(agent) !== LOCAL_HOST
+      ) {
+        const runtime = runtimeOf(deps);
+        try {
+          const { issue } = taskOf(state, slot, agent, now);
+          if (issue)
+            runtime.checkBuilder?.(
+              agent.id,
+              issue,
+              (message) => !!lead && runtime.send(lead, message).delivered,
+            );
+        } catch (error) {
+          deps.out(
+            `Could not check builder ${agent.id}: ${(error as Error).message}`,
+          );
+        }
+      }
       if (hardStops.has(agent.id) || wokenSessions.has(agent.id)) continue;
       const result = reconcileTaskSession(
         deps,
@@ -6739,7 +6760,7 @@ function runTasks(
     const previousHost = predecessor && hostOf(predecessor);
     // An archived predecessor can still be stopping in the same worktree.
     const work =
-      predecessor && previousHost !== LOCAL_HOST
+      predecessor && !predecessor.released && previousHost !== LOCAL_HOST
         ? (runtime.remoteWork?.(predecessor.id) ?? 'unread')
         : 'free';
     if (work === 'busy' || work === 'unread') {
@@ -6747,7 +6768,9 @@ function runTasks(
       continue;
     }
     const move =
-      !!predecessor && resumeWaitOver(predecessor, now) && work === 'offline';
+      !!predecessor &&
+      (!!predecessor.released ||
+        (resumeWaitOver(predecessor, now) && work === 'offline'));
     const hosts = builderHosts(deps, now, move ? undefined : previousHost);
     const route = startEntry(deps, slot, router, deps.now(), inactiveRoles, {
       accepts: hosts?.accepts,
@@ -6771,7 +6794,25 @@ function runTasks(
     }
     const host = destination?.slot.name ?? LOCAL_HOST;
     let pushed: string | undefined;
-    if (resume && predecessor && host !== previousHost) {
+    if (!resume && runtime.kind === 'standalone') {
+      const holder = state.subjects['issue:' + issue]?.fields.released_claim;
+      if (typeof holder === 'string') {
+        const previous = runtime
+          .list({ includeArchived: true })
+          .find(
+            (one) =>
+              one.labels?.team === TEAM &&
+              one.released &&
+              writer(one.labels.role ?? '', one.id) === holder,
+          );
+        pushed = previous?.released?.branch;
+      }
+    }
+    if (
+      resume &&
+      predecessor &&
+      (host !== previousHost || predecessor.released)
+    ) {
       // A hard stop has already released the claim. Follow the exact pull
       // the successor will adopt, even when it predates this workspace.
       const [kind, number] = resume.pull.split(':');
@@ -6780,9 +6821,16 @@ function runTasks(
         Number(number),
       );
       if (branch !== null)
-        pushed = branch ?? workspaceBranch(runtime, predecessor);
+        pushed =
+          branch ??
+          predecessor.released?.branch ??
+          workspaceBranch(runtime, predecessor);
     }
-    if (predecessor && host !== previousHost && !pushed) {
+    if (
+      predecessor &&
+      (host !== previousHost || predecessor.released) &&
+      !pushed
+    ) {
       deps.out(`waiting: ${slot}: cannot recover the last pushed branch`);
       continue;
     }

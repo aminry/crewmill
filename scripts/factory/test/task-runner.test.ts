@@ -1071,6 +1071,41 @@ describe('starts follow project account capacity', () => {
     });
   });
 
+  test('a builder taking a released issue starts from the pushed branch', () => {
+    const branch = 'backend-a/issue-4100';
+    const t = setup({ events: [ready(4100, { released_claim: OLD_WRITER })] });
+    const inner = createPaseoRuntime(t.deps.run);
+    const create = vi.fn<typeof inner.workspace.create>(() => ({
+      id: NEW_WORKSPACE,
+      cwd: t.newTree,
+    }));
+    const old = {
+      id: OLD,
+      status: 'closed',
+      host: 'lost',
+      labels: { team: TASK_PROJECT.team, role: 'backend-a', task: '4100' },
+      released: {
+        branch,
+        head: 'a'.repeat(40),
+        at: NOW,
+        reason: 'lost runner',
+        acceptedLoss: false,
+      },
+    };
+    t.deps.runtime = {
+      ...inner,
+      kind: 'standalone',
+      list: (scope) => (scope?.includeArchived ? [old] : inner.list(scope)),
+      workspace: { ...inner.workspace, create },
+    };
+    recycle(t.deps, t.state);
+    expect(create.mock.calls[0]?.[0], t.out.join('\n')).toMatchObject({
+      isolation: 'worktree',
+      branch,
+      base: 'origin/' + branch,
+    });
+  });
+
   test('active routing launches and charges the selected account, and can defer a start', () => {
     const restore = activeOutcomes({
       claude: { ceilingPct: 0 },
@@ -13629,6 +13664,7 @@ describe('the soft cost limit', () => {
       ['free', 'assigned'],
       ['busy', 'assigned'],
       ['unread', 'assigned'],
+      ['released', 'missing'],
       ['offline', 'missing'],
       ['offline', 'stale'],
       ['offline', 'fork'],
@@ -13673,7 +13709,7 @@ describe('the soft cost limit', () => {
         writeInstallationSettings(t.home, {
           runtime: 'standalone',
           hosts:
-            work === 'offline'
+            work === 'offline' || work === 'released'
               ? []
               : [
                   {
@@ -13721,7 +13757,7 @@ describe('the soft cost limit', () => {
           }
           return {
             id: NEW_WORKSPACE,
-            cwd: work === 'offline' ? t.newTree : cwd,
+            cwd: work === 'offline' || work === 'released' ? t.newTree : cwd,
           };
         });
         const start = vi.fn<typeof inner.start>(() => ({ id: NEW }));
@@ -13732,6 +13768,17 @@ describe('the soft cost limit', () => {
           host,
           status: 'closed',
           createdAt: stopped().startedAt,
+          ...(work === 'released'
+            ? {
+                released: {
+                  at: '2026-12-10T09:55:00Z',
+                  reason: 'lost runner',
+                  acceptedLoss: false,
+                  branch,
+                  head: 'a'.repeat(40),
+                },
+              }
+            : {}),
           held: 'host-unreachable',
           heldAt: '2026-12-10T06:00:00Z',
         };
@@ -13746,7 +13793,7 @@ describe('the soft cost limit', () => {
             createdAt: old.createdAt,
             archived: true,
           }),
-          remoteWork: () => work,
+          remoteWork: () => (work === 'released' ? 'busy' : work),
           paths: () => ({
             file: (path) => '/runner/shared' + path,
             scratch: '/runner/scratch',

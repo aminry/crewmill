@@ -1781,6 +1781,21 @@ test('a green head the factory cannot ask a review for tells its owner, or the l
   expect(t.sends[0]![2]).toContain(`--head ${head}`);
 });
 
+test.each(['dequeue', 'draft-red'])(
+  'the owner hears the %s deadline and the lead hears when there is no seat',
+  (cause) => {
+    const t = setup();
+    const head = 'a'.repeat(40);
+    t.send(
+      [`ACTION pr-deadline pr:1585 ${cause}:${head} 2026-12-24T10:30Z`],
+      0,
+    );
+    t.send([`ACTION pr-unrouted pr:1585 ${cause}:${head} no-seat`], 1);
+    expect(t.sends.map((send) => send[1])).toEqual([OWNER, LEAD]);
+    expect(t.sends[0]![2]).toContain('10:30 UTC');
+  },
+);
+
 test("a routed fix's deadline goes to its live owner only, once per deadline", () => {
   const t = setup();
   const head = 'a'.repeat(40);

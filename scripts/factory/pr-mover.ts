@@ -17,7 +17,8 @@
 // (review-request.ts); this pass records its state and does not act on it.
 //
 // Build step 3 routes a fix that waits on its owner, on a draft or a ready
-// pull request: a CHANGES verdict on the head, or rule 1's stale head. A
+// pull request: a CHANGES verdict, a failed draft or dequeue on this head,
+// or rule 1's stale head. A
 // live owner gets a deadline once its time is up; when the deadline passes
 // an idle builder seat, one the task runner could start now (start-room.ts),
 // takes the fix from it (rule 3: the owner hears to stop before the hand-off
@@ -277,6 +278,8 @@ export interface MoverRecord {
   checks?: { result: 'green' | 'not-green'; at: string };
   /** When the body was last read for the Self-check. */
   bodyAt?: string;
+  /** Last check for a failure requiring a builder, never proof for a transfer. */
+  failureAt?: string;
   /** Why the factory leaves this head alone (its base, say). */
   skip?: string;
   /** When a merge with the base's tip last found this head clean, which the facts had not caught up with ... */
@@ -405,6 +408,7 @@ function readRecord(number: string, raw: unknown): MoverRecord | undefined {
     isoTime(checks.at)
   )
     record.checks = { result: checks.result, at: checks.at };
+  if (isoTime(entry.failureAt)) record.failureAt = entry.failureAt;
   if (isoTime(entry.bodyAt)) record.bodyAt = entry.bodyAt;
   if (isoTime(entry.ownerSince)) record.ownerSince = entry.ownerSince;
   if (isoTime(entry.mergedAt)) record.mergedAt = entry.mergedAt;
@@ -832,6 +836,15 @@ function readConflicts(
 
 /** What build step 3 routes a fix through (a CHANGES verdict, a stale head). */
 export interface RouteDeps {
+  /** A fresh, actionable failure on this exact head. Unknown evidence waits. */
+  needsFix?: (
+    run: Runner,
+    number: number,
+    head: string,
+    branch: string,
+    cause: 'draft-red' | 'dequeue',
+    owner?: string,
+  ) => boolean;
   /** Record the hand-off of a pull request to a seat (pr-recovery.ts recoverPull). */
   recover: RecoverPull;
   /**
@@ -1259,6 +1272,28 @@ function pass(deps: MoverDeps): string[] {
         (owner === undefined || owner !== deps.lead)
       );
     };
+    const dequeued =
+      labelsOf(subject).includes('dequeued') &&
+      !labelsOf(subject).includes('queued');
+    const failureCause = () => {
+      if (record.state === 'draft-red') return 'draft-red' as const;
+      if (
+        dequeued &&
+        subject.fields.draft === false &&
+        (record.state === 'approved-waiting' ||
+          record.state === 'review-owed' ||
+          record.state === 'approved-dirty' ||
+          record.state === 'working')
+      )
+        return 'dequeue' as const;
+    };
+    // Only a continuous failure can keep a warning alive. Preserve hand-off
+    // receipts across reruns and holds to avoid a second transfer on the head.
+    const clearDeadline = (cause: FixCause) => {
+      record.actions = record.actions.filter(
+        (action) => action.kind !== 'deadline' || action.cause !== cause,
+      );
+    };
     const routeFix = (route: RouteDeps) => {
       const fix = fixOf();
       if (!fix || record.skip !== undefined) return;
@@ -1316,7 +1351,7 @@ function pass(deps: MoverDeps): string[] {
         return;
       const limit = fixLimit();
       const start = Date.parse(fix.start);
-      if (cause !== 'self-check') {
+      if (cause === 'g5' || cause === 'g6') {
         // A push would void the other gate's review in progress on this
         // head (seat-handoff.ts's rule), and a round past the limit is the
         // lead's decision, never a seat's (rule 3).
@@ -1336,6 +1371,34 @@ function pass(deps: MoverDeps): string[] {
       const ownerLive =
         owner !== undefined &&
         listed.some(({ id, status }) => id === owner && !sessionGone(status));
+      const failure = cause === 'draft-red' || cause === 'dequeue';
+      // Recovery is committed under the event lock before the mover saves the
+      // result. Settle the receipt while it is visible, before adoption can
+      // clear pr_recovery. A red queue report may have won the same race.
+      const receipt = pullRecovery(subject);
+      if (
+        failure &&
+        receipt &&
+        !mine('handoff').some((one) => one.result === 'done')
+      ) {
+        const attempt = mine('handoff').at(-1);
+        if (
+          attempt &&
+          attempt.result === undefined &&
+          (attempt.owner ?? null) === receipt.owner
+        ) {
+          attempt.result = 'done';
+          save();
+        } else {
+          remember({
+            kind: 'handoff',
+            cause,
+            at,
+            ...(receipt.owner ? { owner: receipt.owner } : {}),
+            result: 'done',
+          });
+        }
+      }
       const handed = mine('handoff')
         .filter(({ result }) => result === 'done')
         .at(-1);
@@ -1343,6 +1406,54 @@ function pass(deps: MoverDeps): string[] {
         // Handed to a seat that has not taken it yet.
         if (now - Date.parse(handed.at) >= limit) toLead('not-taken');
         return;
+      }
+      if (failure) {
+        // Never transfer this head a second time, even after adoption.
+        if (
+          record.actions.some(
+            (action) =>
+              action.kind === 'handoff' &&
+              (action.result === 'done' ||
+                (action.result === undefined && action.owner !== owner)),
+          ) ||
+          receipt
+        )
+          return;
+        const session = listed.find(({ id }) => id === owner);
+        if (ownerLive && session?.status !== 'idle') {
+          delete record.failureAt;
+          clearDeadline(cause);
+          return;
+        }
+        if (ownerLive && now - start < limit) return;
+        if (pending.size) {
+          delete record.failureAt;
+          clearDeadline(cause);
+          return;
+        }
+        // Keep the owner's warning visible between evidence reads, but
+        // never let a cached answer authorize a transfer.
+        if (
+          record.failureAt &&
+          now - Date.parse(record.failureAt) < CHECKS_RECHECK_MS
+        ) {
+          const warning = mine('deadline')
+            .filter((one) => one.owner === owner)
+            .at(-1);
+          if (ownerLive && warning?.due && now < Date.parse(warning.due))
+            lines.push(...(warning.lines ?? []));
+          return;
+        }
+        if (!route.needsFix || reads >= MOVER_READS) return;
+        reads += 1;
+        record.failureAt = at;
+        if (
+          typeof branch !== 'string' ||
+          !route.needsFix(run, pr, head, branch, cause, owner)
+        ) {
+          clearDeadline(cause);
+          return;
+        }
       }
       const what = fixWhat(cause);
       const url = `https://github.com/${PRODUCT_REPO}/pull/${number}`;
@@ -1430,6 +1541,7 @@ function pass(deps: MoverDeps): string[] {
             number: pr,
             head,
             notice: fix.notice,
+            ...(cause === 'dequeue' ? { moverDequeue: true as const } : {}),
             ...(from
               ? { handoff: true as const, takeover: { owner: from } }
               : {}),
@@ -1469,6 +1581,7 @@ function pass(deps: MoverDeps): string[] {
       // wait.
       const silentAt = silentOwners(route).get(owner!);
       const silentNow =
+        !failureCause() &&
         silentAt !== undefined &&
         Date.parse(silentAt) > start &&
         listed.find(({ id }) => id === owner)?.status !== 'running';
@@ -1548,13 +1661,19 @@ function pass(deps: MoverDeps): string[] {
     };
 
     const fixLimit = () =>
-      priorityPull(labelsOf(subject))
-        ? HANDOFF_WAIT_MS.changes.priority
-        : HANDOFF_WAIT_MS.changes.normal;
+      failureCause()
+        ? stateLimitMs('draft-red', subject)
+        : priorityPull(labelsOf(subject))
+          ? HANDOFF_WAIT_MS.changes.priority
+          : HANDOFF_WAIT_MS.changes.normal;
     const fixWhat = (cause: FixCause) =>
-      cause === 'self-check'
-        ? 'complete its Self-check'
-        : `fix the ${cause.toUpperCase()} CHANGES`;
+      cause === 'draft-red'
+        ? 'fix the failed draft checks'
+        : cause === 'dequeue'
+          ? 'resolve the queue failure'
+          : cause === 'self-check'
+            ? 'complete its Self-check'
+            : `fix the ${cause.toUpperCase()} CHANGES`;
 
     /** The fix this pull request waits for, if any, and its clock. */
     const fixOf = ():
@@ -1566,6 +1685,20 @@ function pass(deps: MoverDeps): string[] {
           notice: RecoveryNotice;
         }
       | undefined => {
+      const failure = failureCause();
+      if (failure) {
+        return {
+          cause: failure,
+          start:
+            record.ownerSince &&
+            Date.parse(record.ownerSince) > Date.parse(record.since)
+              ? record.ownerSince
+              : record.since,
+          wait: (limit) => limit,
+          goneWait: 0,
+          notice: { kind: failure },
+        };
+      }
       if (record.state === 'changes') {
         const verdict = changesVerdict(subject);
         if (!verdict) return;
@@ -1819,7 +1952,13 @@ function pass(deps: MoverDeps): string[] {
     }
     if (record.state === 'approved-dirty')
       lines.push(...(lastOf(record.actions, 'merge-base')?.lines ?? []));
-    if (deps.route) routeFix(deps.route);
+    if (deps.route) {
+      const currentFailure = failureCause();
+      if (!currentFailure || heldByDecision()) delete record.failureAt;
+      for (const cause of ['draft-red', 'dequeue'] as const)
+        if (currentFailure !== cause || heldByDecision()) clearDeadline(cause);
+      routeFix(deps.route);
+    }
     stall();
   }
 
