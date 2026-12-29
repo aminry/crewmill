@@ -93,6 +93,23 @@ const base = {
 };
 
 describe('the Codex adapter', () => {
+  test.each([false, true])(
+    'removes both user input tools on unattended turns (resume %s)',
+    (resume) => {
+      const input = {
+        ...base,
+        entry: { provider: 'codex' },
+        resume,
+        providerSessionId: ID,
+      };
+      const setting = 'tools.experimental_request_user_input.enabled=false';
+      expect(codexTurnArgs({ ...input, unattended: true })).toContain(setting);
+      expect(codexTurnArgs({ ...input, unattended: false })).not.toContain(
+        setting,
+      );
+    },
+  );
+
   test('maps each Paseo mode to Codex’s sandbox and approval settings, first turn and resume', () => {
     const entry = {
       provider: 'codex',
@@ -1160,6 +1177,35 @@ describe.each(CLIS)('the supervisor with $name', (cli) => {
 });
 
 describe('the supervisor with a role these CLIs cannot serve', () => {
+  test.each(['builder', 'g5', 'lead'])(
+    'Codex question tools on the first and resumed turn for %s',
+    async (role) => {
+      const t = setup();
+      const runtime = t.runtime();
+      const id = runtime.start({
+        role,
+        interactive: role === 'lead',
+        entry: CLIS[0].entry,
+        workspace: t.work,
+        prompt: 'first task',
+      }).id!;
+      const supervisor = t.supervisor();
+      await until(supervisor, () => t.store.read(id).status === 'idle');
+      runtime.send(id, 'second task');
+      await until(
+        supervisor,
+        () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
+      );
+      expect(t.readCalls()).toHaveLength(2);
+      for (const turn of t.readCalls())
+        expect(
+          turn.args.includes(
+            'tools.experimental_request_user_input.enabled=false',
+          ),
+        ).toBe(role !== 'lead');
+    },
+  );
+
   test('Codex gets the role’s MCP servers; Antigravity is refused them at start and held at a turn', async () => {
     const servers = { docs: { type: 'http', url: 'https://example.com/mcp' } };
     const t = setup({

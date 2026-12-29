@@ -847,6 +847,9 @@ describe('runtime step', () => {
     const standalone = await doctor('standalone');
     expect(standalone.code).toBe(1);
     const text = standalone.out.join('\n');
+    expect(text).toContain(
+      'recheck tools.experimental_request_user_input.enabled',
+    );
     // What each CLI is, as detect sees it.
     expect(text).toContain(
       'codex: codex-cli 0.172.0, logged in; the standalone codex adapter does not know this version (it knows 0.171)',
@@ -1004,13 +1007,15 @@ describe('runtime step', () => {
       expect(paseo.text).toContain(warning);
       expect(paseo.text).toContain('runtime: ok');
       expect(paseo.text).not.toContain('do-not-print-this');
-      // Codex has no configuration in this home, so it gets no line.
+      expect(paseo.text).toContain('Paseo codex question wrapper missing');
+      // Codex has no configuration in this home, so it gets no MCP line.
       expect(paseo.text).not.toContain('warning: codex');
     }
 
     // The standalone runtime keeps a turn to its role's servers: no warning.
     const standalone = await doctor('standalone');
     expect(standalone.text).not.toContain('warning: claude');
+    expect(standalone.text).not.toContain('question wrapper');
 
     // Paseo's own settings, in the home its status names, can point Claude
     // Code at a configuration with no servers.

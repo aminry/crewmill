@@ -21,6 +21,7 @@ import { join } from 'node:path';
 import type { SessionEntrySpec } from '../runtime.ts';
 import { standardListPrice } from '../../prices.ts';
 import {
+  CODEX_QUESTIONS_OFF,
   detailOf,
   isObject,
   jsonLine,
@@ -170,6 +171,7 @@ export function codexTurnArgs(input: TurnInput): string[] {
     ...(input.resume ? ['resume'] : []),
     '--json',
     '--ignore-user-config',
+    ...(input.unattended ? ['-c', CODEX_QUESTIONS_OFF] : []),
     '--skip-git-repo-check',
     ...(entry.model === undefined ? [] : ['-m', entry.model]),
     ...(entry.thinking === undefined

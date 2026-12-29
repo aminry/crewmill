@@ -635,6 +635,7 @@ describe('who is due', () => {
       '--env',
       '--env',
       '--env',
+      '--env',
       '--json',
     ]);
     // The scratch root the session is told to use, made with its marker.
@@ -2084,6 +2085,8 @@ describe('a standing role that has handed over', () => {
         `FACTORY_SCRATCH=${sessionFolder(run!, t.deps.scratch)}`,
         '--env',
         `TMPDIR=${sessionFolder(run!, t.deps.scratch)}`,
+        '--env',
+        'CREWMILL_UNATTENDED=1',
         '--json',
         [
           `You are the ${PRODUCT.name} ${title}, a fresh session replacing your predecessor.`,
@@ -4472,6 +4475,9 @@ describe('the capacity router (issue 3403)', () => {
       ...(scratch && scratch !== '/scratch'
         ? ['--env', `TMPDIR=${scratch}`]
         : []),
+      ...(['claude', 'codex'].includes(entry.provider)
+        ? ['--env', 'CREWMILL_UNATTENDED=1']
+        : []),
       // The run's `--json`, which the job once added after the prompt.
       '--json',
       promptFor(role, program, file) +
@@ -4935,6 +4941,8 @@ describe('the capacity router (issue 3403)', () => {
         `FACTORY_SCRATCH=${sessionFolder(run!, t.deps.scratch)}`,
         '--env',
         `TMPDIR=${sessionFolder(run!, t.deps.scratch)}`,
+        '--env',
+        'CREWMILL_UNATTENDED=1',
         '--json',
         promptFor('backend-a', t.program, undefined, true, false, {
           issue: '790',
