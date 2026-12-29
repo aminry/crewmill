@@ -10,7 +10,16 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
+const configured = vi.hoisted(() => ({
+  identity: undefined as { name: string; email: string } | undefined,
+}));
+vi.mock('../project.ts', async (load) => ({
+  ...(await load<typeof import('../project.ts')>()),
+  get COMMIT_IDENTITY() {
+    return configured.identity;
+  },
+}));
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { factoryPaths } from '../log.ts';
 import { firstLeadPrompt, launchLead, readLeadLaunch } from '../lead-launch.ts';
@@ -691,6 +700,26 @@ describe('crewmill seat launch', () => {
     );
     return { code, out, home };
   }
+
+  test('the first lead inherits the configured Git identity', () => {
+    const { runtime, calls } = fakeRuntime([
+      [],
+      [],
+      [session(STARTED, { team: PROJECT.team, role: 'lead', phase: '2' })],
+    ]);
+    const identity = { name: 'Seat', email: 'seat@users.noreply.github.com' };
+    configured.identity = identity;
+    try {
+      expect(launch(runtime).code).toBe(0);
+      expect(calls.starts[0]!.env).toMatchObject({
+        GIT_AUTHOR_NAME: identity.name,
+        GIT_COMMITTER_EMAIL: identity.email,
+        GIT_CONFIG_KEY_0: 'core.hooksPath',
+      });
+    } finally {
+      configured.identity = undefined;
+    }
+  });
 
   test('starts the lead in a local workspace on the checkout and seats it', () => {
     const { runtime, calls } = fakeRuntime([

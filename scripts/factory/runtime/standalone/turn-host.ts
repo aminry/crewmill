@@ -1,3 +1,4 @@
+import { commitEnvironment, turnIdentity } from '../../commit-identity.ts';
 import { sessionName } from '../../scratch-root.ts';
 // The turn-host seam (docs/plans/remote-runtime.md, "The turn-host seam"):
 // every spawn, signal, process listing and git call the standalone supervisor
@@ -186,12 +187,29 @@ export function turnEnvironment(
   return hostEnvironment(adapter, base, sessionVariables(record));
 }
 
+function withoutGitOverrides(variables: Record<string, string>) {
+  return Object.fromEntries(
+    Object.entries(variables).filter(
+      ([key]) => !/^GIT_(?:AUTHOR_|COMMITTER_|CONFIG)/i.test(key),
+    ),
+  );
+}
+
 function hostEnvironment(
   adapter: ProviderAdapter,
   base: NodeJS.ProcessEnv,
   variables: Record<string, string>,
 ): NodeJS.ProcessEnv {
-  const env = adapter.turnEnv(base, variables);
+  // Only the two validated identity fields can choose the turn's Git
+  // identity. The runner supplies its own hook path and config precedence.
+  const identity = turnIdentity(variables);
+  const env = adapter.turnEnv(base, withoutGitOverrides(variables));
+  if (identity) {
+    for (const key of Object.keys(env))
+      if (/^GIT_CONFIG_(?:PARAMETERS|COUNT|KEY_.*|VALUE_.*)$/.test(key))
+        delete env[key];
+    Object.assign(env, commitEnvironment(identity));
+  }
   for (const name of FOREIGN_SESSION) delete env[name];
   delete env.GEMINI_API_KEY;
   return env;
@@ -199,7 +217,7 @@ function hostEnvironment(
 
 /**
  * The only session variables a turn on a remote host gets: its identity, its
- * relay token, its role and its scratch root (always the host's own, when
+ * relay token, configured Git author, its role and its scratch root (always the host's own, when
  * the host has one, and never the installation's). The host
  * builds the rest of the turn's environment from its own user's, so the
  * supervisor's environment (provider keys, a token exported to its job) and
@@ -210,6 +228,8 @@ export const REMOTE_SESSION_VARIABLES = [
   'CREWMILL_SESSION_ID',
   'CREWMILL_RUNTIME',
   'CREWMILL_RELAY_TOKEN',
+  'GIT_AUTHOR_NAME',
+  'GIT_AUTHOR_EMAIL',
   'FACTORY_AGENT_ROLE',
   'FACTORY_SCRATCH',
 ] as const;
@@ -438,7 +458,7 @@ export function createLocalTurnHost(options: LocalTurnHostOptions): TurnHost {
     start(launch) {
       let env: NodeJS.ProcessEnv = {
         ...hostEnvironment(adapter(launch.provider), base, launch.variables),
-        ...launch.turnVariables,
+        ...withoutGitOverrides(launch.turnVariables),
       };
       let command = launch.command;
       let args = [...launch.args];

@@ -29,6 +29,20 @@ const publicRepo = (runners: number, policy: string) => ({
   }),
 });
 
+test('only a public repository missing an identity gets a warning', () => {
+  const { run } = github(publicRepo(0, FORK_APPROVAL));
+  expect(checkRunnerExposure(run, [repo], repo).lines.join(' ')).toContain(
+    'commitIdentity',
+  );
+  expect(
+    checkRunnerExposure(run, [repo], undefined).lines.join(' '),
+  ).not.toContain('commitIdentity');
+  const hidden = github({ ['repos/' + repo]: ok({ private: true }) });
+  expect(
+    checkRunnerExposure(hidden.run, [repo], repo).lines.join(' '),
+  ).not.toContain('commitIdentity');
+});
+
 test('a public repository with no self-hosted runner and approval for every outside contributor passes', () => {
   const { run } = github(publicRepo(0, FORK_APPROVAL));
   expect(checkRunnerExposure(run, [repo])).toEqual({

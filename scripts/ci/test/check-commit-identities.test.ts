@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
@@ -12,6 +13,23 @@ import {
 } from '../check-commit-identities.ts';
 
 const script = resolve(import.meta.dirname, '../check-commit-identities.ts');
+
+test('importing the range checker leaves an inline caller’s positional argument alone', () => {
+  const data = JSON.stringify(['a checkout', 'a commit']);
+  const output = execFileSync(
+    process.execPath,
+    [
+      '--experimental-strip-types',
+      '--input-type=module',
+      '-e',
+      `import {checkRange} from ${JSON.stringify(pathToFileURL(script).href)};
+     if (typeof checkRange === 'function') process.stdout.write(process.argv[1]);`,
+      data,
+    ],
+    { encoding: 'utf8' },
+  );
+  assert.equal(output, data);
+});
 
 test('allows GitHub noreply addresses and the web-flow committer only', () => {
   for (const email of [
