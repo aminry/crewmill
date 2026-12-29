@@ -215,6 +215,9 @@ function fixture() {
     /** The project's check request; the example project's (none) when unset. */
     automatic: false,
     moreChecks: false,
+    nextChecks: [] as object[],
+    changedHead: false,
+    timeout: false,
     liveSuites: [] as object[] | null,
     malformedPage: undefined as object | undefined,
     liveHead: HEAD,
@@ -296,24 +299,42 @@ function fixture() {
         });
       if (args[1] === 'graphql') {
         controls.liveReads++;
-        expect(args.some((arg) => arg.includes('requestSuites'))).toBe(true);
+        const next = args.some((arg) => arg.startsWith('cursor='));
+        if (!next)
+          expect(args.some((arg) => arg.includes('requestSuites'))).toBe(true);
+        if (controls.timeout)
+          return { code: 1, signal: 'SIGTERM', stdout: '', stderr: 'private' };
         if (!controls.liveChecks.length)
           return { code: 1, stdout: '', stderr: 'offline' };
         const commit = {
-          oid: controls.liveHead,
+          oid:
+            next && controls.changedHead ? 'b'.repeat(40) : controls.liveHead,
           requestSuites: {
             nodes: controls.liveSuites,
             pageInfo: { hasPreviousPage: false },
           },
           statusCheckRollup: {
             contexts: controls.malformedPage ?? {
-              nodes: controls.liveChecks,
-              pageInfo: { hasNextPage: controls.moreChecks },
+              nodes: next ? controls.nextChecks : controls.liveChecks,
+              pageInfo: {
+                hasNextPage:
+                  controls.moreChecks ||
+                  (!next && controls.nextChecks.length > 0),
+                endCursor: controls.nextChecks.length
+                  ? String(controls.liveReads)
+                  : null,
+              },
             },
           },
         };
         return okay({
-          data: { repository: { p4130: { commits: { nodes: [{ commit }] } } } },
+          data: {
+            repository: {
+              [next ? 'pullRequest' : 'p4130']: {
+                commits: { nodes: [{ commit }] },
+              },
+            },
+          },
         });
       }
       const path = args.find((arg) => arg.startsWith('repos/')) ?? '';
@@ -6813,6 +6834,7 @@ test('a manual review refreshes stale checks once for all gates on the exact hea
   c.automatic = false;
   c.rateLow = true;
   expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('API limit reached');
   expect(f.warnings.at(-1)).toContain('collected at');
   expect(c.liveReads).toBe(0);
   c.rateLow = false;
@@ -7802,4 +7824,60 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     expect(s.runtime.list()).toHaveLength(2);
     expect(f.launches).toEqual([]);
   });
+});
+
+test.each([
+  'first',
+  'last',
+  'failure',
+  'changed',
+  'limit',
+  'timeout',
+  'offline',
+])('live review pages %s', (scenario) => {
+  const { f, c, ask } = reviewWithChecks();
+  const cancelled = {
+    name: 'Heavy suite',
+    databaseId: 1,
+    conclusion: 'CANCELLED',
+  };
+  const success = { ...passedJobs[0], databaseId: 2 };
+  c.liveChecks = [
+    ...Array.from({ length: 98 }, (_, i) => ({
+      name: 'other' + i,
+      conclusion: 'SUCCESS',
+    })),
+    passedJobs[1],
+    scenario === 'first' ? cancelled : success,
+  ];
+  c.nextChecks = [
+    scenario === 'failure'
+      ? { ...success, databaseId: 3, conclusion: 'FAILURE' }
+      : scenario === 'first'
+        ? success
+        : cancelled,
+    passedJobs[1],
+  ];
+  c.changedHead = scenario === 'changed';
+  c.moreChecks = scenario === 'limit';
+  c.timeout = scenario === 'timeout';
+  if (scenario === 'offline') c.liveChecks = [];
+  if (scenario === 'first' || scenario === 'last') {
+    expect(ask()).toBe(0);
+    expect(c.liveReads).toBe(2);
+    return;
+  }
+  expect(ask()).toBe(1);
+  const warning = f.warnings.at(-1);
+  expect(warning).toContain(
+    {
+      failure: 'Heavy suite: failure',
+      changed: 'head changed',
+      limit: '300 results',
+      timeout: 'timed out',
+      offline: 'request failed',
+    }[scenario],
+  );
+  if (scenario !== 'failure') expect(warning).toContain('collected at');
+  expect(warning).not.toContain('private');
 });
