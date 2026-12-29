@@ -130,6 +130,11 @@ function fixture() {
   let clock = Date.parse(elapsed);
   const lines: string[] = [];
   const leads: string[] = [];
+  const logLimits: (number | undefined)[] = [];
+  const receipts = new Map<number, string>();
+  const staleJobs = new Set<number>();
+  const staleMerge = 'c'.repeat(40);
+  const currentMerge = 'a'.repeat(40);
   const mergeBases = new Map(pulls.map((pull) => [pull.number, oldBase]));
   const writes: [number, string][] = [];
   const notices: string[] = [];
@@ -231,6 +236,18 @@ function fixture() {
         })),
       });
     }
+    const log = /\/actions\/jobs\/(\d+)\/logs$/.exec(path);
+    if (log) {
+      logLimits.push(options?.maxBuffer);
+      const text = receipts.get(Number(log[1]));
+      if (text !== undefined) return { code: 0, stdout: text, stderr: '' };
+      const sha = staleJobs.has(Number(log[1])) ? staleMerge : currentMerge;
+      return {
+        code: 0,
+        stdout: elapsed + '  * [new ref]         ' + sha + ' -> pull/1/merge',
+        stderr: '',
+      };
+    }
     const jobsOf = /\/actions\/runs\/(\d+)\/jobs\?per_page=100$/.exec(path);
     if (jobsOf) return answer({ jobs: runJobs.get(Number(jobsOf[1])) ?? [] });
     if (/\/(?:jobs\/\d+\/rerun|runs\/\d+\/rerun-failed-jobs)$/.test(path)) {
@@ -254,6 +271,12 @@ function fixture() {
         object: { sha: remoteBase ?? git('rev-parse', 'HEAD') },
       });
     if (path.startsWith(`repos/${PRODUCT.repo}/git/commits/`)) {
+      if (path.endsWith(staleMerge))
+        return answer({ parents: [{ sha: oldBase }, { sha: clean }] });
+      if (path.endsWith(currentMerge))
+        return answer({
+          parents: [{ sha: git('rev-parse', 'HEAD') }, { sha: clean }],
+        });
       const pull = pulls.find(({ merge_commit_sha }) =>
         path.endsWith(merge_commit_sha),
       )!;
@@ -343,6 +366,9 @@ function fixture() {
       onClose = fn;
     },
     mergeBases,
+    staleJobs,
+    receipts,
+    logLimits,
     afterMerge: (fn: typeof afterMerge) => {
       afterMerge = fn;
     },
@@ -1134,6 +1160,146 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
     ]);
     return { ...f, head: f.pulls[0]!.head.sha };
   };
+
+  test.each(['success', 'failure'])(
+    'a stale %s is ignored even when the live merge has caught up',
+    (result) => {
+      const f = refreshed();
+      f.mergeBases.set(1, f.git('rev-parse', 'HEAD'));
+      const held = () => refreshQueueHold(f.root, 1, f.head);
+      const check = (id: number, minutes: number) => {
+        f.at(later(minutes));
+        f.draftRuns.set(f.head, [
+          { id, status: 'completed', run_started_at: later(minutes - 1) },
+        ]);
+        f.runJobs.set(id, [job(id, 'Pre-queue checks', result)]);
+        f.staleJobs.add(id);
+        f.pullReads.clear();
+        expect(f.tick()).toBe(true);
+        expect(f.pullReads.get(1)).toBe(id === 50 ? 2 : 1);
+        expect(held()).toBeTruthy();
+        expect(f.reruns).toEqual([]);
+      };
+      check(50, 2);
+      expect(f.leads).toEqual([]);
+      expect(f.writes).toEqual([
+        [1, 'closed'],
+        [1, 'open'],
+        [1, 'closed'],
+        [1, 'open'],
+      ]);
+      expect(held()).toBeTruthy();
+      check(51, 6);
+      check(51, 8);
+      expect(f.leads).toEqual([expect.stringContaining('stale merge')]);
+      expect(f.logLimits).toEqual([524288, 524288]);
+      expect(f.notices).toHaveLength(2);
+      expect(f.writes).toHaveLength(4);
+      f.draftRuns.set(f.head, [
+        { id: 52, status: 'completed', run_started_at: later(9) },
+      ]);
+      f.runJobs.set(52, [job(52, 'Pre-queue checks', 'success')]);
+      f.at(later(10));
+      expect(f.tick()).toBe(true);
+      expect(held()).toBeNull();
+    },
+  );
+
+  test.each([
+    '',
+    'untrusted text',
+    elapsed + '  * [new ref]         ' + '1'.repeat(40) + ' -> pull/2/merge',
+    elapsed + '  * [new ref]         ' + '2'.repeat(40) + ' -> pull/1/merge',
+  ])('unknown checkout evidence uses the checks alone (%s)', (text) => {
+    const f = refreshed();
+    f.at(later(12));
+    f.receipts.set(55, text);
+    f.draftRuns.set(f.head, [
+      { id: 55, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(55, [job(55, 'Pre-queue checks', 'success')]);
+    expect(f.tick()).toBe(true);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeNull();
+    expect(
+      f.lines.filter((line) => line.includes('merge unknown')),
+    ).toHaveLength(1);
+    expect(f.lines.join(' ')).not.toContain('untrusted text');
+    expect(f.leads).toEqual([]);
+    expect(f.writes).toHaveLength(2);
+  });
+
+  test.each([true, false])(
+    'a finished job before Pre-queue checks can prove staleness (%s)',
+    (stale) => {
+      const f = refreshed();
+      f.at(later(2));
+      f.draftRuns.set(f.head, [
+        { id: 59, status: 'in_progress', run_started_at: later(1) },
+      ]);
+      f.runJobs.set(59, [
+        job(61, 'Build', 'success'),
+        { ...job(62, 'Test', null), status: 'in_progress' },
+      ]);
+      if (stale) f.staleJobs.add(61);
+      else f.receipts.set(61, 'no checkout');
+      expect(f.tick()).toBe(true);
+      expect(f.writes).toHaveLength(stale ? 4 : 2);
+      expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+      expect(f.leads).toEqual([]);
+      expect(f.reruns).toEqual([]);
+    },
+  );
+
+  test('the retry cannot inherit an earlier stale success inside the clock allowance', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 59, status: 'completed', run_started_at: later(2) },
+    ]);
+    f.runJobs.set(59, [job(61, 'Build', 'success')]);
+    f.staleJobs.add(61);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(4);
+    f.runJobs.set(59, [job(62, 'Pre-queue checks', 'success')]);
+    f.at(later(3));
+    expect(f.tick()).toBe(true);
+    expect(f.logLimits).toHaveLength(1);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+    expect(f.leads).toEqual([]);
+  });
+
+  test('a stale run may never cancel another running run', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 60, status: 'in_progress', run_started_at: later(1) },
+      { id: 59, status: 'in_progress', run_started_at: elapsed },
+    ]);
+    f.runJobs.set(60, [job(60, 'Build', 'success')]);
+    f.staleJobs.add(60);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(2);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+  });
+
+  test('a push between stale evidence and the second reopen releases the old head', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 51, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(51, [job(51, 'Pre-queue checks', 'failure')]);
+    f.staleJobs.add(51);
+    f.afterMerge(() => {
+      f.pulls[0]!.head.sha = 'b'.repeat(40);
+    });
+    expect(f.tick()).toBe(true);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+    expect(f.writes).toHaveLength(2);
+    expect(f.tick()).toBe(true);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeNull();
+    expect(f.writes).toHaveLength(2);
+  });
 
   test('a truncated listing after the grace period keeps the hold without an escalation', () => {
     const f = refreshed();
