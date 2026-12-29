@@ -3073,6 +3073,6 @@ Ties prefer the headroom choice when eligible.
 ## Host memory
 
 `crewmill status` lists the five largest processes by macOS footprint or Linux resident plus swapped memory.
-`crewmill doctor` prints a warning on each requested diagnosis and `crewmill watch --only host-memory` checks the same thresholds.
+`crewmill doctor` prints a warning on each requested diagnosis and `crewmill watch --all --only host-memory` checks the same thresholds.
 The routed watch tells the lead once every 24 hours while a system service exceeds 10% of physical RAM or used swap exceeds physical RAM.
 See [the host memory measurements](../../docs/notes/maintenance.md#measure-the-file-event-service-during-file-churn).

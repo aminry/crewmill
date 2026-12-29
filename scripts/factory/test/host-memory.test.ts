@@ -44,6 +44,37 @@ test('Linux counts swapped pages when ranking and warning', () => {
   expect(linux(11, status).warnings[0]).toContain('swap used');
 });
 
+test('Linux without swap ranks resident processes but skips kernel threads', () => {
+  const status = 'Name:\tworker\nUid:\t0 0 0 0\n';
+  const reading = linux(0, status + 'VmRSS:\t2097152 kB');
+  expect(reading.largest[0]?.bytes).toBe(2 * GiB);
+  expect(reading.warnings[0]).toContain('worker (42) 2048 MiB');
+  expect(linux(0, status).largest).toEqual([]);
+});
+
+test('status and watch sanitize process names even when swap is unreadable', () => {
+  const reading = hostMemory(
+    'darwin',
+    (path) => {
+      if (path.endsWith('top')) return '42 root 2G agent|bad name';
+      throw Error('denied');
+    },
+    10 * GiB,
+  );
+  expect(reading.incomplete).toBe(true);
+  expect(reading.summary).toContain('agent_bad_name (42)');
+  expect(reading.warnings[0]).toContain('agent_bad_name (42)');
+  expect(reading.warnings[0]).toContain('system service exceeds 10%');
+});
+
+test('only a Mac system service gets the Mac restart remedy', () => {
+  const status = 'Name:\tfseventsd\nUid:\t0 0 0 0\nVmRSS:\t2097152 kB';
+  expect(linux(0, status).warnings[0]).not.toContain('Mac restart');
+  expect(mac('42 user 2G fseventsd', 11).warnings[0]).not.toContain(
+    'Mac restart',
+  );
+});
+
 test.each(['linux', 'darwin'] as const)(
   '%s keeps swap evidence when process enumeration fails',
   (platform) => {

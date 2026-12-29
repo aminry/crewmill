@@ -53,8 +53,9 @@ function linuxProcesses(read: typeof probe, list: () => string[]) {
       const name = /^Name:\s*(.+)$/m.exec(status)?.[1];
       const uid = /^Uid:\s*(\d+)/m.exec(status)?.[1];
       const rss = /^VmRSS:\s*(\d+) kB$/m.exec(status)?.[1];
-      const swap = /^VmSwap:\s*(\d+) kB$/m.exec(status)?.[1];
-      if (name && uid && rss && swap)
+      // Kernels built without swap omit VmSwap, even for userspace processes.
+      const swap = /^VmSwap:\s*(\d+) kB$/m.exec(status)?.[1] ?? '0';
+      if (name && uid && rss)
         holders.push({
           pid: Number(pid),
           system: Number(uid) < 1000,
@@ -120,7 +121,7 @@ export function hostMemory(
       .filter(Boolean)
       .join(', ');
     const fix =
-      suspect?.name === 'fseventsd'
+      platform === 'darwin' && suspect?.system && suspect.name === 'fseventsd'
         ? 'Pause file churn and arrange a Mac restart with the owner.'
         : 'Reduce the workload and ask the owner to inspect the largest process before restarting it.';
     warnings.push(
