@@ -30,7 +30,7 @@ import {
   TASK_PROJECT,
 } from './project.ts';
 import type { CheckRequestSettings } from './project-types.ts';
-import { batchRollups, rateProblem } from './github-reads.ts';
+import { batchRollups, LiveReadError, rateProblem } from './github-reads.ts';
 import {
   checksWait,
   requestedChecksOf,
@@ -1311,16 +1311,39 @@ export const REVIEW_QUEUE_BUSY =
 export const REVIEW_REQUEST_FAILED =
   'crewmill review: could not read the pull request or record the request';
 
-function liveReviewChecks(run: Runner, number: number) {
+function liveReviewChecks(run: Runner, number: number, expectedHead: string) {
+  const deadline = performance.now() + 6000;
+  const bounded: Runner = (cmd, args, options) => {
+    const timeoutMs = Math.floor(deadline - performance.now());
+    if (timeoutMs <= 0) throw new LiveReadError('request timed out');
+    const result = run(cmd, args, { ...options, timeoutMs });
+    if (result.signal || performance.now() >= deadline)
+      throw new LiveReadError('request timed out');
+    const limit =
+      /rate.limit exceeded|rate_limited|secondary rate limit|HTTP 429/i;
+    if (result.code !== 0 && limit.test(result.stderr))
+      throw new LiveReadError('API limit reached');
+    if (args[1] === 'graphql') {
+      const { errors } = JSON.parse(result.stdout);
+      if (
+        Array.isArray(errors) &&
+        errors.some(
+          (error) => limit.test(error?.type) || limit.test(error?.message),
+        )
+      )
+        throw new LiveReadError('API limit reached');
+    }
+    return result;
+  };
   try {
-    if (rateProblem(run)) return null;
-    return batchRollups(run, [number], {
-      singlePage: true,
+    if (rateProblem(bounded)) return 'API limit reached';
+    const checks = batchRollups(bounded, [number], {
+      expectedHead,
       includeRequestSuites: true,
     }).get(number);
-  } catch {
-    // A failed refresh leaves the collected decision in force.
-    return null;
+    return checks?.head ? checks : 'request failed';
+  } catch (error) {
+    return error instanceof LiveReadError ? error.message : 'request failed';
   }
 }
 
@@ -1610,10 +1633,16 @@ export function requestReview(args: string[], deps: RequestDeps): number {
           !deps.automatic &&
           (wait === 'failed' || wait === 'running' || wait === 'missing')
         ) {
-          const live = liveReviewChecks(deps.run, number);
-          if (live?.head && live.head !== head)
-            return 'crewmill review: the requested head has moved';
-          if (live?.head === head) {
+          const live = liveReviewChecks(deps.run, number, head);
+          if (
+            live === 'head changed while reading' ||
+            (typeof live !== 'string' && live.head !== head)
+          ) {
+            const github = state.collectors.github;
+            const at = github?.ok ? github.ts : subject.updated;
+            return `crewmill review: the requested head has moved (head changed while reading, based on facts collected at ${at})`;
+          }
+          if (typeof live !== 'string') {
             const askedAt = subject.fields.checks_requested_at;
             const evidence =
               typeof askedAt === 'string'
@@ -1649,7 +1678,7 @@ export function requestReview(args: string[], deps: RequestDeps): number {
           } else {
             const github = state.collectors.github;
             const at = github?.ok ? github.ts : subject.updated;
-            detail = ` (live checks unavailable, based on facts collected at ${at})`;
+            detail = ` (live checks unavailable: ${live}, based on facts collected at ${at})`;
           }
         }
         const why =
