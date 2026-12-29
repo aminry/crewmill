@@ -28,6 +28,7 @@ const label: CheckRequestSettings = {
   alsoRequired: ['Draft checks'],
   graceSeconds: 60,
 };
+const retryReadAt = Date.parse('2026-12-23T08:01:00Z');
 const dispatch: CheckRequestSettings = {
   kind: 'dispatch',
   workflow: 'heavy.yml',
@@ -634,7 +635,25 @@ test('what a pull request waits on under a check request', () => {
     requiredChecksMissing: ['Draft checks'],
   };
   expect(checksWait(pull(missing), at, label)).toBe('running');
-  expect(checksWait(pull(missing), at + 60_000, label)).toBe('missing');
+  expect(
+    checksWait(pull({ ...missing, checksReadAt: at }), at + 60_000, label),
+  ).toBe('running');
+  for (const requestedChecks of ['success', 'failure']) {
+    expect(
+      checksWait(
+        pull({ ...asked, requestedChecks, checksReadAt: at - 31_000 }),
+        at,
+        label,
+      ),
+    ).toBe('running');
+  }
+  expect(
+    checksWait(
+      pull({ ...missing, checksReadAt: at + 60_000 }),
+      at + 60_000,
+      label,
+    ),
+  ).toBe('missing');
   expect(checksWait(pull({ foreign_head: true }), at, label)).toBeNull();
   expect(checksWait(pull({ train: 'q1' }), at, label)).toBeNull();
 });
@@ -692,7 +711,11 @@ test('a head whose checks never ran is asked again, and one still running is not
       op: 'set',
       subject: 'pr:4601',
       sha: head,
-      fields: { foreign_head: false, requestedChecks },
+      fields: {
+        foreign_head: false,
+        checksReadAt: retryReadAt,
+        requestedChecks,
+      },
     }));
   // The collector sees the requested runs running: no second request.
   for (const verdict of ['unknown', 'failure']) {
@@ -1039,13 +1062,18 @@ test.each(['SKIPPED', 'SUCCESS'])(
       op: 'set',
       subject: 'pr:4601',
       sha: head,
-      fields: { foreign_head: false, requestedChecks: 'absent' },
+      fields: {
+        foreign_head: false,
+        checksReadAt: retryReadAt,
+        requestedChecks: 'absent',
+      },
     }));
     world.state.labels = ['run-heavy'];
     world.calls.length = 0;
     world.state.suites = suites;
     expect(world.ask()).toBe(1);
     expect(world.err.at(-1)).toContain('/actions/runs/42');
+    expect(world.err.at(-1)).toContain('nothing else is needed');
     expect(writes(world.calls)).toEqual([]);
     world.state.suites = null;
     expect(world.ask()).toBe(1);
@@ -1077,6 +1105,7 @@ test.each(['CANCELLED', 'SKIPPED'])(
           ...facts,
           checks_requested_head: head,
           checks_requested_at: askedAt,
+          checksReadAt: at,
         }),
         at,
         label,
@@ -1106,7 +1135,11 @@ function staleMissingHead() {
     op: 'set',
     subject: 'pr:4601',
     sha: head,
-    fields: { foreign_head: false, requestedChecks: 'absent' },
+    fields: {
+      foreign_head: false,
+      checksReadAt: retryReadAt,
+      requestedChecks: 'absent',
+    },
   }));
   world.state.labels = ['run-heavy'];
   world.calls.length = 0;

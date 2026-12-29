@@ -373,18 +373,22 @@ export function checksWait(
     return fields.requestedChecks === 'success' && !missingRequired
       ? null
       : 'not-requested';
-  if (fields.requestedChecks === 'unknown') return 'unknown';
   const askedAt =
     typeof fields.checks_requested_at === 'string'
       ? Date.parse(fields.checks_requested_at)
       : NaN;
+  // A slow collection can finish after the request or its grace. Only the
+  // start of the read dates its facts, even when later ticks reuse them.
+  const readAt = fields.checksReadAt;
+  if (typeof readAt === 'number' && readAt < askedAt) return 'running';
+  if (fields.requestedChecks === 'unknown') return 'unknown';
   const grace = (settings.graceSeconds ?? CHECKS_GRACE_SECONDS) * 1000;
-  // A required check, or a requested one, that never ran on the head is a
-  // stall once the grace is over: a cancelled or skipped run, or none.
   if (missingRequired || fields.requestedChecks === 'absent')
-    return Number.isFinite(askedAt) && now - askedAt < grace
-      ? 'running'
-      : 'missing';
+    return typeof readAt === 'number' &&
+      readAt <= now &&
+      readAt >= askedAt + grace
+      ? 'missing'
+      : 'running';
   if (fields.requestedChecks === 'failure') return 'failed';
   return fields.requestedChecks === 'success' ? null : 'running';
 }
@@ -479,7 +483,7 @@ export function requestChecks(options: RequestChecksOptions): number {
         const runs = requestRuns(suites, settings, askedAt, true);
         if (runs?.activeId)
           return {
-            refuse: `checks are still running on head ${head}: https://github.com/${repo}/actions/runs/${runs.activeId}`,
+            refuse: `checks are still running on head ${head}, nothing else is needed: https://github.com/${repo}/actions/runs/${runs.activeId}`,
           };
         const unreadable = {
           refuse: `could not read the workflow runs for head ${head}; push a new commit if the listing stays incomplete`,

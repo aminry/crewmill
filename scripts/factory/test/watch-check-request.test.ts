@@ -68,7 +68,24 @@ function lines(
 const asked = {
   checks_requested_head: head,
   checks_requested_at: ago(20),
+  checksReadAt: Date.parse(ago(1)),
 };
+
+test('an early absence cannot age into a stall while collection lags', () => {
+  const request = NOW.getTime() - 162_000;
+  const fields = {
+    checks_requested_head: head,
+    checks_requested_at: new Date(request).toISOString(),
+    requestedChecks: 'absent',
+    requiredChecksMissing: ['Draft checks'],
+  };
+  for (const checksReadAt of [undefined, request - 1, request + 22_000]) {
+    expect(lines({ ...fields, checksReadAt })).toEqual([]);
+  }
+  expect(lines({ ...fields, checksReadAt: request + 121_000 })).toEqual([
+    `ACTION checks-missing pr:2001 ${head} 2`,
+  ]);
+});
 
 test('without a check request a green ready head is asked for review, as before', () => {
   expect(lines({}, null)).toEqual([
