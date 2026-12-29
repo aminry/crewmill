@@ -363,6 +363,7 @@ export interface SharedFile {
  * document in the host's release of the same version.
  */
 export interface HostPaths {
+  containers?: boolean;
   scratch?: string;
   /** An installation path a spec shares (SessionSpec.files), or one in the app release, as the session opens it. */
   file(path: string): string;

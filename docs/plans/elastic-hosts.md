@@ -32,14 +32,43 @@ Treat the host administrator, kernel, hypervisor and cloud operator as able to r
 Use separate VMs for different trust domains since containers share a kernel.
 Accept only projects cleared for that provider and region.
 Drop capabilities, forbid privilege escalation, retain seccomp, bound CPU, memory, processes and disk, and deny host namespaces, engine sockets, metadata, sibling traffic and private networks.
-Allow outbound access only to approved provider and project endpoints plus the session relay.
-Keep cloud API keys, owner logins, test secrets and signing keys on the installation.
+Keep cloud API keys, unrelated owner logins, test secrets and signing keys on the installation.
 Validate remote replies as untrusted and enforce role, branch and command permissions at the relay even after a container escape.
 
-Start with Codex using a session-scoped proxy to an installation-held API credential.
-Bind proxy access to the current turn, model and quota and reject arbitrary destinations.
-Require a real CLI start and resume through that proxy before enabling placement.
-Defer interactive sign-ins and other adapters until they can run without copying an owner's login.
+## Subscription access
+
+On 2026-12-29 the owner accepted the following exposure for factory-started work under these controls.
+Under this proposal the agent can read the installation owner's provider sign-in.
+“CLI-only” describes delivery at turn start.
+Tools the unmodified CLI starts run as the same user and may read its environment, process memory or files.
+Even with restricted networking a tool could copy a token into a commit, a message or provider traffic and someone could reuse it until revocation.
+Keep placement disabled pending a real subscription start and resume in #662.
+
+Admit only factory-initiated work with trusted code, prompts, dependencies and inputs.
+Reject outside triggers and untrusted contributions.
+Factory control of dispatch still leaves public repository content under outside influence.
+[OpenAI's CI/CD authentication guide](https://learn.chatgpt.com/docs/auth/ci-cd-auth), read 2026-12-29, says “Do not use this workflow for public or open-source repositories.”
+That restriction covers the repository even when the factory controls every trigger.
+Private repository support is not built yet.
+Keep Codex on the installation with its usual login and advertise only Claude on container hosts.
+
+Deny outbound traffic except to the session relay and that CLI's approved provider endpoints.
+A proxy adding authorization outside the guest would keep tokens out of reach.
+[Anthropic's terms for developers](https://code.claude.com/docs/en/legal-and-compliance) restrict intermediating subscription credentials, and [Codex documents CLI-managed refresh](https://developers.openai.com/codex/auth/ci-cd-auth) separately from external integrations.
+Neither documents permission and CLI support for a proxy injecting the owner's subscription, so leave authentication to the CLI.
+
+- Keep the owner's [`claude setup-token`](https://code.claude.com/docs/en/env-vars) result in the host secret store and supply `CLAUDE_CODE_OAUTH_TOKEN` only to Claude at turn start.
+- If private Codex support is built later, lease each independent sign-in to one session across restarts.
+  Stage credentials in memory, validate the account and refresh format and atomically replace the private host copy before releasing the lease.
+- Destroy temporary credentials at turn end and on crash recovery.
+  Keep them out of arguments, logs, images, history and saved workspaces.
+  On suspected exposure stop the session, revoke access through the provider's account security controls, clear the slot and sign in again.
+- Charge turns to the same account limits as local turns.
+  Preserve the existing API proxy's turn, model and request limits.
+  Require explicit project selection for API mode and omit API key variables otherwise.
+  Refuse missing sign-ins with the corresponding setup command and never fall back to API billing.
+
+## Release verification
 
 Build a secret-free Linux image from pinned base, toolchain, CLI and relay client versions.
 Publish signed immutable digests and pin the VM bootstrap image separately.
