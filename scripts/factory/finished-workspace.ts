@@ -153,18 +153,15 @@ function prepare(work: Finished) {
     if (sha && name) tips.set(name, sha);
   }
   const main = `refs/heads/${PRODUCT.base}`;
-  const reachable = () => {
-    if (tips.get(ref) === before) return true;
+  const baseTip = () => {
     const base = tips.get(main);
     if (!base || !/^[a-f0-9]{40}$/.test(base))
       throw new Hold('cannot verify the base tip');
-    if (before === base) return true;
     // Origin may have advanced beyond the objects in this checkout. Bring
     // in its history without touching any shared tracking ref or FETCH_HEAD.
-    const ancestor = () =>
-      invoke(folder, ['merge-base', '--is-ancestor', before, base]).code;
-    let code = ancestor();
-    if (code === 128) {
+    const present = () =>
+      invoke(folder, ['cat-file', '-e', base + '^{commit}']).code === 0;
+    if (!present()) {
       git(
         'fetch',
         '--no-write-fetch-head',
@@ -174,8 +171,17 @@ function prepare(work: Finished) {
         'origin',
         main,
       );
-      code = ancestor();
+      if (!present()) throw new Hold('cannot verify the base tip');
     }
+    return base;
+  };
+  const reachable = () => {
+    if (tips.get(ref) === before) return true;
+    const base = baseTip();
+    if (before === base) return true;
+    const ancestor = () =>
+      invoke(folder, ['merge-base', '--is-ancestor', before, base]).code;
+    const code = ancestor();
     if (code !== 0 && code !== 1)
       throw new Hold('cannot establish base ancestry');
     return code === 0;
@@ -214,14 +220,14 @@ function prepare(work: Finished) {
     expected = saved;
     if (git('symbolic-ref', '--short', 'HEAD').trim() !== branch)
       throw new Hold('branch changed');
-    const exclude = [main, ref].flatMap((key) => {
-      const tip = tips.get(key);
-      return tip &&
-        /^[a-f0-9]{40}$/.test(tip) &&
-        invoke(folder, ['cat-file', '-e', tip]).code === 0
-        ? [tip]
-        : [];
-    });
+    const exclude = [baseTip()];
+    const published = tips.get(ref);
+    if (
+      published &&
+      /^[a-f0-9]{40}$/.test(published) &&
+      invoke(folder, ['cat-file', '-e', published + '^{commit}']).code === 0
+    )
+      exclude.push(published);
     if (checkRange(exclude, saved, folder).length)
       throw new Hold('commit identity refused');
     git('push', '--no-verify', '--no-follow-tags', 'origin', `${saved}:${ref}`);

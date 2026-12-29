@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import * as project from '../project.ts';
+import { readdirSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -85,7 +86,7 @@ function makeGitRepo() {
     const mapped = args.map((arg) => (arg === REMOTE ? bare : arg));
     return realRunner('git', mapped, {
       ...options,
-      env: { ...GIT_ENV, ...options?.env },
+      env: options?.env,
     });
   };
 
@@ -383,6 +384,29 @@ function ghHarness(options: {
 }
 
 describe('pushRevert on real git history', () => {
+  test('rejects a conflicting revert identity before publication and removes the checkout', () => {
+    const repo = makeGitRepo();
+    repo.commit({ base: 'ok' }, 'base');
+    const sha = repo.commit({ bad: 'broken' }, 'bad');
+    const branch = 'frontend-a/revert-main-' + sha;
+    const run: Runner = (cmd, args, options) => {
+      expect(options?.env?.PATH).toBe(process.env.PATH);
+      expect(options?.env?.HOME).toBe(process.env.HOME);
+      expect(options?.env?.GIT_TERMINAL_PROMPT).toBe('0');
+      expect(args).not.toContain('push');
+      return repo.gitRunner(cmd, args, {
+        ...options,
+        env: { ...options?.env, GIT_AUTHOR_EMAIL: 'private@example.test' },
+      });
+    };
+    expect(() => pushRevert(run, repo.scratch, sha, branch)).toThrow(
+      /^revert commit identity refused$/,
+    );
+    expect(repo.runGit(repo.bare, 'branch', '--list', branch)).toBe('');
+    expect(
+      readdirSync(repo.scratch).filter((x) => x.startsWith('main-revert-')),
+    ).toEqual([]);
+  });
   test('reverts an earlier squash landing cleanly on top of newer main commits and verifies existing branch', () => {
     const repo = makeGitRepo();
     repo.commit({ 'src/base.txt': 'base\n' }, 'Initial commit');
@@ -402,15 +426,52 @@ describe('pushRevert on real git history', () => {
     ).toBeNull();
 
     // Safety-net mode reverts culprit on top of newer main while keeping later commits.
-    const first = pushRevert(repo.gitRunner, repo.scratch, culprit, branch, {
-      requireHead: false,
-    });
+    const globalConfig = join(repo.root, 'global');
+    writeFileSync(
+      globalConfig,
+      '[user]\n name = Private\n email = private@example.test\n[core]\n hooksPath = ' +
+        repo.root +
+        '\n',
+    );
+    const marker = join(repo.root, 'ran');
+    for (const hook of ['pre-commit', 'prepare-commit-msg', 'pre-push'])
+      writeFileSync(
+        join(repo.root, hook),
+        '#!/bin/sh\ntouch "' + marker + '"\n',
+        { mode: 0o755 },
+      );
+    const identity = vi
+      .spyOn(project, 'COMMIT_IDENTITY', 'get')
+      .mockReturnValue({
+        name: 'Release Bot',
+        email: 'release@users.noreply.github.com',
+      });
+    vi.stubEnv('GIT_CONFIG_GLOBAL', globalConfig);
+    const first = (() => {
+      try {
+        return pushRevert(repo.gitRunner, repo.scratch, culprit, branch, {
+          requireHead: false,
+        });
+      } finally {
+        identity.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    })();
+    expect(existsSync(marker)).toBe(false);
     expect(first).not.toBeNull();
     expect(
       repo
-        .runGit(repo.bare, 'show', '-s', '--format=%ae %ce', first!.head)
+        .runGit(
+          repo.bare,
+          'show',
+          '-s',
+          '--format=%an %ae %cn %ce',
+          first!.head,
+        )
         .trim(),
-    ).toBe('factory@users.noreply.github.com factory@users.noreply.github.com');
+    ).toBe(
+      'Release Bot release@users.noreply.github.com Release Bot release@users.noreply.github.com',
+    );
     expect(first!.paths).toEqual(['src/culprit.ts']);
     expect(repo.showFiles(`refs/heads/${branch}`)).toEqual([
       'src/base.txt',

@@ -1,3 +1,4 @@
+import { gitEnvironment } from './project-bootstrap.ts';
 import { checkRange } from '../ci/check-commit-identities.ts';
 import { commitEnvironment } from './commit-identity.ts';
 // Build the inverse of one squash landing in a disposable checkout.
@@ -45,13 +46,17 @@ export function pushRevert(
   });
   if ('refused' in checked) throw new Error(checked.refused);
   const checkout = mkdtempSync(join(checked.root, 'main-revert-'));
-  const jobEnv = commitEnvironment(
-    COMMIT_IDENTITY ?? {
-      name: 'Factory Branch Updater',
-      email: 'factory@users.noreply.github.com',
-    },
-    '/dev/null',
-  );
+  const jobEnv = {
+    ...gitEnvironment(),
+    GIT_TERMINAL_PROMPT: '0',
+    ...commitEnvironment(
+      COMMIT_IDENTITY ?? {
+        name: 'Factory Branch Updater',
+        email: 'factory@users.noreply.github.com',
+      },
+      '/dev/null',
+    ),
+  };
   const runGit = (...args: string[]) =>
     run(
       'git',
@@ -147,7 +152,7 @@ export function pushRevert(
     const head = git('rev-parse', 'HEAD').trim();
     if (checkRange([baseHead], head, checkout).length)
       throw new Error('revert commit identity refused');
-    git('push', '--quiet', REMOTE, `${head}:${ref}`);
+    git('push', '--no-verify', '--quiet', REMOTE, `${head}:${ref}`);
     return { head, paths };
   } finally {
     rmSync(checkout, { recursive: true, force: true });
