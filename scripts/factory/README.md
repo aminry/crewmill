@@ -870,6 +870,8 @@ The pass reads no GitHub of its own: it uses the collected state and the review 
 Its clocks and receipts are in `seat-handoff.json` in the factory home; an invalid entry in it is dropped, not the whole file.
 
 An open question or permission prompt keeps its session and slot even after the turn ends.
+The lead keeps its own dialogs through daily restarts and usage limit swaps.
+After a day, `crewmill status` names the lead session and shows how many minutes the dialog has been open since first observed.
 Each active recycle pass reads the pending list once and sends each new request from a roster seat or a recorded review session to the lead.
 The lead answers with `crewmill send <role>@<session-id> "<answer>"`, which checks the exact roster seat or active review before sending and refuses a replacement.
 After delivery, recycle records the request ID in the private `pending-requests.json` and denies the dialog with an instruction to wait for the message.

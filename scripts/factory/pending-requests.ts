@@ -57,7 +57,7 @@ function previous(root: string): Snapshot {
         !UUID.test(row.session) ||
         pair[0] !== row.session ||
         typeof row.role !== 'string' ||
-        !Object.hasOwn(KEY, row.role) ||
+        (row.role !== 'lead' && !Object.hasOwn(KEY, row.role)) ||
         typeof row.work !== 'string' ||
         !row.work ||
         !Number.isSafeInteger(row.since) ||
@@ -76,10 +76,19 @@ function previous(root: string): Snapshot {
 
 export function waitingLines(root: string, now: Date) {
   try {
-    return Object.values(previous(root)).map(
-      (row) =>
-        `${row.role} (${row.session}) ${row.work} waiting for an answer for ${Math.max(0, Math.floor((now.getTime() - row.since) / 60000))}m`,
-    );
+    return Object.values(previous(root)).flatMap((row) => {
+      const minutes = Math.max(
+        0,
+        Math.floor((now.getTime() - row.since) / 60000),
+      );
+      if (row.role === 'lead')
+        return minutes >= 1440
+          ? [`lead (${row.session}) open dialog for ${minutes}m`]
+          : [];
+      return [
+        `${row.role} (${row.session}) ${row.work} waiting for an answer for ${minutes}m`,
+      ];
+    });
   } catch {
     return ['Waiting sessions unknown'];
   }
@@ -194,13 +203,26 @@ export function forwardRequests(
   owned: ReturnType<typeof ownedRequests>,
   now: Date,
   out: (line: string) => void,
+  leadDialogs: PendingRequest[] = [],
 ) {
   const before = previous(paths.root);
-  if (!owned.length && !Object.keys(before).length) return;
+  if (!leadDialogs.length && !owned.length && !Object.keys(before).length)
+    return;
   // Only the session and request identifiers, first observation and route
   // survive between passes. Never persist the permission content.
   const next: Snapshot = {};
   const save = () => writePrivate(file(paths.root), JSON.stringify(next));
+  // Track the lead for status only. Only forwarded requests enter pending.
+  for (const request of leadDialogs) {
+    const key = JSON.stringify([request.agentId, request.id]);
+    next[key] = before[key] ?? {
+      session: request.agentId,
+      role: 'lead',
+      work: 'open dialog',
+      since: now.getTime(),
+      delivered: false,
+    };
+  }
   const pending = new Map<string, PendingRequest>();
   for (const { request, role, work } of owned) {
     const key = JSON.stringify([request.agentId, request.id]);
