@@ -46,16 +46,14 @@ export function pushRevert(
   });
   if ('refused' in checked) throw new Error(checked.refused);
   const checkout = mkdtempSync(join(checked.root, 'main-revert-'));
+  const identity = COMMIT_IDENTITY ?? {
+    name: 'Factory Branch Updater',
+    email: 'factory@users.noreply.github.com',
+  };
   const jobEnv = {
     ...gitEnvironment(),
     GIT_TERMINAL_PROMPT: '0',
-    ...commitEnvironment(
-      COMMIT_IDENTITY ?? {
-        name: 'Factory Branch Updater',
-        email: 'factory@users.noreply.github.com',
-      },
-      '/dev/null',
-    ),
+    ...commitEnvironment(identity, '/dev/null'),
   };
   const runGit = (...args: string[]) =>
     run(
@@ -71,6 +69,11 @@ export function pushRevert(
         'commit.gpgSign=false',
         '-c',
         'push.followTags=false',
+        // Argument-only runners also need the job identity.
+        '-c',
+        'user.name=' + identity.name,
+        '-c',
+        'user.email=' + identity.email,
         ...args,
       ],
       { env: jobEnv },
