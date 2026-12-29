@@ -509,6 +509,111 @@ test('a refresh prunes an old name before creating a nested branch in either dir
   }
 });
 
+test('relay rejects private identities even with local hooks bypassed', async () => {
+  const { remote, upstream, local, git, token, t, checkout } =
+    await pushingFixture(20000);
+  const bare = join(t.home, 'relay/b1/factory.git');
+  const absent = (id: string) => {
+    for (const repo of [bare, upstream])
+      expect(() => local(repo, 'cat-file', '-e', id)).toThrow();
+  };
+  const bad = 'private@example.org';
+  const good = 'builder@users.noreply.github.com';
+  const commit = (email: string, author: string) => {
+    local(
+      remote,
+      '-c',
+      'user.name=Builder',
+      '-c',
+      'user.email=' + email,
+      'commit',
+      '--allow-empty',
+      '--author=Builder <' + author + '>',
+      '-m',
+      'work',
+    );
+    return local(remote, 'rev-parse', 'HEAD');
+  };
+  const push = (...args: string[]) =>
+    git(
+      token,
+      '-C',
+      remote,
+      'push',
+      '--no-verify',
+      ...args,
+      'origin',
+      'HEAD:refs/heads/topic',
+    );
+  for (const field of ['author', 'committer']) {
+    const sha = field === 'author' ? commit(good, bad) : commit(bad, good);
+    const tip = commit(good, good);
+    const error = await push().then(
+      () => '',
+      (e) => String(e.stderr),
+    );
+    expect(error).toContain(sha + ': ' + field);
+    expect(error).toContain('--reset-author');
+    expect(error).not.toContain(bad);
+    for (const id of [sha, tip]) absent(id);
+    local(remote, 'reset', '--hard', 'HEAD~2');
+  }
+  const base = local(remote, 'rev-parse', 'HEAD');
+  local(remote, 'config', 'user.name', 'Builder');
+  local(remote, 'config', 'user.email', good);
+  local(remote, 'tag', '-a', 'probe', '-m', 'probe');
+  const tag = local(remote, 'rev-parse', 'refs/tags/probe');
+  await expect(
+    git(
+      token,
+      '-C',
+      remote,
+      'push',
+      '--no-verify',
+      'origin',
+      'refs/tags/probe:refs/heads/topic',
+    ),
+  ).rejects.toThrow('push a commit');
+  absent(tag);
+
+  const topic = commit(good, good);
+  local(bare, 'update-ref', '-d', 'refs/heads/main');
+  await expect(push()).rejects.toThrow('cannot read commit identities');
+  absent(topic);
+  local(bare, 'fetch', 'origin', 'main:refs/heads/main');
+  await push();
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(topic);
+
+  local(
+    checkout,
+    '-c',
+    'user.name=Legacy',
+    '-c',
+    'user.email=' + bad,
+    'commit',
+    '--allow-empty',
+    '-m',
+    'legacy',
+  );
+  local(checkout, 'push', 'origin', 'HEAD:refs/heads/main');
+  utimesSync(join(bare, 'last-fetch'), new Date(0), new Date(0));
+  await git(token, '-C', remote, 'fetch', 'origin');
+  expect(local(remote, 'rev-parse', 'origin/main')).toBe(
+    local(upstream, 'rev-parse', 'main'),
+  );
+  local(remote, 'merge', '--no-ff', '-m', 'merge', 'origin/main');
+  await push();
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
+  local(remote, 'reset', '--hard', base);
+  local(remote, 'commit', '--allow-empty', '-m', 'rewritten');
+  await push('--force');
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
+});
+
 async function pushingFixture(deadline: number) {
   const setup = await gitFixture(deadline);
   const { t, git, remote } = setup;
@@ -522,7 +627,7 @@ async function pushingFixture(deadline: number) {
   await git(token, 'clone', 'crewmill::factory', remote);
   const push = () =>
     git(token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic');
-  return { ...setup, id, push };
+  return { ...setup, id, push, token };
 }
 
 test('drain lets a quiet upstream receive finish after slow client tests', async () => {
@@ -683,7 +788,7 @@ test('the product can prune a parent after a relay refresh without breaking pack
       '-c',
       'user.name=Builder',
       '-c',
-      'user.email=builder@example.org',
+      'user.email=builder@users.noreply.github.com',
       'commit-tree',
       'HEAD^{tree}',
       '-p',
@@ -930,7 +1035,7 @@ test('real git clients clone, fetch pull heads and push through the host socket 
     '-c',
     'user.name=Builder',
     '-c',
-    'user.email=builder@example.org',
+    'user.email=builder@users.noreply.github.com',
     'commit',
     '--allow-empty',
     '-m',
@@ -1046,7 +1151,7 @@ test('real git clients clone, fetch pull heads and push through the host socket 
     '-c',
     'user.name=Builder',
     '-c',
-    'user.email=builder@example.org',
+    'user.email=builder@users.noreply.github.com',
     'commit',
     '--allow-empty',
     '-m',
