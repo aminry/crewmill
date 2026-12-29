@@ -42,7 +42,32 @@ function previous(root: string): Snapshot {
     const rows: unknown = JSON.parse(readFileSync(file(root), 'utf8'));
     if (!rows || typeof rows !== 'object' || Array.isArray(rows))
       throw new Error('Invalid waiting sessions');
-    return rows as Snapshot;
+    const snapshot: Snapshot = {};
+    for (const [key, row] of Object.entries(rows)) {
+      const pair: unknown = JSON.parse(key);
+      if (
+        !Array.isArray(pair) ||
+        pair.length !== 2 ||
+        typeof pair[1] !== 'string' ||
+        !pair[1] ||
+        !row ||
+        typeof row !== 'object' ||
+        Array.isArray(row) ||
+        typeof row.session !== 'string' ||
+        !UUID.test(row.session) ||
+        pair[0] !== row.session ||
+        typeof row.role !== 'string' ||
+        !Object.hasOwn(KEY, row.role) ||
+        typeof row.work !== 'string' ||
+        !row.work ||
+        !Number.isSafeInteger(row.since) ||
+        row.since < 0 ||
+        typeof row.delivered !== 'boolean'
+      )
+        throw new Error('Invalid waiting session');
+      snapshot[key] = row;
+    }
+    return snapshot;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
     throw error;
@@ -100,31 +125,22 @@ function notice(row: Waiting, request: PendingRequest) {
   ].join('\n');
 }
 
-/** Called under the recycle lock. Persist delivery before attempting denial. */
-export function forwardRequests(
+/** Only current seat owners and live review occupants can hold a slot. */
+export function ownedRequests(
   paths: Paths,
-  runtime: AgentRuntime,
-  run: Runner,
   roster: Roster,
   state: FactoryState,
   listed: RuntimeSession[],
   requests: PendingRequest[],
   now: Date,
-  out: (line: string) => void,
 ) {
-  const before = previous(paths.root);
-  if (!requests.length && !Object.keys(before).length) return;
-  // Only the session and request identifiers, first observation and route
-  // survive between passes. Never persist the permission content.
-  const next: Snapshot = {};
-  const save = () => writePrivate(file(paths.root), JSON.stringify(next));
   const agents = new Map(listed.map((agent) => [agent.id, agent]));
   const reviews = requests.some(
     (req) => agents.get(req.agentId)?.labels?.[REVIEW_LABEL],
   )
     ? readReviews(paths)
     : [];
-  const pending = new Map<string, PendingRequest>();
+  const owned: { request: PendingRequest; role: string; work: string }[] = [];
   for (const request of requests) {
     const agent = agents.get(request.agentId);
     const role = agent?.labels?.role;
@@ -146,7 +162,7 @@ export function forwardRequests(
         (row) =>
           row.id === reviewId &&
           !row.archivedAt &&
-          (row.agent === agent.id ||
+          ((row.status === 'active' && row.agent === agent.id) ||
             (!row.agent && row.status === 'starting')) &&
           !!row.workspace &&
           row.workspace === agent.workspaceId &&
@@ -163,9 +179,33 @@ export function forwardRequests(
       const { issue } = taskOf(state, role, agent, now);
       work = issue ? 'issue #' + issue : 'standing seat';
     }
-    const key = JSON.stringify([agent.id, request.id]);
+    owned.push({ request, role, work });
+  }
+  return owned;
+}
+
+/** Called under the recycle lock. Persist delivery before attempting denial. */
+export function forwardRequests(
+  paths: Paths,
+  runtime: AgentRuntime,
+  run: Runner,
+  roster: Roster,
+  listed: RuntimeSession[],
+  owned: ReturnType<typeof ownedRequests>,
+  now: Date,
+  out: (line: string) => void,
+) {
+  const before = previous(paths.root);
+  if (!owned.length && !Object.keys(before).length) return;
+  // Only the session and request identifiers, first observation and route
+  // survive between passes. Never persist the permission content.
+  const next: Snapshot = {};
+  const save = () => writePrivate(file(paths.root), JSON.stringify(next));
+  const pending = new Map<string, PendingRequest>();
+  for (const { request, role, work } of owned) {
+    const key = JSON.stringify([request.agentId, request.id]);
     next[key] = before[key] ?? {
-      session: agent.id,
+      session: request.agentId,
       role,
       work,
       since: now.getTime(),

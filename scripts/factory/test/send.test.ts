@@ -108,7 +108,7 @@ function setup(
   return { calls, out, send };
 }
 
-function setupSendCli() {
+function setupSendCli(closed = false) {
   const home = testTempDir('shop-send-home-');
   const cwd = testTempDir('shop-send-cwd-');
   const calls = join(home, 'paseo-calls');
@@ -136,7 +136,7 @@ case "$1" in
     session(ID.g5, ROLE_LABEL.qualityReviewer),
     session(ID.g6, 'security'),
     {
-      ...session(ID.platform, 'platform', 'running'),
+      ...session(ID.platform, 'platform', closed ? 'closed' : 'running'),
       lastUserMessageAt: '2026-01-01T00:00:00Z',
     },
   ])}' ;;
@@ -202,6 +202,8 @@ test('a gate reply goes to the specific active review session outside the roster
   expect(delivered.status, delivered.stderr).toBe(0);
   expect(readFileSync(args, 'utf8')).toContain(ID.g5);
   expect(invoke('send', ['g5', 'A normal review request']).status).toBe(2);
+  expect(invoke('send', ['g6@' + ID.g5, 'another gate']).status).toBe(1);
+  expect(readFileSync(args, 'utf8')).not.toContain('another gate');
   save({ ...review, status: 'finished' });
   expect(invoke('send', answer).status).toBe(1);
 });
@@ -209,6 +211,11 @@ test('a gate reply goes to the specific active review session outside the roster
 test('the lead can pin a reply to the original session, but a replacement never gets it', () => {
   const { invoke, args } = setupSendCli();
   const reply = ['platform@' + ID.platform, 'the first choice'];
+  expect(invoke('send', ['lead@' + ID.lead, 'not a worker']).status).toBe(1);
+  expect(invoke('send', ['--interrupt', ...reply]).status).toBe(2);
+  const unloaded = setupSendCli(true);
+  expect(unloaded.invoke('send', reply).status).toBe(1);
+  expect(readFileSync(unloaded.calls, 'utf8')).not.toContain('send');
   expect(invoke('send', reply).status).toBe(0);
   expect(readFileSync(args, 'utf8')).toContain(ID.platform);
   expect(invoke('send', ['platform@' + ID.g6, 'wrong seat']).status).toBe(1);

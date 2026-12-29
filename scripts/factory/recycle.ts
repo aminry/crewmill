@@ -167,7 +167,7 @@ import {
 } from './runtime/index.ts';
 import { canonicalPath, fullPath, underRoots } from './session-listing.ts';
 import { LockBusyError, withLock, type LockOptions } from './lock.ts';
-import { forwardRequests } from './pending-requests.ts';
+import { forwardRequests, ownedRequests } from './pending-requests.ts';
 import { readRoster, type Roster } from './product.ts';
 import { assignRoster, KEY, modelText, ROW } from './roster.ts';
 import { latestLeadHandoff, rememberLeadHandoff } from './desk-issues.ts';
@@ -2553,10 +2553,6 @@ function settlePendingArchives(
     }
   };
   for (const one of list) {
-    if (one.kind === 'session' && deps.waiting?.has(one.id)) {
-      left.push({ ...one, at: now.toISOString() });
-      continue;
-    }
     if (one.owed && stopped.has(one.owed.role)) {
       // Untouched, with no age cap: the 30 minutes start again once the seat runs.
       const reason = `${one.what} is not archived yet: its seat is stopped; the next pass checks it again${owedText(one.owed)}`;
@@ -8179,7 +8175,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     deps.out('DOUBT: pending requests unreadable. Skipping recycle.');
     return 'refused';
   }
-  deps.waiting = new Set(requests.map((row) => row.agentId));
+  const dialogs = new Set(requests.map((row) => row.agentId));
   // Settle an earlier archive before judging the listing. Its owed steps
   // can finish a half-done replacement that still names the old session.
   const pendingArchives = readPendingArchives(deps);
@@ -8193,19 +8189,35 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     return 'refused';
   }
   const { roster, unread } = found;
-  if (deps.mode === 'on' && !deps.retryBuilders)
-    forwardRequests(
+  found.listed = found.listed.filter((agent) => !settled.has(agent.id));
+  try {
+    const now = deps.now();
+    const owned = ownedRequests(
       deps.paths,
-      runtimeOf(deps),
-      deps.run,
       roster,
       state,
       found.listed,
       requests,
-      deps.now(),
-      deps.out,
+      now,
     );
-  found.listed = found.listed.filter((agent) => !settled.has(agent.id));
+    deps.waiting = new Set(owned.map(({ request }) => request.agentId));
+    if (deps.mode === 'on' && !deps.retryBuilders)
+      forwardRequests(
+        deps.paths,
+        runtimeOf(deps),
+        deps.run,
+        roster,
+        found.listed,
+        owned,
+        now,
+        deps.out,
+      );
+  } catch {
+    deps.out(
+      'DOUBT: pending request state could not be reconciled. Skipping recycle.',
+    );
+    return 'refused';
+  }
   const eligible = found.listed.filter((agent) => {
     if (agent.labels?.[REVIEW_LABEL]) return false;
     const role = agent.labels?.role ?? '';
@@ -8213,18 +8225,11 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     deps.out(`REFUSED: ${role}: retired roles cannot be recycled`);
     return false;
   });
-  // Keep waiting sessions in capacity and slot counts, even if the
-  // provider already reported the turn as idle or closed.
-  const safeToSweep = eligible.filter((one) => !deps.waiting?.has(one.id));
   const swept = deps.retryBuilders
     ? new Set<string>()
-    : sweepReplaced(deps, safeToSweep, roster);
+    : sweepReplaced(deps, eligible, roster);
   if (!deps.retryBuilders)
-    noteDuplicates(
-      deps,
-      state,
-      sweepDuplicates(deps, safeToSweep, roster, swept),
-    );
+    noteDuplicates(deps, state, sweepDuplicates(deps, eligible, roster, swept));
   // A session a refused launch made late is not a seat of its own yet: the
   // seat it was launched for takes it as its replacement (startSession), so
   // that seat's claim and pull request move to it as in any recycle.
@@ -8356,6 +8361,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   try {
     tickReviews({
       ...deps,
+      waiting: dialogs,
       mode: deps.mode,
       routes,
       accounts,

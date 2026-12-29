@@ -928,8 +928,7 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
         if (
           !isRecord(row) ||
           typeof row.agentId !== 'string' ||
-          !row.agentId ||
-          row.agentId.startsWith('-') ||
+          !PASEO_SESSION_ID.test(row.agentId) ||
           typeof row.id !== 'string' ||
           !row.id ||
           row.id.startsWith('-') ||
@@ -953,15 +952,22 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
     requestDetails(requests) {
       const ids = [...new Set(requests.map((row) => row.agentId))];
       if (!ids.length) return;
+      for (const id of ids) requireValue(id, 'session id', PASEO_SESSION_ID);
       const script = fileURLToPath(
         new URL('./permission-details.ts', import.meta.url),
       );
       const result = run(
         process.execPath,
-        ['--experimental-strip-types', script, ...ids],
+        [
+          '--disable-warning=ExperimentalWarning',
+          '--experimental-strip-types',
+          script,
+          ...ids,
+        ],
         { timeoutMs: 5000 },
       );
-      if (result.code !== 0 || result.signal) return;
+      if (result.code !== 0 || result.signal)
+        throw new RuntimeError('Permission details unavailable');
       for (const line of result.stdout.trim().split('\n')) {
         if (!line) continue;
         const row: unknown = JSON.parse(line);
@@ -980,12 +986,7 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
     },
 
     denyRequest(agent, request, reason) {
-      if (
-        !agent ||
-        !request ||
-        agent.startsWith('-') ||
-        request.startsWith('-')
-      )
+      if (!PASEO_SESSION_ID.test(agent) || !request || request.startsWith('-'))
         throw new RuntimeError('Invalid request identity');
       const args = [
         'permit',

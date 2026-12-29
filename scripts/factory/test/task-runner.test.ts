@@ -6042,6 +6042,47 @@ describe('the task runner archives a finished session', () => {
     expect(candidates(live, 'backend-a', new Date(NOW))).toEqual([]);
   });
 
+  test('a pending permission keeps a finished builder in its slot even past the hard stop', () => {
+    const t = setup({
+      rows: { 'backend-a': OLD },
+      active: { [OLD]: 120 * 60 * 60 * 1000 },
+      events: [
+        {
+          subject: 'issue:4099',
+          state: 'closed',
+          fields: { task_role: 'backend', claimed_by: OLD_WRITER },
+        },
+        ready(4100),
+      ],
+      sessions: [idle()],
+      cooldowns: only,
+    });
+    const runtime = createPaseoRuntime(t.deps.run);
+    const send = vi.fn<typeof runtime.send>(() => ({
+      delivered: false,
+      error: 'lead unavailable',
+    }));
+    t.deps.runtime = {
+      ...runtime,
+      send,
+      pendingRequests: () => [
+        { agentId: OLD, id: 'ask-1', name: 'Bash', description: '-' },
+      ],
+    };
+    appendLines(t.deps.paths, t.lines);
+    recycle(t.deps, t.state);
+    recycle(t.deps, current(t.deps.paths));
+    expect(archives(t.calls)).toEqual([]);
+    expect(runs(t.calls)).toEqual([]);
+    expect(send.mock.calls.some(([id]) => id === OLD)).toBe(false);
+    expect(
+      send.mock.calls.some(([, text]) => text.includes('issue #4099')),
+    ).toBe(true);
+    expect(
+      readFileSync(join(t.deps.paths.root, 'roster.md'), 'utf8'),
+    ).toContain(OLD);
+  });
+
   test('its claimed issue is closed: the session and its workspace are archived', () => {
     const t = setup({
       events: [
@@ -15593,6 +15634,34 @@ describe('a seat starts its next task while its pull request waits (issue 4838)'
     );
     expect(archives(t.calls)).toEqual([]);
     expect(text(t.out)).toContain('(second session: #77 is running checks)');
+  });
+
+  test('a builder with a prompt is busy despite its green-light wait for checks, so no second seat opens', () => {
+    const t = waitingSeat();
+    const runtime = createPaseoRuntime(t.deps.run);
+    let open = true;
+    t.deps.runtime = {
+      ...runtime,
+      send: () => ({ delivered: false, error: 'offline' }),
+      pendingRequests: () =>
+        open
+          ? [{ agentId: OLD, id: 'ask-1', name: 'Bash', description: '-' }]
+          : [],
+    };
+    recycle(t.deps, t.state);
+    recycle(t.deps, t.state);
+    expect(started(t)).toEqual([]);
+    expect(archives(t.calls)).toEqual([]);
+    expect(text(t.out)).not.toContain('second session: #77');
+    open = false;
+    recycle(t.deps, t.state);
+    expect(started(t)).toEqual([]);
+    expect(text(t.out)).toContain(
+      "waiting: backend-a-2: its seat's other session only waits",
+    );
+    t.deps.now = () => new Date(Date.parse(NOW) + 10 * 60000);
+    recycle(t.deps, t.state);
+    expect(started(t)).toEqual([['role=backend-a-2']]);
   });
 
   test('only once two ticks see the first session waiting', () => {

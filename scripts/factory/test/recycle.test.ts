@@ -54,7 +54,7 @@ import {
   type PaseoAgent,
 } from '../recycle.ts';
 import { sendBehavior } from '../send.ts';
-import { paseoRunArgs } from '../runtime/paseo.ts';
+import { createPaseoRuntime, paseoRunArgs } from '../runtime/paseo.ts';
 import { runtimeFor } from '../runtime/index.ts';
 import { RuntimeError } from '../runtime/runtime.ts';
 import { isBuilderRole } from '../builders.ts';
@@ -669,9 +669,9 @@ describe('pending dialogs', () => {
         }
         if (
           cmd === process.execPath &&
-          args[1]?.endsWith('permission-details.ts')
+          args[2]?.endsWith('permission-details.ts')
         ) {
-          expect(args.slice(2)).toEqual([OLD]);
+          expect(args.slice(3)).toEqual([OLD]);
           return ok(
             JSON.stringify({
               agentId: OLD,
@@ -758,7 +758,7 @@ describe('pending dialogs', () => {
     t.deps.run = (cmd, args, opts) => {
       if (
         cmd === process.execPath &&
-        args[1]?.endsWith('permission-details.ts')
+        args[2]?.endsWith('permission-details.ts')
       )
         return { code: 1, stdout: '', stderr: 'offline' };
       if (cmd === 'paseo' && args[0] === 'permit')
@@ -780,7 +780,134 @@ describe('pending dialogs', () => {
     expect(notices[0]).toContain('> First line\n> Second line');
     expect(notices[0]!.length).toBeLessThan(4500);
     expect(notices[1]).toContain('[redacted]');
+    expect(t.out.join(' ')).toContain('summaries');
     expect(notices.join('')).not.toContain('exampleexample');
+  });
+
+  test('a failed denial carries its receipt into a fresh pass and only retries the denial', () => {
+    const t = setup();
+    const run = t.deps.run;
+    let deliveries = 0;
+    const receipts: unknown[] = [];
+    const closes: string[][] = [];
+    const row = {
+      agentId: OLD,
+      id: 'permission-a',
+      name: 'Bash',
+      description: '-',
+    };
+    t.deps.run = (cmd, args, opts) => {
+      if (cmd === process.execPath)
+        return ok(
+          JSON.stringify({
+            agentId: OLD,
+            requests: [
+              {
+                id: row.id,
+                kind: 'tool',
+                input: { token: 'exampleexample', command: 'touch neutral' },
+              },
+            ],
+          }),
+        );
+      if (cmd === 'paseo' && args[0] === 'permit') {
+        if (args[1] === 'ls') return ok(JSON.stringify([row]));
+        closes.push(args);
+        // A worker restart here must see the success even if the first denial never returns.
+        receipts.push(
+          Object.values(
+            JSON.parse(
+              readFileSync(join(t.paths.root, 'pending-requests.json'), 'utf8'),
+            ),
+          ),
+        );
+        if (closes.length === 1)
+          return { code: 1, stdout: '', stderr: 'network down' };
+        return ok('[]');
+      }
+      if (cmd === 'paseo' && args[0] === 'send' && args[2]?.includes(OLD)) {
+        expect(args[2]).toContain('[redacted]');
+        expect(args[2]).not.toContain('exampleexample');
+        deliveries++;
+        return ok('');
+      }
+      return run(cmd, args, opts);
+    };
+    recycle(t.deps, t.state);
+    expect(t.out.join(' ')).toContain('Will retry if still pending');
+    const restarted = { ...t.deps, runtime: createPaseoRuntime(t.deps.run) };
+    recycle(restarted, current(t.paths));
+    expect(receipts).toMatchObject([
+      [{ delivered: true, session: OLD }],
+      [{ delivered: true, session: OLD }],
+    ]);
+    expect(closes).toHaveLength(2);
+    expect(closes[1]).toEqual(closes[0]);
+    expect(closes[0]!.slice(0, 4)).toEqual(['permit', 'deny', OLD, row.id]);
+    expect(deliveries).toBe(1);
+  });
+
+  test.each([
+    '{',
+    JSON.stringify({ bad: { delivered: 'yes' } }),
+    JSON.stringify({
+      [JSON.stringify([OLD, 'req-1'])]: {
+        session: NEW,
+        role: 'reviewer',
+        work: 'standing seat',
+        since: 0,
+        delivered: true,
+      },
+    }),
+  ])(
+    'a broken ledger never redirects a denial or replays a delivery (%#)',
+    (bad) => {
+      const t = setup();
+      writeFileSync(join(t.paths.root, 'pending-requests.json'), bad);
+      const runtime = createPaseoRuntime(t.deps.run);
+      const send = vi.fn<typeof runtime.send>();
+      const denyRequest = vi.fn<typeof runtime.denyRequest>();
+      t.deps.runtime = {
+        ...runtime,
+        send,
+        denyRequest,
+        pendingRequests: () => [
+          { agentId: OLD, id: 'req-1', name: 'Bash', description: '-' },
+        ],
+      };
+      expect(recycle(t.deps, t.state)).toBe('refused');
+      expect(t.out.join(' ')).toContain('pending request state');
+      expect(send).not.toHaveBeenCalled();
+      expect(denyRequest).not.toHaveBeenCalled();
+      expect(mutating(t.calls)).toEqual([]);
+    },
+  );
+
+  test('an unlisted request and a child with the seat label cannot route to the lead', () => {
+    const t = setup({
+      handover: null,
+      others: [{ id: NEW, role: 'reviewer', parent: OLD }],
+    });
+    const runtime = createPaseoRuntime(t.deps.run);
+    const send = vi.fn<typeof runtime.send>();
+    const denyRequest = vi.fn<typeof runtime.denyRequest>();
+    const unknown = 'befafabc-1111-4222-8333-444444444444';
+    t.deps.runtime = {
+      ...runtime,
+      send,
+      denyRequest,
+      pendingRequests: () =>
+        [NEW, unknown].map((agentId) => ({
+          agentId,
+          id: 'prompt',
+          name: 'Bash',
+          description: '-',
+        })),
+    };
+    recycle(t.deps, t.state);
+    expect(send).not.toHaveBeenCalled();
+    expect(denyRequest).not.toHaveBeenCalled();
+    expect(waitingLines(t.paths.root, new Date(NOW))).toEqual([]);
   });
 
   test('unreadable requests keep the seat occupied', () => {
@@ -1281,6 +1408,31 @@ describe('what it refuses', () => {
         },
       ]);
       expect(statSync(pendingFile(t)).mode & 0o777).toBe(0o600);
+    });
+
+    test('a prompt on an old session cannot block its owed archive retry', () => {
+      const { t } = slow();
+      recycle(t.deps, t.state);
+      const run = t.deps.run;
+      t.deps.run = (cmd, args, opts) => {
+        if (cmd === 'paseo' && args[0] === 'permit') {
+          expect(args[1]).toBe('ls');
+          return {
+            code: 0,
+            stdout: JSON.stringify([
+              { id: 'req-1', agentId: OLD, name: 'Bash', description: '-' },
+            ]),
+            stderr: '',
+          };
+        }
+        if (cmd === 'paseo' && args[0] === 'archive' && args[1] === OLD)
+          return { code: 0, stdout: '', stderr: '' };
+        return run(cmd, args, opts);
+      };
+      nextPass(t);
+      expect(JSON.parse(readFileSync(pendingFile(t), 'utf8'))).toEqual([]);
+      expect(t.out.join(' ')).toContain('archived on its retry');
+      expect(waitingLines(t.paths.root, new Date(NOW))).toEqual([]);
     });
 
     test('an archive that lands by the next pass is logged as archived late there, with no retry', () => {
@@ -3886,6 +4038,39 @@ describe('an older session of a role that has a newer one', () => {
     recycle(t.deps, t.state);
     expect(archives(t.calls)).not.toContain(C1);
     expect(t.out.join('\n')).not.toContain(C1.slice(0, 8));
+  });
+
+  test('a duplicate with a dialog is still swept and neither it nor a child or unlisted session gets a denial', () => {
+    const t = alpha({
+      others: [
+        { id: C1, role: 'alpha-designer' },
+        { id: C2, role: 'alpha-designer' },
+        { id: C3, role: 'alpha-designer', parent: LEAD },
+      ],
+    });
+    const runtime = createPaseoRuntime(t.deps.run);
+    const denyRequest = vi.fn<typeof runtime.denyRequest>();
+    const requests = [C1, C2, C3, NEW].map((agentId) => ({
+      agentId,
+      id: 'req-1',
+      name: 'Example',
+      description: '-',
+    }));
+    t.deps.runtime = {
+      ...runtime,
+      denyRequest,
+      pendingRequests: () => requests,
+    };
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([C1]);
+    expect(denyRequest).not.toHaveBeenCalled();
+    expect(
+      t.calls.some(
+        ([, op, , body]) =>
+          op === 'send' && body?.includes('DECISION: Request from'),
+      ),
+    ).toBe(false);
+    expect(waitingLines(t.paths.root, new Date(NOW))).toEqual([]);
   });
 
   test('the order of the listing does not decide which is older', () => {

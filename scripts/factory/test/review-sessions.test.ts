@@ -118,7 +118,7 @@ import {
 } from '../review-runner.ts';
 import { sendBehavior } from '../send.ts';
 import { buildRoster } from '../roster.ts';
-import { forwardRequests } from '../pending-requests.ts';
+import { forwardRequests, ownedRequests } from '../pending-requests.ts';
 import { createPaseoRuntime } from '../runtime/paseo.ts';
 import { current, record } from '../state.ts';
 import type { CheckRequestSettings } from '../project-types.ts';
@@ -255,6 +255,7 @@ function fixture() {
     summary: '',
     broken: new Set<number>(),
     pendingAgent: '',
+    pendingDown: false,
     listingDown: false,
     inspectedAs: undefined as string | undefined,
     inspectDown: false,
@@ -490,6 +491,8 @@ function fixture() {
       }
     }
     if (cmd === 'paseo') {
+      if (args[0] === 'permit' && controls.pendingDown)
+        return { code: 1, stdout: '', stderr: 'unavailable' };
       if (args[0] === 'permit')
         return okay(
           controls.pendingAgent
@@ -2698,6 +2701,37 @@ test('a base conflict leaves a running review on its head', () => {
   expect(session(f, 'g5')).toBe(id);
 });
 
+test('a failed pending read keeps even an idle review past the deadline untouched', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  f.agents[0]!.status = 'idle';
+  f.controls.pendingDown = true;
+  const before = readReviews(f.paths);
+  f.advance(20);
+  pass();
+  f.advance(20);
+  pass();
+  expect(readReviews(f.paths)).toEqual(before);
+  expect(f.archived).toEqual([]);
+  expect(f.warnings.join(' ')).toContain('pending requests unreadable');
+});
+
+test('a finished review with a dialog retires and frees its slot', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  f.tick();
+  const agent = f.agents[0]!;
+  expect(f.verdict(agent.id, PRODUCT_REPO, 42, 'g5')).toBe(0);
+  agent.status = 'idle';
+  f.controls.pendingAgent = agent.id;
+  f.advance(20);
+  f.tick();
+  expect(f.archived).toEqual([agent.id]);
+  expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
+});
+
 test('a pending permission holds the review slot across the idle deadline', () => {
   const f = fixture();
   expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
@@ -2714,21 +2748,55 @@ test('a pending permission holds the review slot across the idle deadline', () =
       return { code: 0, stdout: '[]', stderr: '' };
     return f.run(cmd, args, opts);
   });
+  const listed = [
+    ...f.agents,
+    {
+      id: desk,
+      status: 'idle',
+      labels: { team: TASK_PROJECT.team, role: 'lead' },
+    },
+  ];
+  const roster = { lead: desk };
+  const state = current(f.paths);
+  const pending = runtime.pendingRequests();
+  const owned = ownedRequests(f.paths, roster, state, listed, pending, f.now());
+  expect(owned).toHaveLength(1);
+  for (const other of [
+    { ...agent, workspaceId: 'wks_1111111111111111' },
+    { ...agent, labels: { ...agent.labels, role: REVIEW_ROLES.g6.label } },
+    { ...agent, labels: { ...agent.labels, role: 'lead' } },
+    { ...agent, labels: { ...agent.labels, [REVIEW_LABEL]: desk } },
+    { ...agent, labels: { ...agent.labels, 'paseo.parent-agent-id': desk } },
+  ])
+    expect(
+      ownedRequests(f.paths, roster, state, [other], pending, f.now()),
+    ).toEqual([]);
+  const saved = readReviews(f.paths)[0]!;
+  expect(saved.status).toBe('active');
+  const queue = join(f.paths.root, 'review-sessions.json');
+  for (const status of ['finished', 'stale', 'failed']) {
+    writeFileSync(queue, JSON.stringify([{ ...saved, status }]));
+    expect(
+      ownedRequests(f.paths, roster, state, listed, pending, f.now()),
+    ).toEqual([]);
+  }
+  writeFileSync(queue, JSON.stringify([{ ...saved, agent: desk }]));
+  expect(
+    ownedRequests(f.paths, roster, state, listed, pending, f.now()),
+  ).toEqual([]);
+  const starting = { ...saved, status: 'starting', agent: undefined };
+  writeFileSync(queue, JSON.stringify([starting]));
+  expect(
+    ownedRequests(f.paths, roster, state, listed, pending, f.now()),
+  ).toHaveLength(1);
+  writeFileSync(queue, JSON.stringify([saved]));
   forwardRequests(
     f.paths,
     runtime,
     f.run,
-    { lead: desk },
-    current(f.paths),
-    [
-      ...f.agents,
-      {
-        id: desk,
-        status: 'idle',
-        labels: { team: TASK_PROJECT.team, role: 'lead' },
-      },
-    ],
-    runtime.pendingRequests(),
+    roster,
+    listed,
+    owned,
     f.now(),
     () => {},
   );

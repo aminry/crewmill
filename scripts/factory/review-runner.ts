@@ -1108,7 +1108,7 @@ export function tickReviews(deps: Deps) {
               }
               // An ended turn can still hold a dialog. Restart the quiet
               // interval only on the first clear reading after it disappears.
-              if (pending.has(review.agent ?? agent?.id ?? '')) {
+              if (!retire && pending.has(review.agent ?? agent?.id ?? '')) {
                 if (review.settledAt)
                   editReview(review, (current, save) => {
                     delete current.settledAt;
