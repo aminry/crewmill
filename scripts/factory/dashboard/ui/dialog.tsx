@@ -6,12 +6,14 @@ export function Dialog({
   onClose,
   class: className,
   label,
+  dock = false,
   children,
 }: {
   open: boolean;
   onClose: () => void;
   class: string;
   label: string;
+  dock?: boolean;
   children: preact.ComponentChildren;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -20,19 +22,44 @@ export function Dialog({
   // again; that event is the page's, not the owner's, and closes nothing.
   const closing = useRef(false);
   useLayoutEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    if (!open && dialog.open) {
-      closing.current = true;
-      dialog.close();
+    const dialog = ref.current!;
+    const wide = matchMedia('(min-width: 1200px)');
+    const trigger = document.activeElement;
+    function sync() {
+      const modal = !dock || !wide.matches;
+      if (dialog.open && (!open || dialog.matches(':modal') !== modal)) {
+        closing.current = true;
+        dialog.close();
+      }
+      if (open && !dialog.open) {
+        if (modal) dialog.showModal();
+        else dialog.show();
+        if (dock) dialog.querySelector('h2')?.focus({ preventScroll: true });
+      }
     }
-  }, [open]);
+    sync();
+    if (!open) return;
+    if (dock) wide.addEventListener('change', sync);
+    return () => {
+      wide.removeEventListener('change', sync);
+      if (
+        dock &&
+        trigger instanceof HTMLElement &&
+        (dialog.contains(document.activeElement) ||
+          document.activeElement === document.body)
+      )
+        trigger.focus({ preventScroll: true });
+    };
+  }, [open, dock]);
   return (
     <dialog
       ref={ref}
       class={className}
       aria-label={label}
+      onKeyDown={(e) => {
+        if (dock && e.key === 'Escape' && !e.currentTarget.matches(':modal'))
+          onClose();
+      }}
       onClose={() => {
         if (closing.current) {
           closing.current = false;
