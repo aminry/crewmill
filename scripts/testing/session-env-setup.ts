@@ -10,6 +10,7 @@ afterAll(installWatchFixture());
 
 // Running the suite can itself push the host above the builder thresholds.
 vi.mock('../factory/host-readings.ts', () => ({
+  processReading: vi.fn(),
   freeDiskPercent: vi.fn(() => 50),
   hostReadings: vi.fn(() => ({ cpu: 0, memory: 50, free: 50 })),
 }));

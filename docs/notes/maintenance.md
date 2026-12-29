@@ -264,3 +264,35 @@ Main health's queue source relies on both (issue 19), and checks the found draft
 A whole-job Actions log can retain failing-test output from a step that passed on retry, even when Typecheck, Lint or Build is the only failed step.
 Before classifying a stacked queue failure as test-only, check every failed own-job step against the reviewed `mainHealth.testSteps` prefixes and reject explicit `checkSteps` failures.
 Missing, empty or incomplete test-step declarations keep the ordinary dequeue path, so new PR test lanes need specific prefixes in the project's reviewed settings before they become eligible for automatic requeue.
+
+## Measure the file event service during file churn
+
+On 2026-12-29 a Mac with 64 GiB of RAM ran the following workloads in sequence with separate scratch checkouts (issue 792).
+We sampled the same `fseventsd` PID with `top -l 1 -pid <pid> -stats pid,command,mem,cpu` before and after each workload and about every three seconds while it ran.
+The short install and removal each had one intermediate sample.
+The table gives the process footprint in KiB.
+
+| Workload | Before | Highest sampled | After |
+| --- | ---: | ---: | ---: |
+| Local contract run including checkout and cleanup, 259 seconds | 3952 | 4016 | 3888 |
+| Frozen pnpm install in a fresh local clone | 3888 | 3904 | 3872 |
+| Remove that clone with 13,206 entries | 3872 | 3872 | 3872 |
+
+A second experiment created and unlinked 5,000 empty files four times in the same scratch directory per case.
+We sampled after each batch and three seconds after closing our own recursive Node file watcher.
+The service peaked at 3904 KiB with no watcher, 3920 KiB with the callback reading events and 4000 KiB with the watcher process suspended after registration.
+In the suspended case it had already fallen to 3936 KiB before the reader resumed and ended at 3904 KiB.
+Other host activity continued throughout both experiments.
+
+Neither the file changes alone nor a briefly stalled reader reproduced the sustained growth.
+The dashboard registers nonrecursive watches on project homes, reads changes to selected state files and closes the watches at shutdown (`dashboard/server.ts` and `dashboard/src/http.ts`).
+The scheduled watch polls for work.
+We found no factory watcher accumulating scratch events, so the evidence gives us no reason to change the scratch root.
+The cause of the earlier multi-day rise remains open.
+During another rise, compare the private contract log's footprint ranking with `crewmill status` before and after each workload and check whether growth continues through an idle interval.
+If the daemon keeps growing, pause file-heavy work and coordinate a restart with the owner.
+
+macOS `top` reports the footprint including compressed pages.
+Linux uses `VmRSS` plus `VmSwap` from each readable process status file as an estimate that can count shared resident pages more than once.
+System accounts here mean root and underscore-prefixed users on macOS and UIDs below 1000 on Linux.
+The largest process during high swap is a starting point for investigation since the system swap total alone cannot identify the process that filled it.
