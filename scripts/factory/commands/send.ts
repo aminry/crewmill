@@ -11,7 +11,8 @@ export default {
     const { readRoster } = await import('../product.ts');
     const { realRunner } = await import('../runner.ts');
     const { commandRole, sendToRole } = await import('../send.ts');
-    const { reviewsEnabled } = await import('../review-request.ts');
+    const { reviewsEnabled, readReviews } =
+      await import('../review-request.ts');
     const { current } = await import('../state.ts');
     const { decisionsSinceTurn } = await import('../decision-context.ts');
 
@@ -21,24 +22,60 @@ export default {
     // One flag only: a second is a usage error, not a silent repeat.
     const flags = rest.slice(0, 2).filter((word) => word === '--interrupt');
     const interrupt = flags.length === 1;
-    const [role, ...words] = interrupt
+    const [target, ...words] = interrupt
       ? [
           ...rest.slice(0, 2).filter((word) => word !== '--interrupt'),
           ...rest.slice(2),
         ]
       : rest;
-    if (flags.length > 1 || !role || words.length === 0) {
+    const [role, reply, ...extra] = target?.split('@') ?? [];
+    if (
+      flags.length > 1 ||
+      !role ||
+      words.length === 0 ||
+      extra.length ||
+      (reply !== undefined && (!reply || interrupt))
+    ) {
       process.stderr.write(
         'usage: crewmill send [--interrupt] <role> "<message>"\n',
       );
       return 2;
     }
-    if (
-      reviewsEnabled(paths) &&
-      Object.values(REVIEW_ROLES).some(
-        (entry) => entry.role === commandRole(role),
-      )
-    ) {
+    const roster = readRoster();
+    const key = commandRole(role);
+    const gate =
+      Object.values(REVIEW_ROLES).some((entry) => entry.role === key) &&
+      reviewsEnabled(paths);
+    if (reply) {
+      // A review gate may have several live sessions and no roster row.
+      // A reply must never wake its successor or stand in for a review request.
+      const { leadOrOwner } = await import('../lead-check.ts');
+      if (
+        !roster ||
+        !key ||
+        key === 'lead' ||
+        !leadOrOwner(process.env, () => roster.lead)
+      ) {
+        process.stderr.write(
+          'A session reply is for the lead or owner to a named worker.\n',
+        );
+        return 1;
+      }
+      const current = gate
+        ? readReviews(paths).some(
+            (row) =>
+              row.status === 'active' &&
+              !row.archivedAt &&
+              row.agent === reply &&
+              REVIEW_ROLES[row.reviewer].role === key,
+          )
+        : roster[key] === reply;
+      if (!current) {
+        process.stderr.write('The asking session no longer owns this work.\n');
+        return 1;
+      }
+      roster[key] = reply;
+    } else if (gate) {
       process.stderr.write(
         'Review requests use crewmill review <owner/repo>#<pr> --head <sha>, once on the final head; the proof plan at the top of the body gets no review of its own.\n',
       );
@@ -55,13 +92,13 @@ export default {
         sendToRole(
           {
             run: realRunner,
-            roster: readRoster(),
+            roster,
             env: process.env,
             out: (line) => process.stdout.write(`${line}\n`),
             deskContext: (id) =>
               decisionsSinceTurn(realRunner, id, () => current(paths)),
             interrupt,
-            skipUnloaded,
+            skipUnloaded: !!reply || skipUnloaded,
           },
           role,
           body,

@@ -1,3 +1,4 @@
+import { QUESTION_RULE, CHECK_RULE } from './brief-guidance.ts';
 import {
   FACTORY,
   PRODUCT_REPO,
@@ -354,6 +355,8 @@ export function reviewPrompt(
   return [
     `Review one ${role} request for ${reviewTarget(target)} at ${head}.`,
     'Keep every scratch file in your own $FACTORY_SCRATCH folder.',
+    QUESTION_RULE,
+    CHECK_RULE,
     what,
     ...findingRules(repo, head, earlier, reviewer, delta?.from),
     forkHead(repo, pull)
