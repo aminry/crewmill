@@ -89,6 +89,14 @@ async function authorizeAndPush() {
   )
     refuse('the relay branch has changed');
   // Read incoming objects in quarantine before contacting the upstream.
+  // receive-pack validates branch tip types only after pre-receive.
+  const type = spawnSync(
+    'git',
+    ['--no-replace-objects', 'cat-file', '-t', '--', next],
+    { cwd, env, encoding: 'utf8' },
+  );
+  if (type.status !== 0 || type.stdout.trim() !== 'commit')
+    refuse(next + ': push a commit as the branch tip');
   const bases = ['refs/heads/' + PRODUCT.base];
   if (!/^0+$/.test(old!)) bases.push(old!);
   let findings: string[];

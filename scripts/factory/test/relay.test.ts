@@ -510,7 +510,13 @@ test('a refresh prunes an old name before creating a nested branch in either dir
 });
 
 test('relay rejects private identities even with local hooks bypassed', async () => {
-  const { remote, upstream, local, git, token } = await pushingFixture(20000);
+  const { remote, upstream, local, git, token, t, checkout } =
+    await pushingFixture(20000);
+  const bare = join(t.home, 'relay/b1/factory.git');
+  const absent = (id: string) => {
+    for (const repo of [bare, upstream])
+      expect(() => local(repo, 'cat-file', '-e', id)).toThrow();
+  };
   const bad = 'private@example.org';
   const good = 'builder@users.noreply.github.com';
   const commit = (email: string, author: string) => {
@@ -549,40 +555,59 @@ test('relay rejects private identities even with local hooks bypassed', async ()
     expect(error).toContain(sha + ': ' + field);
     expect(error).toContain('--reset-author');
     expect(error).not.toContain(bad);
-    for (const id of [sha, tip])
-      expect(() => local(upstream, 'cat-file', '-e', id)).toThrow();
+    for (const id of [sha, tip]) absent(id);
     local(remote, 'reset', '--hard', 'HEAD~2');
   }
   const base = local(remote, 'rev-parse', 'HEAD');
-  const side = commit(good, good);
-  local(remote, 'reset', '--hard', base);
-  // Give the two parents distinct commit IDs even within the same second.
+  local(remote, 'config', 'user.name', 'Builder');
+  local(remote, 'config', 'user.email', good);
+  local(remote, 'tag', '-a', 'probe', '-m', 'probe');
+  const tag = local(remote, 'rev-parse', 'refs/tags/probe');
+  await expect(
+    git(
+      token,
+      '-C',
+      remote,
+      'push',
+      '--no-verify',
+      'origin',
+      'refs/tags/probe:refs/heads/topic',
+    ),
+  ).rejects.toThrow('push a commit');
+  absent(tag);
+
+  const topic = commit(good, good);
+  local(bare, 'update-ref', '-d', 'refs/heads/main');
+  await expect(push()).rejects.toThrow('cannot read commit identities');
+  absent(topic);
+  local(bare, 'fetch', 'origin', 'main:refs/heads/main');
+  await push();
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(topic);
+
   local(
-    remote,
+    checkout,
     '-c',
-    'user.name=Builder',
+    'user.name=Legacy',
     '-c',
-    'user.email=' + good,
+    'user.email=' + bad,
     'commit',
     '--allow-empty',
     '-m',
-    'topic',
+    'legacy',
   );
-  await push();
-  local(
-    remote,
-    '-c',
-    'user.name=Builder',
-    '-c',
-    'user.email=' + good,
-    'merge',
-    '--no-ff',
-    '-m',
-    'merge',
-    side,
+  local(checkout, 'push', 'origin', 'HEAD:refs/heads/main');
+  utimesSync(join(bare, 'last-fetch'), new Date(0), new Date(0));
+  await git(token, '-C', remote, 'fetch', 'origin');
+  expect(local(remote, 'rev-parse', 'origin/main')).toBe(
+    local(upstream, 'rev-parse', 'main'),
   );
+  local(remote, 'merge', '--no-ff', '-m', 'merge', 'origin/main');
   await push();
-  local(remote, 'reset', '--hard', 'HEAD~1');
+  expect(local(upstream, 'rev-parse', 'topic')).toBe(
+    local(remote, 'rev-parse', 'HEAD'),
+  );
+  local(remote, 'reset', '--hard', base);
+  local(remote, 'commit', '--allow-empty', '-m', 'rewritten');
   await push('--force');
   expect(local(upstream, 'rev-parse', 'topic')).toBe(
     local(remote, 'rev-parse', 'HEAD'),
