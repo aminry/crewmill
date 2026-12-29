@@ -96,6 +96,7 @@ function fixture() {
   const approvals = new Set<number>();
   const passed = new Set<string>();
   let outcome = 'SUCCESS';
+  const rollupTimeouts: (number | undefined)[] = [];
   /** The PRs revert-lane.ts finds in the fast lane, and its asks. */
   const lane = new Set<number>();
   const laneAsks: number[] = [];
@@ -171,6 +172,7 @@ function fixture() {
       path === 'graphql' &&
       args.some((arg) => arg.includes('p1: pullRequest'))
     ) {
+      rollupTimeouts.push(options?.timeoutMs);
       if (outcome === 'unavailable')
         return { code: 1, stdout: '', stderr: 'unavailable' };
       const nodes = [...passed].map((name, i) => ({
@@ -310,6 +312,7 @@ function fixture() {
     tick,
     approvals,
     passed,
+    rollupTimeouts,
     result: (value: string) => {
       outcome = value;
     },
@@ -430,6 +433,10 @@ describe('a draft is refreshed only once it is approved (owner, 2026-12-23)', ()
     ['unapproved', 'Build', true],
     ['none', 'Build', true],
     ['github', 'Build', false],
+    ['github missing', 'Build', true],
+    ['other publisher', 'Build', true],
+    ['unsupported status', 'Build', true],
+    ['nested condition', 'Build', true],
   ] as const)(
     'queue admission after a workflow landing: %s',
     (scenario, settings, refresh) => {
@@ -442,30 +449,35 @@ describe('a draft is refreshed only once it is approved (owner, 2026-12-23)', ()
       const previous = landing.queue;
       try {
         if (scenario === 'none') landing.queue = { engine: 'none' };
-        if (scenario === 'github') {
+        if (scenario === 'github' || scenario === 'github missing') {
           landing.queue = GITHUB_QUEUE;
           for (const name of PRODUCT.queueChecks) f.passed.add(name);
+          if (scenario === 'github missing')
+            f.passed.delete(PRODUCT.queueChecks[0]!);
         }
         expect(f.tick()).toBe(true);
         f.land();
         if (settings) {
+          let publisher = '@github-actions/';
+          if (scenario === 'other publisher') publisher = '@another-app/';
+          if (scenario === 'bare') publisher = '';
+          const conditions = settings
+            .split(', ')
+            .map((name) => 'check-success = ' + publisher + name);
+          if (scenario === 'unsupported status')
+            conditions.push('status-success = extra');
+          if (scenario === 'nested condition')
+            conditions.push('{ or: [check-success = extra] }');
           f.put(
             '.mergify.yml',
             'queue_rules:\n  - queue_conditions:\n' +
-              settings
-                .split(', ')
-                .map(
-                  (name) =>
-                    '      - check-success = ' +
-                    (scenario === 'bare' ? '' : '@github-actions/') +
-                    name,
-                )
-                .join('\n'),
+              conditions.map((value) => '      - ' + value).join('\n'),
           );
           f.commit('base queue settings');
         }
         expect(f.tick()).toBe(true);
         expect(f.tick()).toBe(true);
+        if (scenario === 'green') expect(f.rollupTimeouts).toEqual([15_000]);
         expect(f.writes).toEqual(
           refresh
             ? [
@@ -1252,6 +1264,7 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
       '3',
       '4',
       '5',
+      '6',
     ]);
   });
 
@@ -1279,7 +1292,9 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
     f.pullReads.clear();
     f.at(later(12));
     f.tick();
-    expect([...f.pullReads.keys()]).toEqual([6, 7, 8, 9, 10]);
+    // The active pull remains eligible for a manual retry after escalation.
+    expect([...f.pullReads.keys()]).toEqual([6, 7, 8, 9, 10, 12]);
+    expect(f.leads).toHaveLength(1);
   });
 
   test('a hold first seen after a collector gap preserves the last active age', () => {
@@ -1519,6 +1534,13 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
         "GitHub refused the factory's one rerun of Draft checks run 50",
       ),
     ]);
+    expect(refreshQueueHold(f.root, 1, f.head)).toContain('escalated');
+    f.at(later(30));
+    expect(f.tick()).toBe(true);
+    expect(f.leads).toHaveLength(1);
+    f.pulls[0]!.head.sha = 'e'.repeat(40);
+    expect(f.tick()).toBe(true);
+    expect(readRefreshState(f.root).verify?.['1']).toBeUndefined();
   });
 
   test('an undelivered lead line keeps the check, and the line goes once the lead is live', () => {
@@ -1538,7 +1560,66 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
     f.at(later(15));
     expect(f.tick()).toBe(true);
     expect(f.leads).toHaveLength(1);
+    expect(readRefreshState(f.root).verify?.['1']?.escalated).toBe(true);
+    expect(refreshQueueHold(f.root, 1, f.head)).toContain('escalated');
+    f.at(later(25));
+    expect(f.tick()).toBe(true);
+    expect(f.leads).toHaveLength(1);
+    f.pulls[0]!.state = 'closed';
+    expect(f.tick()).toBe(true);
     expect(readRefreshState(f.root).verify?.['1']).toBeUndefined();
+  });
+
+  test('a repeat without the required job stays held through escalation until active expiry', () => {
+    const f = refreshed();
+    f.draftRuns.set(f.head, [
+      { id: 50, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(50, [job(501, 'Pre-queue checks', 'failure')]);
+    f.at(later(5));
+    expect(f.tick()).toBe(true);
+    expect(f.reruns).toHaveLength(1);
+    f.draftRuns.set(f.head, [
+      { id: 50, status: 'completed', run_started_at: later(7) },
+    ]);
+    f.runJobs.set(50, [job(502, 'Draft checks', 'success')]);
+    f.at(later(20));
+    expect(f.tick()).toBe(true);
+    expect(refreshQueueHold(f.root, 1, f.head)).toContain('escalated');
+    f.at(later(1441));
+    expect(f.tick()).toBe(true);
+    expect(f.lines).toContainEqual(
+      expect.stringContaining(
+        '#1 Pre-queue checks check dropped: 24 hours of active verification',
+      ),
+    );
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeNull();
+    expect(f.leads).toHaveLength(1);
+  });
+
+  test('five escalations rotate behind the next eligible head', () => {
+    const f = fixture();
+    expect(f.tick()).toBe(true);
+    const state = readRefreshState(f.root);
+    state.verify = Object.fromEntries(
+      [3, 4, 5, 6, 7, 8].map((number) => [
+        number,
+        {
+          head: 'e'.repeat(40),
+          at: Date.parse(elapsed),
+          ...(number < 8 ? { escalated: true as const } : {}),
+        },
+      ]),
+    );
+    writeRefreshState(f.root, state);
+    f.at(later(10));
+    f.tick();
+    expect(readRefreshState(f.root).verify?.['8']?.checked).toBeUndefined();
+    f.at(later(15));
+    f.tick();
+    expect(readRefreshState(f.root).verify?.['8']?.checked).toBe(
+      Date.parse(later(15)),
+    );
   });
 
   test('checks rotate through more than five pull requests, and one is dropped after 24 hours', () => {

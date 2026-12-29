@@ -563,7 +563,12 @@ function reserveClose(
   });
 }
 
-function queueWillRetest(deps: Deps, work: RefreshWork, head: string) {
+function queueWillRetest(
+  deps: Deps,
+  run: Runner,
+  work: RefreshWork,
+  head: string,
+) {
   const engine = productQueueEngine();
   if (engine.kind === 'none' || !deps.approved?.(work.number, head))
     return false;
@@ -574,7 +579,7 @@ function queueWillRetest(deps: Deps, work: RefreshWork, head: string) {
         : engine.requiredChecks().map((name) => ({ name, app: undefined }));
     if (!required.length || required.some((check) => !check.name.trim()))
       return false;
-    const rollup = batchRollups(deps.run, [work.number], {
+    const rollup = batchRollups(run, [work.number], {
       expectedHead: head,
     }).get(work.number);
     if (rollup?.head !== head) return false;
@@ -625,7 +630,7 @@ function refreshOne(
       }
       return false;
     }
-    if (queueWillRetest(deps, work, pull.head.sha)) {
+    if (queueWillRetest(deps, run, work, pull.head.sha)) {
       deps.out(
         `workflow-refresh: #${work.number} at ${pull.head.sha} not refreshed: approved and queue checks passed; the queue tests ${cause(work)}`,
       );
@@ -925,12 +930,10 @@ function verifyPrequeue(
         }, decide whether to rerun Draft checks (toggle the ${PRODUCT.labels.noTask} label) or push.`;
         if (deps.lead(message)) {
           say(`#${number} ${PREQUEUE_JOB} escalated to the lead`);
-          // Keep a failed repeat out even if the collector still sees the
-          // old pass. A manual retry can still clear it on this head.
-          if (found) {
-            verify.escalated = true;
-            save();
-          } else drop();
+          // Delivery ends the alert, but a missing job or refused rerun
+          // still leaves the previous green result visible on this head.
+          verify.escalated = true;
+          save();
         }
         continue;
       }

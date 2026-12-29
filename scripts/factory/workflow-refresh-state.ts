@@ -179,6 +179,8 @@ export function refreshQueueHold(root: string, number: number, head: string) {
   if (state.work.some((work) => work.number === number && work.close))
     return `#${number} is being reopened to refresh Draft checks; wait for the refresh notice`;
   const pending = state.verify?.[number];
+  if (pending?.head === head && pending.escalated)
+    return `#${number} at ${head}: the factory escalated the workflow refresh to the lead. A successful Pre-queue checks job, a push, closure or 24 hours of active verification clears the queue hold.`;
   if (pending?.head === head)
     return `#${number} at ${head} is waiting for Pre-queue checks after the workflow refresh`;
   return null;

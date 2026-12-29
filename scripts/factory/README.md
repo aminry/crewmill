@@ -959,7 +959,10 @@ It reads Mergify's queue conditions from the reviewed base or GitHub's required 
 A missing, renamed, pending or failed check, unreadable settings or results, or the `none` engine keeps the ordinary refresh.
 From the close reservation through verification, automatic queueing, `crewmill queue` and `crewmill requeue` wait for the refreshed head, including its one automatic retry.
 A successful job releases that head for the next automatic pass.
-A failed retry keeps the hold through escalation until a pass, a push, closure or the active verification limit.
+Escalation keeps the hold even when GitHub refused a retry or the job never appeared.
+A later pass on that head, a new head, closure or 24 hours of active verification clears the hold.
+The manual commands name the escalation and these exits.
+After expiry the queue still requires its own checks to pass.
 After a reopen it checks that the head ends with a successful `Pre-queue checks` job, since Mergify's queue rules require it and the reopen run can be superseded or end without it.
 Once every Draft checks run on the head has ended, it reruns only what that needs, once per head: the job alone (`actions/jobs/<id>/rerun`) when every other job of its run passed or was skipped, otherwise the run's failed and cancelled jobs (`rerun-failed-jobs`), and tells the owner.
 A run started by a label other than the project's `noTask` label has only `Pre-queue checks (ignored label)`, and a run whose every job skipped (the refresh's own `closed` run) ran nothing, so neither counts.

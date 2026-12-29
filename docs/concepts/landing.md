@@ -84,7 +84,9 @@ If a close receipt is lost, the factory verifies the close against the latest Gi
 The queue lock protects the local reservation.
 Automatic queue requests and both manual queue commands wait for the reopened head's own `Pre-queue checks`, including one automatic retry, because the previous pass can still appear green.
 A pass lets the factory queue the head automatically once the other gates pass.
-A failed retry goes to the lead once and the head stays out until it passes, changes, closes or reaches 24 hours of active verification.
+A failed repeat, a refused retry or a missing job goes to the lead once.
+The hold stays until the job passes, the head changes, the pull request closes or active verification reaches 24 hours.
+The queue still enforces its own requirements after expiry.
 A later ordinary close still releases the claim.
 
 ## Staging and release
