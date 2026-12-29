@@ -3071,3 +3071,10 @@ Among eligible models the score is landed sessions divided by total measured dol
 It matches role and size and, when a linked pull request or earlier attempt supplies paths, requires a shared top-level path.
 New issues without paths use role and size alone.
 Ties prefer the headroom choice when eligible.
+
+## Host memory
+
+`crewmill status` lists the five largest processes by macOS footprint or Linux resident plus swapped memory.
+`crewmill doctor` prints a warning on each requested diagnosis and `crewmill watch --all --only host-memory` checks the same thresholds.
+The routed watch tells the lead once every 24 hours while a system service exceeds 10% of physical RAM or used swap exceeds physical RAM.
+See [the host memory measurements](../../docs/notes/maintenance.md#measure-the-file-event-service-during-file-churn).

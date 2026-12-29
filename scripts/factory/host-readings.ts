@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import { hostMemory } from './host-memory.ts';
 
 type MemoryReading = {
   memory: number;
@@ -79,6 +80,11 @@ const testHost = { cpu: 0, memory: 50, free: 50 };
 function useTestHost() {
   const fixture = process.env.CREWMILL_TEST_WATCH;
   return fixture === undefined ? Boolean(process.env.VITEST) : fixture === '1';
+}
+
+// Keep the process scan off the builder admission path.
+export function processReading() {
+  return useTestHost() ? undefined : hostMemory();
 }
 
 export function hostReadings(dir: string) {

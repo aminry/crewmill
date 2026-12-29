@@ -15,6 +15,7 @@
 // while a busy loop and the tests' own children ran two to three times slower.
 // The sampler adds a tenth of one core, and it ends when its parent does (one
 // that ended before it started included) or after <max ms>.
+import { hostMemory } from './host-memory.ts';
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
 import process from 'node:process';
@@ -40,6 +41,7 @@ export interface PaceSample {
   wall: number;
   cpu: number;
   counters?: HostCounters;
+  footprints?: ReturnType<typeof hostMemory>['largest'];
   residents?: ReturnType<typeof largestResidents>;
   starts?: Partial<Record<'true' | 'git', { at: number; ms: number }>>;
   stalled?: Partial<Record<'true' | 'git', { at: number; ms: number }>>;
@@ -274,9 +276,11 @@ export function parsePace(text: string, stoppedAt = Date.now()): PaceSample[] {
       }
       continue;
     }
-    if (line.startsWith('residents ') && samples.length) {
+    const snapshot = /^(footprints|residents) (.+)$/.exec(line);
+    if (snapshot && samples.length) {
       try {
-        samples.at(-1)!.residents = JSON.parse(line.slice('residents '.length));
+        const key = snapshot[1] as 'footprints' | 'residents';
+        samples.at(-1)![key] = JSON.parse(snapshot[2]!);
       } catch {
         // A partial snapshot leaves the counters intact.
       }
@@ -542,8 +546,16 @@ if (isEntryPoint(import.meta.url)) {
           JSON.stringify(counters) +
           '\n',
       );
-      if (!captured && counters.pressure === 'critical') {
+      // Linux PSI reports the percentage of time stalled on memory in 10s.
+      const pressure =
+        process.platform === 'linux'
+          ? Number(counters.pressure) > 0
+          : counters.pressure === 'critical';
+      if (!captured && pressure) {
         captured = true;
+        const { largest } = hostMemory();
+        if (largest.length)
+          appendFileSync(file, 'footprints ' + JSON.stringify(largest) + '\n');
         try {
           const rows = execFileSync('/bin/ps', ['-A', '-o', 'rss=,ucomm='], {
             encoding: 'utf8',

@@ -642,3 +642,14 @@ test('a truncated private line leaves the five largest resident groups intact', 
   );
   expect(samples[0]!.residents).toEqual(top);
 });
+
+test('the footprint ranking stays in private diagnostics even after a partial write', () => {
+  const footprints = [{ name: 'worker', system: true, bytes: 123456, pid: 42 }];
+  const samples = parsePace(
+    '1000 300 300\nfootprints ' +
+      JSON.stringify(footprints) +
+      '\nfootprints [{',
+  );
+  expect(samples[0]!.footprints).toEqual(footprints);
+  expect(JSON.stringify(hostEvidence(samples, null))).not.toContain('worker');
+});

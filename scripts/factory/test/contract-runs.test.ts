@@ -1533,6 +1533,9 @@ describe('a pass', () => {
     samples[0]!.counters = { pressure: 'normal', swapOut: 0 };
     samples[1]!.counters = { pressure: 'warning', swapOut: 0 };
     samples[2]!.counters = { pressure: 'critical', swapOut: 61086990336 };
+    samples[2]!.footprints = [
+      { name: 'example-daemon', system: true, bytes: 12345678, pid: 42 },
+    ];
     samples[2]!.residents = [
       { name: 'example-worker', count: 4, rssKiB: 1024 },
     ];
@@ -1544,6 +1547,11 @@ describe('a pass', () => {
       starved: true,
       slowest: 2.3,
     });
+    expect(runLogs().join('')).toContain('example-daemon');
+    expect(JSON.stringify(readContractState(root))).not.toContain(
+      'example-daemon',
+    );
+    expect(JSON.stringify(statuses())).not.toContain('example-daemon');
     expect(runLogs().join('')).toContain('example-worker');
     expect(JSON.stringify(readContractState(root))).not.toContain(
       'example-worker',

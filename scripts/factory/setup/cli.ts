@@ -717,9 +717,9 @@ export async function doctorCommand(
   const first = firstInstallEnvOrStop(place);
   if (typeof first === 'number') return first;
   if (first) return rerun(first);
+  const { processReading } = await import('../host-readings.ts');
+  const deps = await depsFor(realSetupIo(Boolean(process.stdin.isTTY)));
+  for (const warning of processReading()?.warnings ?? []) deps.io.err(warning);
   const { runDoctorSteps } = await import('./engine.ts');
-  return runDoctorSteps(
-    await depsFor(realSetupIo(Boolean(process.stdin.isTTY))),
-    { fix, dryRun },
-  );
+  return runDoctorSteps(deps, { fix, dryRun });
 }

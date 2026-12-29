@@ -2441,6 +2441,12 @@ export function* suiteSteps(run: {
   );
   const evidence = hostEvidence(samples, stretch);
   run.note('host readings: ' + JSON.stringify(evidence));
+  const footprints = samples.find((sample) => sample.footprints)?.footprints;
+  if (footprints)
+    run.note(
+      'top memory including compressed or swapped pages: ' +
+        JSON.stringify(footprints),
+    );
   const residents = samples.find((sample) => sample.residents)?.residents;
   if (residents) run.note('top resident memory: ' + JSON.stringify(residents));
   const memory = memoryStarvation(evidence);
