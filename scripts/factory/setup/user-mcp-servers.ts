@@ -382,7 +382,10 @@ const MAX_EXTENDS = 8;
 export function paseoProviderBase(
   providers: Record<string, unknown>,
   provider: string,
-): { base: string; env: Partial<ConfigEnv> } | { unknown: string } | null {
+):
+  | { base: string; env: Partial<ConfigEnv>; command: unknown }
+  | { unknown: string }
+  | null {
   const chain: string[] = [];
   let current = provider;
   while (chain.length < MAX_EXTENDS) {
@@ -397,9 +400,14 @@ export function paseoProviderBase(
       if (!readerFor(current)) return null;
       // Each entry's env over its base's, the provider's own last.
       const env: Partial<ConfigEnv> = {};
-      for (const id of [...chain].reverse())
-        Object.assign(env, configEnvOf(providers[id]));
-      return { base: current, env };
+      let command: unknown;
+      for (const id of [...chain].reverse()) {
+        const item = providers[id];
+        Object.assign(env, configEnvOf(item));
+        if (isObject(item) && item.command !== undefined)
+          command = item.command;
+      }
+      return { base: current, env, command };
     }
     if (typeof parent !== 'string' || !parent)
       return { unknown: 'its extends is not a provider id' };
@@ -468,10 +476,28 @@ export function userServersWarning(
   const shown = home && home !== '/' ? line.split(`${home}/`).join('~/') : line;
   // Plugin IDs and paths come from the operator's files and the plugins'
   // own: a control character in one must not reach the terminal as itself.
+  return safeProviderLine(shown);
+}
+
+export function safeProviderLine(shown: string) {
   // eslint-disable-next-line no-control-regex
   return shown.replace(/[\u0000-\u001f\u007f-\u009f]/g, (character) =>
-    JSON.stringify(character).slice(1, -1),
+    character.charCodeAt(0) >= 0x7f
+      ? '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0')
+      : JSON.stringify(character).slice(1, -1),
   );
+}
+
+/** Prefer the active daemon. Never read provider settings relative to a checkout. */
+export function resolvePaseoHome(
+  reported: string | null,
+  env: NodeJS.ProcessEnv,
+  userHome: string,
+): string {
+  if (reported && isAbsolute(reported)) return reported;
+  return env.PASEO_HOME && isAbsolute(env.PASEO_HOME)
+    ? env.PASEO_HOME
+    : join(userHome, '.paseo');
 }
 
 /**
@@ -485,11 +511,7 @@ export function paseoUserServerWarnings(
   env: NodeJS.ProcessEnv,
   userHome: string,
 ): string[] {
-  const paseoHome =
-    paseo.home ??
-    (env.PASEO_HOME && isAbsolute(env.PASEO_HOME)
-      ? env.PASEO_HOME
-      : join(userHome, '.paseo'));
+  const paseoHome = resolvePaseoHome(paseo.home, env, userHome);
   const settings = paseoProviderSettings(paseoHome);
   const lines: string[] = [];
   for (const provider of paseo.providers) {

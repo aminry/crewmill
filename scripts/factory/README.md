@@ -146,6 +146,7 @@ crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle 
 crewmill seat <action>           maintain private seat assignments, intent and migration
 crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
 crewmill session-retention        delete this project's archived sessions older than sessions.retentionDays that nothing names, a batch per pass (session-retention.ts; FACTORY_SESSION_RETENTION=off|dry|on, off by default)
+crewmill setup --paseo-questions  preview and confirm the provider commands for unattended sessions in the owner terminal
 crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words> | --owner-passkey <file>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words; Apply on the dashboard setup page passes a passkey yes to the digest of one step with --only <step> --owner-passkey -; a plan that writes a ruleset or a branch protection or stores an Actions or environment secret is passkey-only: from a session --owner-words never applies it, only the owner's passkey yes or their own shell does
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
@@ -1401,6 +1402,23 @@ Any other failure of the runtime fails the tick as before, which the watch raise
 The watch tells the lead once the daemon stays down (`runtime-down`, `watch-runtime.ts`): its routed job lists the runtime's sessions on every tick and keeps since when it found the daemon down in `watch-runtime-down.json`.
 After 15 minutes down it raises `INCIDENT runtime-down runtime:paseo down <minutes>`, which a lead on that runtime cannot take while it is down, so a tick that finds it back after such an outage raises `INCIDENT runtime-down runtime:paseo back <minutes it was down>` for 30 minutes; each is sent once.
 A listing that fails for another reason changes nothing and keeps the send marks, and the lead's `crewmill watch --all` reads the record without writing it.
+
+### Questions in builder and reviewer sessions
+
+A builder or reviewer with a decision or a blocker sends `DECISION:` or `BLOCKED:` with `crewmill send lead`.
+The lead and sessions started by hand keep the provider defaults.
+On every standalone turn including resume, Claude Code adds `AskUserQuestion` to the role's `--disallowed-tools` and Codex takes `-c tools.experimental_request_user_input.enabled=false` to remove both `request_user_input` and `request_user_input_async`.
+The minimum versions verified for these controls are Claude Code 2.1.355 and Codex 0.171.0.
+An older CLI that ignores a setting may still offer questions, and one that rejects a flag reports its normal launch error.
+The doctor warns on Codex versions outside the two checked here (0.171.0 and 0.180.0) because the option is experimental.
+
+Paseo passes session environment variables through to the provider on start and resume.
+Run `crewmill setup --paseo-questions` once from the owner's terminal for that daemon.
+It previews each wrapper in the Paseo home and asks before writing it and setting the provider's command in `config.json`.
+It leaves custom commands alone.
+After reloading Paseo, start a fresh session for seats created before the change.
+The wrappers find the CLI on PATH and add the same flags only with both `FACTORY_AGENT_ROLE` and the factory's `CREWMILL_UNATTENDED=1` marker.
+The runtime check in `crewmill doctor` warns when the available provider's wrapper is missing, outdated or bypassed.
 
 ### Paseo and the operator's MCP servers
 
