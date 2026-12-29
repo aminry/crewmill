@@ -1494,7 +1494,7 @@ export function standaloneWorkspaceSweep(
     deps.remoteCall,
     () => installationHandovers(deps),
     (host, paths, reported) => retainedWorktrees(deps, host, paths, reported),
-    (folder, clones, notes) => {
+    (folder, clones, notes, runner) => {
       const root = homeOf(deps);
       const registry = readRegistry(root);
       if (!registry && existsSync(registryPath(root)))
@@ -1510,12 +1510,16 @@ export function standaloneWorkspaceSweep(
           (repo) => repo.toLowerCase(),
         ),
       );
-      const state = sweepReviews(homes, projects, deps.out)(folder);
+      const history = sweepReviews(homes, projects, deps.out);
+      const state = history(folder);
       if (state !== 'verified' && (notes || state !== 'ordinary')) return false;
       for (const { repository } of clones ?? []) {
         if (!projects.has(repository)) return false;
       }
-      return true;
+      return runner &&
+        history(folder, undefined, { host: runner }) === 'verified'
+        ? 'finished'
+        : true;
     },
     new CommitProof(deps.run),
   );
@@ -1678,7 +1682,7 @@ export function standaloneWorkspaceSweep(
   if (refused) return 'refused';
   const pending: Record<string, string> = {};
   for (const one of remote) {
-    if (prior[one.key] === one.print) {
+    if (one.finishedReview || prior[one.key] === one.print) {
       try {
         const reason = one.remove();
         if (!reason) {

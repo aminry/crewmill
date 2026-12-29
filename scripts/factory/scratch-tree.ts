@@ -25,9 +25,12 @@ export function merge(into: Size, from: Size) {
 }
 
 export type Tree =
-  { keep: string; newest?: number } | { newest: number; size: Size };
+  | { keep: string; newest?: number; disposableDownloads?: true }
+  | { newest: number; size: Size };
 
 /** Walks a folder without following links; stops at the first reason to keep it. */
+export const reviewDownloads = ['tools', '.tools', 'node_modules'];
+
 export function walk(
   deps: { lstat: (path: string) => Stats },
   root: string,
@@ -37,11 +40,16 @@ export function walk(
   disposableNotes = false,
   until = Infinity,
   projectAge = false,
+  review: boolean | 'downloads' = false,
 ): Tree {
   const size = emptySize();
   let newest = 0;
   // Check the entire declared tree's age before spending checkout or remote quota.
   const deferred: string[] = [];
+  const refuseWork = (keep: string) => ({
+    keep,
+    ...(review === true ? { disposableDownloads: true as const } : {}),
+  });
   let checkout = false;
   let loose = false;
   const stack = [{ path: top, inside: false }];
@@ -52,7 +60,14 @@ export function walk(
       if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
       const { path, inside } = stack.pop()!;
       const found = deps.lstat(path);
+      if (review && found.uid !== process.getuid?.())
+        return { keep: 'another user owns review content' };
       if (found.dev !== device) return { keep: 'holds a mounted volume' };
+      if (
+        review &&
+        (found.isSymbolicLink() || (!found.isDirectory() && !found.isFile()))
+      )
+        return refuseWork('link or special file in review');
       const changed = Math.max(found.mtimeMs, found.ctimeMs);
       if (!projectAge && changed >= changedSince)
         return { keep: 'changed in the last 24 h' };
@@ -60,11 +75,30 @@ export function walk(
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
         const entries = readdirSync(path);
+        const download =
+          review === 'downloads' ||
+          (review &&
+            reviewDownloads.some(
+              (name) =>
+                path === join(top, name) ||
+                path.startsWith(join(top, name) + '/'),
+            ));
+
+        if (
+          review &&
+          !inside &&
+          !entries.includes('.git') &&
+          path !== top &&
+          !download
+        )
+          return refuseWork('unknown review directory');
+
         const tracked = inside || entries.includes('.git');
         for (const name of entries) {
           if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
           if (name.toLowerCase() === '.git') {
             checkout = true;
+            if (download) return refuseWork('unexpected checkout location');
             if (!inspect) return { keep: 'holds a git checkout' };
             if (projectAge) {
               if (deferred.length >= 32)
@@ -84,6 +118,14 @@ export function walk(
             })?.isDirectory()
           )
             return { keep: 'possible bare repository' };
+          if (
+            review === true &&
+            !tracked &&
+            path === top &&
+            !/^(?:review|notes?|verdict)(?:\.(?:md|txt|json))?$/.test(name) &&
+            !deps.lstat(join(path, name)).isDirectory()
+          )
+            return refuseWork('unknown review file');
           stack.push({ path: join(path, name), inside: tracked });
         }
       } else {
@@ -119,11 +161,19 @@ export function walk(
       for (const dir of deferred) {
         if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
         const keep = inspect(dir);
-        if (keep) return { keep };
+        if (keep)
+          return Date.now() >= until
+            ? { keep: 'folder exceeds time limit' }
+            : refuseWork(keep);
       }
   } catch {
     return { keep: 'something in it could not be read' };
   }
+  if (
+    review &&
+    [...size.linked.values()].some((file) => file.seen !== file.links)
+  )
+    return refuseWork('review file linked outside its folder');
   if (checkout && loose && !disposableNotes)
     return { keep: 'files outside a checkout' };
   return { newest, size, ...(checkout && loose ? { loose: true } : {}) };

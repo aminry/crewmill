@@ -141,18 +141,19 @@ export function createStandaloneRuntime(
   const env = options.env ?? process.env;
   const now = options.now ?? (() => new Date());
   const sessions = createSessionStore({ home: options.home, env, now });
+  function reviewHost(name: string) {
+    const config = listedHost(readInstallationSettings(options.home), name);
+    if (!config) return undefined;
+    return sshHost(
+      name,
+      sessions,
+      options.remoteCall?.(config) ?? sshCall(options.home, config, env),
+    );
+  }
   const workspaces = createWorkspaceStore({
     home: options.home,
     run: options.run,
-    remote(name) {
-      const config = listedHost(readInstallationSettings(options.home), name);
-      if (!config) return undefined;
-      return sshHost(
-        name,
-        sessions,
-        options.remoteCall?.(config) ?? sshCall(options.home, config, env),
-      );
-    },
+    remote: reviewHost,
     env,
     now,
   });
@@ -409,6 +410,7 @@ export function createStandaloneRuntime(
       env,
     }),
     remoteWork,
+    reviewHost,
     paths(host: string): HostPaths {
       if (host === LOCAL_HOST) return LOCAL_PATHS;
       let config: RemoteHost | undefined;
