@@ -6,6 +6,7 @@
 // only the role's MCP servers (`--strict-mcp-config --mcp-config <file>`).
 import type { SessionEntrySpec } from '../runtime.ts';
 import {
+  CLAUDE_QUESTION,
   detailOf,
   isObject,
   jsonLine,
@@ -85,7 +86,12 @@ export function claudeTurnArgs(input: TurnInput): string[] {
     '--mcp-config',
     input.mcpConfigPath,
     ...tools('--allowed-tools', role.allowedTools),
-    ...tools('--disallowed-tools', role.disallowedTools),
+    ...tools(
+      '--disallowed-tools',
+      input.unattended
+        ? [...new Set([...role.disallowedTools, CLAUDE_QUESTION])]
+        : role.disallowedTools,
+    ),
   ];
 }
 

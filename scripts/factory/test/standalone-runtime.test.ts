@@ -331,6 +331,8 @@ describe('the standalone runtime', () => {
       '--strict-mcp-config',
       '--mcp-config',
       t.store.mcpConfigPath(id),
+      '--disallowed-tools',
+      'AskUserQuestion',
     ]);
     expect(call!.prompt).toBe('first task');
     expect(call!.cwd).toBe(t.work);
@@ -362,6 +364,10 @@ describe('the standalone runtime', () => {
       record.provider.sessionId,
     ]);
     expect(resumed.args).not.toContain('--name');
+    expect(resumed.args.slice(-2)).toEqual([
+      '--disallowed-tools',
+      'AskUserQuestion',
+    ]);
     expect(resumed.prompt).toBe('second task');
     expect(t.runtime().inspect(id)).toMatchObject({
       status: 'idle',
@@ -440,6 +446,7 @@ describe('the standalone runtime', () => {
       expect(() => runtime.wait(started.id!, 1)).toThrow(/still has a turn/);
       // The wait can time out with SLEEP still queued. Archive a running
       // turn here and force the mid-spawn ordering in its own test below.
+
       // Directory notifications can lag behind workspace removal by seconds.
       // Check the records directly until the test's own deadline.
       const waitForState = async (phase: string, done: () => boolean) => {
@@ -1116,12 +1123,14 @@ describe('the standalone runtime', () => {
     expect(servers(byPrompt.quiet!)).toEqual([]);
     for (const call of Object.values(byPrompt))
       expect(call.args).toContain('--strict-mcp-config');
-    expect(byPrompt.review!.args.slice(-5)).toEqual([
+    expect(byPrompt.build!.args).toContain('AskUserQuestion');
+    expect(byPrompt.review!.args.slice(-6)).toEqual([
       '--allowed-tools',
       'Read',
       'Bash(git diff *)',
       '--disallowed-tools',
       'WebFetch',
+      'AskUserQuestion',
     ]);
     // The CLI's own init event names what it loaded: the role's servers and nothing else.
     const output = readFileSync(
@@ -1154,6 +1163,7 @@ describe('the standalone runtime', () => {
     const supervisor = t.supervisor();
     await until(supervisor, () => t.store.read(id).status === 'idle');
     expect(t.readCalls()[0]!.mcp).toEqual({ mcpServers: {} });
+    expect(t.readCalls()[0]!.args).not.toContain('AskUserQuestion');
 
     writeFileSync(
       join(t.home, ROLES_FILE),
@@ -1888,6 +1898,7 @@ describe('the Claude Code adapter and the store', () => {
 
   test('maps entries to flags and refuses what Claude Code cannot run', () => {
     const base = {
+      unattended: false,
       providerSessionId: '11111111-2222-4333-8444-555555555555',
       resume: true,
       mcpConfigPath: '/h/mcp.json',

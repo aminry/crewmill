@@ -328,6 +328,9 @@ export function paseoRunArgs(
           `${requireValue(name, 'environment variable', ENV_NAME)}=${requireLine(value, 'environment value')}`,
         ],
   );
+  // Paseo's provider command also starts owner sessions and probes.
+  const unattended =
+    !spec.interactive && spec.role !== 'lead' && spec.env?.FACTORY_AGENT_ROLE;
   return [
     'run',
     ...(waitSeconds === undefined ? ['--no-wait'] : []),
@@ -345,6 +348,7 @@ export function paseoRunArgs(
     ...existing,
     ...labels,
     ...env,
+    ...(unattended ? ['--env', 'CREWMILL_UNATTENDED=1'] : []),
     ...(waitSeconds === undefined ? [] : ['--wait-timeout', `${waitSeconds}s`]),
     '--json',
     requirePositional(spec.prompt, 'prompt'),
