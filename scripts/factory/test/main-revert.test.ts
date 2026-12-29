@@ -406,6 +406,11 @@ describe('pushRevert on real git history', () => {
       requireHead: false,
     });
     expect(first).not.toBeNull();
+    expect(
+      repo
+        .runGit(repo.bare, 'show', '-s', '--format=%ae %ce', first!.head)
+        .trim(),
+    ).toBe('factory@users.noreply.github.com factory@users.noreply.github.com');
     expect(first!.paths).toEqual(['src/culprit.ts']);
     expect(repo.showFiles(`refs/heads/${branch}`)).toEqual([
       'src/base.txt',

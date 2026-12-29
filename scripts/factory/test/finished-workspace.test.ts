@@ -143,6 +143,9 @@ test('tracked changes survive hostile hooks and signing config, and drafts stay 
   const sha = t
     .git('ls-remote', 'origin', 'refs/heads/' + t.branch)
     .split('\t')[0]!;
+  expect(t.git('show', '-s', '--format=%ae %ce', sha)).toBe(
+    'factory@users.noreply.github.com factory@users.noreply.github.com',
+  );
   expect(t.git('show', sha + ':tracked')).toBe('WIP');
   expect(t.git('ls-tree', '--name-only', sha)).toBe('tracked');
   const saved = readdirSync(t.home).find((name) =>
@@ -299,4 +302,16 @@ test('an invalid runtime ID never becomes a file path', () => {
   expect(readyToArchive({ ...t.work, id: '../outside' })).toBe(false);
   expect(t.calls).toEqual([]);
   expect(existsSync(join(t.home, 'outside'))).toBe(false);
+});
+
+test('holds unpublished private commits before pushing WIP', () => {
+  const t = fixture();
+  t.git('commit', '--allow-empty', '-m', 'private');
+  const before = t.git('rev-parse', 'HEAD');
+  writeFileSync(join(t.folder, 'tracked'), 'unfinished');
+  expect(readyToArchive(t.work)).toBe(false);
+  expect(t.git('rev-parse', 'HEAD^')).toBe(before);
+  expect(t.messages.join(' ')).toContain('commit identity refused');
+  expect(t.messages.join(' ')).not.toContain('@');
+  expect(t.calls.some((args) => args.includes('push'))).toBe(false);
 });

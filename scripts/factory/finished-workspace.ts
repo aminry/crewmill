@@ -1,3 +1,5 @@
+import { checkRange } from '../ci/check-commit-identities.ts';
+import { commitEnvironment } from './commit-identity.ts';
 // Only for a finished builder's exclusive workspace, after its session has
 // stopped. The runtime still owns removal and gets no force flag.
 import {
@@ -13,7 +15,7 @@ import {
 import { dirname, join, isAbsolute } from 'node:path';
 import { gitEnvironment } from './project-bootstrap.ts';
 import { isIssueNumber } from './task-runner.ts';
-import { PRODUCT } from './project.ts';
+import { PRODUCT, COMMIT_IDENTITY } from './project.ts';
 import type { Runner } from './runner.ts';
 import { taskStore } from './task-store/index.ts';
 import { WORKSPACE_ID } from './runtime/runtime.ts';
@@ -73,7 +75,19 @@ function prepare(work: Finished) {
         cwd,
         ...args,
       ],
-      { env: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: '0' } },
+      {
+        env: {
+          ...gitEnvironment(),
+          ...commitEnvironment(
+            COMMIT_IDENTITY ?? {
+              name: 'Factory Branch Updater',
+              email: 'factory@users.noreply.github.com',
+            },
+            '/dev/null',
+          ),
+          GIT_TERMINAL_PROMPT: '0',
+        },
+      },
     );
   const at = (cwd: string, ...args: string[]) => {
     const result = invoke(cwd, args);
@@ -200,6 +214,16 @@ function prepare(work: Finished) {
     expected = saved;
     if (git('symbolic-ref', '--short', 'HEAD').trim() !== branch)
       throw new Hold('branch changed');
+    const exclude = [main, ref].flatMap((key) => {
+      const tip = tips.get(key);
+      return tip &&
+        /^[a-f0-9]{40}$/.test(tip) &&
+        invoke(folder, ['cat-file', '-e', tip]).code === 0
+        ? [tip]
+        : [];
+    });
+    if (checkRange(exclude, saved, folder).length)
+      throw new Hold('commit identity refused');
     git('push', '--no-verify', '--no-follow-tags', 'origin', `${saved}:${ref}`);
     taskStore(run).comment(
       issue,

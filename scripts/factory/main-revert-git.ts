@@ -1,8 +1,10 @@
+import { checkRange } from '../ci/check-commit-identities.ts';
+import { commitEnvironment } from './commit-identity.ts';
 // Build the inverse of one squash landing in a disposable checkout.
 import { mkdtempSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { PRODUCT } from './project.ts';
+import { PRODUCT, COMMIT_IDENTITY } from './project.ts';
 import type { Runner } from './runner.ts';
 import { ensureScratchRoot } from './scratch.ts';
 
@@ -43,20 +45,31 @@ export function pushRevert(
   });
   if ('refused' in checked) throw new Error(checked.refused);
   const checkout = mkdtempSync(join(checked.root, 'main-revert-'));
+  const jobEnv = commitEnvironment(
+    COMMIT_IDENTITY ?? {
+      name: 'Factory Branch Updater',
+      email: 'factory@users.noreply.github.com',
+    },
+    '/dev/null',
+  );
   const runGit = (...args: string[]) =>
-    run('git', [
-      '-C',
-      checkout,
-      '-c',
-      'core.hooksPath=/dev/null',
-      '-c',
-      'core.fsmonitor=false',
-      '-c',
-      'commit.gpgSign=false',
-      '-c',
-      'push.followTags=false',
-      ...args,
-    ]);
+    run(
+      'git',
+      [
+        '-C',
+        checkout,
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'commit.gpgSign=false',
+        '-c',
+        'push.followTags=false',
+        ...args,
+      ],
+      { env: jobEnv },
+    );
   const git = (...args: string[]) => {
     const result = runGit(...args);
     if (result.code !== 0) throw new Error('revert git command failed');
@@ -132,6 +145,8 @@ export function pushRevert(
     }
     git('commit', '--no-verify', '-m', `${MAIN_REVERT_SUBJECT} ${sha}`);
     const head = git('rev-parse', 'HEAD').trim();
+    if (checkRange([baseHead], head, checkout).length)
+      throw new Error('revert commit identity refused');
     git('push', '--quiet', REMOTE, `${head}:${ref}`);
     return { head, paths };
   } finally {
