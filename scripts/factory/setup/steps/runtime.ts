@@ -37,7 +37,12 @@ import {
   type SetupContext,
   type SetupStep,
 } from '../step.ts';
-import { paseoUserServerWarnings } from '../user-mcp-servers.ts';
+import { versionIn } from '../../runtime/standalone/adapter.ts';
+import { wrapperWarnings } from '../question-tools.ts';
+import {
+  resolvePaseoHome,
+  paseoUserServerWarnings,
+} from '../user-mcp-servers.ts';
 import {
   REMOTE_SESSIONS_CHECK,
   remoteSessionsCheck,
@@ -63,6 +68,7 @@ export interface RuntimeFacts {
    * Paseo is not usable.
    */
   paseoServerWarnings: string[];
+  questionWarnings: string[];
 }
 
 export interface RuntimeStepOptions {
@@ -135,6 +141,12 @@ function detectRuntime(
       hosts,
       ...(settings?.inboxAlerts ? { inboxAlerts: settings.inboxAlerts } : {}),
       settingsPath,
+      questionWarnings: paseoUsable
+        ? wrapperWarnings(
+            resolvePaseoHome(probe.paseo.home, context.env, userHome),
+            probe.paseo.providers,
+          )
+        : [],
       paseoServerWarnings: paseoUsable
         ? paseoUserServerWarnings(probe.paseo, context.env, userHome)
         : [],
@@ -178,6 +190,13 @@ export function cliVersionsCheck(facts: RuntimeFacts): Check {
   const refused: string[] = [];
   for (const one of facts.clis) {
     if (!one.installed) continue;
+    if (
+      one.cli === 'codex' &&
+      !['0.171.0', '0.180.0'].includes(versionIn(one.version ?? '') ?? '')
+    )
+      lines.push(
+        'warning: recheck tools.experimental_request_user_input.enabled on this Codex version before relying on unattended sessions (tested on 0.171.0 and 0.180.0)',
+      );
     const named = one.version ? `${one.cli}: ${one.version},` : `${one.cli}:`;
     if (one.provider === null) {
       lines.push(
@@ -226,7 +245,7 @@ export function cliVersionsCheck(facts: RuntimeFacts): Check {
 }
 
 /**
- * The operator's own MCP servers that sessions Paseo starts would load, when
+ * The provider commands and MCP servers that sessions Paseo starts would load, when
  * Paseo runs the sessions (or would, with no runtime recorded): a warning, not
  * a failure, since the operator may mean them for the factory.
  */
@@ -234,12 +253,13 @@ export function paseoServersChecks(facts: RuntimeFacts): Check[] {
   const paseoRuns =
     facts.recorded === 'paseo' ||
     (facts.recorded === null && facts.usableRuntimes.includes('paseo'));
-  return paseoRuns && facts.paseoServerWarnings.length
+  const warnings = [...facts.paseoServerWarnings, ...facts.questionWarnings];
+  return paseoRuns && warnings.length
     ? [
         {
-          name: 'Paseo MCP servers',
+          name: 'Paseo provider settings',
           ok: true,
-          lines: facts.paseoServerWarnings,
+          lines: warnings,
         },
       ]
     : [];

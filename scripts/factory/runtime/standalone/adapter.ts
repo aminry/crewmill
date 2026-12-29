@@ -8,6 +8,11 @@ import { RuntimeError, type SessionEntrySpec } from '../runtime.ts';
 import type { RoleConfig } from './roles.ts';
 import type { ModelTotals, QuotaReading } from './usage.ts';
 
+// Passed on every process launch, including Paseo's provider commands.
+export const CODEX_QUESTIONS_OFF =
+  'tools.experimental_request_user_input.enabled=false';
+export const CLAUDE_QUESTION = 'AskUserQuestion';
+
 export interface TurnInput {
   /**
    * The provider's session ID: fixed by the runtime when the session starts
@@ -17,6 +22,8 @@ export interface TurnInput {
   providerSessionId: string;
   /** Whether the CLI has recorded the session, so the turn resumes it. */
   resume: boolean;
+  /** Factory builders and reviewers have nobody to answer a dialog, even on resume. */
+  unattended: boolean;
   entry: SessionEntrySpec;
   title?: string;
   /** The role's `--mcp-config` file (Claude Code's shape), in the session folder. */
