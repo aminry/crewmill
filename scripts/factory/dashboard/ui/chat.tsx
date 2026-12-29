@@ -76,7 +76,7 @@ function references(text: string, repository?: string) {
     )
       continue;
     const section =
-      path ??
+      path?.toLowerCase() ??
       (kind!.toLowerCase() === 'issue'
         ? 'issues'
         : /run$/i.test(kind!)
@@ -329,6 +329,8 @@ export function useChat(
   }, [url, active, tick]);
   return {
     data: read?.url === url ? read.data : null,
+    // Only a successful GET from the requested generation can unlock retry.
+    refreshing: read?.url !== url || read.tick !== tick,
     error: error?.url === url ? error.message : '',
     reload: () => setTick((n) => n + 1),
   };
@@ -419,7 +421,7 @@ export function Chat({
   tailnetUrl?: string;
 }) {
   const [role, setRole] = useState(initialRole);
-  const { data, error, reload } = useChat(role, active);
+  const { data, error, reload, refreshing } = useChat(role, active);
 
   const [text, setText] = useState(initialText);
   const [status, setStatus] = useState('');
@@ -427,9 +429,6 @@ export function Chat({
   const [recipient, setRecipient] = useState<string>();
   const session = data?.session?.id;
   const changed = Boolean(recipient && recipient !== session);
-  const [uncertain, setUncertain] = useState(false);
-
-  useEffect(() => setUncertain(false), [data]);
 
   useLayoutEffect(() => {
     if (session && !recipient) setRecipient(session);
@@ -438,7 +437,7 @@ export function Chat({
   async function submit() {
     if (
       busy ||
-      uncertain ||
+      refreshing ||
       error ||
       !session ||
       changed ||
@@ -483,8 +482,7 @@ export function Chat({
         },
       );
       if (!res.ok) {
-        if (res.status === 502) setUncertain(true);
-        if (res.status === 409 || res.status === 502) reload();
+        if (res.status === 409 || res.status >= 500) reload();
         setStatus(res.data.error || `Refused (${res.status}).`);
         return;
       }
@@ -495,7 +493,6 @@ export function Chat({
       reload();
     } catch (err) {
       if (dispatched) {
-        setUncertain(true);
         setStatus(
           'Delivery uncertain. Check the conversation before retrying.',
         );
@@ -595,7 +592,7 @@ export function Chat({
                 busy ||
                 changed ||
                 Boolean(error) ||
-                uncertain ||
+                refreshing ||
                 !session ||
                 data.role !== role
               }

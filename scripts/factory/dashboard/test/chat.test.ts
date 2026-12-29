@@ -1214,7 +1214,7 @@ describe('the chat view on the page', () => {
       events: [
         {
           kind: 'text',
-          text: 'Issue #42, PR:43, Actions run 44. #45 <script> https://github.com/elsewhere/repo/issues/46 https://github.com/example/repo/actions/runs/47',
+          text: 'Issue #42, PR:43, Actions run 44. #45 <script> https://github.com/elsewhere/repo/issues/46 https://github.com/example/repo/ACTIONS/RUNS/47',
         },
       ],
       waiting: [],

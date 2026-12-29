@@ -963,21 +963,71 @@ try {
       await page.goto(origin + '/?project=one');
       let lead = CHAT_VIEW.session!.id;
       let challenges = 0;
-      await page.route('**/api/chat?*', (route) =>
-        route.fulfill({
+      const challengeCount = () => challenges;
+      let resume: (() => void) | undefined;
+      let pending: Promise<void> | undefined;
+      function delayRead() {
+        pending = new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+      }
+      await page.route('**/api/chat?*', async (route) => {
+        await pending;
+        await route.fulfill({
           json: {
             ...CHAT_VIEW,
             sendable: true,
             session: { ...CHAT_VIEW.session, id: lead },
             version: lead,
           },
-        }),
-      );
+        });
+      });
       await page.route('**/api/chat/challenge*', (route) => {
+        const request = route.request();
+        const body = request.postDataJSON();
+        assert(
+          new URL(request.url()).searchParams.get('project') === 'one' &&
+            body.role === 'lead' &&
+            body.session ===
+              (challenges === 0 ? CHAT_VIEW.session!.id : lead) &&
+            body.text === 'Scratch draft',
+          'Preview must identify the original project, role, session and exact draft',
+        );
         challenges++;
+        if (challenges === 1) {
+          lead = 'replacement';
+          delayRead();
+          return route.fulfill({
+            status: 409,
+            json: { error: 'Recipient changed' },
+          });
+        }
         return route.fulfill({
-          status: 409,
-          json: { error: 'Recipient changed' },
+          json: {
+            nonce: 'scratch',
+            preview: 'Scratch draft',
+            rpId: RP_ID,
+            timeoutMs: 10000,
+            allowCredentials: [root.credential_id],
+            challenge: Buffer.alloc(32, 2).toString('base64url'),
+          },
+        });
+      });
+      await page.route('**/api/chat/send*', (route) => {
+        const body = route.request().postDataJSON();
+        assert(
+          body.assertion?.signature &&
+            body.session === lead &&
+            body.role === 'lead' &&
+            body.text === 'Scratch draft' &&
+            new URL(route.request().url()).searchParams.get('project') ===
+              'one',
+          'Signed send must use the reviewed session and project',
+        );
+        delayRead();
+        return route.fulfill({
+          status: 503,
+          json: { error: 'Process disconnected' },
         });
       });
       await page
@@ -986,15 +1036,20 @@ try {
       const form = page.locator('.chat-form');
       const draft = form.locator('textarea');
       await draft.fill('Scratch draft');
-      lead = 'replacement';
       await form.locator('button').click();
+      await form.getByText('Recipient changed').waitFor();
+      assert(
+        await form.locator('button').isDisabled(),
+        '409 must hold send during roster refresh',
+      );
+      resume!();
       const review = page
         .locator('.chat-panel')
         .getByRole('button', { name: /Review draft/ });
       await review.waitFor({ timeout: 6500 });
       await draft.press('Control+Enter');
       assert(
-        challenges === 1 &&
+        challengeCount() === 1 &&
           (await form.locator('button').isDisabled()) &&
           (await draft.inputValue()) === 'Scratch draft',
         'Roster change needs review and preserves draft',
@@ -1003,6 +1058,23 @@ try {
       assert(
         await form.locator('button').isEnabled(),
         'Review enables a separate send',
+      );
+      await form.locator('button').click();
+      await form.getByText('Process disconnected').waitFor({ timeout: 8000 });
+      assert(
+        await form.locator('button').isDisabled(),
+        '503 must hold retry until readback',
+      );
+      resume!();
+      await page.waitForFunction(
+        () =>
+          document.querySelector<HTMLButtonElement>('.chat-form button')
+            ?.disabled === false,
+      );
+      assert(
+        (await draft.inputValue()) === 'Scratch draft' &&
+          challengeCount() === 2,
+        'Uncertain delivery preserves the text for verification',
       );
       if (
         await page.locator('.chat-panel').evaluate((el) => el.matches(':modal'))
@@ -1015,7 +1087,7 @@ try {
         .click();
       await draft.waitFor();
       assert(
-        (await draft.inputValue()) === '' && challenges === 1,
+        (await draft.inputValue()) === '' && challengeCount() === 2,
         'Project switch cannot carry the draft to another lead',
       );
     } finally {
