@@ -19,6 +19,7 @@ export interface ExposureReport {
 export function checkRunnerExposure(
   run: Runner,
   repositories: string[],
+  missingIdentity?: string,
 ): ExposureReport {
   const lines: string[] = [];
   let ok = true;
@@ -38,6 +39,10 @@ export function checkRunnerExposure(
         continue;
       }
       if (hidden !== false) throw new Error('visibility unknown');
+      if (key === missingIdentity?.toLowerCase())
+        lines.push(
+          `commit identity ${repository}: WARNING public repository without commitIdentity set`,
+        );
       const problems: string[] = [];
       const { total_count: runners } = json<{ total_count?: unknown }>(
         run,

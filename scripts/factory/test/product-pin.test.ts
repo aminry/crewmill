@@ -93,6 +93,8 @@ describe('a product inside the app', () => {
       'project-file.ts',
       'project-defaults.ts',
       'project-operations.ts',
+      'commit-identity.ts',
+      'entry-point.ts',
       'local-settings.ts',
       'model-routes.ts',
       'project-roles.ts',
@@ -102,6 +104,10 @@ describe('a product inside the app', () => {
       'project.ts',
     ])
       cpSync(join(scripts, 'factory', file), join(app, file));
+    cpSync(
+      join(scripts, 'ci/check-commit-identities.ts'),
+      join(app, '../ci/check-commit-identities.ts'),
+    );
     const ran = join(root, 'ran');
     writeFileSync(join(app, 'update.sh'), `echo update >> "${ran}"\n`);
     const bin = join(root, 'bin');

@@ -1,3 +1,4 @@
+import { commitIdentity } from './commit-identity.ts';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
@@ -222,6 +223,7 @@ export function operationsPatch(value: unknown): Record<string, unknown> {
       key !== 'addBuilderSeats' &&
       key !== 'routingPolicy' &&
       key !== 'reviewSessions' &&
+      key !== 'commitIdentity' &&
       key !== 'reviewPolicy' &&
       key !== 'watchRoutes' &&
       key !== 'watchRepairs' &&
@@ -736,6 +738,8 @@ export function mergeOperations(
       );
       if (Object.keys(sessions).length) next[key] = sessions;
       else delete next[key];
+    } else if (key === 'commitIdentity') {
+      next[key] = commitIdentity(value);
     } else if (key === 'reviewPolicy') {
       next[key] = reviewPolicyPatch(value);
     } else if (key === 'watchRepairs') {
@@ -765,6 +769,7 @@ export function operatingSettings(
 ) {
   const task = { ...hostDefaults, ...config.task };
   return {
+    commitIdentity: commitIdentity(overrides.commitIdentity) ?? null,
     builderSeats: config.builderSeats,
     queueGate: {
       waitLimitMinutes: queueWaitLimitMinutes(config),

@@ -1,3 +1,8 @@
+import {
+  commitEnvironment,
+  hookDirectory,
+  turnIdentity,
+} from './commit-identity.ts';
 import { createHash, verify, createPublicKey } from 'node:crypto';
 import {
   chmodSync,
@@ -84,6 +89,7 @@ function podman(args: string[], run: Runner = realRunner) {
 }
 
 interface RecordData {
+  identityHooks?: boolean;
   session: string;
   branch: string;
   base: string;
@@ -129,6 +135,9 @@ export function prepareContainer(
   launch: TurnLaunch,
   run: Runner = realRunner,
 ) {
+  const author = turnIdentity(launch.variables);
+  if (author && /[:,]/.test(hookDirectory))
+    throw Error('invalid hook mount path');
   const path = recordPath(home, launch.session);
   const name = identity(home, launch.session);
   const root = dirname(path);
@@ -178,6 +187,8 @@ export function prepareContainer(
       data.base !== workspace.base)
   )
     throw Error('container workspace or image changed');
+  if (data && (data.identityHooks ?? false) !== Boolean(author))
+    throw Error('container identity mounts changed');
   if (data?.active != null) throw Error('container turn still active');
   const engine = (...args: string[]) => podman(args, run);
   if (!data) {
@@ -213,6 +224,21 @@ export function prepareContainer(
       '--workdir',
       launch.cwd,
       ...mount(launch.cwd),
+      ...(author
+        ? [
+            ...mount(hookDirectory, '/opt/identity/ci/git-hooks', true),
+            ...mount(
+              join(hookDirectory, '../check-commit-identities.ts'),
+              '/opt/identity/ci/check-commit-identities.ts',
+              true,
+            ),
+            ...mount(
+              join(import.meta.dirname, 'entry-point.ts'),
+              '/opt/identity/factory/entry-point.ts',
+              true,
+            ),
+          ]
+        : []),
       ...mount(relay, relay, true),
       ...mount(exchange, join(home, 'shared')),
       '--entrypoint=/bin/sleep',
@@ -259,6 +285,7 @@ export function prepareContainer(
       base: workspace.base,
       cwd: launch.cwd,
       image: policy.image,
+      identityHooks: Boolean(author),
       active: null,
       files: [],
     };
@@ -296,6 +323,10 @@ export function prepareContainer(
     )
       variables[key] = launch.variables[key]!;
   }
+  Object.assign(
+    variables,
+    commitEnvironment(author, '/opt/identity/ci/git-hooks'),
+  );
   // Pass the token by name only. Neither the command line nor the
   // long-lived container configuration can contain the turn's secret.
   const args = ['exec', '-i', '--env', 'CREWMILL_RELAY_TOKEN'];

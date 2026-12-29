@@ -1,3 +1,4 @@
+import { commitEnvironment } from './commit-identity.ts';
 import { sessionSpec as privateSpec } from './session-scratch.ts';
 import {
   productQueueEngine,
@@ -8,7 +9,7 @@ import { hostOf, LOCAL_HOST } from './runtime/runtime.ts';
 
 import { execFileSync } from 'node:child_process';
 import { DEFAULTS, MODEL_ENTRIES, modelRoutes } from './model-routes.ts';
-import { PROJECT_CONFIG } from './project.ts';
+import { COMMIT_IDENTITY, PROJECT_CONFIG } from './project.ts';
 import { paseoProjectIdAt } from './local-settings.ts';
 // crewmill recycle (step5-design.md section 2, with G5's and G6's changes),
 // every 10 minutes. Two jobs in one pass, every effect under the same guards.
@@ -1178,6 +1179,7 @@ export function sessionSpec(
       ...(task?.issue ? { [TASK_LABEL]: task.issue } : {}),
     },
     env: {
+      ...commitEnvironment(COMMIT_IDENTITY),
       FACTORY_AGENT_ROLE: seat?.role ?? role,
       ...(scratch ? { FACTORY_SCRATCH: scratch } : {}),
       // Every replacement addresses its own project's state in a shared installation.

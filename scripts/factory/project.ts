@@ -1,3 +1,4 @@
+import { commitIdentity } from './commit-identity.ts';
 import {
   legacyInstallation,
   loadLegacyInstallation,
@@ -114,10 +115,12 @@ export const OPERATIONS_PATH = operationsPath(
   resolve(process.env.FACTORY_INSTALLATION_HOME || projectHome),
   defaults.product.repo,
 );
-export const PROJECT_CONFIG = effectiveProjectConfig(
-  defaults,
-  readOperations(OPERATIONS_PATH, resolve(projectHome, 'events.jsonl')),
+const operations = readOperations(
+  OPERATIONS_PATH,
+  resolve(projectHome, 'events.jsonl'),
 );
+export const COMMIT_IDENTITY = commitIdentity(operations.commitIdentity);
+export const PROJECT_CONFIG = effectiveProjectConfig(defaults, operations);
 const config = PROJECT_CONFIG;
 export const PRODUCT_CONFIG_COMMIT = commit;
 /** Deprecation notices for legacy settings read from `.factory/project.yml`. */
