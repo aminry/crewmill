@@ -573,9 +573,10 @@ export function batchRollups(
   {
     includeContexts = true,
     includeRequestSuites = false,
-    interactive = false,
+    expectedHead = '',
   } = {},
 ): Map<number, PullChecks | null> {
+  const interactive = Boolean(expectedHead);
   const result = new Map<number, PullChecks | null>();
   const unique = [...new Set(numbers)];
   for (const number of unique) assertPullNumber(number);
@@ -617,6 +618,12 @@ export function batchRollups(
       const pull = repository[alias];
       const commit = pull?.commits?.nodes?.[0]?.commit;
       const contexts = commit?.statusCheckRollup?.contexts;
+      if (interactive) {
+        if (typeof commit?.oid !== 'string' || !commit.oid)
+          throw new LiveReadError('request failed');
+        if (commit.oid !== expectedHead)
+          throw new LiveReadError('head changed while reading');
+      }
       if (!commit || !contexts) {
         result.set(
           number,
