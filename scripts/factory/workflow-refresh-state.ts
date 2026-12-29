@@ -29,6 +29,8 @@ export interface RefreshClose {
 export interface RefreshWork {
   number: number;
   workflows: string[];
+  /** A stale run already spent the first reopen on this head. */
+  retry?: { head: string; run: number };
   close?: RefreshClose;
   notice?: { kind: 'conflicts' | 'reopened'; head: string };
   /** The base change that queued the work (`before..after`), for the log and for the workflows' old triggers. */
@@ -51,6 +53,13 @@ export interface RefreshWork {
 export interface PrequeueVerify {
   head: string;
   at: number;
+  merge?: {
+    workflows: string[];
+    base: string;
+    retry?: number;
+    checkedRun?: number;
+    stale?: string;
+  };
   checked?: number;
   escalated?: true;
   pausedAt?: number;
@@ -77,6 +86,16 @@ const isTime = (value: unknown) =>
   value >= 0 &&
   Number.isFinite(new Date(value).getTime());
 
+function validWorkflows(paths: unknown): paths is string[] {
+  return (
+    Array.isArray(paths) &&
+    paths.length > 0 &&
+    paths.every(
+      (path) => typeof path === 'string' && PR_WORKFLOW_PATH.test(path),
+    )
+  );
+}
+
 function validVerify(verify: unknown): boolean {
   if (verify === undefined) return true;
   if (!isRecord(verify)) return false;
@@ -87,6 +106,13 @@ function validVerify(verify: unknown): boolean {
       isRecord(row) &&
       isSha(row.head) &&
       isTime(row.at) &&
+      (row.merge === undefined ||
+        (isRecord(row.merge) &&
+          isSha(row.merge.base) &&
+          validWorkflows(row.merge.workflows) &&
+          (row.merge.retry === undefined || isId(row.merge.retry)) &&
+          (row.merge.checkedRun === undefined || isId(row.merge.checkedRun)) &&
+          (row.merge.stale === undefined || isSha(row.merge.stale)))) &&
       (row.escalated === undefined || row.escalated === true) &&
       (row.checked === undefined || isTime(row.checked)) &&
       (row.pausedAt === undefined || isTime(row.pausedAt)) &&
@@ -118,11 +144,11 @@ function validWork(work: unknown): work is RefreshWork {
   if (
     !isRecord(work) ||
     !isId(work.number) ||
-    !Array.isArray(work.workflows) ||
-    !work.workflows.length ||
-    !work.workflows.every(
-      (path) => typeof path === 'string' && PR_WORKFLOW_PATH.test(path),
-    ) ||
+    !validWorkflows(work.workflows) ||
+    (work.retry !== undefined &&
+      (!isRecord(work.retry) ||
+        !isSha(work.retry.head) ||
+        !isId(work.retry.run))) ||
     (work.close !== undefined && !validClose(work.close)) ||
     (work.range !== undefined &&
       (!isRecord(work.range) ||
@@ -176,7 +202,12 @@ export function readRefreshState(root: string): RefreshState {
 
 export function refreshQueueHold(root: string, number: number, head: string) {
   const state = readRefreshState(root);
-  if (state.work.some((work) => work.number === number && work.close))
+  if (
+    state.work.some(
+      (work) =>
+        work.number === number && (work.close || work.retry?.head === head),
+    )
+  )
     return `#${number} is being reopened to refresh Draft checks; wait for the refresh notice`;
   const pending = state.verify?.[number];
   if (pending?.head === head && pending.escalated)

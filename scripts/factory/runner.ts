@@ -18,6 +18,8 @@ export interface RunResult {
   stderr: string;
   /** Set when the command was ended by a signal, a timeout included. */
   signal?: string;
+  /** The stdout prefix is available even though the child exceeded maxBuffer. */
+  truncated?: true;
 }
 
 /** How long a command may run unless it says otherwise. */
@@ -33,6 +35,7 @@ export type Runner = (
   args: string[],
   options?: {
     timeoutMs?: number;
+    maxBuffer?: number;
     env?: NodeJS.ProcessEnv;
     input?: string;
     group?: boolean;
@@ -75,7 +78,7 @@ export const realRunner: Runner = (command, args, options) => {
         env: options.env,
         cwd: options.cwd,
         timeout: timeoutMs + GROUP_GRACE_MS,
-        maxBuffer: 64 * 1024 * 1024,
+        maxBuffer: options?.maxBuffer ?? 64 * 1024 * 1024,
         stdio: [
           options.input === undefined ? 'ignore' : 'pipe',
           'pipe',
@@ -105,13 +108,18 @@ export const realRunner: Runner = (command, args, options) => {
     cwd: options?.cwd,
     timeout: timeoutMs,
     // A staging run's log can be a few megabytes.
-    maxBuffer: 64 * 1024 * 1024,
+    maxBuffer: options?.maxBuffer ?? 64 * 1024 * 1024,
     stdio: [options?.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     input: options?.input,
   });
   const response = {
     code: result.status ?? 1,
     stdout: result.stdout ?? '',
+    ...(result.error &&
+    'code' in result.error &&
+    result.error.code === 'ENOBUFS'
+      ? { truncated: true as const }
+      : {}),
     stderr: result.error ? String(result.error) : (result.stderr ?? ''),
     ...(result.signal ? { signal: result.signal } : {}),
   };

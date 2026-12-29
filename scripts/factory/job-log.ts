@@ -6,11 +6,17 @@ import type { Runner, RunResult } from './runner.ts';
 const ALLOW_ESCAPES = '--allow-escape-sequences';
 
 /** The log is only to be parsed, never printed: it is untrusted text. */
-export function jobLog(run: Runner, repository: string, id: number): RunResult {
+export function jobLog(
+  run: Runner,
+  repository: string,
+  id: number,
+  maxBuffer?: number,
+): RunResult {
   const path = `repos/${repository}/actions/jobs/${id}/logs`;
-  const answer = run('gh', ['api', path, ALLOW_ESCAPES]);
+  const options = maxBuffer === undefined ? undefined : { maxBuffer };
+  const answer = run('gh', ['api', path, ALLOW_ESCAPES], options);
   const refused =
     answer.code !== 0 &&
     answer.stderr.includes(`unknown flag: ${ALLOW_ESCAPES}`);
-  return refused ? run('gh', ['api', path]) : answer;
+  return refused ? run('gh', ['api', path], options) : answer;
 }

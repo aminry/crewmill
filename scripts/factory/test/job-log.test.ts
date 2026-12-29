@@ -11,12 +11,14 @@ const PATH = 'repos/o/r/actions/jobs/7/logs';
 const LOG = '\u001b[31m  x spec\u001b[0m';
 
 const gh = (answer: (args: string[]) => Partial<RunResult>) => {
+  const limits: (number | undefined)[] = [];
   const calls: string[][] = [];
-  const run: Runner = (command, args) => {
+  const run: Runner = (command, args, options) => {
+    limits.push(options?.maxBuffer);
     calls.push([command, ...args]);
     return { code: 0, stdout: '', stderr: '', ...answer(args) };
   };
-  return { run, calls };
+  return { run, calls, limits };
 };
 
 test('a gh that refuses escape codes is given the flag', () => {
@@ -30,12 +32,16 @@ test('a gh that refuses escape codes is given the flag', () => {
 });
 
 test('a gh that does not know the flag is asked again without it', () => {
-  const { run, calls } = gh((args) =>
+  const { run, calls, limits } = gh((args) =>
     args.includes(FLAG)
       ? { code: 1, stderr: `unknown flag: ${FLAG}\n\nUsage:  gh api` }
       : { stdout: LOG },
   );
-  expect(jobLog(run, 'o/r', 7)).toMatchObject({ code: 0, stdout: LOG });
+  expect(jobLog(run, 'o/r', 7, 512 * 1024)).toMatchObject({
+    code: 0,
+    stdout: LOG,
+  });
+  expect(limits).toEqual([512 * 1024, 512 * 1024]);
   expect(calls).toEqual([
     ['gh', 'api', PATH, FLAG],
     ['gh', 'api', PATH],
