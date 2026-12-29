@@ -61,6 +61,10 @@ export function sessionHosts(
   const providers = currentProviders(runtime, home, now);
   const eligible = hosts.filter((host) => host.roles.includes(role));
   const unavailable = new Set<string>();
+  const containers = new Set<string>();
+  const offers = (host: (typeof eligible)[number], provider: string) =>
+    host.providers.includes(provider) &&
+    (provider === 'claude' || !containers.has(host.name));
   function choose(provider: string) {
     return slots
       .filter(
@@ -71,7 +75,7 @@ export function sessionHosts(
           (slot.name === LOCAL_HOST
             ? !cannotStart(providers, { provider })
             : eligible.some(
-                (h) => h.name === slot.name && h.providers.includes(provider),
+                (h) => h.name === slot.name && offers(h, provider),
               )),
       )
       .sort((a, b) => b.free - a.free)[0];
@@ -80,13 +84,17 @@ export function sessionHosts(
     capacityKnown: slots.length > 0,
     supports: ({ provider }: { provider: string }) =>
       !cannotStart(providers, { provider }) ||
-      eligible.some((host) => host.providers.includes(provider)),
+      eligible.some((host) => offers(host, provider)),
     accepts: (entry: { provider: string }) => !!choose(entry.provider),
     place(provider: string): SessionDestination | undefined {
       for (let slot = choose(provider); slot; slot = choose(provider)) {
         if (slot.name === LOCAL_HOST) return { slot };
         try {
           const paths = runtime.paths?.(slot.name);
+          if (paths?.containers) {
+            containers.add(slot.name);
+            if (provider !== 'claude') continue;
+          }
           if (paths?.scratch) return { slot, scratch: paths.scratch, paths };
         } catch {
           // Try the next eligible host. A failed hello reserves no launch attempt.
