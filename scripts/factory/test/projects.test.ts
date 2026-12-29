@@ -1789,6 +1789,7 @@ esac
       `#!/bin/sh
 case "$1" in
   project) printf '%s\n' '${text([{ projectId: blogProjectId, name: 'blog' }])}' ;;
+  permit) [ "$2" = ls ] || exit 1; printf '[]\n' ;;
   ls) printf '%s\n' '${text(agents)}' ;;
   inspect) printf '%s\n' '${text(inspected)}' ;;
   *) exit 1 ;;
