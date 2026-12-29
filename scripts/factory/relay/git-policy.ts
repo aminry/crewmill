@@ -1,3 +1,4 @@
+import { checkRange } from '../../ci/check-commit-identities.ts';
 // pre-receive runs before the relay changes a ref. Keep the quarantine
 // readable to git push so it can send the proposed objects to the upstream.
 import { spawnSync } from 'node:child_process';
@@ -87,6 +88,33 @@ async function authorizeAndPush() {
     (actual.status === 0 && actual.stdout.trim() !== old)
   )
     refuse('the relay branch has changed');
+  // Read incoming objects in quarantine before contacting the upstream.
+  // receive-pack validates branch tip types only after pre-receive.
+  const type = spawnSync(
+    'git',
+    ['--no-replace-objects', 'cat-file', '-t', '--', next],
+    { cwd, env, encoding: 'utf8' },
+  );
+  if (type.status !== 0 || type.stdout.trim() !== 'commit')
+    refuse(next + ': push a commit as the branch tip');
+  const bases = ['refs/heads/' + PRODUCT.base];
+  if (!/^0+$/.test(old!)) bases.push(old!);
+  let findings: string[];
+  try {
+    findings = checkRange(bases, next, cwd, env);
+  } catch {
+    refuse(
+      next + ': cannot read commit identities. Check the history and retry.',
+    );
+  }
+  if (findings.length)
+    refuse(
+      [
+        next + ': commit identity check failed',
+        ...findings,
+        'Set user.email to your GitHub noreply address and rewrite flagged commits with git commit --amend --no-edit --reset-author (rebase earlier commits).',
+      ].join('\n'),
+    );
   // The token might have been retired, or replaced on a resumed turn, while
   // the client prepared its pack. Compare the same hash again at the write.
   const live = createSessionStore({ home: env.CREWMILL_GIT_HOME! }).read(

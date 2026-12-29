@@ -62,9 +62,10 @@ export function identityFindings(log: string, expected: number) {
   return findings;
 }
 
-function git(cwd: string, args: string[]) {
+function git(cwd: string, args: string[], env = process.env) {
   return execFileSync('git', ['--no-replace-objects', ...args], {
     cwd,
+    env,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 64 * 1024 * 1024,
@@ -79,20 +80,25 @@ export function checkRange(
   base: string | string[],
   head: string,
   cwd = process.cwd(),
+  env = process.env,
 ) {
   const exclude = Array.isArray(base) ? base : [base];
   const range = [head, ...exclude.filter(Boolean).map((id) => '^' + id)];
   const expected = Number(
-    git(cwd, ['rev-list', '--count', '--end-of-options', ...range]).trim(),
+    git(cwd, ['rev-list', '--count', '--end-of-options', ...range], env).trim(),
   );
-  const log = git(cwd, [
-    'log',
-    '--no-show-signature',
-    '--no-mailmap',
-    '--format=%H%x00%ae%x00%ce%x00',
-    '--end-of-options',
-    ...range,
-  ]);
+  const log = git(
+    cwd,
+    [
+      'log',
+      '--no-show-signature',
+      '--no-mailmap',
+      '--format=%H%x00%ae%x00%ce%x00',
+      '--end-of-options',
+      ...range,
+    ],
+    env,
+  );
   return identityFindings(log, expected);
 }
 
