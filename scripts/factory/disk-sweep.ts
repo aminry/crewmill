@@ -12,7 +12,8 @@ import { freeDiskPercent } from './host-readings.ts';
 import { PRODUCT_DIR } from './project-bootstrap.ts';
 import { runtimeDaemonDown } from './runtime/runtime.ts';
 import { takeLock, LockBusyError } from './lock.ts';
-import { largestKept } from './sweep-size.ts';
+import { sharedScratchRoot } from './scratch.ts';
+import { largestKept, reviewPressure } from './sweep-size.ts';
 
 const hour = 3600000;
 const cooldown = 4 * hour;
@@ -256,6 +257,7 @@ export function afterSweeps(
                   .join(', ')
               : 'no recent pass'),
         )
-        .join('; '),
+        .join('; ') +
+      reviewPressure(sharedScratchRoot()),
   ];
 }

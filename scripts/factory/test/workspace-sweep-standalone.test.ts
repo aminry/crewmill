@@ -2438,6 +2438,27 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
   writeFileSync(join(code, '.git', 'index.lock'), '');
   expect(read().keep).toContain('unfinished');
   rmSync(join(code, '.git', 'index.lock'));
+  const stash = join(folder, 'node_modules');
+  mkdirSync(stash);
+  writeFileSync(join(stash, 'cache'), 'replaceable');
+  writeFileSync(join(folder, 'unexpected.patch'), 'draft');
+  expect(read().keep).toContain('unknown review file');
+  const removeDownloads = {
+    path: folder,
+    newest: 0,
+    downloadsOnly: true,
+  } as const;
+  expect(() =>
+    handler(f.runner)({ version: 1, op: 'remove', item: removeDownloads }),
+  ).toThrow();
+  removeFolder(f.runner, removeDownloads, [], () => ({
+    code: 0,
+    stdout: 'n' + process.cwd() + '\n',
+    stderr: '',
+  }));
+  expect(existsSync(stash)).toBe(false);
+  expect(readFileSync(join(folder, 'unexpected.patch'), 'utf8')).toBe('draft');
+  rmSync(join(folder, 'unexpected.patch'));
   const clean = read();
   expect(clean.clones?.[0]?.head, clean.keep).toBe(published);
   expect(existsSync(trap)).toBe(false);

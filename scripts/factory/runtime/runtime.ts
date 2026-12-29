@@ -479,6 +479,15 @@ export interface AgentRuntime {
    * does not answer.
    */
   paths?(host: string): HostPaths;
+  /** A runner already trusted for this host, including its session store and transport. */
+  reviewHost?(
+    name: string,
+  ):
+    | Pick<
+        ReturnType<typeof import('./standalone/ssh.ts').sshHost>,
+        'scratch' | 'scratchEntries' | 'remove'
+      >
+    | undefined;
   /** Sample a remote builder between turns and alert the lead once per outage. */
   checkBuilder?(
     id: string,

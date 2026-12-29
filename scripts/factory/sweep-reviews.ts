@@ -135,10 +135,22 @@ export function sweepReviews(
         outside +
         ' historical review rows cannot qualify a folder',
     );
-  return (name: string, proof?: CommitProof) => {
+  return (
+    name: string,
+    proof?: CommitProof,
+    finishedOnly?: { host?: string },
+  ) => {
     if (!name.startsWith('review-')) return;
     const row = byFolder.get(name);
     if (!row) return 'unavailable';
+    if (
+      finishedOnly &&
+      (row.host !== finishedOnly.host ||
+        row.status !== 'finished' ||
+        !row.verdict?.id ||
+        !row.cost)
+    )
+      return 'unavailable';
     if (!retired(row)) return 'live';
     if (row.ended === 'agent-lost') return 'unavailable';
     if (
@@ -146,6 +158,7 @@ export function sweepReviews(
       ['APPROVE', 'CHANGES', 'WITHDRAWN'].includes(row.verdict.word)
     )
       return 'verified';
+    if (finishedOnly || row.status === 'finished') return 'unavailable';
     if (!row.agent) return 'ordinary';
     const later = latest.get(pullKey(row));
     if (

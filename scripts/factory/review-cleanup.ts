@@ -1,0 +1,200 @@
+import { existsSync, rmSync, readdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import {
+  inspectFolders,
+  pruneReviewDownloads,
+  type FolderReading,
+} from './runner-folders.ts';
+import { REVIEW_FOLDER } from './runtime/runtime.ts';
+import { rootFault } from './scratch-root.ts';
+import { CommitProof } from './sweep-checkout.ts';
+import type { Runner } from './runner.ts';
+import type { ReviewRequest } from './review-request.ts';
+import type { AgentRuntime } from './runtime/runtime.ts';
+
+interface Cleanup {
+  home: string;
+  root: string;
+  run: Runner;
+  out: (line: string) => void;
+  active: string[];
+  reviewHost?: AgentRuntime['reviewHost'];
+  cwd?: string;
+  repositories: ReadonlySet<string>;
+}
+
+// Queue all tips together. A tracking ref in the reviewer's own clone
+// cannot by itself prove a push.
+function release(
+  deps: Cleanup,
+  entries: FolderReading[],
+  ready: (name: string) => boolean,
+  remove: (entry: FolderReading) => void,
+  prune: (path: string) => void,
+) {
+  const proof = new CommitProof(
+    deps.run,
+    join(deps.home, 'scratch-sweep-commits.json'),
+  );
+  const downloads = (path: string) => {
+    try {
+      if (ready(basename(path))) prune(path);
+    } catch {
+      deps.out('kept downloads for ' + basename(path) + ': unavailable');
+    }
+  };
+  const candidates = entries.filter((item) => {
+    const name = basename(item.path);
+    if (!REVIEW_FOLDER.test(name) || !ready(name)) return false;
+    if (item.keep || item.reserved) {
+      deps.out('kept ' + name + ': ' + (item.keep ?? 'reserved'));
+      // Partial cleanup repeats the ownership and process checks itself.
+      if (!item.reserved) downloads(item.path);
+      return false;
+    }
+    if (
+      item.clones?.some(
+        (clone) => !deps.repositories.has(clone.repository.toLowerCase()),
+      )
+    ) {
+      deps.out('kept ' + name + ': unknown checkout repository');
+      downloads(item.path);
+      return false;
+    }
+    for (const clone of item.clones ?? [])
+      for (const oid of clone.commits) proof.check(clone.repository, oid);
+    return true;
+  });
+  proof.resolve();
+  proof.persist();
+  for (const item of candidates) {
+    const name = basename(item.path);
+    if (
+      item.clones?.some((clone) =>
+        clone.commits.some((oid) => !proof.check(clone.repository, oid)),
+      )
+    ) {
+      downloads(item.path);
+      deps.out('kept ' + name + ': unconfirmed commit');
+      continue;
+    }
+    try {
+      if (!ready(name)) continue;
+      remove(item);
+      deps.out('removed finished ' + name);
+    } catch {
+      deps.out('kept ' + name + ': changed or in use');
+    }
+  }
+}
+
+function cleanLocalReviews(
+  deps: Cleanup,
+  paths: string[],
+  ready: (name: string) => boolean,
+) {
+  const { root, home, active, run } = deps;
+  const safe = () =>
+    !rootFault(root, { uid: process.getuid!(), home: homedir() });
+  if (!paths.length) return;
+  if (
+    paths.some(
+      (path) =>
+        dirname(path) !== root ||
+        path !== join(root, basename(path)) ||
+        !REVIEW_FOLDER.test(basename(path)),
+    )
+  )
+    throw Error('invalid review path');
+  if (!safe()) throw Error('untrusted scratch root');
+  const inspect = (paths: string[]) =>
+    inspectFolders(home, active, run, paths, root, deps.cwd).scratch;
+  release(
+    deps,
+    inspect(paths),
+    ready,
+    (item) => {
+      if (!safe()) throw Error('scratch root changed');
+      const again = inspect([item.path])[0];
+      if (
+        !again ||
+        again.keep ||
+        JSON.stringify(again) !== JSON.stringify(item)
+      )
+        throw Error('scratch changed');
+      if (!safe() || dirname(realpathSync(item.path)) !== realpathSync(root))
+        throw Error('changed scratch path');
+      rmSync(item.path, { recursive: true });
+    },
+    (path) => {
+      if (safe()) pruneReviewDownloads(home, active, run, path, root, deps.cwd);
+    },
+  );
+}
+
+export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
+  const name = 'review-' + row.id;
+  if (
+    !REVIEW_FOLDER.test(name) ||
+    row.status !== 'finished' ||
+    !row.verdict?.id ||
+    !Number.isFinite(Date.parse(row.archivedAt ?? '')) ||
+    !row.cost ||
+    row.ended
+  )
+    return;
+  try {
+    const ready = (folder: string) => folder === name;
+    if (row.host) {
+      const host = deps.reviewHost?.(row.host);
+      if (!host?.scratch) throw Error('runner unavailable');
+      const path = join(host.scratch, name);
+      const entries = host
+        .scratchEntries(deps.out, name)
+        .scratch.filter((one) => one.path === path);
+      release(
+        deps,
+        entries,
+        ready,
+        (item) => {
+          host.remove(item);
+        },
+        (path) => {
+          host.remove({ path, newest: 0, downloadsOnly: true });
+        },
+      );
+    } else {
+      const path = join(deps.root, name);
+      if (existsSync(path)) cleanLocalReviews(deps, [path], ready);
+    }
+  } catch {
+    deps.out('kept ' + name + ': review inspection unavailable');
+  }
+}
+
+// An independent hourly slice keeps going even between daily scratch listings.
+// Rotate past expensive or permanently dirty checkouts.
+export function drainReviews(
+  deps: Cleanup,
+  ready: (name: string) => boolean,
+  now: Date,
+) {
+  const paths = readdirSync(deps.root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .filter((name) => REVIEW_FOLDER.test(name) && ready(name))
+    .sort();
+  if (!paths.length) return;
+  const perHour = 64;
+  const start = (Math.floor(now.getTime() / 3600000) * perHour) % paths.length;
+  const batch = paths
+    .slice(start)
+    .concat(paths.slice(0, start))
+    .slice(0, perHour);
+  cleanLocalReviews(
+    deps,
+    batch.map((name) => join(deps.root, name)),
+    ready,
+  );
+}

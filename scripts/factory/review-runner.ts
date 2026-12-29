@@ -103,6 +103,7 @@ import {
 } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { sendBehavior } from './send.ts';
+import { retiredFolder } from './review-cleanup.ts';
 import { ensureScratchRoot } from './scratch.ts';
 import { readSeatState, readStoppedRoles } from './seat-state.ts';
 import { readUsage, type UsageReadings } from './usage.ts';
@@ -942,6 +943,8 @@ export function tickReviews(deps: Deps) {
         queueLock,
       ),
     );
+  const retired: ReviewRequest[] = [];
+  const active: string[] = [];
   let entered = false;
   const dispatchPass = () => {
     entered = true;
@@ -1016,6 +1019,7 @@ export function tickReviews(deps: Deps) {
       }
       const runtime = reviewRuntime(deps);
       const listed = listAgents(runtime);
+
       let pending: ReadonlySet<string>;
       try {
         pending =
@@ -1241,6 +1245,7 @@ export function tickReviews(deps: Deps) {
               }
               if (retire) {
                 retireReview(deps, review, agent, listed, editReview);
+                if (review.archivedAt) retired.push(review);
                 if (review.archivedAt && review.agent)
                   retiredAgents.add(review.agent);
               }
@@ -1581,6 +1586,32 @@ export function tickReviews(deps: Deps) {
     if (entered || !deps.skipIfBusy || !(error instanceof LockBusyError))
       throw error;
   } finally {
+    // Archive can reject a workspace that acquired another session. Refresh
+    // once more outside the dispatch lock, including newly created sessions.
+    if (retired.some((row) => !row.host && row.verdict && row.cost)) {
+      try {
+        for (const one of reviewRuntime(deps).list({
+          global: true,
+          requireReadable: true,
+        }))
+          if (one.cwd) active.push(one.cwd);
+      } catch {
+        active.push(sharedRoot(deps.paths));
+      }
+    }
+    for (const review of retired)
+      retiredFolder(
+        {
+          home: sharedRoot(deps.paths),
+          root: deps.scratch,
+          run: deps.run,
+          out: deps.out,
+          active,
+          repositories: new Set([review.repo.toLowerCase()]),
+          reviewHost: (name) => reviewRuntime(deps).reviewHost?.(name),
+        },
+        review,
+      );
     for (const draft of routed)
       try {
         step('record route', () =>

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -297,6 +298,9 @@ function fixture() {
     time += minutes * 60_000;
   };
   const run: Runner = (cmd, args, options) => {
+    if (cmd === 'lsof')
+      return { code: 0, stdout: 'n' + process.cwd() + '\n', stderr: '' };
+    if (cmd === 'ps') return { code: 0, stdout: '', stderr: '' };
     if (cmd === 'gh') {
       if (args[1] === 'rate_limit' || args[1] === 'graphql')
         controls.budgets.push(options?.timeoutMs ?? 0);
@@ -940,6 +944,9 @@ test('a product review request binds the evidence, verdict and workspace to one 
     /Wrong head CI|Private background|unrelated|handover/i,
   );
 
+  const folder = join(f.scratch, 'review-' + readReviews(f.paths)[0]!.id);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, 'verdict.md'), 'APPROVE');
   const agent = f.agents[0]!;
   expect(f.verdict(agent.id, PRODUCT_REPO, 43, 'g6')).toBe(1);
   expect(f.verdict(agent.id, PRODUCT_REPO, 42, 'g5')).toBe(1);
@@ -951,6 +958,7 @@ test('a product review request binds the evidence, verdict and workspace to one 
   expect(f.labels).toEqual(['g6-approved']);
   f.tick();
   expect(f.archived).toEqual([]);
+  expect(existsSync(folder)).toBe(true);
   agent.status = 'idle';
   f.advance(2);
   f.tick();
@@ -958,6 +966,7 @@ test('a product review request binds the evidence, verdict and workspace to one 
   expect(f.archivedWorkspaces).toEqual([agent.workspaceId]);
   expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
   expect(costSnapshots(f.paths)[0]?.agents[agent.id]?.cost).toBe(1.25);
+  expect(existsSync(folder)).toBe(false);
 });
 
 test('a same-head G5 re-review queues once for new evidence after CHANGES', () => {
@@ -7297,7 +7306,12 @@ describe('reviews on the standalone runtime', () => {
     };
   };
 
-  test('a G5 verdict returns from runner scratch through the authenticated relay', async () => {
+  test('a G5 verdict returns from runner scratch through the authenticated relay', () =>
+    runnerVerdict(true));
+  test('an unlisted runner keeps its archived review', () =>
+    runnerVerdict(false));
+
+  async function runnerVerdict(listed: boolean) {
     const f = fixture();
     const root = f.paths.root;
     const runner = realpathSync(testTempDir('rr-'));
@@ -7432,14 +7446,17 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     expect(f.comments[0]!.body).toContain('Verified the exact head.');
     expect(readReviews(f.paths)).toMatchObject([{ status: 'finished' }]);
     // A host may leave settings while the supervisor brings the final bytes home.
-    writeInstallationSettings(root, { runtime: 'standalone', hosts: [] });
+    if (!listed)
+      writeInstallationSettings(root, { runtime: 'standalone', hosts: [] });
+    if (listed) rmSync(join(folder, 'result.txt'));
     f.tick({}, 'on', { runtime });
     expect(readReviews(f.paths)[0]!.archivedAt).toBeTruthy();
+    expect(existsSync(folder), f.warnings.join(' ')).toBe(!listed);
     expect(runtime.list().map((a) => a.id)).toEqual([builder]);
     expect(runtime.workspace.list().map((w) => w.id)).toEqual([
       s.sessions.read(builder).workspaceId,
     ]);
-  });
+  }
 
   test.each([true, false])(
     'a disconnected preferred runner with local full and fallback enabled=%s',
@@ -7671,7 +7688,12 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     }
   });
 
-  test('a G5 review starts, runs its turn, posts its verdict and is archived, all on the standalone runtime', async () => {
+  test('a G5 review starts, runs its turn, posts its verdict and is archived, all on the standalone runtime', () =>
+    standaloneVerdict(false));
+  test('standalone retirement keeps a private commit and reports why', () =>
+    standaloneVerdict(true));
+
+  async function standaloneVerdict(unpublished: boolean) {
     const f = fixture();
     const s = standalone(f);
     expect(f.ask(PRODUCT_REPO, 4700, 'g5')).toBe(0);
@@ -7751,8 +7773,34 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     expect(f.sends).toEqual([]);
     expect(readReviews(f.paths)).toMatchObject([{ status: 'finished' }]);
 
+    expect(existsSync(folder)).toBe(true);
+    expect(readReviews(f.paths)[0]?.archivedAt).toBeUndefined();
+    if (unpublished) {
+      const code = join(folder, 'source');
+      mkdirSync(code);
+      const git = (...args: string[]) =>
+        execFileSync('git', ['-C', code, ...args]);
+      git('init', '-q');
+      git(
+        'remote',
+        'add',
+        'origin',
+        'https://github.com/' + PRODUCT_REPO + '.git',
+      );
+      writeFileSync(join(code, 'draft'), 'local work');
+      git('add', 'draft');
+      git(
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.com',
+        'commit',
+        '-qm',
+        'private',
+      );
+    }
     // The next pass retires it: the session and its workspace are archived
-    // (the folder stays), and the turn's own cost is recorded.
+    // and the turn's own cost is recorded before scratch cleanup.
     f.tick();
     expect(readReviews(f.paths)).toMatchObject([
       {
@@ -7763,9 +7811,15 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     expect(s.sessions.read(agent).status).toBe('archived');
     expect(s.runtime.list()).toEqual([]);
     expect(s.runtime.workspace.list()).toEqual([]);
-    expect(existsSync(folder)).toBe(true);
+    if (unpublished) {
+      expect(existsSync(folder)).toBe(true);
+      expect(readFileSync(join(folder, 'source', 'draft'), 'utf8')).toBe(
+        'local work',
+      );
+      expect(f.warnings.join(' ')).toContain('unconfirmed commit');
+    } else expect(existsSync(folder)).toBe(false);
     expect(f.launches).toEqual([]);
-  });
+  }
 
   test('with the supervisor not running, the review job says so and starts no review, until one runs again', async () => {
     const f = fixture();

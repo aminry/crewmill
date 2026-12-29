@@ -505,8 +505,12 @@ export function sshHost(
         stderr: answer.stderr,
       };
     },
-    scratchEntries(skip) {
-      const reply = call({ version: 1, op: 'scratch' });
+    scratchEntries(skip, review) {
+      const reply = call(
+        review
+          ? { version: 4, op: 'scratch', review }
+          : { version: 1, op: 'scratch' },
+      );
       if (
         !object(reply) ||
         !Array.isArray(reply.scratch) ||
@@ -563,7 +567,14 @@ export function sshHost(
       )
         throw Error('unsafe removal path');
       const reply = call({
-        version: 'repository' in item ? 2 : item.clones ? 3 : 1,
+        version:
+          'repository' in item
+            ? 2
+            : item.downloadsOnly
+              ? 4
+              : item.clones
+                ? 3
+                : 1,
         op: 'remove',
         item,
       });

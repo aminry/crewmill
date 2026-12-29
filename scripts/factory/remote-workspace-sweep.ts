@@ -18,6 +18,7 @@ export interface RemoteCandidate {
   kind: 'folder' | 'worktree';
   key: string;
   print: string;
+  finishedReview?: boolean;
   clones?: ReviewClone[];
   remove: () => void | string;
 }
@@ -41,7 +42,8 @@ export function remoteCandidates(
     folder: string,
     clones?: ReviewClone[],
     notes?: boolean,
-  ) => boolean,
+    host?: string,
+  ) => boolean | 'finished',
   proof?: CommitProof,
 ) {
   const all: RemoteCandidate[] = [];
@@ -130,20 +132,25 @@ export function remoteCandidates(
             continue;
           }
           const folder = basename(path);
-          const hold = (state: ReturnType<typeof owners>) => {
-            if (
-              folder.startsWith('review-') &&
-              !reviewReady?.(folder, item.clones, item.notes)
-            )
-              return 'review archive or verdict unavailable';
+          const eligibility = () =>
+            folder.startsWith('review-')
+              ? reviewReady?.(folder, item.clones, item.notes, name)
+              : true;
+          const initial = eligibility();
+          const hold = (
+            state: ReturnType<typeof owners>,
+            ready = eligibility(),
+          ) => {
+            if (!ready) return 'review archive or verdict unavailable';
             if (item.reserved) return state.reservation(folder, item.newest);
           };
-          const reason = hold(owned);
+          const reason = hold(owned, initial);
           if (reason) {
             keep(reason);
             continue;
           }
-          if (item.newest >= now.getTime() - UNCHANGED_MS) {
+          const finishedReview = initial === 'finished';
+          if (!finishedReview && item.newest >= now.getTime() - UNCHANGED_MS) {
             keep('changed in the last 24 h');
             continue;
           }
@@ -151,6 +158,7 @@ export function remoteCandidates(
             key,
             kind: 'folder',
             clones: item.clones,
+            finishedReview,
             print: item.clones
               ? JSON.stringify([item.newest, item.clones, item.notes])
               : String(item.newest),
@@ -158,8 +166,11 @@ export function remoteCandidates(
               const fresh = owners();
               if (fresh.held(path) || names(handovers(), basename(path)))
                 throw Error('now owned');
-              const reasonNow = hold(fresh);
+              const current = eligibility();
+              const reasonNow = hold(fresh, current);
               if (reasonNow) throw Error(reasonNow);
+              if (finishedReview && current !== 'finished')
+                throw Error('review changed');
               host.remove({
                 path,
                 newest: item.newest,
