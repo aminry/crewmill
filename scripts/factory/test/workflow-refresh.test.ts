@@ -123,7 +123,13 @@ function fixture() {
   /** Each run's jobs, and the rerun requests GitHub received. */
   const runJobs = new Map<
     number,
-    { id: number; name: string; status: string; conclusion: string | null }[]
+    {
+      id: number;
+      name: string;
+      status: string;
+      conclusion: string | null;
+      steps?: { name: string }[];
+    }[]
   >();
   let truncated = false;
   const reruns: string[] = [];
@@ -131,6 +137,7 @@ function fixture() {
   const lines: string[] = [];
   const leads: string[] = [];
   const logLimits: (number | undefined)[] = [];
+  const largeJobs = new Set<number>();
   const receipts = new Map<number, string>();
   const staleJobs = new Set<number>();
   const staleMerge = 'c'.repeat(40);
@@ -239,6 +246,19 @@ function fixture() {
     const log = /\/actions\/jobs\/(\d+)\/logs$/.exec(path);
     if (log) {
       logLimits.push(options?.maxBuffer);
+      if (largeJobs.has(Number(log[1]))) {
+        const line =
+          elapsed + '  * [new ref]   ' + staleMerge + ' -> pull/1/merge';
+        return realRunner(
+          process.execPath,
+          [
+            '-e',
+            "process.stdout.write(process.argv[1]+'\\n'+'X'.repeat(700*1024))",
+            line,
+          ],
+          options,
+        );
+      }
       const text = receipts.get(Number(log[1]));
       if (text !== undefined) return { code: 0, stdout: text, stderr: '' };
       const sha = staleJobs.has(Number(log[1])) ? staleMerge : currentMerge;
@@ -368,6 +388,7 @@ function fixture() {
     mergeBases,
     staleJobs,
     receipts,
+    largeJobs,
     logLimits,
     afterMerge: (fn: typeof afterMerge) => {
       afterMerge = fn;
@@ -931,6 +952,33 @@ test.each(['head', 'merge', 'queue', 'base'] as const)(
 
 test.each([
   { base: 'invalid' },
+  {
+    work: [
+      {
+        number: 1,
+        workflows: [workflow],
+        retry: { head: 'b'.repeat(40), run: -1 },
+      },
+    ],
+  },
+  {
+    verify: {
+      1: {
+        head: 'b'.repeat(40),
+        at: 0,
+        merge: { base: 'a'.repeat(40), workflows: ['../x'] },
+      },
+    },
+  },
+  {
+    verify: {
+      1: {
+        head: 'b'.repeat(40),
+        at: 0,
+        merge: { base: 'a'.repeat(40), workflows: [workflow], checkedRun: 0 },
+      },
+    },
+  },
   { work: [{ number: '../user', workflows: [workflow] }] },
   { work: [{ number: 1, workflows: ['README.md'] }] },
   { work: [{ number: 1, workflows: [workflow], close: { requestedAt: -1 } }] },
@@ -1237,7 +1285,10 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
         { id: 59, status: 'in_progress', run_started_at: later(1) },
       ]);
       f.runJobs.set(59, [
-        job(61, 'Build', 'success'),
+        {
+          ...job(61, 'Build', 'success'),
+          steps: [{ name: 'Run actions/checkout@v4' }],
+        },
         { ...job(62, 'Test', null), status: 'in_progress' },
       ]);
       if (stale) f.staleJobs.add(61);
@@ -1249,6 +1300,109 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
       expect(f.reruns).toEqual([]);
     },
   );
+
+  test('a real subprocess exceeding the log budget retains the checkout prefix', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 61, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(61, [job(61, 'Pre-queue checks', 'success')]);
+    f.largeJobs.add(61);
+    expect(f.tick()).toBe(true);
+    expect(f.logLimits).toEqual([512 * 1024]);
+    expect(f.writes).toHaveLength(4);
+  });
+
+  test('setup finishing first leaves the log budget for the checkout job', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 62, status: 'in_progress', run_started_at: later(1) },
+    ]);
+    const setup = job(62, 'Set up', 'success');
+    const build = {
+      ...job(63, 'Build', 'success'),
+      steps: [{ name: 'Checkout' }],
+    };
+    f.runJobs.set(62, [setup, { ...build, status: 'in_progress' }]);
+    f.receipts.set(62, 'no checkout');
+    f.staleJobs.add(63);
+    expect(f.tick()).toBe(true);
+    expect(f.logLimits).toEqual([]);
+    expect(f.writes).toHaveLength(2);
+    f.runJobs.set(62, [
+      setup,
+      build,
+      { ...job(64, 'Tests', null), status: 'queued' },
+    ]);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(4);
+    expect(f.logLimits).toHaveLength(1);
+  });
+
+  test('unknown evidence cannot admit a prior stale success within the clock allowance', () => {
+    const f = refreshed();
+    f.at(later(2));
+    const old = { id: 64, status: 'completed', run_started_at: later(2) };
+    f.draftRuns.set(f.head, [old]);
+    f.runJobs.set(64, [job(64, 'Pre-queue checks', 'success')]);
+    f.staleJobs.add(64);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(4);
+    f.draftRuns.set(f.head, [
+      { id: 65, status: 'completed', run_started_at: later(3) },
+      old,
+    ]);
+    f.runJobs.set(65, [job(65, 'Build', 'success')]);
+    f.receipts.set(65, 'no checkout');
+    for (const minute of [4, 5]) {
+      f.at(later(minute));
+      expect(f.tick()).toBe(true);
+      expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+    }
+    expect(f.logLimits).toHaveLength(2);
+    expect(
+      f.lines.filter((line) => line.includes('merge unknown')),
+    ).toHaveLength(1);
+  });
+
+  test('a newer workflow base already contains the landing being verified', () => {
+    const f = refreshed();
+    f.put(workflow, 'name: New checks\non: [pull_request]\n');
+    f.commit('land a second workflow');
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 66, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(66, [job(66, 'Pre-queue checks', 'success')]);
+    f.mergeBases.set(1, f.git('rev-parse', 'HEAD'));
+    expect(f.tick()).toBe(true);
+    expect(f.lines.join(' ')).not.toContain('stale merge');
+    expect(f.writes).toHaveLength(2);
+    expect(f.leads).toEqual([]);
+  });
+
+  test('a later workflow landing cannot lift a deferred stale hold', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 67, status: 'completed', run_started_at: later(1) },
+      { id: 66, status: 'in_progress', run_started_at: elapsed },
+    ]);
+    f.runJobs.set(67, [job(67, 'Build', 'success')]);
+    f.staleJobs.add(67);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(2);
+    f.put(workflow, 'name: New checks\non: [pull_request]\n');
+    f.commit('land a second workflow');
+    f.mergeBases.set(1, f.git('rev-parse', 'HEAD'));
+    expect(f.tick()).toBe(true);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+    f.draftRuns.set(f.head, []);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(4);
+  });
 
   test('the retry cannot inherit an earlier stale success inside the clock allowance', () => {
     const f = refreshed();
@@ -1994,6 +2148,18 @@ test('a landing that adds a path filter refreshes a pull request the old unfilte
     [1, 'closed'],
     [1, 'open'],
   ]);
+  const head = f.pulls[0]!.head.sha;
+  f.at(new Date(Date.parse(elapsed) + 60_000).toISOString());
+  f.draftRuns.set(head, [
+    { id: 88, status: 'completed', run_started_at: elapsed },
+  ]);
+  f.runJobs.set(88, [
+    { id: 88, name: 'Build', status: 'completed', conclusion: 'success' },
+  ]);
+  f.staleJobs.add(88);
+  expect(f.tick()).toBe(true);
+  expect(f.writes.filter(([number]) => number === 1)).toHaveLength(4);
+  expect(refreshQueueHold(f.root, 1, head)).toBeTruthy();
 });
 
 test('a pull request held by a queue request takes no batch slot and costs no pull read', () => {

@@ -340,8 +340,7 @@ function testMergeUsesWorkflows(
     checkout,
     'diff',
     '--name-only',
-    mergeBase,
-    base,
+    `${mergeBase}...${base}`,
     '--',
     ...work.workflows.map((path) => `:(literal)${path}`),
   );
@@ -636,7 +635,7 @@ function refreshOne(
     if (!work.retry && testMergeUsesWorkflows(api, checkout, base, work, pull))
       return true;
     // Decide first, so a pull request that is not refreshed never waits.
-    if (!workflowsApply(api, checkout, base, work, pull)) {
+    if (!work.retry && !workflowsApply(api, checkout, base, work, pull)) {
       deps.out(
         `workflow-refresh: #${work.number} not refreshed: ${cause(work)} does not run on its changed files`,
       );
@@ -769,7 +768,7 @@ function prequeueJob(
   api: Api,
   head: string,
   since: number,
-  inspect?: (id: number, jobs: Job[]) => boolean,
+  inspect?: (id: number, jobs: Job[], running: boolean) => boolean,
   previousRun?: number,
 ): { run: number; job: Job; others: Job[] } | 'wait' | null {
   const query = new URLSearchParams({
@@ -830,7 +829,7 @@ function prequeueJob(
       return 'wait';
     // A stale checkout decides the refresh even when this workflow
     // predates Pre-queue checks or still has other jobs running.
-    if (inspect && !inspect(one.id, jobs)) return 'wait';
+    if (inspect && !inspect(one.id, jobs, one.running)) return 'wait';
     if (recent.some((candidate) => candidate.running)) return 'wait';
     // A run whose every job skipped (the refresh's own close, an ignored
     // event) ran nothing: it is no run with the job.
@@ -862,6 +861,9 @@ function prequeueJob(
 
 // The Actions run's head_sha is the branch tip. Its linked pull's base
 // moves even on historical runs. Read the checkout receipt instead.
+const hasCheckout = (entry: Job) =>
+  entry.steps?.some((step) => /checkout|check out/i.test(step.name ?? ''));
+
 function checkedOutMerge(run: Runner, number: number, jobs: Job[]) {
   const receipt = new RegExp(
     `^\\S+Z +\\* \\[new ref\\] +([a-f0-9]{40}) -> pull/${number}/merge\\s*$`,
@@ -874,14 +876,15 @@ function checkedOutMerge(run: Runner, number: number, jobs: Job[]) {
       Number.isSafeInteger(entry.id) &&
       entry.id > 0,
   );
-  const job =
-    candidates.find((entry) =>
-      entry.steps?.some((step) => /checkout|check out/i.test(step.name ?? '')),
-    ) ?? candidates[0];
+  const job = candidates.find(hasCheckout) ?? candidates[0];
   if (!job) return null;
   const log = jobLog(run, PRODUCT.repo, job.id, 512 * 1024);
-  if (log.code !== 0) return null;
-  return receipt.exec(log.stdout)?.[1] ?? null;
+  if (log.code !== 0 && !log.truncated) return null;
+  // spawnSync can return one extra chunk when it reports ENOBUFS.
+  const prefix = Buffer.from(log.stdout)
+    .subarray(0, 512 * 1024)
+    .toString('utf8');
+  return receipt.exec(prefix)?.[1] ?? null;
 }
 
 /**
@@ -972,14 +975,15 @@ function verifyPrequeue(
         continue;
       }
       const since = verify.rerun?.at ?? verify.at;
-      const inspect = (id: number, jobs: Job[]) => {
+      const inspect = (id: number, jobs: Job[], running: boolean) => {
         const evidence = verify.merge;
         if (!evidence) return true;
         if (evidence.checkedRun === undefined) {
           const finished = jobs.filter(
             (job) => job.status === 'completed' && job.conclusion !== 'skipped',
           );
-          if (!finished.length) return true;
+          if (!finished.length || (running && !finished.some(hasCheckout)))
+            return true;
           let sha: string | null = null;
           let current: boolean | null = null;
           try {
@@ -1000,7 +1004,8 @@ function verifyPrequeue(
             say(
               `#${number} merge unknown for Draft checks run ${id}; judging by checks alone`,
             );
-            delete verify.merge;
+            // Keep the previous stale run excluded even with no receipt.
+            evidence.checkedRun = id;
           } else {
             evidence.checkedRun = id;
             if (!current && sha) evidence.stale = sha;
@@ -1215,7 +1220,12 @@ export function refreshWorkflows(deps: Deps): boolean {
             before: work.range?.before ?? state.base,
             after: base,
           };
-          delete work.retry;
+          // A newer landing cannot make the stale run eligible again.
+          if (
+            work.retry &&
+            work.retry.head !== byNumber.get(number)?.headRefOid
+          )
+            delete work.retry;
           delete work.notice;
           // A push before this landing did not run its workflow: mark again.
           delete work.draft;

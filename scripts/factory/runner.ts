@@ -18,6 +18,8 @@ export interface RunResult {
   stderr: string;
   /** Set when the command was ended by a signal, a timeout included. */
   signal?: string;
+  /** The stdout prefix is available even though the child exceeded maxBuffer. */
+  truncated?: true;
 }
 
 /** How long a command may run unless it says otherwise. */
@@ -113,6 +115,11 @@ export const realRunner: Runner = (command, args, options) => {
   const response = {
     code: result.status ?? 1,
     stdout: result.stdout ?? '',
+    ...(result.error &&
+    'code' in result.error &&
+    result.error.code === 'ENOBUFS'
+      ? { truncated: true as const }
+      : {}),
     stderr: result.error ? String(result.error) : (result.stderr ?? ''),
     ...(result.signal ? { signal: result.signal } : {}),
   };
