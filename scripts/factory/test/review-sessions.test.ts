@@ -6823,7 +6823,12 @@ function reviewWithChecks() {
       subject: 'pr:4130',
       state: 'draft',
       sha: HEAD,
-      fields: { foreign_head: false, requestedChecks, requiredChecksMissing },
+      fields: {
+        foreign_head: false,
+        checksReadAt: f.now().getTime(),
+        requestedChecks,
+        requiredChecksMissing,
+      },
     }));
   const ask = () => f.request([PRODUCT_REPO + '#4130', '--head', HEAD]);
   collect('pending');
@@ -6953,9 +6958,9 @@ test('a newer requested workflow controls review even with older passing jobs', 
 
 test('a live read reports and clears missing required jobs', () => {
   const { f, c, collect, ask } = reviewWithChecks();
+  collect('absent');
   f.advance(3);
   c.checkRequest = { ...c.checkRequest!, alsoRequired: ['Prepare'] };
-  collect('absent');
   c.liveChecks = passedJobs;
   expect(ask()).toBe(1);
   expect(f.warnings.at(-1)).toContain('Prepare: absent');

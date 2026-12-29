@@ -1016,6 +1016,21 @@ describe('actionable notices for an ownerless pull request', () => {
       ).toBeUndefined();
     }
     pr.fields.requestedChecks = 'absent';
+    pr.fields.checksReadAt = Date.parse('2026-12-20T04:50:22Z');
+    expect(
+      recoverObservedPulls(
+        t.paths,
+        state,
+        t.sessions,
+        t.recover,
+        new Date(NOW),
+        settings,
+      ),
+    ).toBe(false);
+    expect(
+      current(t.paths).subjects[`issue:${ISSUE}`]!.fields.pr_recovery,
+    ).toBeUndefined();
+    pr.fields.checksReadAt = Date.parse(NOW);
     expect(
       recoverObservedPulls(
         t.paths,
