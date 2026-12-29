@@ -382,6 +382,8 @@ export interface Facts extends ReviewFacts, BlockFacts {
   ci?: 'success' | 'failure' | 'pending';
   /** How the checks a builder requests stand on the head (check-request.ts). */
   requestedChecks?: RequestedChecks;
+  /** Start of the GitHub read that produced these check facts, in epoch ms. */
+  checksReadAt?: number;
   /** The `alsoRequired` checks that did not run on the head. */
   requiredChecksMissing?: string[];
   /** Latest job start or completion timestamp of a train's CI rollup. */
@@ -1333,9 +1335,11 @@ function collectGithub(
       // A requested head whose requested checks have not passed: their runs
       // may be created, and finish, after the label event's read. So may
       // those of a head with none, whose run is still pending.
-      (state.subjects[`pr:${pull.number}`]?.fields.checks_requested_head ===
-        cached.head &&
-        cached.facts.requestedChecks !== 'success') ||
+      (prior?.fields.checks_requested_head === cached.head &&
+        (cached.facts.requestedChecks !== 'success' ||
+          (typeof prior.fields.checks_requested_at === 'string' &&
+            (cached.facts.checksReadAt ?? 0) <
+              Date.parse(prior.fields.checks_requested_at)))) ||
       cached.facts.requestedChecks === 'pending' ||
       watchQueue(
         pull,
@@ -1458,6 +1462,8 @@ function collectGithub(
           facts,
           checkRequestFacts(statusCheckRollup, checkRequest, evidence),
         );
+      if (checkRequest && !train && (statusCheckRollup || evidence))
+        facts.checksReadAt = now;
       const ciActivity = train ? ciActivityOf(rollup) : undefined;
       if (ciActivity) facts.ciActivity = ciActivity;
       const failed = failedOf(rollup, Boolean(train));
@@ -1505,6 +1511,8 @@ function collectGithub(
         const requested = train
           ? {}
           : checkRequestFacts(statusCheckRollup, checkRequest, evidence);
+        if (checkRequest && !train) cached.facts.checksReadAt = now;
+        else delete cached.facts.checksReadAt;
         delete cached.facts.requestedChecks;
         delete cached.facts.requiredChecksMissing;
         Object.assign(cached.facts, requested);
@@ -1815,7 +1823,11 @@ function collectGithub(
         review_carry: null,
         ci: null,
         ...(checkRequest
-          ? { requestedChecks: null, requiredChecksMissing: null }
+          ? {
+              requestedChecks: null,
+              requiredChecksMissing: null,
+              checksReadAt: null,
+            }
           : {}),
         failed: null,
         refs: null,

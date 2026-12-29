@@ -425,6 +425,30 @@ test("an agent cannot forge or clear the collector's activity mark (issue 4254, 
   );
 });
 
+test('only a collector can date the check facts on a pull request', () => {
+  expect(COLLECTOR_FIELDS.has('checksReadAt')).toBe(true);
+  const state = emptyState();
+  const event = { ...base, v: 1 as const, op: 'set' as const };
+  const checksReadAt = Date.parse(event.ts);
+  expect(
+    applyEvent(state, {
+      ...event,
+      by: 'collector:github',
+      fields: { checksReadAt },
+    }),
+  ).toEqual([]);
+  for (const value of [checksReadAt + 120_000, checksReadAt - 1, null]) {
+    const ignored = applyEvent(state, {
+      ...event,
+      fields: { checksReadAt: value },
+    });
+    expect(ignored.join(' ')).toContain('checksReadAt');
+    expect(state.subjects[event.subject]!.fields.checksReadAt).toBe(
+      checksReadAt,
+    );
+  }
+});
+
 test('only a collector can write or clear the dashboard session listing', () => {
   expect(COLLECTOR_FIELDS.has('session_details')).toBe(true);
   const state = emptyState();

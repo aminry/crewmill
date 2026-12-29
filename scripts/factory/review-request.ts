@@ -1651,6 +1651,7 @@ export function requestReview(args: string[], deps: RequestDeps): number {
             const facts = checkRequestFacts(live.items, checkRequest, evidence);
             const fields = {
               ...subject.fields,
+              checksReadAt: now,
               requestedChecks: facts.requestedChecks,
               requiredChecksMissing: facts.requiredChecksMissing ?? null,
             };

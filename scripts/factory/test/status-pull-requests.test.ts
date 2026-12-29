@@ -419,6 +419,7 @@ describe('crewmill status', () => {
     pull.fields.requestedChecks = 'pending';
     expect(report()).toContain('(requested checks not passed)');
     // A required check the request left unrun is a stall: blocked or red.
+    pull.fields.checksReadAt = Date.parse('2026-12-01T00:10:00Z');
     pull.fields.requiredChecksMissing = ['Draft checks'];
     expect(report()).toMatch(/#4128.*: required checks missing on head/);
     pull.fields.requiredChecksMissing = undefined;

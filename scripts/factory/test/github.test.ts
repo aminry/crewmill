@@ -4593,10 +4593,21 @@ test('a requested gate job created late counts as running while its run is pendi
       file: { path: '.github/workflows/' + file },
     },
   });
+  const requestTime = clock;
+  // The collector asks for the clock at the start and again at append.
+  clock = requestTime + 22_000 - 60_000;
+  pull.checks = [];
+  pull.requestSuites = { nodes: [], pageInfo: { hasPreviousPage: false } };
+  expect(pass()).toBe(true);
+  expect(subject().fields.requestedChecks).toBe('absent');
+  expect(subject().fields.checksReadAt).toBe(requestTime + 22_000);
+  clock = requestTime + 162_000;
+  expect(wait()).toBe('running');
+  clock = requestTime + 438_000;
+  pull.checks = labelRun('IN_PROGRESS');
   pull.requestSuites = { nodes: [suite('IN_PROGRESS')] };
   // Every job that exists finished; the gate has no check run yet while
   // its run is pending, well past the grace.
-  clock += 10 * 60_000;
   pull.updatedAt = '2026-12-01T10:10:00Z';
   expect(pass()).toBe(true);
   expect(subject().fields.ci).toBe('success');
@@ -4699,6 +4710,19 @@ test('a head whose requested checks passed with no request of its own is satisfi
       fields: { checks_requested_head: sha('a') },
     })).written,
   ).toBe(true);
+  expect(wait()).toBeNull();
+  // A request on the same head invalidates a cached success even if the
+  // label has not yet moved updatedAt.
+  expect(
+    record(paths, () => ({
+      by: 'lead:88f005b3',
+      op: 'set',
+      subject: 'pr:604',
+      fields: { checks_requested_at: new Date(clock).toISOString() },
+    })).written,
+  ).toBe(true);
+  expect(wait()).toBe('running');
+  expect(pass()).toBe(true);
   expect(wait()).toBeNull();
   // A clean merge of the base branch: the gate reuses the green result on
   // the new head, and no new request is made.

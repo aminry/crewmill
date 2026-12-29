@@ -23,7 +23,7 @@ import {
   type PoolLimits,
 } from '../runner-pools.ts';
 import type { RunResult, Runner } from '../runner.ts';
-import { record as recordEvent } from '../state.ts';
+import { current, record as recordEvent } from '../state.ts';
 import { lineKey, notifyRoutes } from '../watch-notify.ts';
 import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 
@@ -410,9 +410,14 @@ describe('through the real watch tick on the example project', () => {
     const config = parse(defaultProjectYaml()) as {
       project: { team: string };
       ops: { scheduled: unknown[]; watchProbes: unknown[] };
+      checks?: Record<string, unknown>;
       notices?: Record<string, unknown>;
     };
     config.ops = { scheduled: [], watchProbes: [] };
+    config.checks = {
+      ...config.checks,
+      request: { kind: 'label', label: 'run-heavy', checks: ['checks-web'] },
+    };
     config.notices = {
       ...config.notices,
       runnerPoolWaitMin: 60,
@@ -449,6 +454,29 @@ describe('through the real watch tick on the example project', () => {
       }),
       { now: () => new Date(now - 40 * MINUTE) },
     );
+    recordEvent(
+      home,
+      () => ({
+        by: 'platform:37ef5542',
+        op: 'set',
+        subject: 'pr:5',
+        fields: { checks_requested_head: HEAD, checks_requested_at: iso(40) },
+      }),
+      { now: () => new Date(now - 40 * MINUTE) },
+    );
+    recordEvent(
+      home,
+      () => ({
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:5',
+        fields: { checksReadAt: now - MINUTE, requestedChecks: 'pending' },
+      }),
+      { now: () => new Date(now - MINUTE) },
+    );
+    expect(current(home).subjects['pr:5']!.fields.checks_requested_head).toBe(
+      HEAD,
+    );
     // The mover first saw the head 40 minutes ago.
     writeFileSync(
       join(root, 'pr-mover.json'),
@@ -470,9 +498,9 @@ describe('through the real watch tick on the example project', () => {
     );
     const replies: Record<string, unknown> = {
       [`repos/${PRODUCT_REPO}/actions/runs?head_sha=${HEAD}&per_page=100`]:
-        runsOf(HEAD),
+        runsOf(HEAD, 'queued'),
       [`repos/${PRODUCT_REPO}/actions/runs/7001/jobs?filter=latest&per_page=100`]:
-        jobsOf(iso(25)),
+        { total_count: 1, jobs: jobsOf(iso(25)).jobs.slice(1) },
       [`repos/${PRODUCT_REPO}/actions/runners?per_page=100`]: runnersOf([
         true,
         true,
@@ -548,6 +576,7 @@ if (args[0] === 'ls') {
     // Other probes of the fixture have no main to read; this one still runs.
     tick();
     tick();
+    expect(read('paseo-sends.log')).not.toContain('request-checks');
     const told = read('paseo-sends.log')
       .trim()
       .split('\n')
