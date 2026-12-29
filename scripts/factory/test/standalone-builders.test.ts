@@ -799,7 +799,15 @@ describe('the task runner on the standalone runtime', () => {
         writeFileSync(join(folder, '.proof4100'), 'draft');
       } else {
         writeFileSync(join(folder, 'README.md'), 'unfinished');
-        if (kind === 'committed') git(folder, 'commit', '-am', 'local only');
+        if (kind === 'committed')
+          git(
+            folder,
+            '-c',
+            'user.email=factory@users.noreply.github.com',
+            'commit',
+            '-am',
+            'local only',
+          );
         if (kind === 'rejected') {
           git(t.checkout, 'commit', '--allow-empty', '-m', 'another builder');
           git(t.checkout, 'push', '-q', 'origin', 'HEAD:' + ref);

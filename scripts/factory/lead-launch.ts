@@ -1,3 +1,4 @@
+import { commitEnvironment } from './commit-identity.ts';
 import { sessionSpec } from './session-scratch.ts';
 // `crewmill seat launch lead --model <route>`: start a project's first lead
 // session through the agent runtime and seat it on the roster, which replaces
@@ -32,7 +33,12 @@ import {
   type ModelRoute,
 } from './model-routes.ts';
 import { programDirectory, readRoster } from './product.ts';
-import { PRODUCT, PROJECT_CONFIG, TASK_PROJECT } from './project.ts';
+import {
+  COMMIT_IDENTITY,
+  PRODUCT,
+  PROJECT_CONFIG,
+  TASK_PROJECT,
+} from './project.ts';
 import { assignRoster, type PaseoAgent } from './roster.ts';
 import {
   runtimeFor,
@@ -352,6 +358,7 @@ export function launchLead(
               phase: '2',
             },
             env: {
+              ...commitEnvironment(COMMIT_IDENTITY),
               FACTORY_AGENT_ROLE: role,
               ...('root' in made ? { FACTORY_SCRATCH: made.root } : {}),
               ...(deps.env.FACTORY_PROJECT_ID

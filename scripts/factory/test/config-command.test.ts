@@ -12,6 +12,7 @@ import { loadProjectFile } from '../project-file.ts';
 import {
   operatingSettings,
   operationsPath,
+  mergeOperations,
   readOperations,
   stageOperations,
 } from '../project-operations.ts';
@@ -85,6 +86,40 @@ function fixture(callerEnv = process.env, projectYaml = baseProjectYaml()) {
     },
   };
 }
+
+test('commit identity is local to operating settings and clears with null', () => {
+  const f = fixture();
+  const identity = {
+    name: 'Example Seat',
+    email: 'seat@users.noreply.github.com',
+  };
+  const show = () =>
+    JSON.parse(f.run(['config', 'show']).stdout).commitIdentity;
+  expect(show()).toBeNull();
+  for (const bad of [
+    1,
+    false,
+    [],
+    'seat',
+    { ...identity, extra: true },
+    { email: identity.email },
+    ...['', ' seat', 'seat ', '<seat>', 'seat\nname', 'seat\x00'].map(
+      (name) => ({ ...identity, name }),
+    ),
+  ])
+    expect(() => mergeOperations({}, { commitIdentity: bad })).toThrow(
+      /commitIdentity/,
+    );
+  expect(
+    f.apply({
+      commitIdentity: { ...identity, email: 'private@example.invalid' },
+    }).status,
+  ).toBe(2);
+  expect(f.apply({ commitIdentity: identity }).status).toBe(0);
+  expect(show()).toEqual(identity);
+  expect(f.apply({ commitIdentity: null }).status).toBe(0);
+  expect(show()).toBeNull();
+});
 
 function writeOperations(home: string, current: Record<string, unknown>) {
   writeFileSync(

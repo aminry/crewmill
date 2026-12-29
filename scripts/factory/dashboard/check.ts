@@ -55,7 +55,7 @@ import { SetupApply, type ApplyRunResult } from './src/setup-apply.ts';
 import { SetupPlans, type PlanRunResult } from './src/setup-plan.ts';
 import type { Subject } from './src/types.ts';
 import { Store } from './src/store.ts';
-import { fixtureChat } from './test/fixtures/chat.ts';
+import { CHAT_VIEW, fixtureChat } from './test/fixtures/chat.ts';
 import { NOW } from './test/fixtures/tonight.ts';
 import { SETUP_PLAN } from './test/fixtures/setup-plan.ts';
 import { makeAssertion, makeKey, ORIGIN } from './test/passkey-fixture.ts';
@@ -2482,7 +2482,7 @@ async function taskPages() {
         const at = join(dir, id);
         const store = storeAt(at, 'tonight');
         store.options.repository = id + '/repo';
-        return { id, store, chat: fixtureChat() };
+        return { id, store, chat: fixtureChat(), setup: setupPlans() };
       }
       function update(id: string, blocked: boolean) {
         const path = join(dir, id, 'state.json');
@@ -2495,6 +2495,18 @@ async function taskPages() {
           since: new Date(NOW).toISOString(),
           fields: { backlog: true, blocked_label: blocked },
         };
+        const session = CHAT_VIEW.session!.id;
+        state.subjects['agent:lead'] = {
+          kind: 'agent',
+          id: 'lead',
+          state: 'working',
+          fields: { session_details: [{ id: session, status: 'working' }] },
+        };
+        if (blocked)
+          Object.assign(state.subjects['issue:87654'].fields, {
+            claimed_by: 'lead:' + session,
+            claim_until: new Date(NOW + 60000).toISOString(),
+          });
         state.subjects['issue:87655'] = {
           kind: 'issue',
           id: '87655',
@@ -2547,6 +2559,121 @@ async function taskPages() {
           await page.goto(
             'http://127.0.0.1:' + local + '/?project=shop#control',
           );
+          await page.route('**/api/goals*', (route) =>
+            route.fulfill({ json: { goals: [] } }),
+          );
+          const conversation = {
+            ...CHAT_VIEW,
+            events: [
+              ...CHAT_VIEW.events,
+              { kind: 'text', text: 'Issue #12, PR #13, run 14. #15' },
+            ],
+          };
+          await context.route('https://github.com/shop/repo/**', (route) =>
+            route.fulfill({ body: 'Destination', contentType: 'text/plain' }),
+          );
+          let offline = false;
+          await page.route('**/api/chat?*', (route) =>
+            offline
+              ? route.fulfill({ body: '{', contentType: 'application/json' })
+              : route.fulfill({ json: conversation }),
+          );
+          // Keep the invoking view mounted, including Setup. Explicit links
+          // open separately so the keyboard target and list position survive.
+          for (const hash of [
+            '#control',
+            '#tasks',
+            '#inbox',
+            '#plan',
+            '#activity',
+            '#agents',
+            '#plan/goals',
+            '/setup',
+          ]) {
+            await page.goto('http://127.0.0.1:' + local + '/?project=blog');
+            await page.goto(
+              'http://127.0.0.1:' +
+                local +
+                (hash === '/setup'
+                  ? '/setup?project=shop'
+                  : '/?project=shop' + hash),
+            );
+            const trigger = page.getByRole('button', {
+              name: 'Lead chat',
+              exact: true,
+            });
+            await trigger.waitFor();
+            await trigger.focus();
+            await page.keyboard.press('Enter');
+            const panel = page.locator('.chat-panel[open]');
+            await panel.locator('.chat-list').waitFor();
+            if (
+              (await panel.evaluate((el) => el.matches(':modal'))) !==
+              width < 1200
+            )
+              throw new Error('Wrong chat layout');
+            for (const destination of [
+              'https://github.com/shop/repo/issues/12',
+              'https://github.com/shop/repo/pull/13',
+              'https://github.com/shop/repo/actions/runs/14',
+            ]) {
+              const link = panel.locator('a[href="' + destination + '"]');
+              await link.focus();
+              if ((await link.getAttribute('target')) !== '_blank')
+                throw new Error('Lost the current view');
+              if (hash === '#tasks') {
+                const opened = page.waitForEvent('popup');
+                await page.keyboard.press('Enter');
+                const popup = await opened;
+                await popup.waitForLoadState();
+                if (popup.url() !== destination)
+                  throw new Error('Wrong repository target');
+                await popup.close();
+                await page.bringToFront();
+              }
+            }
+            if (hash === '#tasks') {
+              const log = panel.locator('.chat-log');
+              await log.evaluate((el) => {
+                el.scrollTop = 0;
+              });
+              offline = true;
+              await panel
+                .locator('.chat-meta', { hasText: /Disconnected/ })
+                .waitFor({ timeout: 6500 });
+              if (!(await log.locator('.chat-list').count()))
+                throw new Error('Lost cached chat');
+              conversation.version = 'new reply';
+              conversation.events.push({ kind: 'text', text: 'Latest reply' });
+              offline = false;
+              await panel
+                .getByText('Latest reply', { exact: true })
+                .waitFor({ timeout: 6500 });
+              if (await log.evaluate((el) => el.scrollTop > 40))
+                throw new Error('Lost reading position');
+              await panel
+                .getByRole('button', { name: /Jump to latest/ })
+                .click();
+              if (
+                await log.evaluate(
+                  (el) => el.scrollHeight - el.scrollTop - el.clientHeight > 2,
+                )
+              )
+                throw new Error('Missed latest reply');
+            }
+            await page.keyboard.press('Escape');
+            await panel.waitFor({ state: 'hidden' }).catch(() => {
+              throw new Error('Escape failed on ' + hash);
+            });
+            await page.waitForFunction(
+              () =>
+                document.activeElement?.getAttribute('aria-label') ===
+                'Lead chat',
+            );
+          }
+          await page.goto(
+            'http://127.0.0.1:' + local + '/?project=shop#control',
+          );
           await page.locator('.room-links a[href="#tasks"]').click();
           if (await page.locator('[id="issue-blog/87654"]').count())
             throw new Error('Expected the selected project only');
@@ -2583,12 +2710,33 @@ async function taskPages() {
             throw new Error('Wrong issue');
           await page.locator('.issue-panel .timeline').waitFor();
           await page.locator('.issue-panel summary').click();
-          await page
-            .locator('.issue-panel details p', { hasText: /unavailable/ })
-            .waitFor()
-            .catch(() => {
-              throw new Error('Output state missing');
+          const output = page.locator('.issue-panel .live-output');
+          await output.locator('.chat-list').waitFor();
+          let reads = 0;
+          await page.route('**/api/chat?*', (route) => {
+            const params = new URL(route.request().url()).searchParams;
+            if (
+              params.get('project') !== 'blog' ||
+              params.get('session') !== CHAT_VIEW.session!.id
+            )
+              throw new Error('Output lost its binding');
+            reads++;
+            return route.fulfill({
+              json: {
+                ...conversation,
+                version: 'changed',
+                session: { ...conversation.session, id: 'replacement' },
+                events: [{ kind: 'text', text: 'Unrelated session' }],
+              },
             });
+          });
+          await output.getByText(/unavailable/i).waitFor({ timeout: 6500 });
+          await page.waitForTimeout(3300);
+          if (
+            reads !== 1 ||
+            (await output.innerText()).includes('Unrelated session')
+          )
+            throw new Error('Followed a replacement session');
           await page.locator('.issue-panel summary').click();
           if (
             (await page

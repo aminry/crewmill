@@ -15,7 +15,7 @@ for (const item of process.argv.slice(2, marker)) {
   const split = item.indexOf('=');
   const key = item.slice(0, split);
   if (
-    !/^(HOME|PATH|CREWMILL_SESSION_ID|CREWMILL_RUNTIME|CREWMILL_RELAY_SOCKET|FACTORY_AGENT_ROLE|FACTORY_SCRATCH)$/.test(
+    !/^(GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL)|GIT_CONFIG_(COUNT|KEY_0|VALUE_0)|HOME|PATH|CREWMILL_SESSION_ID|CREWMILL_RUNTIME|CREWMILL_RELAY_SOCKET|FACTORY_AGENT_ROLE|FACTORY_SCRATCH)$/.test(
       key,
     )
   )

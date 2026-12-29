@@ -425,15 +425,31 @@ function latestWorkflowChecks(items: RollupItem[]) {
   });
 }
 
+export class LiveReadError extends Error {}
+
+function validatePage(contexts: {
+  nodes?: unknown;
+  pageInfo?: { hasNextPage?: boolean } | null;
+}) {
+  if (
+    typeof contexts.pageInfo?.hasNextPage !== 'boolean' ||
+    !Array.isArray(contexts.nodes) ||
+    contexts.nodes.includes(null)
+  )
+    throw new LiveReadError('request failed');
+}
+
 function appendRollupContexts(
   run: Runner,
   number: number,
   initialCursor: string | null | undefined,
   head: string | null | undefined,
   items: RollupItem[],
+  interactive: boolean,
 ) {
+  const limit = interactive ? 3 : MAX_ROLLUP_PAGES;
   let cursor = initialCursor ?? '';
-  for (let page = 2; page <= MAX_ROLLUP_PAGES; page += 1) {
+  for (let page = 2; page <= limit; page += 1) {
     if (!cursor)
       throw new Error(`GraphQL rollup for #${number} missing endCursor`);
     const query = `query($owner: String!, $name: String!, $number: Int!, $cursor: String!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $cursor) { ${ROLLUP_CONTEXT_FIELDS} } } } } } } } }`;
@@ -457,17 +473,24 @@ function appendRollupContexts(
       );
     const commit =
       response.data?.repository?.pullRequest?.commits?.nodes?.[0]?.commit;
+    if (interactive && commit?.oid && commit.oid !== head)
+      throw new LiveReadError('head changed while reading');
     if (head && commit?.oid !== head) return false;
     const contexts = commit?.statusCheckRollup?.contexts;
     if (!contexts)
       throw new Error(
         `GraphQL rollup page ${page} for #${number} missing contexts`,
       );
+    if (interactive) validatePage(contexts);
     for (const node of contexts.nodes ?? [])
       if (node) items.push(normalizeRollupNode(node));
     if (!contexts.pageInfo?.hasNextPage) return true;
     cursor = contexts.pageInfo.endCursor ?? '';
   }
+  if (interactive)
+    throw new LiveReadError(
+      `more than ${limit * 100} results (${limit} page limit)`,
+    );
   throw new Error(
     `statusCheckRollup on #${number} did not fit in ${MAX_ROLLUP_PAGES} GraphQL pages`,
   );
@@ -550,9 +573,10 @@ export function batchRollups(
   {
     includeContexts = true,
     includeRequestSuites = false,
-    singlePage = false,
+    expectedHead = '',
   } = {},
 ): Map<number, PullChecks | null> {
+  const interactive = Boolean(expectedHead);
   const result = new Map<number, PullChecks | null>();
   const unique = [...new Set(numbers)];
   for (const number of unique) assertPullNumber(number);
@@ -594,6 +618,12 @@ export function batchRollups(
       const pull = repository[alias];
       const commit = pull?.commits?.nodes?.[0]?.commit;
       const contexts = commit?.statusCheckRollup?.contexts;
+      if (interactive) {
+        if (typeof commit?.oid !== 'string' || !commit.oid)
+          throw new LiveReadError('request failed');
+        if (commit.oid !== expectedHead)
+          throw new LiveReadError('head changed while reading');
+      }
       if (!commit || !contexts) {
         result.set(
           number,
@@ -616,17 +646,7 @@ export function batchRollups(
         );
         continue;
       }
-      // An interactive review has a single read budget. A partial page
-      // could hide a newer failure, so leave the collected refusal in place.
-      if (
-        singlePage &&
-        (contexts.pageInfo?.hasNextPage !== false ||
-          !Array.isArray(contexts.nodes) ||
-          contexts.nodes.includes(null))
-      ) {
-        result.set(number, null);
-        continue;
-      }
+      if (interactive) validatePage(contexts);
       const items: RollupItem[] = [];
       if (includeContexts)
         for (const node of contexts.nodes ?? [])
@@ -640,6 +660,7 @@ export function batchRollups(
           contexts.pageInfo.endCursor,
           commit.oid,
           items,
+          interactive,
         )
       ) {
         result.set(number, null);

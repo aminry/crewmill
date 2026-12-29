@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Dialog } from './dialog.tsx';
-import { ChatLog, useChat } from './chat.tsx';
+import { Thread, useChat } from './chat.tsx';
 import type {
   IssueCard,
   IssueHistory,
@@ -334,8 +334,6 @@ export function Tasks({
 }
 
 function Output({ row }: { row: IssueCard }) {
-  const log = useRef<HTMLDivElement>(null);
-  const following = useRef(true);
   const [paused, setPaused] = useState(false);
   const { data, error } = useChat(row.role!, !paused, {
     project: row.project,
@@ -344,26 +342,14 @@ function Output({ row }: { row: IssueCard }) {
   useEffect(() => {
     if (data && data.session?.id !== row.session) setPaused(true);
   }, [data, row.session]);
-  useLayoutEffect(() => {
-    const el = log.current;
-    if (el && following.current) el.scrollTop = el.scrollHeight;
-  }, [data]);
+  if (paused || (data && data.session?.id !== row.session))
+    return (
+      <div class="chat-log live-output">
+        <p>{data?.problem || 'Output unavailable for this session.'}</p>
+      </div>
+    );
   return (
-    <div
-      class="chat-log live-output"
-      ref={log}
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        following.current =
-          el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-      }}
-    >
-      {data && data.session?.id === row.session && !error ? (
-        <ChatLog view={data} />
-      ) : (
-        <p>{error || data?.problem || 'Output unavailable'}</p>
-      )}
-    </div>
+    <Thread output data={data} repository={row.repository} error={error} />
   );
 }
 

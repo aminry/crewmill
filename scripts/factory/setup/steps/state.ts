@@ -139,11 +139,13 @@ export function createStateStep(
           await guarded('runner exposure', async () => {
             const { checkRunnerExposure } =
               await import('../../runner-exposure.ts');
-            const { FACTORY, PRODUCT } = await import('../../project.ts');
-            const report = checkRunnerExposure(context.run, [
-              FACTORY.repo,
-              PRODUCT.repo,
-            ]);
+            const { FACTORY, PRODUCT, COMMIT_IDENTITY } =
+              await import('../../project.ts');
+            const report = checkRunnerExposure(
+              context.run,
+              [FACTORY.repo, PRODUCT.repo],
+              COMMIT_IDENTITY ? undefined : PRODUCT.repo,
+            );
             return {
               name: 'runner exposure',
               ok: report.ok,

@@ -37,6 +37,51 @@ import {
 } from '../runtime/paseo.ts';
 import type { Runner } from '../runner.ts';
 
+const configured = vi.hoisted(() => ({
+  identity: undefined as { name: string; email: string } | undefined,
+}));
+vi.mock('../project.ts', async (load) => ({
+  ...(await load<typeof import('../project.ts')>()),
+  get COMMIT_IDENTITY() {
+    return configured.identity;
+  },
+}));
+
+test('replacement builders and reviews inherit the configured Git identity', () => {
+  const identity = { name: 'Seat', email: 'seat@users.noreply.github.com' };
+  configured.identity = identity;
+  try {
+    const entry = MODEL_ENTRIES.opus;
+    const builder = sessionSpec(
+      BUILDERS[0]!,
+      '/program',
+      'Seat',
+      undefined,
+      WORKSPACE,
+      '/scratch/root',
+      entry,
+    );
+    const reviewer = reviewSessionSpec({
+      review: { id: 'r-1', reviewer: 'g5' },
+      role: 'reviewer',
+      entry,
+      title: 'Review',
+      workspace: WORKSPACE,
+      scratch: '/scratch/root',
+      home: '/srv/factory',
+      prompt: 'Review',
+    });
+    for (const seat of [builder, reviewer])
+      expect(seat.env).toMatchObject({
+        GIT_AUTHOR_NAME: identity.name,
+        GIT_COMMITTER_EMAIL: identity.email,
+        GIT_CONFIG_KEY_0: 'core.hooksPath',
+      });
+  } finally {
+    configured.identity = undefined;
+  }
+});
+
 const WORKSPACE = 'wks_0a1b2c';
 const SESSION = '3c7d9fd3-3ec5-42c7-9efb-a6b10827ca31';
 const NOW = new Date('2026-12-25T09:47:00Z');
