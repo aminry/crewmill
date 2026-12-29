@@ -91,9 +91,8 @@ With the lead, on each installation, after the scratch rehearsal:
    git -C <clone> config user.email '<GitHub noreply address>'
    ```
 
-   Hold the public cutover until the job that saves unfinished work on recycle and the job that reverts a broken main branch both use the public identity and check their commits before pushing.
+   Recycle and main revert set both commit identities and check outgoing commits in process before pushing.
    Both jobs run outside sessions and bypass Git hooks.
-   The revert job creates a fresh checkout, so configuring the product clone alone cannot cover it.
 
 ## Push and set up the public repository
 
