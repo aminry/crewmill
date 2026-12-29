@@ -1462,7 +1462,8 @@ function collectGithub(
           facts,
           checkRequestFacts(statusCheckRollup, checkRequest, evidence),
         );
-      if (checkRequest && !train) facts.checksReadAt = now;
+      if (checkRequest && !train && (statusCheckRollup || evidence))
+        facts.checksReadAt = now;
       const ciActivity = train ? ciActivityOf(rollup) : undefined;
       if (ciActivity) facts.ciActivity = ciActivity;
       const failed = failedOf(rollup, Boolean(train));

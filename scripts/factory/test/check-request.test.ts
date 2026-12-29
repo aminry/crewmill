@@ -638,7 +638,14 @@ test('what a pull request waits on under a check request', () => {
   expect(
     checksWait(pull({ ...missing, checksReadAt: at }), at + 60_000, label),
   ).toBe('running');
-  for (const requestedChecks of ['success', 'failure']) {
+  expect(
+    checksWait(
+      pull({ ...missing, checksReadAt: at + 60_001 }),
+      at + 60_000,
+      label,
+    ),
+  ).toBe('running');
+  for (const requestedChecks of ['success', 'failure', 'unknown']) {
     expect(
       checksWait(
         pull({ ...asked, requestedChecks, checksReadAt: at - 31_000 }),

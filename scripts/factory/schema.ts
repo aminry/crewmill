@@ -181,6 +181,7 @@ export const COLLECTOR_FIELDS = new Set([
   'reviewReadyAt',
   // How a head's requested checks stand (check-request.ts).
   'requestedChecks',
+  'checksReadAt',
   'headAt',
   'requiredChecksMissing',
   'routingPaths',
