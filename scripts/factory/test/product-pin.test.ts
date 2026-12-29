@@ -94,6 +94,7 @@ describe('a product inside the app', () => {
       'project-defaults.ts',
       'project-operations.ts',
       'commit-identity.ts',
+      'entry-point.ts',
       'local-settings.ts',
       'model-routes.ts',
       'project-roles.ts',

@@ -226,10 +226,15 @@ export function prepareContainer(
       ...mount(launch.cwd),
       ...(author
         ? [
-            ...mount(hookDirectory, '/opt/identity/git-hooks', true),
+            ...mount(hookDirectory, '/opt/identity/ci/git-hooks', true),
             ...mount(
               join(hookDirectory, '../check-commit-identities.ts'),
-              '/opt/identity/check-commit-identities.ts',
+              '/opt/identity/ci/check-commit-identities.ts',
+              true,
+            ),
+            ...mount(
+              join(import.meta.dirname, 'entry-point.ts'),
+              '/opt/identity/factory/entry-point.ts',
               true,
             ),
           ]
@@ -320,7 +325,7 @@ export function prepareContainer(
   }
   Object.assign(
     variables,
-    commitEnvironment(author, '/opt/identity/git-hooks'),
+    commitEnvironment(author, '/opt/identity/ci/git-hooks'),
   );
   // Pass the token by name only. Neither the command line nor the
   // long-lived container configuration can contain the turn's secret.

@@ -681,10 +681,11 @@ function exerciseContainer(configured: boolean) {
       cwd + ':' + cwd + ':rw',
       ...(configured
         ? [
-            expect.stringMatching(/:.*identity\/git-hooks:ro$/),
+            expect.stringMatching(/:.*identity\/ci\/git-hooks:ro$/),
             expect.stringMatching(
-              /:.*identity\/check-commit-identities.ts:ro$/,
+              /:.*identity\/ci\/check-commit-identities.ts:ro$/,
             ),
+            expect.stringMatching(/:.*identity\/factory\/entry-point.ts:ro$/),
           ]
         : []),
       home + '/forward:' + home + '/forward:ro',
@@ -696,7 +697,7 @@ function exerciseContainer(configured: boolean) {
         'GIT_COMMITTER_EMAIL=' + author.GIT_AUTHOR_EMAIL,
       );
       expect(first.args).toContain(
-        'GIT_CONFIG_VALUE_0=/opt/identity/git-hooks',
+        'GIT_CONFIG_VALUE_0=/opt/identity/ci/git-hooks',
       );
     } else expect(first.args.join(' ')).not.toContain('GIT_');
     const secondSession = {

@@ -11,10 +11,11 @@
 //   node scripts/ci/check-commit-identities.ts <base> <head>
 //
 // It checks every commit reachable from <head> and not from <base>, and names
-// a failing commit and field without echoing the address. It imports only Node
-// built-ins, so it runs before any package is installed.
+// a failing commit and field without echoing the address. The checker and
+// its entry point helper run before any package is installed.
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { isEntryPoint } from '../factory/entry-point.ts';
 import process from 'node:process';
 
 const NOREPLY =
@@ -140,9 +141,7 @@ function checkPush(remote: string) {
   return findings;
 }
 
-// Before Node 22.18 the entry module has no import.meta.main. An importer
-// using node -e can supply arbitrary data as argv[1], including a non-path.
-if (import.meta.main ?? process.argv[1] === import.meta.filename) {
+if (isEntryPoint(import.meta.url)) {
   const [base, head] = process.argv.slice(2);
   if (!base || !head) {
     console.error(
