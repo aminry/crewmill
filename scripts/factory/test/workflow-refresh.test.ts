@@ -15,11 +15,14 @@ import {
   triggerRuns,
 } from '../workflow-refresh.ts';
 import {
+  refreshQueueHold,
   isRefreshClosure,
   readRefreshState,
   writeRefreshState,
 } from '../workflow-refresh-state.ts';
 import {
+  GITHUB_QUEUE,
+  landing,
   isQueueRead,
   onGitHubQueue,
   queueAnswer,
@@ -91,6 +94,8 @@ function fixture() {
   }));
   /** The PRs the factory's state shows approved at their head. */
   const approvals = new Set<number>();
+  const passed = new Set<string>();
+  let outcome = 'SUCCESS';
   /** The PRs revert-lane.ts finds in the fast lane, and its asks. */
   const lane = new Set<number>();
   const laneAsks: number[] = [];
@@ -107,13 +112,19 @@ function fixture() {
   /** Draft checks runs on each head. */
   const draftRuns = new Map<
     string,
-    { id: number; status: string; run_started_at?: string }[]
+    {
+      id: number;
+      status: string;
+      conclusion?: string;
+      run_started_at?: string;
+    }[]
   >();
   /** Each run's jobs, and the rerun requests GitHub received. */
   const runJobs = new Map<
     number,
     { id: number; name: string; status: string; conclusion: string | null }[]
   >();
+  let truncated = false;
   const reruns: string[] = [];
   let clock = Date.parse(elapsed);
   const lines: string[] = [];
@@ -156,6 +167,29 @@ function fixture() {
         ? { code: 1, stdout: '', stderr: 'HTTP 502' }
         : queueAnswer(Object.fromEntries(queue));
     }
+    if (
+      path === 'graphql' &&
+      args.some((arg) => arg.includes('p1: pullRequest'))
+    ) {
+      if (outcome === 'unavailable')
+        return { code: 1, stdout: '', stderr: 'unavailable' };
+      const nodes = [...passed].map((name, i) => ({
+        name,
+        databaseId: i + 1,
+        status: outcome === 'pending' ? 'IN_PROGRESS' : 'COMPLETED',
+        conclusion: outcome,
+        checkSuite: { app: { slug: 'github-actions' } },
+      }));
+      const commit = {
+        oid: pulls[0]!.head.sha,
+        statusCheckRollup: {
+          contexts: { nodes, pageInfo: { hasNextPage: false } },
+        },
+      };
+      return answer({
+        data: { repository: { p1: { commits: { nodes: [{ commit }] } } } },
+      });
+    }
     if (path === 'graphql') {
       return answer({
         data: {
@@ -183,8 +217,13 @@ function fixture() {
     ) {
       const head = new URLSearchParams(path.split('?')[1]).get('head_sha')!;
       onRuns();
+      const page = Number(
+        new URLSearchParams(path.split('?')[1]).get('page') ?? 1,
+      );
+      const runs = draftRuns.get(head) ?? [];
       return answer({
-        workflow_runs: (draftRuns.get(head) ?? []).map((one) => ({
+        total_count: runs.length + Number(truncated),
+        workflow_runs: runs.slice((page - 1) * 20, page * 20).map((one) => ({
           ...one,
           head_sha: head,
         })),
@@ -270,6 +309,13 @@ function fixture() {
   return {
     tick,
     approvals,
+    passed,
+    result: (value: string) => {
+      outcome = value;
+    },
+    truncate: () => {
+      truncated = true;
+    },
     lane,
     laneAsks,
     laneUnknown,
@@ -371,6 +417,75 @@ describe('a draft is refreshed only once it is approved (owner, 2026-12-23)', ()
       ),
     ).toHaveLength(1);
   });
+
+  test.each([
+    ['green', 'Build', false],
+    ['new requirement', 'Build, Test', true],
+    ['renamed', 'Build v2', true],
+    ['unreadable', '', true],
+    ['pending', 'Build', true],
+    ['red', 'Build', true],
+    ['bare', 'Build', false],
+    ['checks unavailable', 'Build', true],
+    ['unapproved', 'Build', true],
+    ['none', 'Build', true],
+    ['github', 'Build', false],
+  ] as const)(
+    'queue admission after a workflow landing: %s',
+    (scenario, settings, refresh) => {
+      const f = fixture();
+      if (scenario !== 'unapproved') f.approvals.add(1);
+      f.passed.add('Build');
+      if (scenario === 'pending') f.result('pending');
+      if (scenario === 'red') f.result('FAILURE');
+      if (scenario === 'checks unavailable') f.result('unavailable');
+      const previous = landing.queue;
+      try {
+        if (scenario === 'none') landing.queue = { engine: 'none' };
+        if (scenario === 'github') {
+          landing.queue = GITHUB_QUEUE;
+          for (const name of PRODUCT.queueChecks) f.passed.add(name);
+        }
+        expect(f.tick()).toBe(true);
+        f.land();
+        if (settings) {
+          f.put(
+            '.mergify.yml',
+            'queue_rules:\n  - queue_conditions:\n' +
+              settings
+                .split(', ')
+                .map(
+                  (name) =>
+                    '      - check-success = ' +
+                    (scenario === 'bare' ? '' : '@github-actions/') +
+                    name,
+                )
+                .join('\n'),
+          );
+          f.commit('base queue settings');
+        }
+        expect(f.tick()).toBe(true);
+        expect(f.tick()).toBe(true);
+        expect(f.writes).toEqual(
+          refresh
+            ? [
+                [1, 'closed'],
+                [1, 'open'],
+              ]
+            : [],
+        );
+        if (!refresh)
+          expect(
+            f.lines.filter(
+              (line) =>
+                line.includes('#1 ') && line.includes('queue checks passed'),
+            ),
+          ).toEqual([expect.stringContaining(workflow)]);
+      } finally {
+        landing.queue = previous;
+      }
+    },
+  );
 
   test('an approved draft is refreshed', () => {
     const t = fixture();
@@ -1008,6 +1123,81 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
     return { ...f, head: f.pulls[0]!.head.sha };
   };
 
+  test('a truncated listing after the grace period keeps the hold without an escalation', () => {
+    const f = refreshed();
+    f.draftRuns.set(
+      f.head,
+      Array.from({ length: 20 }, (_, index) => ({
+        id: 100 + index,
+        status: 'completed',
+        conclusion: 'skipped',
+        run_started_at: later(1),
+      })),
+    );
+    f.truncate();
+    f.at(later(15));
+    expect(f.tick()).toBe(true);
+    expect(f.leads).toEqual([]);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+  });
+
+  test.each([6, 24])(
+    'a passed second attempt survives %i newer skipped label runs',
+    (count) => {
+      const f = refreshed();
+      f.draftRuns.set(f.head, [
+        ...Array.from({ length: count }, (_, i) => ({
+          id: 100 + i,
+          status: 'completed',
+          conclusion: 'skipped',
+          run_started_at: later(6),
+        })),
+        { id: 51, status: 'completed', run_started_at: later(1) },
+        { id: 50, status: 'completed', run_started_at: later(5) },
+      ]);
+      f.runJobs.set(51, [job(510, 'Pre-queue checks', 'failure')]);
+      f.runJobs.set(50, [job(500, 'Pre-queue checks', 'success')]);
+      f.at(later(12));
+      expect(f.tick()).toBe(true);
+      expect(f.leads).toEqual([]);
+      expect(f.reruns).toEqual([]);
+      expect(readRefreshState(f.root).verify?.['1']).toBeUndefined();
+    },
+  );
+
+  test('an approved head missing a new check waits through reopen and the one retry', () => {
+    const f = fixture();
+    f.approvals.add(1);
+    f.passed.add('Build');
+    f.tick();
+    f.land();
+    f.put(
+      '.mergify.yml',
+      'queue_rules:\n  - queue_conditions: [check-success = @github-actions/New]',
+    );
+    f.commit('require New');
+    expect(f.tick()).toBe(true);
+    const head = f.pulls[0]!.head.sha;
+    const held = () => refreshQueueHold(f.root, 1, head);
+    expect(held()).toContain('Pre-queue checks');
+    expect(refreshQueueHold(f.root, 1, 'f'.repeat(40))).toBeNull();
+    f.draftRuns.set(head, [
+      { id: 50, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(50, [job(500, 'Pre-queue checks', 'failure')]);
+    f.at(later(2));
+    expect(f.tick()).toBe(true);
+    expect(held()).toBeTruthy();
+    expect(f.reruns).toHaveLength(1);
+    f.draftRuns.set(head, [
+      { id: 50, status: 'completed', run_started_at: later(4) },
+    ]);
+    f.runJobs.set(50, [job(501, 'Pre-queue checks', 'success')]);
+    f.at(later(6));
+    expect(f.tick()).toBe(true);
+    expect(held()).toBeNull();
+  });
+
   test.each([
     ['draft', true, false],
     ['held', false, true],
@@ -1265,6 +1455,16 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
     expect(f.leads[0]).toMatch(
       /^ESCALATE: .*#1 at \w{40} has no successful Pre-queue checks after the workflow refresh, so Mergify keeps it waiting, the factory reran it once in Draft checks run 60 and it ended failure, decide whether to rerun Draft checks \(toggle the no-task label\) or push\.$/,
     );
+    expect(f.notices.filter((line) => line.includes('reran'))).toHaveLength(1);
+    expect(refreshQueueHold(f.root, 1, f.head)).toContain('Pre-queue checks');
+    f.draftRuns.set(f.head, [
+      { id: 60, status: 'completed', run_started_at: later(42) },
+    ]);
+    f.runJobs.set(60, [job(605, 'Pre-queue checks', 'success')]);
+    f.at(later(45));
+    expect(f.tick()).toBe(true);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeNull();
+    expect(f.leads).toHaveLength(1);
   });
 
   test("the refresh's own close run, every job skipped, is no run with the job: it waits out the grace", () => {

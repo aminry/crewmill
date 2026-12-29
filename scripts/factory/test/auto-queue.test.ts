@@ -1,3 +1,4 @@
+import { writeRefreshState } from '../workflow-refresh-state.ts';
 import { existsSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
@@ -392,6 +393,20 @@ function fixture(draft = false) {
 }
 
 describe('automatic initial product queue requests', () => {
+  test('an old green observation waits until the reopened head passes and then queues automatically', () => {
+    const { paths, world, pass } = fixture();
+    const state = { work: [], closed: {} };
+    writeRefreshState(paths.root, {
+      ...state,
+      verify: { 3942: { head: readyHead, at: Date.parse(at) } },
+    });
+    expect(pass()).toBe(true);
+    expect(world.writes).toEqual([]);
+    writeRefreshState(paths.root, state);
+    expect(pass()).toBe(true);
+    expect(world.writes).toEqual(['@mergifyio queue']);
+  });
+
   test('a head GitHub would close a Part-of issue with is not queued, and its owner is told once', () => {
     const { world, pass, notice, out } = fixture();
     world.pull.body +=

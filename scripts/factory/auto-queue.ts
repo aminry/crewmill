@@ -1,3 +1,4 @@
+import { refreshQueueHold } from './workflow-refresh-state.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -1018,11 +1019,12 @@ export function autoQueue(deps: Deps): boolean {
 
         // Last, since asking the checks again costs a run.
         const held =
-          landingsUnread && recheckPull.base === PRODUCT.base
+          refreshQueueHold(paths.root, number, head) ??
+          (landingsUnread && recheckPull.base === PRODUCT.base
             ? 'could not read the landings on the base for its re-check; will retry'
             : recheck
               ? recheckHold(recheckOf(), recheckPull, checked)
-              : null;
+              : null);
         if (held) {
           out(`auto-queue: #${number} at ${head}: not queued: ${held}`);
           continue;
