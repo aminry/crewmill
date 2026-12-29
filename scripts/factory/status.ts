@@ -1,3 +1,4 @@
+import { processReading } from './host-readings.ts';
 import { hostStatus } from './host-pressure.ts';
 import { dependencyEnds, type DependencyEnd } from './collectors/backlog.ts';
 import { perClosedIssueLines } from './task-metrics.ts';
@@ -427,6 +428,8 @@ export function statusLines(input: StatusInput): string[] {
     );
 
   const { hold: pressure, summary } = hostStatus();
+  const processes = processReading();
+  if (processes) lines.push(processes.summary);
   if (pressure)
     lines.push(
       `Additional builder starts wait: ${pressure}. Each project may still start its first builder within its caps.`,

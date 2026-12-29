@@ -190,6 +190,7 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // The recycle job would start sessions without FACTORY_SCRATCH (scratch.ts): said
   // at once and hourly while the root stays refused (the lead, 2026-12-07).
   'scratch-root-refused': { to: 'lead', everyMin: 60 },
+  'host-memory': { to: 'lead', everyMin: 24 * 60, once: true },
   'disk-low': { to: 'lead', everyMin: Infinity },
   'schedule-missing': { to: 'lead', everyMin: Infinity },
   'watch-history-unreadable': { to: 'lead', everyMin: Infinity },

@@ -348,11 +348,15 @@ export default {
       }
     };
     const { diskWarning } = await import('../host-pressure.ts');
-    const { freeDiskPercent } = await import('../host-readings.ts');
+    const { freeDiskPercent, processReading } =
+      await import('../host-readings.ts');
     const { afterSweeps } = await import('../disk-sweep.ts');
+    let memoryUnread = false;
     let diskUnread = false;
     const localProbes = (jobs: 'all' | 'other') => {
       const wanted = (kind: string) => !onlySet || onlySet.has(kind);
+      const memory = wanted('host-memory') ? processReading() : undefined;
+      memoryUnread = memory?.incomplete ?? false;
       const free = wanted('disk-low') ? freeDiskPercent(PRODUCT_DIR) : null;
       const warning = diskWarning(free);
       const disk =
@@ -368,6 +372,7 @@ export default {
       return [
         ...(wanted('queue-draft-no-ci') ? queueAlerts() : []),
         ...disk,
+        ...(memory?.warnings ?? []),
         ...(wanted('schedule-missing') || wanted('watch-history-unreadable')
           ? schedules()
           : []),
@@ -482,6 +487,7 @@ export default {
       preserveKinds.add('sweep-week');
     }
     if (scheduleUnread) preserveKinds.add('schedule-missing');
+    if (memoryUnread) preserveKinds.add('host-memory');
     if (diskUnread) preserveKinds.add('disk-low');
     if (hostProbeIncomplete) preserveKinds.add(HOST_UNANSWERED_KIND);
     if (

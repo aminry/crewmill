@@ -402,6 +402,7 @@ test('only the kinds in the table are ever sent', () => {
     'roster-refused': 'lead',
     'agent-closed': 'lead',
     'gate-recycle-ready': 'lead',
+    'host-memory': 'lead',
     'disk-low': 'lead',
     'schedule-missing': 'lead',
     'watch-history-unreadable': 'lead',
@@ -2308,4 +2309,15 @@ test('a closed owner leaves the desk its own once-per-head checks notice', () =>
   t.send([stall], 6);
   t.send([stall], 8);
   expect(t.sends.map((send) => send[1])).toEqual([OWNER, LEAD]);
+});
+
+test('host memory reaches the lead daily even as the size and PID change', () => {
+  const t = setup();
+  const line = 'ACTION host-memory factory:memory high service (42) 2000 MiB';
+  t.send([line], 0);
+  t.send([], 30);
+  t.send([line.replace('42', '43').replace('2000', '2500')], 1439);
+  expect(t.sends).toHaveLength(1);
+  t.send([line], 1440);
+  expect(t.sends).toHaveLength(2);
 });

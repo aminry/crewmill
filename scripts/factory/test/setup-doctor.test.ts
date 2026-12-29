@@ -1354,3 +1354,20 @@ test('the watch pass repairs a dependency line from the state step without its o
     ),
   ).toBe(true);
 });
+
+test('doctor names a large service and gives the owner a remedy during diagnosis', async () => {
+  const { processReading } = await import('../host-readings.ts');
+  const { hostMemory } = await import('../host-memory.ts');
+  const { deps, out } = repairWorld();
+  vi.mocked(processReading).mockReturnValueOnce(
+    hostMemory(
+      'darwin',
+      (path) =>
+        path.endsWith('top') ? '42 root 20G fseventsd' : 'used = 0.00M',
+      64 * 1024 ** 3,
+    ),
+  );
+  await doctorCommand(['--dry-run'], async () => deps);
+  expect(out.join(' ')).toContain('fseventsd (42)');
+  expect(out.join(' ')).toContain('restart');
+});
