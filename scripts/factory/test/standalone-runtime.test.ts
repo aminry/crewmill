@@ -36,6 +36,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, test, vi } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -445,15 +446,30 @@ describe('the standalone runtime', () => {
       expect(() => runtime.wait(started.id!, 1)).toThrow(/still has a turn/);
       // The wait can time out with SLEEP still queued. Archive a running
       // turn here and force the mid-spawn ordering in its own test below.
-      // This test observes the real supervisor's state. A directory watch can
-      // miss the final rename, leaving no further event to recheck it (#784).
-      const waitForState = async (done: () => boolean) => {
+
+      // Directory notifications can lag behind workspace removal by seconds.
+      // Check the records directly until the test's own deadline.
+      const waitForState = async (phase: string, done: () => boolean) => {
         while (!done()) {
-          signal.throwIfAborted();
-          await sleep(50);
+          try {
+            await delay(50, undefined, { signal });
+          } catch (error) {
+            const { status, turns, turn } = t.store.read(started.id!);
+            console.error('Standalone lifecycle interrupted', {
+              phase,
+              status,
+              turns,
+              turnPid: turn?.pid,
+              turnAlive: turn && alive(turn.pid),
+              workspaces: runtime.workspace.list().length,
+              supervisorExit: supervisor.exitCode,
+              supervisorSignal: supervisor.signalCode,
+            });
+            throw error;
+          }
         }
       };
-      await waitForState(() => !!t.store.read(started.id!).turn);
+      await waitForState('turn start', () => !!t.store.read(started.id!).turn);
       runtime.archive(started.id!, { force: true });
       expect(runtime.resume(started.id!, 'again')).toMatchObject({
         delivered: false,
@@ -462,7 +478,10 @@ describe('the standalone runtime', () => {
       expect(() => runtime.wait(started.id!, 0)).toThrow(/invalid timeout/);
       // The supervisor stops the archived session's turn before it goes, and
       // settles its workspace just after the turn's end is recorded (issue 201).
-      await waitForState(() => runtime.workspace.list().length === 0);
+      await waitForState(
+        'workspace removal',
+        () => runtime.workspace.list().length === 0,
+      );
       expect(t.store.read(started.id!).turn).toBeUndefined();
       // The local workspace opened with the session goes with it; its folder stays.
       expect(runtime.workspace.list()).toEqual([]);
