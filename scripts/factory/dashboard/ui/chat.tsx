@@ -8,9 +8,17 @@
  * On the tailnet page a message is sent with the owner's passkey; the server
  * builds the challenge from the role, its session and the exact text.
  */
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { createContext } from 'preact';
+import {
+  useContext,
+  useLayoutEffect,
+  useEffect,
+  useRef,
+  useState,
+} from 'preact/hooks';
 import { Fingerprint, Send } from './icons.ts';
 import { clockTime, otherDay, shortDate } from '../src/format.ts';
+import { validRepository, runUrl } from '../src/links.ts';
 import type { ChatView } from '../src/chat-view.ts';
 import type { SessionEvent } from '../../runtime/standalone/session-feed.ts';
 import {
@@ -49,6 +57,52 @@ function Time({ iso }: { iso: string }) {
   );
 }
 
+const Repository = createContext<string | undefined>(undefined);
+
+// Build destinations from the selected repository, never a message's URL.
+function references(text: string, repository?: string) {
+  if (!repository || !validRepository(repository)) return text;
+  const parts: preact.ComponentChildren[] = [];
+  let start = 0;
+  const pattern =
+    /https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(issues|pull|actions\/runs)\/([1-9]\d*)|(?<![\w/#:.-])(issue|PR|pull request|(?:Actions )?run)[ :]+#?([1-9]\d*)/gi;
+  for (const match of text.matchAll(pattern)) {
+    const [label, repo, path, id, kind, number] = match;
+    const end = match.index + label.length;
+    if (repo && repo.toLowerCase() !== repository.toLowerCase()) continue;
+    if (
+      /^[\w/#?=-]/.test(text.slice(end)) ||
+      !Number.isSafeInteger(Number(id ?? number))
+    )
+      continue;
+    const section =
+      path?.toLowerCase() ??
+      (kind!.toLowerCase() === 'issue'
+        ? 'issues'
+        : /run$/i.test(kind!)
+          ? 'actions/runs'
+          : 'pull');
+    const href =
+      section === 'actions/runs'
+        ? runUrl(repository, id ?? number)?.url
+        : 'https://github.com/' +
+          repository +
+          '/' +
+          section +
+          '/' +
+          (id ?? number);
+    if (!href) continue;
+    parts.push(
+      text.slice(start, match.index),
+      <a href={href} target="_blank" rel="noopener noreferrer">
+        {label}
+      </a>,
+    );
+    start = end;
+  }
+  return start ? [...parts, text.slice(start)] : text;
+}
+
 function Bubble({
   kind,
   who,
@@ -74,7 +128,9 @@ function Bubble({
         ) : null}
         {extra ?? ''}
       </p>
-      <p class="chat-text">{text.trimEnd()}</p>
+      <p class="chat-text">
+        {references(text.trimEnd(), useContext(Repository))}
+      </p>
     </li>
   );
 }
@@ -142,7 +198,21 @@ function Event({
 }
 
 /** The conversation itself: what the log shows for one read. */
-export function ChatLog({ view }: { view: ChatView }) {
+export function ChatLog({
+  view,
+  repository,
+}: {
+  view: ChatView;
+  repository?: string;
+}) {
+  return (
+    <Repository.Provider value={repository}>
+      <Conversation view={view} />
+    </Repository.Provider>
+  );
+}
+
+function Conversation({ view }: { view: ChatView }) {
   if (view.problem) return <p class="chat-empty">{view.problem}</p>;
   const role = view.role;
   const empty =
@@ -209,9 +279,11 @@ export function useChat(
   const url = target
     ? '/api/chat?' + new URLSearchParams({ role, ...target })
     : withProject('/api/chat?role=' + encodeURIComponent(role));
-  const [read, setRead] = useState<{ url: string; data: ChatData } | null>(
-    null,
-  );
+  const [read, setRead] = useState<{
+    url: string;
+    tick: number;
+    data: ChatData;
+  } | null>(null);
   const [error, setFailure] = useState<{ url: string; message: string }>();
   const [tick, setTick] = useState(0);
   useEffect(() => {
@@ -234,9 +306,12 @@ export function useChat(
           else {
             setError('');
             setRead((before) =>
-              before?.url === url && before.data.version === body.version
+              before?.url === url &&
+              before.tick === tick &&
+              before.data.session?.id === body.session?.id &&
+              before.data.version === body.version
                 ? before
-                : { url, data: body },
+                : { url, tick, data: body },
             );
           }
         } catch {
@@ -254,9 +329,74 @@ export function useChat(
   }, [url, active, tick]);
   return {
     data: read?.url === url ? read.data : null,
+    // Only a successful GET from the requested generation can unlock retry.
+    refreshing: read?.url !== url || read.tick !== tick,
     error: error?.url === url ? error.message : '',
     reload: () => setTick((n) => n + 1),
   };
+}
+
+export function Thread({
+  data,
+  error,
+  repository,
+  output = false,
+}: {
+  data: ChatData | null;
+  error: string;
+  repository?: string;
+  output?: boolean;
+}) {
+  const log = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const [jump, setJump] = useState(false);
+  useLayoutEffect(() => {
+    const el = log.current;
+    if (!el || !data) return;
+    if (following.current) el.scrollTop = el.scrollHeight;
+    else setJump(true);
+  }, [data]);
+
+  return (
+    <>
+      <div
+        class={output ? 'chat-log live-output' : 'chat-log'}
+        ref={log}
+        tabIndex={0}
+        aria-label={output ? 'Session output' : 'Conversation'}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          following.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+          if (following.current) setJump(false);
+        }}
+        aria-live="polite"
+      >
+        {data ? (
+          <ChatLog view={data} repository={repository} />
+        ) : (
+          <p class="chat-empty">
+            {error ||
+              (output ? 'Loading output…' : 'Loading the conversation…')}
+          </p>
+        )}
+        {data && error ? <p class="chat-empty wrong">{error}</p> : null}
+      </div>
+      {jump ? (
+        <button
+          onClick={() => {
+            const el = log.current!;
+            el.scrollTop = el.scrollHeight;
+            el.focus({ preventScroll: true });
+            following.current = true;
+            setJump(false);
+          }}
+        >
+          Jump to latest
+        </button>
+      ) : null}
+    </>
+  );
 }
 
 /**
@@ -264,12 +404,14 @@ export function useChat(
  * which only the tailnet page has; this Mac's page names where to send from.
  */
 export function Chat({
+  repository,
   initialText = '',
   initialRole = 'lead',
   active,
   send,
   tailnetUrl,
 }: {
+  repository?: string;
   initialText?: string;
   initialRole?: string;
   active: boolean;
@@ -279,25 +421,29 @@ export function Chat({
   tailnetUrl?: string;
 }) {
   const [role, setRole] = useState(initialRole);
-  const { data, error, reload } = useChat(role, active);
-  const log = useRef<HTMLDivElement>(null);
+  const { data, error, reload, refreshing } = useChat(role, active);
+
   const [text, setText] = useState(initialText);
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
-  const version = useRef('');
+  const [recipient, setRecipient] = useState<string>();
+  const session = data?.session?.id;
+  const changed = Boolean(recipient && recipient !== session);
 
-  // New lines keep the log at its end when it showed its end.
-  useEffect(() => {
-    const el = log.current;
-    if (!el || !data || data.version === version.current) return;
-    const atEnd =
-      !version.current || el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-    version.current = data.version;
-    if (atEnd) el.scrollTop = el.scrollHeight;
-  }, [data]);
+  useLayoutEffect(() => {
+    if (session && !recipient) setRecipient(session);
+  }, [session, recipient]);
 
   async function submit() {
-    if (busy) return;
+    if (
+      busy ||
+      refreshing ||
+      error ||
+      !session ||
+      changed ||
+      data?.role !== role
+    )
+      return;
     if (!text.trim()) {
       setStatus('Write a message first.');
       return;
@@ -306,40 +452,53 @@ export function Chat({
       setStatus('This browser does not support passkeys here.');
       return;
     }
-    if (initialText && data?.role !== initialRole) {
-      setStatus('The lead is unavailable.');
-      return;
-    }
-    const to = data?.role ?? role;
+    const to = role;
     setBusy(true);
     setStatus('Requesting passkey challenge...');
+    let dispatched = false;
     try {
       const ch = await postJson<Challenge>(withProject('/api/chat/challenge'), {
         role: to,
-        session: data?.session?.id,
+        session,
         text,
       });
       if (!ch.ok) {
+        if (ch.status === 409) reload();
         setStatus(ch.data.error || `Refused (${ch.status}).`);
         return;
       }
       setStatus('Confirm with your passkey...');
       const assertion = await requestAssertion(ch.data);
       setStatus('Sending...');
-      const res = await postJson(withProject('/api/chat/send'), {
-        role: to,
-        text,
-        nonce: ch.data.nonce,
-        assertion,
-      });
+      dispatched = true;
+      const res = await postJson<{ delivery?: string; error?: string }>(
+        withProject('/api/chat/send'),
+        {
+          session,
+          role: to,
+          text,
+          nonce: ch.data.nonce,
+          assertion,
+        },
+      );
       if (!res.ok) {
+        if (res.status === 409 || res.status >= 500) reload();
         setStatus(res.data.error || `Refused (${res.status}).`);
         return;
       }
       setText('');
-      setStatus(`Sent to the ${to}.`);
+      setStatus(
+        res.data.delivery || 'Submitted. Check pending messages for delivery.',
+      );
       reload();
     } catch (err) {
+      if (dispatched) {
+        setStatus(
+          'Delivery uncertain. Check the conversation before retrying.',
+        );
+        reload();
+        return;
+      }
       setStatus(
         passkeyError(
           err,
@@ -355,13 +514,27 @@ export function Chat({
   const roles = data?.roles ?? [];
   return (
     <div class="chat">
+      <p class="chat-meta" role="status">
+        {role} ·{' '}
+        {error
+          ? 'Disconnected · showing last read'
+          : data?.session
+            ? 'Connected'
+            : 'Unavailable'}
+        {data ? ' · ' + data.waiting.length + ' pending' : ''}
+      </p>
       {!initialText &&
       (roles.length > 1 || (roles.length === 1 && roles[0] !== data?.role)) ? (
         <label class="chat-pick">
           <span>With</span>
           <select
-            value={data?.role ?? role}
-            onChange={(e) => setRole(e.currentTarget.value)}
+            value={role}
+            disabled={busy || Boolean(text)}
+            onChange={(e) => {
+              setRecipient(undefined);
+              setStatus('');
+              setRole(e.currentTarget.value);
+            }}
           >
             {roles.map((name) => (
               <option value={name}>{name}</option>
@@ -369,14 +542,18 @@ export function Chat({
           </select>
         </label>
       ) : null}
-      <div class="chat-log" ref={log} aria-live="polite">
-        {data ? (
-          <ChatLog view={data} />
-        ) : (
-          <p class="chat-empty">{error || 'Loading the conversation…'}</p>
-        )}
-        {data && error ? <p class="chat-empty wrong">{error}</p> : null}
-      </div>
+      <Thread key={role} data={data} error={error} repository={repository} />
+      {changed && session ? (
+        <button
+          disabled={busy}
+          onClick={() => {
+            setRecipient(session);
+            setStatus('');
+          }}
+        >
+          Review draft for new {role} session ({session.slice(0, 8)})
+        </button>
+      ) : null}
       {send && data?.sendable ? (
         <form
           class="chat-form"
@@ -408,7 +585,18 @@ export function Chat({
             <p class="ask-status" role="status" aria-live="polite">
               {status}
             </p>
-            <button type="submit" class="primary" disabled={busy}>
+            <button
+              type="submit"
+              class="primary"
+              disabled={
+                busy ||
+                changed ||
+                Boolean(error) ||
+                refreshing ||
+                !session ||
+                data.role !== role
+              }
+            >
               <Fingerprint aria-hidden="true" />
               Send with passkey
               <Send aria-hidden="true" />

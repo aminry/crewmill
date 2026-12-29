@@ -726,11 +726,17 @@ export function App({ boot }: { boot: Boot }) {
         ) : null}
       </Dialog>
       {config.chat ? (
-        <Dialog open={chatOpen} onClose={closeChat} class="panel" label="Chat">
+        <Dialog
+          dock
+          open={chatOpen}
+          onClose={closeChat}
+          class="panel chat-panel"
+          label="Chat"
+        >
           <div class="panel-head">
             <MessagesSquare aria-hidden="true" />
             <h2 tabIndex={-1} autoFocus>
-              Chat
+              {config.project ?? config.product} · Chat
             </h2>
             <button
               type="button"
@@ -743,7 +749,8 @@ export function App({ boot }: { boot: Boot }) {
           </div>
           <div class="panel-body chat-body">
             <Chat
-              key={draftIssue}
+              key={config.project + '/' + draftIssue}
+              repository={views.tasks?.repository}
               initialText={
                 draftIssue ? issueDraft(views, draftIssue, config.project) : ''
               }
