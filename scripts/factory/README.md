@@ -869,6 +869,16 @@ A handoff stays when a decision or an open ask also holds the issue, and on a `C
 The pass reads no GitHub of its own: it uses the collected state and the review sessions' records, and `recoverPull` reads the pull request once when it records the hand-off.
 Its clocks and receipts are in `seat-handoff.json` in the factory home; an invalid entry in it is dropped, not the whole file.
 
+An open question or permission prompt keeps its session and slot even after the turn ends.
+Each active recycle pass reads the pending list once and sends each new request from a roster seat or a recorded review session to the lead.
+The lead answers with `crewmill send <role>@<session-id> "<answer>"`, which checks the exact roster seat or active review before sending and refuses a replacement.
+After delivery, recycle records the request ID in the private `pending-requests.json` and denies the dialog with an instruction to wait for the message.
+A later pass retries a failed delivery or, after delivery, just the denial.
+The status and roster commands show the wait from first sighting until a later pass sees the request gone.
+The public client reads question options from the default local daemon.
+If details are unavailable, the lead gets the CLI summary and the session holding the original request.
+An unreadable list defers recycling and review retirement.
+
 Run `crewmill send <role> "<message>"` from any directory.
 The installed command uses the factory's product checkout and private roster.
 It says what happened to the message: `sent to` with "delivered now" when the session was not in a turn, `queued for` with how long the running turn has run (since its last prompt) when the message waits for the turn's end, and `sent to` with the same age when a message steers into a running turn.

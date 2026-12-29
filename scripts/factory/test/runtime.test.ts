@@ -101,6 +101,10 @@ function makeStubRuntime(
   const calls: { method: string; args: unknown[] }[] = [];
   const runtime: AgentRuntime = {
     kind: 'paseo',
+    pendingRequests: () => [],
+    denyRequest() {
+      throw new RuntimeError('No pending request');
+    },
     list(scope?: ListScope) {
       calls.push({ method: 'list', args: [scope ?? {}] });
       return overrides.sessions ?? [];
@@ -178,6 +182,108 @@ function makeStubRuntime(
 }
 
 describe('Paseo argument lists match today’s CLI calls', () => {
+  test('permission reads and denials reject prefixes, flags and malformed rows before acting', () => {
+    const calls: string[][] = [];
+    const request = {
+      id: 'req-1',
+      agentId: SESSION_ID,
+      name: 'Bash',
+      description: '-',
+    };
+    for (const bad of [
+      null,
+      {},
+      { ...request, agentId: '-agent' },
+      { ...request, id: '-req' },
+      { ...request, agentId: '11111111' },
+      { ...request, description: null },
+    ]) {
+      const runtime = createPaseoRuntime(() => ({
+        code: 0,
+        stdout: JSON.stringify([request, bad]),
+        stderr: '',
+      }));
+      expect(() => runtime.pendingRequests()).toThrow(RuntimeError);
+    }
+    const runtime = createPaseoRuntime((_, args) => {
+      calls.push(args);
+      return { code: 1, stdout: '', stderr: '' };
+    });
+    for (const id of ['-agent', SESSION_ID.slice(0, 8), '']) {
+      expect(() => runtime.denyRequest(id, 'req-1', 'sent')).toThrow(
+        RuntimeError,
+      );
+      expect(() =>
+        runtime.requestDetails?.([{ ...request, agentId: id }]),
+      ).toThrow(RuntimeError);
+    }
+    expect(() => runtime.denyRequest(SESSION_ID, '-req', 'sent')).toThrow(
+      RuntimeError,
+    );
+    expect(calls).toEqual([]);
+    expect(() => runtime.requestDetails?.([request])).toThrow(RuntimeError);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.at(-1)).toBe(SESSION_ID);
+    expect(calls[0]).toContain('--disable-warning=ExperimentalWarning');
+  });
+
+  test('an unreadable list is unknown and its raw content stays private', () => {
+    const runtime = createPaseoRuntime(() => ({
+      code: 1,
+      stdout: 'private body',
+      stderr: 'private details',
+    }));
+    expect(() => runtime.pendingRequests()).toThrow(RuntimeError);
+    try {
+      runtime.pendingRequests();
+    } catch (error) {
+      expect(JSON.stringify(error)).not.toContain('private');
+    }
+  });
+  test('a reply vanishing from one request must not deny a different request', () => {
+    const runtime = createPaseoRuntime((_, args) => {
+      expect(args[2]).toBe(SESSION_ID);
+      expect(args[3]).toBe('ask-1');
+      return {
+        code: 1,
+        stdout: '',
+        stderr: JSON.stringify({ error: { code: 'PERMISSION_NOT_FOUND' } }),
+      };
+    });
+    expect(() =>
+      runtime.denyRequest(SESSION_ID, 'ask-1', 'Lead notified'),
+    ).not.toThrow();
+  });
+
+  test('a manual response before the read leaves nothing to do, and a race with denial is harmless', () => {
+    const calls: string[][] = [];
+    const runtime = createPaseoRuntime((_, args) => {
+      calls.push(args);
+      return args[1] === 'ls'
+        ? { code: 0, stdout: '[]', stderr: '' }
+        : {
+            code: 1,
+            stdout: '',
+            stderr: JSON.stringify({
+              error: { code: 'NO_PENDING_PERMISSIONS' },
+            }),
+          };
+    });
+    expect(runtime.pendingRequests()).toEqual([]);
+    expect(calls).toEqual([['permit', 'ls', '--json']]);
+    expect(() =>
+      runtime.denyRequest(SESSION_ID, 'request-id', 'sent to lead'),
+    ).not.toThrow();
+    expect(calls[1]).toEqual([
+      'permit',
+      'deny',
+      SESSION_ID,
+      'request-id',
+      '--message',
+      'sent to lead',
+      '--json',
+    ]);
+  });
   test('arg builders produce the exact Paseo flags used before extraction', () => {
     expect(paseoListArgs()).toEqual(['ls', '--json', '--background']);
     expect(paseoListArgs({ global: true })).toEqual([

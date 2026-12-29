@@ -449,11 +449,26 @@ export interface SupervisorHealth {
   detail: string;
 }
 
+export interface PendingRequest {
+  id: string;
+  agentId: string;
+  name: string;
+  description: string;
+  kind?: string;
+  input?: unknown;
+}
+
 /**
  * Every read and write fails with a RuntimeError; `send` and `resume` answer a
  * Delivery instead, since a refused message is an expected outcome.
  */
 export interface AgentRuntime {
+  /** Throws on an unreadable list. */
+  pendingRequests(): PendingRequest[];
+  /** Best-effort enrichment of project-owned dialogs only. */
+  requestDetails?(requests: PendingRequest[]): void;
+  /** Refuse exactly this request. A reply racing the refusal is success. */
+  denyRequest(agent: string, request: string, reason: string): void;
   readonly kind: RuntimeKind;
   /** The providers this runtime can start, each available or not with why. */
   providers(): ProviderInfo[];

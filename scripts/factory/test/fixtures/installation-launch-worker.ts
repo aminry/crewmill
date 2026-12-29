@@ -146,6 +146,7 @@ const flagValue = (args: string[], flag: string) => {
 const run: Runner = (command, args): RunResult => {
   const ok = (stdout: string): RunResult => ({ code: 0, stdout, stderr: '' });
   if (command === 'paseo') {
+    if (args[0] === 'permit') return ok('[]');
     if (args[0] === 'project' && args[1] === 'ls')
       return ok(JSON.stringify([{ projectId: PRODUCT.paseoProjectId }]));
     if (args[0] === 'ls') return ok(JSON.stringify(readAgents()));
