@@ -580,7 +580,10 @@ export function sshHost(
     paths() {
       const { home, release } = greet();
       if (!release) throw Error('the runner named no release');
-      return hostPaths(home, release);
+      return {
+        ...hostPaths(home, release),
+        ...(greet().containers && { containers: true }),
+      };
     },
   };
 

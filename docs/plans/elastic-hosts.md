@@ -35,18 +35,22 @@ Drop capabilities, forbid privilege escalation, retain seccomp, bound CPU, memor
 Keep cloud API keys, unrelated owner logins, test secrets and signing keys on the installation.
 Validate remote replies as untrusted and enforce role, branch and command permissions at the relay even after a container escape.
 
-## Subscription access (proposal, waits for owner approval)
+## Subscription access
 
+On 2026-12-29 the owner accepted the following exposure for factory-started work under these controls.
 Under this proposal the agent can read the installation owner's provider sign-in.
 “CLI-only” describes delivery at turn start.
 Tools the unmodified CLI starts run as the same user and may read its environment, process memory or files.
 Even with restricted networking a tool could copy a token into a commit, a message or provider traffic and someone could reuse it until revocation.
-Keep placement disabled pending owner approval and a real subscription start and resume in #662.
+Keep placement disabled pending a real subscription start and resume in #662.
 
 Admit only factory-initiated work with trusted code, prompts, dependencies and inputs.
 Reject outside triggers and untrusted contributions.
 Factory control of dispatch still leaves public repository content under outside influence.
-Apply [OpenAI's private automation guidance](https://developers.openai.com/codex/auth/ci-cd-auth) conservatively and exclude public repositories from Codex subscription placement even when only the factory can start a session.
+[OpenAI's CI/CD authentication guide](https://learn.chatgpt.com/docs/auth/ci-cd-auth), read 2026-12-29, says “Do not use this workflow for public or open-source repositories.”
+That restriction covers the repository even when the factory controls every trigger.
+Private repository support is not built yet.
+Keep Codex on the installation with its usual login and advertise only Claude on container hosts.
 
 Deny outbound traffic except to the session relay and that CLI's approved provider endpoints.
 A proxy adding authorization outside the guest would keep tokens out of reach.
@@ -54,11 +58,8 @@ A proxy adding authorization outside the guest would keep tokens out of reach.
 Neither documents permission and CLI support for a proxy injecting the owner's subscription, so leave authentication to the CLI.
 
 - Keep the owner's [`claude setup-token`](https://code.claude.com/docs/en/env-vars) result in the host secret store and supply `CLAUDE_CODE_OAUTH_TOKEN` only to Claude at turn start.
-- Give each Codex slot its own `codex login --device-auth` and hold an exclusive session lease across turns and runner restarts.
-  At each turn start stage only that slot's sign-in in guest memory-backed storage for the CLI.
-  After stopping tools, accept only a bounded regular file with valid subscription fields and the original account identity.
-  Atomically replace the private host copy before releasing the lease.
-  Quarantine an uncertain refresh and require a fresh login.
+- If private Codex support is built later, lease each independent sign-in to one session across restarts.
+  Stage credentials in memory, validate the account and refresh format and atomically replace the private host copy before releasing the lease.
 - Destroy temporary credentials at turn end and on crash recovery.
   Keep them out of arguments, logs, images, history and saved workspaces.
   On suspected exposure stop the session, revoke access through the provider's account security controls, clear the slot and sign in again.

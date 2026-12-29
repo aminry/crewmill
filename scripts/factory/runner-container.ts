@@ -22,6 +22,14 @@ import {
 export interface ContainerPolicy {
   image: string;
   release?: { publicKey: string; build: string };
+  /** Only the isolated API proxy fixture can opt into the legacy adapter. */
+  apiRehearsal?: true;
+  trustedTurn?: {
+    session: string;
+    base: string;
+    project: string;
+    visibility: 'public' | 'private';
+  };
 }
 
 // Rehearsals use an independent release key and a disposable runner.
@@ -44,12 +52,20 @@ export function verifiedContainerPolicy(
   if (
     !build ||
     manifest.build !== build ||
-    manifest.proxy !== 'codex-responses-v1' ||
+    manifest.proxy !== 'claude-subscription-v1' ||
+    !manifest.trustedTurn?.session ||
+    !manifest.trustedTurn.project ||
+    !manifest.trustedTurn.base ||
+    !['private', 'public'].includes(manifest.trustedTurn.visibility) ||
     typeof manifest.image !== 'string' ||
     !(Date.parse(manifest.expires) > Date.now())
   )
     throw Error('incompatible or expired container release');
-  const policy = { image: manifest.image, release: { publicKey, build } };
+  const policy = {
+    trustedTurn: manifest.trustedTurn,
+    image: manifest.image,
+    release: { publicKey, build },
+  };
   requireRootless(policy, run);
   verifyLocalImage(policy, run);
   return policy;
@@ -83,7 +99,26 @@ function podman(args: string[], run: Runner = realRunner) {
   return result.stdout.trim();
 }
 
+function claudeLogin(home: string) {
+  const file = join(home, 'secrets', 'claude-token');
+  const info = lstatSync(file, { throwIfNoEntry: false });
+  if (
+    info?.isFile() &&
+    !(info.mode & 0o077) &&
+    info.uid === process.getuid!() &&
+    info.nlink === 1 &&
+    info.size < 8192
+  ) {
+    const value = readFileSync(file, 'utf8').trim();
+    if (value && !/\s|\0/.test(value)) return value;
+  }
+  throw Error(
+    'Run claude setup-token and install the result in secrets/claude-token with mode 600',
+  );
+}
+
 interface RecordData {
+  subscription?: boolean;
   session: string;
   branch: string;
   base: string;
@@ -137,17 +172,34 @@ export function prepareContainer(
   const scratch = join(home, 'scratch');
   const token = launch.variables.CREWMILL_RELAY_TOKEN;
   if (
-    launch.provider !== 'codex' ||
-    launch.command !== 'codex' ||
+    launch.command !== launch.provider ||
     !token ||
     launch.variables.CREWMILL_SESSION_ID !== launch.session
   )
     throw Error('container requires a Codex session and relay token');
+  const trusted = policy.trustedTurn;
+  if (policy.release && (!trusted || policy.apiRehearsal))
+    throw Error('missing signed factory session');
+  if (!policy.apiRehearsal && launch.provider === 'codex')
+    throw Error(
+      trusted?.visibility === 'private'
+        ? 'Codex subscription containers for private repositories are not built yet'
+        : 'OpenAI excludes public or open-source repositories from Codex subscription automation',
+    );
+  if (
+    trusted
+      ? launch.provider !== 'claude'
+      : !policy.apiRehearsal || launch.provider !== 'codex'
+  )
+    throw Error(
+      'container requires a Codex API rehearsal or signed Claude session',
+    );
   if (policy.release) {
     const { publicKey, build } = policy.release;
+    const current = verifiedContainerPolicy(home, publicKey, build, run);
     if (
-      verifiedContainerPolicy(home, publicKey, build, run).image !==
-      policy.image
+      current.image !== policy.image ||
+      JSON.stringify(current.trustedTurn) !== JSON.stringify(trusted)
     )
       throw Error('container release changed');
   } else {
@@ -169,10 +221,29 @@ export function prepareContainer(
     !lstatSync(launch.cwd).isDirectory()
   )
     throw Error('missing private checkout');
+  if (
+    trusted &&
+    (trusted.session !== launch.session ||
+      trusted.project !== workspace.project ||
+      trusted.base !== workspace.base)
+  )
+    throw Error('factory approval required for this session and checkout');
+  if (trusted && !policy.release)
+    throw Error('missing signed container release');
+  const credential = trusted ? claudeLogin(home) : undefined;
+  const egress = join(home, 'claude-egress');
+  if (
+    trusted &&
+    !lstatSync(join(egress, 'connect.sock'), {
+      throwIfNoEntry: false,
+    })?.isSocket()
+  )
+    throw Error('missing Claude-only egress socket');
   let data = record(home, launch.session);
   if (
     data &&
-    (data.cwd !== launch.cwd ||
+    (Boolean(data.subscription) !== Boolean(trusted) ||
+      data.cwd !== launch.cwd ||
       data.image !== policy.image ||
       data.branch !== workspace.branch ||
       data.base !== workspace.base)
@@ -212,6 +283,13 @@ export function prepareContainer(
       '--init',
       '--workdir',
       launch.cwd,
+      ...(trusted
+        ? [
+            ...mount(egress, '/run/provider', true),
+            '--tmpfs',
+            '/opt/worker:rw,size=256m,mode=1777',
+          ]
+        : []),
       ...mount(launch.cwd),
       ...mount(relay, relay, true),
       ...mount(exchange, join(home, 'shared')),
@@ -254,6 +332,7 @@ export function prepareContainer(
     data = {
       id,
       name,
+      subscription: Boolean(trusted),
       session: launch.session,
       branch: workspace.branch,
       base: workspace.base,
@@ -299,6 +378,10 @@ export function prepareContainer(
   // Pass the token by name only. Neither the command line nor the
   // long-lived container configuration can contain the turn's secret.
   const args = ['exec', '-i', '--env', 'CREWMILL_RELAY_TOKEN'];
+  if (credential) {
+    env.CLAUDE_CODE_OAUTH_TOKEN = credential;
+    args.push('--env', 'CLAUDE_CODE_OAUTH_TOKEN');
+  }
   const output = join(launch.folder, 'last-message.txt');
   const cli = launch.args.map((word) =>
     word === output ? '/tmp/last-message.txt' : word,
@@ -308,12 +391,14 @@ export function prepareContainer(
     data.id,
     'sh',
     '-ec',
-    'exec env -i CREWMILL_RELAY_TOKEN="$CREWMILL_RELAY_TOKEN" "$@"',
+    trusted
+      ? 'exec /usr/local/bin/node /usr/local/lib/container-claude.ts "$@"'
+      : 'exec env -i CREWMILL_RELAY_TOKEN="$CREWMILL_RELAY_TOKEN" "$@"',
     output,
     ...Object.entries(variables).map(([key, value]) => key + '=' + value),
-    'node',
-    '/usr/local/lib/container-codex.ts',
-    String(launch.n),
+    ...(trusted
+      ? ['--']
+      : ['node', '/usr/local/lib/container-codex.ts', String(launch.n)]),
     ...cli,
   );
   return { command: 'podman', args, env };

@@ -531,7 +531,11 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
   };
   const warn = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
-    const start = () => prepareContainer(home, { image }, turn(1), run);
+    const rehearsal = { image, apiRehearsal: true } as const;
+    expect(() => prepareContainer(home, { image }, turn(1), run)).toThrow(
+      /public or open-source/,
+    );
+    const start = () => prepareContainer(home, rehearsal, turn(1), run);
     mkdirSync(join(home, 'sessions', 'not.a.session'));
     writeFileSync(join(home, 'sessions', 'unrelated.txt'), 'ignore');
     const dot = filePath;
@@ -544,7 +548,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     expect(() =>
       prepareContainer(
         home,
-        { image },
+        rehearsal,
         {
           ...turn(1),
           session: 'test.dot',
@@ -560,7 +564,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
       }
       return run(command, words, options);
     };
-    expect(() => prepareContainer(home, { image }, turn(1), late)).toThrow(
+    expect(() => prepareContainer(home, rehearsal, turn(1), late)).toThrow(
       /cannot reconcile container/,
     );
     expect(calls.some((words) => words[0] === 'create')).toBe(false);
@@ -568,14 +572,14 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
       words[1] === 'exists' || words[1] === 'inspect'
         ? { code: 0, stdout: 'someone else', stderr: '' }
         : run(cmd, words);
-    expect(() => prepareContainer(home, { image }, turn(1), collision)).toThrow(
+    expect(() => prepareContainer(home, rehearsal, turn(1), collision)).toThrow(
       /foreign container/,
     );
     expect(calls.some((a) => a[0] === 'rm')).toBe(false);
     expect(() =>
       prepareContainer(
         home,
-        { image },
+        rehearsal,
         { ...turn(1), shared: [{ path: join(home, 'outside'), data: null }] },
         run,
       ),
@@ -593,14 +597,19 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     ];
     for (const invalid of invalids) {
       expect(() =>
-        prepareContainer(home, { image }, { ...turn(1), ...invalid }, run),
+        prepareContainer(home, rehearsal, { ...turn(1), ...invalid }, run),
       ).toThrow(/requires a Codex/);
     }
     expect(() =>
-      prepareContainer(home, { image: 'tag' }, turn(1), run),
+      prepareContainer(
+        home,
+        { image: 'tag', apiRehearsal: true },
+        turn(1),
+        run,
+      ),
     ).toThrow(/digest/);
     expect(() =>
-      prepareContainer(home, { image }, turn(1), () => ({
+      prepareContainer(home, rehearsal, turn(1), () => ({
         code: 0,
         stdout: 'linux false',
         stderr: '',
@@ -608,7 +617,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     ).toThrow(/rootless/);
     for (const dir of [home, cwd + ':ro', cwd + ',ro']) {
       expect(() =>
-        prepareContainer(home, { image }, { ...turn(1), cwd: dir }, run),
+        prepareContainer(home, rehearsal, { ...turn(1), cwd: dir }, run),
       ).toThrow(/private worktree/);
     }
     const shared = join(home, 'shared', 'notes');
@@ -617,7 +626,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     const file = join(home, 'sessions', session, 'exchange', 'notes');
     const first = prepareContainer(
       home,
-      { image },
+      rehearsal,
       { ...turn(1), shared: [{ path: shared, data: null }] },
       run,
     );
@@ -654,7 +663,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
       session: 'second',
       variables: { ...turn(1).variables, CREWMILL_SESSION_ID: 'second' },
     };
-    expect(() => prepareContainer(home, { image }, secondSession, run)).toThrow(
+    expect(() => prepareContainer(home, rehearsal, secondSession, run)).toThrow(
       /already assigned/,
     );
     expect(() => start()).toThrow(/still active/);
@@ -664,7 +673,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     expect(() =>
       prepareContainer(
         home,
-        { image: 'sha256:' + 'c'.repeat(64) },
+        { image: 'sha256:' + 'c'.repeat(64), apiRehearsal: true },
         turn(2),
         run,
       ),
@@ -675,7 +684,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     chmodSync(locked, 0);
     const second = prepareContainer(
       home,
-      { image },
+      rehearsal,
       { ...turn(2), shared: [{ path: shared, data: null }] },
       run,
     );
@@ -691,7 +700,7 @@ it('adopts a recorded turn, fences other sessions and resumes with a new grant',
     for (const n of [3, 4]) {
       prepareContainer(
         home,
-        { image },
+        rehearsal,
         { ...turn(n), shared: [{ path: shared, data: null }] },
         run,
       );
@@ -758,7 +767,9 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
         '\n' +
         cwd +
         '";;',
-      ' exec) trap "" TERM; while :; do sleep 1; done;;',
+      ' exec) test "$CLAUDE_CODE_OAUTH_TOKEN" = fake-session-only || exit 9; echo authenticated >> "' +
+        pidLog +
+        '"; trap "" TERM; while :; do sleep 1; done;;',
       'esac',
     ].join('\n'),
     { mode: 0o700 },
@@ -767,6 +778,19 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
   const { key, manifest, save } = signedRelease(home);
   save(manifest);
   const approved = verifiedContainerPolicy(home, key, 'r1');
+  mkdirSync(join(home, 'secrets'));
+  const secret = join(home, 'secrets', 'claude-token');
+  const egress = join(home, 'claude-egress');
+  mkdirSync(egress);
+  // Bind relative to the socket directory to fit the Unix path limit.
+  execFileSync(
+    process.execPath,
+    [
+      '-e',
+      "require('node:net').createServer().listen('connect.sock',()=>process.exit(0))",
+    ],
+    { cwd: egress },
+  );
   const guest = () => handler(home, 100, 50, undefined, approved);
   const turn = { session: 'mine', n: 1 };
   const folder = join(home, 'sessions', 'mine', 'turns', '1');
@@ -777,8 +801,8 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
     cwd,
     stdin,
     files: [{ path: stdin, text: 'fixture' }],
-    provider: 'codex',
-    command: 'codex',
+    provider: 'claude',
+    command: 'claude',
     args: ['exec', '-o', join(folder, 'last-message.txt'), '-'],
     variables: {
       CREWMILL_SESSION_ID: turn.session,
@@ -794,9 +818,35 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
     error: 'missing signed container release',
   });
   expect(signals()).not.toContain('exec');
+  const codex = { ...launch, provider: 'codex', command: 'codex' };
+  expect(() => prepareContainer(home, approved, codex)).toThrow(
+    /public or open-source/,
+  );
+  expect(() =>
+    prepareContainer(
+      home,
+      {
+        ...approved,
+        trustedTurn: { ...manifest.trustedTurn, visibility: 'private' },
+      },
+      codex,
+    ),
+  ).toThrow(/private repositories are not built yet/);
+  expect(() =>
+    prepareContainer(home, approved, {
+      ...launch,
+      session: 'another',
+      variables: { ...launch.variables, CREWMILL_SESSION_ID: 'another' },
+    }),
+  ).toThrow(/factory approval/);
+  expect(() => prepareContainer(home, approved, launch)).toThrow(
+    /claude setup-token/,
+  );
+  writeFileSync(secret, 'fake-session-only', { mode: 0o600 });
   const result = guest()(start) as { pid: number };
   try {
-    await vi.waitFor(() => expect(signals()).toContain('exec'));
+    await vi.waitFor(() => expect(signals()).toContain('authenticated'));
+    expect(signals()).not.toContain('fake-session-only');
     expect(guest()(start)).toMatchObject({ pid: result.pid, running: true });
     expect(signals().filter((x) => x === 'exec')).toHaveLength(1);
     stop('SIGTERM');
@@ -825,7 +875,7 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
   };
   const resume = () => prepareContainer(home, approved, next);
   save({ ...manifest, image: 'sha256:' + 'b'.repeat(64) });
-  const changed = { ...policy, release: approved.release };
+  const changed = { ...approved, image: policy.image };
   const inspect: Runner = (_, args) => ({
     code: 0,
     stdout: args[0] === 'info' ? 'linux true' : 'b'.repeat(64),
@@ -943,7 +993,13 @@ function signedRelease(home: string) {
   const key = publicKey.export({ type: 'spki', format: 'pem' }).toString();
   const manifest = {
     build: 'r1',
-    proxy: 'codex-responses-v1',
+    proxy: 'claude-subscription-v1',
+    trustedTurn: {
+      session: 'mine',
+      project: 'factory',
+      base: 'a'.repeat(40),
+      visibility: 'public',
+    },
     image: policy.image,
     expires: new Date(Date.now() + 60000).toISOString(),
   };
@@ -967,6 +1023,7 @@ it('admits only a signed, current release matching the exact local image and run
     }));
   expect(verify()).toEqual({
     ...policy,
+    trustedTurn: manifest.trustedTurn,
     release: { publicKey: key, build: 'r1' },
   });
   expect(() => verify('sha256:' + 'b'.repeat(64))).toThrow(
@@ -997,4 +1054,39 @@ it('rejects a tag resolving to another image before starting the Git inspector',
     }),
   ).toThrow(/local container image/);
   expect(seen).toEqual(['info', 'image']);
+});
+
+it('starts a scripted Claude with just the subscription for its turn', () => {
+  const bin = testTempDir('scripted-provider-');
+  writeFileSync(
+    join(bin, 'claude'),
+    [
+      '#!/bin/sh',
+      'test "$CLAUDE_CODE_OAUTH_TOKEN" = "$1" || exit 2',
+      'test -n "$HTTPS_PROXY" || exit 3',
+      'test -z "${ANTHROPIC_API_KEY+x}${OPENAI_API_KEY+x}${ANTHROPIC_AUTH_TOKEN+x}" || exit 4',
+      'printf "%s" "scripted-"',
+      'printf "%s" "${1#scripted-}"',
+      'echo ready',
+    ].join('\n'),
+    { mode: 0o700 },
+  );
+  const wrapper = join(process.cwd(), 'scripts/factory/container-claude.ts');
+  for (const fake of ['scripted-one', 'scripted-two']) {
+    const result = execFileSync(
+      process.execPath,
+      [wrapper, 'PATH=' + bin, '--', fake],
+      {
+        cwd: bin,
+        encoding: 'utf8',
+        env: {
+          CLAUDE_CODE_OAUTH_TOKEN: fake,
+          ANTHROPIC_API_KEY: 'unused',
+          OPENAI_API_KEY: 'unused',
+          ANTHROPIC_AUTH_TOKEN: 'unused',
+        },
+      },
+    );
+    expect(result).toBe('[redacted]ready\n');
+  }
 });

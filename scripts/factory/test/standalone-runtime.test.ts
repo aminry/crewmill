@@ -2143,7 +2143,11 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
 
   test('builders share turn slots with reviews and stay on their previous runner when another has more room', () => {
     const t = setup();
-    const builder = { ...buildHost, roles: ['builder' as const] };
+    const builder = {
+      ...buildHost,
+      providers: ['claude', 'codex'],
+      roles: ['builder' as const],
+    };
     writeInstallationSettings(
       t.home,
       {
@@ -2165,6 +2169,7 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
       run: realRunner,
       env: t.env,
       remoteCall: () => () => ({
+        containers: true,
         version: 1,
         home: '/srv/build',
         release: '/srv/build/release',
@@ -2183,6 +2188,15 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
         'builder',
         preferred,
       )?.place('claude')?.slot.name;
+    expect(
+      sessionHosts(
+        runtime,
+        [running('local')],
+        t.home,
+        new Date(),
+        'builder',
+      )?.place('codex'),
+    ).toBeUndefined();
     expect(choose()).toBe('a');
     expect(choose('b')).toBe('b');
     expect(choose('b', [running('b')])).toBeUndefined();

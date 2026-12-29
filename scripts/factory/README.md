@@ -1808,18 +1808,16 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
   This backend has no real provider proof yet.
   Only a disposable rehearsal supplies a policy to the handler.
   Sign the exact bytes of the runner home's `containers.json` with a rehearsal Ed25519 key and put the binary signature in `containers.sig`.
-  The manifest names the runner `build`, an ISO `expires` timestamp, `proxy` set to `codex-responses-v1` and `image` set to the full local `sha256:` image ID.
-  Supply the trusted public key and build independently to `verifiedContainerPolicy`.
-  Before each launch the runner checks the signature, expiry, compatibility and rootless engine's image ID again.
-  A changed image requires a fresh session.
-  Install `container-codex.ts` in the image at `/usr/local/lib/container-codex.ts` with Node 24.
-  The wrapper probes the relay before starting Codex and binds a loopback HTTP listener in the session's network namespace.
-  Only the installation relay receives the Responses key and the request limit per turn through its `responses` option.
-  Substitute a fake transport in the rehearsal.
-  The relay checks the host, active turn token, session, deadline and assigned Codex model on each request.
-  Only a streaming POST to the fixed Responses route can spend a request.
-  The installation charges each attempt before sending and keeps the count across restarts.
-  The guest uses its temporary relay grant as the local API token.
+  For scripted rehearsals sign `build`, ISO `expires`, `proxy` set to `claude-subscription-v1`, the full local `sha256:` image ID as `image` and a `trustedTurn` object with factory-issued `session`, checkout `project`, commit `base` and repository `visibility` (public or private).
+  Approve only factory-created sessions with reviewed inputs and no outside contributions, including follow-ups.
+  Advertise only `claude` and route Codex locally.
+  Install `container-claude.ts` at `/usr/local/lib/container-claude.ts` with Node 24 and the unmodified CLI in the verified image.
+  Provide a dedicated runner directory `claude-egress` containing only `connect.sock`, a host HTTPS CONNECT service restricted to api.anthropic.com on port 443 with private addresses denied.
+  Keep network namespaces offline and disable request logging.
+  Use a fake token in runner-home `secrets/claude-token` (private directory, mode 600 file) for rehearsals.
+  Only the owner provisions a real token in #662.
+  To cancel, stop admission, kill active turns, remove the host token and revoke the Claude Code authorization under Claude account settings, then confirm that the old session fails before issuing a replacement.
+  Treat any exported credentials as compromised and quarantine saved outputs.
   Keep placement disabled until the real CLI start and resume proof.
   Each session keeps a stopped container between turns and a separate checkout with its own Git history.
   The runner lists the branch and base it registered outside the guest mounts.

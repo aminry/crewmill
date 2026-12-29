@@ -87,6 +87,10 @@ export function sessionHosts(
         if (slot.name === LOCAL_HOST) return { slot };
         try {
           const paths = runtime.paths?.(slot.name);
+          if (paths?.containers && provider !== 'claude') {
+            unavailable.add(slot.name);
+            continue;
+          }
           if (paths?.scratch) return { slot, scratch: paths.scratch, paths };
         } catch {
           // Try the next eligible host. A failed hello reserves no launch attempt.
