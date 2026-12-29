@@ -6,6 +6,10 @@ import {
 import { createHash, verify, createPublicKey } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
   readlinkSync,
   existsSync,
   readFileSync,
@@ -58,8 +62,11 @@ export function verifiedContainerPolicy(
     !build ||
     manifest.build !== build ||
     manifest.proxy !== 'claude-subscription-v1' ||
-    !manifest.trustedTurn?.session ||
+    typeof manifest.trustedTurn?.session !== 'string' ||
+    !manifest.trustedTurn.session ||
+    typeof manifest.trustedTurn?.project !== 'string' ||
     !manifest.trustedTurn.project ||
+    typeof manifest.trustedTurn?.base !== 'string' ||
     !manifest.trustedTurn.base ||
     !['private', 'public'].includes(manifest.trustedTurn.visibility) ||
     typeof manifest.image !== 'string' ||
@@ -104,18 +111,41 @@ function podman(args: string[], run: Runner = realRunner) {
   return result.stdout.trim();
 }
 
-function claudeLogin(home: string) {
-  const file = join(home, 'secrets', 'claude-token');
-  const info = lstatSync(file, { throwIfNoEntry: false });
-  if (
-    info?.isFile() &&
-    !(info.mode & 0o077) &&
+function privateDirectory(path: string) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  return (
+    info?.isDirectory() &&
     info.uid === process.getuid!() &&
-    info.nlink === 1 &&
-    info.size < 8192
+    !(info.mode & 0o077)
+  );
+}
+
+function claudeLogin(home: string) {
+  const directory = join(home, 'secrets');
+  const file = join(directory, 'claude-token');
+  if (
+    privateDirectory(directory) &&
+    lstatSync(file, { throwIfNoEntry: false })?.isFile()
   ) {
-    const value = readFileSync(file, 'utf8').trim();
-    if (value && !/\s|\0/.test(value)) return value;
+    const fd = openSync(
+      file,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const info = fstatSync(fd);
+      if (
+        info.isFile() &&
+        !(info.mode & 0o077) &&
+        info.uid === process.getuid!() &&
+        info.nlink === 1 &&
+        info.size < 8192
+      ) {
+        const value = readFileSync(fd, 'utf8').replace(/\r?\n$/, '');
+        if (value && !/\s|\0/.test(value)) return value;
+      }
+    } finally {
+      closeSync(fd);
+    }
   }
   throw Error(
     'Run claude setup-token and install the result in secrets/claude-token with mode 600',
@@ -185,8 +215,11 @@ export function prepareContainer(
     !token ||
     launch.variables.CREWMILL_SESSION_ID !== launch.session
   )
-    throw Error('container requires a Codex session and relay token');
+    throw Error('container requires a matching session and relay token');
   const trusted = policy.trustedTurn;
+  if (trusted && !policy.release)
+    throw Error('missing signed container release');
+
   if (policy.release && (!trusted || policy.apiRehearsal))
     throw Error('missing signed factory session');
   if (!policy.apiRehearsal && launch.provider === 'codex')
@@ -237,17 +270,19 @@ export function prepareContainer(
       trusted.base !== workspace.base)
   )
     throw Error('factory approval required for this session and checkout');
-  if (trusted && !policy.release)
-    throw Error('missing signed container release');
   const credential = trusted ? claudeLogin(home) : undefined;
   const egress = join(home, 'claude-egress');
   if (
     trusted &&
-    !lstatSync(join(egress, 'connect.sock'), {
-      throwIfNoEntry: false,
-    })?.isSocket()
+    (!privateDirectory(egress) ||
+      readdirSync(egress).length !== 1 ||
+      !lstatSync(join(egress, 'connect.sock'), {
+        throwIfNoEntry: false,
+      })?.isSocket())
   )
-    throw Error('missing Claude-only egress socket');
+    throw Error(
+      'require a private directory with only the Claude egress socket',
+    );
   let data = record(home, launch.session);
   if (
     data &&
@@ -423,7 +458,7 @@ export function prepareContainer(
     'sh',
     '-ec',
     trusted
-      ? 'exec /usr/local/bin/node /usr/local/lib/container-claude.ts "$@"'
+      ? 'exec /usr/bin/env -i CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN" CREWMILL_RELAY_TOKEN="$CREWMILL_RELAY_TOKEN" /usr/local/bin/node /usr/local/lib/container-claude.ts "$@"'
       : 'exec env -i CREWMILL_RELAY_TOKEN="$CREWMILL_RELAY_TOKEN" "$@"',
     output,
     ...Object.entries(variables).map(([key, value]) => key + '=' + value),

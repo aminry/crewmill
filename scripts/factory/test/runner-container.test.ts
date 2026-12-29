@@ -23,6 +23,7 @@ import type { TurnLaunch } from '../runtime/standalone/turn-host.ts';
 import { it, expect, vi, afterEach } from 'vitest';
 import {
   lstatSync,
+  linkSync,
   realpathSync,
   mkdirSync,
   writeFileSync,
@@ -35,7 +36,7 @@ import {
   existsSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { background, handler, relayClients } from '../runner-daemon.ts';
 import { SESSION_MARKER } from '../scratch-root.ts';
@@ -632,7 +633,7 @@ function exerciseContainer(configured: boolean) {
     for (const invalid of invalids) {
       expect(() =>
         prepareContainer(home, rehearsal, { ...turn(1), ...invalid }, run),
-      ).toThrow(/requires a Codex/);
+      ).toThrow(/requires a matching session/);
     }
     expect(() =>
       prepareContainer(
@@ -827,7 +828,7 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
         '\n' +
         cwd +
         '";;',
-      ' exec) test "$CLAUDE_CODE_OAUTH_TOKEN" = fake-session-only || exit 9; echo authenticated >> "' +
+      ' exec) case "$*" in *fake-session-only*) exit 8;; *"/usr/bin/env -i "*"container-claude.ts"*) :;; *) exit 7;; esac; test "$CLAUDE_CODE_OAUTH_TOKEN" = fake-session-only || exit 9; echo authenticated >> "' +
         pidLog +
         '"; trap "" TERM; while :; do sleep 1; done;;',
       'esac',
@@ -838,10 +839,11 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
   const { key, manifest, save } = signedRelease(home);
   save(manifest);
   const approved = verifiedContainerPolicy(home, key, 'r1');
-  mkdirSync(join(home, 'secrets'));
+  const directory = join(home, 'secrets');
+  mkdirSync(directory, { mode: 0o700 });
   const secret = join(home, 'secrets', 'claude-token');
   const egress = join(home, 'claude-egress');
-  mkdirSync(egress);
+  mkdirSync(egress, { mode: 0o700 });
   // Bind relative to the socket directory to fit the Unix path limit.
   execFileSync(
     process.execPath,
@@ -902,7 +904,77 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
   expect(() => prepareContainer(home, approved, launch)).toThrow(
     /claude setup-token/,
   );
+  const prepare = () => prepareContainer(home, approved, launch);
+  const noEngine = vi.fn(() => {
+    throw Error('unexpected engine call');
+  });
+  expect(() =>
+    prepareContainer(
+      home,
+      { ...approved, release: undefined },
+      launch,
+      noEngine,
+    ),
+  ).toThrow(/missing signed container release/);
+  expect(() =>
+    prepareContainer(
+      home,
+      { ...approved, apiRehearsal: true },
+      launch,
+      noEngine,
+    ),
+  ).toThrow(/missing signed factory session/);
+  expect(noEngine).not.toHaveBeenCalled();
+  for (const change of [{ base: 'b'.repeat(40) }, { project: 'another' }]) {
+    const updated = { ...manifest.trustedTurn, ...change };
+    save({ ...manifest, trustedTurn: updated });
+    expect(prepare).toThrow(/release changed/);
+    expect(() =>
+      prepareContainer(home, verifiedContainerPolicy(home, key, 'r1'), launch),
+    ).toThrow(/factory approval/);
+  }
+  save(manifest);
+  const loginFailure = () => expect(prepare).toThrow(/claude setup-token/);
+  for (const value of ['', '   ', 'two words', '  padded', 'bad\0login']) {
+    writeFileSync(secret, value, { mode: 0o600 });
+    loginFailure();
+  }
   writeFileSync(secret, 'fake-session-only', { mode: 0o600 });
+  chmodSync(secret, 0o644);
+  loginFailure();
+  chmodSync(secret, 0o600);
+  linkSync(secret, secret + '.alias');
+  loginFailure();
+  rmSync(secret + '.alias');
+  renameSync(secret, secret + '.real');
+  symlinkSync(secret + '.real', secret);
+  loginFailure();
+  rmSync(secret);
+  renameSync(secret + '.real', secret);
+  const refusedSocket = () => expect(prepare).toThrow(/egress socket/);
+  for (const [dir, refuse] of [
+    [directory, loginFailure],
+    [egress, refusedSocket],
+  ] as const) {
+    chmodSync(dir, 0o755);
+    refuse();
+    chmodSync(dir, 0o700);
+    renameSync(dir, dir + '.real');
+    symlinkSync(dir + '.real', dir);
+    refuse();
+    rmSync(dir);
+    renameSync(dir + '.real', dir);
+  }
+  const socket = join(egress, 'connect.sock');
+  renameSync(socket, join(home, 'saved.sock'));
+  refusedSocket();
+  symlinkSync(join(home, 'saved.sock'), socket);
+  refusedSocket();
+  rmSync(socket);
+  renameSync(join(home, 'saved.sock'), socket);
+  writeFileSync(join(egress, 'extra'), 'fixture');
+  refusedSocket();
+  rmSync(join(egress, 'extra'));
   const result = guest()(start) as { pid: number };
   try {
     await vi.waitFor(() => expect(signals()).toContain('authenticated'));
@@ -933,6 +1005,15 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
     files: [{ path: prompt, text: 'fixture' }],
     args: ['exec', '-o', join(second, 'last-message.txt'), '-'],
   };
+  const metadata = join(home, 'sessions', turn.session, 'container.json');
+  const stored = readFileSync(metadata, 'utf8');
+  expect(stored).not.toContain('fake-session-only');
+  writeFileSync(
+    metadata,
+    JSON.stringify({ ...JSON.parse(stored), subscription: false }),
+  );
+  expect(() => prepareContainer(home, approved, next)).toThrow(/image changed/);
+  writeFileSync(metadata, stored);
   const resume = () => prepareContainer(home, approved, next);
   save({ ...manifest, image: 'sha256:' + 'b'.repeat(64) });
   const changed = { ...approved, image: policy.image };
@@ -1094,6 +1175,13 @@ it('admits only a signed, current release matching the exact local image and run
   for (const change of [
     { build: 'r2' },
     { proxy: null },
+    { proxy: 'codex-responses-v1' },
+    { trustedTurn: undefined },
+    ...['session', 'project', 'base', 'visibility'].flatMap((key) =>
+      [undefined, 1, ''].map((value) => ({
+        trustedTurn: { ...manifest.trustedTurn, [key]: value },
+      })),
+    ),
     { expires: '2000-01-01' },
   ]) {
     save({ ...manifest, ...change });
@@ -1128,12 +1216,24 @@ it('starts a scripted Claude with just the subscription for its turn', () => {
       'printf "%s" "scripted-"',
       'printf "%s" "${1#scripted-}"',
       'echo ready',
+      'echo "$CLAUDE_CODE_OAUTH_TOKEN" >&2',
     ].join('\n'),
     { mode: 0o700 },
   );
   const wrapper = join(process.cwd(), 'scripts/factory/container-claude.ts');
+  const refuse = (args: string[], env: NodeJS.ProcessEnv) =>
+    spawnSync(process.execPath, [wrapper, ...args], {
+      cwd: bin,
+      env,
+      encoding: 'utf8',
+    }).stderr;
+  expect(refuse(['--'], {})).toContain('claude setup-token');
+  for (const item of ['PATHx', 'ANTHROPIC_API_KEY=unused'])
+    expect(
+      refuse([item, '--'], { CLAUDE_CODE_OAUTH_TOKEN: 'fixture' }),
+    ).toContain('unexpected session variable');
   for (const fake of ['scripted-one', 'scripted-two']) {
-    const result = execFileSync(
+    const result = spawnSync(
       process.execPath,
       [wrapper, 'PATH=' + bin, '--', fake],
       {
@@ -1147,6 +1247,8 @@ it('starts a scripted Claude with just the subscription for its turn', () => {
         },
       },
     );
-    expect(result).toBe('[redacted]ready\n');
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe('[redacted]\n');
+    expect(result.stdout).toBe('[redacted]ready\n');
   }
 });

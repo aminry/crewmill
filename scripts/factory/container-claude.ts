@@ -13,6 +13,7 @@ const env: NodeJS.ProcessEnv = {
 };
 for (const item of process.argv.slice(2, marker)) {
   const split = item.indexOf('=');
+  if (split < 1) throw Error('unexpected session variable');
   const key = item.slice(0, split);
   if (
     !/^(GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL)|GIT_CONFIG_(COUNT|KEY_0|VALUE_0)|HOME|PATH|CREWMILL_SESSION_ID|CREWMILL_RUNTIME|CREWMILL_RELAY_SOCKET|FACTORY_AGENT_ROLE|FACTORY_SCRATCH)$/.test(
@@ -22,8 +23,13 @@ for (const item of process.argv.slice(2, marker)) {
     throw Error('unexpected session variable');
   env[key] = item.slice(split + 1);
 }
+const sockets = new Set<import('node:net').Socket>();
 const bridge = createServer((client) => {
   const upstream = connect('/run/provider/connect.sock');
+  for (const socket of [client, upstream]) {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  }
   client.on('error', () => client.destroy());
   upstream.on('error', () => upstream.destroy());
   client.on('close', () => upstream.destroy());
@@ -77,4 +83,5 @@ const [[code]] = await Promise.all([
   redact(cli.stderr, process.stderr),
 ]);
 bridge.close();
+for (const socket of sockets) socket.destroy();
 process.exitCode = code ?? 1;

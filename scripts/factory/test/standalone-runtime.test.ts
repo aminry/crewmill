@@ -2188,15 +2188,16 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
         'builder',
         preferred,
       )?.place('claude')?.slot.name;
-    expect(
-      sessionHosts(
-        runtime,
-        [running('local')],
-        t.home,
-        new Date(),
-        'builder',
-      )?.place('codex'),
-    ).toBeUndefined();
+    const pass = sessionHosts(
+      runtime,
+      [running('local')],
+      t.home,
+      new Date(),
+      'builder',
+    )!;
+    expect(pass.place('codex')).toBeUndefined();
+    expect(pass.accepts({ provider: 'codex' })).toBe(false);
+    expect(pass.place('claude')?.slot.name).toBe('a');
     expect(choose()).toBe('a');
     expect(choose('b')).toBe('b');
     expect(choose('b', [running('b')])).toBeUndefined();
