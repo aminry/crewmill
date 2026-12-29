@@ -5,11 +5,19 @@ import {
   existsSync,
   readFileSync,
   renameSync,
-  statSync,
+  lstatSync,
+  linkSync,
+  chmodSync,
+  mkdtempSync,
+  rmSync,
+  mkdirSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline/promises';
+import { withLock } from '../lock.ts';
+import { realRunner } from '../runner.ts';
+import { probePaseo } from '../runtime/paseo.ts';
 import { callerSessionId } from '../runtime/runtime.ts';
 import { isAbsolute, join } from 'node:path';
 import {
@@ -18,6 +26,8 @@ import {
   isObject,
 } from '../runtime/standalone/adapter.ts';
 import {
+  safeProviderLine,
+  resolvePaseoHome,
   paseoProviderBase,
   paseoProviderSettings,
 } from './user-mcp-servers.ts';
@@ -48,16 +58,27 @@ const command = (home: string, cli: Cli) => ({
 export function wrapperWarnings(home: string, available: string[]): string[] {
   const settings = paseoProviderSettings(home);
   if ('unreadable' in settings)
-    return ['warning: cannot check question wrappers: ' + settings.unreadable];
+    return [
+      safeProviderLine(
+        'warning: cannot check question wrappers: ' + settings.unreadable,
+      ),
+    ];
   const { providers } = settings;
   const lines: string[] = [];
   for (const id of available) {
     const resolved = paseoProviderBase(providers, id);
-    if (!resolved || !('base' in resolved)) continue;
+    if (!resolved) continue;
+    if ('unknown' in resolved) {
+      lines.push(
+        safeProviderLine(
+          `warning: cannot check Paseo ${id} question wrapper: ${resolved.unknown}`,
+        ),
+      );
+      continue;
+    }
     const cli = resolved.base;
     if (cli !== 'claude' && cli !== 'codex') continue;
-    const entry = providers[id];
-    const configured = isObject(entry) ? entry.command : undefined;
+    const configured = resolved.command;
     const path = wrapperPath(home, cli);
     let issue;
     if (
@@ -72,8 +93,10 @@ export function wrapperWarnings(home: string, available: string[]): string[] {
     else if (!configured || !existsSync(path)) issue = 'missing';
     else {
       try {
+        const stat = lstatSync(path);
         if (
-          !(statSync(path).mode & 0o111) ||
+          !stat.isFile() ||
+          !(stat.mode & 0o100) ||
           readFileSync(path, 'utf8') !== questionWrapper(cli)
         )
           issue = 'outdated';
@@ -83,10 +106,69 @@ export function wrapperWarnings(home: string, available: string[]): string[] {
     }
     if (issue)
       lines.push(
-        `warning: Paseo ${id} question wrapper ${issue}; check crewmill setup --paseo-questions`,
+        safeProviderLine(
+          `warning: Paseo ${id} question wrapper ${issue}; check crewmill setup --paseo-questions`,
+        ),
       );
   }
   return lines;
+}
+
+function configText(path: string): string | undefined {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!stat.isFile()) throw new Error('Expected a regular Paseo config.json');
+  return readFileSync(path, 'utf8');
+}
+
+/** Publish the config last and restore existing wrappers if any rename fails. */
+function applyWrappers(
+  home: string,
+  original: string | undefined,
+  files: Map<string, string>,
+) {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  withLock(join(home, '.crewmill-questions.lock'), () => {
+    const config = join(home, 'config.json');
+    const stage = mkdtempSync(join(home, '.crewmill-questions-'));
+    const undo: Array<() => void> = [];
+    try {
+      const check = () => {
+        if (configText(config) !== original)
+          throw new Error('Paseo config changed; run setup again');
+      };
+      check();
+      for (const [name, contents] of files) {
+        const next = join(stage, name);
+        writeFileSync(next, contents, { flag: 'wx', mode: 0o600 });
+        chmodSync(next, name === 'config.json' ? 0o600 : 0o755);
+      }
+      for (const name of files.keys()) {
+        const path = join(home, name);
+        const next = join(stage, name);
+        if (name === 'config.json') {
+          check();
+          if (original === undefined) linkSync(next, path);
+          else renameSync(next, path);
+          return;
+        }
+        const existing = lstatSync(path, { throwIfNoEntry: false });
+        if (existing && !existing.isFile())
+          throw new Error('Expected a regular wrapper file');
+        const backup = next + '.old';
+        if (existing) linkSync(path, backup);
+        renameSync(next, path);
+        undo.push(() =>
+          existing ? renameSync(backup, path) : rmSync(path, { force: true }),
+        );
+      }
+    } catch (error) {
+      for (const restore of undo.reverse()) restore();
+      throw error;
+    } finally {
+      rmSync(stage, { force: true, recursive: true });
+    }
+  });
 }
 
 export async function installQuestionWrappers(
@@ -95,10 +177,10 @@ export async function installQuestionWrappers(
 ): Promise<void> {
   if (!isAbsolute(home)) throw new Error('Paseo home must be absolute');
   const path = join(home, 'config.json');
-  const original = readFileSync(path, 'utf8');
+  const original = configText(path);
   let config: unknown;
   try {
-    config = JSON.parse(original);
+    config = original === undefined ? {} : JSON.parse(original);
   } catch {
     throw new Error('Paseo config.json must contain valid JSON');
   }
@@ -107,7 +189,7 @@ export async function installQuestionWrappers(
   if (!isObject(agents)) throw new Error('invalid Paseo agents');
   const providers = agents.providers === undefined ? {} : agents.providers;
   if (!isObject(providers)) throw new Error('invalid Paseo providers');
-  let changed = false;
+  const files = new Map<string, string>();
   for (const cli of ['claude', 'codex'] as const) {
     const entry = providers[cli] === undefined ? {} : providers[cli];
     const desired = command(home, cli);
@@ -120,28 +202,16 @@ export async function installQuestionWrappers(
       continue;
     }
     const file = wrapperPath(home, cli);
-    const preview = `Write ${file} and set agents.providers.${cli}.command in ${path} to ${JSON.stringify(desired)}\n${questionWrapper(cli)}`;
+    const preview = `Write ${safeProviderLine(file)} and set agents.providers.${cli}.command in ${safeProviderLine(path)} to ${safeProviderLine(JSON.stringify(desired))}\n${questionWrapper(cli)}`;
     if (!(await confirm(preview))) continue;
-    if (readFileSync(path, 'utf8') !== original)
-      throw new Error('Paseo config changed; run setup again');
-    const temp = file + '.' + process.pid;
-    writeFileSync(temp, questionWrapper(cli), { flag: 'wx', mode: 0o755 });
-    renameSync(temp, file);
+    files.set('crewmill-' + cli, questionWrapper(cli));
     providers[cli] = { ...entry, command: desired };
-    changed = true;
   }
-  if (readFileSync(path, 'utf8') !== original)
-    throw new Error('Paseo config changed; run setup again');
-  if (changed) {
-    config.agents = { ...agents, providers };
-    const temp = path + '.' + process.pid;
-    writeFileSync(temp, JSON.stringify(config, null, 2) + '\n', {
-      flag: 'wx',
-      mode: 0o600,
-    });
-    renameSync(temp, path);
-    console.log('Reload Paseo before starting new sessions.');
-  }
+  if (!files.size) return;
+  config.agents = { ...agents, providers };
+  files.set('config.json', JSON.stringify(config, null, 2) + '\n');
+  applyWrappers(home, original, files);
+  console.log('Reload Paseo before starting new sessions.');
 }
 
 /** Only a person in an owner terminal can opt in, separately for each CLI. */
@@ -160,7 +230,7 @@ export async function setupQuestions(): Promise<number> {
   });
   try {
     await installQuestionWrappers(
-      process.env.PASEO_HOME || join(homedir(), '.paseo'),
+      resolvePaseoHome(probePaseo(realRunner).home, process.env, homedir()),
       async (preview) => {
         console.log(preview);
         return (await terminal.question('Apply this change? [y/N] ')) === 'y';

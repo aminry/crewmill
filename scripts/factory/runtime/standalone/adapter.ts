@@ -23,7 +23,7 @@ export interface TurnInput {
   /** Whether the CLI has recorded the session, so the turn resumes it. */
   resume: boolean;
   /** Factory builders and reviewers have nobody to answer a dialog, even on resume. */
-  unattended?: boolean;
+  unattended: boolean;
   entry: SessionEntrySpec;
   title?: string;
   /** The role's `--mcp-config` file (Claude Code's shape), in the session folder. */

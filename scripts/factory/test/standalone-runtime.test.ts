@@ -33,7 +33,6 @@ import {
   rmSync,
   statSync,
   truncateSync,
-  watch,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -446,15 +445,15 @@ describe('the standalone runtime', () => {
       expect(() => runtime.wait(started.id!, 1)).toThrow(/still has a turn/);
       // The wait can time out with SLEEP still queued. Archive a running
       // turn here and force the mid-spawn ordering in its own test below.
-      const waitForChange = async (folder: string, done: () => boolean) => {
-        const changes = watch(join(t.home, folder), { signal });
-        try {
-          while (!done()) await once(changes, 'change', { signal });
-        } finally {
-          changes.close();
+      // This test observes the real supervisor's state. A directory watch can
+      // miss the final rename, leaving no further event to recheck it (#784).
+      const waitForState = async (done: () => boolean) => {
+        while (!done()) {
+          signal.throwIfAborted();
+          await sleep(50);
         }
       };
-      await waitForChange('sessions', () => !!t.store.read(started.id!).turn);
+      await waitForState(() => !!t.store.read(started.id!).turn);
       runtime.archive(started.id!, { force: true });
       expect(runtime.resume(started.id!, 'again')).toMatchObject({
         delivered: false,
@@ -463,10 +462,7 @@ describe('the standalone runtime', () => {
       expect(() => runtime.wait(started.id!, 0)).toThrow(/invalid timeout/);
       // The supervisor stops the archived session's turn before it goes, and
       // settles its workspace just after the turn's end is recorded (issue 201).
-      await waitForChange(
-        'workspaces',
-        () => runtime.workspace.list().length === 0,
-      );
+      await waitForState(() => runtime.workspace.list().length === 0);
       expect(t.store.read(started.id!).turn).toBeUndefined();
       // The local workspace opened with the session goes with it; its folder stays.
       expect(runtime.workspace.list()).toEqual([]);
@@ -1883,6 +1879,7 @@ describe('the Claude Code adapter and the store', () => {
 
   test('maps entries to flags and refuses what Claude Code cannot run', () => {
     const base = {
+      unattended: false,
       providerSessionId: '11111111-2222-4333-8444-555555555555',
       resume: true,
       mcpConfigPath: '/h/mcp.json',

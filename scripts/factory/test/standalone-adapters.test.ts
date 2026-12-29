@@ -84,6 +84,7 @@ const noRole: RoleConfig = {
   turnMinutes: 1,
 };
 const base = {
+  unattended: false,
   providerSessionId: '',
   resume: false,
   mcpConfigPath: '/h/sessions/s/mcp.json',
@@ -1177,7 +1178,7 @@ describe.each(CLIS)('the supervisor with $name', (cli) => {
 });
 
 describe('the supervisor with a role these CLIs cannot serve', () => {
-  test.each(['builder', 'g5', 'lead'])(
+  test.each(['builder', 'g5', 'lead', 'onboarding'])(
     'Codex question tools on the first and resumed turn for %s',
     async (role) => {
       const t = setup();
@@ -1202,7 +1203,7 @@ describe('the supervisor with a role these CLIs cannot serve', () => {
           turn.args.includes(
             'tools.experimental_request_user_input.enabled=false',
           ),
-        ).toBe(role !== 'lead');
+        ).toBe(role === 'builder' || role === 'g5');
     },
   );
 

@@ -141,10 +141,7 @@ function legacyRunArgs(
     ...(process.env.FACTORY_PROJECT_ID
       ? ['--env', `FACTORY_PROJECT_ID=${process.env.FACTORY_PROJECT_ID}`]
       : []),
-    ...(role !== TASK_PROJECT.desk &&
-    ['claude', 'codex'].includes(entry.provider)
-      ? ['--env', 'CREWMILL_UNATTENDED=1']
-      : []),
+    ...(role !== TASK_PROJECT.desk ? ['--env', 'CREWMILL_UNATTENDED=1'] : []),
     promptFor(role, program, file, limited, closed, task, wake),
   ];
 }
@@ -238,9 +235,8 @@ function legacyReviewRun(
     ...(process.env.FACTORY_PROJECT_ID
       ? ['--env', `FACTORY_PROJECT_ID=${process.env.FACTORY_PROJECT_ID}`]
       : []),
-    ...(['claude', 'codex'].includes(entry.provider)
-      ? ['--env', 'CREWMILL_UNATTENDED=1']
-      : []),
+    '--env',
+    'CREWMILL_UNATTENDED=1',
     '--json',
     prompt,
   ];

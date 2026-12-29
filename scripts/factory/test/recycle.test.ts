@@ -4475,9 +4475,8 @@ describe('the capacity router (issue 3403)', () => {
       ...(scratch && scratch !== '/scratch'
         ? ['--env', `TMPDIR=${scratch}`]
         : []),
-      ...(['claude', 'codex'].includes(entry.provider)
-        ? ['--env', 'CREWMILL_UNATTENDED=1']
-        : []),
+      '--env',
+      'CREWMILL_UNATTENDED=1',
       // The run's `--json`, which the job once added after the prompt.
       '--json',
       promptFor(role, program, file) +

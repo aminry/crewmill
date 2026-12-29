@@ -1198,7 +1198,10 @@ export class Supervisor {
     const turnInput: TurnInput = {
       providerSessionId: record.provider.sessionId,
       resume: record.provider.started,
-      unattended: !record.interactive && record.role !== 'lead',
+      unattended:
+        !record.interactive &&
+        record.role !== 'lead' &&
+        record.role !== 'onboarding',
       entry: record.entry,
       ...(record.title ? { title: record.title } : {}),
       mcpConfigPath,

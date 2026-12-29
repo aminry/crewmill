@@ -12,7 +12,6 @@
 // load the operator's own MCP servers (`setup/user-mcp-servers.ts`).
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
 import {
   installationSettingsPath,
   installationSettingsText,
@@ -40,7 +39,10 @@ import {
 } from '../step.ts';
 import { versionIn } from '../../runtime/standalone/adapter.ts';
 import { wrapperWarnings } from '../question-tools.ts';
-import { paseoUserServerWarnings } from '../user-mcp-servers.ts';
+import {
+  resolvePaseoHome,
+  paseoUserServerWarnings,
+} from '../user-mcp-servers.ts';
 import {
   REMOTE_SESSIONS_CHECK,
   remoteSessionsCheck,
@@ -141,9 +143,7 @@ function detectRuntime(
       settingsPath,
       questionWarnings: paseoUsable
         ? wrapperWarnings(
-            probe.paseo.home ??
-              context.env.PASEO_HOME ??
-              join(userHome, '.paseo'),
+            resolvePaseoHome(probe.paseo.home, context.env, userHome),
             probe.paseo.providers,
           )
         : [],
