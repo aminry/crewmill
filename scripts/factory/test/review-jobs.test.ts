@@ -201,6 +201,7 @@ if (tool === 'gh') {
   process.on('SIGTERM', () => undefined);
   setInterval(() => undefined, 1000);
 } else if (args[0] === 'ls') reply(state.agents);
+else if (args[0] === 'permit' && args[1] === 'ls') reply([]);
 else if (args[0] === 'workspace' && args[1] === 'ls') reply(state.workspaces);
 else if (args[0] === 'workspace' && args[1] === 'create') {
   const workspace = { workspaceId: 'wks_1', cwd: value('--path') };

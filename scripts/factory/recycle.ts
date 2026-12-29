@@ -167,6 +167,7 @@ import {
 } from './runtime/index.ts';
 import { canonicalPath, fullPath, underRoots } from './session-listing.ts';
 import { LockBusyError, withLock, type LockOptions } from './lock.ts';
+import { forwardRequests, ownedRequests } from './pending-requests.ts';
 import { readRoster, type Roster } from './product.ts';
 import { assignRoster, KEY, modelText, ROW } from './roster.ts';
 import { latestLeadHandoff, rememberLeadHandoff } from './desk-issues.ts';
@@ -541,6 +542,7 @@ export interface Inspected {
 }
 
 export interface Deps {
+  waiting?: ReadonlySet<string>;
   /** Only scripted installations supply a pool. */
   cloud?: CloudPool;
   controller?: ReturnType<typeof cloudController>;
@@ -5451,6 +5453,7 @@ function stopOverdueTasks(
   for (const slot of BUILDERS) {
     if (unread.has(slot)) continue;
     for (const agent of slotSessions(listed, slot)) {
+      if (deps.waiting?.has(agent.id)) continue;
       if (!SESSION.test(agent.id)) continue;
       agents.set(agent.id, agent);
       if (stops[agent.id]) {
@@ -5597,7 +5600,8 @@ function stopOverdueTasks(
   }
 
   for (const [id, stop] of Object.entries(stops)) {
-    if (stop.resumedAt || unread.has(stop.slot)) continue;
+    if (deps.waiting?.has(id) || stop.resumedAt || unread.has(stop.slot))
+      continue;
     // A left-behind session's stop holds its issue from every
     // slot until it is resumed, the desk's word included: it ends when its
     // pull request closes, another session adopts it, or the lead clears its
@@ -6250,6 +6254,7 @@ function runTasks(
     if (unread.has(slot)) continue;
     if (deps.mode === 'on') retryTaskDesk(deps, state, roster, slot);
     for (const agent of slotSessions(listed, slot)) {
+      if (deps.waiting?.has(agent.id)) continue;
       const lead = roster.lead;
       if (
         deps.mode === 'on' &&
@@ -6442,6 +6447,7 @@ function runTasks(
     slotSessions(sessions, slot).filter((one) => !archived.has(one.id));
   const waits = new Map<string, string | null>();
   const waiting = (agent: PaseoAgent) => {
+    if (deps.waiting?.has(agent.id)) return null;
     let why = waits.get(agent.id);
     if (why === undefined) {
       why = waitingSession(
@@ -7630,7 +7636,7 @@ function recycleDesk(
   const role = TASK_PROJECT.desk;
   const handover = join(deps.paths.root, HANDOVER_DIR, 'lead.md');
   const id = roster.lead;
-  if (!id || stopped.has(role)) return 'idle';
+  if (!id || stopped.has(role) || deps.waiting?.has(id)) return 'idle';
   const desk = listed.find((one) => one.id === id);
   if (
     desk?.labels?.team !== TEAM ||
@@ -8160,10 +8166,18 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   // sighting, so a tick in doubt or stopped before task starts resets it.
   const before = readSightings(deps);
   if (!deps.retryBuilders) writeSightings(deps, {});
-  // An archive an earlier pass left pending is settled first, before the
-  // session list is judged: a half-done replacement (the roster still naming
-  // the old session) is what its owed steps finish.
-  // A failed retry may retire the pending record during settlement.
+  // One snapshot guards every decision in this pass, even when the
+  // denial succeeds and the runtime still reports an idle turn.
+  let requests;
+  try {
+    requests = runtimeOf(deps).pendingRequests();
+  } catch {
+    deps.out('DOUBT: pending requests unreadable. Skipping recycle.');
+    return 'refused';
+  }
+  const dialogs = new Set(requests.map((row) => row.agentId));
+  // Settle an earlier archive before judging the listing. Its owed steps
+  // can finish a half-done replacement that still names the old session.
   const pendingArchives = readPendingArchives(deps);
   const settled =
     deps.mode === 'on' && !deps.retryBuilders
@@ -8176,6 +8190,34 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   }
   const { roster, unread } = found;
   found.listed = found.listed.filter((agent) => !settled.has(agent.id));
+  try {
+    const now = deps.now();
+    const owned = ownedRequests(
+      deps.paths,
+      roster,
+      state,
+      found.listed,
+      requests,
+      now,
+    );
+    deps.waiting = new Set(owned.map(({ request }) => request.agentId));
+    if (deps.mode === 'on' && !deps.retryBuilders)
+      forwardRequests(
+        deps.paths,
+        runtimeOf(deps),
+        deps.run,
+        roster,
+        found.listed,
+        owned,
+        now,
+        deps.out,
+      );
+  } catch {
+    deps.out(
+      'DOUBT: pending request state could not be reconciled. Skipping recycle.',
+    );
+    return 'refused';
+  }
   const eligible = found.listed.filter((agent) => {
     if (agent.labels?.[REVIEW_LABEL]) return false;
     const role = agent.labels?.role ?? '';
@@ -8196,7 +8238,9 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     (agent) => !swept.has(agent.id) && !late.has(agent.id),
   );
   const live = listed.filter(
-    (agent) => agent.labels?.team === TEAM && agent.status !== 'closed',
+    (agent) =>
+      agent.labels?.team === TEAM &&
+      (agent.status !== 'closed' || deps.waiting?.has(agent.id)),
   );
   const now = deps.now();
   const tellLead = (message: string) =>
@@ -8317,6 +8361,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   try {
     tickReviews({
       ...deps,
+      waiting: dialogs,
       mode: deps.mode,
       routes,
       accounts,
@@ -8584,6 +8629,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     if (
       unread.has(role) ||
       stopped.has(role) ||
+      deps.waiting?.has(agent.id) ||
       hardStops.handled.has(agent.id)
     )
       continue;

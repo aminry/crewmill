@@ -394,6 +394,10 @@ export function createStandaloneRuntime(
   };
   return {
     kind: 'standalone',
+    pendingRequests: () => [],
+    denyRequest() {
+      refuse('Standalone sessions have no permission dialogs');
+    },
 
     ...builderRelease({
       sessions,

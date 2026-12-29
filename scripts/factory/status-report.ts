@@ -46,6 +46,7 @@ import { projectCapsOf } from './session-caps.ts';
 import { current } from './state.ts';
 import { readCollectSchedule } from './collect-schedule.ts';
 import { stateWatchLines } from './watch-state.ts';
+import { waitingLines } from './pending-requests.ts';
 
 export function reportStatus(
   paths: ReturnType<typeof factoryPaths>,
@@ -148,6 +149,7 @@ export function reportStatus(
     roundGrants: reviews ? roundGrantLines(paths, now) : undefined,
   });
   return lines.concat(
+    waitingLines(paths.root, now),
     cloudStatus(sharedRoot(paths), now),
     retiredReviewLines(
       paths,

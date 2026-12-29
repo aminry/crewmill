@@ -136,6 +136,8 @@ interface Deps {
   state?: FactoryState;
   /** The tick's router (router.ts); without one, the pass makes its own from the factory home. */
   router?: Router;
+  /** Reuse the enclosing recycle pass's read. The review job reads its own. */
+  waiting?: ReadonlySet<string>;
   /** Who runs this pass: the recycle pass unless it is the review job's. */
   source?: DispatchSource;
   /** Return at once when another pass or a request holds the review state. */
@@ -1014,6 +1016,17 @@ export function tickReviews(deps: Deps) {
       }
       const runtime = reviewRuntime(deps);
       const listed = listAgents(runtime);
+      let pending: ReadonlySet<string>;
+      try {
+        pending =
+          deps.waiting ??
+          new Set(runtime.pendingRequests().map((row) => row.agentId));
+      } catch {
+        deps.out(
+          'REVIEW ACTION: pending requests unreadable. Keeping review sessions.',
+        );
+        return;
+      }
       /** Whoever waits for a request that will get no verdict is told, once: as the pass makes it `failed`. */
       const tellLost = (review: ReviewRequest) => {
         try {
@@ -1092,6 +1105,16 @@ export function tickReviews(deps: Deps) {
                       }`,
                     );
                 }
+              }
+              // An ended turn can still hold a dialog. Restart the quiet
+              // interval only on the first clear reading after it disappears.
+              if (!retire && pending.has(review.agent ?? agent?.id ?? '')) {
+                if (review.settledAt)
+                  editReview(review, (current, save) => {
+                    delete current.settledAt;
+                    save();
+                  });
+                return;
               }
               // What the runtime says of a session its listing no longer
               // shows. A missing one counts as settled, so a review fails only
