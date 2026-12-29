@@ -942,7 +942,14 @@ The GitHub collector skips its run when either `gh` limit is under 40%, so it ca
 ### Workflow refresh (`crewmill refresh-workflows --write`)
 
 When a landing on the product base changes a `pull_request` workflow, the collect tick closes and reopens each open product pull request whose test merge still carries the old workflow, so GitHub starts its Draft checks from the new one.
-The close cancels a running Draft checks run and starts every job again, so the refresh waits until the pull request's Draft checks run on its head has ended.
+Closing can cancel running Draft checks and reopening restarts every job, so the refresh waits for running checks on the head.
+The sole exception is the reopened run itself when a finished job already proves that it checked out a merge carrying the old workflow.
+On that tick the factory can close and reopen once more, subject to the same head, lane, hold, queue and final pull checks.
+The queue hold continues through this retry even if the live test merge has caught up.
+A second proven stale checkout goes to the lead once and keeps the hold under the usual escalation rules.
+Neither a pass nor a failure from a proven stale run counts toward Pre-queue checks.
+The factory reads at most one finished job log per reopen (512 KiB, at most two logs across the two attempts) and verifies the checkout's parents and changed workflow files.
+An unknown checkout logs one line and follows the ordinary checks below.
 It refreshes only a pull request the changed workflows run on: one without path filters, or one whose `paths` or `paths-ignore` filter matches the pull request's changed files, under the workflow's new trigger or its old one (a landing that adds a filter leaves the test merge with the old run's result).
 It decides that first, so a pull request it will not refresh never waits.
 A filter it cannot read (an unmodelled pattern, 300 or more changed files, a file listing with fewer rows than the pull request's count, where a rename is one row) counts as matching; a failed read, or a Draft run with an unreadable id, retries on a later tick.

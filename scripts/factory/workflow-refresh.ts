@@ -1,3 +1,4 @@
+import { jobLog } from './job-log.ts';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import type { FactoryState } from './fold.ts';
@@ -321,27 +322,27 @@ function testMergeUsesWorkflows(
   api: Api,
   checkout: string,
   base: string,
-  work: RefreshWork,
+  work: Pick<RefreshWork, 'workflows'>,
   pull: Pull,
+  sha = pull.merge_commit_sha,
 ) {
-  const sha = pull.merge_commit_sha;
-  if (!sha || !SHA.test(sha)) return false;
+  if (!sha || !SHA.test(sha)) return null;
   const { parents } = api<{ parents: { sha: string }[] }>(`git/commits/${sha}`);
   const mergeBase = parents[0]?.sha;
-  return (
-    parents.length === 2 &&
-    parents[1]?.sha === pull.head.sha &&
-    mergeBase &&
-    SHA.test(mergeBase) &&
-    !checkoutGit(
-      checkout,
-      'diff',
-      '--name-only',
-      mergeBase,
-      base,
-      '--',
-      ...work.workflows.map((path) => `:(literal)${path}`),
-    )
+  if (
+    parents.length !== 2 ||
+    parents[1]?.sha !== pull.head.sha ||
+    !mergeBase ||
+    !SHA.test(mergeBase)
+  )
+    return null;
+  return !checkoutGit(
+    checkout,
+    'diff',
+    '--name-only',
+    `${mergeBase}...${base}`,
+    '--',
+    ...work.workflows.map((path) => `:(literal)${path}`),
   );
 }
 
@@ -356,7 +357,11 @@ const cause = (work: RefreshWork) =>
  * null. A refresh closes the pull request, which cancels that run and starts
  * every job again, so it waits for the run to end.
  */
-function unfinishedDraftRun(api: Api, pull: Pull): number | null {
+function unfinishedDraftRun(
+  api: Api,
+  pull: Pull,
+  staleRun?: number,
+): number | null {
   const query = new URLSearchParams({
     event: 'pull_request',
     head_sha: pull.head.sha,
@@ -367,7 +372,10 @@ function unfinishedDraftRun(api: Api, pull: Pull): number | null {
   }>(`actions/workflows/draft-checks.yml/runs?${query}`);
   if (!Array.isArray(runs)) throw new Error('unreadable Draft checks runs');
   const open = runs.find(
-    (one) => one.head_sha === pull.head.sha && one.status !== 'completed',
+    (one) =>
+      one.head_sha === pull.head.sha &&
+      one.id !== staleRun &&
+      one.status !== 'completed',
   );
   if (!open) return null;
   // Odd data must not let a close cancel the run: retry instead.
@@ -526,7 +534,16 @@ function recoverClose(
         work.notice = { kind: 'reopened', head: pull.head.sha };
         // The reopen run can be superseded or end without its Pre-queue
         // checks, and Mergify then waits on it for good.
-        (state.verify ??= {})[work.number] = { head: pull.head.sha, at: now };
+        (state.verify ??= {})[work.number] = {
+          head: pull.head.sha,
+          at: now,
+          merge: {
+            workflows: work.workflows,
+            base: state.base!,
+            retry:
+              work.retry?.head === pull.head.sha ? work.retry.run : undefined,
+          },
+        };
       }
     } else if (now <= close.requestedAt + CLOSE_WINDOW_MS) {
       // A timed-out write may still be in flight.
@@ -602,24 +619,29 @@ function refreshOne(
   work: RefreshWork,
   save: Save,
   closeActor: () => number,
+  observed?: Pull,
 ) {
   const { checkout, base } = deps;
   const read = () => api<Pull>(pullPath(work));
-  let pull = read();
+  let pull = observed ?? read();
   if (!openOnBase(pull, work.number)) return true;
   if (work.notice && work.notice.head !== pull.head.sha) delete work.notice;
 
   if (!work.notice) {
     if (inQueue(deps, queue, pull)) return false;
-    if (testMergeUsesWorkflows(api, checkout, base, work, pull)) return true;
+    if (work.retry && work.retry.head !== pull.head.sha) return true;
+    // A retry needs a new run even if the merge has since caught up
+    // and the old run passed every queue admission check.
+    if (!work.retry && testMergeUsesWorkflows(api, checkout, base, work, pull))
+      return true;
     // Decide first, so a pull request that is not refreshed never waits.
-    if (!workflowsApply(api, checkout, base, work, pull)) {
+    if (!work.retry && !workflowsApply(api, checkout, base, work, pull)) {
       deps.out(
         `workflow-refresh: #${work.number} not refreshed: ${cause(work)} does not run on its changed files`,
       );
       return true;
     }
-    const running = unfinishedDraftRun(api, pull);
+    const running = unfinishedDraftRun(api, pull, work.retry?.run);
     if (running !== null) {
       if (work.waiting !== running) {
         work.waiting = running;
@@ -630,7 +652,7 @@ function refreshOne(
       }
       return false;
     }
-    if (queueWillRetest(deps, run, work, pull.head.sha)) {
+    if (!work.retry && queueWillRetest(deps, run, work, pull.head.sha)) {
       deps.out(
         `workflow-refresh: #${work.number} at ${pull.head.sha} not refreshed: approved and queue checks passed; the queue tests ${cause(work)}`,
       );
@@ -671,7 +693,8 @@ function refreshOne(
       // A mergeable PR with no test merge SHA may still be getting its first run.
       if (!fresh.merge_commit_sha) return false;
       // A rerun asked since the first look keeps the head and run id.
-      if (unfinishedDraftRun(api, fresh) !== null) return false;
+      if (unfinishedDraftRun(api, fresh, work.retry?.run) !== null)
+        return false;
       if (
         actor === undefined ||
         !reserveClose(deps, queue, work, fresh, actor, save)
@@ -701,10 +724,13 @@ function refreshOne(
   )
     return true;
   const subject = `${PRODUCT.repo}#${work.number} at ${work.notice.head}`;
+  // A retry keeps the same claim and queue reservation. The builder
+  // already received the reopen notice for this landing.
+  if (work.retry && work.notice.kind === 'reopened') return true;
   const message =
     work.notice.kind === 'conflicts'
       ? `Draft checks refresh skipped for ${subject} because it conflicts with ${PRODUCT.base}. Merge ${PRODUCT.base}, resolve the conflicts, and push.`
-      : `The factory reopened ${subject} to refresh GitHub's test merge. GitHub starts Draft checks from the updated workflow when the PR is mergeable. The refresh kept its task claim.`;
+      : `The factory reopened ${subject} to refresh GitHub's test merge. The factory will check which merge Draft checks used. The refresh kept its task claim.`;
   deps.out(
     `workflow-refresh: #${work.number} ${work.notice.kind} for ${cause(work)}`,
   );
@@ -730,6 +756,7 @@ interface Job {
   name?: string;
   status?: string | null;
   conclusion?: string | null;
+  steps?: { name?: string }[];
 }
 
 /**
@@ -741,6 +768,8 @@ function prequeueJob(
   api: Api,
   head: string,
   since: number,
+  inspect?: (id: number, jobs: Job[], running: boolean) => boolean,
+  previousRun?: number,
 ): { run: number; job: Job; others: Job[] } | 'wait' | null {
   const query = new URLSearchParams({
     event: 'pull_request',
@@ -749,7 +778,7 @@ function prequeueJob(
   });
   // A rerun keeps its old id and creation date. A full page can hide a
   // newer attempt even when its last creation predates the reopen.
-  const recent: { id: number; started: number }[] = [];
+  const recent: { id: number; started: number; running: boolean }[] = [];
   const seen = new Set<number>();
   for (let page = 1; ; page++) {
     query.set('page', String(page));
@@ -770,12 +799,20 @@ function prequeueJob(
         return 'wait';
       seen.add(one.id);
       if (one.head_sha !== head) return 'wait';
-      if (one.status !== 'completed') return 'wait';
+      // Clock slack can put the first stale run inside the second
+      // reopen's window. Its result must never satisfy the new hold.
+      if (one.id === previousRun) continue;
+      if (one.status !== 'completed' && !inspect) return 'wait';
       if (one.conclusion === 'skipped') continue;
       const started = Date.parse(one.run_started_at ?? one.created_at ?? '');
       if (!Number.isFinite(started)) return 'wait';
       if (started >= since - CLOCK_SLACK_MS)
-        recent.push({ id: one.id, started });
+        recent.push({
+          id: one.id,
+          started,
+          running: one.status !== 'completed',
+        });
+      else if (one.status !== 'completed') return 'wait';
     }
     if (total === seen.size || (total === undefined && runs.length < 20)) break;
     if (runs.length !== 20 || page >= 50) return 'wait';
@@ -790,6 +827,10 @@ function prequeueJob(
     if (!Array.isArray(jobs)) throw new Error('unreadable Draft checks jobs');
     if (count !== undefined ? count !== jobs.length : jobs.length >= 100)
       return 'wait';
+    // A stale checkout decides the refresh even when this workflow
+    // predates Pre-queue checks or still has other jobs running.
+    if (inspect && !inspect(one.id, jobs, one.running)) return 'wait';
+    if (recent.some((candidate) => candidate.running)) return 'wait';
     // A run whose every job skipped (the refresh's own close, an ignored
     // event) ran nothing: it is no run with the job.
     if (
@@ -818,6 +859,34 @@ function prequeueJob(
   return recent.length > 3 ? 'wait' : null;
 }
 
+// The Actions run's head_sha is the branch tip. Its linked pull's base
+// moves even on historical runs. Read the checkout receipt instead.
+const hasCheckout = (entry: Job) =>
+  entry.steps?.some((step) => /checkout|check out/i.test(step.name ?? ''));
+
+function checkedOutMerge(run: Runner, number: number, jobs: Job[]) {
+  const receipt = new RegExp(
+    `^\\S+Z +\\* \\[new ref\\] +([a-f0-9]{40}) -> pull/${number}/merge\\s*$`,
+    'm',
+  );
+  // Budget one job per reopen, leaving the second for a stale retry.
+  const candidates = jobs.filter(
+    (entry) =>
+      entry.conclusion !== 'skipped' &&
+      Number.isSafeInteger(entry.id) &&
+      entry.id > 0,
+  );
+  const job = candidates.find(hasCheckout) ?? candidates[0];
+  if (!job) return null;
+  const log = jobLog(run, PRODUCT.repo, job.id, 512 * 1024);
+  if (log.code !== 0 && !log.truncated) return null;
+  // spawnSync can return one extra chunk when it reports ENOBUFS.
+  const prefix = Buffer.from(log.stdout)
+    .subarray(0, 512 * 1024)
+    .toString('utf8');
+  return receipt.exec(prefix)?.[1] ?? null;
+}
+
 /**
  * After a refresh reopened a pull request, see that its head ends with a
  * successful Pre-queue checks job, and rerun only what that needs, once per
@@ -827,6 +896,7 @@ function prequeueJob(
  */
 function verifyPrequeue(
   deps: Deps,
+  retries: Map<number, Pull>,
   run: Runner,
   api: Api,
   state: State,
@@ -836,11 +906,13 @@ function verifyPrequeue(
   const say = (line: string) => deps.out(`workflow-refresh: ${line}`);
   // Never checked first, then the longest unchecked, so entries that stay put
   // cannot block the rest.
-  const due = Object.entries(state.verify ?? {}).sort(
-    ([, a], [, b]) =>
-      Number(a.checked !== undefined) - Number(b.checked !== undefined) ||
-      (a.checked ?? a.at) - (b.checked ?? b.at),
-  );
+  const due = Object.entries(state.verify ?? {})
+    .filter(([key]) => !state.work.some((work) => work.number === Number(key)))
+    .sort(
+      ([, a], [, b]) =>
+        Number(a.checked !== undefined) - Number(b.checked !== undefined) ||
+        (a.checked ?? a.at) - (b.checked ?? b.at),
+    );
   let active = 0;
   let waiting = 0;
   for (const [key, verify] of due) {
@@ -903,8 +975,79 @@ function verifyPrequeue(
         continue;
       }
       const since = verify.rerun?.at ?? verify.at;
-      const found = prequeueJob(api, verify.head, since);
+      const inspect = (id: number, jobs: Job[], running: boolean) => {
+        const evidence = verify.merge;
+        if (!evidence) return true;
+        if (evidence.checkedRun === undefined) {
+          const finished = jobs.filter(
+            (job) => job.status === 'completed' && job.conclusion !== 'skipped',
+          );
+          if (!finished.length || (running && !finished.some(hasCheckout)))
+            return true;
+          let sha: string | null = null;
+          let current: boolean | null = null;
+          try {
+            sha = checkedOutMerge(run, number, finished);
+            if (sha)
+              current = testMergeUsesWorkflows(
+                api,
+                deps.checkout,
+                evidence.base,
+                evidence,
+                pull,
+                sha,
+              );
+          } catch {
+            // An unreadable log or commit leaves the ordinary checks in charge.
+          }
+          if (current === null) {
+            say(
+              `#${number} merge unknown for Draft checks run ${id}; judging by checks alone`,
+            );
+            // Keep the previous stale run excluded even with no receipt.
+            evidence.checkedRun = id;
+          } else {
+            evidence.checkedRun = id;
+            if (!current && sha) evidence.stale = sha;
+          }
+          save();
+        }
+        if (evidence.stale && evidence.checkedRun === id) {
+          if (!evidence.retry) {
+            // Transfer the hold atomically. A fresh live merge cannot
+            // change what the completed run already checked out.
+            state.work.push({
+              number,
+              workflows: evidence.workflows,
+              retry: { head: verify.head, run: id },
+            });
+            say(
+              `#${number} Draft checks run ${id} used stale merge ${evidence.stale}; refreshing once more`,
+            );
+            retries.set(number, pull);
+            drop();
+          } else if (
+            !verify.escalated &&
+            deps.lead(
+              `ESCALATE: ${PRODUCT.repo}#${number} at ${verify.head}: Draft checks run ${id} used stale merge ${evidence.stale} again after the workflow refresh. Check the merge before queueing.`,
+            )
+          ) {
+            verify.escalated = true;
+            save();
+          }
+          return false;
+        }
+        return true;
+      };
+      const found = prequeueJob(
+        api,
+        verify.head,
+        since,
+        verify.merge ? inspect : undefined,
+        verify.merge?.retry,
+      );
       if (found === 'wait') continue;
+
       if (
         found?.job.status === 'completed' &&
         found.job.conclusion === 'success'
@@ -1015,10 +1158,16 @@ export function refreshWorkflows(deps: Deps): boolean {
       return true;
     }
     if (!SHA.test(state.base)) throw new Error('invalid recorded base SHA');
-    if (Object.keys(state.verify ?? {}).length) {
+    const retries = new Map<number, Pull>();
+    const verifying = new Set(
+      Object.keys(state.verify ?? {}).filter(
+        (key) => !state.work.some((work) => work.number === Number(key)),
+      ),
+    );
+    if (verifying.size) {
       const limited = rateProblem(run);
       if (limited) say(limited);
-      else verifyPrequeue(deps, run, api, state, save);
+      else verifyPrequeue(deps, retries, run, api, state, save);
     }
     if (state.base === base && !state.work.length) return true;
 
@@ -1071,6 +1220,12 @@ export function refreshWorkflows(deps: Deps): boolean {
             before: work.range?.before ?? state.base,
             after: base,
           };
+          // A newer landing cannot make the stale run eligible again.
+          if (
+            work.retry &&
+            work.retry.head !== byNumber.get(number)?.headRefOid
+          )
+            delete work.retry;
           delete work.notice;
           // A push before this landing did not run its workflow: mark again.
           delete work.draft;
@@ -1155,6 +1310,8 @@ export function refreshWorkflows(deps: Deps): boolean {
       .filter((work) => {
         // A held pull request, a fast-lane revert or an unapproved draft
         // takes no batch slot and no pull read.
+        if (verifying.has(String(work.number)) && !retries.has(work.number))
+          return false;
         const listed = byNumber.get(work.number);
         return (
           !listed ||
@@ -1168,7 +1325,17 @@ export function refreshWorkflows(deps: Deps): boolean {
     for (const work of batch) {
       let done = false;
       try {
-        done = refreshOne(deps, queue, run, api, state, work, save, closeActor);
+        done = refreshOne(
+          deps,
+          queue,
+          run,
+          api,
+          state,
+          work,
+          save,
+          closeActor,
+          retries.get(work.number),
+        );
       } catch {
         say(`#${work.number} could not finish; will retry`);
         ok = false;

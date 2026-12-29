@@ -123,13 +123,25 @@ function fixture() {
   /** Each run's jobs, and the rerun requests GitHub received. */
   const runJobs = new Map<
     number,
-    { id: number; name: string; status: string; conclusion: string | null }[]
+    {
+      id: number;
+      name: string;
+      status: string;
+      conclusion: string | null;
+      steps?: { name: string }[];
+    }[]
   >();
   let truncated = false;
   const reruns: string[] = [];
   let clock = Date.parse(elapsed);
   const lines: string[] = [];
   const leads: string[] = [];
+  const logLimits: (number | undefined)[] = [];
+  const largeJobs = new Set<number>();
+  const receipts = new Map<number, string>();
+  const staleJobs = new Set<number>();
+  const staleMerge = 'c'.repeat(40);
+  const currentMerge = 'a'.repeat(40);
   const mergeBases = new Map(pulls.map((pull) => [pull.number, oldBase]));
   const writes: [number, string][] = [];
   const notices: string[] = [];
@@ -231,6 +243,31 @@ function fixture() {
         })),
       });
     }
+    const log = /\/actions\/jobs\/(\d+)\/logs$/.exec(path);
+    if (log) {
+      logLimits.push(options?.maxBuffer);
+      if (largeJobs.has(Number(log[1]))) {
+        const line =
+          elapsed + '  * [new ref]   ' + staleMerge + ' -> pull/1/merge';
+        return realRunner(
+          process.execPath,
+          [
+            '-e',
+            "process.stdout.write(process.argv[1]+'\\n'+'X'.repeat(700*1024))",
+            line,
+          ],
+          options,
+        );
+      }
+      const text = receipts.get(Number(log[1]));
+      if (text !== undefined) return { code: 0, stdout: text, stderr: '' };
+      const sha = staleJobs.has(Number(log[1])) ? staleMerge : currentMerge;
+      return {
+        code: 0,
+        stdout: elapsed + '  * [new ref]         ' + sha + ' -> pull/1/merge',
+        stderr: '',
+      };
+    }
     const jobsOf = /\/actions\/runs\/(\d+)\/jobs\?per_page=100$/.exec(path);
     if (jobsOf) return answer({ jobs: runJobs.get(Number(jobsOf[1])) ?? [] });
     if (/\/(?:jobs\/\d+\/rerun|runs\/\d+\/rerun-failed-jobs)$/.test(path)) {
@@ -254,6 +291,12 @@ function fixture() {
         object: { sha: remoteBase ?? git('rev-parse', 'HEAD') },
       });
     if (path.startsWith(`repos/${PRODUCT.repo}/git/commits/`)) {
+      if (path.endsWith(staleMerge))
+        return answer({ parents: [{ sha: oldBase }, { sha: clean }] });
+      if (path.endsWith(currentMerge))
+        return answer({
+          parents: [{ sha: git('rev-parse', 'HEAD') }, { sha: clean }],
+        });
       const pull = pulls.find(({ merge_commit_sha }) =>
         path.endsWith(merge_commit_sha),
       )!;
@@ -343,6 +386,10 @@ function fixture() {
       onClose = fn;
     },
     mergeBases,
+    staleJobs,
+    receipts,
+    largeJobs,
+    logLimits,
     afterMerge: (fn: typeof afterMerge) => {
       afterMerge = fn;
     },
@@ -905,6 +952,33 @@ test.each(['head', 'merge', 'queue', 'base'] as const)(
 
 test.each([
   { base: 'invalid' },
+  {
+    work: [
+      {
+        number: 1,
+        workflows: [workflow],
+        retry: { head: 'b'.repeat(40), run: -1 },
+      },
+    ],
+  },
+  {
+    verify: {
+      1: {
+        head: 'b'.repeat(40),
+        at: 0,
+        merge: { base: 'a'.repeat(40), workflows: ['../x'] },
+      },
+    },
+  },
+  {
+    verify: {
+      1: {
+        head: 'b'.repeat(40),
+        at: 0,
+        merge: { base: 'a'.repeat(40), workflows: [workflow], checkedRun: 0 },
+      },
+    },
+  },
   { work: [{ number: '../user', workflows: [workflow] }] },
   { work: [{ number: 1, workflows: ['README.md'] }] },
   { work: [{ number: 1, workflows: [workflow], close: { requestedAt: -1 } }] },
@@ -1134,6 +1208,261 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
     ]);
     return { ...f, head: f.pulls[0]!.head.sha };
   };
+
+  test.each(['success', 'failure'])(
+    'a stale %s is ignored even when the live merge has caught up',
+    (result) => {
+      const f = refreshed();
+      f.mergeBases.set(1, f.git('rev-parse', 'HEAD'));
+      const held = () => refreshQueueHold(f.root, 1, f.head);
+      const check = (id: number, minutes: number) => {
+        f.at(later(minutes));
+        f.draftRuns.set(f.head, [
+          { id, status: 'completed', run_started_at: later(minutes - 1) },
+        ]);
+        f.runJobs.set(id, [job(id, 'Pre-queue checks', result)]);
+        f.staleJobs.add(id);
+        f.pullReads.clear();
+        expect(f.tick()).toBe(true);
+        expect(f.pullReads.get(1)).toBe(id === 50 ? 2 : 1);
+        expect(held()).toBeTruthy();
+        expect(f.reruns).toEqual([]);
+      };
+      check(50, 2);
+      expect(f.leads).toEqual([]);
+      expect(f.writes).toEqual([
+        [1, 'closed'],
+        [1, 'open'],
+        [1, 'closed'],
+        [1, 'open'],
+      ]);
+      expect(held()).toBeTruthy();
+      check(51, 6);
+      check(51, 8);
+      expect(f.leads).toEqual([expect.stringContaining('stale merge')]);
+      expect(f.logLimits).toEqual([524288, 524288]);
+      expect(f.notices).toHaveLength(2);
+      expect(f.writes).toHaveLength(4);
+      f.draftRuns.set(f.head, [
+        { id: 52, status: 'completed', run_started_at: later(9) },
+      ]);
+      f.runJobs.set(52, [job(52, 'Pre-queue checks', 'success')]);
+      f.at(later(10));
+      expect(f.tick()).toBe(true);
+      expect(held()).toBeNull();
+    },
+  );
+
+  test.each([
+    '',
+    'untrusted text',
+    elapsed + '  * [new ref]         ' + '1'.repeat(40) + ' -> pull/2/merge',
+    elapsed + '  * [new ref]         ' + '2'.repeat(40) + ' -> pull/1/merge',
+  ])('unknown checkout evidence uses the checks alone (%s)', (text) => {
+    const f = refreshed();
+    f.at(later(12));
+    f.receipts.set(55, text);
+    f.draftRuns.set(f.head, [
+      { id: 55, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(55, [job(55, 'Pre-queue checks', 'success')]);
+    expect(f.tick()).toBe(true);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeNull();
+    expect(
+      f.lines.filter((line) => line.includes('merge unknown')),
+    ).toHaveLength(1);
+    expect(f.lines.join(' ')).not.toContain('untrusted text');
+    expect(f.leads).toEqual([]);
+    expect(f.writes).toHaveLength(2);
+  });
+
+  test.each([true, false])(
+    'a finished job before Pre-queue checks can prove staleness (%s)',
+    (stale) => {
+      const f = refreshed();
+      f.at(later(2));
+      f.draftRuns.set(f.head, [
+        { id: 59, status: 'in_progress', run_started_at: later(1) },
+      ]);
+      f.runJobs.set(59, [
+        {
+          ...job(61, 'Build', 'success'),
+          steps: [{ name: 'Run actions/checkout@v4' }],
+        },
+        { ...job(62, 'Test', null), status: 'in_progress' },
+      ]);
+      if (stale) f.staleJobs.add(61);
+      else f.receipts.set(61, 'no checkout');
+      expect(f.tick()).toBe(true);
+      expect(f.writes).toHaveLength(stale ? 4 : 2);
+      expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+      expect(f.leads).toEqual([]);
+      expect(f.reruns).toEqual([]);
+    },
+  );
+
+  test('a real subprocess exceeding the log budget retains the checkout prefix', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 61, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(61, [job(61, 'Pre-queue checks', 'success')]);
+    f.largeJobs.add(61);
+    expect(f.tick()).toBe(true);
+    expect(f.logLimits).toEqual([512 * 1024]);
+    expect(f.writes).toHaveLength(4);
+  });
+
+  test('setup finishing first leaves the log budget for the checkout job', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 62, status: 'in_progress', run_started_at: later(1) },
+    ]);
+    const setup = job(62, 'Set up', 'success');
+    const build = {
+      ...job(63, 'Build', 'success'),
+      steps: [{ name: 'Checkout' }],
+    };
+    f.runJobs.set(62, [setup, { ...build, status: 'in_progress' }]);
+    f.receipts.set(62, 'no checkout');
+    f.staleJobs.add(63);
+    expect(f.tick()).toBe(true);
+    expect(f.logLimits).toEqual([]);
+    expect(f.writes).toHaveLength(2);
+    f.runJobs.set(62, [
+      setup,
+      build,
+      { ...job(64, 'Tests', null), status: 'queued' },
+    ]);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(4);
+    expect(f.logLimits).toHaveLength(1);
+  });
+
+  test('unknown evidence cannot admit a prior stale success within the clock allowance', () => {
+    const f = refreshed();
+    f.at(later(2));
+    const old = { id: 64, status: 'completed', run_started_at: later(2) };
+    f.draftRuns.set(f.head, [old]);
+    f.runJobs.set(64, [job(64, 'Pre-queue checks', 'success')]);
+    f.staleJobs.add(64);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(4);
+    f.draftRuns.set(f.head, [
+      { id: 65, status: 'completed', run_started_at: later(3) },
+      old,
+    ]);
+    f.runJobs.set(65, [job(65, 'Build', 'success')]);
+    f.receipts.set(65, 'no checkout');
+    for (const minute of [4, 5]) {
+      f.at(later(minute));
+      expect(f.tick()).toBe(true);
+      expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+    }
+    expect(f.logLimits).toHaveLength(2);
+    expect(
+      f.lines.filter((line) => line.includes('merge unknown')),
+    ).toHaveLength(1);
+  });
+
+  test('a newer workflow base already contains the landing being verified', () => {
+    const f = refreshed();
+    f.put(workflow, 'name: New checks\non: [pull_request]\n');
+    f.commit('land a second workflow');
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 66, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(66, [job(66, 'Pre-queue checks', 'success')]);
+    f.mergeBases.set(1, f.git('rev-parse', 'HEAD'));
+    expect(f.tick()).toBe(true);
+    expect(f.lines.join(' ')).not.toContain('stale merge');
+    expect(f.writes).toHaveLength(2);
+    expect(f.leads).toEqual([]);
+  });
+
+  test('a later workflow landing cannot lift a deferred stale hold', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 67, status: 'completed', run_started_at: later(1) },
+      { id: 66, status: 'in_progress', run_started_at: elapsed },
+    ]);
+    f.runJobs.set(67, [job(67, 'Build', 'success')]);
+    f.staleJobs.add(67);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(2);
+    f.put(workflow, 'name: New checks\non: [pull_request]\n');
+    f.commit('land a second workflow');
+    f.mergeBases.set(1, f.git('rev-parse', 'HEAD'));
+    expect(f.tick()).toBe(true);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+    f.draftRuns.set(f.head, []);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(4);
+  });
+
+  test('the retry cannot inherit an earlier stale success inside the clock allowance', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 59, status: 'completed', run_started_at: later(2) },
+    ]);
+    f.runJobs.set(59, [job(61, 'Build', 'success')]);
+    f.staleJobs.add(61);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(4);
+    f.runJobs.set(59, [job(62, 'Pre-queue checks', 'success')]);
+    f.at(later(3));
+    expect(f.tick()).toBe(true);
+    expect(f.logLimits).toHaveLength(1);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+    expect(f.leads).toEqual([]);
+  });
+
+  test('a stale run may never cancel another running run', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 60, status: 'in_progress', run_started_at: later(1) },
+      { id: 59, status: 'in_progress', run_started_at: elapsed },
+    ]);
+    f.runJobs.set(60, [
+      {
+        ...job(60, 'Build', 'success'),
+        steps: [{ name: 'Run actions/checkout@v4' }],
+      },
+    ]);
+    f.staleJobs.add(60);
+    expect(f.tick()).toBe(true);
+    expect(f.logLimits).toHaveLength(1);
+    expect(f.lines).toContainEqual(
+      expect.stringContaining('#1 waits for Draft checks run 59'),
+    );
+    expect(f.writes).toHaveLength(2);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+  });
+
+  test('a push between stale evidence and the second reopen releases the old head', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 51, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(51, [job(51, 'Pre-queue checks', 'failure')]);
+    f.staleJobs.add(51);
+    f.afterMerge(() => {
+      f.pulls[0]!.head.sha = 'b'.repeat(40);
+    });
+    expect(f.tick()).toBe(true);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
+    expect(f.writes).toHaveLength(2);
+    expect(f.tick()).toBe(true);
+    expect(refreshQueueHold(f.root, 1, f.head)).toBeNull();
+    expect(f.writes).toHaveLength(2);
+  });
 
   test('a truncated listing after the grace period keeps the hold without an escalation', () => {
     const f = refreshed();
@@ -1828,6 +2157,18 @@ test('a landing that adds a path filter refreshes a pull request the old unfilte
     [1, 'closed'],
     [1, 'open'],
   ]);
+  const head = f.pulls[0]!.head.sha;
+  f.at(new Date(Date.parse(elapsed) + 60_000).toISOString());
+  f.draftRuns.set(head, [
+    { id: 88, status: 'completed', run_started_at: elapsed },
+  ]);
+  f.runJobs.set(88, [
+    { id: 88, name: 'Build', status: 'completed', conclusion: 'success' },
+  ]);
+  f.staleJobs.add(88);
+  expect(f.tick()).toBe(true);
+  expect(f.writes.filter(([number]) => number === 1)).toHaveLength(4);
+  expect(refreshQueueHold(f.root, 1, head)).toBeTruthy();
 });
 
 test('a pull request held by a queue request takes no batch slot and costs no pull read', () => {

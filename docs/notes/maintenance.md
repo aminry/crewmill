@@ -177,6 +177,29 @@ A folder from `testTempDir` goes when the test that made it ends, so a cache tha
 One removal at the end of a file of many tests, each with its own clones, once passed the 10 s hook limit on a busy host with every test passing (issue 63).
 A folder made outside a test, at module scope or in `beforeAll`, or in a concurrent test, also waits for the file's end.
 
+## Verify the test merge a reopened run checked out
+
+In the [archived scratch trial](https://github.com/crewmill-scratch/test-merge-refresh), each branch started with a known merge, then its base advanced.
+A GET of `mergeable` first returned null and the old `merge_commit_sha`.
+It still had the old SHA about 42 seconds later in all five read-only trials.
+In five more trials with an actual workflow edit (pulls 7, 9, 11, 12 and 13), reads at 37-41, 102-106 and 197-201 seconds all kept the old SHA even when mergeable became true.
+Waiting across ticks for that read to force a rebuild did not help.
+An immediate reopen without a pre-read used the old merge in 1 of 5 trials (pulls 2, 6, 15, 24 and 28).
+Reading first and reopening immediately used the old merge in 5 of 5 trials (3, 8, 16, 25 and 29).
+Update-branch picked up the new base in all five trials but changed all five heads, invalidating head-bound approvals.
+
+In the workflow-edit group all five first reopens still ran the old merge.
+The second reopen used the new one in all five, after 240, 240, 239, 239 and 239 seconds respectively by GitHub's reopened events.
+In three shorter trials (31-33) all three first reopens used the old merge and all three second reopens used the new one 48 seconds later.
+Five additional pulls (18-21 and 23) that got a current merge on the first reopen still had one on the second.
+The timing varied, so a second reopen needs the same verification.
+
+Actions associates a pull request run with its branch head.
+Even a historical run's `pull_requests[].base.sha` moved after the landing.
+Compare the checkout fetch line naming `pull/N/merge` with the commit's two parents and the workflow diff from its first parent to the landing.
+For example, [the initial checkout](https://github.com/crewmill-scratch/test-merge-refresh/actions/runs/52596075464) kept the old base while [the reopen](https://github.com/crewmill-scratch/test-merge-refresh/actions/runs/52596308847) used the new one at the same head.
+An unfamiliar checkout, a head-only checkout or an unreadable log leaves the ordinary checks in charge.
+
 ## Use the latest Actions job per workflow and check
 
 Order jobs on the same head by workflow run ID, then by job ID for attempts of that run.
