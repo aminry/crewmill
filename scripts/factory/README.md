@@ -1668,7 +1668,8 @@ The Agents page and `crewmill status` show the placement and each host's remaini
 
 A runner creates a private `scratch/review-<id>` folder when the first turn starts.
 Use the relay's `gh api` for the pinned diff and `crewmill verdict` with a body file in the folder.
-The next review pass archives the workspace record, leaving the folder for the runner scratch sweep.
+The next review pass archives the workspace and session and records the cost before checking the folder for removal on that runner.
+A runner without the targeted inspection operation keeps the folder until it is updated.
 
 #### Installing a remote runner
 
@@ -2867,9 +2868,17 @@ The private commit cache has an integrity digest and a damaged or unreadable fil
 The cache cannot prove that a folder is inactive or unchanged.
 A clean two-parent merge also qualifies when Git reproduces its exact tree and both parents are saved.
 It keeps the folder on uncertain evidence.
+The review job checks a finished review's own folder immediately after its verdict, archive and cost are recorded.
+It rechecks idle processes, folder ownership and contents, and requires upstream confirmation of every checkout tip including reflog entries.
+The verdict, review notes and downloaded tools may go with a clean clone.
+If the proof fails the job logs why and can remove only idle download directories directly under the review, keeping every checkout and unrecognized file.
+The armed hourly scratch sweep retries up to 64 finished reviews separately from its daily listing, without the quiet day or listing delay.
+At 300 arrivals per day this leaves room to inspect up to 1,236 older folders in 24 hourly passes.
+The disk warning reports review folders and measured bytes when they exceed a tenth of available space.
+
 The sweep reads each registered project's current review table, legacy history and monthly archives.
 A bad record is identified in the log and cannot qualify its folder.
-An archived verdict, including a withdrawal, makes files beside clean review checkouts disposable.
+A posted verdict, including a withdrawal, lets the sweep remove recognized review notes alongside a clean checkout.
 For a recorded archived session without a verdict, a later request on another head of that pull or a quota-checked report of closure, merge or a new head also proves completion.
 A missing session with no record stays.
 The same Git and activity checks apply to every checkout in a finished review.

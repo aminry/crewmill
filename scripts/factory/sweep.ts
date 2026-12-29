@@ -61,6 +61,7 @@ const legacyName = (name: string) =>
   name.startsWith(TASK_PROJECT.prefix + '-') ||
   LEGACY_ROLES.some((pattern) => pattern.test(name));
 
+import { drainReviews } from './review-cleanup.ts';
 import { sweepReviews } from './sweep-reviews.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';
 import {
@@ -136,6 +137,7 @@ interface State {
 
 interface Evidence {
   reservation: ReturnType<typeof sessionReservations>;
+  runtime: AgentRuntime;
   /** 4 hex of every live session: agent IDs and provider session IDs. */
   ids: string[];
   /** Where every live session works. */
@@ -175,7 +177,7 @@ function real(path: string): string {
  * links /tmp to /private/tmp, and a link into a folder or inside one keeps it,
  * also when a path goes through both.
  */
-function forms(path: string): string[] {
+export function forms(path: string): string[] {
   const all = [path];
   for (let at = path; ; at = dirname(at)) {
     all.push(join(real(at), relative(at, path)));
@@ -287,6 +289,7 @@ function gather(deps: SweepDeps): Evidence | string {
     return 'the handovers could not be read';
   }
   return {
+    runtime,
     reservation,
     ids,
     workdirs: running.flatMap((one) => (one.cwd ? forms(one.cwd) : [])),
@@ -307,6 +310,7 @@ function judge(
   inspect?: (directory: string) => string | undefined,
   notes = false,
   until = Date.now() + 60_000,
+  strictReview = false,
 ): Tree {
   if (evidence.ids.some((id) => name.toLowerCase().includes(id)))
     return { keep: 'a live session’s ID is in its name' };
@@ -355,6 +359,7 @@ function judge(
     notes || minAgeHours !== undefined,
     until,
     minAgeHours !== undefined,
+    strictReview,
   );
   if ('keep' in tree) return tree;
   try {
@@ -468,7 +473,12 @@ export function sweep(deps: SweepDeps): SweepResult {
     : !deps.early &&
       !!state.lastPass &&
       now.getTime() - Date.parse(state.lastPass) < PASS_EVERY_MS;
-  if (betweenPasses && !ownersChanged) return 'waiting';
+  const reviewPass =
+    state.armed &&
+    deps.mode === 'on' &&
+    !state.held?.length &&
+    (!continuing || elapsed >= 55 * 60_000);
+  if (betweenPasses && !ownersChanged && !reviewPass) return 'waiting';
   if (existsSync(join(deps.paths.root, 'scratch-sweep.off'))) {
     deps.out('off: scratch-sweep.off is there; nothing was looked at');
     save({ lastPass: now.toISOString(), armed: state.armed, held: state.held });
@@ -491,6 +501,83 @@ export function sweep(deps: SweepDeps): SweepResult {
 
   // A daemon outage must leave the previous good settings and listings intact.
   if (ownersChanged) save(state);
+  const projects = new Set(
+    [
+      FACTORY.repo,
+      PRODUCT_REPO,
+      ...(deps.projects ?? []).map((one) => one.repo),
+    ].map((repo) => repo.toLowerCase()),
+  );
+  for (const repo of [deps.repo, ...(deps.protectedRepos ?? [])])
+    projects.add(repo);
+
+  const readReviews = () =>
+    sweepReviews(
+      new Set([deps.paths.root, ...(deps.projects ?? []).map((p) => p.home)]),
+      projects,
+      deps.out,
+    );
+
+  if (reviewPass) {
+    let history: ReturnType<typeof readReviews> | undefined;
+    const ready = (name: string) => {
+      history ??= readReviews();
+      return (
+        history(name, undefined, {}) === 'verified' &&
+        !names(evidence.handovers, name) &&
+        !evidence.ids.some((id) => name.includes(id)) &&
+        !evidence.worktrees.some((path) =>
+          path.startsWith(join(deps.root, name) + '/'),
+        )
+      );
+    };
+    try {
+      drainReviews(
+        {
+          home: deps.paths.root,
+          root: deps.root,
+          check: rootCheck(deps),
+          authorize: (name) => {
+            if (existsSync(join(deps.paths.root, 'scratch-sweep.off')))
+              return false;
+            const fresh = gather(deps);
+            if (typeof fresh === 'string') return false;
+            const path = join(deps.root, name);
+            const paths = forms(path);
+            return (
+              readReviews()(name, undefined, {}) === 'verified' &&
+              !names(fresh.handovers, name) &&
+              !fresh.ids.some((id) => name.includes(id)) &&
+              ![...fresh.workdirs, ...fresh.worktrees, ...fresh.open].some(
+                (one) =>
+                  paths.some((dir) => one === dir || one.startsWith(dir + '/')),
+              ) &&
+              !names(fresh.commands, name) &&
+              !fresh.runtime.workspace
+                .list()
+                .some(
+                  (w) =>
+                    w.cwd &&
+                    forms(w.cwd).some((cwd) =>
+                      paths.some((path) => under(cwd, path)),
+                    ),
+                ) &&
+              !existsSync(join(deps.paths.root, 'scratch-sweep.off'))
+            );
+          },
+          cwd: deps.cwd,
+          repositories: projects,
+          run: deps.run,
+          out: deps.out,
+          active: [...evidence.workdirs, ...evidence.worktrees],
+        },
+        ready,
+        now,
+      );
+    } catch {
+      deps.out('kept review folders: inspection unavailable');
+    }
+  }
   if (betweenPasses) return 'waiting';
 
   const found: (Folder & { newest: number; size: Size })[] = [];
@@ -534,22 +621,6 @@ export function sweep(deps: SweepDeps): SweepResult {
     join(deps.paths.root, 'scratch-sweep-commits.json'),
     now.getTime(),
   );
-  const projects = new Set(
-    [
-      FACTORY.repo,
-      PRODUCT_REPO,
-      ...(deps.projects ?? []).map((one) => one.repo),
-    ].map((repo) => repo.toLowerCase()),
-  );
-  for (const repo of [deps.repo, ...(deps.protectedRepos ?? [])])
-    projects.add(repo);
-
-  const readReviews = () =>
-    sweepReviews(
-      new Set([deps.paths.root, ...(deps.projects ?? []).map((p) => p.home)]),
-      projects,
-      deps.out,
-    );
   const reviews = all.some((one) => one.name.startsWith('review-'))
     ? readReviews()
     : () => undefined;
@@ -703,6 +774,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       },
       review === 'verified' || review === 'pending',
       until,
+      reviews(folder.name, undefined, {}) === 'verified',
     );
     if ('keep' in tree && tree.keep === 'folder exceeds time limit' && !fresh) {
       queue.push(folder.name);
@@ -727,6 +799,8 @@ export function sweep(deps: SweepDeps): SweepResult {
             folder,
             (dir) => inspect(folder, dir),
             review === 'verified',
+            undefined,
+            reviews(folder.name, undefined, {}) === 'verified',
           ),
     );
   }
@@ -885,6 +959,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       (dir) => inspect(one, dir),
       review === 'verified',
       until,
+      finalReviews(one.name, undefined, {}) === 'verified',
     );
     if ('keep' in tree) {
       kept.set(one.path, tree.keep);

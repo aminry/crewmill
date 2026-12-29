@@ -13,6 +13,8 @@ import sweepCommand, { scratchSettings } from '../commands/sweep.ts';
 import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 import { pressurePass, afterSweeps, diskStatus } from '../disk-sweep.ts';
 import { sweepReport, sweepLines } from '../sweep-report.ts';
+import { sweepReviews, finishedReview } from '../sweep-reviews.ts';
+import { reviewPressure } from '../sweep-size.ts';
 import { randomUUID } from 'node:crypto';
 import { RuntimeError } from '../runtime/runtime.ts';
 import { takeLock, processStart } from '../lock.ts';
@@ -3318,5 +3320,269 @@ test('the longest short name, the test tree and the runner socket fit the macOS 
         ),
       ),
     ).toBeLessThan(104);
+  }
+});
+
+test.each([
+  'stop',
+  'live',
+  'new owner',
+  'new handover',
+  'protected repo',
+  'missing rate',
+])('hourly review revalidation refuses %s', (kind) => {
+  const t = setup();
+  t.twice();
+  const row = {
+    id: '12345678-1234-4234-8234-123456789012',
+    repo: PRODUCT_REPO,
+    number: 1,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: 'a'.repeat(40),
+    status: 'finished',
+    requestedAt: new Date().toISOString(),
+    attempts: 1,
+    archivedAt: new Date().toISOString(),
+    verdict: { word: 'APPROVE', id: 13 },
+    cost: {
+      amount: 1,
+      model: 'test',
+      at: new Date().toISOString(),
+      created: new Date().toISOString(),
+    },
+  };
+  const path = t.folder('review-' + row.id, { 'notes.md': 'article' });
+  const file = join(t.home, 'review-sessions.json');
+  writeFileSync(file, JSON.stringify([row]));
+  t.world.now += HOUR;
+  let reads = 0;
+  const run: Runner = (command, args, opts) => {
+    if (command === 'ps' && ++reads === 2) {
+      if (kind === 'stop')
+        writeFileSync(join(t.home, 'scratch-sweep.off'), 'off');
+      if (kind === 'new owner')
+        t.world.agents.push({
+          id: '11111111-2222-4333-8444-555555555555',
+          status: 'idle',
+          cwd: path,
+        } as never);
+      if (kind === 'new handover')
+        writeFileSync(join(t.program, 'handover', 'lead.md'), path);
+      if (kind === 'live')
+        writeFileSync(
+          file,
+          JSON.stringify([
+            {
+              ...row,
+              status: 'active',
+              archivedAt: undefined,
+              verdict: undefined,
+            },
+          ]),
+        );
+      if (kind === 'missing rate')
+        writeFileSync(file, JSON.stringify([{ ...row, cost: undefined }]));
+    }
+    return t.run(command, args, opts);
+  };
+  t.pass('on', {
+    run,
+    ...(kind === 'protected repo' ? { protectedRepos: [path] } : {}),
+  });
+  expect(existsSync(path), t.out.join(' ')).toBe(true);
+  if (kind !== 'protected repo') expect(reads).toBeGreaterThanOrEqual(2);
+});
+
+test('hourly review capacity drains a thousand old folders alongside 300 arrivals per day', () => {
+  const t = setup();
+  t.twice();
+  const rows: unknown[] = [];
+  const add = () => {
+    const id =
+      '12345678-1234-4234-8234-' + String(rows.length).padStart(12, '0');
+    rows.push({
+      id,
+      repo: PRODUCT_REPO,
+      number: 5,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: 'a'.repeat(40),
+      status: 'finished',
+      requestedAt: new Date().toISOString(),
+      attempts: 1,
+      cost: {
+        amount: 0.12,
+        model: 'test',
+        at: new Date().toISOString(),
+        created: new Date().toISOString(),
+      },
+      archivedAt: new Date().toISOString(),
+      verdict: { word: 'APPROVE', id: 42 },
+    });
+    return t.folder('review-' + id, { 'notes.md': 'done' });
+  };
+  const old = Array.from({ length: 1000 }, add);
+  for (let hour = 0; hour < 24; hour++) {
+    for (let i = 0; i < (hour % 2 ? 12 : 13); i++) add();
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+    t.world.now += HOUR;
+    t.pass();
+  }
+  expect(
+    old.filter((path) => existsSync(path)),
+    t.out.join(' '),
+  ).toHaveLength(0);
+});
+
+test('a failed review proof preserves work and open folders, pruning only idle downloads', () => {
+  const t = setup();
+  t.twice();
+  const rows = ['unknown', 'open', 'missing', 'linked'].map((kind) => {
+    const id =
+      '12345678-1234-4234-8234-' +
+      String(['unknown', 'open', 'missing', 'linked'].indexOf(kind)).padStart(
+        12,
+        '0',
+      );
+    const dir = t.folder('review-' + id, { 'verdict.md': 'done' });
+    const tools = join(dir, 'tools');
+    mkdirSync(tools);
+    writeFileSync(join(tools, 'download'), 'tool');
+    if (kind === 'unknown') writeFileSync(join(dir, 'draft.patch'), 'work');
+    if (kind === 'linked') symlinkSync(t.home, join(dir, 'outside'));
+    if (kind === 'open') t.world.open.push(join(dir, 'verdict.md'));
+    return {
+      dir,
+      tools,
+      row: {
+        id,
+        repo: PRODUCT_REPO,
+        number: 5,
+        reviewer: 'g5',
+        proofPlan: false,
+        head: 'a'.repeat(40),
+        status: 'finished',
+        requestedAt: new Date().toISOString(),
+        attempts: 1,
+        cost: {
+          amount: 0.12,
+          model: 'test',
+          at: new Date().toISOString(),
+          created: new Date().toISOString(),
+        },
+        archivedAt: new Date().toISOString(),
+        ...(kind === 'missing' ? {} : { verdict: { word: 'APPROVE', id: 42 } }),
+      },
+    };
+  });
+  writeFileSync(
+    join(t.home, 'review-sessions.json'),
+    JSON.stringify(rows.map((item) => item.row)),
+  );
+  t.world.now += HOUR;
+  t.pass();
+  for (const { dir } of rows)
+    expect(existsSync(dir), t.out.join(' ')).toBe(true);
+  expect(existsSync(rows[0]!.tools)).toBe(false);
+  expect(existsSync(rows[1]!.tools)).toBe(true);
+  expect(existsSync(rows[2]!.tools)).toBe(true);
+  expect(existsSync(rows[3]!.tools)).toBe(false);
+  expect(existsSync(join(rows[0]!.dir, 'draft.patch'))).toBe(true);
+});
+
+test('review disk notice compares the total with available bytes', () => {
+  const t = setup();
+  t.folder('review-' + randomUUID(), { 'notes.md': 'x'.repeat(16384) });
+  t.folder('review-' + randomUUID(), { 'notes.md': 'y'.repeat(16384) });
+  expect(reviewPressure(t.root, 0)).toMatch(
+    /2 review folders hold [1-9][0-9]* bytes/,
+  );
+  expect(reviewPressure(t.root, Number.MAX_SAFE_INTEGER)).toBe('');
+  afterSweeps(t.home, 3, new Date(t.world.now), t.home, t.root);
+  expect(
+    afterSweeps(
+      t.home,
+      3,
+      new Date(t.world.now + 2 * HOUR),
+      t.home,
+      t.root,
+      0,
+    ).join(' '),
+  ).toContain('2 review folders');
+});
+
+test('a targeted proof needs a unique host and comment, posted verdict, archive and cost', () => {
+  const t = setup();
+  const id = randomUUID();
+  const now = new Date().toISOString();
+  const row = {
+    id,
+    repo: PRODUCT_REPO,
+    number: 12,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: 'a'.repeat(40),
+    status: 'finished',
+    requestedAt: now,
+    attempts: 1,
+    archivedAt: now,
+    host: 'runner-1',
+    verdict: { word: 'APPROVE', id: 44 },
+    cost: { amount: 1, model: 'test', at: now, created: now },
+  } as const;
+  expect(finishedReview(row, 'runner-1')).toBe(true);
+  expect(finishedReview(row)).toBe(false);
+  expect(
+    finishedReview(
+      { ...row, agent: LIVE, ended: 'agent-lost' } as never,
+      'runner-1',
+    ),
+  ).toBe(false);
+  expect(
+    finishedReview(
+      { ...row, verdict: { word: 'APPROVE' } } as never,
+      'runner-1',
+    ),
+  ).toBe(false);
+  for (const bad of [
+    { cost: undefined },
+    { ended: 'agent-lost' },
+    { archivedAt: undefined },
+    { verdict: undefined },
+    { verdict: { word: 'unrecognized', id: 44 } },
+    ...[-1, 0, 1.5, Number.MAX_SAFE_INTEGER + 1].map((id) => ({
+      verdict: { ...row.verdict, id },
+    })),
+  ])
+    expect(finishedReview({ ...row, ...bad } as never, 'runner-1')).toBe(false);
+  for (const conflict of [
+    { host: 'runner-2' },
+    { verdict: { ...row.verdict, id: 45 } },
+  ]) {
+    writeFileSync(
+      join(t.home, 'review-sessions.json'),
+      JSON.stringify([row, { ...row, ...conflict }]),
+    );
+    const lookup = sweepReviews(
+      new Set([t.home]),
+      new Set([PRODUCT_REPO.toLowerCase()]),
+      () => {},
+    );
+    expect(lookup('review-' + id, undefined, { host: 'runner-1' })).toBe(
+      'unavailable',
+    );
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify([row]));
+    writeFileSync(
+      join(t.home, 'review-sessions-archive.jsonl'),
+      JSON.stringify({ ...row, ...conflict }) + '\n',
+    );
+    expect(
+      sweepReviews(
+        new Set([t.home]),
+        new Set([PRODUCT_REPO.toLowerCase()]),
+        () => {},
+      )('review-' + id, undefined, { host: 'runner-1' }),
+    ).toBe('unavailable');
   }
 });

@@ -77,7 +77,7 @@ export type Request = { version: number } & (
   | { op: 'signal'; turn: Key; signal: 'SIGTERM' | 'SIGKILL' }
   | { op: 'leaders' | 'work'; session: string }
   | { op: 'git'; cwd: string; args: string[]; token?: string }
-  | { op: 'scratch'; active?: string[] }
+  | { op: 'scratch'; review?: string; active?: string[] }
   | { op: 'remove'; item: Removal; active?: string[] }
   | { op: 'relay-reset' }
 );
@@ -440,11 +440,25 @@ export function handler(
   function handle(r: Request): unknown {
     // Older runners ignore extra item fields. Require a distinct wire
     // version so they cannot execute an unchecked worktree removal.
-    if (r.op === 'remove' && 'repository' in r.item) {
+    if (r.op === 'remove' && 'downloadsOnly' in r.item) {
+      if (
+        r.version !== 4 ||
+        r.item.downloadsOnly !== true ||
+        'repository' in r.item
+      )
+        throw Error('invalid download cleanup');
+    } else if (r.op === 'remove' && 'repository' in r.item) {
       if (r.version !== 2) throw Error('worktree removal requires version 2');
     } else if (r.op === 'remove' && 'clones' in r.item && r.item.clones) {
       if (r.version !== 3)
         throw Error('review clone removal requires version 3');
+    } else if (r.op === 'scratch' && r.review !== undefined) {
+      if (
+        r.version !== 4 ||
+        typeof r.review !== 'string' ||
+        !REVIEW_FOLDER.test(r.review)
+      )
+        throw Error('invalid targeted review inspection');
     } else if (r.version !== 1) throw Error('runner requires version 1');
     const { blocks, bavail } = statfsSync(home);
     const usedPct = 100 * (1 - bavail / blocks);
@@ -512,7 +526,12 @@ export function handler(
         const active = runJob ? owners() : (r.active ?? owners());
         if (runJob) return runJob(home, { ...r, active }, containers);
         return r.op === 'scratch'
-          ? inspectFolders(home, active)
+          ? inspectFolders(
+              home,
+              active,
+              realRunner,
+              r.review ? join(home, 'scratch', r.review) : undefined,
+            )
           : removeFolder(home, r.item, active, realRunner, containers);
       }
       case 'git':
