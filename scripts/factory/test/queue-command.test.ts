@@ -1,3 +1,4 @@
+import { writeRefreshState } from '../workflow-refresh-state.ts';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
@@ -148,6 +149,61 @@ function fixture() {
 }
 
 describe('queue command and acknowledgement watch', () => {
+  test('an escalated refresh explains when the queue hold ends', () => {
+    const { paths, command, world, err } = fixture();
+    writeRefreshState(paths.root, {
+      work: [],
+      closed: {},
+      verify: { [PR]: { head: HEAD, at: Date.now(), escalated: true } },
+    });
+    expect(command('queue')).toBe(1);
+    expect(err).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /escalated.*Pre-queue checks.*push.*closure.*24 hours/,
+      ),
+    );
+    expect(world.posts).toEqual([]);
+  });
+
+  test('the final locked read refuses both writers before reserving or posting', () => {
+    const { paths, run, world } = fixture();
+    const reserve = vi.fn(() => true);
+    writeRefreshState(paths.root, {
+      work: [],
+      closed: {},
+      verify: { [PR]: { head: HEAD, at: Date.now() } },
+    });
+    expect(() => submitQueueCommand({ paths, run }, PR, HEAD, 'queue')).toThrow(
+      /Pre-queue checks/,
+    );
+    expect(
+      submitQueueCommand({ paths, run }, PR, HEAD, 'requeue', 'Retry', {
+        notifyOwner: false,
+        reserve,
+      }),
+    ).toBeNull();
+    expect(reserve).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect(world.posts).toEqual([]);
+  });
+
+  test.each(['queue', 'requeue'] as const)(
+    '%s explains the refresh hold',
+    (verb) => {
+      const { paths, command, world, err } = fixture();
+      writeRefreshState(paths.root, {
+        work: [],
+        closed: {},
+        verify: { [PR]: { head: HEAD, at: Date.now() } },
+      });
+      expect(command(verb)).toBe(1);
+      expect(err).toHaveBeenCalledWith(
+        expect.stringContaining('Pre-queue checks after the workflow refresh'),
+      );
+      expect(world.posts).toEqual([]);
+    },
+  );
+
   test.each(['queue', 'requeue'] as const)(
     '%s posts a bare command and leaves the explanation in its own comment',
     (verb) => {

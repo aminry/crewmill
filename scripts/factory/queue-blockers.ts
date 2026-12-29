@@ -27,18 +27,42 @@ interface CheckRun {
   completedAt?: string;
 }
 
+function queueRules(checkout: string, base: string) {
+  const source = checkoutGit(checkout, 'show', `${base}:.mergify.yml`);
+  const config = parse(source, { maxAliasCount: 0 }) as {
+    queue_rules?: { queue_conditions?: unknown[] }[];
+  };
+  return config.queue_rules ?? [];
+}
+
+/** A refresh can be omitted only with evidence for every possible rule. */
+export function refreshChecks(
+  checkout: string,
+  base: string,
+): { name: string; app?: string }[] {
+  return queueRules(checkout, base).flatMap((rule) => {
+    if (!Array.isArray(rule.queue_conditions))
+      throw new Error('missing queue conditions');
+    return rule.queue_conditions.flatMap((condition) => {
+      if (typeof condition !== 'string')
+        throw new Error('unknown queue condition');
+      // The setup wizard emits bare job names. Preserve an explicit
+      // publisher whenever the reviewed rule pins one.
+      const match = /^check-success\s*=\s*(?:@([a-z0-9-]+)\/)?([^@=].*)$/.exec(
+        condition,
+      );
+      if (match) return [{ app: match[1], name: match[2]! }];
+      if (/check-|status-/.test(condition))
+        throw new Error('unknown queue check');
+      return [];
+    });
+  });
+}
+
 /** The checks every queue rule requires, read from the reviewed base. */
 function requiredChecks(): QueueCheck[] | null {
   try {
-    const source = checkoutGit(
-      PRODUCT_DIR,
-      'show',
-      `${PRODUCT_CONFIG_COMMIT}:.mergify.yml`,
-    );
-    const config = parse(source, { maxAliasCount: 0 }) as {
-      queue_rules?: { queue_conditions?: unknown[] }[];
-    };
-    const rules = config.queue_rules ?? [];
+    const rules = queueRules(PRODUCT_DIR, PRODUCT_CONFIG_COMMIT);
     const [first, ...rest] = rules.map(
       (rule) => new Set(rule.queue_conditions),
     );
@@ -60,9 +84,15 @@ function requiredChecks(): QueueCheck[] | null {
 let checks: QueueCheck[] | null | undefined;
 
 /** The latest run of a check, by its database id. */
-const latestRun = (runs: CheckRun[], app: string, name: string) =>
+export const latestRun = (
+  runs: CheckRun[],
+  app: string | undefined,
+  name: string,
+) =>
   runs
-    .filter((run) => run.app === app && run.name === name)
+    .filter(
+      (run) => (app === undefined || run.app === app) && run.name === name,
+    )
     .reduce<CheckRun | undefined>((latest, run) => {
       if (run.databaseId === undefined) return latest;
       return !latest || run.databaseId > latest.databaseId! ? run : latest;
