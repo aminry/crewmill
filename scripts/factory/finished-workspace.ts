@@ -1,3 +1,5 @@
+import { checkRange } from '../ci/check-commit-identities.ts';
+import { commitEnvironment } from './commit-identity.ts';
 // Only for a finished builder's exclusive workspace, after its session has
 // stopped. The runtime still owns removal and gets no force flag.
 import {
@@ -13,7 +15,7 @@ import {
 import { dirname, join, isAbsolute } from 'node:path';
 import { gitEnvironment } from './project-bootstrap.ts';
 import { isIssueNumber } from './task-runner.ts';
-import { PRODUCT } from './project.ts';
+import { PRODUCT, COMMIT_IDENTITY } from './project.ts';
 import type { Runner } from './runner.ts';
 import { taskStore } from './task-store/index.ts';
 import { WORKSPACE_ID } from './runtime/runtime.ts';
@@ -73,7 +75,19 @@ function prepare(work: Finished) {
         cwd,
         ...args,
       ],
-      { env: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: '0' } },
+      {
+        env: {
+          ...gitEnvironment(),
+          ...commitEnvironment(
+            COMMIT_IDENTITY ?? {
+              name: 'Factory Branch Updater',
+              email: 'factory@users.noreply.github.com',
+            },
+            '/dev/null',
+          ),
+          GIT_TERMINAL_PROMPT: '0',
+        },
+      },
     );
   const at = (cwd: string, ...args: string[]) => {
     const result = invoke(cwd, args);
@@ -139,18 +153,15 @@ function prepare(work: Finished) {
     if (sha && name) tips.set(name, sha);
   }
   const main = `refs/heads/${PRODUCT.base}`;
-  const reachable = () => {
-    if (tips.get(ref) === before) return true;
+  const baseTip = () => {
     const base = tips.get(main);
     if (!base || !/^[a-f0-9]{40}$/.test(base))
       throw new Hold('cannot verify the base tip');
-    if (before === base) return true;
     // Origin may have advanced beyond the objects in this checkout. Bring
     // in its history without touching any shared tracking ref or FETCH_HEAD.
-    const ancestor = () =>
-      invoke(folder, ['merge-base', '--is-ancestor', before, base]).code;
-    let code = ancestor();
-    if (code === 128) {
+    const present = () =>
+      invoke(folder, ['cat-file', '-e', base + '^{commit}']).code === 0;
+    if (!present()) {
       git(
         'fetch',
         '--no-write-fetch-head',
@@ -160,8 +171,17 @@ function prepare(work: Finished) {
         'origin',
         main,
       );
-      code = ancestor();
+      if (!present()) throw new Hold('cannot verify the base tip');
     }
+    return base;
+  };
+  const reachable = () => {
+    if (tips.get(ref) === before) return true;
+    const base = baseTip();
+    if (before === base) return true;
+    const ancestor = () =>
+      invoke(folder, ['merge-base', '--is-ancestor', before, base]).code;
+    const code = ancestor();
     if (code !== 0 && code !== 1)
       throw new Hold('cannot establish base ancestry');
     return code === 0;
@@ -200,6 +220,16 @@ function prepare(work: Finished) {
     expected = saved;
     if (git('symbolic-ref', '--short', 'HEAD').trim() !== branch)
       throw new Hold('branch changed');
+    const exclude = [baseTip()];
+    const published = tips.get(ref);
+    if (
+      published &&
+      /^[a-f0-9]{40}$/.test(published) &&
+      invoke(folder, ['cat-file', '-e', published + '^{commit}']).code === 0
+    )
+      exclude.push(published);
+    if (checkRange(exclude, saved, folder).length)
+      throw new Hold('commit identity refused');
     git('push', '--no-verify', '--no-follow-tags', 'origin', `${saved}:${ref}`);
     taskStore(run).comment(
       issue,

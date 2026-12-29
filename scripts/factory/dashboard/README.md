@@ -159,7 +159,11 @@ A waiting message has been accepted by the runtime and awaits confirmation in hi
 If Paseo or its text history is unavailable the page explains why delivery is disabled.
 Use `/api/chat?role=platform&session=<current-id>` to read a task's output.
 The read stops returning output as soon as that role's roster ID changes.
-Every text is shown as plain text, never as HTML or Markdown.
+On wide screens the conversation docks beside the active view.
+On smaller screens Escape or Close returns to the invoking control.
+Issue, PR and Actions run references open in a separate tab using the selected repository.
+Bare numbers and markup stay plain text.
+The composer pins the role and session while drafting and asks for review if the roster changes.
 The panel reads the session again every 3 seconds while it is open, and keeps the latest 300 entries of it.
 Only the record's last turn says how it ended, so a turn that ended before the page first looked shows no outcome line.
 
