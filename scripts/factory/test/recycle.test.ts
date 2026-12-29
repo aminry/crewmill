@@ -9218,6 +9218,54 @@ describe('daily desk replacement', () => {
   }
 
   test.each([
+    ['daily restart', () => desk(), 'AskUserQuestion'],
+    ['usage limit swap', () => stoppedDesk(300), 'Bash'],
+  ] as const)(
+    'holds the %s until the lead dialog closes',
+    (_, setupDesk, name) => {
+      const t = setupDesk();
+      const runtime = createPaseoRuntime(t.deps.run);
+      const send = vi.fn<typeof runtime.send>();
+      const denyRequest = vi.fn<typeof runtime.denyRequest>();
+      const requests = [{ agentId: OLD, id: 'prompt', name, description: '-' }];
+      t.deps.runtime = {
+        ...runtime,
+        send,
+        denyRequest,
+        pendingRequests: () => requests,
+      };
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(mutating(t.calls)).toEqual([]);
+      expect(send).not.toHaveBeenCalled();
+      expect(denyRequest).not.toHaveBeenCalled();
+      expect(waitingLines(t.paths.root, new Date(NOW))).toEqual([]);
+      t.deps.now = () => new Date(Date.parse(NOW) + 60000);
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      const later = new Date(Date.parse(NOW) + 1441 * 60000);
+      expect(waitingLines(t.paths.root, later)).toEqual([
+        `lead (${OLD}) open dialog for 1441m`,
+      ]);
+
+      requests.pop();
+      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(mutating(t.calls)).toContainEqual(['paseo', 'archive', OLD]);
+      expect(waitingLines(t.paths.root, later)).toEqual([]);
+    },
+  );
+
+  test('defers a desk restart when the dialog list is unreadable', () => {
+    const t = desk();
+    t.deps.runtime = {
+      ...createPaseoRuntime(t.deps.run),
+      pendingRequests: () => {
+        throw new Error('unavailable');
+      },
+    };
+    expect(recycle(t.deps, t.state)).toBe('refused');
+    expect(mutating(t.calls)).toEqual([]);
+  });
+
+  test.each([
     ['error', 300],
     ['idle', 45],
   ] as const)(

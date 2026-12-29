@@ -8211,6 +8211,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         owned,
         now,
         deps.out,
+        requests.filter((request) => request.agentId === roster.lead),
       );
   } catch {
     deps.out(
@@ -8475,7 +8476,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     standing(agent.labels?.role ?? '') ? 0 : 1;
   const results: Result[] = [];
   const desk = recycleDesk(
-    deps,
+    { ...deps, waiting: dialogs },
     state,
     listed,
     roster,
