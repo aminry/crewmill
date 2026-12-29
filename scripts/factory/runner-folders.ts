@@ -18,6 +18,7 @@ import {
   mkdirSync,
   readdirSync,
   rmSync,
+  realpathSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { realRunner, type Runner } from './runner.ts';
@@ -33,6 +34,8 @@ export interface FolderReading {
   path: string;
   newest: number;
   keep?: string;
+  /** Only a completed inspection that found reviewer content may propose partial cleanup. */
+  disposableDownloads?: true;
   reserved?: boolean;
   notes?: boolean;
   clones?: ReviewClone[];
@@ -233,9 +236,38 @@ function registeredTree(
   );
 }
 
+// Resolve even nonexistent suffixes. A runtime can remember a now absent
+// working folder below a linked parent, including /tmp on macOS.
+export function folderForms(path: string): string[] {
+  const answers = new Set([path]);
+  for (let at = path; ; at = dirname(at)) {
+    try {
+      answers.add(join(realpathSync(at), path.slice(at.length)));
+    } catch (error) {
+      if (
+        !['ENOENT', 'ENOTDIR'].includes(
+          (error as NodeJS.ErrnoException).code ?? '',
+        )
+      )
+        throw error;
+    }
+    if (dirname(at) === at) return [...answers];
+  }
+}
+export function occupies(one: string, path: string) {
+  return one === path || one.startsWith(path + '/');
+}
+
 function inUse(home: string, active: string[], path: string) {
+  if (!active.length) return false;
+  const roots = folderForms(path);
   return active.some(
-    (one) => one === home || one === path || one.startsWith(path + '/'),
+    (one) =>
+      one === home ||
+      roots.some((root) => occupies(one, root)) ||
+      folderForms(one).some((form) =>
+        roots.some((root) => occupies(form, root)),
+      ),
   );
 }
 
@@ -245,10 +277,23 @@ function openPaths(run: Runner, cwd = process.cwd()) {
     .split('\n')
     .filter((line) => line.startsWith('n/'))
     .map((line) => line.slice(1));
-  if (files.signal || files.stderr.startsWith('Error:') || !open.includes(cwd))
+  if (
+    files.signal ||
+    files.stderr.startsWith('Error:') ||
+    !folderForms(cwd).some((path) => open.includes(path))
+  )
     return undefined;
-  return (path: string) =>
-    open.some((file) => file === path || file.startsWith(path + '/'));
+  return (path: string) => {
+    const roots = folderForms(path);
+    return open.some(
+      (file) =>
+        roots.some((root) => occupies(file, root)) ||
+        (file.includes(basename(path)) &&
+          folderForms(file).some((form) =>
+            roots.some((root) => occupies(form, root)),
+          )),
+    );
+  };
 }
 
 export function inspectFolders(
@@ -297,7 +342,12 @@ export function inspectFolders(
       review,
       review,
     );
-    if ('keep' in tree) return hold(tree.keep);
+    if ('keep' in tree) {
+      const stopped = hold(tree.keep);
+      return review && tree.disposableDownloads
+        ? { ...stopped, disposableDownloads: true }
+        : stopped;
+    }
     // The installation has the session history. A runner cannot release a
     // marker with missing or inconsistent ownership information by itself.
     if (reservedSession(path)) {
@@ -532,6 +582,7 @@ export function pruneReviewDownloads(
   path: string,
   scratch = root(home, 'scratch'),
   cwd = process.cwd(),
+  allowed: () => boolean = () => true,
 ) {
   if (
     !REVIEW_FOLDER.test(basename(path)) ||
@@ -547,16 +598,16 @@ export function pruneReviewDownloads(
     reservedSession(path)
   )
     return;
-  const ps = run('ps', ['-axww', '-o', 'command=']);
-  const open = openPaths(run, cwd);
-  if (
-    ps.code !== 0 ||
-    ps.signal ||
-    !open ||
-    open(path) ||
-    names(ps.stdout, basename(path))
-  )
-    return;
+  function idle() {
+    const ps = run('ps', ['-axww', '-o', 'command=']);
+    return (
+      ps.code === 0 &&
+      !ps.signal &&
+      !names(ps.stdout, basename(path)) &&
+      openPaths(run, cwd)?.(path) === false
+    );
+  }
+  if (!idle() || !allowed()) return;
   const until = Date.now() + 8000;
   // A tracked dependency directory is reviewer work.
   if (lstatSync(join(path, '.git'), { throwIfNoEntry: false })) return;
@@ -564,23 +615,45 @@ export function pruneReviewDownloads(
     const child = join(path, name);
     const stat = lstatSync(child, { throwIfNoEntry: false });
     if (!stat?.isDirectory() || stat.uid !== dir.uid) continue;
-    const tree = walk(
-      { lstat: lstatSync },
-      scratch,
-      child,
-      Infinity,
-      undefined,
-      false,
-      until,
-      false,
-      'downloads',
-    );
+    const inspect = () =>
+      walk(
+        { lstat: lstatSync },
+        scratch,
+        child,
+        Infinity,
+        undefined,
+        false,
+        until,
+        false,
+        'downloads',
+      );
+    const tree = inspect();
+    if (Date.now() >= until) return;
+    if ('keep' in tree) continue;
+    const same = (target: string, prior: { ino: number }) => {
+      const live = lstatSync(target, { throwIfNoEntry: false });
+      return (
+        live?.isDirectory() &&
+        live.uid === dir.uid &&
+        live.dev === dir.dev &&
+        live.ino === prior.ino
+      );
+    };
+    if (!same(path, dir) || !same(child, stat) || !allowed()) continue;
+    if (!idle()) return;
+    const again = inspect();
     if (
-      !('keep' in tree) &&
-      dir.ino === lstatSync(path).ino &&
-      stat.ino === lstatSync(child).ino &&
-      openPaths(run, cwd)?.(path) === false
+      'keep' in again ||
+      tree.newest !== again.newest ||
+      tree.size.own !== again.size.own ||
+      !idle() ||
+      !allowed() ||
+      Date.now() >= until ||
+      !same(path, dir) ||
+      !same(child, stat) ||
+      lstatSync(join(path, '.git'), { throwIfNoEntry: false })
     )
-      rmSync(child, { recursive: true });
+      continue;
+    rmSync(child, { recursive: true });
   }
 }

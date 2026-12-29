@@ -1,13 +1,13 @@
 import { existsSync, rmSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { homedir } from 'node:os';
+import { finishedReview } from './sweep-reviews.ts';
 import {
   inspectFolders,
   pruneReviewDownloads,
   type FolderReading,
 } from './runner-folders.ts';
 import { REVIEW_FOLDER } from './runtime/runtime.ts';
-import { rootFault } from './scratch-root.ts';
+import { rootFault, type RootCheck } from './scratch-root.ts';
 import { CommitProof } from './sweep-checkout.ts';
 import type { Runner } from './runner.ts';
 import type { ReviewRequest } from './review-request.ts';
@@ -15,6 +15,8 @@ import type { AgentRuntime } from './runtime/runtime.ts';
 
 interface Cleanup {
   home: string;
+  check: RootCheck;
+  authorize: (name: string, host?: string) => boolean;
   root: string;
   run: Runner;
   out: (line: string) => void;
@@ -39,7 +41,11 @@ function release(
   );
   const downloads = (path: string) => {
     try {
-      if (ready(basename(path))) prune(path);
+      if (
+        ready(basename(path)) &&
+        !existsSync(join(deps.home, 'scratch-sweep.off'))
+      )
+        prune(path);
     } catch {
       deps.out('kept downloads for ' + basename(path) + ': unavailable');
     }
@@ -49,8 +55,8 @@ function release(
     if (!REVIEW_FOLDER.test(name) || !ready(name)) return false;
     if (item.keep || item.reserved) {
       deps.out('kept ' + name + ': ' + (item.keep ?? 'reserved'));
-      // Partial cleanup repeats the ownership and process checks itself.
-      if (!item.reserved) downloads(item.path);
+      // Only evidence from a completed review inspection permits partial cleanup.
+      if (!item.reserved && item.disposableDownloads) downloads(item.path);
       return false;
     }
     if (
@@ -96,7 +102,10 @@ function cleanLocalReviews(
 ) {
   const { root, home, active, run } = deps;
   const safe = () =>
-    !rootFault(root, { uid: process.getuid!(), home: homedir() });
+    !rootFault(root, deps.check) &&
+    !existsSync(join(home, 'scratch-sweep.off'));
+  const allowed = (path: string) =>
+    safe() && deps.authorize(basename(path)) && safe();
   if (!paths.length) return;
   if (
     paths.some(
@@ -125,31 +134,31 @@ function cleanLocalReviews(
         throw Error('scratch changed');
       if (!safe() || dirname(realpathSync(item.path)) !== realpathSync(root))
         throw Error('changed scratch path');
+      if (!allowed(item.path)) throw Error('ownership changed');
       rmSync(item.path, { recursive: true });
     },
     (path) => {
-      if (safe()) pruneReviewDownloads(home, active, run, path, root, deps.cwd);
+      if (allowed(path))
+        pruneReviewDownloads(home, active, run, path, root, deps.cwd, () =>
+          allowed(path),
+        );
     },
   );
 }
 
 export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
   const name = 'review-' + row.id;
-  if (
-    !REVIEW_FOLDER.test(name) ||
-    row.status !== 'finished' ||
-    !row.verdict?.id ||
-    !Number.isFinite(Date.parse(row.archivedAt ?? '')) ||
-    !row.cost ||
-    row.ended
-  )
-    return;
+  if (!REVIEW_FOLDER.test(name) || !finishedReview(row, row.host)) return;
   try {
     const ready = (folder: string) => folder === name;
     if (row.host) {
       const host = deps.reviewHost?.(row.host);
       if (!host?.scratch) throw Error('runner unavailable');
       const path = join(host.scratch, name);
+      const idle = () =>
+        !existsSync(join(deps.home, 'scratch-sweep.off')) &&
+        deps.authorize(name, row.host);
+      if (!idle()) throw Error('runner workspace in use');
       const entries = host
         .scratchEntries(deps.out, name)
         .scratch.filter((one) => one.path === path);
@@ -158,15 +167,18 @@ export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
         entries,
         ready,
         (item) => {
+          if (!idle()) throw Error('runner folder claimed');
           host.remove(item);
         },
         (path) => {
+          if (!idle()) throw Error('runner folder claimed');
           host.remove({ path, newest: 0, downloadsOnly: true });
         },
       );
     } else {
       const path = join(deps.root, name);
-      if (existsSync(path)) cleanLocalReviews(deps, [path], ready);
+      if (existsSync(path) && deps.authorize(name))
+        cleanLocalReviews(deps, [path], ready);
     }
   } catch {
     deps.out('kept ' + name + ': review inspection unavailable');

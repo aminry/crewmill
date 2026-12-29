@@ -1,3 +1,12 @@
+import {
+  PRODUCT_DIR,
+  programDirectory,
+  productWorktreeRepository,
+} from './product.ts';
+import { currentHandovers } from './sweep.ts';
+import { names } from './scratch-tree.ts';
+import { folderForms, occupies } from './runner-folders.ts';
+import { finishedReview } from './sweep-reviews.ts';
 import { commitEnvironment } from './commit-identity.ts';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -126,6 +135,8 @@ interface Deps {
   paths: Paths;
   run: Runner;
   runtime?: AgentRuntime;
+  /** The handovers and protected checkout locations used by this installation. */
+  reviewProgram?: string;
   now: () => Date;
   scratch: string;
   mode: 'dry' | 'on';
@@ -944,7 +955,7 @@ export function tickReviews(deps: Deps) {
       ),
     );
   const retired: ReviewRequest[] = [];
-  const active: string[] = [];
+
   let entered = false;
   const dispatchPass = () => {
     entered = true;
@@ -1586,19 +1597,6 @@ export function tickReviews(deps: Deps) {
     if (entered || !deps.skipIfBusy || !(error instanceof LockBusyError))
       throw error;
   } finally {
-    // Archive can reject a workspace that acquired another session. Refresh
-    // once more outside the dispatch lock, including newly created sessions.
-    if (retired.some((row) => !row.host && row.verdict && row.cost)) {
-      try {
-        for (const one of reviewRuntime(deps).list({
-          global: true,
-          requireReadable: true,
-        }))
-          if (one.cwd) active.push(one.cwd);
-      } catch {
-        active.push(sharedRoot(deps.paths));
-      }
-    }
     for (const review of retired)
       retiredFolder(
         {
@@ -1606,7 +1604,56 @@ export function tickReviews(deps: Deps) {
           root: deps.scratch,
           run: deps.run,
           out: deps.out,
-          active,
+          active: [],
+          check: {
+            uid: process.getuid!(),
+            home: homedir(),
+            repo: productWorktreeRepository(),
+            protectedRepos: [PRODUCT_DIR],
+          },
+          authorize: (name, host) => {
+            const program = deps.reviewProgram ?? programDirectory();
+            if (!program) return false;
+            const runtime = reviewRuntime(deps);
+            const formsOf = (cwd: string) => (host ? [cwd] : folderForms(cwd));
+            const path = host
+              ? join(runtime.reviewHost?.(host)?.scratch ?? '', name)
+              : join(deps.scratch, name);
+            if (!path.startsWith('/')) return false;
+            const roots = formsOf(path);
+            const owns = (entry: { cwd?: string; host?: string }) =>
+              hostOf(entry) === (host ?? LOCAL_HOST) &&
+              !!entry.cwd &&
+              formsOf(entry.cwd).some((cwd) =>
+                roots.some((root) => occupies(cwd, root)),
+              );
+            const latest = readReviews(deps.paths).filter(
+              (one) => one.id === review.id,
+            );
+            if (
+              latest.length !== 1 ||
+              !finishedReview(latest[0]!, host) ||
+              latest[0]?.agent !== review.agent ||
+              latest[0]?.workspace !== review.workspace ||
+              latest[0]?.head !== review.head ||
+              latest[0]?.verdict?.id !== review.verdict?.id
+            )
+              return false;
+            return (
+              !names(currentHandovers(program, deps.paths.root), name) &&
+              !runtime
+                .list({ global: true, requireReadable: true })
+                .some(
+                  (one) =>
+                    one.status !== 'closed' &&
+                    (owns(one) ||
+                      (!!review.workspace &&
+                        one.workspaceId === review.workspace &&
+                        hostOf(one) === (host ?? LOCAL_HOST))),
+                ) &&
+              !workspaces(runtime).some(owns)
+            );
+          },
           repositories: new Set([review.repo.toLowerCase()]),
           reviewHost: (name) => reviewRuntime(deps).reviewHost?.(name),
         },

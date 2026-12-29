@@ -137,6 +137,7 @@ interface State {
 
 interface Evidence {
   reservation: ReturnType<typeof sessionReservations>;
+  runtime: AgentRuntime;
   /** 4 hex of every live session: agent IDs and provider session IDs. */
   ids: string[];
   /** Where every live session works. */
@@ -176,7 +177,7 @@ function real(path: string): string {
  * links /tmp to /private/tmp, and a link into a folder or inside one keeps it,
  * also when a path goes through both.
  */
-function forms(path: string): string[] {
+export function forms(path: string): string[] {
   const all = [path];
   for (let at = path; ; at = dirname(at)) {
     all.push(join(real(at), relative(at, path)));
@@ -288,6 +289,7 @@ function gather(deps: SweepDeps): Evidence | string {
     return 'the handovers could not be read';
   }
   return {
+    runtime,
     reservation,
     ids,
     workdirs: running.flatMap((one) => (one.cwd ? forms(one.cwd) : [])),
@@ -534,6 +536,35 @@ export function sweep(deps: SweepDeps): SweepResult {
         {
           home: deps.paths.root,
           root: deps.root,
+          check: rootCheck(deps),
+          authorize: (name) => {
+            if (existsSync(join(deps.paths.root, 'scratch-sweep.off')))
+              return false;
+            const fresh = gather(deps);
+            if (typeof fresh === 'string') return false;
+            const path = join(deps.root, name);
+            const paths = forms(path);
+            return (
+              readReviews()(name, undefined, {}) === 'verified' &&
+              !names(fresh.handovers, name) &&
+              !fresh.ids.some((id) => name.includes(id)) &&
+              ![...fresh.workdirs, ...fresh.worktrees, ...fresh.open].some(
+                (one) =>
+                  paths.some((dir) => one === dir || one.startsWith(dir + '/')),
+              ) &&
+              !names(fresh.commands, name) &&
+              !fresh.runtime.workspace
+                .list()
+                .some(
+                  (w) =>
+                    w.cwd &&
+                    forms(w.cwd).some((cwd) =>
+                      paths.some((path) => under(cwd, path)),
+                    ),
+                ) &&
+              !existsSync(join(deps.paths.root, 'scratch-sweep.off'))
+            );
+          },
           cwd: deps.cwd,
           repositories: projects,
           run: deps.run,

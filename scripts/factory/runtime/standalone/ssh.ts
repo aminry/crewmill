@@ -529,6 +529,9 @@ export function sshHost(
           (entry.clones === undefined || validClones(entry.clones)) &&
           (entry.reserved === undefined ||
             typeof entry.reserved === 'boolean') &&
+          (entry.disposableDownloads === undefined ||
+            (entry.disposableDownloads === true &&
+              typeof entry.keep === 'string')) &&
           (entry.keep === undefined || typeof entry.keep === 'string')
         ) {
           scratch.push({
@@ -548,6 +551,9 @@ export function sshHost(
                 }
               : {}),
             ...(entry.reserved === true ? { reserved: true } : {}),
+            ...(entry.disposableDownloads === true
+              ? { disposableDownloads: true }
+              : {}),
             keep: entry.keep as string | undefined,
           });
         } else skip?.('unsafe scratch entry');

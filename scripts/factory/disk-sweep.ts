@@ -12,7 +12,6 @@ import { freeDiskPercent } from './host-readings.ts';
 import { PRODUCT_DIR } from './project-bootstrap.ts';
 import { runtimeDaemonDown } from './runtime/runtime.ts';
 import { takeLock, LockBusyError } from './lock.ts';
-import { sharedScratchRoot } from './scratch.ts';
 import { largestKept, reviewPressure } from './sweep-size.ts';
 
 const hour = 3600000;
@@ -211,6 +210,8 @@ export function afterSweeps(
   free: number | null,
   now: Date,
   projectRoot = root,
+  scratch?: string,
+  scratchFree?: number,
 ) {
   const warning = diskWarning(free);
   const file = join(projectRoot, 'disk-low-since');
@@ -258,6 +259,6 @@ export function afterSweeps(
               : 'no recent pass'),
         )
         .join('; ') +
-      reviewPressure(sharedScratchRoot()),
+      (scratch ? reviewPressure(scratch, scratchFree) : ''),
   ];
 }

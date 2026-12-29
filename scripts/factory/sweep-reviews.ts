@@ -15,6 +15,21 @@ const pullKey = (one: ReviewRequest) =>
 /** Each project owns its history. An invalid row cannot supply a proof, or
  * cancel the evidence from an unrelated archive. A live row wins over an
  * older archived copy while the review desk is compacting its log. */
+export function finishedReview(row: ReviewRequest, host?: string) {
+  const verdict = row.verdict;
+  return (
+    row.host === host &&
+    row.status === 'finished' &&
+    !row.ended &&
+    retired(row) &&
+    !!row.cost &&
+    !!verdict &&
+    ['APPROVE', 'CHANGES', 'WITHDRAWN'].includes(verdict.word) &&
+    Number.isSafeInteger(verdict.id) &&
+    (verdict.id ?? 0) > 0
+  );
+}
+
 export function sweepReviews(
   homes: ReadonlySet<string>,
   projects: ReadonlySet<string>,
@@ -40,7 +55,17 @@ export function sweepReviews(
       if (!current && id && live.has(id)) {
         // Compaction can duplicate a row. A lost agent in either copy
         // precludes disposal even when the live row has a verdict.
-        if (item?.ended === 'agent-lost') local.set(id, null);
+        const prior = local.get(id);
+        if (
+          item?.ended === 'agent-lost' ||
+          (prior &&
+            item &&
+            (prior.host !== item.host ||
+              prior.verdict?.id !== item.verdict?.id ||
+              prior.verdict?.word !== item.verdict?.word ||
+              !!prior.cost !== !!item.cost))
+        )
+          local.set(id, null);
         return;
       }
       if (!item) {
@@ -71,6 +96,9 @@ export function sweepReviews(
             prior.number !== item.number ||
             prior.head !== item.head ||
             prior.status !== item.status ||
+            prior.host !== item.host ||
+            prior.verdict?.id !== item.verdict?.id ||
+            !!prior.cost !== !!item.cost ||
             prior.agent !== item.agent ||
             prior.ended !== item.ended ||
             prior.archivedAt !== item.archivedAt ||
@@ -143,13 +171,7 @@ export function sweepReviews(
     if (!name.startsWith('review-')) return;
     const row = byFolder.get(name);
     if (!row) return 'unavailable';
-    if (
-      finishedOnly &&
-      (row.host !== finishedOnly.host ||
-        row.status !== 'finished' ||
-        !row.verdict?.id ||
-        !row.cost)
-    )
+    if (finishedOnly && !finishedReview(row, finishedOnly.host))
       return 'unavailable';
     if (!retired(row)) return 'live';
     if (row.ended === 'agent-lost') return 'unavailable';

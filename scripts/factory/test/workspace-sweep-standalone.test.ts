@@ -1,3 +1,4 @@
+import { linkSync } from 'node:fs';
 import { basename } from 'node:path';
 import { SESSION_MARKER } from '../scratch-root.ts';
 import { PRODUCT_REPO } from '../project.ts';
@@ -2408,6 +2409,103 @@ test('archiving and the two retained sweep passes use the installation runner fo
   expect(existsSync(held.cwd)).toBe(false);
 });
 
+test.each([
+  'eligible',
+  'cost missing',
+  'other runner',
+  'dry',
+  'held',
+  'changed',
+])('finished remote review on the first armed listing: %s', (kind) => {
+  const f = runnerFixture();
+  const program = join(f.base, 'program');
+  mkdirSync(join(program, HANDOVER_DIR), { recursive: true });
+  const pass = () =>
+    f.pass({
+      program,
+      runtime: f.runtime,
+      mode: kind === 'dry' ? 'dry' : 'on',
+    });
+  pass();
+  pass();
+  if (kind === 'held') {
+    const file = join(f.install, 'workspace-sweep-standalone.json');
+    const state = JSON.parse(readFileSync(file, 'utf8'));
+    writeFileSync(
+      file,
+      JSON.stringify({ ...state, armed: false, held: ['workspace:reused'] }),
+    );
+  }
+  const id = randomUUID();
+  const folder = join(f.runner, 'scratch', 'review-' + id);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, 'verdict.md'), 'proved');
+  const now = new Date().toISOString();
+  const record = (active = false) =>
+    writeFileSync(
+      join(f.install, 'review-sessions.json'),
+      JSON.stringify([
+        {
+          id,
+          repo: PRODUCT_REPO,
+          number: 1,
+          reviewer: 'g5',
+          proofPlan: false,
+          head: 'a'.repeat(40),
+          host: kind === 'other runner' ? 'other' : f.host,
+          status: active ? 'active' : 'finished',
+          requestedAt: now,
+          attempts: 1,
+          ...(!active
+            ? {
+                archivedAt: now,
+                verdict: { word: 'APPROVE', id: 42 },
+                ...(kind === 'cost missing'
+                  ? {}
+                  : {
+                      cost: {
+                        amount: 1,
+                        model: 'test',
+                        at: now,
+                        created: now,
+                      },
+                    }),
+              }
+            : {}),
+        },
+      ]),
+    );
+  record();
+  let attempted = false;
+  const result = f.pass({
+    program,
+    runtime: f.runtime,
+    mode: kind === 'dry' ? 'dry' : 'on',
+    remoteCall: () => (req) => {
+      if (req.op === 'remove' && 'newest' in req.item) {
+        attempted = true;
+        if (kind === 'changed') throw Error('not rechecked');
+        return removeFolder(f.runner, req.item, [], () => ({
+          code: 0,
+          stdout: 'n' + process.cwd() + '\n',
+          stderr: '',
+        }));
+      }
+      return f.call(req);
+    },
+    out: (line) => {
+      f.logs.push(line);
+      if (kind === 'changed' && line.includes('listed ') && line.includes(id))
+        record(true);
+    },
+  });
+  expect(attempted, f.logs.join(' ')).toBe(kind === 'eligible');
+  if (kind === 'changed') expect(f.logs.join(' ')).toContain('after recheck');
+  expect(existsSync(folder), result + ' ' + f.logs.join(' ')).toBe(
+    kind !== 'eligible',
+  );
+});
+
 test('runner review clones require clean isolated reads, upstream proof and a matching final reading', () => {
   const f = runnerFixture();
   const id = randomUUID();
@@ -2443,6 +2541,26 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
   writeFileSync(join(stash, 'cache'), 'replaceable');
   writeFileSync(join(folder, 'unexpected.patch'), 'draft');
   expect(read().keep).toContain('unknown review file');
+  expect(read().disposableDownloads).toBe(true);
+  expect(
+    inspectFolders(
+      f.runner,
+      [],
+      () => ({ code: 1, stderr: 'unreadable', stdout: '' }),
+      folder,
+    ).scratch[0]?.disposableDownloads,
+  ).toBeUndefined();
+  {
+    const now = Date.now();
+    using clock = vi
+      .spyOn(Date, 'now')
+      .mockReturnValueOnce(now)
+      .mockReturnValue(now + 9000);
+    const item = read();
+    expect(item.keep).toContain('time');
+    expect(item.disposableDownloads).toBeUndefined();
+    expect(clock).toHaveBeenCalled();
+  }
   const removeDownloads = {
     path: folder,
     newest: 0,
@@ -2459,6 +2577,140 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
   expect(existsSync(stash)).toBe(false);
   expect(readFileSync(join(folder, 'unexpected.patch'), 'utf8')).toBe('draft');
   rmSync(join(folder, 'unexpected.patch'));
+
+  const daemon = handler(f.runner);
+  // Unreadable process evidence and an exhausted listing never prove idleness.
+  mkdirSync(stash);
+  writeFileSync(join(stash, 'guard'), 'keep');
+  removeFolder(f.runner, removeDownloads, [], () => ({
+    code: 1,
+    stdout: '',
+    stderr: 'error',
+  }));
+  expect(existsSync(stash)).toBe(true);
+  rmSync(stash, { recursive: true });
+  const aliasRoot = join(f.base, 'scratch-alias');
+  symlinkSync(join(f.runner, 'scratch'), aliasRoot);
+  const aliasPath = join(aliasRoot, basename(folder));
+  const openFile = (file: string) => () => ({
+    code: 0,
+    stdout: 'n' + process.cwd() + '\nn' + file + '\n',
+    stderr: '',
+  });
+  expect(
+    inspectFolders(
+      f.runner,
+      [],
+      openFile(join(folder, 'notes')),
+      aliasPath,
+      aliasRoot,
+    ).scratch[0]?.keep,
+  ).toContain('open');
+  expect(
+    inspectFolders(f.runner, [join(aliasPath, 'nested')], openFile('/'), folder)
+      .scratch[0]?.keep,
+  ).toContain('turn');
+  expect(() =>
+    daemon({
+      version: 4,
+      op: 'remove',
+      item: {
+        ...removeDownloads,
+        path: join(f.runner, 'scratch', 'unrelated'),
+      },
+    }),
+  ).toThrow();
+  expect(() =>
+    daemon({
+      version: 4,
+      op: 'remove',
+      item: {
+        ...removeDownloads,
+        path: join(f.runner, 'scratch', basename(folder), 'tools'),
+      },
+    }),
+  ).toThrow();
+  expect(() =>
+    daemon({ op: 'scratch', review: basename(folder), version: 1 }),
+  ).toThrow('targeted');
+  expect(() =>
+    daemon({ op: 'scratch', review: '../review-' + id, version: 4 }),
+  ).toThrow('targeted');
+  expect(() =>
+    daemon({
+      op: 'remove',
+      version: 4,
+      item: { ...removeDownloads, repository: f.repo } as never,
+    }),
+  ).toThrow('download');
+  const idle = () => ({
+    code: 0,
+    stdout: 'n' + process.cwd() + '\n',
+    stderr: '',
+  });
+  for (const kind of [
+    'checkout',
+    'link',
+    'outside hard link',
+    'late open',
+    'active',
+    'open',
+    'named',
+    'changed',
+    'nested git',
+    'stale process',
+    'new linked file',
+  ]) {
+    mkdirSync(stash, { recursive: true });
+    writeFileSync(join(stash, 'package'), 'download');
+    if (kind === 'checkout') mkdirSync(join(stash, '.git'));
+    if (kind === 'nested git')
+      mkdirSync(join(stash, 'deps', '.git'), { recursive: true });
+    if (kind === 'link') symlinkSync(f.repo, join(stash, 'outside'));
+    if (kind === 'outside hard link')
+      linkSync(join(code, 'README.md'), join(stash, 'linked'));
+    let reads = 0,
+      opens = 0;
+    removeFolder(
+      f.runner,
+      removeDownloads,
+      kind === 'active' ? [folder] : [],
+      (cmd) => {
+        if (cmd === 'ps') {
+          if (kind === 'stale process' && ++reads === 2)
+            return { ...idle(), stdout: 'cmd ' + folder };
+          if (kind === 'new linked file' && ++reads === 2)
+            symlinkSync(f.repo, join(stash, 'late-link'));
+          if (kind === 'changed' && ++reads === 2)
+            writeFileSync(join(stash, 'late'), 'change');
+          return {
+            ...idle(),
+            stdout: kind === 'named' ? 'command ' + folder : '',
+          };
+        }
+        return {
+          ...idle(),
+          stdout:
+            idle().stdout +
+            (kind === 'open' || (kind === 'late open' && ++opens >= 2)
+              ? 'n' + join(stash, 'package') + '\n'
+              : ''),
+        };
+      },
+    );
+    expect(existsSync(stash), kind).toBe(true);
+    rmSync(stash, { recursive: true });
+  }
+  expect(() =>
+    daemon({
+      version: 4,
+      op: 'remove',
+      item: {
+        ...removeDownloads,
+        path: join(f.runner, 'scratch', 'non-review'),
+      },
+    }),
+  ).toThrow();
   const clean = read();
   expect(clean.clones?.[0]?.head, clean.keep).toBe(published);
   expect(existsSync(trap)).toBe(false);

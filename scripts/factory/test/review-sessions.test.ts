@@ -1,3 +1,4 @@
+import { HANDOVER_DIR } from '../seat-state.ts';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
@@ -188,6 +189,7 @@ function fixture() {
   const paths = factoryPaths({ FACTORY_HOME: root });
   writeFileSync(join(root, REVIEW_ROLLOUT), '');
   const scratch = join(root, 'scratch');
+  mkdirSync(join(root, HANDOVER_DIR), { recursive: true });
   const bodyFile = join(root, 'verdict.md');
   writeFileSync(bodyFile, 'Verified the exact head.');
   const comments: {
@@ -692,6 +694,7 @@ function fixture() {
       ownDelta,
       now,
       scratch,
+      reviewProgram: root,
       mode,
       routes: ROUTES,
       accounts,
@@ -7311,7 +7314,20 @@ describe('reviews on the standalone runtime', () => {
   test('an unlisted runner keeps its archived review', () =>
     runnerVerdict(false));
 
-  async function runnerVerdict(listed: boolean) {
+  test.each(['session', 'workspace', 'handover'] as const)(
+    'a new %s on a runner after inspection protects its idle review',
+    async (owner) => {
+      expect(await runnerVerdict(true, owner)).toBe(true);
+    },
+  );
+
+  async function runnerVerdict(
+    listed: boolean,
+    owner?: 'session' | 'workspace' | 'handover',
+  ) {
+    let inspected = false;
+    let rechecked = false;
+
     const f = fixture();
     const root = f.paths.root;
     const runner = realpathSync(testTempDir('rr-'));
@@ -7319,7 +7335,13 @@ describe('reviews on the standalone runtime', () => {
     const remoteCall = () => (request: Parameters<typeof call>[0]) => {
       if (request.op === 'start')
         request.launch.command = join(runner, 'bin', 'claude');
-      return call(request);
+      const answer = call(request);
+      if (request.op === 'scratch' && request.review) {
+        inspected = true;
+        if (owner === 'handover')
+          writeFileSync(join(root, HANDOVER_DIR, 'lead.md'), request.review);
+      }
+      return answer;
     };
     const s = standalone(f, remoteCall);
     const host = {
@@ -7449,13 +7471,45 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     if (!listed)
       writeInstallationSettings(root, { runtime: 'standalone', hosts: [] });
     if (listed) rmSync(join(folder, 'result.txt'));
+    const sessions = runtime.list.bind(runtime);
+    const spaces = runtime.workspace.list.bind(runtime.workspace);
+    const agents = vi.spyOn(runtime, 'list').mockImplementation((scope) => {
+      const rows = sessions(scope);
+      if (!inspected || owner !== 'session') return rows;
+      rechecked = true;
+      return rows.concat([
+        {
+          ...rows[0]!,
+          id: '89012345-1234-4234-8234-123456789012',
+          host: 'r',
+          cwd: join(folder, 'idle'),
+          status: 'idle',
+        },
+      ]);
+    });
+    const known = vi
+      .spyOn(runtime.workspace, 'list')
+      .mockImplementation((options) => {
+        const rows = spaces(options);
+        if (!inspected || owner !== 'workspace') return rows;
+        rechecked = true;
+        return rows.concat([
+          { ...rows[0]!, id: 'ws-cafe', host: 'r', cwd: folder },
+        ]);
+      });
     f.tick({}, 'on', { runtime });
     expect(readReviews(f.paths)[0]!.archivedAt).toBeTruthy();
-    expect(existsSync(folder), f.warnings.join(' ')).toBe(!listed);
+    agents.mockRestore();
+    known.mockRestore();
+    if (owner) expect(inspected).toBe(true);
+    if (owner === 'session' || owner === 'workspace')
+      expect(rechecked).toBe(true);
+    expect(existsSync(folder), f.warnings.join(' ')).toBe(!listed || !!owner);
     expect(runtime.list().map((a) => a.id)).toEqual([builder]);
     expect(runtime.workspace.list().map((w) => w.id)).toEqual([
       s.sessions.read(builder).workspaceId,
     ]);
+    return existsSync(folder);
   }
 
   test.each([true, false])(
