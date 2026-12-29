@@ -52,6 +52,7 @@ export interface PrequeueVerify {
   head: string;
   at: number;
   checked?: number;
+  escalated?: true;
   pausedAt?: number;
   pausedMs?: number;
   rerun?: {
@@ -86,6 +87,7 @@ function validVerify(verify: unknown): boolean {
       isRecord(row) &&
       isSha(row.head) &&
       isTime(row.at) &&
+      (row.escalated === undefined || row.escalated === true) &&
       (row.checked === undefined || isTime(row.checked)) &&
       (row.pausedAt === undefined || isTime(row.pausedAt)) &&
       (row.pausedMs === undefined || isTime(row.pausedMs)) &&
@@ -172,10 +174,16 @@ export function readRefreshState(root: string): RefreshState {
   }
 }
 
-export function refreshCloseInProgress(root: string, number: number) {
-  return readRefreshState(root).work.some(
-    (work) => work.number === number && work.close,
-  );
+export function refreshQueueHold(root: string, number: number, head: string) {
+  const state = readRefreshState(root);
+  if (state.work.some((work) => work.number === number && work.close))
+    return `#${number} is being reopened to refresh Draft checks; wait for the refresh notice`;
+  const pending = state.verify?.[number];
+  if (pending?.head === head && pending.escalated)
+    return `#${number} at ${head}: the factory escalated the workflow refresh to the lead. A successful Pre-queue checks job, a push, closure or 24 hours of active verification clears the queue hold.`;
+  if (pending?.head === head)
+    return `#${number} at ${head} is waiting for Pre-queue checks after the workflow refresh`;
+  return null;
 }
 
 export function writeRefreshState(root: string, state: RefreshState) {

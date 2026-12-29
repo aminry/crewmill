@@ -954,9 +954,20 @@ The pull request is read again just before the close, and one that became an una
 A later landing that changes a pull request workflow marks the draft again at its current head, since a push before that landing did not run its workflow.
 It never refreshes a fast-lane revert (see [Submit a Mergify command](#submit-a-mergify-command)), checked again just before the close, since a reopen would restart the Draft checks the revert waits on; one whose lane read failed is left for the next tick.
 Each wait, skip and refresh is logged once with the workflows and the base change (`<before>..<after>`) that caused it.
+Before closing, the factory skips an approved head when Mergify or GitHub will test the merged result with the new workflows and all queue admission checks already passed on that exact head.
+It reads Mergify's queue conditions from the reviewed base or GitHub's required checks from the base project settings.
+A missing, renamed, pending or failed check, unreadable settings or results, or the `none` engine keeps the ordinary refresh.
+From the close reservation through verification, automatic queueing, `crewmill queue` and `crewmill requeue` wait for the refreshed head, including its one automatic retry.
+A successful job releases that head for the next automatic pass.
+Escalation keeps the hold even when GitHub refused a retry or the job never appeared.
+A later pass on that head, a new head, closure or 24 hours of active verification clears the hold.
+The manual commands name the escalation and these exits.
+After expiry the queue still requires its own checks to pass.
 After a reopen it checks that the head ends with a successful `Pre-queue checks` job, since Mergify's queue rules require it and the reopen run can be superseded or end without it.
 Once every Draft checks run on the head has ended, it reruns only what that needs, once per head: the job alone (`actions/jobs/<id>/rerun`) when every other job of its run passed or was skipped, otherwise the run's failed and cancelled jobs (`rerun-failed-jobs`), and tells the owner.
 A run started by a label other than the project's `noTask` label has only `Pre-queue checks (ignored label)`, and a run whose every job skipped (the refresh's own `closed` run) ran nothing, so neither counts.
+The verifier orders attempts by start time and discards skipped runs before reading jobs on up to three candidates.
+It reads further pages for older runs that GitHub may have retried and defers an inconclusive listing to another tick.
 A second miss, a rerun GitHub refused, or no run with the job 10 minutes after the reopen, sends the lead one `ESCALATE:` line (kept until delivered); a new head or a closed pull request ends the check.
 While the pull request is a draft or carries the configured hold label, it pauses both the 10-minute grace period and the 24-hour limit.
 Once ready and unheld, it counts jobs that ran during the wait.

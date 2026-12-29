@@ -71,12 +71,22 @@ It defers queued pull requests and pending factory queue requests for the same h
 It skips forks and merge-queue drafts.
 If a pull request conflicts with the current base, the factory tells its live owner to merge the base and resolve the conflicts.
 
-The factory closes and reopens each clean, stale pull request without pushing to its branch.
+Mergify and GitHub test the merged result with the base branch's workflows before landing.
+The factory skips a repeat run when every required reviewer approved the current head and every check the current base requires for queue entry passed on that head.
+A new or renamed check without a passing result still needs a refresh, as does a pull request whose queue settings or checks the factory cannot read.
+Direct landing without a queue keeps the refresh.
+
+The factory closes and reopens each remaining clean, stale pull request without pushing to its branch.
 GitHub builds a fresh test merge and starts Draft checks on the `reopened` event.
 This requires Draft checks to subscribe to that event.
 The factory records the close before sending it, so the collector preserves the task claim and the next pass can recover an interrupted reopen.
 If a close receipt is lost, the factory verifies the close against the latest GitHub timeline event and its writer before reopening.
-The queue lock protects only the local reservation, and the factory refuses new queue requests for the reserved pull request until it restores the open state.
+The queue lock protects the local reservation.
+Automatic queue requests and both manual queue commands wait for the reopened head's own `Pre-queue checks`, including one automatic retry, because the previous pass can still appear green.
+A pass lets the factory queue the head automatically once the other gates pass.
+A failed repeat, a refused retry or a missing job goes to the lead once.
+The hold stays until the job passes, the head changes, the pull request closes or active verification reaches 24 hours.
+The queue still enforces its own requirements after expiry.
 A later ordinary close still releases the claim.
 
 ## Staging and release

@@ -10,7 +10,13 @@ import {
 import { gatesApproved } from './review-facts.ts';
 import type { CompiledReviewPolicy } from './review-policy.ts';
 import { hasPendingQueueCommand, queueRequested } from './queue-command.ts';
-import { openPullsRest, rateProblem, type ListedPull } from './github-reads.ts';
+import { latestRun, refreshChecks } from './queue-blockers.ts';
+import {
+  batchRollups,
+  openPullsRest,
+  rateProblem,
+  type ListedPull,
+} from './github-reads.ts';
 import { inspectDraftMerge } from './pr-conflict-paths.ts';
 import { FACTORY, PRODUCT } from './project.ts';
 import { checkoutGit } from './project-bootstrap.ts';
@@ -557,6 +563,36 @@ function reserveClose(
   });
 }
 
+function queueWillRetest(
+  deps: Deps,
+  run: Runner,
+  work: RefreshWork,
+  head: string,
+) {
+  const engine = productQueueEngine();
+  if (engine.kind === 'none' || !deps.approved?.(work.number, head))
+    return false;
+  try {
+    const required =
+      engine.kind === 'mergify'
+        ? refreshChecks(deps.checkout, deps.base)
+        : engine.requiredChecks().map((name) => ({ name, app: undefined }));
+    if (!required.length || required.some((check) => !check.name.trim()))
+      return false;
+    const rollup = batchRollups(run, [work.number], {
+      expectedHead: head,
+    }).get(work.number);
+    if (rollup?.head !== head) return false;
+    return required.every(({ name, app }) => {
+      const latest = latestRun(rollup.items, app, name);
+      return latest?.status === 'COMPLETED' && latest.conclusion === 'SUCCESS';
+    });
+  } catch {
+    // Incomplete settings or evidence leave the ordinary refresh in place.
+    return false;
+  }
+}
+
 function refreshOne(
   deps: Deps,
   queue: QueueView,
@@ -593,6 +629,12 @@ function refreshOne(
         );
       }
       return false;
+    }
+    if (queueWillRetest(deps, run, work, pull.head.sha)) {
+      deps.out(
+        `workflow-refresh: #${work.number} at ${pull.head.sha} not refreshed: approved and queue checks passed; the queue tests ${cause(work)}`,
+      );
+      return true;
     }
     const head = pull.head.sha;
     const merge = inspectDraftMerge(
@@ -705,32 +747,49 @@ function prequeueJob(
     head_sha: head,
     per_page: '20',
   });
-  const { workflow_runs: runs } = api<{
-    workflow_runs: {
-      id: number;
-      head_sha: string;
-      status: string | null;
-      created_at?: string;
-      run_started_at?: string;
-    }[];
-  }>(`actions/workflows/draft-checks.yml/runs?${query}`);
-  if (!Array.isArray(runs)) throw new Error('unreadable Draft checks runs');
-  const own = runs.filter((one) => one.head_sha === head);
-  if (own.some((one) => one.status !== 'completed')) return 'wait';
-  const recent = own
-    .filter(
-      (one) =>
-        Number.isSafeInteger(one.id) &&
-        Date.parse(one.run_started_at ?? one.created_at ?? '') >=
-          since - CLOCK_SLACK_MS,
-    )
-    .sort((a, b) => b.id - a.id)
-    .slice(0, 3);
-  for (const one of recent) {
-    const { jobs } = api<{ jobs: Job[] }>(
-      `actions/runs/${one.id}/jobs?per_page=100`,
-    );
+  // A rerun keeps its old id and creation date. A full page can hide a
+  // newer attempt even when its last creation predates the reopen.
+  const recent: { id: number; started: number }[] = [];
+  const seen = new Set<number>();
+  for (let page = 1; ; page++) {
+    query.set('page', String(page));
+    const { workflow_runs: runs, total_count: total } = api<{
+      total_count?: number;
+      workflow_runs: {
+        id: number;
+        head_sha: string;
+        status: string | null;
+        conclusion?: string | null;
+        created_at?: string;
+        run_started_at?: string;
+      }[];
+    }>(`actions/workflows/draft-checks.yml/runs?${query}`);
+    if (!Array.isArray(runs)) throw new Error('unreadable Draft checks runs');
+    for (const one of runs) {
+      if (seen.has(one.id) || !Number.isSafeInteger(one.id) || one.id <= 0)
+        return 'wait';
+      seen.add(one.id);
+      if (one.head_sha !== head) return 'wait';
+      if (one.status !== 'completed') return 'wait';
+      if (one.conclusion === 'skipped') continue;
+      const started = Date.parse(one.run_started_at ?? one.created_at ?? '');
+      if (!Number.isFinite(started)) return 'wait';
+      if (started >= since - CLOCK_SLACK_MS)
+        recent.push({ id: one.id, started });
+    }
+    if (total === seen.size || (total === undefined && runs.length < 20)) break;
+    if (runs.length !== 20 || page >= 50) return 'wait';
+  }
+  recent.sort((a, b) => b.started - a.started || b.id - a.id);
+  // A fourth candidate might have the job. Retry an inconclusive read.
+  for (const one of recent.slice(0, 3)) {
+    const { jobs, total_count: count } = api<{
+      jobs: Job[];
+      total_count?: number;
+    }>(`actions/runs/${one.id}/jobs?per_page=100`);
     if (!Array.isArray(jobs)) throw new Error('unreadable Draft checks jobs');
+    if (count !== undefined ? count !== jobs.length : jobs.length >= 100)
+      return 'wait';
     // A run whose every job skipped (the refresh's own close, an ignored
     // event) ran nothing: it is no run with the job.
     if (
@@ -742,14 +801,21 @@ function prequeueJob(
     )
       continue;
     const job = jobs.find((entry) => entry.name === PREQUEUE_JOB);
-    if (job && Number.isSafeInteger(job.id) && job.id > 0)
+    if (
+      job &&
+      (job.status !== 'completed' ||
+        !Number.isSafeInteger(job.id) ||
+        job.id <= 0)
+    )
+      return 'wait';
+    if (job)
       return {
         run: one.id,
         job,
         others: jobs.filter((entry) => entry !== job),
       };
   }
-  return null;
+  return recent.length > 3 ? 'wait' : null;
 }
 
 /**
@@ -853,6 +919,7 @@ function verifyPrequeue(
         (verify.pausedMs ?? 0) - (verify.rerun?.pausedMs ?? 0);
       if (!found && now - since - pausedSince < VERIFY_GRACE_MS) continue;
       const subject = `${PRODUCT.repo}#${number} at ${verify.head}`;
+      if (verify.escalated) continue;
       if (verify.rerun || !found) {
         const message = `ESCALATE: ${subject} has no successful ${PREQUEUE_JOB} after the workflow refresh, so Mergify keeps it waiting, ${
           verify.rerun?.failed
@@ -863,7 +930,10 @@ function verifyPrequeue(
         }, decide whether to rerun Draft checks (toggle the ${PRODUCT.labels.noTask} label) or push.`;
         if (deps.lead(message)) {
           say(`#${number} ${PREQUEUE_JOB} escalated to the lead`);
-          drop();
+          // Delivery ends the alert, but a missing job or refused rerun
+          // still leaves the previous green result visible on this head.
+          verify.escalated = true;
+          save();
         }
         continue;
       }

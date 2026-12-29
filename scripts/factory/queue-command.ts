@@ -18,7 +18,7 @@ import {
   type QueueGate,
 } from './queue-gate.ts';
 import { json, type Runner } from './runner.ts';
-import { refreshCloseInProgress } from './workflow-refresh-state.ts';
+import { refreshQueueHold } from './workflow-refresh-state.ts';
 
 export const isQueueCommand = (body: string) => {
   const verb = productQueueEngine().parseCommand?.(body);
@@ -285,11 +285,10 @@ export function submitQueueCommand(
     throw new Error('invalid pull request number or head');
   ensureRoot(paths);
   return withLock(join(paths.root, 'queue-commands.lock'), () => {
-    if (refreshCloseInProgress(paths.root, number)) {
+    const hold = refreshQueueHold(paths.root, number, head);
+    if (hold) {
       if (automatic) return null;
-      throw new Error(
-        `#${number} is being reopened to refresh Draft checks; wait for the refresh notice`,
-      );
+      throw new Error(hold);
     }
     const file = join(paths.root, 'queue-commands.json');
     const rows = existsSync(file) ? readRequests(file) : [];
@@ -398,6 +397,11 @@ export function queueCommand(
       deps.err(
         `#${number} is not an open, ready, unheld pull request into ${PRODUCT.base} or a release branch from this repository outside the queue.`,
       );
+      return 1;
+    }
+    const hold = refreshQueueHold(deps.paths.root, number, head);
+    if (hold) {
+      deps.err(hold);
       return 1;
     }
     // GitHub would close a Part-of issue when this head lands (issue 505).

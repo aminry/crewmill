@@ -1,3 +1,5 @@
+import { refreshWorkflows } from '../workflow-refresh.ts';
+import { writeRefreshState } from '../workflow-refresh-state.ts';
 import { existsSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
@@ -392,6 +394,68 @@ function fixture(draft = false) {
 }
 
 describe('automatic initial product queue requests', () => {
+  test('a manual pass after escalation clears the old green hold and queues on the next automatic pass', () => {
+    const { paths, world, pass, run } = fixture();
+    const base = 'b'.repeat(40);
+    const { number, head } = world.pull;
+    writeRefreshState(paths.root, {
+      base,
+      work: [],
+      closed: {},
+      verify: {
+        [number]: { head: head.sha, at: Date.parse(at), escalated: true },
+      },
+    });
+    expect(pass()).toBe(true);
+    expect(world.writes).toEqual([]);
+    const retry = new Date(Date.parse(at) + 20 * 60_000);
+    expect(
+      refreshWorkflows({
+        root: paths.root,
+        checkout: paths.root,
+        base,
+        now: () => retry,
+        notify: () => true,
+        lead: () => true,
+        out: () => {},
+        run: (cmd, args, options) => {
+          const endpoint = args[1]!;
+          if (endpoint === repo + '/pulls/' + number) return ok(world.pull);
+          if (
+            endpoint.startsWith(
+              repo + '/actions/workflows/draft-checks.yml/runs?',
+            )
+          )
+            return ok({
+              total_count: 1,
+              workflow_runs: [
+                {
+                  id: 50,
+                  head_sha: head.sha,
+                  status: 'completed',
+                  run_started_at: retry.toISOString(),
+                },
+              ],
+            });
+          if (endpoint === repo + '/actions/runs/50/jobs?per_page=100')
+            return ok({
+              jobs: [
+                {
+                  id: 501,
+                  name: 'Pre-queue checks',
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+              ],
+            });
+          return run(cmd, args, options);
+        },
+      }),
+    ).toBe(true);
+    expect(pass()).toBe(true);
+    expect(world.writes).toEqual(['@mergifyio queue']);
+  });
+
   test('a head GitHub would close a Part-of issue with is not queued, and its owner is told once', () => {
     const { world, pass, notice, out } = fixture();
     world.pull.body +=
