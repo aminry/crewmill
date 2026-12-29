@@ -1429,9 +1429,18 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
       { id: 60, status: 'in_progress', run_started_at: later(1) },
       { id: 59, status: 'in_progress', run_started_at: elapsed },
     ]);
-    f.runJobs.set(60, [job(60, 'Build', 'success')]);
+    f.runJobs.set(60, [
+      {
+        ...job(60, 'Build', 'success'),
+        steps: [{ name: 'Run actions/checkout@v4' }],
+      },
+    ]);
     f.staleJobs.add(60);
     expect(f.tick()).toBe(true);
+    expect(f.logLimits).toHaveLength(1);
+    expect(f.lines).toContainEqual(
+      expect.stringContaining('#1 waits for Draft checks run 59'),
+    );
     expect(f.writes).toHaveLength(2);
     expect(refreshQueueHold(f.root, 1, f.head)).toBeTruthy();
   });
