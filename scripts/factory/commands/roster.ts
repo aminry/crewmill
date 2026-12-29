@@ -1,3 +1,4 @@
+import { waitingLines } from '../pending-requests.ts';
 import process from 'node:process';
 import type { PaseoAgent } from '../roster.ts';
 import { commandPaths, type Command } from '../command-registry.ts';
@@ -37,6 +38,8 @@ export default {
           return typeof id === 'string' ? [[role, id]] : [];
         }),
       );
+      for (const line of waitingLines(paths.root, new Date()))
+        process.stdout.write(line + '\n');
       return roster(
         agents,
         {

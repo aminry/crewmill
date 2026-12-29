@@ -101,6 +101,10 @@ function makeStubRuntime(
   const calls: { method: string; args: unknown[] }[] = [];
   const runtime: AgentRuntime = {
     kind: 'paseo',
+    pendingRequests: () => [],
+    denyRequest() {
+      throw new RuntimeError('No pending request');
+    },
     list(scope?: ListScope) {
       calls.push({ method: 'list', args: [scope ?? {}] });
       return overrides.sessions ?? [];
@@ -178,6 +182,63 @@ function makeStubRuntime(
 }
 
 describe('Paseo argument lists match today’s CLI calls', () => {
+  test('an unreadable list is unknown and its raw content stays private', () => {
+    const runtime = createPaseoRuntime(() => ({
+      code: 1,
+      stdout: 'private body',
+      stderr: 'private details',
+    }));
+    expect(() => runtime.pendingRequests()).toThrow(RuntimeError);
+    try {
+      runtime.pendingRequests();
+    } catch (error) {
+      expect(JSON.stringify(error)).not.toContain('private');
+    }
+  });
+  test('a reply vanishing from one request must not deny a different request', () => {
+    const runtime = createPaseoRuntime((_, args) => {
+      expect(args[2]).toBe('agent-id');
+      expect(args[3]).toBe('ask-1');
+      return {
+        code: 1,
+        stdout: '',
+        stderr: JSON.stringify({ error: { code: 'PERMISSION_NOT_FOUND' } }),
+      };
+    });
+    expect(() =>
+      runtime.denyRequest('agent-id', 'ask-1', 'Lead notified'),
+    ).not.toThrow();
+  });
+
+  test('a manual response before the read leaves nothing to do, and a race with denial is harmless', () => {
+    const calls: string[][] = [];
+    const runtime = createPaseoRuntime((_, args) => {
+      calls.push(args);
+      return args[1] === 'ls'
+        ? { code: 0, stdout: '[]', stderr: '' }
+        : {
+            code: 1,
+            stdout: '',
+            stderr: JSON.stringify({
+              error: { code: 'NO_PENDING_PERMISSIONS' },
+            }),
+          };
+    });
+    expect(runtime.pendingRequests()).toEqual([]);
+    expect(calls).toEqual([['permit', 'ls', '--json']]);
+    expect(() =>
+      runtime.denyRequest('agent-id', 'request-id', 'sent to lead'),
+    ).not.toThrow();
+    expect(calls[1]).toEqual([
+      'permit',
+      'deny',
+      'agent-id',
+      'request-id',
+      '--message',
+      'sent to lead',
+      '--json',
+    ]);
+  });
   test('arg builders produce the exact Paseo flags used before extraction', () => {
     expect(paseoListArgs()).toEqual(['ls', '--json', '--background']);
     expect(paseoListArgs({ global: true })).toEqual([

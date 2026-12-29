@@ -19,7 +19,8 @@ import { decisionsSinceTurn } from '../decision-context.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { PROJECT } from '../project.ts';
+import { REVIEW_ROLLOUT } from '../review-request.ts';
+import { PROJECT, PRODUCT_REPO } from '../project.ts';
 import { readLeadMessages } from '../lead-messages.ts';
 
 const ID = {
@@ -132,6 +133,7 @@ printf '%s\\n' "$1" >> "$FACTORY_HOME/paseo-calls"
 case "$1" in
   ls) printf '%s\\n' '${JSON.stringify([
     session(ID.lead, undefined),
+    session(ID.g5, ROLE_LABEL.qualityReviewer),
     session(ID.g6, 'security'),
     {
       ...session(ID.platform, 'platform', 'running'),
@@ -174,8 +176,49 @@ esac
         encoding: 'utf8',
       },
     );
-  return { invoke, calls, args };
+  return { invoke, calls, args, home };
 }
+
+test('a gate reply goes to the specific active review session outside the roster', () => {
+  const { invoke, args, home } = setupSendCli();
+  writeFileSync(join(home, REVIEW_ROLLOUT), '');
+  const review = {
+    id: ID.g6,
+    repo: PRODUCT_REPO,
+    number: 7,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: '1'.repeat(40),
+    requestedAt: '2026-12-26T03:50:00Z',
+    attempts: 1,
+    status: 'active',
+    agent: ID.g5,
+  };
+  const save = (row: typeof review) =>
+    writeFileSync(join(home, 'review-sessions.json'), JSON.stringify([row]));
+  save(review);
+  const answer = ['g5@' + ID.g5, 'Use the earlier option'];
+  const delivered = invoke('send', answer);
+  expect(delivered.status, delivered.stderr).toBe(0);
+  expect(readFileSync(args, 'utf8')).toContain(ID.g5);
+  expect(invoke('send', ['g5', 'A normal review request']).status).toBe(2);
+  save({ ...review, status: 'finished' });
+  expect(invoke('send', answer).status).toBe(1);
+});
+
+test('the lead can pin a reply to the original session, but a replacement never gets it', () => {
+  const { invoke, args } = setupSendCli();
+  const reply = ['platform@' + ID.platform, 'the first choice'];
+  expect(invoke('send', reply).status).toBe(0);
+  expect(readFileSync(args, 'utf8')).toContain(ID.platform);
+  expect(invoke('send', ['platform@' + ID.g6, 'wrong seat']).status).toBe(1);
+  expect(
+    invoke('send', reply, '0', {
+      PASEO_AGENT_ID: ID.g6,
+      FACTORY_AGENT_ROLE: 'g6',
+    }).status,
+  ).toBe(1);
+});
 
 test.each(['send', 'ops-notify'])(
   '%s resolves the product from outside any checkout',

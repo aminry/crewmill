@@ -631,6 +631,7 @@ function setup(options: Options = {}) {
             : []),
         ].join('\n'),
       );
+    if (args[0] === 'permit') return ok('[]');
     if (args[0] === 'project' && args[1] === 'ls')
       return ok(
         JSON.stringify([
@@ -11794,6 +11795,8 @@ console.log(JSON.stringify(prompts));`,
       [
         `You are a ${PRODUCT.name} builder in the platform slot: a fresh session the task runner started for one task.`,
         'Run `crewmill-task` and `paseo` commands outside the sandbox (use escalated execution when available).',
+        'Never open a question dialog. Use crewmill send lead with DECISION: or BLOCKED: and your question.',
+        "Do not repeat status checks of a run or a pull request in a loop, and do not use `gh run watch`: the factory sends the result. A single read of an issue, a comment, a review, a run's status or a job log is always fine. Asking for checks with the documented command, once per review round, is part of the work and not polling.",
         'Your task is issue #4100. Claim it first with `crewmill-task claim 4100`. If it says another session has already claimed the issue, end your session. For any other refusal, report the reason to the lead and wait. Do not claim another issue.',
         `Read AGENTS.md at the root of your checkout, then docs/agents/README.md. Read the issue next. For factory operations, see ${new URL('../../../docs/notes/README.md', import.meta.url).pathname}.`,
         'Keep /p/handover/platform.md current for this task at each milestone (push, review verdict, queue change): if you stop at a usage limit, a fresh session continues your task from it.',
@@ -11802,7 +11805,7 @@ console.log(JSON.stringify(prompts));`,
           'Open builder drafts with `crewmill-task pr-open <branch> --title <title>` (add `--repo factory` for a factory PR). ' +
           'Edit descriptions with `crewmill-task pr-edit <pr:N|factory-pr:N>`. Both read your description from $FACTORY_SCRATCH/pr-body-$PASEO_AGENT_ID.md outside the worktree. Both commands stamp the owner markers from your Paseo session.',
         "Before you ask for a final review, run `crewmill review '<owner/repo>#<pr>' --checklist`, check your diff against every item and record the result in the pull request body. Then ask once with `crewmill review '<owner/repo>#<pr>' --head <sha>`, which asks every gate the change needs, and wait for each of them to answer before you push a fix.",
-        'After pushing, wait for the factory notice with the check result for your current head, including while the PR is a draft. Do not poll GitHub or ask the lead for the result. Once your pull request is approved and green, take your own landing step as the rules say (mark a draft ready; queue it where its repository has a merge queue), then end your turn and wait for the message that comes to you (the landing, a queue failure, or why GitHub refused the merge): do not watch logs, poll GitHub or check the merge yourself.',
+        'After pushing, wait for the factory notice with the check result for your current head, including while the PR is a draft. Do not ask the lead for the result. Once your pull request is approved and green, take your own landing step as the rules say (mark a draft ready; queue it where its repository has a merge queue), then end your turn and wait for the message that comes to you (the landing, a queue failure, or why GitHub refused the merge).',
         'If the task ends waiting for an owner decision, post the question and options on issue #4100 and ask the desk to record the decision with `--link issue:4100` so the factory holds it. If your pull request lands and the remaining work belongs to the lead, post a `### Handoff to the lead` comment with a `Blocked reason:` line and ask the desk to accept it. For other handoffs, post the reason and add the blocked label. After the hold is recorded, run `crewmill-task release 4100`, and end. For one dependency, use `crewmill-task wait issue:123`, `pr:456`, or `factory-pr:456`. For multiple dependencies, put a line like "Depends on: #123, PR #456" in the current section of your handover or your last reply.',
         'Your session ends when the pull request for issue 4100 has landed, when the issue is closed, or when you hand it back with `crewmill-task release 4100`: then stop, and take no other task (never a second `crewmill-task next`). The task runner archives this session once it sees the landing (15 minutes after a factory landing, its revert window) and starts a fresh one for the next issue.',
       ].join('\n'),

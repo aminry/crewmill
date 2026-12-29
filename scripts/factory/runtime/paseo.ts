@@ -3,6 +3,7 @@
 // (a boundary test enforces it): today's reads and writes moved behind the
 // runtime interface without changing their flags or semantics, and the setup
 // probe that tells whether Paseo is installed and running.
+import { fileURLToPath } from 'node:url';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
@@ -904,6 +905,108 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
 
   return {
     kind: 'paseo',
+
+    pendingRequests() {
+      // Never attach dialog contents to errors or daemon diagnostics.
+      const args = ['permit', 'ls', '--json'];
+      const result = run('paseo', args);
+      if (result.code !== 0 || result.signal)
+        throw new RuntimeError('Permission list unavailable');
+      let rows: unknown;
+      try {
+        rows = JSON.parse(result.stdout);
+      } catch {
+        throw new RuntimeError('Invalid permission list', {
+          reason: 'invalid-json',
+        });
+      }
+      if (!Array.isArray(rows))
+        throw new RuntimeError('Invalid permission list', {
+          reason: 'invalid-shape',
+        });
+      return rows.map((row) => {
+        if (
+          !isRecord(row) ||
+          typeof row.agentId !== 'string' ||
+          !row.agentId ||
+          row.agentId.startsWith('-') ||
+          typeof row.id !== 'string' ||
+          !row.id ||
+          row.id.startsWith('-') ||
+          typeof row.name !== 'string' ||
+          typeof row.description !== 'string'
+        )
+          throw new RuntimeError('Invalid pending request', {
+            reason: 'invalid-shape',
+          });
+        return {
+          agentId: row.agentId,
+          id: row.id,
+          name: row.name,
+          description: row.description,
+        };
+      });
+    },
+
+    // The CLI only exposes a summary. Query the public client once for
+    // all matching sessions, without subscribing to the timeline.
+    requestDetails(requests) {
+      const ids = [...new Set(requests.map((row) => row.agentId))];
+      if (!ids.length) return;
+      const script = fileURLToPath(
+        new URL('./permission-details.ts', import.meta.url),
+      );
+      const result = run(
+        process.execPath,
+        ['--experimental-strip-types', script, ...ids],
+        { timeoutMs: 5000 },
+      );
+      if (result.code !== 0 || result.signal) return;
+      for (const line of result.stdout.trim().split('\n')) {
+        if (!line) continue;
+        const row: unknown = JSON.parse(line);
+        if (!isRecord(row) || !Array.isArray(row.requests)) continue;
+        for (const detail of row.requests) {
+          if (!isRecord(detail) || typeof detail.kind !== 'string') continue;
+          const request = requests.find(
+            (one) => one.agentId === row.agentId && one.id === detail.id,
+          );
+          if (request) {
+            request.kind = detail.kind;
+            request.input = detail.input ?? detail.detail;
+          }
+        }
+      }
+    },
+
+    denyRequest(agent, request, reason) {
+      if (
+        !agent ||
+        !request ||
+        agent.startsWith('-') ||
+        request.startsWith('-')
+      )
+        throw new RuntimeError('Invalid request identity');
+      const args = [
+        'permit',
+        'deny',
+        agent,
+        request,
+        '--message',
+        reason,
+        '--json',
+      ];
+      const result = run('paseo', args);
+      const code = paseoError(result)?.code;
+      if (
+        code === 'NO_PENDING_PERMISSIONS' ||
+        code === 'PERMISSION_NOT_FOUND' ||
+        code === 'AGENT_NOT_FOUND'
+      )
+        return;
+      if (result.code !== 0 || result.signal)
+        throw new RuntimeError('Paseo could not deny the pending request');
+    },
 
     list(scope: ListScope = {}): RuntimeSession[] {
       const options = runOptions(scope);

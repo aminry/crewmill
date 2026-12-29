@@ -21,6 +21,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
+import { waitingLines } from '../pending-requests.ts';
 import { describe, expect, test, vi } from 'vitest';
 import { emptyState, foldLines } from '../fold.ts';
 import { factoryPaths, sharedRoot, type Paths } from '../log.ts';
@@ -386,6 +387,7 @@ function setup(options: Options = {}) {
               ],
             ),
           );
+    if (args[0] === 'permit') return ok('[]');
     if (args[0] === 'ls') {
       // The global listing rides along with each plain one and answers the
       // same (session-listing.ts), so only the plain one is counted.
@@ -570,6 +572,228 @@ function nextPass(t: { deps: Deps; paths: Paths; out: string[] }) {
   t.out.length = 0;
   return recycle(t.deps, current(t.paths));
 }
+
+describe('pending dialogs', () => {
+  const ok = (stdout: string) => ({ code: 0, stdout, stderr: '' });
+  // Neutralized permit ls summaries and pendingPermissions from the public
+  // client on two scratch sessions, Paseo 0.22.4. Omit unrelated SDK metadata.
+  const options = [{ label: 'North' }, { label: 'South' }];
+  test.each([
+    {
+      name: 'request_user_input_async',
+      description: 'Question',
+      kind: 'question',
+      input: {
+        questions: [
+          {
+            id: '0',
+            header: 'Question 1',
+            question: 'Which folder?',
+            options,
+            isOther: true,
+          },
+        ],
+      },
+    },
+    {
+      name: 'AskUserQuestion',
+      description: 'North / South',
+      kind: 'question',
+      input: {
+        questions: [
+          {
+            question: 'Which folder?',
+            header: 'Folder',
+            options: [
+              { label: 'North', description: 'Use the North folder' },
+              { label: 'South', description: 'Use the South folder' },
+            ],
+            multiSelect: false,
+            allowOther: true,
+          },
+        ],
+      },
+    },
+    {
+      name: 'Bash',
+      description: '-',
+      kind: 'tool',
+      input: {
+        command: 'touch neutral-empty.txt',
+        description: 'Create empty file neutral-empty.txt in current folder',
+      },
+    },
+  ])(
+    'forwards $name once and only denies after delivery',
+    ({ name, description, kind, input }) => {
+      const t = setup({
+        others: [
+          { id: NEW, role: 'backend-a', team: 'elsewhere', status: 'running' },
+        ],
+      });
+      const run = t.deps.run;
+      const request = {
+        agentId: OLD,
+        agentShortId: OLD.slice(0, 7),
+        id: 'req-1',
+        name,
+        description,
+      };
+      let fail = true;
+      let gone = false;
+      let reads = 0;
+      const sent: string[] = [];
+      const denied: string[][] = [];
+      t.deps.run = (cmd, args, opts) => {
+        if (cmd === 'paseo' && args[0] === 'permit') {
+          if (args[1] === 'ls') {
+            reads++;
+            return ok(
+              JSON.stringify(
+                gone
+                  ? []
+                  : [
+                      request,
+                      { ...request, agentId: LEAD },
+                      { ...request, agentId: NEW },
+                    ],
+              ),
+            );
+          }
+          denied.push(args);
+          return {
+            code: 1,
+            stdout: '',
+            stderr: JSON.stringify({ error: { code: 'PERMISSION_NOT_FOUND' } }),
+          };
+        }
+        if (
+          cmd === process.execPath &&
+          args[1]?.endsWith('permission-details.ts')
+        ) {
+          expect(args.slice(2)).toEqual([OLD]);
+          return ok(
+            JSON.stringify({
+              agentId: OLD,
+              requests: [
+                {
+                  id: request.id,
+                  kind,
+                  input,
+                },
+              ],
+            }),
+          );
+        }
+        if (
+          cmd === 'paseo' &&
+          args[0] === 'send' &&
+          args[2]?.includes('DECISION:')
+        ) {
+          expect(args[1]).toBe(LEAD);
+          if (fail) return { code: 1, stdout: '', stderr: 'unavailable' };
+          sent.push(args[2]!);
+          return ok('');
+        }
+        return run(cmd, args, opts);
+      };
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(denied).toEqual([]);
+      expect(reads).toBe(1);
+      expect(
+        waitingLines(t.paths.root, new Date(Date.parse(NOW) + 120000)).join(
+          ' ',
+        ),
+      ).toContain('2m');
+      fail = false;
+      expect(nextPass(t)).toBe('idle');
+      expect(nextPass(t)).toBe('idle');
+      expect(sent).toHaveLength(1);
+      if (kind === 'question') {
+        expect(sent[0]).toContain('Which folder?');
+        expect(sent[0]).toContain('North');
+        expect(sent[0]).toContain('South');
+      } else {
+        expect(sent[0]).toContain('touch neutral-empty.txt');
+      }
+      expect(sent[0]).toContain(OLD);
+      expect(sent[0]).toContain('crewmill send reviewer@' + OLD);
+      expect(sent[0]).toContain(
+        kind === 'question' ? 'Question from' : 'Permission request from',
+      );
+      expect(reads).toBe(3);
+      expect(denied).toHaveLength(2);
+      expect(
+        readFileSync(join(t.paths.root, 'pending-requests.json'), 'utf8'),
+      ).not.toContain(name);
+      expect(denied[0]![5]).toContain('lead');
+      expect(denied[0]![5]).toContain('message');
+      expect(t.out.join(' ')).not.toContain('Could not close');
+      for (const args of denied)
+        expect(args.slice(0, 5)).toEqual([
+          'permit',
+          'deny',
+          OLD,
+          'req-1',
+          '--message',
+        ]);
+      expect(mutating(t.calls)).toEqual([]);
+      gone = true;
+      expect(nextPass(t)).toBe('done');
+      expect(waitingLines(t.paths.root, new Date(NOW))).toEqual([]);
+      expect(sent).toHaveLength(1);
+    },
+  );
+
+  test('missing details still send a bounded, quoted summary with the session and redact secrets', () => {
+    const t = setup({ role: 'backend-a', task: '781' });
+    const run = t.deps.run;
+    const notices: string[] = [];
+    const row = {
+      id: 'req-1',
+      agentId: OLD,
+      name: 'Example',
+      description: 'First line\nSecond line' + 'z'.repeat(5000),
+    };
+    t.deps.run = (cmd, args, opts) => {
+      if (
+        cmd === process.execPath &&
+        args[1]?.endsWith('permission-details.ts')
+      )
+        return { code: 1, stdout: '', stderr: 'offline' };
+      if (cmd === 'paseo' && args[0] === 'permit')
+        return ok(
+          JSON.stringify([
+            row,
+            { ...row, id: 'req-2', description: 'token=exampleexample' },
+          ]),
+        );
+      if (cmd === 'paseo' && args[0] === 'send') {
+        notices.push(args[2]!);
+        return ok('');
+      }
+      return run(cmd, args, opts);
+    };
+    recycle(t.deps, t.state);
+    expect(notices[0]).toContain('issue #781');
+    expect(notices[0]).toContain('Options missing');
+    expect(notices[0]).toContain('> First line\n> Second line');
+    expect(notices[0]!.length).toBeLessThan(4500);
+    expect(notices[1]).toContain('[redacted]');
+    expect(notices.join('')).not.toContain('exampleexample');
+  });
+
+  test('unreadable requests keep the seat occupied', () => {
+    const t = setup();
+    const run = t.deps.run;
+    t.deps.run = (cmd, args, opts) =>
+      cmd === 'paseo' && args[0] === 'permit'
+        ? ok('unreadable')
+        : run(cmd, args, opts);
+    expect(recycle(t.deps, t.state)).toBe('refused');
+    expect(mutating(t.calls)).toEqual([]);
+  });
+});
 
 describe('who is due', () => {
   test('an idle standing session with a fresh line: replaced, new first', () => {

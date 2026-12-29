@@ -9,6 +9,7 @@
 // Recycle owns the writes, messages and session lifecycle. What is
 // the project's (its slots, their labels, its rules, area notes and
 // desk, and the session limits) is read from project.ts, never named here.
+import { QUESTION_RULE, CHECK_RULE } from './brief-guidance.ts';
 import { readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { isBuilderRole, seatOf, type BuilderRole } from './builders.ts';
@@ -894,8 +895,8 @@ export function slotPrompt(options: SlotPrompt): string {
   const resources =
     "Work to the issue's completion criteria and take the time to finish properly. There is no token limit to plan around. The factory checks in after three hours with your elapsed time. After seven and a half hours of active work or 23 hours in all, save your work. At eight active hours or 24 hours in all, push first, then finish your handover within ten minutes.";
   const wait =
-    'After pushing, wait for the factory notice with the check result for your current head, including while the PR is a draft. Do not poll GitHub or ask the lead for the result. ' +
-    'Once your pull request is approved and green, take your own landing step as the rules say (mark a draft ready; queue it where its repository has a merge queue), then end your turn and wait for the message that comes to you (the landing, a queue failure, or why GitHub refused the merge): do not watch logs, poll GitHub or check the merge yourself.';
+    'After pushing, wait for the factory notice with the check result for your current head, including while the PR is a draft. Do not ask the lead for the result. ' +
+    'Once your pull request is approved and green, take your own landing step as the rules say (mark a draft ready; queue it where its repository has a merge queue), then end your turn and wait for the message that comes to you (the landing, a queue failure, or why GitHub refused the merge).';
   const shell =
     options.runtime === 'standalone'
       ? 'Run `crewmill-task` and `crewmill` commands outside the sandbox (use escalated execution when available).'
@@ -929,6 +930,8 @@ export function slotPrompt(options: SlotPrompt): string {
       ...second,
       ...(options.first ?? []),
       shell,
+      QUESTION_RULE,
+      CHECK_RULE,
       options.recovery && unowned
         ? `Your task is issue #${issue}, and its open pull request is ${unowned.name}: continue it. First run \`crewmill-task adopt ${unowned.ref}\`, which moves the pull request's owner marker and the issue's claim to you. It is refused until the roster names you: if that is the reason, wait a minute and run it again. If another session holds the claim, end your session. For any other refusal, report the reason to the lead and wait. Do not claim another issue. Read the pull request's branch, reviews and checks, base your work on its branch and push to it.`
         : `Your task is issue #${issue}. Claim it first with \`crewmill-task claim ${issue}\`. If it says another session has already claimed the issue, end your session. For any other refusal, report the reason to the lead and wait. Do not claim another issue.`,
@@ -975,6 +978,8 @@ export function slotPrompt(options: SlotPrompt): string {
     ...second,
     ...(options.first ?? []),
     shell,
+    QUESTION_RULE,
+    CHECK_RULE,
     ...(options.recovery ? [recoveryMessage(options.recovery)] : []),
     predecessor === 'hard-stop' && issue && adopt
       ? `Your task is issue #${issue}, and its open pull request is ${adopt.name}: continue it. First run \`crewmill-task adopt ${adopt.ref}\`, which moves the pull request's owner marker and the issue's claim to you, so review verdicts, queue failures and the landing notice reach you. It is refused until the roster names you: if that is the reason, wait a minute and run it again; for any other refusal, report the reason to the lead and wait. Do not run \`crewmill-task next\`.`

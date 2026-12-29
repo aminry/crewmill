@@ -118,6 +118,8 @@ import {
 } from '../review-runner.ts';
 import { sendBehavior } from '../send.ts';
 import { buildRoster } from '../roster.ts';
+import { forwardRequests } from '../pending-requests.ts';
+import { createPaseoRuntime } from '../runtime/paseo.ts';
 import { current, record } from '../state.ts';
 import type { CheckRequestSettings } from '../project-types.ts';
 import type { RunResult, Runner } from '../runner.ts';
@@ -252,6 +254,7 @@ function fixture() {
       | undefined,
     summary: '',
     broken: new Set<number>(),
+    pendingAgent: '',
     listingDown: false,
     inspectedAs: undefined as string | undefined,
     inspectDown: false,
@@ -487,6 +490,19 @@ function fixture() {
       }
     }
     if (cmd === 'paseo') {
+      if (args[0] === 'permit')
+        return okay(
+          controls.pendingAgent
+            ? [
+                {
+                  id: 'req-1',
+                  agentId: controls.pendingAgent,
+                  name: 'Bash',
+                  description: '-',
+                },
+              ]
+            : [],
+        );
       if (args[0] === 'ls') {
         if (controls.listingDown)
           return { code: 1, stdout: '', stderr: 'daemon not running' };
@@ -910,6 +926,9 @@ test('a product review request binds the evidence, verdict and workspace to one 
   const prompt = f.launches[0]!.at(-1)!;
   expect(prompt).toContain(HEAD);
   expect(prompt).toContain('Submit one verdict');
+  expect(prompt).toContain('Never open a question dialog.');
+  expect(prompt).toContain('A single read of an issue, a comment, a review');
+  expect(prompt).toContain('once per review round');
   expect(prompt).toContain('Verify the exact head');
   expect(prompt).toContain('Factory CI result');
   expect(prompt).toContain('Add a check for the workspace');
@@ -2677,6 +2696,57 @@ test('a base conflict leaves a running review on its head', () => {
     { status: 'active', head: HEAD },
   ]);
   expect(session(f, 'g5')).toBe(id);
+});
+
+test('a pending permission holds the review slot across the idle deadline', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  const pass = lostSessionPass(f);
+  pass();
+  const agent = f.agents[0]!;
+  agent.status = 'idle';
+  f.controls.pendingAgent = agent.id;
+  const desk = '11111111-1111-4111-8111-111111111111';
+  const runtime = createPaseoRuntime((cmd, args, opts) => {
+    if (cmd === process.execPath)
+      return { code: 1, stdout: '', stderr: 'offline' };
+    if (args[0] === 'permit' && args[1] === 'deny')
+      return { code: 0, stdout: '[]', stderr: '' };
+    return f.run(cmd, args, opts);
+  });
+  forwardRequests(
+    f.paths,
+    runtime,
+    f.run,
+    { lead: desk },
+    current(f.paths),
+    [
+      ...f.agents,
+      {
+        id: desk,
+        status: 'idle',
+        labels: { team: TASK_PROJECT.team, role: 'lead' },
+      },
+    ],
+    runtime.pendingRequests(),
+    f.now(),
+    () => {},
+  );
+  expect(f.sends.at(-1)?.[1]).toBe(desk);
+  expect(f.sends.at(-1)?.[2]).toContain(PRODUCT_REPO + '#42');
+  f.advance(20);
+  pass();
+  f.advance(20);
+  pass();
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'active',
+    agent: agent.id,
+  });
+  expect(readReviews(f.paths)[0]?.settledAt).toBeUndefined();
+  expect(f.archived).toEqual([]);
+  f.controls.pendingAgent = '';
+  pass();
+  expect(readReviews(f.paths)[0]?.settledAt).toBeDefined();
 });
 
 test('a session the runtime answers for again keeps its review', () => {
