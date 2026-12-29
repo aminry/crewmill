@@ -28,8 +28,7 @@ The file holds only what the code cannot tell you; each rule says why, so use ju
 - Keep every factory request and all Crewmill text generic: pull request titles and bodies, commit messages, issues, comments and verdicts describe a capability any project could use.
   The factory's repository is public, so a project's names, numbers, run ids and incidents stay in that project's own issues, which you may link only from the project's side; CI and the factory's own posts refuse a project name (`scripts/ci/project-names-policy.json`).
   Reword a project-specific request as a generic one, or push back until it is one.
-- Share the GitHub API: one account's 5,000 requests per hour serve every session, so read a run at most once every 150 seconds.
-  A single read of an issue, a comment, a review, a run's status or a job log is always fine.
+- A single read of an issue, a comment, a review, a run's status or a job log is always fine, with a limit of one read of a run per 150 seconds because every session shares one account's 5,000 requests per hour.
   Asking for checks with the documented command, once per review round, is part of the work and not polling.
 
 ## Check a change
@@ -65,8 +64,7 @@ node scripts/ci/check-private-details.ts HEAD
 - The proof plan gets no review of its own, and the active policy's `maxRounds` sets how many consecutive `CHANGES` rounds a gate gets on one pull request (when absent, one-review mode gives G5 one re-review); past that limit, send the lead a `DECISION:` for a further round (`crewmill review` refuses it without `--extra-round`).
 - Once the head is approved and `Factory CI result` passed on it, mark the pull request ready; that is your whole landing step.
   The factory merge job then admits it to Mergify's merge queue, which tests it on top of `main` and lands it (or, with the queue switched off, squash-merges it itself), so a moving `main` needs no merge from you.
-  Then end your turn and wait for the message: queued, landed, or why it left the queue or was refused.
-  Do not repeat status checks of a run or a pull request in a loop, and do not use `gh run watch`: the factory sends the result.
+  End your turn and wait for the factory's message (queued, landed, or why it left the queue or was refused) without repeating status checks of a run or a pull request in a loop or using `gh run watch`.
 - While a pull request is queued, do not push to it or edit its description, since either takes it out of the queue; put later links in an issue comment.
   After a dequeue, push a fix, or for a conflict or a failure filed as flaky merge `main` and push, and the job admits the new head once it is green and approved.
 - The `hold` label stops a merge; only the lead adds or lifts it.

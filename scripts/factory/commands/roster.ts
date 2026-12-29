@@ -1,4 +1,3 @@
-import { waitingLines } from '../pending-requests.ts';
 import process from 'node:process';
 import type { PaseoAgent } from '../roster.ts';
 import { commandPaths, type Command } from '../command-registry.ts';
@@ -9,6 +8,7 @@ export default {
     'crewmill roster [--write]         show the private roster and stop intent; --write refreshes the generated table',
   ],
   async run(rest) {
+    const { waitingLines } = await import('../pending-requests.ts');
     const { rosterRole } = await import('../collectors/roster.ts');
     const { withLock } = await import('../lock.ts');
     const { sharedRoot } = await import('../log.ts');
