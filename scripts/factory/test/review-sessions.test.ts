@@ -215,7 +215,13 @@ function fixture() {
     /** The project's check request; the example project's (none) when unset. */
     automatic: false,
     moreChecks: false,
+    nextChecks: [] as object[],
+    changedHead: false,
+    timeout: false,
     liveSuites: [] as object[] | null,
+    malformedNext: undefined as object | undefined,
+    apiError: '',
+    budgets: [] as number[],
     malformedPage: undefined as object | undefined,
     liveHead: HEAD,
     liveChecks: [] as object[],
@@ -288,6 +294,8 @@ function fixture() {
   };
   const run: Runner = (cmd, args, options) => {
     if (cmd === 'gh') {
+      if (args[1] === 'rate_limit' || args[1] === 'graphql')
+        controls.budgets.push(options?.timeoutMs ?? 0);
       if (args[1] === 'rate_limit')
         return okay({
           resources: {
@@ -296,24 +304,51 @@ function fixture() {
         });
       if (args[1] === 'graphql') {
         controls.liveReads++;
-        expect(args.some((arg) => arg.includes('requestSuites'))).toBe(true);
+        if (controls.apiError === 'http')
+          return { code: 1, stdout: '', stderr: 'HTTP 429 private' };
+        if (controls.apiError === 'graphql')
+          return okay({
+            data: { padding: 'x'.repeat(600) },
+            errors: [{ type: 'RATE_LIMITED' }],
+          });
+        const next = args.some((arg) => arg.startsWith('cursor='));
+        if (!next)
+          expect(args.some((arg) => arg.includes('requestSuites'))).toBe(true);
+        if (controls.timeout)
+          return { code: 1, signal: 'SIGTERM', stdout: '', stderr: 'private' };
         if (!controls.liveChecks.length)
           return { code: 1, stdout: '', stderr: 'offline' };
         const commit = {
-          oid: controls.liveHead,
+          oid:
+            next && controls.changedHead ? 'b'.repeat(40) : controls.liveHead,
           requestSuites: {
             nodes: controls.liveSuites,
             pageInfo: { hasPreviousPage: false },
           },
           statusCheckRollup: {
-            contexts: controls.malformedPage ?? {
-              nodes: controls.liveChecks,
-              pageInfo: { hasNextPage: controls.moreChecks },
+            contexts: (next
+              ? controls.malformedNext
+              : controls.malformedPage) ?? {
+              nodes: next ? controls.nextChecks : controls.liveChecks,
+              pageInfo: {
+                hasNextPage:
+                  controls.moreChecks ||
+                  (!next && controls.nextChecks.length > 0),
+                endCursor: controls.nextChecks.length
+                  ? String(controls.liveReads)
+                  : null,
+              },
             },
           },
         };
         return okay({
-          data: { repository: { p4130: { commits: { nodes: [{ commit }] } } } },
+          data: {
+            repository: {
+              [next ? 'pullRequest' : 'p4130']: {
+                commits: { nodes: [{ commit }] },
+              },
+            },
+          },
         });
       }
       const path = args.find((arg) => arg.startsWith('repos/')) ?? '';
@@ -6813,6 +6848,7 @@ test('a manual review refreshes stale checks once for all gates on the exact hea
   c.automatic = false;
   c.rateLow = true;
   expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('API limit reached');
   expect(f.warnings.at(-1)).toContain('collected at');
   expect(c.liveReads).toBe(0);
   c.rateLow = false;
@@ -7802,4 +7838,128 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     expect(s.runtime.list()).toHaveLength(2);
     expect(f.launches).toEqual([]);
   });
+});
+
+test.each([
+  'first',
+  'last',
+  'failure',
+  'changed',
+  'limit',
+  'timeout',
+  'offline',
+])('live review pages %s', (scenario) => {
+  const { f, c, ask } = reviewWithChecks();
+  const cancelled = {
+    name: 'Heavy suite',
+    databaseId: 1,
+    conclusion: 'CANCELLED',
+  };
+  const success = { ...passedJobs[0], databaseId: 2 };
+  c.liveChecks = [
+    ...Array.from({ length: 98 }, (_, i) => ({
+      name: 'other' + i,
+      conclusion: 'SUCCESS',
+    })),
+    passedJobs[1],
+    scenario === 'first' ? cancelled : success,
+  ];
+  c.nextChecks = [
+    scenario === 'failure'
+      ? { ...success, databaseId: 3, conclusion: 'FAILURE' }
+      : scenario === 'first'
+        ? success
+        : cancelled,
+    passedJobs[1],
+  ];
+  c.changedHead = scenario === 'changed';
+  c.moreChecks = scenario === 'limit';
+  c.timeout = scenario === 'timeout';
+  if (scenario === 'offline') c.liveChecks = [];
+  if (scenario === 'first' || scenario === 'last') {
+    expect(ask()).toBe(0);
+    expect(c.liveReads).toBe(2);
+    return;
+  }
+  expect(ask()).toBe(1);
+  const warning = f.warnings.at(-1);
+  expect(warning).toContain(
+    {
+      failure: 'Heavy suite: failure',
+      changed: 'head changed',
+      limit: '300 results',
+      timeout: 'timed out',
+      offline: 'request failed',
+    }[scenario],
+  );
+  if (scenario !== 'failure') expect(warning).toContain('collected at');
+  expect(warning).not.toContain('private');
+  expect(warning).not.toContain('offline');
+  expect(readReviews(f.paths)).toEqual([]);
+  if (scenario === 'limit') expect(c.liveReads).toBe(3);
+});
+
+test.each([
+  { nodes: [null], pageInfo: { hasNextPage: false } },
+  { nodes: {}, pageInfo: { hasNextPage: false } },
+  { nodes: [], pageInfo: { hasNextPage: 'false' } },
+])('rejects malformed second page %j', (page) => {
+  const { f, c, ask } = reviewWithChecks();
+  c.liveChecks = passedJobs;
+  c.nextChecks = passedJobs;
+  c.malformedNext = page;
+  expect(ask()).toBe(1);
+  expect(c.liveReads).toBe(2);
+  expect(f.warnings.at(-1)).toContain('request failed');
+  expect(f.warnings.at(-1)).toContain('collected at');
+  expect(readReviews(f.paths)).toEqual([]);
+});
+
+test.each([true, false])('moved head blocks lead on first page %s', (first) => {
+  const { f, c, ask } = reviewWithChecks();
+  c.lead = true;
+  c.liveChecks = passedJobs;
+  c.nextChecks = passedJobs;
+  if (first) c.liveHead = 'b'.repeat(40);
+  else c.changedHead = true;
+  expect(ask()).toBe(1);
+  expect(c.liveReads).toBe(first ? 1 : 2);
+  expect(f.warnings.at(-1)).toContain('head has moved');
+  expect(readReviews(f.paths)).toEqual([]);
+});
+
+test.each(['http', 'graphql'])('reports API limit for %s', (kind) => {
+  const { f, c, ask } = reviewWithChecks();
+  c.apiError = kind;
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('API limit reached');
+  expect(f.warnings.at(-1)).toContain('collected at');
+});
+
+test('quota and pages share a deadline', () => {
+  const { f, c, ask } = reviewWithChecks();
+  c.liveChecks = passedJobs;
+  c.nextChecks = passedJobs;
+  let tick = 0;
+  const clock = vi
+    .spyOn(performance, 'now')
+    .mockImplementation(() => tick++ * 1250);
+  try {
+    expect(ask()).toBe(1);
+    expect(c.budgets).toEqual([4750, 2250]);
+    expect(f.warnings.at(-1)).toContain('timed out');
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('missing first head stops before the cursor', () => {
+  const { f, c, ask } = reviewWithChecks();
+  c.liveHead = '';
+  c.liveChecks = passedJobs;
+  c.nextChecks = passedJobs;
+  expect(ask()).toBe(1);
+  expect(c.liveReads).toBe(1);
+  expect(f.warnings.at(-1)).toContain('request failed');
+  expect(readReviews(f.paths)).toEqual([]);
 });
