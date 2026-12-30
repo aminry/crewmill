@@ -23,19 +23,31 @@ import {
   passkeyFieldProblem,
   randomNonce,
   verifyPasskeyAssertion,
+  type AnswerBatch,
   type AskChallengePayload,
   type LoadedOwnerKeys,
   type PasskeyField,
   type WebAuthnAssertion,
 } from '../../passkey.ts';
-import { type AskOption, stamp, textProblem } from '../../schema.ts';
-import { current, record, writeSnapshot } from '../../state.ts';
+import {
+  type AskOption,
+  stamp,
+  textProblem,
+  requiresVerifiedAnswer,
+} from '../../schema.ts';
+import {
+  current,
+  record,
+  writeSnapshot,
+  ownerProjectFor,
+} from '../../state.ts';
 
 export const CHALLENGE_TTL_MS = 2 * 60_000;
 export const MAX_CHALLENGES = 20;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 export interface AnswersOptions {
+  project?: string;
   currentGoal?: (slug: string, question: string) => boolean;
   paths: Paths;
   /** Configured tailnet HTTPS origin, e.g. `https://mac.example.ts.net:8445`. */
@@ -62,6 +74,8 @@ export interface ApiResult {
 }
 
 export interface AnswerRoutes {
+  prepare?(body: unknown): ApiResult | Promise<ApiResult>;
+  commit?(body: unknown): ApiResult | Promise<ApiResult>;
   origin: string;
   issueChallenge(body: unknown): ApiResult | Promise<ApiResult>;
   submitAnswer(body: unknown): ApiResult | Promise<ApiResult>;
@@ -92,6 +106,7 @@ export function refusalLogger(
 }
 
 interface PendingChallenge {
+  batch?: AnswerBatch;
   payload: AskChallengePayload;
   expiresAtMs: number;
 }
@@ -100,6 +115,7 @@ export class Answers implements AnswerRoutes {
   readonly origin: string;
   readonly rpId: string;
   private readonly paths: Paths;
+  private readonly project: string;
   private readonly loadKeys: () => LoadedOwnerKeys;
   private readonly notifyResolved?: AnswersOptions['notifyResolved'];
   private readonly logSink: (line: string) => void;
@@ -120,6 +136,7 @@ export class Answers implements AnswerRoutes {
     this.origin = parsed.origin;
     this.rpId = parsed.hostname;
     this.paths = options.paths;
+    this.project = options.project ?? ownerProjectFor(options.paths);
     this.loadKeys = options.loadKeys ?? (() => loadOwnerKeysFromGit());
     this.notifyResolved = options.notifyResolved;
     this.logSink = options.logRefusal ?? ((line) => console.error(line));
@@ -138,8 +155,14 @@ export class Answers implements AnswerRoutes {
     return this.challenges.size;
   }
 
-  /** POST /api/ask/challenge: build a one-use challenge strictly from the fold state. */
-  issueChallenge(raw: unknown): ApiResult {
+  prepare(raw: unknown) {
+    return this.buildChallenge(raw, true);
+  }
+
+  issueChallenge(raw: unknown) {
+    return this.buildChallenge(raw, false);
+  }
+  private buildChallenge(raw: unknown, preparing: boolean): ApiResult {
     const fail = (status: number, reason: string): ApiResult => {
       this.recordRefusal('/api/ask/challenge', status, reason);
       return { status, body: { error: reason } };
@@ -148,6 +171,8 @@ export class Answers implements AnswerRoutes {
       return fail(400, 'Expected a JSON object.');
     const body = raw as Record<string, unknown>;
     const ask = typeof body.ask === 'string' ? body.ask.trim() : '';
+    if (preparing && requiresVerifiedAnswer(ask, undefined))
+      return fail(403, 'Confirm this design separately.');
     if (!SLUG.test(ask)) return fail(400, 'Invalid ask slug.');
     if (typeof body.answer !== 'string' || !body.answer.trim())
       return fail(400, 'Answer is required.');
@@ -179,6 +204,7 @@ export class Answers implements AnswerRoutes {
     const state = current(this.paths, {
       ownerRegistry: loaded,
       ownerOrigin: this.origin,
+      ownerProject: this.project,
     });
     const subject = state.subjects[`ask:${ask}`];
     if (!subject || subject.state !== 'open')
@@ -238,6 +264,15 @@ export class Answers implements AnswerRoutes {
       issue: decisionIssue(subject) ?? undefined,
     });
 
+    if (preparing)
+      return {
+        status: 200,
+        body: {
+          payload,
+          allowCredentials: loaded.keys.map((key) => key.credential_id),
+        },
+      };
+
     // Drop expired challenges first, then cap at maxChallenges (oldest dropped, G6 B).
     for (const [key, item] of this.challenges) {
       if (item.expiresAtMs <= nowMs) this.challenges.delete(key);
@@ -262,8 +297,47 @@ export class Answers implements AnswerRoutes {
     };
   }
 
-  /** POST /api/ask/answer: verify assertion against live fold state under lock and record resolve. */
-  submitAnswer(raw: unknown): ApiResult {
+  // Only the installation coordinator may supply a consumed batch challenge.
+  commit(raw: unknown): ApiResult {
+    const { batch, index, assertion } = raw as {
+      batch: AnswerBatch;
+      index: number;
+      assertion: unknown;
+    };
+    if (
+      !batch ||
+      batch.v !== 3 ||
+      !Array.isArray(batch.items) ||
+      !Number.isSafeInteger(index) ||
+      !batch.items[index]
+    )
+      return {
+        status: 400,
+        body: { error: 'Invalid answer list or position.' },
+      };
+    const { project, ...payload } = batch.items[index]!;
+    if (requiresVerifiedAnswer(payload.ask, undefined))
+      return {
+        status: 403,
+        body: { error: 'Confirm this design separately.' },
+      };
+    if (
+      batch.origin !== this.origin ||
+      project !== this.project ||
+      payload.repository !== PRODUCT_REPO.toLowerCase()
+    )
+      return { status: 403, body: { error: 'Wrong project or repository.' } };
+    return this.resolve(
+      { ...payload, assertion },
+      { payload, batch, expiresAtMs: Date.parse(batch.expires_at) },
+    );
+  }
+
+  submitAnswer(raw: unknown) {
+    return this.resolve(raw);
+  }
+
+  private resolve(raw: unknown, consumed?: PendingChallenge): ApiResult {
     const fail = (status: number, reason: string): ApiResult => {
       this.recordRefusal('/api/ask/answer', status, reason);
       return { status, body: { error: reason } };
@@ -292,11 +366,13 @@ export class Answers implements AnswerRoutes {
     )
       return fail(400, 'Passkey assertion is required.');
 
-    const pending = this.challenges.get(nonce);
+    const pending = consumed ?? this.challenges.get(nonce);
     if (!pending) return fail(400, 'Challenge is unknown or already used.');
     // One-use: remove immediately before any check so replay always fails.
     this.challenges.delete(nonce);
 
+    if (pending.batch && requiresVerifiedAnswer(ask, undefined))
+      return fail(403, 'Confirm this design separately.');
     const nowMs = this.now();
     if (nowMs > pending.expiresAtMs) return fail(410, 'Challenge expired.');
 
@@ -324,6 +400,7 @@ export class Answers implements AnswerRoutes {
     };
     const passkey: PasskeyField = {
       ...assertion,
+      ...(pending.batch ? { batch: pending.batch } : {}),
       repository: pending.payload.repository,
       origin: this.origin,
       nonce,
@@ -345,11 +422,12 @@ export class Answers implements AnswerRoutes {
     // the log lock, then bind the answer to the still-open instance inside it.
     if (/^goal-\d+-[a-f0-9]{12}$/.test(ask)) {
       const verified = verifyPasskeyAssertion(
-        assertion,
+        passkey,
         pending.payload,
         loaded.keys,
         {
           expectedOrigin: this.origin,
+          expectedProject: this.project,
           expectedRpId: this.rpId,
         },
       );
@@ -377,6 +455,13 @@ export class Answers implements AnswerRoutes {
         if (subject.fields.for !== 'owner') {
           refusalStatus = 403;
           return { refuse: 'This ask is not addressed to the owner.' };
+        }
+        if (
+          pending.batch &&
+          requiresVerifiedAnswer(ask, subject.fields.approval)
+        ) {
+          refusalStatus = 403;
+          return { refuse: 'This answer requires separate confirmation.' };
         }
         if (subject.fields.approval !== undefined) {
           refusalStatus = 403;
@@ -421,12 +506,17 @@ export class Answers implements AnswerRoutes {
           refusalStatus = 409;
           return { refuse: 'Ask changed after the challenge was issued.' };
         }
+        if (pending.batch && this.now() >= pending.expiresAtMs) {
+          refusalStatus = 410;
+          return { refuse: 'Challenge expired.' };
+        }
         const checked = verifyPasskeyAssertion(
-          assertion,
+          passkey,
           livePayload,
           loaded.keys,
           {
             expectedOrigin: this.origin,
+            expectedProject: this.project,
             expectedRpId: this.rpId,
           },
         );
@@ -449,9 +539,10 @@ export class Answers implements AnswerRoutes {
         };
       },
       {
-        now: () => new Date(nowMs),
+        now: () => new Date(pending.batch ? this.now() : nowMs),
         ownerRegistry: loaded,
         ownerOrigin: this.origin,
+        ownerProject: this.project,
       },
     );
 
@@ -461,6 +552,7 @@ export class Answers implements AnswerRoutes {
       writeSnapshot(this.paths, new Date(nowMs), {
         ownerRegistry: loaded,
         ownerOrigin: this.origin,
+        ownerProject: this.project,
       });
     } catch {
       // Event is already durably written to events.jsonl; collector will refresh snapshot.

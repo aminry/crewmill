@@ -2,6 +2,7 @@
 // committed owner-keys.json (G6 High 2 & Condition C).
 // Lists every registered owner passkey fingerprint so changes are visible, and
 // surfaces any malformed line or unverified owner resolve in events.jsonl.
+import { ownerProjectFor } from './state.ts';
 import { openRepositoryPage, allItems } from './task-store/github.ts';
 import { PRODUCT_REPO } from './project.ts';
 import type { Runner } from './runner.ts';
@@ -99,6 +100,7 @@ export function runDoctor(options: DoctorOptions): DoctorReport {
       {
         ownerKeys: loaded.keys,
         ownerOrigin: options.ownerOrigin,
+        ownerProject: ownerProjectFor(options.paths),
         ownerRevocations: history.ownerRevocations,
         allowLegacyOwnerProof: allowsLegacyOwnerProof(options.paths),
         onProblem: (_kind, entry, raw) => {

@@ -19,7 +19,12 @@ import { FACTORY_PATHS } from '../../project.ts';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DEFAULT_TIME_ZONE } from './format.ts';
-import { parseHttpsOrigin } from '../../passkey.ts';
+import {
+  settingsOrigin,
+  port,
+  configuredDashboardUrl,
+} from '../../dashboard-address.ts';
+export { DEFAULT_TAILNET_HTTPS_PORT } from '../../dashboard-address.ts';
 
 export interface DashboardConfig {
   dataDir: string;
@@ -42,17 +47,6 @@ export interface DashboardConfig {
 
 export { DEFAULT_PORT };
 export const DEFAULT_TAILNET_PORT = 8791;
-export const DEFAULT_TAILNET_HTTPS_PORT = 8445;
-
-function port(value: unknown, fallback: number, name: string) {
-  if (value === undefined) return fallback;
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 1 || n > 65535)
-    throw new Error(
-      `${name} must be a port number, not ${JSON.stringify(value)}`,
-    );
-  return n;
-}
 
 function timeZone(value: unknown) {
   if (value === undefined) return DEFAULT_TIME_ZONE;
@@ -72,37 +66,8 @@ export function loadConfig(
   const configPath =
     env.FACTORY_DASHBOARD_CONFIG ?? join(home, FACTORY_PATHS.dashboardConfig);
   const file = readSettings(configPath);
-  const text = (value: unknown) =>
-    typeof value === 'string' && value.trim() ? value.trim() : undefined;
-  const tailnetHost = text(file.tailnet_host);
-  const tailnetHttpsPort = port(
-    file.tailnet_https_port,
-    DEFAULT_TAILNET_HTTPS_PORT,
-    'tailnet_https_port',
-  );
-  const explicitOrigin = text(file.tailnet_origin);
-  let tailnetOrigin: string | undefined;
-  if (explicitOrigin) {
-    const parsed = parseHttpsOrigin(explicitOrigin);
-    if (!parsed)
-      throw new Error(
-        `tailnet_origin must be an https origin without path, not ${JSON.stringify(explicitOrigin)}`,
-      );
-    if (tailnetHost && parsed.hostname !== tailnetHost.toLowerCase())
-      throw new Error('tailnet_origin host must match tailnet_host');
-    tailnetOrigin = parsed.origin;
-  } else if (tailnetHost) {
-    const derived =
-      tailnetHttpsPort === 443
-        ? `https://${tailnetHost.toLowerCase()}`
-        : `https://${tailnetHost.toLowerCase()}:${tailnetHttpsPort}`;
-    const parsed = parseHttpsOrigin(derived);
-    if (!parsed)
-      throw new Error(
-        `tailnet_host ${JSON.stringify(tailnetHost)} is not a valid hostname`,
-      );
-    tailnetOrigin = parsed.origin;
-  }
+  const { ownerLogin, tailnetHost, tailnetOrigin, tailnetHttpsPort } =
+    settingsOrigin(file);
   const config: DashboardConfig = {
     dataDir,
     statePath: join(dataDir, 'state.json'),
@@ -110,7 +75,7 @@ export function loadConfig(
     configPath,
     pushKeysPath: join(dirname(configPath), 'push-keys.json'),
     pushStatePath: join(dataDir, 'push-state.json'),
-    ownerLogin: text(file.owner_login),
+    ownerLogin,
     tailnetHost,
     tailnetOrigin,
     port: port(env.FACTORY_DASHBOARD_PORT ?? file.port, DEFAULT_PORT, 'port'),
@@ -121,4 +86,25 @@ export function loadConfig(
   if (config.port === config.tailnetPort)
     throw new Error('port and tailnet_port must differ');
   return config;
+}
+
+/** A notice must never block its command when settings are unavailable. */
+export function ownerDashboardUrl(
+  env: NodeJS.ProcessEnv = process.env,
+  home = env.HOME || homedir(),
+  repo?: string,
+  slug?: string,
+) {
+  try {
+    const { tailnetOrigin } = loadConfig(env, home);
+    if (!tailnetOrigin) return undefined;
+    return configuredDashboardUrl(
+      tailnetOrigin,
+      { ...env, HOME: home },
+      repo,
+      slug,
+    );
+  } catch {
+    return undefined;
+  }
 }

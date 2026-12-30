@@ -424,6 +424,38 @@ describe('the page of an installation with several projects', () => {
     }
   });
 
+  test('the other project sees a replacement question even when the count stays the same', async () => {
+    const shop = project('shop', 'tonight');
+    const site = project('blog', 'alpha');
+    const { local } = await serve([shop.entry, site.entry]);
+    const events = stream(local, '/api/stream?project=blog');
+    try {
+      await events.opened;
+      const path = join(shop.dir, 'state.json');
+      const snapshot = JSON.parse(readFileSync(path, 'utf8'));
+      const question = snapshot.subjects[snapshot.asks_open[0]];
+      const count = events.messages.at(-1)?.inboxAsks?.length;
+      expect(question).toBeDefined();
+      question.fields.question = 'Did you read the revised schedule?';
+      snapshot.log_lines += 1;
+      writeFileSync(path, JSON.stringify(snapshot));
+      await expect
+        .poll(
+          () =>
+            events.messages
+              .at(-1)
+              ?.inboxAsks?.find(
+                (a) => a.project === 'shop' && a.slug === question.id,
+              )?.question,
+          { timeout: 5000 },
+        )
+        .toBe(question.fields.question);
+      expect(events.messages.at(-1)?.inboxAsks?.length).toBe(count);
+    } finally {
+      events.close();
+    }
+  });
+
   test('tells only the streams of a project about a change that stays inside it', async () => {
     const shop = project('shop', 'tonight');
     const blog = project('blog', 'alpha');

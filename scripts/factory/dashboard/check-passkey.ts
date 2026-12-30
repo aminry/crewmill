@@ -1,3 +1,4 @@
+import { emptyState, foldLines } from '../fold.ts';
 /**
  * End-to-end Chromium virtual-authenticator check for dashboard passkey answers
  * (G6 build condition V3):
@@ -61,7 +62,10 @@ function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`FAIL: ${msg}`);
 }
 
-const scratchRoot = sharedScratchRoot();
+// The first dashboard is standalone even when launched by a registered seat.
+delete process.env.FACTORY_PROJECT_ID;
+delete process.env.FACTORY_INSTALLATION_HOME;
+const scratchRoot = process.env.FACTORY_SCRATCH || sharedScratchRoot();
 mkdirSync(scratchRoot, { recursive: true });
 const scratch = mkdtempSync(join(scratchRoot, 'dash-passkey-e2e-'));
 try {
@@ -407,13 +411,161 @@ try {
     const registeredKeys = loadKeys().keys;
     console.log('PASS 1: seeded an initial WebAuthn passkey on committed main');
 
+    const counter = async () =>
+      (await cdp.send('WebAuthn.getCredentials', { authenticatorId }))
+        .credentials[0]!.signCount;
+
+    const homes = ['planning', 'operations'].map((id) => {
+      const home = join(scratch, 'batch-' + id);
+      mkdirSync(home);
+      const logs = factoryPaths({ FACTORY_HOME: home });
+      assert(logs.root === home, 'batch fixture must use its own home');
+      const questions = (
+        id === 'planning'
+          ? [
+              ['release-date', 'Have you reviewed the release dates?'],
+              ['design-notes', 'Have you read the design notes?'],
+            ]
+          : [['handoff', 'Have you seen the support handoff?']]
+      ).map(([slug, title]) => ({
+        ...events[1]!,
+        subject: 'ask:' + slug,
+        title: title!,
+        fields: { ...events[1]!.fields, question: title! },
+      }));
+      writeFileSync(
+        logs.log,
+        questions.map((q) => JSON.stringify(q)).join('\n') + '\n',
+      );
+      writeSnapshot(logs, new Date(now), { ownerProject: id });
+      const worker = new Answers({
+        project: id,
+        paths: logs,
+        origin,
+        loadKeys,
+        logRefusal: () => undefined,
+      });
+      return {
+        id,
+        logs,
+        questions,
+        store: new Store({
+          statePath: logs.state,
+          logPath: logs.log,
+          timeZone: 'UTC',
+          project: id,
+        }),
+        answers: {
+          origin,
+          recordRefusal: () => undefined,
+          issueChallenge: worker.issueChallenge.bind(worker),
+          submitAnswer: worker.submitAnswer.bind(worker),
+          prepare: (body: unknown) => worker.prepare(body),
+          commit: (body: unknown) => worker.commit(body),
+        },
+      };
+    });
+    const multi = createDashboard({
+      ...options,
+      access: { ...options.access },
+      projects: homes,
+    });
+    try {
+      tailnetPort = (await multi.listen({ local: 0, tailnet: 0 })).tailnet;
+      await page.goto(origin + '/?project=planning');
+      await page.locator('article.ask').nth(2).waitFor();
+      assert(
+        (await page.locator('article.ask').count()) === 3,
+        'every project sees all three questions',
+      );
+      await page.goto(origin + '/?project=operations');
+      await page.locator('article.ask').nth(2).waitFor();
+      const before = await counter();
+      for (const home of homes)
+        for (const item of home.questions) {
+          await page
+            .locator('article.ask')
+            .filter({ hasText: item.title })
+            .getByRole('button', { name: 'Acknowledge' })
+            .click();
+        }
+      const review = page.getByRole('article', { name: 'Review answers' });
+      await review.locator('.draft-answer').nth(2).waitFor();
+      assert(
+        (await review.locator('.draft-answer').count()) === 3,
+        'three decisions on the review page',
+      );
+      assert((await counter()) === before, 'drafts must stay unsigned');
+      if (process.env.FACTORY_SCREENSHOTS) {
+        for (const width of [390, 1280]) {
+          await page.setViewportSize({ width, height: 844 });
+          await page.evaluate(() => window.scrollTo(0, 0));
+          await page.evaluate(() => document.fonts.ready.then(() => true));
+          assert(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= window.innerWidth,
+            ),
+            'review fits the viewport',
+          );
+          await page.screenshot({
+            path: join(
+              process.env.FACTORY_SCREENSHOTS,
+              'inbox-' + width + '.png',
+            ),
+            fullPage: true,
+          });
+        }
+      }
+      await review.getByRole('button', { name: /Confirm all/ }).click();
+      await review
+        .getByText('Recorded', { exact: true })
+        .nth(2)
+        .waitFor({ timeout: 30000 });
+      assert(
+        (await counter()) === before + 1,
+        'three answers require exactly one passkey use',
+      );
+      for (const home of homes) {
+        const lines = readFileSync(home.logs.log, 'utf8').trim().split('\n');
+        const opened = lines.slice(0, home.questions.length);
+        assert(
+          lines.length === opened.length * 2,
+          'each question has one resolve',
+        );
+        for (const line of lines.slice(opened.length)) {
+          const event = JSON.parse(line);
+          assert(
+            event.fields.passkey.batch.items.length === 3,
+            'each answer retains all three items',
+          );
+          const replay = emptyState();
+          foldLines(replay, [...opened, line], {
+            ownerProject: home.id,
+            ownerKeys: registeredKeys,
+            ownerOrigin: origin,
+          });
+          assert(
+            replay.subjects[event.subject]?.state === 'resolved',
+            'independent replay verifies the item',
+          );
+        }
+      }
+    } finally {
+      await multi.close();
+      tailnetPort = ports.tailnet;
+      await page.goto(origin + '/');
+    }
+
+    console.log(
+      'PASS: one WebAuthn approval recorded three independently verifiable answers across two projects',
+    );
     // 2. Answer ask:fleet-routing through the 3-step confirm flow (option -> confirm -> back -> confirm -> passkey).
     const secretNote = 'Chromium e2e private note';
     const card = page.locator('main article.ask#ask-fleet-routing');
     await card.locator('.ask-note').fill(secretNote);
     await card.locator('button.option-btn[data-option-id="1"]').click();
     // Clicking an option opens the confirm step without answering yet.
-    const confirmBox = card.locator('.ask-confirm');
+    const confirmBox = page.getByRole('article', { name: 'Review answers' });
     await confirmBox.waitFor({ state: 'visible' });
     assert(
       (await confirmBox
@@ -441,9 +593,7 @@ try {
     // Choose again and confirm with passkey.
     await card.locator('button.option-btn[data-option-id="1"]').click();
     await confirmBox.waitFor({ state: 'visible' });
-    await confirmBox
-      .getByRole('button', { name: 'Confirm with passkey' })
-      .click();
+    await confirmBox.getByRole('button', { name: /Confirm all \(1\)/ }).click();
     const answeredRow = page.locator(
       '.answered-asks [data-key="answered:ask:fleet-routing"]',
     );
@@ -486,7 +636,7 @@ try {
     const otherCard = page.locator('main article.ask#ask-other-choice');
     await otherCard.locator('#ask-other-other-choice').fill(otherText);
     await otherCard.getByRole('button', { name: 'Use other answer' }).click();
-    const otherConfirm = otherCard.locator('.ask-confirm');
+    const otherConfirm = page.getByRole('article', { name: 'Review answers' });
     await otherConfirm.waitFor({ state: 'visible' });
     assert(
       (await otherConfirm
@@ -495,7 +645,7 @@ try {
       'confirm step must name Other answer text',
     );
     await otherConfirm
-      .getByRole('button', { name: 'Confirm with passkey' })
+      .getByRole('button', { name: /Confirm all \(1\)/ })
       .click();
     const otherAnsweredRow = page.locator(
       '.answered-asks [data-key="answered:ask:other-choice"]',
@@ -528,9 +678,78 @@ try {
       'PASS 2b: choice ask Other free-text answer verified & moved to Answered without reload',
     );
 
-    // A single tap on an acknowledgement opens the authenticator.
+    // An acknowledgement can be confirmed on its own too.
     const message = page.locator('main article.ask#ask-owner-msg-received');
-    await message.getByRole('button', { name: 'Acknowledge' }).click();
+    const priorCount = await counter();
+    const priorLog = readFileSync(paths.log, 'utf8');
+    for (const width of [390, 1280]) {
+      await page.setViewportSize({ width, height: 844 });
+      await message.getByRole('button', { name: 'Acknowledge' }).click();
+      const review = page.getByRole('article', { name: 'Review answers' });
+      const confirmOne = review.getByRole('button', {
+        name: /Confirm all \(1\)/,
+      });
+      await confirmOne.waitFor();
+      assert(
+        await confirmOne.evaluate((button) => {
+          const box = button.getBoundingClientRect();
+          const center = document.elementFromPoint(
+            box.x + box.width / 2,
+            box.y + box.height / 2,
+          );
+          return (
+            box.top >= 0 &&
+            box.bottom <= innerHeight &&
+            box.left >= 0 &&
+            box.right <= innerWidth &&
+            button.contains(center)
+          );
+        }),
+        'confirm one must be in view without scrolling at ' + width + 'px',
+      );
+      assert(
+        readFileSync(paths.log, 'utf8') === priorLog,
+        'acknowledgement must leave the log untouched until confirmation',
+      );
+      assert(
+        (await counter()) === priorCount,
+        'acknowledgement stays unsigned before confirmation',
+      );
+      if (width === 390) {
+        const warning = page.waitForEvent('dialog');
+        // A dismissed beforeunload never commits a navigation, so there is
+        // no load event to wait for. Wait for the actual warning instead.
+        await page.evaluate(() => {
+          setTimeout(() => location.reload(), 0);
+        });
+        const dialog = await warning;
+        assert(
+          dialog.type() === 'beforeunload',
+          'reload must warn before dropping a draft',
+        );
+        await dialog.dismiss();
+        await confirmOne.waitFor();
+        assert(
+          (await counter()) === priorCount,
+          'dismissing the warning must not sign',
+        );
+        await page.evaluate(() => {
+          location.hash = 'activity';
+        });
+        await review.waitFor({ state: 'detached' });
+        await page.evaluate(() => {
+          location.hash = 'inbox';
+        });
+        await confirmOne.waitFor();
+        assert(
+          readFileSync(paths.log, 'utf8') === priorLog,
+          'cancelled navigation keeps the draft unsigned',
+        );
+        await review.getByRole('button', { name: 'Back' }).click();
+      } else {
+        await confirmOne.click();
+      }
+    }
     await message.waitFor({ state: 'detached', timeout: 10000 });
     const signedMessage = current(paths, {
       ownerKeys: registeredKeys,
@@ -538,9 +757,24 @@ try {
     });
     assert(
       signedMessage.subjects['ask:owner-msg-received']!.fields.answer === 'ack',
-      'one tap must record the signed owner acknowledgement',
+      'one confirmation must record the signed owner acknowledgement',
     );
-    console.log('PASS 2c: one tap and passkey acknowledged the owner message');
+    assert(
+      (await counter()) === priorCount + 1,
+      'one acknowledgement must use exactly one passkey',
+    );
+    const ackEvent = JSON.parse(
+      readFileSync(paths.log, 'utf8').trim().split('\n').at(-1)!,
+    );
+    assert(
+      ackEvent.op === 'resolve' &&
+        ackEvent.subject === 'ask:owner-msg-received' &&
+        ackEvent.fields.passkey.batch.items.length === 1,
+      'the log must hold the signed acknowledgement',
+    );
+    console.log(
+      'PASS 2c: one confirmation and passkey acknowledged the owner message',
+    );
     // The project and lead are disposable. Use the registered credential and real answer routes.
     let changed = false;
     const goal = { id: '41', title: 'One page', state: 'open' };
@@ -802,7 +1036,13 @@ try {
 
     // 5. Local port has zero answer buttons/passkey controls and links each open card to tailnetOrigin.
     const localPage = await context.newPage();
-    await localPage.goto(`http://127.0.0.1:${ports.local}/`);
+    const localResponse = await localPage.goto(
+      `http://127.0.0.1:${ports.local}/`,
+    );
+    assert(
+      localResponse?.ok(),
+      'local dashboard HTTP ' + localResponse?.status(),
+    );
     await localPage.locator('main article.ask').first().waitFor();
     assert(
       (await localPage.locator('button[aria-label="Passkeys"]').count()) ===

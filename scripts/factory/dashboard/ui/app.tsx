@@ -44,7 +44,7 @@ import { Dialog } from './dialog.tsx';
 import { Tasks, RoomLinks } from './tasks.tsx';
 import { ControlView } from './control.tsx';
 import type { Boot, PageConfig, ViewData } from './data.ts';
-import { InboxView } from './inbox.tsx';
+import { InboxView, useAnswerDrafts } from './inbox.tsx';
 import { useLive } from './live.ts';
 import { ClockContext, PageHead } from './parts.tsx';
 import { PasskeysPanel } from './passkeys.tsx';
@@ -318,6 +318,7 @@ export function issueDraft(
 
 export function App({ boot }: { boot: Boot }) {
   const { config } = boot;
+  const review = useAnswerDrafts();
   const live = useLive(boot.views);
   const { views } = live;
   const start = parseLocation(location.pathname, location.hash);
@@ -587,10 +588,13 @@ export function App({ boot }: { boot: Boot }) {
     body = <PlanTabs config={config} views={views} open={openTask} />;
   else if (route === 'activity')
     body = <ActivityView views={views} open={openTask} />;
-  else body = <InboxView views={views} setup={config.setup} />;
+  else body = <InboxView views={views} setup={config.setup} review={review} />;
   // An installation with several projects has a project select in the bar.
   const several = (views.projects?.length ?? 0) > 1;
 
+  const inboxCount = views.inboxAsks
+    ? views.inboxAsks.length + (views.requests?.length ?? 0)
+    : views.needs;
   return (
     <ClockContext.Provider value={{ now: live.now, timeZone: views.timeZone }}>
       <header class={several ? 'bar several' : 'bar'}>
@@ -631,12 +635,12 @@ export function App({ boot }: { boot: Boot }) {
               >
                 <Icon aria-hidden="true" />
                 <span>{tab.label}</span>
-                {tab.id === 'inbox' && views.needs ? (
+                {tab.id === 'inbox' && inboxCount ? (
                   <span
                     class="count"
-                    aria-label={`${views.needs} ${views.needs === 1 ? 'item' : 'items'}`}
+                    aria-label={`${inboxCount} ${inboxCount === 1 ? 'item' : 'items'}`}
                   >
-                    {views.needs}
+                    {inboxCount}
                   </span>
                 ) : null}
               </a>
