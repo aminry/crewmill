@@ -369,6 +369,10 @@ An ordinary failure, a refused retry or a failed second attempt reaches the buil
 When the workflow has only cancelled attempts on the current head, aside from skipped runs, the watcher requests one full rerun, but only when GitHub ended the run: a cancelled job lost its runner (a step never finished) or hit its time limit, and tells the builder.
 A run a person or the API cancelled (a builder's cancel of a superseded head, the queue, a concurrency group) is not rerun; the builder gets the red notice.
 It verifies the PR still targets the default branch and uses that base's workflow before requesting the rerun.
+Immediately before a rerun, the watchdog, PR check watcher and workflow refresh check the workflow on the head repository and branch across commits for the same event.
+A newer run with any conclusion except skipped, including a run still waiting, takes precedence.
+The factory logs both run IDs and leaves the retry unspent.
+An unreadable listing defers the decision to the next pass.
 A subsequent successful rerun on the same head produces a green notice after a red one.
 A red result can reload a closed builder when the roster and session identity still match and the builder still holds an open task.
 For a sleeping builder without an owner marker on the PR, the watch requires the branch to name that builder's role and active issue claim.

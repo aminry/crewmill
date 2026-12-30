@@ -115,6 +115,7 @@ function fixture(settings: CheckRequestSettings | null = label) {
       return answer({ check_runs: [] });
     if (at.startsWith('actions/workflows/draft-checks.yml/runs?')) {
       const query = Object.fromEntries(new URLSearchParams(at.split('?')[1]));
+      if (!query.head_sha) return answer({ workflow_runs: [] });
       expect(query).toMatchObject({ branch, head_sha: head });
       const listed = runs
         .filter((one) => (one.event ?? 'pull_request') === query.event)

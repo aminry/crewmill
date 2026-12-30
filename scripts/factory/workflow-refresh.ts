@@ -1,3 +1,4 @@
+import { rerunPath } from './rerun.ts';
 import {
   readRecheckState,
   rechecks,
@@ -1079,6 +1080,19 @@ function verifyPrequeue(
           job.status === 'completed' &&
           ['success', 'skipped', 'neutral'].includes(job.conclusion ?? ''),
       );
+      const path = rerunPath(
+        api,
+        say,
+        {
+          repo: pull.head.repo?.full_name ?? '',
+          workflow: 'draft-checks.yml',
+          event: 'pull_request',
+          branch: pull.head.ref,
+          runId: found.run,
+        },
+        single ? { job: found.job.id } : 'failed',
+      );
+      if (!path) continue;
       // Record first: an ambiguous reply must not spend a second rerun.
       verify.rerun = {
         run: found.run,
@@ -1087,9 +1101,6 @@ function verifyPrequeue(
         at: now,
       };
       save();
-      const path = single
-        ? `actions/jobs/${found.job.id}/rerun`
-        : `actions/runs/${found.run}/rerun-failed-jobs`;
       const posted = run('gh', [
         'api',
         `repos/${PRODUCT.repo}/${path}`,

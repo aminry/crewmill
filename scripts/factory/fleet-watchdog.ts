@@ -2,6 +2,7 @@
 // the spot-fleet label past a bound, so `route` re-evaluates FLEET_READY and
 // can fall back to factory slots (issue 410). Enforces at most one watchdog
 // re-run per workflow run in persisted local state.
+import { rerunPath, type RunPage } from './rerun.ts';
 import { lstatSync, readFileSync } from 'node:fs';
 import { rateProblem } from './github-reads.ts';
 import { isId } from './release-ci.ts';
@@ -336,41 +337,6 @@ function inspectFleetJobs(
 }
 
 /**
- * Check across all run statuses (queued, in_progress, completed, etc.) whether
- * a newer same-repo workflow run already exists on `branch` for `event`, so a
- * re-run of an older run cannot cancel the newest head's CI in the concurrency
- * group (both `pull_request` and `push`). Returns `null` on a transient GitHub
- * read error so callers fail closed.
- */
-function hasNewerRun(
-  run: Runner,
-  repo: string,
-  workflow: string,
-  event: 'pull_request' | 'push',
-  branch: string,
-  runId: number,
-): boolean | null {
-  const query = new URLSearchParams({
-    branch,
-    event,
-    per_page: '10',
-  });
-  const response = ghJson<{ workflow_runs?: unknown }>(
-    run,
-    `repos/${repo}/actions/workflows/${workflow}/runs?${query}`,
-  );
-  if (!response.ok || !Array.isArray(response.data.workflow_runs)) return null;
-  return response.data.workflow_runs.some(
-    (entry) =>
-      isRecord(entry) &&
-      isId(entry.id) &&
-      entry.id > runId &&
-      isRecord(entry.head_repository) &&
-      entry.head_repository.full_name === repo,
-  );
-}
-
-/**
  * Find Crewmill CI runs with a heavy job stuck queued on `fleetLabel` past
  * `maxWaitMs`, cancel each run, and re-run the whole workflow (at most once
  * per workflow run) so `route` re-evaluates `FLEET_READY`.
@@ -447,52 +413,50 @@ export function fleetWatchdog({
   const expectedPath = `.github/workflows/${workflow}`;
   const targetLabel = fleetLabel.toLowerCase();
 
-  /**
-   * Guard every `/rerun` against supersession for both `pull_request` and
-   * `push` runs. Returns `true` when it is safe to proceed with `/rerun`, or
-   * updates state and returns `false` when superseded, missing a branch name,
-   * or unreadable.
-   */
-  const checkNotSuperseded = (
+  const currentRerunPath = (
     runData: WorkflowRun,
     id: number,
     record: WatchdogRunRecord,
-  ): boolean => {
-    if (runData.event !== 'pull_request' && runData.event !== 'push')
-      return true;
+  ): string | null => {
     if (
+      typeof runData.event !== 'string' ||
       typeof runData.head_branch !== 'string' ||
       runData.head_branch.length === 0
     ) {
       record.state = 'failed';
       save();
-      return false;
+      return null;
     }
-    const superseded = hasNewerRun(
-      run,
-      repo,
-      workflow,
-      runData.event,
-      runData.head_branch,
-      id,
-    );
-    if (superseded === null) {
+    try {
+      const current = rerunPath(
+        (path) => {
+          const response = ghJson<RunPage>(run, `repos/${repo}/${path}`);
+          if (!response.ok) throw new Error('could not list workflow runs');
+          return response.data;
+        },
+        (message) => out(`fleet-watchdog: ${message}`),
+        {
+          repo,
+          workflow,
+          event: runData.event,
+          branch: runData.head_branch,
+          runId: id,
+        },
+        'all',
+      );
+      if (!current) {
+        record.state = 'done';
+        save();
+      }
+      return current;
+    } catch {
       ok = false;
       pendingRerun.push(id);
       out(
         `fleet-watchdog: could not verify newer runs for ${id}; deferring re-run`,
       );
-      return false;
+      return null;
     }
-    if (superseded) {
-      record.state = 'done';
-      save();
-      out(
-        `fleet-watchdog: run ${id} superseded by a newer run; skipping re-run`,
-      );
-      return false;
-    }
-    return true;
   };
 
   /**
@@ -502,6 +466,7 @@ export function fleetWatchdog({
    * underway (`cancelling`) or the re-run genuinely failed (`failed`).
    */
   const attemptImmediateRerun = (
+    path: string,
     id: number,
     idKey: string,
     attempt: number,
@@ -510,7 +475,7 @@ export function fleetWatchdog({
   ) => {
     const rerun = run(
       'gh',
-      ['api', `repos/${repo}/actions/runs/${id}/rerun`, '--method', 'POST'],
+      ['api', `repos/${repo}/${path}`, '--method', 'POST'],
       { timeoutMs: 15_000 },
     );
     if (rerun.code === 0) {
@@ -647,7 +612,8 @@ export function fleetWatchdog({
         runData.conclusion === 'cancelled' &&
         runData.run_attempt === record.attempt
       ) {
-        if (!checkNotSuperseded(runData, id, record)) continue;
+        const path = currentRerunPath(runData, id, record);
+        if (!path) continue;
         actions++;
         if (!write) {
           reran.push(id);
@@ -661,7 +627,7 @@ export function fleetWatchdog({
         save();
         const rerun = run(
           'gh',
-          ['api', `repos/${repo}/actions/runs/${id}/rerun`, '--method', 'POST'],
+          ['api', `repos/${repo}/${path}`, '--method', 'POST'],
           { timeoutMs: 15_000 },
         );
         if (rerun.code === 0) {
@@ -738,8 +704,10 @@ export function fleetWatchdog({
       );
       if (retryCancel.code === 0) {
         cancelled.push(id);
-        if (!checkNotSuperseded(runData, id, record)) continue;
+        const path = currentRerunPath(runData, id, record);
+        if (!path) continue;
         attemptImmediateRerun(
+          path,
           id,
           idKey,
           record.attempt,
@@ -914,8 +882,10 @@ export function fleetWatchdog({
       continue;
     }
     cancelled.push(item.id);
-    if (!checkNotSuperseded(item, item.id, record)) continue;
+    const path = currentRerunPath(item, item.id, record);
+    if (!path) continue;
     attemptImmediateRerun(
+      path,
       item.id,
       idKey,
       attempt,
