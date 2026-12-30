@@ -121,6 +121,7 @@ async function authorizeAndPush() {
     env.CREWMILL_SESSION_ID!,
   );
   if (
+    live.status === 'archived' ||
     !live.turn ||
     live.turn.exitedAt ||
     live.turn.stopping?.killedAt ||

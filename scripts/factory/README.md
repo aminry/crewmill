@@ -1941,6 +1941,10 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
   Each container generation gets a mode 0700 bind directory below `container-scratch/` with a separate host-only session marker and ownership record.
   Rootless bind mounts cannot impose the old tmpfs size limit on an arbitrary host filesystem because per-directory project quotas require filesystem support and administrator setup.
   Budget disk separately for the runner home and retained copies.
+  A runner records the recovery receipt and directory identities in the host session before calling Podman to remove the container.
+  A restart and each three-minute maintenance pass retry that receipt under the workspace lock.
+  Review runner errors for unresolved sessions and unknown engine IDs.
+  Keep the receipt and recovery directory together until removal finishes.
   The runner refuses missing or shared scratch and only accepts a stopped container whose labels, mounts, image, checkout and ID match its record.
   Recovery requires Node 24 at `/usr/local/bin/node` and Git at `/usr/bin/git` in the verified Linux image.
   The offline helper visits up to 500,000 entries across 48 directory levels and reads up to 50,000 selected files, 64 MiB per file and 512 MiB in total.
@@ -3158,6 +3162,7 @@ The sweep always keeps the default branch and release or releases names and thei
 Each project advances through up to twelve names per hour at background disk and CPU priority, while the shared GitHub quota permits.
 The project's `branch-sweep.json` records the cursor and the evidence for each listed candidate under `branch-sweep.lock`.
 A later visit must find the same heads and the same closed pull request at least seven days past closure.
+Remote deletion also requires a confirmed merge of that pull request.
 The head must still match GitHub's pull ref, even where the upstream branch is gone.
 A protected GitHub branch, an open pull using the name as head or base, a worktree using it (including a rebase or bisect), differing heads or an uncertain read keeps the branch.
 The job logs the branch name, commit and pull number before a leased deletion.

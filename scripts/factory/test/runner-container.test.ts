@@ -18,6 +18,7 @@ import {
   removeGuestDirectory,
   stopContainer,
   retireContainers,
+  reconcileRetirements,
 } from '../runner-container.ts';
 import type { TurnLaunch } from '../runtime/standalone/turn-host.ts';
 import { it, expect, vi, afterEach } from 'vitest';
@@ -39,7 +40,13 @@ import {
 import { join, dirname } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { background, handler, relayClients } from '../runner-daemon.ts';
+import * as execution from '../runner.ts';
+import {
+  background,
+  handler,
+  relayClients,
+  workReport,
+} from '../runner-daemon.ts';
 import { SESSION_MARKER } from '../scratch-root.ts';
 import {
   inspectFolders,
@@ -156,6 +163,34 @@ it('keeps the guest checkout and exchange outside the private scratch listing', 
     ).toThrow();
 });
 
+const maintenance: Parameters<typeof workReport>[1] = {
+  op: 'work',
+  session: 'maintenance',
+  active: [],
+  budgetGb: 0,
+  usedPct: 50,
+  stopPct: 95,
+};
+
+it('continues enforcing disk limits when engine inventory fails', () => {
+  const home = realpathSync(testTempDir('maintenance-'));
+  const cache = join(home, 'cache', 'old');
+  mkdirSync(cache, { recursive: true });
+  writeFileSync(join(cache, 'large'), 'x'.repeat(4096));
+  const alert = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const engine = vi
+    .spyOn(execution, 'realRunner')
+    .mockReturnValue({ code: 125, stdout: '', stderr: 'engine unavailable' });
+  expect(workReport(home, maintenance, policy).budgetGb).toBe(0);
+  expect(
+    engine.mock.calls.some(
+      ([cmd, args]) => cmd === 'podman' && args[0] === 'ps',
+    ),
+  ).toBe(true);
+  expect(alert).toHaveBeenCalledWith('runner cannot read container inventory');
+  expect(existsSync(cache)).toBe(false);
+});
+
 it('keeps private Git histories apart and holds dirty and unpublished checkouts', () => {
   const home = realpathSync(testTempDir('private-git-'));
   const repo = join(home, 'checkouts', 'factory');
@@ -212,6 +247,7 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   writeFileSync(join(home, 'private', 'broken', 'project'), 'factory');
   const path = tree('one');
   let refuse = false;
+  let stuck = false;
   let failedExport = false;
   const order: string[] = [];
   const run: Runner = (cmd, words) => {
@@ -233,6 +269,8 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
     expect(cmd).toBe('podman');
     if (words[0] === 'info') return ok('linux true');
     if (words[0] === 'image') return ok(policy.image.slice(7));
+    if (words[1] === 'exists')
+      return ok('', order.includes('rm') && !refuse && !stuck ? 1 : 0);
     if (words[0] === 'container') return ok(stopped(home, 'one'));
     if (words.includes('--entrypoint=/usr/local/bin/node'))
       return failedExport
@@ -517,11 +555,64 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   expect(existsSync(attached)).toBe(true);
   expect(existsSync(metadata)).toBe(true);
   refuse = false;
+  stuck = true;
+  expect(() => retire()).toThrow('container still present');
+  expect(existsSync(attached)).toBe(true);
+  expect(existsSync(durable(home, owner.name, owner.generation))).toBe(true);
+  const receipt = join(dirname(attached), 'retirement.json');
+  const unresolved = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    reconcileRetirements(home, (cmd, args, options) =>
+      args[0] === 'ps'
+        ? { code: 0, stdout: owner.id + ' ' + owner.name, stderr: '' }
+        : run(cmd, args, options),
+    );
+    expect(unresolved.mock.calls).toEqual([
+      [
+        'runner retained an unresolved container session',
+        owner.session,
+        owner.id,
+      ],
+    ]);
+    expect(existsSync(receipt)).toBe(true);
+  } finally {
+    unresolved.mockRestore();
+  }
+  stuck = false;
+  // Keep the original directories alive so inode reuse cannot hide a swap.
+  const scratch = dirname(durable(home, owner.name, owner.generation));
+  for (const [target, reason] of [
+    [path, 'retirement ownership changed'],
+    [scratch, 'scratch identity changed'],
+  ] as const) {
+    renameSync(target, target + '.original');
+    mkdirSync(target, { mode: 0o700 });
+    expect(() => retireContainers(home, path, run)).toThrow(reason);
+    expect(existsSync(target)).toBe(true);
+    expect(existsSync(receipt)).toBe(true);
+    rmSync(target, { recursive: true });
+    renameSync(target + '.original', target);
+  }
+  const original = readFileSync(metadata, 'utf8');
+  writeFileSync(
+    metadata,
+    JSON.stringify({ ...JSON.parse(original), base: 'b'.repeat(40) }),
+  );
+  expect(() => retireContainers(home, path, run)).toThrow(
+    'retirement ownership changed',
+  );
+  expect(existsSync(metadata)).toBe(true);
+  expect(existsSync(receipt)).toBe(true);
+  writeFileSync(metadata, original);
   const realRemove = vi.mocked(rmSync).getMockImplementation()!;
   const remove = vi.mocked(rmSync);
-  let interrupt = path;
+  let interrupt = durable(home, owner.name, owner.generation);
   remove.mockImplementation((name, opts) => {
-    if (name === interrupt) throw Error('interrupted deletion');
+    if (name === interrupt) {
+      if (name === durable(home, owner.name, owner.generation))
+        realRemove(name, opts);
+      throw Error('interrupted deletion');
+    }
     return realRemove(name, opts);
   });
   const retry = () =>
@@ -533,6 +624,17 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
       policy,
     );
   expect(() => retire()).toThrow(/interrupted deletion/);
+  expect(existsSync(interrupt)).toBe(false);
+  expect(JSON.parse(readFileSync(receipt, 'utf8'))).toMatchObject({
+    removed: true,
+    emptied: false,
+  });
+  interrupt = path;
+  expect(() => retire()).toThrow(/interrupted deletion/);
+  expect(existsSync(dirname(durable(home, owner.name, owner.generation)))).toBe(
+    false,
+  );
+  expect(existsSync(join(home, 'container-scratch'))).toBe(true);
   expect(existsSync(attached)).toBe(false);
   expect(existsSync(path)).toBe(true);
   expect(existsSync(metadata)).toBe(true);
@@ -540,7 +642,40 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   expect(() => published.remove()).toThrow(/interrupted deletion/);
   expect(existsSync(path)).toBe(false);
   expect(existsSync(metadata)).toBe(true);
+  interrupt = receipt;
+  expect(() => retry()).toThrow(/interrupted deletion/);
+  expect(existsSync(metadata)).toBe(false);
+  expect(() =>
+    workspaceGit(
+      home,
+      repo,
+      ['worktree', 'add', '-b', 'one', '--', path, 'refs/remotes/origin/main'],
+      undefined,
+      policy,
+    ),
+  ).toThrow('container retirement pending');
+  expect(existsSync(path)).toBe(false);
+  expect(existsSync(metadata)).toBe(false);
   remove.mockImplementation(realRemove);
+  const alert = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    vi.spyOn(execution, 'realRunner').mockImplementation((cmd, args) => ({
+      code: args[1] === 'exists' ? 1 : 0,
+      stdout:
+        cmd === 'podman' && args[0] === 'ps'
+          ? 'a'.repeat(64) + ' cm-orphan'
+          : '',
+      stderr: '',
+    }));
+    workReport(home, maintenance, policy);
+    expect(alert).toHaveBeenCalledWith(
+      'runner found an unregistered container',
+      'a'.repeat(64),
+    );
+    expect(existsSync(join(dirname(attached), 'retirement.json'))).toBe(false);
+  } finally {
+    alert.mockRestore();
+  }
   expect(retry()).toEqual({ removed: true });
   expect(existsSync(metadata)).toBe(false);
   expect(retry()).toEqual({ removed: true });
@@ -587,7 +722,11 @@ function exerciseContainer(configured: boolean) {
     if (words[0] === 'image') return { code: 0, stdout: digest, stderr: '' };
     if (words[0] === 'run')
       return { code: 0, stdout: fakeSave(words), stderr: '' };
-    const code = words[1] === 'exists' ? 1 : 0;
+    const code =
+      words[1] === 'exists' &&
+      (words[2] !== id || calls.some((call) => call[0] === 'rm'))
+        ? 1
+        : 0;
     const stdout =
       words[0] === 'info'
         ? 'linux true'
@@ -892,10 +1031,23 @@ function exerciseContainer(configured: boolean) {
       /quarantined/,
     );
     rmSync(hold);
+    const marker = join(dirname(privatePath), SESSION_MARKER);
+    const original = readFileSync(marker, 'utf8');
+    writeFileSync(marker, original + '-sibling');
+    expect(() => retireContainers(home, cwd, run)).toThrow(/scratch/);
+    expect(calls.some((args) => args[0] === 'rm')).toBe(false);
+    writeFileSync(marker, original);
+    const stale = { ...missing, generation: 'stale' };
+    writeFileSync(recordPath, JSON.stringify(stale));
+    expect(() => retireContainers(home, cwd, run)).toThrow();
+    expect(calls.some((args) => args[0] === 'rm')).toBe(false);
+    writeFileSync(recordPath, snapshot);
     retireContainers(home, cwd, run);
     expect(calls.filter((a) => a[0] === 'create')).toHaveLength(1);
     expect(calls.filter((a) => a[0] === 'stop')).toHaveLength(4);
-    expect(calls.at(-1)).toEqual(['rm', '--ignore', id]);
+    expect(calls).toContainEqual(['rm', '--ignore', id]);
+    expect(calls.at(-1)).toEqual(['container', 'exists', missing.name]);
+    expect(existsSync(dirname(privatePath))).toBe(false);
   } finally {
     warn.mockRestore();
   }

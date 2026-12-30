@@ -34,6 +34,7 @@ function fixture() {
   git('clone', '-q', '--bare', repo, upstream);
   git('push', '-q', upstream, 'topic:refs/pull/7/head');
   const settings = {
+    merged: '2025-01-01T00:00:00Z',
     protected: false,
     base: false,
     openHead: false,
@@ -73,6 +74,7 @@ function fixture() {
                   : [
                       {
                         state: settings.state,
+                        merged_at: settings.merged,
                         closed_at: settings.closed,
                         number: 7,
                         head: {
@@ -166,6 +168,17 @@ test('the owner switch needs a fresh listing, then leases the remote deletion to
   expect(pushes).toEqual([url, repo]);
   expect(heads(upstream)).toEqual(['main']);
   expect(heads()).toEqual(['main']);
+});
+
+test('closing without landing revokes an armed remote deletion', () => {
+  const { deps, pass, settings, heads, upstream, pushes } = fixture();
+  deps.remote = true;
+  pass();
+  settings.merged = '';
+  pass();
+  expect(pushes).toEqual([]);
+  expect(heads(upstream)).toContain('topic');
+  expect(heads()).toContain('topic');
 });
 
 test('recheck every exclusion after a listing', () => {

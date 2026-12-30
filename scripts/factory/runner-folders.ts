@@ -9,6 +9,7 @@ import { reservedSession, markedSession } from './scratch-root.ts';
 import {
   containerPolicy,
   retireContainers,
+  pendingRemoval,
   removeGuestDirectory,
   registration as readRegistration,
   registrationPath,
@@ -195,6 +196,8 @@ export function workspaceGit(
         !/^refs\/(heads|remotes\/origin)\//.test(source)
       )
         throw Error('invalid private checkout');
+      if (pendingRemoval(home, path))
+        throw Error('container retirement pending');
       const file = registrationPath(home, path);
       if (existsSync(file)) throw Error('private checkout already registered');
       if (
@@ -523,6 +526,10 @@ function removeLocked(
         rmSync(registrationPath(home, path), { force: true });
         return { removed: true };
       };
+      if (pendingRemoval(home, path)) {
+        checkIdle(home, path);
+        return unregister();
+      }
       if (!found && item.expected === 'missing') {
         checkIdle(home, path);
         return unregister();
