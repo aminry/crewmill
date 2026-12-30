@@ -3079,6 +3079,29 @@ test('only the latest Review gates App check for this PR and head can carry a re
   expect(carry()).toBeUndefined();
 
   pull.gateTruncated = false;
+  pull.gateRuns = [
+    {
+      ...good,
+      conclusion: 'FAILURE',
+      summary:
+        'Partial approvals for #81 at ' + head + '\n- G5 carried from ' + g5,
+    },
+  ];
+  pass(fake.run);
+  expect(carry()).toEqual({ head, g5 });
+  expect(pending()).toEqual([bothDo[1]]);
+  expect(
+    statusLines({
+      state: current(paths),
+      now: new Date(clock),
+      watch: [],
+      capacity: [],
+      cost: null,
+      costAt: null,
+      factoryMerge: null,
+    }).join('\n'),
+  ).toContain('G5 carried from ' + g5.slice(0, 8));
+  pull.gateRuns = [good];
   // The PR's head and updatedAt never moved while the check was publishing.
   pass(fake.run);
   expect(carry()).toEqual({ head, g5, g6 });

@@ -274,6 +274,18 @@ describe('reviewGatesCheck', () => {
       ).conclusion,
     ).toBe('failure');
     expect(check(input).conclusion).toBe('failure');
+    const partial = judged(
+      reviewGatesCheck(
+        project,
+        NUMBER,
+        deps({ ...input, comments: by(g5(NUMBER, OLD)) }).deps,
+      ),
+    );
+    expect(partial.conclusion).toBe('failure');
+    expect(partial.summary.split('\n').slice(0, 2)).toEqual([
+      'Partial approvals for #' + NUMBER + ' at ' + HEAD,
+      '- G5 carried from ' + OLD,
+    ]);
   });
 
   test('a carry fails when the clean-merge proof fails or the change differs', () => {

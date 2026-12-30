@@ -50,14 +50,19 @@ export function validateReviewPolicy(review: ProjectFile['review']): void {
   const policy = review.policy;
   if (!policy) return;
   for (const path of policy.carryPaths ?? []) {
+    const folded = path.toLowerCase();
     if (
       path.split('/').some((part) => !part || part === '.' || part === '..') ||
       /[\\*?]/.test(path) ||
       path.includes('\uFFFD') ||
-      [...path].some((character) => character.charCodeAt(0) < 32) ||
-      path === PROJECT_CONFIG_PATH ||
-      path.startsWith('.github/workflows/') ||
-      review.scriptReadMarkdown.includes(path)
+      [...path].some(
+        (character) =>
+          character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
+      ) ||
+      folded === PROJECT_CONFIG_PATH ||
+      folded === '.github/workflows' ||
+      folded.startsWith('.github/workflows/') ||
+      review.scriptReadMarkdown.some((name) => name.toLowerCase() === folded)
     )
       throw new Error(
         'project.review.policy.carryPaths contains a protected or invalid path',

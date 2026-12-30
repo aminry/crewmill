@@ -414,9 +414,17 @@ function fixture() {
         );
       if (path.includes('check_name='))
         return okay({
-          check_runs: [
-            { id: 1, head_sha: HEAD, output: { summary: controls.summary } },
-          ],
+          total_count: 2,
+          check_runs: [42, 43].map((number) => ({
+            id: number,
+            head_sha: HEAD,
+            name: PRODUCT.reviewGates.name,
+            external_id: String(number),
+            status: 'completed',
+            conclusion: 'success',
+            app: { id: PRODUCT.reviewGates.appId },
+            output: { summary: controls.summary },
+          })),
         });
       const compared = /\/compare\/([0-9a-f]{40}\.\.\.[0-9a-f]{40})$/.exec(
         path,

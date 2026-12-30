@@ -79,6 +79,28 @@ export function hasObjectingReview(
   );
 }
 
+// A passing summary copied onto a superseding failure cannot prove a carry.
+// A partial report explicitly binds its independent approvals to the PR and head.
+export function partialCarryHeader(number: number, head: string) {
+  return `Partial approvals for #${number} at ${head}`;
+}
+
+export function carrySummary(
+  number: number,
+  head: string,
+  conclusion: string | null | undefined,
+  summary: string | null | undefined,
+) {
+  if (!summary) return undefined;
+  if (
+    conclusion === 'success' ||
+    (conclusion === 'failure' &&
+      summary.startsWith(partialCarryHeader(number, head) + '\n'))
+  )
+    return reviewCarryOf(head, summary);
+  return undefined;
+}
+
 /** The carried approvals a Review gates summary names for this head. */
 export function reviewCarryOf(
   head: string,

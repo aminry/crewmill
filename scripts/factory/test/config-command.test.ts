@@ -1749,6 +1749,9 @@ test('review.policy.guardedPathsFloor is preserved from project.yml across revie
     },
   });
   expect(badCarry.status).toBe(2);
+  expect(badCarry.stdout).toContain(
+    'review.policy.carryPaths can be set only in .factory/project.yml',
+  );
 
   // Attempting to toggle guardedPathsFloor through config apply is refused.
   const refused = f.apply({

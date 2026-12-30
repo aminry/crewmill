@@ -3,11 +3,11 @@
 // REST, and the batched check rollups. They live apart from the collector
 // (collectors/github.ts) so a command that reads a pull request loads none of
 // the collector's code.
-import { PRODUCT } from './project.ts';
+import { PRODUCT, reviewGateFor } from './project.ts';
 import { ownerReadable } from './pr-owner-markers.ts';
 import {
   carryDecisionOf,
-  reviewCarryOf,
+  carrySummary,
   reviewFreeOf,
   type CarryDecision,
   type ReviewCarry,
@@ -231,7 +231,8 @@ const GATE_RUN_FIELDS = 'databaseId externalId conclusion status summary';
 const CARRY_FIELDS = PRODUCT.reviewGates.carryName
   ? ` carryRuns: checkRuns(last: 5, filterBy: { checkName: ${JSON.stringify(PRODUCT.reviewGates.carryName)}, checkType: ALL }) { nodes { ${GATE_RUN_FIELDS} } }`
   : '';
-const GATE_FIELDS = `checkSuites(last: 5, filterBy: { appId: ${PRODUCT.reviewGates.appId} }) { pageInfo { hasPreviousPage } nodes { checkRuns(last: 25, filterBy: { checkName: ${JSON.stringify(PRODUCT.reviewGates.name)}, checkType: ALL }) { pageInfo { hasPreviousPage } nodes { ${GATE_RUN_FIELDS} } }${CARRY_FIELDS} } }`;
+const gateIdentity = reviewGateFor(PRODUCT.repo)!;
+const GATE_FIELDS = `checkSuites(last: 5, filterBy: { appId: ${gateIdentity.appId} }) { pageInfo { hasPreviousPage } nodes { checkRuns(last: 25, filterBy: { checkName: ${JSON.stringify(gateIdentity.name)}, checkType: ALL }) { pageInfo { hasPreviousPage } nodes { ${GATE_RUN_FIELDS} } }${CARRY_FIELDS} } }`;
 
 export const restPullState = (pull: {
   state?: string;
@@ -523,7 +524,8 @@ function latestGateOf(
     for (const run of runs.nodes) {
       if (!run) return undefined;
       if (run.externalId !== String(number)) continue;
-      if (!Number.isSafeInteger(run.databaseId)) return undefined;
+      if (!Number.isSafeInteger(run.databaseId) || run.databaseId! <= 0)
+        return undefined;
       if (!latest || run.databaseId! > latest.databaseId!) latest = run;
     }
   }
@@ -675,8 +677,13 @@ export function batchRollups(
           ? reviewFreeOf(latestGate.summary)
           : undefined;
       const reviewCarry =
-        gatePassed && latestGate.summary && commit.oid
-          ? reviewCarryOf(commit.oid, latestGate.summary)
+        latestGate?.status === 'COMPLETED' && commit.oid
+          ? carrySummary(
+              number,
+              commit.oid,
+              latestGate.conclusion?.toLowerCase(),
+              latestGate.summary,
+            )
           : undefined;
       result.set(number, {
         items: latestWorkflowChecks(items),

@@ -543,6 +543,18 @@ export const FACTORY: Project = {
   },
 };
 
+// The factory owns its check even when the factory itself is the product.
+export function reviewGateFor(
+  repo: string,
+  factory: Pick<Project, 'repo' | 'gateCheck'> = FACTORY,
+) {
+  if (repo.toLowerCase() === factory.repo.toLowerCase() && factory.gateCheck)
+    return { name: factory.gateCheck.name, appId: factory.gateCheck.app.id };
+  return repo.toLowerCase() === PRODUCT.repo.toLowerCase()
+    ? PRODUCT.reviewGates
+    : undefined;
+}
+
 export const TASK_PROJECT = {
   ...config.task,
   urgentFastStart: config.task.urgentFastStart ?? true,

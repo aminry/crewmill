@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest';
+import { tierOfDelta } from '../review-tier-read.ts';
 import { G6_APPROVAL, PRODUCT_REPO } from '../project.ts';
 import type { DeltaHeads, OwnDelta, OwnDeltaReader } from '../review-delta.ts';
 import { parse } from 'yaml';
@@ -518,6 +519,11 @@ test.each([
   '.factory/project.yml',
   '.github/workflows/build.yml',
   '../weights',
+  '.GITHUB/workflows/job.yml',
+  '.github/workflows',
+  '.Factory/project.yml',
+  'agents.md',
+  'file\x7f',
   '*',
 ])('carryPaths rejects %s', (path) => {
   expect(() => policyOf({ ...FLOOR, carryPaths: [path] })).toThrow(
@@ -544,6 +550,32 @@ test('guarded deltas keep the delta paths while script inputs and traversal stil
     'guardedDelta',
   );
   expect(policy.guardedDelta('g5')).toBe(false);
+  for (const risk of [
+    { ...FLOOR, classes: [{ ...FLOOR.classes[0]!, risk: ['g6'] }] },
+    { ...FLOOR, classes: [], defaultRisk: ['g6'] },
+  ]) {
+    expect(
+      decideScope(productTarget(), pull, [g6('approved', APPROVED, 1)], LOGIN, {
+        policy: policyOf({ ...risk, guardedDelta: { g6: true } }),
+        delta: pushAfterApproval(),
+        checkGuarded: () => true,
+      }),
+    ).toMatchObject({ kind: 'full', reason: expect.stringContaining('risk') });
+  }
+  const delta = {
+    onto: BASE,
+    paths: ['scripts/a.ts'],
+    conflicts: [],
+    diff: 'diff --git a/scripts/a.ts b/scripts/a.ts\n--- a/scripts/a.ts\n+++ b/scripts/a.ts\n@@ -1 +1 @@\n-old\n+new\n',
+  };
+  const seen: string[][] = [];
+  expect(
+    tierOfDelta(PRODUCT_REPO, delta, APPROVED, HEAD, [], policy, (files) => {
+      seen.push(files);
+      return true;
+    }),
+  ).toMatchObject({ from: APPROVED, head: HEAD, tier: 3 });
+  expect(seen).toEqual([['scripts/a.ts']]);
   const comments = [g6('approved', APPROVED, 1)];
   const target = productTarget();
   expect(
@@ -614,7 +646,11 @@ test('a product pull request labelled for G6 gets a full G6 review, with nothing
         { ...pull, labels: [{ name }] },
         [g6('approved', APPROVED, 1)],
         LOGIN,
-        { policy: policyOf(), checkGuarded: () => false, delta: none },
+        {
+          policy: policyOf({ ...FLOOR, guardedDelta: { g6: true } }),
+          checkGuarded: () => false,
+          delta: none,
+        },
       ),
     ).toEqual({
       kind: 'full',

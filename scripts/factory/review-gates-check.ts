@@ -8,6 +8,7 @@
 // by anybody can only say again what the gates say now.
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
+import { partialCarryHeader } from './review-facts.ts';
 import { isEntryPoint } from './entry-point.ts';
 import { defaultBranch, PRODUCT_DIR } from './project-bootstrap.ts';
 import {
@@ -268,7 +269,10 @@ export function reviewGatesCheck(
     const title = waiting.length
       ? `Waiting for ${waiting.join(' and ')}`
       : problems[0]!.title;
-    return refuse(title, [...problems.map(({ reason }) => reason), ...carries]);
+    return refuse(title, [
+      ...(carries.length ? [partialCarryHeader(number, head), ...carries] : []),
+      ...problems.map(({ reason }) => reason),
+    ]);
   }
   if (!approvedBy.length)
     return {

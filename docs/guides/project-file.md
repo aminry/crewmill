@@ -173,7 +173,7 @@ carryPaths:
 
 `guardedDelta` lets the named gate read every changed line since its own approval at the delta's tier, even when the product's guarded-paths hook would widen that review.
 The reviewer must consider interactions with earlier changes using the previous approval as context.
-Explicit class risk, labels, disabled deltas, explicit full reviews, forks, unreadable changes, script-read Markdown and paths containing a `..` segment still require full review.
+Explicit class risk, G6 labels, a full review requested through `delta: { g6: false }`, forks, unreadable changes, script-read Markdown and paths containing a `..` segment still require full review.
 
 `carryPaths` defaults to empty and accepts exact repository-relative file names from the base branch's `.factory/project.yml` only.
 A pull request cannot add its own exception.
@@ -181,10 +181,13 @@ List only generated files such as weight files that have no effect on limits or 
 Both gates can skip reading the entire change when only those files change, so keep budgets, executable inputs and configuration off the list.
 The factory rejects script-read Markdown, the project file and workflow files.
 Its gate checks both pinned trees with rename detection off and requires an unchanged merge base.
+Only regular non-executable files qualify, including both sides of a rename.
 A fork needs approval on its exact head.
 
 A project publishing its own Review gates check must implement the same rule before enabling carry.
 Publish each carried approval as a separate line like `- G5 carried from <40-character SHA>` on the exact pull request and head.
+Use the pull request number as the check's external ID.
+For a failed check with a proven individual carry, start its summary with `Partial approvals for #<number> at <40-character head SHA>` followed immediately by the carry lines.
 The merge job still requires that check to pass, so a check that requires a new verdict keeps the pull request waiting.
 
 ## The review-gate check

@@ -1,8 +1,9 @@
 import { expect, test } from 'vitest';
-import { FACTORY, G6_APPROVAL, PRODUCT } from '../project.ts';
+import { FACTORY, G6_APPROVAL, PRODUCT, reviewGateFor } from '../project.ts';
 import type { ProjectFile, ReviewPolicy } from '../project-types.ts';
 import { revertPathsGuarded } from '../main-revert.ts';
 import {
+  carriedGates,
   g6Required,
   requiredGates,
   reviewFreeGate,
@@ -306,6 +307,94 @@ test('revertPathsGuarded and guardedPathOf agree with requiredGates under guarde
     expect(revert, item.name).toBe(owed);
     expect(tier, item.name).toBe(owed);
   }
+});
+
+test('the factory check has its own publisher even when the product uses another App', () => {
+  const gateCheck = {
+    name: 'Factory gates',
+    app: { id: 456, slug: 'factory-check' },
+    workflow: 'gate.yml',
+    environment: 'checks',
+  };
+  expect(
+    reviewGateFor(PRODUCT.repo, { repo: PRODUCT.repo, gateCheck }),
+  ).toEqual({ name: 'Factory gates', appId: 456 });
+  expect(reviewGateFor(PRODUCT.repo)).toEqual(PRODUCT.reviewGates);
+  expect(reviewGateFor('unrelated/repo')).toBeUndefined();
+});
+
+test('only a complete latest check from this App on the same PR and head carries', () => {
+  const from = 'b'.repeat(40);
+  const good = {
+    id: 5,
+    name: PRODUCT.reviewGates.name,
+    app: { id: PRODUCT.reviewGates.appId },
+    head_sha: HEAD,
+    external_id: '401',
+    status: 'completed',
+    conclusion: 'success',
+    output: { summary: '- G5 carried from ' + from },
+  };
+  const read = (checks: MockCheckRun[], total = checks.length) =>
+    carriedGates(
+      filesAndChecksRunner(PRODUCT.repo, 401, [], {
+        total_count: total,
+        check_runs: checks,
+      }),
+      PRODUCT.repo,
+      401,
+      HEAD,
+    );
+  expect(read([good, { ...good, id: 7, external_id: '402' }]).get('g5')).toBe(
+    from,
+  );
+  expect(read([good], 101).size).toBe(0);
+  expect(
+    read([
+      {
+        ...good,
+        conclusion: 'failure',
+        output: {
+          summary:
+            'Partial approvals for #402 at ' +
+            HEAD +
+            '\n' +
+            good.output.summary,
+        },
+      },
+    ]).size,
+  ).toBe(0);
+  const missing = filesAndChecksRunner(PRODUCT.repo, 401, [], {
+    check_runs: [good],
+  });
+  expect(carriedGates(missing, PRODUCT.repo, 401, HEAD).size).toBe(0);
+  for (const bad of [
+    { id: 0 },
+    { status: 'in_progress' },
+    { head_sha: from },
+    { external_id: '402' },
+    { app: { id: 1 } },
+    { name: 'other' },
+    { conclusion: 'cancelled' },
+    { conclusion: 'failure' },
+  ])
+    expect(read([{ ...good, ...bad }]).size).toBe(0);
+  expect(read([good, { ...good, id: 6, status: 'queued' }]).size).toBe(0);
+  expect(
+    read([
+      {
+        ...good,
+        conclusion: 'failure',
+        output: {
+          summary:
+            'Partial approvals for #401 at ' +
+            HEAD +
+            '\n' +
+            good.output.summary,
+        },
+      },
+    ]).get('g5'),
+  ).toBe(from);
 });
 
 interface MockCheckRun {
