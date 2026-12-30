@@ -40,6 +40,13 @@ export function baseHistory(firstAt: string) {
     unreadable: false,
     /** Commits whose files cannot be read. */
     unreadableFiles: new Set<string>(),
+    failedPage: 0,
+    common: '',
+    checkoutHead: '',
+    checkoutBase: '',
+    unreadableLog: false,
+    merge: 'a'.repeat(40),
+
     reads: 0,
   };
   const land = (date: string, files: ChangedFile[]) => {
@@ -76,14 +83,43 @@ export function baseHistory(firstAt: string) {
           })),
       );
     }
+    if (
+      endpoint?.startsWith(`${repo}/actions/jobs/`) &&
+      endpoint.endsWith('/logs')
+    )
+      return world.unreadableLog
+        ? failed
+        : {
+            code: 0,
+            stderr: '',
+            stdout: `2026-12-12T08:00:00Z * [new ref]   ${world.merge} -> pull/${Number(endpoint.split('/').at(-2))}/merge`,
+          };
+    if (endpoint === `${repo}/git/commits/${world.merge}`)
+      return ok({
+        sha: world.merge,
+        parents: [
+          { sha: world.checkoutBase || commits[0]!.sha },
+          { sha: world.checkoutHead },
+        ],
+      });
+    if (endpoint?.startsWith(`${repo}/compare/`))
+      return ok({
+        merge_base_commit: { sha: world.common || commits[0]!.sha },
+      });
     const one = commits.find(
-      ({ sha }) => endpoint === `${repo}/commits/${sha}`,
+      ({ sha }) => endpoint?.split('?')[0] === `${repo}/commits/${sha}`,
     );
     if (one) {
       world.reads++;
-      return world.unreadableFiles.has(one.sha)
+      const page = Number(
+        new URLSearchParams(endpoint?.split('?')[1]).get('page') ?? 1,
+      );
+      return world.unreadableFiles.has(one.sha) || page === world.failedPage
         ? failed
-        : ok({ sha: one.sha, files: one.files });
+        : ok({
+            sha: one.sha,
+            files: one.files.slice((page - 1) * 100, page * 100),
+          });
     }
     return undefined;
   };

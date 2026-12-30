@@ -200,6 +200,16 @@ Compare the checkout fetch line naming `pull/N/merge` with the commit's two pare
 For example, [the initial checkout](https://github.com/crewmill-scratch/test-merge-refresh/actions/runs/52596075464) kept the old base while [the reopen](https://github.com/crewmill-scratch/test-merge-refresh/actions/runs/52596308847) used the new one at the same head.
 An unfamiliar checkout, a head-only checkout or an unreadable log leaves the ordinary checks in charge.
 
+## Check the rebuilt parents before relabelling
+
+On [scratch pull 34](https://github.com/crewmill-scratch/test-merge-refresh/pull/34), each trial advanced an isolated base at a fixed head and reopened once.
+Every four seconds for up to a minute we read the reported test merge and required its parents to be the new base and the fixed head before triggering the next run.
+All five later runs checked out the verified merge.
+In trial four, [the first reopen](https://github.com/crewmill-scratch/test-merge-refresh/actions/runs/52736108648) still used the old merge and [the next run](https://github.com/crewmill-scratch/test-merge-refresh/actions/runs/52736132446) used the new one.
+The scratch workflow triggers on reopen, so the trial used a second reopen for the deciding event.
+Requested checks use their usual label after the same parent check.
+Read the checkout receipt of the deciding run even after seeing current parents.
+
 ## Use the latest Actions job per workflow and check
 
 Order jobs on the same head by workflow run ID, then by job ID for attempts of that run.

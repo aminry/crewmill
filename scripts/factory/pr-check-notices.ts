@@ -1019,6 +1019,11 @@ function checksNotice(
 
 /** How a head's Pre-queue checks stand, by the newest decisive run of its Draft checks. */
 export interface PreQueueChecks {
+  runId: number;
+  attempt: number;
+  jobs: Job[];
+  /** A cheap or unfinished newer run must not inherit a previous pass after a landing. */
+  completeRun: boolean;
   result: Result;
   /** When the earliest run read on the head was created: the manual command cutoff. */
   since: number;
@@ -1062,7 +1067,27 @@ export function preQueueChecks(
     runs.find(({ id }) => id === notice.runId)?.created_at ?? '',
   );
   return Number.isFinite(since) && Number.isFinite(decidedAt)
-    ? { result: notice.result, since, decidedAt, link: notice.link }
+    ? {
+        result: notice.result,
+        since,
+        decidedAt,
+        link: notice.link,
+        runId: notice.runId,
+        attempt: notice.attempt,
+        jobs: notice.jobs,
+        completeRun:
+          runs[0]?.id === notice.runId &&
+          (notice.result === 'red' ||
+            product.requiredJobs.every(
+              (name) =>
+                notice.jobs.some(
+                  (job) => job.name === name && job.conclusion === 'success',
+                ) &&
+                notice.jobs.every(
+                  (job) => job.name !== name || job.conclusion === 'success',
+                ),
+            )),
+      }
     : null;
 }
 

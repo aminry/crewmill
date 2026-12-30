@@ -1,4 +1,10 @@
-import { jobLog } from './job-log.ts';
+import {
+  readRecheckState,
+  rechecks,
+  finishSourceRefresh,
+  includesLanding,
+} from './base-recheck.ts';
+import { checkedOutMerge, hasCheckout } from './checkout-merge.ts';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import type { FactoryState } from './fold.ts';
@@ -19,7 +25,7 @@ import {
   type ListedPull,
 } from './github-reads.ts';
 import { inspectDraftMerge } from './pr-conflict-paths.ts';
-import { FACTORY, PRODUCT } from './project.ts';
+import { CHECK_REQUEST, FACTORY, PRODUCT } from './project.ts';
 import { checkoutGit } from './project-bootstrap.ts';
 import { json, type Runner } from './runner.ts';
 import {
@@ -35,6 +41,7 @@ import {
 } from './workflow-refresh-state.ts';
 
 const BATCH_SIZE = 5;
+const MERGE_WAIT_MS = 10 * 60_000;
 const CLOSE_HISTORY_MS = 60 * 60_000;
 
 interface Pull extends PullClosure {
@@ -50,6 +57,8 @@ interface Pull extends PullClosure {
 
 interface Deps {
   root: string;
+  /** Source refresh is opt-in, even if an earlier configuration left a request. */
+  sourceChecks?: boolean;
   checkout: string;
   scratch?: string;
   /** The trusted product checkout's current default-branch commit. */
@@ -350,7 +359,9 @@ const pullPath = (work: RefreshWork) => `pulls/${work.number}`;
 
 /** The workflow change that queued the work, for the log. */
 const cause = (work: RefreshWork) =>
-  `${work.workflows.join(', ')}${work.range ? ` (${work.range.before.slice(0, 7)}..${work.range.after.slice(0, 7)})` : ''}`;
+  work.source
+    ? 'a stale source check'
+    : `${work.workflows.join(', ')}${work.range ? ` (${work.range.before.slice(0, 7)}..${work.range.after.slice(0, 7)})` : ''}`;
 
 /**
  * The id of an unfinished Draft checks run on the pull request's head, or
@@ -534,16 +545,17 @@ function recoverClose(
         work.notice = { kind: 'reopened', head: pull.head.sha };
         // The reopen run can be superseded or end without its Pre-queue
         // checks, and Mergify then waits on it for good.
-        (state.verify ??= {})[work.number] = {
-          head: pull.head.sha,
-          at: now,
-          merge: {
-            workflows: work.workflows,
-            base: state.base!,
-            retry:
-              work.retry?.head === pull.head.sha ? work.retry.run : undefined,
-          },
-        };
+        if (!work.source)
+          (state.verify ??= {})[work.number] = {
+            head: pull.head.sha,
+            at: now,
+            merge: {
+              workflows: work.workflows,
+              base: state.base!,
+              retry:
+                work.retry?.head === pull.head.sha ? work.retry.run : undefined,
+            },
+          };
       }
     } else if (now <= close.requestedAt + CLOSE_WINDOW_MS) {
       // A timed-out write may still be in flight.
@@ -641,7 +653,11 @@ function refreshOne(
       );
       return true;
     }
-    const running = unfinishedDraftRun(api, pull, work.retry?.run);
+    const running = unfinishedDraftRun(
+      api,
+      pull,
+      work.source ? undefined : work.retry?.run,
+    );
     if (running !== null) {
       if (work.waiting !== running) {
         work.waiting = running;
@@ -693,7 +709,13 @@ function refreshOne(
       // A mergeable PR with no test merge SHA may still be getting its first run.
       if (!fresh.merge_commit_sha) return false;
       // A rerun asked since the first look keeps the head and run id.
-      if (unfinishedDraftRun(api, fresh, work.retry?.run) !== null)
+      if (
+        unfinishedDraftRun(
+          api,
+          fresh,
+          work.source ? undefined : work.retry?.run,
+        ) !== null
+      )
         return false;
       if (
         actor === undefined ||
@@ -857,34 +879,6 @@ function prequeueJob(
       };
   }
   return recent.length > 3 ? 'wait' : null;
-}
-
-// The Actions run's head_sha is the branch tip. Its linked pull's base
-// moves even on historical runs. Read the checkout receipt instead.
-const hasCheckout = (entry: Job) =>
-  entry.steps?.some((step) => /checkout|check out/i.test(step.name ?? ''));
-
-function checkedOutMerge(run: Runner, number: number, jobs: Job[]) {
-  const receipt = new RegExp(
-    `^\\S+Z +\\* \\[new ref\\] +([a-f0-9]{40}) -> pull/${number}/merge\\s*$`,
-    'm',
-  );
-  // Budget one job per reopen, leaving the second for a stale retry.
-  const candidates = jobs.filter(
-    (entry) =>
-      entry.conclusion !== 'skipped' &&
-      Number.isSafeInteger(entry.id) &&
-      entry.id > 0,
-  );
-  const job = candidates.find(hasCheckout) ?? candidates[0];
-  if (!job) return null;
-  const log = jobLog(run, PRODUCT.repo, job.id, 512 * 1024);
-  if (log.code !== 0 && !log.truncated) return null;
-  // spawnSync can return one extra chunk when it reports ENOBUFS.
-  const prefix = Buffer.from(log.stdout)
-    .subarray(0, 512 * 1024)
-    .toString('utf8');
-  return receipt.exec(prefix)?.[1] ?? null;
 }
 
 /**
@@ -1155,9 +1149,22 @@ export function refreshWorkflows(deps: Deps): boolean {
     if (!state.base) {
       state.base = base;
       save();
-      return true;
     }
     if (!SHA.test(state.base)) throw new Error('invalid recorded base SHA');
+    const recheck =
+      (deps.sourceChecks ?? rechecks(CHECK_REQUEST))
+        ? readRecheckState(root)
+        : { pulls: {}, moved: undefined };
+    const sourceRequests = new Map(
+      Object.entries(recheck.pulls)
+        .filter(
+          ([, entry]) =>
+            entry.refresh &&
+            !entry.ready &&
+            entry.commit === recheck.moved?.commit,
+        )
+        .map(([key, entry]) => [Number(key), entry] as const),
+    );
     const retries = new Map<number, Pull>();
     const verifying = new Set(
       Object.keys(state.verify ?? {}).filter(
@@ -1169,7 +1176,8 @@ export function refreshWorkflows(deps: Deps): boolean {
       if (limited) say(limited);
       else verifyPrequeue(deps, retries, run, api, state, save);
     }
-    if (state.base === base && !state.work.length) return true;
+    if (state.base === base && !state.work.length && !sourceRequests.size)
+      return true;
 
     // Restore any interrupted close before throttling, discovery or more closes.
     for (const work of state.work) {
@@ -1196,7 +1204,7 @@ export function refreshWorkflows(deps: Deps): boolean {
       state.base === base || !canRefresh
         ? []
         : changedPullWorkflows(checkout, state.base, base);
-    if (!workflows.length && !state.work.length) {
+    if (!workflows.length && !state.work.length && !sourceRequests.size) {
       state.base = base;
       save();
       return true;
@@ -1221,6 +1229,7 @@ export function refreshWorkflows(deps: Deps): boolean {
             after: base,
           };
           // A newer landing cannot make the stale run eligible again.
+          delete work.source;
           if (
             work.retry &&
             work.retry.head !== byNumber.get(number)?.headRefOid
@@ -1232,6 +1241,58 @@ export function refreshWorkflows(deps: Deps): boolean {
           delete work.lane;
         } else state.work.push({ number, workflows, range });
       }
+    }
+    // Workflow and source landings share the close receipt. A concurrent
+    // workflow refresh can satisfy the same request without a second close.
+    let sourceBudget = BATCH_SIZE;
+    for (const [number, entry] of sourceRequests) {
+      const listed = byNumber.get(number);
+      if (
+        !Number.isSafeInteger(number) ||
+        number <= 0 ||
+        !listed ||
+        listed.headRefOid !== entry.head ||
+        !entry.refresh ||
+        !entry.staleRun ||
+        !Number.isSafeInteger(entry.staleRun) ||
+        entry.staleRun <= 0 ||
+        !SHA.test(entry.commit)
+      )
+        continue;
+      if (sourceBudget === 0) break;
+      const closed = state.closed[number];
+      if (
+        closed?.head === entry.head &&
+        closed.requestedAt >= entry.refresh &&
+        closed.closedAt
+      ) {
+        sourceBudget--;
+        // Reopening can rebuild the merge a second too late for its own run.
+        // Read once per tick. The label run still has to prove what it used.
+        try {
+          if (now - Date.parse(closed.closedAt) >= MERGE_WAIT_MS) {
+            finishSourceRefresh(root, number, entry.head, entry.refresh);
+            continue;
+          }
+          const pull = api<Pull>(`pulls/${number}`);
+          if (!openOnBase(pull, number) || pull.head.sha !== entry.head)
+            continue;
+          const merge = pull.merge_commit_sha;
+          if (merge && includesLanding(run, merge, entry.head, entry.commit))
+            finishSourceRefresh(root, number, entry.head, entry.refresh);
+        } catch {
+          say(`#${number} could not read the refreshed merge; will retry`);
+        }
+        continue;
+      }
+      if (!canRefresh) continue;
+      if (!state.work.some((work) => work.number === number))
+        state.work.push({
+          number,
+          workflows: ['.github/workflows/draft-checks.yml'],
+          retry: { head: entry.head, run: entry.staleRun },
+          source: true,
+        });
     }
     state.base = base;
     for (const [number, close] of Object.entries(state.closed))
@@ -1249,6 +1310,19 @@ export function refreshWorkflows(deps: Deps): boolean {
     const lane = new Set<number>();
     for (const work of state.work) {
       const listed = byNumber.get(work.number);
+      const sourceRequest = sourceRequests.get(work.number);
+      if (
+        work.source &&
+        !work.close &&
+        !work.notice &&
+        (!sourceRequest ||
+          sourceRequest.head !== work.retry?.head ||
+          sourceRequest.staleRun !== work.retry?.run ||
+          listed?.headRefOid !== sourceRequest.head)
+      ) {
+        changed = true;
+        continue;
+      }
       const inLane =
         listed && !work.close
           ? deps.fastLane?.(work.number, listed.headRefOid, listed.labels)

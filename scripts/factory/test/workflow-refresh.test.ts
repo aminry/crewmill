@@ -38,7 +38,7 @@ const workflow = '.github/workflows/draft-checks.yml';
 const elapsed = '2026-12-15T08:00:00Z';
 const owner = '<!-- factory-owner-role: design -->';
 
-function fixture() {
+function fixture(sourceChecks = false) {
   const root = testTempDir('workflow-refresh-');
   const checkout = join(root, 'product');
   const scratch = join(root, 'scratch');
@@ -301,6 +301,7 @@ function fixture() {
         path.endsWith(merge_commit_sha),
       )!;
       return answer({
+        sha: pull.merge_commit_sha,
         parents: [{ sha: mergeBases.get(pull.number) }, { sha: pull.head.sha }],
       });
     }
@@ -327,6 +328,7 @@ function fixture() {
   };
   const tick = () =>
     refreshWorkflows({
+      sourceChecks,
       root,
       checkout,
       scratch,
@@ -424,6 +426,65 @@ function fixture() {
     },
   };
 }
+
+function requestSourceRefresh(enabled = true) {
+  const f = fixture(enabled);
+  f.tick();
+  const head = f.pulls[0]!.head.sha;
+  const commit = f.git('rev-parse', 'HEAD');
+  const request = join(f.root, 'base-recheck.json');
+  const refresh = Date.parse(elapsed) - 1;
+  writeFileSync(
+    request,
+    JSON.stringify({
+      base: commit,
+      moved: { commit, at: 0, paths: [] },
+      pulls: { 1: { head, commit, at: refresh, refresh, staleRun: 51 } },
+    }),
+  );
+  const ready = () => JSON.parse(readFileSync(request, 'utf8')).pulls[1].ready;
+  return { ...f, commit, refresh, ready };
+}
+
+test('disabling source requests drops pending reopen work', () => {
+  const f = requestSourceRefresh(false);
+  expect(f.tick()).toBe(true);
+  expect(f.writes).toEqual([]);
+});
+
+test('a stale source check reuses the guarded reopen and waits for current parents before relabelling', () => {
+  const f = requestSourceRefresh();
+  expect(f.tick()).toBe(true);
+  expect(f.writes).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+  expect(f.ready()).toBeUndefined();
+  f.mergeBases.set(1, f.commit);
+  expect(f.tick()).toBe(true);
+  expect(f.ready()).toBe(true);
+  expect(f.writes).toHaveLength(2);
+});
+
+test('a test merge that never settles has one reopen and a bounded wait', () => {
+  const f = requestSourceRefresh();
+  f.tick();
+  f.at(new Date(f.refresh + 11 * 60000).toISOString());
+  expect(f.tick()).toBe(true);
+  expect(f.ready()).toBe(true);
+  expect(f.writes).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+});
+
+test('a push abandons a pending source request before any close', () => {
+  const f = requestSourceRefresh();
+  f.pulls[0]!.head.sha = 'd'.repeat(40);
+  expect(f.tick()).toBe(true);
+  expect(f.writes).toEqual([]);
+  expect(f.ready()).toBeUndefined();
+});
 
 test('a landed PR workflow refreshes clean stale merges and tells conflicting owners', () => {
   const { tick, land, root, pulls, writes, notices, atClose } = fixture();

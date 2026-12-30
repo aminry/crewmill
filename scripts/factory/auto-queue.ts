@@ -904,6 +904,7 @@ export function autoQueue(deps: Deps): boolean {
       }
       const recheckOf = () => ({
         ...recheck!,
+        lead: (message: string) => deps.notify?.(null, message) === true,
         tell: (message: string) =>
           deps.notify?.(ownerOf(candidate.body) ?? null, message) === true,
       });
@@ -922,7 +923,7 @@ export function autoQueue(deps: Deps): boolean {
         );
         if (checked?.result !== 'green') {
           // A head whose checks failed when asked again: its owner is told.
-          if (recheck && checked)
+          if (recheck && !landingsUnread)
             recheckHold(recheckOf(), recheckPull, checked);
           continue;
         }

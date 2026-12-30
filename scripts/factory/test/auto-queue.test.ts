@@ -1,3 +1,4 @@
+import { preQueueChecks } from '../pr-check-notices.ts';
 import { refreshWorkflows } from '../workflow-refresh.ts';
 import { writeRefreshState } from '../workflow-refresh-state.ts';
 import { existsSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
@@ -6,6 +7,8 @@ import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { autoQueue, queueGateStatusLine, urgentFirst } from '../auto-queue.ts';
 import {
+  finishSourceRefresh,
+  recheckHold,
   movedSources,
   observeLandings,
   RECHECK_FILE,
@@ -79,6 +82,8 @@ function fixture(draft = false) {
     workflowHead: undefined as string | undefined,
     useMergify: true,
     coreRemaining: 4_900,
+    runOffset: 0,
+    attempt: 1,
     runStarted: '2026-12-12T08:00:00Z',
     interveningCancellation: false,
     firstRunStarted: undefined as string | undefined,
@@ -211,8 +216,8 @@ function fixture(draft = false) {
       if (world.missingDraftChecks)
         return ok({ total_count: 0, workflow_runs: [] });
       const latest = {
-        id: runId,
-        run_attempt: 1,
+        id: runId + world.runOffset,
+        run_attempt: world.attempt,
         path: '.github/workflows/draft-checks.yml',
         created_at: world.runStarted,
         event: 'pull_request',
@@ -253,13 +258,15 @@ function fixture(draft = false) {
       `${repo}/actions/runs/${runId - 2}/attempts/1/jobs?per_page=100`;
     if (
       earlierRun ||
-      endpoint === `${repo}/actions/runs/${runId}/attempts/1/jobs?per_page=100`
+      endpoint ===
+        `${repo}/actions/runs/${runId + world.runOffset}/attempts/${world.attempt}/jobs?per_page=100`
     ) {
       const preQueueChecks = earlierRun ? 'success' : world.preQueueChecks;
       return ok({
         total_count: preQueueChecks === null ? 2 : 3,
         jobs: [
           {
+            id: number,
             name: 'Draft checks',
             status: 'completed',
             conclusion: earlierRun ? 'success' : world.draftChecks,
@@ -2089,6 +2096,7 @@ describe('a landing that deletes or renames source files', () => {
   function recheck() {
     const made = fixture();
     const history = baseHistory('2026-12-12T07:00:00Z');
+    history.world.checkoutHead = readyHead;
     const run = history.wrap(made.run);
     // An earlier pass recorded the base the pull request's checks ran on.
     observeLandings({
@@ -2134,6 +2142,7 @@ describe('a landing that deletes or renames source files', () => {
       expect(queue('2026-12-12T08:10:00Z')).toBe(true);
       expect(world.writes).toEqual([labelled]);
       // Passed on the new base: queued, and nobody told.
+      history.world.checkoutBase = landed;
       world.preQueueChecks = 'success';
       expect(queue('2026-12-12T08:20:00Z')).toBe(true);
       expect(world.writes).toEqual([labelled, '@mergifyio queue']);
@@ -2153,12 +2162,213 @@ describe('a landing that deletes or renames source files', () => {
     expect(world.writes).toEqual(['@mergifyio queue']);
   });
 
+  test('a late green on an old merge requests a refresh and stays held', () => {
+    const { world, history, queue, asked } = recheck();
+    world.runOffset = -1;
+    history.land(landedAt, moveCart);
+    queue();
+    world.runOffset = 0;
+    world.firstRunStarted = world.runStarted;
+    world.runStarted = '2026-12-12T08:10:00Z';
+    queue('2026-12-12T08:12:00Z');
+    expect(asked()['3942']).toMatchObject({
+      stale: history.world.merge,
+      refresh: expect.any(Number),
+    });
+    expect(world.writes).toEqual([labelled]);
+  });
+
+  test('old receipts, including a stale red, cannot tell the owner to fix a failure on a new base', () => {
+    const { world, history, queue, notice } = recheck();
+    history.land(landedAt, moveCart);
+    queue();
+    world.runOffset = 1;
+    history.world.unreadableLog = true;
+    world.preQueueChecks = 'failure';
+    queue('2026-12-12T08:10:00Z');
+    expect(notice).not.toHaveBeenCalled();
+    expect(world.writes).toEqual([labelled]);
+  });
+
+  test('a stale refresh tells the lead once with both commits, then retries later', () => {
+    const { world, history, queue, asked, paths, notice } = recheck();
+    const landed = history.land(landedAt, moveCart);
+    world.runOffset = -1;
+    queue();
+    world.runOffset = 0;
+    queue('2026-12-12T08:08:00Z');
+    const request = asked()['3942'] as { refresh: number };
+    finishSourceRefresh(paths.root, 3942, readyHead, request.refresh);
+    queue('2026-12-12T08:09:00Z');
+    expect(world.writes).toEqual([labelled, labelled]);
+    world.runOffset = 1;
+    queue('2026-12-12T08:12:00Z');
+    queue('2026-12-12T08:13:00Z');
+    expect(notice).toHaveBeenCalledExactlyOnceWith(
+      null,
+      expect.stringContaining(`${landed}: test merge ${history.world.merge}`),
+    );
+    queue('2026-12-12T08:25:00Z');
+    expect(world.writes).toEqual([labelled, labelled, labelled]);
+  });
+
+  test.each([null, 'skipped', 'cancelled', 'in_progress'])(
+    'a required job with result %s holds and reports a prolonged wait once',
+    (result) => {
+      const { world, history, queue, notice } = recheck();
+      history.land(landedAt, moveCart);
+      queue();
+      history.world.checkoutBase = history.head();
+      world.firstRunStarted = world.runStarted;
+      world.preQueueChecks = result;
+      queue('2026-12-12T08:37:00Z');
+      queue('2026-12-12T08:38:00Z');
+      expect(world.writes).not.toContain('@mergifyio queue');
+      expect(notice).toHaveBeenCalledExactlyOnceWith(
+        null,
+        expect.stringContaining('waiting for required jobs'),
+      );
+    },
+  );
+
+  test('the deciding run passes after a stale checkout, guarded reopen and label', () => {
+    const { world, history, queue, asked, paths, notice } = recheck();
+    history.land(landedAt, moveCart);
+    world.runOffset = -1;
+    queue();
+    world.runOffset = 0;
+    queue('2026-12-12T08:10:00Z');
+    const request = asked()['3942'] as { refresh: number };
+    finishSourceRefresh(paths.root, 3942, readyHead, request.refresh);
+    queue('2026-12-12T08:11:00Z');
+    expect(world.writes).toEqual([labelled, labelled]);
+    world.runOffset = 1;
+    history.world.checkoutBase = history.head();
+    history.world.merge = 'c'.repeat(40);
+    queue('2026-12-12T08:12:00Z');
+    expect(asked()).toEqual({});
+    expect(world.writes).toEqual([labelled, labelled, '@mergifyio queue']);
+    expect(notice).not.toHaveBeenCalled();
+  });
+
+  test('a current requested run releases the head even if an earlier run was reused on stale parents', () => {
+    const { world, history, queue } = recheck();
+    history.land(landedAt, moveCart);
+    queue();
+    expect(world.writes).toEqual([labelled]);
+    world.runOffset = 1;
+    history.world.merge = 'f'.repeat(40);
+    history.world.checkoutBase = history.head();
+    queue();
+    expect(world.writes).toEqual([labelled, '@mergifyio queue']);
+  });
+
+  test('a result reused for this exact merge counts even with an early creation time', () => {
+    const { world, history, queue } = recheck();
+    history.land(landedAt, moveCart);
+    history.world.checkoutBase = history.head();
+    queue();
+    expect(world.writes).toEqual(['@mergifyio queue']);
+  });
+
+  test('a later base with the landing as an ancestor satisfies admission', () => {
+    const { history, queue, world } = recheck();
+    const landed = history.land(landedAt, moveCart);
+    history.world.checkoutBase = history.land(landedAt, []);
+    history.world.common = landed;
+    queue();
+    expect(world.writes).toEqual(['@mergifyio queue']);
+  });
+
+  test('a reused pass with another head or an unknown checkout never queues', () => {
+    const { history, queue, world } = recheck();
+    history.land(landedAt, moveCart);
+    history.world.checkoutBase = history.head();
+    history.world.checkoutHead = '9'.repeat(40);
+    queue();
+    history.world.merge = 'unknown';
+    queue();
+    expect(world.writes).toEqual([labelled]);
+  });
+
+  test('a previous exact-merge pass cannot cover a stale rerun attempt', () => {
+    const { world, history, run, paths } = recheck();
+    const old = history.head();
+    history.land(landedAt, moveCart);
+    history.world.checkoutBase = history.head();
+    const pull = {
+      number: 3942,
+      head: readyHead,
+      base: PRODUCT.base,
+      branch: world.pull.head.ref,
+      labels: [],
+    };
+    const deps = {
+      root: paths.root,
+      run,
+      settings,
+      now: new Date(at),
+      write: true,
+      out: vi.fn(),
+    };
+    observeLandings({ ...deps, out: vi.fn() });
+    const result = () =>
+      preQueueChecks(
+        run,
+        { number: 3942, headRefOid: readyHead, headRefName: pull.branch },
+        false,
+      );
+    expect(recheckHold(deps, pull, result())).toBeNull();
+    expect(
+      JSON.parse(readFileSync(join(paths.root, RECHECK_FILE), 'utf8')).passed[
+        '3942'
+      ],
+    ).toMatchObject({ attempt: 1 });
+    world.attempt = 2;
+    history.world.checkoutBase = old;
+    history.world.merge = 'd'.repeat(40);
+    expect(recheckHold(deps, pull, result())).toContain('asked again');
+    expect(world.writes).toEqual([labelled]);
+  });
   test('a head whose checks ran on the new base is not asked again', () => {
     const { world, history, queue } = recheck();
     history.land(landedAt, moveCart);
+    history.world.checkoutBase = history.head();
     world.runStarted = '2026-12-12T08:05:00Z';
     expect(queue()).toBe(true);
     expect(world.writes).toEqual(['@mergifyio queue']);
+  });
+
+  test('a stale red waits for a refreshed run instead of blaming the owner', () => {
+    const { world, history, queue, asked, notice } = recheck();
+    history.land(landedAt, moveCart);
+    queue();
+    world.runOffset = 1;
+    world.preQueueChecks = 'failure';
+    queue('2026-12-12T08:10:00Z');
+    expect(asked()['3942']).toMatchObject({ refresh: expect.any(Number) });
+    expect(notice).not.toHaveBeenCalled();
+    expect(world.writes).toEqual([labelled]);
+  });
+
+  test('a landing with an unreadable page and one at the API cap give different log reasons', () => {
+    const { history, queue, out } = recheck();
+    const files = Array.from({ length: 3000 }, (_, index) => ({
+      filename: `docs/${index}.md`,
+      status: 'modified' as const,
+    }));
+    history.world.failedPage = 3;
+    history.land(landedAt, files.slice(0, 341));
+    queue();
+    expect(out).toHaveBeenCalledWith(
+      expect.stringContaining('could not read file page 3'),
+    );
+    history.world.failedPage = 0;
+    history.land('2026-12-12T08:09:00Z', files);
+    queue('2026-12-12T08:12:00Z');
+    expect(out).toHaveBeenCalledWith(
+      expect.stringContaining('incomplete file list at 3000 files'),
+    );
   });
 
   test('a head in the queue is left there', () => {
@@ -2186,9 +2396,12 @@ describe('a landing that deletes or renames source files', () => {
   test('a head its checks fail on when asked again is held, and its owner is told once', () => {
     const { world, history, queue, notice } = recheck();
     const landed = history.land(landedAt, moveCart);
+    world.runOffset = -1;
     expect(queue()).toBe(true);
+    world.runOffset = 0;
     world.firstRunStarted = world.runStarted;
     world.runStarted = '2026-12-12T08:06:30Z';
+    history.world.checkoutBase = landed;
     world.preQueueChecks = 'failure';
     expect(queue('2026-12-12T08:20:00Z')).toBe(true);
     expect(queue('2026-12-12T08:30:00Z')).toBe(true);
@@ -2197,6 +2410,20 @@ describe('a landing that deletes or renames source files', () => {
       owner,
       `${PRODUCT.repo}#3942 at ${readyHead} is not queued: its checks failed when asked again after ${landed.slice(0, 8)} deleted or renamed source files on ${PRODUCT.base}, so its queue draft would fail too. Merge ${PRODUCT.base}, fix what moved, and push. https://github.com/${PRODUCT.repo}/actions/runs/48948865705`,
     );
+  });
+
+  test('a refused label cannot hold the head silently', () => {
+    const { world, history, queue, notice } = recheck();
+    history.land(landedAt, moveCart);
+    world.labelFails = true;
+    queue();
+    queue('2026-12-12T08:38:00Z');
+    queue('2026-12-12T08:39:00Z');
+    expect(notice).toHaveBeenCalledExactlyOnceWith(
+      null,
+      expect.stringContaining('could not request checks'),
+    );
+    expect(world.writes).toEqual([]);
   });
 
   test('an ask GitHub refuses is logged, not recorded, and made again on the next pass', () => {
@@ -2222,6 +2449,8 @@ describe('a landing that deletes or renames source files', () => {
     const pushed = 'e'.repeat(40);
     world.pull.head.sha = pushed;
     world.reviewedHead = pushed;
+    history.world.checkoutHead = pushed;
+    history.world.checkoutBase = history.head();
     world.runStarted = '2026-12-12T08:10:00Z';
     expect(queue('2026-12-12T08:20:00Z')).toBe(true);
     expect(asked()).toEqual({});
@@ -2295,6 +2524,38 @@ describe('a landing that deletes or renames source files', () => {
       expect(read(history, 'a'.repeat(40))).toEqual(moved);
     });
 
+    test.each([300, 341])(
+      'reads all %i modifications without holding',
+      (count) => {
+        const history = baseHistory(landedAt);
+        const before = history.head();
+        history.land(
+          landedAt,
+          Array.from({ length: count }, (_, i) => ({
+            filename: `src/${i}`,
+            status: 'modified' as const,
+          })),
+        );
+        expect(read(history, before)).toBeNull();
+        expect(history.world.reads).toBe(5);
+      },
+    );
+
+    test('finds a deletion on the last page and distinguishes a failed page', () => {
+      const history = baseHistory(landedAt);
+      const before = history.head();
+      history.land(landedAt, [
+        ...Array.from({ length: 340 }, (_, i) => ({
+          filename: `src/${i}`,
+          status: 'added' as const,
+        })),
+        { filename: 'src/cart.ts', status: 'removed' },
+      ]);
+      expect(read(history, before)?.paths).toEqual(['src/cart.ts']);
+      history.world.failedPage = 4;
+      expect(read(history, before)?.reason).toBe('could not read file page 4');
+    });
+
     test('a landing whose files it cannot read whole counts as moving files', () => {
       const history = baseHistory('2026-12-12T07:00:00Z');
       const first = history.head();
@@ -2303,12 +2564,15 @@ describe('a landing that deletes or renames source files', () => {
       expect(read(history, first)).toMatchObject({ commit: unread });
       const huge = history.land(
         '2026-12-12T08:10:00Z',
-        Array.from({ length: 300 }, (_, index) => ({
+        Array.from({ length: 3000 }, (_, index) => ({
           filename: `docs/${index}.md`,
           status: 'modified' as const,
         })),
       );
-      expect(read(history, unread)).toMatchObject({ commit: huge });
+      expect(read(history, unread)).toMatchObject({
+        commit: huge,
+        reason: 'incomplete file list at 3000 files',
+      });
     });
   });
 });
