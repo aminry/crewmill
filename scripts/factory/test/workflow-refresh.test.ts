@@ -231,6 +231,17 @@ function fixture(sourceChecks = false) {
       )
     ) {
       const head = new URLSearchParams(path.split('?')[1]).get('head_sha')!;
+      if (!head) {
+        const branch = new URLSearchParams(path.split('?')[1]).get('branch');
+        return answer({
+          workflow_runs:
+            draftRuns.get(branch!)?.map((one) => ({
+              ...one,
+              head_branch: branch,
+              head_repository: { full_name: PRODUCT.repo },
+            })) ?? [],
+        });
+      }
       onRuns();
       const page = Number(
         new URLSearchParams(path.split('?')[1]).get('page') ?? 1,
@@ -1672,6 +1683,12 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
       { id: 50, status: 'completed', run_started_at: later(1) },
     ]);
     f.runJobs.set(50, [job(500, 'Pre-queue checks', 'failure')]);
+    const branch = f.pulls[0]!.head.ref;
+    f.draftRuns.set(branch, [{ id: 51, status: 'waiting' }]);
+    expect(f.tick()).toBe(true);
+    expect(f.reruns).toEqual([]);
+    expect(readRefreshState(f.root).verify?.['1']?.rerun).toBeUndefined();
+    f.draftRuns.delete(branch);
     f.at(later(2));
     expect(f.tick()).toBe(true);
     expect(held()).toBeTruthy();

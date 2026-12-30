@@ -105,6 +105,8 @@ function fixture() {
     attempt: 1,
     open: true,
     includeOtherRun: false,
+    branchResult: 'clear' as
+      'clear' | 'waiting' | 'unreadable' | 'skipped' | 'fork',
     olderRuns: [] as {
       id: number;
       conclusion: string;
@@ -202,9 +204,43 @@ function fixture() {
       return answer({ check_runs: event.carryRuns });
     }
     if (repoPath.startsWith(`actions/workflows/${event.workflow}/runs?`)) {
-      expect(
-        Object.fromEntries(new URLSearchParams(repoPath.split('?')[1])),
-      ).toEqual({
+      const query = Object.fromEntries(
+        new URLSearchParams(repoPath.split('?')[1]),
+      );
+      if (!query.head_sha) {
+        expect(query).toEqual({
+          event: 'pull_request',
+          branch: event.branch,
+          per_page: '100',
+        });
+        if (event.branchResult === 'unreadable')
+          return { code: 1, stdout: '', stderr: 'unavailable' };
+        return answer({
+          workflow_runs:
+            event.branchResult === 'clear'
+              ? []
+              : [
+                  {
+                    id: event.runId + 1,
+                    head_sha: 'f'.repeat(40),
+                    head_branch: event.branch,
+                    head_repository: {
+                      full_name:
+                        event.branchResult === 'fork'
+                          ? 'fork/repo'
+                          : event.runHeadRepo,
+                    },
+                    status:
+                      event.branchResult === 'skipped'
+                        ? 'completed'
+                        : 'waiting',
+                    conclusion:
+                      event.branchResult === 'skipped' ? 'skipped' : null,
+                  },
+                ],
+        });
+      }
+      expect(query).toEqual({
         event: 'pull_request',
         branch: event.branch,
         head_sha: event.head,
@@ -3151,3 +3187,28 @@ test('a delivered green review wake clears the diagnostic of a failed red delive
     'obsolete diagnostic',
   );
 });
+
+test.each(['cancelled', 'slot'])(
+  'a newer waiting head defers a %s retry without spending it',
+  (reason) => {
+    const { product, run, tick, output } = draftSlotRefusal();
+    if (reason === 'cancelled') {
+      product.conclusion = 'cancelled';
+      product.jobs = [lostRunnerJob('Draft checks')];
+    }
+    const posts = () =>
+      run.mock.calls.filter(([, args]) => args.includes('POST'));
+    product.branchResult = 'waiting';
+    expect(tick()).toBe(true);
+    expect(posts()).toHaveLength(0);
+    expect(output.join(' ')).toContain(
+      `run ${product.runId} superseded by newer run ${product.runId + 1}`,
+    );
+    product.branchResult = 'unreadable';
+    expect(tick()).toBe(false);
+    expect(posts()).toHaveLength(0);
+    product.branchResult = reason === 'slot' ? 'fork' : 'skipped';
+    expect(tick()).toBe(true);
+    expect(posts()).toHaveLength(1);
+  },
+);

@@ -1,3 +1,4 @@
+import { rerunPath } from './rerun.ts';
 import { readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -1913,6 +1914,23 @@ export function prCheckNotices(deps: Deps): boolean {
               fresh.base.repo?.full_name !== config.repo
             )
               continue;
+            const target = workflowRuns.runs.find(
+              (one) => one.id === notice.runId,
+            );
+            if (!target) continue;
+            const path = rerunPath(
+              api,
+              (message) => deps.out(`pr-check-notices: ${subject}: ${message}`),
+              {
+                repo: config.repo,
+                workflow: config.workflow,
+                event: target.event,
+                branch: pull.headRefName,
+                runId: notice.runId,
+              },
+              retrySlot ? 'failed' : 'all',
+            );
+            if (!path) continue;
             // Record first: an ambiguous GitHub reply must not spend a second
             // retry on this head. The next pass still reports the result.
             retried = {
@@ -1924,10 +1942,9 @@ export function prCheckNotices(deps: Deps): boolean {
               retry: retried,
               workflow: toldAlready ? silentWorkflow : last,
             });
-            const endpoint = retrySlot ? 'rerun-failed-jobs' : 'rerun';
             const rerun = read('gh', [
               'api',
-              `repos/${config.repo}/actions/runs/${notice.runId}/${endpoint}`,
+              `repos/${config.repo}/${path}`,
               '--method',
               'POST',
             ]);

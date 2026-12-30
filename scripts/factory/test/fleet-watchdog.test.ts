@@ -790,7 +790,7 @@ describe('fleetWatchdog', () => {
       branchRuns: {
         'feature-5011': [
           workflowRun(5012, {
-            status: 'queued',
+            status: 'waiting',
             event: 'pull_request',
             head_branch: 'feature-5011',
             run_started_at: isoAgo(60_000),
@@ -929,6 +929,31 @@ describe('fleetWatchdog', () => {
       false,
     );
 
+    const emptyEvent = mockRunner({
+      runs: [],
+      runDetails: {
+        5016: workflowRun(5016, {
+          status: 'completed',
+          conclusion: 'cancelled',
+          event: '',
+        }),
+      },
+    });
+    const invalid = fleetWatchdog({
+      run: emptyEvent.run,
+      repo: REPO,
+      workflow: WORKFLOW,
+      fleetLabel: FLEET_LABEL,
+      stateFile,
+      now: NOW,
+      write: true,
+    });
+    expect(invalid.pendingRerun).toEqual([]);
+    expect(emptyEvent.calls.flat()).not.toContain('POST');
+    expect(JSON.parse(readFileSync(stateFile, 'utf8')).runs['5016'].state).toBe(
+      'failed',
+    );
+
     // Expired cancelling entry times out after CANCEL_WAIT_LIMIT_MS.
     writeFileSync(
       stateFile,
@@ -1046,7 +1071,16 @@ describe('fleetWatchdog', () => {
     const pass2Time = new Date(NOW.getTime() + 2 * 60_000);
     const pass2Mock = mockRunner({
       runs: [workflowRun(5020)],
-      branchRuns: { 'feature-5020': [workflowRun(5020)] },
+      branchRuns: {
+        'feature-5020': [
+          workflowRun(5021, {
+            head_branch: 'feature-5020',
+            status: 'completed',
+            conclusion: 'skipped',
+          }),
+          workflowRun(5020),
+        ],
+      },
       jobsByRun: {
         '5020:1': [job(1, { created_at: isoAgo(14 * 60_000, pass2Time) })],
       },
