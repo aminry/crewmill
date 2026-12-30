@@ -86,6 +86,7 @@ crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
 crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
 crewmill dependency-notices
+crewmill doctor --publisher <owner/repo> <passing-sha> <failing-sha>  verify the existing Review gates App before setup
 crewmill doctor --auto             the watch job's repair pass: every 10 minutes, with watch.repairs (watchRepairs in config apply) dry it logs the lead-safe repairs it would make to repairs.log in the project home, and on it applies them, logs each one and tells the lead; off does nothing
 crewmill doctor [--fix] [--dry-run]  preview repairs with --dry-run, confirm each with --fix (owner-only repairs require an owner shell), or run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
@@ -1305,6 +1306,23 @@ The factory sends the resolution and optional note to the live session that open
 The dashboard labels answers recorded by the desk as relayed and unverified.
 
 ## Setup steps (`crewmill setup`) and the doctor (`crewmill doctor`)
+
+### Checking an existing review publisher
+
+Before considering registration, run `crewmill doctor --publisher <owner/repo> <passing-sha> <failing-sha>` against the factory repository.
+Supply full commit IDs from two disposable pull request heads, one approved and one refused by Review gates.
+Use fresh probes after any change to the installation or workflow.
+The doctor reads GitHub without opening pull requests or changing settings.
+It checks the default branch's project, workflow and Mergify pins, the environment variable and key metadata, and the publishing App's ID, slug and permissions on both heads.
+It applies the merge job's protection checks to that branch and the key's environment, checks that only the publish job names the environment and rejects symlinks in all three configuration files.
+The App must have no event subscriptions.
+It looks through all verdicts on each head because an approval often supersedes a refusal.
+Both observations must come from the last day and follow the latest key and ID updates.
+If verification fails, inspect the App installation, environment and pins manually and repeat with fresh heads after repair.
+Check for a partially registered App before considering first installation.
+Only the owner should repair or replace an existing App.
+
+### Setup steps
 
 Setup is a fixed, ordered list of steps in `setup/steps.ts` (the plan in `docs/plans/easy-setup-and-runtimes.md`, "The setup").
 Each step is one module with `detect`, `questions`, `plan`, `apply` and `verify` (`setup/step.ts`).
