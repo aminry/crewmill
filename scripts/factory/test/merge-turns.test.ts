@@ -59,6 +59,18 @@ test('the deadline is fixed and starts two hours without another turn', () => {
   expect(pass(155).wait(2)?.holder).toBe(1);
 });
 
+test('a pass after the deadline and cooldown records a fresh first conflict', () => {
+  const { pass, state, conflict } = scenario();
+  conflict(1, 'next', 160);
+  expect(state.candidates[1]).toMatchObject({
+    approved: 160,
+    conflict: 'next',
+  });
+  expect(state.candidates[1]?.cooldown).toBeUndefined();
+  conflict(1, 'another', 165);
+  expect(pass(165).wait(2)?.holder).toBe(1);
+});
+
 test('earliest approval wins even in reverse order and holders never wait', () => {
   const { pass, state, pulls } = scenario();
   state.candidates = {

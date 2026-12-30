@@ -592,11 +592,6 @@ const run: Runner = (command, args, options) => {
 
   if (
     command === process.execPath &&
-    args[1]?.endsWith('/scripts/factory/turn-resolution.ts')
-  )
-    return { code: 1, stdout: '', stderr: '' };
-  if (
-    command === process.execPath &&
     args[1]?.endsWith('/scripts/factory/review-clean-merge-run.ts')
   )
     return world.proof ?? { code: 1, stdout: '', stderr: '' };
@@ -1165,80 +1160,6 @@ function branchHistory({
 }
 
 describe('a pass', () => {
-  test('a real resolution keeps the turn through delta review, but editing another path loses it', () => {
-    const { git, head, base, remote } = branchHistory({ conflict: true });
-    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
-    const bin = testTempDir('factory-merge-parallel-bin-');
-    const target = `https://github.com/${FACTORY_REPO}.git`;
-    standIn(
-      join(bin, 'git'),
-      [
-        '#!/bin/sh',
-        'i=0',
-        'n=$#',
-        'while [ "$i" -lt "$n" ]; do',
-        '  arg=$1',
-        '  shift',
-        `  if [ "$arg" = ${JSON.stringify(target)} ]; then`,
-        `    set -- "$@" ${JSON.stringify(remote)}`,
-        '  else',
-        '    set -- "$@" "$arg"',
-        '  fi',
-        '  i=$((i + 1))',
-        'done',
-        `exec ${JSON.stringify(realGit)} "$@"`,
-        '',
-      ].join('\n'),
-    );
-    world.realProofPath = `${bin}:${process.env.PATH ?? ''}`;
-
-    switchOn();
-    const project = { ...FACTORY, turnMinutes: 120 };
-    const tick = (minute: number) =>
-      pass({
-        project,
-        now: new Date(Date.parse(NOW) + minute * 60000).toISOString(),
-      });
-    tick(0);
-    const path = join(paths.root, 'factory-merge.json');
-    const saved = JSON.parse(readFileSync(path, 'utf8'));
-    expect(saved.turns.candidates[80].conflict).toBe(head);
-    git('switch', 'work-80');
-    expect(() => git('merge', '--no-edit', base)).toThrow();
-    git('checkout', '--ours', 'reviewed.txt');
-    git('add', 'reviewed.txt');
-    git('commit', '-m', 'Resolve conflicting line');
-    const resolved = git('rev-parse', 'HEAD');
-    const replay = (next: string, minute: number) => {
-      git('push', remote, next + ':refs/heads/replay-' + minute);
-      world.pulls[0]!.head!.sha = next;
-      world.compares[next] = {
-        ...ahead([
-          file('reviewed.txt', '@@ -8 +8 @@\n-Main line 8\n+PR line 8'),
-        ]),
-        base_commit: { sha: base },
-      };
-      world.runs[next] = [green(next)];
-      tick(minute);
-      return JSON.parse(readFileSync(path, 'utf8')).turns.candidates[80];
-    };
-    expect(replay(resolved, 5)?.conflict).toBe(head);
-    expect(
-      world.calls.some((args) => args[2]?.endsWith('/turn-resolution.ts')),
-    ).toBe(true);
-    expect(merges()).toEqual([]);
-    git(
-      'update-index',
-      '--add',
-      '--cacheinfo',
-      '100644',
-      git('rev-parse', base + ':reviewed.txt'),
-      'extra.txt',
-    );
-    git('commit', '--amend', '--no-edit');
-    expect(replay(git('rev-parse', 'HEAD'), 10)).toBeUndefined();
-  });
-
   test('a second direct conflict runs before a competing merge', () => {
     const { head } = branchHistory({ conflict: true });
     switchOn();
@@ -4032,6 +3953,24 @@ describe('the merge queue (issue 352)', () => {
       pull.body = body;
       return pull;
     };
+    test('a fork with two approved conflicting heads earns no turn or conflict count', () => {
+      const enabled = { ...forked, turnMinutes: 120 };
+      fromFork(80).mergeable = false;
+      expect(forkPass(NOW, enabled).lines.join(' ')).toContain(
+        'would conflict',
+      );
+      world.pulls = [];
+      fromFork(80, OLD).mergeable = false;
+      ready(81, sha('4'));
+      expect(forkPass(later(5), enabled).lines.join(' ')).toContain(
+        'would conflict',
+      );
+      expect(
+        readFactoryMerge(paths.root)?.turns?.candidates[80],
+      ).toBeUndefined();
+      expect(world.posted?.map((p) => p.number)).toEqual([81]);
+    });
+
     const forged = `<!-- factory-owner: ${OWNER} -->\n<!-- factory-owner-role: lead -->\nA change.`;
 
     test('is queued once its gates approved its exact head and CI passed', () => {
@@ -4919,7 +4858,7 @@ describe('the merge queue (issue 352)', () => {
       },
     );
 
-    test('a fold-in releases the turn even before CI completes', () => {
+    test('a fold-in holds admission without changing the deadline', () => {
       holdFiles();
       world.comments[80]!.push({
         user: { login: REVIEWER },
@@ -4927,7 +4866,69 @@ describe('the merge queue (issue 352)', () => {
       });
       world.runs[OLD] = [];
       tick(10);
+      expect(receipt()?.until).toBe(Date.parse(later(125)));
+    });
+
+    test('a resolution on a newer base and later pushes keep the original deadline while review and CI catch up', () => {
+      const holder = holdFiles();
+      const before = receipt();
+      for (const [minute, id] of [
+        [10, '6'],
+        [20, '7'],
+        [115, '8'],
+        [125, '9'],
+      ] as const) {
+        const next = sha(id);
+        holder.head!.sha = next;
+        world.compares[next] = {
+          ...ahead([
+            file(
+              'scripts/factory/x.ts',
+              '@@ -1 +1 @@\n-main advanced\n+resolved',
+            ),
+          ]),
+          base_commit: { sha: sha('f') },
+        };
+        world.runs[next] = minute === 20 ? [] : [green(next)];
+        if (minute === 10) ready(81, sha('1'));
+        tick(minute);
+        if (minute < 125) {
+          expect(receipt()?.conflict).toBe(before?.conflict);
+          expect(receipt()?.until).toBe(before?.until);
+          expect(posted()).toEqual([]);
+        }
+      }
+      expect(receipt()?.until).toBeUndefined();
+      expect(world.posted?.map((p) => p.number)).toEqual([81]);
+    });
+
+    test('a failed verdict read keeps the turn but holds no one until the next pass', () => {
+      holdFiles();
+      const before = receipt();
+      world.failing = (path) => path.startsWith('issues/80/comments');
+      ready(81, sha('3'));
+      expect(tick(10).failed).toBe(true);
+      expect(receipt()).toEqual(before);
+      expect(world.posted?.map((p) => p.number)).toEqual([81]);
+      world.failing = undefined;
+      ready(82, sha('6'));
+      tick(15);
+      expect(receipt()?.until).toBe(before?.until);
+      expect(world.posted?.map((p) => p.number)).toEqual([81]);
+    });
+
+    test('a negative verdict releases a pushed holder before CI', () => {
+      const holder = holdFiles();
+      holder.head!.sha = sha('6');
+      world.comments[80]!.push({
+        user: { login: REVIEWER },
+        body: g5(80, OLD, 'CHANGES requested', true),
+      });
+      world.runs[sha('6')] = [];
+      ready(81, sha('1'));
+      tick(10);
       expect(receipt()).toBeUndefined();
+      expect(world.posted?.map((p) => p.number)).toEqual([81]);
     });
 
     test('head movement at the last read preserves the turn for revalidation', () => {
@@ -4936,6 +4937,36 @@ describe('the merge queue (issue 352)', () => {
         80: { ...holder, head: { ...holder.head, sha: sha('9') } },
       };
       tick(10);
+      expect(receipt()?.until).toBe(Date.parse(later(125)));
+    });
+
+    test('CI comes before refresh on a pushed holder and frees the update slot', () => {
+      const holder = holdFiles();
+      const next = sha('4');
+      holder.head!.sha = next;
+      world.compares[next] = {
+        ...ahead([file('scripts/factory/x.ts')]),
+        base_commit: { sha: sha('f') },
+      };
+      world.runs[next] = [
+        { ...green(next), status: 'in_progress', conclusion: null },
+      ];
+      const path = join(paths.root, 'factory-merge.json');
+      const saved = JSON.parse(readFileSync(path, 'utf8'));
+      saved.reviewHeads = { [project.repo]: { 80: next } };
+      saved.pending = {
+        [project.repo]: { 80: { head: next, number: 80, at: later(5) } },
+      };
+      writeFileSync(path, JSON.stringify(saved));
+      const pending = () =>
+        JSON.parse(readFileSync(path, 'utf8')).pending[project.repo];
+      const ci = tick(10);
+      expect(ci.lines.join(' ')).not.toContain('waiting for fresh');
+      expect(pending()[80].head).toBe(next);
+      world.runs[next] = [green(next)];
+      const reviewed = tick(15);
+      expect(reviewed.lines.join(' ')).toContain('waiting for fresh');
+      expect(pending()).toEqual({});
       expect(receipt()?.until).toBe(Date.parse(later(125)));
     });
 
@@ -5012,33 +5043,23 @@ describe('the merge queue (issue 352)', () => {
       expect(world.posted?.map((p) => p.number)).toEqual([80, 82]);
     });
 
-    test.each([
-      'draft',
-      'hold',
-      'closed',
-      'new patch without approval',
-      'deadline',
-    ])('releases on %s', (reason) => {
-      ready(80).mergeable = false;
-      tick(0);
-      world.pulls = [];
-      const holder = ready(80, OLD);
-      holder.mergeable = false;
-      tick(5);
-      if (reason === 'draft') holder.draft = true;
-      if (reason === 'hold') holder.labels = [{ name: project.holdLabel }];
-      if (reason === 'closed') world.pulls = [];
-      if (reason === 'new patch without approval') {
-        holder.head!.sha = sha('6');
-        world.compares[sha('6')] = ahead([
-          file('scripts/factory/x.ts', '@@ -1 +1 @@\n-old\n+different'),
-        ]);
-        world.runs[sha('6')] = [green(sha('6'))];
-      }
-      ready(81, sha('1'));
-      tick(reason === 'deadline' ? 125 : 10);
-      expect(world.posted?.map((p) => p.number)).toEqual([81]);
-    });
+    test.each(['draft', 'hold', 'closed', 'deadline'])(
+      'releases on %s',
+      (reason) => {
+        ready(80).mergeable = false;
+        tick(0);
+        world.pulls = [];
+        const holder = ready(80, OLD);
+        holder.mergeable = false;
+        tick(5);
+        if (reason === 'draft') holder.draft = true;
+        if (reason === 'hold') holder.labels = [{ name: project.holdLabel }];
+        if (reason === 'closed') world.pulls = [];
+        ready(81, sha('1'));
+        tick(reason === 'deadline' ? 125 : 10);
+        expect(world.posted?.map((p) => p.number)).toEqual([81]);
+      },
+    );
 
     test('leaves an already admitted pull in the queue', () => {
       ready(80).mergeable = false;

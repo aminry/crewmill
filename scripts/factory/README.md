@@ -3186,11 +3186,9 @@ Only same-repository titles can identify a revert without a label.
 When a comparison is unavailable or possibly truncated the job imposes no wait from that comparison.
 The owner gets one notice per wait and `crewmill status` lists the deadline and overlapping files.
 
-Closing, merging, marking the pull request as draft, applying the hold label or losing approval ends the turn.
-A new head that carries approval keeps the original deadline.
+Landing, closing, marking the pull request as draft, applying the hold label, a CHANGES or WITHDRAWN verdict, or the deadline ends a turn.
+Pushing a new head preserves the conflict count and original deadline, including when the base moves and a resolution needs fresh approval.
+All reviews and CI checks still apply before admission.
+Forks cannot earn or keep a turn and their descriptions and titles never affect grouping or exemptions.
+If a read fails the job keeps the evidence to retry and lets new admissions through on that pass.
 After expiry the pull request must wait two hours before it can earn another turn.
-
-A merge commit resolving a conflict can keep the turn while fresh reviews are pending.
-The job reproduces the merge of the conflicting head and its recorded base in a disposable Git repository.
-The two parents must match and only conflicted paths may differ from Git's automatic merge tree.
-This scheduling check grants no review approval.

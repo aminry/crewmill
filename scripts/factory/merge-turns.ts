@@ -5,7 +5,6 @@ interface Candidate {
   head: string;
   approved: number;
   conflict?: string;
-  base?: string;
   until?: number;
   cooldown?: number;
 }
@@ -32,7 +31,6 @@ export function readTurns(raw: Turns | undefined): Turns | undefined {
       typeof entry.head !== 'string' ||
       !timestamp(entry.approved) ||
       (entry.conflict !== undefined && typeof entry.conflict !== 'string') ||
-      (entry.base !== undefined && typeof entry.base !== 'string') ||
       (entry.until !== undefined && !timestamp(entry.until)) ||
       (entry.cooldown !== undefined && !timestamp(entry.cooldown))
     )
@@ -123,6 +121,7 @@ export function mergeTurns(
   const { candidates } = state;
   // Only conflict history belongs in the receipt. Rebuild approval evidence each pass.
   const approvals = new Map<number, Candidate>();
+  let readable = true;
   state.waiting = {};
   const members = groups(pulls, trusted);
   const duration = minutes * 60_000;
@@ -130,6 +129,7 @@ export function mergeTurns(
     const number = Number(id);
     if (
       (entry.cooldown && entry.cooldown <= now) ||
+      (entry.until && entry.until + 2 * 60 * 60_000 <= now) ||
       (!members.has(number) && (entry.cooldown ?? 0) <= now)
     )
       delete candidates[number];
@@ -148,8 +148,7 @@ export function mergeTurns(
         const change = compare(pull.head?.sha ?? '');
         // GitHub caps comparison responses at 300 files.
         if (!change?.files.length || change.files.length >= 300) {
-          if (pull.number === number) return null;
-          continue;
+          return null;
         }
         for (const file of change.files) {
           if (
@@ -175,6 +174,7 @@ export function mergeTurns(
     return 2;
   };
   function blocker(number: number, admitting = true, pending: number[] = []) {
+    if (!readable) return;
     const group = members.get(number)!;
     if (
       [...group].some(
@@ -196,6 +196,10 @@ export function mergeTurns(
     }
   }
   return {
+    unavailable() {
+      readable = false;
+      state.waiting = {};
+    },
     pendingConflict(number: number, updating: number[]) {
       const contenders = updating.filter(
         (id) =>
@@ -224,7 +228,7 @@ export function mergeTurns(
       approvals.set(number, entry);
       entry.head = head;
     },
-    conflict(number: number, head: string, base?: string) {
+    conflict(number: number, head: string) {
       const entry = approvals.get(number);
       if (
         !entry ||
@@ -234,7 +238,6 @@ export function mergeTurns(
         (entry.cooldown ?? 0) > now
       )
         return;
-      if (base) entry.base = base;
       if (
         entry.conflict &&
         ![...members.get(number)!].some((p) => candidates[p.number]?.until) &&

@@ -2774,6 +2774,12 @@ export function factoryMerge(deps: MergeDeps): {
       author: pull.user?.login,
       title: pull.title,
     });
+  const endsTurn = (pull: Pull) =>
+    fromFork(project, pull) ||
+    pull.draft ||
+    pull.state === 'closed' ||
+    pull.merged ||
+    labelled(pull, project.holdLabel);
   const turnMinutes = project.turnMinutes;
   const turns =
     merges &&
@@ -2809,36 +2815,6 @@ export function factoryMerge(deps: MergeDeps): {
     );
     return true;
   };
-  const resolutionOnly = (previous: string, head: string, base: string) => {
-    if (![previous, head, base].every((id) => SHA.test(id))) return false;
-    const scratch = ensureScratchRoot(
-      sharedScratchRoot(deps.scratch ?? process.env.FACTORY_SCRATCH),
-      {
-        uid: process.getuid!(),
-        home: homedir(),
-        repo: resolve(import.meta.dirname, '../..'),
-      },
-    );
-    if ('refused' in scratch) return false;
-    const proof = run(
-      process.execPath,
-      [
-        '--experimental-strip-types',
-        join(import.meta.dirname, 'turn-resolution.ts'),
-        repo,
-        scratch.root,
-        previous,
-        head,
-        base,
-      ],
-      { timeoutMs: 95000 },
-    );
-    return (
-      proof.code === 0 &&
-      !proof.signal &&
-      proof.stdout === 'resolution verified\n'
-    );
-  };
   const readVerdicts = (number: number) => {
     const pages = api<
       { user?: { login?: string }; body?: string; created_at?: string }[][]
@@ -2857,11 +2833,36 @@ export function factoryMerge(deps: MergeDeps): {
     if (!Number.isSafeInteger(number) || number <= 0) continue;
     const head = String(pull.head?.sha ?? '');
     const at = `#${number} at ${short(head) || '?'}`;
-    // The queue's own draft pull requests are its business (bot author required).
+    // Handle release before any queue, CI, cache or repair shortcut.
+    // A push changes admission evidence but never resets the turn clock.
+    const candidate = turns && state.turns?.candidates[number];
+    const tracking = candidate?.until || candidate?.conflict;
+    let checkedVerdicts: ReturnType<typeof readVerdicts> | undefined;
+    if (tracking && turns) {
+      if (endsTurn(pull) || queueDraft(pull)) {
+        turns.forget(number);
+      } else {
+        try {
+          checkedVerdicts = readVerdicts(number);
+          if (
+            [...checkedVerdicts.values()].some((v) =>
+              /^(CHANGES|WITHDRAWN)\b/i.test(v.word),
+            )
+          )
+            turns.forget(number);
+        } catch (error) {
+          if (!(error instanceof Unreadable)) throw error;
+          turns.unavailable();
+          failTell(number, `${at}: could not check the turn, will retry`);
+          continue;
+        }
+      }
+    }
     if (queueDraft(pull)) continue;
     // The setup step's test is the queue's to land, never admitted or taken out.
     const test = setupTest(pull);
     if (typeof test === 'string') {
+      if (tracking) turns?.unavailable();
       failTell(number, `${at}: not judged, could not read ${test}`);
       continue;
     }
@@ -2872,7 +2873,6 @@ export function factoryMerge(deps: MergeDeps): {
     }
     const problem = pullProblem(project, pull, undefined, forks);
     if (problem) {
-      turns?.forget(number);
       if (
         queueEngine &&
         queueOn &&
@@ -2900,29 +2900,6 @@ export function factoryMerge(deps: MergeDeps): {
       continue;
     }
     const entry = queue[number]?.head === head ? queue[number] : undefined;
-    // Dequeue stops readmission, but it must not mask a review withdrawal.
-    if (
-      turns &&
-      state.turns?.candidates[number] &&
-      (entry?.dequeued ||
-        (queueEngine && queueOn && entry?.acked && !isQueuedByEngine(pull)))
-    ) {
-      try {
-        const latest = readVerdicts(number);
-        if (
-          [...latest.values()].some(
-            (v) =>
-              !v.approves ||
-              (v.head === head && v.foldIns && !v.foldInsDeferred),
-          )
-        )
-          turns.forget(number);
-      } catch (error) {
-        if (!(error instanceof Unreadable)) throw error;
-        failed = true;
-        say(`#${number}: could not check turn approval, will retry`);
-      }
-    }
     if (entry?.dequeued) {
       resolveRefusal(number);
       tell(
@@ -2996,6 +2973,7 @@ export function factoryMerge(deps: MergeDeps): {
     ) {
       try {
         const latest = api<Pull>(`pulls/${number}`);
+        if (latest.number === number && endsTurn(latest)) turns?.forget(number);
         if (
           latest.number !== number ||
           pullProblem(project, latest, undefined, forks) ||
@@ -3024,6 +3002,7 @@ export function factoryMerge(deps: MergeDeps): {
         pull.updated_at = latest.updated_at;
       } catch (error) {
         if (!(error instanceof Unreadable)) throw error;
+        if (turns && state.turns?.candidates[number]) turns.unavailable();
         failTell(number, `${at}: not merged, could not read ${error.message}`);
         continue;
       }
@@ -3085,7 +3064,7 @@ export function factoryMerge(deps: MergeDeps): {
         }
         return { checks, awaitingCi };
       };
-      const found = readVerdicts(number);
+      const found = checkedVerdicts ?? readVerdicts(number);
       // The reviewers every change needs, before any other request.
       const verdict = project.reviewers
         .filter((reviewer) => !reviewer.needed)
@@ -3094,7 +3073,6 @@ export function factoryMerge(deps: MergeDeps): {
         )
         .find((reason) => reason !== null);
       if (verdict) {
-        turns?.forget(number);
         delete pending[number];
         resolveRefusal(number);
         state.reviews[number] = {
@@ -3107,20 +3085,19 @@ export function factoryMerge(deps: MergeDeps): {
         staleGate(number, head);
         continue;
       }
-      const tracking = turns && state.turns?.candidates[number];
-      const checksPassed = () => {
+      if (!inQueue) {
         const { checks, awaitingCi } = readChecks();
-        if (!checks) return true;
-        resolveRefusal(number);
-        if (!awaitingCi) delete pending[number];
-        tell(number, `${at}: not merged, ${checks}`);
-        return false;
-      };
-      // Revalidate a holder's reviews even while its resolution is in CI.
-      if (!inQueue && !tracking && !checksPassed()) continue;
-      if (!tracking || inQueue) delete pending[number];
+        if (checks) {
+          resolveRefusal(number);
+          if (!awaitingCi) delete pending[number];
+          tell(number, `${at}: not merged, ${checks}`);
+          continue;
+        }
+      }
+      delete pending[number];
       const change = compare(head);
       if (!change) {
+        if (tracking) turns?.unavailable();
         const reason = `GitHub would not compare it with ${project.base}`;
         if (inQueue) unadmit(pull, number, head, at, reason);
         else tell(number, `${at}: not merged, ${reason}`);
@@ -3140,7 +3117,6 @@ export function factoryMerge(deps: MergeDeps): {
           ))
         : null;
       if (closes) {
-        turns?.forget(number);
         if (inQueue) unadmit(pull, number, head, at, closes);
         else tell(number, `${at}: not merged, ${closes}`);
         staleGate(number, head);
@@ -3150,10 +3126,6 @@ export function factoryMerge(deps: MergeDeps): {
         fork
           ? forkNeeds(reviewer)
           : neededFor(reviewer, change.files, settingsOnly);
-      const preserveResolution = () =>
-        tracking?.base &&
-        tracking.head !== head &&
-        resolutionOnly(tracking.head, head, tracking.base);
       if (reviewHeads[number] === head) {
         const requiredRefresh = refreshReviewers.filter(
           ({ reviewer }) => needs(reviewer) !== null,
@@ -3168,12 +3140,6 @@ export function factoryMerge(deps: MergeDeps): {
           delete reviewHeads[number];
           save();
         } else if (outstanding.length) {
-          if (
-            tracking &&
-            (outstanding.some(({ verdict }) => verdict && !verdict.approves) ||
-              !preserveResolution())
-          )
-            turns?.forget(number);
           resolveRefusal(number);
           const waitingFor = `waiting for fresh ${outstanding.map(({ role }) => role.toUpperCase()).join(' and ')} approval`;
           if (inQueue) {
@@ -3256,26 +3222,12 @@ export function factoryMerge(deps: MergeDeps): {
             ),
         },
       );
-      if (turns) {
-        if (refused.length) {
-          // Carry can fail precisely because the builder resolved a conflict.
-          // Keep scheduling evidence only. All admission gates still apply.
-          const withdrawn = refused.some(
-            ({ reviewer }) => !found.get(reviewer)?.approves,
-          );
-          if (tracking && (withdrawn || !preserveResolution()))
-            turns.forget(number);
-        } else {
-          const approvals = approvedBy.map(
-            ({ reviewer }) =>
-              Date.parse(found.get(reviewer)?.postedAt ?? '') || now.getTime(),
-          );
-          turns.approve(
-            number,
-            head,
-            Math.max(...approvals, 0) || now.getTime(),
-          );
-        }
+      if (turns && !fork && !refused.length) {
+        const approvals = approvedBy.map(
+          ({ reviewer }) =>
+            Date.parse(found.get(reviewer)?.postedAt ?? '') || now.getTime(),
+        );
+        turns.approve(number, head, Math.max(...approvals, 0) || now.getTime());
       }
       const carry = (atHead: string) =>
         approvedBy.flatMap(({ reviewer, head }) =>
@@ -3298,7 +3250,6 @@ export function factoryMerge(deps: MergeDeps): {
             })),
             head,
           );
-      if (foldIns.length) turns?.forget(number);
       if (!refused.length && foldIns.length) {
         resolveRefusal(number);
         tell(number, `${at}: not merged, ${foldInReason(foldIns)}`);
@@ -3310,10 +3261,6 @@ export function factoryMerge(deps: MergeDeps): {
           );
         staleGate(number, head);
         continue;
-      }
-      if (tracking && !inQueue) {
-        if (!checksPassed()) continue;
-        delete pending[number];
       }
       const base = change.base_commit?.sha;
       const branch = pull.head?.ref;
@@ -3471,10 +3418,10 @@ export function factoryMerge(deps: MergeDeps): {
       // The list may be a minute old: the pull request is read once more.
       let reread = api<Pull>(`pulls/${number}`);
       const ineligible = pullProblem(project, reread, undefined, forks);
+      if (tracking && endsTurn(reread)) turns?.forget(number);
       const again =
         ineligible ?? (reread.head?.sha !== head ? 'its head moved' : null);
       if (again) {
-        if (ineligible) turns?.forget(number);
         delete refusals[number];
         tell(number, `${at}: not merged, ${again}`);
         continue;
@@ -3503,7 +3450,7 @@ export function factoryMerge(deps: MergeDeps): {
             number,
             `${at}: not queued, merging ${project.base} would conflict`,
           );
-          turns?.conflict(number, head, base);
+          turns?.conflict(number, head);
           refuse(reread, head, 'conflict', { branchUpdate: true });
           continue;
         }
@@ -3655,6 +3602,7 @@ export function factoryMerge(deps: MergeDeps): {
       if (landingRules) settle(String(number), followups[number]!, true);
     } catch (error) {
       if (!(error instanceof Unreadable)) throw error;
+      if (tracking) turns?.unavailable();
       failTell(number, `${at}: not merged, could not read ${error.message}`);
     }
   }
@@ -3783,8 +3731,7 @@ export function factoryMerge(deps: MergeDeps): {
             update.kind === 'push'
           ) {
             if (readCurrent()) {
-              if (update.kind === 'conflict')
-                turns?.conflict(number, head, base);
+              if (update.kind === 'conflict') turns?.conflict(number, head);
               const files = update.overlappingFiles ?? [];
               const overlap = files.length
                 ? `Overlapping files include ${files.join(', ')}.`
@@ -3803,6 +3750,7 @@ export function factoryMerge(deps: MergeDeps): {
         }
       } catch (error) {
         if (!(error instanceof Unreadable)) throw error;
+        if (turns && state.turns?.candidates[number]) turns.unavailable();
         failTell(number, `${at}: not merged, could not read ${error.message}`);
       }
     }
