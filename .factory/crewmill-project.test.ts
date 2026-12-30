@@ -2,7 +2,8 @@
 // (.factory/project.yml) and its input command (scripts/ci/factory-input.ts).
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import ts from 'typescript';
+import { dirname, join, relative, resolve } from 'node:path';
 import { expect, test } from 'vitest';
 import { parse, stringify } from 'yaml';
 import { testTempDir } from '../scripts/testing/temp-dir.ts';
@@ -388,7 +389,7 @@ test('the input command asks for G6 exactly where the merge job does', () => {
   );
   expect(G6_MARKDOWN).toEqual(review.scriptReadMarkdown);
   for (const path of [
-    '.factory/project.yml',
+    '.factory/routes.yml',
     'README.md',
     'docs/notes/sessions.md',
   ]) {
@@ -396,6 +397,7 @@ test('the input command asks for G6 exactly where the merge job does', () => {
     expect(needsG6(path), path).toBe(policy.gatesForPath(path).includes('g6'));
   }
   for (const path of [
+    '.factory/project.yml',
     '.factory/crewmill-project.test.ts',
     '.github/workflows/ci.yml',
     'scripts/ci/factory-input.ts',
@@ -422,6 +424,12 @@ test('the input command answers the factory over stdout', () => {
       run('guarded-paths', 'docs/a.md', 'README.md', '.factory/project.yml')
         .stdout,
     ),
+  ).toBe(true);
+  expect(
+    JSON.parse(
+      run('guarded-paths', 'docs/a.md', 'README.md', '.factory/routes.yml')
+        .stdout,
+    ),
   ).toBe(false);
   expect(
     JSON.parse(
@@ -443,13 +451,40 @@ test('the input command answers the factory over stdout', () => {
   expect(() => input('plans', [])).toThrow('plans requires a directory');
 });
 
-test('Crewmill review policy requires no AI review for docs and settings, G6 for code and floor paths, and at most two rounds', () => {
+test('Crewmill review policy requires no AI review for docs and ordinary settings, G6 for controls, code and floor paths, and at most two rounds', () => {
   const { review } = load();
   expect(review.policy).toEqual({
     maxRounds: 2,
     default: ['g6'],
     defaultRisk: ['g6'],
     classes: [
+      {
+        name: 'review-controls',
+        paths: [
+          {
+            source:
+              '^(?:\\.factory/project|\\.mergify|\\.github/workflows/review-gates[^/]*)\\.ya?ml$',
+            flags: '',
+          },
+          {
+            source: '^scripts/ci/(?:factory-input|review-gates[^/]*)\\.ts$',
+            flags: '',
+          },
+          {
+            source:
+              '^scripts/factory/(?:commands/factory-merge|entry-point|factory-merge|fold-in-hold|github-entry|patch-comparison|review-[^/]+)\\.ts$',
+            flags: '',
+          },
+          {
+            source:
+              '^scripts/factory/(?:project(?:-file|-defaults|-operations|-input)?|setup/github-read)\\.ts$',
+            flags: '',
+          },
+          { source: '^(?:\\.github/|docs/)?CODEOWNERS$', flags: '' },
+        ],
+        gates: ['g6'],
+        risk: ['g6'],
+      },
       {
         name: 'settings',
         paths: [{ source: '^\\.factory/[^/]+\\.ya?ml$', flags: '' }],
@@ -473,7 +508,7 @@ test('Crewmill review policy requires no AI review for docs and settings, G6 for
   const policy = compiledReviewPolicy(review);
   expect(policy.maxRoundsFor('g5')).toBe(2);
   expect(policy.maxRoundsFor('g6')).toBe(2);
-  expect(policy.gatesForPaths(['.factory/project.yml'])).toEqual([]);
+  expect(policy.gatesForPaths(['.factory/project.yml'])).toEqual(['g6']);
   expect(policy.gatesForPaths(['.factory/crewmill-project.test.ts'])).toEqual([
     'g6',
   ]);
@@ -499,18 +534,52 @@ test('Crewmill review policy requires no AI review for docs and settings, G6 for
   ]);
   expect(policy.gatesForPaths(['.github/workflows/ci.yml'])).toEqual(['g6']);
   // A review after an approval that does not carry covers only the change
-  // since, unless that change touches a path no class matches or the floor.
+  // since, except for review controls, unmatched paths and the floor.
   expect(policy.deltaReviews('g6')).toBe(true);
-  expect(policy.riskFor('g6', 'scripts/factory/factory-merge.ts')).toBe(
-    undefined,
+  expect(policy.riskFor('g6', 'scripts/factory/factory-merge.ts')).toContain(
+    'review-controls',
   );
+  expect(policy.riskFor('g6', 'scripts/factory/claims.ts')).toBeUndefined();
   expect(policy.riskFor('g6', 'docs/notes/messaging.md')).toBe(undefined);
   expect(policy.riskFor('g6', '.github/workflows/ci.yml')).toMatch(
     /matches no class/,
   );
-  expect(policy.riskFor('g6', '.mergify.yml')).toMatch(/matches no class/);
+  expect(policy.riskFor('g6', '.mergify.yml')).toContain('review-controls');
   expect(policy.riskFor('g6', 'package.json')).toMatch(/matches no class/);
   expect(policy.riskFor('g6', 'AGENTS.md')).toMatch(/script-read Markdown/);
+});
+
+test('the publisher and the modules deciding verdicts, carries and scope always need full G6', () => {
+  const policy = compiledReviewPolicy(load().review);
+  // Following every import through the CLI and the project registry reaches
+  // about 200 modules, including dashboards, schedules and notification jobs.
+  // Follow review decisions, blob and patch proofs, and policy loading here.
+  // Follow every local import of the privileged publisher, regardless of name.
+  const controls =
+    /^(?:review-|entry-point\.|factory-merge\.|fold-in-hold\.|github-entry\.|patch-comparison\.|project(?:-file|-defaults|-operations|-input)?\.|github-read\.)/;
+  const visited = new Set<string>();
+  function walk(file: string, publishing = false) {
+    if (visited.has(file)) return;
+    visited.add(file);
+    expect(policy.gatesForPath(file), file).toContain('g6');
+    expect(policy.riskFor('g6', file), file).toBeDefined();
+    const text = readFileSync(join(root, file), 'utf8');
+    for (const dep of ts.preProcessFile(text).importedFiles) {
+      const spec = dep.fileName;
+      if (!spec.startsWith('.') || !spec.endsWith('.ts')) continue;
+      const path = relative(root, resolve(root, dirname(file), spec));
+      if (publishing || controls.test(path.split('/').at(-1)!))
+        walk(path, publishing);
+    }
+  }
+  walk('scripts/ci/review-gates-publish.ts', true);
+  walk('scripts/factory/review-gates-check.ts');
+  walk('scripts/factory/commands/factory-merge.ts');
+  walk('scripts/factory/review-scope.ts');
+  expect(visited).toContain('scripts/factory/entry-point.ts');
+  expect(visited).toContain('scripts/factory/factory-merge.ts');
+  expect(visited).toContain('scripts/factory/patch-comparison.ts');
+  expect(visited).toContain('scripts/factory/review-policy.ts');
 });
 
 // A public release ships this file (docs/notes/going-public.md): nothing in it

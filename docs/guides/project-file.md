@@ -201,6 +201,17 @@ The merge job still requires that check to pass, so a check that requires a new 
 
 The project publishes a required check (the review gates) that passes only when the exact head has the G5 verdict and, when its paths need it, the G6 verdict.
 The factory reads the same rules from the project file, so its merge job, its status report and the project's check agree.
+Put the paths that control review ahead of broader settings, code and documentation classes.
+Require G6 and set `risk: [g6]` so later edits get a full security review, including both sides of a rename.
+Cover `.factory/project.yml` (especially `review`, gate publishers and queue settings), the queue rules, review workflows, publisher code and CODEOWNERS.
+Give local imports that decide approvals, carry, scope or publication the same full review as the workflow that runs them.
+This works with one owner because the security reviewer posts a verdict on the exact head.
+Keep the gate unless the trusted check and merge job can prove from both regular files at the merge base and head that only known operating limits changed.
+Treat unreadable files, ambiguous YAML and renames as protected changes.
+`crewmill doctor` warns by repository name if the loaded policy gives its own project file no review gate or drops G6 for that path despite requiring it by default.
+In this repository, only an edit confined to existing numeric session or weekly limits in `usage` can bypass G6 in the project file.
+`crewmill config apply` stores local operating overrides outside the checkout.
+
 A product whose review gate distinguishes safe project YAML edits may implement `guarded-config <repo> <base> <head> <yaml-module>` in its existing input script.
 The command must compare the exact head to its merge base and return JSON `false` only when the change does not need G6.
 Under an explicit `review.policy`, a single-file `.factory/project.yml` edit targeting the default base branch that `guarded-config` returns `false` for drops G6 and requires G5 when `g5` is in `review.policy.default`.

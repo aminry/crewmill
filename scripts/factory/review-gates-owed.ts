@@ -26,6 +26,7 @@ import {
   type CompiledReviewPolicy,
 } from './review-policy.ts';
 import type { Reviewer } from './review-request.ts';
+import { provenSettings } from './review-settings.ts';
 import { json, type Runner } from './runner.ts';
 
 export interface GatePull {
@@ -195,7 +196,22 @@ export function requiredGates(
       pull.number,
       !factory && policy.guardedPathsFloor ? REVIEW_GATE_FILE_LIMIT : undefined,
     );
-    if (factory) return policy.gatesForPaths(paths, incomplete);
+    if (factory) {
+      const gates = policy.gatesForPaths(paths, incomplete);
+      return !incomplete &&
+        gates.includes('g6') &&
+        provenSettings(
+          run,
+          FACTORY,
+          repo,
+          pull.base?.ref === FACTORY.base,
+          policy,
+          paths,
+          head,
+        )
+        ? gates.filter((gate) => gate !== 'g6')
+        : gates;
+    }
     const defaultBase = pull.base?.ref === PRODUCT.base;
     const rawGates = policy.gatesForPaths(paths, incomplete);
     const isReviewFree = () =>

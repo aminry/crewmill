@@ -29,7 +29,15 @@ import {
   PRODUCT,
   PROJECT,
   PRODUCT_REPO,
+  FACTORY,
 } from '../project.ts';
+import {
+  ordinary as limitEdit,
+  settingsReads,
+  policy as committedPolicy,
+  HEAD as settingsHead,
+  source as sourceYaml,
+} from './review-settings-fixture.ts';
 import { statusLines } from '../status.ts';
 import { taskReviewNotice } from '../task-idle.ts';
 import { notifyRoutes, ownerRolesOf } from '../watch-notify.ts';
@@ -3961,6 +3969,47 @@ test('a ready pull request GitHub would close a Part-of issue with shows the clo
   expect(state.subjects['pr:512']?.fields.queueBlockers ?? []).not.toContain(
     'closes-partial',
   );
+});
+
+test.each([
+  ['ordinary session limit', limitEdit, []],
+  ['disabled gate', sourceYaml.replace('gates: [g6]', 'gates: []'), ['g6']],
+] as const)('factory status reads exact blobs for %s', (_, file, gates) => {
+  const saved = FACTORY.repo;
+  try {
+    // The collector runs for PRODUCT_REPO. Rehearse a shared repository here.
+    FACTORY.repo = PRODUCT_REPO;
+    const fake = fakeGitHub([
+      {
+        number: 501,
+        head: settingsHead,
+        paths: ['.factory/project.yml'],
+        base: FACTORY.base,
+      },
+    ]);
+    const proof = settingsReads(PRODUCT_REPO, FACTORY.base, file);
+    const runner: Runner = (cmd, args, options) => {
+      if (
+        args[1]?.startsWith('repos/' + PRODUCT_REPO + '/compare/') ||
+        args[1]?.startsWith('repos/' + PRODUCT_REPO + '/git/')
+      )
+        return proof.run(cmd, args, options);
+      return fake.run(cmd, args, options);
+    };
+    const [report] = collect([githubCollector(committedPolicy)], {
+      paths,
+      run: runner,
+      env: {},
+      now: () => new Date((clock += 60_000)),
+    });
+    expect(report?.ok).toBe(true);
+    expect(proof.calls).toContain('git/blobs/' + sha('b'));
+    const fields = current(paths).subjects['pr:501']?.fields;
+    expect(fields?.reviewGates).toEqual(gates);
+    expect(fields?.reviewGuarded).toBe(gates.length > 0);
+  } finally {
+    FACTORY.repo = saved;
+  }
 });
 
 test('explicit review.policy records per-PR reviewGates and reviewGuarded, handles failure and 300-file limit, and invalidates cache on policy change', () => {

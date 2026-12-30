@@ -24,13 +24,45 @@ import {
   requestTier,
   withReviews,
 } from '../review-request.ts';
-import { guardedPathOf, HeadMoved } from '../review-tier-read.ts';
+import {
+  settingsReads,
+  policy as committedPolicy,
+  HEAD as settingsHead,
+} from './review-settings-fixture.ts';
+import { FACTORY } from '../project.ts';
+import {
+  readFilesTier,
+  guardedPathOf,
+  HeadMoved,
+} from '../review-tier-read.ts';
 import { readStoredTier, type TierResult } from '../review-tier.ts';
 import { readyPulls } from '../ready-pulls.ts';
 import { kindLines, onlyKinds } from '../watch-notify.ts';
 import type { RunResult, Runner } from '../runner.ts';
 import { current } from '../state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+
+test('factory review tier proves settings against its own default branch only', () => {
+  const original = PRODUCT.base;
+  try {
+    PRODUCT.base = 'product-branch';
+    const repo = FACTORY.repo;
+    const target = settingsReads(repo, FACTORY.base);
+    expect(
+      readFilesTier(target.run, repo, 13, settingsHead, committedPolicy).tier,
+    ).toBeLessThan(3);
+    expect(target.calls).toContain(
+      'compare/' + FACTORY.base + '...' + settingsHead,
+    );
+    const other = settingsReads(repo, PRODUCT.base);
+    expect(
+      readFilesTier(other.run, repo, 13, settingsHead, committedPolicy).tier,
+    ).toBe(3);
+    expect(other.calls.some((path) => path.startsWith('compare/'))).toBe(false);
+  } finally {
+    PRODUCT.base = original;
+  }
+});
 
 const sha = (digit: string) => digit.repeat(40);
 const deep: TierResult = {
