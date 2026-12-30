@@ -603,6 +603,7 @@ describe('a landing that deletes or renames source files', () => {
   function moved() {
     const made = fixture();
     const history = baseHistory('2026-12-11T18:00:00Z');
+    history.world.checkoutHead = HEAD;
     const checks = { created: '2026-12-11T19:00:00Z', labels: 0 };
     const run = history.wrap((command, args, options) => {
       const endpoint = args.find((arg) => arg.startsWith('repos/')) ?? '';
@@ -644,6 +645,7 @@ describe('a landing that deletes or renames source files', () => {
             'Draft criterion coverage',
             'Pre-queue checks',
           ].map((name) => ({
+            id: PR,
             name,
             status: 'completed',
             conclusion: 'success',
@@ -678,13 +680,23 @@ describe('a landing that deletes or renames source files', () => {
         checkRequest: recheckSettings,
         now: new Date(AT),
       });
-    return { ...made, checks, command, landed };
+    return { ...made, checks, command, landed, history };
   }
+
+  test('a manual queue request cannot bypass a stale checkout with a recent result', () => {
+    const { command, checks, world, history } = moved();
+    checks.created = '2026-12-11T19:30:00Z';
+    expect(command('queue')).toBe(1);
+    expect(checks.labels).toBe(1);
+    history.world.unreadableLog = true;
+    expect(command('queue')).toBe(1);
+    expect(world.posts).toEqual([]);
+  });
 
   test.each(['queue', 'requeue'] as const)(
     '%s posts nothing for a head whose checks last passed before it, and asks them again once',
     (verb) => {
-      const { command, world, err, checks, landed } = moved();
+      const { command, world, err, checks, landed, history } = moved();
       expect(command(verb)).toBe(1);
       expect(err).toHaveBeenLastCalledWith(
         `#${PR} at ${HEAD} is not queued: its checks last passed before ${landed.slice(0, 8)} deleted or renamed source files; asked again. ${verb === 'queue' ? 'The factory queues it once they pass.' : 'Run requeue again once they pass.'}`,
@@ -693,6 +705,7 @@ describe('a landing that deletes or renames source files', () => {
       expect(checks.labels).toBe(1);
       expect(world.posts).toEqual([]);
       // They passed again on the new base.
+      history.world.checkoutBase = landed;
       checks.created = '2026-12-11T19:30:00Z';
       expect(command(verb)).toBe(0);
       expect(world.posts).toEqual([`@mergifyio ${verb}`]);

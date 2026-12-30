@@ -1017,9 +1017,37 @@ function checksNotice(
   };
 }
 
+// Here every job requested by the label must be present in this attempt.
+// Other consumers of requestedPassed allow a separate workflow to supply it.
+function admissionPassed(
+  jobs: Job[],
+  required: readonly string[],
+  requested: readonly string[],
+) {
+  return (
+    requestedPassed(jobs, requested) &&
+    [...required, ...requested].every((name) => {
+      const matches = jobs.filter((job) => job.name === name);
+      return (
+        matches.length > 0 &&
+        matches.every(
+          (job) => job.status === 'completed' && job.conclusion === 'success',
+        )
+      );
+    })
+  );
+}
+
 /** How a head's Pre-queue checks stand, by the newest decisive run of its Draft checks. */
 export interface PreQueueChecks {
-  result: Result;
+  runId: number;
+  attempt: number;
+  jobs: Job[];
+  /** A cheap or unfinished newer run must not inherit a previous pass after a landing. */
+  completeRun: boolean;
+  /** Held means the latest finished attempt did not supply every admission job. */
+  result: Result | 'held';
+  running: boolean;
   /** When the earliest run read on the head was created: the manual command cutoff. */
   since: number;
   /** When the run that decided the result was created. */
@@ -1036,6 +1064,7 @@ export function preQueueChecks(
   run: Runner,
   pull: { number: number; headRefOid: string; headRefName: string },
   sharedBranch: boolean,
+  settings: CheckRequestSettings | null = null,
 ): PreQueueChecks | null {
   const product = {
     ...repositories[0]!,
@@ -1053,17 +1082,45 @@ export function preQueueChecks(
     100,
   );
   if (!complete) return null;
-  const notice = checkResult(api, product, runs);
-  if (!notice) return null;
+  const request = requestedOn(product, settings);
+  const latest = runs[0];
+  if (!latest) return null;
+  const pending = runs.some((run) => run.status !== 'completed');
+  const notice = checkResult(
+    api,
+    product,
+    runs,
+    undefined,
+    undefined,
+    request && { ...request, unrequested: new Set<string>() },
+  );
+  if (!notice && (!request || pending)) return null;
+  const jobs = notice?.jobs ?? [];
+  // A cancellation is red in ordinary CI notices. The landing hold retries
+  // it, and reports only a new failure proved on a current checkout.
+  const completeRun =
+    latest.id === notice?.runId &&
+    (notice.result === 'red'
+      ? failedOnItsOwn.has(latest.conclusion ?? '')
+      : admissionPassed(jobs, product.requiredJobs, request?.checks ?? []));
+  const held = Boolean(request) && !completeRun;
+  const decisive = runs.find((run) => run.id === notice?.runId) ?? latest;
   const since = Math.min(
     ...runs.map((run) => Date.parse(run.created_at ?? '')),
   );
-  const decidedAt = Date.parse(
-    runs.find(({ id }) => id === notice.runId)?.created_at ?? '',
-  );
-  return Number.isFinite(since) && Number.isFinite(decidedAt)
-    ? { result: notice.result, since, decidedAt, link: notice.link }
-    : null;
+  const decidedAt = Date.parse(decisive.created_at ?? '');
+  if (!Number.isFinite(since) || !Number.isFinite(decidedAt)) return null;
+  return {
+    result: held || !notice ? 'held' : notice.result,
+    since,
+    decidedAt,
+    link: notice?.link ?? '',
+    runId: held ? latest.id : decisive.id,
+    attempt: held ? latest.run_attempt : decisive.run_attempt,
+    jobs: held ? [] : jobs,
+    completeRun,
+    running: Boolean(request) && pending,
+  };
 }
 
 /** When the runs of a head whose Pre-queue checks are green started, or null. */
