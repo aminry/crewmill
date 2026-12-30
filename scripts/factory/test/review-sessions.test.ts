@@ -256,6 +256,7 @@ function fixture() {
         }[]
       | undefined,
     summary: '',
+    gateConclusion: 'success',
     broken: new Set<number>(),
     pendingAgent: '',
     pendingDown: false,
@@ -414,9 +415,17 @@ function fixture() {
         );
       if (path.includes('check_name='))
         return okay({
-          check_runs: [
-            { id: 1, head_sha: HEAD, output: { summary: controls.summary } },
-          ],
+          total_count: 2,
+          check_runs: [42, 43].map((number) => ({
+            id: number,
+            head_sha: HEAD,
+            name: PRODUCT.reviewGates.name,
+            external_id: String(number),
+            status: 'completed',
+            conclusion: controls.gateConclusion,
+            app: { id: PRODUCT.reviewGates.appId },
+            output: { summary: controls.summary },
+          })),
         });
       const compared = /\/compare\/([0-9a-f]{40}\.\.\.[0-9a-f]{40})$/.exec(
         path,
@@ -2103,6 +2112,25 @@ test('an unguarded change asks G5 alone, and asking G6 asks G5 with it', () => {
     `queued: G6 ${FACTORY.repo}#42 at ${HEAD}`,
     `queued: G5 ${FACTORY.repo}#42 at ${HEAD}`,
   ]);
+});
+
+test('a failure with an earlier G5 approval and G6 outstanding asks both gates', () => {
+  const f = fixture();
+  f.labels.push('needs-g6');
+  f.controls.gateConclusion = 'failure';
+  f.controls.summary =
+    'review-carry-v1 42 ' +
+    HEAD +
+    ' ' +
+    NEXT +
+    ' -\nWaiting for G6\n- G6 carried from ' +
+    NEXT;
+  expect(f.request([PRODUCT_REPO + '#42', '--head', HEAD])).toBe(0);
+  expect(
+    queued(f)
+      .map((row) => row.reviewer)
+      .sort(),
+  ).toEqual(['g5', 'g6']);
 });
 
 test('the other gate is not asked again when it has answered or its approval is carried', () => {

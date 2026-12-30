@@ -160,6 +160,39 @@ A head whose checks then fail stays out, and its owner is told once, or the lead
 A pull request already in the queue is not taken out, and a landing that only adds or changes files asks nothing.
 Without `sourcePaths`, nothing is asked again.
 
+## Reusing an approval
+
+The default for a guarded path is a full G6 review.
+A project can opt into a smaller review under its existing `review.policy` on the default branch:
+
+```yaml
+guardedDelta: { g6: true }
+carryPaths:
+  - generated/weights.json
+```
+
+`guardedDelta` lets the named gate read every changed line since its own approval at the delta's tier, even when the product's guarded-paths hook would widen that review.
+The reviewer must consider interactions with earlier changes using the previous approval as context.
+Explicit class risk, G6 labels, a full review requested through `delta: { g6: false }`, forks, unreadable changes, script-read Markdown and paths containing a `..` segment still require full review.
+
+`carryPaths` defaults to empty and accepts exact repository-relative file names from the base branch's `.factory/project.yml` only.
+A pull request cannot add its own exception.
+List only generated files such as weight files that have no effect on limits or behaviour.
+Both gates can skip reading the entire change when only those files change, so keep budgets, executable inputs and configuration off the list.
+The factory rejects script-read Markdown, the project file and workflow files.
+Its gate checks both pinned trees with rename detection off and requires an unchanged merge base.
+Only regular non-executable files qualify, including both sides of a rename.
+A fork needs approval on its exact head.
+
+A project publishing its own Review gates check must implement the same rule before enabling carry.
+Publish the check with the configured App on the exact head with the pull request number as its external ID.
+On success put `review-carry-v1 <PR number> <head> <G5 source> <G6 source>` alone on the first line of the summary.
+Use full lowercase commit IDs and a single dash for a gate without a carried approval.
+Build the line from the gate decisions alone and keep all human-readable text on later lines.
+A pending or failing check carries nothing, even if one reviewer would qualify.
+Only projects without a carry list can still use the short legacy product approval block while upgrading their publisher.
+The merge job still requires that check to pass, so a check that requires a new verdict keeps the pull request waiting.
+
 ## The review-gate check
 
 The project publishes a required check (the review gates) that passes only when the exact head has the G5 verdict and, when its paths need it, the G6 verdict.

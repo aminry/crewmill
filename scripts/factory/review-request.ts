@@ -1801,7 +1801,7 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       ? answeredGates(deps.run, repo, number, head, readComments())
       : new Set<Reviewer>();
     const carried = needed.length
-      ? carriedGates(deps.run, repo, head)
+      ? carriedGates(deps.run, repo, number, head)
       : new Map<Reviewer, string>();
     const capped = new Map<Reviewer, string>();
     for (const gate of needed) {
