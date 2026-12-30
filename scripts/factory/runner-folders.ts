@@ -1,5 +1,9 @@
 import { REVIEW_FOLDER } from './runtime/runtime.ts';
-import { inspectReview, type ReviewClone } from './runner-review.ts';
+import {
+  inspectReview,
+  type ReviewClone,
+  type ReviewReading,
+} from './runner-review.ts';
 import { reservedSession, markedSession } from './scratch-root.ts';
 import {
   containerPolicy,
@@ -38,6 +42,7 @@ export interface FolderReading {
   disposableDownloads?: true;
   reserved?: boolean;
   notes?: boolean;
+  needsCompletion?: true;
   clones?: ReviewClone[];
 }
 export type Removal =
@@ -329,14 +334,15 @@ export function inspectFolders(
     if (names(ps.stdout, basename(path)))
       return hold('a running command names it');
     const review = REVIEW_FOLDER.test(basename(path));
-    const clones: ReviewClone[] = [];
+    const reading: ReviewReading = { clones: [] };
+    const { clones } = reading;
     if (Date.now() >= until) return hold('scratch listing time exhausted');
     const tree = walk(
       { lstat: lstatSync },
       scratch,
       path,
       Infinity,
-      review ? (dir) => inspectReview(home, dir, clones, until) : undefined,
+      review ? (dir) => inspectReview(home, dir, reading, until) : undefined,
       review,
       until,
       review,
@@ -358,6 +364,9 @@ export function inspectFolders(
     return {
       path,
       newest: tree.newest,
+      ...(tree.needsCompletion || reading.needsCompletion
+        ? { needsCompletion: true as const }
+        : {}),
       ...(clones.length
         ? { clones, ...('loose' in tree ? { notes: true } : {}) }
         : {}),
@@ -409,6 +418,7 @@ export function removeFolder(
       !entry ||
       entry.keep ||
       entry.newest !== item.newest ||
+      entry.needsCompletion !== item.needsCompletion ||
       !!entry.notes !== !!item.notes ||
       JSON.stringify(entry.clones) !== JSON.stringify(item.clones) ||
       !!entry.reserved !== !!item.reserved
@@ -609,12 +619,40 @@ export function pruneReviewDownloads(
   }
   if (!idle() || !allowed()) return;
   const until = Date.now() + 8000;
-  // A tracked dependency directory is reviewer work.
-  if (lstatSync(join(path, '.git'), { throwIfNoEntry: false })) return;
-  for (const name of reviewDownloads) {
-    const child = join(path, name);
+  const checkouts = new Set<string>();
+  // Discover checkouts through the same bounded, no-follow traversal.
+  const listing = walk(
+    { lstat: lstatSync },
+    scratch,
+    path,
+    Infinity,
+    (directory) => {
+      checkouts.add(directory);
+      return undefined;
+    },
+    true,
+    until,
+    true,
+    true,
+  );
+  if ('keep' in listing) return;
+  const candidates = Array.from(checkouts, (directory) =>
+    join(directory, 'node_modules'),
+  );
+  if (!checkouts.has(path))
+    candidates.push(...reviewDownloads.map((name) => join(path, name)));
+  for (const child of candidates) {
+    const parent = dirname(child);
+    const checkout = checkouts.has(parent);
+    const safeParent = () =>
+      realpathSync(parent) ===
+        join(realpathSync(scratch), parent.slice(scratch.length + 1)) &&
+      (checkout
+        ? !inspectReview(home, parent, 'dependencies', until)
+        : !lstatSync(join(parent, '.git'), { throwIfNoEntry: false }));
     const stat = lstatSync(child, { throwIfNoEntry: false });
     if (!stat?.isDirectory() || stat.uid !== dir.uid) continue;
+    if (!safeParent()) continue;
     const inspect = () =>
       walk(
         { lstat: lstatSync },
@@ -625,7 +663,7 @@ export function pruneReviewDownloads(
         false,
         until,
         false,
-        'downloads',
+        checkout ? 'dependencies' : 'downloads',
       );
     const tree = inspect();
     if (Date.now() >= until) return;
@@ -651,7 +689,7 @@ export function pruneReviewDownloads(
       Date.now() >= until ||
       !same(path, dir) ||
       !same(child, stat) ||
-      lstatSync(join(path, '.git'), { throwIfNoEntry: false })
+      !safeParent()
     )
       continue;
     rmSync(child, { recursive: true });

@@ -2523,10 +2523,6 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
     'https://github.com/' + PRODUCT_REPO + '.git',
   );
   const published = git(code, 'rev-parse', 'HEAD');
-  const trap = join(f.base, 'executed');
-  git(code, 'config', 'core.fsmonitor', 'touch ' + trap);
-  git(code, 'config', 'filter.test.clean', 'touch ' + trap);
-  writeFileSync(join(code, '.git', 'info', 'attributes'), '* filter=test\n');
   const read = () =>
     inspectFolders(f.runner, [], () => ({
       code: 0,
@@ -2536,11 +2532,32 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
   writeFileSync(join(code, '.git', 'index.lock'), '');
   expect(read().keep).toContain('unfinished');
   rmSync(join(code, '.git', 'index.lock'));
+  const ordinary = join(f.runner, 'scratch', 'builder');
+  mkdirSync(ordinary);
+  git(f.repo, 'clone', '-q', '--no-local', f.repo, join(ordinary, 'code'));
+  writeFileSync(join(ordinary, 'code', 'draft'), 'keep');
+  expect(
+    inspectFolders(
+      f.runner,
+      [],
+      () => ({
+        code: 0,
+        stdout: 'n' + process.cwd() + '\n',
+        stderr: '',
+      }),
+      ordinary,
+    ).scratch[0]?.keep,
+  ).toContain('git checkout');
+  rmSync(ordinary, { recursive: true });
   const stash = join(folder, 'node_modules');
   mkdirSync(stash);
   writeFileSync(join(stash, 'cache'), 'replaceable');
   writeFileSync(join(folder, 'unexpected.patch'), 'draft');
-  expect(read().keep).toContain('unknown review file');
+  expect(read().clones?.[0]?.head).toBe(published);
+  expect(read().needsCompletion).toBe(true);
+  const original = readFileSync(join(code, 'README.md'));
+  writeFileSync(join(code, 'README.md'), 'dirty');
+  expect(read().keep).toContain('unsaved');
   expect(read().disposableDownloads).toBe(true);
   expect(
     inspectFolders(
@@ -2575,8 +2592,31 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
     stderr: '',
   }));
   expect(existsSync(stash)).toBe(false);
+  const dependencies = join(code, 'node_modules');
+  mkdirSync(dependencies);
+  writeFileSync(join(dependencies, 'package'), 'download');
+  symlinkSync(f.repo, join(dependencies, 'linked-package'));
+  expect(readFileSync(join(code, '.gitignore'), 'utf8')).toContain(
+    'node_modules/',
+  );
+  const prune = () =>
+    removeFolder(f.runner, removeDownloads, [], () => ({
+      code: 0,
+      stdout: 'n' + process.cwd() + '\n',
+      stderr: '',
+    }));
+  git(code, 'add', '-f', 'node_modules/package');
+  prune();
+  expect(readFileSync(join(dependencies, 'package'), 'utf8')).toBe('download');
+  git(code, 'reset', '-q', 'HEAD', '--', 'node_modules');
+  prune();
+  expect(existsSync(dependencies)).toBe(false);
+  expect(existsSync(join(f.repo, 'README.md'))).toBe(true);
+  expect(readFileSync(join(code, 'README.md'), 'utf8')).toBe('dirty');
+
   expect(readFileSync(join(folder, 'unexpected.patch'), 'utf8')).toBe('draft');
   rmSync(join(folder, 'unexpected.patch'));
+  writeFileSync(join(code, 'README.md'), original);
 
   const daemon = handler(f.runner);
   // Unreadable process evidence and an exhausted listing never prove idleness.
@@ -2711,6 +2751,10 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
       },
     }),
   ).toThrow();
+  const trap = join(f.base, 'executed');
+  git(code, 'config', 'core.fsmonitor', 'touch ' + trap);
+  git(code, 'config', 'filter.test.clean', 'touch ' + trap);
+  writeFileSync(join(code, '.git', 'info', 'attributes'), '* filter=test\n');
   const clean = read();
   expect(clean.clones?.[0]?.head, clean.keep).toBe(published);
   expect(existsSync(trap)).toBe(false);
@@ -2775,8 +2819,16 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
     );
   expect(existsSync(folder)).toBe(true);
   writeFileSync(join(code, 'new'), 'new');
-  expect(read().keep).toContain('unsaved');
+  expect(read().clones?.[0]?.head).toBe(published);
   rmSync(join(code, 'new'));
+  const linked = join(folder, 'linked');
+  mkdirSync(linked);
+  writeFileSync(join(linked, '.git'), 'gitdir: ' + join(code, '.git'));
+  expect(read().keep).toContain('linked');
+  rmSync(linked, { recursive: true });
+  writeFileSync(join(code, '.git', 'MERGE_HEAD'), published);
+  expect(read().keep).toContain('unfinished');
+  rmSync(join(code, '.git', 'MERGE_HEAD'));
   writeFileSync(join(code, 'README.md'), 'modified');
   expect(read().keep).toContain('unsaved');
   git(code, 'stash', 'push', '-q');
@@ -2799,17 +2851,31 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
     reviewer: 'g5',
     proofPlan: false,
     head: published,
+    host: f.host,
     status: 'finished',
     requestedAt: new Date().toISOString(),
     attempts: 1,
     archivedAt: new Date().toISOString(),
     verdict: { word: 'APPROVE', id: 1 },
   };
-  const record = (verified: boolean) =>
+  const record = (verified: boolean, paid = false) =>
     writeFileSync(
       join(f.install, 'review-sessions.json'),
       JSON.stringify([
-        { ...review, verdict: verified ? review.verdict : undefined },
+        {
+          ...review,
+          verdict: verified ? review.verdict : undefined,
+          ...(paid
+            ? {
+                cost: {
+                  amount: 1,
+                  model: 'test',
+                  at: review.archivedAt,
+                  created: review.archivedAt,
+                },
+              }
+            : {}),
+        },
       ]),
     );
   record(true);
@@ -2864,8 +2930,34 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
     'origin',
     'https://github.com/' + PRODUCT_REPO + '.git',
   );
+  f.at(Date.now() + 2 * DAY);
+  writeFileSync(join(code, 'new'), 'scratch');
+  expect(read().needsCompletion).toBe(true);
+  pass();
+  pass();
+  expect(versions).toEqual([]);
+  expect(existsSync(join(code, 'new'))).toBe(true);
+  rmSync(join(code, 'new'));
+  expect(read().needsCompletion).toBeUndefined();
+  mkdirSync(join(code, 'node_modules'));
+  writeFileSync(join(code, 'node_modules', 'ignored'), 'ignored');
+  expect(read().needsCompletion).toBe(true);
+  rmSync(join(code, 'node_modules'), { recursive: true });
+  writeFileSync(join(folder, 'draft.diff'), 'patch');
+  pass();
+  pass();
+  expect(versions).toEqual([]);
+  rmSync(join(folder, 'draft.diff'));
+  // A strictly clean clone with a legacy archive still gets its two readings.
+  pass();
+  expect(versions).toEqual([]);
+  pass();
+  expect(versions).toEqual([3]);
+  expect(existsSync(folder)).toBe(true); // The incompatible runner refused removal.
+  versions.length = 0;
   record(false);
   writeFileSync(join(folder, 'notes'), 'review notes');
+  writeFileSync(join(code, 'temporary'), 'untracked');
   const notes = read();
   expect(notes.notes).toBe(true);
   expect(() =>
@@ -2879,14 +2971,15 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
   pass();
   expect(versions).toEqual([]);
   expect(existsSync(folder)).toBe(true);
-  record(true);
-  pass();
+  record(true, true);
   pass();
   expect(versions).toEqual([3]);
   expect(existsSync(folder)).toBe(true);
   incompatible = false;
+  f.setBusy(folder);
   pass();
   expect(existsSync(folder)).toBe(true);
+  f.setBusy('');
   // Exercise the actual daemon version fence and final read with idle process evidence.
   const run = execution.realRunner;
   using stub = vi

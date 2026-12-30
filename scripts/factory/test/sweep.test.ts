@@ -3475,7 +3475,7 @@ test('hourly review capacity drains a thousand old folders alongside 300 arrival
   ).toHaveLength(0);
 });
 
-test('a failed review proof preserves work and open folders, pruning only idle downloads', () => {
+test('finished reviews discard loose artifacts and leave open or unverified folders intact', () => {
   const t = setup();
   t.twice();
   const rows = ['unknown', 'open', 'missing', 'linked'].map((kind) => {
@@ -3489,7 +3489,13 @@ test('a failed review proof preserves work and open folders, pruning only idle d
     const tools = join(dir, 'tools');
     mkdirSync(tools);
     writeFileSync(join(tools, 'download'), 'tool');
-    if (kind === 'unknown') writeFileSync(join(dir, 'draft.patch'), 'work');
+    if (kind === 'unknown') {
+      writeFileSync(join(dir, 'draft.patch'), 'work');
+      writeFileSync(join(dir, 'run.log'), 'log');
+      writeFileSync(join(dir, 'test.ts'), 'script');
+      mkdirSync(join(dir, 'screenshots'));
+      symlinkSync(t.home, join(dir, 'screenshots', 'outside'));
+    }
     if (kind === 'linked') symlinkSync(t.home, join(dir, 'outside'));
     if (kind === 'open') t.world.open.push(join(dir, 'verdict.md'));
     return {
@@ -3522,13 +3528,19 @@ test('a failed review proof preserves work and open folders, pruning only idle d
   );
   t.world.now += HOUR;
   t.pass();
-  for (const { dir } of rows)
-    expect(existsSync(dir), t.out.join(' ')).toBe(true);
+  for (const [i, { dir }] of rows.entries())
+    expect(existsSync(dir), t.out.join(' ')).toBe(i === 1 || i === 2);
+  expect(
+    t.out.filter((line) =>
+      line.includes('without a reliable completion record'),
+    ),
+  ).toEqual(['kept 1 review folders without a reliable completion record']);
   expect(existsSync(rows[0]!.tools)).toBe(false);
   expect(existsSync(rows[1]!.tools)).toBe(true);
   expect(existsSync(rows[2]!.tools)).toBe(true);
   expect(existsSync(rows[3]!.tools)).toBe(false);
-  expect(existsSync(join(rows[0]!.dir, 'draft.patch'))).toBe(true);
+  expect(existsSync(join(rows[0]!.dir, 'draft.patch'))).toBe(false);
+  expect(existsSync(join(t.home, 'review-sessions.json'))).toBe(true);
 });
 
 test('review disk notice compares the total with available bytes', () => {
