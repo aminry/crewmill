@@ -43,7 +43,7 @@ import {
 } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { factoryPaths } from '../log.ts';
 import { realRunner, type Runner, type RunResult } from '../runner.ts';
@@ -3473,48 +3473,112 @@ function reviewBacklog() {
   return { t, rows, add };
 }
 
-test('the hourly listing and removal inspection agree on loose notes beside a checkout', () => {
-  const t = setup();
-  const folder = t.folder('review-' + randomUUID(), { 'notes.md': 'done' });
-  mkdirSync(join(folder, 'code', '.git'), { recursive: true });
-  for (const listing of [
-    'shortlist',
-    { started: Date.now() + HOUR },
-  ] as const) {
-    expect(
-      walk(
-        { lstat: (path) => lstatSync(path) },
-        t.root,
-        folder,
-        Infinity,
-        () => undefined,
-        true,
-        Infinity,
-        true,
-        true,
-        listing,
-      ),
-    ).toMatchObject({ loose: true });
+test.each(['notes.md', 'node_modules/pkg.js'])(
+  'both hourly inspections report loose %s beside a checkout',
+  (file) => {
+    const t = setup();
+    const folder = t.folder('review-' + randomUUID(), {});
+    mkdirSync(join(folder, 'node_modules'));
+    writeFileSync(join(folder, file), 'done');
+    mkdirSync(join(folder, 'code', '.git'), { recursive: true });
+    for (const listing of [
+      'shortlist',
+      { started: Date.now() + HOUR },
+    ] as const) {
+      expect(
+        walk(
+          { lstat: (path) => lstatSync(path) },
+          t.root,
+          folder,
+          Infinity,
+          () => undefined,
+          true,
+          Infinity,
+          true,
+          true,
+          listing,
+        ),
+      ).toMatchObject({ loose: true });
+    }
+  },
+);
+
+test('the hourly sweep checks deferred packages before pruning tools from a refused checkout', () => {
+  const { t, rows, add } = reviewBacklog();
+  const folders = [add(), add()];
+  for (const path of folders) {
+    mkdirSync(join(path, 'code'));
+    writeFileSync(join(path, 'code', '.git'), 'invalid');
+    mkdirSync(join(path, 'node_modules'));
+    mkdirSync(join(path, 'tools'));
+    writeFileSync(join(path, 'tools', 'tool'), 'download');
   }
+  const packages = join(folders[0]!, 'node_modules');
+  mkdirSync(join(packages, 'objects'));
+  writeFileSync(join(packages, 'HEAD'), 'draft');
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  t.world.now += HOUR;
+  t.pass();
+  expect(readFileSync(join(folders[0]!, 'tools', 'tool'), 'utf8')).toBe(
+    'download',
+  );
+  expect(existsSync(join(folders[1]!, 'tools')), t.out.join(' ')).toBe(false);
+});
+
+test('a review taking a whole listing slice cannot stall the next tick', () => {
+  const { t, rows, add } = reviewBacklog();
+  const slow = add();
+  const next = add();
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  const now = Date.now();
+  {
+    using clock = vi.spyOn(Date, 'now').mockReturnValue(now + 9000);
+    let processes = 0;
+    const run: Runner = (command, args, opts) => {
+      if (command === 'ps' && ++processes === 2) {
+        clock
+          .mockReturnValueOnce(now)
+          .mockReturnValueOnce(now)
+          .mockReturnValueOnce(now);
+      }
+      return t.run(command, args, opts);
+    };
+    t.world.now += HOUR;
+    t.pass('on', { run });
+  }
+  expect(readFileSync(join(t.home, 'scratch-review-cursor'), 'utf8')).toBe(
+    basename(slow),
+  );
+  expect(existsSync(next)).toBe(true);
+  t.world.now += HOUR;
+  t.pass();
+  expect(t.out.find((line) => line.startsWith('removed finished'))).toContain(
+    basename(next),
+  );
 });
 
 test('hourly reviews resume after short listings and check deferred packages before removal', () => {
   const { t, rows, add } = reviewBacklog();
   const old = Array.from({ length: 400 }, add);
   for (const folder of old.slice(0, 4)) {
-    const packages = join(folder, 'node_modules');
-    mkdirSync(packages);
+    const packages = join(folder, 'node_modules', 'pkg', 'dist');
+    mkdirSync(packages, { recursive: true });
     for (let i = 0; i < 400; i++)
       writeFileSync(join(packages, String(i)), 'package');
+    const newer = new Date(Date.now() + HOUR);
+    utimesSync(packages, newer, newer);
   }
   // A hidden checkout, a bare repository and an external hard link must
   // survive even when the hourly listing defers the packages.
   mkdirSync(join(old[0]!, 'node_modules', '.git'));
   mkdirSync(join(old[1]!, 'node_modules', 'objects'));
   writeFileSync(join(old[1]!, 'node_modules', 'HEAD'), 'draft');
-  linkSync(join(old[2]!, 'node_modules', '0'), join(t.home, 'outside'));
+  linkSync(
+    join(old[2]!, 'node_modules', 'pkg', 'dist', '0'),
+    join(t.home, 'outside'),
+  );
   writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
-  let clock = Date.now();
+  let clock = Date.now() + 2 * HOUR;
   let listing = false;
   using timer = vi
     .spyOn(Date, 'now')

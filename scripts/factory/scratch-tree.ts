@@ -54,13 +54,13 @@ export function walk(
   let checkout = false;
   let loose = false;
   let needsCompletion = false;
-  const stack = [{ path: top, inside: false }];
+  const stack = [{ path: top, inside: false, deferredPackage: false }];
   try {
     // The root's, so a volume mounted on the folder itself is seen too.
     const device = deps.lstat(root).dev;
     while (stack.length) {
       if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
-      const { path, inside } = stack.pop()!;
+      const { path, inside, deferredPackage } = stack.pop()!;
       const found = deps.lstat(path);
       if (review && found.uid !== process.getuid?.())
         return { keep: 'another user owns review content' };
@@ -87,14 +87,22 @@ export function walk(
       // reject any write since the shortlist started.
       if (typeof listing === 'object' && changed >= listing.started)
         return { keep: 'changed during inspection' };
-      if (!listing || found.isDirectory()) newest = Math.max(newest, changed);
+      // Compare only the directories seen in both passes. A package's
+      // descendants still pass every check above and below on the final walk.
+      if (!listing || (found.isDirectory() && !deferredPackage))
+        newest = Math.max(newest, changed);
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
-        const shortlist =
-          listing === 'shortlist' &&
-          !path.toLowerCase().split('/').includes('.git');
-        if (shortlist && path !== top && basename(path) === 'node_modules')
-          continue;
+        const work = listing && !path.toLowerCase().split('/').includes('.git');
+        const shortlist = work && listing === 'shortlist';
+        const packages =
+          !!work && path !== top && basename(path) === 'node_modules';
+        if (packages) {
+          // Treat a package directory outside a checkout as loose content
+          // in both readings, even if empty. Both require completion.
+          if (!inside) loose = true;
+          if (shortlist) continue;
+        }
         const children = shortlist
           ? readdirSync(path, { withFileTypes: true })
           : undefined;
@@ -153,7 +161,11 @@ export function walk(
             !deps.lstat(join(path, name)).isDirectory()
           )
             needsCompletion = true;
-          stack.push({ path: join(path, name), inside: tracked });
+          stack.push({
+            path: join(path, name),
+            inside: tracked,
+            deferredPackage: deferredPackage || packages,
+          });
         }
       } else {
         // The ownership marker counts toward size and age, but is not user work.
