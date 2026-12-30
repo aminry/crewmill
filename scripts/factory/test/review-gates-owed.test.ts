@@ -474,10 +474,28 @@ test('only the pinned carry decision following the failure can spare a review', 
     return [...carriedGates(run, PRODUCT.repo, 401, HEAD)];
   };
   expect(read([decision])).toEqual([['g5', from]]);
+  expect(read([decision, decision])).toEqual([]);
   expect(read([])).toEqual([]);
   expect(read([decision], 2)).toEqual([]);
   for (const invalid of [
     { id: 4 },
+    { completed_at: undefined },
+    { completed_at: 'invalid' },
+    {
+      output: {
+        summary: `- G5 carried from ${from}\n- G6 carried from ${from}`,
+      },
+    },
+    {
+      output: {
+        summary: `- G5 carried from ${from}\n- G6 carried from ${HEAD}`,
+      },
+    },
+    {
+      output: {
+        summary: `- G5 carried from ${from}\n- G6 carried from invalid`,
+      },
+    },
     { external_id: '402' },
     { head_sha: from },
     { name: 'other' },
@@ -504,6 +522,56 @@ test('only the pinned carry decision following the failure can spare a review', 
   expect(
     read([decision, { ...decision, id: 7, status: 'in_progress' }]),
   ).toEqual([]);
+});
+
+test('the factory reads exactly one partial carry from the failure text', () => {
+  const from = 'b'.repeat(40);
+  const gateCheck = {
+    name: 'Factory gates',
+    app: { id: 456, slug: 'factory-check' },
+    workflow: 'gate.yml',
+    environment: 'checks',
+  };
+  const record = `review-carry-v1 401 ${HEAD} ${from} -`;
+  const read = (text: string) => {
+    const run: Runner = () => ({
+      code: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        total_count: 1,
+        check_runs: [
+          {
+            id: 5,
+            name: gateCheck.name,
+            app: gateCheck.app,
+            head_sha: HEAD,
+            external_id: '401',
+            status: 'completed',
+            conclusion: 'failure',
+            output: { text },
+          },
+        ],
+      }),
+    });
+    return [...carriedGates(run, FACTORY.repo, 401, HEAD)];
+  };
+  const previous = FACTORY.gateCheck;
+  try {
+    Object.assign(FACTORY, { gateCheck });
+    expect(read(record)).toEqual([['g5', from]]);
+    for (const invalid of [
+      record + '\nmore',
+      `- G5 carried from ${from}`,
+      record.replace('401', '402'),
+      record.replace(HEAD, from),
+      record.replace(from, HEAD),
+      record.replace(/-$/, from),
+    ])
+      expect(read(invalid)).toEqual([]);
+  } finally {
+    if (previous) Object.assign(FACTORY, { gateCheck: previous });
+    else Reflect.deleteProperty(FACTORY, 'gateCheck');
+  }
 });
 
 interface MockCheckRun {

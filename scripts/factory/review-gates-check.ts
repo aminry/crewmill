@@ -284,7 +284,7 @@ export function reviewGatesCheck(
       problems.map(({ reason }) => reason),
     );
     // Publish only the judge's typed approvals, apart from failure prose.
-    if (approvedBy.some((approval) => approval.head !== head))
+    if (approvedBy.filter((approval) => approval.head !== head).length === 1)
       failure.carry = carryHeader(number, head, approvedBy);
     return failure;
   }

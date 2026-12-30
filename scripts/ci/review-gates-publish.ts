@@ -71,16 +71,23 @@ export function parseJudged(text: string): Judged | string {
   if (typeof attempt !== 'string' || !ATTEMPT.test(attempt))
     return 'the run attempt is not a number';
   const carry = answer.carry;
-  if (
-    carry !== undefined &&
-    (conclusion !== 'failure' ||
-      typeof carry !== 'string' ||
-      !/^review-carry-v1 [1-9][0-9]{0,15} [a-f0-9]{40} (-|[a-f0-9]{40}) (-|[a-f0-9]{40})$/.test(
-        carry,
-      ) ||
-      carry.split(' ')[2] !== head)
-  )
-    return 'invalid carry decision';
+  if (carry !== undefined) {
+    if (conclusion !== 'failure' || typeof carry !== 'string')
+      return 'invalid carry decision';
+    const [version, pr, target, g5, g6, ...extra] = carry.split(' ');
+    if (
+      version !== 'review-carry-v1' ||
+      !pr ||
+      !NUMBER.test(pr) ||
+      target !== head ||
+      extra.length !== 0 ||
+      (g5 === '-') === (g6 === '-')
+    )
+      return 'invalid carry decision';
+    const source = g5 === '-' ? g6 : g5;
+    if (!source || !SHA.test(source) || source === head)
+      return 'invalid carry decision';
+  }
   return {
     head,
     conclusion,
@@ -137,6 +144,8 @@ export async function publish(
   const judged = parseJudged(input.answer);
   if (typeof judged === 'string') throw new Error(judged);
   if (!NUMBER.test(input.pr)) throw new Error('the pull request is no number');
+  if (judged.carry && judged.carry.split(' ')[1] !== input.pr)
+    throw new Error('carry decision for another pull request');
   if (!REPOSITORY.test(input.repository))
     throw new Error('the repository is no owner/name');
   if (!APP_ID.test(input.appId)) throw new Error('the app ID is no number');

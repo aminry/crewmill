@@ -264,6 +264,14 @@ describe('reviewGatesCheck', () => {
       }),
     );
     expect(result.conclusion).toBe('success');
+    const frozen = judged(
+      reviewGatesCheck(project, NUMBER, {
+        ...deps({ ...input, frozen: true }).deps,
+        cleanMerge: () => null,
+      }),
+    );
+    expect(frozen.title).toBe('Merge queue frozen');
+    expect(frozen.carry).toBeUndefined();
     expect(result.summary.split('\n')[0]).toBe(
       ['review-carry-v1', NUMBER, HEAD, OLD, OLD].join(' '),
     );
@@ -342,6 +350,7 @@ describe('reviewGatesCheck', () => {
         );
       const failed = run(by(g5(NUMBER, HEAD)));
       expect(failed.conclusion).toBe('failure');
+      expect(failed.carry).toBeUndefined();
       expect(failed.summary).toContain('unsafe');
       expect(failed.summary).not.toContain(separator + fake);
       expect(carrySummary(NUMBER, HEAD, failed.summary, false)).toBeUndefined();

@@ -196,6 +196,29 @@ describe('publish', () => {
     ).toBe('string');
   });
 
+  test('refuses malformed or misbound partial approvals before reading GitHub', async () => {
+    const carry = `review-carry-v1 7 ${HEAD} ${MAIN} -`;
+    expect(typeof parseJudged(answer({ carry }))).toBe('string');
+    for (const invalid of [
+      carry.replace(HEAD, MAIN),
+      carry.replace(' 7 ', ' 1234567890 '),
+      carry.replace(MAIN, HEAD),
+      carry.replace(MAIN, '-'),
+      carry.replace(/-$/, MAIN),
+    ])
+      expect(
+        typeof parseJudged(answer({ conclusion: 'failure', carry: invalid })),
+      ).toBe('string');
+    const { fetch, calls } = github();
+    await expect(
+      publish(
+        input({ pr: '8', answer: answer({ conclusion: 'failure', carry }) }),
+        fetch,
+      ),
+    ).rejects.toThrow('another pull request');
+    expect(calls).toHaveLength(0);
+  });
+
   test.each([
     ['a push since the judging read', { head: { sha: sha('e') } }],
     ['a change of base', { base: { ref: 'other' } }],
