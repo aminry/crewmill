@@ -300,6 +300,8 @@ export function reportedHead(result: {
   stdout: string;
   stderr: string;
 }) {
+  if (result.code && result.stderr === 'container recovery quarantined')
+    throw Error(result.stderr);
   if (
     result.code !== 0 ||
     result.stderr !== '' ||

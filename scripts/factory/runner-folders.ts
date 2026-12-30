@@ -1,3 +1,4 @@
+import { RECOVERY_HOLD, savedState } from './container-recovery.ts';
 import { REVIEW_FOLDER } from './runtime/runtime.ts';
 import {
   inspectReview,
@@ -14,6 +15,8 @@ import {
   inspectGit,
   checkIdle,
   stopForInspection,
+  saveForInspection,
+  withContainerFence,
 } from './runner-container.ts';
 import {
   writeFileSync,
@@ -101,6 +104,35 @@ export function workspaceGit(
         ![cleanupStatus().join(' '), 'rev-parse HEAD'].includes(args.join(' '))
       )
         throw Error('unsupported private Git inspection');
+      let state;
+      try {
+        state = withContainerFence(home, cwd, () => {
+          stopForInspection(home, cwd, runner);
+          const archive = saveForInspection(home, cwd, runner);
+          if (!archive) return;
+          try {
+            return savedState(archive);
+          } finally {
+            rmSync(archive, { recursive: true });
+          }
+        });
+      } catch (error) {
+        if (error instanceof Error && error.message === RECOVERY_HOLD)
+          return { code: 1, stdout: '', stderr: RECOVERY_HOLD };
+        throw error;
+      }
+      if (state) {
+        return {
+          code: 0,
+          stdout:
+            args[0] === 'rev-parse'
+              ? state.head + '\n'
+              : state.dirty
+                ? 'dirty\n'
+                : '',
+          stderr: '',
+        };
+      }
       const checked = inspectGit(containers, cwd, args, runner);
       if (
         checked.stderr ||
@@ -392,6 +424,27 @@ export function removeFolder(
   run: Runner = realRunner,
   containers = containerPolicy(home),
 ) {
+  const remove = () => removeLocked(home, item, active, run, containers);
+  // The wire strips exception text. Only a dedicated, fail-closed
+  // removal result can carry a recovery refusal to the installation.
+  try {
+    return containers && 'repository' in item
+      ? withContainerFence(home, item.path, remove)
+      : remove();
+  } catch (error) {
+    if (error instanceof Error && error.message === RECOVERY_HOLD)
+      return { removed: false, recoveryHold: true };
+    throw error;
+  }
+}
+
+function removeLocked(
+  home: string,
+  item: Removal,
+  active: string[],
+  run: Runner,
+  containers: ReturnType<typeof containerPolicy>,
+) {
   const { path } = item;
   // Only direct children qualify. Check the roots and child again on
   // the runner, even if the installation saw a safe listing.
@@ -450,8 +503,8 @@ export function removeFolder(
       const data = readRegistration(home, path);
       if (data && data.project !== basename(repository))
         throw Error('foreign private checkout');
-      const unregister = () => {
-        retireContainers(home, path, run);
+      const unregister = (saved?: string) => {
+        retireContainers(home, path, run, saved);
         removeGuestDirectory(path);
         rmSync(registrationPath(home, path), { force: true });
         return { removed: true };
@@ -475,7 +528,23 @@ export function removeFolder(
       stopForInspection(home, path, run);
       const open = openPaths(run);
       if (!open || open(path)) throw Error('worktree open or unreadable');
-      const status = git(path, cleanupStatus());
+      const saved = saveForInspection(home, path, run);
+      if (saved) {
+        const state = savedState(saved);
+        if (
+          state.dirty ||
+          state.branch !== 'ref: ' + data.branch ||
+          state.head !== item.guestReportedHead ||
+          state.head !== item.publishedHead
+        ) {
+          rmSync(saved, { recursive: true });
+          return { removed: false, dirty: true };
+        }
+        return unregister(saved);
+      }
+      // The removal fence is already held here. Only a registered checkout
+      // that has never had a session can reach this fallback.
+      const status = inspectGit(containers, path, cleanupStatus(), run);
       const head = inspectGit(
         containers,
         path,
