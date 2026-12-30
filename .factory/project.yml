@@ -91,7 +91,11 @@ review:
         paths:
           - source: ^(?:\.factory/project|\.mergify|\.github/workflows/review-gates[^/]*)\.ya?ml$
             flags: ''
-          - source: ^scripts/(?:ci|factory)/review-(?:gates[^/]*|settings)\.ts$
+          - source: ^scripts/ci/(?:factory-input|review-gates[^/]*)\.ts$
+            flags: ''
+          - source: ^scripts/factory/(?:commands/factory-merge|entry-point|factory-merge|fold-in-hold|github-entry|patch-comparison|review-[^/]+)\.ts$
+            flags: ''
+          - source: ^scripts/factory/(?:project(?:-file|-defaults|-operations|-input)?|setup/github-read)\.ts$
             flags: ''
           - source: ^(?:\.github/|docs/)?CODEOWNERS$
             flags: ''

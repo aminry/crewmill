@@ -781,31 +781,45 @@ describe('project and project-file setup steps', () => {
     expect(h.out).toContain("    checks: build (on main's head)");
   });
 
-  test('doctor identifies the repository whose policy exempts its own file', async () => {
-    const file = SOLO_FILE.replace(
-      /review:[\s\S]*$/,
-      'review:\n  policy: { default: [], classes: [] }\n',
-    );
-    const checkout = projectFixture(testTempDir('doctor-review-'), file);
-    const gh = mockGitHub({ files: { '.factory/project.yml': file } });
-    const h = harness(gh.run);
-    h.deps.steps = [
-      createProjectStep(),
-      createProjectFileStep(),
-    ] as SetupStep[];
-    h.deps.env.FACTORY_HOME = testTempDir('doctor-review-home-');
-    h.deps.env.FACTORY_PRODUCT_DIR = checkout;
-    writeFileSync(
-      setupStatePath(h.home),
-      JSON.stringify({ version: 1, answers: { repo: REPO }, completed: [] }),
-    );
-    const status = await runDoctorSteps(h.deps);
-    expect(status, h.out.join('\n')).toBe(0);
-    expect(h.out.join('\n')).toContain(
-      REPO +
-        ': changes to .factory/project.yml can change review.policy without any review gate',
-    );
-  });
+  test.each([
+    [
+      '{ default: [], classes: [] }',
+      'can change review.policy without any review gate',
+    ],
+    [
+      "{ default: [g5, g6], classes: [{ name: settings, paths: [{ source: '^[.]factory/', flags: '' }], gates: [g5] }] }",
+      'drops the default G6 gate',
+    ],
+  ])(
+    'doctor identifies a repository with a weak project file class %s',
+    async (config, warning) => {
+      const file = SOLO_FILE.replace(
+        /review:[\s\S]*$/,
+        'review:\n  policy: ' + config + '\n',
+      );
+      const checkout = projectFixture(testTempDir('doctor-review-'), file);
+      const gh = mockGitHub({ files: { '.factory/project.yml': file } });
+      const h = harness(gh.run);
+      h.deps.steps = [
+        createProjectStep(),
+        createProjectFileStep(),
+      ] as SetupStep[];
+      h.deps.env.FACTORY_HOME = testTempDir('doctor-review-home-');
+      h.deps.env.FACTORY_PRODUCT_DIR = checkout;
+      writeFileSync(
+        setupStatePath(h.home),
+        JSON.stringify({ version: 1, answers: { repo: REPO }, completed: [] }),
+      );
+      const status = await runDoctorSteps(h.deps);
+      expect(status, h.out.join('\n')).toBe(0);
+      const diagnostic = h.out
+        .join('\n')
+        .split('\n')
+        .find((line) => line.includes(warning));
+      expect(diagnostic).toContain(REPO);
+      expect(diagnostic).toContain('.factory/project.yml');
+    },
+  );
 
   test.each(['acme/first', REPO])(
     'doctor uses the selected checkout when setup recorded %s',

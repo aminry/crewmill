@@ -1,9 +1,17 @@
-import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { parse } from 'yaml';
-import { checkProjectData } from '../project-file.ts';
-import { compiledReviewPolicy } from '../review-policy.ts';
+import { join } from 'node:path';
+import {
+  settingsObjects,
+  ordinary,
+  policy,
+  project,
+  source,
+  path,
+  type BlobOptions,
+} from './review-settings-fixture.ts';
+import { describe, expect, test } from 'vitest';
+import { factorySettingsOnly } from '../review-settings.ts';
+import { input } from '../../ci/factory-input.ts';
 import { requiredGates } from '../review-gates-owed.ts';
 import type { ClosingIssue, Comparison, Pull } from '../factory-merge.ts';
 import { RELEASE_TEXT, releaseComment } from '../fold-in-hold.ts';
@@ -818,21 +826,6 @@ describe('the arguments', () => {
 });
 
 describe('the committed factory review controls', () => {
-  const path = '.factory/project.yml';
-  const source = readFileSync(
-    join(import.meta.dirname, '../../..', path),
-    'utf8',
-  );
-  const { config } = checkProjectData(parse(source), 'main', 'reject');
-  const policy = compiledReviewPolicy(config.review);
-  const project = {
-    ...FACTORY,
-    reviewers: FACTORY.reviewers.map((reviewer, index) => ({
-      ...reviewer,
-      inDefault: policy.gateInDefault(index === 0 ? 'g5' : 'g6'),
-      needed: policy.gateNeeded(index === 0 ? 'g5' : 'g6'),
-    })),
-  };
   test.each([
     path,
     '.mergify.yml',
@@ -840,6 +833,13 @@ describe('the committed factory review controls', () => {
     'scripts/ci/review-gates-publish.ts',
     'scripts/factory/review-gates-check.ts',
     'scripts/factory/review-settings.ts',
+    'scripts/factory/entry-point.ts',
+    'scripts/factory/review-policy.ts',
+    'scripts/factory/github-entry.ts',
+    'scripts/factory/review-scope.ts',
+    'scripts/factory/factory-merge.ts',
+    'scripts/factory/review-facts.ts',
+    'scripts/factory/fold-in-hold.ts',
     '.github/CODEOWNERS',
     'CODEOWNERS',
     'docs/CODEOWNERS',
@@ -848,48 +848,35 @@ describe('the committed factory review controls', () => {
     expect(policy.riskFor('g6', name)).toBeDefined();
   });
 
-  const ordinary = source.replace(
-    /secondSessionMarginPct: (\d+)/,
-    (_, value) => 'secondSessionMarginPct: ' + (value === '5' ? '6' : '5'),
-  );
-
-  const shaOfBase = sha('d');
-  const shaOfHead = sha('e');
   function decisions(
     before: string,
     after: string,
-    changed = file(path),
-    unreadable = false,
+    changed: Comparison['files'][number] = file(path),
+    options: BlobOptions & {
+      fork?: boolean;
+      extraFile?: boolean;
+      base?: string;
+      mandatory?: boolean;
+    } = {},
   ) {
-    const change = ahead([changed]);
-    const original = deps({ compares: { [HEAD]: change } }).deps;
+    const change = ahead(
+      options.extraFile ? [changed, file('README.md')] : [changed],
+    );
+    const original = deps({
+      compares: { [HEAD]: change },
+      pull: options.fork
+        ? pull({
+            head: {
+              sha: HEAD,
+              ref: 'branch',
+              repo: { full_name: 'somebody/fork' },
+            },
+          })
+        : pull(),
+    }).deps;
+    const objects = settingsObjects(before, after, options);
     const api: Api = <T>(route: string): T => {
-      for (const [commit, tree, sha, content] of [
-        [MAIN, shaOfBase, OLD, before],
-        [HEAD, shaOfHead, HEAD, after],
-      ] as const) {
-        if (route === 'git/trees/' + commit)
-          return {
-            truncated: false,
-            tree: [
-              { path: '.factory', type: 'tree', mode: '040000', sha: tree },
-            ],
-          } as T;
-        if (route === 'git/trees/' + tree)
-          return {
-            truncated: false,
-            tree: [{ path: 'project.yml', mode: '100644', sha }],
-          } as T;
-        if (unreadable && route === 'git/blobs/' + sha)
-          throw new Error('blob unavailable');
-        if (route === 'git/blobs/' + sha)
-          return {
-            sha,
-            encoding: 'base64',
-            size: Buffer.byteLength(content),
-            content: Buffer.from(content).toString('base64'),
-          } as T;
-      }
+      if (Object.hasOwn(objects, route)) return objects[route] as T;
       if (route.startsWith('pulls/' + NUMBER + '/files'))
         return change.files as T;
       return original.api<T>(route);
@@ -904,18 +891,88 @@ describe('the committed factory review controls', () => {
     const gates = requiredGates(
       run,
       project.repo,
-      { number: NUMBER, base: { ref: project.base } },
+      { number: NUMBER, base: { ref: options.base ?? project.base } },
       HEAD,
       policy,
+      (files) => input('guarded-paths', files) === true,
     );
     const result = judged(
-      reviewGatesCheck(project, NUMBER, { ...original, api }),
+      reviewGatesCheck(
+        options.mandatory
+          ? {
+              ...project,
+              reviewers: project.reviewers.map((r) =>
+                r.name === G6.name ? { ...r, needed: undefined } : r,
+              ),
+            }
+          : project,
+        NUMBER,
+        { ...original, api },
+      ),
     );
     return [gates, result.conclusion];
   }
   test('an existing numeric session limit alone passes the request and publisher without review', () => {
+    expect(input('guarded-paths', [path])).toBe(true);
     expect(ordinary).not.toBe(source);
     expect(decisions(source, ordinary)).toEqual([[], 'success']);
+  });
+  test('a malformed comparison cannot waive G6 even at the direct proof API', () => {
+    expect(
+      factorySettingsOnly(
+        project.repo,
+        FACTORY,
+        () => {
+          throw new Error('unexpected read');
+        },
+        HEAD,
+        { ...ahead([]), files: null } as unknown as Comparison,
+      ),
+    ).toBe(false);
+  });
+  test('a fork still needs G6 even when only a limit differs', () => {
+    expect(decisions(source, ordinary, file(path), { fork: true })[1]).toBe(
+      'failure',
+    );
+  });
+  test('a second file prevents the exemption even if it is documentation', () => {
+    expect(
+      decisions(source, ordinary, file(path), { extraFile: true }),
+    ).toEqual([['g6'], 'failure']);
+  });
+  test('the request keeps G6 on a different target branch', () => {
+    expect(
+      decisions(source, ordinary, file(path), { base: 'other' })[0],
+    ).toEqual(['g6']);
+  });
+  test('a reviewer required on every path has no settings exemption', () => {
+    expect(
+      decisions(source, ordinary, file(path), { mandatory: true })[1],
+    ).toBe('failure');
+  });
+  test('the previous name of a rename into ordinary settings still owes G6', () => {
+    expect(
+      decisions(source, ordinary, {
+        ...file('.factory/routes.yml'),
+        status: 'renamed',
+        previous_filename: path,
+      }),
+    ).toEqual([['g6'], 'failure']);
+  });
+  test.each<[string, BlobOptions]>([
+    ['symbolic link', { mode: '120000' }],
+    ['executable', { mode: '100755' }],
+    ['truncated tree', { truncated: true }],
+    ['malformed blob', { blob: { content: [] } }],
+    ['invalid size', { blob: { size: -1 } }],
+    ['non-integral size', { blob: { size: 0.5 } }],
+    ['oversize blob', { blob: { size: 262145 } }],
+    ['excess encoded bytes', { blob: { size: 1 } }],
+  ])('%s fails closed', (_, options) => {
+    expect(decisions(source, ordinary, file(path), options)).toEqual([
+      ['g6'],
+      'failure',
+    ]);
   });
   test.each([
     [
@@ -969,10 +1026,9 @@ describe('the committed factory review controls', () => {
     expect(decisions(source, after)).toEqual([['g6'], 'failure']);
   });
   test('a missing or unreadable file cannot waive G6', () => {
-    expect(decisions(source, ordinary, file(path), true)).toEqual([
-      ['g6'],
-      'failure',
-    ]);
+    expect(
+      decisions(source, ordinary, file(path), { unreadable: true }),
+    ).toEqual([['g6'], 'failure']);
     expect(decisions('', '')).toEqual([['g6'], 'failure']);
     expect(decisions('[', ordinary)).toEqual([['g6'], 'failure']);
   });

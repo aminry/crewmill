@@ -174,8 +174,8 @@ export function neededFor(
   files: readonly ChangedFile[],
   settingsOnly = false,
 ): string | null {
-  if (settingsOnly && reviewer.name === G6_NAME) return null;
   if (!reviewer.needed) return 'every change';
+  if (settingsOnly && reviewer.name === G6_NAME) return null;
   if (files.length === 0 || files.length >= FILE_LIMIT)
     return reviewer.inDefault === false
       ? null

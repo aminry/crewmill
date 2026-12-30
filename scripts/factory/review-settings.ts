@@ -34,16 +34,20 @@ function projectBlob(read: Read, commit: string, branch: string) {
     size: number;
   };
   if (
+    !blob ||
+    typeof blob.content !== 'string' ||
+    !Number.isSafeInteger(blob.size) ||
+    blob.size < 0 ||
     blob.sha !== sha ||
     blob.encoding !== 'base64' ||
     blob.size > MAX_PROJECT_FILE_BYTES
   )
     throw new Error('unexpected blob');
-  const bytes = Buffer.from(blob.content, 'base64');
-  if (
-    bytes.length !== blob.size ||
-    bytes.toString('base64') !== blob.content.replace(/\s/g, '')
-  )
+  const encoded = blob.content.replace(/\s/g, '');
+  if (encoded.length !== Math.ceil(blob.size / 3) * 4)
+    throw new Error('wrong encoded length');
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.length !== blob.size || bytes.toString('base64') !== encoded)
     throw new Error('incomplete blob');
   const doc = parseDocument(
     new TextDecoder('utf-8', { fatal: true }).decode(bytes),
@@ -84,8 +88,9 @@ function settingsOnly(
   head: string,
   change: Comparison,
 ): boolean {
-  const base = change.merge_base_commit?.sha;
-  const files = change.files;
+  const base = change?.merge_base_commit?.sha;
+  const files = change?.files;
+  if (!Array.isArray(files)) return false;
   const [file] = files;
   if (
     !base ||
@@ -131,7 +136,11 @@ export function provenSettings(
   paths: readonly string[],
   head: string,
 ) {
-  if (repo.toLowerCase() !== factory.repo.toLowerCase()) return false;
+  if (
+    repo.toLowerCase() !== factory.repo.toLowerCase() ||
+    !policy.gateNeeded('g6')
+  )
+    return false;
   const read = (path: string) =>
     json(run, 'gh', ['api', `repos/${repo}/${path}`]);
   return safeProjectConfigEdit(policy, paths, false, head, {

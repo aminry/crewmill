@@ -625,11 +625,16 @@ function emptyFacts(project: ProjectFacts): ProjectFileFacts {
 
 function reviewWarnings(config: ProjectFile) {
   const policy = compiledReviewPolicy(config.review);
-  return policy.gatesForPath(PROJECT_FILE_PATH).length > 0
-    ? []
-    : [
-        `${config.product.repo}: changes to ${PROJECT_FILE_PATH} can change review.policy without any review gate. Require G6 for the project file`,
-      ];
+  const gates = policy.gatesForPath(PROJECT_FILE_PATH);
+  if (gates.length > 0)
+    return policy.gateInDefault('g6') && !gates.includes('g6')
+      ? [
+          `${config.product.repo}: ${PROJECT_FILE_PATH} sets review.policy but drops the default G6 gate. Require G6 for the project file`,
+        ]
+      : [];
+  return [
+    `${config.product.repo}: changes to ${PROJECT_FILE_PATH} can change review.policy without any review gate. Require G6 for the project file`,
+  ];
 }
 
 function existingFile(

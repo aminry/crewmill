@@ -154,7 +154,9 @@ export function readFilesTier(
   );
   if (pull.head?.sha !== head) throw new HeadMoved(repo, number);
   onFiles?.(files);
-  const defaultBase = pull.base?.ref === PRODUCT.base;
+  const repository =
+    repo.toLowerCase() === FACTORY.repo.toLowerCase() ? FACTORY : PRODUCT;
+  const defaultBase = pull.base?.ref === repository.base;
   return classifyFiles(
     files,
     guardedPathOf(
