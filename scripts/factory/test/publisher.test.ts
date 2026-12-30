@@ -504,10 +504,29 @@ function fresh() {
   const lines: string[] = [];
   let uploaded = false;
   let id = false;
+  const stages: string[] = [];
+  const revoked: string[] = [];
+  const tree = {
+    truncated: false,
+    tree: [
+      { path: '.github/workflows/review-gates.yml' },
+      { path: 'scripts/factory/queue.ts' },
+    ],
+  };
+  const state = {
+    failKey: false,
+    configured: false,
+    existing: false,
+    moveTip: false,
+    wrongVariable: false,
+    afterApproval: () => {},
+    afterUpload: () => {},
+    afterInstall: () => {},
+  };
   const run: Runner = (cmd, args, options) => {
     if (args[0] === 'secret') {
       writes.push(args);
-      uploaded = options?.input === 'sensitive-material';
+      uploaded = !state.failKey && options?.input === 'sensitive-material';
       return { code: uploaded ? 0 : 1, stdout: '', stderr: '' };
     }
     if (args.includes('POST')) {
@@ -518,13 +537,18 @@ function fresh() {
     const path = args.at(-1)!;
     function read() {
       if (path === 'repos/' + f.repo) return repository;
-      if (path.includes('/git/trees/'))
-        return {
-          truncated: false,
-          tree: [{ path: '.github/workflows/review-gates.yml' }],
-        };
-      if (path.endsWith('/secrets'))
-        return { total_count: +uploaded, secrets: uploaded ? [f.secret] : [] };
+      if (path.endsWith('/commits/main') && state.moveTip)
+        return { sha: passing };
+      if (
+        path.endsWith('/variables/REVIEW_GATES_APP_ID') &&
+        state.wrongVariable
+      )
+        return { ...f.variable, value: '17' };
+      if (path.includes('/git/trees/')) return tree;
+      if (path.endsWith('/secrets')) {
+        const present = uploaded || state.configured;
+        return { total_count: +present, secrets: present ? [f.secret] : [] };
+      }
       if (path.endsWith('/variables'))
         return {
           total_count: +id,
@@ -532,8 +556,11 @@ function fresh() {
         };
       if (path.includes('/installations?'))
         return {
-          total_count: +installed,
-          installations: installed ? [{ app_slug: app.slug, app_id: 42 }] : [],
+          total_count: +(installed || state.existing),
+          installations:
+            installed || state.existing
+              ? [{ app_slug: app.slug, app_id: 42 }]
+              : [],
         };
       if (path.includes('/deployment-branch-policies?'))
         return { total_count: 1, branch_policies: [f.branch] };
@@ -546,11 +573,16 @@ function fresh() {
     register: async () => 'temporary-code',
     convert: async () => appData,
     jwt: () => 'ephemeral',
-    github: async (path: string) => {
+    github: async (path: string, token: string, method?: string) => {
       if (path === 'app') return appData;
       if (path.startsWith('app/installations?')) return [install];
       if (path.endsWith('/access_tokens')) return { token: 'temporary-token' };
-      if (path === 'installation/token') return null;
+      if (path === 'installation/token') {
+        if (method === 'DELETE' && token === 'temporary-token')
+          revoked.push(path);
+        state.afterInstall();
+        return null;
+      }
       if (path.startsWith('installation/repositories?')) return selected;
       throw new Error(path);
     },
@@ -561,15 +593,18 @@ function fresh() {
       [f.repo, passing, failing],
       async (prompt) => {
         const answer = answers.shift()!;
+        if (prompt.startsWith('Confirm no prior')) state.afterApproval();
         if (prompt.startsWith('Type upload') && answer === 'upload ' + f.repo)
           installed = true;
         if (prompt.startsWith('Type verify') && answer === 'verify')
           f.project.factory.gateCheck.app.id = 42;
+        if (prompt.startsWith('Type verify')) state.afterUpload();
         return answer;
       },
       (line) => lines.push(line),
       flow,
       (_, stage) => {
+        stages.push(stage);
         if (stage === 'registration') {
           if (registered) throw new Error('duplicate');
           registered = true;
@@ -579,6 +614,11 @@ function fresh() {
   return {
     f,
     run,
+    tree,
+    repository,
+    state,
+    stages,
+    revoked,
     flow,
     appData,
     answers,
@@ -596,6 +636,8 @@ test('register once, verify after upload and resume read only', async () => {
   expect(await t.start()).toBe(0);
   expect(t.writes).toHaveLength(2);
   expect(t.appData.pem).toBe('');
+  expect(t.revoked).toEqual(['installation/token']);
+  expect(t.stages).toEqual(['registration', 'uploaded']);
   expect(await t.start()).toBe(0);
   expect(t.writes).toHaveLength(2);
   expect(t.lines.join(' ') + JSON.stringify(t.writes)).not.toMatch(
@@ -671,6 +713,11 @@ test('report every unprotected control and leave settings alone', () => {
       '.factory/project.yml',
       '.mergify.yml',
       'scripts/ci/review-gates-publish.ts',
+      'scripts/factory/entry-point.ts',
+      'scripts/factory/review-gates-check.ts',
+      'package.json',
+      'pnpm-lock.yaml',
+      '.nvmrc',
       'CODEOWNERS',
       '.github/CODEOWNERS',
       'docs/CODEOWNERS',
@@ -808,5 +855,262 @@ test('no user or webhook secret survives exchange and the code never follows a r
     );
   } finally {
     globalThis.fetch = original;
+  }
+});
+import { ownerTerminal, publisherCheckpoint } from '../commands/doctor.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { request } from 'node:http';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+type Trial = ReturnType<typeof fresh>;
+const beforeRegistration: [string, (t: Trial) => void][] = [
+  [
+    'existing App ID',
+    (t) => {
+      t.f.project.factory.gateCheck.app.id = 123;
+    },
+  ],
+  [
+    'queue',
+    (t) => {
+      t.f.queue.queue_rules[0]!.queue_conditions = [];
+    },
+  ],
+  [
+    'workflow',
+    (t) => {
+      t.f.step.env.BASE = 'wrong';
+    },
+  ],
+  [
+    'environment',
+    (t) => {
+      t.state.configured = true;
+    },
+  ],
+  [
+    'already installed',
+    (t) => {
+      t.state.existing = true;
+    },
+  ],
+  [
+    'admin',
+    (t) => {
+      t.repository.permissions.admin = false;
+    },
+  ],
+  [
+    'personal account',
+    (t) => {
+      t.repository.owner.type = 'User';
+    },
+  ],
+  [
+    'truncated tree',
+    (t) => {
+      t.tree.truncated = true;
+    },
+  ],
+  [
+    'after approval',
+    (t) => {
+      t.state.afterApproval = () => {
+        t.f.ruleset.bypass_actors.push({ actor_id: 1 });
+      };
+    },
+  ],
+  [
+    'unprotected code',
+    (t) => {
+      t.f.project.review.policy.classes = [
+        {
+          name: 'unsafe',
+          paths: [{ source: '^scripts/factory/', flags: '' }],
+          gates: [],
+        },
+      ];
+    },
+  ],
+];
+test.each(beforeRegistration)(
+  'refuse %s before reserving registration',
+  async (reason, change) => {
+    const t = fresh();
+    change(t);
+    expect(await t.start()).toBe(1);
+    expect(t.stages).toEqual([]);
+    expect(t.writes).toEqual([]);
+    expect(t.lines.at(-1)).toContain('existing');
+    if (reason === 'unprotected code') {
+      for (const path of [
+        'scripts/factory/entry-point.ts',
+        'scripts/factory/review-gates-check.ts',
+        'scripts/factory/queue.ts',
+      ])
+        expect(t.lines.join(' ')).toContain(path);
+    }
+  },
+);
+
+test.each([
+  'wrong account',
+  'wrong App',
+  'extra grant',
+  'suspended',
+  'moved main',
+  'failed upload',
+])('refuse installation or upload: %s', async (reason) => {
+  const t = fresh();
+  if (reason === 'wrong account')
+    t.install.account = { ...t.install.account, id: 77 };
+  if (reason === 'wrong App') t.install.app_id++;
+  if (reason === 'extra grant')
+    t.install.permissions = { ...t.install.permissions, checks: 'admin' };
+  if (reason === 'suspended')
+    Object.assign(t.install, { suspended_at: '2026-01-01T00:00:00Z' });
+  if (reason === 'moved main')
+    t.state.afterInstall = () => {
+      t.state.moveTip = true;
+    };
+  if (reason === 'failed upload') t.state.failKey = true;
+  expect(await t.start()).toBe(1);
+  expect(t.stages).toEqual(['registration']);
+  expect(t.writes.map((args) => args[0])).toEqual(
+    reason === 'failed upload' ? ['secret'] : [],
+  );
+  const why =
+    reason === 'moved main'
+      ? 'Main moved'
+      : reason === 'failed upload'
+        ? 'key upload failed'
+        : 'Installation identity';
+  expect(t.lines.at(-2)).toContain(why);
+  expect(t.lines.at(-1)).toContain('missing');
+});
+
+test('the probe token is revoked even when the repository differs', async () => {
+  const t = fresh();
+  t.selected.repositories[0]!.id++;
+  expect(await t.start()).toBe(1);
+  expect(t.revoked).toEqual(['installation/token']);
+  expect(t.writes).toEqual([]);
+});
+
+test.each(['variable', 'source', 'identity'])(
+  'stop after upload for %s mismatch',
+  async (reason) => {
+    const t = fresh();
+    if (reason === 'variable') t.state.wrongVariable = true;
+    if (reason === 'source')
+      t.state.afterUpload = () => {
+        t.f.failure.conclusion = 'success';
+      };
+    if (reason === 'identity')
+      t.state.afterUpload = () => {
+        t.repository.id++;
+      };
+    expect(await t.start()).toBe(1);
+    expect(t.stages).toEqual(['registration', 'uploaded']);
+    expect(t.writes).toHaveLength(2);
+    expect(t.lines.at(-2)).toContain(
+      (
+        {
+          variable: 'environment variable',
+          source: 'check sources',
+          identity: 'App pin',
+        } as Record<string, string>
+      )[reason]!,
+    );
+    expect(t.lines.at(-1)).toContain('resume');
+  },
+);
+
+test('registration reserves an exclusive file with only a stage', () => {
+  const home = testTempDir('publisher-');
+  publisherCheckpoint(71, 'registration', home);
+  expect(() => publisherCheckpoint(71, 'registration', home)).toThrow(/EEXIST/);
+  expect(
+    readFileSync(
+      join(home, '.local', 'state', 'crewmill', 'publisher', '71.registration'),
+      'utf8',
+    ),
+  ).toBe('registration');
+  publisherCheckpoint(71, 'uploaded', home);
+});
+
+test('only the owner terminal can start registration', async () => {
+  expect(await ownerTerminal({}, true, true)).toBe(true);
+  expect(await ownerTerminal({ PASEO_AGENT_ID: 'agent' }, true, true)).toBe(
+    false,
+  );
+  expect(await ownerTerminal({ FACTORY_AGENT_ROLE: 'lead' }, true, true)).toBe(
+    false,
+  );
+  expect(await ownerTerminal({}, false, true)).toBe(false);
+  expect(await ownerTerminal({}, true, false)).toBe(false);
+});
+
+test('reject a foreign Host and retire the start link after one read', async () => {
+  const controller = new AbortController();
+  let show!: (url: string) => void;
+  const link = new Promise<string>((resolve) => {
+    show = resolve;
+  });
+  const pending = register(
+    'example',
+    'example-review',
+    show,
+    controller.signal,
+  );
+  const url = await link;
+  try {
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      request(url, { headers: { Host: 'other.invalid' } }, (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      })
+        .on('error', reject)
+        .end();
+    });
+    expect(status).toBe(404);
+    expect((await fetch(url)).status).toBe(200);
+    expect((await fetch(url)).status).toBe(404);
+  } finally {
+    controller.abort();
+    await expect(pending).rejects.toThrow('cancelled');
+  }
+  await expect(fetch(url)).rejects.toThrow();
+});
+
+test('browser cancellation gives registration recovery without conversion', async () => {
+  const t = fresh();
+  const abort = new AbortController();
+  const result = await firstApp(
+    t.run,
+    [t.f.repo, passing, failing],
+    async () => t.answers.shift()!,
+    (line) => {
+      if (line.includes('127.0.0.1')) abort.abort();
+      else t.lines.push(line);
+    },
+    { ...t.flow, register },
+    () => {},
+    abort.signal,
+  );
+  expect(result).toBe(1);
+  expect(t.writes).toEqual([]);
+  expect(t.appData.pem).toBe('sensitive-material');
+  expect(t.lines.at(-1)).toContain('missing');
+});
+
+test('a 200 response cannot complete a manifest exchange', async () => {
+  const saved = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => Response.json({ id: 42 }, { status: 200 });
+    await expect(convert('one')).rejects.toThrow();
+  } finally {
+    globalThis.fetch = saved;
   }
 });

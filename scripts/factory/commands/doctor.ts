@@ -1,3 +1,6 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import type { Command } from '../command-registry.ts';
 
 export default {
@@ -16,13 +19,13 @@ export default {
       return realAutoRepairPass();
     }
     if (rest[0] === '--first-app') {
-      const { callerSessionId } = await import('../runtime/runtime.ts');
       if (
         rest.length !== 4 ||
-        callerSessionId(process.env) ||
-        process.env.FACTORY_AGENT_ROLE ||
-        !process.stdin.isTTY ||
-        !process.stdout.isTTY
+        !(await ownerTerminal(
+          process.env,
+          process.stdin.isTTY,
+          process.stdout.isTTY,
+        ))
       ) {
         console.error(
           'Run crewmill doctor --first-app <org/repo> <passing-sha> <failing-sha> from an owner terminal.',
@@ -32,13 +35,14 @@ export default {
       const { createInterface } = await import('node:readline/promises');
       const { firstApp } = await import('../setup/first-app.ts');
       const { realRunner } = await import('../runner.ts');
-      const { mkdirSync, writeFileSync } = await import('node:fs');
-      const { homedir } = await import('node:os');
-      const { join } = await import('node:path');
       const terminal = createInterface({
         input: process.stdin,
         output: process.stdout,
       });
+      const cancel = new AbortController();
+      const interrupt = () => cancel.abort();
+      terminal.on('SIGINT', interrupt);
+      process.on('SIGINT', interrupt);
       try {
         const env = {
           ...process.env,
@@ -49,25 +53,14 @@ export default {
         return await firstApp(
           (cmd, args, options) => realRunner(cmd, args, { ...options, env }),
           rest.slice(1),
-          (prompt) => terminal.question(prompt),
+          (prompt) => terminal.question(prompt, { signal: cancel.signal }),
           console.log,
           undefined,
-          (id, stage) => {
-            const folder = join(
-              homedir(),
-              '.local',
-              'state',
-              'crewmill',
-              'publisher',
-            );
-            mkdirSync(folder, { recursive: true, mode: 0o700 });
-            writeFileSync(join(folder, id + '.' + stage), stage, {
-              flag: 'wx',
-              mode: 0o600,
-            });
-          },
+          publisherCheckpoint,
+          cancel.signal,
         );
       } finally {
+        process.off('SIGINT', interrupt);
         terminal.close();
       }
     }
@@ -94,3 +87,27 @@ export default {
     return doctorCommand(rest);
   },
 } satisfies Command;
+
+export async function ownerTerminal(
+  env: NodeJS.ProcessEnv,
+  input: boolean,
+  output: boolean,
+) {
+  const { callerSessionId } = await import('../runtime/runtime.ts');
+  return Boolean(
+    input && output && !callerSessionId(env) && !env.FACTORY_AGENT_ROLE,
+  );
+}
+
+export function publisherCheckpoint(
+  id: number,
+  stage: string,
+  home = homedir(),
+) {
+  const folder = join(home, '.local', 'state', 'crewmill', 'publisher');
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  writeFileSync(join(folder, id + '.' + stage), stage, {
+    flag: 'wx',
+    mode: 0o600,
+  });
+}

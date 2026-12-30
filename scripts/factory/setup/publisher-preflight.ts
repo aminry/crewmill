@@ -20,6 +20,11 @@ export function missingProtection(
       PROJECT_FILE_PATH,
       '.mergify.yml',
       'scripts/ci/review-gates-publish.ts',
+      'scripts/factory/entry-point.ts',
+      'scripts/factory/review-gates-check.ts',
+      'package.json',
+      'pnpm-lock.yaml',
+      '.nvmrc',
       'CODEOWNERS',
       '.github/CODEOWNERS',
       'docs/CODEOWNERS',
@@ -27,6 +32,9 @@ export function missingProtection(
         (path) =>
           path.startsWith('.github/workflows/') ||
           path.startsWith('scripts/ci/') ||
+          (path.startsWith('scripts/factory/') &&
+            !path.includes('/test/') &&
+            !path.endsWith('.test.ts')) ||
           path.startsWith('harness/') ||
           path.startsWith('proof/') ||
           path.startsWith('scripts/proof/') ||
@@ -39,11 +47,15 @@ export function missingProtection(
   );
 }
 
+// Only display reasons we construct locally. Never echo a thrown API,
+// process or parser error, which can contain credentials.
+export class PublisherRefusal extends Error {}
+
 export function ensure(
   ok: unknown,
   message = 'Cannot verify GitHub settings. Stop for manual inspection.',
 ): asserts ok {
-  if (!ok) throw new Error(message);
+  if (!ok) throw new PublisherRefusal(message);
 }
 
 type Answer = {
@@ -66,7 +78,7 @@ type Answer = {
 
 export function readApi(run: Runner, path: string) {
   const result = readJson(run, ['api', '--hostname', 'github.com', path]);
-  ensure(result.ok);
+  ensure(result.ok, 'A required GitHub read failed. Check owner access.');
   return result.data as Answer;
 }
 
@@ -88,6 +100,7 @@ export function preflight(
       repository.permissions.admin === true &&
       Number.isSafeInteger(repository.id) &&
       Number.isSafeInteger(repository.owner.id),
+    'Expected the approved organization repository, main and admin access.',
   );
   const sha = get('commits/main').sha;
   ensure(typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha));
@@ -107,9 +120,13 @@ export function preflight(
       gate.name === 'Review gates' &&
       gate.workflow === 'review-gates.yml' &&
       /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(gate.app.slug),
+    'Project or publisher configuration mismatch.',
   );
   const tree = get('git/trees/' + sha + '?recursive=1');
-  ensure(tree.truncated === false && Array.isArray(tree.tree));
+  ensure(
+    tree.truncated === false && Array.isArray(tree.tree),
+    'Main tree is incomplete.',
+  );
   const paths = tree.tree.map((entry) => entry.path);
   ensure(paths.every((path) => typeof path === 'string' && path.length > 0));
   const missing = missingProtection(config.review, paths);
@@ -180,7 +197,7 @@ export function preflight(
         (item) => item.app_id === installed && item.app_slug === gate.app.slug,
       ),
     );
-  ensure(get('commits/main').sha === sha);
+  ensure(get('commits/main').sha === sha, 'Main moved during preflight.');
   return {
     repo,
     org,

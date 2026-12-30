@@ -3,7 +3,12 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Runner } from '../runner.ts';
 import { publisherProblem } from './publisher.ts';
 import { register, convert, verifySettings } from './manifest.ts';
-import { ensure, preflight, readApi } from './publisher-preflight.ts';
+import {
+  PublisherRefusal,
+  ensure,
+  preflight,
+  readApi,
+} from './publisher-preflight.ts';
 
 type Plan = ReturnType<typeof preflight>;
 type App = Awaited<ReturnType<typeof convert>>;
@@ -27,7 +32,10 @@ export async function github(
       Accept: 'application/vnd.github+json',
     },
   });
-  ensure(response.ok);
+  ensure(
+    response.ok,
+    'GitHub refused an authenticated App or installation request.',
+  );
   if (method === 'DELETE') return null;
   return response.json();
 }
@@ -63,6 +71,7 @@ export function identity(app: App, plan: Plan) {
       app.owner.id === plan.owner &&
       app.owner.login === plan.org &&
       minimal(app.permissions, app.events),
+    'App identity, permissions or subscriptions differ from approval.',
   );
 }
 
@@ -75,9 +84,12 @@ export async function installation(
   const current = await api('app', auth);
   ensure(current && typeof current === 'object' && 'id' in current);
   identity(current as App, plan);
-  ensure(current.id === app.id);
+  ensure(current.id === app.id, 'App ID changed after conversion.');
   const installs = await api('app/installations?per_page=100', auth);
-  ensure(Array.isArray(installs) && installs.length === 1);
+  ensure(
+    Array.isArray(installs) && installs.length === 1,
+    'Expected exactly one installation.',
+  );
   const install = installs[0];
   ensure(
     install.app_id === app.id &&
@@ -86,6 +98,7 @@ export async function installation(
       install.suspended_at === null &&
       Number.isSafeInteger(install.id) &&
       minimal(install.permissions, install.events),
+    'Installation identity, selection, status or grants differ from approval.',
   );
   const result = await api(
     'app/installations/' + install.id + '/access_tokens',
@@ -98,6 +111,7 @@ export async function installation(
       'token' in result &&
       typeof result.token === 'string' &&
       result.token.length > 0,
+    'GitHub returned no probe token.',
   );
   try {
     const selected = await api(
@@ -114,6 +128,7 @@ export async function installation(
         selected.repositories.length === 1 &&
         selected.repositories[0].id === plan.id &&
         selected.repositories[0].full_name === plan.repo,
+      'Installation must include exactly the approved repository.',
     );
   } finally {
     await api('installation/token', result.token, 'DELETE');
@@ -135,8 +150,10 @@ export async function firstApp(
   out: (line: string) => void,
   flow = { register, convert, github, jwt },
   checkpoint: (id: number, stage: string) => void,
+  signal?: AbortSignal,
 ) {
   let stage = 'initial';
+  let step = 'publisher diagnosis';
   let app: App | undefined;
   try {
     ensure(
@@ -146,11 +163,13 @@ export async function firstApp(
         /^[a-f0-9]{40}$/.test(passing) &&
         /^[a-f0-9]{40}$/.test(failing) &&
         passing !== failing,
+      'Supply two distinct disposable head SHAs.',
     );
     if (!publisherProblem(run, repo, passing, failing)) {
       out('Reuse the verified publisher.');
       return 0;
     }
+    step = 'main protection checks';
     const plan = preflight(run, repo);
     ensure(plan.placeholder === 1, 'Existing App pin. Repair manually.');
     const env = 'repos/' + repo + '/environments/review-gates';
@@ -167,20 +186,34 @@ export async function firstApp(
         'Confirm no prior registration or installation and approve by typing register followed by the repository: ',
       )) ===
         'register ' + repo,
+      'Registration was declined.',
     );
-    ensure(isDeepStrictEqual(plan, preflight(run, repo)));
+    ensure(
+      isDeepStrictEqual(plan, preflight(run, repo)),
+      'Main or settings changed after approval.',
+    );
     try {
       checkpoint(plan.id, 'registration');
     } catch {
+      out('Cannot reserve registration. Inspect the existing checkpoint.');
       out(recovery('registered'));
       return 1;
     }
     stage = 'registered';
+    step = 'manifest registration or conversion';
     app = await flow.convert(
-      await flow.register(plan.org, plan.slug, (url) =>
-        out('Open this private link once in a private window: ' + url),
+      await flow.register(
+        plan.org,
+        plan.slug,
+        (url) =>
+          out(
+            'Open this private link once in the signed-in private window: ' +
+              url,
+          ),
+        signal,
       ),
     );
+    step = 'App verification';
     identity(app, plan);
     out(
       `App ${app.id}. Open ${settings}. Delete the generated client secret. Verify zero secrets, private visibility, inactive webhook, no callback URLs, OAuth on install and device flow disabled. Stop if unreadable.`,
@@ -188,6 +221,7 @@ export async function firstApp(
     ensure(
       (await ask('Type verified followed by the App ID: ')) ===
         'verified ' + app.id,
+      'Private settings and client secret deletion were not confirmed.',
     );
     out(
       `Install via https://github.com/apps/${plan.slug}/installations/new on only ${repo}. Refuse any user authorization.`,
@@ -195,7 +229,9 @@ export async function firstApp(
     ensure(
       (await ask('Type upload followed by the repository: ')) ===
         'upload ' + repo,
+      'Upload was declined.',
     );
+    step = 'installation verification';
     const auth = flow.jwt(app);
     ensure(
       isDeepStrictEqual(plan, preflight(run, repo, app.id)),
@@ -204,7 +240,10 @@ export async function firstApp(
     // GitHub omits some settings from GET /app. Check the machine-readable
     // grants immediately after the owner has verified the remaining fields.
     await installation(flow.github, auth, app, plan);
-    ensure(readApi(run, 'repos/' + repo + '/commits/main').sha === plan.sha);
+    ensure(
+      readApi(run, 'repos/' + repo + '/commits/main').sha === plan.sha,
+      'Main moved before upload.',
+    );
     const key = Buffer.from(app.pem);
     app.pem = '';
     try {
@@ -222,15 +261,18 @@ export async function firstApp(
           ],
           { input: key.toString() },
         ).code === 0,
+        'Environment key upload failed or was interrupted.',
       );
     } finally {
       key.fill(0);
     }
     stage = 'uploaded';
+    step = 'environment readback';
     checkpoint(plan.id, stage);
     ensure(
       readApi(run, env + '/secrets/REVIEW_GATES_APP_KEY').name ===
         'REVIEW_GATES_APP_KEY',
+      'Environment key metadata missing after upload.',
     );
     ensure(
       run('gh', [
@@ -245,40 +287,45 @@ export async function firstApp(
         '-f',
         'value=' + app.id,
       ]).code === 0,
+      'App ID variable creation failed.',
     );
     const variable = readApi(run, env + '/variables/REVIEW_GATES_APP_ID');
-    ensure(variable.value === String(app.id));
+    ensure(
+      variable.value === String(app.id),
+      'The environment variable does not match the App ID.',
+    );
     out(
       `Set factory.gateCheck.app.id to ${app.id} on protected main by reviewed PR. Keep slug ${plan.slug}. Run fresh passing and failing checks. Keep landing off.`,
     );
-    ensure((await ask('Type verify when both finish: ')) === 'verify');
+    ensure(
+      (await ask('Type verify when both finish: ')) === 'verify',
+      'Owner stopped before the two probes.',
+    );
+    step = 'final protection and check verification';
     const final = preflight(run, repo, app.id, true);
     ensure(
       final.placeholder === app.id &&
         final.slug === plan.slug &&
         final.id === plan.id &&
         final.owner === plan.owner,
+      'Project App pin, owner or repository changed.',
     );
     ensure(
       !publisherProblem(run, repo, passing, failing),
       'Check the pins and both check sources.',
     );
-    ensure(isDeepStrictEqual(final, preflight(run, repo, app.id, true)));
+    ensure(
+      isDeepStrictEqual(final, preflight(run, repo, app.id, true)),
+      'Main changed during final verification.',
+    );
     out('Publisher verified on both heads.');
     return 0;
   } catch (error) {
-    if (
-      error instanceof Error &&
-      (error.message.startsWith('Repair full G6 coverage manually') ||
-        [
-          'Repair queue and workflow pins manually.',
-          'Repair main and environment protections manually.',
-          'Existing App pin. Repair manually.',
-          'Protection or repository drift.',
-          'Environment already configured. Run the publisher doctor or repair manually.',
-        ].includes(error.message))
-    )
-      out(error.message);
+    out(
+      error instanceof PublisherRefusal
+        ? error.message
+        : 'Stopped during ' + step + '. Inspect GitHub before continuing.',
+    );
     out(recovery(stage));
     return 1;
   } finally {

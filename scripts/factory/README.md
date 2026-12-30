@@ -1337,13 +1337,15 @@ Use one owner for rehearsal.
 Keep any existing code owner requirement.
 Create an empty review-gates environment with administrator bypass disabled and exactly one deployment branch named main.
 Review all workflows that can use this environment and the code they execute at the displayed commit.
+Include the publish entry point, judge and non-test factory sources, package manifest, lockfile and Node version.
 Require G6 and G6 risk in main's explicit review policy on the project, queue, publisher, workflows, CODEOWNERS and proof harnesses.
 Repair any listed paths manually before retrying.
 Pin the intended unused lowercase App slug in the queue and project, with ID 1 as the unconfigured placeholder, and the publish job as in the Review gates workflow.
 
 1. In the owner terminal run `crewmill doctor --first-app <org/repo> <passing-sha> <failing-sha>` with distinct 40-character disposable heads.
    Check the organization and repository IDs, slug, commit, grants and environment writes, then type `register <org/repo>`.
-2. Open the one-use loopback link in a private browser window within ten minutes and submit the form once.
+2. Sign in to github.com as the organization owner in a private browser window before opening the link.
+   Open the one-use loopback link there within ten minutes and submit the form once.
    Check the organization and unchanged App name before accepting.
    Close the returned tab and use the terminal's organization settings link.
 3. Delete the generated client secret, refresh and verify an empty client secret list.

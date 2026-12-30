@@ -75,6 +75,7 @@ export async function register(
   org: string,
   slug: string,
   show: (url: string) => void,
+  signal?: AbortSignal,
 ) {
   const state = nonce();
   const start = '/' + nonce();
@@ -82,6 +83,10 @@ export async function register(
   const server = createServer({ maxHeaderSize: 8192 });
   try {
     return await new Promise<string>((resolve, reject) => {
+      signal?.throwIfAborted();
+      const cancel = () => reject(new Error('cancelled'));
+      signal?.addEventListener('abort', cancel, { once: true });
+      server.once('close', () => signal?.removeEventListener('abort', cancel));
       const timer = setTimeout(() => reject(new Error('expired')), 10 * 60_000);
       server.once('close', () => clearTimeout(timer));
       server.once('error', reject);
