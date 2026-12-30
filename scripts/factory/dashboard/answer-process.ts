@@ -11,7 +11,7 @@ import { PRODUCT_REPO } from '../project.ts';
 import { projectStillEnabled } from './project-enabled.ts';
 import { realRunner } from '../runner.ts';
 import { rosterPath } from '../seat-state.ts';
-import { current } from '../state.ts';
+import { current, ownerProjectFor } from '../state.ts';
 
 const [, , origin, repository] = process.argv;
 const installation = process.env.FACTORY_INSTALLATION_HOME;
@@ -27,6 +27,7 @@ if (
 
 const paths = factoryPaths();
 const answers = new Answers({
+  project: ownerProjectFor(paths, installation),
   paths,
   origin,
   currentGoal: (slug, question) =>
@@ -50,6 +51,8 @@ process.on('message', ({ id, operation, body }: AnswerRequest) => {
   const reply: AnswerReply = { id, result: null };
   try {
     if (projectStillEnabled(installation, repository, paths)) {
+      if (operation === 'prepare') reply.result = answers.prepare(body);
+      if (operation === 'commit') reply.result = answers.commit(body);
       if (operation === 'challenge')
         reply.result = answers.issueChallenge(body);
       if (operation === 'answer') reply.result = answers.submitAnswer(body);

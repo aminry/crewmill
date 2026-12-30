@@ -1,3 +1,6 @@
+import { legacyInstallationIfValid } from '../legacy-installation.ts';
+import { FACTORY_CONFIG } from '../project-bootstrap.ts';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
@@ -28,7 +31,70 @@ function fake(home: string, env: NodeJS.ProcessEnv = {}) {
   return { deps, out, err, ran, existsAt };
 }
 
+test('the installer and project router can load without a product checkout', () => {
+  const home = testTempDir('install-start-');
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--experimental-strip-types',
+      join(import.meta.dirname, '../factory.ts'),
+      '--version',
+    ],
+    {
+      cwd: home,
+      encoding: 'utf8',
+      env: {
+        HOME: home,
+        PATH: process.env.PATH,
+        FACTORY_PRODUCT_DIR: join(home, 'missing-checkout'),
+        FACTORY_HOME: home,
+      },
+    },
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout.trim()).not.toBe('');
+});
+
 describe('crewmill installations', () => {
+  test('selects each installation origin once even inside a named project session', () => {
+    const home = testTempDir('install-links-');
+    const fx = fake(home, {
+      FACTORY_INSTALLATION: 'alpha',
+      FACTORY_PROJECT_ID: 'planning',
+    });
+    for (const name of ['alpha', 'beta']) {
+      const root = join(home, name);
+      const path = join(home, '.config/crewmill-' + name, 'dashboard.json');
+      mkdirSync(root);
+      registerInstallation(name, root, home);
+      mkdirSync(join(path, '..'), { recursive: true });
+      writeFileSync(
+        path,
+        JSON.stringify({
+          tailnet_origin: 'https://' + name + '.example.ts.net',
+        }),
+      );
+      writeFileSync(
+        join(root, 'projects.json'),
+        JSON.stringify({
+          version: 1,
+          projects: [
+            {
+              id: name === 'alpha' ? 'planning' : 'operations',
+              repo: 'sample/' + name,
+              home: '.',
+              enabled: true,
+            },
+          ],
+        }),
+      );
+    }
+    expect(installationsCommand(['list'], fx.deps)).toBe(0);
+    expect(fx.out[1]).toContain(
+      'https://alpha.example.ts.net/?project=planning',
+    );
+    expect(fx.out[2]).toContain('https://beta.example.ts.net/');
+  });
   test('lists the default installation alone on a fresh Mac', () => {
     const f = fake(testTempDir('inst-cmd-'));
     expect(installationsCommand([], f.deps)).toBe(0);
@@ -57,6 +123,33 @@ describe('crewmill installations', () => {
       'demo',
     ]);
     expect(rows[1]).toMatchObject({ port: 8797, present: true });
+  });
+
+  test('the dashboard settings follow the selected home even if the project declares an older one', () => {
+    const home = testTempDir('dashboard-home-');
+    const fx = fake(home);
+    const legacy = legacyInstallationIfValid()!;
+    expect(legacy).toBeDefined();
+    for (const [folder, host] of [
+      [FACTORY_CONFIG, 'current'],
+      [legacy.configDir, 'former'],
+    ] as const) {
+      const config = join(home, folder);
+      mkdirSync(config, { recursive: true });
+      writeFileSync(
+        join(config, 'dashboard.json'),
+        JSON.stringify({
+          tailnet_origin: 'https://' + host + '.example.ts.net',
+        }),
+      );
+    }
+    expect(installationsCommand(['list'], fx.deps)).toBe(0);
+    expect(fx.out[0]).toContain('https://current.example.ts.net/');
+    expect(fx.out[0]).not.toContain('former.example.ts.net');
+    fx.existsAt.add(join(home, legacy.home));
+    expect(installationsCommand(['list'], fx.deps)).toBe(0);
+    expect(fx.out[1]).toContain('https://former.example.ts.net/');
+    expect(fx.out[1]).not.toContain('current.example.ts.net');
   });
 
   test('prefers the older default home when that is the one that exists', () => {

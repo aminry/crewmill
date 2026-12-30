@@ -207,6 +207,11 @@ const ports = await dashboard.listen({
 console.log(
   `Factory dashboard, reading ${homes.map(({ home }) => home).join(', ')}`,
 );
+if (config.tailnetOrigin)
+  for (const { id } of homes) {
+    const query = id ? '?project=' + encodeURIComponent(id) : '';
+    console.log('  Dashboard: ' + config.tailnetOrigin + '/' + query);
+  }
 console.log(`  this Mac: http://127.0.0.1:${ports.local}/`);
 console.log(
   `  tailnet:  127.0.0.1:${ports.tailnet}, for tailscale serve only${

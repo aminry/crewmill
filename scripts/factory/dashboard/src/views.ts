@@ -109,6 +109,9 @@ export function askCard(
         ? ask.question
         : '';
   return {
+    instance: ask.instance,
+    question: ask.question,
+    boundOptions: ask.options,
     key: ask.key,
     slug,
     title: ask.title,

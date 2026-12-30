@@ -9,6 +9,7 @@
 // the owner's own, so it does not approve. Every session runs with the
 // owner's login, so the record is the guard, not a permission: an owner who
 // wants a hard guard approves from their own shell.
+import { ownerDashboardUrl } from '../dashboard/src/config.ts';
 import { partialIssues } from '../closing-keywords.ts';
 import { json, type Runner } from '../runner.ts';
 import type { Task, TaskStore } from '../task-store/store.ts';
@@ -295,10 +296,12 @@ export function approveGoal(
   else {
     const ask = approvalAsk(goal, pull, design, estimate!, deps.samples);
     const answered = deps.readAsk(ask.slug);
+    const address = ownerDashboardUrl(process.env, undefined, repo, ask.slug);
+    const dashboard = address ? 'dashboard ' + address : 'dashboard';
     if (!answered) {
       if (deps.dryRun) {
         deps.out(
-          `would ask the owner to approve ${design.head.slice(0, 8)} on the dashboard (ask:${ask.slug})`,
+          `would ask the owner to approve ${design.head.slice(0, 8)} on the ${dashboard} (ask:${ask.slug})`,
         );
         return 0;
       }
@@ -308,13 +311,13 @@ export function approveGoal(
           `the ask for the owner could not be opened${opened.error ? `: ${opened.error}` : ''}`,
         );
       deps.out(
-        `asked the owner to approve ${design.head.slice(0, 8)} on the dashboard (ask:${ask.slug}); run crewmill goal approve ${id} again once they answer`,
+        `asked the owner to approve ${design.head.slice(0, 8)} on the ${dashboard} (ask:${ask.slug}); run crewmill goal approve ${id} again once they answer`,
       );
       return 0;
     }
     if (answered.state === 'open')
       return fail(
-        `ask:${ask.slug} waits for the owner's answer on the dashboard`,
+        `ask:${ask.slug} waits for the owner's answer on the ${dashboard}`,
       );
     if (answered.state === 'withdrawn')
       return fail(
