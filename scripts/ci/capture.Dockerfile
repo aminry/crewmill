@@ -1,0 +1,15 @@
+FROM node:24.22.3-bookworm
+WORKDIR /app
+COPY package.json pnpm-lock.yaml ./
+RUN corepack enable && pnpm install --frozen-lockfile --ignore-scripts && \
+    PLAYWRIGHT_BROWSERS_PATH=/browsers pnpm exec playwright install --with-deps --only-shell chromium
+COPY scripts scripts
+COPY .factory .factory
+RUN git init -b main && git add .factory && \
+    git -c user.name=fixture -c user.email=fixture@example.org commit -m fixture && \
+    git remote add origin . && git fetch origin main && git remote set-head origin main && \
+    chown node /app
+ENV FACTORY_PRODUCT_DIR=/app
+ENV PLAYWRIGHT_BROWSERS_PATH=/browsers HOME=/tmp FACTORY_SCRATCH=/tmp FACTORY_HOME=/tmp/factory
+USER node
+ENTRYPOINT ["node", "scripts/ci/capture-inbox.ts"]

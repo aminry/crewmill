@@ -1,0 +1,56 @@
+name: Dashboard capture
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open pull request against the current main revision
+        required: true
+        type: string
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  resolve:
+    if: github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      head: ${{ steps.pin.outputs.head }}
+    steps:
+      - id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -er \
+            'select(.state == "open" and .base.ref == "main" and .base.sha == env.GITHUB_SHA) | .head.sha')
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]]
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+  capture:
+    needs: resolve
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Build the protected browser harness
+        run: git archive HEAD | docker build -f scripts/ci/capture.Dockerfile -t capture -
+      - name: Capture the fixed revision
+        env:
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          SIDE: ${{ matrix.side }}
+        run: node scripts/ci/capture.ts
