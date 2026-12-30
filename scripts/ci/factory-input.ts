@@ -26,7 +26,7 @@ export const REVIEW_POLICY_CLASSES: readonly {
     name: 'review-controls',
     paths: [
       /^(?:\.factory\/project|\.mergify|\.github\/workflows\/review-gates[^/]*)\.ya?ml$/,
-      /^scripts\/ci\/(?:factory-input|review-gates[^/]*)\.ts$/,
+      /^scripts\/ci\/(?:(?:factory-input|review-gates[^/]*)\.ts|capture[^/]*)$/,
       /^scripts\/factory\/(?:commands\/factory-merge|entry-point|factory-merge|fold-in-hold|github-entry|patch-comparison|review-[^/]+)\.ts$/,
       /^scripts\/factory\/(?:project(?:-file|-defaults|-operations|-input)?|setup\/github-read)\.ts$/,
       /^(?:\.github\/|docs\/)?CODEOWNERS$/,

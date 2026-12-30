@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isEntryPoint } from '../factory/entry-point.ts';
@@ -11,7 +12,10 @@ const limit = 8 * 1024 * 1024;
 export function extractUi(repo: string, revision: string, target: string) {
   if (!/^[0-9a-f]{40}$/.test(revision)) throw new Error('Invalid revision');
   const git = (...args: string[]) =>
-    execFileSync('git', ['-C', repo, ...args], { maxBuffer: limit });
+    execFileSync('git', ['-C', repo, ...args], {
+      maxBuffer: limit,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
   const entries = git('ls-tree', '-rz', revision + ':' + ui)
     .toString()
     .split('\0');
@@ -35,10 +39,12 @@ export function extractUi(repo: string, revision: string, target: string) {
   }
 }
 
-export function captureArgs(source: string) {
+export function captureArgs(source: string, name: string) {
   return [
     'run',
     '--rm',
+    '--name',
+    name,
     '--network=none',
     '--read-only',
     '--cap-drop=ALL',
@@ -48,7 +54,9 @@ export function captureArgs(source: string) {
     '--pids-limit=256',
     '--tmpfs=/tmp:rw,nosuid,nodev,size=512m',
     '--mount',
-    'type=bind,source=' + source + ',target=/app/' + ui + ',readonly',
+    'type=bind,source=' +
+      source +
+      ',target=/app/scripts/factory/dashboard/candidate-ui,readonly',
     'capture',
   ];
 }
@@ -61,7 +69,10 @@ export function readCapture(stdout: Buffer) {
     throw new Error('Bad result');
   const png = Buffer.from(result.png, 'base64');
   if (
-    !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ||
+    png.length < 24 ||
+    !png
+      .subarray(0, 16)
+      .equals(Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex')) ||
     png.readUInt32BE(16) !== 1440 ||
     png.readUInt32BE(20) !== 900
   )
@@ -71,6 +82,13 @@ export function readCapture(stdout: Buffer) {
     status: result.visible ? 'Inbox ask visible' : 'Inbox ask missing',
     exit: result.visible ? 0 : 1,
   };
+}
+
+function revisionAt(ref: 'HEAD' | 'FETCH_HEAD') {
+  return execFileSync('git', ['rev-parse', ref], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
 }
 
 function capture() {
@@ -92,8 +110,7 @@ function capture() {
     !/^[a-f0-9]{40}$/.test(HEAD_SHA) ||
     !GITHUB_SHA ||
     (SIDE !== 'base' && SIDE !== 'head') ||
-    execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !==
-      GITHUB_SHA
+    revisionAt('HEAD') !== GITHUB_SHA
   )
     throw new Error('Invalid capture inputs');
   const revision = SIDE === 'base' ? GITHUB_SHA : HEAD_SHA;
@@ -126,23 +143,26 @@ function capture() {
         ],
         { stdio: 'ignore' },
       );
-      if (
-        execFileSync('git', ['rev-parse', 'FETCH_HEAD'], {
-          encoding: 'utf8',
-        }).trim() !== HEAD_SHA
-      )
-        throw new Error('Head moved');
+      if (revisionAt('FETCH_HEAD') !== HEAD_SHA) throw new Error('Head moved');
     }
     status = 'UI extraction failed';
     extractUi('.', revision, source);
     chmodSync(source, 0o755);
     status = 'browser capture failed';
-    const run = spawnSync('docker', captureArgs(source), {
+    const name = 'capture-' + randomUUID();
+    const run = spawnSync('docker', captureArgs(source, name), {
       timeout: 90000,
       maxBuffer: limit,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    if (run.status !== 0) throw new Error('Browser failed');
+    if (run.error || run.status !== 0) {
+      // Killing the client on timeout or maxBuffer need not stop the daemon's container.
+      spawnSync('docker', ['rm', '-f', name], {
+        stdio: 'ignore',
+        timeout: 15000,
+      });
+      throw new Error('Browser failed');
+    }
     const result = readCapture(run.stdout);
     writeFileSync(join(output, 'inbox.png'), result.png);
     status = result.status;

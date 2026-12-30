@@ -6,11 +6,11 @@ on:
         description: Open pull request against the current main revision
         required: true
         type: string
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 jobs:
   resolve:
+    permissions:
+      pull-requests: read
     if: github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
     timeout-minutes: 3

@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -7,8 +7,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { test, expect } from 'vitest';
+import { test, expect, vi } from 'vitest';
 import { parse } from 'yaml';
+import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { captureArgs, extractUi, readCapture } from '../capture.ts';
 
@@ -51,16 +52,23 @@ test('a hostile head can change the UI alone and cannot link outside it', () => 
     expect(readFileSync(join(source, 'main.tsx'), 'utf8')).toBe(expected);
     expect(existsSync(join(source, 'scripts'))).toBe(false);
     expect(existsSync(join(source, 'package.json'))).toBe(false);
-    const args = captureArgs(source);
+    const args = captureArgs(source, 'trial');
     expect(args).toContain('--network=none');
     expect(args).toContain('--read-only');
     expect(args.filter((arg) => arg.startsWith('type='))).toEqual([
       'type=bind,source=' +
         source +
-        ',target=/app/scripts/factory/dashboard/ui,readonly',
+        ',target=/app/scripts/factory/dashboard/candidate-ui,readonly',
     ]);
     expect(args).not.toContain('--env');
     expect(args).not.toContain('-e');
+    expect(args).not.toContain('-v');
+    expect(args).not.toContain('--volume');
+    expect(args).toContain('--user=1000:1000');
+    expect(args).toContain('--security-opt=no-new-privileges');
+    expect(args).toContain('--cap-drop=ALL');
+    expect(args).toContain('--memory=2g');
+    expect(args).toContain('--pids-limit=256');
   }
   symlinkSync('../src', join(ui, 'escape'));
   expect(() => extractUi(repo, commit('link'), join(root, 'unsafe'))).toThrow(
@@ -75,11 +83,18 @@ test('both jobs use hosted runners with only read permissions and an immutable h
       'utf8',
     ),
   );
-  expect(workflow.permissions).toEqual({
-    contents: 'read',
+  expect(workflow.permissions).toEqual({});
+  const resolve = workflow.jobs.resolve;
+  expect(resolve.permissions).toEqual({
     'pull-requests': 'read',
   });
   expect(workflow.jobs.resolve.if).toContain('github.ref_protected');
+  expect(resolve.if).toContain("github.ref == 'refs/heads/main'");
+  expect(resolve['runs-on']).toBe('ubuntu-24.04');
+  const pin = resolve.steps[0].run;
+  expect(pin).toContain('.state == "open"');
+  expect(pin).toContain('.base.ref == "main"');
+  expect(pin).toContain('.base.sha == env.GITHUB_SHA');
   const job = workflow.jobs.capture;
   expect(job.needs).toBe('resolve');
   expect(job.permissions).toEqual({ contents: 'read' });
@@ -118,4 +133,163 @@ test('a failed assertion retains its image and cannot inject a pass or a log com
   expect(() =>
     readCapture(Buffer.from('{"visible":true,"png":"bad"}')),
   ).toThrow();
+});
+
+test('the browser accepts a visible ask only with a matching screenshot header', () => {
+  const png = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000005a000000384',
+    'hex',
+  );
+  const read = (image: Buffer) =>
+    readCapture(
+      Buffer.from(
+        JSON.stringify({ visible: true, png: image.toString('base64') }),
+      ),
+    );
+  expect(read(png).exit).toBe(0);
+  expect(() => read(png.subarray(0, 23))).toThrow('Bad screenshot');
+  const wrong = Buffer.from(png);
+  wrong.writeUInt32BE(899, 20);
+  expect(() => read(wrong)).toThrow('Bad screenshot');
+  png[12] = 0;
+  expect(() => read(png)).toThrow('Bad screenshot');
+});
+
+test('UI limits and paths reject oversized and unsafe trees before any escape', () => {
+  const root = testTempDir('capture-limits-');
+  const git = join(root, 'git');
+  const extract = (sha = 'a'.repeat(40)) =>
+    extractUi(root, sha, join(root, 'source'));
+  expect(() => extract('HEAD')).toThrow('Invalid revision');
+  vi.stubEnv('PATH', root + ':' + process.env.PATH);
+  try {
+    const entry = '100644 blob ' + 'b'.repeat(40) + '\\t';
+    for (const path of ['../escape', 'a/../../escape', 'bad:name']) {
+      standIn(git, '#!/bin/sh\nprintf "' + entry + path + '\\000"\n');
+      expect(() => extract()).toThrow('Unsafe UI entry');
+    }
+    expect(existsSync(join(root, 'escape'))).toBe(false);
+    standIn(
+      git,
+      '#!/bin/sh\nfor i in $(seq 1001); do printf "' +
+        entry +
+        '$i\\000"; done\n',
+    );
+    expect(() => extract()).toThrow('Too many UI files');
+    standIn(
+      git,
+      '#!/bin/sh\nif [ "$3" = ls-tree ]; then printf "' +
+        entry +
+        'a\\000' +
+        entry +
+        'b\\000"; else head -c 5000000 /dev/zero; fi\n',
+    );
+    expect(() => extract()).toThrow('UI too large');
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+function trial(overrides: NodeJS.ProcessEnv) {
+  const root = testTempDir('capture-job-');
+  const sha = 'a'.repeat(40);
+  standIn(
+    join(root, 'git'),
+    `#!/bin/sh
+echo "::error::untrusted" >&2
+case "$1 $2" in
+  "rev-parse HEAD") echo "${sha}" ;;
+  "fetch --no-tags") exit 0 ;;
+  "rev-parse FETCH_HEAD") echo "${'b'.repeat(40)}" ;;
+  "-C .") printf "100644 blob ${sha}\\tmain.tsx\\000" ;;
+  *) exit 1 ;;
+esac
+`,
+  );
+  standIn(
+    join(root, 'docker'),
+    `#!/bin/sh
+echo "$@" >> "$RUNNER_TEMP/calls"
+echo "::error::untrusted"
+exit 1
+`,
+  );
+  const run = spawnSync(
+    process.execPath,
+    [join(import.meta.dirname, '../capture.ts')],
+    {
+      cwd: root,
+      encoding: 'utf8',
+      env: {
+        HOME: process.env.HOME,
+        PATH: root + ':' + process.env.PATH,
+        RUNNER_TEMP: root,
+        PR: '12',
+        GITHUB_REPOSITORY: 'example/repo',
+        GITHUB_SHA: sha,
+        HEAD_SHA: sha,
+        SIDE: 'head',
+        GITHUB_RUN_ATTEMPT: '3',
+        ...overrides,
+      },
+    },
+  );
+  expect(run.stdout + run.stderr).not.toContain('::error::untrusted');
+  return { root, run };
+}
+
+test.each([
+  { GITHUB_SHA: 'c'.repeat(40) },
+  { PR: '12/other' },
+  { HEAD_SHA: 'main' },
+  { SIDE: 'merge' },
+])('rejects invalid or unverified inputs %o', (inputs) => {
+  const { root, run } = trial(inputs);
+  expect(run.status).toBe(1);
+  expect(run.stderr).toContain('Invalid capture inputs');
+  expect(existsSync(join(root, 'capture'))).toBe(false);
+  expect(existsSync(join(root, 'calls'))).toBe(false);
+});
+
+test('a moved PR head leaves an explicit revision failure and never runs the browser', () => {
+  const { root, run } = trial({});
+  expect(run.status).toBe(2);
+  expect(existsSync(join(root, 'calls'))).toBe(false);
+  const receipt = readFileSync(join(root, 'capture/result.json'), 'utf8');
+  expect(run.stdout.trim()).toBe(receipt);
+  expect(JSON.parse(receipt)).toMatchObject({
+    status: 'revision unavailable',
+    exit: 2,
+    attempt: '3',
+    revision: 'a'.repeat(40),
+  });
+});
+
+test('a failed browser removes only its named container without echoing diagnostics', () => {
+  const { root, run } = trial({ SIDE: 'base' });
+  expect(run.status).toBe(2);
+  expect(JSON.parse(run.stdout)).toMatchObject({
+    status: 'browser capture failed',
+    exit: 2,
+  });
+  const calls = readFileSync(join(root, 'calls'), 'utf8').trim().split('\n');
+  const name = calls[0]!.match(/--name (capture-[a-f0-9-]+)/)?.[1];
+  expect(name).toBeDefined();
+  expect(calls[1]).toBe('rm -f ' + name);
+});
+
+test('a candidate shared helper is bundled as browser code without replacing a Node import', async () => {
+  const { bundleUi } = await import('../../factory/dashboard/src/bundle.ts');
+  const candidate = testTempDir('candidate-');
+  writeFileSync(
+    join(candidate, 'main.tsx'),
+    "import './words.ts'; import './style.css';",
+  );
+  writeFileSync(
+    join(candidate, 'words.ts'),
+    "if (typeof window === 'undefined') throw Error('candidate loaded in Node'); document.title='candidate-only';",
+  );
+  writeFileSync(join(candidate, 'style.css'), 'main { display: block }');
+  expect((await bundleUi(candidate)).js.toString()).toContain('candidate-only');
+  expect((await bundleUi()).js.toString()).not.toContain('candidate-only');
 });

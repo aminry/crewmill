@@ -30,19 +30,19 @@ let building = 0;
  * process while it is in use, so the last build to finish stops it: the
  * dashboard bundles once at start and then runs for days without it.
  */
-export async function bundleUi(): Promise<Bundle> {
+export async function bundleUi(uiDir = UI): Promise<Bundle> {
   building += 1;
   try {
-    return await bundleOnce();
+    return await bundleOnce(uiDir);
   } finally {
     building -= 1;
     if (building === 0) await stop();
   }
 }
 
-async function bundleOnce(): Promise<Bundle> {
+async function bundleOnce(uiDir: string): Promise<Bundle> {
   const result = await build({
-    absWorkingDir: UI,
+    absWorkingDir: uiDir,
     entryPoints: ['main.tsx'],
     bundle: true,
     format: 'esm',

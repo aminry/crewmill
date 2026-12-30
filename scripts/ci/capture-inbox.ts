@@ -19,7 +19,11 @@ const dashboard = createDashboard({
   }),
   access: { localPort: 0 },
   publicDir: join(import.meta.dirname, '../factory/dashboard/public'),
-  bundle: await bundleUi(),
+  // The server imports shared helpers from its own ui/ in Node.
+  // Only the browser bundler may read the untrusted sibling tree.
+  bundle: await bundleUi(
+    join(import.meta.dirname, '../factory/dashboard/candidate-ui'),
+  ),
   pollMs: 100,
 });
 const browser = await chromium.launch();
