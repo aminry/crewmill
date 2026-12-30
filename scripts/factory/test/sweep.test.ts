@@ -3364,6 +3364,17 @@ test('the longest short name, the test tree and the runner socket fit the macOS 
   }
 });
 
+// Run after fixture creation. Otherwise the last write can share the
+// listing's millisecond and look like a change during inspection.
+function afterReviewSetup(now: number, pass: () => void) {
+  vi.useFakeTimers({ toFake: ['Date'], now });
+  try {
+    pass();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 test.each([
   'stop',
   'live',
@@ -3434,12 +3445,17 @@ test.each([
     }
     return t.run(command, args, opts);
   };
-  t.pass('on', {
-    run,
-    ...(kind === 'protected repo' ? { protectedRepos: [path] } : {}),
-  });
+  afterReviewSetup(t.world.now, () =>
+    t.pass('on', {
+      run,
+      ...(kind === 'protected repo' ? { protectedRepos: [path] } : {}),
+    }),
+  );
   expect(existsSync(path), t.out.join(' ')).toBe(true);
   if (kind !== 'protected repo') expect(reads).toBeGreaterThanOrEqual(2);
+  // The fourth process snapshot belongs to the final authorization.
+  if (['live', 'new owner', 'new handover', 'missing rate'].includes(kind))
+    expect(reads).toBeGreaterThanOrEqual(4);
 });
 
 function reviewBacklog() {
@@ -3551,7 +3567,7 @@ test('a review taking a whole listing slice cannot stall the next tick', () => {
   );
   expect(existsSync(next)).toBe(true);
   t.world.now += HOUR;
-  t.pass();
+  afterReviewSetup(t.world.now, () => t.pass());
   expect(t.out.find((line) => line.startsWith('removed finished'))).toContain(
     basename(next),
   );
@@ -3686,14 +3702,7 @@ test('finished reviews discard loose artifacts and leave open or unverified fold
     ]),
   );
   t.world.now += HOUR;
-  // Run after fixture creation. The last link can otherwise share the
-  // listing's millisecond and look like a write during inspection.
-  vi.useFakeTimers({ toFake: ['Date'], now: t.world.now });
-  try {
-    t.pass();
-  } finally {
-    vi.useRealTimers();
-  }
+  afterReviewSetup(t.world.now, () => t.pass());
   expect(existsSync(running)).toBe(true);
   for (const [i, { dir }] of rows.entries())
     expect(existsSync(dir), t.out.join(' ')).toBe(i === 1 || i === 2);
