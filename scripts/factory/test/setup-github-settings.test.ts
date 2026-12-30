@@ -14,6 +14,7 @@ import { FORK_APPROVAL } from '../runner-exposure.ts';
 import type { Runner } from '../runner.ts';
 import { readsOnly } from '../setup/changes.ts';
 import {
+  runAutoRepairs,
   runDoctorSteps,
   runSetup,
   type EngineDeps,
@@ -58,6 +59,7 @@ interface MockGitHubState {
   private: boolean;
   /** The fork pull request approval policy of a public repository. */
   forkApproval: string;
+  retention?: unknown;
   labels: MockLabel[];
   rulesets: GitHubRuleset[];
   variables: Record<string, string>;
@@ -190,6 +192,9 @@ function createMockGitHub(initial: Partial<MockGitHubState> = {}) {
     if (!barePath.startsWith(repoPrefix))
       return fail(404, `Not Found (${barePath})`);
     const rest = barePath.slice(repoPrefix.length);
+
+    if (rest === '/actions/permissions/artifact-and-log-retention')
+      return okJson(state.retention ?? { days: 90 });
 
     // Repository metadata & merge settings
     if (rest === '') {
@@ -473,6 +478,67 @@ const setupOptions = (overrides: Partial<SetupOptions> = {}): SetupOptions => ({
 });
 
 describe('github-settings setup step', () => {
+  const retentionPath =
+    'repos/acme/widgets/actions/permissions/artifact-and-log-retention';
+
+  test.each([1, 13, 14, 90, 'refused', 'malformed'] as const)(
+    'setup and doctor check Actions retention once each (%s)',
+    async (value) => {
+      const project = soloProject();
+      const gh = createMockGitHub({
+        retention: { days: value },
+        failEndpoints:
+          value === 'refused'
+            ? {
+                [`GET ${retentionPath}`]: { status: 403, message: 'Forbidden' },
+              }
+            : {},
+      });
+      const h = stepHarness(gh.run, { projectFile: project });
+      for (const run of [
+        () => runSetup(h.deps, setupOptions({ yes: true })),
+        () => runDoctorSteps(h.deps),
+      ]) {
+        h.out.length = 0;
+        gh.reads.length = 0;
+        expect(await run()).toBe(0);
+        expect(
+          gh.reads.filter((call) => call.path === retentionPath),
+        ).toHaveLength(1);
+        expect(gh.writes.some((call) => call.path === retentionPath)).toBe(
+          false,
+        );
+        const output = h.out.join('\n');
+        if (typeof value !== 'number') {
+          expect(output).toContain(
+            'warning: acme/widgets Actions retention not checked',
+          );
+        } else if (value < 14) {
+          expect(output).toContain(
+            `warning: acme/widgets Actions retention is ${value} day`,
+          );
+          for (const detail of [
+            'workflow runs',
+            'checks',
+            'commit statuses',
+            '14 days',
+            'does not restore',
+            'storage',
+            'retention-days',
+          ])
+            expect(output).toContain(detail);
+        } else {
+          expect(output).not.toContain(
+            'warning: acme/widgets Actions retention',
+          );
+        }
+      }
+      gh.reads.length = 0;
+      await runAutoRepairs(h.deps, 'dry');
+      expect(gh.reads.some((call) => call.path === retentionPath)).toBe(false);
+    },
+  );
+
   test('--dry-run prints the exact method, path and body of every call and changes nothing', async () => {
     const project = factoryQueueProject();
     const gh = createMockGitHub({
