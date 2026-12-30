@@ -4,7 +4,7 @@ import { commandPaths, type Command } from '../command-registry.ts';
 export default {
   names: ['send'],
   usage: [
-    'crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one',
+    'crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): can wake a verified unloaded session for ordinary messages',
   ],
   async run(rest) {
     const { REVIEW_ROLES } = await import('../project.ts');
