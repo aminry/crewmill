@@ -95,15 +95,11 @@ export function walk(
           !path.toLowerCase().split('/').includes('.git');
         if (shortlist && path !== top && basename(path) === 'node_modules')
           continue;
-        const entries = shortlist
+        const children = shortlist
           ? readdirSync(path, { withFileTypes: true })
-              .filter(
-                (entry) =>
-                  !entry.isFile() ||
-                  entry.name.toLowerCase() === '.git' ||
-                  entry.name === 'HEAD',
-              )
-              .map((entry) => entry.name)
+          : undefined;
+        const entries = children
+          ? children.map((entry) => entry.name)
           : readdirSync(path);
         const download =
           review === 'downloads' ||
@@ -119,7 +115,7 @@ export function walk(
         const tracked = inside || entries.includes('.git');
         if (review === true && !tracked && path !== top && !download)
           needsCompletion = true;
-        for (const name of entries) {
+        for (const [index, name] of entries.entries()) {
           if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
           if (name.toLowerCase() === '.git') {
             checkout = true;
@@ -143,6 +139,12 @@ export function walk(
             })?.isDirectory()
           )
             return { keep: 'possible bare repository' };
+          // Retain loose-note evidence in the listing even when deferring
+          // file metadata until the final inspection.
+          if (children?.[index]?.isFile() && name.toLowerCase() !== '.git') {
+            if (!tracked) loose = true;
+            continue;
+          }
           if (
             review === true &&
             !tracked &&

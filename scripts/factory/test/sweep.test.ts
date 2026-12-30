@@ -15,6 +15,7 @@ import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 import { pressurePass, afterSweeps, diskStatus } from '../disk-sweep.ts';
 import { sweepReport, sweepLines } from '../sweep-report.ts';
 import { sweepReviews, finishedReview } from '../sweep-reviews.ts';
+import { walk } from '../scratch-tree.ts';
 import { reviewPressure } from '../sweep-size.ts';
 import { randomUUID } from 'node:crypto';
 import { RuntimeError } from '../runtime/runtime.ts';
@@ -3471,6 +3472,31 @@ function reviewBacklog() {
   };
   return { t, rows, add };
 }
+
+test('the hourly listing and removal inspection agree on loose notes beside a checkout', () => {
+  const t = setup();
+  const folder = t.folder('review-' + randomUUID(), { 'notes.md': 'done' });
+  mkdirSync(join(folder, 'code', '.git'), { recursive: true });
+  for (const listing of [
+    'shortlist',
+    { started: Date.now() + HOUR },
+  ] as const) {
+    expect(
+      walk(
+        { lstat: (path) => lstatSync(path) },
+        t.root,
+        folder,
+        Infinity,
+        () => undefined,
+        true,
+        Infinity,
+        true,
+        true,
+        listing,
+      ),
+    ).toMatchObject({ loose: true });
+  }
+});
 
 test('hourly reviews resume after short listings and check deferred packages before removal', () => {
   const { t, rows, add } = reviewBacklog();
