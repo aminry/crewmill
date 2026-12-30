@@ -394,40 +394,49 @@ test('a returning runner cannot push or run tasks for a released builder while t
   );
 });
 
-test('a turn ending between receive-pack advertisement and the update revokes the push', async () => {
-  const { t, git, remote, upstream, local } = await gitFixture();
-  const workspaceId = 'ws-123456789abc';
-  mkdirSync(join(t.home, 'workspaces'));
-  writeFileSync(
-    join(t.home, 'workspaces', workspaceId + '.json'),
-    JSON.stringify({ branch: 'topic', host: 'b1' }),
-  );
-  const { id, token } = t.session('b1', { workspaceId });
-  await git(token, 'clone', 'crewmill::factory', remote);
-  // pre-push runs after receive-pack advertises its refs.
-  standIn(
-    join(remote, '.git/hooks/pre-push'),
-    '#!/bin/sh\ntouch advertised\nwhile test ! -f proceed; do sleep 0.05; done\n',
-  );
-  const pushing = expect(
-    git(token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic'),
-  ).rejects.toThrow('turn no longer active');
-  try {
-    await vi.waitFor(
-      () => expect(existsSync(join(remote, 'advertised'))).toBe(true),
-      { timeout: 10000 },
+test.each(['ended', 'archived'])(
+  'a turn %s between receive-pack advertisement and the update revokes the push',
+  async (state) => {
+    const { t, git, remote, upstream, local } = await gitFixture();
+    const workspaceId = 'ws-123456789abc';
+    mkdirSync(join(t.home, 'workspaces'));
+    writeFileSync(
+      join(t.home, 'workspaces', workspaceId + '.json'),
+      JSON.stringify({ branch: 'topic', host: 'b1' }),
     );
-    t.store.update(id, (record) => {
-      const ended = { ...record };
-      delete ended.turn;
-      return { ...ended, status: 'idle' };
-    });
-  } finally {
-    writeFileSync(join(remote, 'proceed'), '');
-    await pushing;
-  }
-  expect(local(upstream, 'branch', '--list', 'topic')).toBe('');
-});
+    const { id, token } = t.session('b1', { workspaceId });
+    await git(token, 'clone', 'crewmill::factory', remote);
+    // pre-push runs after receive-pack advertises its refs.
+    standIn(
+      join(remote, '.git/hooks/pre-push'),
+      '#!/bin/sh\ntouch advertised\nwhile test ! -f proceed; do sleep 0.05; done\n',
+    );
+    const pushing = expect(
+      git(token, '-C', remote, 'push', 'origin', 'HEAD:refs/heads/topic'),
+    ).rejects.toThrow('turn no longer active');
+    try {
+      await vi.waitFor(
+        () => expect(existsSync(join(remote, 'advertised'))).toBe(true),
+        { timeout: 10000 },
+      );
+      t.store.update(id, (record) => {
+        if (state === 'archived')
+          return {
+            ...record,
+            status: 'archived',
+            archivedAt: new Date().toISOString(),
+          };
+        const ended = { ...record };
+        delete ended.turn;
+        return { ...ended, status: 'idle' };
+      });
+    } finally {
+      writeFileSync(join(remote, 'proceed'), '');
+      await pushing;
+    }
+    expect(local(upstream, 'branch', '--list', 'topic')).toBe('');
+  },
+);
 
 test('a stalled receiver leaves other readers free and EOF and draining end the service', async () => {
   const { t, runner, relay, git } = await gitFixture(6500);

@@ -2,6 +2,7 @@ import {
   containerPolicy,
   type ContainerPolicy,
   prepareContainer,
+  reconcileRetirements,
   stopContainer,
   hostLeaders,
 } from './runner-container.ts';
@@ -164,7 +165,12 @@ export type Job =
       stopPct: number;
     };
 
-export function workReport(home: string, job: Extract<Job, { op: 'work' }>) {
+export function workReport(
+  home: string,
+  job: Extract<Job, { op: 'work' }>,
+  containers?: ContainerPolicy,
+) {
+  if (containers && job.session === 'maintenance') reconcileRetirements(home);
   return {
     work: sessionWork(realRunner, job.session),
     ...diskUsage(home, job.budgetGb, job.active),
@@ -518,7 +524,9 @@ export function handler(
           usedPct,
           stopPct,
         } as const;
-        return runJob ? runJob(home, job, containers) : workReport(home, job);
+        return runJob
+          ? runJob(home, job, containers)
+          : workReport(home, job, containers);
       }
       case 'scratch':
       case 'remove': {
@@ -859,7 +867,7 @@ export function serve(home: string) {
   const unlock = takeLock(lock, { timeoutMs: 100 });
   rmSync(socket, { force: true });
   let maintaining = false;
-  const timer = setInterval(async () => {
+  async function maintain() {
     if (maintaining) return;
     maintaining = true;
     try {
@@ -869,7 +877,9 @@ export function serve(home: string) {
     } finally {
       maintaining = false;
     }
-  }, 180000);
+  }
+  if (containerPolicy(home)) void maintain();
+  const timer = setInterval(maintain, 180000);
   timer.unref();
   let released = false;
   function release() {

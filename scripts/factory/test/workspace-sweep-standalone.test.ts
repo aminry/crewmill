@@ -1,3 +1,4 @@
+import { trackRequest } from '../relay/in-flight.ts';
 import { linkSync } from 'node:fs';
 import { basename } from 'node:path';
 import { SESSION_MARKER } from '../scratch-root.ts';
@@ -759,6 +760,23 @@ function runnerFixture(upstream?: Runner) {
     },
   };
 }
+
+test('a private runner workspace survives a push that outlived its grant', () => {
+  const f = runnerFixture();
+  const workspace = f.retain('draining');
+  const release = trackRequest(f.install, workspace.session, process.pid);
+  try {
+    f.pass();
+    f.pass();
+    expect(existsSync(workspace.cwd)).toBe(true);
+    expect(f.logs.join('\n')).toContain('relay request still draining');
+  } finally {
+    release();
+  }
+  f.pass();
+  f.pass();
+  expect(existsSync(workspace.cwd)).toBe(false);
+});
 
 test('the returning runner keeps a release in a local heir, an orphan and its scratch folder', () => {
   const f = runnerFixture();

@@ -1,3 +1,4 @@
+import { SESSION_MARKER } from './scratch-root.ts';
 import { withLock } from './lock.ts';
 import {
   requireReleased,
@@ -6,6 +7,7 @@ import {
   bindScratch,
   provision,
   verifyStopped,
+  verifyScratch,
   saveStopped,
 } from './container-recovery.ts';
 import {
@@ -25,6 +27,8 @@ import {
   readFileSync,
   mkdirSync,
   rmSync,
+  rmdirSync,
+  realpathSync,
   readdirSync,
   lstatSync,
 } from 'node:fs';
@@ -237,6 +241,11 @@ function prepareLocked(
   launch: TurnLaunch,
   run: Runner,
 ) {
+  if (
+    pendingRemoval(home, launch.cwd) ||
+    existsSync(journal(home, launch.session))
+  )
+    throw Error('container retirement pending');
   const author = turnIdentity(launch.variables);
   if (author && /[:,]/.test(hookDirectory))
     throw Error('invalid hook mount path');
@@ -593,6 +602,184 @@ export function saveForInspection(home: string, cwd: string, run: Runner) {
   }
 }
 
+interface Retirement {
+  data: RecordData;
+  saved: string;
+  checkout: string;
+  registration?: ReturnType<typeof registration>;
+  removed: boolean;
+  emptied: boolean;
+  scratchId: string;
+}
+
+function journal(home: string, session: string) {
+  return join(dirname(recordPath(home, session)), 'retirement.json');
+}
+
+function pending(home: string, session: string): Retirement | undefined {
+  const path = journal(home, session);
+  if (!existsSync(path)) return;
+  const job: Retirement = JSON.parse(readFileSync(path, 'utf8'));
+  const { data } = job;
+  if (
+    data.session !== session ||
+    data.name !== identity(home, session) ||
+    !/^[a-zA-Z0-9_-]+$/.test(data.generation) ||
+    !/^[a-f0-9]{64}$/.test(data.id) ||
+    data.active !== null ||
+    !onlyChild(home, data.cwd) ||
+    ['.', '..'].includes(basename(data.cwd)) ||
+    join(home, 'worktrees', basename(data.cwd)) !== data.cwd
+  )
+    throw Error('invalid retirement identity');
+  return job;
+}
+
+export function pendingRemoval(home: string, cwd: string) {
+  for (const session of sessions(home)) {
+    const job = pending(home, session);
+    if (job?.data.cwd === cwd) return job;
+  }
+}
+
+function directoryId(path: string) {
+  const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!info) return;
+  if (!info.isDirectory() || realpathSync(path) !== path)
+    throw Error('unsafe retirement directory');
+  return info.dev + ':' + info.ino;
+}
+
+function present(id: string, run: Runner) {
+  const result = run('podman', ['container', 'exists', id], {
+    timeoutMs: 30000,
+  });
+  if (
+    result.signal ||
+    (result.code !== 0 && result.code !== 1) ||
+    (result.code === 1 && result.stderr.trim())
+  )
+    throw Error('cannot confirm container absence');
+  return result.code === 0;
+}
+
+// A committed receipt authorizes replay even when rm succeeded but the
+// runner died before it could acknowledge the engine response.
+function finishRemoval(home: string, job: Retirement, run: Runner) {
+  const { data, saved } = job;
+  const { session, cwd } = data;
+  const owner = { ...data, home };
+  const path = journal(home, session);
+  const commit = () => writeWhole(path, JSON.stringify(job));
+  const current = record(home, session);
+  if (
+    sessions(home).some(
+      (other) => other !== session && record(home, other)?.cwd === cwd,
+    )
+  )
+    throw Error('ambiguous container workspace');
+  const checkout = directoryId(cwd);
+  const registered = registration(home, cwd);
+  if (
+    (current && JSON.stringify(current) !== JSON.stringify(data)) ||
+    (!current && !job.removed) ||
+    (checkout && checkout !== job.checkout) ||
+    (registered &&
+      JSON.stringify(registered) !== JSON.stringify(job.registration)) ||
+    (checkout && job.registration && !registered)
+  )
+    throw Error('retirement ownership changed');
+  verifySave(owner, saved);
+  const scratch = dirname(durable(home, data.name, data.generation));
+  const scratchId = directoryId(scratch);
+  if (
+    (scratchId && scratchId !== job.scratchId) ||
+    (!scratchId && !job.emptied)
+  )
+    throw Error('scratch identity changed');
+  if (!job.removed) {
+    verifyScratch(owner);
+    if (present(data.id, run)) {
+      verifyStopped(owner, run);
+      podman(['rm', '--ignore', data.id], run);
+    }
+  }
+  if (present(data.id, run) || present(data.name, run))
+    throw Error('container still present');
+  if (!job.removed) {
+    job.removed = true;
+    commit();
+  }
+  if (!job.emptied) {
+    const files = verifyScratch(owner, true);
+    removeGuestDirectory(join(dirname(recordPath(home, session)), 'exchange'));
+    removeGuestDirectory(files);
+    job.emptied = true;
+    commit();
+  }
+  if (directoryId(scratch)) {
+    for (const file of [SESSION_MARKER, 'ownership.json'])
+      rmSync(join(scratch, file), { force: true });
+    rmdirSync(scratch);
+  }
+  rmSync(recordPath(home, session), { force: true });
+  if (job.registration) {
+    removeGuestDirectory(cwd);
+    rmSync(registrationPath(home, cwd), { force: true });
+  }
+  rmSync(path);
+}
+
+// Inventory is advisory. An engine name alone never authorizes deletion.
+export function reconcileRetirements(home: string, run: Runner = realRunner) {
+  const known = new Set<string>();
+  for (const session of sessions(home)) {
+    let id: string | undefined;
+    try {
+      const data = record(home, session);
+      id = data?.id;
+      const job = pending(home, session);
+      id ??= job?.data.id;
+      const owner = data ?? job?.data;
+      if (owner) known.add(owner.id + ' ' + owner.name);
+      if (job)
+        withContainerFence(home, job.data.cwd, () => {
+          const latest = pending(home, session);
+          if (!latest || latest.data.cwd !== job.data.cwd) return;
+          checkIdle(home, job.data.cwd);
+          finishRemoval(home, latest, run);
+          known.delete(latest.data.id + ' ' + latest.data.name);
+        });
+    } catch {
+      console.error(
+        'runner retained an unresolved container session',
+        session,
+        id ?? 'unknown',
+      );
+    }
+  }
+  let inventory: string;
+  try {
+    inventory = podman(
+      ['ps', '--all', '--no-trunc', '--format', '{{.ID}} {{.Names}}'],
+      run,
+    );
+  } catch {
+    console.error('runner cannot read container inventory');
+    return;
+  }
+  for (const line of inventory.split('\n')) {
+    if (known.delete(line)) continue;
+    if (/^[a-f0-9]{64} cm-/.test(line))
+      console.error(
+        'runner found an unregistered container',
+        line.slice(0, 64),
+      );
+  }
+  for (const key of known)
+    console.error('runner cannot match registered container', key.slice(0, 64));
+}
+
 export function retireContainers(
   home: string,
   cwd: string,
@@ -600,20 +787,33 @@ export function retireContainers(
   saved?: string,
 ) {
   checkIdle(home, cwd);
-  for (const session of sessions(home)) {
-    const data = record(home, session);
-    if (data?.cwd !== cwd) continue;
-
-    if (!saved) {
-      requireRootless(data, run);
-      verifyLocalImage(data, run);
-      saveStopped({ ...data, home }, run);
-    } else verifySave({ ...data, home }, saved);
-    verifyStopped({ ...data, home }, run);
-    podman(['rm', '--ignore', data.id], run);
-    removeGuestDirectory(join(dirname(recordPath(home, session)), 'exchange'));
-    rmSync(recordPath(home, session));
+  const retry = pendingRemoval(home, cwd);
+  if (retry) return finishRemoval(home, retry, run);
+  const owners = sessions(home)
+    .map((session) => record(home, session))
+    .filter((data) => data?.cwd === cwd);
+  if (owners.length > 1) throw Error('ambiguous container workspace');
+  const data = owners[0];
+  if (!data) return;
+  verifyScratch({ ...data, home });
+  if (!saved) {
+    requireRootless(data, run);
+    verifyLocalImage(data, run);
+    saved = saveStopped({ ...data, home }, run);
   }
+  verifySave({ ...data, home }, saved);
+  verifyStopped({ ...data, home }, run);
+  const job: Retirement = {
+    data,
+    saved,
+    checkout: directoryId(cwd)!,
+    scratchId: directoryId(dirname(durable(home, data.name, data.generation)))!,
+    registration: registration(home, cwd),
+    removed: false,
+    emptied: false,
+  };
+  writeWhole(journal(home, data.session), JSON.stringify(job));
+  finishRemoval(home, job, run);
 }
 
 // The guest can replace every file under cwd. Registration is host-only.

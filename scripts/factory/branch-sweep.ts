@@ -161,6 +161,7 @@ type Pull = {
   number: number;
   state: string;
   closed_at: string | null;
+  merged_at: string | null;
   head: { ref: string; sha: string; repo: { full_name: string } | null };
 };
 
@@ -341,6 +342,15 @@ export function sweepBranches(d: Sweep) {
           keep('no matching week-old closed pull');
           continue;
         }
+        if (
+          remote &&
+          d.remote &&
+          (!pull.merged_at ||
+            !(Date.parse(pull.merged_at) <= Date.parse(pull.closed_at)))
+        ) {
+          keep('merge unconfirmed');
+          continue;
+        }
         // A local-only head is common after the hosting service removes
         // merged branches. Require the retained pull ref on both passes.
         const proof = JSON.stringify([
@@ -352,6 +362,7 @@ export function sweepBranches(d: Sweep) {
           d.remote,
           pull.number,
           pull.closed_at,
+          remote && d.remote ? pull.merged_at : null,
         ]);
         const base = api('/pulls?state=open&base=' + encoded + '&per_page=1');
         if (!Array.isArray(base) || base.length) {
