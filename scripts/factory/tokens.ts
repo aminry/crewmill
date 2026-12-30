@@ -36,6 +36,7 @@ import {
   createSessionStore,
   type SessionRecord,
 } from './runtime/standalone/store.ts';
+import { installationAgents } from './paseo-records.ts';
 import {
   agentRecord,
   agentRecords,
@@ -941,13 +942,16 @@ export function readSessionTokens(
   dirs: ContextDirs,
   days: string[],
   team: string,
+  records?: Record<string, unknown>[],
 ): Record<string, SessionTokens> {
   const sessions: Record<string, SessionTokens> = {};
   if (!days.length) return sessions;
   const ordered = [...new Set(days)].sort();
   const from = Date.parse(`${ordered[0]}T00:00:00Z`);
   const read = sessionUsageReader(dirs);
-  for (const record of agentRecords(dirs.agentsDir)) {
+  const dir = installationAgents(dirs.agentsDir, dirs.standaloneHome);
+  const paseo = records ?? (dir ? agentRecords(dir) : []);
+  for (const record of paseo) {
     const id = text(record.id);
     const labels = (record.labels ?? {}) as Record<string, unknown>;
     if (!UUID.test(id) || labels.team !== team) continue;

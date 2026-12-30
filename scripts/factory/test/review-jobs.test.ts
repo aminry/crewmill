@@ -24,7 +24,9 @@ vi.setConfig({ testTimeout: 120_000 });
 
 /** The real installer and tick, with stand-ins for launchd and the system tools. */
 function installation() {
-  const { env, factory, root, bin } = install();
+  const { env: original, factory, root, bin } = install();
+  const env = { ...original, PASEO_HOME: join(root, 'paseo') };
+  mkdirSync(join(env.PASEO_HOME, 'agents'), { recursive: true });
   const home = env.FACTORY_HOME;
   const launchctlLog = join(root, 'launchctl.log');
   stub(bin, 'launchctl', `echo "$*" >> '${launchctlLog}'\ntest "$1" != print`);

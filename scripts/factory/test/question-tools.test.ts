@@ -25,13 +25,25 @@ for (const cli of ['claude', 'codex'] as const) {
     '%s through Paseo: ' + cli,
     (role) => {
       const home = testTempDir('questions-');
-      const wrapper = join(home, 'crewmill-' + cli);
+      mkdirSync(join(home, 'crewmill-questions'));
+      const wrapper = join(home, 'crewmill-questions', cli);
       writeFileSync(wrapper, questionWrapper(cli), { mode: 0o755 });
       writeFileSync(
         join(home, cli),
-        '#!/bin/sh\n[ -z "${CREWMILL_UNATTENDED+x}" ] || exit 22\nprintf "%s\\n" "$@"\nexit 17\n',
+        '#!/bin/sh\n[ "$SIGN_IN_SENTINEL" = same ] && [ "$HOME" = "$CLAUDE_CONFIG_DIR" ] && [ "$HOME" = "$CODEX_HOME" ] || exit 23\n[ -z "${CREWMILL_UNATTENDED+x}" ] || exit 22\nprintf "%s\\n" "$@"\nexit 17\n',
         { mode: 0o755 },
       );
+      const plain = spawnSync(join(home, cli), ['--version'], {
+        env: {
+          PATH: home,
+          HOME: home,
+          CODEX_HOME: home,
+          CLAUDE_CONFIG_DIR: home,
+          SIGN_IN_SENTINEL: 'same',
+        },
+        encoding: 'utf8',
+      });
+      expect(plain.status).toBe(17);
       const args = role
         ? paseoRunArgs({
             role,
@@ -42,7 +54,13 @@ for (const cli of ['claude', 'codex'] as const) {
             env: { FACTORY_AGENT_ROLE: role },
           })
         : [];
-      const env: NodeJS.ProcessEnv = { PATH: home, HOME: home };
+      const env: NodeJS.ProcessEnv = {
+        PATH: join(home, 'crewmill-questions') + ':' + home,
+        HOME: home,
+        CLAUDE_CONFIG_DIR: home,
+        CODEX_HOME: home,
+        SIGN_IN_SENTINEL: 'same',
+      };
       args.forEach((arg, index) => {
         if (args[index - 1] === '--env') {
           const [key, value] = arg.split('=');
@@ -50,7 +68,11 @@ for (const cli of ['claude', 'codex'] as const) {
         }
       });
       for (const turn of [['--version'], ['--resume', 'a b', '*']]) {
-        const result = spawnSync(wrapper, turn, { env, encoding: 'utf8' });
+        const result = spawnSync(wrapper, turn, {
+          env,
+          timeout: 3000,
+          encoding: 'utf8',
+        });
         expect(result.status).toBe(17);
         const flags =
           cli === 'claude'
@@ -64,9 +86,37 @@ for (const cli of ['claude', 'codex'] as const) {
   );
 }
 
+test.each(['claude', 'codex'] as const)(
+  'the %s wrapper skips relative and empty PATH entries in a checkout',
+  (cli) => {
+    const home = testTempDir('question-path-');
+    const tools = join(home, 'crewmill-questions');
+    const checkout = join(home, 'repo');
+    mkdirSync(tools);
+    mkdirSync(checkout);
+    const wrapper = join(tools, cli);
+    writeFileSync(wrapper, questionWrapper(cli), { mode: 0o755 });
+    writeFileSync(join(checkout, cli), '#!/bin/sh\nexit 42\n', { mode: 0o755 });
+    writeFileSync(join(home, cli), '#!/bin/sh\nexit 17\n', { mode: 0o755 });
+    for (const path of [
+      undefined,
+      '',
+      ':',
+      '.',
+      ':.::../repo:',
+      tools + ':.:',
+    ]) {
+      const run = (env: NodeJS.ProcessEnv) =>
+        spawnSync(wrapper, [], { cwd: checkout, env, timeout: 3000 }).status;
+      expect(run(path === undefined ? {} : { PATH: path })).toBe(127);
+      expect(run({ PATH: (path ?? '') + ':' + home })).toBe(17);
+    }
+  },
+);
 test('doctor checks the selected provider command, executable and wrapper revision', () => {
   const home = testTempDir('question-doctor-');
-  const file = join(home, 'crewmill-codex');
+  mkdirSync(join(home, 'crewmill-questions'));
+  const file = join(home, 'crewmill-questions', 'codex');
   const check = () => wrapperWarnings(home, ['codex']);
   expect(check().join()).toContain('missing');
   const configure = (path: string) =>
@@ -103,7 +153,7 @@ test('only confirmed changes are applied and custom commands and other settings 
   writeFileSync(path, original);
   await installQuestionWrappers(home, async () => false);
   expect(readFileSync(path, 'utf8')).toBe(original);
-  expect(existsSync(join(home, 'crewmill-codex'))).toBe(false);
+  expect(existsSync(join(home, 'crewmill-questions', 'codex'))).toBe(false);
   await installQuestionWrappers(home, async (preview) => {
     expect(preview).toContain('agents.providers.codex.command');
     expect(preview).toContain(
@@ -113,7 +163,7 @@ test('only confirmed changes are applied and custom commands and other settings 
   });
   expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject(current);
   expect(wrapperWarnings(home, ['codex'])).toEqual([]);
-  expect(existsSync(join(home, 'crewmill-claude'))).toBe(false);
+  expect(existsSync(join(home, 'crewmill-questions', 'claude'))).toBe(false);
 });
 
 test.each([
@@ -228,8 +278,9 @@ test.each(['abort', 'edit'])(
   'a second prompt %s leaves the first wrapper untouched',
   async (event) => {
     const home = testTempDir('question-prompt-');
+    mkdirSync(join(home, 'crewmill-questions'));
     const path = join(home, 'config.json');
-    const wrapper = join(home, 'crewmill-claude');
+    const wrapper = join(home, 'crewmill-questions', 'claude');
     writeFileSync(path, '{}');
     writeFileSync(wrapper, 'prior');
     const confirm = async (preview: string) => {
@@ -244,29 +295,32 @@ test.each(['abort', 'edit'])(
       event === 'abort' ? /cancelled/ : /changed/,
     );
     expect(readFileSync(wrapper, 'utf8')).toBe('prior');
+    expect(readdirSync(join(home, 'crewmill-questions'))).toEqual(['claude']);
     expect(readFileSync(path, 'utf8')).toBe(
       event === 'abort' ? '{}' : '{"changed":true}',
     );
     expect(readdirSync(home).sort()).toEqual([
       'config.json',
-      'crewmill-claude',
+      'crewmill-questions',
     ]);
   },
 );
 
 test('a second publication failure restores the old executable, removes staging and allows retry', async () => {
   const home = testTempDir('question-rollback-');
-  const first = join(home, 'crewmill-claude');
-  const second = join(home, 'crewmill-codex');
+  mkdirSync(join(home, 'crewmill-questions'));
+  const first = join(home, 'crewmill-questions', 'claude');
+  const second = join(home, 'crewmill-questions', 'codex');
   writeFileSync(first, 'old', { mode: 0o700 });
   mkdirSync(second);
   await expect(installQuestionWrappers(home, async () => true)).rejects.toThrow(
     /regular wrapper/,
   );
   expect(readFileSync(first, 'utf8')).toBe('old');
-  expect(readdirSync(home).sort()).toEqual([
-    'crewmill-claude',
-    'crewmill-codex',
+  expect(readdirSync(home).sort()).toEqual(['crewmill-questions']);
+  expect(readdirSync(join(home, 'crewmill-questions')).sort()).toEqual([
+    'claude',
+    'codex',
   ]);
   await installQuestionWrappers(home, async (preview) =>
     preview.includes('providers.claude'),
@@ -279,13 +333,18 @@ test('setup creates an absent config after opt-in, with explicit executable and 
   await installQuestionWrappers(home, async () => false);
   expect(readdirSync(home)).toEqual([]);
   await installQuestionWrappers(home, async () => true);
-  expect(lstatSync(join(home, 'crewmill-claude')).mode & 0o777).toBe(0o755);
+  expect(
+    lstatSync(join(home, 'crewmill-questions', 'claude')).mode & 0o777,
+  ).toBe(0o755);
   expect(lstatSync(join(home, 'config.json')).mode & 0o777).toBe(0o600);
   expect(wrapperWarnings(home, ['claude', 'codex'])).toEqual([]);
   expect(readdirSync(home).sort()).toEqual([
     'config.json',
-    'crewmill-claude',
-    'crewmill-codex',
+    'crewmill-questions',
+  ]);
+  expect(readdirSync(join(home, 'crewmill-questions')).sort()).toEqual([
+    'claude',
+    'codex',
   ]);
 });
 
@@ -309,6 +368,79 @@ test('doctor follows provider overrides, warns on broken chains and escapes cont
   expect(warnings.join()).not.toContain('\n');
   expect(warnings.join()).not.toContain('\x1b');
   expect(warnings.join()).not.toContain('\x9b');
-  chmodSync(join(home, 'crewmill-claude'), 0o601);
+  chmodSync(join(home, 'crewmill-questions', 'claude'), 0o601);
   expect(wrapperWarnings(home, ['claude']).join()).toContain('outdated');
+});
+
+test('setup migrates only the shipped command and preserves the original executable for undo', async () => {
+  const home = testTempDir('questions-migration-');
+  const path = join(home, 'config.json');
+  const old = join(home, 'crewmill-claude');
+  const oldScript =
+    questionWrapper('claude').split('remaining=$PATH:')[0] +
+    'exec claude "$@"\n';
+  writeFileSync(old, oldScript, { mode: 0o755 });
+  const owner = { mode: 'replace', argv: ['owner-codex'] };
+  const config = {
+    agents: {
+      providers: {
+        claude: {
+          command: { mode: 'replace', argv: [old] },
+          env: { A: 'one' },
+        },
+        codex: { command: owner },
+      },
+    },
+  };
+  writeFileSync(path, JSON.stringify(config));
+  expect(wrapperWarnings(home, ['claude']).join()).toContain('outdated');
+  expect(wrapperWarnings(home, ['claude']).join()).toContain(
+    'crewmill setup --paseo-questions',
+  );
+  for (let n = 0; n < 2; n++) {
+    await installQuestionWrappers(home, async () => true);
+    expect(JSON.parse(readFileSync(path, 'utf8')).agents.providers).toEqual({
+      claude: {
+        command: {
+          mode: 'replace',
+          argv: [join(home, 'crewmill-questions', 'claude')],
+        },
+        env: { A: 'one' },
+      },
+      codex: { command: owner },
+    });
+    expect(readFileSync(old, 'utf8')).toBe(oldScript);
+  }
+
+  for (const oldLayout of [false, true]) {
+    if (oldLayout) writeFileSync(path, JSON.stringify(config));
+    await installQuestionWrappers(home, async () => true, true);
+    expect(JSON.parse(readFileSync(path, 'utf8')).agents.providers).toEqual({
+      claude: { env: { A: 'one' } },
+      codex: { command: owner },
+    });
+    expect(readFileSync(old, 'utf8')).toBe(oldScript);
+  }
+});
+
+test('a custom command pointing at the old filename with extra options stays owner-controlled', async () => {
+  const home = testTempDir('questions-custom-');
+  const path = join(home, 'config.json');
+  const override = {
+    mode: 'replace',
+    argv: [join(home, 'crewmill-claude'), '--profile', 'custom'],
+  };
+  const original = JSON.stringify({
+    agents: {
+      providers: {
+        claude: { command: override },
+        codex: { command: ['owner'] },
+      },
+    },
+  });
+  writeFileSync(path, original);
+  for (const restore of [true, false]) {
+    await installQuestionWrappers(home, async () => true, restore);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+  }
 });

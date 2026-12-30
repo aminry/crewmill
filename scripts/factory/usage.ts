@@ -32,7 +32,12 @@ export interface Reading {
   observedAt: string;
 }
 
+// Six missed five-minute refreshes. Window reset and reading freshness
+// are independent: a weekly limit can outlive the reader by days.
+const MAX_READING_AGE_MS = 30 * 60_000;
 interface UsageState {
+  lastObserved: Partial<Record<Account, string>>;
+  stale: Account[];
   checkedAt: string | null;
   readings: Reading[];
   notified: Partial<Record<Account, string>>;
@@ -88,13 +93,28 @@ function parseReading(value: unknown): Reading | null {
 const usagePath = (root: string) => join(root, 'subscription-usage.json');
 
 function readState(root: string): UsageState {
-  const empty: UsageState = { checkedAt: null, readings: [], notified: {} };
+  const empty: UsageState = {
+    checkedAt: null,
+    readings: [],
+    notified: {},
+    lastObserved: {},
+    stale: [],
+  };
   try {
-    const { checkedAt, readings, notified } = asRecord(
+    const { checkedAt, readings, notified, lastObserved, stale } = asRecord(
       JSON.parse(readFileSync(usagePath(root), 'utf8')),
     );
     return {
       checkedAt: timestamp(checkedAt),
+      lastObserved: Object.fromEntries(
+        USAGE_ACCOUNTS.flatMap((account) => {
+          const time = timestamp(asRecord(lastObserved)[account]);
+          return time ? [[account, time]] : [];
+        }),
+      ),
+      stale: USAGE_ACCOUNTS.filter(
+        (account) => Array.isArray(stale) && stale.includes(account),
+      ),
       readings: Array.isArray(readings)
         ? readings.map(parseReading).filter((reading) => reading !== null)
         : [],
@@ -391,6 +411,43 @@ export function collectUsage(
       out(
         'subscription usage: keeping readings until their resets because Paseo reports are unavailable',
       );
+    // Seed from the last good poll when upgrading an existing installation.
+    // A reset can have evicted both windows before the first upgraded poll.
+    const history =
+      state.checkedAt && !Object.keys(state.lastObserved).length
+        ? readUsageHistory(root, at).flatMap((entry) => entry.readings)
+        : [];
+    const observedThrough = at.toISOString();
+    for (const one of [...history, ...state.readings, ...read]) {
+      if (
+        one.observedAt <= observedThrough &&
+        one.observedAt > (state.lastObserved[one.account] ?? '')
+      )
+        state.lastObserved[one.account] = one.observedAt;
+    }
+    for (const account of USAGE_ACCOUNTS) {
+      const last = state.lastObserved[account];
+      const end = accountEndsAt(account);
+      if (
+        !last ||
+        (end && end <= observedThrough) ||
+        at.getTime() - Date.parse(last) < MAX_READING_AGE_MS
+      ) {
+        state.stale = state.stale.filter((name) => name !== account);
+        continue;
+      }
+      if (state.stale.includes(account)) continue;
+      if (
+        tellDesk(
+          'INCIDENT: ' +
+            account +
+            ' subscription reading is stale. Last observed ' +
+            last +
+            '.',
+        )
+      )
+        state.stale.push(account);
+    }
     state.checkedAt = started.toISOString();
     state.readings = mergeReadings(state.readings, read, at);
     writeState(root, state);

@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { describe, expect, test } from 'vitest';
@@ -96,6 +97,23 @@ function codexTranscript(lines: string[], session = SESSION) {
   writeFileSync(file, `${lines.join('\n')}\n`);
   return { dirs, file };
 }
+
+test('Paseo 0.23 resolves the same provider transcript by id after migration', () => {
+  const dirs = setup({});
+  const db = new DatabaseSync(join(dirname(dirs.agentsDir), 'paseo.db'));
+  db.exec('CREATE TABLE agents(id TEXT PRIMARY KEY,record_json TEXT)');
+  db.prepare('INSERT INTO agents VALUES(?,?)').run(
+    AGENT,
+    JSON.stringify({
+      id: AGENT,
+      provider: 'claude',
+      cwd: CWD,
+      persistence: { sessionId: SESSION },
+    }),
+  );
+  db.close();
+  expect(transcriptContext(AGENT, dirs)).toBe(260005);
+});
 
 describe('transcriptContext', () => {
   test('sums the input and both cache counts of the last assistant line', () => {

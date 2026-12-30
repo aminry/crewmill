@@ -353,6 +353,8 @@ test('only a fresh install initializes the private handovers', () => {
   stub(bin, 'paseo', `echo '[{"id":"${lead}","status":"idle"}]'`);
   stub(bin, 'lsof', 'printf "n%s\\n" "$PWD"');
   stub(bin, 'ps', 'exit 0');
+  const paseoHome = join(root, 'paseo');
+  mkdirSync(join(paseoHome, 'agents'), { recursive: true });
   const tick = (job: string) =>
     spawnSync(
       'bash',
@@ -362,6 +364,7 @@ test('only a fresh install initializes the private handovers', () => {
         env: {
           ...env,
           FACTORY_SCRATCH: scratch,
+          PASEO_HOME: paseoHome,
           FACTORY_SWEEP: 'dry',
           VITEST: 'true',
         },
@@ -427,6 +430,8 @@ test('a separate clone retains the private program and builder repository and pr
 
   mkdirSync(home);
   mkdirSync(factoryHome);
+  const otherPaseo = join(root, 'paseo');
+  mkdirSync(join(otherPaseo, 'agents'), { recursive: true });
   const runSweep = (verb: string, scratch: string, path = process.env.PATH) =>
     spawnSync(
       process.execPath,
@@ -437,6 +442,7 @@ test('a separate clone retains the private program and builder repository and pr
         env: {
           PATH: path,
           HOME: home,
+          PASEO_HOME: otherPaseo,
           FACTORY_HOME: factoryHome,
           FACTORY_PRODUCT_DIR: checkout,
           FACTORY_PRODUCT_CHECKOUT: join(root, 'operator-checkout'),

@@ -1806,9 +1806,12 @@ case "$*" in
 esac
 `,
     );
+    const store = join(root, 'paseo');
+    mkdirSync(join(store, 'agents'), { recursive: true });
     const command = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
       run(root, args, {
         PATH: `${bin}:${process.env.PATH}`,
+        PASEO_HOME: store,
         FACTORY_SCRATCH: join(root, 'scratch'),
         ...extra,
       });

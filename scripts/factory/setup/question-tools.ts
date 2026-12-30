@@ -9,6 +9,7 @@ import {
   linkSync,
   chmodSync,
   mkdtempSync,
+  rmdirSync,
   rmSync,
   mkdirSync,
   writeFileSync,
@@ -38,22 +39,71 @@ const flags = {
 };
 type Cli = keyof typeof flags;
 
-export function questionWrapper(cli: Cli): string {
+function script(cli: Cli, launch: string): string {
   return `#!/bin/sh
 # Crewmill unattended sessions. Paseo calls this for owner sessions too.
 if [ "$CREWMILL_UNATTENDED" = 1 ] && [ -n "$FACTORY_AGENT_ROLE" ] && [ "$FACTORY_AGENT_ROLE" != lead ]; then
   unset CREWMILL_UNATTENDED
   set -- ${flags[cli]} "$@"
 fi
-exec ${cli} "$@"
+${launch}
 `;
 }
 
-const wrapperPath = (home: string, cli: Cli) => join(home, 'crewmill-' + cli);
+// Use exactly the plain CLI's sign-in. Do not set a home, credential,
+// account selector or provider environment override. Resolve the executable
+// without editing PATH, skipping this file even through a symlink or hard link.
+export function questionWrapper(cli: Cli): string {
+  return script(
+    cli,
+    `remaining=$PATH:
+while [ -n "$remaining" ]; do
+  directory=\${remaining%%:*}
+  remaining=\${remaining#*:}
+  case "$directory" in /*) ;; *) continue ;; esac
+  binary=\${directory}/${cli}
+  if [ -f "$binary" ] && [ -x "$binary" ] && ! [ "$binary" -ef "$0" ]; then
+    exec "$binary" "$@"
+  fi
+done
+exit 127`,
+  );
+}
+
+// Paseo 0.23's isWrapperLaunch suppresses local account discovery when
+// the executable basename differs from the provider. Keep this off PATH.
+const tools = 'crewmill-questions';
+const wrapperPath = (home: string, cli: Cli) => join(home, tools, cli);
 const command = (home: string, cli: Cli) => ({
   mode: 'replace',
   argv: [wrapperPath(home, cli)],
 });
+
+function previousWrapper(home: string, cli: Cli, configured: unknown) {
+  const path = join(home, 'crewmill-' + cli);
+  if (!matchesCommand(configured, path)) return false;
+  try {
+    return (
+      lstatSync(path).isFile() &&
+      readFileSync(path, 'utf8') === script(cli, `exec ${cli} "$@"`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function matchesCommand(value: unknown, path: string) {
+  // Both forms of the single-program override occur in Paseo settings.
+  if (Array.isArray(value)) return value.length === 1 && value[0] === path;
+  return (
+    isObject(value) &&
+    Object.keys(value).length === 2 &&
+    value.mode === 'replace' &&
+    Array.isArray(value.argv) &&
+    value.argv.length === 1 &&
+    value.argv[0] === path
+  );
+}
 
 export function wrapperWarnings(home: string, available: string[]): string[] {
   const settings = paseoProviderSettings(home);
@@ -81,15 +131,9 @@ export function wrapperWarnings(home: string, available: string[]): string[] {
     const configured = resolved.command;
     const path = wrapperPath(home, cli);
     let issue;
-    if (
-      configured !== undefined &&
-      (!isObject(configured) ||
-        configured.mode !== 'replace' ||
-        !Array.isArray(configured.argv) ||
-        configured.argv.length !== 1 ||
-        configured.argv[0] !== path)
-    )
-      issue = 'bypassed';
+    if (previousWrapper(home, cli, configured)) issue = 'outdated';
+    else if (configured !== undefined && !matchesCommand(configured, path))
+      issue = 'custom command bypassed';
     else if (!configured || !existsSync(path)) issue = 'missing';
     else {
       try {
@@ -138,13 +182,21 @@ function applyWrappers(
           throw new Error('Paseo config changed; run setup again');
       };
       check();
+      const directory = join(home, tools);
+      const prior = lstatSync(directory, { throwIfNoEntry: false });
+      if (files.size > 1 && prior && !prior.isDirectory())
+        throw new Error('Expected a regular wrapper directory');
+      if (!prior && files.size > 1) {
+        mkdirSync(directory, { mode: 0o700 });
+        undo.push(() => rmdirSync(directory));
+      }
       for (const [name, contents] of files) {
         const next = join(stage, name);
         writeFileSync(next, contents, { flag: 'wx', mode: 0o600 });
         chmodSync(next, name === 'config.json' ? 0o600 : 0o755);
       }
       for (const name of files.keys()) {
-        const path = join(home, name);
+        const path = name === 'config.json' ? config : join(directory, name);
         const next = join(stage, name);
         if (name === 'config.json') {
           check();
@@ -174,6 +226,7 @@ function applyWrappers(
 export async function installQuestionWrappers(
   home: string,
   confirm: (preview: string) => Promise<boolean>,
+  restore = false,
 ): Promise<void> {
   if (!isAbsolute(home)) throw new Error('Paseo home must be absolute');
   const path = join(home, 'config.json');
@@ -190,32 +243,57 @@ export async function installQuestionWrappers(
   const providers = agents.providers === undefined ? {} : agents.providers;
   if (!isObject(providers)) throw new Error('invalid Paseo providers');
   const files = new Map<string, string>();
+  let changed = false;
   for (const cli of ['claude', 'codex'] as const) {
     const entry = providers[cli] === undefined ? {} : providers[cli];
     const desired = command(home, cli);
+    const file = wrapperPath(home, cli);
+    if (restore) {
+      if (
+        !isObject(entry) ||
+        !(
+          previousWrapper(home, cli, entry.command) ||
+          matchesCommand(entry.command, file)
+        )
+      )
+        continue;
+      if (
+        !(await confirm(
+          'Remove the Crewmill command override for ' +
+            cli +
+            ' and restore the provider default?',
+        ))
+      )
+        continue;
+      const originalEntry = { ...entry };
+      delete originalEntry.command;
+      changed = true;
+      providers[cli] = originalEntry;
+      continue;
+    }
     if (
       !isObject(entry) ||
       (entry.command !== undefined &&
-        JSON.stringify(entry.command) !== JSON.stringify(desired))
+        !previousWrapper(home, cli, entry.command) &&
+        !matchesCommand(entry.command, file))
     ) {
-      console.log(`Leaving the custom ${cli} provider command alone.`);
+      console.log(`Warning: leaving the custom ${cli} provider command alone.`);
       continue;
     }
-    const file = wrapperPath(home, cli);
     const preview = `Write ${safeProviderLine(file)} and set agents.providers.${cli}.command in ${safeProviderLine(path)} to ${safeProviderLine(JSON.stringify(desired))}\n${questionWrapper(cli)}`;
     if (!(await confirm(preview))) continue;
-    files.set('crewmill-' + cli, questionWrapper(cli));
+    files.set(cli, questionWrapper(cli));
     providers[cli] = { ...entry, command: desired };
   }
-  if (!files.size) return;
+  if (!files.size && !changed) return;
   config.agents = { ...agents, providers };
   files.set('config.json', JSON.stringify(config, null, 2) + '\n');
   applyWrappers(home, original, files);
-  console.log('Reload Paseo before starting new sessions.');
+  console.log('Run paseo daemon reload before starting new sessions.');
 }
 
 /** Only a person in an owner terminal can opt in, separately for each CLI. */
-export async function setupQuestions(): Promise<number> {
+export async function setupQuestions(restore = false): Promise<number> {
   if (
     !process.stdin.isTTY ||
     callerSessionId(process.env) ||
@@ -235,6 +313,7 @@ export async function setupQuestions(): Promise<number> {
         console.log(preview);
         return (await terminal.question('Apply this change? [y/N] ')) === 'y';
       },
+      restore,
     );
     return 0;
   } finally {
