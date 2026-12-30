@@ -332,7 +332,14 @@ The largest process during high swap is a starting point for investigation since
 
 ## Inbox comparison downloads
 
-Dispatch Dashboard capture from protected main with the number of an open pull request against that revision.
+Dispatch Dashboard capture on protected main with an open pull request into this repository's main.
+GitHub can retain the pull request's recorded base after main advances.
+The resolver and publisher independently check up to 50 first-parent steps from the dispatch revision using one commit-only fetch each.
+A shallow boundary, unavailable history or a commit reached only through a merged side branch stops the comparison.
+Only the base UI comes from that recorded revision.
+The harness and sanitizer come from protected main.
+The bot identifies the base and head, and shows the harness revision when the base is behind.
+A failure on the older side withholds the pair and reports that the comparison is unavailable.
 The comparison runs the offline Tonight fixture against two UI trees under the same harness.
 Keep the Actions setting that allows GitHub Actions to create and approve pull requests disabled.
 The publisher token cannot read this administration setting.

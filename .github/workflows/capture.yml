@@ -3,32 +3,48 @@ on:
   workflow_dispatch:
     inputs:
       pr:
-        description: Open pull request against the current main revision
+        description: Open pull request against main
         required: true
         type: string
 permissions: {}
 jobs:
   resolve:
     permissions:
+      contents: read
       pull-requests: read
     if: github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
       head: ${{ steps.pin.outputs.head }}
+      base: ${{ steps.pin.outputs.base }}
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
       - id: pin
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
         run: |
           [[ "$PR" =~ ^[1-9][0-9]*$ ]]
-          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -er \
-            'select(.state == "open" and .base.ref == "main" and .base.sha == env.GITHUB_SHA) | .head.sha')
+          pair=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -er \
+            'select(.state == "open" and .base.ref == "main" and (.base.repo.id | tostring) == env.GITHUB_REPOSITORY_ID) | [.base.sha,.head.sha] | @tsv')
+          read -r base head <<< "$pair"
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          node scripts/ci/capture-links.ts pin "$base"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
           [[ "$head" =~ ^[0-9a-f]{40}$ ]]
           echo "head=$head" >> "$GITHUB_OUTPUT"
   capture:
-    name: Inbox ${{ inputs.pr }} ${{ needs.resolve.outputs.head }} ${{ matrix.side }}
+    name: Inbox ${{ inputs.pr }} ${{ needs.resolve.outputs.head }} ${{ needs.resolve.outputs.base }} ${{ matrix.side }}
     needs: resolve
     permissions:
       contents: read
@@ -52,6 +68,7 @@ jobs:
       - name: Capture the fixed revision
         env:
           PR: ${{ inputs.pr }}
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
           HEAD_SHA: ${{ needs.resolve.outputs.head }}
           SIDE: ${{ matrix.side }}
         run: node scripts/ci/capture.ts

@@ -93,7 +93,8 @@ function fixture() {
     responses,
     source,
     writes,
-    go: (reviewer = 'fixture') => publish(api, repo, 2, '11', 51, reviewer),
+    go: (reviewer = 'fixture', history = [base]) =>
+      publish(api, repo, 2, '11', 51, reviewer, () => history),
   };
 }
 test('links the API pair on a failure and edits only the recorded bot ID', () => {
@@ -294,6 +295,13 @@ test('only the protected publisher can comment and its token has no code or chec
   });
   expect(workflow.permissions).toEqual({});
   expect(workflow.jobs.source.if).toContain('github.ref_protected');
+  expect(workflow.jobs.source.steps[0].with).toMatchObject({
+    ref: '${{ github.sha }}',
+    'persist-credentials': false,
+  });
+  expect(workflow.jobs.source.steps[1].run).toContain(
+    'scripts/ci/capture-links.ts',
+  );
   expect(workflow.jobs.source.permissions).toEqual({ contents: 'read' });
   expect(workflow.jobs.publish.permissions).toEqual({
     actions: 'read',
@@ -372,4 +380,50 @@ test('rejects a mismatched head, attempt, reviewer or incomplete inventory befor
   missing.artifacts[1]!.expires_at = '2001-01-01T00:00:00Z';
   missing.go();
   expect(missing.writes[0]?.body).not.toContain('/artifacts/');
+});
+
+function behind() {
+  const f = fixture();
+  const dispatch = 'c'.repeat(40);
+  f.run.head_sha = dispatch;
+  f.artifacts.forEach((item) => {
+    item.workflow_run.head_sha = dispatch;
+  });
+  for (const side of ['base', 'head']) {
+    const job = f.jobs.find((j) => j.name.endsWith(' ' + side))!;
+    job.name = 'Inbox 7 ' + head + ' ' + base + ' ' + side;
+  }
+  return { f, dispatch };
+}
+
+test('the publisher rechecks the pair against main and links only dispatch artifacts', () => {
+  const { f, dispatch } = behind();
+  f.go('fixture', [dispatch, base]);
+  const text = f.writes[0]?.body;
+  expect(text).toContain('behind main');
+  for (const revision of [base, head, dispatch])
+    expect(text).toContain(revision);
+  expect(text).toContain('/artifacts/20');
+  expect(text).toContain('/artifacts/21');
+  const other = behind();
+  other.f.artifacts[0]!.workflow_run.head_sha = base;
+  other.f.go('fixture', [dispatch, base]);
+  expect(other.f.writes[0]?.body).not.toContain('/artifacts/');
+});
+
+test('a good capture job cannot vouch for an off-lineage revision or wrong matrix pair', () => {
+  const { f, dispatch } = behind();
+  expect(() => f.go('fixture', [dispatch])).toThrow(/Comparison not available/);
+  expect(f.writes).toEqual([]);
+  f.jobs[2]!.name = 'Inbox 7 ' + head + ' ' + dispatch + ' head';
+  expect(() => f.go('fixture', [dispatch, base])).toThrow('Incomplete pair');
+  expect(f.writes).toEqual([]);
+});
+
+test('an incompatible older UI withholds both screenshots', () => {
+  const { f, dispatch } = behind();
+  f.jobs[1]!.conclusion = 'failure';
+  f.go('fixture', [dispatch, base]);
+  expect(f.writes[0]?.body).toContain('Comparison not available');
+  expect(f.writes[0]?.body).not.toContain('/artifacts/');
 });
