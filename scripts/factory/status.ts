@@ -1,3 +1,4 @@
+import { turnLines, type Turns } from './merge-turns.ts';
 import { processReading } from './host-readings.ts';
 import { hostStatus } from './host-pressure.ts';
 import { dependencyEnds, type DependencyEnd } from './collectors/backlog.ts';
@@ -112,6 +113,7 @@ export interface StatusInput {
   /** The merge job's last pass over this repository (factory-merge.json), or null. */
   factoryMerge: {
     last?: string;
+    turns?: Turns;
     said: Record<string, string>;
     /** The repository `said` speaks of; the factory's for a file from before it was kept. */
     repo?: string;
@@ -1033,7 +1035,10 @@ export function statusLines(input: StatusInput): string[] {
       ? `${FACTORY.label} pull requests: ${factoryLines.length} open (merge job ${ago(now, factory.last)})`
       : `${FACTORY.label} pull requests: the merge job has not run`,
   );
-  lines.push(capped(factoryLines, 5));
+  lines.push(
+    capped(factoryLines, 5),
+    ...turnLines(factory?.turns, now.getTime()),
+  );
 
   const decisions = issueDecisions(state);
   const bundleHolds = of('issue').flatMap((issue) => {
@@ -1385,6 +1390,7 @@ export function readFactoryMerge(root: string): StatusInput['factoryMerge'] {
     );
     const read = JSON.parse(readFileSync(book.source, 'utf8')) as {
       last?: unknown;
+      turns?: Turns;
       said?: unknown;
       repo?: unknown;
       unowned?: unknown;
@@ -1394,6 +1400,7 @@ export function readFactoryMerge(root: string): StatusInput['factoryMerge'] {
     if ((book.seed || typeof read.repo === 'string') && !repo) return null;
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
+      turns: read.turns,
       said: stringRecord(read.said),
       ...(repo ? { repo } : {}),
       unowned: stringRecord(read.unowned),

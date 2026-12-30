@@ -5,6 +5,7 @@ import {
   settingsObjects,
   source as committedProject,
 } from './review-settings-fixture.ts';
+import { turnLines } from '../merge-turns.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import { appendLines } from '../log.ts';
 import {
@@ -4768,6 +4769,90 @@ describe('the merge queue (issue 352)', () => {
         ),
       },
     ]);
+  });
+
+  describe('file turns', () => {
+    const enabled = { ...project, turnMinutes: 120 };
+    const tick = (minutes: number) =>
+      pass({ project: enabled, now: later(minutes) });
+
+    test('a second conflict reserves the files through a fresh head until admission', () => {
+      ready(80).mergeable = false;
+      tick(0);
+      tick(5);
+      world.pulls = [];
+      ready(80, OLD).mergeable = false;
+      ready(81, sha('1'));
+      tick(10);
+      expect(posted()).toEqual([]);
+      expect(
+        turnLines(readFactoryMerge(paths.root)?.turns, Date.parse(later(10))),
+      ).toEqual([
+        `#80 has the turn until ${later(130)}`,
+        '#81 waits for #80 on scripts/factory/x.ts',
+      ]);
+      tick(15);
+      expect(
+        world.notices.filter((n) => n.message.includes('turn until')),
+      ).toHaveLength(1);
+      world.pulls = [];
+      ready(80, sha('2'));
+      ready(82, sha('3'));
+      tick(20);
+      expect(world.posted?.map((p) => p.number)).toEqual([80]);
+      world.pulls.shift();
+      tick(25);
+      expect(world.posted?.map((p) => p.number)).toEqual([80, 82]);
+    });
+
+    test.each([
+      'draft',
+      'hold',
+      'closed',
+      'new patch without approval',
+      'deadline',
+    ])('releases on %s', (reason) => {
+      ready(80).mergeable = false;
+      tick(0);
+      world.pulls = [];
+      const holder = ready(80, OLD);
+      holder.mergeable = false;
+      tick(5);
+      if (reason === 'draft') holder.draft = true;
+      if (reason === 'hold') holder.labels = [{ name: project.holdLabel }];
+      if (reason === 'closed') world.pulls = [];
+      if (reason === 'new patch without approval') {
+        holder.head!.sha = sha('6');
+        world.compares[sha('6')] = ahead([
+          file('scripts/factory/x.ts', '@@ -1 +1 @@\n-old\n+different'),
+        ]);
+        world.runs[sha('6')] = [green(sha('6'))];
+      }
+      ready(81, sha('1'));
+      tick(reason === 'deadline' ? 125 : 10);
+      expect(world.posted?.map((p) => p.number)).toEqual([81]);
+    });
+
+    test('leaves an already admitted pull in the queue', () => {
+      ready(80).mergeable = false;
+      const other = ready(81, sha('1'));
+      tick(0);
+      labelQueued(other, later(2));
+      world.pulls.shift();
+      ready(80, OLD).mergeable = false;
+      tick(5);
+      expect(posted()).toEqual(['@mergifyio queue']);
+    });
+
+    test('without the setting two conflicts do not change admission', () => {
+      ready(80).mergeable = false;
+      queuePass();
+      world.pulls = [];
+      ready(80, OLD).mergeable = false;
+      ready(81, sha('1'));
+      queuePass(later(5));
+      expect(world.posted?.map((p) => p.number)).toEqual([81]);
+    });
   });
 
   test('a conflicting head with no owner session is reported to the desk', () => {
