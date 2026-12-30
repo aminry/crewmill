@@ -14,6 +14,7 @@ export interface CleanMergeHeads {
   approved: string;
   head: string;
   main: string;
+  carryPaths?: readonly string[];
 }
 
 // Git returns stdout only for commands that exited successfully.
@@ -49,11 +50,40 @@ function fileModes(git: Git, base: string, head: string) {
 /** Reproduce each merge on the approved head's first-parent path and compare file modes. */
 export function cleanMergeProblem(
   git: Git,
-  { approved, head, main }: CleanMergeHeads,
+  { approved, head, main, carryPaths }: CleanMergeHeads,
 ): string | undefined {
   if (![approved, head, main].every((sha) => SHA.test(sha)))
     return unproven('invalid commit ID');
   if (approved === head) return undefined;
+  // Compare the two pinned trees directly, without rename detection. Require
+  // the same base so a base update cannot hide a change to another file.
+  if (carryPaths?.length) {
+    const before = git('merge-base', '--all', main, approved)?.trim();
+    const after = git('merge-base', '--all', main, head)?.trim();
+    if (!before || !SHA.test(before) || before !== after)
+      return unproven('the merge base changed or is unreadable');
+    const names = git(
+      'diff',
+      '--name-only',
+      '-z',
+      '--no-renames',
+      '--no-ext-diff',
+      '--no-textconv',
+      approved,
+      head,
+      '--',
+    );
+    if (
+      !names?.endsWith('\0') ||
+      names.includes('\uFFFD') ||
+      !names
+        .slice(0, -1)
+        .split('\0')
+        .every((path) => carryPaths.includes(path))
+    )
+      return unproven('the change is unreadable or outside carryPaths');
+    return undefined;
+  }
   const commits = git(
     'log',
     '--first-parent',

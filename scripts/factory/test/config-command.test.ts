@@ -1725,6 +1725,7 @@ test('review.policy.guardedPathsFloor is preserved from project.yml across revie
       '    maxRounds: 2',
       '    default: [g6]',
       '    guardedPathsFloor: true',
+      '    carryPaths: [generated/weights.json]',
       '    classes:',
       '      - name: docs',
       '        paths:',
@@ -1738,6 +1739,16 @@ test('review.policy.guardedPathsFloor is preserved from project.yml across revie
   expect(
     JSON.parse(f.run(['config', 'show']).stdout).reviewPolicy.guardedPathsFloor,
   ).toBe(true);
+
+  const badCarry = f.apply({
+    reviewPolicy: {
+      maxRounds: 2,
+      default: ['g6'],
+      classes: [],
+      carryPaths: ['src/code.ts'],
+    },
+  });
+  expect(badCarry.status).toBe(2);
 
   // Attempting to toggle guardedPathsFloor through config apply is refused.
   const refused = f.apply({
@@ -1767,6 +1778,9 @@ test('review.policy.guardedPathsFloor is preserved from project.yml across revie
       },
     }).status,
   ).toBe(0);
+  expect(
+    JSON.parse(f.run(['config', 'show']).stdout).reviewPolicy.carryPaths,
+  ).toEqual(['generated/weights.json']);
   const shown = JSON.parse(f.run(['config', 'show']).stdout);
   expect(shown.reviewPolicy).toMatchObject({
     maxRounds: 3,

@@ -49,6 +49,20 @@ export function effectiveReviewPolicy(
 export function validateReviewPolicy(review: ProjectFile['review']): void {
   const policy = review.policy;
   if (!policy) return;
+  for (const path of policy.carryPaths ?? []) {
+    if (
+      path.split('/').some((part) => !part || part === '.' || part === '..') ||
+      /[\\*?]/.test(path) ||
+      path.includes('\uFFFD') ||
+      [...path].some((character) => character.charCodeAt(0) < 32) ||
+      path === PROJECT_CONFIG_PATH ||
+      path.startsWith('.github/workflows/') ||
+      review.scriptReadMarkdown.includes(path)
+    )
+      throw new Error(
+        'project.review.policy.carryPaths contains a protected or invalid path',
+      );
+  }
   const knownGates = new Set(Object.keys(review.roles));
   const seenNames = new Set<string>();
   for (const gate of policy.default) {
@@ -59,6 +73,11 @@ export function validateReviewPolicy(review: ProjectFile['review']): void {
   for (const gate of Object.keys(policy.delta ?? {}))
     if (!knownGates.has(gate))
       throw new Error('project.review.policy.delta names an unknown gate');
+  for (const gate of Object.keys(policy.guardedDelta ?? {}))
+    if (!knownGates.has(gate))
+      throw new Error(
+        'project.review.policy.guardedDelta names an unknown gate',
+      );
   for (const gate of policy.defaultRisk ?? [])
     if (!knownGates.has(gate))
       throw new Error(
@@ -155,6 +174,7 @@ export interface CompiledReviewPolicy {
    * the policy turns it off for the gate).
    */
   deltaReviews(gate: ReviewGate): boolean;
+  guardedDelta(gate: ReviewGate): boolean;
   /**
    * Why a change to this path needs a full review from this gate rather than a
    * delta review, or undefined when it does not: a floor path, a path of a
@@ -404,6 +424,7 @@ export function compiledReviewPolicy(
     gateInDefault,
     maxRoundsFor,
     deltaReviews,
+    guardedDelta: (gate) => policy.guardedDelta?.[gate] === true,
     riskFor,
     isDeclarationPath,
   };

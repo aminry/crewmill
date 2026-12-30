@@ -56,6 +56,7 @@ export interface Project {
   base: string;
   /** The only login whose comments are reviews (every reviewer posts with it). */
   reviewerLogin: string;
+  carryPaths?: readonly string[];
   reviewers: readonly Reviewer[];
   requiredChecks: readonly RequiredCheck[];
   /** How `gh pr merge` merges (the repository's ruleset allows only this). */
@@ -307,6 +308,10 @@ export interface ReviewPolicy {
    * has delta reviews on.
    */
   delta?: Record<string, boolean>;
+  /** Exact, base-owned generated files that alone may carry an approval. */
+  carryPaths?: string[];
+  /** Let the guarded-paths hook leave the scope at the delta for these gates. */
+  guardedDelta?: Record<string, boolean>;
   /** The gates for which a path no class matches is a risk tier (see `ReviewPolicyClass.risk`). */
   defaultRisk?: string[];
   /**

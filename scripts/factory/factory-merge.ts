@@ -596,6 +596,7 @@ export function cleanMergeRefusal(
   base: string | undefined,
   earlierBase: string | undefined,
   scratch: string,
+  carryPaths: readonly string[] = [],
 ): string | null {
   if (!base || !SHA.test(base) || base !== earlierBase)
     return 'no clean-merge proof (main changed or could not be verified)';
@@ -616,6 +617,7 @@ export function cleanMergeRefusal(
       head,
       base,
       checked.root,
+      ...carryPaths,
     ],
     { timeoutMs: 95_000 },
   );
@@ -723,6 +725,7 @@ export interface GateReads {
     approved: string,
     base: string | undefined,
     earlierBase: string | undefined,
+    carryPaths?: readonly string[],
   ) => string | null;
 }
 
@@ -745,7 +748,7 @@ export interface GateJudgement {
  * both judge with this, so the two cannot disagree on a head.
  */
 export function judgeGates(
-  project: Pick<Project, 'reviewers'>,
+  project: Pick<Project, 'reviewers' | 'carryPaths'>,
   {
     head,
     change,
@@ -794,13 +797,24 @@ export function judgeGates(
       approved === head ? change : reads.withObjects(head, change),
       earlier,
     );
-    if (refusal === null && reviewer.requiresCleanMerge && approved !== head) {
+    // Even G5 must prove the complete tree difference for a path exception.
+    // The ordinary clean-merge proof still applies to an unchanged patch.
+    const listed =
+      refusal !== null && project.carryPaths?.length
+        ? project.carryPaths
+        : undefined;
+    if (
+      approved !== head &&
+      (listed || (refusal === null && reviewer.requiresCleanMerge))
+    ) {
       const reason = reads.cleanMerge(
         approved,
         change.base_commit?.sha,
         earlier?.base_commit?.sha,
+        listed,
       );
-      if (reason)
+      if (!reason) refusal = null;
+      else
         refusal = `${reviewer.name} has not approved ${short(head)}: its approval of ${short(approved)} does not carry, ${reason}`;
     }
     if (refusal === null)
@@ -3149,7 +3163,7 @@ export function factoryMerge(deps: MergeDeps): {
         {
           compare,
           withObjects,
-          cleanMerge: (approved, base, earlierBase) =>
+          cleanMerge: (approved, base, earlierBase, carryPaths) =>
             cleanMergeRefusal(
               run,
               repo,
@@ -3158,6 +3172,7 @@ export function factoryMerge(deps: MergeDeps): {
               base,
               earlierBase,
               sharedScratchRoot(deps.scratch ?? process.env.FACTORY_SCRATCH),
+              carryPaths,
             ),
         },
       );

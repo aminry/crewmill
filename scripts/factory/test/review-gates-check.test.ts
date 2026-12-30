@@ -244,6 +244,38 @@ describe('reviewGatesCheck', () => {
     expect(cleanMerges).toEqual([[OLD, HEAD, MAIN, MAIN]]);
   });
 
+  test('both gates require proof of a listed change before publishing its carry', () => {
+    const generated = 'data/weights.json';
+    const input = {
+      comments: by(g5(NUMBER, OLD), g6(OLD)),
+      compares: {
+        [HEAD]: ahead([file(BOTH), file(generated)]),
+        [OLD]: ahead([file(BOTH)]),
+      },
+    };
+    const project = { ...FACTORY, carryPaths: [generated] };
+    const result = judged(
+      reviewGatesCheck(project, NUMBER, {
+        ...deps(input).deps,
+        cleanMerge: (_approved, _head, _base, _earlier, paths) =>
+          paths?.includes(generated) ? null : 'missing proof',
+      }),
+    );
+    expect(result.conclusion).toBe('success');
+    expect(result.summary).toContain(`- G5 carried from ${OLD}`);
+    expect(result.summary).toContain(`- G6 carried from ${OLD}`);
+    expect(
+      judged(
+        reviewGatesCheck(
+          project,
+          NUMBER,
+          deps({ ...input, cleanMerge: 'unreadable' }).deps,
+        ),
+      ).conclusion,
+    ).toBe('failure');
+    expect(check(input).conclusion).toBe('failure');
+  });
+
   test('a carry fails when the clean-merge proof fails or the change differs', () => {
     const compares = {
       [HEAD]: ahead([file(BOTH)]),

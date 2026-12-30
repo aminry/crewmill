@@ -52,6 +52,8 @@ The review is a full one instead, with the reason on its row, when:
 `crewmill status` shows each pending review as `delta from <sha>` or `full`.
 
 Each review row also records a review tier in shadow mode.
+Projects can opt into delta review for guarded paths and carry across listed generated files in the [project file](../guides/project-file.md#reusing-an-approval).
+
 A full review's tier is judged on the whole pull request, and a delta review's on the delta's own files and lines, so a pull request that changed a limit once keeps no deep tier on every later delta.
 A project whose pull requests each add their own declaration file (for example a per-change budget its own checks police) can name those paths with `review.policy.declarationPaths` (globs such as `budgets/changes/*.json`).
 The tier's limit rule then counts a file there only by the lines it removes, so a new declaration is not a weakened limit, while editing or removing an existing limit line still is.

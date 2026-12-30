@@ -410,6 +410,9 @@ export function effectiveProjectConfig(
       ? {
           policy: {
             ...reviewPolicyPatch(overrides.reviewPolicy)!,
+            ...(defaults.review.policy?.carryPaths
+              ? { carryPaths: defaults.review.policy.carryPaths }
+              : {}),
             ...(defaults.review.policy?.guardedPathsFloor !== undefined
               ? {
                   guardedPathsFloor: defaults.review.policy.guardedPathsFloor,
@@ -588,6 +591,7 @@ const reviewPolicyKeys = new Set([
   'default',
   'classes',
   'delta',
+  'guardedDelta',
   'defaultRisk',
   'declarationPaths',
 ]);

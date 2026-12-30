@@ -507,6 +507,10 @@ const factoryMergeQueue =
     : undefined;
 export const FACTORY: Project = {
   ...factoryRest,
+  ...(config.product.repo === factoryRest.repo &&
+  config.review.policy?.carryPaths
+    ? { carryPaths: config.review.policy.carryPaths }
+    : {}),
   ...(factoryMergeQueue ? { mergeQueue: factoryMergeQueue } : {}),
   ...(FACTORY_LANDING_QUEUE.engine !== 'none'
     ? { landingQueue: FACTORY_LANDING_QUEUE }

@@ -289,6 +289,7 @@ export function answeredGates(
 export function carriedGates(
   run: Runner,
   repo: string,
+  number: number,
   head: string,
 ): ReadonlyMap<Reviewer, string> {
   if (repo !== PRODUCT.repo) return new Map();
@@ -297,14 +298,21 @@ export function carriedGates(
       check_runs: {
         id: number;
         head_sha?: string;
+        external_id?: string;
         output?: { summary?: string | null };
       }[];
     }>(run, 'gh', [
       'api',
       `repos/${repo}/commits/${head}/check-runs?check_name=${encodeURIComponent(PRODUCT.reviewGates.name)}&app_id=${PRODUCT.reviewGates.appId}&per_page=100`,
     ]);
+    const scoped = Boolean(REVIEW_POLICY.policy.carryPaths?.length);
+    if (scoped && checks.length >= 100) return new Map();
     const latest = checks
-      .filter((check) => check.head_sha === head)
+      .filter(
+        (check) =>
+          check.head_sha === head &&
+          (!scoped || check.external_id === String(number)),
+      )
       .sort((a, b) => b.id - a.id)[0];
     const carry = reviewCarryOf(head, latest?.output?.summary ?? '');
     return new Map(

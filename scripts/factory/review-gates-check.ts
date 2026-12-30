@@ -85,6 +85,7 @@ export interface CheckDeps {
     head: string,
     base: string | undefined,
     earlierBase: string | undefined,
+    carryPaths?: readonly string[],
   ) => string | null;
   /** The issues GitHub would close with the pull request at `head`, or null (readClosingIssues). */
   closingIssues: (number: number, head: string) => ClosingIssue[] | null;
@@ -205,8 +206,10 @@ export function reviewGatesCheck(
     {
       compare,
       withObjects,
-      cleanMerge: (approved, base, earlierBase) =>
-        cleanMerge(approved, head, base, earlierBase),
+      cleanMerge: (approved, base, earlierBase, carryPaths) =>
+        carryPaths
+          ? cleanMerge(approved, head, base, earlierBase, carryPaths)
+          : cleanMerge(approved, head, base, earlierBase),
     },
   );
   // The merge job's other admission rules that read only the pull request and
@@ -255,15 +258,17 @@ export function reviewGatesCheck(
   );
   if (foldIns.length)
     problems.push({ title: 'Fold-ins pending', reason: foldInReason(foldIns) });
+  const carries = project.carryPaths?.length
+    ? approvedBy.flatMap(({ reviewer, head: from }) =>
+        from === head ? [] : [`- ${reviewer} carried from ${from}`],
+      )
+    : [];
   if (problems.length) {
     const waiting = refused.map(({ reviewer }) => reviewer);
     const title = waiting.length
       ? `Waiting for ${waiting.join(' and ')}`
       : problems[0]!.title;
-    return refuse(
-      title,
-      problems.map(({ reason }) => reason),
-    );
+    return refuse(title, [...problems.map(({ reason }) => reason), ...carries]);
   }
   if (!approvedBy.length)
     return {
@@ -282,6 +287,7 @@ export function reviewGatesCheck(
           ? `${reviewer} approved ${short(head)}.`
           : `${reviewer} approved ${short(given)}, which carries to ${short(head)}.`,
       )
+      .concat(carries)
       .join('\n'),
   };
 }
@@ -357,7 +363,7 @@ function main(args: string[], env: NodeJS.ProcessEnv) {
       closingIssues: (pr, head) =>
         readClosingIssues(realRunner, FACTORY.repo, pr, head),
       queue: queueSwitches(FACTORY, env),
-      cleanMerge: (approved, head, base, earlierBase) =>
+      cleanMerge: (approved, head, base, earlierBase, carryPaths) =>
         cleanMergeRefusal(
           realRunner,
           FACTORY.repo,
@@ -366,6 +372,7 @@ function main(args: string[], env: NodeJS.ProcessEnv) {
           base,
           earlierBase,
           scratch,
+          carryPaths,
         ),
     },
     head,
