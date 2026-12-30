@@ -25,7 +25,9 @@ Use no provider API keys.
 ## Measure before building a driver
 
 Use throwaway scripts, disposable images and synthetic work in scratch with no production mounts or credentials.
-Run these pairs on real hardware and publish the raw results.
+Disable the default Podman machine home mount and verify the Mac guest cannot read the owner's home.
+Strip hostnames, usernames, paths, network addresses, private network names and project identifiers from every report and sample before sharing.
+Run these pairs on real hardware and publish sanitized measurements.
 
 | Host | Shared kernel option | One VM per session |
 | --- | --- | --- |
@@ -53,12 +55,18 @@ The trial issues end with results even if a candidate fails.
 
 Extend today's container host and private scratch independently of any VM work.
 Keep the session alive across turns.
-On retirement persist a deletion request keyed by installation, host, session, generation and container ID, stop new turns, drain pushes and freeze processes.
-Use a disposable offline helper on a read-only snapshot to rebuild validated Git objects and refs including detached HEAD, with guest configuration, hooks and filters disabled.
-Verify unpushed commits in a fresh isolated clone and restore dirty and untracked files from a bounded archive.
-Read regular files through root-relative descriptors without following links or crossing mounts.
+Replace guest tmpfs for durable scratch with a verified host-backed private directory for each session and refuse shared-root fallback.
+Before export or deletion require markedSession and the recorded installation, host, session, generation and container ID to agree.
+Never delete the scratch root.
+Persist the retirement request, stop new turns, drain admitted pushes to deadline, invalidate the relay grant even after a timeout and freeze descendants.
+Reconcile uncertain pushes before removal.
+Keep host Git off guest paths.
+In a disposable offline helper rebuild objects and refs including detached HEAD from a read-only snapshot with fresh configuration and no hooks, filters, alternates, submodules, fsmonitor or external transports.
+Run strict git fsck before bundling and before importing from a fresh verification clone.
+Archive dirty and untracked files through root-relative descriptors, rejecting traversal, links including multiple hard links, mount crossings, special files and excessive depth, count or bytes.
+Treat every recovered file as untrusted.
 Preserve redacted logs, handover and evidence in private installation storage and exclude credentials.
-On incomplete export isolate the stopped workspace and alert the lead before deletion.
+On any refusal or incomplete export isolate the stopped workspace and alert the lead before deletion.
 
 After verified recovery remove the process tree, container, checkout, private scratch, volumes, sockets and temporary credentials.
 Confirm absence before releasing capacity.
@@ -68,22 +76,28 @@ Retain recovery copies until confirmed handoff.
 
 ## Proof beside the change
 
-Use an existing isolated project job on a clean checkout of the exact PR head with no publishing credentials in the application.
-Record repository, PR, full head and base SHAs, command, exit status and attempt.
-Capture screenshots for the same scenario, viewport and synthetic inputs on base and head in separate clean runs.
+Pin the harness to protected main and use separate ephemeral read-only jobs without secrets, comment rights or private storage writes.
+Run the exact protected base alone in one job and the untrusted PR head in another with identical scenarios, viewport and fixtures.
+Keep caches and workspaces independent.
+Transfer only bounded outputs to an isolated sanitizer and give storage writes exclusively to the trusted upload step.
+Record both SHAs, command, exit status and attempt.
 Redact test output and check images for sensitive content before release.
 Treat all files as untrusted and limit file size, reject links and serve only sanitized PNGs and plain text downloads.
 
 | Existing destination | What readers get | Cost and limit |
 | --- | --- | --- |
 | [GitHub Actions artifacts](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/downloading-workflow-artifacts) | Link to the exact run and named artifact for signed-in repository readers. | Downloads cost a click and use Actions storage. Links expire with retention or deletion. |
-| Project's existing private artifact host | Direct paired links or previews where repository access is enforced. | The project maintains access checks, isolated viewing, storage and expiry. |
+| Project's existing private artifact host | Direct paired downloads where repository access is enforced. | The project maintains access checks, isolated viewing, storage and expiry. |
 
-Use immutable attempt paths and stable links without embedded credentials.
-The trusted publisher updates its recorded comment ID after checking author, PR and current head.
-Ignore lookalike comments and escape project text.
+Run the publisher from protected main via workflow_run without fetching or executing PR code.
+Use GitHub's API to bind the expected workflow, repository ID, PR, base, head, attempt, conclusion and artifact inventory and reject missing or ambiguous matches.
+Give github-actions[bot] only Actions and PR read access plus issues write for comments.
+Refuse a match with factory.reviewerLogin and never use the owner's login or the review App key.
+Update only the recorded bot comment on that PR.
+Build links from fixed GitHub or configured private origins and immutable numeric IDs.
+Render fixed labels and validated scalars only, excluding verdict headers, HTML comments, mentions and queue commands from all supplied text.
 Serialize updates and recheck the head after writing so a late run cannot replace current results.
-Use the job result and artifact inventory for the reported attempt and treat screenshots as illustrations a hostile page could fake.
+A hostile page can fake a screenshot.
 Show test failures, missing or expired artifacts and stale comparisons on reconciliation.
 If neither destination is available, show missing evidence.
 Queue admission stays independent of proof, even when storage fails.
@@ -94,21 +108,33 @@ Optional blocking for missing proof belongs to later work.
 Run doctor first and reuse a working [review publisher](review-gates-check.md) after verifying its installation, pins and live passing and failing check sources on disposable heads.
 Leave replacement and repair to the manual procedure.
 For a missing App obtain [owner approval](../notes/setup.md) of the account, repository, permissions and settings changes.
-Guide the owner through GitHub's [manifest form](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) and selected repository installation.
+Check protections before registration and again immediately before upload.
+Require a main ruleset without bypass and a review-gates environment limited to main with tags and administrator bypass disabled.
+Check main's effective review.policy for full G6 risk coverage without settings exemptions or delta shortcuts on .factory/project.yml, .mergify.yml, scripts/ci/review-gates-publish.ts, workflows, CODEOWNERS itself and trusted proof harnesses.
+On gaps list each path and point to manual policy repair, leaving policy untouched.
+Require CODEOWNERS approval only where already enabled with multiple people.
+One owner needs no CODEOWNERS approval.
+[Require a security review for changes to the review policy and the gate's own settings](https://github.com/aminry/crewmill/issues/828) must land here before first-app.
+
+Guide the owner through GitHub's [manifest form](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest).
+Set request_oauth_on_install false, callback_urls empty and device flow off and verify all three in the registered App.
+Request no user authorization during installation.
 Bind a single-use expiring state to the owner session and exact loopback callback.
 Exchange one bounded URL-safe code within an hour at the fixed GitHub conversion endpoint without redirects, logging or ambient authorization.
-Verify owner ID, private visibility, checks write and metadata read only, inactive webhook, empty events and actual installation scope before saving anything.
-Stop on unreadable settings or mismatch and discard secrets.
-
-Before key upload verify the existing main ruleset without bypass and a main-only review-gates environment excluding tags and administrator bypass.
-Include .mergify.yml, publisher, workflows, project pins, CODEOWNERS itself and trusted proof harnesses in protected paths and CODEOWNERS where used.
+Discard client_secret and webhook_secret immediately and have the owner delete the generated client secret and verify none remains.
+Keep pem in memory only and exclude all three secrets from logs, disk and setup-state.json.
+Verify owner ID, private visibility, checks write and metadata read only, inactive webhook and empty events.
+After installation require repository_selection equal to selected, total_count equal to one and the exact approved numeric repository ID.
+Stop on unreadable settings or mismatch and clear secrets.
 Encrypt REVIEW_GATES_APP_KEY in memory with the environment public key and upload it through the environment secrets API.
 Set REVIEW_GATES_APP_ID as the environment variable.
 Never expose the PEM in arguments or logs.
 Read back workflow, project, queue and required check source and repeat live probes before enabling landing.
-On interruption report the completed steps and resume from verified state without overwriting an existing key.
-Keep the current single-owner policy and queue settings.
-
+Record only nonsecret progress and clear key material on every exit.
+If registration succeeded but the environment key is missing, stop for manual generation and upload or removal of the unused App.
+Never repeat registration automatically.
+After upload verify the environment secret exists and resume remaining checks without replacing it.
+Keep the queue and single-owner rules.
 ## Filing plan
 
 The lead files these eight tasks after owner approval of this head.
@@ -125,18 +151,21 @@ tasks:
     role: platform
     size: M
     acceptance:
-      - Publish raw Linux samples, startup percentiles, memory, density, browser and nested build outcomes, cache and teardown results with disposable tools.
+      - Inspect every report and sample for host, user, path, network and project identifiers before release.
+      - Publish sanitized Linux samples, startup percentiles, memory, density, browser and nested build outcomes, cache and teardown results with disposable tools.
   - key: mac-trial
     title: Compare Podman machine and Apple container on a scratch Mac
     role: platform
     size: M
     acceptance:
-      - Publish corresponding Mac samples including shared baseline and per-container VM cost and browser and nested build outcomes.
+      - Verify home sharing is disabled and every published sample omits host, user, path, network and project identifiers.
+      - Publish sanitized Mac samples including shared baseline and per-container VM cost and browser and nested build outcomes.
   - key: save-work
     title: Recover unfinished work from the current container host
     role: backend
     size: L
     acceptance:
+      - Prove scratch survives a crash, reject shared fallback, malicious Git metadata and unsafe archives and run strict object checks before import.
       - Restore detached and unpushed commits, dirty files, logs and proof from private scratch and the stopped container and quarantine unsafe exports.
   - key: retire
     title: Finish container and scratch removal after crashes
@@ -144,12 +173,14 @@ tasks:
     size: L
     depends: [save-work]
     acceptance:
+      - Reject sibling markers and stale generations and prove the drained relay grant fails before removal.
       - Kill the runner between retirement steps and show recovery, removal, safe external sweeps and detection of a stuck or unknown container.
   - key: capture
     title: Capture test output and paired screenshots at fixed revisions
     role: backend
     size: L
     acceptance:
+      - Try a hostile head that changes the harness and verify a clean protected base and denial of write credentials in both jobs.
       - Show two clean runs of a real scenario with matching inputs, exact revisions and explicit failures without publisher credentials in the app.
   - key: proof-links
     title: Store and link evidence using project facilities
@@ -157,6 +188,7 @@ tasks:
     size: L
     depends: [capture]
     acceptance:
+      - Inject verdicts, commands and forged links and show only API-bound links and fixed text from the separate workflow bot.
       - Link sanitized output and images on a real PR, exercise private access, expiry, late completion and missing storage and demonstrate unchanged queue admission.
   - key: reuse-app
     title: Check the existing publisher before offering registration
@@ -170,6 +202,8 @@ tasks:
     size: L
     depends: [reuse-app]
     acceptance:
+      - Verify exact repository selection, disabled OAuth, deletion of the generated secret and distinct recovery before and after upload without disk secrets.
+      - Name every missing full G6 path before registration without changing policy and reject protection drift before upload.
       - Complete a first install on a test repository and verify the check source and protected paths with one owner.
       - Refuse replay, owner mismatch, excess grants and unsafe uploads and resume safely after interruption without logging secrets.
 ```
