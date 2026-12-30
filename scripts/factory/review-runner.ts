@@ -83,6 +83,7 @@ import {
   REVIEW_LABEL,
   REVIEW_LOCK_WAIT,
   REVIEW_VERDICT_GRACE,
+  readAllReviews,
   reviewRequestMarkers,
   reviewTarget,
   reviewsEnabled,
@@ -954,8 +955,21 @@ function resumeReviewer(
         queueLock,
       ),
   );
-  if (outcome === 'failed') return;
-  if (outcome !== 'exhausted') return 'keep';
+  // A receipt only proves we claimed delivery. If the same error stays
+  // visible, let normal settlement free the slot even after a job crash.
+  if (outcome === 'resumed' || outcome === 'changed') return 'keep';
+  if (outcome !== 'exhausted') return;
+  const replaced = (row: ReviewRequest) =>
+    row.providerReplacement &&
+    row.repo === review.repo &&
+    row.number === review.number &&
+    row.head === review.head &&
+    row.reviewer === review.reviewer;
+  const spent =
+    review.providerReplacement ||
+    readAllReviews(deps.paths, {
+      pulls: { repo: review.repo, from: review.number },
+    }).some(replaced);
   // Archive the old session under its own row. A new request retains
   // the same grant and scope without spending a second review round.
   return withReviews(
@@ -966,7 +980,17 @@ function resumeReviewer(
       const now = deps.now().toISOString();
       current.status = 'failed';
       current.finishedAt = now;
+      if (spent || queue.some(replaced)) {
+        save();
+        Object.assign(review, current);
+        deps.out(
+          `REVIEW: ${reviewTarget(review)} ${review.reviewer} exhausted its replacement session after two resumes`,
+        );
+        return 'spent';
+      }
       queue.push({
+        providerReplacement: true,
+
         repo: current.repo,
         number: current.number,
         head: current.head,
@@ -1270,6 +1294,7 @@ export function tickReviews(deps: Deps) {
                   queueLock,
                 );
                 if (result === 'keep') return;
+                if (result === 'spent') retire = true;
                 if (result === 'replaced') {
                   // The replacement owns the request. Skip the usual lost-review notice.
                   wasFailed.add(review.id);

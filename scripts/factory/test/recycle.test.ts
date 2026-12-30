@@ -6134,6 +6134,8 @@ describe('the capacity router (issue 3403)', () => {
         try {
           const base = runtimeFor(t.deps.run, { root: t.paths.root });
           const updatedAt = '2026-12-01T20:29:10Z';
+          const clock = t.deps.now;
+          t.deps.now = () => new Date(updatedAt);
           const agents = [
             { id: OLD, role: 'backend-a' },
             { id: LEAD, role: 'lead' },
@@ -6154,6 +6156,8 @@ describe('the capacity router (issue 3403)', () => {
             );
           const sent: string[] = [];
           const incidents: string[] = [];
+          const desk = agents.find((one) => one.id === LEAD)!;
+          const notices: string[] = [];
           let task = 'task';
           let pending = false;
           let moved = true;
@@ -6165,13 +6169,18 @@ describe('the capacity router (issue 3403)', () => {
               raw: '',
               messages: [
                 {
-                  id: task,
+                  id: id === LEAD ? 'desk-task' : task,
                   text: 'continue work',
                   type:
                     id === LEAD && !pending
                       ? 'assistant_message'
                       : 'user_message',
                 },
+                ...notices.map((text, index) => ({
+                  id: 'notice-' + index,
+                  text,
+                  type: 'user_message' as const,
+                })),
               ],
             }),
             inspect: (id) => ({
@@ -6190,6 +6199,9 @@ describe('the capacity router (issue 3403)', () => {
             }),
             resume: (id, prompt) => {
               expect(prompt).toContain('provider process exit');
+              expect(
+                existsSync(join(t.paths.root, 'provider-exits.json.lock')),
+              ).toBe(false);
               sent.push(id);
               return { delivered: true };
             },
@@ -6205,6 +6217,9 @@ describe('the capacity router (issue 3403)', () => {
           pending = true;
           recycle(t.deps, current(t.paths));
           expect(sent, t.out.join('\n')).toEqual([OLD, LEAD]);
+          expect(incidents).toEqual([]);
+          desk.status = 'running';
+          t.deps.now = clock;
           recycle(t.deps, current(t.paths));
           recycle(t.deps, current(t.paths));
           expect(sent).toHaveLength(2);
@@ -6231,9 +6246,47 @@ describe('the capacity router (issue 3403)', () => {
           expect(
             incidents.filter((line) => line.includes('after two resumes')),
           ).toHaveLength(1);
-          task = 'new assignment';
           loseBuilder(3);
+          expect(
+            incidents.filter((line) => line.includes('after two resumes')),
+          ).toHaveLength(1);
+          task = 'new assignment';
+          loseBuilder(4);
           expect(sent).toEqual([OLD, LEAD, OLD, OLD]);
+
+          desk.status = 'error';
+          for (const second of [5, 6, 7, 8]) {
+            writeFileSync(
+              join(dir, LEAD + '.json'),
+              JSON.stringify({
+                lastError: 'process exited with code 143',
+                attentionTimestamp: new Date(
+                  Date.parse(updatedAt) + second * 1000,
+                ).toISOString(),
+              }),
+            );
+            notices.push(
+              'INCIDENT: provider processes exited in the same minute for lead, builder ' +
+                second,
+            );
+            notices.push(
+              'ACTION: g6 (12345678) lost its provider process again after two resumes. Check the provider and open assignment.',
+            );
+            recycle(t.deps, current(t.paths));
+          }
+          expect(sent.filter((id) => id === LEAD)).toHaveLength(2);
+          expect(
+            incidents
+              .slice(1)
+              .filter((line) => line.includes(LEAD.slice(0, 8))),
+          ).toEqual([]);
+          expect(
+            t.out.filter(
+              (line) =>
+                line.includes(LEAD.slice(0, 8)) &&
+                line.includes('after two resumes'),
+            ),
+          ).toHaveLength(1);
         } finally {
           vi.unstubAllEnvs();
         }

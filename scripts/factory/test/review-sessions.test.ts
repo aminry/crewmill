@@ -1,3 +1,4 @@
+import { reportExits } from '../provider-exit.ts';
 import { HANDOVER_DIR } from '../seat-state.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -1720,13 +1721,13 @@ test('a post the runner refuses for naming a project says to reword, and the sam
   expect(f.comments).toHaveLength(1);
 });
 
-test.each(['retry', 'verdict'])(
+test.each(['retry', 'verdict', 'undelivered', 'stuck', 'corrupt'])(
   'a SIGTERM resumes the same review and respects the %s outcome',
   (outcome) => {
     const f = fixture();
     expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
     f.tick();
-    const agent = f.agents[0]!;
+    let agent = f.agents[0]!;
     const home = join(f.paths.root, 'paseo');
     const dir = join(home, 'agents', 'project');
     mkdirSync(dir, { recursive: true });
@@ -1756,6 +1757,10 @@ test.each(['retry', 'verdict'])(
     const runtime = {
       ...base,
       resume: (id: string, prompt: string) => {
+        expect(existsSync(join(f.paths.root, 'provider-exits.json.lock'))).toBe(
+          false,
+        );
+        if (outcome === 'undelivered') return { delivered: false };
         const result = base.resume(id, prompt);
         if (result.delivered) expect(runTurn().status).toBe(0);
         return result;
@@ -1770,7 +1775,11 @@ test.each(['retry', 'verdict'])(
       logs: (id: string) => ({ sessionId: id, raw: '', messages: [] }),
     };
     const pass = () => f.tick({}, 'on', { runtime });
-    const fail = (lastError: string, stoppedByUser = false) => {
+    const fail = (
+      lastError: string,
+      stoppedByUser = false,
+      fields: Record<string, string> = {},
+    ) => {
       agent.status = 'error';
       Object.assign(agent, { updatedAt, provider: 'claude/test' });
       writeFileSync(
@@ -1778,6 +1787,7 @@ test.each(['retry', 'verdict'])(
         JSON.stringify({
           lastError,
           stoppedByUser,
+          ...fields,
           attentionTimestamp: f.now().toISOString(),
         }),
       );
@@ -1802,8 +1812,36 @@ test.each(['retry', 'verdict'])(
     wrongFolder = false;
     fail(error, true);
     expect(f.sends).toHaveLength(0);
+    fail(error, false, { stopReason: 'operator' });
+    expect(f.sends).toHaveLength(0);
+    fail(error, false, {
+      lastUserMessageAt: new Date(f.now().getTime() + 1000).toISOString(),
+    });
+    expect(f.sends).toHaveLength(0);
+    if (outcome === 'corrupt') {
+      const receipts = join(f.paths.root, 'provider-exits.json');
+      const invalid = JSON.stringify({ sessions: [], incidents: {} });
+      writeFileSync(receipts, invalid);
+      fail(error);
+      expect(f.sends).toHaveLength(0);
+      expect(readFileSync(receipts, 'utf8')).toBe(invalid);
+      expect(readReviews(f.paths)[0]?.settledAt).toBeDefined();
+      return;
+    }
     fail(error);
-    pass();
+    if (outcome === 'undelivered' || outcome === 'stuck') {
+      f.advance(20);
+      pass();
+      expect(readReviews(f.paths)[0]?.settledAt).toBeDefined();
+      f.advance(10);
+      pass();
+      expect(statuses(f.paths)).toEqual([[42, 'failed']]);
+      expect(f.archived).toContain(agent.id);
+      expect(f.sends.filter((one) => one[1] === agent.id)).toHaveLength(
+        outcome === 'stuck' ? 1 : 0,
+      );
+      return;
+    }
     expect(f.sends.map((one) => one[1])).toEqual([agent.id]);
     expect(readFileSync(checkpoint, 'utf8')).toBe('started continued');
     expect(f.warnings.join(' ')).toContain('process exited with code 143');
@@ -1817,6 +1855,8 @@ test.each(['retry', 'verdict'])(
       expect(readReviews(f.paths)[0]?.verdict).toBeDefined();
       return;
     }
+    pass();
+    expect(f.sends).toHaveLength(1);
     f.advance(1);
     fail(error);
     expect(f.sends.map((one) => one[1])).toEqual([agent.id, agent.id]);
@@ -1830,6 +1870,44 @@ test.each(['retry', 'verdict'])(
       'active',
     ]);
     expect(readReviews(f.paths)[1]?.agent).not.toBe(agent.id);
+    const lead = 'a0000000-0000-4000-8000-111111111111';
+    const notices: string[] = [];
+    const report = () =>
+      reportExits(
+        f.paths,
+        {
+          ...runtime,
+          send: (id, line) => {
+            expect(
+              existsSync(join(f.paths.root, 'provider-exits.json.lock')),
+            ).toBe(false);
+            expect(id).toBe(lead);
+            notices.push(line);
+            return { delivered: true };
+          },
+        },
+        lead,
+        f.now(),
+        () => {},
+      );
+    report();
+    report();
+    expect(
+      notices.filter((line) => line.includes('after two resumes')),
+    ).toHaveLength(1);
+    agent = f.agents.find((one) => one.id === readReviews(f.paths)[1]?.agent)!;
+    for (let i = 0; i < 3; i++) {
+      f.advance(1);
+      fail(error);
+    }
+    pass();
+    expect(f.sends.filter((one) => one[1] === agent.id)).toHaveLength(2);
+    expect(f.launches).toHaveLength(2);
+    expect(readReviews(f.paths).map((one) => one.status)).toEqual([
+      'failed',
+      'failed',
+    ]);
+    expect(f.archived).toContain(agent.id);
   },
 );
 

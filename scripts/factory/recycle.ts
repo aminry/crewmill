@@ -8241,7 +8241,15 @@ function resumeInterrupted(
       }
     }
     try {
-      reportExits(deps.paths, runtime, roster.lead, now, deps.out);
+      // Sending even an incident wakes a stopped lead and bypasses the cap.
+      const lead = listed.find((one) => one.id === roster.lead);
+      reportExits(
+        deps.paths,
+        runtime,
+        lead && !providerExit(lead) ? roster.lead : undefined,
+        now,
+        deps.out,
+      );
     } catch {
       deps.out('DOUBT: could not report provider exits');
     }

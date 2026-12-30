@@ -200,6 +200,7 @@ export function sessionDiagnosis(
 ) {
   const { runtime, paths } = deps;
   const lost = session.status === 'error' && boot === 'provider-exit';
+  if (boot === 'provider-exit' && !lost) return;
   if (!lost && session.status !== 'closed' && session.status !== 'running')
     return;
   const updated = Date.parse(session.updatedAt ?? '');
