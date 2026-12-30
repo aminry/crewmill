@@ -32,7 +32,10 @@ export function metadataProblem(metadata: string) {
       return 'linked worktree or unfinished git operation';
 }
 
-export function checkoutChanges(git: (...args: string[]) => string) {
+export function checkoutChanges(
+  git: (...args: string[]) => string,
+  review = false,
+) {
   if (
     git('for-each-ref', 'refs/stash', 'refs/replace') ||
     git('worktree', 'list', '--porcelain', '-z').split('worktree ').length !==
@@ -44,8 +47,9 @@ export function checkoutChanges(git: (...args: string[]) => string) {
       'status',
       '--porcelain=v1',
       '-z',
-      '--untracked-files=all',
-      '--ignored',
+      ...(review
+        ? ['--untracked-files=no']
+        : ['--untracked-files=all', '--ignored']),
       '--ignore-submodules=none',
     )
   )

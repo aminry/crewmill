@@ -26,7 +26,7 @@ export function merge(into: Size, from: Size) {
 
 export type Tree =
   | { keep: string; newest?: number; disposableDownloads?: true }
-  | { newest: number; size: Size };
+  | { newest: number; size: Size; needsCompletion?: true; loose?: true };
 
 /** Walks a folder without following links; stops at the first reason to keep it. */
 export const reviewDownloads = ['tools', '.tools', 'node_modules'];
@@ -40,7 +40,7 @@ export function walk(
   disposableNotes = false,
   until = Infinity,
   projectAge = false,
-  review: boolean | 'downloads' = false,
+  review: boolean | 'downloads' | 'dependencies' = false,
 ): Tree {
   const size = emptySize();
   let newest = 0;
@@ -52,6 +52,7 @@ export function walk(
   });
   let checkout = false;
   let loose = false;
+  let needsCompletion = false;
   const stack = [{ path: top, inside: false }];
   try {
     // The root's, so a volume mounted on the folder itself is seen too.
@@ -65,9 +66,18 @@ export function walk(
       if (found.dev !== device) return { keep: 'holds a mounted volume' };
       if (
         review &&
-        (found.isSymbolicLink() || (!found.isDirectory() && !found.isFile()))
+        !found.isDirectory() &&
+        !found.isFile() &&
+        // Never descend through a link. Git metadata must itself be readable
+        // without following one when we inspect the deferred checkouts.
+        !(
+          found.isSymbolicLink() &&
+          (review === true || review === 'dependencies') &&
+          !path.toLowerCase().split('/').includes('.git')
+        )
       )
         return refuseWork('link or special file in review');
+      if (review === true && found.isSymbolicLink()) needsCompletion = true;
       const changed = Math.max(found.mtimeMs, found.ctimeMs);
       if (!projectAge && changed >= changedSince)
         return { keep: 'changed in the last 24 h' };
@@ -77,6 +87,7 @@ export function walk(
         const entries = readdirSync(path);
         const download =
           review === 'downloads' ||
+          review === 'dependencies' ||
           (review &&
             reviewDownloads.some(
               (name) =>
@@ -84,16 +95,10 @@ export function walk(
                 path.startsWith(join(top, name) + '/'),
             ));
 
-        if (
-          review &&
-          !inside &&
-          !entries.includes('.git') &&
-          path !== top &&
-          !download
-        )
-          return refuseWork('unknown review directory');
-
+        // Older two-pass listings may discard only the original known notes.
         const tracked = inside || entries.includes('.git');
+        if (review === true && !tracked && path !== top && !download)
+          needsCompletion = true;
         for (const name of entries) {
           if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
           if (name.toLowerCase() === '.git') {
@@ -125,7 +130,7 @@ export function walk(
             !/^(?:review|notes?|verdict)(?:\.(?:md|txt|json))?$/.test(name) &&
             !deps.lstat(join(path, name)).isDirectory()
           )
-            return refuseWork('unknown review file');
+            needsCompletion = true;
           stack.push({ path: join(path, name), inside: tracked });
         }
       } else {
@@ -176,7 +181,12 @@ export function walk(
     return refuseWork('review file linked outside its folder');
   if (checkout && loose && !disposableNotes)
     return { keep: 'files outside a checkout' };
-  return { newest, size, ...(checkout && loose ? { loose: true } : {}) };
+  return {
+    newest,
+    size,
+    ...(needsCompletion ? { needsCompletion: true as const } : {}),
+    ...(checkout && loose ? { loose: true } : {}),
+  };
 }
 
 /** Whether `text` names the folder, not a longer name that starts like it. */

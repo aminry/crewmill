@@ -2949,8 +2949,9 @@ A clean two-parent merge also qualifies when Git reproduces its exact tree and b
 It keeps the folder on uncertain evidence.
 The review job checks a finished review's own folder immediately after its verdict, archive and cost are recorded.
 It rechecks idle processes, folder ownership and contents, and requires upstream confirmation of every checkout tip including reflog entries.
-The verdict, review notes and downloaded tools may go with a clean clone.
-If the proof fails the job logs why and can remove only idle download directories directly under the review, keeping every checkout and unrecognized file.
+Loose files, folders, links and untracked checkout files are scratch once the review has a posted verdict, archived session and recorded cost.
+The sweep removes links without following them.
+If checkout proof fails, the job can still prune idle downloads directly under the review and ignored node_modules inside a checkout when neither HEAD nor the index tracks them.
 The armed hourly scratch sweep retries up to 64 finished reviews separately from its daily listing, without the quiet day or listing delay.
 At 300 arrivals per day this leaves room to inspect up to 1,236 older folders in 24 hourly passes.
 The disk warning reports review folders and measured bytes when they exceed a tenth of available space.
@@ -3068,7 +3069,8 @@ Review clone removal requires version 3.
 The runner reads a review clone through a private Git directory that excludes the checkout's configuration and hooks.
 The installation checks each reported commit against GitHub, including local tracking refs, and requires an archived review with a verdict or ordinary completion.
 An agent-lost review stays.
-The runner repeats the clean check and compares the clone identity, HEAD and commit list at removal.
+A folder with unfamiliar artifacts or untracked checkout files needs a finished record with cost on that runner, even on the second daily listing.
+The runner repeats the tracked-file check and compares the completion requirement, clone identity, HEAD and commit list at removal.
 During a rolling upgrade, a version mismatch keeps the worktree for a later pass.
 Dirty work stays on the runner until committed or discarded.
 If removal succeeded but its reply was lost, two matching listings of the missing folder let the runtime settle the workspace and its archived sessions.

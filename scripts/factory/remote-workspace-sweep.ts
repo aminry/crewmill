@@ -109,6 +109,7 @@ export function remoteCandidates(
           reserved: undefined,
           newest: undefined,
           notes: undefined,
+          needsCompletion: undefined,
           clones: undefined,
           keep: undefined,
         })),
@@ -141,6 +142,8 @@ export function remoteCandidates(
             state: ReturnType<typeof owners>,
             ready = eligibility(),
           ) => {
+            if (item.needsCompletion && ready !== 'finished')
+              return 'review completion record unavailable';
             if (!ready) return 'review archive or verdict unavailable';
             if (item.reserved) return state.reservation(folder, item.newest);
           };
@@ -174,6 +177,7 @@ export function remoteCandidates(
               host.remove({
                 path,
                 newest: item.newest,
+                ...(item.needsCompletion ? { needsCompletion: true } : {}),
                 ...(item.notes ? { notes: true } : {}),
                 ...(item.clones ? { clones: item.clones } : {}),
                 ...(item.reserved ? { reserved: true } : {}),
