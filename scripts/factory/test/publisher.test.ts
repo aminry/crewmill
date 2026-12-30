@@ -571,6 +571,9 @@ function fresh(onRead?: (path: string) => void) {
     }
     return { code: 0, stdout: JSON.stringify(read()), stderr: '' };
   };
+  // Resume from poll as the real network and child-process replies can.
+  // An already settled mock can give even a single immediate a fresh poll.
+  const poll = () => readFile(import.meta.filename);
   const flow = {
     uploadKey: async (args: string[], key: Buffer, signal?: AbortSignal) => {
       writes.push(args);
@@ -580,6 +583,7 @@ function fresh(onRead?: (path: string) => void) {
         cancel.abort();
         expect(signal?.aborted).toBe(true);
       }
+      await poll();
       return uploaded;
     },
     register: async () => 'temporary-code',
@@ -593,6 +597,7 @@ function fresh(onRead?: (path: string) => void) {
         if (method === 'DELETE' && token === 'temporary-token')
           revoked.push(path);
         state.afterInstall();
+        await poll();
         return null;
       }
       if (path.startsWith('installation/repositories?')) return selected;
@@ -881,6 +886,7 @@ import { ownerTerminal, publisherCheckpoint } from '../commands/doctor.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { request } from 'node:http';
 import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { standIn } from '../../testing/stand-in.ts';
 import { join } from 'node:path';
