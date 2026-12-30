@@ -1270,7 +1270,12 @@ Its `refused carries` line names each open pull request whose approval of an ear
 The GitHub collector reads the gate's carry check with the Review gates check and keeps its decision as the pull request's `review_carry` field: `{ head, g5?, g6? }`, each `{ from, carried: true }` or `{ from, carried: false, code, file? }`.
 Every head it first appears on, and every change of it on a head, is one `set` event in `events.jsonl`, so a report counts carried and refused heads from the log: `grep '"review_carry":{' events.jsonl`, one distinct `head` per pull request and head.
 A failed read keeps the head's known decision rather than logging it gone and back; a new head without a decision sets the field to null.
-The field differs from `reviewCarry`, which only a passing Review gates check gives and which the factory trusts to skip a review.
+The field differs from `reviewCarry`, which only a passing Review gates check gives.
+For a failing Review gates check, the request can skip one reviewer when the same App publishes a newer neutral `carryName` decision for that PR and head.
+Publish the decision after Review gates, including on a rerun, since a lower check ID or earlier completion makes the decision stale.
+Without a separate check the judge can put the [versioned carry line](../../docs/guides/project-file.md#reusing-an-approval) alone in the check's `output.text`, as the factory does.
+The request ignores failure summaries and asks again on missing or conflicting evidence.
+The merge job judges approvals independently.
 
 The desk is eligible for one restart per UTC day after at least 30 minutes idle.
 The recycle job leaves it in place during an active turn, an open ask the desk is handling, or a landing or deploy.

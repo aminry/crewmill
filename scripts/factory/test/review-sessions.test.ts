@@ -136,11 +136,22 @@ import {
 import { run as runTask } from '../task-main.ts';
 
 /** Whether this desk's project is the one whose repository the factory's is. */
-const homeDesk = vi.hoisted(() => ({ on: false }));
+const homeDesk = vi.hoisted(() => ({ on: false, inlineCarry: false }));
 vi.mock('../project.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../project.ts')>();
   return {
     ...actual,
+    PRODUCT: {
+      ...actual.PRODUCT,
+      reviewGates: {
+        ...actual.PRODUCT.reviewGates,
+        get carryName() {
+          return homeDesk.inlineCarry
+            ? undefined
+            : actual.PRODUCT.reviewGates.carryName;
+        },
+      },
+    },
     sharedRepository: () => homeDesk.on || actual.sharedRepository(),
     USAGE_POLICY: {
       ...actual.USAGE_POLICY,
@@ -155,6 +166,7 @@ vi.mock('../project.ts', async (importOriginal) => {
 afterEach(() => {
   vi.restoreAllMocks();
   homeDesk.on = false;
+  homeDesk.inlineCarry = false;
 });
 
 const HEAD = 'a'.repeat(40);
@@ -256,6 +268,7 @@ function fixture() {
         }[]
       | undefined,
     summary: '',
+    carryText: '',
     gateConclusion: 'success',
     broken: new Set<number>(),
     pendingAgent: '',
@@ -424,7 +437,7 @@ function fixture() {
             status: 'completed',
             conclusion: controls.gateConclusion,
             app: { id: PRODUCT.reviewGates.appId },
-            output: { summary: controls.summary },
+            output: { summary: controls.summary, text: controls.carryText },
           })),
         });
       const compared = /\/compare\/([0-9a-f]{40}\.\.\.[0-9a-f]{40})$/.exec(
@@ -2306,6 +2319,20 @@ test('an unguarded change asks G5 alone, and asking G6 asks G5 with it', () => {
   ]);
 });
 
+test('the judge carries G5 while the request queues only G6', () => {
+  homeDesk.inlineCarry = true;
+  const f = fixture();
+  f.labels.push('needs-g6');
+  f.controls.gateConclusion = 'failure';
+  f.controls.carryText = `review-carry-v1 42 ${HEAD} ${NEXT} -`;
+  f.controls.summary = `- G6 carried from ${NEXT}`;
+  expect(f.request([PRODUCT_REPO + '#42', '--head', HEAD])).toBe(0);
+  expect(queued(f).map((row) => row.reviewer)).toEqual(['g6']);
+  expect(f.printed).toContain(
+    `G5 approval is carried to ${HEAD} from ${NEXT}; not asked`,
+  );
+});
+
 test('a failure with an earlier G5 approval and G6 outstanding asks both gates', () => {
   const f = fixture();
   f.labels.push('needs-g6');
@@ -2347,7 +2374,7 @@ test('the other gate is not asked again when it has answered or its approval is 
   expect(carried.request([`${PRODUCT_REPO}#42`, '--head', HEAD])).toBe(0);
   expect(queued(carried).map((row) => row.reviewer)).toEqual(['g5']);
   expect(carried.printed).toContain(
-    `G6 approval is carried to ${HEAD}; not asked`,
+    `G6 approval is carried to ${HEAD} from ${NEXT}; not asked`,
   );
   carried.controls.summary = `- G5 carried from ${NEXT}\n- G6 carried from ${NEXT}`;
   const rows = readReviews(carried.paths).length;
@@ -2401,7 +2428,9 @@ test('the refused named gate points to the plain form, which asks only the gate 
 
   expect(f.request([suggested![1]!, '--head', suggested![2]!])).toBe(0);
   expect(queued(f)).toEqual([{ reviewer: 'g6', head: HEAD, status: 'queued' }]);
-  expect(f.printed).toContain(`G5 approval is carried to ${HEAD}; not asked`);
+  expect(f.printed).toContain(
+    `G5 approval is carried to ${HEAD} from ${NEXT}; not asked`,
+  );
 });
 
 test('a head that does not carry the named gate is queued as before, and the other gate follows its own carry', () => {
@@ -2410,7 +2439,9 @@ test('a head that does not carry the named gate is queued as before, and the oth
   f.controls.summary = `- G6 carried from ${NEXT}`;
   expect(f.request([`${PRODUCT_REPO}#42`, '--as', 'g5'])).toBe(0);
   expect(queued(f)).toEqual([{ reviewer: 'g5', head: HEAD, status: 'queued' }]);
-  expect(f.printed).toContain(`G6 approval is carried to ${HEAD}; not asked`);
+  expect(f.printed).toContain(
+    `G6 approval is carried to ${HEAD} from ${NEXT}; not asked`,
+  );
 
   const g = fixture();
   g.labels.push('needs-g6');

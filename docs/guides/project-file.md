@@ -189,7 +189,11 @@ Publish the check with the configured App on the exact head with the pull reques
 On success put `review-carry-v1 <PR number> <head> <G5 source> <G6 source>` alone on the first line of the summary.
 Use full lowercase commit IDs and a single dash for a gate without a carried approval.
 Build the line from the gate decisions alone and keep all human-readable text on later lines.
-A pending or failing check carries nothing, even if one reviewer would qualify.
+Only a passing check can satisfy the merge job.
+To spare a repeated review while the other gate still owes a verdict, publish a neutral check named by `product.reviewGates.carryName` after the failing check, with the same App, PR and head.
+Use one summary line per decision, for example `- G5 carried from <full commit id>` and `- G6 not carried from <full commit id> [patch]: changed`.
+Without a separate check, put the versioned line alone in `output.text` on failure.
+A request ignores the failure summary and asks again if it cannot verify the decision.
 Only projects without a carry list can still use the short legacy product approval block while upgrading their publisher.
 The merge job still requires that check to pass, so a check that requires a new verdict keeps the pull request waiting.
 
