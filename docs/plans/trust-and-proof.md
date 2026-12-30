@@ -1,103 +1,32 @@
-# Wave 4 - Session authority and proof
+# Wave 4 - Session isolation, recovery, proof and review App setup
 
-This proposal for [wave 4](factory-roadmap.md#wave-4-trust-and-proof) starts with the damage a single turn can do.
-When a reviewer runs a patch that tries to push itself, read a sibling's files or publish a check, all three operations must fail.
-A malicious patch can still influence that reviewer's judgement.
-Keep independent gates, CI and the factory merge job.
+The owner narrowed [the roadmap](factory-roadmap.md) in [issue 412](https://github.com/aminry/crewmill/issues/412).
+Start the four tracks independently after approval.
+Keep the current review policy, single owner, merge queue and check publisher.
+No track requires a bot migration, a second human, a fresh rebuild on every base push or a new online authority for landing.
 
-## Who can act
+## What can go wrong
 
-Assume an attacker controls the checkout, tests, dependencies, issue text, tool arguments, guest processes and every byte they return.
-Protect unpublished work, other repositories, the owner's accounts, subscription, budget, merge decisions and evidence.
-Trust the installation supervisor, policy and credential services, protected default branch, host administrator, kernel and hypervisor, GitHub and the configured provider.
-A compromised installation or vendor can defeat these controls.
-A container escape exposes peers sharing its kernel.
-A stolen turn grant can spend its remaining rights, and anyone with read access can copy source through an allowed channel.
-Limit time, bytes, requests and spend, alert on denials and unusual volume, and stop and revoke a suspect placement.
-A VM with the owner's GitHub login could still change everything the owner can.
+A dependency, patch, browser page or tool reply can run code, steal a sign-in, corrupt another checkout or leave processes behind.
+A container shares a kernel and a VM still trusts its monitor and host.
+The installation, its runner and approved images remain trusted.
+Sessions still act on GitHub with the owner's login.
+Even perfect guest isolation leaves the owner's GitHub rights available through permitted operations.
+Keep the existing relay, branch policy and pre-push identity checks from #758, #762 and #770, including on recovery pushes.
+Design restricted bot identities separately later with as few Apps as possible.
 
-### Two credentials and one decision per operation
+A crash can lose the only copy of a change.
+A PR can supply misleading proof or trick a viewer into running code.
+A setup callback can target the wrong account or expose a publisher key.
+The following tests use disposable installations and selected test repositories with owner consent.
 
-Extend the [relay](../../scripts/factory/README.md#remote-hosts-hosts-in-installation-settingsjson) to local and remote turns.
-Keep the random turn token, hash-only record and host socket binding.
-Generate a different bearer at each turn start.
-Only the supervisor confirming a live assignment over a private runner channel may extend its server-side lease, for up to ten minutes from each confirmation.
-The bearer stays fixed within the turn, so ten minutes bounds disconnected use and the turn deadline bounds a compromised live turn.
-Invalidate on exit, cancellation, reassignment, drain for cutover or policy change.
-Reject expired grants, operation IDs reused with different inputs, cross-host requests and stale generations before dispatch.
-Serialize mutations by target, record an operation ID before sending and reconcile unknown outcomes against GitHub before any retry.
-
-Use a separate private worker GitHub App installed on selected repositories.
-A trusted signer mints a fresh [installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) per session and permission subset for one repository ID, records expiry and revokes it at retirement.
-GitHub's hour-long credential scopes repositories and permissions.
-The relay enforces branch and task scope, keeping that credential in the installation's transport process.
-Never place it in a checkout, remote URL, guest, command line, cache or log.
-Run Git with a private credential helper, clean configuration and fixed upstream, and API calls with fixed origins and redirects disabled.
-Fail closed on unknown installation, widened grant, refresh failure or missing rights.
-Only the review publisher may write checks among factory Apps.
-
-| Caller | Maximum worker rights beyond metadata read | Relay decision |
-| --- | --- | --- |
-| Reviewer | Contents, issues, pull requests, actions and checks read | Fetch assigned change and checks, submit one role's verdict through the trusted recorder. |
-| Builder | Same reads plus contents, issues and pull requests write | Claim assigned work, update its draft, comment, request review and mark ready after fresh gates and CI. |
-| Lead | Reads and explicitly delegated issue writes | Route work and decisions through typed commands, reserve approvals and configuration for authenticated owner actions. |
-| Installation jobs | Separate identities per job | Keep merge, release, emergency revert, settings and check publication off all turn sockets. |
-
-Start from relay/policy.ts and intersect each parsed form with live project, role, claim, issue, PR and head.
-Resolve every REST target, GraphQL node, alias and nested command server-side, refusing unrecognized forms and cross-repository reads.
-Use fixed templates for writes and neutralize bot commands in free text, including edited bodies.
-Keep server-owned routing markers and reserved labels out of caller control.
-Check out trusted command code separately and treat uploaded files only as bounded data.
-Replace owner-login comparisons for PR ownership, requests and verdicts with verified App IDs plus a trusted role/session receipt bound to repository, PR, head, gate and payload digest.
-A shared bot login alone proves no role.
-Give the trusted recorder its own private App and signing service.
-Deny worker creation of reserved verdict syntax and all edits and deletions of recorder comments across REST, GraphQL and CLI aliases.
-Bind edits to a recorded worker-owned comment ID and current claim.
-Serialize the recorder's append-only stream per repository ID, PR, head and control.
-Sign each action including its decision, unique increasing sequence, predecessor digest, key ID and GitHub comment ID after posting a pending marker.
-Expose the signature in a separate signed checkpoint covering the complete ordered stream through that sequence.
-Have the judge obtain a fresh checkpoint directly from the recorder over a fixed read-only endpoint with a one-use judge nonce, and read every comment page.
-Verify exact App identity, IDs, bytes and contiguous signed sequence through the checkpoint.
-A missing, edited, unverified, duplicate or extra verdict, stale checkpoint or unavailable recorder blocks the gate.
-Use only the highest signed sequence, so removing a withdrawal or copying an earlier approval cannot restore approval.
-Apply the same verification to fold-in land-as-is deferrals, fork-fixes issue links and product G6 approval labels.
-Require a live lead delegation or verified owner decision for the first two and the assigned G6 receipt for the last.
-Treat labels only as projections.
-The Actions judge reads pinned role keys, App IDs and a finite legacy repository/PR/head inventory from the same protected main commit as its code.
-Only exact inventoried heads use the old login rules, expiring on head change or drain.
-Scope legacy processing to the original owner login and recorded comment IDs and digests, never worker posts.
-Deny worker writes on those heads.
-
-### Installation identities
-
-Keep each job's signer off the guest network and issue one-repository tokens only for its operation, plus mandatory metadata read.
-Use separate installations of distinct Apps with these ceilings.
-
-- The recorder writes issues for comments and labels and reads pull requests to validate targets.
-- The guard reads administration, environments, contents, pull requests and checks to verify rulesets, deployment restrictions and publisher identity.
-- The dispatcher writes actions solely through a fixed review-gates workflow dispatch on protected main.
-- Contract runs reads contents and pull requests and writes commit statuses for its own context.
-- The merge job writes contents, pull requests and issues for approved landing and follow-up, reads checks, actions and statuses and requires a fresh guard result.
-- The review publisher writes checks only, while release and emergency revert each require a separate owner-approved job profile before activation.
-  Keep both disabled until their exact endpoints pass a least-rights rehearsal.
-
-Verify each job against its real endpoints with its own grant and deny every cross-job write.
-Never widen worker privileges to repair a failed job.
-Test every workflow triggered by a bot push or draft for accidental privilege escalation.
-Run proposed code with read-only job permissions on disposable runners, isolate protected environments and reject any project where untrusted jobs can reach signing keys or privileged runners.
-
-Keep pre-receive's single workspace branch or held same-repository PR branch, base and delete refusals, quarantine author and committer checks and exact upstream lease.
-Bind one permitted branch per grant, recheck the claim and previous tip under lock just before transfer and rotate on approved reassignment.
-Preserve the project Git identity checks of #758, #762 and #770 across relay, local recovery, recycle and revert.
-Identity checks prevent accidental attribution, while the relay authorizes the push.
-Reject workflow edits lacking a separately authorized trusted path.
-On ambiguous transfer read upstream before retrying.
+## Compare the four placements
 
 ### Session boundary
 
 Build on [elastic hosts](elastic-hosts.md) and the private scratch directories of #625.
 Give every builder, reviewer and lead its own private home, independent Git metadata, workspace, scratch, browser profile and process tree across turns.
-Remove shared-root fallback in enforced mode.
+Remove shared-root fallback in enforced mode and keep owner credentials outside the workspace.
 Exchange only named files through bounded, symlink-safe copies and a session socket.
 Deny host mounts, engine sockets, owner browser, SSH agent, cloud metadata, sibling networks and ambient GitHub or provider configuration.
 Apply the container host's capability drops, seccomp, user namespaces, resource limits and default-deny egress with per-provider destinations and relay access.
@@ -121,6 +50,14 @@ Treat these as planning examples.
 Use the minimum of memory, CPU, disk, provider and configured turn limits, reduce until concurrent trials pass without sustained swap or timeouts, and publish counts and hardware before enabling each pool.
 Never promote guest-written caches directly into trusted layers.
 
+Publish a reproducible trial table with OS, architecture, image digest, host RAM, CPU, raw samples and failures for all four combinations.
+Use the same locked checkout, cold and populated dependency caches, a real browser test with its sandbox enabled and a nested image build and run.
+Report delegated builds separately and mark unsupported combinations explicitly.
+Include the shared machine start and memory once on Mac and count delegated resources in capacity.
+Prefer one small VM per session if concurrent trials meet the existing pool's turn deadlines and required seat count.
+Keep the container option for trusted workloads when VM capacity falls short.
+Require owner selection before enabling a pool and roll back by draining it and restoring the previous placement setting.
+
 Follow [subscription access](elastic-hosts.md#subscription-access) including #662.
 Use existing CLI sign-ins only, with no provider API key or billing fallback.
 Keep Codex on the installation under the existing public-repository restriction.
@@ -134,15 +71,21 @@ Allow in-guest Claude sign-in only for factory-initiated turns on an owner-allow
 Bind admission to exact revisions and revoke it on input changes.
 Deny forks, outside triggers, unverified contributions, review of adversarial patches and unknown provenance even inside a VM.
 Route these to an eligible installation-side CLI with credential-free guest tools or refuse and request manual review.
-If mediation is unavailable, block that work and retire unsupported lanes before final cutover.
+If mediation is unavailable, block that placement.
 For admitted turns deliver the approved subscription token at turn start only, remove temporary copies on exit and crash recovery and verify real start and resume against account limits.
 Guest tools may steal that sign-in even in a VM.
 Stop affected turns, revoke at the provider and require fresh sign-in on suspected exposure.
 
-### Retirement and audit
+Keep placement disabled until a real subscription start, resume and crash cleanup pass for that provider on that driver.
+Do not copy a local login into a guest to make a benchmark pass.
+
+## Save before deletion
+
+Retain the same guest between turns.
+At final release, recycle or expiry, the installation owns this restartable sequence.
 
 1. Record desired deletion by installation, host, session, generation and immutable machine ID before stopping admissions.
-   Revoke the grant, drain admitted operations to deadline, resolve uncertain pushes and freeze descendants.
+   Close the session channel, drain admitted operations to deadline, resolve uncertain pushes and freeze descendants.
 2. Give a disposable unprivileged helper a read-only snapshot without network, credentials or host files.
    Never run host Git on guest paths.
    Inside the helper rebuild metadata in a fresh bare repository from bounded regular object files and validated refs, including detached HEAD.
@@ -159,97 +102,58 @@ Stop affected turns, revoke at the provider and require fresh sign-in on suspect
    Quarantine unknown ownership for inspection.
 4. Sweep unused images and bounded caches separately, expire recovered work only after confirmed handoff, and delete a remote branch only after landing, absence of other claims and a matching tip lease.
 
-Extend relay.log with a durable installation journal for every mediated request, refusal, lifecycle transition, policy edit, credential issuance, proof and privileged job action.
-Record UTC, sequence, actor, role, generation, target, policy digest, operation ID, sanitized action, before and after refs, result and duration.
-Journal intent before effects, append completion or unknown after, and reconcile gaps on restart.
-Fail closed on journal failure while preserving emergency stop and a separate alarm.
-Forward chained records to a restricted append-only sink with independently stored checkpoints.
-Alert on sink outage and buffer durably for at most five minutes or 64 MiB, then stop new admissions and effects until caught up.
-On startup compare the journal to the independent checkpoint and verify the tail before resuming.
-Freeze mutations and alert the owner on truncation, divergence or an unverifiable checkpoint.
-Never record tokens, bodies, raw arguments, environment or tool output.
-Capture tool invocations at the runner boundary and label missing telemetry.
-Arbitrary instructions inside a guest shell have no trustworthy per-command attribution.
-Expose a redacted task timeline to the lead and restrict raw records to the owner.
+Keep the deletion record until a fresh inventory confirms absence, including helper processes, network rules and volumes.
+Use installation-owned labels and recorded IDs together, and never follow a guest-provided path for deletion.
+Exercise a crash between each pair of steps and restore an unpushed commit plus a dirty file before enabling automatic retirement.
 
-### Policy and cutover
+## Evidence on the pull request
 
-Make protected main the sole policy authority for the Actions judge with empty FACTORY_HOME, merge job and dashboard.
-Retain review.policy and review.scriptReadMarkdown, gate unions, default floors, round limits and approval carry.
-Inventory operating overrides and move required restrictions into protected main before enabling the policy.
-Reject conflicting local reviewPolicy overrides at startup and config apply.
-Version the effective snapshot, validate against the installed schema and record its digest with each decision.
-Evaluate trusted base settings on complete paths including both sides of renames.
-Reject partial reads and invalidate affected pending decisions on policy changes.
-Before enabling this model remove .factory/project.yml from the settings exemption.
-Bootstrap a no-bypass main ruleset requiring independent owner code review with stale approvals dismissed for project settings, CODEOWNERS itself, workflows, judge code, visual policy, key pins and legacy inventory.
-Enforce G6 for those paths through a mandatory check using the previous protected snapshot even when a class specifies no gates.
-Block weakening changes until the authenticated owner approves that exact head.
-Route config apply changes to these fields through the same protected PR path and refuse direct writes.
-Stop landing when the protection guard detects drift.
+The installation resolves the repository ID, PR number and full head SHA directly from GitHub.
+Capture from a clean detached checkout of that commit in a disposable guest with no publisher credentials.
+Record the actual base SHA at capture and run the same scenario there in a separate guest for before and after images.
+Use project-selected commands, browser viewport, seed and fixtures.
+Record command, exit status, scenario, capture time and revision beside each artifact.
+Show failed tests and partial captures explicitly.
+These are records of what ran and what the application displayed.
+A malicious application can stage its own output.
 
-| Stage | Working state and exit test | Recovery |
-| --- | --- | --- |
-| Observe | Keep current login, replay sanitized real requests through shadow policy and reconcile audit counts. | Disable shadow evaluation. |
-| Canary | On a scratch installation exercise one complete builder and reviewer pair with the worker App and sandbox, including lost replies and resume. | Drain and revoke canary grants, restore prior routing and recover work. |
-| Expand | Opt in one project and role at a time, pin existing assignments to one mode and inventory every remaining owner credential consumer including jobs and browser sessions. | Freeze admissions, export work and restart through the prior explicit profile after owner approval. |
-| Rehearse removal | Move lead and jobs to dedicated grants, drain old heads, disable legacy launch and rehearse a full landing and recovery with owner credentials inaccessible. | Restore the sealed previous profile and assignment map with owner approval. |
-| Retire | After owner sign-off revoke legacy GitHub grants, remove shared credential paths and legacy dispatch, verify denial from every seat and complete a fresh landing. | Recover forward with replacement scoped grants and the owner-only emergency procedure. |
+Use a separate bounded artifact reader with the same path checks as recovery so capture can ship independently.
+Redact test output, review screenshots for private data before sharing and use synthetic inputs.
+Decode and re-encode images in an isolated helper with pixel limits.
+Store PNGs and plain text downloads in existing access-controlled project storage with immutable keys by repository, PR, head and attempt.
+Verify repository-reader access and deny anonymous access to private proof.
+Use a separate origin with sandbox CSP, nosniff and attachment disposition for logs.
+Keep secrets and temporary access URLs out of comments.
+If storage is unavailable or visibility cannot be verified, report missing proof.
+Expire artifacts after the project's retention period and show expired links as missing on reconciliation.
 
-Never downgrade a refused turn automatically.
-Legacy sessions with owner access can still undermine a mixed installation, so claim enforcement only after retirement.
+Publish a compact PR comment with the full head, base, test result, screenshots and paired links.
+Escape untrusted text and allow only configured storage origins.
+Update only the factory's recorded comment ID after checking its author and PR.
+Ignore unrelated comments, even those that imitate the report.
+Serialize updates per PR, reread the head before and after writing and reconcile on push, completion and retry.
+Mark previous attempts stale and never count them for another SHA.
+Base movement alone leaves the recorded comparison intact.
 
-## Proof on the pull request
-
-At draft creation record each criterion, real input, expected observation and capture method.
-Publish a stable PR comment linking an immutable index by repository ID, PR, full head and attempt.
-Each entry names the criterion, command or interaction, environment, input revision, outcome, MIME type, size, content digest and authenticated artifact link.
-Collect test output, screenshots and recordings through a bounded relay upload to private storage.
-Reject path traversal, oversized or active content and secret matches, strip metadata and require human inspection before public release.
-Treat builder output as a claim.
-Load the required criteria, journeys, seeds, assertions, masks and comparator from pinned protected main in an external controller.
-Require owner and G6 review of harness edits and apply them only after landing.
-Run the proposed application alone in a disposable sandbox without credentials or outbound access.
-Keep the driver and clean browser outside that sandbox on an isolated network with only the application reachable and no storage access.
-Repeat for the base with independent state.
-The controller measures the observations itself and asks an external signer to attest the immutable index.
-
-Serve only re-encoded PNG and MP4 after MIME and magic-byte checks on a separate origin with Content-Security-Policy: sandbox and X-Content-Type-Options: nosniff.
-Force raw logs to download and refuse HTML, SVG and script content.
-Authorize every fetch against the viewer session and repository, and put only viewer routes in comments.
-A new head requires new evidence.
-Missing, expired or mismatched required artifacts block admission and require recapture.
-
-Classify user-visible paths from trusted project policy with a reviewer escalation for missed surfaces.
-Require classification on every head, default unknowns to review and record an explicit reason for exempt changes.
-Capture base and head in separate clean environments with identical seeded data, browser, fonts, clock and viewports.
-Show paired images, overlay and changed regions per journey, including mobile and failure states.
-Retry an unstable baseline once and block persistent noise.
-Require a human on the protected visual reviewer list, distinct from the author, submitting seat and contributors, to inspect and accept the exact head, baseline and index digest.
-Authenticate with a fresh owner-enrolled passkey assertion over a single-use challenge including that tuple and decision.
-Verify the assertion, enrolled identity, independence and current role against base policy in the judge.
-Refuse unknown human attribution, missing journeys, stale decisions and unapproved masks.
-
-The read-only Actions judge challenges a fixed attestation service with a fresh nonce.
-That service checks every object digest and storage lease with private credentials and returns a signed statement binding nonce, repository, PR, head, base, index, harness and policy digests, visual decision, issuance and expiry within five minutes.
-Verify against protected main keys, require the same decision receipt and reject missing objects, expiry, clock errors or service failure.
-Lock objects against deletion through the lease and renew before expiry.
-On storage fault, deletion request, revoked acceptance or missed renewal immediately dispatch a failing recheck and freeze landing until fresh proof exists.
-
-Add a main push trigger that enumerates open and queued heads, supersedes success with pending and dispatches fresh judgement.
-Also dispatch on verdict and artifact changes and schedule reconciliation before expiry.
-Both judge and publisher independently reread current main and PR head and reject differences from the signed pair before success.
-Make strict up-to-date protection mandatory and disable autonomous queue admission based solely on a green head check.
-Require the merge job to serialize all base updates, including reverts, under one repository lock, verify the latest checkpoint and proof lease again and submit only the exact checked head.
-For queued projects require a synchronous final admission check of that pair and lease while holding the lock through confirmed landing.
-If the queue cannot enforce this, drain and disable that route before enabling proof and use guarded direct merge.
-A failed refresh, lost lock or uncertain landing freezes further submissions until reconciled.
-Keep the existing publisher as sole writer of Review gates.
-Exercise an intentional change, a regression, an unchanged screen and a stale approval on disposable PRs.
+Default to informational reporting, including missing evidence.
+A project may explicitly list required artifacts in protected main settings.
+Only then have the existing merge job check its own completed capture records for the current head and artifact availability before admission, including direct landing.
+A missing required pair or failed required test holds that PR with a retry reason.
+Repeat after a head change using existing queue admission rules.
+Use only installation records for this admission decision.
+As with other local admission rules, a session using the owner login can bypass it by asking the queue directly.
+Keep the existing queue audit and report this limitation when enabling the option.
+Removing the opt-in restores ordinary admission.
+Keep today's queue throughput and allow a single owner to run the entire flow without visual sign-off.
 
 ## Register the review App
 
-Offer reuse first and preserve the [existing publisher boundary](review-gates-check.md).
+Run the existing doctor and preserve the [existing publisher boundary](review-gates-check.md).
+If the installed publisher passes the existing guard, source checks and live check probes, finish without registering, uploading or rotating anything.
+For an unreadable or failing installation show the repair step and require explicit replacement approval.
+Use [setup approvals](../notes/setup.md) for the exact account, repository, grants and settings changes before each privileged step.
+Keep all manual steps available when guided setup fails.
+
 For a new registration, show the target account, repository and permissions before the owner submits a local browser form to GitHub's [manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest).
 Request a private App with checks write and mandatory metadata read only, webhooks inactive, no events, device flow or user authorization on installation.
 Bind single-use random state to the owner setup session and exact loopback redirect and check host, path and expiry.
@@ -260,7 +164,7 @@ Where conversion omits a field, require authenticated owner inspection of the ac
 Erase the PEM and unused secrets on mismatch or exit.
 
 Have the owner install on the selected repository and verify the installation's actual grant.
-Before transferring any key verify active main rulesets with no bypass, protected publisher code, and an environment restricted to exactly main branches with no tags and can_admins_bypass false.
+Before transferring any new key verify active main rulesets with no bypass, protected publisher code, and an environment restricted to exactly main branches with no tags and can_admins_bypass false.
 Refuse missing or unreadable protections and repeat the checks before switching.
 For a first install use review-gates, for replacement use a distinct equally protected staging environment and a separate staged ID.
 Encrypt the in-memory PEM with the target environment public key and use the [encrypted secrets API](https://docs.github.com/en/rest/actions/secrets#create-or-update-an-environment-secret) to set REVIEW_GATES_APP_KEY without shell arguments.
@@ -271,141 +175,154 @@ On failure restore the old references and recheck with the untouched old environ
 Verify permissions, installation, protected environment and a real passing and failing check from the expected publisher before declaring success.
 On timeout or partial setup report the completed steps, reuse verified state or rotate a lost key by hand, and retain the old publisher until a drained switch with a tested rollback.
 Retire the old registration only after successful verification and owner confirmation.
-Never create another App on retry without explicit owner action.
 
-## Work after owner approval
+Protect .mergify.yml, scripts/ci/review-gates-publish.ts, review workflows, project settings, CODEOWNERS itself and any trusted proof or visual harness through the existing protected change process.
+Include these paths in CODEOWNERS where used and verify coverage during setup.
+Keep the existing single-owner review model and avoid any new requirement for a second approver or strict up-to-date branches.
 
-All ten [wave 3 tasks](dashboard-wave-three.md) have landed.
-Serialize any backport of setup-answers or setup-wizard with review-manifest, task-state or room with audit-view and proof-view, and chat-runtime with guest-host.
-Use separate modules for the parallel tasks below and leave shared wiring to their dependents.
-The lead files these only after owner approval.
+## Work the lead can file after approval
+
+The lead files only after the owner approves this exact revision.
+Large tasks include host integration, destructive recovery testing or privileged setup.
+Budget these separately from the historical median and reserve both physical hosts for trials.
+Keep driver modules independent, with shared placement wiring in rollout and wizard wiring in setup.
+Proof can use the existing isolated runner while VM work proceeds.
 
 ```crewmill-tasks
 version: 1
 wave: factory
 epic: FAC
 tasks:
-  - key: session-policy
-    title: Define session grants and protected policy snapshots
-    role: backend
-    size: M
-    acceptance:
-      - Replay real relay decisions in shadow mode and reject cross-project targets, changed roles, expired grants and stale policy without changing dispatch.
-  - key: protect-policy
-    title: Protect review settings and reconcile the Actions judge with local policy
-    role: platform
-    size: M
-    depends: [session-policy]
-    acceptance:
-      - Deny a settings-only key swap and local downgrade and demonstrate identical policy digests on main in Actions and the installation.
-  - key: audit-view
-    title: Journal authorized actions and refusals across restarts
-    role: backend
-    size: L
-    depends: [session-policy]
-    acceptance:
-      - Reconcile a lost response and a missing checkpoint in scratch, show the redacted task timeline and refuse mutations on disk failure.
-      - Stop immediately on local journal failure, enforce both sink limits and freeze on divergent checkpoints.
-  - key: worker-app
-    title: Provision repository scoped worker credentials
-    role: platform
-    size: L
-    depends: [session-policy]
-    acceptance:
-      - Exercise read, write, expiry and revocation against an owner-approved disposable repository and prove the guest receives no GitHub credential.
-  - key: job-grants
-    title: Exercise separate installation identities for privileged jobs
-    role: backend
-    size: M
-    depends: [worker-app]
-    acceptance:
-      - Verify guard reads, dispatch, contract status, recorder writes and landing with individual grants and reject cross-job writes and absent roles.
-  - key: guest-host
-    title: Isolate local turns and measure container and VM capacity
+  - key: guest-contract
+    title: Bind each runner and private workspace to one session generation
     role: platform
     size: M
     acceptance:
-      - Publish Linux and Mac measurements from the placement matrix and demonstrate browser isolation, denied host access and subscription-only start and resume for each enabled adapter.
-      - Deny guest credentials for fork and hostile review inputs and prove session histories and host configuration remain isolated on resume.
-  - key: retire-guest
-    title: Recover work and reconcile failed session deletions
+      - Resume the same session and deny sibling scratch, sockets, host mounts and stale channels in a two-seat trial.
+  - key: trial-kit
+    title: Record comparable browser and build trials
     role: backend
-    size: L
-    depends: [guest-host, audit-view]
+    size: M
     acceptance:
-      - Restore detached commits and dirty work from a real stopped guest and inject a failed delete, proving cleanup after restart and preservation of a sibling.
-      - Reject poisoned Git configuration, alternate objects, symlink escapes and oversized archives without host execution or sibling reads.
-  - key: relay-enforce
-    title: Enforce grants at command dispatch and upstream push
-    role: backend
-    size: L
-    depends: [worker-app, audit-view]
-    acceptance:
-      - Run a claimed draft through the relay, refuse sibling refs, stale leases, spoofed identities and forbidden command forms and resolve an interrupted push.
-  - key: role-receipts
-    title: Verify bot ownership and gate receipts in the judge
-    role: backend
-    size: L
-    depends: [job-grants, protect-policy]
-    acceptance:
-      - Demonstrate correct routing for legacy and App drafts and refuse a copied verdict, edited approval and a wrong gate on the same bot account.
-      - Block deletion of a withdrawal, replay after changes, forged deferrals, forged fork links and unsigned gate labels under separate recorder identity.
-  - key: migrate-seats
-    title: Rehearse and stage the switch to scoped sessions
+      - Reproduce the workload, raw timing samples, peak memory, cache behavior and failure report on a disposable runner.
+  - key: linux-vm
+    title: Run a session in a disposable KVM guest
     role: platform
     size: L
-    depends: [relay-enforce, role-receipts, retire-guest, job-grants, protect-policy]
+    depends: [guest-contract]
     acceptance:
-      - Record a landing and rollback at each reversible stage, inventory job access and require owner authorization before retirement and a fresh scoped landing.
+      - Boot, resume and remove a Linux guest with isolated networking and private overlays and reject missing acceleration.
+  - key: mac-vm
+    title: Run a session in a dedicated Linux guest on Mac
+    role: platform
+    size: L
+    depends: [guest-contract]
+    acceptance:
+      - Boot, resume and remove a Mac-hosted guest and demonstrate denial of home sharing and sibling access.
+  - key: containers
+    title: Enforce private rootless sessions on Linux and Mac
+    role: platform
+    size: L
+    depends: [guest-contract]
+    acceptance:
+      - Exercise two isolated seats on each host including the shared machine and deny engine sockets and shared writable dependencies.
+  - key: save-work
+    title: Restore unfinished work from an isolated snapshot
+    role: backend
+    size: L
+    acceptance:
+      - Recover detached and unpushed work, dirty files, logs and evidence from a stopped session and quarantine unsafe or incomplete exports.
+      - Prove malicious Git configuration and path escapes cannot execute on the installation.
+  - key: retire
+    title: Reconcile session deletion after a crash
+    role: platform
+    size: L
+    depends: [save-work, guest-contract]
+    acceptance:
+      - Inject crashes at every retirement step and show recovery before removal, verified release, safe sweeps and escalation for a stuck machine.
+  - key: measure-linux
+    title: Measure rootless and VM sessions on Linux
+    role: platform
+    size: L
+    depends: [trial-kit, linux-vm, containers, retire]
+    acceptance:
+      - Publish real Linux samples and safe concurrent counts for both placements including browser and nested build trials and teardown.
+  - key: measure-mac
+    title: Measure shared and dedicated Linux guests on Mac
+    role: platform
+    size: L
+    depends: [trial-kit, mac-vm, containers, retire]
+    acceptance:
+      - Publish real Mac samples and safe concurrent counts for both placements including browser and nested build trials and teardown.
+  - key: placement
+    title: Recommend a placement and enable eligible pools by owner choice
+    role: platform
+    size: L
+    depends: [measure-linux, measure-mac]
+    acceptance:
+      - Compare all four results against capacity and deadlines and demonstrate drain and rollback.
+      - Prove subscription admission, real start and resume, host tool isolation and crash credential cleanup or leave the lane disabled.
+  - key: capture
+    title: Capture test output and paired screenshots at fixed revisions
+    role: backend
+    size: L
+    acceptance:
+      - Run a real change and its base separately and record matching scenario inputs, failures, partial results and exact commits without publisher access.
   - key: proof-store
-    title: Bind private proof uploads to the current pull request
+    title: Restrict access and expiry for proof files
+    role: backend
+    size: M
+    acceptance:
+      - Show a permitted download and denied anonymous read, unsafe file rejection, redaction, image conversion and expiry.
+  - key: proof-comment
+    title: Link the current evidence on the pull request
+    role: backend
+    size: M
+    depends: [capture, proof-store]
+    acceptance:
+      - Show a real PR with tests and paired screenshots and reconcile a late result, missing file and spoofed comment after a push.
+  - key: proof-option
+    title: Let projects opt into required proof at admission
+    role: backend
+    size: M
+    depends: [proof-comment]
+    acceptance:
+      - Prove missing proof allows default landing and holds only opted-in heads until retry on both admission paths.
+      - Exercise consecutive queued heads with a moving base and unchanged queue rules.
+  - key: reuse-app
+    title: Detect a working review publisher before setup
+    role: platform
+    size: M
+    acceptance:
+      - Verify live success and failure sources on test heads and show reruns preserve the working installation and key.
+  - key: manifest
+    title: Validate the owner manifest callback and App grants
     role: backend
     size: L
-    depends: [migrate-seats]
     acceptance:
-      - Attach real output and media to a draft, verify trusted rerun and deny stale heads, unsafe files and unauthorized downloads.
-      - Reject an expired or deleted artifact through the read-only judge and prevent active media and unauthenticated viewing.
-  - key: visual-runner
-    title: Capture reproducible before and after browser journeys
+      - Exercise real private registration and reject replay, redirect, excess grants and owner mismatch before persistence with secret-free logs.
+  - key: setup-app
+    title: Guide protected installation and reversible publisher switching
     role: platform
     size: L
-    depends: [migrate-seats]
+    depends: [reuse-app, manifest]
     acceptance:
-      - Repeat a real browser journey at two widths and distinguish an intentional change, unstable baseline and missing capture.
-      - Show that proposed journey, seed and mask edits cannot affect the trusted comparison.
-  - key: proof-view
-    title: Show proof and enforce visual decisions on every landing path
-    role: backend
-    size: L
-    depends: [proof-store, visual-runner]
-    acceptance:
-      - Demonstrate the viewer and both merge modes on disposable changes including stale base, bypass attempt and independent acceptance.
-      - Reject replayed passkey assertions and prevent a previously green queued head landing after a base push or lost proof lease.
-  - key: review-manifest
-    title: Register and verify the review publisher through setup
-    role: platform
-    size: L
-    depends: [migrate-seats]
-    acceptance:
-      - With owner consent exercise creation and reuse, reject replay and excess permissions, recover partial installation and show both check outcomes with no secret in logs.
-      - Assert zero key uploads for wrong owner, unexpected permissions or weak protection and restore the old publisher after a failed staged switch.
+      - Demonstrate recorded approvals, path protection, blocked unsafe uploads, encrypted setup and verified first publication on a test repository.
+      - Interrupt a staged replacement and restore the original publisher and queue sources before reopening.
 ```
 
 ## For the owner
 
-Builders and reviewers will appear under a bot account.
-You can trace a change to a seat and see its proof on the pull request.
-You keep your subscriptions and may need to sign in again.
-A provider that cannot run safely may have fewer available seats.
-You still control which repositories participate and when to remove your old login.
+You still have one GitHub login with all its current rights, even inside a VM.
+Keep your subscriptions and the current queue.
+Approve this plan before the lead files work.
 
-| Choice for you | Recommendation and manual action |
-| --- | --- |
-| Scope and spend | Approve this plan before the lead files work, choose a disposable pilot repository and set a host and subscription ceiling before expansion. |
-| Who can act | Install separate worker, recorder, guard, dispatch, contract and merge Apps on selected repositories, approve their rights and keep signing keys and emergency access private. |
-| Where code and sign-ins may travel | Allow only reviewed inputs on owned Linux for guest sign-in, keep Codex local, authorize eligible Claude sign-in by hand and require a separate VM for each additional trust domain. |
-| Who protects the rules | Appoint independent owners for settings and key changes, enable branch protection before uploading keys and suspend automatic landing wherever final checks cannot run. |
-| What to save | Choose private storage and readers, keep audit records 90 days and proof 30 days after closure, review recovery holds weekly and keep unpublished work until handed off. |
-| What counts as visual approval | Select journeys and independent reviewers, require acceptance for every visible difference and keep evidence private by default. |
-| How to publish checks | Reuse a working review App, or confirm the manifest in GitHub, install it, protect the environment and select its check in the ruleset. |
-| When to retire the login | Review the pilot landing and rollback, authorize any temporary return to legacy mode yourself and revoke the old grants only after the final rehearsal passes. |
+- Choose a small VM for each session if the Mac and Linux tests show enough seats at today's speed.
+  Authorize trials on both machines and keep trusted work in containers where needed.
+- Save unfinished work automatically before deleting a session.
+  Ask the lead to recover any copy that failed verification.
+- Start with screenshots, comparisons and test results linked from each PR.
+  Turn on blocking only for projects that need it.
+- Keep a working review App.
+  If one is missing, confirm the account and permissions in GitHub and install it on the selected repository.
+  Approve any replacement separately.
