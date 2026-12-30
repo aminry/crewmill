@@ -1,5 +1,6 @@
-import type { ReviewRequest } from './review-request.ts';
-import { queueLeadNote, retryLeadNotes } from './lead-notes.ts';
+import { failedAsksAgain, type ReviewRequest } from './review-request.ts';
+import { deskTag, sendBehavior } from './send.ts';
+import { queueLeadNote, retryLeadNotes, readBook } from './lead-notes.ts';
 import { TASK_PROJECT } from './project.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -88,7 +89,11 @@ type Receipt = {
 };
 type State = {
   sessions: Record<string, Receipt>;
-  incidents?: Record<string, string[]>;
+  // Acknowledged membership stays for late dispatches. The book owns delivery.
+  incidents?: Record<
+    string,
+    { agents: string[]; queued: number; observed?: number }
+  >;
 };
 
 function dictionary(value: unknown): value is Record<string, unknown> {
@@ -120,10 +125,19 @@ function validState(value: unknown): value is State {
         (row.told === undefined || typeof row.told === 'boolean'),
     ) &&
     Object.entries(value.incidents ?? {}).every(
-      ([minute, names]) =>
+      ([minute, group]) =>
         /^\d+$/.test(minute) &&
-        Array.isArray(names) &&
-        names.every((name) => typeof name === 'string' && uuid.test(name)),
+        dictionary(group) &&
+        Array.isArray(group.agents) &&
+        typeof group.queued === 'number' &&
+        Number.isSafeInteger(group.queued) &&
+        group.queued >= 0 &&
+        group.queued <= group.agents.length &&
+        (group.observed === undefined ||
+          Number.isSafeInteger(group.observed)) &&
+        group.agents.every(
+          (name) => typeof name === 'string' && uuid.test(name),
+        ),
     )
   );
 }
@@ -149,6 +163,11 @@ const actionPrefix = 'ACTION: ';
 const exhaustedMessage = 'lost its provider process again after two resumes.';
 const incidentPrefix =
   'INCIDENT: provider processes exited in the same minute for ';
+// The lead can receive a notice from another project sharing its desk.
+function ownNotice(text: string, prefix: string) {
+  return text.replace(/^\[[^\]\r\n]+\] /, '').startsWith(prefix);
+}
+
 const recovery =
   'Continue the interrupted turn from the last completed step after a provider process exit. Check ownership and open work first.';
 
@@ -186,9 +205,9 @@ export function recoverExit(
       (one) =>
         one.type === 'user_message' &&
         !one.text.startsWith(recovery) &&
-        !one.text.startsWith(incidentPrefix) &&
+        !ownNotice(one.text, incidentPrefix) &&
         !(
-          one.text.startsWith(actionPrefix) &&
+          ownNotice(one.text, actionPrefix) &&
           one.text.includes(exhaustedMessage)
         ),
     )?.id;
@@ -203,8 +222,11 @@ export function recoverExit(
     const attempts = (newTurn ? 0 : (previous?.attempts ?? 0)) + 1;
     if (attempts > 3) return 'exhausted';
     const minute = String(Math.floor(exit.at / 60000));
-    const group = ((state.incidents ??= {})[minute] ??= []);
-    if (!group.includes(id)) group.push(id);
+    const group = ((state.incidents ??= {})[minute] ??= {
+      agents: [],
+      queued: 0,
+    });
+    if (!group.agents.includes(id)) group.agents.push(id);
     state.sessions[id] = {
       at: exit.at,
       attempts,
@@ -270,6 +292,7 @@ export function reviewExitOpen(
   );
   return (
     !!assigned &&
+    assigned.status !== 'stale' &&
     !rows.some(
       (other) =>
         other.repo === assigned.repo &&
@@ -278,6 +301,7 @@ export function reviewExitOpen(
         other.reviewer === assigned.reviewer &&
         other.status !== 'stale' &&
         other.requestedAt >= assigned.requestedAt &&
+        (other.status !== 'failed' || !failedAsksAgain(other)) &&
         other.verdict &&
         other.verdict.word !== 'WITHDRAWN',
     )
@@ -299,20 +323,28 @@ export function reportExits(
   const snapshot = update(paths, (state, save) => {
     let changed = false;
     const incidents = state.incidents ?? {};
-    for (const [minute, agents] of Object.entries(incidents)) {
-      if (Number(minute) >= Math.floor(now.getTime() / 60000)) continue;
-      if (agents.length > 1)
-        queueLeadNote(
-          paths,
-          {
-            kind: 'provider-exit',
-            at: Number(minute) * 60000,
-            agents,
-          },
-          out,
-        );
-      delete incidents[minute];
-      changed = true;
+    for (const [minute, group] of Object.entries(incidents)) {
+      const at = Number(minute) * 60000;
+      if (at + 60000 > now.getTime()) continue;
+      // A capped builder pass can close a minute before review dispatch
+      // observes its peer. Extend a pending group, never resend a sent one.
+      if (group.observed === undefined) {
+        group.observed = now.getTime();
+        changed = true;
+      }
+      const { agents, queued } = group;
+      if (agents.length > 1 && agents.length > queued) {
+        if (!queued || readBook(paths, out).pending['incident:' + at]) {
+          queueLeadNote(paths, { kind: 'provider-exit', at, agents }, out);
+        }
+        group.queued = agents.length;
+        changed = true;
+      }
+      // Only the grouping index ages out. Delivery has its own lifetime.
+      if (now.getTime() - group.observed >= day) {
+        delete incidents[minute];
+        changed = true;
+      }
     }
     for (const [id, row] of Object.entries(state.sessions)) {
       if (row.role && row.attempts > 2 && !row.told) {
@@ -351,7 +383,14 @@ export function reportExits(
         line = actionLine(id, row);
       }
       if (!available()) return false;
-      if (!runtime.send(lead, line, 'queue').delivered) return false;
+      if (
+        !runtime.send(
+          lead,
+          deskTag('lead', process.env) + line,
+          sendBehavior(process.env),
+        ).delivered
+      )
+        return false;
       out(line);
       return true;
     },

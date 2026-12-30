@@ -370,7 +370,15 @@ export function queueLeadNote(
     const notices = Object.entries(book.pending).filter(
       (pair): pair is [string, ExitNotice] => 'kind' in pair[1],
     );
-    if (!book.pending[key] && notices.length >= 64) {
+    const prior = book.pending[key];
+    if (prior && 'kind' in prior && context.agents.length > 1) {
+      // A review dispatch can fill the same minute after a builder pass.
+      context = {
+        ...context,
+        agents: [...new Set([...prior.agents, ...context.agents])],
+      };
+    }
+    if (!prior && notices.length >= 64) {
       const [oldest] = notices.sort((a, b) => a[1].at - b[1].at)[0]!;
       delete book.pending[oldest];
       out?.('Dropped oldest pending provider notice at capacity: ' + oldest);

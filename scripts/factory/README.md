@@ -2723,6 +2723,8 @@ Recycle also checks for the provider exits above on a mixed listing, with the sa
 Recycle records attempts in `provider-exits.json` before sending and logs the signal exit code for each attempt.
 A third loss of the same turn gets one log entry and the ordinary agent-error incident still applies.
 Recycle groups signal exits by UTC minute and reports a minute with multiple sessions once, naming each session even after it recovers.
+For a day after recycle first processes that minute, a review dispatch or a capped builder pass can add a late observation to a singleton or a waiting incident.
+A minute already delivered stays silent.
 An incident records history and expires on delivery.
 An action for an exhausted builder expires when its session recovers or loses the assignment.
 A review action follows the request through retirement and replacement until the gate gives a verdict on that pull request and head.
