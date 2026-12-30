@@ -1,9 +1,18 @@
+import { readBook } from '../lead-notes.ts';
+import {
+  leadExitStatus,
+  recoverExit,
+  reviewExitOpen,
+  reportExits,
+} from '../provider-exit.ts';
 import { defaultContextDirs } from '../context.ts';
 import {
   SEATS,
   FACTORY,
   PRODUCT,
   USAGE_POLICY,
+  PRODUCT_REPO,
+  ROLE_LABEL,
   PROJECT as PROJECT_CONFIG,
   projectMarkerValue,
   TASK_PROJECT,
@@ -6125,6 +6134,255 @@ describe('the capacity router (issue 3403)', () => {
           daemonStatus,
           ...options,
         });
+      test('late review and builder receipts join the same closed minute across separate passes', () => {
+        const t = claimant();
+        const base = runtimeFor(t.deps.run, { root: t.paths.root });
+        const sent: string[] = [];
+        const runtime: typeof base = {
+          ...base,
+          logs: (id) => ({ sessionId: id, raw: '', messages: [] }),
+          resume: () => ({ delivered: true }),
+          send: (_, line) => {
+            sent.push(line);
+            return { delivered: true };
+          },
+        };
+        // An outage can predate the first recycle pass by more than a day.
+        const at = Date.parse(NOW) - 2 * 86400000;
+        const observe = (id: string, role: string) =>
+          recoverExit(
+            t.paths,
+            runtime,
+            id,
+            role,
+            { code: 143, at },
+            'continue',
+            t.deps.out,
+            id,
+          );
+        const pass = (ready: boolean) =>
+          reportExits(
+            t.paths,
+            runtime,
+            LEAD,
+            new Date(NOW),
+            t.deps.out,
+            () => ready,
+            () => false,
+          );
+        observe(OLD, 'backend-a');
+        pass(true);
+        expect(sent).toEqual([]);
+        observe(NEW, 'g5');
+        pass(false);
+        expect(Object.values(readBook(t.paths).pending)).toEqual([
+          { kind: 'provider-exit', at, agents: [OLD, NEW] },
+        ]);
+        const third = 'bbbbbbbb-1111-4222-8333-444444444444';
+        const fourth = 'cccccccc-1111-4222-8333-444444444444';
+        observe(third, 'g6');
+        observe(fourth, 'backend-b');
+        pass(false);
+        expect(Object.values(readBook(t.paths).pending)).toEqual([
+          { kind: 'provider-exit', at, agents: [OLD, NEW, third, fourth] },
+        ]);
+        pass(true);
+        pass(true);
+        // A new capped pass cannot turn an acknowledged minute into a
+        // second delivery, even if it sees a different pair.
+        observe('dddddddd-1111-4222-8333-444444444444', 'g5');
+        observe('eeeeeeee-1111-4222-8333-444444444444', 'g6');
+        pass(true);
+        expect(sent).toHaveLength(1);
+        for (const id of [OLD, NEW, third, fourth])
+          expect(sent[0]).toContain(id.slice(0, 8));
+      });
+      test('a stale review expires and a failed verdict counts only once the gate accepts it', () => {
+        const failed = {
+          id: OLD,
+          agent: OLD,
+          repo: PRODUCT_REPO,
+          number: 12,
+          head: 'a'.repeat(40),
+          reviewer: 'g6',
+          proofPlan: false,
+          requestedAt: NOW,
+          status: 'failed',
+          attempts: 1,
+        } as const;
+        expect(reviewExitOpen([{ ...failed, status: 'stale' }], OLD, OLD)).toBe(
+          false,
+        );
+        const replacement = { ...failed, id: NEW, agent: NEW };
+        const pending = (
+          row: typeof replacement & {
+            verdict: { word: 'APPROVE' | 'CHANGES'; id?: number };
+          },
+        ) => reviewExitOpen([failed, row], OLD, OLD);
+        expect(pending({ ...replacement, verdict: { word: 'CHANGES' } })).toBe(
+          true,
+        );
+        expect(
+          pending({ ...replacement, verdict: { word: 'APPROVE', id: 21 } }),
+        ).toBe(true);
+        expect(
+          pending({ ...replacement, verdict: { word: 'CHANGES', id: 22 } }),
+        ).toBe(false);
+      });
+      test('retired reviews wait through a stopped desk and a refused send until delivery or a replacement verdict', () => {
+        const t = claimant({ status: 'idle' });
+        const home = join(t.paths.root, 'paseo');
+        const dir = join(home, 'agents', 'project');
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, LEAD + '.json'), '{}');
+        vi.stubEnv('PASEO_HOME', home);
+        try {
+          const base = runtimeFor(t.deps.run, { root: t.paths.root });
+          const desk = {
+            id: LEAD,
+            status: 'idle' as const,
+            labels: { team: PROJECT_CONFIG.team, role: 'lead' },
+          };
+          const sends: string[] = [];
+          vi.stubEnv('PASEO_AGENT_ID', '');
+          vi.stubEnv('CREWMILL_SESSION_ID', '');
+          vi.stubEnv('FACTORY_PROJECT_ID', 'shop');
+          const modes: Parameters<typeof base.send>[2][] = [];
+          let ready = false;
+          let listings = 0;
+          let stopAfterListing = false;
+          const runtime: typeof base = {
+            ...base,
+            list: () => {
+              listings++;
+              if (stopAfterListing) {
+                saveSeatState(t.paths.root, [
+                  {
+                    role: 'lead',
+                    action: 'stop',
+                    at: new Date(NOW).toISOString(),
+                    reason: 'operator pause',
+                  },
+                ]);
+                stopAfterListing = false;
+              }
+              return [
+                desk,
+                {
+                  ...desk,
+                  id: OLD,
+                  labels: { team: PROJECT_CONFIG.team, role: 'backend-a' },
+                },
+              ];
+            },
+            logs: (id: string) => ({ sessionId: id, raw: '', messages: [] }),
+            resume: () => ({ delivered: true }),
+            send: (_id, text, behavior) => {
+              modes.push(behavior);
+              sends.push(text);
+              return { delivered: ready };
+            },
+          };
+          t.deps.runtime = runtime;
+          const rows = [NEW, OLD].map((agent, index) => ({
+            id: agent,
+            agent,
+            repo: FACTORY.repo,
+            number: 12 + index,
+            head: 'a'.repeat(40),
+            reviewer: 'g5',
+            proofPlan: false,
+            requestedAt: NOW,
+            status: 'failed',
+            attempts: 1,
+            archivedAt: NOW,
+          }));
+          writeFileSync(
+            join(t.paths.root, 'review-sessions-archive.jsonl'),
+            rows.map((row) => JSON.stringify(row)).join('\n') + '\n',
+          );
+          for (const [index, row] of rows.entries()) {
+            for (const attempt of [1, 2, 3]) {
+              recoverExit(
+                t.paths,
+                runtime,
+                row.agent,
+                'g5',
+                {
+                  code: 143,
+                  at: Date.parse(NOW) - 120000 * (index + 1) + attempt,
+                },
+                'continue',
+                t.deps.out,
+                row.id,
+              );
+            }
+          }
+
+          const tick = () => recycle(t.deps, current(t.paths));
+          writeFileSync(
+            join(dir, LEAD + '.json'),
+            JSON.stringify({ stopReason: 'operator' }),
+          );
+          tick();
+          expect(sends).toEqual([]);
+          expect(listings).toBe(2);
+          expect(
+            Object.keys(readBook(t.paths).pending),
+            t.out.join(' '),
+          ).toHaveLength(2);
+          writeFileSync(join(dir, LEAD + '.json'), '{}');
+          // The example reserves the lead. Model a desk with a stoppable
+          // role label while exercising the real seat-state reader.
+          const label = Object.getOwnPropertyDescriptor(ROLE_LABEL, 'lead')!;
+          try {
+            Object.defineProperty(ROLE_LABEL, 'lead', {
+              ...label,
+              value: 'lead',
+            });
+            stopAfterListing = true;
+            tick();
+            expect(stopAfterListing).toBe(false);
+            expect(sends).toEqual([]);
+            expect(Object.keys(readBook(t.paths).pending)).toHaveLength(2);
+          } finally {
+            Object.defineProperty(ROLE_LABEL, 'lead', label);
+            saveSeatState(t.paths.root, []);
+          }
+          const beforeRefusal = listings;
+          tick();
+          expect(sends).toHaveLength(1);
+          expect(listings - beforeRefusal).toBe(2);
+          expect(
+            Object.keys(readBook(t.paths).pending),
+            t.out.join(' '),
+          ).toHaveLength(2);
+          writeFileSync(
+            join(t.paths.root, 'review-sessions.json'),
+            JSON.stringify([
+              {
+                ...rows[1],
+                id: LEAD,
+                agent: LEAD,
+                status: 'finished',
+                verdict: { word: 'APPROVE' },
+              },
+            ]),
+          );
+          expect(sends[0]).toMatch(/^\[shop\] ACTION:/);
+          expect(modes).toEqual(['steer']);
+          vi.stubEnv('PASEO_AGENT_ID', OLD);
+          ready = true;
+          tick();
+          tick();
+          expect(modes).toEqual(['steer', 'queue']);
+          expect(sends).toHaveLength(2);
+          expect(sends[1]).toContain(NEW.slice(0, 8));
+          expect(readBook(t.paths).pending).toEqual({});
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      });
       test('a lost builder and desk resume with live peers and keep ordinary agent-error handling at the cap', async () => {
         const t = claimant({
           status: 'error',
@@ -6169,6 +6427,12 @@ describe('the capacity router (issue 3403)', () => {
               }),
             );
           const sent: string[] = [];
+          const incidents: string[] = [];
+          vi.stubEnv('FACTORY_PROJECT_ID', 'shop');
+          vi.stubEnv('PASEO_AGENT_ID', '');
+          vi.stubEnv('CREWMILL_SESSION_ID', '');
+          const desk = agents.find((one) => one.id === LEAD)!;
+          const notices: string[] = [];
           let task = 'task';
           let pending = false;
           let moved = true;
@@ -6187,6 +6451,11 @@ describe('the capacity router (issue 3403)', () => {
                       ? 'assistant_message'
                       : 'user_message',
                 },
+                ...notices.map((text, index) => ({
+                  id: 'notice-' + index,
+                  text,
+                  type: 'user_message' as const,
+                })),
               ],
             }),
             inspect: (id) => ({
@@ -6211,6 +6480,13 @@ describe('the capacity router (issue 3403)', () => {
               sent.push(id);
               return { delivered: true };
             },
+            send: (id, text, behavior) => {
+              expect(id).toBe(LEAD);
+              expect(behavior).toBe('steer');
+              expect(text).toMatch(/^\[shop\] (INCIDENT|ACTION):/);
+              incidents.push(text);
+              return { delivered: true };
+            },
           };
           recycle(t.deps, t.state);
           expect(sent).toEqual([]);
@@ -6218,11 +6494,53 @@ describe('the capacity router (issue 3403)', () => {
           pending = true;
           recycle(t.deps, current(t.paths));
           expect(sent, t.out.join('\n')).toEqual([OLD, LEAD]);
+          expect(incidents).toEqual([]);
           t.deps.now = clock;
           const tick = () => recycle(t.deps, current(t.paths));
+          const waiting = () =>
+            Object.keys(readBook(t.paths).pending).filter(
+              (key) => key.startsWith('incident:') || key.startsWith('exit:'),
+            );
+          // The same minute closes while the lead still has a provider error.
           tick();
           tick();
+          expect(incidents).toEqual([]);
+          expect(waiting()).toHaveLength(1);
+          desk.status = 'closed';
+          tick();
+          expect(incidents).toEqual([]);
+          expect(waiting()).toHaveLength(1);
+          // Even an idle desk can have a recorded operator stop.
+          desk.status = 'idle';
+          const leadFile = join(dir, LEAD + '.json');
+          writeFileSync(leadFile, JSON.stringify({ stopReason: 'operator' }));
+          tick();
+          expect(incidents).toHaveLength(0);
+          expect(waiting()).toHaveLength(1);
+          writeFileSync(leadFile, JSON.stringify({ stoppedByUser: true }));
+          tick();
+          expect(incidents).toHaveLength(0);
+          expect(waiting()).toHaveLength(1);
+          unlinkSync(leadFile);
+          tick();
+          expect(incidents).toHaveLength(0);
+          expect(waiting()).toHaveLength(1);
+          writeFileSync(leadFile, '{');
+          tick();
+          expect(incidents).toHaveLength(0);
+          expect(waiting()).toHaveLength(1);
+          writeFileSync(leadFile, '{}');
+          desk.status = 'running';
+          agents[0]!.status = 'running';
+          tick();
+          tick();
+          expect(waiting()).toEqual([]);
           expect(sent).toHaveLength(2);
+          expect(incidents).toHaveLength(1);
+          expect(incidents[0]).toContain(OLD.slice(0, 8));
+          expect(incidents[0]).toContain(LEAD.slice(0, 8));
+          expect(incidents[0]).toContain('backend-a');
+          expect(incidents[0]).toContain('lead');
           const loseBuilder = (seconds: number) => {
             const at = new Date(
               Date.parse(updatedAt) + seconds * 1000,
@@ -6236,10 +6554,21 @@ describe('the capacity router (issue 3403)', () => {
             );
             recycle(t.deps, current(t.paths));
           };
+          agents[0]!.status = 'error';
+          desk.status = 'error';
           loseBuilder(1);
           loseBuilder(2);
           loseBuilder(2);
           expect(sent).toEqual([OLD, LEAD, OLD]);
+          expect(waiting()).toHaveLength(1);
+          desk.status = 'idle';
+          tick();
+          tick();
+          expect(waiting()).toEqual([]);
+          expect(
+            incidents.filter((line) => line.startsWith('[shop] ACTION:')),
+          ).toHaveLength(1);
+          desk.status = 'error';
           loseBuilder(3);
           expect(
             t.out.filter(
@@ -6248,6 +6577,10 @@ describe('the capacity router (issue 3403)', () => {
                 line.includes('Gave up after two resumes'),
             ),
           ).toHaveLength(1);
+          notices.push(
+            ...incidents,
+            ...incidents.map((line) => line.replace('[shop] ', '[peer] ')),
+          );
           for (const second of [5, 6, 7, 8]) {
             writeFileSync(
               join(dir, LEAD + '.json'),
@@ -6260,6 +6593,9 @@ describe('the capacity router (issue 3403)', () => {
             );
             tick();
           }
+          expect(leadExitStatus(t.paths, clock()).join(' ')).toContain(
+            LEAD.slice(0, 8),
+          );
           expect(sent.filter((id) => id === LEAD)).toHaveLength(2);
           for (const [id, role] of [
             [OLD, 'backend-a'],
@@ -6306,6 +6642,15 @@ describe('the capacity router (issue 3403)', () => {
           task = 'new assignment';
           loseBuilder(9);
           expect(sent).toEqual([OLD, LEAD, OLD, LEAD, OLD]);
+          loseBuilder(10);
+          loseBuilder(11);
+          expect(waiting()).toHaveLength(1);
+          const closed = current(t.paths);
+          closed.subjects[openIssueClaim[0]!.subject]!.state = 'closed';
+          desk.status = 'idle';
+          recycle(t.deps, closed);
+          expect(waiting()).toEqual([]);
+          expect(incidents).toHaveLength(2);
         } finally {
           vi.unstubAllEnvs();
         }
@@ -6552,7 +6897,7 @@ describe('the capacity router (issue 3403)', () => {
           status: 'closed',
           provider: `${SONNET.provider}/${SONNET.model}`,
           updatedAt,
-          labels: { team: TASK_PROJECT.team, role: 'backend-a' },
+          labels: { team: PROJECT_CONFIG.team, role: 'backend-a' },
         };
         // Keep peer installations outside the two-level checkout used by the example.
         const program = join(f.program, '.factory', 'program');
@@ -6603,7 +6948,7 @@ describe('the capacity router (issue 3403)', () => {
                 {
                   id: LEAD,
                   status: 'idle',
-                  labels: { team: TASK_PROJECT.team, role: 'lead' },
+                  labels: { team: PROJECT_CONFIG.team, role: 'lead' },
                 },
               ]),
               stderr: '',
