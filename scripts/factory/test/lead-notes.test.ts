@@ -429,9 +429,9 @@ test('provider notices are capped without evicting issue notes and retries keep 
   expect(saved['4112']).toBeDefined();
   expect(saved['exit:10000000-0000-4000-8000-000000000000']).toBeUndefined();
   expect(events.join(' ')).toContain('at capacity');
-  retryLeadNotes({ paths, provider: () => false });
+  retryLeadNotes({ paths, provider: () => [] });
   expect(readBook(paths).pending).toEqual(saved);
-  retryLeadNotes({ paths, provider: () => true });
+  retryLeadNotes({ paths, provider: (notices) => notices });
   expect(Object.keys(readBook(paths).pending)).toEqual(['4112']);
 });
 

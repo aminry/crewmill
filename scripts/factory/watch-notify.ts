@@ -226,7 +226,7 @@ type Sent = Record<string, string>;
  * What `paseo ls` lists (archived sessions are left out), or why it could not
  * be read. A message to a retired session revives it (G6): a
  * brief that lags a recycle must wake nobody. The identity check is send.ts's;
- * unlike `crewmill send`, this timed job never reloads an unloaded session.
+ * only the lead can be woken here, after the same reload check as a direct send.
  * An unreadable list is no answer about any session: a runtime's daemon that
  * is still starting after a host restart fails the listing (issue 274).
  */
@@ -667,6 +667,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     const read = list();
     return 'unreadable' in read ? read.unreadable : null;
   };
+  let wakeLead = false;
   const sleeping = new Map<keyof Roster, string>();
   const problems = new Map<keyof Roster, string | null>();
   const stopped = (role: keyof Roster) => {
@@ -688,23 +689,28 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
       runtime: deps.runtime,
       env: deps.env,
     });
+    let checkedUnload = false;
     const why = recipientProblem(
       read.sessions,
       id,
       role,
-      DEFER_ROLES.has(role)
+      role === 'lead' || DEFER_ROLES.has(role)
         ? (closed) => {
+            checkedUnload = true;
             const refusal = reloadProblem(deps.run, closed, runtime);
-            if (!refusal) sleeping.set(role, closed);
+            if (!refusal) {
+              if (role === 'lead') wakeLead = true;
+              else sleeping.set(role, closed);
+            }
             return refusal;
           }
         : undefined,
       deps.env,
     );
     const reason =
-      why === null
-        ? null
-        : `${id.slice(0, 8)} is not a listed ${PROJECT.team} ${ROLE_LABEL[role] ?? role} session (archived, or the brief lags a recycle)`;
+      why === null || checkedUnload
+        ? why
+        : `${id.slice(0, 8)} is not a listed ${PROJECT.team} ${ROLE_LABEL[role] ?? role} session: ${why}`;
     problems.set(role, reason);
     return reason;
   };
@@ -865,7 +871,8 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     }
     // Never the default from outside an agent, which interrupts the turn.
     const id = deps.roster![role]!;
-    const message = `${deskTag(role, deps.env ?? process.env)}WATCH: ${batch.map((item) => [item.line, item.hint].filter(Boolean).join(' | ')).join(' | ')}`;
+    const wake = role === 'lead' && wakeLead ? ' (waking unloaded lead)' : '';
+    const message = `${deskTag(role, deps.env ?? process.env)}WATCH:${wake} ${batch.map((item) => [item.line, item.hint].filter(Boolean).join(' | ')).join(' | ')}`;
     const context = role === 'lead' ? (deps.deskContext?.(id) ?? '') : '';
     const result = runtimeFor(deps.run, {
       runtime: deps.runtime,
@@ -873,7 +880,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     }).send(id, message + context, deps.behavior ?? sendBehavior(process.env));
     if (!result.delivered) {
       deps.out(
-        `not sent to ${role}: paseo send failed: ${
+        `not sent to ${role}${wake}: paseo send failed: ${
           context
             ? 'desk notice was not delivered'
             : (result.error ?? '').split('\n')[0]?.slice(0, 120) || 'no message'
@@ -889,7 +896,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
       if (!item.deferredKeys || lineKey(item.line))
         next[item.receipt ?? item.key] = deps.now.toISOString();
       sent.add(item.line);
-      deps.out(`sent to ${role}: ${item.line}`);
+      deps.out(`sent to ${role}${wake}: ${item.line}`);
     }
   }
   const record: JobRecord = {
