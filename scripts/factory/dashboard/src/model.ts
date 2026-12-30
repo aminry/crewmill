@@ -48,6 +48,7 @@ export interface AskView {
   title: string;
   /** Plain-language summary recorded on the ask; never falls back to title. */
   summary?: string;
+  instance?: number;
   question: string;
   /** Collector-fetched Markdown body from the linked GitHub issue comment. */
   body?: string;
@@ -383,6 +384,10 @@ export function ownerAsks(
       const askedBy = str(fields.asked_by)?.split(':')[0];
       return {
         key,
+        instance:
+          typeof fields.ask_instance === 'number'
+            ? fields.ask_instance
+            : undefined,
         slug: subject.id,
         issue: decisionIssue(subject) ?? undefined,
         overdue: isOverdueAsk(subject.since, now),

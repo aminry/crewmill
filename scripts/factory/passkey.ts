@@ -56,12 +56,24 @@ export interface WebAuthnAssertion {
   signature: string;
 }
 
+// V3 hashes the ordered list once. Every resolve carries all signed items.
+// This lets a project replay just its own log even if a sibling refused.
+export const MAX_BATCH = 12;
+export interface AnswerBatch {
+  v: 3;
+  origin: string;
+  nonce: string;
+  expires_at: string;
+  items: (AskChallengePayload & { project: string })[];
+}
+
 /**
  * The passkey metadata stored in `fields.passkey` on an `owner:<device>`
  * resolve event in events.jsonl. Every field is public WebAuthn assertion data
  * or the public challenge parameters needed for independent fold replay.
  */
 export interface PasskeyField extends WebAuthnAssertion {
+  batch?: AnswerBatch;
   origin: string;
   nonce: string;
   expires_at: string;
@@ -189,7 +201,9 @@ export function canonicalJson(value: unknown): string {
 }
 
 /** The 32-byte WebAuthn challenge digest for an ask answer payload. */
-export function challengeBytes(payload: AskChallengePayload): Buffer {
+export function challengeBytes(
+  payload: AskChallengePayload | AnswerBatch,
+): Buffer {
   return createHash('sha256').update(canonicalJson(payload), 'utf8').digest();
 }
 
@@ -647,6 +661,7 @@ export function passkeyFieldProblem(raw: unknown): string | undefined {
     'nonce',
     'expires_at',
     'repository',
+    'batch',
     'issue',
   ]);
   for (const key of Object.keys(obj))
@@ -683,6 +698,37 @@ export function passkeyFieldProblem(raw: unknown): string | undefined {
     Number.isNaN(Date.parse(obj.expires_at))
   )
     return 'passkey.expires_at must be a UTC timestamp';
+  if (obj.batch !== undefined) {
+    const batch = obj.batch as AnswerBatch;
+    if (
+      !batch ||
+      batch.v !== 3 ||
+      batch.origin !== obj.origin ||
+      batch.nonce !== obj.nonce ||
+      batch.expires_at !== obj.expires_at ||
+      !Array.isArray(batch.items) ||
+      !batch.items.length ||
+      batch.items.length > MAX_BATCH
+    )
+      return 'invalid answer batch';
+    const seen = new Set<string>();
+    for (const item of batch.items) {
+      if (
+        !item ||
+        item.v !== 2 ||
+        !isRepository(item.repository) ||
+        typeof item.project !== 'string' ||
+        typeof item.ask !== 'string' ||
+        item.origin !== batch.origin ||
+        item.nonce !== batch.nonce ||
+        item.expires_at !== batch.expires_at
+      )
+        return 'invalid batch item';
+      const key = JSON.stringify([item.project, item.ask]);
+      if (seen.has(key)) return 'duplicate batch item';
+      seen.add(key);
+    }
+  }
   return undefined;
 }
 
@@ -701,7 +747,7 @@ export interface VerifyOptions {
  * and registered owner keys (G6 V1).
  */
 export function verifyPasskeyAssertion(
-  assertion: WebAuthnAssertion,
+  assertion: WebAuthnAssertion & { batch?: AnswerBatch },
   payload: AskChallengePayload,
   keys: readonly OwnerKey[],
   options: VerifyOptions = {},
@@ -709,6 +755,29 @@ export function verifyPasskeyAssertion(
   if (!Number.isSafeInteger(payload.instance) || payload.instance < 1)
     return { ok: false, reason: 'ask instance is missing or invalid' };
 
+  const batch = assertion.batch;
+  if (batch) {
+    if (
+      !Array.isArray(batch.items) ||
+      !batch.items.length ||
+      batch.items.length > MAX_BATCH
+    )
+      return { ok: false, reason: 'invalid batch size' };
+    if (
+      batch.origin !== payload.origin ||
+      batch.nonce !== payload.nonce ||
+      batch.expires_at !== payload.expires_at
+    )
+      return { ok: false, reason: 'batch parameters do not match answer' };
+    const project = process.env.FACTORY_PROJECT_ID ?? '';
+    if (
+      !batch.items.some(
+        (item) =>
+          canonicalJson(item) === canonicalJson({ ...payload, project }),
+      )
+    )
+      return { ok: false, reason: 'answer does not match signed batch' };
+  }
   const parsedPayloadOrigin = parseHttpsOrigin(payload.origin);
   if (!parsedPayloadOrigin)
     return { ok: false, reason: 'payload origin is not a valid https origin' };
@@ -721,11 +790,16 @@ export function verifyPasskeyAssertion(
       };
   }
 
-  return verifyWebAuthnAssertion(assertion, challengeBytes(payload), keys, {
-    origin: parsedPayloadOrigin.origin,
-    hostname:
-      options.expectedRpId?.toLowerCase() ?? parsedPayloadOrigin.hostname,
-  });
+  return verifyWebAuthnAssertion(
+    assertion,
+    challengeBytes(batch ?? payload),
+    keys,
+    {
+      origin: parsedPayloadOrigin.origin,
+      hostname:
+        options.expectedRpId?.toLowerCase() ?? parsedPayloadOrigin.hostname,
+    },
+  );
 }
 
 /** Verify the assertion shared by ask answers and owner key changes. */

@@ -50,6 +50,8 @@ process.on('message', ({ id, operation, body }: AnswerRequest) => {
   const reply: AnswerReply = { id, result: null };
   try {
     if (projectStillEnabled(installation, repository, paths)) {
+      if (operation === 'prepare') reply.result = answers.prepare(body);
+      if (operation === 'commit') reply.result = answers.commit(body);
       if (operation === 'challenge')
         reply.result = answers.issueChallenge(body);
       if (operation === 'answer') reply.result = answers.submitAnswer(body);

@@ -1,3 +1,6 @@
+import { ownerDashboardUrl } from './dashboard/src/config.ts';
+import { FACTORY_PATHS } from './project.ts';
+import { pathsWithName } from './installation.ts';
 // `crewmill installations`: the separate installations on this Mac, and the way
 // to run a command in one of them (installation.ts says what an installation is).
 //
@@ -181,10 +184,24 @@ export function installationsCommand(
       ].map((row) => ({ ...row, present: deps.exists(row.home) }));
       if (json) deps.out(JSON.stringify(rows, null, 2));
       else
-        for (const row of rows)
-          deps.out(
-            `${row.name.padEnd(12)} ${row.home}  dashboard http://127.0.0.1:${row.port}/  ${row.commands.join(', ')}${row.present ? '' : '  (no home yet)'}`,
+        for (const row of rows) {
+          const paths =
+            row.name === 'default'
+              ? FACTORY_PATHS
+              : pathsWithName(FACTORY_PATHS, row.name);
+          const url = ownerDashboardUrl(
+            {
+              FACTORY_INSTALLATION_HOME: row.home,
+              FACTORY_DASHBOARD_CONFIG: join(deps.home, paths.dashboardConfig),
+              FACTORY_PROJECT_ID: deps.env.FACTORY_PROJECT_ID,
+            },
+            deps.home,
           );
+
+          deps.out(
+            `${row.name.padEnd(12)} ${row.home}  dashboard ${url ?? `http://127.0.0.1:${row.port}/`}  ${row.commands.join(', ')}${row.present ? '' : '  (no home yet)'}`,
+          );
+        }
       return 0;
     }
     if (verb === 'register') {

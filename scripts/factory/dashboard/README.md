@@ -139,12 +139,25 @@ The dashboard sends held alerts for items still open when quiet hours end.
 Incidents and desk usage limits go through immediately.
 With several projects, an ask or desk usage-limit alert names its project (`[shop] ...`) and opens that project's dashboard.
 
-On the tailnet page the owner can answer routine asks in the selected project with an installation passkey.
-Choosing an option or acknowledging a message opens the passkey prompt directly.
-Choosing Other or adding a note shows the text for review before signing.
+![Phone review](../../../docs/dashboard/Inbox-review-390.png)
+[Desktop review](../../../docs/dashboard/Inbox-review-1280.png)
+
+The Inbox shows open questions across enabled projects, with the project beside each question.
+On the tailnet page, choose an answer to put it in the review list.
+Notes and free text stay with the answer.
+Review up to 12 questions and their answers, then choose **Confirm all** to sign the displayed list once.
+Confirming one draft takes the same single click.
+Drafts stay in memory while you change tabs inside the app.
+The browser warns before leaving or reloading with unsigned answers.
+Leaving never sends an answer.
+Each recorded answer keeps the complete signed list, including the project, repository, opening, question, options, answer and note.
+The dashboard checks each question again under its project's log lock.
+If one has changed or closed during confirmation, the review shows its reason alongside the results of the other answers.
+Review the remaining drafts before signing a fresh list.
+Design approvals and passkey changes keep their own confirmations.
 For setup, open the current plan from the card and verify the step before applying it with your passkey.
 Provider sign-ins show the terminal command and holds show what to send the lead.
-Each challenge signs the project's repository, and the dashboard folds the answer and sends its notice in a process that loads that project's settings.
+The dashboard folds each answer and sends its notice in a process that loads the settings of the project that owns the question.
 The decision appears in that project's event log and snapshot.
 The Passkeys panel manages the installation's shared keys.
 

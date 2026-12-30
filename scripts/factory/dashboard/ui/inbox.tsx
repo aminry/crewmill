@@ -3,7 +3,7 @@
  * options and the lead's recommendation, and what was answered in the last
  * day. On the tailnet page an ask is answered here with the owner's passkey.
  */
-import { useState } from 'preact/hooks';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { ArrowUpRight, Check, Fingerprint } from './icons.ts';
 import { longDate, seattleTime } from '../src/format.ts';
 import type { AnsweredAskView, Model } from '../src/model.ts';
@@ -121,10 +121,20 @@ type Pending = { answer: string; label: string; text?: string };
 export function AskCardView({
   ask,
   interactive,
+  save,
 }: {
+  save?: (choice: Pending, note: string) => void;
   ask: AskCard;
   interactive: boolean;
 }) {
+  const id =
+    ask.project &&
+    ask.project !==
+      new URLSearchParams(
+        typeof location === 'undefined' ? '' : location.search,
+      ).get('project')
+      ? ask.project + '-' + ask.slug
+      : ask.slug;
   const [note, setNote] = useState('');
   const [text, setText] = useState('');
   const [other, setOther] = useState('');
@@ -139,7 +149,8 @@ export function AskCardView({
   }
 
   function choose(choice: Pending) {
-    if (note.trim()) review(choice);
+    if (save) save(choice, note);
+    else if (note.trim()) review(choice);
     else void submit(choice);
   }
 
@@ -162,7 +173,9 @@ export function AskCardView({
     };
     try {
       const ch = await postJson<Challenge>(
-        withProject('/api/ask/challenge'),
+        ask.project
+          ? '/api/ask/challenge?project=' + encodeURIComponent(ask.project)
+          : withProject('/api/ask/challenge'),
         payload,
       );
       if (!ch.ok) {
@@ -172,11 +185,16 @@ export function AskCardView({
       setStatus(`Confirm with your passkey: ${pending.label}`);
       const assertion = await requestAssertion(ch.data);
       setStatus('Verifying...');
-      const res = await postJson(withProject('/api/ask/answer'), {
-        ...payload,
-        nonce: ch.data.nonce,
-        assertion,
-      });
+      const res = await postJson(
+        ask.project
+          ? '/api/ask/answer?project=' + encodeURIComponent(ask.project)
+          : withProject('/api/ask/answer'),
+        {
+          ...payload,
+          nonce: ch.data.nonce,
+          assertion,
+        },
+      );
       if (!res.ok) {
         setStatus(res.data.error || `Refused (${res.status}).`);
         return;
@@ -290,11 +308,11 @@ export function AskCardView({
         {ask.answerKind === 'choice' ? options : null}
         {ask.answerKind === 'choice' && ask.options.length ? (
           <div class="field">
-            <label for={`ask-other-${ask.slug}`}>Other answer</label>
+            <label for={`ask-other-${id}`}>Other answer</label>
             <div class="inline">
               <input
                 type="text"
-                id={`ask-other-${ask.slug}`}
+                id={`ask-other-${id}`}
                 maxLength={500}
                 placeholder="Write another answer"
                 autoComplete="off"
@@ -317,11 +335,13 @@ export function AskCardView({
                     setStatus('Enter your answer first.');
                     return;
                   }
-                  review({
+                  const otherChoice = {
                     answer: 'other',
                     label: `Other: ${other.trim()}`,
                     text: other.trim(),
-                  });
+                  };
+                  if (save) save(otherChoice, note);
+                  else review(otherChoice);
                 }}
               >
                 Use other answer
@@ -369,19 +389,23 @@ export function AskCardView({
                   setStatus('Enter an answer first.');
                   return;
                 }
-                choose({ answer: text, label: text.trim() });
+                choose({ answer: text, label: text });
               }}
             >
-              {note.trim() ? 'Review answer' : 'Sign answer'}
+              {save
+                ? 'Save draft'
+                : note.trim()
+                  ? 'Review answer'
+                  : 'Sign answer'}
             </button>
           </div>
         ) : null}
-        <label class="sr-only" for={`ask-note-${ask.slug}`}>
+        <label class="sr-only" for={`ask-note-${id}`}>
           Optional note
         </label>
         <input
           type="text"
-          id={`ask-note-${ask.slug}`}
+          id={`ask-note-${id}`}
           class="ask-note"
           maxLength={500}
           placeholder="Optional note (signed with your answer)"
@@ -411,9 +435,10 @@ export function AskCardView({
   }
 
   return (
-    <article class="card ask" id={`ask-${ask.slug}`} data-key={ask.key}>
+    <article class="card ask" id={`ask-${id}`} data-key={ask.key}>
       <header class="card-meta">
         <span>
+          {ask.project && <strong>{ask.project} · </strong>}
           {ask.slug.startsWith('owner-msg-') ? 'Message from' : 'Asked by'}{' '}
           {ask.from}
         </span>
@@ -541,14 +566,253 @@ function SettingsCard({
   );
 }
 
+interface Draft {
+  card: AskCard;
+  choice: Pending;
+  note: string;
+  result?: string;
+  sent?: boolean;
+  blocked?: boolean;
+}
+
+function draftKey(card: AskCard) {
+  return JSON.stringify([card.project, card.slug]);
+}
+
+// Keep drafts in the dashboard shell while switching tabs. Do not persist
+// private answers in browser storage or submit them during navigation.
+export function useAnswerDrafts() {
+  const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState('');
+
+  const unsent = drafts.some((d) => !d.sent);
+  useLayoutEffect(() => {
+    if (!unsent) return;
+    function warn(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [unsent]);
+  return { drafts, setDrafts, busy, setBusy, status, setStatus };
+}
+
+type ReviewState = ReturnType<typeof useAnswerDrafts>;
+
+function AnswerQueue({
+  cards,
+  review,
+}: {
+  cards: AskCard[];
+  review: ReviewState;
+}) {
+  const { drafts, setDrafts, busy, setBusy, status, setStatus } = review;
+  const confirmButton = useRef<HTMLButtonElement>(null);
+  const focusReview = useRef(false);
+  useLayoutEffect(() => {
+    const button = confirmButton.current;
+    if (!focusReview.current || !button) return;
+    focusReview.current = false;
+    // A long question, a deep link and the phone keyboard can put the
+    // confirmation outside the viewport even with only one draft.
+    button.scrollIntoView({ block: 'center', behavior: 'instant' });
+    button.focus({ preventScroll: true });
+  }, [drafts]);
+  const waiting = drafts.filter((d) => !d.sent && !d.blocked);
+
+  async function confirm() {
+    if (!passkeysSupported()) {
+      setStatus('This browser does not support passkeys here.');
+      return;
+    }
+    setBusy(true);
+    setStatus('Checking questions…');
+    try {
+      const items = waiting.map(({ card, choice, note }) => ({
+        project: card.project,
+        ask: card.slug,
+        instance: card.instance,
+        question: card.question,
+        options: card.boundOptions,
+        issue: card.issue,
+        answer_kind: card.answerKind,
+        answer: choice.answer,
+        answer_text: choice.text,
+        note,
+      }));
+      const issued = await postJson<
+        Challenge & { batch: unknown; index?: number }
+      >(withProject('/api/ask/batch/challenge'), { items });
+      if (!issued.ok) {
+        const reason = issued.data.error ?? 'Could not check the questions.';
+        const failed = waiting[issued.data.index ?? -1];
+        if (failed)
+          setDrafts(
+            drafts.map((d) =>
+              d === failed
+                ? {
+                    ...d,
+                    result: reason,
+                    blocked: issued.status === 409 || issued.status === 403,
+                  }
+                : d,
+            ),
+          );
+        setStatus(reason);
+        return;
+      }
+      setStatus('Confirm the answers with your passkey.');
+      const assertion = await requestAssertion(issued.data);
+      setStatus('Recording answers…');
+      const response = await postJson<{
+        results: { ok?: boolean; status?: number; error?: string }[];
+      }>(withProject('/api/ask/batch/answer'), {
+        nonce: issued.data.nonce,
+        batch: issued.data.batch,
+        assertion,
+      });
+      if (!response.ok) {
+        setStatus(response.data.error ?? 'Could not record answers.');
+        return;
+      }
+      setDrafts(
+        drafts.map((d) => {
+          if (d.sent || d.blocked) return d;
+          const result = response.data.results[waiting.indexOf(d)];
+          return {
+            ...d,
+            sent: result?.ok,
+            blocked: result?.status === 409,
+            result: result?.ok
+              ? 'Recorded'
+              : (result?.error ?? 'Refresh to check this answer.'),
+          };
+        }),
+      );
+      setStatus('');
+      refreshViews();
+    } catch (err) {
+      setStatus(
+        passkeyError(
+          err,
+          'Passkey confirmation cancelled.',
+          'Could not finish. Refresh to check the answers.',
+        ),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      {drafts.length > 0 && (
+        <article
+          class="card ask-confirm"
+          aria-label="Review answers"
+          id="review-answers"
+        >
+          <h3>Review answers</h3>
+          {drafts.map((d) => (
+            <div key={draftKey(d.card)} class="draft-answer">
+              <strong>
+                {d.card.project && (
+                  <span class="draft-project">{d.card.project} · </span>
+                )}
+                {d.card.question || d.card.title}
+              </strong>
+              {d.card.issue && <p>Issue #{d.card.issue}</p>}
+              <p class="ask-confirm-summary">
+                Answer: <strong>{d.choice.label}</strong>
+              </p>
+              {d.note && <p class="ask-confirm-note">Note: {d.note}</p>}
+              <div class="actions">
+                <span role="status">
+                  {d.sent
+                    ? 'Recorded'
+                    : d.result
+                      ? 'Unsent · ' + d.result
+                      : 'Draft · Not sent'}
+                </span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setDrafts(drafts.filter((item) => item !== d))}
+                >
+                  {d.sent ? 'Dismiss' : 'Back'}
+                </button>
+              </div>
+            </div>
+          ))}
+          {waiting.length > 0 && (
+            <button
+              type="button"
+              class="primary"
+              disabled={busy}
+              ref={confirmButton}
+              onClick={() => void confirm()}
+            >
+              <Fingerprint aria-hidden="true" /> Confirm all ({waiting.length})
+              with passkey
+            </button>
+          )}
+        </article>
+      )}
+      {status && <p role="status">{status}</p>}
+      {cards.map((card) => (
+        <div
+          class="draft-source"
+          key={draftKey(card) + card.instance}
+          hidden={drafts.some((d) => draftKey(d.card) === draftKey(card))}
+        >
+          <AskCardView
+            key={draftKey(card) + card.instance}
+            ask={card}
+            interactive={!busy}
+            save={(choice, note) => {
+              if (waiting.length >= 12) {
+                setStatus('Confirm up to 12 answers at once.');
+                return;
+              }
+              setStatus('');
+              focusReview.current = true;
+              // Keep refusals available for editing. Clear receipts when the
+              // next review starts so only the new decisions appear there.
+              setDrafts([
+                ...drafts.filter((d) => !d.sent),
+                { card, choice, note },
+              ]);
+            }}
+          />
+        </div>
+      ))}
+    </>
+  );
+}
+
 export function InboxView({
   views,
   setup = false,
+  review,
 }: {
+  review?: ReviewState;
   views: ViewData;
   setup?: boolean;
 }) {
+  const localReview = useAnswerDrafts();
   const clock = useClock();
+  const cards =
+    views.inboxAsks ??
+    views.asks.map((ask) => ({
+      ...ask,
+      project: '',
+      interactive: views.interactive,
+    }));
+  const needs = views.inboxAsks
+    ? cards.length + (views.requests?.length ?? 0)
+    : views.needs;
   const model = views.model!;
   const generated = views.generatedAt ?? new Date(clock.now).toISOString();
   return (
@@ -558,15 +822,15 @@ export function InboxView({
         <div class="kicker">
           {longDate(generated, clock)} · <At iso={generated} />
         </div>
-        <Briefing model={model} needs={views.needs} />
+        <Briefing model={model} needs={needs} />
         <Truth note={views.truth} />
       </div>
       <Section
         id="needs"
         title="Waiting on you"
-        aside={views.needs ? `${views.needs} open` : ''}
+        aside={needs ? `${needs} open` : ''}
       >
-        {views.needs ? (
+        {needs || views.interactive ? (
           <div class="asks">
             {views.requests?.map((item) => (
               <article class="card ask" id={`ask-${item.slug}`} key={item.id}>
@@ -602,13 +866,34 @@ export function InboxView({
                 )}
               </article>
             ))}
-            {views.asks.map((ask) => (
-              <AskCardView
-                key={ask.key}
-                ask={ask}
-                interactive={views.interactive}
+            {cards
+              .filter(
+                (card) =>
+                  !card.interactive ||
+                  card.gated ||
+                  /^goal-\d+-[a-f0-9]{12}$/.test(card.slug),
+              )
+              .map((card) => (
+                <AskCardView
+                  key={draftKey(card)}
+                  ask={card}
+                  interactive={card.interactive}
+                />
+              ))}
+            {views.interactive && (
+              <AnswerQueue
+                review={review ?? localReview}
+                cards={cards.filter(
+                  (card) =>
+                    card.interactive &&
+                    !card.gated &&
+                    !/^goal-\d+-[a-f0-9]{12}$/.test(card.slug),
+                )}
               />
-            ))}
+            )}
+            {!needs && !review?.drafts.length && (
+              <p>Nothing needs you right now.</p>
+            )}
           </div>
         ) : (
           <div class="card empty-state">

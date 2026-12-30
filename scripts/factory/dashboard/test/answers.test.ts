@@ -77,6 +77,9 @@ function httpCall(
 
 async function setup(
   opts: {
+    batchProject?: string;
+    revoked?: () => boolean;
+    useWallTime?: boolean;
     key?: KeyPair;
     issue?: string;
     goal?: string;
@@ -86,7 +89,9 @@ async function setup(
   const dir = testTempDir('shop-dash-answers-');
   const paths = factoryPaths({ FACTORY_HOME: dir });
   const key = opts.key ?? makeKey();
-  const baseTime = Date.parse('2026-12-10T05:00:00Z');
+  const baseTime = opts.useWallTime
+    ? Date.now()
+    : Date.parse('2026-12-10T05:00:00Z');
   let clock = baseTime;
 
   const events = [
@@ -167,7 +172,10 @@ async function setup(
     ...(opts.currentGoal ? { currentGoal: opts.currentGoal } : {}),
     paths,
     origin: ORIGIN,
-    loadKeys: () => ({ keys: [key.ownerKey], fetched: true }),
+    loadKeys: () => ({
+      keys: opts.revoked?.() ? [] : [key.ownerKey],
+      fetched: true,
+    }),
     notifyResolved: (ask, event) =>
       notifyDecision(
         {
@@ -209,8 +217,9 @@ async function setup(
     now: () => clock,
   });
   const dashboard = createDashboard({
-    store,
-    answers,
+    ...(opts.batchProject
+      ? { projects: [{ id: opts.batchProject, store, answers }] }
+      : { store, answers }),
     ownerDevices: new OwnerDevices({
       origin: ORIGIN,
       logs: () => new Map([[PRODUCT_REPO.toLowerCase(), paths]]),
@@ -261,6 +270,164 @@ async function setup(
 }
 
 describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
+  test('one confirmation signs the exact list, consumes the nonce and resolves the remaining open questions', async () => {
+    let revoked = false;
+    const t = await setup({
+      batchProject: process.env.FACTORY_PROJECT_ID,
+      revoked: () => revoked,
+      useWallTime: true,
+    });
+    const post = async (route: string, body: object) => {
+      const response = await httpCall(
+        t.ports.tailnet,
+        '/api/ask/batch/' + route,
+        {
+          method: 'POST',
+          headers: t.tailnetHeaders,
+          body: JSON.stringify(body),
+        },
+      );
+      return { status: response.status, ...JSON.parse(response.body) };
+    };
+    const state = current(t.paths);
+    const project = process.env.FACTORY_PROJECT_ID ?? '';
+    const items = [
+      ['fleet-routing', '1'],
+      ['ack-notice', 'ack'],
+      ['free-text', 'Spring'],
+    ].map(([ask, answer]) => {
+      const fields = state.subjects['ask:' + ask]!.fields;
+      return {
+        project,
+        ask,
+        answer,
+        instance: fields.ask_instance,
+        question: fields.question,
+        answer_kind: fields.answer_kind,
+        options: fields.options ?? [],
+        note: 'Reviewed',
+      };
+    });
+    expect(
+      (await post('challenge', { items: Array(13).fill(items[0]) })).status,
+    ).toBe(400);
+    expect(
+      (await post('challenge', { items: [items[0], items[0]] })).status,
+    ).toBe(400);
+    for (const change of [
+      'mutate',
+      'append',
+      'remove',
+      'reorder',
+      'repository',
+      'origin',
+    ]) {
+      const issued = await post('challenge', { items });
+      expect(issued.status, issued.error).toBe(200);
+      const assertion = makeAssertion(t.key, issued.challenge);
+      const batch = issued.batch;
+      if (change === 'mutate') batch.items[1].note = 'Changed';
+      if (change === 'append') batch.items.push(batch.items[0]);
+      if (change === 'remove') batch.items.pop();
+      if (change === 'reorder') batch.items.reverse();
+      if (change === 'repository') batch.items[0].repository = 'sample/another';
+      if (change === 'origin') batch.origin = 'https://another.example.com';
+      expect(
+        (await post('answer', { nonce: issued.nonce, batch, assertion }))
+          .status,
+      ).toBe(400);
+    }
+    for (const reason of ['expired', 'revoked', 'foreign proof']) {
+      const ticket = await post('challenge', { items });
+      expect(ticket.status, ticket.error).toBe(200);
+      const assertion = makeAssertion(
+        t.key,
+        reason === 'foreign proof' ? 'A'.repeat(43) : ticket.challenge,
+      );
+      if (reason === 'expired') t.advance(180_000);
+      if (reason === 'revoked') revoked = true;
+      const result = await post('answer', {
+        batch: ticket.batch,
+        nonce: ticket.nonce,
+        assertion,
+      });
+      expect(
+        result.results.every((r: { error?: string }) => Boolean(r.error)),
+      ).toBe(true);
+      expect(readFileSync(t.paths.log, 'utf8').trim().split('\n')).toHaveLength(
+        4,
+      );
+      if (reason === 'expired') t.advance(-180_000);
+      revoked = false;
+    }
+    const issued = await post('challenge', { items });
+    const proof = {
+      nonce: issued.nonce,
+      batch: issued.batch,
+      assertion: makeAssertion(t.key, issued.challenge),
+    };
+    const single = { ask: 'ack-notice', answer: 'ack' };
+    const ch = t.answers.issueChallenge(single).body;
+    expect(
+      t.answers.submitAnswer({
+        ...single,
+        nonce: ch.nonce,
+        assertion: makeAssertion(t.key, String(ch.challenge)),
+      }).status,
+    ).toBe(200);
+    const response = await post('answer', proof);
+    expect(response.results).toEqual([
+      { ok: true },
+      { status: 409, error: expect.stringMatching(/closed|answered/i) },
+      { ok: true },
+    ]);
+    expect((await post('answer', proof)).status).toBe(400);
+    const lines = readFileSync(t.paths.log, 'utf8').trim().split('\n');
+    expect(lines).toHaveLength(7);
+    const replay = (list: string[]) => {
+      const folded = emptyState();
+      foldLines(folded, list, {
+        ownerKeys: [t.key.ownerKey],
+        ownerOrigin: ORIGIN,
+      });
+      return folded;
+    };
+    for (const line of lines.slice(-2)) {
+      const event = JSON.parse(line);
+      const isolated = [...lines.slice(0, 4), line];
+      expect(replay(isolated).subjects[event.subject]!.state).toBe('resolved');
+      expect(event.fields.passkey.batch).toEqual(proof.batch);
+      for (const change of [
+        'project',
+        'repo',
+        'reorder',
+        'edit',
+        'remove',
+        'append',
+        'expired',
+        'origin',
+        'revocation',
+      ]) {
+        const copy = structuredClone(event);
+        const batch = copy.fields.passkey.batch;
+        if (change === 'project') batch.items[0].project = 'unrelated';
+        if (change === 'repo') batch.items[0].repository = 'sample/another';
+        if (change === 'reorder') batch.items.reverse();
+        if (change === 'edit') batch.items[0].answer = '2';
+        if (change === 'remove') batch.items.pop();
+        if (change === 'append') batch.items.push(batch.items[0]);
+        if (change === 'expired') copy.ts = batch.expires_at;
+        const state = emptyState();
+        foldLines(state, [...lines.slice(0, 4), JSON.stringify(copy)], {
+          ownerKeys: change === 'revocation' ? [] : [t.key.ownerKey],
+          ownerOrigin:
+            change === 'origin' ? 'https://another.example.com' : ORIGIN,
+        });
+        expect(state.subjects[event.subject]!.state, change).toBe('open');
+      }
+    }
+  });
+
   test.each([
     ['moved', 409, 'open', 1],
     ['missing', 409, 'open', 0],

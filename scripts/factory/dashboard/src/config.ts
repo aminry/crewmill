@@ -1,3 +1,8 @@
+import {
+  enabledProjects,
+  installationRoot,
+  readRegistry,
+} from '../../projects.ts';
 import { DEFAULT_PORT, readSettings } from '../../dashboard-probe.ts';
 /**
  * Where the dashboard reads from and how it listens. The data paths are
@@ -121,4 +126,30 @@ export function loadConfig(
   if (config.port === config.tailnetPort)
     throw new Error('port and tailnet_port must differ');
   return config;
+}
+
+/** A notice must never block its command when settings are unavailable. */
+export function ownerDashboardUrl(
+  env: NodeJS.ProcessEnv = process.env,
+  home = env.HOME || homedir(),
+  repo?: string,
+  slug?: string,
+) {
+  try {
+    const { tailnetOrigin } = loadConfig(env, home);
+    if (!tailnetOrigin) return undefined;
+    const registry = readRegistry(installationRoot({ ...env, HOME: home }));
+    const enabled = registry ? enabledProjects(registry) : [];
+    const selected = repo
+      ? enabled.find((p) => p.repo.toLowerCase() === repo.toLowerCase())
+      : enabled.find((p) => p.id === env.FACTORY_PROJECT_ID);
+    if (registry && !selected && (repo || env.FACTORY_PROJECT_ID))
+      return undefined;
+    const page = new URL('/', tailnetOrigin);
+    if (selected) page.searchParams.set('project', selected.id);
+    if (slug) page.hash = 'ask-' + encodeURIComponent(slug);
+    return page.href;
+  } catch {
+    return undefined;
+  }
 }

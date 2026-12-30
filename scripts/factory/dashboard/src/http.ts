@@ -1,3 +1,4 @@
+import { AnswerBatches } from './answer-batches.ts';
 import type { ReaderUpdate } from './reader.ts';
 import { Worker } from 'node:worker_threads';
 /**
@@ -202,6 +203,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   const ids = new Set(projects.map(({ id }) => id));
   if (ids.size !== projects.length)
     throw new Error('the dashboard’s project ids must differ');
+  const batches = new AnswerBatches(projects);
   const hasAnswers = projects.some(({ answers }) => answers);
   const deviceRefusal = refusalLogger();
   const files = new Map<string, { body: Buffer; etag: string }>();
@@ -350,6 +352,17 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   /** The views' data as this listener's page gets it. */
   function viewsFor(listener: Listener, project: DashboardProject): ViewData {
     return {
+      ...(projects.length > 1 || project.id
+        ? {
+            inboxAsks: projects.flatMap((one) =>
+              (one.store.views?.asks ?? []).map((card) => ({
+                ...card,
+                project: one.id,
+                interactive: interactiveFor(listener, one),
+              })),
+            ),
+          }
+        : {}),
       ...project.store.views!,
       ...(loading.has(project) ? { message: 'Loading dashboard data…' } : {}),
       version: project.store.version,
@@ -519,7 +532,8 @@ export function createDashboard(options: DashboardOptions): Dashboard {
    */
   function pushChanges(changed: readonly DashboardProject[]) {
     const next = switcherData();
-    if (several && next !== shared) push();
+    // The inbox also changes when a question is replaced at the same count.
+    if (several && (changed.length || next !== shared)) push();
     else if (changed.length) push(changed);
     shared = next;
   }
@@ -681,7 +695,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         path,
         req,
         res,
-        askPost ? answerTarget(target.answers!) : deviceTarget(),
+        askPost ? answerTarget(target.answers!, pathname) : deviceTarget(),
       );
       return;
     }
@@ -1127,14 +1141,24 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     failure: string;
   }
 
-  const answerTarget = (answers: AnswerRoutes): PasskeyTarget => ({
+  const answerTarget = (
+    answers: AnswerRoutes,
+    pathname: string,
+  ): PasskeyTarget => ({
     origin: answers.origin,
     refuse: answers.recordRefusal.bind(answers),
-    limit: BODY_LIMIT,
+    limit: pathname.startsWith('/api/ask/batch/') ? 64 * 1024 : BODY_LIMIT,
     unavailable:
       'Owner passkey state could not be verified. Check the `crewmill doctor` report.',
     failure: 'owner passkey state could not be verified',
     answer: async (path, body) => {
+      if (path === '/api/ask/batch/challenge')
+        return batches.challenge(answers.origin, body);
+      if (path === '/api/ask/batch/answer') {
+        const response = await batches.answer(answers.origin, body);
+        if (response.status === 200) refresh();
+        return response;
+      }
       if (path === '/api/ask/challenge') return answers.issueChallenge(body);
       const result = await answers.submitAnswer(body);
       if (result.status === 200) refresh();
@@ -1423,7 +1447,12 @@ export function createDashboard(options: DashboardOptions): Dashboard {
 }
 
 const POST_ROUTES = new Set(['/api/push/subscribe', '/api/push/unsubscribe']);
-const ASK_POST_ROUTES = new Set(['/api/ask/challenge', '/api/ask/answer']);
+const ASK_POST_ROUTES = new Set([
+  '/api/ask/challenge',
+  '/api/ask/answer',
+  '/api/ask/batch/challenge',
+  '/api/ask/batch/answer',
+]);
 const APPLY_POST_ROUTES = new Set([
   '/api/setup/preview',
   '/api/setup/apply/challenge',

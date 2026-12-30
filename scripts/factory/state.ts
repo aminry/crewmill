@@ -169,7 +169,11 @@ export function current(
   const revoked = loaded?.revoked ?? [];
   const revision = revoked.length ? ownerRegistryDigest(revoked) : undefined;
   const allowLegacyOwnerProof = allowsLegacyOwnerProof(paths);
-  const scope = `${PRODUCT_REPO.toLowerCase()}:${allowLegacyOwnerProof}`;
+  const scope =
+    `${PRODUCT_REPO.toLowerCase()}:${allowLegacyOwnerProof}` +
+    (process.env.FACTORY_PROJECT_ID
+      ? ':' + process.env.FACTORY_PROJECT_ID
+      : '');
   if (
     state.owner_log_scope !== scope ||
     state.owner_key_revocations !== revision ||

@@ -548,6 +548,11 @@ export function applyEvent(
       if (pkProblem)
         return [`unverified owner resolve for ${event.subject}: ${pkProblem}`];
       const passkey = event.fields!.passkey as PasskeyField;
+      if (
+        passkey.batch &&
+        Date.parse(event.ts) >= Date.parse(passkey.expires_at)
+      )
+        return ['expired owner answer batch'];
       const repository = PRODUCT_REPO.toLowerCase();
       if (
         passkey.repository === undefined
