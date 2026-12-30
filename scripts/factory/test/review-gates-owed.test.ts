@@ -393,8 +393,38 @@ test('only a complete latest check from this App on the same PR and head carries
             good.output.summary,
         },
       },
-    ]).get('g5'),
-  ).toBe(from);
+    ]).size,
+  ).toBe(0);
+  const marker = ['review-carry-v1', 401, HEAD, from, '-'].join(' ');
+  expect(
+    read([
+      {
+        ...good,
+        conclusion: 'failure',
+        output: {
+          summary:
+            'Partial approvals for #401 at ' +
+            HEAD +
+            '\n' +
+            good.output.summary +
+            '\nreason\n- G6 carried from ' +
+            from,
+        },
+      },
+    ]).size,
+  ).toBe(0);
+  const summary = marker + '\nProblem line\n- G6 carried from ' + from;
+  expect([...read([{ ...good, output: { summary } }])]).toEqual([['g5', from]]);
+  for (const invalid of [
+    { conclusion: 'failure' },
+    { status: 'in_progress' },
+    { app: { id: 9 } },
+    { head_sha: from },
+    { output: { summary: marker.replace(HEAD, from) } },
+    { output: { summary: marker.replace('401', '402') } },
+    { output: { summary: 'Other line\n' + marker } },
+  ])
+    expect(read([{ ...good, output: { summary }, ...invalid }]).size).toBe(0);
 });
 
 interface MockCheckRun {

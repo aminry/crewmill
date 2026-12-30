@@ -3,7 +3,7 @@
 // REST, and the batched check rollups. They live apart from the collector
 // (collectors/github.ts) so a command that reads a pull request loads none of
 // the collector's code.
-import { PRODUCT, reviewGateFor } from './project.ts';
+import { FACTORY, PRODUCT, REVIEW_POLICY, reviewGateFor } from './project.ts';
 import { ownerReadable } from './pr-owner-markers.ts';
 import {
   carryDecisionOf,
@@ -677,12 +677,13 @@ export function batchRollups(
           ? reviewFreeOf(latestGate.summary)
           : undefined;
       const reviewCarry =
-        latestGate?.status === 'COMPLETED' && commit.oid
+        gatePassed && commit.oid
           ? carrySummary(
               number,
               commit.oid,
-              latestGate.conclusion?.toLowerCase(),
               latestGate.summary,
+              !REVIEW_POLICY.policy.carryPaths?.length &&
+                REPO.toLowerCase() !== FACTORY.repo.toLowerCase(),
             )
           : undefined;
       result.set(number, {

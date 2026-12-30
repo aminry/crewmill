@@ -313,11 +313,13 @@ export function carriedGates(
   head: string,
 ): ReadonlyMap<Reviewer, string> {
   const latest = latestCompletedGate(run, repo, number, head);
+  if (latest?.conclusion !== 'success') return new Map();
   const carry = carrySummary(
     number,
     head,
-    latest?.conclusion,
-    latest?.output?.summary,
+    latest.output?.summary,
+    !REVIEW_POLICY.policy.carryPaths?.length &&
+      repo.toLowerCase() !== FACTORY.repo.toLowerCase(),
   );
   return new Map(
     (['g5', 'g6'] as const).flatMap((gate) => {

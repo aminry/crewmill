@@ -3088,6 +3088,21 @@ test('only the latest Review gates App check for this PR and head can carry a re
     },
   ];
   pass(fake.run);
+  expect(carry()).toBeUndefined();
+  expect(pending()).toEqual(bothDo);
+  const marker = ['review-carry-v1', 81, head, g5, '-'].join(' ');
+  for (const run of [
+    { ...good, conclusion: 'FAILURE', summary: marker },
+    { ...good, status: 'IN_PROGRESS', summary: marker },
+    { ...good, summary: 'invalid\n' + marker },
+  ]) {
+    pull.gateRuns = [run];
+    pass(fake.run);
+    expect(carry()).toBeUndefined();
+    expect(pending()).toEqual(bothDo);
+  }
+  pull.gateRuns = [{ ...good, summary: marker + '\n- G6 carried from ' + g6 }];
+  pass(fake.run);
   expect(carry()).toEqual({ head, g5 });
   expect(pending()).toEqual([bothDo[1]]);
   expect(

@@ -8,7 +8,7 @@
 // by anybody can only say again what the gates say now.
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
-import { partialCarryHeader } from './review-facts.ts';
+import { carryHeader } from './review-facts.ts';
 import { isEntryPoint } from './entry-point.ts';
 import { defaultBranch, PRODUCT_DIR } from './project-bootstrap.ts';
 import {
@@ -36,6 +36,20 @@ const SHA = /^[0-9a-f]{40}$/;
 const short = (sha: string) => sha.slice(0, 8);
 /** The summary GitHub shows is kept to this many lines of reasons. */
 const SUMMARY_LINES = 10;
+
+// Bound each human-readable field before joining lines. Never put these
+// strings into the machine header, even after escaping.
+export function summaryLine(text: string) {
+  let line = '';
+  for (const character of text) {
+    const escaped = /[\p{Cc}\p{Zl}\p{Zp}]/u.test(character)
+      ? '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0')
+      : character;
+    if (line.length + escaped.length > 512) return line + '...';
+    line += escaped;
+  }
+  return line;
+}
 
 /** What the publishing job turns into the check run. */
 export interface GateCheck {
@@ -133,8 +147,8 @@ export function reviewGatesCheck(
   const refuse = (title: string, reasons: string[]): GateCheck => ({
     head,
     conclusion: 'failure',
-    title,
-    summary: reasons.slice(0, SUMMARY_LINES).join('\n'),
+    title: summaryLine(title),
+    summary: reasons.slice(0, SUMMARY_LINES).map(summaryLine).join('\n'),
   });
   if (pull.base?.ref !== project.base)
     return refuse(`Not into ${project.base}`, [
@@ -259,20 +273,15 @@ export function reviewGatesCheck(
   );
   if (foldIns.length)
     problems.push({ title: 'Fold-ins pending', reason: foldInReason(foldIns) });
-  const carries = project.carryPaths?.length
-    ? approvedBy.flatMap(({ reviewer, head: from }) =>
-        from === head ? [] : [`- ${reviewer} carried from ${from}`],
-      )
-    : [];
   if (problems.length) {
     const waiting = refused.map(({ reviewer }) => reviewer);
     const title = waiting.length
       ? `Waiting for ${waiting.join(' and ')}`
       : problems[0]!.title;
-    return refuse(title, [
-      ...(carries.length ? [partialCarryHeader(number, head), ...carries] : []),
-      ...problems.map(({ reason }) => reason),
-    ]);
+    return refuse(
+      title,
+      problems.map(({ reason }) => reason),
+    );
   }
   if (!approvedBy.length)
     return {
@@ -281,17 +290,23 @@ export function reviewGatesCheck(
       title: 'No review gate needed',
       summary: `The review policy needs no gate for the paths ${short(head)} changes.`,
     };
+  const header = project.carryPaths?.length
+    ? [carryHeader(number, head, approvedBy)]
+    : [];
   return {
     head,
     conclusion: 'success',
     title: `${approvedBy.map(({ reviewer }) => reviewer).join(' and ')} ${approvedBy.length === 1 ? 'approves' : 'approve'} ${short(head)}`,
-    summary: approvedBy
-      .map(({ reviewer, head: given }) =>
-        given === head
-          ? `${reviewer} approved ${short(head)}.`
-          : `${reviewer} approved ${short(given)}, which carries to ${short(head)}.`,
+    summary: header
+      .concat(
+        approvedBy
+          .map(({ reviewer, head: given }) =>
+            given === head
+              ? `${reviewer} approved ${short(head)}.`
+              : `${reviewer} approved ${short(given)}, which carries to ${short(head)}.`,
+          )
+          .map(summaryLine),
       )
-      .concat(carries)
       .join('\n'),
   };
 }

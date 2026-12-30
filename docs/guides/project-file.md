@@ -185,9 +185,12 @@ Only regular non-executable files qualify, including both sides of a rename.
 A fork needs approval on its exact head.
 
 A project publishing its own Review gates check must implement the same rule before enabling carry.
-Publish each carried approval as a separate line like `- G5 carried from <40-character SHA>` on the exact pull request and head.
-Use the pull request number as the check's external ID.
-For a failed check with a proven individual carry, start its summary with `Partial approvals for #<number> at <40-character head SHA>` followed immediately by the carry lines.
+Publish the check with the configured App on the exact head with the pull request number as its external ID.
+On success put `review-carry-v1 <PR number> <head> <G5 source> <G6 source>` alone on the first line of the summary.
+Use full lowercase commit IDs and a single dash for a gate without a carried approval.
+Build the line from the gate decisions alone and keep all human-readable text on later lines.
+A pending or failing check carries nothing, even if one reviewer would qualify.
+Only projects without a carry list can still use the short legacy product approval block while upgrading their publisher.
 The merge job still requires that check to pass, so a check that requires a new verdict keeps the pull request waiting.
 
 ## The review-gate check

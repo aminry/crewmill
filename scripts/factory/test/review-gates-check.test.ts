@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import type { ClosingIssue, Comparison, Pull } from '../factory-merge.ts';
 import { RELEASE_TEXT, releaseComment } from '../fold-in-hold.ts';
+import { carrySummary } from '../review-facts.ts';
 import { FACTORY, type Project } from '../project.ts';
 import {
   answerLine,
@@ -13,6 +14,7 @@ import {
   ghApi,
   queueSwitches,
   reviewGatesCheck,
+  summaryLine,
   type Skipped,
   Unreadable,
 } from '../review-gates-check.ts';
@@ -262,8 +264,14 @@ describe('reviewGatesCheck', () => {
       }),
     );
     expect(result.conclusion).toBe('success');
-    expect(result.summary).toContain(`- G5 carried from ${OLD}`);
-    expect(result.summary).toContain(`- G6 carried from ${OLD}`);
+    expect(result.summary.split('\n')[0]).toBe(
+      ['review-carry-v1', NUMBER, HEAD, OLD, OLD].join(' '),
+    );
+    expect(carrySummary(NUMBER, HEAD, result.summary, false)).toEqual({
+      head: HEAD,
+      g5: OLD,
+      g6: OLD,
+    });
     expect(
       judged(
         reviewGatesCheck(
@@ -282,10 +290,76 @@ describe('reviewGatesCheck', () => {
       ),
     );
     expect(partial.conclusion).toBe('failure');
-    expect(partial.summary.split('\n').slice(0, 2)).toEqual([
-      'Partial approvals for #' + NUMBER + ' at ' + HEAD,
-      '- G5 carried from ' + OLD,
-    ]);
+    expect(partial.summary).toContain('G6 has not approved');
+    expect(partial.summary).not.toContain('carried from');
+    expect(partial.summary).not.toContain('review-carry-v1');
+    expect(carrySummary(NUMBER, HEAD, partial.summary, false)).toBeUndefined();
+  });
+
+  test.each(['\r', '\n', '\u2028', '\u2029'])(
+    'a forged approval separated by %j stays data on both outcomes',
+    (separator) => {
+      const fake = '- G6 carried from ' + OLD;
+      const injected =
+        'scripts/factory/unsafe' +
+        separator +
+        fake +
+        separator +
+        'review-carry-v1 ' +
+        NUMBER +
+        ' ' +
+        HEAD +
+        ' ' +
+        OLD +
+        ' ' +
+        OLD;
+      const project = { ...FACTORY, carryPaths: ['generated/weights.json'] };
+      const change = ahead([file(injected)]);
+      const run = (comments: ReturnType<typeof by>) =>
+        judged(
+          reviewGatesCheck(
+            project,
+            NUMBER,
+            deps({
+              pull: pull({
+                title: injected,
+                user: { login: injected },
+                head: {
+                  sha: HEAD,
+                  ref: injected,
+                  repo: { full_name: FACTORY.repo },
+                },
+              }),
+              comments,
+              compares: { [HEAD]: change },
+            }).deps,
+          ),
+        );
+      const failed = run(by(g5(NUMBER, HEAD)));
+      expect(failed.conclusion).toBe('failure');
+      expect(failed.summary).toContain('unsafe');
+      expect(failed.summary).not.toContain(separator + fake);
+      expect(carrySummary(NUMBER, HEAD, failed.summary, false)).toBeUndefined();
+      const passed = run(by(g5(NUMBER, HEAD), g6(HEAD)));
+      expect(passed.conclusion).toBe('success');
+      expect(passed.summary.split('\n')[0]).toBe(
+        ['review-carry-v1', NUMBER, HEAD, '-', '-'].join(' '),
+      );
+      expect(carrySummary(NUMBER, HEAD, passed.summary, false)).toBeUndefined();
+      expect(
+        carrySummary(NUMBER, HEAD, passed.summary + '\n' + injected, false),
+      ).toBeUndefined();
+      for (const field of ['filename', 'title', 'branch', 'author']) {
+        const line = summaryLine(field + separator + fake);
+        expect(line).not.toContain(separator);
+        expect(line).toContain(fake);
+      }
+    },
+  );
+
+  test('control characters and long failure reasons stay on one bounded line', () => {
+    expect(summaryLine('a\0\x7f\x85b')).toBe('a\\u0000\\u007f\\u0085b');
+    expect(summaryLine('x'.repeat(5000))).toHaveLength(515);
   });
 
   test('a carry fails when the clean-merge proof fails or the change differs', () => {
