@@ -1133,6 +1133,26 @@ describe('crewmill-task claims', () => {
     expect(t.as('backend-b', 'next').out).toContain('issue:1: claimed until ');
   });
 
+  test('claim explains why a goal with filed tasks cannot be taken', () => {
+    const t = setup();
+    t.set([issue(1, ['role:backend', 'goal'])]);
+    appendFileSync(
+      t.paths.log,
+      JSON.stringify({
+        v: 1,
+        ts: '2026-12-01T14:30:00Z',
+        by: 'collector:backlog',
+        op: 'set',
+        subject: 'issue:1',
+        fields: { goal_tasks: ['2'] },
+      }) + '\n',
+    );
+    expect(t.as('backend-b', 'claim', '1')).toMatchObject({
+      code: 1,
+      err: expect.stringContaining('waiting for its filed tasks'),
+    });
+  });
+
   test('claim refuses ineligible issues and leaves the ledger untouched', () => {
     const t = setup();
     t.set([

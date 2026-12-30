@@ -8,6 +8,7 @@
 import { goals, goalRequest } from '../dashboard/src/goals.ts';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { statusLines } from '../status.ts';
 import { candidates } from '../claims.ts';
 import { closeTasks } from '../close-tasks.ts';
 import { collect } from '../collect.ts';
@@ -1399,6 +1400,40 @@ describe('the filed issues and the goal', () => {
     expect(collected(gh).sync().subjects['issue:41']?.fields.goal_plan).toEqual(
       { error: 'The design head has changed since the tasks were filed.' },
     );
+  });
+
+  test('a builder can take the design until filing, then the goal waits through closure', () => {
+    const gh = github();
+    gh.world.issues.get(41)!.labels.push({ name: 'role:backend' });
+    const { now, sync } = collected(gh);
+    const offered = () =>
+      candidates(sync(), 'backend-a', now).map(({ id }) => id);
+    expect(offered()).toContain('41');
+    approve(gh);
+    expect(offered()).toContain('41');
+    expect(filing(gh).file()).toBe(0);
+    const report = () =>
+      statusLines({
+        state: sync(),
+        now,
+        watch: [],
+        capacity: [],
+        cost: null,
+        costAt: null,
+        factoryMerge: null,
+      }).join('\n');
+    expect(offered()).not.toContain('41');
+    expect(report()).toContain('Goal #41 waiting for tasks (3 open)');
+    for (const id of [42, 43, 44]) {
+      gh.world.issues.get(id)!.state = 'closed';
+      gh.world.issues.get(id)!.state_reason = 'completed';
+      expect(report()).toContain(
+        `Goal #41 waiting for tasks (${44 - id} open)`,
+      );
+    }
+    expect(offered()).not.toContain('41');
+    gh.world.issues.get(41)!.state = 'closed';
+    expect(report()).not.toContain('Goal #41 waiting');
   });
 
   test('isolates an unreadable design from other backlog observations', () => {

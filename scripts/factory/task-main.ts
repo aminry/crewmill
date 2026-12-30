@@ -61,6 +61,7 @@ import {
   mayRenewIssue,
   onlyAdoptablePulls,
   unownedPullsOf,
+  filedGoalTasks,
 } from './claims.ts';
 import {
   decisionIssue,
@@ -1499,6 +1500,10 @@ export function run(argv: string[], io: Io): number {
               ? { skip: reason }
               : { refuse: reason };
           }
+          if (issue && filedGoalTasks(issue))
+            return {
+              refuse: `issue:${issue.id} is a goal waiting for its filed tasks`,
+            };
           const bundle = issue && holdingBundle(state, issue);
           if (bundle)
             return {
