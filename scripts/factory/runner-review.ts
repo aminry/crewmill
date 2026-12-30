@@ -13,6 +13,7 @@ import {
   checkoutChanges,
   githubRepo,
   metadataProblem,
+  indexProblem,
 } from './checkout-state.ts';
 import { validRepository } from './scratch-git.ts';
 
@@ -72,8 +73,8 @@ export function inspectReview(
   if (problem) return problem;
   // A clone interrupted before checkout can have objects and refs but
   // no index. Never infer that its working tree is clean.
-  if (!lstatSync(join(source, 'index'), { throwIfNoEntry: false })?.isFile())
-    return 'missing or invalid checkout index';
+  const index = indexProblem(source);
+  if (index) return index;
   const temp = mkdtempSync(join(home, '.review-read-'));
   try {
     const git = (...args: string[]) => {

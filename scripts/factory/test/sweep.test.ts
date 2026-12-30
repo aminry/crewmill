@@ -16,6 +16,8 @@ import { pressurePass, afterSweeps, diskStatus } from '../disk-sweep.ts';
 import { sweepReport, sweepLines } from '../sweep-report.ts';
 import { sweepReviews, finishedReview } from '../sweep-reviews.ts';
 import { walk } from '../scratch-tree.ts';
+import { inspectFolders } from '../runner-folders.ts';
+import * as reviewInspection from '../runner-review.ts';
 import { reviewPressure } from '../sweep-size.ts';
 import { randomUUID } from 'node:crypto';
 import { RuntimeError } from '../runtime/runtime.ts';
@@ -3458,6 +3460,12 @@ test.each([
     }),
   );
   expect(existsSync(path), t.out.join(' ')).toBe(true);
+  if (kind === 'new handover')
+    expect(t.out.join(' ')).toContain('named in handover');
+  if (kind === 'new owner')
+    expect(t.out.join(' ')).toContain('active session directory');
+  if (kind === 'new archive conflict')
+    expect(t.out.join(' ')).toContain('review records changed or unreadable');
   if (kind !== 'protected repo') expect(reads).toBeGreaterThanOrEqual(2);
   // The fourth process snapshot belongs to the final authorization.
   if (['live', 'new owner', 'new handover', 'missing rate'].includes(kind))
@@ -3656,6 +3664,56 @@ test.each(['ENOENT', 'EACCES'])(
   },
 );
 
+test.each([1, 2])(
+  'hourly inspection starts from scratch after %i vanished entries',
+  (losses) => {
+    const t = setup();
+    const path = t.folder('review-' + randomUUID(), {});
+    for (const name of ['first', 'second']) {
+      const dir = join(path, name);
+      mkdirSync(join(dir, '.git'), { recursive: true });
+    }
+    let checks = 0;
+    using inspect = vi
+      .spyOn(reviewInspection, 'inspectReview')
+      .mockImplementation((_home, dir, reading) => {
+        if (typeof reading === 'string')
+          throw Error('unexpected dependency pass');
+        reading.clones.push({
+          identity: dir,
+          repository: PRODUCT_REPO,
+          head: 'a'.repeat(40),
+          commits: ['a'.repeat(40)],
+        });
+        // Both scans have already collected clone evidence when the last
+        // checkout loses a file between the directory read and its stat.
+        checks++;
+        if (checks === 2 || (losses === 2 && checks === 4))
+          lstatSync(join(dir, 'vanished'));
+        return undefined;
+      });
+    const entry = inspectFolders(
+      t.home,
+      [],
+      t.run,
+      [path],
+      t.root,
+      t.base,
+      'shortlist',
+    ).scratch[0]!;
+    expect(inspect).toHaveBeenCalledTimes(4);
+    if (losses === 1) {
+      expect(entry.keep).toBeUndefined();
+      expect(
+        entry.clones?.map((clone) => basename(clone.identity)).sort(),
+      ).toEqual(['first', 'second']);
+    } else {
+      expect(entry.keep).toBe('checkout failed: ENOENT');
+      expect(entry.clones).toBeUndefined();
+    }
+  },
+);
+
 test('an interrupted clone and a checkout without origin retain their work', () => {
   const { t, rows, add } = reviewBacklog();
   const missing = add();
@@ -3668,7 +3726,8 @@ test('an interrupted clone and a checkout without origin retain their work', () 
   writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
   t.world.now += HOUR;
   t.pass();
-  expect(t.out.join(' ')).toContain('missing or invalid checkout index');
+  expect(t.out.join(' ')).toContain('missing Git index');
+  expect(t.out).toContain('review folders kept for missing Git index: 1');
   expect(t.out.join(' ')).toContain('unknown origin');
   for (const folder of [missing, unknown])
     expect(readFileSync(join(folder, 'draft'), 'utf8')).toBe('private');
@@ -3690,6 +3749,69 @@ test('an unreadable review directory keeps its contents and reports the failing 
   }
 });
 
+test('a linked review store cannot stop unrelated daily cleanup', () => {
+  const t = setup();
+  const unrelated = t.folder('shop-idle-work');
+  const review = t.folder('review-' + randomUUID());
+  const other = join(t.base, 'bad-store');
+  mkdirSync(other);
+  symlinkSync(join(t.home, 'foreign'), join(other, 'review-sessions.json'));
+  const pass = () =>
+    t.pass('on', { projects: [{ home: other, repo: PRODUCT_REPO }] });
+  expect(pass()).toBe('dry');
+  t.world.now += 24 * HOUR;
+  expect(pass()).toBe('swept');
+  expect(t.out.join(' ')).toContain('unreadable review store 2 live table');
+  expect(existsSync(unrelated)).toBe(false);
+  expect(existsSync(review)).toBe(true);
+});
+
+test.each(['unrelated write', 'unreadable queue'])(
+  'a mid-batch %s stops work and resumes before the first deferred review',
+  (kind) => {
+    const { t, rows, add } = reviewBacklog();
+    const folders = Array.from({ length: 80 }, add);
+    const file = join(t.home, 'review-sessions.json');
+    writeFileSync(file, JSON.stringify(rows));
+    let reads = 0;
+    const run: Runner = (cmd, args, opts) => {
+      // Initial evidence and shortlist, then two completed removals and
+      // a write during the third folder's full inspection.
+      if (cmd === 'ps' && ++reads === 7) {
+        if (kind === 'unreadable queue') {
+          renameSync(file, file + '.saved');
+          symlinkSync(file + '.saved', file);
+        } else
+          writeFileSync(
+            file,
+            JSON.stringify([
+              ...rows,
+              { repo: 'other/registry', id: randomUUID() },
+            ]),
+          );
+      }
+      return t.run(cmd, args, opts);
+    };
+    t.world.now += HOUR;
+    afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+    expect(folders.filter((path) => !existsSync(path))).toEqual(
+      folders.slice(0, 2),
+    );
+    expect(reads).toBe(8);
+    expect(t.out.join(' ')).toContain('cursor retained');
+    if (kind === 'unreadable queue') {
+      unlinkSync(file);
+      renameSync(file + '.saved', file);
+    }
+    t.world.now += HOUR;
+    afterReviewSetup(t.world.now, () => t.pass());
+    expect(t.out.find((line) => line.startsWith('removed finished'))).toContain(
+      basename(folders[2]!),
+    );
+    expect(folders.slice(2, 66).every((path) => !existsSync(path))).toBe(true);
+  },
+);
+
 test('one history read serves a batch of completed reviews', () => {
   const { t, rows, add } = reviewBacklog();
   const folders = Array.from({ length: 12 }, add);
@@ -3699,6 +3821,7 @@ test('one history read serves a batch of completed reviews', () => {
   );
   t.world.now += HOUR;
   t.pass();
+  expect(t.out).toContain('review folders kept for missing Git index: 0');
   expect(folders.every((folder) => !existsSync(folder))).toBe(true);
   expect(
     t.out.filter((line) => line.startsWith('outside registry:')),

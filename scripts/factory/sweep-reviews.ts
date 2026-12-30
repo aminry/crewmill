@@ -30,29 +30,33 @@ export function finishedReview(row: ReviewRequest, host?: string) {
   );
 }
 
-// Live queues are atomically replaced. Archives grow or rotate. A changed
-// file can introduce a conflicting owner, even in a different project.
-// Defer removal until the next pass rather than trust stale evidence.
+// Check sources separately so an unavailable home never aborts the daily
+// walk. A failed check cannot establish that an earlier read is still valid.
 export function reviewGeneration(homes: ReadonlySet<string>) {
-  return JSON.stringify(
-    [...homes].map((home) =>
-      [join(home, 'review-sessions.json'), ...reviewArchiveFiles(home)].map(
-        (file) => {
-          const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-          if (!stat) return [basename(file), null];
-          if (!stat.isFile()) throw Error('invalid review store');
-          return [
-            basename(file),
-            String(stat.dev),
-            String(stat.ino),
-            String(stat.size),
-            String(stat.ctimeNs),
-            String(stat.mtimeNs),
-          ];
-        },
-      ),
-    ),
-  );
+  const stores = [...homes].map((home) => {
+    try {
+      const files = [
+        join(home, 'review-sessions.json'),
+        ...reviewArchiveFiles(home),
+      ];
+      return files.map((file) => {
+        const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+        if (!stat) return [basename(file), null];
+        if (!stat.isFile()) throw Error('invalid review store');
+        return [
+          basename(file),
+          stat.dev,
+          stat.ino,
+          stat.size,
+          stat.ctimeNs,
+          stat.mtimeNs,
+        ].map(String);
+      });
+    } catch {
+      return null;
+    }
+  });
+  return stores.includes(null) ? null : JSON.stringify(stores);
 }
 
 export function sweepReviews(

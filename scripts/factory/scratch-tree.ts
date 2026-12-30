@@ -1,4 +1,5 @@
 import { markedSession, SESSION_MARKER } from './scratch-root.ts';
+import { indexProblem } from './checkout-state.ts';
 import { lstatSync, readdirSync, type Stats } from 'node:fs';
 import { basename, join } from 'node:path';
 
@@ -176,15 +177,15 @@ export function walk(
               children?.[index]?.isDirectory()
             ) {
               check = 'checkout index stat';
+              const metadata = join(path, name);
               if (
-                lstatSync(join(path, name, 'objects'), {
+                lstatSync(join(metadata, 'objects'), {
                   throwIfNoEntry: false,
-                })?.isDirectory() &&
-                !lstatSync(join(path, name, 'index'), {
-                  throwIfNoEntry: false,
-                })?.isFile()
-              )
-                return { keep: 'missing or invalid checkout index' };
+                })?.isDirectory()
+              ) {
+                const problem = indexProblem(metadata);
+                if (problem) return { keep: problem };
+              }
             }
             if (projectAge) {
               if (deferred.length >= 32)

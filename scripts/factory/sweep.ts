@@ -61,7 +61,7 @@ const legacyName = (name: string) =>
   name.startsWith(TASK_PROJECT.prefix + '-') ||
   LEGACY_ROLES.some((pattern) => pattern.test(name));
 
-import { drainReviews } from './review-cleanup.ts';
+import { drainReviews, ReviewStoreChanged } from './review-cleanup.ts';
 import { reviewGeneration, sweepReviews } from './sweep-reviews.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';
 import {
@@ -530,12 +530,16 @@ export function sweep(deps: SweepDeps): SweepResult {
     ...(deps.projects ?? []).map((p) => p.home),
   ]);
   let history: ReturnType<typeof sweepReviews> | undefined;
-  let generation: string | undefined;
+  let generation: string | null = null;
   const readReviews = () => {
-    generation ??= reviewGeneration(homes);
-    return (history ??= sweepReviews(homes, projects, deps.out));
+    if (!history) {
+      generation = reviewGeneration(homes);
+      history = sweepReviews(homes, projects, deps.out);
+    }
+    return history;
   };
-  const unchanged = () => generation === reviewGeneration(homes);
+  const unchanged = () =>
+    generation !== null && generation === reviewGeneration(homes);
 
   if (reviewPass) {
     let unavailable = 0;
@@ -559,33 +563,48 @@ export function sweep(deps: SweepDeps): SweepResult {
           root: deps.root,
           check: rootCheck(deps),
           authorize: (name) => {
-            if (existsSync(join(deps.paths.root, 'scratch-sweep.off')))
+            const refuse = (why: string) => {
+              deps.out('kept ' + name + ': ' + why);
               return false;
+            };
+            const off = () =>
+              existsSync(join(deps.paths.root, 'scratch-sweep.off'));
+            if (off()) return refuse('cleanup disabled');
             const fresh = gather(deps);
-            if (typeof fresh === 'string') return false;
-            const path = join(deps.root, name);
-            const paths = forms(path);
-            return (
-              history?.(name, undefined, {}) === 'verified' &&
-              !names(fresh.handovers, name) &&
-              !fresh.ids.some((id) => name.includes(id)) &&
-              ![...fresh.workdirs, ...fresh.worktrees, ...fresh.open].some(
-                (one) =>
-                  paths.some((dir) => one === dir || one.startsWith(dir + '/')),
-              ) &&
-              !names(fresh.commands, name) &&
-              !fresh.runtime.workspace
-                .list()
-                .some(
-                  (w) =>
-                    w.cwd &&
-                    forms(w.cwd).some((cwd) =>
-                      paths.some((path) => under(cwd, path)),
-                    ),
-                ) &&
-              unchanged() &&
-              !existsSync(join(deps.paths.root, 'scratch-sweep.off'))
-            );
+            if (typeof fresh === 'string') return refuse(fresh);
+            const paths = forms(join(deps.root, name));
+            const occupied = (one: string) =>
+              paths.some((dir) => one === dir || one.startsWith(dir + '/'));
+            if (names(fresh.handovers, name))
+              return refuse('named in handover');
+            if (fresh.ids.some((id) => name.includes(id)))
+              return refuse('session identifier in name');
+            if (fresh.workdirs.some(occupied))
+              return refuse('active session directory');
+            if (fresh.worktrees.some(occupied))
+              return refuse('registered worktree');
+            if (fresh.open.some(occupied)) return refuse('open file');
+            if (names(fresh.commands, name)) return refuse('running command');
+            let workspaces;
+            try {
+              workspaces = fresh.runtime.workspace.list();
+            } catch {
+              return refuse('workspace list unreadable');
+            }
+            if (
+              workspaces.some(
+                (w) =>
+                  w.cwd &&
+                  forms(w.cwd).some((cwd) =>
+                    paths.some((path) => under(cwd, path)),
+                  ),
+              )
+            )
+              return refuse('workspace in use');
+            if (history?.(name, undefined, {}) !== 'verified')
+              return refuse('review no longer verified');
+            if (!unchanged()) throw new ReviewStoreChanged();
+            return !off() || refuse('cleanup disabled');
           },
           cwd: deps.cwd,
           repositories: projects,

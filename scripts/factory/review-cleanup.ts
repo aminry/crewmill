@@ -7,6 +7,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { writePrivate } from './seat-state.ts';
+import { MISSING_INDEX } from './checkout-state.ts';
 import { inspectionError } from './scratch-tree.ts';
 import { finishedReview } from './sweep-reviews.ts';
 import {
@@ -20,6 +21,10 @@ import { CommitProof } from './sweep-checkout.ts';
 import type { Runner } from './runner.ts';
 import type { ReviewRequest } from './review-request.ts';
 import type { AgentRuntime } from './runtime/runtime.ts';
+
+// A review store can change during either pruning or the final check.
+// Abort this batch without advancing the cursor on stale evidence.
+export class ReviewStoreChanged extends Error {}
 
 interface Cleanup {
   home: string;
@@ -54,7 +59,8 @@ function release(
         !existsSync(join(deps.home, 'scratch-sweep.off'))
       )
         prune(path);
-    } catch {
+    } catch (error) {
+      if (error instanceof ReviewStoreChanged) throw error;
       deps.out('kept downloads for ' + basename(path) + ': unavailable');
     }
   };
@@ -98,6 +104,7 @@ function release(
       remove(item);
       deps.out('removed finished ' + name);
     } catch (error) {
+      if (error instanceof ReviewStoreChanged) throw error;
       const cause = inspectionError(error);
       deps.out(
         'kept ' +
@@ -139,6 +146,12 @@ function cleanLocalReviews(
     inspectFolders(home, active, run, paths, root, deps.cwd, listing).scratch;
   const started = Date.now();
   const reached = inspect(paths, hourly ? 'shortlist' : undefined);
+  if (hourly) {
+    const missing = reached.filter(
+      (item) => item.keep === MISSING_INDEX,
+    ).length;
+    deps.out(`review folders kept for ${MISSING_INDEX}: ${missing}`);
+  }
   if (reached.length < paths.length)
     deps.out(
       `scratch listing time exhausted: ${paths.length - reached.length} review folders not reached`,
@@ -236,7 +249,10 @@ export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
     .map((entry) => entry.name)
     .filter((name) => REVIEW_FOLDER.test(name) && ready(name))
     .sort();
-  if (!paths.length) return;
+  if (!paths.length) {
+    deps.out(`review folders kept for ${MISSING_INDEX}: 0`);
+    return;
+  }
   const perHour = 64;
   const file = join(deps.home, 'scratch-review-cursor');
   let cursor = '';
@@ -253,12 +269,21 @@ export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
     .slice(start)
     .concat(paths.slice(0, start))
     .slice(0, perHour);
-  const last = cleanLocalReviews(
-    deps,
-    batch.map((name) => join(deps.root, name)),
-    ready,
-    true,
-  );
+  let last: string | undefined;
+  try {
+    last = cleanLocalReviews(
+      deps,
+      batch.map((name) => join(deps.root, name)),
+      ready,
+      true,
+    );
+  } catch (error) {
+    if (!(error instanceof ReviewStoreChanged)) throw error;
+    deps.out(
+      'review records changed or unreadable: stopping before the next removal, cursor retained',
+    );
+    return;
+  }
   // The next tick can resume even after this folder has been removed.
   if (last) writePrivate(file, basename(last));
 }
