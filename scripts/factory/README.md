@@ -1154,7 +1154,8 @@ The filed issues are task issues like any other: the backlog collector reads the
 
 ### Close a goal
 
-The backlog collector observes every open goal issue, outside the backlog (`goal: true`, `backlog: false`), so no builder takes it.
+A goal with a builder role can be claimed for design work until the backlog collector sees the factory's filed record.
+After filing, dispatch skips the goal, an explicit claim explains the wait, and `crewmill status` shows how many filed issues remain open until the goal closes.
 `crewmill close-tasks` closes a goal once the collector has seen every issue under it closed: it reads the goal again and closes it as completed only when its newest filed record is for its newest approved head and every issue the record names and every sub-issue is closed, however each was closed.
 A pass with no such goal makes no GitHub call.
 

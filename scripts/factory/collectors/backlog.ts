@@ -5,6 +5,7 @@
 // role or past a `blocked` label. An issue it has seen and that is no longer in
 // that set is closed. For a wave that exists only as a label it also reads the wave's closed issues, so the dashboard counts
 // work done before the collector saw it, or labelled after it closed.
+import { readRecords } from '../goal/approve.ts';
 import { filedGraph } from '../goal/graph.ts';
 import { goalPlan } from './goal-plan.ts';
 import { PLAN_ID, PRODUCT, TASK_PROJECT, PROJECT_CONFIG } from '../project.ts';
@@ -708,14 +709,19 @@ export function collectBacklog(
     for (const task of all) {
       const fields = issues.get('issue:' + task.id)?.fields;
       if (!fields) continue;
+      const previous = state.subjects['issue:' + task.id]?.fields;
       if (!task.labels.includes(GOAL_LABEL)) {
-        if (state.subjects['issue:' + task.id]?.fields.goal_plan)
-          fields.goal_plan = null;
+        if (previous?.goal_tasks) fields.goal_tasks = null;
+        if (previous?.goal_plan) fields.goal_plan = null;
         continue;
       }
       try {
         login ??= factoryLogin(run);
+        // Filing is authoritative even if the design can no longer be read.
+        const records = readRecords(store, task.id, login);
+        fields.goal_tasks = records.filed?.issues ?? null;
         fields.goal_plan = goalPlan({ run, store, roles }, task.id, {
+          records,
           repo: store.target,
           state,
           open: all,
@@ -725,7 +731,7 @@ export function collectBacklog(
         });
       } catch {
         // A failed design read must not prevent the backlog from updating.
-        if (!filedGraph(state.subjects['issue:' + task.id]?.fields.goal_plan))
+        if (!filedGraph(previous?.goal_plan))
           fields.goal_plan = { error: 'Could not refresh the goal plan.' };
       }
     }

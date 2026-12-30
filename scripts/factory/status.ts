@@ -35,6 +35,7 @@ import {
   unreadDependsOn,
   seatProblemText,
   dispatchState,
+  filedGoalTasks,
 } from './claims.ts';
 import { overdueOwnerSummary } from './decision-context.ts';
 import { deskHoldReasons, issueDecisions } from './issue-decisions.ts';
@@ -738,6 +739,21 @@ export function statusLines(input: StatusInput): string[] {
       missing: 'required checks missing on head',
     }[wait];
   };
+
+  const waitingGoals = of('issue')
+    .sort((a, b) => Number(a.id) - Number(b.id))
+    .flatMap((goal) => {
+      const tasks = filedGoalTasks(goal);
+      if (!tasks) return [];
+      const remaining = tasks.filter(
+        (id) => state.subjects['issue:' + id]?.state !== 'closed',
+      );
+      const title = clip((goal.title ?? '').replace(/\s+/g, ' '), 70);
+      return [
+        `Goal #${goal.id} waiting for tasks (${remaining.length} open) ${title}`.trim(),
+      ];
+    });
+  if (waitingGoals.length) lines.push(capped(waitingGoals, 8, ' goals'));
 
   // Tasks in progress: live claims and the pull requests that name them.
   const open = of('pr').filter(

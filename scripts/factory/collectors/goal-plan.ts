@@ -1,8 +1,8 @@
 import type { FactoryState, SubjectState } from '../fold.ts';
 import { liveClaim, namesIssue } from '../claims.ts';
-import { designPulls, readRecords } from '../goal/approve.ts';
+import { designPulls } from '../goal/approve.ts';
 import { readDesign, planLayers, type DesignReadDeps } from '../goal/goal.ts';
-import { readTaskMarker } from '../goal/records.ts';
+import { readTaskMarker, type GoalRecords } from '../goal/records.ts';
 import type { Observation } from '../collect.ts';
 import type { Task } from '../task-store/store.ts';
 import {
@@ -37,6 +37,7 @@ export function goalPlan(
     state,
     open,
     login,
+    records,
     issues,
     now,
   }: {
@@ -44,11 +45,12 @@ export function goalPlan(
     state: FactoryState;
     open: readonly Task[];
     login: string;
+    records: GoalRecords;
     issues: ReadonlyMap<string, Observation>;
     now: Date;
   },
 ): GoalGraph | { error: string } | null {
-  const { approvals, filed } = readRecords(deps.store, goal, login);
+  const { approvals, filed } = records;
   const approval = filed
     ? approvals.find((a) => a.head === filed.head)
     : approvals.at(-1);

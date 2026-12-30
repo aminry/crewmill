@@ -9,6 +9,7 @@ import {
   RETIRED_ROLES,
   TASK_PROJECT,
 } from './project.ts';
+import { isFiledTaskId } from './goal/records.ts';
 import { BUILDER_SEATS, seatOf } from './builders.ts';
 import { dependencyWait, dependencyWaitLine } from './dependency-ref.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
@@ -763,6 +764,17 @@ export function unreadDependsOn(state: FactoryState): UnreadDependsOn[] {
     .sort((a, b) => Number(a.issue.id) - Number(b.issue.id));
 }
 
+export function filedGoalTasks(issue: SubjectState): string[] | undefined {
+  const tasks = issue.fields.goal_tasks;
+  return issue.state === 'open' &&
+    issue.fields.goal === true &&
+    Array.isArray(tasks) &&
+    tasks.length > 0 &&
+    tasks.every(isFiledTaskId)
+    ? tasks
+    : undefined;
+}
+
 function openBacklogIssue(
   state: FactoryState,
   issue: SubjectState,
@@ -774,6 +786,7 @@ function openBacklogIssue(
     issue.state === 'open' &&
     // Left the backlog (now an epic, say) though a role label remains.
     issue.fields.backlog !== false &&
+    !filedGoalTasks(issue) &&
     !issue.fields.blocked_label &&
     !issue.fields.desk_label_owned &&
     !deskHoldReasons(issue, decisions.get(issue.id)).length &&
@@ -941,6 +954,7 @@ function claimStage(
           why: `it is a member of bundle #${parent.id}, which starts as one`,
           lasting: false,
         };
+  if (filedGoalTasks(issue)) return 'known';
   if (fields.backlog === false)
     // Left the backlog (now an epic, say) though a label remains: not a task.
     return {
@@ -966,7 +980,7 @@ function claimStage(
     };
   const role = fields.task_role;
   if (!isBuilderLabel(role) && fields.flaky !== true && fields.bug !== true) {
-    // A goal is closed by its filed tasks (goal/close.ts), never worked on.
+    // A goal without a builder label is the lead's to plan.
     if (fields.goal === true) return 'known';
     return typeof role === 'string'
       ? {

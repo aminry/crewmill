@@ -309,6 +309,7 @@ export const COLLECTOR_FIELDS = new Set([
   'bundle_pr_problem',
   'goal',
   'goal_plan',
+  'goal_tasks',
   'task_role',
   // Only main health's collector may publish the task-start pause.
   'paused',

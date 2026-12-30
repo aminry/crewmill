@@ -15,6 +15,11 @@ export const GOAL_LABEL = 'goal';
 const SHA = '[0-9a-f]{40}';
 const NUMBER = '[1-9]\\d{0,6}';
 const ASK = '[a-z0-9][a-z0-9-]{0,63}';
+const ISSUE_ID = new RegExp(`^${NUMBER}$`);
+export function isFiledTaskId(value: unknown): value is string {
+  return typeof value === 'string' && ISSUE_ID.test(value);
+}
+
 const KEY = '[a-z][a-z0-9-]{0,39}';
 
 /** Who approved: the owner's shell, or the owner's passkey answer to an ask on the dashboard. */
