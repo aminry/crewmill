@@ -1,5 +1,5 @@
 import { HANDOVER_DIR } from '../seat-state.ts';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -16,7 +16,7 @@ import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { handler, relayClients } from '../runner-daemon.ts';
 import { Relay } from '../relay/server.ts';
-import { homedir } from 'node:os';
+import { constants as osConstants, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   afterAll,
@@ -1732,6 +1732,198 @@ test('a post the runner refuses for naming a project says to reword, and the sam
   expect(f.verdict(agent.id, FACTORY.repo, 42, 'g6')).toBe(0);
   expect(f.comments).toHaveLength(1);
 });
+
+test.each(['retry', 'verdict', 'undelivered', 'stuck', 'corrupt'])(
+  'a SIGTERM resumes the same review and respects the %s outcome',
+  (outcome) => {
+    const f = fixture();
+    expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+    f.tick();
+    const agent = f.agents[0]!;
+    const home = join(f.paths.root, 'paseo');
+    const dir = join(home, 'agents', 'project');
+    mkdirSync(dir, { recursive: true });
+    vi.stubEnv('PASEO_HOME', home);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const base = runtimeFor(f.run, { root: f.paths.root });
+    const updatedAt = f.now().toISOString();
+    const checkpoint = join(home, 'checkpoint');
+    const runTurn = () =>
+      spawnSync(process.execPath, [
+        '-e',
+        `
+    const fs = require('node:fs');
+    const file = process.argv[1];
+    if (!fs.existsSync(file)) {
+      fs.writeFileSync(file, 'started');
+      process.kill(process.pid, 'SIGTERM');
+    } else {
+      fs.appendFileSync(file, ' continued');
+    }
+  `,
+        checkpoint,
+      ]);
+    let wrongFolder = true;
+    const runtime = {
+      ...base,
+      resume: (id: string, prompt: string) => {
+        expect(existsSync(join(f.paths.root, 'provider-exits.json.lock'))).toBe(
+          false,
+        );
+        if (outcome === 'undelivered') return { delivered: false };
+        const result = base.resume(id, prompt);
+        if (result.delivered) expect(runTurn().status).toBe(0);
+        return result;
+      },
+      inspect: (id: string) => ({
+        ...base.inspect(id),
+        status: 'error',
+        mode: 'auto',
+        updatedAt,
+        cwd: wrongFolder ? home : f.workspaces[0]!.cwd,
+      }),
+      logs: (id: string) => ({ sessionId: id, raw: '', messages: [] }),
+    };
+    const pass = () => f.tick({}, 'on', { runtime });
+    const fail = (
+      lastError: string,
+      stoppedByUser = false,
+      fields: Record<string, string> = {},
+    ) => {
+      agent.status = 'error';
+      Object.assign(agent, { updatedAt, provider: 'claude/test' });
+      writeFileSync(
+        join(dir, agent.id + '.json'),
+        JSON.stringify({
+          lastError,
+          stoppedByUser,
+          ...fields,
+          attentionTimestamp: f.now().toISOString(),
+        }),
+      );
+      pass();
+    };
+    for (const reason of [
+      'usage limit reached',
+      'sign-in required',
+      'model refused',
+      'operator stopped',
+      'process exited with code 1',
+    ]) {
+      fail(reason);
+    }
+    expect(f.sends).toHaveLength(0);
+    const child = runTurn();
+    expect(child.signal).toBe('SIGTERM');
+    const error =
+      'process exited with code ' + (128 + osConstants.signals[child.signal!]);
+    fail(error);
+    expect(f.sends).toHaveLength(0);
+    wrongFolder = false;
+    fail(error, true);
+    expect(f.sends).toHaveLength(0);
+    fail(error, false, { stopReason: 'operator' });
+    expect(f.sends).toHaveLength(0);
+    fail(error, false, {
+      lastUserMessageAt: new Date(f.now().getTime() + 1000).toISOString(),
+    });
+    expect(f.sends).toHaveLength(0);
+    if (outcome === 'corrupt') {
+      const receipts = join(f.paths.root, 'provider-exits.json');
+      const invalid = JSON.stringify({ sessions: [], incidents: {} });
+      writeFileSync(receipts, invalid);
+      fail(error);
+      expect(f.sends).toHaveLength(0);
+      expect(readFileSync(receipts, 'utf8')).toBe(invalid);
+      expect(readReviews(f.paths)[0]?.settledAt).toBeDefined();
+      return;
+    }
+    fail(error);
+    if (outcome === 'undelivered' || outcome === 'stuck') {
+      f.advance(20);
+      pass();
+      expect(readReviews(f.paths)[0]?.settledAt).toBeDefined();
+      f.advance(10);
+      pass();
+      expect(statuses(f.paths)).toEqual([[42, 'failed']]);
+      expect(f.archived).toContain(agent.id);
+      expect(f.sends.filter((one) => one[1] === agent.id)).toHaveLength(
+        outcome === 'stuck' ? 1 : 0,
+      );
+      return;
+    }
+    expect(f.sends.map((one) => one[1])).toEqual([agent.id]);
+    expect(readFileSync(checkpoint, 'utf8')).toBe('started continued');
+    expect(f.warnings.join(' ')).toContain('process exited with code 143');
+    expect(readReviews(f.paths)[0]?.settledAt).toBeUndefined();
+    if (outcome === 'verdict') {
+      expect(f.verdict(agent.id, FACTORY.repo, 42, 'g6')).toBe(0);
+      f.advance(1);
+      fail(error);
+      expect(f.sends.filter((one) => one[1] === agent.id)).toHaveLength(1);
+      expect(f.launches).toHaveLength(1);
+      expect(readReviews(f.paths)[0]?.verdict).toBeDefined();
+      return;
+    }
+    pass();
+    expect(f.sends).toHaveLength(1);
+    f.advance(1);
+    fail(error);
+    expect(f.sends.map((one) => one[1])).toEqual([agent.id, agent.id]);
+    f.advance(1);
+    const lost: string[] = [];
+    const job = () =>
+      f.jobPass({
+        runtime,
+        lost: (row) => {
+          lost.push(row.id);
+          tellLost(f, row);
+        },
+      });
+    // The provider dies a third time during the same assignment.
+    const active = readReviews(f.paths)[0]!;
+    const errorFile = join(dir, agent.id + '.json');
+    writeFileSync(
+      errorFile,
+      JSON.stringify({
+        lastError: error,
+        attentionTimestamp: f.now().toISOString(),
+      }),
+    );
+    job();
+    job();
+    expect(lost).toEqual([active.id]);
+    expect(f.sends.filter((one) => one[1] === agent.id)).toHaveLength(2);
+    expect(f.sends.filter((one) => one[1] !== agent.id)).toHaveLength(1);
+    expect(f.sends.at(-1)?.join(' ')).toContain('ended without a verdict');
+    expect(f.launches).toHaveLength(1);
+    expect(readReviews(f.paths).map((one) => one.status)).toEqual(['failed']);
+    expect(f.archived).toContain(agent.id);
+    expect(
+      f.warnings.filter(
+        (line) =>
+          line.includes('Gave up after two resumes') &&
+          line.includes('provider process exited with code 143'),
+      ),
+    ).toHaveLength(1);
+    expect(
+      f.warnings.filter((line) =>
+        line.includes('ended without a verdict; request it again'),
+      ),
+    ).toHaveLength(1);
+    // The normal request path owns the next launch, using the same head.
+    expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+    pass();
+    expect(f.launches).toHaveLength(2);
+    expect(readReviews(f.paths).map((one) => one.status)).toEqual([
+      'failed',
+      'active',
+    ]);
+    expect(readReviews(f.paths)[1]?.agent).not.toBe(agent.id);
+  },
+);
 
 test('a session that ends after a refused verdict is asked once to reword before the review is lost', () => {
   const f = fixture();

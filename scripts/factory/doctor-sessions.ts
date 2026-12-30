@@ -74,7 +74,7 @@ function activeWork(deps: SessionDeps, session: RuntimeSession) {
     info.id !== session.id ||
     (installation &&
       (info.updatedAt !== session.updatedAt ||
-        (info.status && info.status !== 'closed'))) ||
+        (info.status && info.status !== session.status))) ||
     info.archived !== false ||
     !info.cwd ||
     !info.mode ||
@@ -195,11 +195,14 @@ function readMarker(file: string) {
 export function sessionDiagnosis(
   deps: SessionDeps,
   session: RuntimeSession,
-  boot: number,
+  boot: number | 'provider-exit',
   listing: RuntimeSession[],
 ) {
   const { runtime, paths } = deps;
-  if (session.status !== 'closed' && session.status !== 'running') return;
+  const lost = session.status === 'error' && boot === 'provider-exit';
+  if (boot === 'provider-exit' && !lost) return;
+  if (!lost && session.status !== 'closed' && session.status !== 'running')
+    return;
   const updated = Date.parse(session.updatedAt ?? '');
   if (
     !Number.isFinite(updated) ||
@@ -209,7 +212,15 @@ export function sessionDiagnosis(
     return;
   const closed = session.status === 'closed';
   if (session.host && session.host !== 'local') return;
-  if (closed && !(updated < boot && boot <= deps.now().getTime())) return;
+  if (
+    closed &&
+    !(
+      typeof boot === 'number' &&
+      updated < boot &&
+      boot <= deps.now().getTime()
+    )
+  )
+    return;
 
   const now = deps.now().getTime();
   const key = createHash('sha256').update(session.id).digest('hex');
@@ -254,7 +265,7 @@ export function sessionDiagnosis(
     if (last?.type === 'user_message' && last.text === nudge)
       activity = previous.activity;
   }
-  if (!closed && !(now - activity >= quietDeadline)) return;
+  if (!lost && !closed && !(now - activity >= quietDeadline)) return;
   const work = activeWork(deps, session);
   if (!work) return;
   const sameFolder = (path: string) =>
@@ -287,7 +298,7 @@ export function sessionDiagnosis(
   ]);
   const same = previous?.identity === identity;
   let action: 'resume' | 'nudge' | 'recycle';
-  if (closed) {
+  if (closed || lost) {
     if (same) return;
     action = 'resume';
   } else {
@@ -302,7 +313,7 @@ export function sessionDiagnosis(
   const prompt =
     action === 'nudge'
       ? nudge
-      : `Resume your existing ${work.role} assignment after ${closed ? 'a runtime restart' : 'a stalled turn'}. Check current ownership and open work before continuing. Read your current handover and continue from the last completed step. If a review, use the original review request and verify the exact head before posting a verdict.`;
+      : `Resume your existing ${work.role} assignment after ${lost ? 'a provider process exit' : closed ? 'a runtime restart' : 'a stalled turn'}. Check current ownership and open work before continuing. Read your current handover and continue from the last completed step. If a review, use the original review request and verify the exact head before posting a verdict.`;
   return {
     action,
     identity,

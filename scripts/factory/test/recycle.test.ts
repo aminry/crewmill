@@ -6125,6 +6125,191 @@ describe('the capacity router (issue 3403)', () => {
           daemonStatus,
           ...options,
         });
+      test('a lost builder and desk resume with live peers and keep ordinary agent-error handling at the cap', async () => {
+        const t = claimant({
+          status: 'error',
+          events: [
+            ...openIssueClaim,
+            ...[
+              { role: 'backend-a', id: OLD },
+              { role: 'lead', id: LEAD },
+            ].map(({ role, id }) => ({
+              subject: 'agent:' + role,
+              state: 'idle',
+              by: 'collector:paseo',
+              fields: { agent: id, status: 'error' },
+            })),
+          ],
+        });
+        const home = join(t.paths.root, 'paseo');
+        const dir = join(home, 'agents', 'project');
+        mkdirSync(dir, { recursive: true });
+        vi.stubEnv('PASEO_HOME', home);
+        try {
+          const base = runtimeFor(t.deps.run, { root: t.paths.root });
+          const updatedAt = '2026-12-01T20:29:10Z';
+          const clock = t.deps.now;
+          t.deps.now = () => new Date(updatedAt);
+          const agents = [
+            { id: OLD, role: 'backend-a' },
+            { id: LEAD, role: 'lead' },
+          ].map(({ id, role }) => ({
+            id,
+            status: 'error',
+            updatedAt,
+            provider: `${SONNET.provider}/${SONNET.model}`,
+            labels: { team: TASK_PROJECT.team, role },
+          }));
+          for (const agent of agents)
+            writeFileSync(
+              join(dir, agent.id + '.json'),
+              JSON.stringify({
+                lastError: 'process exited with code 143',
+                attentionTimestamp: updatedAt,
+              }),
+            );
+          const sent: string[] = [];
+          let task = 'task';
+          let pending = false;
+          let moved = true;
+          t.deps.runtime = {
+            ...base,
+            list: () => agents,
+            logs: (id) => ({
+              sessionId: id,
+              raw: '',
+              messages: [
+                {
+                  id: id === LEAD ? 'desk-task' : task,
+                  text: 'continue work',
+                  type:
+                    id === LEAD && !pending
+                      ? 'assistant_message'
+                      : 'user_message',
+                },
+              ],
+            }),
+            inspect: (id) => ({
+              ...base.inspect(OLD),
+              id,
+              status: 'error',
+              updatedAt,
+              archived: false,
+              mode: SONNET.mode,
+              cwd:
+                id === LEAD
+                  ? t.deps.checkout
+                  : moved
+                    ? home
+                    : join(t.program, 'shop-backend'),
+            }),
+            resume: (id, prompt) => {
+              expect(prompt).toContain('provider process exit');
+              expect(
+                existsSync(join(t.paths.root, 'provider-exits.json.lock')),
+              ).toBe(false);
+              sent.push(id);
+              return { delivered: true };
+            },
+          };
+          recycle(t.deps, t.state);
+          expect(sent).toEqual([]);
+          moved = false;
+          pending = true;
+          recycle(t.deps, current(t.paths));
+          expect(sent, t.out.join('\n')).toEqual([OLD, LEAD]);
+          t.deps.now = clock;
+          const tick = () => recycle(t.deps, current(t.paths));
+          tick();
+          tick();
+          expect(sent).toHaveLength(2);
+          const loseBuilder = (seconds: number) => {
+            const at = new Date(
+              Date.parse(updatedAt) + seconds * 1000,
+            ).toISOString();
+            writeFileSync(
+              join(dir, OLD + '.json'),
+              JSON.stringify({
+                lastError: 'process exited with code 137',
+                attentionTimestamp: at,
+              }),
+            );
+            recycle(t.deps, current(t.paths));
+          };
+          loseBuilder(1);
+          loseBuilder(2);
+          loseBuilder(2);
+          expect(sent).toEqual([OLD, LEAD, OLD]);
+          loseBuilder(3);
+          expect(
+            t.out.filter(
+              (line) =>
+                line.includes(OLD.slice(0, 8)) &&
+                line.includes('Gave up after two resumes'),
+            ),
+          ).toHaveLength(1);
+          for (const second of [5, 6, 7, 8]) {
+            writeFileSync(
+              join(dir, LEAD + '.json'),
+              JSON.stringify({
+                lastError: 'process exited with code 143',
+                attentionTimestamp: new Date(
+                  Date.parse(updatedAt) + second * 1000,
+                ).toISOString(),
+              }),
+            );
+            tick();
+          }
+          expect(sent.filter((id) => id === LEAD)).toHaveLength(2);
+          for (const [id, role] of [
+            [OLD, 'backend-a'],
+            [LEAD, 'lead'],
+          ] as const) {
+            const lines = t.out.filter(
+              (line) =>
+                line.includes(id.slice(0, 8)) &&
+                line.includes('provider process exited with code'),
+            );
+            expect(
+              lines.filter((line) => line.startsWith('resumed')),
+            ).toHaveLength(2);
+            expect(
+              lines.filter((line) =>
+                line.includes('Gave up after two resumes'),
+              ),
+            ).toHaveLength(1);
+            expect(
+              watchLines(current(t.paths), clock()).some((line) =>
+                line.startsWith('ACTION agent-error agent:' + role + ' error '),
+              ),
+            ).toBe(true);
+          }
+          const failures = watchLines(current(t.paths), clock()).filter(
+            (line) => line.startsWith('ACTION agent-error '),
+          );
+          const start = t.calls.length;
+          notifyRoutes(failures, {
+            run: t.deps.run,
+            now: clock(),
+            stateFile: join(t.paths.root, 'watch-notified.json'),
+            jobFile: join(t.paths.root, 'watch-job.json'),
+            roster: { lead: LEAD, backendA: OLD } as Parameters<
+              typeof notifyRoutes
+            >[1]['roster'],
+            out: t.deps.out,
+          });
+          const delivered = t.calls
+            .slice(start)
+            .filter((one) => one[1] === 'send' && one[2] === LEAD);
+          expect(delivered).toHaveLength(1);
+          expect(delivered[0]?.join(' ')).toContain('INCIDENT');
+          task = 'new assignment';
+          loseBuilder(9);
+          expect(sent).toEqual([OLD, LEAD, OLD, LEAD, OLD]);
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      });
       test('a quiet restart resumes two interrupted builders and a review once across capped ticks', async () => {
         const { REVIEW_LABEL, REVIEW_ROLLOUT } =
           await import('../review-request.ts');

@@ -1,3 +1,4 @@
+import { providerExit, recoverExit } from './provider-exit.ts';
 import { commitEnvironment } from './commit-identity.ts';
 import { sessionSpec as privateSpec } from './session-scratch.ts';
 import {
@@ -8175,7 +8176,7 @@ function resumeInterrupted(
       !role ||
       inactiveRoles.has(role) ||
       agent.labels?.team !== TEAM ||
-      agent.status !== 'closed' ||
+      (agent.status !== 'closed' && agent.status !== 'error') ||
       agent.archivedAt ||
       deps.waiting?.has(agent.id) ||
       !SESSION.test(agent.id)
@@ -8183,13 +8184,65 @@ function resumeInterrupted(
       return false;
     if (role === TASK_PROJECT.desk) return agent.id === roster.lead;
     // A stopped standing gate can have an active per-pull session.
-    if (agent.labels[REVIEW_LABEL]) return reviewRunnerEnabled;
+    if (agent.labels[REVIEW_LABEL])
+      return reviewRunnerEnabled && agent.status === 'closed';
     return isBuilderRole(role) && rosterId(roster, role) === agent.id;
   });
-  if (!candidates.length || deps.mode !== 'on' || onStandalone(deps)) return 0;
+  if (deps.mode !== 'on' || onStandalone(deps)) return 0;
   try {
+    for (const agent of candidates) {
+      if (resumed >= cap) break;
+      if (agent.status !== 'error' || runtime.kind !== 'paseo') continue;
+      try {
+        const exit = providerExit(agent);
+        if (!exit) continue;
+        const plan = sessionDiagnosis(checks, agent, 'provider-exit', listed);
+        if (plan?.action !== 'resume') continue;
+        const fresh = listSessions(deps);
+        const same = fresh?.find((one) => one.id === agent.id);
+        const current = readRoster(rosterPath(deps.paths.root));
+        if (
+          !fresh ||
+          !same ||
+          !current ||
+          !listedLead(fresh, current.lead) ||
+          (plan.role === TASK_PROJECT.desk
+            ? current.lead
+            : rosterId(current, plan.role)) !== agent.id ||
+          same.status !== 'error' ||
+          same.labels?.role !== plan.role ||
+          providerExit(same)?.at !== exit.at
+        )
+          continue;
+        const again = sessionDiagnosis(checks, same, 'provider-exit', fresh);
+        if (
+          !again ||
+          again.identity !== plan.identity ||
+          again.updated !== plan.updated ||
+          again.handover !== plan.handover
+        )
+          continue;
+        if (
+          recoverExit(
+            deps.paths,
+            runtime,
+            agent.id,
+            plan.role,
+            exit,
+            again.prompt,
+            deps.out,
+          ) === 'resumed'
+        )
+          resumed++;
+      } catch {
+        deps.out(
+          'DOUBT: could not confirm provider exit for ' + agent.id.slice(0, 8),
+        );
+      }
+    }
+    if (!candidates.some((agent) => agent.status === 'closed')) return resumed;
     const start = runtime.startedAt?.();
-    if (!start || !(start.getTime() <= now.getTime())) return 0;
+    if (!start || !(start.getTime() <= now.getTime())) return resumed;
     const at = start.toISOString();
     const revived = readRestartRevivals(deps, at);
     // Once the first capped batch is awake, the next listing can be mixed.
@@ -8197,7 +8250,7 @@ function resumeInterrupted(
     const continuing = revived.size > 0;
     for (const agent of candidates) {
       if (resumed >= cap) break;
-      if (revived.has(agent.id)) continue;
+      if (agent.status !== 'closed' || revived.has(agent.id)) continue;
       if (!quiet && !continuing && !agent.labels?.[REVIEW_LABEL]) continue;
       try {
         const plan = sessionDiagnosis(checks, agent, start.getTime(), listed);
