@@ -15,6 +15,7 @@ import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 import { pressurePass, afterSweeps, diskStatus } from '../disk-sweep.ts';
 import { sweepReport, sweepLines } from '../sweep-report.ts';
 import { sweepReviews, finishedReview } from '../sweep-reviews.ts';
+import { walk } from '../scratch-tree.ts';
 import { reviewPressure } from '../sweep-size.ts';
 import { randomUUID } from 'node:crypto';
 import { RuntimeError } from '../runtime/runtime.ts';
@@ -42,7 +43,7 @@ import {
 } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { factoryPaths } from '../log.ts';
 import { realRunner, type Runner, type RunResult } from '../runner.ts';
@@ -3363,6 +3364,17 @@ test('the longest short name, the test tree and the runner socket fit the macOS 
   }
 });
 
+// Run after fixture creation. Otherwise the last write can share the
+// listing's millisecond and look like a change during inspection.
+function afterReviewSetup(now: number, pass: () => void) {
+  vi.useFakeTimers({ toFake: ['Date'], now });
+  try {
+    pass();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 test.each([
   'stop',
   'live',
@@ -3370,6 +3382,7 @@ test.each([
   'new handover',
   'protected repo',
   'missing rate',
+  'changed file',
 ])('hourly review revalidation refuses %s', (kind) => {
   const t = setup();
   t.twice();
@@ -3399,6 +3412,12 @@ test.each([
   let reads = 0;
   const run: Runner = (command, args, opts) => {
     if (command === 'ps' && ++reads === 2) {
+      if (kind === 'changed file') {
+        const note = join(path, 'notes.md');
+        writeFileSync(note, 'new work');
+        const later = new Date(Date.now() + HOUR);
+        utimesSync(note, later, later);
+      }
       if (kind === 'stop')
         writeFileSync(join(t.home, 'scratch-sweep.off'), 'off');
       if (kind === 'new owner')
@@ -3426,15 +3445,20 @@ test.each([
     }
     return t.run(command, args, opts);
   };
-  t.pass('on', {
-    run,
-    ...(kind === 'protected repo' ? { protectedRepos: [path] } : {}),
-  });
+  afterReviewSetup(t.world.now, () =>
+    t.pass('on', {
+      run,
+      ...(kind === 'protected repo' ? { protectedRepos: [path] } : {}),
+    }),
+  );
   expect(existsSync(path), t.out.join(' ')).toBe(true);
   if (kind !== 'protected repo') expect(reads).toBeGreaterThanOrEqual(2);
+  // The fourth process snapshot belongs to the final authorization.
+  if (['live', 'new owner', 'new handover', 'missing rate'].includes(kind))
+    expect(reads).toBeGreaterThanOrEqual(4);
 });
 
-test('hourly review capacity drains a thousand old folders alongside 300 arrivals per day', () => {
+function reviewBacklog() {
   const t = setup();
   t.twice();
   const rows: unknown[] = [];
@@ -3462,6 +3486,146 @@ test('hourly review capacity drains a thousand old folders alongside 300 arrival
     });
     return t.folder('review-' + id, { 'notes.md': 'done' });
   };
+  return { t, rows, add };
+}
+
+test.each(['notes.md', 'node_modules/pkg.js'])(
+  'both hourly inspections report loose %s beside a checkout',
+  (file) => {
+    const t = setup();
+    const folder = t.folder('review-' + randomUUID(), {});
+    if (file.includes('/')) mkdirSync(join(folder, 'node_modules'));
+    writeFileSync(join(folder, file), 'done');
+    mkdirSync(join(folder, 'code', '.git'), { recursive: true });
+    for (const listing of [
+      'shortlist',
+      { started: Date.now() + HOUR },
+    ] as const) {
+      expect(
+        walk(
+          { lstat: (path) => lstatSync(path) },
+          t.root,
+          folder,
+          Infinity,
+          () => undefined,
+          true,
+          Infinity,
+          true,
+          true,
+          listing,
+        ),
+      ).toMatchObject({ loose: true });
+    }
+  },
+);
+
+test('the hourly sweep checks deferred packages before pruning tools from a refused checkout', () => {
+  const { t, rows, add } = reviewBacklog();
+  const folders = [add(), add()];
+  for (const path of folders) {
+    mkdirSync(join(path, 'code'));
+    writeFileSync(join(path, 'code', '.git'), 'invalid');
+    mkdirSync(join(path, 'node_modules'));
+    mkdirSync(join(path, 'tools'));
+    writeFileSync(join(path, 'tools', 'tool'), 'download');
+  }
+  const packages = join(folders[0]!, 'node_modules');
+  mkdirSync(join(packages, 'objects'));
+  writeFileSync(join(packages, 'HEAD'), 'draft');
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  t.world.now += HOUR;
+  t.pass();
+  expect(readFileSync(join(folders[0]!, 'tools', 'tool'), 'utf8')).toBe(
+    'download',
+  );
+  expect(existsSync(join(folders[1]!, 'tools')), t.out.join(' ')).toBe(false);
+});
+
+test('a review taking a whole listing slice cannot stall the next tick', () => {
+  const { t, rows, add } = reviewBacklog();
+  const slow = add();
+  const next = add();
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  const now = Date.now();
+  {
+    using clock = vi.spyOn(Date, 'now').mockReturnValue(now + 9000);
+    let processes = 0;
+    const run: Runner = (command, args, opts) => {
+      if (command === 'ps' && ++processes === 2) {
+        clock
+          .mockReturnValueOnce(now)
+          .mockReturnValueOnce(now)
+          .mockReturnValueOnce(now);
+      }
+      return t.run(command, args, opts);
+    };
+    t.world.now += HOUR;
+    t.pass('on', { run });
+  }
+  expect(readFileSync(join(t.home, 'scratch-review-cursor'), 'utf8')).toBe(
+    basename(slow),
+  );
+  expect(existsSync(next)).toBe(true);
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () => t.pass());
+  expect(t.out.find((line) => line.startsWith('removed finished'))).toContain(
+    basename(next),
+  );
+});
+
+test('hourly reviews resume after short listings and check deferred packages before removal', () => {
+  const { t, rows, add } = reviewBacklog();
+  const old = Array.from({ length: 400 }, add);
+  for (const folder of old.slice(0, 4)) {
+    const packages = join(folder, 'node_modules', 'pkg', 'dist');
+    mkdirSync(packages, { recursive: true });
+    for (let i = 0; i < 400; i++)
+      writeFileSync(join(packages, String(i)), 'package');
+    const newer = new Date(Date.now() + HOUR);
+    utimesSync(packages, newer, newer);
+  }
+  // A hidden checkout, a bare repository and an external hard link must
+  // survive even when the hourly listing defers the packages.
+  mkdirSync(join(old[0]!, 'node_modules', '.git'));
+  mkdirSync(join(old[1]!, 'node_modules', 'objects'));
+  writeFileSync(join(old[1]!, 'node_modules', 'HEAD'), 'draft');
+  linkSync(
+    join(old[2]!, 'node_modules', 'pkg', 'dist', '0'),
+    join(t.home, 'outside'),
+  );
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  let clock = Date.now() + 2 * HOUR;
+  let listing = false;
+  using timer = vi
+    .spyOn(Date, 'now')
+    .mockImplementation(() => (clock += listing ? 60 : 0));
+  let processes = 0;
+  const run: Runner = (command, args, opts) => {
+    if (command === 'ps') listing = ++processes === 2;
+    return t.run(command, args, opts);
+  };
+  let deferred = 0;
+  for (let hour = 0; hour < 24; hour++) {
+    processes = 0;
+    t.world.now += HOUR;
+    t.pass('on', { run });
+    const lines = t.out.filter((line) =>
+      line.includes('scratch listing time exhausted'),
+    );
+    expect(lines.length).toBeLessThanOrEqual(1);
+    deferred += lines.length;
+  }
+  expect(timer).toHaveBeenCalled();
+  expect(deferred).toBeGreaterThan(0);
+  expect(old.slice(0, 3).every((path) => existsSync(path))).toBe(true);
+  expect(
+    old.slice(3).filter((path) => existsSync(path)),
+    t.out.join(' '),
+  ).toHaveLength(0);
+});
+
+test('hourly review capacity drains a thousand old folders alongside 300 arrivals per day', () => {
+  const { t, rows, add } = reviewBacklog();
   const old = Array.from({ length: 1000 }, add);
   for (let hour = 0; hour < 24; hour++) {
     for (let i = 0; i < (hour % 2 ? 12 : 13); i++) add();
@@ -3538,7 +3702,7 @@ test('finished reviews discard loose artifacts and leave open or unverified fold
     ]),
   );
   t.world.now += HOUR;
-  t.pass();
+  afterReviewSetup(t.world.now, () => t.pass());
   expect(existsSync(running)).toBe(true);
   for (const [i, { dir }] of rows.entries())
     expect(existsSync(dir), t.out.join(' ')).toBe(i === 1 || i === 2);
