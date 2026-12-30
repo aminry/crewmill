@@ -8,6 +8,7 @@
 import { goals, goalRequest } from '../dashboard/src/goals.ts';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { statusLines } from '../status.ts';
 import { candidates } from '../claims.ts';
 import { closeTasks } from '../close-tasks.ts';
 import { collect } from '../collect.ts';
@@ -1401,12 +1402,72 @@ describe('the filed issues and the goal', () => {
     );
   });
 
+  test('a builder can take the design until filing, then the goal waits through closure', () => {
+    const gh = github();
+    gh.world.issues.get(41)!.labels.push({ name: 'role:backend' });
+    const { now, sync } = collected(gh);
+    const offered = () =>
+      candidates(sync(), 'backend-a', now).map(({ id }) => id);
+    expect(offered()).toContain('41');
+    approve(gh);
+    expect(offered()).toContain('41');
+    expect(filing(gh).file()).toBe(0);
+    const report = () =>
+      statusLines({
+        state: sync(),
+        now,
+        watch: [],
+        capacity: [],
+        cost: null,
+        costAt: null,
+        factoryMerge: null,
+      }).join('\n');
+    expect(offered()).not.toContain('41');
+    expect(report()).toContain('Goal #41 waiting for tasks (3 open)');
+    for (const id of [42, 43, 44]) {
+      gh.world.issues.get(id)!.state = 'closed';
+      gh.world.issues.get(id)!.state_reason = 'completed';
+      expect(report()).toContain(
+        `Goal #41 waiting for tasks (${44 - id} open)`,
+      );
+    }
+    expect(offered()).not.toContain('41');
+    gh.world.issues.get(41)!.state = 'closed';
+    expect(report()).not.toContain('Goal #41 waiting');
+  });
+
+  test('an outsider cannot stop design work by copying a filing marker', () => {
+    const gh = github();
+    gh.world.issues.get(41)!.labels.push({ name: 'role:backend' });
+    approve(gh);
+    expect(filing(gh).file()).toBe(0);
+    const comment = goalComments(gh).at(-1)!;
+    expect(readFiled(comment.body)).toBeTruthy();
+    comment.user.login = 'someone-else';
+    const { now, sync } = collected(gh);
+    const state = sync();
+    expect(state.subjects['issue:41']!.fields.goal_tasks).toBeUndefined();
+    expect(candidates(state, 'backend-a', now).map(({ id }) => id)).toContain(
+      '41',
+    );
+  });
+
   test('isolates an unreadable design from other backlog observations', () => {
     const gh = github();
+    gh.world.issues.get(41)!.labels.push({ name: 'role:backend' });
     approve(gh);
     expect(filing(gh).file()).toBe(0);
     gh.world.pulls.delete(PULL);
-    const state = collected(gh).sync();
+    const { now, sync } = collected(gh);
+    const state = sync();
+    expect(state.subjects['issue:41']!.fields.goal_tasks).toEqual([
+      '43',
+      '42',
+      '44',
+    ]);
+    expect(
+      candidates(state, 'backend-a', now).map(({ id }) => id),
+    ).not.toContain('41');
     expect(state.subjects['issue:41']?.fields.goal_plan).toEqual({
       error: 'Could not refresh the goal plan.',
     });
@@ -1415,9 +1476,10 @@ describe('the filed issues and the goal', () => {
 
   test('retains an immutable filed graph during a transient record failure and recovers its status', () => {
     const gh = github();
+    gh.world.issues.get(41)!.labels.push({ name: 'role:backend' });
     approve(gh);
     expect(filing(gh).file()).toBe(0);
-    const { sync } = collected(gh);
+    const { sync, now } = collected(gh);
     const plan = () => sync().subjects['issue:41']?.fields.goal_plan;
     const original = plan();
     expect(original).toMatchObject({ filed: true, head: HEAD });
@@ -1426,6 +1488,15 @@ describe('the filed issues and the goal', () => {
     gh.run = (command, args) =>
       args[1] === 'user' ? failed('unavailable') : run(command, args);
     expect(plan()).toEqual(original);
+    const stale = sync();
+    expect(stale.subjects['issue:41']!.fields.goal_tasks).toEqual([
+      '43',
+      '42',
+      '44',
+    ]);
+    expect(
+      candidates(stale, 'backend-a', now).map(({ id }) => id),
+    ).not.toContain('41');
     gh.run = run;
     gh.world.issues.get(42)!.state = 'closed';
     gh.world.issues.get(42)!.state_reason = 'completed';
@@ -1434,12 +1505,25 @@ describe('the filed issues and the goal', () => {
 
   test('removes the graph when an open goal loses its label', () => {
     const gh = github();
-    const { sync } = collected(gh);
+    gh.world.issues.get(41)!.labels.push({ name: 'role:backend' });
+    const { sync, now } = collected(gh);
     expect(sync().subjects['issue:41']?.fields.goal_plan).toMatchObject({
       pull: PULL,
     });
+    approve(gh);
+    expect(filing(gh).file()).toBe(0);
+    expect(sync().subjects['issue:41']!.fields.goal_tasks).toEqual([
+      '43',
+      '42',
+      '44',
+    ]);
     gh.world.issues.get(41)!.labels = [{ name: 'role:backend' }];
-    const issue = sync().subjects['issue:41']!;
+    const state = sync();
+    const issue = state.subjects['issue:41']!;
+    expect(issue.fields.goal_tasks).toBeUndefined();
+    expect(candidates(state, 'backend-a', now).map(({ id }) => id)).toContain(
+      '41',
+    );
     expect(issue.state).toBe('open');
     expect(issue.fields.goal_plan).toBeUndefined();
   });

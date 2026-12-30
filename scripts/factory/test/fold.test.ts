@@ -101,6 +101,23 @@ describe('field ownership (G5 change 1)', () => {
     expect(state.problems.ignored).toBe(0);
   });
 
+  test('an agent cannot forge or clear filed goal tasks', () => {
+    const subject = 'issue:41';
+    const state = fold(
+      ev({ by: AGENT, subject, fields: { goal_tasks: ['99'] } }),
+      ev({ by: 'collector:backlog', subject, fields: { goal_tasks: ['42'] } }),
+      ev({ by: AGENT, subject, fields: { goal_tasks: null } }),
+    );
+    expect(state.subjects[subject].fields.goal_tasks).toEqual(['42']);
+    expect(state.problems.ignored).toBe(2);
+    expect(state.problems.recent.slice(-2).map(({ reason }) => reason)).toEqual(
+      [
+        'only a collector writes fields.goal_tasks',
+        'only a collector writes fields.goal_tasks',
+      ],
+    );
+  });
+
   test('only the collector can publish the dependency graph on a goal', () => {
     const subject = 'issue:41';
     const state = fold(
