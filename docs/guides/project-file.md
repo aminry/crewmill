@@ -153,7 +153,12 @@ A requested check runs on GitHub's test merge with the base of its day, so a lat
 A project with `kind: label` that lists its source files in `checks.request.sourcePaths` (regular expressions on repository paths) has the factory check such heads again before they queue.
 The loader refuses `sourcePaths` with `kind: dispatch`, since a dispatch run tests the branch head, not its merge with the base.
 The automatic queue pass reads the base branch's landings on GitHub on every pass, so it sees a landing without waiting for the installation to fetch it.
-When a landing on the base deletes a file that matches, or renames one away from such a path, it asks the requested checks again on each approved head whose `Pre-queue checks` last passed in a run created before that landing (by the landing commit's time, which a squash merge sets to the merge time, plus two minutes for GitHub to build the new test merge), the same way `crewmill-task request-checks` asks, once per head and landing.
+When a landing deletes or renames away a matching file, the factory reads the checkout log of the run that decided the checks.
+It requires both the approved head and a base containing the landing as the test merge's parents.
+A reused pass on that merge counts regardless of when GitHub created the run.
+If the factory cannot verify the pass it asks for the requested checks again, as `crewmill-task request-checks` does.
+A stale checkout triggers the same guarded reopen as a workflow change, followed by another request after GitHub rebuilds the merge or the wait expires.
+The lead hears about a stale retry and any hold lasting 30 minutes.
 A pass that cannot read the landings queues nothing into the base, so a move is never missed.
 It holds the head out of the queue until they pass again, and `crewmill queue` and `crewmill requeue` refuse it until then.
 A head whose checks then fail stays out, and its owner is told once, or the lead when no live session owns it.

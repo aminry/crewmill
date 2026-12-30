@@ -27,6 +27,8 @@ export interface RefreshClose {
 }
 
 export interface RefreshWork {
+  /** A source landing shares the reopen. Its label request verifies the deciding run. */
+  source?: true;
   number: number;
   workflows: string[];
   /** A stale run already spent the first reopen on this head. */
@@ -74,6 +76,8 @@ export interface PrequeueVerify {
 }
 
 interface RefreshState {
+  /** Last source PR whose merge parents we read. */
+  sourceCursor?: number;
   base?: string;
   work: RefreshWork[];
   closed: Record<string, RefreshClose>;
@@ -145,6 +149,7 @@ function validWork(work: unknown): work is RefreshWork {
     !isRecord(work) ||
     !isId(work.number) ||
     !validWorkflows(work.workflows) ||
+    (work.source !== undefined && (work.source !== true || !work.retry)) ||
     (work.retry !== undefined &&
       (!isRecord(work.retry) ||
         !isSha(work.retry.head) ||
@@ -175,6 +180,7 @@ export function readRefreshState(root: string): RefreshState {
     );
     if (
       !isRecord(state) ||
+      (state.sourceCursor !== undefined && !isId(state.sourceCursor)) ||
       (state.base !== undefined && !isSha(state.base)) ||
       !Array.isArray(state.work) ||
       !state.work.every(validWork) ||

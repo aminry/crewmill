@@ -12,6 +12,7 @@
 // which moves only when it is fetched.
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkedOutMerge } from './checkout-merge.ts';
 import { askChecks } from './check-request.ts';
 import { withLock } from './lock.ts';
 import type { PreQueueChecks } from './pr-check-notices.ts';
@@ -22,15 +23,11 @@ import { writePrivate } from './seat-state.ts';
 
 export const RECHECK_FILE = 'base-recheck.json';
 const LOCK = 'base-recheck.lock';
-/**
- * GitHub builds a pull request's test merge on the new base shortly after a
- * landing: a run created sooner may still test the old one. A run counts as
- * on the new base only from this long after the landing, and the factory
- * asks no earlier.
- */
+/** Delay the first label request only. Run creation cannot prove a checkout. */
 export const MERGE_SETTLE_MS = 2 * 60_000;
-/** GitHub's clock may run behind ours by this much. */
-const CLOCK_SLACK_MS = 60_000;
+/** Escalate a prolonged hold and space out subsequent attempts. */
+const NOTICE_MS = 30 * 60_000;
+const RETRY_MS = 15 * 60_000;
 /**
  * Landings read in one base move, one commit read each; past it, or when the
  * old base is not among the newest 100 commits, the move counts as moving
@@ -38,7 +35,8 @@ const CLOCK_SLACK_MS = 60_000;
  */
 const MAX_COMMITS = 30;
 /** GitHub lists at most this many files of a commit in one read. */
-const MAX_FILES = 300;
+const PAGE_SIZE = 100;
+const MAX_FILES = 3000;
 /** Moved files named in the log line. */
 const MAX_NAMED = 3;
 const SHA = /^[0-9a-f]{40}$/;
@@ -46,14 +44,11 @@ const SHA = /^[0-9a-f]{40}$/;
 /** The newest landing that deleted or renamed a source file. */
 export interface MovedSources {
   commit: string;
-  /**
-   * From when a run is on the new base (epoch ms): the landing's commit time,
-   * which GitHub sets to the merge time for a squash, plus MERGE_SETTLE_MS,
-   * and never later than when the move was seen plus that.
-   */
+  /** Earliest time to ask for another run (epoch ms). */
   at: number;
   /** Some of the files it deleted or renamed away. */
   paths: string[];
+  reason?: string;
 }
 
 /** A head whose checks the factory asked again. */
@@ -65,6 +60,22 @@ interface Asked {
   at: number;
   /** Its owner, or the lead, was told the checks failed again. */
   told?: true;
+  /** Time of the first ask, retained across retries on this landing. */
+  started?: number;
+  /** Run visible before the label request. The run id changes on each label event. */
+  run?: number;
+  attempt?: number;
+  /** Stale result that requested a guarded reopen, until a label starts the deciding run. */
+  staleRun?: number;
+  refresh?: number;
+  /** Set on the first label request after the reopen. */
+  reopened?: number;
+  ready?: boolean;
+  conflict?: true;
+  warned?: true;
+  overdue?: true;
+  /** Merge that last prompted a guarded reopen. */
+  stale?: string;
 }
 
 export interface RecheckState {
@@ -72,6 +83,16 @@ export interface RecheckState {
   base?: string;
   moved?: MovedSources;
   pulls: Record<string, Asked>;
+  /** A label failure holds a head even before the first successful ask. */
+  failures?: Record<
+    string,
+    { head: string; commit: string; since: number; overdue?: true }
+  >;
+  /** Immutable checkout proofs, scoped to this landing, head and Actions attempt. */
+  passed?: Record<
+    string,
+    { head: string; commit: string; run: number; attempt: number }
+  >;
 }
 
 export function readRecheckState(root: string): RecheckState {
@@ -184,18 +205,56 @@ export function movedSources(
   }
   for (const commit of chain) {
     const sha = commit.sha as string;
-    let files: CommitFiles['files'];
-    try {
-      files = json<CommitFiles>(run, 'gh', [
-        'api',
-        repoPath(`commits/${sha}`),
-      ]).files;
-    } catch {
-      files = undefined;
-    }
     const date = commit.commit?.committer?.date;
-    if (!Array.isArray(files) || files.length >= MAX_FILES)
-      return moving(sha, date, []);
+    const names = new Set<unknown>();
+    const files: NonNullable<CommitFiles['files']> = [];
+    for (let page = 1; files.length < MAX_FILES; page++) {
+      try {
+        const result = json<CommitFiles>(run, 'gh', [
+          'api',
+          repoPath(`commits/${sha}?per_page=${PAGE_SIZE}&page=${page}`),
+        ]);
+        if (
+          result.sha !== sha ||
+          !Array.isArray(result.files) ||
+          result.files.length > PAGE_SIZE ||
+          result.files.some(
+            (file) =>
+              typeof file.filename !== 'string' ||
+              !file.filename ||
+              typeof file.status !== 'string' ||
+              ![
+                'added',
+                'modified',
+                'removed',
+                'renamed',
+                'copied',
+                'changed',
+                'unchanged',
+              ].includes(file.status) ||
+              (file.status === 'renamed' &&
+                typeof file.previous_filename !== 'string'),
+          )
+        )
+          throw new Error('invalid file list');
+        for (const { filename } of result.files) {
+          if (names.has(filename)) throw new Error('duplicate path');
+          names.add(filename);
+        }
+        files.push(...result.files);
+        if (result.files.length < PAGE_SIZE) break;
+      } catch {
+        return {
+          ...moving(sha, date, []),
+          reason: `could not read file page ${page}`,
+        };
+      }
+    }
+    if (files.length >= MAX_FILES)
+      return {
+        ...moving(sha, date, []),
+        reason: 'incomplete file list at 3000 files',
+      };
     const gone = files
       .flatMap(({ filename, status, previous_filename: previous }) =>
         status === 'removed'
@@ -249,10 +308,13 @@ export function observeLandings(options: {
       now.getTime(),
     );
     state.base = head;
-    if (!moved || (state.moved && state.moved.at > moved.at)) return;
+    // The first-parent walk establishes order even with a backdated commit.
+    if (!moved) return;
     state.moved = moved;
+    delete state.passed;
+    delete state.failures;
     out(
-      `base-recheck: ${moved.commit.slice(0, 8)} deleted or renamed source files${moved.paths.length ? ` (${moved.paths.join(', ')})` : ''}: approved heads checked before it are checked again before they queue`,
+      `base-recheck: ${moved.commit.slice(0, 8)} ${moved.reason ?? 'deleted or renamed source files'}${moved.paths.length ? ` (${moved.paths.join(', ')})` : ''}: approved heads checked before it are checked again before they queue`,
     );
   });
 }
@@ -264,12 +326,23 @@ export function pruneRechecks(
 ): void {
   const state = readRecheckState(root);
   if (
+    Object.entries(state.failures ?? {}).every(
+      ([key, failure]) => open.get(Number(key)) === failure.head,
+    ) &&
+    Object.entries(state.passed ?? {}).every(
+      ([key, pass]) => open.get(Number(key)) === pass.head,
+    ) &&
     Object.entries(state.pulls).every(
       ([number, asked]) => open.get(Number(number)) === asked.head,
     )
   )
     return;
   update(root, (fresh) => {
+    for (const [key, failure] of Object.entries(fresh.failures ?? {}))
+      if (open.get(Number(key)) !== failure.head && fresh.failures)
+        delete fresh.failures[key];
+    for (const [key, pass] of Object.entries(fresh.passed ?? {}))
+      if (open.get(Number(key)) !== pass.head) delete fresh.passed![key];
     for (const [number, asked] of Object.entries(fresh.pulls))
       if (open.get(Number(number)) !== asked.head) delete fresh.pulls[number];
   });
@@ -290,6 +363,9 @@ export interface RecheckDeps {
   now: Date;
   write: boolean;
   out: (line: string) => void;
+  /** A pre-admission read can send notices but may never start checks. */
+  observeOnly?: boolean;
+  lead?: (message: string) => boolean;
   /**
    * Tells the pull request's owner, or the lead, that its checks failed
    * again; false when it was not delivered, so a later pass tells again.
@@ -297,15 +373,82 @@ export interface RecheckDeps {
   tell?: (message: string) => boolean;
 }
 
-/**
- * Why an approved head is held out of the queue for its checks on the new
- * base, or null when it is not: no landing moved source files since they
- * last passed on it, or they passed again since. A head they passed on
- * before such a landing has them asked again, once per head and landing,
- * and is held until they pass; one they then fail on is held, and its owner
- * is told once. `checks` is the head's Pre-queue checks result
- * (`preQueueChecks`), null while none decides it.
- */
+interface MergeCommit {
+  sha: string;
+  parents: { sha: string }[];
+}
+
+/** An Actions head SHA identifies the branch, so verify both checkout parents. */
+export function includesLanding(
+  run: Runner,
+  merge: string,
+  head: string,
+  landing: string,
+) {
+  if (![merge, head, landing].every((value) => SHA.test(value))) return null;
+  try {
+    const commit = json<MergeCommit>(run, 'gh', [
+      'api',
+      repoPath(`git/commits/${merge}`),
+    ]);
+    const base = commit.parents[0]?.sha;
+    if (
+      commit.sha !== merge ||
+      commit.parents.length !== 2 ||
+      commit.parents[1]?.sha !== head ||
+      !base ||
+      !SHA.test(base)
+    )
+      return null;
+    if (base === landing) return true;
+    const comparison = json<{
+      merge_base_commit?: { sha: string };
+    }>(run, 'gh', ['api', repoPath(`compare/${landing}...${base}?per_page=1`)]);
+    if (
+      !comparison.merge_base_commit ||
+      !SHA.test(comparison.merge_base_commit.sha)
+    )
+      return null;
+    return comparison.merge_base_commit.sha === landing;
+  } catch {
+    return null;
+  }
+}
+
+function evidence(
+  run: Runner,
+  pull: RecheckPull,
+  checks: PreQueueChecks,
+  landing: string,
+) {
+  let merge: string | null;
+  try {
+    merge = checkedOutMerge(run, pull.number, checks.jobs);
+  } catch {
+    return { reason: 'unreadable checkout receipt' };
+  }
+  if (!merge) return { reason: 'missing checkout receipt' };
+  const current = includesLanding(run, merge, pull.head, landing);
+  if (current === null) return { reason: 'could not verify test merge' };
+  if (!current) return { reason: 'stale test merge', stale: merge };
+  return { reason: null };
+}
+
+// The first response after a write can still list the run from before it.
+// Keep the highest run and attempt seen across both the reopen and the label.
+function labelCutoff(previous: Asked | undefined, checks: PreQueueChecks) {
+  const run = Math.max(
+    previous?.run ?? 0,
+    previous?.staleRun ?? 0,
+    checks.runId,
+  );
+  const attempt = Math.max(
+    run === previous?.run ? (previous.attempt ?? 1) : 1,
+    run === checks.runId ? checks.attempt : 1,
+  );
+  return { run, attempt };
+}
+
 export function recheckHold(
   deps: RecheckDeps,
   pull: RecheckPull,
@@ -316,73 +459,208 @@ export function recheckHold(
   const state = readRecheckState(deps.root);
   const moved = state.moved;
   if (!moved) return null;
-  const subject = `#${pull.number} at ${pull.head}`;
-  const asked =
-    state.pulls[pull.number]?.head === pull.head
-      ? state.pulls[pull.number]
-      : undefined;
-  const landing = `${moved.commit.slice(0, 8)} deleted or renamed source files`;
-  if (!checks)
-    return asked ? `its checks are asked again since ${landing}` : null;
-  // The run asked for: created since the ask, and on the new base.
   if (
-    asked &&
-    checks.decidedAt >= Math.max(asked.at - CLOCK_SLACK_MS, moved.at)
-  ) {
-    if (checks.result === 'green') {
-      if (deps.write)
-        update(deps.root, (fresh) => {
-          if (fresh.pulls[pull.number]?.head === pull.head)
-            delete fresh.pulls[pull.number];
-        });
-      return null;
-    }
-    const reason = `its checks failed when asked again after ${landing}`;
-    if (deps.write && !asked.told && deps.tell) {
-      const told = deps.tell(
-        `${PRODUCT.repo}#${pull.number} at ${pull.head} is not queued: ${reason} on ${PRODUCT.base}, so its queue draft would fail too. Merge ${PRODUCT.base}, fix what moved, and push. ${checks.link}`,
-      );
-      if (told)
-        update(deps.root, (fresh) => {
-          const entry = fresh.pulls[pull.number];
-          if (entry?.head === pull.head) entry.told = true;
-        });
-    }
-    return reason;
-  }
-  // Passed, or failed, on the new base already: nothing to ask.
-  if (checks.decidedAt >= moved.at) return null;
-  // A red on an older base keeps the head out of the queue by itself, and
-  // only a push can change it.
-  if (checks.result !== 'green') return null;
+    !SHA.test(pull.head) ||
+    !SHA.test(moved.commit) ||
+    !Number.isSafeInteger(pull.number) ||
+    pull.number <= 0
+  )
+    return 'invalid recheck identity';
+  const subject = `#${pull.number} at ${pull.head}`;
+  const landing = `${moved.commit.slice(0, 8)} ${moved.reason ?? 'deleted or renamed source files'}`;
   const why = `its checks last passed before ${landing}`;
-  if (asked?.commit === moved.commit) return `${why}; asked again`;
-  if (now.getTime() < moved.at)
-    return `${why}; asked again once GitHub's test merge has the landing`;
-  if (!deps.write) return `${why}; would ask again`;
-  // Asked meanwhile by another caller: true; refused: GitHub's reason.
-  const refused = update(deps.root, (fresh) => {
-    const entry = fresh.pulls[pull.number];
-    if (entry?.head === pull.head && entry.commit === moved.commit) return true;
-    const reason = askChecks(deps.run, settings, {
-      number: pull.number,
-      head: pull.head,
-      branch: pull.branch,
-      labels: pull.labels,
+  const at = now.getTime();
+  const previous = state.pulls[pull.number];
+  const asked =
+    previous?.head === pull.head && previous.commit === moved.commit
+      ? previous
+      : undefined;
+  // The jobs are read on each pass. A rerun gets its own attempt and must
+  // present a new checkout receipt, even after another attempt succeeded.
+  const verified = state.passed?.[pull.number];
+  const cached =
+    verified?.head === pull.head &&
+    verified.commit === moved.commit &&
+    verified.run === checks?.runId &&
+    verified.attempt === checks?.attempt;
+  const proof =
+    !checks?.completeRun || checks.running
+      ? { reason: 'waiting for required jobs' }
+      : cached
+        ? { reason: null }
+        : evidence(deps.run, pull, checks, moved.commit);
+  if (checks && !proof.reason && checks.result === 'green' && !asked?.refresh) {
+    if (!deps.write || (cached && !asked && !state.failures?.[pull.number]))
+      return null;
+    return update(deps.root, (fresh) => {
+      if (fresh.moved?.commit !== moved.commit)
+        return 'base changed during verification';
+      const entry = fresh.pulls[pull.number];
+      if (entry?.head === pull.head && entry.commit === moved.commit) {
+        if (entry.refresh) return 'waiting for test merge refresh';
+        delete fresh.pulls[pull.number];
+      }
+      if (fresh.failures) delete fresh.failures[pull.number];
+      (fresh.passed ??= {})[pull.number] = {
+        head: pull.head,
+        commit: moved.commit,
+        run: checks.runId,
+        attempt: checks.attempt,
+      };
+      return null;
     });
-    if (reason) return reason;
+  }
+  if (
+    !asked &&
+    (!checks || checks.result === 'red' || deps.observeOnly || checks.running)
+  )
+    return 'waiting for required jobs';
+  if (!asked && at < moved.at)
+    return `${why}; asked again once GitHub's test merge has the landing`;
+  if (!deps.write)
+    return asked ? (proof.reason ?? why) : `${why}; would ask again`;
+  return update(deps.root, (fresh) => {
+    if (fresh.moved?.commit !== moved.commit)
+      return 'base changed during verification';
+    const entry = fresh.pulls[pull.number];
+    if (
+      entry?.head === pull.head &&
+      entry.commit === moved.commit &&
+      entry.at !== asked?.at
+    )
+      return `${why}; asked again`;
+    const active =
+      entry?.head === pull.head && entry.commit === moved.commit
+        ? entry
+        : undefined;
+    if (active) {
+      const message = `${PRODUCT.repo}${subject} held after landing ${moved.commit}`;
+      const newer =
+        checks &&
+        (checks.runId > (active.run ?? 0) ||
+          (checks.runId === active.run &&
+            checks.attempt > (active.attempt ?? 1)));
+      const holdReason = active.conflict
+        ? 'test merge conflicts with the base'
+        : active.refresh
+          ? 'waiting for test merge refresh'
+          : (proof.reason ?? 'checks failed');
+      if (
+        !active.overdue &&
+        at - (active.started ?? active.at) >= NOTICE_MS &&
+        deps.lead?.(`${message} for 30 minutes: ${holdReason}.`)
+      )
+        active.overdue = true;
+      if (
+        newer &&
+        !proof.reason &&
+        checks?.result === 'red' &&
+        !active.refresh
+      ) {
+        const reason = `its checks failed when asked again after ${landing}`;
+        if (
+          !active.told &&
+          deps.tell?.(
+            `${PRODUCT.repo}${subject} is not queued: ${reason} on ${PRODUCT.base}, so its queue draft would fail too. Merge ${PRODUCT.base}, fix what moved, and push. ${checks.link}`,
+          )
+        )
+          active.told = true;
+        return reason;
+      }
+      if (deps.observeOnly || !checks || checks.running) return holdReason;
+      if (active.conflict)
+        return 'test merge conflicts with the base; waiting for a push';
+      if (active.refresh && !active.ready)
+        return 'waiting for test merge refresh';
+      if (
+        newer &&
+        proof.stale &&
+        !active.reopened &&
+        !active.ready &&
+        (!active.stale || at - active.at >= RETRY_MS)
+      ) {
+        active.stale = proof.stale;
+        active.staleRun = checks.runId;
+        active.refresh = at;
+        return 'stale test merge; refresh requested';
+      }
+      if (
+        active.reopened &&
+        newer &&
+        proof.stale &&
+        !active.warned &&
+        deps.lead?.(
+          `${message}: test merge ${proof.stale} still lacks the landing after refresh. Will retry.`,
+        )
+      )
+        active.warned = true;
+      // Do not cancel a running job with a premature label event.
+      if (!active.ready && at - active.at < RETRY_MS)
+        return `${why}; asked again`;
+    }
+    if (deps.observeOnly || !checks || checks.running)
+      return 'waiting for checks';
+    if (pull.labels === undefined) return 'waiting for current labels';
+
+    const prior = fresh.failures?.[pull.number];
+    const blocked =
+      prior?.head === pull.head && prior.commit === moved.commit
+        ? prior
+        : undefined;
+    const reason = askChecks(deps.run, settings, pull);
+    if (reason) {
+      if (!active) {
+        const failure = blocked ?? {
+          head: pull.head,
+          commit: moved.commit,
+          since: at,
+        };
+        (fresh.failures ??= {})[pull.number] = failure;
+        if (
+          !failure.overdue &&
+          at - failure.since >= NOTICE_MS &&
+          deps.lead?.(
+            `${PRODUCT.repo}${subject} held after landing ${moved.commit} for 30 minutes: could not request checks.`,
+          )
+        )
+          failure.overdue = true;
+      }
+      deps.out(`base-recheck: ${subject}: ${reason}; will retry`);
+      return `${why}; could not ask again`;
+    }
+    if (fresh.failures) delete fresh.failures[pull.number];
     fresh.pulls[pull.number] = {
+      ...active,
       head: pull.head,
       commit: moved.commit,
-      at: now.getTime(),
+      at,
+      started: active?.started ?? blocked?.since ?? at,
+      overdue: active?.overdue ?? blocked?.overdue,
+      ...labelCutoff(active, checks),
+      staleRun: undefined,
+      refresh: undefined,
+      ready: undefined,
+      reopened: active?.ready ? at : active?.reopened,
     };
-    return null;
+    deps.out(
+      `base-recheck: ${subject}: asked its checks again after ${landing}`,
+    );
+    return `${why}; asked again`;
   });
-  if (refused === true) return `${why}; asked again`;
-  if (refused) {
-    deps.out(`base-recheck: ${subject}: ${refused}; will retry`);
-    return `${why}; could not ask again`;
-  }
-  deps.out(`base-recheck: ${subject}: asked its checks again after ${landing}`);
-  return `${why}; asked again`;
+}
+
+/** Only the refresh worker may complete a request, after its guarded reopen. */
+export function finishSourceRefresh(
+  root: string,
+  number: number,
+  head: string,
+  requested: number,
+  outcome: 'ready' | 'conflicts' = 'ready',
+) {
+  update(root, (state) => {
+    const entry = state.pulls[number];
+    if (entry?.head !== head || entry.refresh !== requested) return;
+    if (outcome === 'conflicts') entry.conflict = true;
+    else entry.ready = true;
+  });
 }
