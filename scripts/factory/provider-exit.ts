@@ -19,7 +19,14 @@ export function providerExit(session: RuntimeSession, env = process.env) {
     !/^[a-f0-9-]{36}$/.test(session.id)
   )
     return;
-  const record = agentRecord(session.id, paseoAgents(env));
+  let record;
+  try {
+    record = agentRecord(session.id, paseoAgents(env));
+  } catch {
+    // An unreadable store is no evidence of a signal. In particular it
+    // must not prevent the dispatcher's ordinary settled-session checks.
+    return;
+  }
   if (
     !record ||
     record.stoppedByUser === true ||
