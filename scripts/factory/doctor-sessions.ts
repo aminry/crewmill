@@ -318,6 +318,7 @@ export function sessionDiagnosis(
     action,
     identity,
     role: work.role,
+    assignment: work.target,
     prompt,
     file,
     updated,
