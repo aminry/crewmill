@@ -26,6 +26,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { hasPaseoStore } from './paseo-records.ts';
 import { agentRecords, type ContextDirs } from './context.ts';
 import type { FactoryState } from './fold.ts';
 import { sharedRoot, type Paths } from './log.ts';
@@ -68,6 +69,9 @@ export interface TokenReading {
 }
 
 export interface Snapshot extends TokenReading {
+  recovered?: { from: string; through: string };
+  recordTime?: string;
+  staleSince?: string;
   ts: string;
   agents: Record<
     string,
@@ -85,6 +89,7 @@ export interface Snapshot extends TokenReading {
 
 export interface Deps {
   paths: Paths;
+  incident?: (message: string) => boolean;
   run: Runner;
   runtime?: AgentRuntime;
   now: () => Date;
@@ -168,20 +173,125 @@ export function takeSnapshot(deps: Deps): Snapshot {
   const today = ts.slice(0, 10);
   // The day's first snapshot also reads yesterday: its last hour is in no
   // snapshot of yesterday's.
-  const tokenDays = earlier.some((one) => one.ts.slice(0, 10) === today)
+  const tokenDays = earlier.some(
+    (one) => !one.recovered && one.ts.slice(0, 10) === today,
+  )
     ? [today]
     : [dayBefore(today, 1), today];
+  const previous = [...earlier].reverse().find((one) => !one.recovered);
+  let records;
+  try {
+    records =
+      runtime.kind === 'standalone' && !hasPaseoStore(deps.dirs.agentsDir)
+        ? []
+        : agentRecords(deps.dirs.agentsDir);
+  } catch (error) {
+    if (runtime.kind !== 'standalone') reportMissing(deps, ts);
+    throw error;
+  }
+  const running = listed.filter(
+    (one) => one.status === 'running' && one.labels?.team === team,
+  );
+  const live = new Set(running.map((one) => one.id));
+  const matching = records.filter((record) => live.has(String(record.id)));
+  const recordTime = matching
+    .map((record) =>
+      String(
+        record.updatedAt ?? record.lastActivityAt ?? record.createdAt ?? '',
+      ),
+    )
+    .sort()
+    .at(-1);
+  const stalled =
+    runtime.kind === 'paseo' &&
+    running.length > 0 &&
+    (!matching.length ||
+      (!!previous?.recordTime && recordTime === previous.recordTime));
   const snapshot: Snapshot = {
     ts,
     agents,
     tokenDays,
-    tokens: readSessionTokens(deps.dirs, tokenDays, team),
+    tokens: readSessionTokens(deps.dirs, tokenDays, team, records),
+    ...(recordTime ? { recordTime } : {}),
+    ...(stalled ? { staleSince: previous?.staleSince ?? ts } : {}),
   };
   mkdirSync(deps.paths.root, { recursive: true, mode: 0o700 });
-  appendFileSync(snapshotsPath(deps.paths), `${JSON.stringify(snapshot)}\n`, {
-    mode: 0o600,
-  });
+  withLock(snapshotsPath(deps.paths) + '.lock', () =>
+    appendFileSync(snapshotsPath(deps.paths), `${JSON.stringify(snapshot)}\n`, {
+      mode: 0o600,
+    }),
+  );
+  if (snapshot.staleSince) reportMissing(deps, snapshot.staleSince);
+  else rmSync(join(deps.paths.root, 'cost-store.incident'), { force: true });
   return snapshot;
+}
+
+function reportMissing(deps: Deps, since: string) {
+  if (!deps.incident) return;
+  mkdirSync(deps.paths.root, { recursive: true, mode: 0o700 });
+  const marker = join(deps.paths.root, 'cost-store.incident');
+  if (existsSync(marker)) return;
+  if (
+    deps.incident(
+      'INCIDENT: cost snapshot cannot see fresh Paseo records since ' +
+        since +
+        '; check the session store.',
+    )
+  )
+    writeFileSync(marker, since, { mode: 0o600 });
+}
+
+/** Append only missing session-days. Reports key transcript totals by session and UTC day. */
+export function recoverTokens(
+  deps: Deps,
+  from: string,
+  through: string,
+  write = false,
+) {
+  if (
+    !isCalendarDay(from) ||
+    !isCalendarDay(through) ||
+    through < from ||
+    Date.parse(through) - Date.parse(from) > 30 * 86400000
+  )
+    throw new Error('Choose 1 to 31 UTC days to recover');
+  const days: string[] = [];
+  for (let day = from; day <= through; day = dayBefore(day, -1)) days.push(day);
+  const tokens = readSessionTokens(
+    deps.dirs,
+    days,
+    (deps.project ?? PROJECT).team,
+  );
+  const path = snapshotsPath(deps.paths);
+  let count = 0;
+  withLock(path + '.lock', () => {
+    const existing = readSnapshots(deps.paths);
+    for (const [id, session] of Object.entries(tokens)) {
+      const missing = Object.fromEntries(
+        Object.entries(session.days ?? {}).filter(
+          ([day]) =>
+            !existing.some(
+              (one) =>
+                one.tokenDays?.includes(day) && one.tokens?.[id]?.days?.[day],
+            ),
+        ),
+      );
+      count += Object.keys(missing).length;
+      if (!Object.keys(missing).length) delete tokens[id];
+      else session.days = missing;
+    }
+    if (write && count) {
+      const row: Snapshot = {
+        ts: deps.now().toISOString(),
+        agents: {},
+        tokenDays: days,
+        tokens,
+        recovered: { from, through },
+      };
+      appendFileSync(path, JSON.stringify(row) + '\n', { mode: 0o600 });
+    }
+  });
+  return { sessions: Object.keys(tokens).length, sessionDays: count };
 }
 
 export function readSnapshots(paths: Paths): Snapshot[] {
@@ -401,7 +511,7 @@ export function sessionRoles(
   for (const reading of [...snapshots, ...readings])
     for (const [id, session] of Object.entries(reading.tokens ?? {}))
       if (session.role) roles.set(id, session.role);
-  if (agentsDir)
+  if (agentsDir && hasPaseoStore(agentsDir))
     for (const record of agentRecords(agentsDir)) {
       const labels = (record.labels ?? {}) as Record<string, unknown>;
       if (
@@ -489,7 +599,7 @@ export function dayReport(
   let count = 0;
   for (const snapshot of ordered) {
     const date = snapshot.ts.slice(0, 10);
-    if (date === day) count += 1;
+    if (!snapshot.recovered && date === day) count += 1;
     for (const [id, agent] of Object.entries(snapshot.agents)) {
       if (
         typeof agent.cost !== 'number' ||

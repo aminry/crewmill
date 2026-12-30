@@ -7,6 +7,7 @@ export default {
   usage: [
     'crewmill cost rounds <first> <last>        CHANGES rate, verdicts per pull request and new/repeat/miss findings, beside the days before one-round reviews',
     "crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)",
+    'crewmill cost recover <first> <last> [--write]  preview or append missing UTC session-days from transcripts',
     'crewmill cost reviews <first UTC day> <last UTC day>',
     'crewmill cost escapes [<first UTC day> [<last UTC day>]]',
     'crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks',
@@ -14,6 +15,7 @@ export default {
   async run(rest) {
     const { realRunner } = await import('../runner.ts');
     const {
+      recoverTokens,
       isCalendarDay,
       oneDayReport,
       reviewCostReport,
@@ -113,8 +115,35 @@ export default {
       process.stdout.write(oneDayReport(paths, state, day, dirs));
       return 0;
     }
+    const deps = { paths, run: realRunner, now: () => new Date(), dirs };
+    if (rest[0] === 'recover') {
+      if (rest.length !== 3 && !(rest.length === 4 && rest[3] === '--write'))
+        return 2;
+      console.log(
+        JSON.stringify(
+          recoverTokens(deps, rest[1]!, rest[2]!, rest[3] === '--write'),
+        ),
+      );
+      return 0;
+    }
+    const { sendToRole, deskTag } = await import('../send.ts');
+    const { readRoster } = await import('../product.ts');
+
     costTick(
-      { paths, run: realRunner, now: () => new Date(), dirs },
+      {
+        ...deps,
+        incident: (message) =>
+          sendToRole(
+            {
+              run: realRunner,
+              roster: readRoster(),
+              env: process.env,
+              out: () => {},
+            },
+            'lead',
+            deskTag('lead', process.env) + message,
+          ).code === 0,
+      },
       state,
       (line) => process.stdout.write(`${new Date().toISOString()} ${line}\n`),
     );

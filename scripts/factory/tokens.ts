@@ -36,6 +36,7 @@ import {
   createSessionStore,
   type SessionRecord,
 } from './runtime/standalone/store.ts';
+import { hasPaseoStore } from './paseo-records.ts';
 import {
   agentRecord,
   agentRecords,
@@ -941,13 +942,20 @@ export function readSessionTokens(
   dirs: ContextDirs,
   days: string[],
   team: string,
+  records?: Record<string, unknown>[],
 ): Record<string, SessionTokens> {
   const sessions: Record<string, SessionTokens> = {};
   if (!days.length) return sessions;
   const ordered = [...new Set(days)].sort();
   const from = Date.parse(`${ordered[0]}T00:00:00Z`);
   const read = sessionUsageReader(dirs);
-  for (const record of agentRecords(dirs.agentsDir)) {
+  const standalone = standaloneRecords(dirs.standaloneHome);
+  const paseo =
+    records ??
+    (standalone.length && !hasPaseoStore(dirs.agentsDir)
+      ? []
+      : agentRecords(dirs.agentsDir));
+  for (const record of paseo) {
     const id = text(record.id);
     const labels = (record.labels ?? {}) as Record<string, unknown>;
     if (!UUID.test(id) || labels.team !== team) continue;
@@ -980,7 +988,7 @@ export function readSessionTokens(
     if (Object.keys(usage).length)
       sessions[id] = { role, provider, days: usage };
   }
-  for (const record of standaloneRecords(dirs.standaloneHome)) {
+  for (const record of standalone) {
     if (record.labels.team !== team || !record.turns) continue;
     const created = Date.parse(record.createdAt) || 0;
     const active = Date.parse(record.lastActivityAt) || Infinity;

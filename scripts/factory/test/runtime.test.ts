@@ -1312,6 +1312,8 @@ describe('factory reads go through the AgentRuntime seam without invoking Paseo 
     ]);
     expect(capSessions?.claude).toEqual({ platform: [SESSION_ID.slice(0, 8)] });
 
+    // The injected listing has a readable, empty legacy record store.
+    mkdirSync(join(root, 'agents'), { recursive: true });
     // Cost snapshot
     const snap = takeSnapshot({
       paths,

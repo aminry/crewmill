@@ -336,7 +336,7 @@ test('paces reads, deduplicates notices on disk, keeps good readings on failure,
     stdout,
     stderr: 'private diagnostics',
   }));
-  const tellDesk = vi.fn(() => true);
+  const tellDesk = vi.fn<(line: string) => boolean>(() => true);
   const out = vi.fn();
   const tick = () => collectUsage(root, run, () => at, tellDesk, out);
 
@@ -377,7 +377,15 @@ test('paces reads, deduplicates notices on disk, keeps good readings on failure,
     ),
   ]);
   tick();
-  expect(tellDesk).toHaveBeenCalledTimes(2);
+  expect(tellDesk).toHaveBeenCalledTimes(5);
+  const messages = tellDesk.mock.calls.map((call) => String(call[0]));
+  expect(messages.filter((line) => line.startsWith('USAGE:'))).toHaveLength(2);
+  expect(
+    messages
+      .filter((line) => line.startsWith('INCIDENT:'))
+      .map((line) => line.split(' ')[1])
+      .sort(),
+  ).toEqual(['antigravity-claude', 'antigravity-gemini', 'codex']);
   expect(tellDesk).toHaveBeenLastCalledWith(
     'USAGE: claude weekly window is 90% used and resets at 2026-12-18T00:00:00.000Z.',
   );
@@ -434,4 +442,44 @@ test('sends one line per account in a batch and retries when the desk cannot rec
   at = new Date('2026-12-11T00:10:00Z');
   tick();
   expect(tellDesk).toHaveBeenCalledTimes(2);
+});
+
+test('a stale subscription names the missing account once, then rearms after a fresh reading', () => {
+  const root = testTempDir('usage-stale-');
+  let at = new Date(NOW);
+  let stdout = JSON.stringify([
+    report('codex', [quota('weekly', 20, '2026-12-15T00:00:00Z')]),
+  ]);
+  const desk = vi.fn(() => true);
+  const tick = () =>
+    collectUsage(
+      root,
+      () => ({ code: 0, stdout, stderr: '' }),
+      () => at,
+      desk,
+      vi.fn(),
+    );
+  tick();
+  const advance = () => {
+    at = new Date(at.getTime() + 31 * 60000);
+    tick();
+  };
+  stdout = '[]';
+  advance();
+  advance();
+  expect(desk).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining('codex subscription reading is stale'),
+  );
+  at = new Date(at.getTime() + 600000);
+  stdout = JSON.stringify([
+    report(
+      'codex',
+      [quota('weekly', 20, '2026-12-15T00:00:00Z')],
+      at.toISOString(),
+    ),
+  ]);
+  tick();
+  stdout = '[]';
+  advance();
+  expect(desk).toHaveBeenCalledTimes(2);
 });

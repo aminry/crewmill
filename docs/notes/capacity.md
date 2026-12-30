@@ -44,6 +44,10 @@ Seat retirement and workspace cleanup apply to factory seats.
 The collect job refreshes `paseo usage ls --refresh --json` no more than once every five minutes.
 A failed quota refresh leaves watch monitoring, collection and task closing running.
 Paseo's configured usage sources query the providers, and the factory keeps only normalized window names, used percentages and timestamps in `subscription-usage.json`.
+If an account goes 30 minutes without a fresh successful poll, the lead gets one incident naming that account until a fresh poll rearms it.
+The time of the last good reading survives the reset of its quota windows.
+On Paseo 0.23, the owner can restore both local account sources with `crewmill setup --paseo-questions` and `paseo daemon reload`.
+See the [question wrapper instructions](../../scripts/factory/README.md) for migration and undo.
 It keeps the latest successful readings available through their resets when a source fails or omits a window.
 The factory has one route account each for Claude and Codex and separate accounts for the Antigravity Gemini and third-party Claude pools.
 Provider windows without a percentage or reset, and per-model windows other than the configured Antigravity pools, do not affect routing.

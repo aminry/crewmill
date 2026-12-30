@@ -81,6 +81,7 @@ crewmill contract-runs [--write] [--lane queue|pulls]  run each other project's 
 crewmill contract local [--project <id>] [--ref <factory ref>] [--project-ref <project SHA>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps only the logs
 crewmill cost rounds <first> <last>        CHANGES rate, verdicts per pull request and new/repeat/miss findings, beside the days before one-round reviews
 crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)
+crewmill cost recover <first> <last> [--write]  preview or append missing UTC session-days from transcripts
 crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
 crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
@@ -146,7 +147,7 @@ crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle 
 crewmill seat <action>           maintain private seat assignments, intent and migration
 crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
 crewmill session-retention        delete this project's archived sessions older than sessions.retentionDays that nothing names, a batch per pass (session-retention.ts; FACTORY_SESSION_RETENTION=off|dry|on, off by default)
-crewmill setup --paseo-questions  preview and confirm the provider commands for unattended sessions in the owner terminal
+crewmill setup --paseo-questions [--undo]  preview and confirm the provider commands for unattended sessions in the owner terminal
 crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words> | --owner-passkey <file>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words; Apply on the dashboard setup page passes a passkey yes to the digest of one step with --only <step> --owner-passkey -; a plan that writes a ruleset or a branch protection or stores an Actions or environment secret is passkey-only: from a session --owner-words never applies it, only the owner's passkey yes or their own shell does
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
@@ -630,6 +631,16 @@ A landed pull request has escaped when any of three records names it, and it cou
 A pull request counts in the week it landed, so each week's rate is that cohort's and the latest weeks are still collecting escapes.
 The tier is the highest one the review tier collector recorded as `reviewTier`; pull requests that landed before it ran show as "No tier recorded".
 The denominator is the landed product pull requests as `crewmill cost reviews` counts them.
+
+### Recover transcript totals
+
+Run `crewmill cost recover <first> <last>` for two inclusive UTC dates covering at most 31 days.
+The preview counts sessions and missing session-days with readable transcript usage.
+Repeat with `--write` to append one `recovered` entry to `cost-snapshots.jsonl`.
+The entry contains transcript totals only and leaves existing readings and daily files in place.
+Run the preview again to check for omissions.
+A running session absent from the store, or a running team's records unchanged across two polls, raises one lead incident until a successful reading clears it.
+Standalone-only installations can take snapshots without a Paseo home.
 
 ### Cost per finished task
 
@@ -1443,9 +1454,15 @@ An older CLI that ignores a setting may still offer questions, and one that reje
 The doctor warns on Codex versions outside the two checked here (0.171.0 and 0.180.0) because the option is experimental.
 
 Paseo passes session environment variables through to the provider on start and resume.
+Paseo 0.23 skips local subscription discovery for executables named `crewmill-claude` and `crewmill-codex`.
+Setup places the same question policy under `crewmill-questions/claude` and `crewmill-questions/codex` so the account matches the plain CLI.
+Keep this directory off PATH.
 Run `crewmill setup --paseo-questions` once from the owner's terminal for that daemon.
 It previews each wrapper in the Paseo home and asks before writing it and setting the provider's command in `config.json`.
 It leaves custom commands alone.
+It recognizes the old shipped commands and keeps both old executables for existing sessions.
+Run `paseo daemon reload` and check available windows for both accounts with `paseo usage ls --refresh --json`.
+To return either layout to the original provider default, run `crewmill setup --paseo-questions --undo` and confirm each override to remove, then reload.
 After reloading Paseo, start a fresh session for seats created before the change.
 The wrappers find the CLI on PATH and add the same flags only with both `FACTORY_AGENT_ROLE` and the factory's `CREWMILL_UNATTENDED=1` marker.
 The runtime check in `crewmill doctor` warns when the available provider's wrapper is missing, outdated or bypassed.

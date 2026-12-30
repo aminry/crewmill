@@ -40,7 +40,7 @@ import {
 import { basename, dirname, join, relative } from 'node:path';
 import { TASK_PROJECT } from './project.ts';
 import type { Roster } from './product.ts';
-import { agentRecord } from './context.ts';
+import { agentRecords } from './context.ts';
 import { sharedRoot, type Paths } from './log.ts';
 import {
   runtimeDaemonDown,
@@ -252,11 +252,20 @@ function gather(deps: SweepDeps): Evidence | string {
     ...(Object.values(roster).filter(Boolean) as string[]),
   ]);
   const ids: string[] = [];
+  let records;
+  try {
+    records =
+      runtime.kind === 'standalone'
+        ? []
+        : agentRecords(deps.agentsDir, undefined, [...live]);
+  } catch {
+    return 'the Paseo session store could not be read';
+  }
   for (const id of live) {
     // Scratch is named with as few as four of them: shop-<role>-<4 hex>.
     ids.push(id.slice(0, 4));
-    const persistence = agentRecord(id, deps.agentsDir)?.persistence as
-      { sessionId?: unknown } | null | undefined;
+    const persistence = records.find((record) => record.id === id)
+      ?.persistence as { sessionId?: unknown } | null | undefined;
     if (typeof persistence?.sessionId === 'string')
       ids.push(persistence.sessionId.slice(0, 4));
   }

@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import {
   privateScratch,
   sessionFolder,
@@ -88,6 +89,7 @@ test.each(['dry', 'on'])('sweep %s reports completed passes', async (mode) => {
   vi.stubEnv('FACTORY_INSTALLATION_HOME', root);
   vi.stubEnv('FACTORY_PROGRAM_DIR', t.program);
   vi.stubEnv('FACTORY_SCRATCH', t.root);
+  vi.stubEnv('PASEO_HOME', t.base);
   vi.stubEnv('FACTORY_SWEEP', mode);
   vi.useFakeTimers({ toFake: ['Date'] });
   try {
@@ -2672,6 +2674,34 @@ describe('the scratch sweep', () => {
     expect(t.pass()).toBe('dry');
     t.world.now += 24 * HOUR;
     t.world.onDf = () => void (t.world.fails = 'ps');
+    expect(t.pass()).toBe('refused');
+    expect(existsSync(path)).toBe(true);
+  });
+
+  test('Paseo 0.23 protects live provider scratch even after the legacy folder moves', () => {
+    const t = setup();
+    const path = t.folder('shop-bb-bbbb.kQCSbC');
+    const control = t.folder('shop-bb-dddd.kQCSbC');
+    renameSync(join(t.base, 'agents'), join(t.base, 'agents.migrated'));
+    const db = new DatabaseSync(join(t.base, 'paseo.db'));
+    db.exec('CREATE TABLE agents(id TEXT PRIMARY KEY,record_json TEXT)');
+    db.prepare('INSERT INTO agents VALUES(?,?)').run(
+      LIVE,
+      JSON.stringify({ id: LIVE, persistence: { sessionId: SESSION } }),
+    );
+    db.close();
+    t.twice();
+    expect(existsSync(path)).toBe(true);
+    expect(existsSync(control)).toBe(false);
+  });
+
+  test('a lost store stops the deletion pass', () => {
+    const t = setup();
+    const path = t.folder('shop-old');
+    expect(t.pass()).toBe('dry');
+    t.world.now += 24 * HOUR;
+    renameSync(join(t.base, 'agents'), join(t.base, 'agents.migrated'));
+    mkdirSync(join(t.base, 'agents'));
     expect(t.pass()).toBe('refused');
     expect(existsSync(path)).toBe(true);
   });

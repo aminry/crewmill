@@ -1,3 +1,5 @@
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -6,7 +8,6 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
 import {
@@ -17,6 +18,7 @@ import {
   landingRole,
   oneDayReport,
   reviewCostReport,
+  recoverTokens,
   readSnapshots,
   render,
   reportDir,
@@ -369,6 +371,82 @@ function setup(lines: string[] = []) {
 }
 
 describe('snapshots and the written report', () => {
+  test('a 0.23 snapshot recovers transcript session-days once and ignores the migrated copy', () => {
+    const t = setup([request('m1', '2026-12-01T21:00:00Z', [10, 20, 30, 40])]);
+    const db = new DatabaseSync(join(dirname(t.dirs.agentsDir), 'paseo.db'));
+    db.exec('CREATE TABLE agents(id TEXT PRIMARY KEY,record_json TEXT)');
+    const record = JSON.parse(
+      readFileSync(join(t.dirs.agentsDir, 'wt', AGENT + '.json'), 'utf8'),
+    );
+    db.prepare('INSERT INTO agents VALUES(?,?)').run(
+      AGENT,
+      JSON.stringify({
+        ...record,
+        labels: { ...record.labels, role: 'builder' },
+      }),
+    );
+    db.close();
+    expect(recoverTokens(t.deps, '2026-12-01', '2026-12-01')).toEqual({
+      sessions: 1,
+      sessionDays: 1,
+    });
+    expect(readSnapshots(t.paths)).toHaveLength(0);
+    recoverTokens(t.deps, '2026-12-01', '2026-12-01', true);
+    expect(
+      recoverTokens(t.deps, '2026-12-01', '2026-12-01', true).sessions,
+    ).toBe(0);
+    expect(readSnapshots(t.paths)[0]?.recovered?.from).toBe('2026-12-01');
+    const snap = takeSnapshot(t.deps);
+    expect(
+      dayReport(readSnapshots(t.paths), stateWith(), '2026-12-01').snapshots,
+    ).toBe(1);
+    expect(snap.tokens?.[AGENT]?.role).toBe('builder');
+    expect(snap.tokens?.[AGENT]?.days?.['2026-12-01']?.output).toBe(40);
+  });
+
+  test('a failed Paseo store read reports one incident and appends no empty snapshot', () => {
+    const t = setup();
+    const file = join(dirname(t.dirs.agentsDir), 'paseo.db');
+    writeFileSync(file, 'broken');
+    let sent = 0;
+    const deps = {
+      ...t.deps,
+      incident: () => {
+        sent++;
+        return true;
+      },
+    };
+    expect(() => takeSnapshot(deps)).toThrow(/Paseo session store/);
+    expect(() => takeSnapshot(deps)).toThrow(/Paseo session store/);
+    expect(sent).toBe(1);
+    expect(readSnapshots(t.paths)).toEqual([]);
+  });
+
+  test('one incident while running sessions are missing, rearmed by recovery', () => {
+    const t = setup();
+    let sent = 0;
+    const deps = {
+      ...t.deps,
+      incident: () => {
+        sent++;
+        return true;
+      },
+    };
+    takeSnapshot(deps);
+    takeSnapshot(deps);
+    expect(sent).toBe(1);
+    const file = join(t.dirs.agentsDir, 'wt', 'bbbb.json');
+    writeFileSync(
+      file,
+      JSON.stringify({ id: 'bbbb', updatedAt: t.deps.now().toISOString() }),
+    );
+    takeSnapshot(deps);
+    expect(sent).toBe(1);
+    t.advance(3600000);
+    takeSnapshot(deps);
+    expect(sent).toBe(2);
+  });
+
   test('a snapshot keeps shop sessions that report a cost, and skips a running one', () => {
     const t = setup();
     const snapshot = takeSnapshot(t.deps);
