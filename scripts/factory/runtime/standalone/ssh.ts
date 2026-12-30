@@ -590,6 +590,13 @@ export function sshHost(
       if (
         object(reply) &&
         reply.removed === false &&
+        reply.recoveryHold === true &&
+        'repository' in item
+      )
+        throw Error('container recovery quarantined');
+      if (
+        object(reply) &&
+        reply.removed === false &&
         reply.dirty === true &&
         'repository' in item
       )

@@ -78,6 +78,7 @@ export function verifyScratch(owner: Ownership) {
   );
   const files = join(dir, 'files');
   if (
+    typeof owner.generation !== 'string' ||
     !/^[a-zA-Z0-9_-]+$/.test(owner.generation) ||
     realpathSync(dir) !== dir ||
     (lstatSync(dir).mode & 0o7777) !== 0o700
@@ -107,13 +108,11 @@ export const ownershipFormat =
 
 export function verifyStopped(owner: Ownership, run: Runner) {
   const source = verifyScratch(owner);
-  const result = run('podman', [
-    'container',
-    'inspect',
-    '--format',
-    ownershipFormat,
-    owner.id,
-  ]);
+  const result = run(
+    'podman',
+    ['container', 'inspect', '--format', ownershipFormat, owner.id],
+    { timeoutMs: 30000 },
+  );
   const [id, image, cwd, name, generation, running, mounts] = result.stdout
     .trim()
     .split('\n');
@@ -130,17 +129,33 @@ export function verifyStopped(owner: Ownership, run: Runner) {
   )
     throw Error('container ownership changed');
   const list = JSON.parse(mounts);
-  if (
-    list.some(
-      (m: { Source: string; Destination: string }) =>
-        m.Source !== source &&
-        (m.Source === owner.home ||
-          m.Source?.startsWith(join(owner.home, 'container-scratch') + '/') ||
-          m.Source === join(owner.home, 'container-scratch') ||
-          m.Destination?.startsWith(join(owner.home, 'scratch') + '/')),
+  // A second bind of an ancestor or sibling defeats the private bind.
+  // The only installation paths allowed alongside it are exact turn inputs.
+  const permitted = new Set([
+    owner.cwd,
+    join(owner.home, 'forward'),
+    join(owner.home, 'claude-egress'),
+    join(owner.home, 'sessions', owner.session, 'exchange'),
+  ]);
+  const target = join(owner.home, 'scratch');
+  for (const m of list) {
+    if (m.Source === source && m.Destination === target) continue;
+    if (
+      m.Destination === target ||
+      m.Destination?.startsWith(target + '/') ||
+      m.Source === source
     )
-  )
-    throw Error('shared scratch mount');
+      throw Error('shared scratch mount');
+    if (m.Type !== 'bind' || permitted.has(m.Source)) continue;
+    if (
+      !m.Source ||
+      m.Source === '/' ||
+      m.Source === owner.home ||
+      owner.home.startsWith(m.Source + '/') ||
+      m.Source.startsWith(owner.home + '/')
+    )
+      throw Error('shared scratch mount');
+  }
   for (const [from, to] of [
     [source, join(owner.home, 'scratch')],
     [owner.cwd, owner.cwd],
@@ -224,6 +239,8 @@ export function saveStopped(owner: Ownership, run: Runner) {
         out + ':/save:rw',
         ...(logs ? ['--volume', turns + ':/turns:ro'] : []),
         '--volume',
+        join(import.meta.dirname, 'entry-point.ts') + ':/entry-point.ts:ro',
+        '--volume',
         join(import.meta.dirname, 'save-container.ts') +
           ':/save-container.ts:ro',
         '--entrypoint=/usr/local/bin/node',
@@ -247,20 +264,34 @@ export function saveStopped(owner: Ownership, run: Runner) {
     });
     return out;
   } catch {
-    if (/^[a-zA-Z0-9_-]+$/.test(owner.generation)) {
-      const dir = dirname(hold(owner));
-      if (existsSync(dir) && realpathSync(dir) === dir)
-        writeFileSync(hold(owner), out, { flag: 'wx', mode: 0o600 });
-    }
     writeFileSync(join(out, 'QUARANTINE'), marker(owner), {
       flag: 'wx',
       mode: 0o600,
     });
+    if (
+      typeof owner.generation === 'string' &&
+      /^[a-zA-Z0-9_-]+$/.test(owner.generation)
+    ) {
+      const dir = dirname(hold(owner));
+      if (existsSync(dir) && realpathSync(dir) === dir)
+        try {
+          writeFileSync(hold(owner), out, { flag: 'wx', mode: 0o600 });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        }
+    }
     throw Error(RECOVERY_HOLD);
   }
 }
 
+function requireFile(path: string) {
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.nlink !== 1) throw Error('unsafe recovery file');
+}
+
 export function savedState(path: string) {
+  requireFile(join(path, 'manifest.json'));
+  requireFile(join(path, 'history.bundle'));
   const row = JSON.parse(readFileSync(join(path, 'manifest.json'), 'utf8'));
   if (
     typeof row.dirty !== 'boolean' ||
@@ -276,6 +307,15 @@ export function savedState(path: string) {
 }
 
 export function verifySave(owner: Ownership, path: string) {
+  requireReleased(owner);
+  if (
+    dirname(path) !== join(owner.home, 'recovery') ||
+    realpathSync(path) !== path ||
+    lstatSync(join(path, 'QUARANTINE'), { throwIfNoEntry: false })
+  )
+    throw Error('unsafe recovery receipt');
+  requireFile(join(path, 'verified.json'));
+  savedState(path);
   if (readFileSync(join(path, 'verified.json'), 'utf8') !== marker(owner))
     throw Error('foreign recovery copy');
 }

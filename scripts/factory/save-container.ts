@@ -13,7 +13,7 @@ import {
   mkdtempSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isEntryPoint } from './entry-point.ts';
 
 function refuse(): never {
   throw Error('unsafe container export');
@@ -39,7 +39,7 @@ export function recover(
   );
   const repo = join(temp, 'source');
   const verified = join(temp, 'verified');
-  const git = (cwd: string, ...words: string[]) =>
+  const invoke = (cwd: string, words: string[], input?: string) =>
     execFileSync(
       '/usr/bin/git',
       [
@@ -64,11 +64,15 @@ export function recover(
           GIT_NO_REPLACE_OBJECTS: '1',
           GIT_TERMINAL_PROMPT: '0',
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        input,
+        maxBuffer: 64 * 1024 * 1024,
         timeout: 30000,
       },
-    ).toString();
+    );
+  const git = (cwd: string, ...args: string[]) => invoke(cwd, args).toString();
   git(temp, 'init', '-q', '--bare', '--template=', repo);
+  let sawHead = false;
+  let visited = 0;
   let count = 0;
   let bytes = 0;
   const manifest: { path: string; mode: number; blob: string }[] = [];
@@ -89,13 +93,14 @@ export function recover(
     if (path.startsWith('checkout/.git/')) {
       const key = path.slice('checkout/.git/'.length);
       if (key === 'config') {
-        const config = data.toString();
-        if (
-          !/^([ \t]*(?:\[(?:core|user|branch "[\w./-]+"|remote "origin")\]|(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|name|email|url|fetch|remote|merge)\s*=\s*[^\r\n]*)?\r?\n)*$/i.test(
-            config,
+        for (const line of data.toString().split(/\r?\n/)) {
+          if (
+            !/^[ \t]*(?:\[(?:core|user|branch "[\w./-]+"|remote "origin")\]|(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|name|email|url|fetch|remote|merge)[ \t]*=[ \t]*[^\r\n]*)?$/i.test(
+              line,
+            )
           )
-        )
-          refuse();
+            refuse();
+        }
         return;
       }
       if (key === 'packed-refs') {
@@ -111,14 +116,14 @@ export function recover(
       }
       if (key === 'HEAD' || key.startsWith('refs/') || key === 'packed-refs') {
         if (
-          !/^(?:HEAD|packed-refs|refs\/(?:heads|tags|remotes)\/[a-zA-Z0-9_./-]+)$/.test(
+          !/^(?:HEAD|packed-refs|refs\/(?:heads|tags|remotes)\/[a-zA-Z0-9_./-]+|refs\/stash)$/.test(
             key,
           )
         )
           refuse();
         if (
           key !== 'packed-refs' &&
-          !/^(?:[a-f0-9]{40}|ref: refs\/heads\/[a-zA-Z0-9_./-]+)\n?$/.test(
+          !/^(?:[a-f0-9]{40}|ref: refs\/(?:heads|remotes\/origin)\/[a-zA-Z0-9_./-]+)\n?$/.test(
             data.toString(),
           )
         )
@@ -129,13 +134,18 @@ export function recover(
         )
       ) {
         if (
-          /^(?:index|description|FETCH_HEAD|ORIG_HEAD|COMMIT_EDITMSG|info\/exclude|hooks\/[^/]+\.sample|logs\/.*)$/.test(
+          /^(?:objects\/pack\/pack-[0-9a-f]{40}\.rev|objects\/info\/(?:packs|commit-graph|commit-graphs\/(?:commit-graph-chain|graph-[0-9a-f]{40}\.graph))|objects\/pack\/multi-pack-index|info\/refs|index|description|FETCH_HEAD|ORIG_HEAD|COMMIT_EDITMSG|info\/exclude|hooks\/[^/]+\.sample|logs\/.*)$/.test(
             key,
           )
         )
           return;
         refuse();
       }
+      if (key === 'HEAD') sawHead = true;
+      // These files are never interpreted as config or as a guest index.
+      // Validate names before any write to the fresh repository.
+      if (key.split('/').some((part) => part === '.' || part === '..'))
+        refuse();
       const dest = join(repo, key);
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, data, {
@@ -152,7 +162,7 @@ export function recover(
       refuse();
     const content = data.toString();
     if (
-      /-----BEGIN .*PRIVATE KEY-----|(?:gh[pousr]_|github_pat_|sk-)[\w-]{12,}/i.test(
+      /^-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{12,}/im.test(
         content,
       )
     )
@@ -190,7 +200,7 @@ export function recover(
     for (const raw of readdirSync(parent, { encoding: 'buffer' })) {
       const name = raw.toString();
       if (
-        ++count > 50000 ||
+        ++visited > 500000 ||
         !Buffer.from(name).equals(raw) ||
         /[\\\p{Cc}]/u.test(name) ||
         name === '.' ||
@@ -198,6 +208,10 @@ export function recover(
         name.includes('/')
       )
         refuse();
+      // A clean tracked file lives in the bundle. Only selected paths
+      // enter the byte budget, credential checks and inert file store.
+      const key = path + '/' + name;
+      if (path === 'checkout' && name === '.git') continue;
       const child = join(parent, name);
       const before = lstatSync(child);
       if (!before.isFile() && !before.isDirectory()) refuse();
@@ -213,12 +227,17 @@ export function recover(
           mount(handle) !== mountId
         )
           refuse();
-        const key = path + '/' + name;
         if (info.isDirectory()) walk(handle, key, depth + 1, device, mountId);
         else {
+          if (!info.isFile() || info.nlink !== 1) refuse();
           if (
-            !info.isFile() ||
-            info.nlink !== 1 ||
+            key.startsWith('checkout/') &&
+            !key.startsWith('checkout/.git/') &&
+            !changes.has(key.slice('checkout/'.length))
+          )
+            continue;
+          if (
+            ++count > 50000 ||
             info.size > 64 * 1024 * 1024 ||
             (bytes += info.size) > 512 * 1024 * 1024
           )
@@ -232,12 +251,8 @@ export function recover(
       }
     }
   }
-  const roots = [
-    ['checkout', checkout],
-    ['scratch', scratch],
-  ];
-  if (turns) roots.push(['turns', turns]);
-  for (const [path, root] of roots) {
+  const changes = new Set<string>();
+  function readRoot(path: string, root: string) {
     const fd = openSync(
       root,
       constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY,
@@ -248,23 +263,68 @@ export function recover(
       closeSync(fd);
     }
   }
+  readRoot('checkout/.git', join(checkout, '.git'));
+  if (!sawHead) refuse();
   git(repo, 'fsck', '--strict', '--full', '--no-dangling');
   const head = git(repo, 'rev-parse', '--verify', 'HEAD^{commit}').trim();
   const branch = readFileSync(join(repo, 'HEAD'), 'utf8').trim();
-  // Use a new index built from the verified tree. Never ask Git to
-  // discover the guest repository, even for a cleanliness check.
+  // Check every tree in one batch, including nested trees and commits
+  // reachable only from other local branches. SHA-1 entries end in 20 bytes.
+  const trees = git(
+    repo,
+    'cat-file',
+    '--batch-all-objects',
+    '--batch-check=%(objecttype) %(objectname)',
+  )
+    .split('\n')
+    .filter((row) => row.startsWith('tree '))
+    .map((row) => row.slice(5));
+  const raw = invoke(repo, ['cat-file', '--batch'], trees.join('\n') + '\n');
+  let offset = 0;
+  for (const tree of trees) {
+    const end = raw.indexOf(10, offset);
+    if (end < 0) refuse();
+    const [oid, type, size] = raw.toString('ascii', offset, end).split(' ');
+    const limit = end + 1 + Number(size);
+    if (
+      oid !== tree ||
+      type !== 'tree' ||
+      !Number.isSafeInteger(limit) ||
+      raw[limit] !== 10
+    )
+      refuse();
+    offset = end + 1;
+    while (offset < limit) {
+      const nul = raw.indexOf(0, offset);
+      if (
+        nul < 0 ||
+        nul + 21 > limit ||
+        raw.toString('ascii', offset, offset + 7) === '160000 '
+      )
+        refuse();
+      offset = nul + 21;
+    }
+    offset = limit + 1;
+  }
+  // Build a disposable index from the checked tree. Keep deletions in
+  // the manifest so restoring a bundle never silently revives a removed file.
   const inspect = (...args: string[]) =>
     git(temp, '--git-dir=' + repo, '--work-tree=' + checkout, ...args);
   inspect('read-tree', 'HEAD');
-  const dirty =
-    inspect('status', '--porcelain=v1', '--untracked-files=all', '--ignored')
-      .length > 0;
-  if (
-    git(repo, 'ls-tree', '-r', 'HEAD')
-      .split('\n')
-      .some((line) => line.startsWith('160000 '))
-  )
-    refuse();
+  for (const list of [
+    inspect('diff', '--no-renames', '--name-only', '-z', 'HEAD', '--'),
+    inspect('ls-files', '--others', '-z'),
+  ]) {
+    for (const path of list.split('\0')) if (path) changes.add(path);
+  }
+  const dirty = changes.size > 0;
+  readRoot('checkout', checkout);
+  readRoot('scratch', scratch);
+  if (turns) readRoot('turns', turns);
+  for (const file of manifest)
+    if (file.path.startsWith('checkout/'))
+      changes.delete(file.path.slice('checkout/'.length));
+  const deleted = [...changes];
   const bundle = join(out, 'history.bundle');
   git(repo, 'bundle', 'create', bundle, '--all', 'HEAD');
   git(temp, 'init', '-q', '--bare', '--template=', verified);
@@ -281,12 +341,12 @@ export function recover(
   git(verified, 'fsck', '--strict', '--full');
   writeFileSync(
     join(out, 'manifest.json'),
-    JSON.stringify({ head, branch, dirty, files: manifest }),
+    JSON.stringify({ head, branch, dirty, deleted, files: manifest }),
     { flag: 'wx', mode: 0o600 },
   );
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   try {
     recover('/checkout', '/scratch', '/save', process.argv[2]);
     console.log('verified');

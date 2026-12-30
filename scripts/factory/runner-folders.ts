@@ -16,6 +16,7 @@ import {
   checkIdle,
   stopForInspection,
   saveForInspection,
+  withContainerFence,
 } from './runner-container.ts';
 import {
   writeFileSync,
@@ -103,16 +104,24 @@ export function workspaceGit(
         ![cleanupStatus().join(' '), 'rev-parse HEAD'].includes(args.join(' '))
       )
         throw Error('unsupported private Git inspection');
-      let archive;
+      let state;
       try {
-        archive = saveForInspection(home, cwd, runner);
+        state = withContainerFence(home, cwd, () => {
+          stopForInspection(home, cwd, runner);
+          const archive = saveForInspection(home, cwd, runner);
+          if (!archive) return;
+          try {
+            return savedState(archive);
+          } finally {
+            rmSync(archive, { recursive: true });
+          }
+        });
       } catch (error) {
         if (error instanceof Error && error.message === RECOVERY_HOLD)
           return { code: 1, stdout: '', stderr: RECOVERY_HOLD };
         throw error;
       }
-      if (archive) {
-        const state = savedState(archive);
+      if (state) {
         return {
           code: 0,
           stdout:
@@ -415,6 +424,27 @@ export function removeFolder(
   run: Runner = realRunner,
   containers = containerPolicy(home),
 ) {
+  const remove = () => removeLocked(home, item, active, run, containers);
+  // The wire strips exception text. Only a dedicated, fail-closed
+  // removal result can carry a recovery refusal to the installation.
+  try {
+    return containers && 'repository' in item
+      ? withContainerFence(home, item.path, remove)
+      : remove();
+  } catch (error) {
+    if (error instanceof Error && error.message === RECOVERY_HOLD)
+      return { removed: false, recoveryHold: true };
+    throw error;
+  }
+}
+
+function removeLocked(
+  home: string,
+  item: Removal,
+  active: string[],
+  run: Runner,
+  containers: ReturnType<typeof containerPolicy>,
+) {
   const { path } = item;
   // Only direct children qualify. Check the roots and child again on
   // the runner, even if the installation saw a safe listing.
@@ -506,11 +536,15 @@ export function removeFolder(
           state.branch !== 'ref: ' + data.branch ||
           state.head !== item.guestReportedHead ||
           state.head !== item.publishedHead
-        )
+        ) {
+          rmSync(saved, { recursive: true });
           return { removed: false, dirty: true };
+        }
         return unregister(saved);
       }
-      const status = git(path, cleanupStatus());
+      // The removal fence is already held here. Only a registered checkout
+      // that has never had a session can reach this fallback.
+      const status = inspectGit(containers, path, cleanupStatus(), run);
       const head = inspectGit(
         containers,
         path,

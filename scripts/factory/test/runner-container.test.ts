@@ -23,6 +23,7 @@ import type { TurnLaunch } from '../runtime/standalone/turn-host.ts';
 import { it, expect, vi, afterEach } from 'vitest';
 import {
   lstatSync,
+  readdirSync,
   linkSync,
   realpathSync,
   mkdirSync,
@@ -82,6 +83,7 @@ function stopped(home: string, session: string) {
 
 function fakeSave(words: readonly string[], head = 'a'.repeat(40)) {
   const dest = words.find((x) => x.endsWith(':/save:rw'))!.slice(0, -9);
+  writeFileSync(join(dest, 'history.bundle'), 'fixture');
   writeFileSync(
     join(dest, 'manifest.json'),
     JSON.stringify({ head, branch: 'ref: refs/heads/one', dirty: false }),
@@ -210,6 +212,7 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   writeFileSync(join(home, 'private', 'broken', 'project'), 'factory');
   const path = tree('one');
   let refuse = false;
+  let failedExport = false;
   const order: string[] = [];
   const run: Runner = (cmd, words) => {
     const ok = (stdout: string, code = 0) => ({ code, stdout, stderr: '' });
@@ -232,7 +235,9 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
     if (words[0] === 'image') return ok(policy.image.slice(7));
     if (words[0] === 'container') return ok(stopped(home, 'one'));
     if (words.includes('--entrypoint=/usr/local/bin/node'))
-      return ok(fakeSave(words, git(path, 'rev-parse', 'HEAD')));
+      return failedExport
+        ? ok('', 1)
+        : ok(fakeSave(words, git(path, 'rev-parse', 'HEAD')));
     if (words[0] === 'rm') return ok('', refuse ? 1 : 0);
     if (words[0] === 'stop') return ok('');
     expect(words).not.toContain('--env');
@@ -486,6 +491,23 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
     }),
   );
   order.length = 0;
+  const inspect = () =>
+    workspaceGit(home, path, ['rev-parse', 'HEAD'], undefined, policy, run);
+  expect(inspect().stdout).toBe(reported() + '\n');
+  expect(order.indexOf('stop')).toBeLessThan(order.indexOf('run'));
+  expect(order).toContain('stop');
+  expect(inspect().stdout).toBe(reported() + '\n');
+  expect(readdirSync(join(home, 'recovery'))).toEqual([]);
+  failedExport = true;
+  expect(inspect()).toMatchObject({
+    code: 1,
+    stderr: 'container recovery quarantined',
+  });
+  expect(existsSync(path)).toBe(true);
+  expect(retire()).toEqual({ removed: false, recoveryHold: true });
+  rmSync(join(dirname(durable(home, owner.name, owner.generation)), 'HOLD'));
+  failedExport = false;
+  order.length = 0;
   refuse = true;
   expect(() => retire()).toThrow(/podman rm failed/);
   expect(existsSync(path)).toBe(true);
@@ -667,6 +689,16 @@ function exerciseContainer(configured: boolean) {
       /foreign container/,
     );
     expect(calls.some((a) => a[0] === 'rm')).toBe(false);
+    const orphan: Runner = (cmd, words) =>
+      words[1] === 'exists'
+        ? { code: 0, stdout: '', stderr: '' }
+        : words[1] === 'inspect'
+          ? { code: 0, stdout: words.at(-1)!, stderr: '' }
+          : run(cmd, words);
+    expect(() => prepareContainer(home, rehearsal, turn(1), orphan)).toThrow(
+      /unregistered container/,
+    );
+    expect(calls.some((a) => a[0] === 'rm')).toBe(false);
     expect(() =>
       prepareContainer(
         home,
@@ -845,6 +877,21 @@ function exerciseContainer(configured: boolean) {
       expect(readFileSync(shared, 'utf8')).toBe('from guest');
     }
     expect(warn).toHaveBeenCalledTimes(3);
+    const recordPath = join(home, 'sessions', session, 'container.json');
+    const snapshot = readFileSync(recordPath, 'utf8');
+    const missing = JSON.parse(snapshot);
+    delete missing.generation;
+    writeFileSync(recordPath, JSON.stringify(missing));
+    expect(() => prepareContainer(home, rehearsal, turn(5), run)).toThrow(
+      /invalid container identity/,
+    );
+    writeFileSync(recordPath, snapshot);
+    const hold = join(dirname(privatePath), 'HOLD');
+    writeFileSync(hold, 'fixture');
+    expect(() => prepareContainer(home, rehearsal, turn(5), run)).toThrow(
+      /quarantined/,
+    );
+    rmSync(hold);
     retireContainers(home, cwd, run);
     expect(calls.filter((a) => a[0] === 'create')).toHaveLength(1);
     expect(calls.filter((a) => a[0] === 'stop')).toHaveLength(4);

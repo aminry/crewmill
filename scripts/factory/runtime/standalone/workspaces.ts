@@ -424,8 +424,10 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
           why = remote.containers
             ? 'was held after the clean, branch or publication check; inspect it before archiving again'
             : 'is dirty; commit or discard the changes and archive again';
-        } catch {
-          why = 'is in use or could not be removed';
+        } catch (error) {
+          why = String(error).includes('container recovery quarantined')
+            ? 'is held: container recovery quarantined'
+            : 'is in use or could not be removed';
         }
         const reason = `the worktree ${record.cwd} on ${target} ${why}`;
         save({ ...record, kept: { at: now().toISOString(), reason } });

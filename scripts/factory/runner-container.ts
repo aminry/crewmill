@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { withLock } from './lock.ts';
 import {
   requireReleased,
   verifySave,
@@ -13,7 +13,7 @@ import {
   hookDirectory,
   turnIdentity,
 } from './commit-identity.ts';
-import { createHash, verify, createPublicKey } from 'node:crypto';
+import { randomUUID, createHash, verify, createPublicKey } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -198,6 +198,8 @@ function record(home: string, session: string) {
   if (
     data.name !== identity(home, session) ||
     data.session !== session ||
+    typeof data.generation !== 'string' ||
+    !/^[a-zA-Z0-9_-]+$/.test(data.generation) ||
     !/^[a-f0-9]{64}$/.test(data.id)
   )
     throw Error('invalid container identity');
@@ -205,11 +207,35 @@ function record(home: string, session: string) {
 }
 
 // No linked checkout's shared common directory crosses the boundary.
+// Also fence direct worker calls and interrupted daemon handoffs. The
+// daemon queue already awaits Git jobs, but separate workers share disk.
+export function withContainerFence<T>(
+  home: string,
+  cwd: string,
+  work: () => T,
+) {
+  const key = createHash('sha256').update(cwd).digest('hex');
+  return withLock(join(home, 'container-' + key + '.lock'), work, {
+    timeoutMs: 100,
+  });
+}
+
 export function prepareContainer(
   home: string,
   policy: ContainerPolicy,
   launch: TurnLaunch,
   run: Runner = realRunner,
+) {
+  return withContainerFence(home, launch.cwd, () =>
+    prepareLocked(home, policy, launch, run),
+  );
+}
+
+function prepareLocked(
+  home: string,
+  policy: ContainerPolicy,
+  launch: TurnLaunch,
+  run: Runner,
 ) {
   const author = turnIdentity(launch.variables);
   if (author && /[:,]/.test(hookDirectory))
@@ -549,6 +575,7 @@ export function stopForInspection(home: string, cwd: string, run: Runner) {
   for (const one of sessions(home)) {
     const data = record(home, one);
     if (data?.cwd === cwd) {
+      requireReleased({ ...data, home });
       podman(['stop', '--time', '10', data.id], run);
     }
   }

@@ -1400,7 +1400,13 @@ function retainedWorktrees(
         },
       });
       deps.out('listed ' + key + ' for archive');
-    } catch {
+    } catch (error) {
+      if (String(error).includes('container recovery quarantined'))
+        deps.tell(
+          'workspace-sweep: container recovery quarantined for ' +
+            anchor.id +
+            '. Retain the stopped checkout and private scratch.',
+        );
       deps.out(
         'kept ' + key + ': runner inspection failed',
         'runner inspection failed',
@@ -1709,6 +1715,12 @@ export function standaloneWorkspaceSweep(
           deps.out('removed ' + one.key, undefined, one.kind);
           continue;
         }
+        if (reason.includes('container recovery quarantined'))
+          deps.tell(
+            'workspace-sweep: container recovery quarantined for ' +
+              one.key +
+              '. Retain the stopped checkout and private scratch.',
+          );
         deps.out('kept ' + one.key + ': ' + reason, reason);
       } catch (error) {
         if (String(error).includes('container recovery quarantined'))
