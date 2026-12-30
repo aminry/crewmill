@@ -1,4 +1,5 @@
 import { writeFileSync } from 'node:fs';
+import { ROW } from '../roster.ts';
 import { rosterPath } from '../seat-state.ts';
 import { run as task } from '../task-main.ts';
 import { deriveState } from '../pr-mover.ts';
@@ -386,11 +387,20 @@ describe("on GitHub's merge queue, which shows in no label (issue 166)", () => {
   });
 });
 
-function holdFixture() {
+const builderId = '3c7d9fd3-1111-42c7-9efb-a6b10827ca31';
+function holdFixture(
+  options: {
+    read?: string;
+    afterRead?: () => void;
+    lostResponse?: boolean;
+    label?: string;
+  } = {},
+) {
+  const label = options.label ?? 'hold';
   const t = setup({ issueState: 'open' });
   writeFileSync(
     rosterPath(t.paths.root),
-    `## Roster\n\n| Role | Agent ID |\n| --- | --- |\n| Lead | ${OWNER} |\n`,
+    `## Roster\n\n| Role | Agent ID |\n| --- | --- |\n| Lead | ${OWNER} |\n| ${ROW.platform} | ${builderId} |\n`,
   );
   const labels = new Set<string>();
   const messages: string[] = [];
@@ -405,19 +415,36 @@ function holdFixture() {
     });
     const number = args.some((arg) => arg.includes('/9799')) ? '9799' : '9798';
     const endpoint = `repos/${PRODUCT.repo}/issues/${number}/labels`;
-    if (args.includes(`repos/${PRODUCT.repo}/pulls/${number}`))
-      return ok({ draft: true, labels: [...labels].map((name) => ({ name })) });
+    if (args.includes(`repos/${PRODUCT.repo}/pulls/${number}`)) {
+      options.afterRead?.();
+      if (options.read !== undefined)
+        return {
+          code: options.read === 'offline' ? 1 : 0,
+          stdout: options.read,
+          stderr: '',
+        };
+      return ok({
+        state: 'open',
+        draft: true,
+        labels: [...labels].map((name) => ({ name })),
+      });
+    }
     if (offline) return { code: 1, stdout: '', stderr: 'offline' };
     if (
       args.includes('POST') &&
       args.includes(endpoint) &&
-      args.includes('labels[]=hold')
+      args.includes(`labels[]=${label}`)
     )
-      labels.add('hold');
-    else if (args.includes('DELETE') && args.includes(endpoint + '/hold'))
-      labels.delete('hold');
+      labels.add(label);
+    else if (
+      args.includes('DELETE') &&
+      args.includes(endpoint + '/' + encodeURIComponent(label))
+    )
+      labels.delete(label);
     else throw new Error('unexpected label request');
-    return ok([]);
+    return options.lostResponse
+      ? { code: 1, stdout: '', stderr: 'timeout' }
+      : ok([]);
   };
   const command = (
     verb: string,
@@ -490,9 +517,7 @@ test('a command hold pauses the mover, merge and orphan escalation until release
 test('builder and stale lead blocks keep deadlines running, and a current lead can adopt the block', () => {
   const t = holdFixture();
   for (const role of ['platform', 'lead']) {
-    expect(
-      t.command('blocked', role, '3c7d9fd3-1111-42c7-9efb-a6b10827ca31'),
-    ).toBe(0);
+    expect(t.command('blocked', role, builderId)).toBe(0);
     expect(t.pull().state).toBe('blocked');
     expect(t.labels.size).toBe(0);
     expect(t.messages).toContainEqual(
@@ -510,9 +535,8 @@ test('builder and stale lead blocks keep deadlines running, and a current lead c
 test('a stale lead can restore workflow state but only the live lead can release the label', () => {
   const t = holdFixture();
   expect(t.command('blocked')).toBe(0);
-  expect(
-    t.command('unblock', 'lead', '3c7d9fd3-1111-42c7-9efb-a6b10827ca31'),
-  ).toBe(0);
+  expect(t.command('unblock', 'lead', builderId)).toBe(0);
+  expect(t.messages).toContain('No pull request labels changed.');
   expect(t.labels.has('hold')).toBe(true);
   expect(t.command('unblock')).toBe(0);
   expect(t.labels.size).toBe(0);
@@ -550,4 +574,83 @@ test('a lead can release a pull request held before its first collection', () =>
   expect(t.command('unblock', 'lead', OWNER, '9799')).toBe(0);
   expect(t.labels.size).toBe(0);
   expect(current(t.paths).subjects['pr:9799']?.state).toBe('draft');
+});
+
+test.each([
+  'offline',
+  '{',
+  'null',
+  '{"state":"open","labels":[{}]}',
+  '{"state":"open","labels":"hold"}',
+  '{"state":"open","labels":[],"draft":"true"}',
+  '{"state":"closed","labels":[],"draft":false}',
+])('refuses a missing, malformed or closed pull before writing: %s', (read) => {
+  const t = holdFixture({ read });
+  expect(t.command('blocked', 'lead', OWNER, '9799')).toBe(1);
+  expect(t.labels.size).toBe(0);
+  expect(current(t.paths).subjects['pr:9799']).toBeUndefined();
+});
+
+test('a lead rotation during the read cancels the write', () => {
+  const t = holdFixture({
+    afterRead: () => writeFileSync(rosterPath(t.paths.root), ''),
+  });
+  expect(t.command('blocked')).toBe(1);
+  expect(t.labels.size).toBe(0);
+  expect(t.pull().state).toBe('draft');
+});
+
+test('a lost response after the write still records ownership and release', () => {
+  const t = holdFixture({ lostResponse: true });
+  expect(t.command('blocked')).toBe(0);
+  expect(t.pull().fields.task_hold_label).toBe('hold');
+  expect(t.labels.has('hold')).toBe(true);
+  expect(t.command('unblock')).toBe(0);
+  expect(t.labels.size).toBe(0);
+  expect(t.pull().fields.task_hold_label).toBeUndefined();
+});
+
+test('the configured label applies to a shared repository even when its spelling differs', () => {
+  const original = { repo: FACTORY.repo, holdLabel: FACTORY.holdLabel };
+  try {
+    FACTORY.repo = PRODUCT.repo.toUpperCase();
+    FACTORY.holdLabel = 'pause/merge';
+    const t = holdFixture({ label: FACTORY.holdLabel });
+    expect(t.command('blocked')).toBe(0);
+    expect(t.labels.has('pause/merge')).toBe(true);
+    expect(t.command('unblock')).toBe(0);
+    expect(t.labels.size).toBe(0);
+  } finally {
+    Object.assign(FACTORY, original);
+  }
+});
+
+test('a ledger value cannot direct label writes to another label', () => {
+  const t = holdFixture();
+  t.labels.add('approved');
+  appendLines(t.paths, [
+    t.event('pr:9798', {
+      by: 'lead:db9944b3',
+      fields: { task_hold_label: 'approved' },
+    }),
+  ]);
+  expect(t.command('blocked')).toBe(0);
+  expect(t.labels.has('hold')).toBe(true);
+  expect(t.command('unblock')).toBe(0);
+  expect([...t.labels]).toEqual(['approved']);
+});
+
+test('a builder cannot claim a manual label for deletion by a later lead release', () => {
+  const t = holdFixture();
+  t.labels.add('hold');
+  expect(t.command('blocked', 'platform', builderId)).toBe(0);
+  appendLines(t.paths, [
+    t.event('pr:9798', {
+      by: 'platform:' + builderId.slice(0, 8),
+      fields: { task_hold_label: 'hold' },
+    }),
+  ]);
+  expect(t.pull().fields.task_hold_label).toBeUndefined();
+  expect(t.command('unblock')).toBe(0);
+  expect(t.labels.has('hold')).toBe(true);
 });

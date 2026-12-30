@@ -967,3 +967,34 @@ describe('queue-gate outage incident authority', () => {
     expect(ok.problems.ignored).toBe(0);
   });
 });
+
+test('only a lead or desk can claim or clear a pull request hold in the log', () => {
+  const hold = (by: string, value: unknown, subject = 'pr:1378') =>
+    ev({ by, subject, fields: { task_hold_label: value } });
+  const initial = ev({ by: GITHUB, subject: 'pr:1378', state: 'draft' });
+  for (const entry of [
+    hold(AGENT, 'hold'),
+    hold(GITHUB, 'hold'),
+    hold(LEAD, ''),
+    hold(LEAD, '   '),
+    hold(LEAD, true),
+  ]) {
+    const state = fold(initial, entry);
+    expect(state.subjects['pr:1378']!.fields.task_hold_label).toBeUndefined();
+    expect(state.problems.ignored).toBe(1);
+  }
+  const issue = fold(
+    ev({ by: 'collector:backlog', subject: 'issue:1378', state: 'open' }),
+    hold(LEAD, 'hold', 'issue:1378'),
+  );
+  expect(issue.subjects['issue:1378']!.fields.task_hold_label).toBeUndefined();
+  const owned = hold(LEAD, 'hold');
+  expect(
+    fold(initial, owned, hold(AGENT, null)).subjects['pr:1378']!.fields
+      .task_hold_label,
+  ).toBe('hold');
+  expect(
+    fold(initial, owned, hold(LEAD, null)).subjects['pr:1378']!.fields
+      .task_hold_label,
+  ).toBeUndefined();
+});

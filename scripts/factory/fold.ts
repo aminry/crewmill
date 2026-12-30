@@ -739,6 +739,20 @@ export function applyEvent(
           ignored.push('fields.outage_by is managed by the fold');
           continue;
         }
+        // Ownership lets a later unblock remove a label, even after another
+        // writer has restored the workflow state. Builders may not claim it.
+        if (
+          key === 'task_hold_label' &&
+          (kind !== 'pr' ||
+            writer.type !== 'agent' ||
+            (writer.role !== 'lead' && writer.role !== TASK_PROJECT.desk) ||
+            (value !== null && (typeof value !== 'string' || !value.trim())))
+        ) {
+          ignored.push(
+            'only the lead or desk may record a named task_hold_label on a pull request',
+          );
+          continue;
+        }
         const deskCollector =
           writer.type === 'collector' && writer.name === 'desk-issues';
         if (

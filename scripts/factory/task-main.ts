@@ -83,6 +83,7 @@ import {
   PLAN_ID,
   PRODUCT,
   ROLE_NAMES,
+  sharedRepository,
   TASK_PROJECT,
 } from './project.ts';
 import {
@@ -683,42 +684,55 @@ function canHoldPull(paths: Paths, env: NodeJS.ProcessEnv, by: string) {
   return currentSeat(paths, env, by);
 }
 
+// Three bounded calls (read, write, optional confirmation) must fit inside
+// the writer lock's ten-second wait budget.
+const HOLD_TIMEOUT_MS = 3000;
+
+function readPullHold(run: Runner, number: string, label: string) {
+  const read = run('gh', ['api', `repos/${PRODUCT.repo}/pulls/${number}`], {
+    timeoutMs: HOLD_TIMEOUT_MS,
+  });
+  if (read.code !== 0) return undefined;
+  let pull: { labels?: { name: string }[]; draft?: boolean; state?: string };
+  try {
+    pull = JSON.parse(read.stdout);
+  } catch {
+    return undefined;
+  }
+  if (
+    !Array.isArray(pull?.labels) ||
+    !pull.labels.every((item) => typeof item?.name === 'string')
+  )
+    return undefined;
+  return {
+    present: pull.labels.some(
+      ({ name }) => name.toLowerCase() === label.toLowerCase(),
+    ),
+    open: pull.state === 'open',
+    draft: pull.draft,
+  };
+}
+
 // Read GitHub under the same writer lock as the ownership decision. The
 // collector's last labels can predate a manual hold or a previous command.
 function pullHold(
   run: Runner,
   draft: Draft,
   previous: SubjectState | undefined,
+  authorized: () => boolean,
 ) {
   const number = draft.subject.slice(3);
   const adding = draft.state === 'blocked';
-  const owned = previous?.fields.task_hold_label;
-  const label =
-    typeof owned === 'string'
-      ? owned
-      : PRODUCT.repo === FACTORY.repo
-        ? FACTORY.holdLabel
-        : 'hold';
-  if (!adding && typeof owned !== 'string') return { drafts: [draft] };
-  const read = run('gh', ['api', `repos/${PRODUCT.repo}/pulls/${number}`], {
-    timeoutMs: 4000,
-  });
+  // The ledger records ownership, never the target of a GitHub mutation.
+  const label = sharedRepository() ? FACTORY.holdLabel : 'hold';
+  if (!label.trim()) return { refuse: 'the project needs a hold label' };
+  const owned = previous?.fields.task_hold_label === label;
+  if (!adding && !owned) return { drafts: [draft] };
+  const pull = readPullHold(run, number, label);
   const refuse = `could not read the ${label} label on ${draft.subject}; retry the command`;
-  if (read.code !== 0) return { refuse };
-  let pull: { labels?: { name: string }[]; draft?: boolean };
-  try {
-    pull = JSON.parse(read.stdout);
-  } catch {
-    return { refuse };
-  }
-  if (
-    !Array.isArray(pull?.labels) ||
-    !pull.labels.every((item) => typeof item?.name === 'string')
-  )
-    return { refuse };
-  const present = pull.labels.some(
-    ({ name }) => name.toLowerCase() === label.toLowerCase(),
-  );
+  if (!pull) return { refuse };
+  if (adding && !pull.open) return { refuse: `${draft.subject} is not open` };
+  const { present } = pull;
   const drafts: Draft[] = [];
   // A first block can precede the GitHub collector. Give unblock the same
   // initial state the collector would have reported.
@@ -734,11 +748,13 @@ function pullHold(
   if (owned || !present)
     draft.fields = { ...draft.fields, task_hold_label: adding ? label : null };
   drafts.push(draft);
-  if (present === adding) return { drafts };
   const path = `repos/${PRODUCT.repo}/issues/${number}/labels`;
   return {
     drafts,
     beforeWrite: () => {
+      if (!authorized())
+        return 'the lead or desk session changed during the label read; retry from the current session';
+      if (present === adding) return undefined;
       const result = run(
         'gh',
         adding
@@ -749,11 +765,16 @@ function pullHold(
               'DELETE',
               `${path}/${encodeURIComponent(label)}`,
             ],
-        { timeoutMs: 4000 },
+        { timeoutMs: HOLD_TIMEOUT_MS },
       );
-      if (result.code !== 0)
-        return `could not ${adding ? 'add' : 'remove'} the ${label} label on ${draft.subject}; retry the command`;
-      return undefined;
+      // A timeout can lose the response after GitHub applied the label.
+      // Confirm it now so a retry cannot mistake our hold for a manual one.
+      if (
+        result.code === 0 ||
+        readPullHold(run, number, label)?.present === adding
+      )
+        return undefined;
+      return `could not ${adding ? 'add' : 'remove'} the ${label} label on ${draft.subject}; retry the command`;
     },
   };
 }
@@ -1137,8 +1158,10 @@ export function run(argv: string[], io: Io): number {
     let decide: Parameters<typeof record>[1];
     let resolved: SubjectState | undefined;
     const holdCommand = verb === 'blocked' || verb === 'unblock';
-    const pullCommand = holdCommand && target(first).startsWith('pr:');
-    const syncHold = pullCommand && canHoldPull(paths, io.env, by);
+    const pullCommand =
+      holdCommand && !!first && target(first).startsWith('pr:');
+    const authorized = () => canHoldPull(paths, io.env, by);
+    let syncHold = false;
     // The pull requests GitHub showed with no owner for the issue a claim took.
     let liveOrphans: string[] = [];
     // Of those, the ones whose marker names an archived session.
@@ -1717,6 +1740,7 @@ export function run(argv: string[], io: Io): number {
     const outcome = recordBatch(
       paths,
       (state) => {
+        syncHold = pullCommand && authorized();
         const draft = decide(state);
         if ('skip' in draft || 'refuse' in draft) return draft;
         const problem = queueOutageWriteProblem(
@@ -1731,6 +1755,7 @@ export function run(argv: string[], io: Io): number {
               io.runner ?? realRunner,
               draft,
               state.subjects[draft.subject],
+              authorized,
             )
           : { drafts: [draft] };
       },
