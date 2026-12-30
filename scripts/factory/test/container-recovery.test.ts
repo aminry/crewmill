@@ -139,6 +139,20 @@ it('leaves clean tracked bytes in history and saves only actual edits and additi
   ]);
 });
 
+it.each(['repository', 'gitfile', 'scratch'])(
+  'refuses a nested %s before claiming a complete recovery',
+  (kind) => {
+    const { cwd, scratch, out, git } = example();
+    const nested = join(kind === 'scratch' ? scratch : cwd, 'nested');
+    mkdirSync(nested);
+    if (kind === 'repository') git('init', '-q', nested);
+    else writeFileSync(join(nested, '.git'), 'gitdir: ../.git\n');
+    writeFileSync(join(nested, 'work'), 'unpublished');
+    expect(() => recover(cwd, scratch, out)).toThrow('unsafe');
+    expect(() => readFileSync(join(out, 'manifest.json'))).toThrow();
+  },
+);
+
 it.each(['HEAD', 'unpublished'])(
   'rejects gitlinks on %s even when other branches are safe',
   (ref) => {

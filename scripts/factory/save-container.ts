@@ -211,7 +211,10 @@ export function recover(
       // A clean tracked file lives in the bundle. Only selected paths
       // enter the byte budget, credential checks and inert file store.
       const key = path + '/' + name;
-      if (path === 'checkout' && name === '.git') continue;
+      if (name === '.git') {
+        if (path !== 'checkout') refuse();
+        continue;
+      }
       const child = join(parent, name);
       const before = lstatSync(child);
       if (!before.isFile() && !before.isDirectory()) refuse();
@@ -315,7 +318,12 @@ export function recover(
     inspect('diff', '--no-renames', '--name-only', '-z', 'HEAD', '--'),
     inspect('ls-files', '--others', '-z'),
   ]) {
-    for (const path of list.split('\0')) if (path) changes.add(path);
+    for (const path of list.split('\0')) {
+      // Git can collapse an embedded repository to a single directory.
+      // Its contents would evade file checks and appear as a deletion.
+      if (path.endsWith('/')) refuse();
+      if (path) changes.add(path);
+    }
   }
   const dirty = changes.size > 0;
   readRoot('checkout', checkout);
