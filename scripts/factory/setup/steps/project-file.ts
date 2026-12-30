@@ -11,6 +11,8 @@
 //
 // The `custom` preset, for a product with a fleet, staging or resets, stays the
 // agent-assisted onboarding (`crewmill init`): the step asks a person to run it.
+import type { ProjectFile } from '../../project-types.ts';
+import { compiledReviewPolicy } from '../../review-policy.ts';
 import { signalWarnings } from '../../main-health-state.ts';
 import { stringify } from 'yaml';
 import { firstSetupPhrase, isFactoryCheckout } from '../factory-root.ts';
@@ -621,6 +623,15 @@ function emptyFacts(project: ProjectFacts): ProjectFileFacts {
   };
 }
 
+function reviewWarnings(config: ProjectFile) {
+  const policy = compiledReviewPolicy(config.review);
+  return policy.gatesForPath(PROJECT_FILE_PATH).length > 0
+    ? []
+    : [
+        `${config.product.repo}: changes to ${PROJECT_FILE_PATH} can change review.policy without any review gate. Require G6 for the project file`,
+      ];
+}
+
 function existingFile(
   read: Extract<FileRead, { state: 'file' }>,
   repository: RepositoryFacts,
@@ -639,6 +650,7 @@ function existingFile(
         ignored: checked.ignored,
         warnings: [
           ...checked.warnings,
+          ...reviewWarnings(checked.config),
           ...signalWarnings(
             home,
             new Date(),

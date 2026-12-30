@@ -20,6 +20,23 @@ import { QUEUE_GATE_OFF } from '../queue-gate.ts';
 import { recordQueueWait } from '../queue-wait.ts';
 import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 
+test('config apply changes a limit locally and leaves the committed review controls intact', () => {
+  const source = readFileSync(
+    join(import.meta.dirname, '../../../.factory/project.yml'),
+    'utf8',
+  );
+  const f = fixture(process.env, source);
+  const path = join(f.checkout, '.factory/project.yml');
+  const before = readFileSync(path, 'utf8');
+  expect(before).toBe(source);
+  const applied = f.apply({ routingPolicy: { secondSessionMarginPct: 7 } });
+  expect(applied.status, applied.stderr).toBe(0);
+  const shown = JSON.parse(f.run(['config', 'show']).stdout);
+  expect(shown.routingPolicy.secondSessionMarginPct).toBe(7);
+  expect(shown.reviewPolicy).toMatchObject(parse(source).review.policy);
+  expect(readFileSync(path, 'utf8')).toBe(before);
+});
+
 const cli = resolve(import.meta.dirname, '../factory.ts');
 const checkouts = new Map<string, string>();
 let cachedDefaultYaml: string | undefined;
@@ -1495,7 +1512,7 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
     ],
   });
 
-  // Delta reviews: off for G5, and settings and unmatched paths a risk tier for G6.
+  // Delta reviews: off for G5. Unproven settings require a full G6 review.
   const crewmillPolicy = {
     maxRounds: 2,
     default: ['g6'],
@@ -1504,10 +1521,15 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
     declarationPaths: ['budgets/changes/*.json'],
     classes: [
       {
+        name: 'review-controls',
+        paths: [{ source: '^\\.factory/project\\.yml$', flags: '' }],
+        gates: ['g6'],
+        risk: ['g6'],
+      },
+      {
         name: 'settings',
         paths: [{ source: '^\\.factory/', flags: '' }],
         gates: [],
-        risk: ['g6'],
       },
       {
         name: 'docs',
@@ -1574,6 +1596,7 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
         hwCpu: { to: ROUTES['hw-cpu-pressure'].to, everyMin: ROUTES['hw-cpu-pressure'].everyMin },
         mainPush: { to: ROUTES['main-push-red'].to, infinite: ROUTES['main-push-red'].everyMin === Infinity, once: ROUTES['main-push-red'].once },
         docsGates: REVIEW_POLICY.gatesForPaths(['docs/a.md', 'README.md']),
+        ordinaryGates: REVIEW_POLICY.gatesForPaths(['.factory/routes.yml']),
         settingsGates: REVIEW_POLICY.gatesForPaths(['.factory/project.yml']),
         codeGates: REVIEW_POLICY.gatesForPaths(['scripts/factory/a.ts']),
         floorGates: REVIEW_POLICY.gatesForPaths(['docs/program/team.md']),
@@ -1597,7 +1620,8 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
     hwCpu: { to: 'platform', everyMin: 30 },
     mainPush: { to: 'lead', infinite: true, once: true },
     docsGates: [],
-    settingsGates: [],
+    ordinaryGates: [],
+    settingsGates: ['g6'],
     codeGates: ['g6'],
     floorGates: ['g6'],
     g5Max: 2,

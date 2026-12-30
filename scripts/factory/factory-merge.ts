@@ -60,6 +60,8 @@ import {
   projectNamesIn,
   type PublicTextGuard,
 } from './public-text.ts';
+import { entryAt, Unreadable } from './github-entry.ts';
+import { factorySettingsOnly } from './review-settings.ts';
 import { namesTeam, ownerOf, PROJECT } from './project.ts';
 import { readOwnerMarkers, withoutOwnerLines } from './pr-owner-markers.ts';
 import { FORK_LINK } from './fork-link.ts';
@@ -92,11 +94,7 @@ import {
 } from './contract-runs.ts';
 import { contractTargets } from './contract-targets.ts';
 import { fixedIssueLines } from '../train/fixed-issues.ts';
-import {
-  changeDifference,
-  type ChangedFile,
-  type Entry,
-} from './patch-comparison.ts';
+import { changeDifference, type ChangedFile } from './patch-comparison.ts';
 import {
   handoffRefs,
   REVERT_WINDOW_MS,
@@ -106,6 +104,7 @@ import { taskStore } from './task-store/index.ts';
 import { CLAIM_TTL_MS } from './claims.ts';
 import {
   FACTORY,
+  G6_NAME,
   PRODUCT_REPO,
   type Project,
   type RequiredCheck,
@@ -173,7 +172,9 @@ const short = (sha: string) => sha.slice(0, 8);
 export function neededFor(
   reviewer: Reviewer,
   files: readonly ChangedFile[],
+  settingsOnly = false,
 ): string | null {
+  if (settingsOnly && reviewer.name === G6_NAME) return null;
   if (!reviewer.needed) return 'every change';
   if (files.length === 0 || files.length >= FILE_LIMIT)
     return reviewer.inDefault === false
@@ -235,40 +236,6 @@ export interface Comparison {
   base_commit?: { sha?: string };
   merge_base_commit?: { sha?: string };
   files: ChangedFile[];
-}
-
-/**
- * The git mode and blob id of a path at a commit, read one tree at a time
- * from the root, or null where the path does not exist. Trees are kept by id.
- * Throws when GitHub cuts a tree short or cannot give one.
- */
-export function entryAt(
-  tree: (sha: string) => { tree?: unknown; truncated?: unknown },
-  commit: string,
-  path: string,
-): Entry | null {
-  const parts = path.split('/');
-  let sha = commit;
-  for (const [index, part] of parts.entries()) {
-    const answer = tree(sha);
-    if (!Array.isArray(answer.tree) || answer.truncated !== false)
-      throw new Unreadable(`the tree ${short(sha)} is cut short`, 'cut');
-    const entry = (
-      answer.tree as {
-        path?: unknown;
-        mode?: unknown;
-        sha?: unknown;
-        type?: unknown;
-      }[]
-    ).find((one) => one?.path === part);
-    if (entry === undefined) return null;
-    if (index === parts.length - 1)
-      return { mode: String(entry.mode), sha: String(entry.sha) };
-    if (entry.type !== 'tree') return null;
-    sha = String(entry.sha);
-    if (!SHA.test(sha)) throw new Unreadable('a tree id is not a SHA', 'cut');
-  }
-  return null;
 }
 
 /**
@@ -754,7 +721,9 @@ export function judgeGates(
     change,
     fork,
     found,
+    settingsOnly,
   }: {
+    settingsOnly?: boolean;
     head: string;
     change: Comparison;
     fork: boolean;
@@ -768,7 +737,7 @@ export function judgeGates(
   for (const reviewer of project.reviewers) {
     const needed = fork
       ? forkNeeds(reviewer)
-      : neededFor(reviewer, change.files);
+      : neededFor(reviewer, change.files, settingsOnly);
     if (needed === null) continue;
     const given = found.get(reviewer.name);
     const verdict = verdictProblem(reviewer, given, head, needed);
@@ -1471,15 +1440,6 @@ export interface MergeDeps {
   contractTargets?: () => ContractTarget[];
   /** Override the merge-queue engine (defaults to the project's configured engine). */
   engine?: MergeQueueEngine;
-}
-
-class Unreadable extends Error {
-  /** `cut` marks an answer GitHub will give again: a listing that cannot be used. */
-  kind?: 'cut';
-  constructor(message: string, kind?: 'cut') {
-    super(message);
-    if (kind) this.kind = kind;
-  }
 }
 
 /** One pass. */
@@ -3062,6 +3022,8 @@ export function factoryMerge(deps: MergeDeps): {
         continue;
       }
       const fork = fromFork(project, pull);
+      const settingsOnly =
+        !fork && factorySettingsOnly(project.repo, FACTORY, api, head, change);
       // GitHub's own answer to which issues it closes, at this head, against
       // the lead's links; a fork's own commit messages never land.
       const closes = fork
@@ -3079,7 +3041,9 @@ export function factoryMerge(deps: MergeDeps): {
         continue;
       }
       const needs = (reviewer: Reviewer) =>
-        fork ? forkNeeds(reviewer) : neededFor(reviewer, change.files);
+        fork
+          ? forkNeeds(reviewer)
+          : neededFor(reviewer, change.files, settingsOnly);
       if (reviewHeads[number] === head) {
         const requiredRefresh = refreshReviewers.filter(
           ({ reviewer }) => needs(reviewer) !== null,
@@ -3159,7 +3123,7 @@ export function factoryMerge(deps: MergeDeps): {
         : baseProblem(project, change, head);
       const { refused, approvedBy, reviewed } = judgeGates(
         project,
-        { head, change, fork, found },
+        { head, change, fork, found, settingsOnly },
         {
           compare,
           withObjects,

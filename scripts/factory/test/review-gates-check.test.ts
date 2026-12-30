@@ -1,6 +1,10 @@
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { parse } from 'yaml';
+import { checkProjectData } from '../project-file.ts';
+import { compiledReviewPolicy } from '../review-policy.ts';
+import { requiredGates } from '../review-gates-owed.ts';
 import type { ClosingIssue, Comparison, Pull } from '../factory-merge.ts';
 import { RELEASE_TEXT, releaseComment } from '../fold-in-hold.ts';
 import { carrySummary } from '../review-facts.ts';
@@ -810,5 +814,171 @@ describe('the arguments', () => {
     expect(() => checkArgs(args)).toThrow(
       'usage: review-gates-check.ts <pull request number> [<head commit>]',
     );
+  });
+});
+
+describe('the committed factory review controls', () => {
+  const path = '.factory/project.yml';
+  const source = readFileSync(
+    join(import.meta.dirname, '../../..', path),
+    'utf8',
+  );
+  const { config } = checkProjectData(parse(source), 'main', 'reject');
+  const policy = compiledReviewPolicy(config.review);
+  const project = {
+    ...FACTORY,
+    reviewers: FACTORY.reviewers.map((reviewer, index) => ({
+      ...reviewer,
+      inDefault: policy.gateInDefault(index === 0 ? 'g5' : 'g6'),
+      needed: policy.gateNeeded(index === 0 ? 'g5' : 'g6'),
+    })),
+  };
+  test.each([
+    path,
+    '.mergify.yml',
+    '.github/workflows/review-gates.yml',
+    'scripts/ci/review-gates-publish.ts',
+    'scripts/factory/review-gates-check.ts',
+    'scripts/factory/review-settings.ts',
+    '.github/CODEOWNERS',
+    'CODEOWNERS',
+    'docs/CODEOWNERS',
+  ])('%s needs G6 even after an earlier approval', (name) => {
+    expect(policy.gatesForPaths([name])).toEqual(['g6']);
+    expect(policy.riskFor('g6', name)).toBeDefined();
+  });
+
+  const ordinary = source.replace(
+    /secondSessionMarginPct: (\d+)/,
+    (_, value) => 'secondSessionMarginPct: ' + (value === '5' ? '6' : '5'),
+  );
+
+  const shaOfBase = sha('d');
+  const shaOfHead = sha('e');
+  function decisions(
+    before: string,
+    after: string,
+    changed = file(path),
+    unreadable = false,
+  ) {
+    const change = ahead([changed]);
+    const original = deps({ compares: { [HEAD]: change } }).deps;
+    const api: Api = <T>(route: string): T => {
+      for (const [commit, tree, sha, content] of [
+        [MAIN, shaOfBase, OLD, before],
+        [HEAD, shaOfHead, HEAD, after],
+      ] as const) {
+        if (route === 'git/trees/' + commit)
+          return {
+            truncated: false,
+            tree: [
+              { path: '.factory', type: 'tree', mode: '040000', sha: tree },
+            ],
+          } as T;
+        if (route === 'git/trees/' + tree)
+          return {
+            truncated: false,
+            tree: [{ path: 'project.yml', mode: '100644', sha }],
+          } as T;
+        if (unreadable && route === 'git/blobs/' + sha)
+          throw new Error('blob unavailable');
+        if (route === 'git/blobs/' + sha)
+          return {
+            sha,
+            encoding: 'base64',
+            size: Buffer.byteLength(content),
+            content: Buffer.from(content).toString('base64'),
+          } as T;
+      }
+      if (route.startsWith('pulls/' + NUMBER + '/files'))
+        return change.files as T;
+      return original.api<T>(route);
+    };
+    const run: Runner = (_, args) => ({
+      code: 0,
+      stdout: JSON.stringify(
+        api(args[1]!.slice(('repos/' + project.repo + '/').length)),
+      ),
+      stderr: '',
+    });
+    const gates = requiredGates(
+      run,
+      project.repo,
+      { number: NUMBER, base: { ref: project.base } },
+      HEAD,
+      policy,
+    );
+    const result = judged(
+      reviewGatesCheck(project, NUMBER, { ...original, api }),
+    );
+    return [gates, result.conclusion];
+  }
+  test('an existing numeric session limit alone passes the request and publisher without review', () => {
+    expect(ordinary).not.toBe(source);
+    expect(decisions(source, ordinary)).toEqual([[], 'success']);
+  });
+  test.each([
+    [
+      'policy',
+      ordinary.replace(
+        /maxRounds: (\d+)/,
+        (_, n) => 'maxRounds: ' + (n === '3' ? '2' : '3'),
+      ),
+    ],
+    ['removing the gate', ordinary.replace('gates: [g6]', 'gates: []')],
+    [
+      'publisher',
+      ordinary.replace('workflow: review-gates.yml', 'workflow: other.yml'),
+    ],
+    [
+      'product queue',
+      ordinary.replace(
+        'branchPrefix: mergify/merge-queue/',
+        'branchPrefix: other/queue/',
+      ),
+    ],
+    [
+      'publisher identity',
+      ordinary.replace(/slug: [^\n]+-review-gates/, 'slug: other-app'),
+    ],
+    [
+      'factory queue',
+      ordinary.replace(
+        'variable: FACTORY_MERGE_QUEUE',
+        'variable: OTHER_QUEUE',
+      ),
+    ],
+    [
+      'known new limit',
+      ordinary.replace(
+        /secondSessionMarginPct: \d+/,
+        '$&\n  weeklyPaceMarginPct: 5',
+      ),
+    ],
+    ['new key', ordinary + '\nunknown: 1\n'],
+    ['removed key', ordinary.replace(/secondSessionMarginPct: \d+/, '')],
+    ['duplicate', ordinary + '\nusage: {}\n'],
+    ['anchor', ordinary.replace('usage:', 'usage: &limits')],
+    [
+      'alias',
+      ordinary.replace('usage:', 'usage: &limits') + '\nextra: *limits\n',
+    ],
+    ['invalid YAML', '['],
+  ])('%s keeps G6', (_, after) => {
+    expect(after).not.toBe(ordinary);
+    expect(decisions(source, after)).toEqual([['g6'], 'failure']);
+  });
+  test('a missing or unreadable file cannot waive G6', () => {
+    expect(decisions(source, ordinary, file(path), true)).toEqual([
+      ['g6'],
+      'failure',
+    ]);
+    expect(decisions('', '')).toEqual([['g6'], 'failure']);
+    expect(decisions('[', ordinary)).toEqual([['g6'], 'failure']);
+  });
+  test('a rename, even with identical content, cannot prove a settings edit', () => {
+    expect(
+      decisions(source, source, { ...file(path), status: 'renamed' }),
+    ).toEqual([['g6'], 'failure']);
   });
 });
