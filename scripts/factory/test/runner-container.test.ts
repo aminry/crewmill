@@ -53,6 +53,42 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
+import { bindScratch, durable, provision } from '../container-recovery.ts';
+
+function stopped(home: string, session: string) {
+  const data = JSON.parse(
+    readFileSync(join(home, 'sessions', session, 'container.json'), 'utf8'),
+  );
+  const mounts = [
+    { Source: data.cwd, Destination: data.cwd, Type: 'bind', RW: true },
+    {
+      Source: durable(home, data.name, data.generation),
+      Destination: join(home, 'scratch'),
+      Type: 'bind',
+      RW: true,
+      Options: ['nosuid', 'nodev', 'noexec'],
+    },
+  ];
+  return [
+    data.id,
+    data.image.slice(7),
+    data.cwd,
+    data.name,
+    data.generation,
+    'false',
+    JSON.stringify(mounts),
+  ].join('\n');
+}
+
+function fakeSave(words: readonly string[], head = 'a'.repeat(40)) {
+  const dest = words.find((x) => x.endsWith(':/save:rw'))!.slice(0, -9);
+  writeFileSync(
+    join(dest, 'manifest.json'),
+    JSON.stringify({ head, branch: 'ref: refs/heads/one', dirty: false }),
+  );
+  return 'verified';
+}
+
 it('refuses container configuration before the native runner can take a turn', () => {
   const home = realpathSync(testTempDir('container-refusal-'));
   const native = handler(home);
@@ -194,6 +230,9 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
     expect(cmd).toBe('podman');
     if (words[0] === 'info') return ok('linux true');
     if (words[0] === 'image') return ok(policy.image.slice(7));
+    if (words[0] === 'container') return ok(stopped(home, 'one'));
+    if (words.includes('--entrypoint=/usr/local/bin/node'))
+      return ok(fakeSave(words, git(path, 'rev-parse', 'HEAD')));
     if (words[0] === 'rm') return ok('', refuse ? 1 : 0);
     if (words[0] === 'stop') return ok('');
     expect(words).not.toContain('--env');
@@ -421,10 +460,22 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   const name = createHash('sha256')
     .update(JSON.stringify([home, 'one']))
     .digest('hex');
+  const owner = {
+    home,
+    session: 'one',
+    generation: 'sample',
+    name: 'cm-' + name,
+    id: 'f'.repeat(64),
+    cwd: path,
+    image: policy.image,
+  };
+  provision(home, owner.name, owner.generation);
+  bindScratch(owner);
   mkdirSync(dirname(attached), { recursive: true });
   writeFileSync(
     attached,
     JSON.stringify({
+      generation: owner.generation,
       name: 'cm-' + name,
       session: 'one',
       id: 'f'.repeat(64),
@@ -509,6 +560,11 @@ function exerciseContainer(configured: boolean) {
   const run: Runner = (cmd, words) => {
     expect(cmd).toBe('podman');
     calls.push(words);
+    if (words[2] === '--format' && words[3]?.includes('.Mounts'))
+      return { code: 0, stdout: stopped(home, session), stderr: '' };
+    if (words[0] === 'image') return { code: 0, stdout: digest, stderr: '' };
+    if (words[0] === 'run')
+      return { code: 0, stdout: fakeSave(words), stderr: '' };
     const code = words[1] === 'exists' ? 1 : 0;
     const stdout =
       words[0] === 'info'
@@ -683,12 +739,26 @@ function exerciseContainer(configured: boolean) {
         image,
       ]),
     );
-    expect(create).toContain(join(home, 'scratch') + ':rw,size=256m,mode=1777');
+    const info = JSON.parse(
+      readFileSync(join(home, 'sessions', session, 'container.json'), 'utf8'),
+    );
+    const privatePath = join(
+      home,
+      'container-scratch',
+      'session-' + info.name + '-' + info.generation,
+      'files',
+    );
+    const privateMount =
+      privatePath + ':' + join(home, 'scratch') + ':nosuid,nodev,noexec,rw';
+    expect(create).toContain(privateMount);
+    expect(realpathSync(privatePath)).toBe(privatePath);
+    expect(lstatSync(privatePath).uid).toBe(process.getuid!());
+    expect(lstatSync(privatePath).mode & 0o7777).toBe(0o700);
+    writeFileSync(join(privatePath, 'proof'), 'retained');
     expect(first.args).toContain('FACTORY_SCRATCH=' + join(home, 'scratch'));
     expect(create.filter((x) => x.startsWith(home + ':'))).toHaveLength(0);
-    expect(
-      create.filter((x) => x.endsWith(':rw') || x.endsWith(':ro')),
-    ).toEqual([
+    expect(create.filter((_, i) => create[i - 1] === '--volume')).toEqual([
+      privateMount,
       cwd + ':' + cwd + ':rw',
       ...(configured
         ? [
@@ -749,6 +819,7 @@ function exerciseContainer(configured: boolean) {
       { ...turn(2), shared: [{ path: shared, data: null }] },
       run,
     );
+    expect(readFileSync(join(privatePath, 'proof'), 'utf8')).toBe('retained');
     rmSync(file);
     symlinkSync(join(home, 'sessions', session, 'container.json'), file);
     expect(existsSync(locked)).toBe(false);
@@ -821,7 +892,38 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
       'case "$1" in',
       ' info) echo "linux true";;',
       ' image) echo "' + policy.image.slice(7) + '";;',
-      ' container) if [ "$2" = exists ]; then exit 1; fi; echo "' +
+      ' create) for word in "$@"; do case "$word" in crewmill.generation=*) echo "${word#*=}" > "' +
+        home +
+        '/gen";; crewmill.session=*) echo "${word#*=}" > "' +
+        home +
+        '/label";; esac; done;;',
+      ' container) case "$4" in *Mounts*) cat "' +
+        home +
+        '/label" "' +
+        home +
+        '/gen" > /dev/null; echo "' +
+        'e'.repeat(64) +
+        '"; echo "' +
+        'a'.repeat(64) +
+        '"; echo "' +
+        cwd +
+        '"; cat "' +
+        home +
+        '/label" "' +
+        home +
+        '/gen"; echo false; label=$(cat "' +
+        home +
+        '/label"); gen=$(cat "' +
+        home +
+        '/gen"); echo \'[{"Source":"' +
+        cwd +
+        '","Destination":"' +
+        cwd +
+        '","Type":"bind","RW":true},{"Source":"' +
+        home +
+        '/container-scratch/session-\'"$label-$gen"\'/files","Destination":"' +
+        home +
+        '/scratch","Type":"bind","RW":true,"Options":["nosuid","nodev","noexec"]}]\';exit;; esac; if [ "$2" = exists ]; then exit 1; fi; echo "' +
         'e'.repeat(64) +
         '\n' +
         'a'.repeat(64) +

@@ -2372,6 +2372,25 @@ test('the same operating keep protects a clean standalone record, doctor and exp
   }
 });
 
+test('a refused container export retains the workspace and reaches the lead', () => {
+  const f = runnerFixture();
+  const held = f.retain('recovery-refusal');
+  const call: Call = (request) => {
+    if (request.op === 'hello')
+      return { ...(f.call(request) as object), containers: true };
+    if (
+      request.op === 'git' &&
+      request.cwd === held.cwd &&
+      request.args.includes('status')
+    )
+      return { code: 1, stdout: '', stderr: 'container recovery quarantined' };
+    return f.call(request);
+  };
+  f.pass({ remoteCall: () => call });
+  expect(f.told.join(' ')).toContain('container recovery quarantined');
+  expect(existsSync(held.cwd)).toBe(true);
+});
+
 test('archiving and the two retained sweep passes use the installation runner for publication', () => {
   const lookups: string[] = [];
   const upstream: Runner = (command, words, options) => {

@@ -1,3 +1,4 @@
+import { RECOVERY_HOLD, savedState } from './container-recovery.ts';
 import { REVIEW_FOLDER } from './runtime/runtime.ts';
 import {
   inspectReview,
@@ -14,6 +15,7 @@ import {
   inspectGit,
   checkIdle,
   stopForInspection,
+  saveForInspection,
 } from './runner-container.ts';
 import {
   writeFileSync,
@@ -101,6 +103,27 @@ export function workspaceGit(
         ![cleanupStatus().join(' '), 'rev-parse HEAD'].includes(args.join(' '))
       )
         throw Error('unsupported private Git inspection');
+      let archive;
+      try {
+        archive = saveForInspection(home, cwd, runner);
+      } catch (error) {
+        if (error instanceof Error && error.message === RECOVERY_HOLD)
+          return { code: 1, stdout: '', stderr: RECOVERY_HOLD };
+        throw error;
+      }
+      if (archive) {
+        const state = savedState(archive);
+        return {
+          code: 0,
+          stdout:
+            args[0] === 'rev-parse'
+              ? state.head + '\n'
+              : state.dirty
+                ? 'dirty\n'
+                : '',
+          stderr: '',
+        };
+      }
       const checked = inspectGit(containers, cwd, args, runner);
       if (
         checked.stderr ||
@@ -450,8 +473,8 @@ export function removeFolder(
       const data = readRegistration(home, path);
       if (data && data.project !== basename(repository))
         throw Error('foreign private checkout');
-      const unregister = () => {
-        retireContainers(home, path, run);
+      const unregister = (saved?: string) => {
+        retireContainers(home, path, run, saved);
         removeGuestDirectory(path);
         rmSync(registrationPath(home, path), { force: true });
         return { removed: true };
@@ -475,6 +498,18 @@ export function removeFolder(
       stopForInspection(home, path, run);
       const open = openPaths(run);
       if (!open || open(path)) throw Error('worktree open or unreadable');
+      const saved = saveForInspection(home, path, run);
+      if (saved) {
+        const state = savedState(saved);
+        if (
+          state.dirty ||
+          state.branch !== 'ref: ' + data.branch ||
+          state.head !== item.guestReportedHead ||
+          state.head !== item.publishedHead
+        )
+          return { removed: false, dirty: true };
+        return unregister(saved);
+      }
       const status = git(path, cleanupStatus());
       const head = inspectGit(
         containers,

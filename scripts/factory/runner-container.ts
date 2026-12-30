@@ -1,3 +1,13 @@
+import { randomUUID } from 'node:crypto';
+import {
+  requireReleased,
+  verifySave,
+  durable,
+  bindScratch,
+  provision,
+  verifyStopped,
+  saveStopped,
+} from './container-recovery.ts';
 import {
   commitEnvironment,
   hookDirectory,
@@ -153,6 +163,7 @@ function claudeLogin(home: string) {
 }
 
 interface RecordData {
+  generation: string;
   subscription?: boolean;
   identityHooks?: boolean;
   session: string;
@@ -297,6 +308,11 @@ export function prepareContainer(
     throw Error('container identity mounts changed');
   if (data?.active != null) throw Error('container turn still active');
   const engine = (...args: string[]) => podman(args, run);
+  const files = (launch.shared ?? []).map(({ path }) => {
+    exchangePath(home, exchange, path);
+    return path;
+  });
+  const generation = data?.generation ?? randomUUID();
   if (!data) {
     // The runner serializes starts. Only an unacknowledged create can have
     // this name without an ID on disk. Never adopt a different image.
@@ -324,8 +340,13 @@ export function prepareContainer(
       '--memory-swap=2g',
       '--cpus=2',
       '--http-proxy=false',
-      '--tmpfs',
-      scratch + ':rw,size=256m,mode=1777',
+      '--label',
+      'crewmill.generation=' + generation,
+      '--volume',
+      durable(home, name, generation) +
+        ':' +
+        scratch +
+        ':nosuid,nodev,noexec,rw',
       '--init',
       '--workdir',
       launch.cwd,
@@ -363,8 +384,8 @@ export function prepareContainer(
     });
     if (existing.signal) throw Error('cannot reconcile container');
     if (existing.code === 0) {
-      // A crash between create and the record write can leave a stopped
-      // object. Require our ownership label before reclaiming its name.
+      // An incomplete create has no recorded generation and ID to compare.
+      // Leave it stopped for reconciliation.
       const owner = engine(
         'container',
         'inspect',
@@ -373,8 +394,9 @@ export function prepareContainer(
         name,
       );
       if (owner !== name) throw Error('foreign container name');
-      engine('rm', name);
+      throw Error('unregistered container retained for recovery');
     } else if (existing.code !== 1) throw Error('cannot reconcile container');
+    provision(home, name, generation);
     engine(...args);
     const [id, image, cwd] = engine(
       'container',
@@ -391,6 +413,7 @@ export function prepareContainer(
     )
       throw Error('unexpected container');
     data = {
+      generation,
       id,
       name,
       subscription: Boolean(trusted),
@@ -403,8 +426,11 @@ export function prepareContainer(
       active: null,
       files: [],
     };
+    bindScratch({ ...data, home });
+    writeWhole(path, JSON.stringify(data));
   }
-  const files = (launch.shared ?? []).map((f) => f.path);
+  requireReleased({ ...data, home });
+  verifyStopped({ ...data, home }, run);
   // Only the declared copies enter the session. Clear the previous set while stopped.
   removeGuestDirectory(exchange);
   mkdirSync(exchange, { mode: 0o700 });
@@ -522,7 +548,21 @@ export function stopForInspection(home: string, cwd: string, run: Runner) {
   checkIdle(home, cwd);
   for (const one of sessions(home)) {
     const data = record(home, one);
-    if (data?.cwd === cwd) podman(['stop', '--time', '10', data.id], run);
+    if (data?.cwd === cwd) {
+      podman(['stop', '--time', '10', data.id], run);
+    }
+  }
+}
+
+export function saveForInspection(home: string, cwd: string, run: Runner) {
+  for (const one of sessions(home)) {
+    const data = record(home, one);
+    if (data?.cwd === cwd) {
+      if (data.active !== null) throw Error('container in use');
+      requireRootless(data, run);
+      verifyLocalImage(data, run);
+      return saveStopped({ ...data, home }, run);
+    }
   }
 }
 
@@ -530,12 +570,19 @@ export function retireContainers(
   home: string,
   cwd: string,
   run: Runner = realRunner,
+  saved?: string,
 ) {
   checkIdle(home, cwd);
   for (const session of sessions(home)) {
     const data = record(home, session);
     if (data?.cwd !== cwd) continue;
 
+    if (!saved) {
+      requireRootless(data, run);
+      verifyLocalImage(data, run);
+      saveStopped({ ...data, home }, run);
+    } else verifySave({ ...data, home }, saved);
+    verifyStopped({ ...data, home }, run);
     podman(['rm', '--ignore', data.id], run);
     removeGuestDirectory(join(dirname(recordPath(home, session)), 'exchange'));
     rmSync(recordPath(home, session));

@@ -187,6 +187,12 @@ export function remoteCandidates(
         } else {
           const git = (...args: string[]) => {
             const answer = host.git(path, args);
+            if (
+              host.containers &&
+              answer.code &&
+              answer.stderr === 'container recovery quarantined'
+            )
+              throw Error('container recovery quarantined');
             if (answer.code !== 0) throw Error('git unavailable');
             return answer.stdout.trim();
           };
@@ -253,8 +259,13 @@ export function remoteCandidates(
                   );
               },
             });
-          } catch {
-            keep('git could not inspect the worktree');
+          } catch (error) {
+            keep(
+              error instanceof Error &&
+                error.message === 'container recovery quarantined'
+                ? error.message
+                : 'git could not inspect the worktree',
+            );
             continue;
           }
         }
