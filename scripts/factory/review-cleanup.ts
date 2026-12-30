@@ -7,6 +7,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { writePrivate } from './seat-state.ts';
+import { inspectionError } from './scratch-tree.ts';
 import { finishedReview } from './sweep-reviews.ts';
 import {
   inspectFolders,
@@ -96,8 +97,14 @@ function release(
       if (!ready(name)) continue;
       remove(item);
       deps.out('removed finished ' + name);
-    } catch {
-      deps.out('kept ' + name + ': changed or in use');
+    } catch (error) {
+      const cause = inspectionError(error);
+      deps.out(
+        'kept ' +
+          name +
+          ': changed or in use' +
+          (cause === 'unknown error' ? '' : ' (' + cause + ')'),
+      );
     }
   }
 }
@@ -143,11 +150,11 @@ function cleanLocalReviews(
     (item) => {
       if (!safe()) throw Error('scratch root changed');
       const again = inspect([item.path], hourly ? { started } : undefined)[0];
-      if (
-        !again ||
-        again.keep ||
-        JSON.stringify(again) !== JSON.stringify(item)
-      )
+      if (again?.keep) {
+        deps.out('recheck kept ' + basename(item.path) + ': ' + again.keep);
+        throw Error('scratch changed');
+      }
+      if (!again || JSON.stringify(again) !== JSON.stringify(item))
         throw Error('scratch changed');
       if (!safe() || dirname(realpathSync(item.path)) !== realpathSync(root))
         throw Error('changed scratch path');
@@ -173,9 +180,11 @@ function cleanLocalReviews(
 export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
   const name = 'review-' + row.id;
   if (!REVIEW_FOLDER.test(name) || !finishedReview(row, row.host)) return;
+  let check = 'local authorization';
   try {
     const ready = (folder: string) => folder === name;
     if (row.host) {
+      check = 'runner lookup';
       const host = deps.reviewHost?.(row.host);
       if (!host?.scratch) throw Error('runner unavailable');
       const path = join(host.scratch, name);
@@ -183,6 +192,7 @@ export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
         !existsSync(join(deps.home, 'scratch-sweep.off')) &&
         deps.authorize(name, row.host);
       if (!idle()) throw Error('runner workspace in use');
+      check = 'runner listing';
       const entries = host
         .scratchEntries(deps.out, name)
         .scratch.filter((one) => one.path === path);
@@ -201,11 +211,20 @@ export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
       );
     } else {
       const path = join(deps.root, name);
-      if (existsSync(path) && deps.authorize(name))
+      if (existsSync(path) && deps.authorize(name)) {
+        check = 'local inspection';
         cleanLocalReviews(deps, [path], ready);
+      }
     }
-  } catch {
-    deps.out('kept ' + name + ': review inspection unavailable');
+  } catch (error) {
+    deps.out(
+      'kept ' +
+        name +
+        ': review inspection unavailable: ' +
+        check +
+        ': ' +
+        inspectionError(error),
+    );
   }
 }
 

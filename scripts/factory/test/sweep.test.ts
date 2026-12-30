@@ -3382,6 +3382,7 @@ test.each([
   'new handover',
   'protected repo',
   'missing rate',
+  'new archive conflict',
   'changed file',
 ])('hourly review revalidation refuses %s', (kind) => {
   const t = setup();
@@ -3439,6 +3440,11 @@ test.each([
               verdict: undefined,
             },
           ]),
+        );
+      if (kind === 'new archive conflict')
+        writeFileSync(
+          join(t.home, 'review-sessions-archive.jsonl'),
+          JSON.stringify({ ...row, ended: 'agent-lost' }) + '\n',
         );
       if (kind === 'missing rate')
         writeFileSync(file, JSON.stringify([{ ...row, cost: undefined }]));
@@ -3622,6 +3628,81 @@ test('hourly reviews resume after short listings and check deferred packages bef
     old.slice(3).filter((path) => existsSync(path)),
     t.out.join(' '),
   ).toHaveLength(0);
+});
+
+test.each(['ENOENT', 'EACCES'])(
+  'a review stat failure reports only its operation and %s',
+  (code) => {
+    const t = setup();
+    const path = t.folder('review-' + randomUUID(), { 'notes.md': 'done' });
+    const tree = walk(
+      {
+        lstat(file) {
+          if (file.endsWith('notes.md'))
+            throw Object.assign(Error('private text'), { code });
+          return lstatSync(file);
+        },
+      },
+      t.root,
+      path,
+      Infinity,
+      undefined,
+      true,
+      Infinity,
+      true,
+      true,
+    );
+    expect(tree).toEqual({ keep: 'entry stat failed: ' + code });
+  },
+);
+
+test('an interrupted clone and a checkout without origin retain their work', () => {
+  const { t, rows, add } = reviewBacklog();
+  const missing = add();
+  const unknown = add();
+  for (const folder of [missing, unknown]) {
+    execFileSync('git', ['init', '-q', folder]);
+    writeFileSync(join(folder, 'draft'), 'private');
+  }
+  execFileSync('git', ['-C', unknown, 'add', 'draft']);
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  t.world.now += HOUR;
+  t.pass();
+  expect(t.out.join(' ')).toContain('missing or invalid checkout index');
+  expect(t.out.join(' ')).toContain('unknown origin');
+  for (const folder of [missing, unknown])
+    expect(readFileSync(join(folder, 'draft'), 'utf8')).toBe('private');
+});
+
+test('an unreadable review directory keeps its contents and reports the failing operation', () => {
+  const { t, rows, add } = reviewBacklog();
+  const path = add();
+  const dir = join(path, 'private');
+  mkdirSync(dir, { mode: 0 });
+  try {
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+    t.world.now += HOUR;
+    t.pass();
+    expect(t.out.join(' ')).toContain('directory listing failed: EACCES');
+    expect(existsSync(path)).toBe(true);
+  } finally {
+    chmodSync(dir, 0o700);
+  }
+});
+
+test('one history read serves a batch of completed reviews', () => {
+  const { t, rows, add } = reviewBacklog();
+  const folders = Array.from({ length: 12 }, add);
+  writeFileSync(
+    join(t.home, 'review-sessions.json'),
+    JSON.stringify([...rows, { repo: 'outside/registry' }]),
+  );
+  t.world.now += HOUR;
+  t.pass();
+  expect(folders.every((folder) => !existsSync(folder))).toBe(true);
+  expect(
+    t.out.filter((line) => line.startsWith('outside registry:')),
+  ).toHaveLength(1);
 });
 
 test('hourly review capacity drains a thousand old folders alongside 300 arrivals per day', () => {

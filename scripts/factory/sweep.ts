@@ -50,7 +50,7 @@ import {
 } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { rootFault } from './scratch.ts';
-import { HANDOVER_DIR, readSeatState } from './seat-state.ts';
+import { HANDOVER_DIR, SEAT_STATE } from './seat-state.ts';
 
 export const PASS_EVERY_MS = 24 * 60 * 60_000;
 export const UNCHANGED_MS = 24 * 60 * 60_000;
@@ -62,7 +62,7 @@ const legacyName = (name: string) =>
   LEGACY_ROLES.some((pattern) => pattern.test(name));
 
 import { drainReviews } from './review-cleanup.ts';
-import { sweepReviews } from './sweep-reviews.ts';
+import { reviewGeneration, sweepReviews } from './sweep-reviews.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';
 import {
   CHECKOUTS_PER_TICK,
@@ -187,9 +187,14 @@ export function forms(path: string): string[] {
 
 /** What says a folder is in use, or why the pass must not run. */
 export function currentHandovers(program: string, root: string) {
+  // A role can leave the roster after initialization. The marker alone
+  // requires private handovers, irrespective of today's allowed roles.
+  const initialized = lstatSync(join(root, SEAT_STATE), {
+    throwIfNoEntry: false,
+  });
   return (
     handoverText(join(program, HANDOVER_DIR)) +
-    handoverText(join(root, HANDOVER_DIR), readSeatState(root) === null)
+    handoverText(join(root, HANDOVER_DIR), !initialized)
   );
 }
 
@@ -520,20 +525,24 @@ export function sweep(deps: SweepDeps): SweepResult {
   for (const repo of [deps.repo, ...(deps.protectedRepos ?? [])])
     projects.add(repo);
 
-  const readReviews = () =>
-    sweepReviews(
-      new Set([deps.paths.root, ...(deps.projects ?? []).map((p) => p.home)]),
-      projects,
-      deps.out,
-    );
+  const homes = new Set([
+    deps.paths.root,
+    ...(deps.projects ?? []).map((p) => p.home),
+  ]);
+  let history: ReturnType<typeof sweepReviews> | undefined;
+  let generation: string | undefined;
+  const readReviews = () => {
+    generation ??= reviewGeneration(homes);
+    return (history ??= sweepReviews(homes, projects, deps.out));
+  };
+  const unchanged = () => generation === reviewGeneration(homes);
 
   if (reviewPass) {
-    let history: ReturnType<typeof readReviews> | undefined;
     let unavailable = 0;
     const ready = (name: string) => {
-      history ??= readReviews();
-      const state = history(name, undefined, {});
-      if (state === 'unavailable' && history(name) !== 'live') unavailable++;
+      const lookup = readReviews();
+      const state = lookup(name, undefined, {});
+      if (state === 'unavailable' && lookup(name) !== 'live') unavailable++;
       return (
         state === 'verified' &&
         !names(evidence.handovers, name) &&
@@ -557,7 +566,7 @@ export function sweep(deps: SweepDeps): SweepResult {
             const path = join(deps.root, name);
             const paths = forms(path);
             return (
-              readReviews()(name, undefined, {}) === 'verified' &&
+              history?.(name, undefined, {}) === 'verified' &&
               !names(fresh.handovers, name) &&
               !fresh.ids.some((id) => name.includes(id)) &&
               ![...fresh.workdirs, ...fresh.worktrees, ...fresh.open].some(
@@ -574,6 +583,7 @@ export function sweep(deps: SweepDeps): SweepResult {
                       paths.some((path) => under(cwd, path)),
                     ),
                 ) &&
+              unchanged() &&
               !existsSync(join(deps.paths.root, 'scratch-sweep.off'))
             );
           },
@@ -941,12 +951,10 @@ export function sweep(deps: SweepDeps): SweepResult {
   // Looked at again right before deleting: sizing takes a while.
   // All candidates share one installation snapshot. Only a pass that
   // might remove a listed folder must refresh it after the initial checks.
-  // Reread the live tables and archives after listing. Retirement is
-  // transient, so even a successful first query cannot authorize removal.
-  const needsReviews = due.some((one) => one.name.startsWith('review-'));
-  const requests = needsReviews ? readReviews() : () => undefined;
+  // Resolve pull evidence together, then check the store generation before
+  // acting on any result. A concurrent update defers review removal.
   const retirement = new CommitProof(deps.run);
-  for (const one of due) requests(one.name, retirement);
+  for (const one of due) reviews(one.name, retirement);
   retirement.resolve();
   const again = due.length ? gather(deps) : evidence;
   if (typeof again === 'string') {
@@ -958,10 +966,9 @@ export function sweep(deps: SweepDeps): SweepResult {
     deps.out(`REFUSED: ${faulted} (${deps.root}); nothing was deleted`);
     return 'refused';
   }
-  const finalReviews = needsReviews ? readReviews() : requests;
   let deleted = 0;
   for (const one of due) {
-    const review = finalReviews(one.name, retirement);
+    const review = reviews(one.name, retirement);
     if (review === 'pending' || review === 'live' || review === 'unavailable') {
       kept.set(one.path, 'review unconfirmed');
       continue;
@@ -974,7 +981,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       (dir) => inspect(one, dir),
       review === 'verified',
       until,
-      finalReviews(one.name, undefined, {}) === 'verified',
+      reviews(one.name, undefined, {}) === 'verified',
     );
     if ('keep' in tree) {
       kept.set(one.path, tree.keep);
@@ -1017,6 +1024,10 @@ export function sweep(deps: SweepDeps): SweepResult {
     if (unsafe) {
       deps.out(`REFUSED: ${unsafe}; nothing more was deleted`);
       return 'refused';
+    }
+    if (review && !unchanged()) {
+      kept.set(one.path, 'review records changed');
+      continue;
     }
     if (tree.newest !== one.newest) {
       kept.set(one.path, 'changed since listing');
