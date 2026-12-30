@@ -558,6 +558,13 @@ describe('the watch resumes a session that hit its usage limit', () => {
     record(ID.platform, REAL);
   });
 
+  test('resume logs a failed store read and sends no prompt for that session', () => {
+    writeFileSync(join(home, 'paseo.db'), 'corrupt');
+    tick('2026-12-08T13:33:00Z');
+    expect(said).toEqual(['limit reset: cannot read Paseo session store']);
+    expect(sends).toEqual([]);
+  });
+
   test('once, a few minutes after the reset, queued, and it is logged', () => {
     tick('2026-12-08T13:32:59Z');
     expect(sends).toEqual([]);

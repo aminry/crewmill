@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
+  renameSync,
   readdirSync,
   readFileSync,
   writeFileSync,
@@ -19,6 +20,7 @@ import {
   oneDayReport,
   reviewCostReport,
   recoverTokens,
+  sessionRoles,
   readSnapshots,
   render,
   reportDir,
@@ -402,6 +404,76 @@ describe('snapshots and the written report', () => {
     ).toBe(1);
     expect(snap.tokens?.[AGENT]?.role).toBe('builder');
     expect(snap.tokens?.[AGENT]?.days?.['2026-12-01']?.output).toBe(40);
+  });
+
+  test('a moved database must not drop roles or turn recovery into a zero', () => {
+    const t = setup();
+    renameSync(t.dirs.agentsDir, t.dirs.agentsDir + '.migrated');
+    expect(() => sessionRoles([], [], t.dirs.agentsDir)).toThrow(
+      /Paseo session store/,
+    );
+    expect(() => recoverTokens(t.deps, '2026-12-01', '2026-12-01')).toThrow(
+      /Paseo session store/,
+    );
+  });
+
+  test('a fresh home needs no files or lock for a preview and supports the first append', () => {
+    const t = setup([request('first', '2026-12-01T21:00:00Z', [1, 2, 3, 4])]);
+    const root = join(t.paths.root, 'new');
+    const deps = { ...t.deps, paths: { ...t.paths, root } };
+    expect(recoverTokens(deps, '2026-12-01', '2026-12-01').sessions).toBe(1);
+    expect(existsSync(root)).toBe(false);
+    expect(recoverTokens(deps, '2026-12-01', '2026-12-01', true).sessions).toBe(
+      1,
+    );
+    expect(readSnapshots(deps.paths)).toHaveLength(1);
+  });
+
+  test('one missing concurrent session alerts even when another moves, and idle alone does not rearm', () => {
+    const t = setup();
+    let sent = 0;
+    let second = 'running';
+    const run: typeof t.deps.run = (cmd, args) => {
+      const result = t.deps.run(cmd, args);
+      if (args[0] !== 'ls') return result;
+      const list = JSON.parse(result.stdout) as {
+        id: string;
+        status: string;
+      }[];
+      list.push({ ...list[1]!, id: 'eeee' });
+      list[1]!.status = second;
+      list.at(-1)!.status = second;
+      return { ...result, stdout: JSON.stringify(list) };
+    };
+    const deps = {
+      ...t.deps,
+      run,
+      incident: () => {
+        sent++;
+        return true;
+      },
+    };
+    const record = (id: string) =>
+      writeFileSync(
+        join(t.dirs.agentsDir, 'wt', id + '.json'),
+        JSON.stringify({ id, updatedAt: t.deps.now().toISOString() }),
+      );
+    record('bbbb');
+    takeSnapshot(deps);
+    expect(sent).toBe(1);
+    second = 'idle';
+    takeSnapshot(deps);
+    t.advance(3600000);
+    second = 'running';
+    record('bbbb');
+    takeSnapshot(deps);
+    expect(sent).toBe(1);
+    t.advance(3600000);
+    record('eeee');
+    takeSnapshot(deps);
+    expect(sent).toBe(1);
+    takeSnapshot(deps);
+    expect(sent).toBe(2);
   });
 
   test('a failed Paseo store read reports one incident and appends no empty snapshot', () => {

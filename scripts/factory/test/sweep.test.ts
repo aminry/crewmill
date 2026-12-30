@@ -2695,6 +2695,16 @@ describe('the scratch sweep', () => {
     expect(existsSync(control)).toBe(false);
   });
 
+  test('a corrupt database beside good legacy files blocks an armed sweep', () => {
+    const t = setup();
+    const path = t.folder('shop-old');
+    expect(t.pass()).toBe('dry');
+    t.world.now += 24 * HOUR;
+    writeFileSync(join(t.base, 'paseo.db'), 'corrupt');
+    expect(t.pass()).toBe('refused');
+    expect(existsSync(path)).toBe(true);
+  });
+
   test('a lost store stops the deletion pass', () => {
     const t = setup();
     const path = t.folder('shop-old');

@@ -45,10 +45,12 @@ function checkoutFor(projectYaml: string) {
 
 function fixture(callerEnv = process.env, projectYaml = baseProjectYaml()) {
   const home = testTempDir('factory-config-');
+  mkdirSync(join(home, 'agents'));
   const checkout = checkoutFor(projectYaml);
   const env: NodeJS.ProcessEnv = {
     PATH: callerEnv.PATH,
     HOME: callerEnv.HOME,
+    PASEO_HOME: home,
     TMPDIR: callerEnv.TMPDIR,
     VITEST: '1',
     FACTORY_HOME: home,
@@ -726,6 +728,20 @@ test('resetting routingPolicy to null restores project defaults', () => {
     bandPct: 10,
     boostHours: 48,
   });
+});
+
+test('a missing Paseo home withholds capacity and keeps the rest of status readable', () => {
+  const t = fixture();
+  const env = { PASEO_HOME: join(t.home, 'absent') };
+  const status = t.run(['status'], env);
+  expect(status.status, status.stderr).toBe(0);
+  expect(status.stdout).toContain(
+    'Capacity unavailable: Cannot read Paseo session store',
+  );
+  expect(status.stdout).not.toContain('would start on');
+  const capacity = t.run(['capacity'], env);
+  expect(capacity.status).not.toBe(0);
+  expect(capacity.stderr).toContain('Paseo session store');
 });
 
 test('config show and capacity report the default project weekly target', () => {

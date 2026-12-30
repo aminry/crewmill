@@ -86,6 +86,33 @@ for (const cli of ['claude', 'codex'] as const) {
   );
 }
 
+test.each(['claude', 'codex'] as const)(
+  'the %s wrapper skips relative and empty PATH entries in a checkout',
+  (cli) => {
+    const home = testTempDir('question-path-');
+    const tools = join(home, 'crewmill-questions');
+    const checkout = join(home, 'repo');
+    mkdirSync(tools);
+    mkdirSync(checkout);
+    const wrapper = join(tools, cli);
+    writeFileSync(wrapper, questionWrapper(cli), { mode: 0o755 });
+    writeFileSync(join(checkout, cli), '#!/bin/sh\nexit 42\n', { mode: 0o755 });
+    writeFileSync(join(home, cli), '#!/bin/sh\nexit 17\n', { mode: 0o755 });
+    for (const path of [
+      undefined,
+      '',
+      ':',
+      '.',
+      ':.::../repo:',
+      tools + ':.:',
+    ]) {
+      const run = (env: NodeJS.ProcessEnv) =>
+        spawnSync(wrapper, [], { cwd: checkout, env, timeout: 3000 }).status;
+      expect(run(path === undefined ? {} : { PATH: path })).toBe(127);
+      expect(run({ PATH: (path ?? '') + ':' + home })).toBe(17);
+    }
+  },
+);
 test('doctor checks the selected provider command, executable and wrapper revision', () => {
   const home = testTempDir('question-doctor-');
   mkdirSync(join(home, 'crewmill-questions'));

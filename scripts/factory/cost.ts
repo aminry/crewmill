@@ -26,7 +26,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { hasPaseoStore } from './paseo-records.ts';
+import { hasPaseoStore, installationAgents } from './paseo-records.ts';
 import { agentRecords, type ContextDirs } from './context.ts';
 import type { FactoryState } from './fold.ts';
 import { sharedRoot, type Paths } from './log.ts';
@@ -202,17 +202,19 @@ export function takeSnapshot(deps: Deps): Snapshot {
     )
     .sort()
     .at(-1);
+  // Idle alone cannot establish that a stalled store has recovered.
   const stalled =
     runtime.kind === 'paseo' &&
-    running.length > 0 &&
-    (!matching.length ||
-      (!!previous?.recordTime && recordTime === previous.recordTime));
+    (running.length
+      ? new Set(matching.map((one) => one.id)).size < live.size ||
+        (!!previous?.recordTime && recordTime === previous.recordTime)
+      : !!previous?.staleSince);
   const snapshot: Snapshot = {
     ts,
     agents,
     tokenDays,
     tokens: readSessionTokens(deps.dirs, tokenDays, team, records),
-    ...(recordTime ? { recordTime } : {}),
+    recordTime: recordTime || (stalled ? previous?.recordTime : undefined),
     ...(stalled ? { staleSince: previous?.staleSince ?? ts } : {}),
   };
   mkdirSync(deps.paths.root, { recursive: true, mode: 0o700 });
@@ -263,8 +265,8 @@ export function recoverTokens(
     (deps.project ?? PROJECT).team,
   );
   const path = snapshotsPath(deps.paths);
-  let count = 0;
-  withLock(path + '.lock', () => {
+  const reconcile = () => {
+    let count = 0;
     const existing = readSnapshots(deps.paths);
     for (const [id, session] of Object.entries(tokens)) {
       const missing = Object.fromEntries(
@@ -290,8 +292,11 @@ export function recoverTokens(
       };
       appendFileSync(path, JSON.stringify(row) + '\n', { mode: 0o600 });
     }
-  });
-  return { sessions: Object.keys(tokens).length, sessionDays: count };
+    return { sessions: Object.keys(tokens).length, sessionDays: count };
+  };
+  if (!write) return reconcile();
+  mkdirSync(deps.paths.root, { recursive: true, mode: 0o700 });
+  return withLock(path + '.lock', reconcile);
 }
 
 export function readSnapshots(paths: Paths): Snapshot[] {
@@ -511,7 +516,7 @@ export function sessionRoles(
   for (const reading of [...snapshots, ...readings])
     for (const [id, session] of Object.entries(reading.tokens ?? {}))
       if (session.role) roles.set(id, session.role);
-  if (agentsDir && hasPaseoStore(agentsDir))
+  if (agentsDir)
     for (const record of agentRecords(agentsDir)) {
       const labels = (record.labels ?? {}) as Record<string, unknown>;
       if (
@@ -1186,7 +1191,7 @@ export function tick(
             roles: sessionRoles(
               snapshots,
               [],
-              deps.dirs.agentsDir,
+              installationAgents(deps.dirs.agentsDir, deps.dirs.standaloneHome),
               deps.project,
             ),
             project: deps.project,
@@ -1221,7 +1226,12 @@ export function weekReport(
     tokenDays: days,
     tokens: readSessionTokens(dirs, days, project.team),
   };
-  const roles = sessionRoles(snapshots, [live], dirs.agentsDir, project);
+  const roles = sessionRoles(
+    snapshots,
+    [live],
+    installationAgents(dirs.agentsDir, dirs.standaloneHome),
+    project,
+  );
   const modelSummary = analyzeProjectModels({
     id: project.team,
     home: paths.root,
@@ -1270,7 +1280,12 @@ export function oneDayReport(
     tokens: readSessionTokens(dirs, [day], project.team),
   };
   const snapshots = costSnapshots(paths, day);
-  const roles = sessionRoles(snapshots, [live], dirs.agentsDir, project);
+  const roles = sessionRoles(
+    snapshots,
+    [live],
+    installationAgents(dirs.agentsDir, dirs.standaloneHome),
+    project,
+  );
   return render(
     [dayReport(snapshots, state, day, live, { roles, project })],
     `Cost, ${day} (UTC)`,
@@ -1307,7 +1322,12 @@ export function reviewCostReport(
     tokenDays: days,
     tokens: readSessionTokens(dirs, days, PROJECT.team),
   };
-  const roles = sessionRoles(snapshots, [live], dirs.agentsDir, PROJECT);
+  const roles = sessionRoles(
+    snapshots,
+    [live],
+    installationAgents(dirs.agentsDir, dirs.standaloneHome),
+    PROJECT,
+  );
   return reviewCostSummary(
     paths,
     days.map((day) => dayReport(snapshots, state, day, live, { roles })),

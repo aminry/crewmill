@@ -1,4 +1,5 @@
 import * as keyStore from '../runtime/standalone/gemini-key.ts';
+import { writeInstallationSettings } from '../runtime/settings.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { recordedLimits } from '../limit-resume.ts';
 import { chmodSync, symlinkSync } from 'node:fs';
@@ -2776,6 +2777,7 @@ describe('the supervisor with the Gemini CLI', () => {
     }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () => t.store.read(id).status === 'failed');
+    writeInstallationSettings(t.home, { runtime: 'standalone' }, t.env);
     const record = t.store.read(id);
     expect(record.lastTurn?.limit).toEqual({});
     expect(

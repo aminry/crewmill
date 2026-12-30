@@ -378,8 +378,7 @@ export function recordedLimits(
   const found = standaloneLimits(env, now, zone);
   if (
     !hasPaseoStore(paseoAgents(env)) &&
-    (configuredRuntimeKind({ env }) === 'standalone' ||
-      standaloneStore(env)?.ids().length)
+    configuredRuntimeKind({ env }) === 'standalone'
   )
     return found;
   const since = now.getTime() - RECORD_MAX_AGE_MIN * MINUTE;

@@ -60,7 +60,8 @@ export function questionWrapper(cli: Cli): string {
 while [ -n "$remaining" ]; do
   directory=\${remaining%%:*}
   remaining=\${remaining#*:}
-  binary=\${directory:-.}/${cli}
+  case "$directory" in /*) ;; *) continue ;; esac
+  binary=\${directory}/${cli}
   if [ -f "$binary" ] && [ -x "$binary" ] && ! [ "$binary" -ef "$0" ]; then
     exec "$binary" "$@"
   fi

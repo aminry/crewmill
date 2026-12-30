@@ -4,8 +4,15 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { configuredRuntimeKind } from './runtime/settings.ts';
 
 type Agent = Record<string, unknown>;
+
+export class PaseoStoreError extends Error {
+  constructor() {
+    super('Cannot read Paseo session store (paseo.db or agents)');
+  }
+}
 
 export function paseoAgents(env: NodeJS.ProcessEnv, home = homedir()) {
   return join(env.PASEO_HOME || join(home, '.paseo'), 'agents');
@@ -31,6 +38,7 @@ function read(dir: string, ids?: readonly string[], since?: number): Agent[] {
     if (statSync(file, { throwIfNoEntry: false })) {
       const db = new DatabaseSync(file, { readOnly: true });
       try {
+        db.exec('PRAGMA busy_timeout=5000');
         // Sweep needs the live IDs in one consistent read. Do not load
         // thousands of archived records on each scratch deletion check.
         const filter = ids
@@ -82,14 +90,23 @@ function read(dir: string, ids?: readonly string[], since?: number): Agent[] {
     }
     return records;
   } catch {
-    throw new Error('Cannot read Paseo session store (paseo.db or agents)');
+    throw new PaseoStoreError();
   }
 }
 
 export function hasPaseoStore(dir: string): boolean {
-  return [dir, join(dirname(dir), 'paseo.db')].some(
+  return [dir, dir + '.migrated', join(dirname(dir), 'paseo.db')].some(
     (path) => statSync(path, { throwIfNoEntry: false }) !== undefined,
   );
+}
+
+/** Only a configured standalone installation can lack Paseo history by design. */
+export function installationAgents(dir: string, root?: string) {
+  return root &&
+    configuredRuntimeKind({ root }) === 'standalone' &&
+    !hasPaseoStore(dir)
+    ? undefined
+    : dir;
 }
 
 export function agentRecords(
