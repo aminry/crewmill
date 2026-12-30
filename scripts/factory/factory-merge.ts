@@ -1,3 +1,4 @@
+import { readTurns, mergeTurns, type Turns } from './merge-turns.ts';
 import type { FactoryState } from './fold.ts';
 import { current } from './state.ts';
 import { receiptBook, repositoryState } from './repository-name.ts';
@@ -602,6 +603,7 @@ export function cleanMergeRefusal(
 
 /** A reviewer's latest verdict: the head it judges, and its word. */
 export interface Verdict {
+  postedAt?: string;
   head: string;
   word: string;
   approves: boolean;
@@ -619,10 +621,10 @@ export interface Verdict {
 export function verdicts(
   project: Project,
   number: number,
-  comments: readonly { login?: string; body: string }[],
+  comments: readonly { login?: string; body: string; postedAt?: string }[],
 ): Map<string, Verdict> {
   const found = new Map<string, Verdict>();
-  for (const { login, body } of comments) {
+  for (const { login, body, postedAt } of comments) {
     if (login !== project.reviewerLogin) continue;
     // A release defers only the fold-ins of the verdicts posted before it.
     let released = false;
@@ -639,7 +641,10 @@ export function verdicts(
       const named = match.groups?.number;
       if (named !== undefined && Number(named) !== number) continue;
       const foldIns = foldInCount(body);
-      const listed = foldIns ? { foldIns } : {};
+      const listed = {
+        ...(foldIns ? { foldIns } : {}),
+        ...(postedAt ? { postedAt } : {}),
+      };
       if (!reviewer.verdict) {
         const negative = match.groups?.negative;
         found.set(reviewer.name, {
@@ -884,6 +889,7 @@ interface PendingQueueNotice {
 }
 
 interface State {
+  turns?: Turns;
   /** When the last writing pass ran. */
   last?: string;
   /** Each open pull request's last line. */
@@ -1195,6 +1201,7 @@ function readState(
       (book.seed && typeof read.repo !== 'string') ||
       (typeof read.repo === 'string' && !names.matches(read.repo))
     ) {
+      delete read.turns;
       delete read.said;
       delete read.reviews;
       delete read.told;
@@ -1203,6 +1210,7 @@ function readState(
     }
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
+      turns: readTurns(read.turns),
       said: read.said && typeof read.said === 'object' ? read.said : {},
       ...(typeof read.repo === 'string' && names.matches(read.repo)
         ? { repo: read.repo }
@@ -2760,24 +2768,101 @@ export function factoryMerge(deps: MergeDeps): {
       );
   };
 
+  const queueDraft = (pull: Pull) =>
+    queueEngine?.isDraft({
+      branch: pull.head?.ref,
+      author: pull.user?.login,
+      title: pull.title,
+    });
+  const endsTurn = (pull: Pull) =>
+    fromFork(project, pull) ||
+    pull.draft ||
+    pull.state === 'closed' ||
+    pull.merged ||
+    labelled(pull, project.holdLabel);
+  const turnMinutes = project.turnMinutes;
+  const turns =
+    merges &&
+    typeof turnMinutes === 'number' &&
+    Number.isSafeInteger(turnMinutes) &&
+    turnMinutes > 0 &&
+    turnMinutes <= (8.64e15 - now.getTime()) / 60000
+      ? mergeTurns(
+          (state.turns ??= { candidates: {}, waiting: {} }),
+          pulls,
+          now.getTime(),
+          turnMinutes,
+          compare,
+          (pull) =>
+            !fromFork(project, pull) &&
+            !queueDraft(pull) &&
+            !pullProblem(project, pull, undefined, forks) &&
+            !setupTest(pull),
+        )
+      : undefined;
+  if (merges && !turns) delete state.turns;
+  const waitForTurn = (pull: Pull, at: string) => {
+    const { number } = pull;
+    const wait = turns?.wait(number);
+    if (!wait) return false;
+    const reason = `waiting for #${wait.holder}'s turn until ${new Date(wait.until).toISOString()} on ${wait.files.join(', ')}`;
+    tell(number, `${at}: ${reason}`);
+    const owner = ownerOf(pull.body);
+    once(
+      `turn:${number}:${wait.holder}:${wait.until}:${owner ?? 'desk'}`,
+      `${pullUrl(number)} is ${reason}. The merge job retries automatically.`,
+      owner ?? undefined,
+    );
+    return true;
+  };
+  const readVerdicts = (number: number) => {
+    const pages = api<
+      { user?: { login?: string }; body?: string; created_at?: string }[][]
+    >(`issues/${number}/comments?per_page=100`, true);
+    if (!Array.isArray(pages)) throw new Unreadable('comments: not a list');
+    const comments = pages.flat().map((comment) => ({
+      login: comment.user?.login,
+      postedAt: comment.created_at,
+      body: String(comment.body ?? ''),
+    }));
+    return verdicts(project, number, comments);
+  };
   let judged = 0;
-  for (const pull of pulls) {
+  for (const pull of turns?.order ?? pulls) {
     const number = Number(pull.number);
     if (!Number.isSafeInteger(number) || number <= 0) continue;
     const head = String(pull.head?.sha ?? '');
     const at = `#${number} at ${short(head) || '?'}`;
-    // The queue's own draft pull requests are its business (bot author required).
-    if (
-      queueEngine?.isDraft({
-        branch: pull.head?.ref,
-        author: pull.user?.login,
-        title: pull.title,
-      })
-    )
-      continue;
+    // Handle release before any queue, CI, cache or repair shortcut.
+    // A push changes admission evidence but never resets the turn clock.
+    const candidate = turns && state.turns?.candidates[number];
+    const tracking = candidate?.until || candidate?.conflict;
+    let checkedVerdicts: ReturnType<typeof readVerdicts> | undefined;
+    if (tracking && turns) {
+      if (endsTurn(pull) || queueDraft(pull)) {
+        turns.forget(number);
+      } else {
+        try {
+          checkedVerdicts = readVerdicts(number);
+          if (
+            [...checkedVerdicts.values()].some((v) =>
+              /^(CHANGES|WITHDRAWN)\b/i.test(v.word),
+            )
+          )
+            turns.forget(number);
+        } catch (error) {
+          if (!(error instanceof Unreadable)) throw error;
+          turns.unavailable();
+          failTell(number, `${at}: could not check the turn, will retry`);
+          continue;
+        }
+      }
+    }
+    if (queueDraft(pull)) continue;
     // The setup step's test is the queue's to land, never admitted or taken out.
     const test = setupTest(pull);
     if (typeof test === 'string') {
+      if (tracking) turns?.unavailable();
       failTell(number, `${at}: not judged, could not read ${test}`);
       continue;
     }
@@ -2888,6 +2973,7 @@ export function factoryMerge(deps: MergeDeps): {
     ) {
       try {
         const latest = api<Pull>(`pulls/${number}`);
+        if (latest.number === number && endsTurn(latest)) turns?.forget(number);
         if (
           latest.number !== number ||
           pullProblem(project, latest, undefined, forks) ||
@@ -2916,12 +3002,16 @@ export function factoryMerge(deps: MergeDeps): {
         pull.updated_at = latest.updated_at;
       } catch (error) {
         if (!(error instanceof Unreadable)) throw error;
+        if (turns && state.turns?.candidates[number]) turns.unavailable();
         failTell(number, `${at}: not merged, could not read ${error.message}`);
         continue;
       }
     }
     if (!inQueue) {
-      if (judged >= PULLS_PER_PASS) {
+      if (
+        judged >= PULLS_PER_PASS &&
+        !(turns && state.turns?.candidates[number]?.until)
+      ) {
         said[number] = state.said[number] ?? '';
         continue;
       }
@@ -2974,16 +3064,7 @@ export function factoryMerge(deps: MergeDeps): {
         }
         return { checks, awaitingCi };
       };
-      const pages = api<{ user?: { login?: string }; body?: string }[][]>(
-        `issues/${number}/comments?per_page=100`,
-        true,
-      );
-      if (!Array.isArray(pages)) throw new Unreadable('comments: not a list');
-      const comments = pages.flat().map((comment) => ({
-        login: comment.user?.login,
-        body: String(comment.body ?? ''),
-      }));
-      const found = verdicts(project, number, comments);
+      const found = checkedVerdicts ?? readVerdicts(number);
       // The reviewers every change needs, before any other request.
       const verdict = project.reviewers
         .filter((reviewer) => !reviewer.needed)
@@ -3016,6 +3097,7 @@ export function factoryMerge(deps: MergeDeps): {
       delete pending[number];
       const change = compare(head);
       if (!change) {
+        if (tracking) turns?.unavailable();
         const reason = `GitHub would not compare it with ${project.base}`;
         if (inQueue) unadmit(pull, number, head, at, reason);
         else tell(number, `${at}: not merged, ${reason}`);
@@ -3140,6 +3222,13 @@ export function factoryMerge(deps: MergeDeps): {
             ),
         },
       );
+      if (turns && !fork && !refused.length) {
+        const approvals = approvedBy.map(
+          ({ reviewer }) =>
+            Date.parse(found.get(reviewer)?.postedAt ?? '') || now.getTime(),
+        );
+        turns.approve(number, head, Math.max(...approvals, 0) || now.getTime());
+      }
       const carry = (atHead: string) =>
         approvedBy.flatMap(({ reviewer, head }) =>
           head === atHead ? [] : [`${reviewer} carried from ${short(head)}`],
@@ -3328,9 +3417,10 @@ export function factoryMerge(deps: MergeDeps): {
       }
       // The list may be a minute old: the pull request is read once more.
       let reread = api<Pull>(`pulls/${number}`);
+      const ineligible = pullProblem(project, reread, undefined, forks);
+      if (tracking && endsTurn(reread)) turns?.forget(number);
       const again =
-        pullProblem(project, reread, undefined, forks) ??
-        (reread.head?.sha !== head ? 'its head moved' : null);
+        ineligible ?? (reread.head?.sha !== head ? 'its head moved' : null);
       if (again) {
         delete refusals[number];
         tell(number, `${at}: not merged, ${again}`);
@@ -3340,12 +3430,27 @@ export function factoryMerge(deps: MergeDeps): {
         tell(number, `${at}: not merged, owner marker repair deferred`);
         continue;
       }
+      // An existing queue admission has already continued above.
+      if (waitForTurn(reread, at)) continue;
+      // A direct merge would move the base before deferred updates can
+      // confirm a second conflict. Give that proof one pass on this base.
+      if (!queueOn && turns && merged === null) {
+        const first = turns.pendingConflict(
+          number,
+          updateCandidates.map((c) => c.number),
+        );
+        if (first) {
+          tell(number, `${at}: checking #${first} for a second conflict first`);
+          continue;
+        }
+      }
       if (queueOn) {
         if (reread.mergeable === false) {
           tell(
             number,
             `${at}: not queued, merging ${project.base} would conflict`,
           );
+          turns?.conflict(number, head);
           refuse(reread, head, 'conflict', { branchUpdate: true });
           continue;
         }
@@ -3497,6 +3602,7 @@ export function factoryMerge(deps: MergeDeps): {
       if (landingRules) settle(String(number), followups[number]!, true);
     } catch (error) {
       if (!(error instanceof Unreadable)) throw error;
+      if (tracking) turns?.unavailable();
       failTell(number, `${at}: not merged, could not read ${error.message}`);
     }
   }
@@ -3543,6 +3649,7 @@ export function factoryMerge(deps: MergeDeps): {
     for (const candidate of updateCandidates) {
       const { pull, number, head, at, base, branch, change, reviewed, carry } =
         candidate;
+      if (waitForTurn(pull, at)) continue;
       const active = inFlightNumbers();
       if (active.length >= maxInFlight) {
         if (maxInFlight === 0) {
@@ -3624,6 +3731,7 @@ export function factoryMerge(deps: MergeDeps): {
             update.kind === 'push'
           ) {
             if (readCurrent()) {
+              if (update.kind === 'conflict') turns?.conflict(number, head);
               const files = update.overlappingFiles ?? [];
               const overlap = files.length
                 ? `Overlapping files include ${files.join(', ')}.`
@@ -3642,6 +3750,7 @@ export function factoryMerge(deps: MergeDeps): {
         }
       } catch (error) {
         if (!(error instanceof Unreadable)) throw error;
+        if (turns && state.turns?.candidates[number]) turns.unavailable();
         failTell(number, `${at}: not merged, could not read ${error.message}`);
       }
     }
@@ -3764,6 +3873,7 @@ export function factoryMerge(deps: MergeDeps): {
     if (!(number in said)) delete state.reviews[number];
   for (const number of Object.keys(state.told))
     if (!(number in said)) delete state.told[number];
+  if (merged !== null) turns?.forget(merged);
   state.said = said;
   state.repo ??= repo;
   if (merged !== null) delete state.unowned[merged];

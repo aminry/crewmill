@@ -69,6 +69,8 @@ export interface Project {
   forks?: boolean;
   /** A label that keeps a pull request from being merged. */
   holdLabel: string;
+  /** Minutes reserved after a second conflict. Omit to disable. */
+  turnMinutes?: number;
   /** Maximum branch updates kept in flight at once (default 2). */
   branchUpdatesInFlight?: number;
   /** Optional cap on available CI slots for concurrent branch updates. */
@@ -620,6 +622,7 @@ export interface ProjectFile {
     mergeMethod: Project['mergeMethod'];
     holdLabel: string;
     forks?: boolean;
+    turnMinutes?: number;
     branchUpdatesInFlight?: number;
     ciSlots?: number;
     /** @deprecated Use `landing.queue`. */
