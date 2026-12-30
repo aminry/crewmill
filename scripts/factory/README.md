@@ -514,10 +514,10 @@ Its row then records `ended: agent-lost`: it settles from the verdict comment th
 A runtime that does not answer, or comments that cannot be read, leave the review active, and the next pass tries again.
 An idle, closed or errored one may only be between turns, so its review fails once every pass that saw it for 10 minutes found it that way, and no sooner than 15 minutes from its start.
 If Paseo reports a provider process exit with code 143 or 137 in an error session, the next dispatch pass checks the active assignment, workspace and open head and resumes the same session immediately.
-After two resumes of that turn, another exit queues the same request in a fresh workspace and recycle tells the lead once.
-A delivery that fails or leaves the same exit visible follows the usual quiet interval.
-A second session that exhausts its two resumes ends the review and notifies the requester.
-The same gate on the same pull request and head can receive one automatic replacement across all requests.
+The review log records the exit code and each of the two permitted resumes for a turn.
+Another signal exit on that turn records the reason for giving up and follows the failed review path immediately.
+The requester can then ask for the same head in a fresh session.
+A delivery that fails or leaves the same error visible follows the usual quiet interval.
 A posted verdict ends recovery.
 A review whose session cannot be reconciled is named in the log at most once an hour.
 Queued requests start in order in free slots on a dispatch pass.
@@ -2715,12 +2715,8 @@ When Paseo lists every team session as closed, the unarchived lead named by the 
 That pass leaves archives and replacements for a live listing, but can wake a pull request owner for new activity and start a builder in a free seat.
 After a runtime restart, recycle uses the same ownership, workspace and review-head checks as doctor to resume interrupted assignments in place.
 Recycle also checks for the provider exits above on a mixed listing, with the same ownership and workspace checks for builders and the lead.
-It records delivery attempts in `provider-exits.json` and groups losses in the same UTC minute into one incident naming the affected sessions.
-The lead's own exhausted resumes go to the recycle log and appear in `crewmill status` for a day.
-Recycle stores at most 64 pending provider notices in the existing lead-notes book, grouped by minute for incidents and by session for exhausted assignments.
-It retries after an unavailable, stopped or errored lead returns to running or idle.
-It logs and removes a pending notice after delivery, after 24 hours, or when the affected session recovers, its task closes or a verdict settles the review.
-At capacity the oldest provider notice leaves the book with a log entry.
+Recycle records attempts in `provider-exits.json` before sending and logs the signal exit code for each attempt.
+A third loss of the same turn gets one log entry and the ordinary agent-error incident still applies.
 The lead needs an unanswered message, and builders waiting on dependencies stay asleep.
 Resumes count against the tick's start limit and share the once-per-start record below, including when a later pass sees the first batch awake.
 

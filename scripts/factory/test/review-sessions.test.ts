@@ -1,4 +1,3 @@
-import { reportExits, reviewExitOpen } from '../provider-exit.ts';
 import { HANDOVER_DIR } from '../seat-state.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -1721,20 +1720,13 @@ test('a post the runner refuses for naming a project says to reword, and the sam
   expect(f.comments).toHaveLength(1);
 });
 
-test.each([
-  'retry',
-  'verdict',
-  'undelivered',
-  'stuck',
-  'corrupt',
-  'late verdict',
-])(
+test.each(['retry', 'verdict', 'undelivered', 'stuck', 'corrupt'])(
   'a SIGTERM resumes the same review and respects the %s outcome',
   (outcome) => {
     const f = fixture();
     expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
     f.tick();
-    let agent = f.agents[0]!;
+    const agent = f.agents[0]!;
     const home = join(f.paths.root, 'paseo');
     const dir = join(home, 'agents', 'project');
     mkdirSync(dir, { recursive: true });
@@ -1868,67 +1860,55 @@ test.each([
     fail(error);
     expect(f.sends.map((one) => one[1])).toEqual([agent.id, agent.id]);
     f.advance(1);
-    fail(error);
+    const lost: string[] = [];
+    const job = () =>
+      f.jobPass({
+        runtime,
+        lost: (row) => {
+          lost.push(row.id);
+          tellLost(f, row);
+        },
+      });
+    // The provider dies a third time during the same assignment.
+    const active = readReviews(f.paths)[0]!;
+    const errorFile = join(dir, agent.id + '.json');
+    writeFileSync(
+      errorFile,
+      JSON.stringify({
+        lastError: error,
+        attentionTimestamp: f.now().toISOString(),
+      }),
+    );
+    job();
+    job();
+    expect(lost).toEqual([active.id]);
+    expect(f.sends.filter((one) => one[1] === agent.id)).toHaveLength(2);
+    expect(f.sends.filter((one) => one[1] !== agent.id)).toHaveLength(1);
+    expect(f.sends.at(-1)?.join(' ')).toContain('ended without a verdict');
+    expect(f.launches).toHaveLength(1);
+    expect(readReviews(f.paths).map((one) => one.status)).toEqual(['failed']);
+    expect(f.archived).toContain(agent.id);
+    expect(
+      f.warnings.filter(
+        (line) =>
+          line.includes('Gave up after two resumes') &&
+          line.includes('provider process exited with code 143'),
+      ),
+    ).toHaveLength(1);
+    expect(
+      f.warnings.filter((line) =>
+        line.includes('ended without a verdict; request it again'),
+      ),
+    ).toHaveLength(1);
+    // The normal request path owns the next launch, using the same head.
+    expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
     pass();
-    expect(f.sends).toHaveLength(2);
     expect(f.launches).toHaveLength(2);
     expect(readReviews(f.paths).map((one) => one.status)).toEqual([
       'failed',
       'active',
     ]);
     expect(readReviews(f.paths)[1]?.agent).not.toBe(agent.id);
-    const lead = 'a0000000-0000-4000-8000-111111111111';
-    const notices: string[] = [];
-    let reachable = outcome !== 'late verdict';
-    const dropped: string[] = [];
-    const report = () =>
-      reportExits(
-        f.paths,
-        {
-          ...runtime,
-          send: (id, line) => {
-            expect(
-              existsSync(join(f.paths.root, 'provider-exits.json.lock')),
-            ).toBe(false);
-            expect(id).toBe(lead);
-            notices.push(line);
-            return { delivered: true };
-          },
-        },
-        lead,
-        f.now(),
-        (line) => dropped.push(line),
-        () => reachable,
-        (id, row) => reviewExitOpen(readReviews(f.paths), id, row.assignment),
-      );
-    report();
-    if (outcome === 'late verdict') {
-      expect(notices).toEqual([]);
-      const next = readReviews(f.paths)[1]!.agent!;
-      expect(f.verdict(next, FACTORY.repo, 42, 'g6')).toBe(0);
-      reachable = true;
-      report();
-      expect(notices).toEqual([]);
-      expect(dropped.join(' ')).toContain('Dropped provider notice');
-      return;
-    }
-    report();
-    expect(
-      notices.filter((line) => line.includes('after two resumes')),
-    ).toHaveLength(1);
-    agent = f.agents.find((one) => one.id === readReviews(f.paths)[1]?.agent)!;
-    for (let i = 0; i < 3; i++) {
-      f.advance(1);
-      fail(error);
-    }
-    pass();
-    expect(f.sends.filter((one) => one[1] === agent.id)).toHaveLength(2);
-    expect(f.launches).toHaveLength(2);
-    expect(readReviews(f.paths).map((one) => one.status)).toEqual([
-      'failed',
-      'failed',
-    ]);
-    expect(f.archived).toContain(agent.id);
   },
 );
 

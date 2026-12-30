@@ -1,4 +1,3 @@
-import { leadExitStatus } from './provider-exit.ts';
 import { cloudStatus } from './cloud-ledger.ts';
 import { builderWaitLine } from './contract-priority.ts';
 import { signalWarnings } from './main-health-state.ts';
@@ -162,7 +161,6 @@ export function reportStatus(
   });
   if (issue) lines.push(issue);
   return lines.concat(
-    leadExitStatus(paths, now),
     waitingLines(paths.root, now),
     cloudStatus(sharedRoot(paths), now),
     retiredReviewLines(

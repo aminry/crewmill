@@ -1,5 +1,4 @@
 import { sessionDiagnosis } from './doctor-sessions.ts';
-import { randomUUID } from 'node:crypto';
 import { providerExit, recoverExit } from './provider-exit.ts';
 import {
   PRODUCT_DIR,
@@ -83,7 +82,6 @@ import {
   REVIEW_LABEL,
   REVIEW_LOCK_WAIT,
   REVIEW_VERDICT_GRACE,
-  readAllReviews,
   reviewRequestMarkers,
   reviewTarget,
   reviewsEnabled,
@@ -940,7 +938,6 @@ function resumeReviewer(
     exit,
     plan.prompt,
     (line) => deps.out('REVIEW: ' + reviewTarget(review) + ' ' + line),
-    review.id,
     () =>
       withReviews(
         deps.paths,
@@ -959,64 +956,7 @@ function resumeReviewer(
   // A receipt only proves we claimed delivery. If the same error stays
   // visible, let normal settlement free the slot even after a job crash.
   if (outcome === 'resumed' || outcome === 'changed') return 'keep';
-  if (outcome !== 'exhausted') return;
-  const replaced = (row: ReviewRequest) =>
-    row.providerReplacement &&
-    row.repo === review.repo &&
-    row.number === review.number &&
-    row.head === review.head &&
-    row.reviewer === review.reviewer;
-  const spent =
-    review.providerReplacement ||
-    readAllReviews(deps.paths, {
-      pulls: { repo: review.repo, from: review.number },
-    }).some(replaced);
-  // Archive the old session under its own row. A new request retains
-  // the same grant and scope without spending a second review round.
-  return withReviews(
-    deps.paths,
-    (queue, save) => {
-      const current = queue.find((one) => one.id === review.id);
-      if (!current || !stillActive(current)) return 'keep';
-      const now = deps.now().toISOString();
-      current.status = 'failed';
-      current.finishedAt = now;
-      if (spent || queue.some(replaced)) {
-        save();
-        Object.assign(review, current);
-        deps.out(
-          `REVIEW: ${reviewTarget(review)} ${review.reviewer} exhausted its replacement session after two resumes`,
-        );
-        return 'spent';
-      }
-      queue.push({
-        providerReplacement: true,
-
-        repo: current.repo,
-        number: current.number,
-        head: current.head,
-        reviewer: current.reviewer,
-        proofPlan: current.proofPlan,
-        proofRevision: current.proofRevision,
-        rereviewReason: current.rereviewReason,
-        extraRound: current.extraRound,
-        grant: current.grant,
-        tier: current.tier,
-        scope: current.scope,
-        id: randomUUID(),
-        requestedAt: now,
-        status: 'queued',
-        attempts: 0,
-      });
-      save();
-      Object.assign(review, current);
-      deps.out(
-        `REVIEW: requested ${review.reviewer} ${reviewTarget(review)} in a fresh session after two provider process resumes`,
-      );
-      return 'replaced';
-    },
-    queueLock,
-  );
+  if (outcome === 'exhausted') return 'exhausted';
 }
 
 /** Whether a runtime write was made; a refused one is tried again on the next pass. */
@@ -1280,6 +1220,7 @@ export function tickReviews(deps: Deps) {
                   ? unlistedSession(runtime, review.agent)
                   : undefined;
               const missing = unlisted === 'missing';
+              let exhausted = false;
               if (
                 review.status === 'active' &&
                 agent?.status === 'error' &&
@@ -1295,12 +1236,7 @@ export function tickReviews(deps: Deps) {
                   queueLock,
                 );
                 if (result === 'keep') return;
-                if (result === 'spent') retire = true;
-                if (result === 'replaced') {
-                  // The replacement owns the request. Skip the usual lost-review notice.
-                  wasFailed.add(review.id);
-                  retire = true;
-                }
+                exhausted = result === 'exhausted';
               }
               const settled =
                 agent?.status === 'idle' ||
@@ -1336,8 +1272,9 @@ export function tickReviews(deps: Deps) {
               const ended =
                 review.status === 'active' &&
                 settled &&
-                past(review.startedAt, TURN_GRACE) &&
-                past(review.settledAt, SETTLED_FOR);
+                (exhausted ||
+                  (past(review.startedAt, TURN_GRACE) &&
+                    past(review.settledAt, SETTLED_FOR)));
               // A verdict the public-text guard refused (it named a project)
               // gets one request to reword it before the review counts as lost.
               // The row is claimed before the message goes, so a pass that

@@ -1,5 +1,3 @@
-import { readBook } from '../lead-notes.ts';
-import { leadExitStatus } from '../provider-exit.ts';
 import { defaultContextDirs } from '../context.ts';
 import {
   SEATS,
@@ -6127,8 +6125,22 @@ describe('the capacity router (issue 3403)', () => {
           daemonStatus,
           ...options,
         });
-      test('a lost builder and desk resume with live peers and share one incident', async () => {
-        const t = claimant({ status: 'error' });
+      test('a lost builder and desk resume with live peers and keep ordinary agent-error handling at the cap', async () => {
+        const t = claimant({
+          status: 'error',
+          events: [
+            ...openIssueClaim,
+            ...[
+              { role: 'backend-a', id: OLD },
+              { role: 'lead', id: LEAD },
+            ].map(({ role, id }) => ({
+              subject: 'agent:' + role,
+              state: 'idle',
+              by: 'collector:paseo',
+              fields: { agent: id, status: 'error' },
+            })),
+          ],
+        });
         const home = join(t.paths.root, 'paseo');
         const dir = join(home, 'agents', 'project');
         mkdirSync(dir, { recursive: true });
@@ -6157,9 +6169,6 @@ describe('the capacity router (issue 3403)', () => {
               }),
             );
           const sent: string[] = [];
-          const incidents: string[] = [];
-          const desk = agents.find((one) => one.id === LEAD)!;
-          const notices: string[] = [];
           let task = 'task';
           let pending = false;
           let moved = true;
@@ -6178,11 +6187,6 @@ describe('the capacity router (issue 3403)', () => {
                       ? 'assistant_message'
                       : 'user_message',
                 },
-                ...notices.map((text, index) => ({
-                  id: 'notice-' + index,
-                  text,
-                  type: 'user_message' as const,
-                })),
               ],
             }),
             inspect: (id) => ({
@@ -6207,11 +6211,6 @@ describe('the capacity router (issue 3403)', () => {
               sent.push(id);
               return { delivered: true };
             },
-            send: (id, text) => {
-              expect(id).toBe(LEAD);
-              incidents.push(text);
-              return { delivered: true };
-            },
           };
           recycle(t.deps, t.state);
           expect(sent).toEqual([]);
@@ -6219,42 +6218,11 @@ describe('the capacity router (issue 3403)', () => {
           pending = true;
           recycle(t.deps, current(t.paths));
           expect(sent, t.out.join('\n')).toEqual([OLD, LEAD]);
-          expect(incidents).toEqual([]);
           t.deps.now = clock;
           const tick = () => recycle(t.deps, current(t.paths));
-          const waiting = () =>
-            Object.keys(readBook(t.paths).pending).filter(
-              (key) => key.startsWith('incident:') || key.startsWith('exit:'),
-            );
-          // The same minute closes while the lead still has a provider error.
           tick();
           tick();
-          expect(incidents).toEqual([]);
-          expect(waiting()).toHaveLength(1);
-          desk.status = 'closed';
-          tick();
-          expect(incidents).toEqual([]);
-          expect(waiting()).toHaveLength(1);
-          // Even an idle desk can have a recorded operator stop.
-          desk.status = 'idle';
-          const leadFile = join(dir, LEAD + '.json');
-          writeFileSync(leadFile, JSON.stringify({ stopReason: 'operator' }));
-          tick();
-          expect(incidents).toHaveLength(0);
-          expect(waiting()).toHaveLength(1);
-          writeFileSync(leadFile, JSON.stringify({ stoppedByUser: true }));
-          tick();
-          expect(incidents).toHaveLength(0);
-          expect(waiting()).toHaveLength(1);
-          writeFileSync(leadFile, '{}');
-          desk.status = 'running';
-          tick();
-          tick();
-          expect(waiting()).toEqual([]);
           expect(sent).toHaveLength(2);
-          expect(incidents).toHaveLength(1);
-          expect(incidents[0]).toContain(OLD.slice(0, 8));
-          expect(incidents[0]).toContain(LEAD.slice(0, 8));
           const loseBuilder = (seconds: number) => {
             const at = new Date(
               Date.parse(updatedAt) + seconds * 1000,
@@ -6268,29 +6236,18 @@ describe('the capacity router (issue 3403)', () => {
             );
             recycle(t.deps, current(t.paths));
           };
-          desk.status = 'error';
           loseBuilder(1);
           loseBuilder(2);
           loseBuilder(2);
-          expect(incidents).toHaveLength(1);
-          expect(waiting()).toHaveLength(1);
-          desk.status = 'idle';
-          tick();
-          tick();
-          expect(waiting()).toEqual([]);
           expect(sent).toEqual([OLD, LEAD, OLD]);
-          expect(
-            incidents.filter((line) => line.includes('after two resumes')),
-          ).toHaveLength(1);
           loseBuilder(3);
           expect(
-            incidents.filter((line) => line.includes('after two resumes')),
+            t.out.filter(
+              (line) =>
+                line.includes(OLD.slice(0, 8)) &&
+                line.includes('Gave up after two resumes'),
+            ),
           ).toHaveLength(1);
-          task = 'new assignment';
-          loseBuilder(4);
-          expect(sent).toEqual([OLD, LEAD, OLD, OLD]);
-
-          desk.status = 'error';
           for (const second of [5, 6, 7, 8]) {
             writeFileSync(
               join(dir, LEAD + '.json'),
@@ -6301,59 +6258,54 @@ describe('the capacity router (issue 3403)', () => {
                 ).toISOString(),
               }),
             );
-            notices.push(
-              'INCIDENT: provider processes exited in the same minute for lead, builder ' +
-                second,
-            );
-            notices.push(
-              'ACTION: g6 (12345678) lost its provider process again after two resumes. Check the provider and open assignment.',
-            );
-            recycle(t.deps, current(t.paths));
+            tick();
           }
           expect(sent.filter((id) => id === LEAD)).toHaveLength(2);
-          expect(
-            incidents
-              .slice(1)
-              .filter((line) => line.includes(LEAD.slice(0, 8))),
-          ).toEqual([]);
-          expect(
-            t.out.filter(
+          for (const [id, role] of [
+            [OLD, 'backend-a'],
+            [LEAD, 'lead'],
+          ] as const) {
+            const lines = t.out.filter(
               (line) =>
-                line.includes(LEAD.slice(0, 8)) &&
-                line.includes('after two resumes'),
-            ),
-          ).toHaveLength(1);
-          expect(leadExitStatus(t.paths, clock()).join(' ')).toContain(
-            LEAD.slice(0, 8),
+                line.includes(id.slice(0, 8)) &&
+                line.includes('provider process exited with code'),
+            );
+            expect(
+              lines.filter((line) => line.startsWith('resumed')),
+            ).toHaveLength(2);
+            expect(
+              lines.filter((line) =>
+                line.includes('Gave up after two resumes'),
+              ),
+            ).toHaveLength(1);
+            expect(
+              watchLines(current(t.paths), clock()).some((line) =>
+                line.startsWith('ACTION agent-error agent:' + role + ' error '),
+              ),
+            ).toBe(true);
+          }
+          const failures = watchLines(current(t.paths), clock()).filter(
+            (line) => line.startsWith('ACTION agent-error '),
           );
-          const before = incidents.length;
+          const start = t.calls.length;
+          notifyRoutes(failures, {
+            run: t.deps.run,
+            now: clock(),
+            stateFile: join(t.paths.root, 'watch-notified.json'),
+            jobFile: join(t.paths.root, 'watch-job.json'),
+            roster: { lead: LEAD, backendA: OLD } as Parameters<
+              typeof notifyRoutes
+            >[1]['roster'],
+            out: t.deps.out,
+          });
+          const delivered = t.calls
+            .slice(start)
+            .filter((one) => one[1] === 'send' && one[2] === LEAD);
+          expect(delivered).toHaveLength(1);
+          expect(delivered[0]?.join(' ')).toContain('INCIDENT');
+          task = 'new assignment';
           loseBuilder(9);
-          loseBuilder(10);
-          expect(waiting()).toHaveLength(1);
-          agents.find((one) => one.id === OLD)!.status = 'running';
-          desk.status = 'idle';
-          tick();
-          expect(waiting()).toEqual([]);
-          expect(incidents).toHaveLength(before);
-          expect(t.out.join(' ')).toContain('Dropped provider notice');
-          // A fresh failure on the next assignment waits while the desk is
-          // unavailable, then the issue closes before the next live pass.
-          desk.status = 'error';
-          agents.find((one) => one.id === OLD)!.status = 'error';
-          task = 'last assignment';
-          loseBuilder(11);
-          loseBuilder(12);
-          loseBuilder(13);
-          expect(waiting()).toHaveLength(1);
-          const closed = current(t.paths);
-          closed.subjects[openIssueClaim[0]!.subject]!.state = 'closed';
-          desk.status = 'running';
-          recycle(t.deps, closed);
-          expect(waiting()).toHaveLength(0);
-          expect(incidents).toHaveLength(before);
-          expect(
-            t.out.filter((line) => line.includes('Dropped provider notice')),
-          ).toHaveLength(2);
+          expect(sent).toEqual([OLD, LEAD, OLD, LEAD, OLD]);
         } finally {
           vi.unstubAllEnvs();
         }

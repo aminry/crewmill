@@ -149,8 +149,6 @@ export interface ReviewTarget {
 }
 
 export interface ReviewRequest extends ReviewTarget {
-  /** The one automatic replacement for provider exits on this pull, head and gate. */
-  providerReplacement?: true;
   id: string;
   requestedAt: string;
   status: 'queued' | 'starting' | 'active' | 'finished' | 'stale' | 'failed';
@@ -377,8 +375,6 @@ export function parseReviewRow(raw: unknown): ReviewRequest | undefined {
         !/^[0-9a-f]{64}$/.test(row.proofRevision ?? ''))) ||
     (row.rereviewReason !== undefined &&
       !validRereviewReason(row.rereviewReason)) ||
-    (row.providerReplacement !== undefined &&
-      row.providerReplacement !== true) ||
     (row.extraRound !== undefined && row.extraRound !== true) ||
     (row.grant !== undefined &&
       (row.extraRound !== true || !validGrantUse(row.grant))) ||

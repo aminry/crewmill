@@ -1,5 +1,4 @@
-import { canReceiveExitNote, reviewExitOpen } from './provider-exit.ts';
-import { providerExit, recoverExit, reportExits } from './provider-exit.ts';
+import { providerExit, recoverExit } from './provider-exit.ts';
 import { commitEnvironment } from './commit-identity.ts';
 import { sessionSpec as privateSpec } from './session-scratch.ts';
 import {
@@ -8148,7 +8147,6 @@ function listedProviders(
 function resumeInterrupted(
   deps: Deps,
   listed: PaseoAgent[],
-  state: FactoryState,
   roster: Roster,
   inactiveRoles: ReadonlySet<string>,
   reviewRunnerEnabled: boolean,
@@ -8233,7 +8231,6 @@ function resumeInterrupted(
             exit,
             again.prompt,
             deps.out,
-            again.assignment,
           ) === 'resumed'
         )
           resumed++;
@@ -8242,52 +8239,6 @@ function resumeInterrupted(
           'DOUBT: could not confirm provider exit for ' + agent.id.slice(0, 8),
         );
       }
-    }
-    try {
-      // A send can reload a stopped desk. Check the current roster and
-      // seat intent at delivery as well as this tick's original listing.
-      const deskReady = () => {
-        if (
-          inactiveRoles.has(TASK_PROJECT.desk) ||
-          deps.waiting?.has(roster.lead) ||
-          readStoppedRoles(deps.paths.root).has(TASK_PROJECT.desk) ||
-          readRoster(rosterPath(deps.paths.root))?.lead !== roster.lead
-        )
-          return false;
-        const fresh = listSessions(deps);
-        const desk = fresh?.find((one) => one.id === roster.lead);
-        return (
-          !!fresh &&
-          listedLead(fresh, roster.lead) &&
-          !!desk &&
-          canReceiveExitNote(desk)
-        );
-      };
-      let rows: ReturnType<typeof readReviews> | undefined;
-      reportExits(
-        deps.paths,
-        runtime,
-        roster.lead,
-        now,
-        deps.out,
-        deskReady,
-        (id, row) => {
-          const one = listed.find((agent) => agent.id === id);
-          if (one && (one.status !== 'error' || one.archivedAt)) return false;
-          if (row.role === TASK_PROJECT.desk) return id === roster.lead;
-          if (isBuilderRole(row.role)) {
-            if (!one || rosterId(roster, row.role) !== id) return false;
-            const issue = row.assignment?.split(',')[0];
-            return issue
-              ? openClaimOf(state, row.role, id, now) === 'issue:' + issue
-              : closedWork(state, row.role, id, now).includes('pr');
-          }
-          rows ??= readReviews(deps.paths);
-          return reviewExitOpen(rows, id, row.assignment);
-        },
-      );
-    } catch {
-      deps.out('DOUBT: could not report provider exits');
     }
     if (!candidates.some((agent) => agent.status === 'closed')) return resumed;
     const start = runtime.startedAt?.();
@@ -8608,7 +8559,6 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     : resumeInterrupted(
         deps,
         found.listed,
-        state,
         roster,
         inactiveRoles,
         reviewRunnerEnabled,
