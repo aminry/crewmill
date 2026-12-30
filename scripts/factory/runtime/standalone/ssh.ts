@@ -525,6 +525,8 @@ export function sshHost(
           child(entry.path, 'scratch') &&
           typeof entry.newest === 'number' &&
           Number.isFinite(entry.newest) &&
+          (entry.needsCompletion === undefined ||
+            entry.needsCompletion === true) &&
           (entry.notes === undefined || entry.notes === true) &&
           (entry.clones === undefined || validClones(entry.clones)) &&
           (entry.reserved === undefined ||
@@ -537,6 +539,7 @@ export function sshHost(
           scratch.push({
             path: entry.path as string,
             newest: entry.newest,
+            ...(entry.needsCompletion ? { needsCompletion: true } : {}),
             ...(entry.notes ? { notes: true } : {}),
             ...(entry.clones
               ? {

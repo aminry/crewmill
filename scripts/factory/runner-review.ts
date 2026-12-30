@@ -51,12 +51,17 @@ export function validClones(value: unknown): value is ReviewClone[] {
   );
 }
 
+export interface ReviewReading {
+  clones: ReviewClone[];
+  needsCompletion?: true;
+}
+
 // Git discovers only our private metadata directory. Treat origin as data,
 // never load includes, filters, hooks or filesystem monitors from the guest.
 export function inspectReview(
   home: string,
   directory: string,
-  clones: ReviewClone[],
+  reading: ReviewReading | 'dependencies',
   until: number,
 ) {
   const source = join(directory, '.git');
@@ -89,7 +94,7 @@ export function inspectReview(
         },
       );
       if (
-        result.code ||
+        (result.code && !(args[0] === 'check-ignore' && result.code === 1)) ||
         result.signal ||
         result.stderr ||
         result.stdout.includes('\uFFFD')
@@ -129,6 +134,19 @@ export function inspectReview(
     )
       return 'unreadable object store';
     symlinkSync(join(source, 'objects'), join(temp, 'objects'));
+    if (reading === 'dependencies') {
+      // The index misses staged deletions. A literal pathspec also misses
+      // case variants that resolve to this directory on a folding volume.
+      const tracked = (listing: string) =>
+        listing.split('\0').some((name) => /^node_modules(?:\/|$)/i.test(name));
+      if (
+        tracked(git('ls-files', '-z')) ||
+        tracked(git('ls-tree', '--name-only', '-z', 'HEAD')) ||
+        git('check-ignore', '--no-index', 'node_modules/') !== 'node_modules/\n'
+      )
+        return 'dependencies are tracked or not ignored';
+      return;
+    }
     const repository = githubRepo(
       git(
         'config',
@@ -147,7 +165,7 @@ export function inspectReview(
         .some((line) => line.startsWith('160000 '))
     )
       return 'checkout contains a submodule';
-    const changes = checkoutChanges(git);
+    const changes = checkoutChanges(git, true);
     if (changes) return changes;
     const head = git('rev-parse', '--verify', 'HEAD^{commit}').trim();
     // Tracking refs can be written locally too. Require upstream evidence
@@ -163,7 +181,10 @@ export function inspectReview(
     ]);
     const clone = { identity, repository, head, commits };
     if (!validClones([clone])) return 'invalid or excessive checkout tips';
-    clones.push(clone);
+    // Include ignored files too. A legacy listing must prove a strict clone.
+    if (git('ls-files', '--others', '--directory', '-z'))
+      reading.needsCompletion = true;
+    reading.clones.push(clone);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

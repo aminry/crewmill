@@ -1,5 +1,9 @@
 import { REVIEW_FOLDER } from './runtime/runtime.ts';
-import { inspectReview, type ReviewClone } from './runner-review.ts';
+import {
+  inspectReview,
+  type ReviewClone,
+  type ReviewReading,
+} from './runner-review.ts';
 import { reservedSession, markedSession } from './scratch-root.ts';
 import {
   containerPolicy,
@@ -20,7 +24,7 @@ import {
   rmSync,
   realpathSync,
 } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { realRunner, type Runner } from './runner.ts';
 import { names, walk, reviewDownloads } from './scratch-tree.ts';
 import {
@@ -38,6 +42,7 @@ export interface FolderReading {
   disposableDownloads?: true;
   reserved?: boolean;
   notes?: boolean;
+  needsCompletion?: true;
   clones?: ReviewClone[];
 }
 export type Removal =
@@ -329,14 +334,15 @@ export function inspectFolders(
     if (names(ps.stdout, basename(path)))
       return hold('a running command names it');
     const review = REVIEW_FOLDER.test(basename(path));
-    const clones: ReviewClone[] = [];
+    const reading: ReviewReading = { clones: [] };
+    const { clones } = reading;
     if (Date.now() >= until) return hold('scratch listing time exhausted');
     const tree = walk(
       { lstat: lstatSync },
       scratch,
       path,
       Infinity,
-      review ? (dir) => inspectReview(home, dir, clones, until) : undefined,
+      review ? (dir) => inspectReview(home, dir, reading, until) : undefined,
       review,
       until,
       review,
@@ -358,6 +364,9 @@ export function inspectFolders(
     return {
       path,
       newest: tree.newest,
+      ...(tree.needsCompletion || reading.needsCompletion
+        ? { needsCompletion: true as const }
+        : {}),
       ...(clones.length
         ? { clones, ...('loose' in tree ? { notes: true } : {}) }
         : {}),
@@ -409,6 +418,7 @@ export function removeFolder(
       !entry ||
       entry.keep ||
       entry.newest !== item.newest ||
+      entry.needsCompletion !== item.needsCompletion ||
       !!entry.notes !== !!item.notes ||
       JSON.stringify(entry.clones) !== JSON.stringify(item.clones) ||
       !!entry.reserved !== !!item.reserved
@@ -573,6 +583,43 @@ export function removeFolder(
   return { removed: true };
 }
 
+// Discover parents independently of download validation. A broken sibling
+// cannot authorize or veto removal of a different checkout's dependencies.
+function* reviewPackages(top: string, device: number, until: number) {
+  const stack = [top];
+  while (stack.length && Date.now() < until) {
+    const parent = stack.pop()!;
+    try {
+      const dir = lstatSync(parent);
+      if (
+        !dir.isDirectory() ||
+        dir.uid !== process.getuid?.() ||
+        dir.dev !== device
+      )
+        continue;
+      const entries = readdirSync(parent, { withFileTypes: true });
+      if (entries.some((entry) => entry.name.toLowerCase() === '.git')) {
+        yield { child: join(parent, 'node_modules'), checkout: true };
+        continue;
+      }
+      if (parent === top)
+        for (const name of reviewDownloads)
+          yield { child: join(parent, name), checkout: false };
+      for (const entry of entries) {
+        if (Date.now() >= until) return;
+        if (
+          entry.isDirectory() &&
+          !reviewDownloads.includes(entry.name.toLowerCase())
+        )
+          stack.push(join(parent, entry.name));
+      }
+    } catch {
+      // A missing or unreadable directory supplies no candidate.
+      continue;
+    }
+  }
+}
+
 // Only direct, reproducible directories in an idle review. A failed inspection
 // never licenses dropping a checkout, even one hidden inside a download.
 export function pruneReviewDownloads(
@@ -586,7 +633,7 @@ export function pruneReviewDownloads(
 ) {
   if (
     !REVIEW_FOLDER.test(basename(path)) ||
-    dirname(path) !== scratch ||
+    dirname(path) !== resolve(scratch) ||
     inUse(home, active, path)
   )
     return;
@@ -609,10 +656,25 @@ export function pruneReviewDownloads(
   }
   if (!idle() || !allowed()) return;
   const until = Date.now() + 8000;
-  // A tracked dependency directory is reviewer work.
-  if (lstatSync(join(path, '.git'), { throwIfNoEntry: false })) return;
-  for (const name of reviewDownloads) {
-    const child = join(path, name);
+  for (const { child, checkout } of reviewPackages(path, dir.dev, until)) {
+    if (Date.now() >= until) return;
+    const parent = dirname(child);
+    const safeParent = () => {
+      try {
+        if (
+          realpathSync(parent) !==
+            join(realpathSync(scratch), relative(scratch, parent)) ||
+          !readdirSync(parent).includes(basename(child))
+        )
+          return false;
+        return checkout
+          ? !inspectReview(home, parent, 'dependencies', until)
+          : !lstatSync(join(parent, '.git'), { throwIfNoEntry: false });
+      } catch {
+        return false;
+      }
+    };
+    if (!safeParent()) continue;
     const stat = lstatSync(child, { throwIfNoEntry: false });
     if (!stat?.isDirectory() || stat.uid !== dir.uid) continue;
     const inspect = () =>
@@ -625,7 +687,7 @@ export function pruneReviewDownloads(
         false,
         until,
         false,
-        'downloads',
+        checkout ? 'dependencies' : 'downloads',
       );
     const tree = inspect();
     if (Date.now() >= until) return;
@@ -651,7 +713,7 @@ export function pruneReviewDownloads(
       Date.now() >= until ||
       !same(path, dir) ||
       !same(child, stat) ||
-      lstatSync(join(path, '.git'), { throwIfNoEntry: false })
+      !safeParent()
     )
       continue;
     rmSync(child, { recursive: true });

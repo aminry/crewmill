@@ -529,10 +529,13 @@ export function sweep(deps: SweepDeps): SweepResult {
 
   if (reviewPass) {
     let history: ReturnType<typeof readReviews> | undefined;
+    let unavailable = 0;
     const ready = (name: string) => {
       history ??= readReviews();
+      const state = history(name, undefined, {});
+      if (state === 'unavailable' && history(name) !== 'live') unavailable++;
       return (
-        history(name, undefined, {}) === 'verified' &&
+        state === 'verified' &&
         !names(evidence.handovers, name) &&
         !evidence.ids.some((id) => name.includes(id)) &&
         !evidence.worktrees.some((path) =>
@@ -583,6 +586,10 @@ export function sweep(deps: SweepDeps): SweepResult {
         ready,
         now,
       );
+      if (unavailable)
+        deps.out(
+          `kept ${unavailable} review folders without a reliable completion record`,
+        );
     } catch {
       deps.out('kept review folders: inspection unavailable');
     }
