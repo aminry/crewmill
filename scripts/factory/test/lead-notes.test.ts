@@ -410,3 +410,53 @@ describe('issuePull', () => {
     ).toBeUndefined();
   });
 });
+
+test('provider notices are capped without evicting issue notes and retries keep failed deliveries', () => {
+  const t = setup([]);
+  const events: string[] = [];
+  const paths = t.paths;
+  queueLeadNote(paths, { issue: '4112', slot: 'backend-a' });
+  for (let i = 0; i < 65; i++) {
+    const id = '10000000-0000-4000-8000-' + String(i).padStart(12, '0');
+    queueLeadNote(
+      paths,
+      { kind: 'provider-exit', at: i, agents: [id] },
+      (line) => events.push(line),
+    );
+  }
+  const saved = readBook(paths).pending;
+  expect(Object.keys(saved)).toHaveLength(65);
+  expect(saved['4112']).toBeDefined();
+  expect(saved['exit:10000000-0000-4000-8000-000000000000']).toBeUndefined();
+  expect(events.join(' ')).toContain('at capacity');
+  retryLeadNotes({ paths, provider: () => false });
+  expect(readBook(paths).pending).toEqual(saved);
+  retryLeadNotes({ paths, provider: () => true });
+  expect(Object.keys(readBook(paths).pending)).toEqual(['4112']);
+});
+
+test('a primitive between valid pending notes is logged and skipped independently', () => {
+  const { paths } = setup([]);
+  const file = join(paths.root, 'lead-notes.json');
+  const good = {
+    '1': { issue: '1', slot: 'backend-a' },
+    '3': { issue: '3', slot: 'backend-b' },
+  };
+  writeFileSync(
+    file,
+    JSON.stringify({ sent: { '4': 99 }, pending: { ...good, '2': 42 } }),
+  );
+  const lines: string[] = [];
+  expect(readBook(paths, (line) => lines.push(line))).toEqual({
+    sent: { '4': 99 },
+    pending: good,
+  });
+  expect(lines).toHaveLength(1);
+  queueLeadNote(paths, { issue: '5', slot: 'backend-a' }, (line) =>
+    lines.push(line),
+  );
+  expect(readBook(paths).pending).toEqual({
+    ...good,
+    '5': { issue: '5', slot: 'backend-a' },
+  });
+});
