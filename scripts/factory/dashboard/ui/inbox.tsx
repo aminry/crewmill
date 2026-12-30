@@ -802,6 +802,7 @@ export function InboxView({
   setup?: boolean;
 }) {
   const localReview = useAnswerDrafts();
+  const activeReview = review ?? localReview;
   const clock = useClock();
   const cards =
     views.inboxAsks ??
@@ -830,7 +831,7 @@ export function InboxView({
         title="Waiting on you"
         aside={needs ? `${needs} open` : ''}
       >
-        {needs || review?.drafts.length ? (
+        {needs || activeReview.drafts.length ? (
           <div class="asks">
             {views.requests?.map((item) => (
               <article class="card ask" id={`ask-${item.slug}`} key={item.id}>
@@ -882,7 +883,7 @@ export function InboxView({
               ))}
             {views.interactive && (
               <AnswerQueue
-                review={review ?? localReview}
+                review={activeReview}
                 cards={cards.filter(
                   (card) =>
                     card.interactive &&

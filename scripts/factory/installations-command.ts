@@ -182,14 +182,17 @@ export function installationsCommand(
         })),
       ].map((row) => ({ ...row, present: deps.exists(row.home) }));
       if (json) deps.out(JSON.stringify(rows, null, 2));
-      else
+      else {
+        const legacy = legacyInstallationIfValid();
         for (const row of rows) {
           const active =
             row.name === (deps.env.FACTORY_INSTALLATION || 'default');
           const folder =
-            row.name === 'default'
-              ? (legacyInstallationIfValid()?.configDir ?? FACTORY_CONFIG)
-              : withName(FACTORY_CONFIG, row.name);
+            row.name !== 'default'
+              ? withName(FACTORY_CONFIG, row.name)
+              : legacy && row.home === join(deps.home, legacy.home)
+                ? legacy.configDir
+                : FACTORY_CONFIG;
           const url = installationDashboardUrl(
             join(deps.home, folder, 'dashboard.json'),
             row.home,
@@ -199,6 +202,7 @@ export function installationsCommand(
             `${row.name.padEnd(12)} ${row.home}  dashboard ${url ?? `http://127.0.0.1:${row.port}/`}  ${row.commands.join(', ')}${row.present ? '' : '  (no home yet)'}`,
           );
         }
+      }
       return 0;
     }
     if (verb === 'register') {

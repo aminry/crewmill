@@ -64,6 +64,7 @@ function assert(cond: unknown, msg: string): asserts cond {
 
 // The first dashboard is standalone even when launched by a registered seat.
 delete process.env.FACTORY_PROJECT_ID;
+delete process.env.FACTORY_INSTALLATION_HOME;
 const scratchRoot = process.env.FACTORY_SCRATCH || sharedScratchRoot();
 mkdirSync(scratchRoot, { recursive: true });
 const scratch = mkdtempSync(join(scratchRoot, 'dash-passkey-e2e-'));

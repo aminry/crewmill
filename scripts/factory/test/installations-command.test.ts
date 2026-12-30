@@ -1,3 +1,5 @@
+import { legacyInstallationIfValid } from '../legacy-installation.ts';
+import { FACTORY_CONFIG } from '../project-bootstrap.ts';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -121,6 +123,33 @@ describe('crewmill installations', () => {
       'demo',
     ]);
     expect(rows[1]).toMatchObject({ port: 8797, present: true });
+  });
+
+  test('the dashboard settings follow the selected home even if the project declares an older one', () => {
+    const home = testTempDir('dashboard-home-');
+    const fx = fake(home);
+    const legacy = legacyInstallationIfValid()!;
+    expect(legacy).toBeDefined();
+    for (const [folder, host] of [
+      [FACTORY_CONFIG, 'current'],
+      [legacy.configDir, 'former'],
+    ] as const) {
+      const config = join(home, folder);
+      mkdirSync(config, { recursive: true });
+      writeFileSync(
+        join(config, 'dashboard.json'),
+        JSON.stringify({
+          tailnet_origin: 'https://' + host + '.example.ts.net',
+        }),
+      );
+    }
+    expect(installationsCommand(['list'], fx.deps)).toBe(0);
+    expect(fx.out[0]).toContain('https://current.example.ts.net/');
+    expect(fx.out[0]).not.toContain('former.example.ts.net');
+    fx.existsAt.add(join(home, legacy.home));
+    expect(installationsCommand(['list'], fx.deps)).toBe(0);
+    expect(fx.out[1]).toContain('https://former.example.ts.net/');
+    expect(fx.out[1]).not.toContain('current.example.ts.net');
   });
 
   test('prefers the older default home when that is the one that exists', () => {
