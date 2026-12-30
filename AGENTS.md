@@ -67,8 +67,7 @@ node scripts/ci/check-private-details.ts HEAD
   End your turn and wait for the factory's message (queued, landed, or why it left the queue or was refused) without repeating status checks of a run or a pull request in a loop or using `gh run watch`.
 - While a pull request is queued, do not push to it or edit its description, since either takes it out of the queue; put later links in an issue comment.
   After a dequeue, push a fix, or for a conflict or a failure filed as flaky merge `main` and push, and the job admits the new head once it is green and approved.
-- The lead holds a pull request with `crewmill-task blocked <number> "<reason>"` and lifts the hold with `crewmill-task unblock <number>`.
-  Only the lead or desk may change the `hold` label.
+- Only the lead or desk may change the `hold` label with `crewmill-task blocked <number> "<reason>"` or `crewmill-task unblock <number>`.
 - If your landing breaks `main` or an installation's jobs, revert it within 15 minutes.
 
 ## Work as a Crewmill seat

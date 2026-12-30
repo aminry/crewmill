@@ -748,33 +748,29 @@ function pullHold(
   if (owned || !present)
     draft.fields = { ...draft.fields, task_hold_label: adding ? label : null };
   drafts.push(draft);
-  const path = `repos/${PRODUCT.repo}/issues/${number}/labels`;
   return {
     drafts,
     beforeWrite: () => {
       if (!authorized())
         return 'the lead or desk session changed during the label read; retry from the current session';
       if (present === adding) return undefined;
-      const result = run(
-        'gh',
-        adding
-          ? ['api', '--method', 'POST', path, '-f', `labels[]=${label}`]
-          : [
-              'api',
-              '--method',
-              'DELETE',
-              `${path}/${encodeURIComponent(label)}`,
-            ],
-        { timeoutMs: HOLD_TIMEOUT_MS },
+      // GitHub uses the same endpoint for pull and issue labels. Keep the
+      // store's label validation and bound its write by the lock budget.
+      const store = taskStore((command, args, options) =>
+        run(command, args, { ...options, timeoutMs: HOLD_TIMEOUT_MS }),
       );
-      // A timeout can lose the response after GitHub applied the label.
-      // Confirm it now so a retry cannot mistake our hold for a manual one.
-      if (
-        result.code === 0 ||
-        readPullHold(run, number, label)?.present === adding
-      )
-        return undefined;
-      return `could not ${adding ? 'add' : 'remove'} the ${label} label on ${draft.subject}; retry the command`;
+      try {
+        store.update(
+          number,
+          adding ? { addLabels: [label] } : { removeLabels: [label] },
+        );
+      } catch {
+        // A timeout can lose the response after GitHub applied the label.
+        // Confirm it now so a retry cannot mistake our hold for a manual one.
+        if (readPullHold(run, number, label)?.present !== adding)
+          return `could not ${adding ? 'add' : 'remove'} the ${label} label on ${draft.subject}; retry the command`;
+      }
+      return undefined;
     },
   };
 }
