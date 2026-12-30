@@ -1,4 +1,4 @@
-import { readBook } from '../lead-notes.ts';
+import { queueLeadNote, readBook } from '../lead-notes.ts';
 import {
   leadExitStatus,
   recoverExit,
@@ -6134,6 +6134,94 @@ describe('the capacity router (issue 3403)', () => {
           daemonStatus,
           ...options,
         });
+      test.each([true, false])(
+        'remote builder alert checks the closed desk before sending (archived %s)',
+        (archived) => {
+          const t = claimant({ status: 'idle' });
+          const base = runtimeFor(t.deps.run, { root: t.paths.root });
+          const delivered: boolean[] = [];
+          const sent: string[] = [];
+          t.deps.runtime = {
+            ...base,
+            list: (options) =>
+              base.list(options).map((one) => {
+                if (one.id === OLD) return { ...one, host: 'remote' };
+                if (one.id === LEAD)
+                  return { ...one, status: 'closed' as const };
+                return one;
+              }),
+            inspect: (id) => ({ ...base.inspect(OLD), id, archived }),
+            checkBuilder: (_, issue, notify) => {
+              delivered.push(notify('Check builder on issue ' + issue));
+            },
+            send: (id) => {
+              sent.push(id);
+              return { delivered: true };
+            },
+          };
+          recycle(t.deps, t.state);
+          expect(delivered).toEqual([!archived]);
+          expect(sent).toEqual(archived ? [] : [LEAD]);
+        },
+      );
+      test.each(['unavailable', 'failed send'])(
+        'a stale provider action leaves the book while a due incident waits (%s)',
+        (failure) => {
+          const t = claimant();
+          const base = runtimeFor(t.deps.run, { root: t.paths.root });
+          const at = Date.parse(NOW) - 60000;
+          const incident = {
+            kind: 'provider-exit' as const,
+            at,
+            agents: [OLD, NEW],
+          };
+          const sent: string[] = [];
+          let ready = false;
+          const runtime = {
+            ...base,
+            logs: (id: string) => ({ sessionId: id, raw: '', messages: [] }),
+            resume: () => ({ delivered: true }),
+            send: (_: string, line: string) => {
+              if (ready) sent.push(line);
+              return { delivered: ready };
+            },
+          };
+          recoverExit(
+            t.paths,
+            runtime,
+            OLD,
+            'backend-a',
+            { code: 143, at },
+            'continue',
+            t.deps.out,
+            OLD,
+          );
+          queueLeadNote(t.paths, { kind: 'provider-exit', at, agents: [NEW] });
+          queueLeadNote(t.paths, incident);
+          const pass = () =>
+            reportExits(
+              t.paths,
+              runtime,
+              LEAD,
+              new Date(NOW),
+              t.deps.out,
+              () => ready || failure === 'failed send',
+              () => false,
+            );
+          pass();
+          expect(Object.values(readBook(t.paths).pending)).toEqual([incident]);
+          pass();
+          expect(
+            t.out.filter((line) => line.includes('Dropped provider action')),
+          ).toHaveLength(1);
+          ready = true;
+          pass();
+          pass();
+          expect(sent).toHaveLength(1);
+          expect(sent[0]).toContain('INCIDENT:');
+          expect(readBook(t.paths).pending).toEqual({});
+        },
+      );
       test('late review and builder receipts join the same closed minute across separate passes', () => {
         const t = claimant();
         const base = runtimeFor(t.deps.run, { root: t.paths.root });
@@ -6432,6 +6520,8 @@ describe('the capacity router (issue 3403)', () => {
           vi.stubEnv('PASEO_AGENT_ID', '');
           vi.stubEnv('CREWMILL_SESSION_ID', '');
           const desk = agents.find((one) => one.id === LEAD)!;
+          let archived = false;
+          let unreadable = false;
           const notices: string[] = [];
           let task = 'task';
           let pending = false;
@@ -6458,20 +6548,24 @@ describe('the capacity router (issue 3403)', () => {
                 })),
               ],
             }),
-            inspect: (id) => ({
-              ...base.inspect(OLD),
-              id,
-              status: 'error',
-              updatedAt,
-              archived: false,
-              mode: SONNET.mode,
-              cwd:
-                id === LEAD
-                  ? t.deps.checkout
-                  : moved
-                    ? home
-                    : join(t.program, 'shop-backend'),
-            }),
+            inspect: (id) => {
+              if (id === LEAD && unreadable)
+                throw new Error('inspect unavailable');
+              return {
+                ...base.inspect(OLD),
+                id,
+                status: 'error',
+                updatedAt,
+                archived: id === LEAD && archived,
+                mode: SONNET.mode,
+                cwd:
+                  id === LEAD
+                    ? t.deps.checkout
+                    : moved
+                      ? home
+                      : join(t.program, 'shop-backend'),
+              };
+            },
             resume: (id, prompt) => {
               expect(prompt).toContain('provider process exit');
               expect(
@@ -6507,12 +6601,25 @@ describe('the capacity router (issue 3403)', () => {
           expect(incidents).toEqual([]);
           expect(waiting()).toHaveLength(1);
           desk.status = 'closed';
+          const leadFile = join(dir, LEAD + '.json');
+          writeFileSync(leadFile, '{}');
+          archived = true;
           tick();
           expect(incidents).toEqual([]);
           expect(waiting()).toHaveLength(1);
+          archived = false;
+          unreadable = true;
+          tick();
+          expect(incidents).toEqual([]);
+          expect(waiting()).toHaveLength(1);
+          unreadable = false;
+          agents.push({ ...desk, id: NEW, status: 'idle' });
+          tick();
+          expect(incidents).toEqual([]);
+          expect(waiting()).toHaveLength(1);
+          agents.pop();
           // Even an idle desk can have a recorded operator stop.
           desk.status = 'idle';
-          const leadFile = join(dir, LEAD + '.json');
           writeFileSync(leadFile, JSON.stringify({ stopReason: 'operator' }));
           tick();
           expect(incidents).toHaveLength(0);
@@ -6530,7 +6637,7 @@ describe('the capacity router (issue 3403)', () => {
           expect(incidents).toHaveLength(0);
           expect(waiting()).toHaveLength(1);
           writeFileSync(leadFile, '{}');
-          desk.status = 'running';
+          desk.status = 'closed';
           agents[0]!.status = 'running';
           tick();
           tick();
@@ -6651,6 +6758,34 @@ describe('the capacity router (issue 3403)', () => {
           recycle(t.deps, closed);
           expect(waiting()).toEqual([]);
           expect(incidents).toHaveLength(2);
+          // An unload after exhausting both resumes must not restart the
+          // failing provider through a new incident every minute.
+          desk.status = 'closed';
+          for (const minute of [1, 2]) {
+            const at = Date.parse(updatedAt) + minute * 60000;
+            for (const id of [NEW, 'cccccccc-1111-4222-8333-444444444444'])
+              recoverExit(
+                t.paths,
+                t.deps.runtime,
+                id,
+                'backend-a',
+                { code: 143, at },
+                'continue',
+                t.deps.out,
+                id,
+              );
+            t.deps.now = () => new Date(at + 60000);
+            tick();
+            tick();
+          }
+          expect(incidents).toHaveLength(2);
+          expect(waiting()).toHaveLength(2);
+          writeFileSync(leadFile, '{}');
+          tick();
+          tick();
+          expect(waiting()).toEqual([]);
+          expect(incidents).toHaveLength(3);
+          expect(incidents[2]?.match(/INCIDENT:/g)).toHaveLength(2);
         } finally {
           vi.unstubAllEnvs();
         }

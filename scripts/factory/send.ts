@@ -8,7 +8,7 @@
 // ID. A session listed as closed is only unloaded, and Paseo reloads it on a
 // prompt, so it gets the message (lead, 2026-12-02) once no other session of its
 // role is awake and `paseo inspect` shows it unarchived. The watch job shares
-// the check but reloads nothing.
+// the check to wake an unloaded lead or defer a builder notice.
 import { isCurrentLeadSession, leadOrOwner } from './lead-check.ts';
 import { recordLeadMessage, sentKind } from './lead-messages.ts';
 import { factoryPaths } from './log.ts';

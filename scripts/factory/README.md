@@ -145,7 +145,7 @@ crewmill reviews                  the review job's pass: start queued reviews in
 crewmill roster [--write]         show the private roster and stop intent; --write refreshes the generated table
 crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
 crewmill seat <action>           maintain private seat assignments, intent and migration
-crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
+crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): can wake a verified unloaded session for ordinary messages
 crewmill session-retention        delete this project's archived sessions older than sessions.retentionDays that nothing names, a batch per pass (session-retention.ts; FACTORY_SESSION_RETENTION=off|dry|on, off by default)
 crewmill setup --paseo-questions [--undo]  preview and confirm the provider commands for unattended sessions in the owner terminal
 crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words> | --owner-passkey <file>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words; Apply on the dashboard setup page passes a passkey yes to the digest of one step with --only <step> --owner-passkey -; a plan that writes a ruleset or a branch protection or stores an Actions or environment secret is passkey-only: from a session --owner-words never applies it, only the owner's passkey yes or their own shell does
@@ -2125,6 +2125,8 @@ A successful pass clears the outage.
 ### Direct sends (`watch/install.sh`, `crewmill watch --only <kinds> --notify`)
 
 The watch job handles alerts directly.
+Watch can wake an unloaded lead once per pass with a batch of notices after the runtime confirms the roster session is unarchived and no other lead of the team is awake.
+A refusal leaves the notices due and logs the reason.
 `watch/install.sh` installs a launchd job (every 2 minutes) that runs `crewmill watch --push --only routed --notify` (`--push` adds the staging and main push-run probes: `staging-push-red`, `main-push-red`).
 The routed list includes environment health, CI host reachability and merge-bypass checks.
 The declared `mergify-queue` and `mergify-bypass` product probes report queue CI and review proof findings.
@@ -2744,7 +2746,9 @@ A review action follows the request through retirement and replacement until the
 The lead's own exhausted attempts appear in `crewmill status` for one day instead of waiting for a message to itself.
 Recycle keeps up to 64 pending provider notices in `lead-notes.json`, dropping the oldest with a log entry at capacity and keeping issue handoffs separately.
 The first unavailable desk or failed send ends provider delivery for the tick.
-A later pass retries against the current running or idle lead and respects operator stops.
+Recycle sends the tick's due provider notices together and retries a failed batch on a later pass.
+An unloaded lead can receive the batch after the same identity and archive checks as a direct message.
+Operator stops and an unresolved provider failure still prevent that wake.
 The lead needs an unanswered message, and builders waiting on dependencies stay asleep.
 Resumes count against the tick's start limit and share the once-per-start record below, including when a later pass sees the first batch awake.
 

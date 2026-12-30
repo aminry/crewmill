@@ -200,7 +200,12 @@ import {
   overdueOwnerSummary,
 } from './decision-context.ts';
 import type { RunResult, Runner } from './runner.ts';
-import { ROLE_NAMES, sendToRole } from './send.ts';
+import {
+  recipientProblem,
+  reloadProblem,
+  ROLE_NAMES,
+  sendToRole,
+} from './send.ts';
 import { orphanProcesses } from './orphan-processes.ts';
 import { BUILDER_RESUME_WAIT_MS } from './runtime/standalone/remote-limits.ts';
 import { cloudController, type CloudPool } from './cloud-controller.ts';
@@ -6282,7 +6287,6 @@ function runTasks(
     if (deps.mode === 'on') retryTaskDesk(deps, state, roster, slot);
     for (const agent of slotSessions(listed, slot)) {
       if (deps.waiting?.has(agent.id)) continue;
-      const lead = roster.lead;
       if (
         deps.mode === 'on' &&
         agent.status === 'idle' &&
@@ -6295,7 +6299,18 @@ function runTasks(
             runtime.checkBuilder?.(
               agent.id,
               issue,
-              (message) => !!lead && runtime.send(lead, message).delivered,
+              (message) =>
+                sendToRole(
+                  {
+                    run: deps.run,
+                    runtime,
+                    roster,
+                    env: process.env,
+                    out: deps.out,
+                  },
+                  'lead',
+                  message,
+                ).code === 0,
             );
         } catch (error) {
           deps.out(
@@ -8270,7 +8285,10 @@ function resumeInterrupted(
           !!fresh &&
           listedLead(fresh, roster.lead) &&
           !!desk &&
-          canReceiveExitNote(desk)
+          canReceiveExitNote(desk) &&
+          recipientProblem(fresh, desk.id, 'lead', (id) =>
+            reloadProblem(deps.run, id, runtime),
+          ) === null
         );
       };
       let rows: ReturnType<typeof readReviews> | undefined;
