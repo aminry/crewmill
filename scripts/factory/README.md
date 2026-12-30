@@ -3176,3 +3176,27 @@ Ties prefer the headroom choice when eligible.
 `crewmill doctor` prints a warning on each requested diagnosis and `crewmill watch --all --only host-memory` checks the same thresholds.
 The routed watch tells the lead once every 24 hours while a system service exceeds 10% of physical RAM or used swap exceeds physical RAM.
 See [the host memory measurements](../../docs/notes/maintenance.md#measure-the-file-event-service-during-file-churn).
+
+### Give a conflicting pull request a turn
+
+Set `factory.turnMinutes: 120` in the project file for a two-hour turn, or choose another positive number of minutes.
+Omit the setting to disable turns.
+The merge job counts a confirmed base conflict once per approved head.
+After the second conflicting head it pauses new admissions that touch a common path, including either name of a rename.
+The earliest approval wins when candidates compete in the same pass.
+An admitted pull request keeps its place.
+Reverts, incident fixes and priority work bypass the wait.
+
+For a pair or stack targeting the same base, put a line such as `Land together: #123, #456` in a member's description.
+Only eligible pulls with a branch in the same repository can declare or join a group.
+The job considers the union of their files and lets members of the holder's group through.
+Only same-repository titles can identify a revert without a label.
+When a comparison is unavailable or possibly truncated the job imposes no wait from that comparison.
+The owner gets one notice per wait and `crewmill status` lists the deadline and overlapping files.
+
+Landing, closing, marking the pull request as draft, applying the hold label, a CHANGES or WITHDRAWN verdict, or the deadline ends a turn.
+Pushing a new head preserves the conflict count and original deadline, including when the base moves and a resolution needs fresh approval.
+All reviews and CI checks still apply before admission.
+Forks cannot earn or keep a turn and their descriptions and titles never affect grouping or exemptions.
+If a read fails the job keeps the evidence to retry and lets new admissions through on that pass.
+After expiry the pull request must wait two hours before it can earn another turn.

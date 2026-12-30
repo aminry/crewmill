@@ -1585,12 +1585,14 @@ test('emits one deprecation warning per commit when loading deprecated mergeQueu
 test('accepts positive integer factory.branchUpdatesInFlight and factory.ciSlots and rejects invalid values', () => {
   const valid = parse(defaultProjectYaml()) as ProjectFile;
   valid.factory.branchUpdatesInFlight = 3;
+  valid.factory.turnMinutes = 120;
   valid.factory.ciSlots = 2;
   const loaded = loadProjectFile(
     projectFixture(testTempDir('project-factory-parallel-'), stringify(valid)),
   );
   expect(loaded.factory.branchUpdatesInFlight).toBe(3);
   expect(loaded.factory.ciSlots).toBe(2);
+  expect(loaded.factory.turnMinutes).toBe(120);
 
   for (const [field, bad] of [
     ['branchUpdatesInFlight', 0],
@@ -1598,6 +1600,10 @@ test('accepts positive integer factory.branchUpdatesInFlight and factory.ciSlots
     ['branchUpdatesInFlight', 1.5],
     ['ciSlots', 0],
     ['ciSlots', '2'],
+    ['turnMinutes', 0],
+    ['turnMinutes', -1],
+    ['turnMinutes', 1.5],
+    ['turnMinutes', '120'],
   ] as const) {
     const config = parse(defaultProjectYaml()) as unknown as {
       factory: Record<string, unknown>;

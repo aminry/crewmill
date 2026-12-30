@@ -1029,6 +1029,10 @@
           "type": "boolean",
           "description": "Whether the merge job and the reviewers take pull requests from forks. Off unless true: switch it on only once a fork's CI runs on GitHub-hosted runners with no secrets."
         },
+        "turnMinutes": {
+          "$ref": "#/$defs/positiveInteger",
+          "description": "Enable file turns after two approved conflicts for this many minutes (120 recommended). Omit to disable."
+        },
         "branchUpdatesInFlight": {
           "$ref": "#/$defs/positiveInteger"
         },

@@ -220,6 +220,7 @@ The project is then its own factory repository, as this one is: its seats open t
 | `factory.mergeMethod` | `squash` |
 | `factory.holdLabel` | `hold` |
 | `factory.forks` | Off: no pull request from a fork. |
+| `factory.turnMinutes` | Off when omitted. Set to `120` to reserve overlapping files for two hours after a second conflict. |
 | `factory.branchUpdatesInFlight` | `2` |
 | `factory.ciSlots` | No cap beyond `factory.branchUpdatesInFlight`. |
 | `factory.mergeQueue` | Deprecated: use `landing.queue`. Kept for one release with a deprecation warning; cannot be combined with `landing.queue`. |
