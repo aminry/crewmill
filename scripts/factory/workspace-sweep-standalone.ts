@@ -1314,6 +1314,18 @@ function retainedWorktrees(
     )
       return { keep: 'runner worktree registration changed or locked' };
     const status = host.git(anchor.cwd, cleanupStatus());
+    if (
+      host.containers &&
+      status.code &&
+      status.stderr === 'container recovery quarantined'
+    ) {
+      deps.tell(
+        'workspace-sweep: container recovery quarantined for ' +
+          anchor.id +
+          '. Retain the stopped checkout and private scratch for lead inspection.',
+      );
+      return { keep: 'container recovery quarantined' };
+    }
     if (status.code) return { keep: 'git status unavailable' };
     if (status.stdout) return { keep: 'uncommitted changes' };
     const expected = { head: entry.head, branch: entry.branch };
@@ -1388,7 +1400,13 @@ function retainedWorktrees(
         },
       });
       deps.out('listed ' + key + ' for archive');
-    } catch {
+    } catch (error) {
+      if (String(error).includes('container recovery quarantined'))
+        deps.tell(
+          'workspace-sweep: container recovery quarantined for ' +
+            anchor.id +
+            '. Retain the stopped checkout and private scratch.',
+        );
       deps.out(
         'kept ' + key + ': runner inspection failed',
         'runner inspection failed',
@@ -1490,7 +1508,15 @@ export function standaloneWorkspaceSweep(
     evidence.sessionStore,
     evidence.workspaceStore,
     now,
-    deps.out,
+    (line, reason) => {
+      deps.out(line, reason);
+      if (reason === 'container recovery quarantined')
+        deps.tell(
+          'workspace-sweep: ' +
+            line +
+            '. Retain the stopped checkout and private scratch for lead inspection.',
+        );
+    },
     deps.remoteCall,
     () => installationHandovers(deps),
     (host, paths, reported) => retainedWorktrees(deps, host, paths, reported),
@@ -1689,8 +1715,20 @@ export function standaloneWorkspaceSweep(
           deps.out('removed ' + one.key, undefined, one.kind);
           continue;
         }
+        if (reason.includes('container recovery quarantined'))
+          deps.tell(
+            'workspace-sweep: container recovery quarantined for ' +
+              one.key +
+              '. Retain the stopped checkout and private scratch.',
+          );
         deps.out('kept ' + one.key + ': ' + reason, reason);
-      } catch {
+      } catch (error) {
+        if (String(error).includes('container recovery quarantined'))
+          deps.tell(
+            'workspace-sweep: container recovery quarantined for ' +
+              one.key +
+              '. Retain the stopped checkout and private scratch.',
+          );
         deps.out('kept ' + one.key + ' after recheck', 'changed after recheck');
       }
       // An intervening hold or failed inspection breaks the matching pair.

@@ -2372,6 +2372,62 @@ test('the same operating keep protects a clean standalone record, doctor and exp
   }
 });
 
+test.each(['status', 'HEAD'])(
+  'a refused container export at %s retains the workspace and reaches the lead',
+  (step) => {
+    const f = runnerFixture();
+    const held = f.retain('recovery-refusal');
+    const call: Call = (request) => {
+      if (request.op === 'hello')
+        return { ...(f.call(request) as object), containers: true };
+      if (
+        request.op === 'git' &&
+        request.cwd === held.cwd &&
+        request.args.includes(step)
+      )
+        return {
+          code: 1,
+          stdout: '',
+          stderr: 'container recovery quarantined',
+        };
+      return f.call(request);
+    };
+    f.pass({ remoteCall: () => call });
+    expect(f.told.join(' ')).toContain('container recovery quarantined');
+    expect(existsSync(held.cwd)).toBe(true);
+  },
+);
+
+test('the lead hears about a hold raised during final recorded removal', () => {
+  const publish: Runner = (cmd, args, options) => {
+    if (cmd === 'git' && args[0] === 'check-ref-format')
+      return { code: 0, stdout: '', stderr: '' };
+    if (cmd === 'git' && args[2] === 'ls-remote')
+      return {
+        code: 0,
+        stdout: git(f.repo, 'rev-parse', 'HEAD') + '\t' + args.at(-1) + '\n',
+        stderr: '',
+      };
+    return f.deps().run(cmd, args, options);
+  };
+  const f = runnerFixture(publish);
+  const held = f.retain('archive-held');
+  let attempted = false;
+  const call: Call = (request) => {
+    if (request.op === 'remove' && request.item.path === held.cwd) {
+      attempted = true;
+      return { removed: false, recoveryHold: true };
+    }
+    return f.call(request);
+  };
+  const pass = () => f.pass({ run: publish, remoteCall: () => call });
+  pass();
+  pass();
+  expect(attempted).toBe(true);
+  expect(f.told.join(' ')).toContain('container recovery quarantined');
+  expect(existsSync(held.cwd)).toBe(true);
+});
+
 test('archiving and the two retained sweep passes use the installation runner for publication', () => {
   const lookups: string[] = [];
   const upstream: Runner = (command, words, options) => {

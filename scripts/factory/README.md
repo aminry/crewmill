@@ -1938,7 +1938,20 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
   The runner lists the branch and base it registered outside the guest mounts.
   A throwaway container with a read-only checkout and no network runs the Git checks before retirement.
   Branch publication comes from the installation relay.
-  A guest that lies about being clean can lose its own unpushed edits when the published head matches, so push frequently.
+  Each container generation gets a mode 0700 bind directory below `container-scratch/` with a separate host-only session marker and ownership record.
+  Rootless bind mounts cannot impose the old tmpfs size limit on an arbitrary host filesystem because per-directory project quotas require filesystem support and administrator setup.
+  Budget disk separately for the runner home and retained copies.
+  The runner refuses missing or shared scratch and only accepts a stopped container whose labels, mounts, image, checkout and ID match its record.
+  Recovery requires Node 24 at `/usr/local/bin/node` and Git at `/usr/bin/git` in the verified Linux image.
+  The offline helper visits up to 500,000 entries across 48 directory levels and reads up to 50,000 selected files, 64 MiB per file and 512 MiB in total.
+  Clean tracked files travel in the bundle, with deletions listed under `deleted` in the manifest.
+  Sweep inspections discard their temporary archives after reading the verified state.
+  The final removal check takes a fresh copy and retains it before removing the stopped session.
+  It saves private copies under `recovery/` and keeps each stopped workspace on an export failure.
+  Only open a copy with `verified.json` in a fresh offline sandbox without credentials, and treat every path and byte as untrusted.
+  Clone `history.bundle` with hooks disabled, check the recorded head and branch in `manifest.json`, and inspect each numbered blob under `blobs/` before copying it to its recorded checkout or scratch path.
+  A `HOLD` beside the session marker points to an incomplete export for lead inspection.
+  Keep the original stopped workspace and all verified copies until handoff is confirmed.
   The relay forwards into `forward/relay.sock` so reconnecting can replace the socket without exposing the runner home.
   The image must supply Codex and the relay clients on its own PATH, and a writable `/opt/worker` for the unprivileged runner UID.
   Retiring a worktree also requires its head to match its branch on origin.
