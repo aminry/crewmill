@@ -1,8 +1,19 @@
 import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import {
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  symlinkSync,
+  truncateSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import { parse } from 'yaml';
+import { testTempDir } from '../../testing/temp-dir.ts';
 import { NO_RUNNER_FLEET } from '../project-defaults.ts';
 
 const workflowText = readFileSync(
@@ -193,14 +204,109 @@ test('resolves hosted labels in lists, matrices and literal expressions', () => 
   expect(hosted({ 'runs-on': "${{ 'ubuntu-24.04' }}" })).toBe(true);
 });
 
-test.each(workflowFiles)('%s uploads no artifact', (file) => {
-  // Artifact storage is billed whatever runner uploads it.
-  expect(
-    readFileSync(
-      join(import.meta.dirname, '../../../.github/workflows', file),
-      'utf8',
-    ),
-  ).not.toMatch(/actions\/upload-artifact@/);
+type StorageJob = RunnerJob & { uses?: string; steps?: Step[] };
+
+function storageJobs(file: string): Record<string, StorageJob> {
+  const path = join(import.meta.dirname, '../../../.github/workflows', file);
+  return parse(readFileSync(path, 'utf8')).jobs;
+}
+
+test.each(workflowFiles)(
+  '%s permits only the bounded Inbox artifact upload',
+  (file) => {
+    // Storage is billed on every runner. An unfamiliar action needs an explicit
+    // check here too, since matching one upload action by name misses wrappers.
+    const uploads = [];
+    for (const [name, job] of Object.entries(storageJobs(file))) {
+      expect(job.uses, name).toBeUndefined();
+      for (const step of job.steps ?? []) {
+        if (!step.uses) continue;
+        if (step.uses.startsWith('actions/upload-artifact@')) {
+          uploads.push({ name, step });
+        } else {
+          expect(step.uses, name).toMatch(
+            /^(actions\/(checkout|setup-node)|pnpm\/action-setup)@[a-f0-9]{40}$/,
+          );
+        }
+      }
+    }
+    if (file !== 'capture.yml') {
+      expect(uploads).toEqual([]);
+      return;
+    }
+    expect(uploads).toEqual([
+      {
+        name: 'capture',
+        step: {
+          uses: expect.stringMatching(
+            /^actions\/upload-artifact@[a-f0-9]{40}$/,
+          ),
+          if: "${{ !cancelled() && steps.sanitize.outcome == 'success' && steps.limit.outcome == 'success' }}",
+          with: {
+            name: 'inbox-${{ matrix.side }}-${{ github.run_attempt }}',
+            path: 'downloads/',
+            'if-no-files-found': 'error',
+            'retention-days': 7,
+          },
+        },
+      },
+    ]);
+  },
+);
+
+test('the final download gate rejects partial, oversized and unsafe evidence', () => {
+  const job = storageJobs('capture.yml').capture!;
+  expect(job.strategy?.matrix).toEqual({ side: ['base', 'head'] });
+  const steps = job.steps!;
+  const [sanitize, limit, upload] = steps.slice(-3);
+  expect(sanitize?.id).toBe('sanitize');
+  expect(sanitize?.run?.trim().split('\n').at(-1)).toBe(
+    '/usr/bin/python3 scripts/ci/capture-clean.py',
+  );
+  expect(limit).toMatchObject({
+    id: 'limit',
+    if: '${{ !cancelled() }}',
+    env: { SANITIZER_OUTCOME: '${{ steps.sanitize.outcome }}' },
+  });
+  expect(upload?.uses).toMatch(/^actions\/upload-artifact@/);
+  const root = testTempDir('download-limit-');
+  const dir = join(root, 'downloads');
+  const image = join(dir, 'inbox.png');
+  const result = join(dir, 'result.txt');
+  function accepts(outcome = 'success') {
+    const run = spawnSync('bash', ['-e', '-c', limit!.run!], {
+      cwd: root,
+      env: { ...process.env, SANITIZER_OUTCOME: outcome },
+      encoding: 'utf8',
+    });
+    if (run.error) throw run.error;
+    return run.status === 0;
+  }
+  mkdirSync(dir);
+  expect(accepts()).toBe(false);
+  writeFileSync(result, 'x');
+  expect(accepts('failure')).toBe(false);
+  expect(accepts()).toBe(true);
+  writeFileSync(image, 'x');
+  truncateSync(image, 8 * 1024 * 1024 - 1);
+  expect(accepts()).toBe(true);
+  truncateSync(image, 8 * 1024 * 1024);
+  expect(accepts()).toBe(false);
+  unlinkSync(image);
+  symlinkSync(result, image);
+  expect(accepts()).toBe(false);
+  unlinkSync(image);
+  linkSync(result, image);
+  expect(accepts()).toBe(false);
+  unlinkSync(image);
+  mkdirSync(image);
+  expect(accepts()).toBe(false);
+  chmodSync(dir, 0);
+  try {
+    expect(accepts()).toBe(false);
+  } finally {
+    chmodSync(dir, 0o700);
+  }
 });
 
 interface Step {
