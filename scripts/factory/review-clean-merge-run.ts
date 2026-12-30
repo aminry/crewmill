@@ -2,20 +2,13 @@
 import { verifyCleanMerge } from './review-clean-merge.ts';
 
 const args = process.argv.slice(2);
-const [repository, approved, head, main, scratch] = args;
-if (
-  args.length !== 5 ||
-  !repository ||
-  !approved ||
-  !head ||
-  !main ||
-  !scratch
-) {
+const [repository, approved, head, main, scratch, ...carryPaths] = args;
+if (args.length < 5 || !repository || !approved || !head || !main || !scratch) {
   process.exitCode = 2;
 } else {
   const problem = verifyCleanMerge(
     repository,
-    { approved, head, main },
+    { approved, head, main, carryPaths },
     { scratch },
   );
   if (problem) {

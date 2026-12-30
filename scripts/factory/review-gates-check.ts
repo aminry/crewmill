@@ -8,6 +8,7 @@
 // by anybody can only say again what the gates say now.
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
+import { carryHeader } from './review-facts.ts';
 import { isEntryPoint } from './entry-point.ts';
 import { defaultBranch, PRODUCT_DIR } from './project-bootstrap.ts';
 import {
@@ -35,6 +36,20 @@ const SHA = /^[0-9a-f]{40}$/;
 const short = (sha: string) => sha.slice(0, 8);
 /** The summary GitHub shows is kept to this many lines of reasons. */
 const SUMMARY_LINES = 10;
+
+// Bound each human-readable field before joining lines. Never put these
+// strings into the machine header, even after escaping.
+export function summaryLine(text: string) {
+  let line = '';
+  for (const character of text) {
+    const escaped = /[\p{Cc}\p{Zl}\p{Zp}]/u.test(character)
+      ? '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0')
+      : character;
+    if (line.length + escaped.length > 512) return line + '...';
+    line += escaped;
+  }
+  return line;
+}
 
 /** What the publishing job turns into the check run. */
 export interface GateCheck {
@@ -85,6 +100,7 @@ export interface CheckDeps {
     head: string,
     base: string | undefined,
     earlierBase: string | undefined,
+    carryPaths?: readonly string[],
   ) => string | null;
   /** The issues GitHub would close with the pull request at `head`, or null (readClosingIssues). */
   closingIssues: (number: number, head: string) => ClosingIssue[] | null;
@@ -131,8 +147,8 @@ export function reviewGatesCheck(
   const refuse = (title: string, reasons: string[]): GateCheck => ({
     head,
     conclusion: 'failure',
-    title,
-    summary: reasons.slice(0, SUMMARY_LINES).join('\n'),
+    title: summaryLine(title),
+    summary: reasons.slice(0, SUMMARY_LINES).map(summaryLine).join('\n'),
   });
   if (pull.base?.ref !== project.base)
     return refuse(`Not into ${project.base}`, [
@@ -205,8 +221,10 @@ export function reviewGatesCheck(
     {
       compare,
       withObjects,
-      cleanMerge: (approved, base, earlierBase) =>
-        cleanMerge(approved, head, base, earlierBase),
+      cleanMerge: (approved, base, earlierBase, carryPaths) =>
+        carryPaths
+          ? cleanMerge(approved, head, base, earlierBase, carryPaths)
+          : cleanMerge(approved, head, base, earlierBase),
     },
   );
   // The merge job's other admission rules that read only the pull request and
@@ -272,15 +290,22 @@ export function reviewGatesCheck(
       title: 'No review gate needed',
       summary: `The review policy needs no gate for the paths ${short(head)} changes.`,
     };
+  const header = project.carryPaths?.length
+    ? [carryHeader(number, head, approvedBy)]
+    : [];
   return {
     head,
     conclusion: 'success',
     title: `${approvedBy.map(({ reviewer }) => reviewer).join(' and ')} ${approvedBy.length === 1 ? 'approves' : 'approve'} ${short(head)}`,
-    summary: approvedBy
-      .map(({ reviewer, head: given }) =>
-        given === head
-          ? `${reviewer} approved ${short(head)}.`
-          : `${reviewer} approved ${short(given)}, which carries to ${short(head)}.`,
+    summary: header
+      .concat(
+        approvedBy
+          .map(({ reviewer, head: given }) =>
+            given === head
+              ? `${reviewer} approved ${short(head)}.`
+              : `${reviewer} approved ${short(given)}, which carries to ${short(head)}.`,
+          )
+          .map(summaryLine),
       )
       .join('\n'),
   };
@@ -357,7 +382,7 @@ function main(args: string[], env: NodeJS.ProcessEnv) {
       closingIssues: (pr, head) =>
         readClosingIssues(realRunner, FACTORY.repo, pr, head),
       queue: queueSwitches(FACTORY, env),
-      cleanMerge: (approved, head, base, earlierBase) =>
+      cleanMerge: (approved, head, base, earlierBase, carryPaths) =>
         cleanMergeRefusal(
           realRunner,
           FACTORY.repo,
@@ -366,6 +391,7 @@ function main(args: string[], env: NodeJS.ProcessEnv) {
           base,
           earlierBase,
           scratch,
+          carryPaths,
         ),
     },
     head,

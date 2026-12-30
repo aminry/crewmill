@@ -14,13 +14,14 @@ export interface CleanMergeHeads {
   approved: string;
   head: string;
   main: string;
+  carryPaths?: readonly string[];
 }
 
 // Git returns stdout only for commands that exited successfully.
 export type Git = (...args: string[]) => string | undefined;
 
 /** The file names and before/after modes of a Git diff, without object IDs. */
-function fileModes(git: Git, base: string, head: string) {
+function changedModes(git: Git, base: string, head: string) {
   const raw = git(
     'diff',
     '--raw',
@@ -34,26 +35,50 @@ function fileModes(git: Git, base: string, head: string) {
   );
   if (!raw?.endsWith('\0') || raw.includes('\uFFFD')) return undefined;
   const entries = raw.slice(0, -1).split('\0');
-  const modes: string[] = [];
+  const files: { name: string; modes: string }[] = [];
   for (let i = 0; i < entries.length; i += 2) {
     const mode = /^:(\d{6} \d{6}) [0-9a-f]+ [0-9a-f]+ [ADMT]$/.exec(
       entries[i]!,
     );
     const name = entries[i + 1];
     if (!mode || !name) return undefined;
-    modes.push(JSON.stringify([name, mode[1]]));
+    files.push({ name, modes: mode[1]! });
   }
-  return modes.sort().join('\n');
+  return files;
+}
+
+function fileModes(git: Git, base: string, head: string) {
+  return changedModes(git, base, head)
+    ?.map(({ name, modes }) => JSON.stringify([name, modes]))
+    .sort()
+    .join('\n');
 }
 
 /** Reproduce each merge on the approved head's first-parent path and compare file modes. */
 export function cleanMergeProblem(
   git: Git,
-  { approved, head, main }: CleanMergeHeads,
+  { approved, head, main, carryPaths }: CleanMergeHeads,
 ): string | undefined {
   if (![approved, head, main].every((sha) => SHA.test(sha)))
     return unproven('invalid commit ID');
   if (approved === head) return undefined;
+  // Compare the two pinned trees directly, without rename detection. Require
+  // the same base so a base update cannot hide a change to another file.
+  if (carryPaths?.length) {
+    const before = git('merge-base', '--all', main, approved)?.trim();
+    const after = git('merge-base', '--all', main, head)?.trim();
+    if (!before || !SHA.test(before) || before !== after)
+      return unproven('the merge base changed or is unreadable');
+    const files = changedModes(git, approved, head);
+    if (!files?.length) return unproven('the change is unreadable');
+    for (const { name, modes } of files) {
+      if (!carryPaths.includes(name))
+        return unproven('the change is outside carryPaths');
+      if (!['000000 100644', '100644 100644', '100644 000000'].includes(modes))
+        return unproven('listed files must be regular non-executable files');
+    }
+    return undefined;
+  }
   const commits = git(
     'log',
     '--first-parent',

@@ -507,6 +507,10 @@ const factoryMergeQueue =
     : undefined;
 export const FACTORY: Project = {
   ...factoryRest,
+  ...(config.product.repo === factoryRest.repo &&
+  config.review.policy?.carryPaths
+    ? { carryPaths: config.review.policy.carryPaths }
+    : {}),
   ...(factoryMergeQueue ? { mergeQueue: factoryMergeQueue } : {}),
   ...(FACTORY_LANDING_QUEUE.engine !== 'none'
     ? { landingQueue: FACTORY_LANDING_QUEUE }
@@ -538,6 +542,19 @@ export const FACTORY: Project = {
     fixLine: regexp(landing.fixLine, 'factory.landing.fixLine'),
   },
 };
+
+// The factory owns its check even when the factory itself is the product.
+export function reviewGateFor(
+  repo: string,
+  factory: Pick<Project, 'repo' | 'gateCheck'> = FACTORY,
+  product: Pick<typeof PRODUCT, 'repo' | 'reviewGates'> = PRODUCT,
+) {
+  if (repo.toLowerCase() === factory.repo.toLowerCase() && factory.gateCheck)
+    return { name: factory.gateCheck.name, appId: factory.gateCheck.app.id };
+  return repo.toLowerCase() === product.repo.toLowerCase()
+    ? product.reviewGates
+    : undefined;
+}
 
 export const TASK_PROJECT = {
   ...config.task,

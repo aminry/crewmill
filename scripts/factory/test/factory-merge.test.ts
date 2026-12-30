@@ -2505,6 +2505,31 @@ describe('a pass', () => {
     expect(merges()).toEqual([]);
   });
 
+  test('the merge job asks for a path proof for each earlier approval on a changed head', () => {
+    const generated = 'generated/weights.json';
+    mergeable(80);
+    const files = [file('scripts/factory/x.ts')];
+    world.compares[HEAD] = { ...ahead(files), base_commit: { sha: PR71_MAIN } };
+    world.compares[OLD] = {
+      ...ahead([...files, file(generated)]),
+      base_commit: { sha: PR71_MAIN },
+    };
+    world.comments[80] = [
+      { user: { login: REVIEWER }, body: g5(80, OLD) },
+      { user: { login: REVIEWER }, body: g6(OLD) },
+    ];
+    world.proof = { code: 0, stdout: 'clean merge verified\n', stderr: '' };
+    switchOn();
+    mkdirSync(join(paths.root, 'scratch'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(paths.root, 'scratch', MARKER), MARKER_TEXT);
+    const result = pass({ project: { ...FACTORY, carryPaths: [generated] } });
+    expect(result.merged).toBe(80);
+    expect(proofCalls().map((args) => args.slice(-5))).toEqual([
+      [OLD, HEAD, PR71_MAIN, join(paths.root, 'scratch'), generated],
+      [OLD, HEAD, PR71_MAIN, join(paths.root, 'scratch'), generated],
+    ]);
+  });
+
   test("G5's and G6's approvals of the real #71's 576a7d3 carry to its clean merge of main, df84c95", () => {
     mergeable(71, PR71.head, PR71.headCompare.files);
     world.compares[PR71.head] = PR71.headCompare;
@@ -4335,7 +4360,8 @@ describe('the merge queue (issue 352)', () => {
         { user: { login: REVIEWER }, body: g6(OLD) },
       ];
       world.compares[OLD] = world.compares[HEAD]!;
-      const { lines } = forkPass();
+      const { lines } = forkPass(NOW, { ...forked, carryPaths: ['weights'] });
+      expect(proofCalls()).toEqual([]);
       expect(posted()).toEqual([]);
       expect(lines.join('\n')).toContain(
         `a fork's approval counts only on its exact head, not ${OLD.slice(0, 8)}`,

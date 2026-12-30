@@ -410,6 +410,9 @@ export function effectiveProjectConfig(
       ? {
           policy: {
             ...reviewPolicyPatch(overrides.reviewPolicy)!,
+            ...(defaults.review.policy?.carryPaths
+              ? { carryPaths: defaults.review.policy.carryPaths }
+              : {}),
             ...(defaults.review.policy?.guardedPathsFloor !== undefined
               ? {
                   guardedPathsFloor: defaults.review.policy.guardedPathsFloor,
@@ -588,6 +591,7 @@ const reviewPolicyKeys = new Set([
   'default',
   'classes',
   'delta',
+  'guardedDelta',
   'defaultRisk',
   'declarationPaths',
 ]);
@@ -598,8 +602,8 @@ function reviewPolicyPatch(value: unknown): ProjectFile['review']['policy'] {
   for (const key of Object.keys(value)) {
     if (!reviewPolicyKeys.has(key))
       throw new Error(
-        key === 'guardedPathsFloor'
-          ? 'review.policy.guardedPathsFloor can be set only in .factory/project.yml'
+        key === 'guardedPathsFloor' || key === 'carryPaths'
+          ? `review.policy.${key} can be set only in .factory/project.yml`
           : 'project.review.policy contains an unknown field',
       );
   }

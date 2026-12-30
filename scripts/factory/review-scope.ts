@@ -195,6 +195,7 @@ export function decideScope(
   // is passed: the single-file project-file shortcut never lowers a risk.
   if (
     productG6 &&
+    !policy.guardedDelta(reviewer) &&
     (!policy.hasExplicitPolicy || policy.guardedPathsFloor) &&
     checkGuardedPathsFailClosed(
       paths,

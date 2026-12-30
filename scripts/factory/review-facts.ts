@@ -79,18 +79,72 @@ export function hasObjectingReview(
   );
 }
 
-/** The carried approvals a Review gates summary names for this head. */
-export function reviewCarryOf(
+// Only the judge writes this first line. Its four fields are the PR,
+// pinned head and two verdict SHAs (a dash means no carried approval).
+export function carryHeader(
+  number: number,
   head: string,
-  summary: string,
+  approvals: readonly { reviewer: string; head: string }[],
+) {
+  const source = (gate: string) => {
+    const from = approvals.find(({ reviewer }) => reviewer === gate)?.head;
+    return from && SHA.test(from) && from !== head ? from : '-';
+  };
+  return ['review-carry-v1', number, head, source('G5'), source('G6')].join(
+    ' ',
+  );
+}
+
+/** Call only for a completed, successful check from the pinned App on this PR and head. */
+export function carrySummary(
+  number: number,
+  head: string,
+  summary: string | null | undefined,
+  legacy: boolean,
 ): ReviewCarry | undefined {
-  const carry: ReviewCarry = { head };
-  for (const line of summary.split('\n')) {
-    const match = /^- (G[56]) carried from ([0-9a-f]{40})$/.exec(line);
-    if (match?.[2] && match[2] !== head)
-      carry[match[1] === 'G5' ? 'g5' : 'g6'] = match[2];
+  if (
+    !summary ||
+    !SHA.test(head) ||
+    !Number.isSafeInteger(number) ||
+    number < 1
+  )
+    return undefined;
+  const first = summary.slice(0, 180).split('\n', 1)[0]!;
+  if (first.startsWith('review-carry-')) {
+    const match =
+      /^review-carry-v1 ([1-9][0-9]*) ([a-f0-9]{40}) (-|[a-f0-9]{40}) (-|[a-f0-9]{40})$/.exec(
+        first,
+      );
+    if (
+      !match ||
+      match[1] !== String(number) ||
+      match[2] !== head ||
+      match[3] === head ||
+      match[4] === head
+    )
+      return undefined;
+    const result: ReviewCarry = { head };
+    if (match[3] !== '-') result.g5 = match[3]!;
+    if (match[4] !== '-') result.g6 = match[4]!;
+    return result.g5 || result.g6 ? result : undefined;
   }
-  return carry.g5 || carry.g6 ? carry : undefined;
+  // Existing product publishers report clean base merges in a fixed block
+  // of up to two lines, optionally preceded by the PR/head approval line.
+  // Projects opting into path carry must publish the versioned header.
+  if (!legacy || summary.length > 256) return undefined;
+  const lines = summary.replace(/\n$/, '').split('\n');
+  if (lines[0] === 'The reviews #' + number + ' needs approve ' + head + '.')
+    lines.shift();
+  if (!lines.length || lines.length > 2) return undefined;
+  const result: ReviewCarry = { head };
+  for (const line of lines) {
+    const match = CARRIED_LINE.exec(line);
+    if (!match?.[2] || match[2] === head) return undefined;
+    const gate = match[1] === 'G5' ? 'g5' : 'g6';
+    if (result[gate]) return undefined;
+    result[gate] = match[2];
+  }
+  return result;
 }
 
 /**

@@ -2,13 +2,19 @@
 // so one request can ask every gate that still has to answer.
 import { issueCommentsRest } from './github-reads.ts';
 import { guardedConfig, guardedPaths } from './project-input.ts';
-import { FACTORY, G6_APPROVAL, PRODUCT, REVIEW_POLICY } from './project.ts';
+import {
+  FACTORY,
+  G6_APPROVAL,
+  PRODUCT,
+  REVIEW_POLICY,
+  reviewGateFor,
+} from './project.ts';
 import {
   carryDecisionOf,
   carryText,
   hasObjectingReview,
   labelsNeedG6,
-  reviewCarryOf,
+  carrySummary,
   reviewFreeOf,
   reviewsOnHead,
   type ReviewComment,
@@ -30,31 +36,23 @@ export interface GatePull {
   comments?: ReviewComment[];
 }
 
-/**
- * Whether the product's `Review gates` App has completed on this exact PR and
- * head with a passing `review-free: <classes>` verdict (for example
- * `operations` for operating-limits-only `.factory/project.yml` or fast-lane
- * `scripts/ops/**` changes). Fails closed (`false`) when absent, pending,
- * failed, truncated, from another PR or head, missing identity fields, or
- * unreadable.
- */
-export function reviewFreeGate(
+function latestCompletedGate(
   run: Runner,
   repo: string,
   number: number,
   head: string,
-): boolean {
+) {
+  const gate = reviewGateFor(repo, FACTORY, PRODUCT);
   if (
-    repo.toLowerCase() !== PRODUCT.repo.toLowerCase() ||
-    repo.toLowerCase() === FACTORY.repo.toLowerCase() ||
-    !PRODUCT.reviewGates.name ||
-    !Number.isSafeInteger(PRODUCT.reviewGates.appId) ||
-    PRODUCT.reviewGates.appId <= 0 ||
+    !gate ||
+    !gate.name ||
+    !Number.isSafeInteger(gate.appId) ||
+    gate.appId <= 0 ||
     !/^[0-9a-f]{40}$/.test(head) ||
     !Number.isSafeInteger(number) ||
     number < 1
   )
-    return false;
+    return undefined;
   try {
     const response = json<{
       total_count?: number;
@@ -70,7 +68,7 @@ export function reviewFreeGate(
       }[];
     }>(run, 'gh', [
       'api',
-      `repos/${repo}/commits/${head}/check-runs?check_name=${encodeURIComponent(PRODUCT.reviewGates.name)}&app_id=${PRODUCT.reviewGates.appId}&filter=all&per_page=100`,
+      `repos/${repo}/commits/${head}/check-runs?check_name=${encodeURIComponent(gate.name)}&app_id=${gate.appId}&filter=all&per_page=100`,
     ]);
     const checks = response.check_runs;
     // Fail closed if GitHub omitted total_count or truncated the check-run
@@ -80,29 +78,51 @@ export function reviewFreeGate(
       !Number.isSafeInteger(response.total_count) ||
       response.total_count !== checks.length
     )
-      return false;
+      return undefined;
     const matching = checks.filter(
       (check) =>
         check.head_sha === head &&
         check.external_id === String(number) &&
-        check.name === PRODUCT.reviewGates.name &&
-        check.app?.id === PRODUCT.reviewGates.appId,
+        check.name === gate.name &&
+        check.app?.id === gate.appId,
     );
     if (
       matching.some(
         (check) => !Number.isSafeInteger(check.id) || check.id! <= 0,
       )
     )
-      return false;
+      return undefined;
     const latest = matching.sort((a, b) => b.id! - a.id!)[0];
-    return (
-      latest?.status === 'completed' &&
-      latest.conclusion === 'success' &&
-      reviewFreeOf(latest.output?.summary ?? '') !== undefined
-    );
+    return latest?.status === 'completed' ? latest : undefined;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+/**
+ * Whether the product's `Review gates` App has completed on this exact PR and
+ * head with a passing `review-free: <classes>` verdict (for example
+ * `operations` for operating-limits-only `.factory/project.yml` or fast-lane
+ * `scripts/ops/**` changes). Fails closed (`false`) when absent, pending,
+ * failed, truncated, from another PR or head, missing identity fields, or
+ * unreadable.
+ */
+export function reviewFreeGate(
+  run: Runner,
+  repo: string,
+  number: number,
+  head: string,
+): boolean {
+  if (
+    repo.toLowerCase() === FACTORY.repo.toLowerCase() ||
+    repo.toLowerCase() !== PRODUCT.repo.toLowerCase()
+  )
+    return false;
+  const latest = latestCompletedGate(run, repo, number, head);
+  return (
+    latest?.conclusion === 'success' &&
+    reviewFreeOf(latest.output?.summary ?? '') !== undefined
+  );
 }
 
 function hasObjectingComments(
@@ -289,33 +309,24 @@ export function answeredGates(
 export function carriedGates(
   run: Runner,
   repo: string,
+  number: number,
   head: string,
 ): ReadonlyMap<Reviewer, string> {
-  if (repo !== PRODUCT.repo) return new Map();
-  try {
-    const { check_runs: checks } = json<{
-      check_runs: {
-        id: number;
-        head_sha?: string;
-        output?: { summary?: string | null };
-      }[];
-    }>(run, 'gh', [
-      'api',
-      `repos/${repo}/commits/${head}/check-runs?check_name=${encodeURIComponent(PRODUCT.reviewGates.name)}&app_id=${PRODUCT.reviewGates.appId}&per_page=100`,
-    ]);
-    const latest = checks
-      .filter((check) => check.head_sha === head)
-      .sort((a, b) => b.id - a.id)[0];
-    const carry = reviewCarryOf(head, latest?.output?.summary ?? '');
-    return new Map(
-      (['g5', 'g6'] as const).flatMap((gate) => {
-        const from = carry?.[gate];
-        return from === undefined ? [] : [[gate, from] as const];
-      }),
-    );
-  } catch {
-    return new Map();
-  }
+  const latest = latestCompletedGate(run, repo, number, head);
+  if (latest?.conclusion !== 'success') return new Map();
+  const carry = carrySummary(
+    number,
+    head,
+    latest.output?.summary,
+    !REVIEW_POLICY.policy.carryPaths?.length &&
+      repo.toLowerCase() !== FACTORY.repo.toLowerCase(),
+  );
+  return new Map(
+    (['g5', 'g6'] as const).flatMap((gate) => {
+      const from = carry?.[gate];
+      return from === undefined ? [] : [[gate, from] as const];
+    }),
+  );
 }
 
 /**

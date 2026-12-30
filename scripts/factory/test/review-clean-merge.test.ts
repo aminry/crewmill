@@ -94,6 +94,81 @@ function gitPathFor(repo: string, remote: string): string {
 }
 
 describe('cleanMergeProblem', () => {
+  test.each(['100755', '120000', '160000'])(
+    'refuses an added or replaced file of mode %s',
+    (mode) => {
+      const { git, proofGit, approved, commit } = repository();
+      const main = git('rev-parse', 'main');
+      git('switch', '-q', 'pr');
+      const update = () => {
+        const object =
+          mode === '160000' ? approved : git('rev-parse', 'HEAD:script');
+        git('update-index', '--add', '--cacheinfo', mode, object, 'weights');
+        git('commit', '-qm', 'Change generated object');
+        return git('rev-parse', 'HEAD');
+      };
+      const heads = { approved, main, carryPaths: ['weights'] };
+      expect(
+        cleanMergeProblem(proofGit, { ...heads, head: update() }),
+      ).toBeDefined();
+      git('switch', '-q', '-c', 'second', approved);
+      const regular = commit('weights', 'hello');
+      expect(
+        cleanMergeProblem(proofGit, {
+          ...heads,
+          approved: regular,
+          head: update(),
+        }),
+      ).toBeDefined();
+    },
+  );
+
+  test('a new merge base refuses carry even when only the listed file differs', () => {
+    const { git, proofGit, approved, commit } = repository();
+    const main = commit('weights', 'from base');
+    git('switch', '-q', 'pr');
+    git('merge', '-q', '--no-edit', main);
+    expect(
+      cleanMergeProblem(proofGit, {
+        approved,
+        main,
+        head: git('rev-parse', 'HEAD'),
+        carryPaths: ['weights'],
+      }),
+    ).toContain('merge base changed');
+  });
+
+  test('only a readable delta confined to exact listed names carries', () => {
+    const { git, proofGit, approved, commit } = repository();
+    const main = git('rev-parse', 'main');
+    git('switch', '-q', 'pr');
+    const head = commit('weights', 'updated');
+    const heads = { approved, head, main, carryPaths: ['weights'] };
+    expect(cleanMergeProblem(proofGit, heads)).toBeUndefined();
+    expect(
+      cleanMergeProblem(proofGit, { ...heads, carryPaths: ['other'] }),
+    ).toBeDefined();
+    expect(
+      cleanMergeProblem(proofGit, { ...heads, carryPaths: [] }),
+    ).toBeDefined();
+    expect(cleanMergeProblem(() => undefined, heads)).toBeDefined();
+    expect(
+      cleanMergeProblem(proofGit, {
+        ...heads,
+        head: commit('script', 'changed'),
+      }),
+    ).toBeDefined();
+    git('mv', 'script', 'renamed');
+    git('commit', '-qm', 'Rename an unlisted source');
+    expect(
+      cleanMergeProblem(proofGit, {
+        ...heads,
+        head: git('rev-parse', 'HEAD'),
+        carryPaths: ['weights', 'renamed'],
+      }),
+    ).toBeDefined();
+  });
+
   test('Git reproduces successive clean merges of main with the same file modes', () => {
     const { git, proofGit, approved, commit } = repository();
     const first = commit('docs', 'first\n');
