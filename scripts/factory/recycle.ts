@@ -2482,6 +2482,13 @@ function finishReplacement(
   return { complete: transferComplete };
 }
 
+function missingRosterAfterArchive(
+  what: string,
+  owed: NonNullable<PendingArchive['owed']>,
+) {
+  return `${what} is archived, but the roster could not be read to finish its replacement: finish by hand: ${owedSteps(owed).join(', ')}`;
+}
+
 /**
  * Early in a pass, each archive an earlier pass left pending. Archived by
  * now, it is logged as archived late and what it owed is finished; otherwise
@@ -2495,12 +2502,12 @@ function settlePendingArchives(
   deps: Deps,
   stopped: ReadonlySet<string>,
   list: PendingArchive[],
+  listed: PaseoAgent[],
 ): Set<string> {
   const archived = new Set<string>();
   if (!list.length) return archived;
   const now = deps.now();
   const left: PendingArchive[] = [];
-  let listed: PaseoAgent[] | null | undefined;
   const failed = (one: PendingArchive, why: string) => {
     fail(
       deps,
@@ -2523,10 +2530,7 @@ function settlePendingArchives(
     if (!one.owed) return;
     const roster = readRoster(rosterPath(deps.paths.root));
     if (!roster) {
-      fail(
-        deps,
-        `${one.what} is archived, but the roster could not be read to finish its replacement: finish by hand: ${owedSteps(one.owed).join(', ')}`,
-      );
+      fail(deps, missingRosterAfterArchive(one.what, one.owed));
       deps.archiveFailed = true;
       return;
     }
@@ -2571,11 +2575,6 @@ function settlePendingArchives(
       continue;
     }
     if (one.kind === 'workspace') {
-      listed ??= listSessions(deps);
-      if (!listed) {
-        wait(one, 'the session list could not be read');
-        continue;
-      }
       const user = listed.find((agent) => agent.workspaceId === one.id);
       if (user) {
         deps.out(
@@ -7494,15 +7493,16 @@ function hasLiveTeamSession(listed: PaseoAgent[]) {
 }
 
 function listedLead(listed: PaseoAgent[], lead: string) {
-  return listed.some(
-    (one) =>
-      one.id === lead &&
-      one.labels?.team === TEAM &&
-      (one.labels.role === undefined ||
-        one.labels.role === TASK_PROJECT.desk) &&
-      !hasParent(one.labels) &&
-      Boolean(one.status) &&
-      !one.archivedAt,
+  // Sibling projects can name one desk in both rosters. With no live
+  // teammate to identify this project, the desk must carry its team.
+  const desk = listed.find((one) => one.id === lead);
+  return Boolean(
+    desk?.status &&
+    !desk.archivedAt &&
+    !hasParent(desk.labels) &&
+    (desk.labels?.role === undefined ||
+      desk.labels.role === TASK_PROJECT.desk) &&
+    (desk.labels?.team === TEAM || hasLiveTeamSession(listed)),
   );
 }
 
@@ -8130,7 +8130,7 @@ function resumeInterrupted(
   deps: Deps,
   listed: PaseoAgent[],
   roster: Roster,
-  stopped: Set<string>,
+  stopped: ReadonlySet<string>,
   now: Date,
   quiet: boolean,
 ) {
@@ -8187,7 +8187,7 @@ function resumeInterrupted(
       try {
         const plan = sessionDiagnosis(checks, agent, start.getTime(), listed);
         if (plan?.action !== 'resume') continue;
-        withLock(join(deps.paths.root, 'review-sessions.lock'), () => {
+        const deliver = () => {
           const fresh = listSessions(deps);
           const same = fresh?.find((one) => one.id === agent.id);
           if (
@@ -8216,7 +8216,14 @@ function resumeInterrupted(
           deps.out(
             `woke ${plan.role} (${agent.id.slice(0, 8)}) after a runtime restart`,
           );
-        });
+        };
+        // recycle.lock is outermost. Block dispatch while checking the
+        // review head and delivering, leaving verdict writers free.
+        if (agent.labels?.[REVIEW_LABEL])
+          withLock(join(deps.paths.root, 'review-dispatch.lock'), deliver, {
+            timeoutMs: 0,
+          });
+        else deliver();
       } catch {
         deps.out(
           `DOUBT: could not confirm restart recovery for ${agent.id.slice(0, 8)}`,
@@ -8320,8 +8327,29 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       );
       return 'refused';
     }
-    if (hasLiveTeamSession(beforeCleanup))
-      settled = settlePendingArchives(deps, stopped, pendingArchives);
+    if (hasLiveTeamSession(beforeCleanup)) {
+      const roster = readRoster(rosterPath(deps.paths.root));
+      if (
+        onStandalone(deps) ||
+        (roster && listedLead(beforeCleanup, roster.lead))
+      )
+        settled = settlePendingArchives(
+          deps,
+          stopped,
+          pendingArchives,
+          beforeCleanup,
+        );
+      else if (!roster) {
+        // A previous call can have landed already. Report its owed transfer
+        // without attempting an archive or changing the pending record.
+        for (const one of pendingArchives) {
+          if (one.owed && isArchived(deps, one.kind, one.id)) {
+            fail(deps, missingRosterAfterArchive(one.what, one.owed));
+            deps.archiveFailed = true;
+          }
+        }
+      }
+    }
   }
   const found = discover(deps);
   if (typeof found === 'string') {
@@ -8408,7 +8436,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       out: deps.out,
       tellLead,
     });
-  if (!deps.retryBuilders && deps.mode === 'on') {
+  if (!quiet && !deps.retryBuilders && deps.mode === 'on') {
     const recover = recoverPull(deps.paths, deps.run, deps.now, tellLead);
     if (recoverObservedPulls(deps.paths, state, found.listed, recover, now))
       state = current(deps.paths);
@@ -8460,7 +8488,14 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   });
   const resumed = deps.retryBuilders
     ? 0
-    : resumeInterrupted(deps, found.listed, roster, stopped, now, quiet);
+    : resumeInterrupted(
+        deps,
+        found.listed,
+        roster,
+        stoppedByOperator,
+        now,
+        quiet,
+      );
   // The handoff owns only the offers that reached startSession. A resume
   // also makes this snapshot stale. In both cases only consider free seats.
   if (deps.retryBuilders || resumed > 0) {
@@ -9169,8 +9204,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         continue;
       }
       const freshWake = listSessions(deps);
-      if (!freshWake) {
-        deps.out(`REFUSED: ${role}: the session list could not be read`);
+      if (
+        !freshWake ||
+        (!onStandalone(deps) && !listedLead(freshWake, roster.lead))
+      ) {
+        deps.out(
+          `REFUSED: ${role}: the session list could not be read or confirmed against the roster`,
+        );
         continue;
       }
       const again = freshWake.find((one) => one.id === agent.id);
@@ -9187,6 +9227,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         continue;
       }
       if (
+        again.archivedAt ||
+        hasParent(again.labels) ||
         again.labels?.team !== TEAM ||
         again.labels?.role !== role ||
         freshWake.some(

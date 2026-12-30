@@ -1115,6 +1115,28 @@ describe('starts follow project account capacity', () => {
     });
   });
 
+  test('a closed lead missing on the fresh seat check blocks the start', () => {
+    const t = setup({ events: [ready(4100)] });
+    t.listed[0]!.status = 'closed';
+    appendLines(t.deps.paths, t.lines);
+    const run = t.deps.run;
+    let reads = 0;
+    t.deps.run = (cmd, args, opts) => {
+      if (
+        cmd === 'paseo' &&
+        args[0] === 'ls' &&
+        !args.includes('--global') &&
+        ++reads === 2
+      )
+        t.listed.length = 0;
+      return run(cmd, args, opts);
+    };
+    recycle(t.deps, t.state);
+    expect(text(t.out)).toContain('fresh session listing');
+    expect(runs(t.calls)).toEqual([]);
+    expect(archives(t.calls)).toEqual([]);
+  });
+
   test('a closed lead allows a ready issue to start without archiving', () => {
     const t = setup({
       events: [ready(4100)],

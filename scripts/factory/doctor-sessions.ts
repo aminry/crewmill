@@ -26,7 +26,12 @@ import {
 import type { Runner } from './runner.ts';
 import { dependencyWait } from './dependency-ref.ts';
 import { claimedIssue } from './task-runner.ts';
-import { getReviewPull, readReviews, REVIEW_LABEL } from './review-request.ts';
+import {
+  getReviewPull,
+  readReviews,
+  REVIEW_LABEL,
+  withReviews,
+} from './review-request.ts';
 import { currentHandover, taskDependencies } from './task-idle.ts';
 import { current } from './state.ts';
 import { sharedRoot, type Paths } from './log.ts';
@@ -132,7 +137,12 @@ function activeWork(deps: SessionDeps, session: RuntimeSession) {
       target: [openIssue, ...work].join(','),
     };
   }
-  const review = readReviews(deps.paths).find(
+  // The dispatch lock protects a recycle resume. Keep the queue lock
+  // around just the row read so a slow head check cannot block verdicts.
+  const rows = installation
+    ? withReviews(deps.paths, (rows) => rows, { timeoutMs: 0 })
+    : readReviews(deps.paths);
+  const review = rows.find(
     (row) =>
       row.agent === session.id &&
       row.status === 'active' &&
