@@ -41,6 +41,7 @@ export function walk(
   until = Infinity,
   projectAge = false,
   review: boolean | 'downloads' | 'dependencies' = false,
+  listing?: 'shortlist' | { started: number },
 ): Tree {
   const size = emptySize();
   let newest = 0;
@@ -81,10 +82,29 @@ export function walk(
       const changed = Math.max(found.mtimeMs, found.ctimeMs);
       if (!projectAge && changed >= changedSince)
         return { keep: 'changed in the last 24 h' };
-      newest = Math.max(newest, changed);
+      // A finished review's shortlist records directory changes. The
+      // removal check must see every file, including ignored packages, and
+      // reject any write since the shortlist started.
+      if (typeof listing === 'object' && changed >= listing.started)
+        return { keep: 'changed during inspection' };
+      if (!listing || found.isDirectory()) newest = Math.max(newest, changed);
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
-        const entries = readdirSync(path);
+        const shortlist =
+          listing === 'shortlist' &&
+          !path.toLowerCase().split('/').includes('.git');
+        if (shortlist && path !== top && basename(path) === 'node_modules')
+          continue;
+        const entries = shortlist
+          ? readdirSync(path, { withFileTypes: true })
+              .filter(
+                (entry) =>
+                  !entry.isFile() ||
+                  entry.name.toLowerCase() === '.git' ||
+                  entry.name === 'HEAD',
+              )
+              .map((entry) => entry.name)
+          : readdirSync(path);
         const download =
           review === 'downloads' ||
           review === 'dependencies' ||

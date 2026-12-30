@@ -584,7 +584,6 @@ export function sweep(deps: SweepDeps): SweepResult {
           active: [...evidence.workdirs, ...evidence.worktrees],
         },
         ready,
-        now,
       );
       if (unavailable)
         deps.out(

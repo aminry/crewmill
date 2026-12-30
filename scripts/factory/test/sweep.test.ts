@@ -3370,6 +3370,7 @@ test.each([
   'new handover',
   'protected repo',
   'missing rate',
+  'changed file',
 ])('hourly review revalidation refuses %s', (kind) => {
   const t = setup();
   t.twice();
@@ -3399,6 +3400,12 @@ test.each([
   let reads = 0;
   const run: Runner = (command, args, opts) => {
     if (command === 'ps' && ++reads === 2) {
+      if (kind === 'changed file') {
+        const note = join(path, 'notes.md');
+        writeFileSync(note, 'new work');
+        const later = new Date(Date.now() + HOUR);
+        utimesSync(note, later, later);
+      }
       if (kind === 'stop')
         writeFileSync(join(t.home, 'scratch-sweep.off'), 'off');
       if (kind === 'new owner')
@@ -3434,7 +3441,7 @@ test.each([
   if (kind !== 'protected repo') expect(reads).toBeGreaterThanOrEqual(2);
 });
 
-test('hourly review capacity drains a thousand old folders alongside 300 arrivals per day', () => {
+function reviewBacklog() {
   const t = setup();
   t.twice();
   const rows: unknown[] = [];
@@ -3462,6 +3469,57 @@ test('hourly review capacity drains a thousand old folders alongside 300 arrival
     });
     return t.folder('review-' + id, { 'notes.md': 'done' });
   };
+  return { t, rows, add };
+}
+
+test('hourly reviews resume after short listings and check deferred packages before removal', () => {
+  const { t, rows, add } = reviewBacklog();
+  const old = Array.from({ length: 400 }, add);
+  for (const folder of old.slice(0, 4)) {
+    const packages = join(folder, 'node_modules');
+    mkdirSync(packages);
+    for (let i = 0; i < 400; i++)
+      writeFileSync(join(packages, String(i)), 'package');
+  }
+  // A hidden checkout, a bare repository and an external hard link must
+  // survive even when the hourly listing defers the packages.
+  mkdirSync(join(old[0]!, 'node_modules', '.git'));
+  mkdirSync(join(old[1]!, 'node_modules', 'objects'));
+  writeFileSync(join(old[1]!, 'node_modules', 'HEAD'), 'draft');
+  linkSync(join(old[2]!, 'node_modules', '0'), join(t.home, 'outside'));
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  let clock = Date.now();
+  let listing = false;
+  using timer = vi
+    .spyOn(Date, 'now')
+    .mockImplementation(() => (clock += listing ? 60 : 0));
+  let processes = 0;
+  const run: Runner = (command, args, opts) => {
+    if (command === 'ps') listing = ++processes === 2;
+    return t.run(command, args, opts);
+  };
+  let deferred = 0;
+  for (let hour = 0; hour < 24; hour++) {
+    processes = 0;
+    t.world.now += HOUR;
+    t.pass('on', { run });
+    const lines = t.out.filter((line) =>
+      line.includes('scratch listing time exhausted'),
+    );
+    expect(lines.length).toBeLessThanOrEqual(1);
+    deferred += lines.length;
+  }
+  expect(timer).toHaveBeenCalled();
+  expect(deferred).toBeGreaterThan(0);
+  expect(old.slice(0, 3).every((path) => existsSync(path))).toBe(true);
+  expect(
+    old.slice(3).filter((path) => existsSync(path)),
+    t.out.join(' '),
+  ).toHaveLength(0);
+});
+
+test('hourly review capacity drains a thousand old folders alongside 300 arrivals per day', () => {
+  const { t, rows, add } = reviewBacklog();
   const old = Array.from({ length: 1000 }, add);
   for (let hour = 0; hour < 24; hour++) {
     for (let i = 0; i < (hour % 2 ? 12 : 13); i++) add();

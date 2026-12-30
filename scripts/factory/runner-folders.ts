@@ -308,6 +308,7 @@ export function inspectFolders(
   only?: string | string[],
   scratch = root(home, 'scratch'),
   cwd = process.cwd(),
+  listing?: 'shortlist' | { started: number },
 ) {
   const trees = only ? [] : folders(root(home, 'worktrees'));
   const scratchFolders =
@@ -347,6 +348,7 @@ export function inspectFolders(
       until,
       review,
       review,
+      review ? listing : undefined,
     );
     if ('keep' in tree) {
       const stopped = hold(tree.keep);
@@ -364,7 +366,7 @@ export function inspectFolders(
     return {
       path,
       newest: tree.newest,
-      ...(tree.needsCompletion || reading.needsCompletion
+      ...(listing || tree.needsCompletion || reading.needsCompletion
         ? { needsCompletion: true as const }
         : {}),
       ...(clones.length
@@ -378,6 +380,18 @@ export function inspectFolders(
           .filter((one) => one.isDirectory())
           .map((one) => join(dir, one.name))
       : [];
+  }
+  if (listing === 'shortlist') {
+    const reached: FolderReading[] = [];
+    for (const path of scratchFolders) {
+      if (Date.now() >= until) break;
+      const item = inspect(path);
+      // Retry the interrupted checkout with a fresh slice. Always advance
+      // past one that consumed a whole slice on its own.
+      if (reached.length && item.keep && Date.now() >= until) break;
+      reached.push(item);
+    }
+    return { scratch: reached, worktrees: trees };
   }
   return {
     scratch: scratchFolders.map(inspect),
