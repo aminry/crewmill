@@ -608,8 +608,12 @@ export function parsePaseoUsageReports(value: unknown): AccountUsage[] {
   if (!Array.isArray(value)) return [];
   const readings: AccountUsage[] = [];
   for (const item of value) {
-    const { sourceId, successfulAt, report } = asRecord(item);
-    const { status, windows } = asRecord(report);
+    const { sourceId, successfulAt, report, lastSuccessful } = asRecord(item);
+    const latest = asRecord(report);
+    const saved = asRecord(lastSuccessful);
+    const available = latest.status === 'available';
+    const { status, windows } = available ? latest : asRecord(saved.report);
+    const observedAt = available ? successfulAt : saved.fetchedAt;
     if (status !== 'available' || !Array.isArray(windows)) continue;
     for (const rawWindow of windows) {
       const { id, usedPct, resetsAt, durationSeconds } = asRecord(rawWindow);
@@ -635,7 +639,7 @@ export function parsePaseoUsageReports(value: unknown): AccountUsage[] {
         window,
         usedPct,
         resetsAt,
-        observedAt: successfulAt,
+        observedAt,
       });
       if (reading) readings.push(reading);
     }
