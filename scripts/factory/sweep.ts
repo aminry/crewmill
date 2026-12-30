@@ -533,7 +533,7 @@ export function sweep(deps: SweepDeps): SweepResult {
     const ready = (name: string) => {
       history ??= readReviews();
       const state = history(name, undefined, {});
-      if (state === 'unavailable') unavailable++;
+      if (state === 'unavailable' && history(name) !== 'live') unavailable++;
       return (
         state === 'verified' &&
         !names(evidence.handovers, name) &&

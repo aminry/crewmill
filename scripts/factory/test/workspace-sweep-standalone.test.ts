@@ -2605,11 +2605,50 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
       stdout: 'n' + process.cwd() + '\n',
       stderr: '',
     }));
+  // One unreadable checkout and one loose link in Git metadata cannot
+  // prevent inspection of another checkout or unrelated idle downloads.
+  const broken = join(folder, 'broken');
+  git(f.repo, 'clone', '-q', '--no-local', f.repo, broken);
+  rmSync(join(broken, '.git', 'index'));
+  mkdirSync(join(broken, 'node_modules'));
+  symlinkSync(f.repo, join(broken, '.git', 'link'));
+  const tools = join(folder, 'tools');
+  mkdirSync(tools);
+  const ignore = join(code, '.gitignore');
+  const rules = readFileSync(ignore);
+  writeFileSync(ignore, '');
+  prune();
+  expect(existsSync(tools)).toBe(false);
+  expect(existsSync(join(broken, 'node_modules'))).toBe(true);
+  expect(readFileSync(join(dependencies, 'package'), 'utf8')).toBe('download');
+  writeFileSync(ignore, rules);
   git(code, 'add', '-f', 'node_modules/package');
   prune();
   expect(readFileSync(join(dependencies, 'package'), 'utf8')).toBe('download');
   git(code, 'reset', '-q', 'HEAD', '--', 'node_modules');
+  const variant = join(code, 'Node_Modules');
+  renameSync(dependencies, variant);
+  git(code, '-c', 'core.ignorecase=false', 'add', '-f', 'Node_Modules/package');
   prune();
+  expect(existsSync(join(variant, 'package'))).toBe(true);
+  renameSync(variant, dependencies);
+  prune();
+  expect(existsSync(join(dependencies, 'package'))).toBe(true);
+  git(code, 'commit', '-qm', 'tracked variant');
+  git(code, 'rm', '--cached', '-q', 'Node_Modules/package');
+  prune();
+  expect(existsSync(join(dependencies, 'package'))).toBe(true);
+  git(code, 'reset', '--soft', published);
+  git(code, 'reflog', 'expire', '--expire=now', '--all');
+  git(code, 'add', '-f', 'node_modules/package');
+  git(code, 'commit', '-qm', 'tracked dependency');
+  git(code, 'rm', '--cached', '-q', 'node_modules/package');
+  prune();
+  expect(existsSync(join(dependencies, 'package'))).toBe(true);
+  git(code, 'reset', '--soft', published);
+  git(code, 'reflog', 'expire', '--expire=now', '--all');
+  prune();
+  rmSync(broken, { recursive: true });
   expect(existsSync(dependencies)).toBe(false);
   expect(existsSync(join(f.repo, 'README.md'))).toBe(true);
   expect(readFileSync(join(code, 'README.md'), 'utf8')).toBe('dirty');
@@ -2948,6 +2987,9 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
   pass();
   expect(versions).toEqual([]);
   rmSync(join(folder, 'draft.diff'));
+  writeFileSync(join(folder, 'tools'), 'draft');
+  expect(read().needsCompletion).toBe(true);
+  rmSync(join(folder, 'tools'));
   // A strictly clean clone with a legacy archive still gets its two readings.
   pass();
   expect(versions).toEqual([]);
@@ -2959,6 +3001,19 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
   writeFileSync(join(folder, 'notes'), 'review notes');
   writeFileSync(join(code, 'temporary'), 'untracked');
   const notes = read();
+  expect(notes.needsCompletion).toBe(true);
+  expect(() =>
+    removeFolder(
+      f.runner,
+      { ...notes, needsCompletion: undefined },
+      [],
+      () => ({
+        code: 0,
+        stdout: 'n' + process.cwd() + '\n',
+        stderr: '',
+      }),
+    ),
+  ).toThrow('scratch changed');
   expect(notes.notes).toBe(true);
   expect(() =>
     removeFolder(f.runner, { ...notes, notes: undefined }, [], () => ({

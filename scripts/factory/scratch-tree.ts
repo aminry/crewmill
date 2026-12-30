@@ -128,7 +128,6 @@ export function walk(
             !tracked &&
             path === top &&
             !/^(?:review|notes?|verdict)(?:\.(?:md|txt|json))?$/.test(name) &&
-            !reviewDownloads.includes(name) &&
             !deps.lstat(join(path, name)).isDirectory()
           )
             needsCompletion = true;

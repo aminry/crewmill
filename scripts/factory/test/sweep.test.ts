@@ -3522,12 +3522,24 @@ test('finished reviews discard loose artifacts and leave open or unverified fold
       },
     };
   });
+  const live = randomUUID();
+  const running = t.folder('review-' + live, { 'draft.ts': 'busy' });
   writeFileSync(
     join(t.home, 'review-sessions.json'),
-    JSON.stringify(rows.map((item) => item.row)),
+    JSON.stringify([
+      ...rows.map((item) => item.row),
+      {
+        ...rows[2]!.row,
+        id: live,
+        status: 'active',
+        archivedAt: undefined,
+        cost: undefined,
+      },
+    ]),
   );
   t.world.now += HOUR;
   t.pass();
+  expect(existsSync(running)).toBe(true);
   for (const [i, { dir }] of rows.entries())
     expect(existsSync(dir), t.out.join(' ')).toBe(i === 1 || i === 2);
   expect(

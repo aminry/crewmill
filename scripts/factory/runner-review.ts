@@ -135,10 +135,13 @@ export function inspectReview(
       return 'unreadable object store';
     symlinkSync(join(source, 'objects'), join(temp, 'objects'));
     if (reading === 'dependencies') {
-      // A staged deletion can hide a tracked file from the index.
+      // The index misses staged deletions. A literal pathspec also misses
+      // case variants that resolve to this directory on a folding volume.
+      const tracked = (listing: string) =>
+        listing.split('\0').some((name) => /^node_modules(?:\/|$)/i.test(name));
       if (
-        git('ls-files', '-z', '--', 'node_modules') ||
-        git('ls-tree', '-z', 'HEAD', '--', 'node_modules') ||
+        tracked(git('ls-files', '-z')) ||
+        tracked(git('ls-tree', '--name-only', '-z', 'HEAD')) ||
         git('check-ignore', '--no-index', 'node_modules/') !== 'node_modules/\n'
       )
         return 'dependencies are tracked or not ignored';
