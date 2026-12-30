@@ -420,6 +420,7 @@ export function fleetWatchdog({
   ): string | null => {
     if (
       typeof runData.event !== 'string' ||
+      runData.event.length === 0 ||
       typeof runData.head_branch !== 'string' ||
       runData.head_branch.length === 0
     ) {

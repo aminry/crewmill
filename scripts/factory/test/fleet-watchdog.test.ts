@@ -929,6 +929,31 @@ describe('fleetWatchdog', () => {
       false,
     );
 
+    const emptyEvent = mockRunner({
+      runs: [],
+      runDetails: {
+        5016: workflowRun(5016, {
+          status: 'completed',
+          conclusion: 'cancelled',
+          event: '',
+        }),
+      },
+    });
+    const invalid = fleetWatchdog({
+      run: emptyEvent.run,
+      repo: REPO,
+      workflow: WORKFLOW,
+      fleetLabel: FLEET_LABEL,
+      stateFile,
+      now: NOW,
+      write: true,
+    });
+    expect(invalid.pendingRerun).toEqual([]);
+    expect(emptyEvent.calls.flat()).not.toContain('POST');
+    expect(JSON.parse(readFileSync(stateFile, 'utf8')).runs['5016'].state).toBe(
+      'failed',
+    );
+
     // Expired cancelling entry times out after CANCEL_WAIT_LIMIT_MS.
     writeFileSync(
       stateFile,
