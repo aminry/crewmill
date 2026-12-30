@@ -6153,7 +6153,24 @@ describe('the capacity router (issue 3403)', () => {
             },
           ]),
         );
-        writeFileSync(join(t.paths.root, REVIEW_ROLLOUT), 'on\n');
+        // Cutover retires the two standing seats while per-pull reviews run.
+        const retired: Parameters<typeof saveSeatState>[1] = [
+          {
+            role: 'qualityReviewer',
+            action: 'stop',
+            at: new Date(NOW).toISOString(),
+            reason: 'standing gate retired',
+          },
+          {
+            role: 'securityReviewer',
+            action: 'stop',
+            at: new Date(NOW).toISOString(),
+            reason: 'standing gate retired',
+          },
+        ];
+        saveSeatState(t.paths.root, retired);
+        const rollout = join(t.paths.root, REVIEW_ROLLOUT);
+        writeFileSync(rollout, 'on\n');
         const reviewCwd = join(t.deps.scratch, 'review-' + id);
         mkdirSync(reviewCwd, { recursive: true });
         const session = (id: string, role: string) => ({
@@ -6245,6 +6262,13 @@ describe('the capacity router (issue 3403)', () => {
           recycle(t.deps, current(t.paths));
           expect(sent).toEqual([OLD, second]);
         });
+        // A rollback reactivates the standing seats, not the closed review.
+        unlinkSync(rollout);
+        saveSeatState(t.paths.root, []);
+        recycle(t.deps, current(t.paths));
+        expect(sent, 'review runner disabled').toEqual([OLD, second]);
+        saveSeatState(t.paths.root, retired);
+        writeFileSync(rollout, 'on\n');
         agents[1]!.status = 'running';
         recycle(t.deps, current(t.paths));
         agents[1]!.status = 'closed';

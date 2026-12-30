@@ -8130,7 +8130,8 @@ function resumeInterrupted(
   deps: Deps,
   listed: PaseoAgent[],
   roster: Roster,
-  stopped: ReadonlySet<string>,
+  inactiveRoles: ReadonlySet<string>,
+  reviewRunnerEnabled: boolean,
   now: Date,
   quiet: boolean,
 ) {
@@ -8155,6 +8156,7 @@ function resumeInterrupted(
     const role = agent.labels?.role;
     if (
       !role ||
+      inactiveRoles.has(role) ||
       agent.labels?.team !== TEAM ||
       agent.status !== 'closed' ||
       agent.archivedAt ||
@@ -8162,14 +8164,10 @@ function resumeInterrupted(
       !SESSION.test(agent.id)
     )
       return false;
-    if (role === TASK_PROJECT.desk)
-      return agent.id === roster.lead && !stopped.has(role);
-    if (agent.labels[REVIEW_LABEL]) return !stopped.has(role);
-    return (
-      isBuilderRole(role) &&
-      !stopped.has(role) &&
-      rosterId(roster, role) === agent.id
-    );
+    if (role === TASK_PROJECT.desk) return agent.id === roster.lead;
+    // A stopped standing gate can have an active per-pull session.
+    if (agent.labels[REVIEW_LABEL]) return reviewRunnerEnabled;
+    return isBuilderRole(role) && rosterId(roster, role) === agent.id;
   });
   if (!candidates.length || deps.mode !== 'on' || onStandalone(deps)) return 0;
   try {
@@ -8492,7 +8490,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         deps,
         found.listed,
         roster,
-        stoppedByOperator,
+        inactiveRoles,
+        reviewRunnerEnabled,
         now,
         quiet,
       );
