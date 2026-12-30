@@ -17,6 +17,7 @@ const name = 'Review gates';
 function fixture() {
   const project = parse(defaultProjectYaml());
   delete project.landing;
+  project.factory.repo = project.product.repo;
   project.factory.mergeQueue = {
     bot: 'mergify[bot]',
     branchPrefix: 'mergify/merge-queue/',
