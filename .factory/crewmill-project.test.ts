@@ -467,7 +467,8 @@ test('Crewmill review policy requires no AI review for docs and ordinary setting
             flags: '',
           },
           {
-            source: '^scripts/ci/(?:factory-input|review-gates[^/]*)\\.ts$',
+            source:
+              '^scripts/ci/(?:(?:factory-input|review-gates[^/]*)\\.ts|capture[^/]*)$',
             flags: '',
           },
           {
@@ -544,6 +545,13 @@ test('Crewmill review policy requires no AI review for docs and ordinary setting
   expect(policy.riskFor('g6', '.github/workflows/ci.yml')).toMatch(
     /matches no class/,
   );
+  for (const path of [
+    'scripts/ci/capture-inbox.ts',
+    'scripts/ci/capture.ts',
+    'scripts/ci/capture.Dockerfile',
+  ]) {
+    expect(policy.riskFor('g6', path)).toContain('review-controls');
+  }
   expect(policy.riskFor('g6', '.mergify.yml')).toContain('review-controls');
   expect(policy.riskFor('g6', 'package.json')).toMatch(/matches no class/);
   expect(policy.riskFor('g6', 'AGENTS.md')).toMatch(/script-read Markdown/);
