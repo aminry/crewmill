@@ -290,6 +290,11 @@ describe('reviewGatesCheck', () => {
       ),
     );
     expect(partial.conclusion).toBe('failure');
+    expect(partial.carry).toBe(`review-carry-v1 ${NUMBER} ${HEAD} ${OLD} -`);
+    const tip = 'd'.repeat(40);
+    expect(
+      parseJudged(answerLine(partial, { app: tip, judged: tip, attempt: '1' })),
+    ).toMatchObject({ carry: partial.carry });
     expect(partial.summary).toContain('G6 has not approved');
     expect(partial.summary).not.toContain('carried from');
     expect(partial.summary).not.toContain('review-carry-v1');

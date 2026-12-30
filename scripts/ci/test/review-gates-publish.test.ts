@@ -172,6 +172,30 @@ describe('publish', () => {
     expect(calls[5]!.auth).toBe('Bearer scoped-token');
   });
 
+  test('a partial decision goes only to the separate text field of the failed check', async () => {
+    const { fetch, calls } = github();
+    const carry = `review-carry-v1 7 ${HEAD} - ${MAIN}`;
+    await publish(
+      input({
+        answer: answer({
+          conclusion: 'failure',
+          carry,
+          summary: 'Waiting for G5',
+        }),
+      }),
+      fetch,
+    );
+    expect(calls[4]!.body).toMatchObject({
+      conclusion: 'failure',
+      output: { text: carry, summary: 'Waiting for G5' },
+    });
+    expect(
+      typeof parseJudged(
+        answer({ conclusion: 'failure', carry: carry + '\nmore' }),
+      ),
+    ).toBe('string');
+  });
+
   test.each([
     ['a push since the judging read', { head: { sha: sha('e') } }],
     ['a change of base', { base: { ref: 'other' } }],

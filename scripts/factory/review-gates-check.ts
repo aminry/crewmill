@@ -57,6 +57,7 @@ export interface GateCheck {
   conclusion: 'success' | 'failure';
   title: string;
   summary: string;
+  carry?: string;
 }
 
 /** A read GitHub refused, with its HTTP status (0 when none was given). */
@@ -278,10 +279,14 @@ export function reviewGatesCheck(
     const title = waiting.length
       ? `Waiting for ${waiting.join(' and ')}`
       : problems[0]!.title;
-    return refuse(
+    const failure = refuse(
       title,
       problems.map(({ reason }) => reason),
     );
+    // Publish only the judge's typed approvals, apart from failure prose.
+    if (approvedBy.some((approval) => approval.head !== head))
+      failure.carry = carryHeader(number, head, approvedBy);
+    return failure;
   }
   if (!approvedBy.length)
     return {

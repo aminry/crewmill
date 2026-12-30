@@ -29,6 +29,7 @@ export interface Judged {
   conclusion: 'success' | 'failure';
   title: string;
   summary: string;
+  carry?: string;
   judged: string;
   /** The run attempt that judged (GITHUB_RUN_ATTEMPT). */
   attempt: string;
@@ -46,7 +47,10 @@ export function parseJudged(text: string): Judged | string {
     return 'the answer is not an object';
   const answer = value as Record<string, unknown>;
   const keys = Object.keys(answer).sort().join(',');
-  if (keys !== 'attempt,conclusion,head,judged,summary,title')
+  if (
+    keys !== 'attempt,conclusion,head,judged,summary,title' &&
+    keys !== 'attempt,carry,conclusion,head,judged,summary,title'
+  )
     return `the answer has the fields ${keys}`;
   const { head, conclusion, title, summary, judged, attempt } = answer;
   if (typeof head !== 'string' || !SHA.test(head))
@@ -66,7 +70,26 @@ export function parseJudged(text: string): Judged | string {
     return 'the summary is not bounded text';
   if (typeof attempt !== 'string' || !ATTEMPT.test(attempt))
     return 'the run attempt is not a number';
-  return { head, conclusion, title, summary, judged, attempt };
+  const carry = answer.carry;
+  if (
+    carry !== undefined &&
+    (conclusion !== 'failure' ||
+      typeof carry !== 'string' ||
+      !/^review-carry-v1 [1-9][0-9]{0,15} [a-f0-9]{40} (-|[a-f0-9]{40}) (-|[a-f0-9]{40})$/.test(
+        carry,
+      ) ||
+      carry.split(' ')[2] !== head)
+  )
+    return 'invalid carry decision';
+  return {
+    head,
+    conclusion,
+    title,
+    summary,
+    judged,
+    attempt,
+    ...(carry ? { carry } : {}),
+  };
 }
 
 const base64url = (data: string | Buffer) =>
@@ -223,6 +246,7 @@ export async function publish(
         output: {
           title: judged.title,
           summary: judged.summary || judged.title,
+          ...(judged.carry ? { text: judged.carry } : {}),
         },
       },
     );

@@ -41,8 +41,8 @@ function latestCompletedGate(
   repo: string,
   number: number,
   head: string,
+  gate = reviewGateFor(repo, FACTORY, PRODUCT),
 ) {
-  const gate = reviewGateFor(repo, FACTORY, PRODUCT);
   if (
     !gate ||
     !gate.name ||
@@ -64,7 +64,8 @@ function latestCompletedGate(
         status?: string;
         conclusion?: string | null;
         app?: { id?: number } | null;
-        output?: { summary?: string | null };
+        completed_at?: string;
+        output?: { summary?: string | null; text?: string | null };
       }[];
     }>(run, 'gh', [
       'api',
@@ -93,6 +94,11 @@ function latestCompletedGate(
     )
       return undefined;
     const latest = matching.sort((a, b) => b.id! - a.id!)[0];
+    if (
+      latest &&
+      matching.some((check) => check !== latest && check.id === latest.id)
+    )
+      return undefined;
     return latest?.status === 'completed' ? latest : undefined;
   } catch {
     return undefined;
@@ -313,14 +319,56 @@ export function carriedGates(
   head: string,
 ): ReadonlyMap<Reviewer, string> {
   const latest = latestCompletedGate(run, repo, number, head);
-  if (latest?.conclusion !== 'success') return new Map();
-  const carry = carrySummary(
-    number,
-    head,
-    latest.output?.summary,
-    !REVIEW_POLICY.policy.carryPaths?.length &&
-      repo.toLowerCase() !== FACTORY.repo.toLowerCase(),
-  );
+  if (!latest) return new Map();
+  const factory = repo.toLowerCase() === FACTORY.repo.toLowerCase();
+  const legacy = !REVIEW_POLICY.policy.carryPaths?.length && !factory;
+  const name = !factory && PRODUCT.reviewGates.carryName;
+  let carry: Partial<Record<Reviewer, string>> | undefined;
+  if (latest.conclusion === 'success') {
+    carry = carrySummary(number, head, latest.output?.summary, legacy);
+  } else if (latest.conclusion === 'failure') {
+    // Never interpret failure reasons as approvals. A judge without a
+    // separate check can publish a single machine record in output.text.
+    if (name) {
+      const decision = latestCompletedGate(run, repo, number, head, {
+        name,
+        appId: PRODUCT.reviewGates.appId,
+      });
+      if (
+        !decision ||
+        decision.conclusion !== 'neutral' ||
+        !(decision.id! > latest.id!) ||
+        !(
+          Date.parse(decision.completed_at ?? '') >=
+          Date.parse(latest.completed_at ?? '')
+        )
+      )
+        return new Map();
+      const summary = decision.output?.summary;
+      if (typeof summary !== 'string') return new Map();
+      // The notice parser tolerates duplicates and malformed lines. A
+      // request must have one unambiguous decision per named reviewer.
+      const seen = new Set<string>();
+      for (const line of summary.split('\n')) {
+        if (!/^- G[56]\b/.test(line)) continue;
+        const reviewer = line.slice(2, 4);
+        if (seen.has(reviewer) || !carryDecisionOf(head, line))
+          return new Map();
+        seen.add(reviewer);
+      }
+      const facts = carryDecisionOf(head, summary);
+      carry = {
+        g5: facts?.g5?.carried ? facts.g5.from : undefined,
+        g6: facts?.g6?.carried ? facts.g6.from : undefined,
+      };
+    } else {
+      const record = latest.output?.text;
+      if (typeof record !== 'string' || record.includes('\n')) return new Map();
+      carry = carrySummary(number, head, record, false);
+    }
+    // A partial judgement cannot excuse both gates on a failing head.
+    if (carry?.g5 && carry.g6) return new Map();
+  }
   return new Map(
     (['g5', 'g6'] as const).flatMap((gate) => {
       const from = carry?.[gate];
