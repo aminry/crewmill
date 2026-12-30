@@ -38,6 +38,9 @@ In the shared factory repository, verify the archived predecessor's project iden
 
 Route `OWNER:` through the lead, who answers directly or opens a decision for the owner.
 Use `crewmill-task resolve <slug> --relayed --answer "<answer>"` to record a routine answer given in chat.
+To pause pull request deadlines and merging, the current lead or desk runs `crewmill-task blocked <number> "<reason>"`.
+Use `crewmill-task unblock <number>` to release it.
+A builder's block records the reason and keeps deadlines running.
 For an issue hold, the desk adds `--for owner` only when the owner needs to act.
 Some asks stayed in chat and were missing from the dashboard.
 Use the owner's local time when reporting status and generate persisted timestamps from the clock in UTC.
