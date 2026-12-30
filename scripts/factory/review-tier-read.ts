@@ -3,6 +3,7 @@
 // head, so the collector, the review request and the replay all see the same
 // patches. A delta review's tier is computed from the delta's own diff, read
 // with git (review-delta.ts), so it judges only the change since the approval.
+import { provenSettings } from './review-settings.ts';
 import { guardedConfig, guardedPaths } from './project-input.ts';
 import { FACTORY, PRODUCT, PRODUCT_REPO, REVIEW_POLICY } from './project.ts';
 import {
@@ -88,6 +89,7 @@ export function guardedPathOf(
   checkGuarded: (files: string[], head?: string) => boolean = guardedPaths,
   checkGuardedConfig: (head?: string) => boolean = guardedConfig,
   defaultBase = false,
+  run?: Runner,
 ): boolean {
   const names = files.flatMap(({ filename, previousFilename }) =>
     previousFilename ? [filename, previousFilename] : [filename],
@@ -106,7 +108,14 @@ export function guardedPathOf(
         checkGuarded,
         { checkGuardedConfig, defaultBase },
       ).includes('g6');
-    return policy.gatesForPaths(names).includes('g6');
+    return (
+      policy.gatesForPaths(names).includes('g6') &&
+      !(
+        run &&
+        head &&
+        provenSettings(run, FACTORY, repo, defaultBase, policy, names, head)
+      )
+    );
   }
   if (repo.toLowerCase() === PRODUCT_REPO.toLowerCase())
     return checkGuarded(names, head);
@@ -145,7 +154,9 @@ export function readFilesTier(
   );
   if (pull.head?.sha !== head) throw new HeadMoved(repo, number);
   onFiles?.(files);
-  const defaultBase = pull.base?.ref === PRODUCT.base;
+  const repository =
+    repo.toLowerCase() === FACTORY.repo.toLowerCase() ? FACTORY : PRODUCT;
+  const defaultBase = pull.base?.ref === repository.base;
   return classifyFiles(
     files,
     guardedPathOf(
@@ -156,6 +167,7 @@ export function readFilesTier(
       guardedPaths,
       guardedConfig,
       defaultBase,
+      run,
     ),
     policy.isDeclarationPath,
   );

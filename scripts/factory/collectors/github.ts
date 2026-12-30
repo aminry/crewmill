@@ -30,6 +30,7 @@ import {
   PRODUCT,
   REVIEW_POLICY,
 } from '../project.ts';
+import { provenSettings } from '../review-settings.ts';
 import {
   PROJECT_CONFIG_PATH,
   REVIEW_GATE_FILE_LIMIT,
@@ -220,6 +221,12 @@ function reviewPaths(
           };
         for (const name of names)
           for (const gate of policy.gatesForPath(name)) seenGates.add(gate);
+        if (
+          page === 1 &&
+          seenGates.has('g6') &&
+          provenSettings(run, FACTORY, REPO, defaultBase, policy, names, head)
+        )
+          seenGates.delete('g6');
         let configSafe = false;
         if (
           page === 1 &&

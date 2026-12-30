@@ -1,3 +1,10 @@
+import {
+  ordinary,
+  project as controlsProject,
+  settingsChange,
+  settingsObjects,
+  source as committedProject,
+} from './review-settings-fixture.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import { appendLines } from '../log.ts';
 import {
@@ -485,6 +492,7 @@ interface World {
   compares: Record<string, Comparison | number>;
   /** Git trees by id, as GitHub answers for them. */
   trees?: Record<string, unknown>;
+  settingsObjects?: Record<string, unknown>;
   /** The files, with sizes, GitHub lists for a pull request (the review tier reads them). */
   files?: Record<
     number,
@@ -746,6 +754,8 @@ const run: Runner = (command, args, options) => {
   if (comments) return ok([world.comments[Number(comments[1])] ?? []]);
   const runs = /^commits\/([0-9a-f]{40})\/check-runs/.exec(rest);
   if (runs) return ok({ check_runs: world.runs[runs[1]!] ?? [] });
+  if (world.settingsObjects && Object.hasOwn(world.settingsObjects, rest))
+    return ok(world.settingsObjects[rest]);
   const tree = /^git\/trees\/([0-9a-f]{40})$/.exec(rest);
   if (tree) {
     const answer = world.trees?.[tree[1]!];
@@ -6246,6 +6256,46 @@ describe('per-path review policy (issue 413)', () => {
     };
     return { world, runPass: () => pass({ project: policyProject }) };
   }
+
+  test.each([
+    ['session limit', ordinary, true],
+    [
+      'session limit plus review change',
+      ordinary.replace('gates: [g6]', 'gates: []'),
+      false,
+    ],
+  ] as const)(
+    'the merge job judges %s against both settings blobs',
+    (_, edited, lands) => {
+      setupPolicy(['.factory/project.yml']);
+      world.compares[HEAD] = settingsChange;
+      world.settingsObjects = settingsObjects(committedProject, edited);
+      const result = pass({ project: controlsProject });
+      expect(result.failed).toBe(false);
+      expect(result.merged).toBe(lands ? 80 : null);
+      if (!lands)
+        expect(result.lines.join('\n')).toContain('G6 has not approved');
+    },
+  );
+
+  test('a fork cannot claim the session limit exemption in the merge job', () => {
+    setupPolicy(['.factory/project.yml'], [], true);
+    world.pulls[0]!.head!.repo = { full_name: 'somebody/fork' };
+    world.pulls[0]!.base = { ref: FACTORY.base, repo: { private: false } };
+    world.compares[HEAD] = settingsChange;
+    world.settingsObjects = settingsObjects(committedProject, ordinary);
+    const result = pass({
+      project: {
+        ...controlsProject,
+        forks: true,
+        mergeQueue: policyProject.mergeQueue,
+        landingQueue: undefined,
+      },
+    });
+    expect(result.merged).toBeNull();
+    expect(result.lines.join('\n')).toContain('G6 has not approved');
+    expect(world.posted ?? []).toEqual([]);
+  });
 
   test('docs-only PR lands on green CI alone through direct merge and Mergify admission', () => {
     const direct = setupPolicy(['docs/notes/messaging.md', 'README.md']);

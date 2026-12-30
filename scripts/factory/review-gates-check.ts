@@ -27,6 +27,7 @@ import {
   withBlobs,
 } from './factory-merge.ts';
 import { foldInReason, pendingFoldIns } from './fold-in-hold.ts';
+import { factorySettingsOnly } from './review-settings.ts';
 import { FACTORY, type Project } from './project.ts';
 import { realRunner, type Runner } from './runner.ts';
 import { sharedScratchRoot } from './scratch.ts';
@@ -216,9 +217,11 @@ export function reviewGatesCheck(
       `GitHub would not compare ${short(head)} with ${project.base}.`,
     ]);
   const fork = fromFork(project, pull);
+  const settingsOnly =
+    !fork && factorySettingsOnly(project.repo, FACTORY, api, head, change);
   const { refused, approvedBy } = judgeGates(
     project,
-    { head, change, fork, found },
+    { head, change, fork, found, settingsOnly },
     {
       compare,
       withObjects,

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
 import { tierOfDelta } from '../review-tier-read.ts';
 import { G6_APPROVAL, PRODUCT_REPO } from '../project.ts';
@@ -308,6 +309,24 @@ test.each([
       delta: pushAfterApproval([path]),
     }),
   ).toEqual({ kind: 'full', from: APPROVED, reason });
+});
+
+test('a publisher edit after approval requires a full G6 scope under the committed policy', () => {
+  const config = validateProjectConfig(
+    parse(
+      readFileSync(
+        new URL('../../../.factory/project.yml', import.meta.url),
+        'utf8',
+      ),
+    ),
+    'main',
+  );
+  expect(
+    decideScope(target(), pull, [g6('approved', APPROVED, 1)], LOGIN, {
+      policy: compiledReviewPolicy(config.review),
+      delta: pushAfterApproval(['scripts/ci/review-gates-publish.ts']),
+    }),
+  ).toMatchObject({ kind: 'full', from: APPROVED });
 });
 
 test('a path that only conflicted is a risk like any other in the delta', () => {

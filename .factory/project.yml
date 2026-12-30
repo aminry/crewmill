@@ -75,17 +75,32 @@ review:
     - AGENTS.md
     - CLAUDE.md
   # Per-path review policy (owner decision 2026-12-19, issue 413): no AI review
-  # for settings, docs and notes; G6 only for code and everything else; at most
+  # for ordinary settings, docs and notes; G6 for code and review controls; at most
   # two rounds per gate on one PR. Overridable via `crewmill config apply`.
   # A review after an approval that does not carry covers only the change since
-  # the approved head, except when that change touches a risk tier: here every
-  # path no class matches (workflows, the merge queue's settings, package
-  # manifests), which installations run with the owner's login.
+  # the approved head. Review controls and unmatched paths (including
+  # workflows and package manifests) get a full G6 review on every edit.
   policy:
     maxRounds: 2
     default: [g6]
     defaultRisk: [g6]
     classes:
+      # Only an exact comparison of two regular project files can exempt
+      # an edit to an existing session limit (review-settings.ts).
+      - name: review-controls
+        paths:
+          - source: ^(?:\.factory/project|\.mergify|\.github/workflows/review-gates[^/]*)\.ya?ml$
+            flags: ''
+          - source: ^scripts/ci/(?:factory-input|review-gates[^/]*)\.ts$
+            flags: ''
+          - source: ^scripts/factory/(?:commands/factory-merge|entry-point|factory-merge|fold-in-hold|github-entry|patch-comparison|review-[^/]+)\.ts$
+            flags: ''
+          - source: ^scripts/factory/(?:project(?:-file|-defaults|-operations|-input)?|setup/github-read)\.ts$
+            flags: ''
+          - source: ^(?:\.github/|docs/)?CODEOWNERS$
+            flags: ''
+        gates: [g6]
+        risk: [g6]
       - name: settings
         paths:
           - source: ^\.factory/[^/]+\.ya?ml$
