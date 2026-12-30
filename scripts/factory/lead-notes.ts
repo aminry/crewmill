@@ -343,19 +343,22 @@ export function retryLeadNotes(
     | {
         paths: Paths;
         out?: NoteDeps['out'];
-        provider: (one: ExitNotice) => boolean;
+        provider: (notices: ExitNotice[]) => boolean;
       },
 ) {
   const book = readBook(deps.paths, deps.out);
-  for (const [key, context] of Object.entries(book.pending)) {
-    if ('provider' in deps) {
-      if ('kind' in context) {
-        if (!deps.provider(context)) break;
-        delete book.pending[key];
-        saveBook(deps.paths, book);
-      }
-    } else if ('issue' in context) tellLeadNote(deps, context);
+  if ('provider' in deps) {
+    const notices = Object.values(book.pending).filter(
+      (context): context is ExitNotice => 'kind' in context,
+    );
+    if (notices.length && deps.provider(notices)) {
+      for (const notice of notices) delete book.pending[noticeKey(notice)];
+      saveBook(deps.paths, book);
+    }
+    return;
   }
+  for (const context of Object.values(book.pending))
+    if ('issue' in context) tellLeadNote(deps, context);
 }
 
 /** Save before sending, including when the desk cannot be reached this tick. */

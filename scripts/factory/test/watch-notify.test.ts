@@ -86,7 +86,7 @@ function setup(
     stdout: LISTED,
   },
   behavior: 'queue' | 'steer' = 'queue',
-  ownerArchived = true,
+  ownerArchived: boolean | undefined | null = true,
   env?: NodeJS.ProcessEnv,
 ) {
   const dir = testTempDir('shop-notify-');
@@ -100,7 +100,10 @@ function setup(
     if (args[0] === 'inspect')
       return {
         code: 0,
-        stdout: JSON.stringify({ Id: args[1], Archived: ownerArchived }),
+        stdout: JSON.stringify({
+          Id: args[1],
+          Archived: ownerArchived ?? undefined,
+        }),
         stderr: '',
       };
     sends.push(args);
@@ -497,6 +500,81 @@ test('at most 8 lines in one message', () => {
   // The other three go on the next run, not lost.
   t.send(many, 1);
   expect(t.sends[1]![2]!.match(/ACTION /g)).toHaveLength(3);
+});
+
+const unloadedLead = {
+  id: LEAD,
+  labels: { team: PROJECT.team, role: 'lead' },
+  status: 'closed',
+};
+const deskLines = [
+  'ACTION agent-closed agent:platform claim,heartbeat 5',
+  'ACTION agent-closed agent:frontend-a claim,heartbeat 5',
+];
+
+test('one watch message wakes the unloaded lead with both due notices', () => {
+  const t = setup(
+    0,
+    { code: 0, stdout: JSON.stringify([unloadedLead]) },
+    'queue',
+    false,
+  );
+  expect(t.send(deskLines, 0)).toEqual(deskLines);
+  expect(t.send(deskLines, 1)).toEqual([]);
+  expect(t.sends).toHaveLength(1);
+  expect(t.sends[0]?.[1]).toBe(LEAD);
+  expect(t.sends[0]?.[2]).toContain(deskLines.join(' | '));
+  expect(t.sends[0]?.[2]).toContain('unloaded');
+  expect(t.out.join('\n')).toContain('unloaded');
+});
+
+test.each([
+  [true, 'is archived'],
+  [null, 'inspect could not show'],
+] as const)(
+  'a refusal (%s) keeps the lead notice due until delivery',
+  (archived, reason) => {
+    const ls = { code: 0, stdout: JSON.stringify([unloadedLead]) };
+    const t = setup(0, ls, 'queue', archived);
+    expect(t.send(deskLines, 0)).toEqual([]);
+    expect(t.sends).toEqual([]);
+    expect(t.out.join('\n')).toContain(reason);
+    expect(readJob(t.jobFile)?.refused).toEqual(deskLines.map(lineKey));
+    ls.stdout = LISTED;
+    expect(t.send(deskLines, 1)).toEqual(deskLines);
+    expect(t.send(deskLines, 2)).toEqual([]);
+    expect(t.sends).toHaveLength(1);
+  },
+);
+
+test('a closed desk from another team stays due and the log identifies the team mismatch', () => {
+  const other = { ...unloadedLead, labels: { team: 'sibling', role: 'lead' } };
+  const t = setup(
+    0,
+    { code: 0, stdout: JSON.stringify([other]) },
+    'queue',
+    false,
+  );
+  expect(t.send(deskLines, 0)).toEqual([]);
+  expect(t.sends).toEqual([]);
+  expect(t.out.join('\n')).toContain(
+    `not a lead session of the ${PROJECT.team} team`,
+  );
+  expect(readJob(t.jobFile)?.refused).toEqual(deskLines.map(lineKey));
+});
+
+test('an awake successor prevents a wake until the roster catches up', () => {
+  const successor = { ...unloadedLead, id: OWNER, status: 'idle' };
+  const t = setup(
+    0,
+    { code: 0, stdout: JSON.stringify([unloadedLead, successor]) },
+    'queue',
+    false,
+  );
+  expect(t.send(deskLines, 0)).toEqual([]);
+  expect(t.out.join('\n')).toContain('is awake');
+  expect(t.send(deskLines, 1, { ...roster, lead: OWNER })).toEqual(deskLines);
+  expect(t.sends.map((args) => args[1])).toEqual([OWNER]);
 });
 
 test.each([

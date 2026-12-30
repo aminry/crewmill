@@ -20,7 +20,7 @@ export function canReceiveExitNote(session: RuntimeSession) {
     session.held ||
     session.unreachable ||
     (session.host && session.host !== 'local') ||
-    (session.status !== 'running' && session.status !== 'idle')
+    !['running', 'idle', 'closed'].includes(session.status ?? '')
   )
     return false;
   try {
@@ -28,6 +28,8 @@ export function canReceiveExitNote(session: RuntimeSession) {
     return (
       !!record &&
       record.stoppedByUser !== true &&
+      // A provider failure belongs to recoverExit and its two-resume budget.
+      !(session.status === 'closed' && record.lastError) &&
       record.stopReason !== 'operator'
     );
   } catch {
@@ -366,32 +368,36 @@ export function reportExits(
   retryLeadNotes({
     paths,
     out,
-    provider: ({ agents, at }) => {
-      // Incidents describe history. Only actions depend on current work.
-      let line: string;
-      if (agents.length > 1) {
-        line =
-          incidentPrefix +
-          agents.map((id) => nameOf(id, snapshot.sessions[id])).join(', ');
-      } else {
+    provider: (notices) => {
+      const lines: string[] = [];
+      for (const { agents, at } of notices) {
+        // Incidents describe history. Only actions depend on current work.
+        if (agents.length > 1) {
+          lines.push(
+            incidentPrefix +
+              agents.map((id) => nameOf(id, snapshot.sessions[id])).join(', '),
+          );
+          continue;
+        }
         const id = agents[0]!;
         const row = snapshot.sessions[id];
         if (!row || row.attempts < 3 || row.at !== at || !applies(id, row)) {
           out('Dropped provider action: assignment ended or recovered.');
-          return true;
+          continue;
         }
-        line = actionLine(id, row);
+        lines.push(actionLine(id, row));
       }
+      if (!lines.length) return true;
       if (!available()) return false;
       if (
         !runtime.send(
           lead,
-          deskTag('lead', process.env) + line,
+          deskTag('lead', process.env) + lines.join('\n'),
           sendBehavior(process.env),
         ).delivered
       )
         return false;
-      out(line);
+      lines.forEach(out);
       return true;
     },
   });
