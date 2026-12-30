@@ -1,3 +1,6 @@
+import type { ReviewRequest } from './review-request.ts';
+import { queueLeadNote, retryLeadNotes } from './lead-notes.ts';
+import { TASK_PROJECT } from './project.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { withLock } from './lock.ts';
@@ -7,6 +10,29 @@ import type { AgentRuntime, RuntimeSession } from './runtime/index.ts';
 import { writePrivate } from './seat-state.ts';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+// An idle listing can also be a turn the operator just interrupted.
+export function canReceiveExitNote(session: RuntimeSession) {
+  if (
+    !uuid.test(session.id) ||
+    session.archivedAt ||
+    session.held ||
+    session.unreachable ||
+    (session.host && session.host !== 'local') ||
+    (session.status !== 'running' && session.status !== 'idle')
+  )
+    return false;
+  try {
+    const record = agentRecord(session.id, paseoAgents(process.env));
+    return (
+      !!record &&
+      record.stoppedByUser !== true &&
+      record.stopReason !== 'operator'
+    );
+  } catch {
+    return false;
+  }
+}
 
 // Only signal exits in the daemon's own error field. A plain nonzero exit
 // also covers account, model and authentication failures.
@@ -57,6 +83,7 @@ type Receipt = {
   attempts: number;
   user: string;
   role: string;
+  assignment?: string;
   told?: boolean;
 };
 type State = {
@@ -86,13 +113,15 @@ function validState(value: unknown): value is State {
         row.attempts > 0 &&
         typeof row.user === 'string' &&
         typeof row.role === 'string' &&
+        /^[a-zA-Z][a-zA-Z0-9_-]{0,49}$/.test(row.role) &&
+        (row.assignment === undefined || typeof row.assignment === 'string') &&
         (row.told === undefined || typeof row.told === 'boolean'),
     ) &&
     Object.entries(value.incidents).every(
       ([minute, names]) =>
         /^\d+$/.test(minute) &&
         Array.isArray(names) &&
-        names.every((name) => typeof name === 'string'),
+        names.every((name) => typeof name === 'string' && uuid.test(name)),
     )
   );
 }
@@ -131,6 +160,7 @@ export function recoverExit(
   exit: Exit,
   prompt: string,
   out: (line: string) => void,
+  assignment: string,
   stillAssigned: () => boolean = () => true,
 ) {
   // The same daemon error can remain visible for several listings.
@@ -172,12 +202,13 @@ export function recoverExit(
     const minute = String(Math.floor(exit.at / 60000));
     const group = (state.incidents[minute] ??= []);
     const name = role + ' (' + id.slice(0, 8) + ')';
-    if (!group.includes(name)) group.push(name);
+    if (!group.includes(id)) group.push(id);
     state.sessions[id] = {
       at: exit.at,
       attempts,
       user: user ?? previous?.user ?? '',
       role,
+      assignment,
       told: !newTurn && previous?.told === true,
     };
     // Claim before queueing. A crash after delivery must not duplicate it.
@@ -193,44 +224,140 @@ export function recoverExit(
   return result.delivered ? 'resumed' : 'failed';
 }
 
+const nameOf = (id: string, row: Receipt) =>
+  row.role + ' (' + id.slice(0, 8) + ')';
+const day = 24 * 60 * 60_000;
+
+// A lead that cannot receive its own escalation needs an operator-visible
+// record independent of the message transport.
+export function leadExitStatus(paths: Paths, now: Date): string[] {
+  const file = join(paths.root, 'provider-exits.json');
+  if (!existsSync(file)) return [];
+  try {
+    const state: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    if (!validState(state)) throw new Error('invalid receipts');
+    return Object.entries(state.sessions)
+      .filter(
+        ([, row]) =>
+          row.role === TASK_PROJECT.desk &&
+          row.attempts > 2 &&
+          row.told &&
+          now.getTime() - row.at < day,
+      )
+      .map(
+        ([id, row]) =>
+          `Lead (${id.slice(0, 8)}) exhausted both provider resumes at ${new Date(row.at).toISOString()}. Check the provider and open assignment.`,
+      );
+  } catch {
+    return ['Provider exit receipts unreadable.'];
+  }
+}
+
+// A replacement can post the verdict under a different session id.
+export function reviewExitOpen(
+  rows: readonly ReviewRequest[],
+  id: string,
+  assignment: string | undefined,
+) {
+  const assigned = rows.find(
+    (review) => review.id === assignment && review.agent === id,
+  );
+  return (
+    !!assigned &&
+    !rows.some(
+      (other) =>
+        other.repo === assigned.repo &&
+        other.number === assigned.number &&
+        other.head === assigned.head &&
+        other.reviewer === assigned.reviewer &&
+        other.verdict,
+    )
+  );
+}
+
 export function reportExits(
   paths: Paths,
   runtime: AgentRuntime,
-  lead: string | undefined,
+  lead: string,
   now: Date,
   out: (line: string) => void,
+  available: () => boolean,
+  applies: (id: string, receipt: Receipt) => boolean,
 ) {
   if (!existsSync(join(paths.root, 'provider-exits.json'))) return;
-  // Only recycle reports under recycle.lock. Dispatch can record a new
-  // exit during a send, so acknowledge just the snapshot that was sent.
-  const snapshot = update(paths, (state) => state);
-  for (const [minute, names] of Object.entries(snapshot.incidents)) {
-    if (Number(minute) >= Math.floor(now.getTime() / 60000)) continue;
-    if (names.length > 1) {
-      const line = incidentPrefix + names.join(', ');
-      if (lead && !runtime.send(lead, line).delivered) continue;
-      out(line);
+  // Recycle owns lead-notes under recycle.lock. Move completed groups
+  // into its retry book before acknowledging them to dispatch.
+  const snapshot = update(paths, (state, save) => {
+    let changed = false;
+    for (const [minute, agents] of Object.entries(state.incidents)) {
+      if (Number(minute) >= Math.floor(now.getTime() / 60000)) continue;
+      if (agents.length > 1)
+        queueLeadNote(
+          paths,
+          {
+            kind: 'provider-exit',
+            at: Number(minute) * 60000,
+            agents: agents.slice(0, 64),
+          },
+          out,
+        );
+      delete state.incidents[minute];
+      changed = true;
     }
-    update(paths, (state, save) => {
-      const remaining = state.incidents[minute]?.filter(
-        (name) => !names.includes(name),
-      );
-      if (remaining?.length) state.incidents[minute] = remaining;
-      else delete state.incidents[minute];
-      save();
-    });
-  }
-  for (const [id, row] of Object.entries(snapshot.sessions)) {
-    if (row.attempts <= 2 || row.told) continue;
-    const line = `${actionPrefix}${row.role} (${id.slice(0, 8)}) ${exhaustedMessage} Check the provider and open assignment.`;
-    if (lead && id !== lead && !runtime.send(lead, line).delivered) continue;
-    out(line);
-    update(paths, (state, save) => {
-      const current = state.sessions[id];
-      if (current && current.user === row.user && current.attempts > 2) {
-        current.told = true;
-        save();
+    for (const [id, row] of Object.entries(state.sessions)) {
+      if (row.attempts > 2 && !row.told) {
+        if (id === lead || row.role === TASK_PROJECT.desk)
+          out(actionLine(id, row));
+        else
+          queueLeadNote(
+            paths,
+            { kind: 'provider-exit', at: row.at, agents: [id] },
+            out,
+          );
+        row.told = true;
+        changed = true;
       }
-    });
-  }
+    }
+    if (changed) save();
+    return state;
+  });
+  retryLeadNotes({
+    paths,
+    provider: ({ agents, at }) => {
+      const ids = agents.filter((id) => {
+        const row = snapshot.sessions[id];
+        return (
+          row &&
+          (agents.length > 1 || (row.attempts > 2 && row.at >= at)) &&
+          applies(id, row)
+        );
+      });
+      if (!ids.length || now.getTime() - at >= day) {
+        out(
+          'Dropped provider notice for ' +
+            agents.map((id) => id.slice(0, 8)).join(', ') +
+            (ids.length
+              ? ' after 24 hours.'
+              : ': the affected assignment ended or recovered.'),
+        );
+        return true;
+      }
+      if (!available()) return false;
+      const line =
+        agents.length > 1
+          ? incidentPrefix +
+            agents
+              .filter((id) => snapshot.sessions[id])
+              .map((id) => nameOf(id, snapshot.sessions[id]!))
+              .join(', ')
+          : actionLine(ids[0]!, snapshot.sessions[ids[0]!]!);
+      if (!runtime.send(lead, line).delivered) return false;
+      out(line);
+      return true;
+    },
+  });
+}
+
+function actionLine(id: string, row: Receipt) {
+  return `${actionPrefix}${nameOf(id, row)} ${exhaustedMessage} Check the provider and open assignment.`;
 }

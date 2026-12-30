@@ -2716,7 +2716,11 @@ That pass leaves archives and replacements for a live listing, but can wake a pu
 After a runtime restart, recycle uses the same ownership, workspace and review-head checks as doctor to resume interrupted assignments in place.
 Recycle also checks for the provider exits above on a mixed listing, with the same ownership and workspace checks for builders and the lead.
 It records delivery attempts in `provider-exits.json` and groups losses in the same UTC minute into one incident naming the affected sessions.
-If the lead itself has lost its provider process, recycle records the notice in its log to avoid waking the lead again.
+The lead's own exhausted resumes go to the recycle log and appear in `crewmill status` for a day.
+Recycle stores at most 64 pending provider notices in the existing lead-notes book, grouped by minute for incidents and by session for exhausted assignments.
+It retries after an unavailable, stopped or errored lead returns to running or idle.
+It logs and removes a pending notice after delivery, after 24 hours, or when the affected session recovers, its task closes or a verdict settles the review.
+At capacity the oldest provider notice leaves the book with a log entry.
 The lead needs an unanswered message, and builders waiting on dependencies stay asleep.
 Resumes count against the tick's start limit and share the once-per-start record below, including when a later pass sees the first batch awake.
 

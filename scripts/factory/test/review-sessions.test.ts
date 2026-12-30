@@ -1,4 +1,4 @@
-import { reportExits } from '../provider-exit.ts';
+import { reportExits, reviewExitOpen } from '../provider-exit.ts';
 import { HANDOVER_DIR } from '../seat-state.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -1721,7 +1721,14 @@ test('a post the runner refuses for naming a project says to reword, and the sam
   expect(f.comments).toHaveLength(1);
 });
 
-test.each(['retry', 'verdict', 'undelivered', 'stuck', 'corrupt'])(
+test.each([
+  'retry',
+  'verdict',
+  'undelivered',
+  'stuck',
+  'corrupt',
+  'late verdict',
+])(
   'a SIGTERM resumes the same review and respects the %s outcome',
   (outcome) => {
     const f = fixture();
@@ -1872,6 +1879,8 @@ test.each(['retry', 'verdict', 'undelivered', 'stuck', 'corrupt'])(
     expect(readReviews(f.paths)[1]?.agent).not.toBe(agent.id);
     const lead = 'a0000000-0000-4000-8000-111111111111';
     const notices: string[] = [];
+    let reachable = outcome !== 'late verdict';
+    const dropped: string[] = [];
     const report = () =>
       reportExits(
         f.paths,
@@ -1888,9 +1897,21 @@ test.each(['retry', 'verdict', 'undelivered', 'stuck', 'corrupt'])(
         },
         lead,
         f.now(),
-        () => {},
+        (line) => dropped.push(line),
+        () => reachable,
+        (id, row) => reviewExitOpen(readReviews(f.paths), id, row.assignment),
       );
     report();
+    if (outcome === 'late verdict') {
+      expect(notices).toEqual([]);
+      const next = readReviews(f.paths)[1]!.agent!;
+      expect(f.verdict(next, FACTORY.repo, 42, 'g6')).toBe(0);
+      reachable = true;
+      report();
+      expect(notices).toEqual([]);
+      expect(dropped.join(' ')).toContain('Dropped provider notice');
+      return;
+    }
     report();
     expect(
       notices.filter((line) => line.includes('after two resumes')),

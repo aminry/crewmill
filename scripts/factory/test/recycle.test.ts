@@ -1,3 +1,5 @@
+import { readBook } from '../lead-notes.ts';
+import { leadExitStatus } from '../provider-exit.ts';
 import { defaultContextDirs } from '../context.ts';
 import {
   SEATS,
@@ -6218,10 +6220,37 @@ describe('the capacity router (issue 3403)', () => {
           recycle(t.deps, current(t.paths));
           expect(sent, t.out.join('\n')).toEqual([OLD, LEAD]);
           expect(incidents).toEqual([]);
-          desk.status = 'running';
           t.deps.now = clock;
-          recycle(t.deps, current(t.paths));
-          recycle(t.deps, current(t.paths));
+          const tick = () => recycle(t.deps, current(t.paths));
+          const waiting = () =>
+            Object.keys(readBook(t.paths).pending).filter(
+              (key) => key.startsWith('incident:') || key.startsWith('exit:'),
+            );
+          // The same minute closes while the lead still has a provider error.
+          tick();
+          tick();
+          expect(incidents).toEqual([]);
+          expect(waiting()).toHaveLength(1);
+          desk.status = 'closed';
+          tick();
+          expect(incidents).toEqual([]);
+          expect(waiting()).toHaveLength(1);
+          // Even an idle desk can have a recorded operator stop.
+          desk.status = 'idle';
+          const leadFile = join(dir, LEAD + '.json');
+          writeFileSync(leadFile, JSON.stringify({ stopReason: 'operator' }));
+          tick();
+          expect(incidents).toHaveLength(0);
+          expect(waiting()).toHaveLength(1);
+          writeFileSync(leadFile, JSON.stringify({ stoppedByUser: true }));
+          tick();
+          expect(incidents).toHaveLength(0);
+          expect(waiting()).toHaveLength(1);
+          writeFileSync(leadFile, '{}');
+          desk.status = 'running';
+          tick();
+          tick();
+          expect(waiting()).toEqual([]);
           expect(sent).toHaveLength(2);
           expect(incidents).toHaveLength(1);
           expect(incidents[0]).toContain(OLD.slice(0, 8));
@@ -6239,9 +6268,16 @@ describe('the capacity router (issue 3403)', () => {
             );
             recycle(t.deps, current(t.paths));
           };
+          desk.status = 'error';
           loseBuilder(1);
           loseBuilder(2);
           loseBuilder(2);
+          expect(incidents).toHaveLength(1);
+          expect(waiting()).toHaveLength(1);
+          desk.status = 'idle';
+          tick();
+          tick();
+          expect(waiting()).toEqual([]);
           expect(sent).toEqual([OLD, LEAD, OLD]);
           expect(
             incidents.filter((line) => line.includes('after two resumes')),
@@ -6287,6 +6323,37 @@ describe('the capacity router (issue 3403)', () => {
                 line.includes('after two resumes'),
             ),
           ).toHaveLength(1);
+          expect(leadExitStatus(t.paths, clock()).join(' ')).toContain(
+            LEAD.slice(0, 8),
+          );
+          const before = incidents.length;
+          loseBuilder(9);
+          loseBuilder(10);
+          expect(waiting()).toHaveLength(1);
+          agents.find((one) => one.id === OLD)!.status = 'running';
+          desk.status = 'idle';
+          tick();
+          expect(waiting()).toEqual([]);
+          expect(incidents).toHaveLength(before);
+          expect(t.out.join(' ')).toContain('Dropped provider notice');
+          // A fresh failure on the next assignment waits while the desk is
+          // unavailable, then the issue closes before the next live pass.
+          desk.status = 'error';
+          agents.find((one) => one.id === OLD)!.status = 'error';
+          task = 'last assignment';
+          loseBuilder(11);
+          loseBuilder(12);
+          loseBuilder(13);
+          expect(waiting()).toHaveLength(1);
+          const closed = current(t.paths);
+          closed.subjects[openIssueClaim[0]!.subject]!.state = 'closed';
+          desk.status = 'running';
+          recycle(t.deps, closed);
+          expect(waiting()).toHaveLength(0);
+          expect(incidents).toHaveLength(before);
+          expect(
+            t.out.filter((line) => line.includes('Dropped provider notice')),
+          ).toHaveLength(2);
         } finally {
           vi.unstubAllEnvs();
         }

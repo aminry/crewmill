@@ -940,6 +940,7 @@ function resumeReviewer(
     exit,
     plan.prompt,
     (line) => deps.out('REVIEW: ' + reviewTarget(review) + ' ' + line),
+    review.id,
     () =>
       withReviews(
         deps.paths,
