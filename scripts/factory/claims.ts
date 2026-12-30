@@ -9,6 +9,7 @@ import {
   RETIRED_ROLES,
   TASK_PROJECT,
 } from './project.ts';
+import { isFiledTaskId } from './goal/records.ts';
 import { BUILDER_SEATS, seatOf } from './builders.ts';
 import { dependencyWait, dependencyWaitLine } from './dependency-ref.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
@@ -768,7 +769,8 @@ export function filedGoalTasks(issue: SubjectState): string[] | undefined {
   return issue.state === 'open' &&
     issue.fields.goal === true &&
     Array.isArray(tasks) &&
-    tasks.length > 0
+    tasks.length > 0 &&
+    tasks.every(isFiledTaskId)
     ? tasks
     : undefined;
 }

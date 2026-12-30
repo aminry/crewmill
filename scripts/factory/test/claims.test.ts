@@ -11,6 +11,9 @@ import {
   TASK_LABEL,
   candidates,
   claimAlive,
+  filedGoalTasks,
+  mayRenewIssue,
+  resumableIssue,
   liveClaim,
 } from '../claims.ts';
 import { factoryPaths } from '../log.ts';
@@ -24,6 +27,7 @@ import {
   PRODUCT_REPO,
 } from '../project.ts';
 import { current } from '../state.ts';
+import { stamp } from '../schema.ts';
 import { run } from '../task-main.ts';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -1133,25 +1137,65 @@ describe('crewmill-task claims', () => {
     expect(t.as('backend-b', 'next').out).toContain('issue:1: claimed until ');
   });
 
-  test('claim explains why a goal with filed tasks cannot be taken', () => {
+  test('a malformed task list cannot block a goal', () => {
     const t = setup();
     t.set([issue(1, ['role:backend', 'goal'])]);
-    appendFileSync(
-      t.paths.log,
-      JSON.stringify({
-        v: 1,
-        ts: '2026-12-01T14:30:00Z',
-        by: 'collector:backlog',
-        op: 'set',
-        subject: 'issue:1',
-        fields: { goal_tasks: ['2'] },
-      }) + '\n',
-    );
-    expect(t.as('backend-b', 'claim', '1')).toMatchObject({
-      code: 1,
-      err: expect.stringContaining('waiting for its filed tasks'),
-    });
+    const goal = current(t.paths).subjects['issue:1']!;
+    for (const tasks of [[], ['0'], ['12345678'], ['2', 3], ['issue:5']]) {
+      goal.fields.goal_tasks = tasks;
+      expect(filedGoalTasks(goal)).toBeUndefined();
+    }
   });
+
+  test.each([false, true])(
+    'filing refuses a claim without changing the ledger (renewal: %s)',
+    (renewal) => {
+      const t = setup();
+      t.set([issue(1, ['role:backend', 'goal'])]);
+      const initial = current(t.paths);
+      expect(resumableIssue(initial, '1', t.now())).toBe(true);
+      expect(
+        mayRenewIssue(initial, initial.subjects['issue:1']!, 'backend-b'),
+      ).toBe(true);
+      if (renewal) {
+        expect(t.as('backend-b', 'claim', '1').code).toBe(0);
+        t.advance(3 * 60 * 60_000);
+        const claimed = current(t.paths);
+        expect(
+          liveClaim(claimed.subjects['issue:1']!, t.now(), claimed),
+        ).toBeTruthy();
+        expect(
+          mayRenewIssue(claimed, claimed.subjects['issue:1']!, 'backend-b'),
+        ).toBe(true);
+      }
+      appendFileSync(
+        t.paths.log,
+        JSON.stringify({
+          v: 1,
+          ts: stamp(t.now()),
+          by: 'collector:backlog',
+          op: 'set',
+          subject: 'issue:1',
+          fields: { goal_tasks: ['2'] },
+        }) + '\n',
+      );
+      const before = t.events();
+      const filed = current(t.paths);
+      expect(filed.subjects['issue:1']).toMatchObject({
+        state: 'open',
+        fields: { goal: true, goal_tasks: ['2'] },
+      });
+      expect(
+        mayRenewIssue(filed, filed.subjects['issue:1']!, 'backend-b'),
+      ).toBe(false);
+      if (!renewal) expect(resumableIssue(filed, '1', t.now())).toBe(false);
+      expect(t.as('backend-b', 'claim', '1')).toMatchObject({
+        code: 1,
+        err: expect.stringContaining('waiting for its filed tasks'),
+      });
+      expect(t.events()).toEqual(before);
+    },
+  );
 
   test('claim refuses ineligible issues and leaves the ledger untouched', () => {
     const t = setup();
