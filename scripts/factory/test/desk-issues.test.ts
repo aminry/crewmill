@@ -101,6 +101,7 @@ function setup(initialLabels: string[] = []) {
       }),
       { now: () => now },
     );
+  const messages: string[] = [];
   const lead = (...args: string[]) =>
     task(args, {
       paths,
@@ -110,7 +111,7 @@ function setup(initialLabels: string[] = []) {
         FACTORY_AGENT_ROLE: 'lead',
         PASEO_AGENT_ID: owner.slice(5) + '-0000-4000-8000-000000000000',
       },
-      out: () => {},
+      out: (line) => messages.push(line),
       err: () => {},
     });
   const decision = (id: string, slug: string) =>
@@ -138,6 +139,7 @@ function setup(initialLabels: string[] = []) {
     paths,
     labels,
     posted,
+    messages,
     calls,
     issue,
     lead,
@@ -212,6 +214,22 @@ describe('desk issue holds', () => {
       expect(issueAnswerContext(current(t.paths), '3625')).toBe('');
     },
   );
+
+  test('a command handoff pauses dispatch until the desk removes its label', () => {
+    const t = setup();
+    t.issue('3625');
+    expect(t.available()).toEqual(['3625']);
+    expect(t.lead('blocked', 'issue:3625', 'Review the rollout')).toBe(0);
+    expect(t.messages).toContain('The next desk pass syncs the blocked label.');
+    expect(t.labels.size).toBe(0);
+    t.tick();
+    expect(t.labels.has(PRODUCT.labels.blocked)).toBe(true);
+    expect(t.available()).toEqual([]);
+    expect(t.lead('unblock', 'issue:3625')).toBe(0);
+    t.tick();
+    expect(t.labels.size).toBe(0);
+    expect(t.available()).toEqual(['3625']);
+  });
 
   test('separate open asks and lead handoffs keep an issue held', () => {
     const t = setup();
