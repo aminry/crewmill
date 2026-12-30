@@ -6125,6 +6125,119 @@ describe('the capacity router (issue 3403)', () => {
           daemonStatus,
           ...options,
         });
+      test('a lost builder and desk resume with live peers and share one incident', async () => {
+        const t = claimant({ status: 'error' });
+        const home = join(t.paths.root, 'paseo');
+        const dir = join(home, 'agents', 'project');
+        mkdirSync(dir, { recursive: true });
+        vi.stubEnv('PASEO_HOME', home);
+        try {
+          const base = runtimeFor(t.deps.run, { root: t.paths.root });
+          const updatedAt = '2026-12-01T20:29:10Z';
+          const agents = [
+            { id: OLD, role: 'backend-a' },
+            { id: LEAD, role: 'lead' },
+          ].map(({ id, role }) => ({
+            id,
+            status: 'error',
+            updatedAt,
+            provider: `${SONNET.provider}/${SONNET.model}`,
+            labels: { team: TASK_PROJECT.team, role },
+          }));
+          for (const agent of agents)
+            writeFileSync(
+              join(dir, agent.id + '.json'),
+              JSON.stringify({
+                lastError: 'process exited with code 143',
+                attentionTimestamp: updatedAt,
+              }),
+            );
+          const sent: string[] = [];
+          const incidents: string[] = [];
+          let task = 'task';
+          let pending = false;
+          let moved = true;
+          t.deps.runtime = {
+            ...base,
+            list: () => agents,
+            logs: (id) => ({
+              sessionId: id,
+              raw: '',
+              messages: [
+                {
+                  id: task,
+                  text: 'continue work',
+                  type:
+                    id === LEAD && !pending
+                      ? 'assistant_message'
+                      : 'user_message',
+                },
+              ],
+            }),
+            inspect: (id) => ({
+              ...base.inspect(OLD),
+              id,
+              status: 'error',
+              updatedAt,
+              archived: false,
+              mode: SONNET.mode,
+              cwd:
+                id === LEAD
+                  ? t.deps.checkout
+                  : moved
+                    ? home
+                    : join(t.program, 'shop-backend'),
+            }),
+            resume: (id, prompt) => {
+              expect(prompt).toContain('provider process exit');
+              sent.push(id);
+              return { delivered: true };
+            },
+            send: (id, text) => {
+              expect(id).toBe(LEAD);
+              incidents.push(text);
+              return { delivered: true };
+            },
+          };
+          recycle(t.deps, t.state);
+          expect(sent).toEqual([]);
+          moved = false;
+          pending = true;
+          recycle(t.deps, current(t.paths));
+          expect(sent, t.out.join('\n')).toEqual([OLD, LEAD]);
+          recycle(t.deps, current(t.paths));
+          recycle(t.deps, current(t.paths));
+          expect(sent).toHaveLength(2);
+          expect(incidents).toHaveLength(1);
+          expect(incidents[0]).toContain(OLD.slice(0, 8));
+          expect(incidents[0]).toContain(LEAD.slice(0, 8));
+          const loseBuilder = (seconds: number) => {
+            const at = new Date(
+              Date.parse(updatedAt) + seconds * 1000,
+            ).toISOString();
+            writeFileSync(
+              join(dir, OLD + '.json'),
+              JSON.stringify({
+                lastError: 'process exited with code 137',
+                attentionTimestamp: at,
+              }),
+            );
+            recycle(t.deps, current(t.paths));
+          };
+          loseBuilder(1);
+          loseBuilder(2);
+          loseBuilder(2);
+          expect(sent).toEqual([OLD, LEAD, OLD]);
+          expect(
+            incidents.filter((line) => line.includes('after two resumes')),
+          ).toHaveLength(1);
+          task = 'new assignment';
+          loseBuilder(3);
+          expect(sent).toEqual([OLD, LEAD, OLD, OLD]);
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      });
       test('a quiet restart resumes two interrupted builders and a review once across capped ticks', async () => {
         const { REVIEW_LABEL, REVIEW_ROLLOUT } =
           await import('../review-request.ts');

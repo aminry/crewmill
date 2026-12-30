@@ -513,6 +513,9 @@ A session the runtime answers it no longer has (a daemon restart can lose one) c
 Its row then records `ended: agent-lost`: it settles from the verdict comment the session posted for that request and head (`finished`, or `failed` for a product G6 approval, whose label may be missing), or else fails, and the builder is told either way, so a plain request asks the gate again only when no verdict stands.
 A runtime that does not answer, or comments that cannot be read, leave the review active, and the next pass tries again.
 An idle, closed or errored one may only be between turns, so its review fails once every pass that saw it for 10 minutes found it that way, and no sooner than 15 minutes from its start.
+If Paseo reports a provider process exit with code 143 or 137 in an error session, the next dispatch pass checks the active assignment, workspace and open head and resumes the same session immediately.
+After two resumes of that turn, another exit queues the same request in a fresh workspace and recycle tells the lead once.
+A posted verdict ends recovery.
 A review whose session cannot be reconciled is named in the log at most once an hour.
 Queued requests start in order in free slots on a dispatch pass.
 The review job (`recycle/reviews-tick.sh`, every 20 seconds, log `reviews.log`, installed by `recycle/install.sh on`) runs `crewmill reviews`, so a free slot is used within a minute.
@@ -2708,6 +2711,8 @@ A closed session that still holds its claim (`closed, holding`) is otherwise lef
 When Paseo lists every team session as closed, the unarchived lead named by the roster confirms that the listing belongs to the project.
 That pass leaves archives and replacements for a live listing, but can wake a pull request owner for new activity and start a builder in a free seat.
 After a runtime restart, recycle uses the same ownership, workspace and review-head checks as doctor to resume interrupted assignments in place.
+Recycle also checks for the provider exits above on a mixed listing, with the same ownership and workspace checks for builders and the lead.
+It records delivery attempts in `provider-exits.json` and groups losses in the same UTC minute into one incident naming the affected sessions.
 The lead needs an unanswered message, and builders waiting on dependencies stay asleep.
 Resumes count against the tick's start limit and share the once-per-start record below, including when a later pass sees the first batch awake.
 

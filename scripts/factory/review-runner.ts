@@ -1,3 +1,6 @@
+import { sessionDiagnosis } from './doctor-sessions.ts';
+import { randomUUID } from 'node:crypto';
+import { providerExit, recoverExit } from './provider-exit.ts';
 import {
   PRODUCT_DIR,
   programDirectory,
@@ -118,6 +121,7 @@ import { readSeatState, readStoppedRoles } from './seat-state.ts';
 import { readUsage, type UsageReadings } from './usage.ts';
 
 interface Agent {
+  updatedAt?: string | null;
   host?: string;
   id: string;
   status: string;
@@ -879,6 +883,117 @@ function retireReview(
   });
 }
 
+// The dispatch lock serializes both runners. A verdict can still arrive
+// during the head check or log read, so reread the queue before acting.
+function resumeReviewer(
+  deps: Deps,
+  runtime: AgentRuntime,
+  review: ReviewRequest,
+  agent: Agent,
+  queueLock?: LockOptions,
+) {
+  const exit = providerExit(agent);
+  if (!exit || !review.workspace) return;
+  const fresh = runtime.list();
+  const same = fresh.find((one) => one.id === agent.id);
+  if (
+    !same ||
+    same.updatedAt !== agent.updatedAt ||
+    !reviewOccupant(same, review) ||
+    providerExit(same)?.at !== exit.at ||
+    fresh.some(
+      (peer) =>
+        peer.id !== agent.id &&
+        !peer.archivedAt &&
+        peer.labels?.[REVIEW_LABEL] === review.id,
+    )
+  )
+    return;
+  const plan = sessionDiagnosis(
+    {
+      runtime,
+      paths: deps.paths,
+      run: deps.run,
+      now: deps.now,
+      program: deps.reviewProgram ?? programDirectory() ?? '',
+      env: process.env,
+      userHome: homedir(),
+      installation: { scratch: deps.scratch, roots: [], checkout: '' },
+    },
+    same,
+    'provider-exit',
+    fresh,
+  );
+  if (plan?.action !== 'resume') return;
+  const stillActive = (current: ReviewRequest) =>
+    current.status === 'active' &&
+    !current.verdict &&
+    current.agent === agent.id &&
+    current.head === review.head &&
+    current.workspace === review.workspace;
+  const outcome = recoverExit(
+    deps.paths,
+    runtime,
+    agent.id,
+    review.reviewer,
+    exit,
+    plan.prompt,
+    (line) => deps.out('REVIEW: ' + reviewTarget(review) + ' ' + line),
+    () =>
+      withReviews(
+        deps.paths,
+        (queue, save) => {
+          const current = queue.find((one) => one.id === review.id);
+          if (!current || !stillActive(current)) return false;
+          if (current.settledAt) {
+            delete current.settledAt;
+            save();
+          }
+          return true;
+        },
+        queueLock,
+      ),
+  );
+  if (outcome === 'failed') return;
+  if (outcome !== 'exhausted') return 'keep';
+  // Archive the old session under its own row. A new request retains
+  // the same grant and scope without spending a second review round.
+  return withReviews(
+    deps.paths,
+    (queue, save) => {
+      const current = queue.find((one) => one.id === review.id);
+      if (!current || !stillActive(current)) return 'keep';
+      const now = deps.now().toISOString();
+      current.status = 'failed';
+      current.finishedAt = now;
+      queue.push({
+        repo: current.repo,
+        number: current.number,
+        head: current.head,
+        reviewer: current.reviewer,
+        proofPlan: current.proofPlan,
+        proofRevision: current.proofRevision,
+        rereviewReason: current.rereviewReason,
+        extraRound: current.extraRound,
+        grant: current.grant,
+        tier: current.tier,
+        scope: current.scope,
+        id: randomUUID(),
+        requestedAt: now,
+        status: 'queued',
+        attempts: 0,
+      });
+      save();
+      Object.assign(review, current);
+      deps.out(
+        `REVIEW: requested ${review.reviewer} ${reviewTarget(review)} in a fresh session after two provider process resumes`,
+      );
+      return 'replaced';
+    },
+    queueLock,
+  );
+}
+
 /** Whether a runtime write was made; a refused one is tried again on the next pass. */
 function written(write: () => void): boolean {
   try {
@@ -1140,6 +1255,27 @@ export function tickReviews(deps: Deps) {
                   ? unlistedSession(runtime, review.agent)
                   : undefined;
               const missing = unlisted === 'missing';
+              if (
+                review.status === 'active' &&
+                agent?.status === 'error' &&
+                !review.verdict &&
+                agent.id === review.agent &&
+                runtime.kind === 'paseo'
+              ) {
+                const result = resumeReviewer(
+                  deps,
+                  runtime,
+                  review,
+                  agent,
+                  queueLock,
+                );
+                if (result === 'keep') return;
+                if (result === 'replaced') {
+                  // The replacement owns the request. Skip the usual lost-review notice.
+                  wasFailed.add(review.id);
+                  retire = true;
+                }
+              }
               const settled =
                 agent?.status === 'idle' ||
                 agent?.status === 'closed' ||
