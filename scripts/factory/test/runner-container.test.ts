@@ -40,7 +40,13 @@ import {
 import { join, dirname } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { background, handler, relayClients } from '../runner-daemon.ts';
+import * as execution from '../runner.ts';
+import {
+  background,
+  handler,
+  relayClients,
+  workReport,
+} from '../runner-daemon.ts';
 import { SESSION_MARKER } from '../scratch-root.ts';
 import {
   inspectFolders,
@@ -155,6 +161,34 @@ it('keeps the guest checkout and exchange outside the private scratch listing', 
     expect(() =>
       removeFolder(home, { ...listing.scratch[0]!, path: other }, [], quiet),
     ).toThrow();
+});
+
+const maintenance: Parameters<typeof workReport>[1] = {
+  op: 'work',
+  session: 'maintenance',
+  active: [],
+  budgetGb: 0,
+  usedPct: 50,
+  stopPct: 95,
+};
+
+it('continues enforcing disk limits when engine inventory fails', () => {
+  const home = realpathSync(testTempDir('maintenance-'));
+  const cache = join(home, 'cache', 'old');
+  mkdirSync(cache, { recursive: true });
+  writeFileSync(join(cache, 'large'), 'x'.repeat(4096));
+  const alert = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const engine = vi
+    .spyOn(execution, 'realRunner')
+    .mockReturnValue({ code: 125, stdout: '', stderr: 'engine unavailable' });
+  expect(workReport(home, maintenance, policy).budgetGb).toBe(0);
+  expect(
+    engine.mock.calls.some(
+      ([cmd, args]) => cmd === 'podman' && args[0] === 'ps',
+    ),
+  ).toBe(true);
+  expect(alert).toHaveBeenCalledWith('runner cannot read container inventory');
+  expect(existsSync(cache)).toBe(false);
 });
 
 it('keeps private Git histories apart and holds dirty and unpublished checkouts', () => {
@@ -525,12 +559,60 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   expect(() => retire()).toThrow('container still present');
   expect(existsSync(attached)).toBe(true);
   expect(existsSync(durable(home, owner.name, owner.generation))).toBe(true);
+  const receipt = join(dirname(attached), 'retirement.json');
+  const unresolved = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    reconcileRetirements(home, (cmd, args, options) =>
+      args[0] === 'ps'
+        ? { code: 0, stdout: owner.id + ' ' + owner.name, stderr: '' }
+        : run(cmd, args, options),
+    );
+    expect(unresolved.mock.calls).toEqual([
+      [
+        'runner retained an unresolved container session',
+        owner.session,
+        owner.id,
+      ],
+    ]);
+    expect(existsSync(receipt)).toBe(true);
+  } finally {
+    unresolved.mockRestore();
+  }
   stuck = false;
+  // Keep the original directories alive so inode reuse cannot hide a swap.
+  const scratch = dirname(durable(home, owner.name, owner.generation));
+  for (const [target, reason] of [
+    [path, 'retirement ownership changed'],
+    [scratch, 'scratch identity changed'],
+  ] as const) {
+    renameSync(target, target + '.original');
+    mkdirSync(target, { mode: 0o700 });
+    expect(() => retireContainers(home, path, run)).toThrow(reason);
+    expect(existsSync(target)).toBe(true);
+    expect(existsSync(receipt)).toBe(true);
+    rmSync(target, { recursive: true });
+    renameSync(target + '.original', target);
+  }
+  const original = readFileSync(metadata, 'utf8');
+  writeFileSync(
+    metadata,
+    JSON.stringify({ ...JSON.parse(original), base: 'b'.repeat(40) }),
+  );
+  expect(() => retireContainers(home, path, run)).toThrow(
+    'retirement ownership changed',
+  );
+  expect(existsSync(metadata)).toBe(true);
+  expect(existsSync(receipt)).toBe(true);
+  writeFileSync(metadata, original);
   const realRemove = vi.mocked(rmSync).getMockImplementation()!;
   const remove = vi.mocked(rmSync);
-  let interrupt = path;
+  let interrupt = durable(home, owner.name, owner.generation);
   remove.mockImplementation((name, opts) => {
-    if (name === interrupt) throw Error('interrupted deletion');
+    if (name === interrupt) {
+      if (name === durable(home, owner.name, owner.generation))
+        realRemove(name, opts);
+      throw Error('interrupted deletion');
+    }
     return realRemove(name, opts);
   });
   const retry = () =>
@@ -541,6 +623,13 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
       run,
       policy,
     );
+  expect(() => retire()).toThrow(/interrupted deletion/);
+  expect(existsSync(interrupt)).toBe(false);
+  expect(JSON.parse(readFileSync(receipt, 'utf8'))).toMatchObject({
+    removed: true,
+    emptied: false,
+  });
+  interrupt = path;
   expect(() => retire()).toThrow(/interrupted deletion/);
   expect(existsSync(dirname(durable(home, owner.name, owner.generation)))).toBe(
     false,
@@ -553,14 +642,32 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   expect(() => published.remove()).toThrow(/interrupted deletion/);
   expect(existsSync(path)).toBe(false);
   expect(existsSync(metadata)).toBe(true);
+  interrupt = receipt;
+  expect(() => retry()).toThrow(/interrupted deletion/);
+  expect(existsSync(metadata)).toBe(false);
+  expect(() =>
+    workspaceGit(
+      home,
+      repo,
+      ['worktree', 'add', '-b', 'one', '--', path, 'refs/remotes/origin/main'],
+      undefined,
+      policy,
+    ),
+  ).toThrow('container retirement pending');
+  expect(existsSync(path)).toBe(false);
+  expect(existsSync(metadata)).toBe(false);
   remove.mockImplementation(realRemove);
   const alert = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
-    reconcileRetirements(home, (_, args) => ({
+    vi.spyOn(execution, 'realRunner').mockImplementation((cmd, args) => ({
       code: args[1] === 'exists' ? 1 : 0,
-      stdout: 'a'.repeat(64) + ' cm-orphan',
+      stdout:
+        cmd === 'podman' && args[0] === 'ps'
+          ? 'a'.repeat(64) + ' cm-orphan'
+          : '',
       stderr: '',
     }));
+    workReport(home, maintenance, policy);
     expect(alert).toHaveBeenCalledWith(
       'runner found an unregistered container',
       'a'.repeat(64),

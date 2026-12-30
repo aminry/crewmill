@@ -734,25 +734,40 @@ function finishRemoval(home: string, job: Retirement, run: Runner) {
 export function reconcileRetirements(home: string, run: Runner = realRunner) {
   const known = new Set<string>();
   for (const session of sessions(home)) {
+    let id: string | undefined;
     try {
+      const data = record(home, session);
+      id = data?.id;
       const job = pending(home, session);
+      id ??= job?.data.id;
+      const owner = data ?? job?.data;
+      if (owner) known.add(owner.id + ' ' + owner.name);
       if (job)
         withContainerFence(home, job.data.cwd, () => {
           const latest = pending(home, session);
           if (!latest || latest.data.cwd !== job.data.cwd) return;
           checkIdle(home, job.data.cwd);
           finishRemoval(home, latest, run);
+          known.delete(latest.data.id + ' ' + latest.data.name);
         });
-      const data = record(home, session);
-      if (data) known.add(data.id + ' ' + data.name);
     } catch {
-      console.error('runner retained an unresolved container session', session);
+      console.error(
+        'runner retained an unresolved container session',
+        session,
+        id ?? 'unknown',
+      );
     }
   }
-  const inventory = podman(
-    ['ps', '--all', '--no-trunc', '--format', '{{.ID}} {{.Names}}'],
-    run,
-  );
+  let inventory: string;
+  try {
+    inventory = podman(
+      ['ps', '--all', '--no-trunc', '--format', '{{.ID}} {{.Names}}'],
+      run,
+    );
+  } catch {
+    console.error('runner cannot read container inventory');
+    return;
+  }
   for (const line of inventory.split('\n')) {
     if (known.delete(line)) continue;
     if (/^[a-f0-9]{64} cm-/.test(line))

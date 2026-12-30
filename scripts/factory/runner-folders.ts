@@ -196,6 +196,8 @@ export function workspaceGit(
         !/^refs\/(heads|remotes\/origin)\//.test(source)
       )
         throw Error('invalid private checkout');
+      if (pendingRemoval(home, path))
+        throw Error('container retirement pending');
       const file = registrationPath(home, path);
       if (existsSync(file)) throw Error('private checkout already registered');
       if (
